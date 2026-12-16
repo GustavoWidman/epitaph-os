@@ -64,10 +64,42 @@ pub enum Exit {
     Divide(Division),
 }
 
+/// Where to recover the x86 flags at a synchronous fault on Arm.
+/// A unit always leaves through a boundary with inverted carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlagSource {
+    /// NZCV contains SF, ZF, inverted CF and OF.
+    Inverted,
+    /// ADD left the carry in its original polarity.
+    Direct,
+    /// X4 contains the full signed product of two 32-bit operands.
+    Product,
+}
+
+impl FlagSource {
+    /// Recover CF, ZF, SF, OF, PF and AF from the Arm signal frame.
+    pub fn recover(self, pstate: u64, regs: &[u64; 31]) -> [u64; 6] {
+        let [c, z, n, v] = [29, 30, 31, 28].map(|bit| (pstate >> bit) & 1u64);
+        let (carry, overflow) = match self {
+            Self::Inverted => (c ^ 1, v),
+            Self::Direct => (c, v),
+            Self::Product => {
+                let full = regs[4] as i64;
+                let overflow = u64::from(i32::try_from(full).is_err());
+                (overflow, overflow)
+            }
+        };
+        let parity = u64::from((regs[27] as u8).count_ones().is_multiple_of(2));
+        [carry, z, n, overflow, parity, (regs[28] >> 4) & 1]
+    }
+}
+
 /// The first host byte of an instruction. At a memory access, all guest
 /// registers still have their values on entry to this instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Site {
+    /// Recovery rule for an x86 guest running on Arm.
+    pub flags: FlagSource,
     /// Offset from the beginning of the code.
     pub offset: usize,
     /// Address in the guest.
@@ -90,11 +122,16 @@ impl Block {
     /// disappear, several instructions can begin at the same host byte.
     /// Only the last of those owns code.
     pub fn guest_pc(&self, offset: usize) -> Option<u64> {
+        Some(self.site(offset)?.pc)
+    }
+
+    /// Recovery metadata for a host instruction.
+    pub fn site(&self, offset: usize) -> Option<Site> {
         if offset >= self.code.len() {
             return None;
         }
         let after = self.sites.partition_point(|s| s.offset <= offset);
-        Some(self.sites.get(after.checked_sub(1)?)?.pc)
+        self.sites.get(after.checked_sub(1)?).copied()
     }
 }
 

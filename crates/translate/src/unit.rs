@@ -186,6 +186,56 @@ mod tests {
     }
 
     #[test]
+    fn deferred_flags_cover_faults_and_alignment_stubs() {
+        use crate::FlagSource::*;
+        // IMUL EAX,ECX; MOV EBX,[RSI]; ADD EAX,EDX; MOV EBX,[RSI];
+        // CMP EAX,ECX; SYSCALL
+        let bytes = [
+            0x0f, 0xaf, 0xc1, 0x8b, 0x1e, 0x01, 0xd0, 0x8b, 0x1e, 0x39, 0xc8, 0x0f, 0x05,
+        ];
+        let u = unit(
+            X86,
+            Arm,
+            Features {
+                rcpc: true,
+                ..Features::default()
+            },
+            0,
+            0,
+            |pc| bytes.get(pc as usize..),
+        )
+        .unwrap();
+        for (pc, source) in [(3, Product), (7, Direct), (11, Inverted)] {
+            let sites: Vec<_> = u.text.sites.iter().filter(|s| s.pc == pc).collect();
+            assert_eq!(sites.len(), if pc == 11 { 1 } else { 2 });
+            for s in sites {
+                assert_eq!(u.text.site(s.offset).unwrap().flags, source);
+            }
+        }
+        let mut regs = [0; 31];
+        regs[27] = 0b101;
+        regs[28] = 16;
+        for product in [
+            i64::MIN,
+            -2147483649,
+            -2147483648,
+            0,
+            2147483647,
+            2147483648,
+            i64::MAX,
+        ] {
+            regs[4] = product as u64;
+            let overflow = u64::from(product as i32 as i64 != product);
+            assert_eq!(
+                Product.recover(1 << 30, &regs),
+                [overflow, 1, 0, overflow, 1, 1]
+            );
+        }
+        assert_eq!(Direct.recover(1 << 29, &regs)[0], 1);
+        assert_eq!(Inverted.recover(1 << 29, &regs)[0], 0);
+    }
+
+    #[test]
     fn unit_locals_never_alias_fixed_registers() {
         // ADD X4,X4,X5; ADD X5,X4,X5; ADD X0,X0,X4; SVC #0.
         let bytes = [0x8b050084u32, 0x8b050085, 0x8b040000, 0xd4000001]

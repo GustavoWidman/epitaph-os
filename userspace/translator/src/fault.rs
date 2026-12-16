@@ -75,13 +75,14 @@ extern "C" fn report(sig: i32, _info: *const Siginfo, context: *const Ucontext) 
             if sig == SIGBUS && (*_info).si_code == 1 && (*active).align(host) {
                 return;
             }
-            (*active).guest_pc(host)
+            (*active).site(host)
         };
-        if let Some((pc, unit)) = guest {
+        if let Some((site, unit)) = guest {
+            let pc = site.pc;
             // SAFETY: A site in generated text owns a live State at the
             // ABI register. This synchronous handler has exclusive use
             // of it until the interrupted instruction resumes or dies.
-            unsafe { restore(pc, unit, &*context) };
+            unsafe { restore(site, unit, &*context) };
             let mut message = *b"translator: memory or arithmetic fault at 0x0000000000000000\n";
             for (index, byte) in message.iter_mut().rev().skip(1).take(16).enumerate() {
                 *byte = b"0123456789abcdef"[((pc >> (4 * index)) & 15) as usize]
@@ -100,7 +101,7 @@ extern "C" fn report(sig: i32, _info: *const Siginfo, context: *const Ucontext) 
 
 /// Reconstruct the guest immediately before the faulting instruction.
 /// The state pointer must belong to a running translated unit.
-unsafe fn restore(pc: u64, unit: &translate::Unit, context: &Ucontext) {
+unsafe fn restore(site: translate::Site, unit: &translate::Unit, context: &Ucontext) {
     let host = &context.uc_mcontext;
     #[cfg(target_arch = "x86_64")]
     let (address, gprs) = (
@@ -115,7 +116,7 @@ unsafe fn restore(pc: u64, unit: &translate::Unit, context: &Ucontext) {
     // SAFETY: The caller verified the interrupted PC belongs to a unit.
     // Its state base is invariant across all guest instructions.
     let state = unsafe { &mut *(address as *mut translate::State) };
-    state.pc = pc;
+    state.pc = site.pc;
     #[cfg(target_arch = "x86_64")]
     for (n, slot) in unit.locals.iter().enumerate() {
         if let Some(r) = slot {
@@ -127,9 +128,7 @@ unsafe fn restore(pc: u64, unit: &translate::Unit, context: &Ucontext) {
     }
     #[cfg(target_arch = "aarch64")]
     if unit.native_flags {
-        let [c, z, n, v] = [29, 30, 31, 28].map(|bit| (host.pstate >> bit) & 1u64);
-        let p = u64::from((gprs[27] as u8).count_ones().is_multiple_of(2));
-        state.flags[..6].copy_from_slice(&[c ^ 1, z, n, v, p, (gprs[28] >> 4) & 1]);
+        state.flags[..6].copy_from_slice(&site.flags.recover(host.pstate, &gprs));
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(bytes) = vectors(&host.__reserved.bytes) {

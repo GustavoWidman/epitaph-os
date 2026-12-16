@@ -288,10 +288,10 @@ impl Text {
         }
     }
 
-    pub(crate) fn guest_pc(&self, host: u64) -> Option<u64> {
+    pub(crate) fn site(&self, host: u64) -> Option<translate::Site> {
         self.unit
             .text
-            .guest_pc(host.checked_sub(self.addr as u64)? as usize)
+            .site(host.checked_sub(self.addr as u64)? as usize)
     }
 
     pub(crate) fn enter(

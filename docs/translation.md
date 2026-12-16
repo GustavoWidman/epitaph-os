@@ -81,8 +81,11 @@ jump, return or trap. Internal jumps skip the loads at unit entry.
 | X8, X9, SP | R12, R13, R14 |
 
 For an x86 guest on Arm, NZCV contains SF, ZF, inverted CF and OF at
-unit boundaries and at faulting accesses. A subtraction sets this carry
-directly. An addition inverts it when carry is live. X27 holds the low
+unit boundaries. A subtraction sets this carry directly. An addition
+inverts it when carry is live. If the only possible observer is a
+fault, the instruction map can instead record direct carry or the
+full signed 32-bit product in X4. A product outside the signed 32-bit
+range sets both CF and OF. Alignment stubs inherit the same rule. X27 holds the low
 byte whose even parity gives PF and bit 4 of X28 gives AF. These
 operands let a branch read ZF without calculating parity.
 

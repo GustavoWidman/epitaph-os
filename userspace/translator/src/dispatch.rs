@@ -76,10 +76,10 @@ impl Cache {
         self.text.iter().any(|t| t.align(host))
     }
 
-    pub(crate) fn guest_pc(&self, host: u64) -> Option<(u64, &Unit)> {
+    pub(crate) fn site(&self, host: u64) -> Option<(translate::Site, &Unit)> {
         self.text
             .iter()
-            .find_map(|t| t.guest_pc(host).map(|pc| (pc, &t.unit)))
+            .find_map(|t| t.site(host).map(|site| (site, &t.unit)))
     }
 
     pub(crate) fn enter(&self, index: usize, state: &mut State, arena: &mut Arena) -> Exit {
@@ -170,8 +170,8 @@ mod tests {
             let host = text.entry() + offset - text.unit.entry;
             assert_eq!(
                 cache
-                    .guest_pc(host as u64)
-                    .map(|(pc, u)| (pc, u.native_flags)),
+                    .site(host as u64)
+                    .map(|(site, u)| (site.pc, u.native_flags)),
                 Some((pc, true))
             );
             assert!(cache.align(host as u64));

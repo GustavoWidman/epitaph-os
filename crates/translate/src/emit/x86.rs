@@ -229,7 +229,7 @@ impl Machine for X86 {
             self.0.push(0xc3)
         }
     }
-    fn arithmetic(&mut self, op: Arithmetic, [a, b]: [Place; 2]) {
+    fn arithmetic(&mut self, op: Arithmetic, [a, b]: [Place; 2], _: crate::FlagSource) {
         self.materialize(0, a);
         self.materialize(1, b);
         if op.bits == 64 {

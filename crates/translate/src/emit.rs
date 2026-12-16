@@ -7,7 +7,7 @@ mod x86;
 pub(super) use x86::arm_condition;
 
 use crate::ir::{Arithmetic, Instruction, Op, Value};
-use crate::{unit::Node, Arch, Block, Exit, Features, Link, Site, Unit, PC};
+use crate::{unit::Node, Arch, Block, Exit, Features, FlagSource, Link, Site, Unit, PC};
 use alloc::{vec, vec::Vec};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,8 +79,11 @@ trait Machine {
             self.write(to);
         }
     }
-    fn arithmetic(&mut self, _op: Arithmetic, _args: [Place; 2]) {
+    fn arithmetic(&mut self, _op: Arithmetic, _args: [Place; 2], _flags: FlagSource) {
         unreachable!()
+    }
+    fn fault_flags(&self, _op: Arithmetic, _rest: &[Instruction]) -> FlagSource {
+        FlagSource::Inverted
     }
     fn condition(&mut self, _code: Option<u8>) -> usize {
         self.jump(true)
@@ -138,7 +141,8 @@ fn body<M: Machine>(
         .collect();
     let size = size.next_multiple_of(16);
     m.frame(size, true);
-    for (i, mut map) in insns.iter().zip(maps) {
+    let mut flags = FlagSource::Inverted;
+    for (index, (i, mut map)) in insns.iter().zip(maps).enumerate() {
         // A sole result may land in its final register at the last
         // operation. Earlier operations still see the incoming value,
         // including on every fault path.
@@ -148,6 +152,7 @@ fn body<M: Machine>(
             }
         }
         sites.push(Site {
+            flags,
             offset: m.code().len(),
             pc: i.pc,
         });
@@ -190,7 +195,8 @@ fn body<M: Machine>(
             }
         }
         if let Some(op) = i.arithmetic.filter(|a| a.live != 0) {
-            m.arithmetic(op, op.args.map(place))
+            flags = m.fault_flags(op, &insns[index + 1..]);
+            m.arithmetic(op, op.args.map(place), flags)
         }
         for &(r, v) in &i.writes {
             if branch && r == PC {

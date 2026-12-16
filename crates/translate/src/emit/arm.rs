@@ -3,7 +3,7 @@
 
 use super::{Machine, Op, Place};
 use crate::ir::{Alu::*, Atomic};
-use crate::{registers, Arch, ARM_VECTOR_BASE, VECTOR};
+use crate::{registers, Arch, FlagSource, ARM_VECTOR_BASE, VECTOR};
 use alloc::vec::Vec;
 
 #[derive(Default)]
@@ -342,9 +342,12 @@ impl Machine for Arm {
             load,
         } in core::mem::take(&mut self.ordered)
         {
-            let pc = sites[sites.partition_point(|s| s.offset <= offset) - 1].pc;
+            let site = sites[sites.partition_point(|s| s.offset <= offset) - 1];
             let target = self.code.len();
-            sites.push(crate::Site { offset: target, pc });
+            sites.push(crate::Site {
+                offset: target,
+                ..site
+            });
             if !load {
                 self.word(DMB_ISH)
             }
@@ -406,7 +409,48 @@ impl Machine for Arm {
             self.word(RET)
         }
     }
-    fn arithmetic(&mut self, op: crate::ir::Arithmetic, args: [Place; 2]) {
+    fn fault_flags(
+        &self,
+        op: crate::ir::Arithmetic,
+        rest: &[crate::ir::Instruction],
+    ) -> FlagSource {
+        use crate::ir::Value::Reg;
+        let source = match op.op {
+            Add if op.live & (1 << crate::C) != 0 => FlagSource::Direct,
+            Mul if op.bits == 32 && op.live & ((1 << crate::C) | (1 << crate::V)) != 0 => {
+                FlagSource::Product
+            }
+            _ => return FlagSource::Inverted,
+        };
+        // The next full flag writer must be reachable without observing
+        // flags, using X4 as scratch, or taking an early exit. Loads and
+        // stores are safe because their signal sites retain this recipe.
+        for i in rest {
+            if i.condition.is_some()
+                || i.steps.iter().filter(|s| s.live).any(|s| {
+                    !matches!(s.op, Op::Compute(_) | Op::Load(_) | Op::Store(_))
+                        || s.args.iter().any(|v| matches!(v, Reg(crate::C..=crate::A)))
+                })
+                || i.writes.iter().any(|(r, v)| {
+                    (crate::C..=crate::A).contains(r) || matches!(v, Reg(crate::C..=crate::A))
+                })
+            {
+                break;
+            }
+            if let Some(next) = i.arithmetic.filter(|a| a.live != 0) {
+                if !next
+                    .args
+                    .iter()
+                    .any(|v| matches!(v, Reg(crate::C..=crate::A)))
+                {
+                    return source;
+                }
+                break;
+            }
+        }
+        FlagSource::Inverted
+    }
+    fn arithmetic(&mut self, op: crate::ir::Arithmetic, args: [Place; 2], source: FlagSource) {
         let [lhs, rhs] = args;
         let a = self.operand(lhs, false);
         let wide = if op.bits == 64 { 1 << 31 } else { 0 };
@@ -443,7 +487,7 @@ impl Machine for Arm {
                 };
                 let status = u32::from(flags || dst == 31) << 29;
                 self.word(wide | form | status | u32::from(op.op == Sub) << 30 | a << 5 | dst);
-                if op.op == Add && op.live & (1 << crate::C) != 0 {
+                if op.op == Add && op.live & (1 << crate::C) != 0 && source != FlagSource::Direct {
                     self.invert_carry()
                 }
             }
@@ -452,6 +496,13 @@ impl Machine for Arm {
                 // differs from the sign extension of the retained half.
                 if !flags {
                     self.word(wide | 0x1b007c00 | b << 16 | a << 5 | dst);
+                    return;
+                }
+                if source == FlagSource::Product {
+                    self.word(0x9b207c04 | b << 16 | a << 5); // SMULL X4,Wa,Wb
+                    if op.dst.is_some() {
+                        self.word(0x2a0403e0 | dst)
+                    }
                     return;
                 }
                 self.word(0xd53b4205); // MRS X5,NZCV
