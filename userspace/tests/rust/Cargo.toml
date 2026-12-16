@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "rust-target"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Cargo resolves the Linux dependencies even for Epitaph-only Rust code.
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "fs"] }
+
+[profile.dev]
+debug = false
+incremental = false

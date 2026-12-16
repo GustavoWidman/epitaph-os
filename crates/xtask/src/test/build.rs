@@ -47,6 +47,7 @@ impl KernelBuild {
 enum Initramfs {
     Default,
     User,
+    Rust,
     Nix,
     Disk,
     Services,
@@ -56,6 +57,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
     match kind {
         BootKind::Image(Image::Ktest) => (KernelBuild::Ktest, Initramfs::Default),
         BootKind::Image(Image::User) => (KernelBuild::Default, Initramfs::User),
+        BootKind::Image(Image::Rust) => (KernelBuild::Default, Initramfs::Rust),
         BootKind::Image(Image::Nix) => (KernelBuild::Default, Initramfs::Nix),
         BootKind::Image(Image::Services) => (KernelBuild::Default, Initramfs::Services),
         BootKind::Image(
@@ -95,6 +97,7 @@ pub(crate) fn initramfs_path(target: Target, kernel: Kernel, kind: BootKind) -> 
         (Initramfs::Default, _) => target.initramfs_path(),
         (Initramfs::User, Kernel::Linux) => test_initramfs_path(target, "user-linux"),
         (Initramfs::User, Kernel::Epitaph) => test_initramfs_path(target, "user"),
+        (Initramfs::Rust, _) => test_initramfs_path(target, "rust"),
         (Initramfs::Nix, _) => test_initramfs_path(target, "nix"),
         (Initramfs::Services, _) => test_initramfs_path(target, "services"),
         (Initramfs::Disk, Kernel::Linux) => test_initramfs_path(target, "disk-linux"),
@@ -107,6 +110,7 @@ pub(crate) fn image_path(target: Target, kind: BootKind) -> PathBuf {
     let initramfs = match initramfs {
         Initramfs::Default => "default",
         Initramfs::User => "user",
+        Initramfs::Rust => "rust",
         Initramfs::Nix => "nix",
         Initramfs::Disk => "disk",
         Initramfs::Services => "services",
@@ -160,7 +164,17 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             uses(store_image_path(target, "debug")),
             needs(Initramfs::Services, None),
         );
-        if user || nix || disk || store || hello || apps || debug || services || !systems.is_empty()
+        let rust = needs(Initramfs::Rust, None);
+        if rust
+            || user
+            || nix
+            || disk
+            || store
+            || hello
+            || apps
+            || debug
+            || services
+            || !systems.is_empty()
         {
             let mut options = vec!["--locked", "-p", "runner"];
             for (needed, package) in [
@@ -207,6 +221,18 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     let tests = files(suites.of(image), &binaries);
                     nixos::build_disk(target, system, image.test_deadline(), &programs, &tests)?;
                 }
+            }
+            if rust {
+                let binaries = rust_programs(target)?;
+                build_test_initramfs(
+                    target,
+                    "rust",
+                    Image::Rust.test_deadline(),
+                    &runner,
+                    &files(&suites.rust, &binaries),
+                    None,
+                    None,
+                )?;
             }
             if user {
                 let tests = files(&suites.user, &binaries);
@@ -392,6 +418,31 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Only the Rust boot needs the standard library for Epitaph.
+fn rust_programs(target: Target) -> Result<PathBuf, String> {
+    let triple = format!("{}-unknown-epitaph", target.as_str());
+    let tests = userspace_dir();
+    let output = tests.join("target");
+    let mut build = Command::new("nix");
+    build
+        .current_dir(crate::utils::workspace_root())
+        .args([
+            "develop",
+            ".#epitaph",
+            "-c",
+            "cargo",
+            "build",
+            "--locked",
+            "--manifest-path",
+        ])
+        .arg(tests.join("rust/Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&output)
+        .args(["--target", &triple]);
+    run_command(&mut build, &format!("build the Rust tests for {triple}"))?;
+    Ok(output.join(triple).join("debug"))
 }
 
 /// The store path of liburing's tests.

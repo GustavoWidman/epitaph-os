@@ -43,6 +43,8 @@ pub(crate) enum Image {
     /// The test initramfs, whose `/init` runs the userspace tests and powers
     /// off.
     User,
+    /// Static programs built with the Epitaph Rust targets.
+    Rust,
     /// The test initramfs with a nix store of glibc programs from nixpkgs,
     /// whose `/init` runs the tests under `userspace/tests/nix`.
     Nix,
@@ -103,9 +105,10 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Ktest,
         Self::User,
+        Self::Rust,
         Self::Nix,
         Self::Disk,
         Self::Scsi,
@@ -128,6 +131,7 @@ impl Image {
         match self {
             Self::Ktest => "ktest",
             Self::User => "user",
+            Self::Rust => "rust",
             Self::Nix => "nix",
             Self::Disk => "disk",
             Self::Scsi => "scsi",
@@ -156,6 +160,7 @@ impl Image {
         match self {
             Self::Ktest => Some("ktest"),
             Self::User => Some("user"),
+            Self::Rust => Some("rust"),
             Self::Nix => Some("nix"),
             Self::Disk => Some("disk"),
             Self::Scsi => Some("scsi"),
@@ -177,7 +182,7 @@ impl Image {
     pub(crate) fn on_request(self) -> bool {
         matches!(
             self,
-            Self::Bench | Self::Hello | Self::Apps | Self::NixosSystemd | Self::Server
+            Self::Rust | Self::Bench | Self::Hello | Self::Apps | Self::NixosSystemd | Self::Server
         )
     }
 
@@ -285,7 +290,9 @@ impl Image {
             Self::Nixos => Some(nixos::disk_path(target, System::Epitaph)),
             Self::NixosSystemd => Some(nixos::disk_path(target, System::Systemd)),
             Self::Server => Some(nixos::disk_path(target, System::Server)),
-            Self::Ktest | Self::User | Self::Nix | Self::Services | Self::Default => None,
+            Self::Ktest | Self::User | Self::Rust | Self::Nix | Self::Services | Self::Default => {
+                None
+            }
         }
     }
 
@@ -656,6 +663,7 @@ pub(crate) struct Suites {
     /// The programs of `userspace/tests/cases` and the scripts of
     /// `userspace/tests/scripts`.
     pub(crate) user: Vec<UserTest>,
+    pub(crate) rust: Vec<UserTest>,
     /// The scripts of `userspace/tests/nix`.
     pub(crate) nix: Vec<UserTest>,
     /// The programs and scripts of `userspace/tests/disk`.
@@ -685,6 +693,7 @@ impl Suites {
         let dir = userspace_dir();
         Ok(Self {
             user: suite(Some(&dir.join("cases/src/bin")), &dir.join("scripts"))?,
+            rust: suite(Some(&dir.join("rust/src/bin")), &dir.join("rust"))?,
             nix: suite(None, &dir.join("nix"))?,
             disk: suite(Some(&dir.join("disk/src/bin")), &dir.join("disk"))?,
             net: suite(None, &dir.join("net"))?,
@@ -702,6 +711,7 @@ impl Suites {
     pub(crate) fn of(&self, image: Image) -> &[UserTest] {
         match image {
             Image::User => &self.user,
+            Image::Rust => &self.rust,
             Image::Nix => &self.nix,
             Image::Disk => &self.disk,
             Image::Net => &self.net,
