@@ -298,14 +298,22 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     fs::write(&work, &request).map_err(|e| e.to_string())?;
                     programs.push(("workloads".into(), work));
                     for arch in [Target::X86_64, Target::Aarch64] {
-                        let names: Vec<_> = request
+                        let names: std::collections::BTreeSet<_> = request
                             .split_whitespace()
-                            .filter(|n| matches!(*n, "zstd" | "xz" | "sqlite"))
+                            .filter_map(|name| match name {
+                                "zstd" | "xz" | "sqlite" | "jq" | "lua" | "rg" => Some(name),
+                                "aes" | "sha" | "aes-ctr" | "sha256" => Some("openssl"),
+                                _ => None,
+                            })
                             .collect();
                         if !names.is_empty() {
                             let attrs: Vec<_> = names
                                 .iter()
-                                .map(|name| format!("pkgsStatic.{name}.bin"))
+                                .map(|&name| match name {
+                                    "lua" => "pkgsStatic.lua".to_owned(),
+                                    "rg" => "pkgsStatic.ripgrep".to_owned(),
+                                    _ => format!("pkgsStatic.{name}.bin"),
+                                })
                                 .collect();
                             let packages = nix_store::fetch_packages(arch, &attrs)?;
                             for name in names {
@@ -328,7 +336,12 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                             PathBuf::from(dir).join("bin/busybox"),
                         ));
                     }
-                    for name in ["work-x86_64", "work-aarch64"] {
+                    for name in [
+                        "work-x86_64",
+                        "work-aarch64",
+                        "kernel-x86_64",
+                        "kernel-aarch64",
+                    ] {
                         programs.push((name.into(), guests.join(name)));
                     }
                 }

@@ -36,7 +36,8 @@ for arch in aarch64 x86_64; do
         set --
         if [ "$arch" = aarch64 ]; then set -- -mno-outline-atomics; fi
         "$EPITAPH_CLANG" --target="$target" -O2 -fno-vectorize -fno-slp-vectorize "$@" -c work.c -o "$out/work-$arch.o"
-        names="$names work"
+        "$EPITAPH_CLANG" --target="$target" -O2 "$@" -c kernel.c -o "$out/kernel-$arch.o"
+        names="$names work kernel"
     fi
     for name in $names; do
         "$link" -flavor gnu -static "$lib/crt1.o" "$lib/crti.o" "$out/$name-$arch.o" \

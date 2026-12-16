@@ -33,14 +33,38 @@ impl Work<'_> {
     }
     fn binary(&self) -> &str {
         match self.name {
-            "zstd" | "xz" | "sqlite" => self.name,
+            "zstd" | "xz" | "sqlite" | "lua" | "jq" | "rg" => self.name,
+            "aes" | "sha" | "aes-ctr" | "sha256" => "openssl",
+            "hello" | "mandelbrot" | "strings" => "kernel",
             _ if self.applet() => "busybox",
             _ => "work",
         }
     }
     fn input(&self) {
-        if self.applet() || matches!(self.name, "xz" | "zstd") {
+        if matches!(self.name, "jq" | "rg") {
             let mut input = File::create(INPUT).unwrap();
+            let lines = if self.name == "jq" {
+                r#"{"value":17,"tag":"blue"}
+{"value":29,"tag":"red"}
+"#
+                .repeat(256)
+            } else {
+                "info 2026-01-01 successfully processed file\nwarn 2026-01-02 rejected item 12345\n"
+                    .repeat(1024)
+            };
+            // Keep one match even for the zero-work startup sample.
+            if self.name == "rg" {
+                writeln!(input, "warn 2026-01-02 rejected item 0").unwrap();
+            }
+            for _ in 0..self.count {
+                input.write_all(lines.as_bytes()).unwrap();
+            }
+        } else if self.applet() || matches!(self.name, "xz" | "zstd" | "aes-ctr" | "sha256") {
+            let mut input = File::create(INPUT).unwrap();
+            if self.name == "aes-ctr" {
+                // An empty stream would have no ciphertext to compare.
+                input.write_all(&[0]).unwrap();
+            }
             let mut seed = 12345u32;
             let mut buf = [0u8; 65536];
             for _ in 0..self.count {
@@ -74,6 +98,62 @@ impl Work<'_> {
             });
         }
         match self.name {
+            "lua" => {
+                cmd.arg("-e").arg(format!(
+                    "local x=0.375; for i=1,{} do for j=1,4096 do x=(1-x)*x*3.75 end end print(string.format('%.12g',x))",
+                    self.count
+                )).stdin(Stdio::null());
+            }
+            "jq" => {
+                cmd.args(["-n", "reduce inputs as $row (0; . + $row.value)"])
+                    .stdin(File::open(INPUT).unwrap());
+            }
+            "rg" => {
+                cmd.args([
+                    "--no-config",
+                    "-j1",
+                    "-c",
+                    "^warn [0-9-]+ rejected item [0-9]+$",
+                    "-",
+                ])
+                .stdin(File::open(INPUT).unwrap());
+            }
+            "aes-ctr" | "sha256" => {
+                if self.name == "aes-ctr" {
+                    cmd.args([
+                        "enc",
+                        "-aes-128-ctr",
+                        "-nosalt",
+                        "-K",
+                        "000102030405060708090a0b0c0d0e0f",
+                        "-iv",
+                        "00112233445566778899aabbccddeeff",
+                    ]);
+                } else {
+                    cmd.args(["dgst", "-sha256", "-binary"]);
+                }
+                cmd.env("OPENSSL_CONF", "/dev/null")
+                    .stdin(File::open(INPUT).unwrap());
+            }
+            "aes" | "sha" => {
+                cmd.args([
+                    "speed",
+                    "-elapsed",
+                    "-mr",
+                    "-seconds",
+                    "1",
+                    "-bytes",
+                    "16384",
+                    "-evp",
+                    if self.name == "aes" {
+                        "aes-128-ctr"
+                    } else {
+                        "sha256"
+                    },
+                ])
+                .env("OPENSSL_CONF", "/dev/null")
+                .stdin(Stdio::null());
+            }
             "zstd" => {
                 cmd.args(["-q", "--single-thread", "-c"])
                     .stdin(File::open(INPUT).unwrap());
@@ -115,6 +195,16 @@ impl Work<'_> {
         let elapsed = start.elapsed().as_secs_f64() * 1e6;
         let result = fs::read(OUT).unwrap();
         let stderr = fs::read_to_string(ERR).unwrap_or_default();
+        if matches!(self.name, "aes" | "sha") && status.success() {
+            let rate = String::from_utf8_lossy(&result)
+                .lines()
+                .find(|line| line.starts_with("+F:"))
+                .and_then(|line| line.rsplit(':').next()?.parse::<f64>().ok())?;
+            if rate > 0.0 {
+                return Some((rate, 0));
+            }
+            return None;
+        }
         if !status.success()
             || result.is_empty()
             || (self.binary() == "work" && result.len() != 8)
@@ -156,6 +246,11 @@ impl Work<'_> {
 /// Counts are for Arm hardware and an x86 VM under TCG, respectively.
 fn fixed_count(name: &str) -> Option<usize> {
     let (arm, x86) = match name {
+        "lua" => (32768, 896),
+        "aes-ctr" => (2560, 640),
+        "sha256" => (3712, 768),
+        "mandelbrot" => (49152, 2816),
+        "strings" => (2304, 156),
         "sqlite" => (1536, 38),
         "zstd" => (1280, 146),
         "gzip" => (130, 21),
@@ -195,6 +290,23 @@ fn main() {
     let mut ratios = vec![Vec::<f64>::new(); tools.len()];
     for name in names.split_ascii_whitespace() {
         let mut work = Work { name, count: 0 };
+        if matches!(name, "aes" | "sha") {
+            let mut answer = None;
+            let mut native = None;
+            for &tool in &tools {
+                if let Some((rate, _)) = work.median(tool, &mut answer) {
+                    let reference = *native.get_or_insert(rate);
+                    println!(
+                        "timing {HOST} {tool} {name} bytes_per_second={rate:.1} ratio={:.3}",
+                        reference / rate
+                    );
+                } else if tool == "native" {
+                    println!("timing {HOST} {name} unavailable");
+                    break;
+                }
+            }
+            continue;
+        }
         if cfg!(feature = "profile") {
             work.count = fixed_count(name).unwrap_or(1);
             work.input();
@@ -211,6 +323,16 @@ fn main() {
             .map(|tool| work.median(tool, &mut answer))
             .collect();
         if startup[0].is_none() {
+            continue;
+        }
+        if name == "hello" {
+            for (tool, sample) in tools.iter().zip(startup) {
+                if let Some((elapsed, compile)) = sample {
+                    println!(
+                        "timing {HOST} {tool} hello startup_us={elapsed:.1} compile_us={compile}"
+                    );
+                }
+            }
             continue;
         }
         let fixed = fixed_count(name);
@@ -230,7 +352,7 @@ fn main() {
             work.count *= factor;
             assert!(
                 work.count
-                    <= if work.binary() == "work" {
+                    <= if matches!(work.binary(), "work" | "kernel" | "lua") {
                         1000000
                     } else {
                         8192

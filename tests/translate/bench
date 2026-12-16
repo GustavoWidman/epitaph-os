@@ -2,7 +2,7 @@
 # Run from the dev shell. Use "compare" for the nixpkgs emulators.
 set -eu
 cd "$(dirname "$0")/../.."
-export NIX_CONFIG="post-build-hook ="
+export NIX_CONFIG="${NIX_CONFIG:-post-build-hook =}"
 export EPITAPH_TRANSLATE_BENCH=${1:-local}
 export EPITAPH_TIMEOUT_SCALE=55
 arch=${EPITAPH_TRANSLATE_HOST:-all}
