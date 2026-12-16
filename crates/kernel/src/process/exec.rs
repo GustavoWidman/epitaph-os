@@ -83,6 +83,7 @@ pub fn execve(
         UserNs::INITIAL
     };
     thread.set_cred(cred);
+    thread.keyrings.lock().exec();
     if secure {
         process.cap_stack_limit();
     }

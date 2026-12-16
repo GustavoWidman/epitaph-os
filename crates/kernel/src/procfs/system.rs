@@ -33,6 +33,7 @@ use crate::{
     random::{self, NEEDED},
     sched,
     sync::IrqSpinLock,
+    syscall::keys,
     sysrq,
     time::{self, user_hz_ticks},
     uring,
@@ -50,6 +51,11 @@ pub(super) static ROOT: Table = Table {
         ("cpuinfo", Entry::File(cpuinfo)),
         ("diskstats", Entry::File(diskstats)),
         ("filesystems", Entry::File(filesystems)),
+        (
+            "key-users",
+            Entry::File(|| keys::ALL.users(&process::user_ns())),
+        ),
+        ("keys", Entry::File(keys::table)),
         ("kmsg", Entry::Own(|| Ok(Arc::new(syslog::File::open()?)))),
         ("loadavg", Entry::File(loadavg)),
         ("locks", Entry::File(locks::table)),
@@ -290,6 +296,7 @@ static SYS_KERNEL: Table = Table {
             "io_uring_group",
             Entry::Control(io_uring_group, set_io_uring_group),
         ),
+        ("keys", Entry::Dir(&SYS_KERNEL_KEYS)),
         ("modprobe", Entry::Control(modprobe, set_modprobe)),
         ("msgmax", Entry::Control(ipc::msgmax, ipc::set_msgmax)),
         ("msgmnb", Entry::Control(ipc::msgmnb, ipc::set_msgmnb)),
@@ -342,6 +349,46 @@ fn set_ptrace_scope(text: &[u8]) -> vfs::Result<()> {
         .ok_or(abi::Errno::EINVAL)?;
     access::set_scope(scope)
 }
+static SYS_KERNEL_KEYS: Table = Table {
+    id: 18,
+    entries: &[
+        (
+            "gc_delay",
+            Entry::Control(
+                || limit(&keys::ALL.limits.delay),
+                |text| set_limit(&keys::ALL.limits.delay, text),
+            ),
+        ),
+        (
+            "maxbytes",
+            Entry::Control(
+                || limit(&keys::ALL.limits.bytes),
+                |text| set_limit(&keys::ALL.limits.bytes, text),
+            ),
+        ),
+        (
+            "maxkeys",
+            Entry::Control(
+                || limit(&keys::ALL.limits.keys),
+                |text| set_limit(&keys::ALL.limits.keys, text),
+            ),
+        ),
+        (
+            "root_maxbytes",
+            Entry::Control(
+                || limit(&keys::ALL.limits.root_bytes),
+                |text| set_limit(&keys::ALL.limits.root_bytes, text),
+            ),
+        ),
+        (
+            "root_maxkeys",
+            Entry::Control(
+                || limit(&keys::ALL.limits.root_keys),
+                |text| set_limit(&keys::ALL.limits.root_keys, text),
+            ),
+        ),
+    ],
+};
 
 static SYS_KERNEL_PTY: Table = Table {
     id: 14,

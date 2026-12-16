@@ -12,7 +12,7 @@ use cred::{Capability, Cred, UserNs};
 use landlock::Domain;
 
 use super::{coredump::Dumpable, current, Process, Thread};
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, SpinLock};
 
 /// Where a thread or a process has its credentials.
 pub(super) struct Slot {
@@ -205,8 +205,12 @@ impl Thread {
     /// Only the thread itself changes its credentials. They keep the
     /// Landlock domain it has.
     pub(super) fn set_cred(&self, new: Cred) {
-        if self.own_cred().uid != new.uid {
+        let old = self.own_cred();
+        if old.uid != new.uid {
             self.count_as(new.uid);
+        }
+        if (old.fsuid, old.fsgid) != (new.fsuid, new.fsgid) {
+            self.keyrings.lock().follow(&new);
         }
         let old = self.process().with_threads(|_| {
             let domain = self.own_cred().domain.clone();
@@ -243,6 +247,10 @@ impl Thread {
     /// worker does.
     pub(super) fn act_as(&self, cred: Arc<Cred>) {
         drop(self.cred.replace(cred));
+    }
+
+    pub fn keyrings(&self) -> &SpinLock<keys::Held> {
+        &self.keyrings
     }
 
     /// Whether `execve` gives the thread no privileges it does not have.

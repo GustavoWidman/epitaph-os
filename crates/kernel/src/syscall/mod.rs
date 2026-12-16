@@ -16,6 +16,7 @@ mod handle;
 pub(crate) mod inet;
 mod ipc;
 mod kcmp;
+pub(crate) mod keys;
 mod landlock;
 mod link;
 mod mm;
@@ -180,6 +181,9 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::mount_setattr => mount::mount_setattr(a0 as i32, a1, a2 as u32, a3, a4),
         Sysno::statmount => mount_ids::statmount(a0, a1, a2, a3 as u32),
         Sysno::listmount => mount_ids::listmount(a0, a1, a2, a3 as u32),
+        Sysno::add_key => keys::add_key(a0, a1, a2, a3, a4 as i32),
+        Sysno::request_key => keys::request_key(a0, a1, a2, a3 as i32),
+        Sysno::keyctl => keys::keyctl(a0 as i32, [a1, a2, a3, a4]),
         Sysno::unshare => namespace::unshare(a0),
         Sysno::setns => namespace::setns(a0 as i32, a1),
         Sysno::brk => mm::brk(a0),
