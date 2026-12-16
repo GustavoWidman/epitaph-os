@@ -7,10 +7,12 @@ fn main() {
         let tx = UdpSocket::bind(address).unwrap();
         tx.connect(rx.local_addr().unwrap()).unwrap();
         for only in [0, 2048] {
+            set_int(&tx, SOL_SOCKET, 45, i32::from(only != 0)).unwrap();
             // TX_SOFTWARE, SOFTWARE, OPT_ID and optionally OPT_TSONLY.
             set_int(&tx, SOL_SOCKET, 37, 2 | 16 | 128 | only).unwrap();
             tx.send(b"ping").unwrap();
             assert_eq!(poll_one(&tx, 8, 2000).unwrap(), 8);
+            assert_eq!(poll_one(&tx, 2, 0).unwrap(), if only == 0 { 8 } else { 10 });
             let mut data = [0u8; 256];
             let mut control = [0u64; 32];
             let mut vec = Iovec {

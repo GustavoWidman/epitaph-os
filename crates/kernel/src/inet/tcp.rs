@@ -1486,6 +1486,18 @@ impl TcpSocket {
         }
     }
 
+    /// TCP_INQ counts the FIN as a byte so readers also see EOF.
+    pub fn inq(&self) -> Option<u32> {
+        let state = self.look();
+        if !state.options.common.tells.has(super::Tells::TCP_INQ) {
+            return None;
+        }
+        let Phase::Connected(connection) = &state.phase else {
+            return None;
+        };
+        Some((connection.readable() + usize::from(connection.fin_received())) as u32)
+    }
+
     /// The bytes ready to read, for `FIONREAD`.
     pub fn readable_bytes(&self) -> usize {
         let state = self.look();

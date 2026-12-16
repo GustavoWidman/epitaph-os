@@ -216,6 +216,8 @@ impl Tells {
     pub const MARK: Tells = Tells(1 << 8);
     pub const PRIORITY: Tells = Tells(1 << 9);
     pub const DROPS: Tells = Tells(1 << 10);
+    pub const SELECT_ERROR: Tells = Tells(1 << 11);
+    pub const TCP_INQ: Tells = Tells(1 << 12);
 
     pub fn has(self, one: Tells) -> bool {
         self.0 & one.0 != 0
