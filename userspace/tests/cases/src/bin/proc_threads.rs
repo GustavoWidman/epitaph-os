@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use cases::identity::{expect, isolated};
+use cases::ipc::until;
 use cases::namespaces::{get, must, unshare, CLONE_NEWUTS};
 use cases::raw::{call, Sys};
 
@@ -58,12 +59,11 @@ fn with_other(test: impl FnOnce(u64)) {
     test(id);
     drop(finish);
     must(other.join().map_err(|_| "panic"), "the other thread");
-    let gone = fs::metadata(format!("/proc/self/task/{id}"));
-    expect(
-        gone.is_err(),
-        true,
-        "a directory of a thread that has ended",
-    );
+    // Whoever joins a thread hears of it before the thread is gone.
+    let directory = format!("/proc/self/task/{id}");
+    until("the end of a thread's directory", || {
+        fs::metadata(&directory).is_err()
+    });
 }
 
 fn main() {
