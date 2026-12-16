@@ -42,6 +42,11 @@ let
     done
   '';
   compiler = pkgs.writeShellScriptBin "rustc" ''
+    # Cargo tells compilers apart by this, and builds again what another
+    # standard library went into.
+    if [ "$*" = -vV ]; then
+      ${rust}/bin/rustc -vV && exec echo "std: ${sysroot}"
+    fi
     for arg in "$@"; do
       case "$arg" in
         *-unknown-epitaph)
