@@ -3,6 +3,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::OnceCell;
+use core::sync::atomic::Ordering;
 
 use abi::resolve::*;
 
@@ -145,10 +146,13 @@ impl<'a> Walk<'a> {
         if self.rules & RESOLVE_NO_XDEV != 0 && !Arc::ptr_eq(&from.mount, &to.mount) {
             return Err(Errno::EXDEV);
         }
-        if !self.unmounting && !Arc::ptr_eq(&from.mount, &to.mount) {
-            to.mount
-                .expiring
-                .store(false, core::sync::atomic::Ordering::Relaxed);
+        // Every CPU comes by here, so the mark is written only to change it.
+        let expiring = &to.mount.expiring;
+        if !self.unmounting
+            && expiring.load(Ordering::Relaxed)
+            && !Arc::ptr_eq(&from.mount, &to.mount)
+        {
+            expiring.store(false, Ordering::Relaxed);
         }
         Ok(to)
     }
