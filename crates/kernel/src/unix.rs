@@ -41,7 +41,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 
 use crate::{
     fs::nameless::socket_inode,
-    namespace::{Identity, Net, NetNs},
+    namespace::{Net, NetNs},
     netdev::{ioctl, socket::Control},
     poll::Head,
     process::{
@@ -56,11 +56,6 @@ use crate::{
 
 /// Linux's default `SO_SNDBUF` and `SO_RCVBUF`.
 pub const DEFAULT_BUFFER: usize = 212_992;
-/// The largest `SO_SNDBUF` and `SO_RCVBUF` before doubling, Linux's
-/// `wmem_max`.
-pub const MAX_BUFFER: usize = 212_992;
-/// The smallest send buffer, Linux's `SOCK_MIN_SNDBUF`.
-pub const MIN_BUFFER: usize = 4_608;
 /// What a message costs in a queue besides its bytes.
 const MESSAGE_OVERHEAD: usize = 256;
 
@@ -246,14 +241,40 @@ enum Role {
 #[derive(Clone)]
 struct Peer {
     cred: Sender,
-    process: Arc<Process>,
+    /// The supplementary groups it had.
+    groups: Arc<[u32]>,
 }
 
 impl Peer {
     fn caller() -> Peer {
+        let cred = process::cred();
         Peer {
-            cred: Sender::connecting(),
-            process: current().process().clone(),
+            cred: Sender {
+                process: current().process().clone(),
+                uid: cred.euid,
+                gid: cred.egid,
+            },
+            groups: cred.groups.clone(),
+        }
+    }
+}
+
+/// What `setsockopt` sets.
+#[derive(Clone, Copy)]
+pub struct Settings {
+    pub send_buffer: usize,
+    pub receive_buffer: usize,
+    pub pass_cred: bool,
+    pub stamps: Stamps,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            send_buffer: DEFAULT_BUFFER,
+            receive_buffer: DEFAULT_BUFFER,
+            pass_cred: false,
+            stamps: Stamps::default(),
         }
     }
 }
@@ -266,10 +287,7 @@ struct State {
     queue: VecDeque<Message>,
     /// What the queue's messages cost.
     queued: usize,
-    send_buffer: usize,
-    receive_buffer: usize,
-    pass_cred: bool,
-    stamps: Stamps,
+    settings: Settings,
     /// No more to read: `SHUT_RD`, or the peer's `SHUT_WR` or close.
     read_shut: bool,
     /// No more to write: `SHUT_WR`, or the peer's `SHUT_RD` or close.
@@ -342,29 +360,25 @@ pub struct Flags {
 
 /// Who sent a message or made a connection: a process, and the user and
 /// group it acted as, with ids as the kernel has them.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Sender {
-    pub process: Identity,
+    pub process: Arc<Process>,
     pub uid: u32,
     pub gid: u32,
 }
 
-impl Sender {
-    /// The calling process, as a connection records it.
-    fn connecting() -> Sender {
-        let cred = process::cred();
-        Sender {
-            process: current().process().identity().clone(),
-            uid: cred.euid,
-            gid: cred.egid,
-        }
+impl PartialEq for Sender {
+    fn eq(&self, other: &Sender) -> bool {
+        Arc::ptr_eq(&self.process, &other.process) && (self.uid, self.gid) == (other.uid, other.gid)
     }
+}
 
+impl Sender {
     /// The calling process, as a message says.
     pub fn sending() -> Sender {
         let cred = process::cred();
         Sender {
-            process: current().process().identity().clone(),
+            process: current().process().clone(),
             uid: cred.uid,
             gid: cred.gid,
         }
@@ -374,7 +388,7 @@ impl Sender {
     pub fn shown(&self) -> Ucred {
         let names = process::user_ns();
         Ucred {
-            pid: self.process.shown(current().process().pid_ns()),
+            pid: self.process.identity().shown(current().process().pid_ns()),
             uid: names.shown_uid(self.uid),
             gid: names.shown_gid(self.gid),
         }
@@ -395,10 +409,7 @@ impl Socket {
                 bound: None,
                 queue: VecDeque::new(),
                 queued: 0,
-                send_buffer: DEFAULT_BUFFER,
-                receive_buffer: DEFAULT_BUFFER,
-                pass_cred: false,
-                stamps: Stamps::default(),
+                settings: Settings::default(),
                 read_shut: false,
                 write_shut: false,
                 peer: None,
@@ -578,10 +589,10 @@ impl Socket {
         let client = Peer::caller();
         // It is in the namespace of who connects, as on Linux.
         let server = Socket::new(self.kind, self.net.clone());
-        let pass_cred = target.pass_cred();
+        let pass_cred = target.settings().pass_cred;
         {
             let mut state = server.state.lock();
-            state.pass_cred = pass_cred;
+            state.settings.pass_cred = pass_cred;
             state.role = Role::Connected(self.this());
             state.peer = Some(client.clone());
         }
@@ -791,7 +802,7 @@ impl Socket {
 
     /// How much of the send buffer a message to `target` may use.
     fn limit(&self) -> usize {
-        self.state.lock().send_buffer
+        self.state.lock().settings.send_buffer
     }
 
     fn send_stream(
@@ -896,7 +907,7 @@ impl Socket {
             }
             state.queued += charge;
             let mut message = message.take().expect("a message is sent once");
-            message.at = state.stamps.now();
+            message.at = state.settings.stamps.now();
             state.queue.push_back(message);
             Ok(Some(()))
         };
@@ -947,7 +958,7 @@ impl Socket {
                 }
                 return Ok(None);
             }
-            let pass_cred = state.pass_cred;
+            let pass_cred = state.settings.pass_cred;
             let received = match self.kind {
                 Kind::Stream => take_stream(&mut state, buf, flags.peek),
                 Kind::Datagram | Kind::SeqPacket => take_message(&mut state, buf, flags.peek),
@@ -1043,39 +1054,14 @@ impl Socket {
         self.state.lock().error.take()
     }
 
-    pub fn buffers(&self) -> (usize, usize) {
-        let state = self.state.lock();
-        (state.send_buffer, state.receive_buffer)
+    pub fn settings(&self) -> Settings {
+        self.state.lock().settings
     }
 
-    /// Sets the send or receive buffer to twice `size`, within Linux's
-    /// limits.
-    pub fn set_buffer(&self, send: bool, size: usize) {
-        let size = (size.min(MAX_BUFFER) * 2).max(MIN_BUFFER);
-        let mut state = self.state.lock();
-        if send {
-            state.send_buffer = size;
-        } else {
-            state.receive_buffer = size;
-        }
-        drop(state);
+    /// Sets what `change` does. Room in the send buffer may come of it.
+    pub fn set(&self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.state.lock().settings);
         self.head.notify(WRITABLE);
-    }
-
-    pub fn pass_cred(&self) -> bool {
-        self.state.lock().pass_cred
-    }
-
-    pub fn set_pass_cred(&self, on: bool) {
-        self.state.lock().pass_cred = on;
-    }
-
-    pub fn stamps(&self) -> Stamps {
-        self.state.lock().stamps
-    }
-
-    pub fn set_stamps(&self, name: u32, on: bool) {
-        self.state.lock().stamps.set(name, on);
     }
 
     /// `SO_PEERCRED`: the peer's credentials when it connected, or the
@@ -1085,10 +1071,11 @@ impl Socket {
         state.peer.as_ref().map(|peer| peer.cred.clone())
     }
 
-    /// The process [`Socket::peer_cred`] is about, for `SO_PEERPIDFD`.
-    pub fn peer_process(&self) -> Option<Arc<Process>> {
+    /// `SO_PEERGROUPS`: the supplementary groups of who
+    /// [`Socket::peer_cred`] is about.
+    pub fn peer_groups(&self) -> Option<Arc<[u32]>> {
         let state = self.state.lock();
-        state.peer.as_ref().map(|peer| peer.process.clone())
+        state.peer.as_ref().map(|peer| peer.groups.clone())
     }
 
     pub fn listening(&self) -> bool {
@@ -1126,7 +1113,7 @@ impl Socket {
         if !state.queue.is_empty() {
             events = events | READABLE;
         }
-        let limit = state.send_buffer;
+        let limit = state.settings.send_buffer;
         drop(state);
         let writable = peer.is_none_or(|peer| {
             let peer = peer.state.lock();
@@ -1266,7 +1253,7 @@ fn take_message(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
         message.cred.clone(),
         message.from.clone(),
     );
-    let stamp = state.stamps.told(message.at);
+    let stamp = state.settings.stamps.told(message.at);
     let rights = if peek {
         message.rights.clone()
     } else {
@@ -1388,7 +1375,11 @@ impl Socket {
                 receive_queue: 0,
                 send_queue,
                 shutdown: u8::from(state.read_shut) | u8::from(state.write_shut) << 1,
-                memory: [state.queued, state.receive_buffer, state.send_buffer],
+                memory: [
+                    state.queued,
+                    state.settings.receive_buffer,
+                    state.settings.send_buffer,
+                ],
             }
         };
         if shown.state == Shown::LISTENING {
