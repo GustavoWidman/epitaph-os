@@ -352,7 +352,32 @@ Under systemd, `nixos-systemd::boot_waits` checks how long PID 1 takes to get to
 
 A shell script `userspace/tests/server/<name>.sh` is the test `server::<name>`. `nixos/server.nix` adds to the system of the `nixos` boot what a server runs, with systemd and all that asks it for things over D-Bus: logind, oomd, resolvconf, dhcpcd, timesyncd, dbus-broker, PostgreSQL, Prometheus with its exporters and the Alertmanager, Loki, Vector, Tailscale, Docker and Podman. `server::failed` names every unit that did not start, with the end of its journal. The others each put a service to its use: `server::session` logs in over SSH and looks for the session and the user's own systemd, `server::metrics` asks Prometheus for what the node exporter read of the kernel, `server::logs` follows a line from the journal through Vector into Loki and back, `server::docker` and `server::podman` run, connect and stop containers, `server::coredump` has systemd-coredump keep the core of a program that crashes and say where that was, and `server::network` checks what dhcpcd made of DHCP and of a router's advertisement.
 
+`server::caddy` checks a TLS certificate against Caddy's local authority and reads the answer that Caddy proxies from nginx. `server::valkey` asks Valkey to rewrite its append-only file, changes a counter and deletes a key, then restarts the service and checks both keys. `server::discovery` starts a Docker client whose health check fails until the backend joins its bridge and answers by name. `server::tailscale` checks the queues of the TUN interface and `server::tailscale_userspace` starts another daemon with private devices, a separate control socket and no TUN interface.
+
+`server::restic` backs up a directory to an encrypted local repository, removes the files, then restores them elsewhere and checks the checksum, permissions, hard link and symbolic link.
+
+`user::proc_tasks` checks the start times that crun reads to distinguish processes with the same PID. `user::mounts` unmounts a bind mount while another thread reads the mount table, as can happen when Podman checks its overlay storage. `user::sysfs_tree` follows the queues as a TUN interface gains and loses file descriptors. `user::socket_limits` checks the effect of the buffer limits that Caddy's service sets. `user::overcommit` checks the policy Valkey asks for. With `vm.overcommit_memory=0` a single request for more memory than the machine has fails unless it says `MAP_NORESERVE`, and with 1 none does. Epitaph refuses the 2 of Linux, which needs a count of what all programs asked for.
+
+`server::metrics` also checks that Prometheus sees online processors, carrier changes, the cumulative fork count, open file descriptions and the clock source. The smaller tests `user::sysfs_tree`, `user::proc_forks` and `user::file_nr` read the kernel files directly.
+
 With `--keep` the journal of the machine stays on `build/test-runs/<boot>/`, and comparing Epitaph's with Linux's shows what a service of either did without.
+
+#### Comparing the node exporter
+
+Compare the sample names in the two copies of `/tmp/metrics` that `server::metrics` saves, dropping comments, labels and values. A four-CPU aarch64 boot with Linux 7.3.9 gave 265 distinct `node_` names and Epitaph gave 204. The 43 names outside `node_` matched. Three names occurred only on Epitaph, for UDP-Lite socket counts and input errors. The 64 names present only on Linux came from these sources.
+
+| Metric prefix | Names | What the exporter lacks on Epitaph |
+| --- | ---: | --- |
+| `node_memory_` | 25 | Fields in `/proc/meminfo` including the anonymous and file breakdown of active and inactive pages, mapped and locked pages, huge pages, writeback and compressed swap |
+| `node_vmstat_` | 7 | `/proc/vmstat` counts of faults, paging, swap and OOM kills |
+| `node_pressure_` | 6 | Stall times in `/proc/pressure/{cpu,io,irq,memory}` |
+| `node_schedstat_` | 3 | Per-CPU running time, waiting time and timeslices in `/proc/schedstat` |
+| `node_kernel_hung_tasks_total` | 1 | The hung task detector's count in `/proc/sys/kernel/hung_task_detect_count` |
+| `node_softnet_` | 7 | Per-CPU receive processing and backlog statistics in `/proc/net/softnet_stat` |
+| `node_nf_conntrack_stat_` | 8 | Per-CPU connection tracking events in `/proc/net/stat/nf_conntrack`. The entry count and limit are available separately. |
+| `node_netstat_TcpExt_` | 7 | SYN cookies, out-of-order queuing, receive drops, SYN retransmissions and timeouts. `/proc/net/netstat` reports only listen overflows and drops for TCP. |
+
+Some samples have names but no measurements. In `/proc/stat` the interrupt and context switch counts are fixed at zero and the running and blocked task counts at one and zero. All three load averages are zero. In `/proc/meminfo`, `Active`, `Inactive` and `SReclaimable` are zero, and `Committed_AS` is the amount of physical memory in use. In `/proc/diskstats`, merges, times and requests in flight are zero even on a busy disk.
 
 ### A disk test
 
