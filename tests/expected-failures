@@ -21,3 +21,5 @@ epitaph * user::unix_passcred_name
 epitaph * user::unix_peek_offset
 # Unix streams reject MSG_OOB.
 epitaph * user::unix_urgent
+# Stream reads stop at a change of sender even without SO_PASSCRED.
+epitaph * user::unix_writers
