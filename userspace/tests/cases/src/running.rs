@@ -80,6 +80,15 @@ fn allows(path: &str, when: &str) {
     expect(error(writing(path)), None, when);
 }
 
+/// The copy of the test at `program` takes no writes while it runs, and
+/// does afterwards.
+pub fn refuses_while_running(program: &str) {
+    let child = started(program, &[WAIT]);
+    refuses(program, "while it runs");
+    end(child);
+    allows(program, "writing it after it ended");
+}
+
 /// Runs the test in `directory`, or what the arguments ask of a copy.
 pub fn test(directory: &str) {
     let args: Vec<String> = std::env::args().collect();
