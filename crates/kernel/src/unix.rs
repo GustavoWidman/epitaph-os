@@ -1518,16 +1518,16 @@ pub fn find(
     address: &Address,
     lookup: impl FnOnce(&[u8]) -> Result<Path, Errno>,
 ) -> Result<Arc<Socket>, Errno> {
-    let key = match address {
+    let (key, path) = match address {
         Address::Unnamed => return Err(Errno::EINVAL),
         Address::Path(path) => {
             let node = lookup(path)?;
             if node.file_type() != vfs::FileType::Socket {
                 return Err(Errno::ECONNREFUSED);
             }
-            inode_key(&node)
+            (inode_key(&node), Some(node))
         }
-        Address::Abstract(name) => from.abstract_key(name),
+        Address::Abstract(name) => (from.abstract_key(name), None),
     };
     let found = NAMES.lock().get(&key).and_then(Weak::upgrade);
     let found = found
@@ -1535,6 +1535,9 @@ pub fn find(
         .ok_or(Errno::ECONNREFUSED)?;
     if found.kind != from.kind {
         return Err(Errno::EPROTOTYPE);
+    }
+    if let Some(path) = path {
+        process::with_cred(|cred| path.resolve_unix(cred, found.domain.as_ref()))?;
     }
     Ok(found)
 }

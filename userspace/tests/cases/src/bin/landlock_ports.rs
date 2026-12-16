@@ -21,6 +21,30 @@ fn main() {
         assert_eq!(errno(sender.connect(name)), Err(EACCES));
         assert_eq!(errno(sender.send_to(b"x", name)), Err(EACCES));
     });
+    isolated(|| {
+        use cases::landlock::{add_beneath, open_path};
+        use std::os::fd::AsRawFd;
+        let rules = Rules::files(RESOLVE_UNIX);
+        let allow = |name| {
+            let file = open_path(name);
+            add_beneath(rules.0.as_raw_fd(), file.as_raw_fd(), RESOLVE_UNIX).unwrap();
+        };
+        allow(name);
+        rules.enforce();
+        let sender = UnixDatagram::unbound().unwrap();
+        sender.connect(name).unwrap();
+        let local = "/tmp/landlock-local";
+        let _ = std::fs::remove_file(local);
+        let _server = UnixDatagram::bind(local).unwrap();
+        assert_eq!(sender.send_to(b"a", local).unwrap(), 1);
+        let inner = Rules::files(RESOLVE_UNIX);
+        let file = open_path(local);
+        add_beneath(inner.0.as_raw_fd(), file.as_raw_fd(), RESOLVE_UNIX).unwrap();
+        inner.enforce();
+        assert_eq!(sender.send_to(b"b", local).unwrap(), 1);
+        assert_eq!(errno(sender.send_to(b"x", name)), Err(EACCES));
+        std::fs::remove_file(local).unwrap();
+    });
     drop(receiver);
     std::fs::remove_file(name).unwrap();
 

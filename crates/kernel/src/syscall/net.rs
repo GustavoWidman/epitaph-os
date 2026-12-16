@@ -532,7 +532,6 @@ fn find(from: &Socket, address: &Address) -> Result<Arc<Socket>> {
         with_caller(|caller| {
             let node = vfs().lookup(caller, AT_FDCWD, path, AtFlags::empty())?;
             node.access(caller.cred, Access::WRITE)?;
-            node.confine(caller.cred, landlock::Fs::LANDLOCK_ACCESS_FS_RESOLVE_UNIX)?;
             Ok(node)
         })
     })

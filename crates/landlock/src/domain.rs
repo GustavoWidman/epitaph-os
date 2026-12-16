@@ -68,7 +68,36 @@ impl Domain {
         if !self.handles_fs() {
             return rights;
         }
-        let mut missing = self.missing(rights);
+        self.check_path(self.missing(rights), up, rights)
+    }
+
+    /// A pathname socket is reachable through every layer that the
+    /// server already shares with the client. Each remaining layer
+    /// must allow the socket by path.
+    pub fn resolves_unix(
+        &self,
+        server: Option<&Domain>,
+        up: impl IntoIterator<Item = Object>,
+    ) -> bool {
+        let right = Fs::LANDLOCK_ACCESS_FS_RESOLVE_UNIX;
+        let mut missing = self.missing(right);
+        if let Some(server) = server {
+            for (level, layer) in self.0.iter().enumerate() {
+                if !server.has(level, layer) {
+                    break;
+                }
+                missing.0[level] = Fs(0);
+            }
+        }
+        self.check_path(missing, up, right) == right
+    }
+
+    fn check_path(
+        &self,
+        mut missing: Missing,
+        up: impl IntoIterator<Item = Object>,
+        rights: Fs,
+    ) -> Fs {
         for object in up {
             if missing.is_empty() {
                 break;
@@ -111,14 +140,14 @@ impl Domain {
         }
     }
 
-    /// Whether the domain limits the TCP ports that `right` is about.
+    /// Whether the domain limits the ports that `right` is about.
     pub fn handles_port(&self, right: Net) -> bool {
         self.0
             .iter()
             .any(|layer| layer.handled.net.intersects(right))
     }
 
-    /// Whether every layer allows `right` on the TCP port `port`.
+    /// Whether every layer allows `right` on the port `port`.
     pub fn allows_port(&self, right: Net, port: u16) -> bool {
         self.0.iter().all(|layer| {
             !layer.handled.net.intersects(right) || layer.on_port(port).contains(right)

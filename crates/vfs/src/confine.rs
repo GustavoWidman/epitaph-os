@@ -201,11 +201,22 @@ impl Path {
 
     /// `EACCES` if the domain of `cred` withholds any of `rights` on the
     /// file.
-    pub fn confine(&self, cred: &Cred, rights: Fs) -> Result<()> {
+    pub(crate) fn confine(&self, cred: &Cred, rights: Fs) -> Result<()> {
         match self.within(cred.domain.as_ref(), rights) == rights {
             true => Ok(()),
             false => Err(Errno::EACCES),
         }
+    }
+
+    /// Checks the pathname against the layers the socket creator
+    /// does not share with the caller.
+    pub fn resolve_unix(&self, cred: &Cred, server: Option<&Domain>) -> Result<()> {
+        if let Some(client) = &cred.domain {
+            if !client.resolves_unix(server, self.up()) {
+                return Err(Errno::EACCES);
+            }
+        }
+        Ok(())
     }
 
     /// What `cred` may do with a description of the file that it opens for
