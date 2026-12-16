@@ -13,9 +13,7 @@
     fsType = "ext4";
   };
 
-  # xtask boots the kernel under test: the generation carries none, nor the
-  # boot specification that would name one.
-  boot.bootspec.enable = false;
+  # xtask boots the kernel under test: the generation carries none.
   boot.kernel.enable = false;
   boot.initrd.enable = false;
   boot.loader.grub.enable = false;
