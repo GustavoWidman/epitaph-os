@@ -68,7 +68,7 @@ pub(super) fn check(count: usize) {
                     )
                 } else {
                     scan = true;
-                    (0xf3, 0xbc | (row & 1) as u8, 0xc0 | (d % 3) << 3 | n % 3)
+                    (0xf3, 0xbc | (row & 1) as u8, 0xc0 | (d % 3) << 3 | (n % 3))
                 };
                 case.bytes = vec![prefix, 0x0f, op, rm];
                 if op == 0x70 {

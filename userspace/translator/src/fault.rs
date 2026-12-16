@@ -127,7 +127,7 @@ unsafe fn restore(pc: u64, _native: bool, context: &Ucontext) {
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(bytes) = vectors(&host.__reserved.bytes) {
-        for (pair, src) in state.v[..16].iter_mut().zip(bytes.chunks_exact(16)) {
+        for (pair, src) in state.v[..16].iter_mut().zip(bytes.as_chunks::<16>().0) {
             pair[0] = u64::from_le_bytes(src[..8].try_into().unwrap());
             pair[1] = u64::from_le_bytes(src[8..].try_into().unwrap());
         }

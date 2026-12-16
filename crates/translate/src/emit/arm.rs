@@ -276,7 +276,7 @@ impl Arm {
             self.raw_memory(load, r.into(), Place::State(slot))
         }
         // X1 carries the exit token through the shared epilogue.
-        self.word(0x91000002 | (u32::from(VECTOR) * 8 << 10)); // ADD X2,X0,#v
+        self.word(0x91000002 | ((u32::from(VECTOR) * 8) << 10)); // ADD X2,X0,#v
         for n in 0..16 {
             self.word(
                 0x3d800040 | (u32::from(load) << 22) | (n << 10) | (u32::from(ARM_VECTOR_BASE) + n),
