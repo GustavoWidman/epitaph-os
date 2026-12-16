@@ -602,7 +602,7 @@ fn describe(process: &Process, thread: &Thread, mm: &Mm) -> ElfPrpsinfo {
     let (group, cred, ns) = (process.group(), thread.cred(), process.pid_ns());
     let arguments = mm.with(|space| space.image().args.clone());
     let mut command = [0; 80];
-    let len = (command.len() - 1).min((arguments.end - arguments.start) as usize);
+    let len = (command.len() - 1).min(arguments.end.saturating_sub(arguments.start) as usize);
     let len = memory::peek(mm, arguments.start, &mut command[..len]);
     for byte in command[..len].iter_mut().filter(|byte| **byte == 0) {
         *byte = b' ';
