@@ -1,0 +1,1001 @@
+//! Sets and maps.
+//!
+//! Most sets change only with the ruleset: each change makes a new one, with
+//! an index for packets to look in that is built once and then only read.
+//! Those that rules add to, or whose elements time out, are shared by all
+//! the rulesets there are, and packets and programs change them in place
+//! under the lock of one part.
+
+use alloc::{
+    boxed::Box,
+    collections::{btree_map::Entry, BTreeMap},
+    sync::Arc,
+    vec::Vec,
+};
+use core::{
+    ops::Deref,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+};
+
+use abi::Errno;
+use net::Instant;
+
+use crate::{
+    data::{Data, Value},
+    expr::Expression,
+    lock::Lock,
+    map::{Map, Secret},
+    ruleset::{Blob, Name},
+    wire::Result,
+};
+
+/// `NFT_SET_*`
+pub mod flag {
+    pub const ANONYMOUS: u32 = 0x1;
+    pub const CONSTANT: u32 = 0x2;
+    pub const INTERVAL: u32 = 0x4;
+    pub const MAP: u32 = 0x8;
+    pub const TIMEOUT: u32 = 0x10;
+    /// Rules add elements.
+    pub const EVAL: u32 = 0x20;
+    pub const OBJECT: u32 = 0x40;
+    pub const CONCAT: u32 = 0x80;
+    pub const EXPRESSIONS: u32 = 0x100;
+    pub const ALL: u32 = 0x1ff;
+}
+
+/// `NFT_SET_ELEM_*`
+pub mod element {
+    /// The first key past an interval.
+    pub const END: u32 = 1;
+    /// What every key is that no other element has.
+    pub const CATCH_ALL: u32 = 2;
+}
+
+pub struct Element {
+    pub key: Value,
+    /// The last key, in a set of intervals of concatenated fields.
+    pub end: Option<Value>,
+    pub flags: u32,
+    pub data: Option<Data>,
+    /// The place of its object in the table.
+    pub object: Option<u32>,
+    pub userdata: Blob,
+    pub expressions: Box<[Arc<dyn Expression>]>,
+    /// How long it stays after its last use, in nanoseconds, or zero.
+    pub timeout: AtomicU64,
+    /// When it goes, or zero.
+    pub expires: AtomicU64,
+}
+
+impl Element {
+    pub fn new(key: Value) -> Element {
+        Element {
+            key,
+            end: None,
+            flags: 0,
+            data: None,
+            object: None,
+            userdata: Blob::default(),
+            expressions: Box::new([]),
+            timeout: AtomicU64::new(0),
+            expires: AtomicU64::new(0),
+        }
+    }
+
+    /// One to find others with: the key, or what every other key is.
+    pub fn like(key: Value, catch_all: bool) -> Element {
+        let flags = if catch_all { element::CATCH_ALL } else { 0 };
+        Element {
+            flags,
+            ..Element::new(key)
+        }
+    }
+
+    /// How much memory it counts for.
+    pub fn cost(&self) -> usize {
+        const ELEMENT: usize = 320;
+        ELEMENT + self.userdata.len() + self.expressions.len() * 128
+    }
+
+    pub fn is_end(&self) -> bool {
+        self.flags & element::END != 0
+    }
+
+    pub fn is_catch_all(&self) -> bool {
+        self.flags & element::CATCH_ALL != 0
+    }
+
+    pub fn is_expired(&self, now: Instant) -> bool {
+        let expires = self.expires.load(Relaxed);
+        expires != 0 && expires <= now.nanos()
+    }
+
+    /// Starts its time anew, with another one if one is given.
+    pub fn renew(&self, now: Instant, timeout: Option<u64>) {
+        if let Some(timeout) = timeout {
+            self.timeout.store(timeout, Relaxed);
+        }
+        let expires = match self.timeout.load(Relaxed) {
+            0 => 0,
+            timeout => now.nanos().saturating_add(timeout),
+        };
+        self.expires.store(expires, Relaxed);
+    }
+
+    /// Whether another element says the same about its key.
+    fn is_like(&self, other: &Element) -> bool {
+        self.data == other.data && self.object == other.object
+    }
+
+    /// Whether an object or a chain is what it says.
+    pub fn chain(&self) -> Option<u32> {
+        match self.data {
+            Some(Data::Verdict(verdict)) => verdict.chain(),
+            _ => None,
+        }
+    }
+}
+
+/// An element of a set that packets look in.
+pub enum Found<'a> {
+    Fixed(&'a Element),
+    Live(Arc<Element>),
+}
+
+impl Deref for Found<'_> {
+    type Target = Element;
+
+    fn deref(&self) -> &Element {
+        match self {
+            Found::Fixed(element) => element,
+            Found::Live(element) => element,
+        }
+    }
+}
+
+/// The order of elements: by their keys, where an interval that ends comes
+/// before one that starts there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Order {
+    key: Value,
+    starts: bool,
+    end: Option<Value>,
+}
+
+impl Order {
+    fn of(element: &Element) -> Order {
+        Order {
+            key: element.key,
+            starts: !element.is_end(),
+            end: element.end,
+        }
+    }
+}
+
+type Tree = BTreeMap<Order, Arc<Element>>;
+
+/// The elements of a set that changes with the ruleset.
+#[derive(Clone, Default)]
+pub struct Fixed {
+    tree: Tree,
+    catch_all: Option<Arc<Element>>,
+    /// The start that waits for its end.
+    open: Option<Value>,
+    /// Where the boxes are, while a batch adds to them.
+    near: Option<Near>,
+}
+
+/// The elements of a set that changes in place.
+pub struct Live {
+    secret: Secret,
+    parts: [Lock<Map<Arc<Element>>>; PARTS],
+    catch_all: Lock<Option<Arc<Element>>>,
+    count: AtomicUsize,
+    /// What the elements of all such sets of a ruleset count for.
+    cost: Arc<AtomicUsize>,
+}
+
+const PARTS: usize = 16;
+/// What the elements may count for that packets add, in all sets of a
+/// ruleset.
+const MOST_COST: usize = 64 << 20;
+
+#[derive(Clone)]
+pub enum Elements {
+    Fixed(Arc<Fixed>),
+    Live(Arc<Live>),
+}
+
+#[derive(Clone)]
+pub struct Set {
+    pub name: Name,
+    pub handle: u64,
+    pub flags: u32,
+    pub key_type: u32,
+    pub key_length: usize,
+    pub data_type: u32,
+    pub data_length: usize,
+    pub object_type: u32,
+    /// How long an element stays, in milliseconds.
+    pub timeout: u64,
+    pub gc_interval: u32,
+    pub policy: u32,
+    /// The most elements, or zero for any number.
+    pub size: u32,
+    /// The lengths of the concatenated fields.
+    pub fields: Arc<[u8]>,
+    pub userdata: Blob,
+    /// What every element gets one of.
+    pub expressions: Arc<[Arc<dyn Expression>]>,
+    /// The rules that look in it or add to it.
+    pub uses: u32,
+    pub elements: Elements,
+    pub index: Arc<Index>,
+    /// The index is of other elements.
+    pub stale: bool,
+}
+
+impl Set {
+    pub fn is(&self, flags: u32) -> bool {
+        self.flags & flags != 0
+    }
+
+    /// Whether elements come and go without a batch.
+    pub fn is_live(flags: u32) -> bool {
+        flags & flag::INTERVAL == 0 && flags & (flag::EVAL | flag::TIMEOUT) != 0
+    }
+
+    /// The element that `key` finds at time `now`.
+    #[inline]
+    pub fn get(&self, key: &Value, now: Instant) -> Option<Found<'_>> {
+        match &self.elements {
+            Elements::Fixed(fixed) => {
+                let found = self.index.get(key).filter(|found| !found.is_expired(now));
+                found.or(fixed.catch_all.as_deref()).map(Found::Fixed)
+            }
+            Elements::Live(live) => live.get(key, now).or_else(|| live.default(now)),
+        }
+        .filter(|found| !found.is_expired(now))
+    }
+
+    /// Builds the index that packets look in, if it is an old one.
+    pub fn seal(&mut self, secret: Secret) {
+        if let Elements::Fixed(fixed) = &mut self.elements {
+            if core::mem::take(&mut self.stale) {
+                if fixed.near.is_some() {
+                    Arc::make_mut(fixed).near = None;
+                }
+                let fixed = fixed.clone();
+                self.index = Arc::new(Index::build(self, &fixed.tree, secret));
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.elements {
+            Elements::Fixed(fixed) => fixed.len(),
+            Elements::Live(live) => live.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The elements, in an order that a dump shows them in.
+    pub fn list(&self) -> Vec<Arc<Element>> {
+        match &self.elements {
+            Elements::Fixed(fixed) => {
+                let all = fixed.tree.values().cloned();
+                // Programs rely on getting the end of an interval before its
+                // start.
+                let mut all: Vec<_> = match self.is(flag::INTERVAL) && self.fields.len() < 2 {
+                    true => all.rev().collect(),
+                    false => all.collect(),
+                };
+                all.extend(fixed.catch_all.clone());
+                all
+            }
+            Elements::Live(live) => live.list(),
+        }
+    }
+
+    /// How many elements there are, without the ends of intervals.
+    pub fn count(&self) -> usize {
+        match &self.elements {
+            Elements::Fixed(fixed) => {
+                let ends = fixed.tree.values().filter(|element| element.is_end());
+                fixed.len() - ends.count()
+            }
+            Elements::Live(live) => live.len(),
+        }
+    }
+
+    /// What Linux calls the way it keeps the elements.
+    pub fn backend(&self) -> &'static str {
+        let concat = self.fields.len() > 1;
+        match () {
+            () if self.is(flag::INTERVAL) && concat => "nft_set_pipapo_type [nf_tables]",
+            () if self.is(flag::INTERVAL) => "nft_set_rbtree_type [nf_tables]",
+            () if self.key_length <= 2 && !self.is(flag::MAP | flag::EVAL | flag::TIMEOUT) => {
+                "nft_set_bitmap_type [nf_tables]"
+            }
+            () => "nft_set_rhash_type [nf_tables]",
+        }
+    }
+}
+
+/// What came of adding an element.
+#[derive(Clone)]
+pub enum Added {
+    New,
+    /// One that says the same is there.
+    Same(Arc<Element>),
+}
+
+impl Fixed {
+    pub fn len(&self) -> usize {
+        self.tree.len() + usize::from(self.catch_all.is_some())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Adds an element, or fails with `EEXIST` when another one has one of
+    /// its keys.
+    pub fn add(&mut self, set: &Shape, element: Arc<Element>) -> Result<Added> {
+        let exists = |old: &Arc<Element>| match old.is_like(&element) {
+            true => Ok(Added::Same(old.clone())),
+            false => Err(Errno::EEXIST.into()),
+        };
+        if element.is_catch_all() {
+            if let Some(old) = &self.catch_all {
+                return exists(old);
+            }
+            self.catch_all = Some(element);
+            return Ok(Added::New);
+        }
+        let order = Order::of(&element);
+        if set.is_interval() {
+            if set.fields.len() > 1 {
+                if let Some(old) = self.tree.get(&order) {
+                    return exists(old);
+                }
+                self.check_boxes(set, &element)?;
+                if let Some(near) = &mut self.near {
+                    near.add(&element);
+                }
+            } else if element.is_end() {
+                let open = self.open.take();
+                let below = self.tree.range(..order).next_back();
+                let below = below.filter(|(_, old)| !old.is_end()).map(|(at, _)| at.key);
+                let first = below.is_none() && element.key.as_slice().iter().all(|&b| b == 0);
+                if !first && (below.is_none() || open.is_some() && open != below) {
+                    return Err(Errno::EEXIST.into());
+                }
+                if let Some(old) = self.tree.get(&order) {
+                    return exists(old);
+                }
+                let above = self.tree.range(order..).next();
+                if above.is_some_and(|(_, old)| old.is_end()) {
+                    return Err(Errno::EEXIST.into());
+                }
+            } else {
+                self.open = Some(element.key);
+                if let Some(old) = self.tree.get(&order) {
+                    return exists(old);
+                }
+                let below = self.tree.range(..order).next_back();
+                if below.is_some_and(|(_, old)| !old.is_end()) {
+                    return Err(Errno::EEXIST.into());
+                }
+            }
+        }
+        match self.tree.entry(order) {
+            Entry::Occupied(old) => exists(old.get()),
+            Entry::Vacant(place) => {
+                place.insert(element);
+                Ok(Added::New)
+            }
+        }
+    }
+
+    /// Fails when the box of intervals that `element` is has its first or
+    /// last corner in another one.
+    fn check_boxes(&mut self, set: &Shape, element: &Element) -> Result<()> {
+        let end = element.end.unwrap_or(element.key);
+        if !set.contains(&element.key, &end, &element.key) {
+            return Err(Errno::EINVAL.into());
+        }
+        let near = self.near.get_or_insert_with(|| {
+            let mut near = Near::new(&set.fields);
+            self.tree.values().for_each(|old| near.add(old));
+            near
+        });
+        let taken = |corner| {
+            near.around(corner).any(|old| {
+                let old_end = old.end.unwrap_or(old.key);
+                set.contains(&old.key, &old_end, corner)
+            })
+        };
+        match taken(&element.key) || taken(&end) {
+            true => Err(Errno::EEXIST.into()),
+            false => Ok(()),
+        }
+    }
+
+    /// The element with the key of `like`.
+    pub fn find(&self, like: &Element) -> Option<Arc<Element>> {
+        if like.is_catch_all() {
+            return self.catch_all.clone();
+        }
+        self.tree.get(&Order::of(like)).cloned()
+    }
+
+    pub fn remove(&mut self, like: &Element) -> Option<Arc<Element>> {
+        if like.is_catch_all() {
+            return self.catch_all.take();
+        }
+        let old = self.tree.remove(&Order::of(like))?;
+        if let Some(near) = &mut self.near {
+            near.remove(&old);
+        }
+        Some(old)
+    }
+
+    /// The end of the interval, or its start, that `key` is in, for a
+    /// program that asks for it.
+    pub fn around(&self, set: &Shape, like: &Element) -> Option<Arc<Element>> {
+        if set.fields.len() > 1 {
+            let within = |old: &&Arc<Element>| {
+                set.contains(&old.key, &old.end.unwrap_or(old.key), &like.key)
+            };
+            return self.tree.values().find(within).cloned();
+        }
+        let start = Order {
+            key: like.key,
+            starts: true,
+            end: None,
+        };
+        let (_, found) = match like.is_end() {
+            false => self.tree.range(..=start).next_back()?,
+            true => self.tree.range(Order::of(like)..).next()?,
+        };
+        (found.is_end() == like.is_end()).then(|| found.clone())
+    }
+}
+
+/// Boxes of intervals by where they are in each field: a box counts for the
+/// smallest block of keys that has its interval, where a block is all keys
+/// that start with the same bits.
+#[derive(Clone)]
+struct Near {
+    fields: Vec<Blocks>,
+}
+
+#[derive(Clone)]
+struct Blocks {
+    /// The field, by its first byte and its length.
+    place: (usize, usize),
+    /// How many blocks there are whose keys share so many bits.
+    sizes: BTreeMap<usize, usize>,
+    boxes: BTreeMap<(usize, Value), Vec<Arc<Element>>>,
+}
+
+impl Near {
+    fn new(lengths: &[u8]) -> Near {
+        let fields = places(lengths)
+            .map(|place| Blocks {
+                place,
+                sizes: BTreeMap::new(),
+                boxes: BTreeMap::new(),
+            })
+            .collect();
+        Near { fields }
+    }
+
+    fn add(&mut self, element: &Arc<Element>) {
+        for blocks in &mut self.fields {
+            let block = blocks.of(element);
+            let boxes = blocks.boxes.entry(block).or_default();
+            if boxes.is_empty() {
+                *blocks.sizes.entry(block.0).or_default() += 1;
+            }
+            boxes.push(element.clone());
+        }
+    }
+
+    fn remove(&mut self, element: &Arc<Element>) {
+        for blocks in &mut self.fields {
+            let block = blocks.of(element);
+            let Some(boxes) = blocks.boxes.get_mut(&block) else {
+                continue;
+            };
+            boxes.retain(|one| !Arc::ptr_eq(one, element));
+            if !boxes.is_empty() {
+                continue;
+            }
+            blocks.boxes.remove(&block);
+            let count = blocks.sizes.entry(block.0).or_default();
+            *count -= 1;
+            if *count == 0 {
+                blocks.sizes.remove(&block.0);
+            }
+        }
+    }
+
+    /// The boxes that may have `key`, as the field tells that has the
+    /// fewest.
+    fn around<'a>(&'a self, key: &'a Value) -> impl Iterator<Item = &'a Arc<Element>> {
+        let count = |blocks: &&Blocks| blocks.around(key).map(Vec::len).sum::<usize>();
+        let fewest = self.fields.iter().min_by_key(count);
+        fewest
+            .into_iter()
+            .flat_map(|blocks| blocks.around(key))
+            .flatten()
+    }
+}
+
+impl Blocks {
+    /// The block that the interval of `element` is in.
+    fn of(&self, element: &Element) -> (usize, Value) {
+        let first = part(&element.key, self.place);
+        let last = part(&element.end.unwrap_or(element.key), self.place);
+        let pairs = first.as_slice().iter().zip(last.as_slice());
+        let mut bits = 0;
+        for (first, last) in pairs {
+            let same = (first ^ last).leading_zeros() as usize;
+            bits += same;
+            if same < 8 {
+                break;
+            }
+        }
+        (bits, start_of(first, bits))
+    }
+
+    fn around<'a>(&'a self, key: &'a Value) -> impl Iterator<Item = &'a Vec<Arc<Element>>> {
+        let key = part(key, self.place);
+        let sizes = self.sizes.keys();
+        sizes.filter_map(move |&bits| self.boxes.get(&(bits, start_of(key, bits))))
+    }
+}
+
+/// The first key that has the same first `bits` as `key`.
+fn start_of(mut key: Value, bits: usize) -> Value {
+    for (at, byte) in key.bytes_mut().iter_mut().enumerate() {
+        let kept = bits.saturating_sub(at * 8).min(8);
+        *byte &= !(0xffu32 >> kept) as u8;
+    }
+    key
+}
+
+/// The first byte and the length of each field of a key.
+fn places(lengths: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    lengths.iter().scan(0, |at, &length| {
+        let field = (*at, usize::from(length));
+        *at += usize::from(length).next_multiple_of(4);
+        Some(field)
+    })
+}
+
+/// How the keys of a set are made.
+pub struct Shape {
+    pub flags: u32,
+    pub fields: Arc<[u8]>,
+}
+
+impl Shape {
+    fn is_interval(&self) -> bool {
+        self.flags & flag::INTERVAL != 0
+    }
+
+    /// Whether every field of `key` is from that of `from` to that of `to`.
+    fn contains(&self, from: &Value, to: &Value, key: &Value) -> bool {
+        places(&self.fields).all(|(at, length)| {
+            let parts = [from, key, to].map(|value| value.as_slice().get(at..at + length));
+            parts.is_sorted()
+        })
+    }
+}
+
+impl Live {
+    pub fn len(&self) -> usize {
+        self.count.load(Relaxed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn new(secret: Secret, cost: Arc<AtomicUsize>) -> Live {
+        Live {
+            secret,
+            parts: Default::default(),
+            catch_all: Lock::default(),
+            count: AtomicUsize::new(0),
+            cost,
+        }
+    }
+
+    /// Counts an element that came in.
+    fn hold(&self, element: &Element) {
+        self.count.fetch_add(1, Relaxed);
+        self.cost.fetch_add(element.cost(), Relaxed);
+    }
+
+    /// Counts an element no more.
+    fn let_go(&self, element: &Element) {
+        self.count.fetch_sub(1, Relaxed);
+        self.cost.fetch_sub(element.cost(), Relaxed);
+    }
+
+    /// Whether packets may add no more when there can be `most`.
+    fn is_full(&self, most: usize) -> bool {
+        self.len() >= most || self.cost.load(Relaxed) >= MOST_COST
+    }
+
+    fn part(&self, key: &Value) -> (u64, &Lock<Map<Arc<Element>>>) {
+        let hash = self.secret.hash_bytes(key.as_slice());
+        (hash, &self.parts[(hash >> 32) as usize % PARTS])
+    }
+
+    fn default(&self, now: Instant) -> Option<Found<'_>> {
+        let found = self.catch_all.lock().clone();
+        found
+            .filter(|element| !element.is_expired(now))
+            .map(Found::Live)
+    }
+
+    fn get(&self, key: &Value, now: Instant) -> Option<Found<'_>> {
+        let (hash, part) = self.part(key);
+        let found = part.lock().get(hash, |old| old.key == *key).cloned();
+        found
+            .filter(|element| !element.is_expired(now))
+            .map(Found::Live)
+    }
+
+    pub fn find(&self, like: &Element, now: Instant) -> Option<Arc<Element>> {
+        let found = match like.is_catch_all() {
+            true => self.default(now),
+            false => self.get(&like.key, now),
+        };
+        match found? {
+            Found::Live(element) => Some(element),
+            Found::Fixed(_) => None,
+        }
+    }
+
+    /// The element with `key`, or the one that `make` makes unless there
+    /// are `most`; whether it was there.
+    pub fn get_or_add(
+        &self,
+        key: &Value,
+        now: Instant,
+        most: usize,
+        make: impl FnOnce() -> Arc<Element>,
+    ) -> Option<(Arc<Element>, bool)> {
+        let (hash, part) = self.part(key);
+        if self.is_full(most) {
+            let found = part.lock().get(hash, |old| old.key == *key).cloned();
+            if let Some(found) = found.filter(|element| !element.is_expired(now)) {
+                return Some((found, true));
+            }
+            self.sweep(now);
+            if self.is_full(most) {
+                return None;
+            }
+        }
+        let mut part = part.lock();
+        if let Some(found) = part.get(hash, |old| old.key == *key) {
+            if !found.is_expired(now) {
+                return Some((found.clone(), true));
+            }
+            let old = part.remove(hash, |old| old.key == *key);
+            old.iter().for_each(|old| self.let_go(old));
+        }
+        let element = make();
+        part.insert(hash, element.clone());
+        self.hold(&element);
+        Some((element, false))
+    }
+
+    /// Puts an element in, in the place of any with its key.
+    pub fn put(&self, element: Arc<Element>) {
+        self.hold(&element);
+        let old = if element.is_catch_all() {
+            self.catch_all.lock().replace(element)
+        } else {
+            let (hash, part) = self.part(&element.key);
+            let mut part = part.lock();
+            let old = part.remove(hash, |old| old.key == element.key);
+            part.insert(hash, element);
+            old
+        };
+        old.iter().for_each(|old| self.let_go(old));
+    }
+
+    pub fn remove(&self, like: &Element) -> Option<Arc<Element>> {
+        let old = if like.is_catch_all() {
+            self.catch_all.lock().take()
+        } else {
+            let (hash, part) = self.part(&like.key);
+            part.lock().remove(hash, |old| old.key == like.key)
+        };
+        old.iter().for_each(|old| self.let_go(old));
+        old
+    }
+
+    pub fn list(&self) -> Vec<Arc<Element>> {
+        let mut all = Vec::new();
+        for part in &self.parts {
+            all.extend(part.lock().iter().cloned());
+        }
+        all.extend(self.catch_all.lock().clone());
+        all
+    }
+
+    /// Takes out what has timed out.
+    pub fn sweep(&self, now: Instant) {
+        for part in &self.parts {
+            part.lock().retain(|element| {
+                let stays = !element.is_expired(now);
+                if !stays {
+                    self.let_go(element);
+                }
+                stays
+            });
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        for element in self.list() {
+            self.let_go(&element);
+        }
+    }
+}
+
+/// The elements of a fixed set as packets find them.
+#[derive(Default)]
+pub struct Index {
+    elements: Vec<Arc<Element>>,
+    lookup: Lookup,
+}
+
+#[derive(Default)]
+enum Lookup {
+    #[default]
+    Empty,
+    /// Keys of up to eight bytes, with the number of the element and one
+    /// more, or zero in an empty place.
+    Short(Multiply, Box<[(u64, u32)]>),
+    Long(Secret, Map<u32>),
+    /// The first keys of intervals in order, with the number of the element
+    /// and one more, or zero for a gap.
+    ShortIntervals(Box<[u64]>, Box<[u32]>),
+    LongIntervals(Box<[Value]>, Box<[u32]>),
+    Boxes(Boxes),
+}
+
+/// A hash of one word, which is as good as its factor is secret.
+#[derive(Clone, Copy)]
+struct Multiply(u64, u64);
+
+impl Multiply {
+    #[inline]
+    fn of(self, value: u64) -> usize {
+        let wide = u128::from(value ^ self.0) * u128::from(self.1 | 1);
+        (wide as u64 ^ (wide >> 64) as u64) as usize
+    }
+}
+
+#[inline]
+fn short(value: &Value) -> u64 {
+    let mut bytes = [0; 8];
+    let slice = value.as_slice();
+    let length = slice.len().min(8);
+    bytes[..length].copy_from_slice(&slice[..length]);
+    u64::from_be_bytes(bytes)
+}
+
+impl Index {
+    fn build(set: &Set, tree: &Tree, secret: Secret) -> Index {
+        let elements: Vec<Arc<Element>> = tree.values().cloned().collect();
+        let is_short = set.key_length <= 8;
+        let lookup = match () {
+            () if elements.is_empty() => Lookup::Empty,
+            () if set.is(flag::INTERVAL) && set.fields.len() > 1 => {
+                Lookup::Boxes(Boxes::build(&set.fields, &elements))
+            }
+            () if set.is(flag::INTERVAL) => {
+                let number = |(index, element): (usize, &Arc<Element>)| match element.is_end() {
+                    true => 0,
+                    false => index as u32 + 1,
+                };
+                let numbers = elements.iter().enumerate().map(number).collect();
+                match is_short {
+                    true => Lookup::ShortIntervals(
+                        elements.iter().map(|element| short(&element.key)).collect(),
+                        numbers,
+                    ),
+                    false => Lookup::LongIntervals(
+                        elements.iter().map(|element| element.key).collect(),
+                        numbers,
+                    ),
+                }
+            }
+            () if is_short => {
+                let hash = Multiply(secret.0[0], secret.0[1]);
+                let size = (elements.len() * 2).next_power_of_two();
+                let mut places = alloc::vec![(0, 0); size].into_boxed_slice();
+                for (index, element) in elements.iter().enumerate() {
+                    let key = short(&element.key);
+                    let mut at = hash.of(key) & (size - 1);
+                    while places[at].1 != 0 {
+                        at = (at + 1) & (size - 1);
+                    }
+                    places[at] = (key, index as u32 + 1);
+                }
+                Lookup::Short(hash, places)
+            }
+            () => {
+                let mut map = Map::new();
+                for (index, element) in elements.iter().enumerate() {
+                    map.insert(secret.hash_bytes(element.key.as_slice()), index as u32);
+                }
+                Lookup::Long(secret, map)
+            }
+        };
+        Index { elements, lookup }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &Value) -> Option<&Element> {
+        let number = match &self.lookup {
+            Lookup::Empty => return None,
+            Lookup::Short(hash, places) => {
+                let key = short(key);
+                let mut at = hash.of(key) & (places.len() - 1);
+                loop {
+                    match places[at] {
+                        (_, 0) => return None,
+                        (found, number) if found == key => break number - 1,
+                        _ => at = (at + 1) & (places.len() - 1),
+                    }
+                }
+            }
+            Lookup::Long(secret, map) => {
+                let hash = secret.hash_bytes(key.as_slice());
+                *map.get(hash, |&number| self.elements[number as usize].key == *key)?
+            }
+            Lookup::ShortIntervals(keys, numbers) => {
+                let key = short(key);
+                let above = keys.partition_point(|&first| first <= key);
+                numbers[above.checked_sub(1)?].checked_sub(1)?
+            }
+            Lookup::LongIntervals(keys, numbers) => {
+                let above = keys.partition_point(|first| first <= key);
+                numbers[above.checked_sub(1)?].checked_sub(1)?
+            }
+            Lookup::Boxes(boxes) => boxes.get(key)?,
+        };
+        self.elements.get(number as usize).map(|element| &**element)
+    }
+}
+
+/// Boxes of intervals, one interval for each field. For every stretch of a
+/// field between two ends of intervals there is a bit for each box that
+/// covers it, so that the boxes with a key are those with their bit in the
+/// stretches of all its fields.
+struct Boxes {
+    chunks: Vec<Chunk>,
+    fields: Vec<(usize, usize)>,
+}
+
+const CHUNK: usize = 1024;
+/// Words of one set of bits.
+const BITS: usize = CHUNK / 64;
+
+/// The boxes of up to [`CHUNK`] elements.
+struct Chunk {
+    first: u32,
+    words: usize,
+    fields: Vec<Field>,
+}
+
+struct Field {
+    /// Where the stretches start.
+    starts: Vec<Value>,
+    /// The bits of each stretch, one after another.
+    bits: Vec<u64>,
+}
+
+impl Boxes {
+    fn build(lengths: &[u8], elements: &[Arc<Element>]) -> Boxes {
+        let fields: Vec<(usize, usize)> = places(lengths).collect();
+        let chunks = elements
+            .chunks(CHUNK)
+            .enumerate()
+            .map(|(index, elements)| {
+                let words = elements.len().div_ceil(64);
+                Chunk {
+                    first: (index * CHUNK) as u32,
+                    words,
+                    fields: fields
+                        .iter()
+                        .map(|&field| Field::build(field, elements, words))
+                        .collect(),
+                }
+            })
+            .collect();
+        Boxes { chunks, fields }
+    }
+
+    fn get(&self, key: &Value) -> Option<u32> {
+        self.chunks.iter().find_map(|chunk| {
+            let mut left = [u64::MAX; BITS];
+            for (field, &place) in chunk.fields.iter().zip(&self.fields) {
+                let key = part(key, place);
+                let above = field.starts.partition_point(|start| *start <= key);
+                let stretch = above.checked_sub(1)? * chunk.words;
+                let bits = &field.bits[stretch..stretch + chunk.words];
+                for (left, bits) in left.iter_mut().zip(bits) {
+                    *left &= bits;
+                }
+            }
+            let bits = left[..chunk.words].iter().enumerate();
+            let (word, bits) = bits.into_iter().find(|(_, &bits)| bits != 0)?;
+            Some(chunk.first + (word * 64) as u32 + bits.trailing_zeros())
+        })
+    }
+}
+
+/// The field of `key` that starts at a byte and has a length.
+fn part(key: &Value, (at, length): (usize, usize)) -> Value {
+    let bytes = key.as_slice().get(at..at + length).unwrap_or_default();
+    Value::new(bytes).unwrap_or(Value::zero(0))
+}
+
+/// The value after `value`, or nothing after the last one.
+fn successor(mut value: Value) -> Option<Value> {
+    for byte in value.bytes_mut().iter_mut().rev() {
+        (*byte, _) = byte.overflowing_add(1);
+        if *byte != 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+impl Field {
+    fn build(field: (usize, usize), elements: &[Arc<Element>], words: usize) -> Field {
+        let ranges: Vec<(Value, Option<Value>)> = elements
+            .iter()
+            .map(|element| {
+                let last = part(&element.end.unwrap_or(element.key), field);
+                (part(&element.key, field), successor(last))
+            })
+            .collect();
+        let mut starts: Vec<Value> = ranges
+            .iter()
+            .flat_map(|&(first, after)| [Some(first), after])
+            .flatten()
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut bits = alloc::vec![0; starts.len() * words];
+        for (index, (first, after)) in ranges.iter().enumerate() {
+            let from = starts.partition_point(|start| start < first);
+            let to = after.map_or(starts.len(), |after| {
+                starts.partition_point(|start| *start < after)
+            });
+            for stretch in from..to {
+                bits[stretch * words + index / 64] |= 1 << (index % 64);
+            }
+        }
+        Field { starts, bits }
+    }
+}

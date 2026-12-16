@@ -1,0 +1,541 @@
+//! Packets through rulesets, and what address translation makes of them.
+
+mod common;
+
+use std::{net::IpAddr, time::Duration};
+
+use abi::Errno;
+use common::{
+    datagram, ends, equals, expression, extension, hook, load, masquerading, packet, payload, tcp,
+    to_port, udp, verdict, Batch, World, ACCEPT, ACK, CONTINUE, DROP, GOTO, INSIDE, JUMP, OUTSIDE,
+    RETURN, ROUTER, RST, SYN,
+};
+use filter::{
+    context::{family, Hook, Meta, Reject, State},
+    hooks::Outcome,
+    wire::Put,
+};
+use net::ip::Datagram;
+
+const FILTER: i32 = 0;
+const DESTINATION_NAT: i32 = -100;
+
+fn ip(text: &str) -> IpAddr {
+    text.parse().expect("an address")
+}
+
+fn client(port: u16) -> (IpAddr, u16) {
+    (ip("10.0.0.5"), port)
+}
+
+fn server(port: u16) -> (IpAddr, u16) {
+    (ip("198.51.100.9"), port)
+}
+
+fn with(mut first: Vec<Vec<u8>>, then: Vec<u8>) -> Vec<Vec<u8>> {
+    first.push(then);
+    first
+}
+
+/// What becomes of a UDP packet to a port on its way out.
+fn fate(world: &World, port: u16) -> Outcome {
+    let mut packet = datagram(udp(client(1000), server(port), b"hello"));
+    world.forward(&mut packet, &INSIDE, &OUTSIDE)
+}
+
+#[test]
+fn no_rules_have_no_hooks() {
+    let mut world = World::new();
+    assert!(world.ruleset.hooks.is_empty());
+    world.load(&Batch::new(family::INET).table().chain("c").end());
+    assert!(world.ruleset.hooks.is_empty());
+    assert_eq!(fate(&world, 1), Outcome::Accept);
+}
+
+#[test]
+fn rules_decide_in_order() {
+    let mut world = World::new();
+    world.load(
+        &Batch::new(family::INET)
+            .table()
+            .base("f", "filter", (hook::FORWARD, FILTER), DROP)
+            .chain("more")
+            .chain("last")
+            .rule("f", &with(to_port(1), verdict(ACCEPT, None)))
+            .rule("f", &with(to_port(2), verdict(JUMP, Some("more"))))
+            .rule("f", &with(to_port(3), verdict(GOTO, Some("more"))))
+            .rule("f", &with(to_port(2), verdict(ACCEPT, None)))
+            .rule("f", &with(to_port(3), verdict(ACCEPT, None)))
+            .rule("f", &with(to_port(4), verdict(JUMP, Some("more"))))
+            .rule("more", &with(to_port(4), verdict(GOTO, Some("last"))))
+            .rule("more", &[verdict(RETURN, None)])
+            .rule("more", &[verdict(DROP, None)])
+            .rule("last", &with(to_port(4), verdict(CONTINUE, None)))
+            .rule("f", &with(to_port(4), verdict(ACCEPT, None)))
+            .end(),
+    );
+    assert_eq!(fate(&world, 1), Outcome::Accept);
+    assert_eq!(fate(&world, 2), Outcome::Accept, "a jump comes back");
+    assert_eq!(fate(&world, 3), Outcome::Drop, "a goto does not");
+    assert_eq!(
+        fate(&world, 4),
+        Outcome::Accept,
+        "a goto comes back to the jump before it"
+    );
+    assert_eq!(fate(&world, 5), Outcome::Drop, "the policy");
+}
+
+#[test]
+fn of_chains_with_one_priority_the_newest_goes_first() {
+    let mut world = World::new();
+    let chain = |name: &str, verdict: Vec<u8>| {
+        let mut batch = Batch::new(family::INET);
+        batch
+            .table()
+            .base(name, "filter", (hook::FORWARD, FILTER), ACCEPT)
+            .rule(name, &with(to_port(1), verdict));
+        batch.end()
+    };
+    let reject = expression("reject", |out| {
+        out.be32(1, 0);
+        out.bytes(2, &[3]);
+    });
+    world.load(&chain("old", verdict(DROP, None)));
+    world.load(&chain("new", reject));
+    assert!(matches!(fate(&world, 1), Outcome::Reject(_)));
+    assert_eq!(fate(&world, 2), Outcome::Accept);
+}
+
+#[test]
+fn a_batch_works_whole_or_not_at_all() {
+    let mut world = World::new();
+    let batch = Batch::new(family::INET)
+        .table()
+        .chain("c")
+        .rule("nowhere", &[verdict(DROP, None)])
+        .end();
+    let acks = world.run(&batch);
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].error, Some(Errno::ENOENT));
+    assert!(world.ruleset.is_empty());
+    assert_eq!(world.ruleset.generation, 1);
+}
+
+#[test]
+fn chains_do_not_jump_in_circles() {
+    let mut world = World::new();
+    let mut batch = Batch::new(family::INET);
+    batch
+        .table()
+        .base("f", "filter", (hook::FORWARD, FILTER), ACCEPT)
+        .chain("a")
+        .chain("b")
+        .rule("f", &[verdict(JUMP, Some("a"))])
+        .rule("a", &[verdict(JUMP, Some("b"))])
+        .rule("b", &[verdict(JUMP, Some("a"))]);
+    let acks = world.run(&batch.end());
+    assert_eq!(acks[0].error, Some(Errno::EMLINK));
+    assert!(world.ruleset.is_empty());
+}
+
+#[test]
+fn chains_jump_only_so_deep() {
+    for (depth, works) in [(15, true), (17, false), (200, false)] {
+        let mut world = World::new();
+        let mut batch = Batch::new(family::INET);
+        batch
+            .table()
+            .base("c0", "filter", (hook::FORWARD, FILTER), ACCEPT);
+        for index in 1..=depth {
+            batch.chain(&format!("c{index}"));
+        }
+        for index in 0..depth {
+            let next = format!("c{}", index + 1);
+            batch.rule(&format!("c{index}"), &[verdict(JUMP, Some(&next))]);
+        }
+        batch.rule(&format!("c{depth}"), &[verdict(DROP, None)]);
+        let refused = world
+            .run(&batch.end())
+            .iter()
+            .any(|ack| ack.error.is_some());
+        assert_eq!(!refused, works, "{depth} jumps");
+        let outcome = if works {
+            Outcome::Drop
+        } else {
+            Outcome::Accept
+        };
+        assert_eq!(fate(&world, 1), outcome);
+    }
+}
+
+fn set(batch: &mut Batch, name: &str, flags: u32, id: u32, key: u32, more: &[(u16, u32)]) {
+    batch.message(9, net::netlink::flags::CREATE, |out| {
+        out.string(1, b"t");
+        out.string(2, name.as_bytes());
+        out.be32(3, flags);
+        out.be32(4, 0);
+        out.be32(5, key);
+        out.be32(10, id);
+        for &(kind, value) in more {
+            out.be32(kind, value);
+        }
+    });
+}
+
+fn elements(batch: &mut Batch, name: &str, list: &[(&[u8], bool, Option<i32>)]) {
+    batch.message(12, net::netlink::flags::CREATE, |out| {
+        out.string(1, b"t");
+        out.string(2, name.as_bytes());
+        out.nested(3, |out| {
+            for (key, end, verdict) in list {
+                out.nested(1, |out| {
+                    out.nested(1, |out| out.bytes(1, key));
+                    if *end {
+                        out.be32(3, 1);
+                    }
+                    if let Some(code) = verdict {
+                        out.nested(2, |out| {
+                            out.nested(2, |out| out.be32(1, *code as u32));
+                        });
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn lookup(name: &str, to_verdict: bool) -> Vec<u8> {
+    expression("lookup", |out| {
+        out.string(1, name.as_bytes());
+        out.be32(2, 1);
+        if to_verdict {
+            out.be32(3, 0);
+        }
+    })
+}
+
+#[test]
+fn maps_and_intervals_find_their_elements() {
+    const INTERVAL: u32 = 4;
+    const MAP: u32 = 8;
+    const VERDICT: u32 = 0xffff_ff00;
+    let mut world = World::new();
+    let mut batch = Batch::new(family::INET);
+    batch
+        .table()
+        .base("f", "filter", (hook::FORWARD, FILTER), DROP);
+    set(&mut batch, "ports", MAP, 1, 2, &[(6, VERDICT), (7, 4)]);
+    let port = u16::to_be_bytes;
+    elements(
+        &mut batch,
+        "ports",
+        &[
+            (&port(80), false, Some(ACCEPT)),
+            (&port(81), false, Some(DROP)),
+        ],
+    );
+    set(&mut batch, "ranges", INTERVAL, 2, 2, &[]);
+    elements(
+        &mut batch,
+        "ranges",
+        &[
+            (&port(0), true, None),
+            (&port(100), false, None),
+            (&port(200), true, None),
+            (&port(65535), false, None),
+        ],
+    );
+    batch
+        .rule("f", &[payload(2, 2, 2), lookup("ports", true)])
+        .rule(
+            "f",
+            &[
+                payload(2, 2, 2),
+                lookup("ranges", false),
+                verdict(ACCEPT, None),
+            ],
+        );
+    world.load(&batch.end());
+    for (port, passes) in [
+        (80, true),
+        (81, false),
+        (82, false),
+        (99, false),
+        (100, true),
+        (199, true),
+        (200, false),
+        (65534, false),
+        (65535, true),
+    ] {
+        let passed = fate(&world, port) == Outcome::Accept;
+        assert_eq!(passed, passes, "port {port}");
+    }
+}
+
+#[test]
+fn intervals_do_not_overlap() {
+    let mut world = World::new();
+    let mut batch = Batch::new(family::INET);
+    batch.table();
+    set(&mut batch, "s", 4, 1, 2, &[]);
+    let port = u16::to_be_bytes;
+    elements(
+        &mut batch,
+        "s",
+        &[(&port(10), false, None), (&port(20), true, None)],
+    );
+    world.load(&batch.end());
+    let mut batch = Batch::new(family::INET);
+    elements(
+        &mut batch,
+        "s",
+        &[(&port(15), false, None), (&port(25), true, None)],
+    );
+    let acks = world.run(&batch.end());
+    assert_eq!(acks[0].error, Some(Errno::EEXIST));
+}
+
+fn out(world: &World, bytes: Vec<u8>) -> Datagram {
+    let mut packet = datagram(bytes);
+    assert_eq!(
+        world.forward(&mut packet, &INSIDE, &OUTSIDE),
+        Outcome::Accept
+    );
+    packet
+}
+
+fn back(world: &World, bytes: Vec<u8>) -> Datagram {
+    let mut packet = datagram(bytes);
+    assert_eq!(
+        world.forward(&mut packet, &OUTSIDE, &INSIDE),
+        Outcome::Accept
+    );
+    packet
+}
+
+#[test]
+fn masquerading_goes_both_ways() {
+    let world = masquerading(family::INET);
+    let there = out(&world, udp(client(1000), server(53), b"a question"));
+    let router = (ROUTER.into(), 1000);
+    assert_eq!(ends(&there), (router, server(53)));
+    let answer = back(&world, udp(server(53), router, b"an answer"));
+    assert_eq!(ends(&answer), (server(53), client(1000)));
+    assert_eq!(world.space.count(), 1);
+}
+
+#[test]
+fn masquerading_gives_each_client_a_port() {
+    let world = masquerading(family::IPV4);
+    let other = (ip("10.0.0.6"), 2000);
+    let first = out(&world, udp(client(2000), server(53), b"1"));
+    let second = out(&world, udp(other, server(53), b"2"));
+    let (first, second) = (ends(&first).0, ends(&second).0);
+    assert_eq!(first, (ROUTER.into(), 2000));
+    assert_eq!(second.0, IpAddr::from(ROUTER));
+    assert_ne!(second.1, 2000);
+    let answer = back(&world, udp(server(53), second, b"3"));
+    assert_eq!(ends(&answer), (server(53), other));
+}
+
+#[test]
+fn masquerading_works_for_tcp_and_ipv6() {
+    let world = masquerading(family::INET);
+    let client = (ip("fd00::5"), 3000);
+    let server = (ip("2001:db8:9::9"), 443);
+    let router = (common::ROUTER6.into(), 3000);
+    let there = out(&world, tcp(client, server, SYN, 100, 0));
+    assert_eq!(ends(&there), (router, server));
+    let answer = back(&world, tcp(server, router, SYN | ACK, 500, 101));
+    assert_eq!(ends(&answer), (server, client));
+    let there = out(&world, tcp(client, server, ACK, 101, 501));
+    assert_eq!(ends(&there), (router, server));
+}
+
+/// `dnat to 10.0.0.5:8080` for a port of the router.
+fn publishing() -> World {
+    let mut world = World::new();
+    let nat = expression("nat", |out| {
+        out.be32(1, 1);
+        out.be32(2, family::IPV4.into());
+        out.be32(3, 1);
+        out.be32(5, 2);
+    });
+    let mut rule = to_port(80);
+    rule.extend([
+        load(1, &[10, 0, 0, 5]),
+        load(2, &8080_u16.to_be_bytes()),
+        nat,
+    ]);
+    world.load(
+        &Batch::new(family::IPV4)
+            .table()
+            .base("pre", "nat", (hook::PREROUTING, DESTINATION_NAT), ACCEPT)
+            .rule("pre", &rule)
+            .end(),
+    );
+    world
+}
+
+#[test]
+fn a_published_port_leads_inside() {
+    let world = publishing();
+    let visitor = server(40000);
+    let router = (ROUTER.into(), 80);
+    let there = back(&world, tcp(visitor, router, SYN, 1, 0));
+    assert_eq!(ends(&there), (visitor, client(8080)));
+    let answer = out(&world, tcp(client(8080), visitor, SYN | ACK, 9, 2));
+    assert_eq!(ends(&answer), (router, visitor));
+    let refused = out(&world, tcp(client(8080), visitor, RST, 10, 0));
+    assert_eq!(ends(&refused).0, router);
+}
+
+#[test]
+fn an_error_is_translated_with_what_it_quotes() {
+    let world = masquerading(family::INET);
+    let there = out(
+        &world,
+        udp(client(1000), server(53), b"too long a question"),
+    );
+    let mut error = vec![3, 4, 0, 0, 0, 0, 5, 0];
+    error.extend(&common::checked(&there)[..28]);
+    let gateway = ip("203.0.113.1");
+    let answer = back(&world, packet(gateway, ROUTER.into(), 1, &error, 2));
+    assert_eq!((answer.src, answer.dst), (gateway, client(0).0));
+    let quoted = &common::checked(&answer)[28..];
+    assert_eq!(quoted[12..16], [10, 0, 0, 5]);
+    assert_eq!(quoted[16..20], [198, 51, 100, 9]);
+    assert_eq!(quoted[20..22], 1000_u16.to_be_bytes());
+}
+
+#[test]
+fn pings_are_masqueraded_by_their_identifier() {
+    let world = masquerading(family::INET);
+    let echo = |kind: u8, id: u16| {
+        let id = id.to_be_bytes();
+        vec![kind, 0, 0, 0, id[0], id[1], 0, 1, 1, 2, 3]
+    };
+    let server = server(0).0;
+    let there = out(&world, packet(client(0).0, server, 1, &echo(8, 77), 2));
+    assert_eq!(there.src, IpAddr::from(ROUTER));
+    common::checked(&there);
+    let answer = back(&world, packet(server, ROUTER.into(), 1, &echo(0, 77), 2));
+    assert_eq!(answer.dst, client(0).0);
+    common::checked(&answer);
+}
+
+#[test]
+fn connections_have_states_and_end() {
+    let world = masquerading(family::INET);
+    let state = |bytes: Vec<u8>, from, to| {
+        let mut meta = Meta::default();
+        let mut packet = datagram(bytes);
+        world.hook(Hook::Prerouting, &mut packet, &mut meta, Some(from), None);
+        world.hook(Hook::Postrouting, &mut packet, &mut meta, None, Some(to));
+        meta.track.state
+    };
+    let question = || udp(client(1000), server(53), b"?");
+    let answer = || udp(server(53), (ROUTER.into(), 1000), b"!");
+    assert_eq!(state(question(), &INSIDE, &OUTSIDE), State::New);
+    assert_eq!(state(question(), &INSIDE, &OUTSIDE), State::New);
+    assert_eq!(state(answer(), &OUTSIDE, &INSIDE), State::Established);
+    assert_eq!(state(question(), &INSIDE, &OUTSIDE), State::Established);
+    world.machine.wait(Duration::from_secs(31));
+    for share in 0..16 {
+        world
+            .space
+            .sweep(filter::context::Host::now(&world.machine), share);
+    }
+    assert_eq!(world.space.count(), 0);
+    assert_eq!(state(question(), &INSIDE, &OUTSIDE), State::New);
+}
+
+#[test]
+fn a_full_table_drops_new_connections() {
+    use filter::conntrack::settings::Setting;
+    let world = masquerading(family::INET);
+    world.space.settings.set(Setting::Max, 10);
+    for port in 1..=10 {
+        out(&world, udp(client(port), server(53), b"?"));
+        back(&world, udp(server(53), (ROUTER.into(), port), b"!"));
+    }
+    assert_eq!(world.space.count(), 10);
+    for port in 11..200 {
+        fate(&world, port);
+        assert!(world.space.count() <= 10);
+    }
+}
+
+/// `struct xt_tcp` for a range of ports to go to.
+fn xt_tcp(first: u16, last: u16) -> Vec<u8> {
+    let mut info = Vec::new();
+    for port in [0, u16::MAX, first, last] {
+        info.extend(port.to_ne_bytes());
+    }
+    info.extend([0; 4]);
+    info
+}
+
+#[test]
+fn rules_of_iptables_work() {
+    const IP_PROTOCOL: u32 = 9;
+    let mut world = World::new();
+    let message = |names: &[u8]| names.to_vec();
+    let mut multiport = message(&[1, 3]);
+    for port in [5000_u16, 6000, 6010] {
+        multiport.extend(port.to_ne_bytes());
+    }
+    multiport.resize(48, 0);
+    multiport[33] = 1;
+    let compat = |out: &mut net::netlink::AttributeWriter| {
+        out.string(1, b"t");
+        out.string(2, b"f");
+        out.nested(5, |out| {
+            out.be32(1, 6);
+            out.be32(2, 0);
+        });
+    };
+    let mut batch = Batch::new(family::IPV4);
+    batch
+        .table()
+        .base("f", "filter", (hook::FORWARD, FILTER), DROP);
+    for expressions in [
+        vec![
+            payload(1, IP_PROTOCOL, 1),
+            equals(&[6]),
+            extension("match", "tcp", 0, &xt_tcp(100, 110)),
+            verdict(ACCEPT, None),
+        ],
+        vec![
+            payload(1, IP_PROTOCOL, 1),
+            equals(&[6]),
+            extension("match", "multiport", 1, &multiport),
+            verdict(ACCEPT, None),
+        ],
+        vec![
+            payload(1, IP_PROTOCOL, 1),
+            equals(&[6]),
+            extension("target", "REJECT", 0, &[7, 0, 0, 0, 0, 0, 0, 0]),
+        ],
+    ] {
+        batch.message(6, 0xc00, |out| {
+            compat(out);
+            out.nested(4, |out| {
+                for expression in &expressions {
+                    out.bytes(1, expression);
+                }
+            });
+        });
+    }
+    world.load(&batch.end());
+    let fate = |port| {
+        let mut packet = datagram(tcp(client(1), server(port), SYN, 1, 0));
+        world.forward(&mut packet, &INSIDE, &OUTSIDE)
+    };
+    for port in [100, 110, 5000, 6000, 6010] {
+        assert_eq!(fate(port), Outcome::Accept, "port {port}");
+    }
+    for port in [99, 111, 5001, 5999, 6011] {
+        assert_eq!(fate(port), Outcome::Reject(Reject::Reset), "port {port}");
+    }
+}

@@ -1,0 +1,607 @@
+//! A machine around the filter, messages to it and packets through it.
+#![allow(dead_code)]
+
+use std::{
+    cell::{Cell, RefCell},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
+
+use abi::Errno;
+use filter::{
+    conntrack::Space,
+    context::{Context, Device, Hook, Host, Meta, Query, Route, Socket},
+    hooks::Outcome,
+    ruleset::{self, Ack, Limits, Ruleset},
+    wire::{Answer, Asker, Generic, Put},
+};
+use net::{
+    bytes::{Bytes, Packet},
+    ip::{self, Datagram},
+    netlink::{flags, messages, AttributeWriter, Header, Writer},
+    Instant,
+};
+
+pub const ASKER: Asker = Asker {
+    port: 7,
+    pid: 7,
+    name: *b"test\0\0\0\0\0\0\0\0\0\0\0\0",
+};
+
+pub const LIMITS: Limits = Limits { memory: 16 << 20 };
+
+/// An interface.
+pub struct Link(pub u32, pub &'static str);
+
+impl Device for Link {
+    fn index(&self) -> u32 {
+        self.0
+    }
+
+    fn name(&self) -> [u8; 16] {
+        padded(self.1)
+    }
+
+    fn kind(&self) -> u16 {
+        const ETHERNET: u16 = 1;
+        const LOOPBACK: u16 = 772;
+        if self.1 == "lo" {
+            LOOPBACK
+        } else {
+            ETHERNET
+        }
+    }
+}
+
+pub fn padded(name: &str) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..name.len()].copy_from_slice(name.as_bytes());
+    bytes
+}
+
+/// The inside, where 10.0.0.0/24 is.
+pub static INSIDE: Link = Link(2, "in0");
+/// The outside, with everything else.
+pub static OUTSIDE: Link = Link(3, "out0");
+
+/// A router with 10.0.0.1 on the inside and 192.0.2.1 on the outside, and
+/// the same with IPv6.
+pub struct Machine {
+    pub now: Cell<Duration>,
+    random: Cell<u32>,
+    pub lines: RefCell<Vec<String>>,
+}
+
+pub const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+pub const ROUTER6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1);
+
+impl Machine {
+    pub fn new() -> Machine {
+        Machine {
+            now: Cell::new(Duration::from_secs(100)),
+            random: Cell::new(1),
+            lines: RefCell::default(),
+        }
+    }
+
+    pub fn wait(&self, time: Duration) {
+        self.now.set(self.now.get() + time);
+    }
+}
+
+fn is_inside(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => address.octets()[..3] == [10, 0, 0],
+        IpAddr::V6(address) => address.segments()[0] == 0xfd00,
+    }
+}
+
+impl Host for Machine {
+    fn now(&self) -> Instant {
+        Instant(self.now.get().as_nanos() as u64)
+    }
+
+    fn clock(&self) -> u64 {
+        1_700_000_000_000_000_000 + self.now.get().as_nanos() as u64
+    }
+
+    fn random(&self) -> u32 {
+        let next = self
+            .random
+            .get()
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        self.random.set(next);
+        next
+    }
+
+    fn cpu(&self) -> u32 {
+        0
+    }
+
+    fn route(&self, query: &Query) -> Option<Route> {
+        let device = if is_inside(query.dst) {
+            &INSIDE
+        } else {
+            &OUTSIDE
+        };
+        if query.oif != 0 && query.oif != device.0 {
+            return None;
+        }
+        Some(Route {
+            kind: self.address_kind(query.dst, None),
+            oif: device.0,
+            mtu: 1500,
+        })
+    }
+
+    fn address_kind(&self, address: IpAddr, _: Option<u32>) -> u8 {
+        const UNICAST: u8 = 1;
+        const LOCAL: u8 = 2;
+        let own = [
+            IpAddr::from([10, 0, 0, 1]),
+            ROUTER.into(),
+            ROUTER6.into(),
+            IpAddr::from([127, 0, 0, 1]),
+        ];
+        if own.contains(&address) {
+            LOCAL
+        } else {
+            UNICAST
+        }
+    }
+
+    fn source(&self, _: u32, dst: IpAddr) -> Option<IpAddr> {
+        Some(if dst.is_ipv4() {
+            ROUTER.into()
+        } else {
+            ROUTER6.into()
+        })
+    }
+
+    fn device_name(&self, device: u32) -> [u8; 16] {
+        match device {
+            1 => padded("lo"),
+            2 => INSIDE.name(),
+            3 => OUTSIDE.name(),
+            _ => [0; 16],
+        }
+    }
+
+    fn socket(&self, _: &Datagram, _: u32) -> Option<Socket> {
+        None
+    }
+
+    fn log(&self, _: u8, line: &[u8]) {
+        self.lines
+            .borrow_mut()
+            .push(String::from_utf8_lossy(line).into_owned());
+    }
+}
+
+/// A network namespace of the machine.
+pub struct World {
+    pub machine: Machine,
+    pub space: Space,
+    pub ruleset: Ruleset,
+    pub limits: Limits,
+}
+
+impl World {
+    pub fn new() -> World {
+        let machine = Machine::new();
+        let space = Space::default();
+        space.open(&machine);
+        World {
+            machine,
+            space,
+            ruleset: Ruleset::new(),
+            limits: LIMITS,
+        }
+    }
+
+    /// Runs a batch, and returns what it says of each message.
+    pub fn run(&mut self, batch: &[u8]) -> Vec<Ack> {
+        let outcome = ruleset::run_batch(
+            &self.ruleset,
+            batch,
+            &ASKER,
+            &self.machine,
+            self.limits,
+            true,
+        );
+        if let Some(ruleset) = outcome.ruleset {
+            self.ruleset = ruleset;
+        }
+        outcome.acks
+    }
+
+    /// Runs a batch that has to work.
+    pub fn load(&mut self, batch: &[u8]) {
+        let refused: Vec<Ack> = self
+            .run(batch)
+            .into_iter()
+            .filter(|ack| ack.error.is_some())
+            .collect();
+        assert_eq!(refused, [], "a message was refused");
+    }
+
+    /// The messages that answer the first one in `request`.
+    pub fn ask(&self, request: &[u8]) -> Result<Vec<u8>, Errno> {
+        let message = messages(request).next().expect("a request");
+        match ruleset::request(&self.ruleset, &ASKER, &message) {
+            Ok(Answer::Done) => Ok(Vec::new()),
+            Ok(Answer::Reply(reply)) => Ok(reply),
+            Ok(Answer::Dump(header, items)) => {
+                let mut writer = Writer::new(usize::MAX);
+                let header = Header {
+                    flags: header.flags | flags::MULTI,
+                    ..header
+                };
+                for item in items {
+                    assert!(item(&mut writer, header), "it has room");
+                }
+                Ok(writer.into_bytes())
+            }
+            Err(refused) => Err(refused.errno),
+        }
+    }
+
+    /// Takes a packet through one hook.
+    pub fn hook(
+        &self,
+        hook: Hook,
+        datagram: &mut Datagram,
+        meta: &mut Meta,
+        iif: Option<&Link>,
+        oif: Option<&Link>,
+    ) -> Outcome {
+        let ethertype = match datagram.src.is_ipv4() {
+            true => 0x800,
+            false => 0x86dd,
+        };
+        let mut context = Context {
+            hook,
+            ethertype,
+            datagram,
+            ethernet: None,
+            iif: iif.map(|link| link as &dyn Device),
+            oif: oif.map(|link| link as &dyn Device),
+            meta,
+            owner: None,
+            host: &self.machine,
+            space: &self.space,
+            reject: None,
+        };
+        self.ruleset.hooks.run(&mut context)
+    }
+
+    /// Takes a packet from one interface to another.
+    pub fn forward(&self, datagram: &mut Datagram, from: &Link, to: &Link) -> Outcome {
+        let mut meta = Meta::default();
+        for (hook, iif, oif) in [
+            (Hook::Prerouting, Some(from), None),
+            (Hook::Forward, Some(from), Some(to)),
+            (Hook::Postrouting, None, Some(to)),
+        ] {
+            match self.hook(hook, datagram, &mut meta, iif, oif) {
+                Outcome::Accept | Outcome::Reroute => {}
+                outcome => return outcome,
+            }
+        }
+        Outcome::Accept
+    }
+}
+
+/// Reads a packet as the kernel does.
+pub fn datagram(bytes: Vec<u8>) -> Datagram {
+    ip::parse(Packet::from_wire(Bytes::from_vec(bytes))).expect("a packet")
+}
+
+const SUBSYSTEM: u16 = 10 << 8;
+
+pub mod hook {
+    pub const PREROUTING: u32 = 0;
+    pub const INPUT: u32 = 1;
+    pub const FORWARD: u32 = 2;
+    pub const OUTPUT: u32 = 3;
+    pub const POSTROUTING: u32 = 4;
+}
+
+pub const DROP: i32 = 0;
+pub const ACCEPT: i32 = 1;
+pub const CONTINUE: i32 = -1;
+pub const JUMP: i32 = -3;
+pub const GOTO: i32 = -4;
+pub const RETURN: i32 = -5;
+
+/// The bytes of attributes.
+pub fn attributes(fill: impl FnOnce(&mut AttributeWriter)) -> Vec<u8> {
+    let mut writer = Writer::new(usize::MAX);
+    let header = Header::default();
+    writer.message(header, &Generic::default(), fill);
+    writer.into_bytes()[20..].to_vec()
+}
+
+/// A batch of messages.
+pub struct Batch {
+    family: u8,
+    writer: Writer,
+    seq: u32,
+}
+
+impl Batch {
+    pub fn new(family: u8) -> Batch {
+        let mut batch = Batch {
+            family,
+            writer: Writer::new(usize::MAX),
+            seq: 0,
+        };
+        batch.edge(16);
+        batch
+    }
+
+    fn header(&mut self, kind: u16, flags: u16) -> Header {
+        self.seq += 1;
+        Header {
+            kind,
+            flags: flags | flags::REQUEST,
+            seq: self.seq,
+            port: 0,
+        }
+    }
+
+    fn edge(&mut self, kind: u16) {
+        let header = self.header(kind, 0);
+        let body = Generic {
+            resource: 10,
+            ..Generic::default()
+        };
+        self.writer.message(header, &body, |_| {});
+    }
+
+    /// A message of `nf_tables`.
+    pub fn message(
+        &mut self,
+        kind: u16,
+        flags: u16,
+        fill: impl FnOnce(&mut AttributeWriter),
+    ) -> &mut Batch {
+        let header = self.header(SUBSYSTEM | kind, flags);
+        let body = Generic {
+            family: self.family,
+            ..Generic::default()
+        };
+        self.writer.message(header, &body, fill);
+        self
+    }
+
+    pub fn table(&mut self) -> &mut Batch {
+        self.message(0, flags::CREATE, |out| out.string(1, b"t"))
+    }
+
+    pub fn chain(&mut self, name: &str) -> &mut Batch {
+        self.message(3, flags::CREATE, |out| {
+            out.string(1, b"t");
+            out.string(3, name.as_bytes());
+        })
+    }
+
+    /// A chain in a hook, with a policy.
+    pub fn base(
+        &mut self,
+        name: &str,
+        kind: &str,
+        (hook, priority): (u32, i32),
+        policy: i32,
+    ) -> &mut Batch {
+        self.message(3, flags::CREATE, |out| {
+            out.string(1, b"t");
+            out.string(3, name.as_bytes());
+            out.nested(4, |out| {
+                out.be32(1, hook);
+                out.be32(2, priority as u32);
+            });
+            out.be32(5, policy as u32);
+            out.string(7, kind.as_bytes());
+        })
+    }
+
+    pub fn rule(&mut self, chain: &str, expressions: &[Vec<u8>]) -> &mut Batch {
+        self.message(6, flags::CREATE | flags::APPEND, |out| {
+            out.string(1, b"t");
+            out.string(2, chain.as_bytes());
+            out.nested(4, |out| {
+                for expression in expressions {
+                    out.bytes(1, expression);
+                }
+            });
+        })
+    }
+
+    pub fn end(&mut self) -> Vec<u8> {
+        self.edge(17);
+        std::mem::replace(&mut self.writer, Writer::new(usize::MAX)).into_bytes()
+    }
+}
+
+pub fn expression(name: &str, fill: impl FnOnce(&mut AttributeWriter)) -> Vec<u8> {
+    attributes(|out| {
+        out.string(1, name.as_bytes());
+        out.nested(2, fill);
+    })
+}
+
+/// Loads bytes of the packet to register 1: of the link layer, the network
+/// header or the transport header.
+pub fn payload(base: u32, offset: u32, length: u32) -> Vec<u8> {
+    expression("payload", |out| {
+        out.be32(1, 1);
+        out.be32(2, base);
+        out.be32(3, offset);
+        out.be32(4, length);
+    })
+}
+
+pub fn meta(key: u32) -> Vec<u8> {
+    expression("meta", |out| {
+        out.be32(1, 1);
+        out.be32(2, key);
+    })
+}
+
+pub fn equals(value: &[u8]) -> Vec<u8> {
+    expression("cmp", |out| {
+        out.be32(1, 1);
+        out.be32(2, 0);
+        out.nested(3, |out| out.bytes(1, value));
+    })
+}
+
+pub fn load(register: u32, value: &[u8]) -> Vec<u8> {
+    expression("immediate", |out| {
+        out.be32(1, register);
+        out.nested(2, |out| out.bytes(1, value));
+    })
+}
+
+pub fn verdict(code: i32, chain: Option<&str>) -> Vec<u8> {
+    expression("immediate", |out| {
+        out.be32(1, 0);
+        out.nested(2, |out| {
+            out.nested(2, |out| {
+                out.be32(1, code as u32);
+                if let Some(chain) = chain {
+                    out.string(2, chain.as_bytes());
+                }
+            });
+        });
+    })
+}
+
+/// A match or target of iptables.
+pub fn extension(expression: &str, name: &str, revision: u32, info: &[u8]) -> Vec<u8> {
+    self::expression(expression, |out| {
+        out.string(1, name.as_bytes());
+        out.be32(2, revision);
+        out.bytes(3, info);
+    })
+}
+
+/// Is for a port, for a rule with nothing before.
+pub fn to_port(port: u16) -> Vec<Vec<u8>> {
+    vec![payload(2, 2, 2), equals(&port.to_be_bytes())]
+}
+
+/// One's complement sum of 16-bit words, folded.
+fn sum(bytes: &[u8]) -> u16 {
+    let mut sum: u32 = bytes
+        .chunks(2)
+        .map(|pair| u32::from(pair[0]) << 8 | u32::from(*pair.get(1).unwrap_or(&0)))
+        .sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
+/// An IP packet with a header of `protocol` and more in `upper`, whose
+/// checksum belongs at `checksum`.
+pub fn packet(src: IpAddr, dst: IpAddr, protocol: u8, upper: &[u8], checksum: usize) -> Vec<u8> {
+    let mut upper = upper.to_vec();
+    let mut pseudo = Vec::new();
+    let mut bytes = Vec::new();
+    match (src, dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            bytes.extend([0x45, 0]);
+            bytes.extend((20 + upper.len() as u16).to_be_bytes());
+            bytes.extend([0, 1, 0x40, 0, 64, protocol, 0, 0]);
+            bytes.extend(src.octets());
+            bytes.extend(dst.octets());
+            let header = !sum(&bytes);
+            bytes[10..12].copy_from_slice(&header.to_be_bytes());
+            if protocol != 1 {
+                pseudo.extend(&bytes[12..20]);
+            }
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            bytes.extend([0x60, 0, 0, 0]);
+            bytes.extend((upper.len() as u16).to_be_bytes());
+            bytes.extend([protocol, 64]);
+            bytes.extend(src.octets());
+            bytes.extend(dst.octets());
+            pseudo.extend(&bytes[8..40]);
+        }
+        _ => panic!("one family"),
+    }
+    if !pseudo.is_empty() {
+        pseudo.extend([0, protocol]);
+        pseudo.extend((upper.len() as u16).to_be_bytes());
+    }
+    pseudo.extend(&upper);
+    let value = !sum(&pseudo);
+    upper[checksum..checksum + 2].copy_from_slice(&value.to_be_bytes());
+    bytes.extend(upper);
+    bytes
+}
+
+pub fn udp(src: (IpAddr, u16), dst: (IpAddr, u16), data: &[u8]) -> Vec<u8> {
+    let mut upper = Vec::new();
+    upper.extend(src.1.to_be_bytes());
+    upper.extend(dst.1.to_be_bytes());
+    upper.extend((8 + data.len() as u16).to_be_bytes());
+    upper.extend([0, 0]);
+    upper.extend(data);
+    packet(src.0, dst.0, 17, &upper, 6)
+}
+
+pub const SYN: u8 = 2;
+pub const RST: u8 = 4;
+pub const ACK: u8 = 16;
+
+pub fn tcp(src: (IpAddr, u16), dst: (IpAddr, u16), flags: u8, seq: u32, ack: u32) -> Vec<u8> {
+    let mut upper = Vec::new();
+    upper.extend(src.1.to_be_bytes());
+    upper.extend(dst.1.to_be_bytes());
+    upper.extend(seq.to_be_bytes());
+    upper.extend(ack.to_be_bytes());
+    upper.extend([0x50, flags, 0x40, 0, 0, 0, 0, 0]);
+    packet(src.0, dst.0, 6, &upper, 16)
+}
+
+/// The bytes of a packet, whose checksums have to be good.
+pub fn checked(datagram: &Datagram) -> Vec<u8> {
+    let bytes = datagram.packet.to_wire();
+    let mut again = self::datagram(bytes.clone());
+    assert!(again.verify(), "a bad checksum: {bytes:02x?}");
+    bytes
+}
+
+/// The ends of a packet with ports.
+pub fn ends(datagram: &Datagram) -> ((IpAddr, u16), (IpAddr, u16)) {
+    checked(datagram);
+    let upper = datagram.upper_front();
+    let port = |at: usize| u16::from_be_bytes([upper[at], upper[at + 1]]);
+    ((datagram.src, port(0)), (datagram.dst, port(2)))
+}
+
+/// A router that masquerades what leaves by the outside.
+pub fn masquerading(family: u8) -> World {
+    const OIFNAME: u32 = 7;
+    let mut world = World::new();
+    world.load(
+        &Batch::new(family)
+            .table()
+            .base("post", "nat", (hook::POSTROUTING, 100), ACCEPT)
+            .rule(
+                "post",
+                &[
+                    meta(OIFNAME),
+                    equals(&padded("out0")),
+                    expression("masq", |_| {}),
+                ],
+            )
+            .end(),
+    );
+    world
+}

@@ -1,0 +1,321 @@
+//! The tables of a network namespace with their chains, rules, sets and
+//! objects, and the messages of `nf_tables` that change and list them.
+//!
+//! A [`Ruleset`] never changes once packets see it. A [`Batch`] works on a
+//! copy, which shares with the old one every table, chain and set that the
+//! batch leaves alone, and the copy takes the place of the old one when
+//! nothing in the batch failed. Things name each other by their places in
+//! the table, so that a copy of one of them needs no change in the others.
+
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use core::sync::atomic::AtomicUsize;
+
+use abi::Errno;
+
+use crate::{
+    context::Hook,
+    data::Chains,
+    expr::{Counter, Expression, Kind, Op, Use},
+    hooks::Hooks,
+    set::Set,
+    wire::Result,
+};
+
+mod batch;
+mod element;
+mod get;
+mod write;
+
+pub use batch::{is_batch, run as run_batch, Ack, Batch, Outcome};
+pub use get::request;
+
+/// `NFNL_SUBSYS_NFTABLES`
+pub const SUBSYSTEM: u8 = 10;
+/// `NFNLGRP_NFTABLES`
+pub const GROUP: u32 = 7;
+/// The longest name with the zero that ends it, `NFT_NAME_MAXLEN`.
+pub const NAME: usize = 256;
+/// The most that a program may have kept with something,
+/// `NFT_USERDATA_MAXLEN`.
+const USERDATA: usize = 256;
+
+pub type Name = Arc<[u8]>;
+/// Bytes that a program keeps with something, and the kernel only hands
+/// back.
+pub type Blob = Arc<[u8]>;
+
+/// `NFT_TABLE_F_*`
+pub mod table_flag {
+    /// Its chains see no packets.
+    pub const DORMANT: u32 = 1;
+    /// It goes with the socket that made it.
+    pub const OWNER: u32 = 2;
+    /// It stays when that closes.
+    pub const PERSIST: u32 = 4;
+    pub const ALL: u32 = 7;
+}
+
+/// Things by their places, which stay the same while they are there.
+#[derive(Clone)]
+pub struct Places<T>(Vec<Option<Arc<T>>>);
+
+impl<T> Default for Places<T> {
+    fn default() -> Places<T> {
+        Places(Vec::new())
+    }
+}
+
+impl<T> Places<T> {
+    #[inline]
+    pub fn get(&self, place: u32) -> Option<&Arc<T>> {
+        self.0.get(place as usize)?.as_ref()
+    }
+
+    fn add(&mut self, value: Arc<T>) -> u32 {
+        let free = self.0.iter().position(Option::is_none);
+        let place = free.unwrap_or_else(|| {
+            self.0.push(None);
+            self.0.len() - 1
+        });
+        self.0[place] = Some(value);
+        place as u32
+    }
+
+    fn remove(&mut self, place: u32) -> Option<Arc<T>> {
+        self.0.get_mut(place as usize)?.take()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &Arc<T>)> {
+        let all = self.0.iter().enumerate();
+        all.filter_map(|(place, value)| Some((place as u32, value.as_ref()?)))
+    }
+}
+
+impl<T: Clone> Places<T> {
+    /// The thing to change, a copy of it if others have it as well.
+    fn get_mut(&mut self, place: u32) -> Option<&mut T> {
+        Some(Arc::make_mut(self.0.get_mut(place as usize)?.as_mut()?))
+    }
+}
+
+pub struct Rule {
+    pub handle: u64,
+    pub expressions: Vec<Arc<dyn Expression>>,
+    pub userdata: Blob,
+    uses: Vec<Use>,
+    /// What it counts for against the most of the namespace.
+    cost: usize,
+}
+
+/// What makes a chain one that packets come to.
+#[derive(Clone)]
+pub struct Base {
+    pub kind: Kind,
+    pub hook: Hook,
+    pub priority: i32,
+    /// Greater than of every base chain that was there before.
+    pub serial: u64,
+    /// Packets that pass it go on, instead of being dropped.
+    pub accepts: bool,
+    pub counter: Option<Arc<Counter>>,
+}
+
+#[derive(Clone)]
+pub struct Chain {
+    pub name: Name,
+    pub handle: u64,
+    pub base: Option<Base>,
+    pub rules: Arc<Vec<Arc<Rule>>>,
+    pub userdata: Blob,
+    /// It is part of the rule that jumps to it.
+    bound: bool,
+    /// The jumps to it.
+    jumps: u32,
+    /// The rules as packets run through them.
+    pub code: Arc<[Op]>,
+    stale: bool,
+}
+
+impl Chain {
+    /// What `NFTA_CHAIN_USE` says.
+    fn uses(&self) -> u32 {
+        self.rules.len() as u32 + self.jumps
+    }
+}
+
+/// A counter, limit or quota with a name.
+#[derive(Clone)]
+pub struct Object {
+    pub name: Name,
+    /// `NFT_OBJECT_*`
+    pub kind: u32,
+    pub handle: u64,
+    pub state: Arc<dyn Expression>,
+    pub userdata: Blob,
+    pub uses: u32,
+}
+
+#[derive(Clone)]
+pub struct Table {
+    /// `NFPROTO_*`
+    pub family: u8,
+    pub name: Name,
+    pub handle: u64,
+    pub flags: u32,
+    pub userdata: Blob,
+    /// The port of the socket that it belongs to.
+    owner: Option<u32>,
+    /// The last handle of something in it.
+    last: u64,
+    chains: Places<Chain>,
+    chain_names: BTreeMap<Name, u32>,
+    sets: Places<Set>,
+    set_names: BTreeMap<Name, u32>,
+    objects: Places<Object>,
+    object_names: BTreeMap<(u32, Name), u32>,
+}
+
+/// Things in the order they were made in.
+fn by_handle<'a, T: 'a>(
+    things: impl Iterator<Item = (u32, &'a Arc<T>)>,
+    handle: impl Fn(&T) -> u64,
+) -> Vec<(u32, Arc<T>)> {
+    let mut all: Vec<(u32, Arc<T>)> = things
+        .map(|(place, thing)| (place, thing.clone()))
+        .collect();
+    all.sort_by_key(|(_, thing)| handle(thing));
+    all
+}
+
+impl Table {
+    #[inline]
+    pub fn chain(&self, place: u32) -> Option<&Arc<Chain>> {
+        self.chains.get(place)
+    }
+
+    #[inline]
+    pub fn set(&self, place: u32) -> Option<&Arc<Set>> {
+        self.sets.get(place)
+    }
+
+    pub fn object(&self, place: u32) -> Option<&Arc<Object>> {
+        self.objects.get(place)
+    }
+
+    pub fn find_object(&self, kind: u32, name: &[u8]) -> Option<u32> {
+        self.object_names.get(&(kind, name.into())).copied()
+    }
+
+    pub fn chains(&self) -> Vec<(u32, Arc<Chain>)> {
+        by_handle(self.chains.iter(), |chain| chain.handle)
+    }
+
+    pub fn sets(&self) -> Vec<(u32, Arc<Set>)> {
+        by_handle(self.sets.iter(), |set| set.handle)
+    }
+
+    pub fn objects(&self) -> Vec<(u32, Arc<Object>)> {
+        by_handle(self.objects.iter(), |object| object.handle)
+    }
+
+    /// What `NFTA_TABLE_USE` says.
+    fn uses(&self) -> u32 {
+        let sets = self.sets.iter().map(|(_, set)| set);
+        let named = sets.filter(|set| !set.is(crate::set::flag::ANONYMOUS));
+        let all = self.chain_names.len() + named.count() + self.object_names.len();
+        all as u32
+    }
+
+    fn next_handle(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    pub fn is_dormant(&self) -> bool {
+        self.flags & table_flag::DORMANT != 0
+    }
+}
+
+impl Chains for Table {
+    fn find_chain(&self, name: Option<&[u8]>, _: Option<u32>) -> Result<u32> {
+        let place = name.and_then(|name| self.chain_names.get(name));
+        Ok(*place.ok_or(Errno::ENOENT)?)
+    }
+
+    fn chain_name(&self, place: u32) -> Option<&[u8]> {
+        Some(&self.chain(place)?.name)
+    }
+}
+
+/// Everything there is in a network namespace at one time.
+#[derive(Clone, Default)]
+pub struct Ruleset {
+    tables: Places<Table>,
+    names: BTreeMap<(u8, Name), u32>,
+    /// The handle of the last table.
+    last: u64,
+    /// The serial of the last base chain.
+    hooked: u64,
+    /// One more after every batch.
+    pub generation: u32,
+    /// What all of it counts for against [`Limits::memory`].
+    cost: usize,
+    /// The same of the elements that come and go without a batch.
+    live: Arc<AtomicUsize>,
+    pub hooks: Arc<Hooks>,
+}
+
+/// What a namespace may have.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Bytes, about.
+    pub memory: usize,
+}
+
+impl Ruleset {
+    /// The ruleset of a new network namespace.
+    pub fn new() -> Ruleset {
+        Ruleset {
+            generation: 1,
+            ..Ruleset::default()
+        }
+    }
+
+    pub fn table(&self, place: u32) -> Option<&Arc<Table>> {
+        self.tables.get(place)
+    }
+
+    /// The tables in the order they were made in, of one family or of all
+    /// for zero.
+    pub fn tables(&self, family: u8) -> Vec<(u32, Arc<Table>)> {
+        let all = self.tables.iter();
+        let of = all.filter(|(_, table)| family == 0 || table.family == family);
+        by_handle(of, |table| table.handle)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    fn find_table(&self, family: u8, name: &[u8]) -> Option<u32> {
+        self.names.get(&(family, name.into())).copied()
+    }
+
+    /// Takes out of the sets that rules add to what has timed out.
+    pub fn sweep(&self, now: net::Instant) {
+        for (_, table) in self.tables.iter() {
+            for (_, set) in table.sets.iter() {
+                if let crate::set::Elements::Live(live) = &set.elements {
+                    live.sweep(now);
+                }
+            }
+        }
+    }
+
+    /// Whether a table belongs to the socket with `port`.
+    pub fn has_owner(&self, port: u32) -> bool {
+        self.tables
+            .iter()
+            .any(|(_, table)| table.owner == Some(port))
+    }
+}
