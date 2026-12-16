@@ -23,10 +23,8 @@ is "the new path" "$(cat $added)" text
 is "its mode" "$(stat -c %a $added)" 444
 nix-store --verify-path $added
 is "where it is" "$(ls $dir/layers/store/upper | grep -v '\.lock$' | grep -c -- -file)" 1
-built=$(nix-build --no-out-link -E "derivation {
-    name = \"built\"; system = builtins.currentSystem; builder = \"$BASH_PATH/bin/bash\";
-    args = [ \"-c\" \"$COREUTILS_PATH/bin/cp -r $BASH_PATH/bin \\\$out\" ]; }" 2> $dir/log) || {
-    cat $dir/log; exit 1; }
+built=$(nix-build --no-out-link -E "(import /libexec/store/run.nix) \"built\"
+    \"cp -r $BASH_PATH/bin \$out\"" 2> $dir/log) || { cat $dir/log; exit 1; }
 is "a program that was built" "$($built/bash -c 'echo runs')" runs
 nix-store --delete $added > /dev/null 2>&1
 is "what was deleted" "$(ls $added 2> /dev/null | wc -l)" 0
