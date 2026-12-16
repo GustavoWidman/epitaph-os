@@ -116,6 +116,7 @@ pub fn execve(
     if let Some(old) = old {
         process.leave_memory(&old);
     }
+    process.did_exec.store(true, Ordering::Relaxed);
     files.close_on_exec();
     // Not before what the old program kept to itself is gone.
     if readable {

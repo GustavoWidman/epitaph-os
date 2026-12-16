@@ -216,8 +216,6 @@ request_key04
 sched_getattr01 sched_setattr01
 # UDP MSG_MORE sends immediately.
 send02
-# Moving a child after exec returns EPERM.
-setpgid03
 # Setting immutable returns ENOTTY before setxattr.
 setxattr03
 # TCP SIOCATMARK returns ENOTTY.

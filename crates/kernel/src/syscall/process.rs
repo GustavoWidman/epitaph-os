@@ -635,22 +635,36 @@ pub(super) fn process_or_self(pid: Pid) -> Result<Arc<Process>> {
 /// session.
 pub fn setpgid(pid: Pid, pgid: Pid) -> Result {
     let caller = current().process().clone();
-    let target = process_or_self(pid)?;
-    if !Arc::ptr_eq(&target, &caller) && !caller.is_parent_of(&target) {
-        return Err(Errno::ESRCH);
-    }
-    if pgid < 0 {
+    if pgid < 0 || (pgid == 0 && pid < 0) {
         return Err(Errno::EINVAL);
+    }
+    let target = process_or_self(pid).map_err(|err| {
+        if pid > 0 && find_thread(None, pid).is_ok() {
+            Errno::EINVAL
+        } else {
+            err
+        }
+    })?;
+    let group = target.group();
+    let session = caller.group().sid;
+    if !Arc::ptr_eq(&target, &caller) {
+        if !caller.is_parent_of(&target) {
+            return Err(Errno::ESRCH);
+        }
+        if group.sid != session {
+            return Err(Errno::EPERM);
+        }
+        if target.did_exec.load(Ordering::Relaxed) {
+            return Err(Errno::EACCES);
+        }
+    }
+    if group.sid == target.pid() {
+        return Err(Errno::EPERM);
     }
     let pgid = match pgid {
         0 => target.pid(),
         pgid => process::named(pgid).ok_or(Errno::EPERM)?,
     };
-    let group = target.group();
-    let session = caller.group().sid;
-    if group.sid != session || group.sid == target.pid() {
-        return Err(Errno::EPERM);
-    }
     if pgid != target.pid() && !process::group_exists(pgid, Some(session)) {
         return Err(Errno::EPERM);
     }

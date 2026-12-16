@@ -374,7 +374,48 @@ fn hangups() {
     });
 }
 
+fn after_exec() {
+    let set = |pid, group| call(Sys::setpgid, [pid as u64, group as u64]);
+    expect(
+        set(1 << 22, -1),
+        Err(EINVAL),
+        "a negative group before lookup",
+    );
+    expect(set(-1, 0), Err(EINVAL), "the implied group is negative");
+    expect(set(-1, 1), Err(ESRCH), "a negative pid");
+    std::thread::spawn(move || {
+        let tid = must(call(Sys::gettid, []), "gettid");
+        expect(set(tid as i32, 0), Err(EINVAL), "a nonleader");
+    })
+    .join()
+    .unwrap();
+    for session in [false, true] {
+        let child = sys::spawn(|| {
+            if session {
+                must(call(Sys::setsid, []), "setsid");
+            }
+            let path = c"/bin/true".as_ptr() as u64;
+            let args = [path, 0];
+            let _ = call(Sys::execve, [path, args.as_ptr() as u64, 0]);
+            1
+        });
+        let fd = must(cases::supervise::pidfd_open(child, 0), "pidfd_open");
+        use cases::supervise::{poll, PATIENCE, POLLIN};
+        assert_ne!(poll(fd, POLLIN, PATIENCE), 0);
+        for group in [0, 1 << 22] {
+            expect(
+                set(child, group),
+                Err(if session { EPERM } else { EACCES }),
+                "a child after exec",
+            );
+        }
+        close(fd);
+        expect(sys::exit_code(sys::wait(child)), Some(0), "true");
+    }
+}
+
 fn main() {
+    after_exec();
     controlling();
     signals();
     background_groups();
