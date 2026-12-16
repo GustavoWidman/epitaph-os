@@ -26,6 +26,12 @@ is 'node_disk_writes_completed_total{device="vda"} > bool 0' 1 || failed=1
 is 'node_network_up{device=~"en.*|eth0"}' 1 || failed=1
 is 'node_systemd_unit_state{name="nginx.service", state="active"}' 1 || failed=1
 is 'count(count by (cpu) (node_cpu_seconds_total))' "$(nproc)" || failed=1
+is 'count(node_cpu_online == 1) > bool 0' 1 || failed=1
+is 'node_network_carrier_changes_total{device="lo"}' 0 || failed=1
+is 'node_forks_total > bool node_processes_pids' 1 || failed=1
+is 'node_filefd_allocated > bool 0' 1 || failed=1
+is 'node_filefd_maximum > bool node_filefd_allocated' 1 || failed=1
+is 'node_time_clocksource_current_info' 1 || failed=1
 
 for probe in module=http\&target=127.0.0.1:80 module=icmp\&target=127.0.0.1; do
     curl -sSf "http://127.0.0.1:9115/probe?$probe&debug=true" > /tmp/probe || failed=1
