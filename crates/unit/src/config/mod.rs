@@ -698,6 +698,7 @@ impl Unit {
     fn set_resources(&mut self, key: &str, value: &str, host: &Host) -> Result<Outcome, String> {
         let kind = self.name.kind();
         match kind {
+            Kind::Slice if SLICE_NOT_APPLIED.contains(&key) => Ok(Outcome::NotApplied),
             Kind::Service | Kind::Socket | Kind::Slice => {
                 self.resources.set(key, value, kind, host)
             }
@@ -805,7 +806,7 @@ fn own_section(kind: Kind) -> Option<&'static str> {
     })
 }
 
-const CONDITIONS: [&str; 31] = [
+const CONDITIONS: [&str; 32] = [
     "ACPower",
     "Architecture",
     "CPUFeature",
@@ -835,8 +836,17 @@ const CONDITIONS: [&str; 31] = [
     "PathIsDirectory",
     "PathIsMountPoint",
     "PathIsReadWrite",
+    "PathIsSocket",
     "PathIsSymbolicLink",
     "Security",
+];
+
+/// How many units of a slice may start and run at once, which the manager does
+/// not limit.
+const SLICE_NOT_APPLIED: &[&str] = &[
+    "ActivatingConcurrencyMax",
+    "ConcurrencyHardMax",
+    "ConcurrencySoftMax",
 ];
 
 fn condition(

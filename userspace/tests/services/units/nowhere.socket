@@ -1,0 +1,7 @@
+[Unit]
+Description=A socket of a network interface that is not there
+
+[Socket]
+ListenStream=7004
+BindToDevice=nowhere
+Service=local.service

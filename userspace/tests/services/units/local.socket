@@ -1,0 +1,7 @@
+[Unit]
+Description=A socket of one network interface, beside that of answer.socket
+ConditionPathIsSocket=/run/answer/socket
+
+[Socket]
+ListenStream=7003
+BindToDevice=lo

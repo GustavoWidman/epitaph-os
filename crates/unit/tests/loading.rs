@@ -508,7 +508,8 @@ fn socket_addresses() {
         "[Socket]\nListenStream=/run/a\nListenStream=@abstract\nListenStream=80\n\
          ListenStream=127.0.0.1:81\nListenStream=[::1]:82\nListenDatagram=/run/b\n\
          ListenSequentialPacket=/run/c\nListenFIFO=/run/d\nListenSpecial=/dev/kmsg\n\
-         SocketMode=0600\nSymlinks=/run/e\nFileDescriptorName=n\nService=b.service",
+         SocketMode=0600\nSymlinks=/run/e\nFileDescriptorName=n\nService=b.service\n\
+         BindToDevice=lo",
     )]);
     let unit = tree.load("a.socket");
     assert!(unit.notices.is_empty(), "{:?}", unit.notices);
@@ -518,6 +519,7 @@ fn socket_addresses() {
     assert_eq!(socket.listen.len(), 9);
     assert!(matches!(&socket.listen[0], Listen::Stream(Address::Unix(path)) if path == "/run/a"));
     assert_eq!(socket.mode, 0o600);
+    assert_eq!(socket.interface.as_deref(), Some("lo"));
     assert_eq!(socket.service.as_deref(), Some("b.service"));
 }
 

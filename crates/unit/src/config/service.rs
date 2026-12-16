@@ -328,7 +328,11 @@ impl Service {
             }
             "RuntimeMaxSec" => self.runtime_max = timeout(value)?,
             "RuntimeRandomizedExtraSec"
+            | "ExecReloadPost"
+            | "LUOSession"
             | "OpenFile"
+            | "RefreshOnReload"
+            | "RestartRandomizedDelaySec"
             | "USBFunctionDescriptors"
             | "USBFunctionStrings"
             | "ReloadLimitBurst"

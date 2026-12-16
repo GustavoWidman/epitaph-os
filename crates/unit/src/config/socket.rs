@@ -79,6 +79,8 @@ pub struct Socket {
     pub no_delay: bool,
     pub reuse_port: bool,
     pub free_bind: bool,
+    /// The network interface that an IP socket is for, if only one.
+    pub interface: Option<String>,
     pub v6_only: Option<bool>,
     pub writable: bool,
     pub remove_on_stop: bool,
@@ -113,6 +115,7 @@ impl Default for Socket {
             no_delay: false,
             reuse_port: false,
             free_bind: false,
+            interface: None,
             v6_only: None,
             writable: false,
             remove_on_stop: false,
@@ -184,6 +187,9 @@ impl Socket {
             "NoDelay" => self.no_delay = flag(value)?,
             "ReusePort" => self.reuse_port = flag(value)?,
             "FreeBind" => self.free_bind = flag(value)?,
+            "BindToDevice" => {
+                self.interface = Some(scope.expand(value)?).filter(|name| !name.is_empty());
+            }
             "BindIPv6Only" => {
                 self.v6_only = match value {
                     "both" => Some(false),
@@ -238,7 +244,10 @@ impl Socket {
             | "SocketProtocol"
             | "TCPCongestion"
             | "Timestamping"
-            | "Transparent" => {
+            | "Transparent"
+            | "XAttrAccept"
+            | "XAttrEntryPoint"
+            | "XAttrListen" => {
                 return Ok(match value {
                     "" | "off" | "no" | "0" => Outcome::Applied,
                     _ => Outcome::NotApplied,
