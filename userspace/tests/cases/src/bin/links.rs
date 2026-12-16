@@ -4,10 +4,13 @@
 //! goes up, down and away, talk to their like across it, and go with their
 //! namespace. What cannot be is refused with the error it has.
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use cases::identity::expect;
-use cases::net::{IFF_RUNNING, IFF_UP};
+use cases::namespaces::must;
+use cases::net::{AF_INET, IFF_RUNNING, IFF_UP};
 use cases::netlink::*;
 use cases::networks::*;
 
@@ -124,6 +127,24 @@ fn dummies() {
         false,
         "a neighbor",
     );
+
+    // A connection to an address of the machine ends where the address does.
+    machine.address("one", "10.6.0.1/24");
+    let listener = machine.on(|| TcpListener::bind("10.6.0.1:0"));
+    let listener = must(listener, "a listener");
+    let to = must(listener.local_addr(), "its address");
+    let mut near = must(machine.on(|| TcpStream::connect(to)), "a connection");
+    let (mut far, _) = must(listener.accept(), "the connection");
+    must(far.set_read_timeout(Some(QUIET)), "a timeout");
+    let mut byte = [0];
+    must(near.write_all(b"1"), "a byte");
+    must(far.read_exact(&mut byte), "a byte");
+    let mut gone = [AF_INET as u8, 24, 0, 0, 0, 0, 0, 0];
+    gone[4..].copy_from_slice(&machine.index("one").to_ne_bytes());
+    let local: (u16, &[u8]) = (IFA_LOCAL, &[10, 6, 0, 1]);
+    expect(machine.ask(RTM_DELADDR, 0, &gone, &[local]), 0, "its end");
+    let _ = near.write_all(b"2");
+    expect(far.read(&mut byte).is_ok(), false, "a byte after that");
 
     // Links of a group change and go together.
     let group = (IFLA_GROUP, &9u32.to_ne_bytes()[..]);
