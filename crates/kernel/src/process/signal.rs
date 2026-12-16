@@ -18,8 +18,8 @@ use landlock::Scope;
 use vfs::PollEvents;
 
 use super::{
-    coredump, current, exit, timers::Shot, trace, Life, Notice, Pid, Process, Thread, NSIG,
-    SS_DISABLE,
+    coredump, current, exit, timers::Shot, trace, Life, Notice, Pid, Process, Thread,
+    ThreadSignals, NSIG, SS_DISABLE,
 };
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
@@ -344,12 +344,6 @@ fn action(process: &Process, signal: Signal) -> Action {
     }
 }
 
-/// Whether `process` ignores `signal` outright: it is neither caught nor
-/// blocked, its action does nothing, and no tracer is there to see it.
-fn ignored(process: &Process, signal: Signal, blocked: u64, traced: bool) -> bool {
-    blocked & bit(signal) == 0 && !traced && matches!(action(process, signal), Action::Ignore)
-}
-
 /// Whether the caller may send `signal` to `target`: to itself, to a
 /// process of its user, with `CAP_KILL` to any. `SIGCONT` also reaches any
 /// process in the caller's session. A Landlock domain may keep any of them
@@ -375,9 +369,10 @@ fn may_signal_one(target: &Process, theirs: &Cred, signal: Signal) -> bool {
     caller.may_signal(theirs) || in_session && caller.reaches(theirs, Scope::LANDLOCK_SCOPE_SIGNAL)
 }
 
-/// Whether a signal sent to `process` does nothing unless it is blocked.
+/// Whether a signal sent to `process` does nothing unless it is blocked or
+/// a tracer sees it.
 pub fn ignores(process: &Process, signal: Signal) -> bool {
-    ignored(process, signal, 0, false)
+    matches!(action(process, signal), Action::Ignore)
 }
 
 /// Sends `message` to `process` as a whole: `kill`.
@@ -556,22 +551,20 @@ fn generate(
     }
 
     let thread = thread.cloned();
-    let blocked = |task: &Task| {
+    let is_in = |set: fn(&ThreadSignals) -> u64, task: &Task| {
         task.user()
             .expect("a process's tasks are user tasks")
-            .with_signals(|signals| signals.mask & bit(signal) != 0)
+            .with_signals(|signals| set(signals) & bit(signal) != 0)
     };
+    let blocked = |task: &Task| is_in(|signals| signals.mask, task);
+    let awaited = |task: &Task| is_in(|signals| signals.awaited, task);
     match thread {
         Some(task) => {
             let blocking = blocked(&task);
             let user = task.user().expect("a process's tasks are user tasks");
             let traced = user.trace().is_attached();
-            if ignored(
-                process,
-                signal,
-                if blocking { bit(signal) } else { 0 },
-                traced,
-            ) {
+            let keeps = blocking || awaited(&task);
+            if !keeps && !traced && ignores(process, signal) {
                 return Ok(Fate::Ignored);
             }
             user.with_signals(|signals| signals.pending.add(message))?;
@@ -590,12 +583,8 @@ fn generate(
             };
             let unblocked = || process.with_threads(|threads| threads.iter().find(ready).cloned());
             let target = unblocked();
-            if ignored(
-                process,
-                signal,
-                if target.is_none() { bit(signal) } else { 0 },
-                traced,
-            ) {
+            let keeps = target.as_ref().is_none_or(|task| awaited(task));
+            if !keeps && !traced && ignores(process, signal) {
                 return Ok(Fate::Ignored);
             }
             process.pending.lock().add(message)?;

@@ -28,16 +28,25 @@ pub struct Taken {
 
 const _: () = assert!(size_of::<Taken>() == 128);
 
+fn set_of(signals: &[i32]) -> u64 {
+    signals.iter().fold(0, |set, it| set | 1 << (it - 1))
+}
+
 /// Blocks `signals` in the calling thread.
 pub fn block(signals: &[i32]) {
-    let set = signals.iter().fold(0u64, |set, it| set | 1 << (it - 1));
+    let set = set_of(signals);
     let args = [SIG_BLOCK, &raw const set as u64, 0, 8];
     must(call(Sys::rt_sigprocmask, args), "rt_sigprocmask");
 }
 
 /// Takes `signal`, which is blocked, if it comes within `timeout`.
 pub fn take_within(signal: i32, timeout: Duration) -> Option<Taken> {
-    let set = 1u64 << (signal - 1);
+    take_any(&[signal], timeout)
+}
+
+/// Takes the first of `signals` that comes within `timeout`.
+pub fn take_any(signals: &[i32], timeout: Duration) -> Option<Taken> {
+    let set = set_of(signals);
     let mut taken = Taken::default();
     let timeout = [timeout.as_secs(), timeout.subsec_nanos().into()];
     let args = [
