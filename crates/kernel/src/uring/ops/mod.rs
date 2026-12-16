@@ -113,6 +113,8 @@ pub(super) struct Context<'a> {
     pub name: &'a Name,
     pub file: Option<&'a FileRef>,
     pub stage: Stage,
+    /// The submission makes it itself, and not after a request before it.
+    pub is_prompt: bool,
     /// What it waited for came of a ring, so that it should not go on.
     pub is_echo: bool,
     /// Whether it posted results that nobody heard of.

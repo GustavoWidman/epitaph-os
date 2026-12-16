@@ -6,7 +6,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{sync::atomic::Ordering, time::Duration};
+use core::{
+    sync::atomic::{fence, Ordering},
+    time::Duration,
+};
 
 use abi::{uring::*, Errno};
 
@@ -62,7 +65,8 @@ pub(super) struct Timeout {
 /// How many results a timeout waits for.
 #[derive(Clone, Copy)]
 pub(super) enum Count {
-    /// From when on it is made.
+    /// From when on it is made, or from the start of the submission that makes
+    /// it.
     More(u32),
     /// Until there have been as many on the ring.
     Until(i64),
@@ -119,8 +123,18 @@ impl Timeout {
             let deadline = self.when.deadline();
             self.deadline = Some(deadline);
             if let Some(Count::More(count)) = self.count {
-                let until = context.ring.completions.counted() + i64::from(count);
-                self.count = Some(Count::Until(until));
+                let completions = &context.ring.completions;
+                let come = match context.is_prompt {
+                    true => completions.counted_before(),
+                    false => completions.counted(),
+                };
+                self.count = Some(Count::Until(come + i64::from(count)));
+            }
+            let is_over = time::now() >= deadline;
+            if is_over && self.when.flags & IORING_TIMEOUT_ABS != 0 {
+                // No result had a chance to come first.
+                self.count = None;
+                return self.run(context);
             }
             return Flow::Timer(deadline, self.until());
         };
@@ -227,6 +241,7 @@ impl Ring {
         self.counted.lock().insert(name, Arc::downgrade(request));
         self.look_for_listeners();
         // They may have come before it was there.
+        fence(Ordering::SeqCst);
         self.end_counted_timeouts();
     }
 

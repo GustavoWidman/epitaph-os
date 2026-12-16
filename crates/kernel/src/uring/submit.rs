@@ -339,6 +339,7 @@ impl Ring {
         // The program may add to the queue, or claim to, for as long as this
         // takes entries out of it.
         let wanted = wanted.min(self.to_submit());
+        self.completions.begin_batch();
         self.submissions.lock().busy += 1;
         let files = current().thread().files();
         let mut chain = Chain::default();
@@ -376,7 +377,7 @@ impl Ring {
         let mut entry = self.read(chain, sqe, &mut drains);
         let is_whole = entry.action.is_ok();
         if chain.links.is_empty() && !links && !drains && is_whole && !self.is_draining() {
-            match self.begin(files, &mut entry) {
+            match self.begin(files, &mut entry, true) {
                 Ok(outcome) => _ = self.finish(&entry.name, outcome),
                 Err((file, flow)) => self.keep(entry, file, (VecDeque::new(), None), flow),
             }
@@ -524,12 +525,13 @@ impl Ring {
             }
             return self.make_deferred();
         }
-        self.issue(entry, links);
+        self.issue(entry, links, true);
     }
 
     /// Makes a request, and those linked after it as each is over, until one
-    /// has to wait.
-    pub(super) fn issue(self: &Arc<Self>, entry: Entry, rest: VecDeque<Entry>) {
+    /// has to wait. `is_prompt` says that the submission does it, and did not
+    /// have the first wait for others.
+    fn issue(self: &Arc<Self>, entry: Entry, rest: VecDeque<Entry>, mut is_prompt: bool) {
         let files = current().thread().files();
         let mut next = Some((entry, rest));
         while let Some((mut entry, mut rest)) = next {
@@ -537,7 +539,7 @@ impl Ring {
                 Some(after) if after.name.op == Op::LINK_TIMEOUT => rest.pop_front(),
                 _ => None,
             };
-            let ended = match self.begin(&files, &mut entry) {
+            let ended = match self.begin(&files, &mut entry, is_prompt) {
                 Ok(outcome) => self.finish(&entry.name, outcome),
                 Err((file, flow)) => return self.keep(entry, file, (rest, guard), flow),
             };
@@ -545,6 +547,7 @@ impl Ring {
                 self.end_unmade(guard, ended.is_silent);
             }
             next = self.follow(ended, rest);
+            is_prompt = false;
         }
     }
 
@@ -554,6 +557,7 @@ impl Ring {
         self: &Arc<Self>,
         files: &FdTable,
         entry: &mut Entry,
+        is_prompt: bool,
     ) -> core::result::Result<Outcome, (Option<FileRef>, Flow)> {
         let Entry {
             name,
@@ -585,6 +589,7 @@ impl Ring {
             name,
             file: file.as_ref(),
             stage: Stage::First,
+            is_prompt,
             is_echo: false,
             has_posted: Cell::new(false),
         };
@@ -669,7 +674,7 @@ impl Ring {
                 entry, rest, owner, ..
             } = *deferred;
             match Arc::ptr_eq(&owner, &sched::current()) {
-                true => self.issue(entry, rest),
+                true => self.issue(entry, rest, false),
                 false => self.defer_to(&owner, entry, rest),
             }
             self.unfinished.fetch_sub(1, Ordering::AcqRel);
@@ -750,7 +755,7 @@ impl Work for Next {
         let links = self.links.lock().take();
         if let Some((entry, rest)) = links {
             match by {
-                By::Owner => self.ring.issue(entry, rest),
+                By::Owner => self.ring.issue(entry, rest, false),
                 By::Kernel => self.ring.fail(entry, rest),
             }
         }
