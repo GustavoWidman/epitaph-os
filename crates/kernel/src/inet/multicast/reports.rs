@@ -89,6 +89,8 @@ struct Pending {
     record: Record,
     sources: Vec<IpAddr>,
     answer: bool,
+    /// A source-specific answer can be merged with another such query.
+    partial: bool,
 }
 
 #[derive(Default)]
@@ -143,8 +145,45 @@ impl Reports {
         let version = router.version(at);
         let mut repeats = router.repeats();
         let leaving = new.include && new.sources.is_empty();
-        self.pending
-            .retain(|r| r.key != key || r.answer && !leaving);
+        // Retransmit a pending mode change with the latest source list.
+        // Otherwise keep outstanding deltas whose sources still agree
+        // with the new filter. A contrary change supersedes just that
+        // source, not the other records in the retransmit window.
+        let mut mode_change = old.include != new.include;
+        self.pending.retain_mut(|r| {
+            if r.key != key {
+                return true;
+            }
+            if r.answer {
+                if leaving {
+                    return false;
+                }
+                if r.partial {
+                    r.sources.retain(|s| new.accepts(*s));
+                    return !r.sources.is_empty();
+                }
+                r.record = if new.include {
+                    Record::Include
+                } else {
+                    Record::Exclude
+                };
+                r.sources.clone_from(&new.sources);
+                return true;
+            }
+            if version != Version::Sources {
+                return !leaving && (!old.include || !old.sources.is_empty());
+            }
+            if matches!(r.record, Record::ToInclude | Record::ToExclude) {
+                mode_change = true;
+                return false;
+            }
+            if mode_change {
+                return false;
+            }
+            r.sources
+                .retain(|s| new.accepts(*s) == (r.record == Record::Allow));
+            !r.sources.is_empty()
+        });
         if version != Version::Sources {
             if leaving {
                 if !self.last.remove(&key) || version == Version::Igmp1 {
@@ -163,9 +202,10 @@ impl Reports {
                 record,
                 sources,
                 answer: false,
+                partial: false,
             })
         };
-        if version != Version::Sources || old.include != new.include {
+        if version != Version::Sources || mode_change {
             queue(
                 if new.include {
                     Record::ToInclude
@@ -284,6 +324,11 @@ pub(crate) fn input(net: &Net, index: u32, datagram: &Datagram) {
             if query.sources.is_empty() {
                 old.record = record;
                 old.sources = sources;
+                old.partial = false;
+            } else if old.partial {
+                old.sources.extend(sources);
+                old.sources.sort_unstable();
+                old.sources.dedup();
             }
         } else {
             reports.pending.push(Pending {
@@ -293,6 +338,7 @@ pub(crate) fn input(net: &Net, index: u32, datagram: &Datagram) {
                 sources,
                 repeats: 1,
                 answer: true,
+                partial: !query.sources.is_empty(),
             });
         }
     }
