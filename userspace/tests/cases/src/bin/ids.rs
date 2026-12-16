@@ -1,3 +1,4 @@
+// standalone: Declares socketpair with different Rust types from other tests.
 //! Every transition of user and group ids the `set*id` calls allow and
 //! refuse, from a table; the supplementary groups; and that ids belong to
 //! one thread and pass to its children and to the sockets it makes.

@@ -1,3 +1,4 @@
+// standalone: Carries an Epitaph ELF note.
 //! Bidirectional TCP streams, with an independent choice of how to serve
 //! each end. Run as native_streams [seed] [--seconds N].
 

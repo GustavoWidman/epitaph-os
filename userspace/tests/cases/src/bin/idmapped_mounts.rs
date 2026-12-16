@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! ID-mapped mounts of a tmpfs.
 
 use cases::namespaces::{mount, must, umount};

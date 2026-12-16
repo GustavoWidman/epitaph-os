@@ -1,3 +1,4 @@
+// standalone: Executes itself through /proc/self/exe.
 //! Tracers, tracees and signals that get in each other's way: a tracee
 //! killed wherever it stands, threads that end while a tracer attaches to
 //! them, two tracers after one process, stops and `SIGCONT` while a tracer

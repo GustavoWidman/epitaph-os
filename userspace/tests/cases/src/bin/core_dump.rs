@@ -1,3 +1,4 @@
+// standalone: Reads its own ELF headers.
 //! Core dumps in files: their names, who gets one, what is in them, and
 //! what the status of the process says.
 

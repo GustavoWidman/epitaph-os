@@ -1,3 +1,4 @@
+// standalone: Carries an Epitaph ELF note.
 //! A program that does not say that it is made for Epitaph's own calls, or
 //! says so of other ones, is one for Linux: there are no such calls.
 

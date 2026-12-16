@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! Set-user-ID and set-group-ID programs: the ids they start with, what
 //! keeps them from it, and what others may no longer do to them.
 

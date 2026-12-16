@@ -1,3 +1,4 @@
+// standalone: Executes itself through /proc/self/exe.
 //! How a machine does whose CPUs all have work: a thread that starts and
 //! ends, more jobs than CPUs, a pool of workers that take small jobs off a
 //! queue, and a build, in which programs start, compute and end, with how

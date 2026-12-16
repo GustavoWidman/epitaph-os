@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! seccomp filters: what each action does to a call, how filters add up
 //! and spread to threads and children, and who may install one.
 

@@ -1,3 +1,4 @@
+// standalone: Defines global assembly and executes itself.
 //! Restartable sequences. The structure a thread registers names its CPU
 //! wherever it runs, and a section of code that the thread is interrupted in,
 //! by a signal, by another thread or by a move, starts over: counters of each

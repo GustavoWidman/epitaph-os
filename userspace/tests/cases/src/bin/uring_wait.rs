@@ -1,3 +1,4 @@
+// standalone: Executes itself through /proc/self/exe.
 //! Requests that wait for a futex, for a child, or for a worker's call.
 
 use std::process::{Command, Stdio};

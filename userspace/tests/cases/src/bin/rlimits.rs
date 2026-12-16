@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! Resource limits that hold a process back: descriptors, threads of a
 //! user, the size of a file and core dumps. And who may change whose.
 

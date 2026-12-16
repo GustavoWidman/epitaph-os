@@ -1,3 +1,4 @@
+// standalone: Reads its own ELF headers.
 //! `io_uring_register` and the requests that use what it keeps: files and
 //! buffers in slots with tags that tell when the last use is over, what a
 //! restricted ring may do, eventfds, rings by a number, and messages from one

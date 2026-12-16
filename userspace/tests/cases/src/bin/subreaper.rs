@@ -1,3 +1,4 @@
+// standalone: Executes itself through /proc/self/exe.
 //! `PR_SET_CHILD_SUBREAPER`: the children of a process that ends go to the
 //! nearest one above it that asked for them, whether they still run or have
 //! ended, and every process is reaped once.

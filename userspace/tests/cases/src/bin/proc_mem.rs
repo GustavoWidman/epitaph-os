@@ -1,3 +1,4 @@
+// standalone: Checks its executable mappings and executes itself.
 //! `/proc/<pid>/mem`: the memory of a process as a file, where offsets are
 //! addresses. A debugger writes its breakpoints through it, so it changes
 //! what the process itself may not.

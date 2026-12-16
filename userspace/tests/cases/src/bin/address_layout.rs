@@ -1,3 +1,4 @@
+// standalone: Reads its own ELF headers.
 //! Every `execve` gives a program other addresses, unless
 //! `kernel.randomize_va_space` is 0 or the caller's `personality` has
 //! `ADDR_NO_RANDOMIZE`. Only a position-independent program is

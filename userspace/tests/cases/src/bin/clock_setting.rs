@@ -1,3 +1,4 @@
+// standalone: Declares clock_gettime with different Rust types from other tests.
 //! Setting and steering the wall clock: who may, what the other clocks and
 //! the vDSO make of it, and what it does to everything that waits for a
 //! time.

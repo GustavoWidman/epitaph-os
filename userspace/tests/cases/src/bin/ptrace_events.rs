@@ -1,3 +1,4 @@
+// standalone: Executes itself through /proc/self/exe.
 //! The events a tracer asks to hear of: forks, clones, new programs and
 //! ends, with the children that it gets to trace as well, and what becomes
 //! of a tracee whose tracer lets go or dies.

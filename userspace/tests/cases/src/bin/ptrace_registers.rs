@@ -1,3 +1,4 @@
+// standalone: Declares mmap with different Rust types from other tests.
 //! The registers and the memory of a tracee as each request shows and
 //! changes them: the register sets of both architectures, the words of
 //! `struct user`, and memory that the tracee itself may not write or read.

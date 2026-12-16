@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! Access control lists on a tmpfs, the files that take none, and the options
 //! that are no word about them.
 
