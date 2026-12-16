@@ -45,6 +45,7 @@ ptrace.workspace = true
 random = { path = "../random" }
 scsi = { path = "../scsi" }
 tty = { path = "../tty" }
+uevent.workspace = true
 uring = { path = "../uring" }
 vfs = { path = "../vfs" }
 virtio = { path = "../virtio" }
