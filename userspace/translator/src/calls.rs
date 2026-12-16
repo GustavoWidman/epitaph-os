@@ -70,7 +70,10 @@ fn metadata(abi: Personality, call: Sysno, mut args: [u64; 6]) -> i64 {
     if rc != 0 {
         return rc;
     }
-    let Ok(nlink) = u32::try_from(u64::from(raw.st_nlink)) else {
+    #[cfg(target_arch = "aarch64")]
+    let nlink = raw.st_nlink;
+    #[cfg(target_arch = "x86_64")]
+    let Ok(nlink) = u32::try_from(raw.st_nlink) else {
         return -75;
     };
     let stat = Stat {
@@ -85,15 +88,15 @@ fn metadata(abi: Personality, call: Sysno, mut args: [u64; 6]) -> i64 {
         blksize: raw.st_blksize as u32,
         blocks: raw.st_blocks,
         atime: Timespec {
-            tv_sec: raw.st_atime as i64,
+            tv_sec: i64::from_ne_bytes(raw.st_atime.to_ne_bytes()),
             tv_nsec: raw.st_atime_nsec as i64,
         },
         mtime: Timespec {
-            tv_sec: raw.st_mtime as i64,
+            tv_sec: i64::from_ne_bytes(raw.st_mtime.to_ne_bytes()),
             tv_nsec: raw.st_mtime_nsec as i64,
         },
         ctime: Timespec {
-            tv_sec: raw.st_ctime as i64,
+            tv_sec: i64::from_ne_bytes(raw.st_ctime.to_ne_bytes()),
             tv_nsec: raw.st_ctime_nsec as i64,
         },
     };
