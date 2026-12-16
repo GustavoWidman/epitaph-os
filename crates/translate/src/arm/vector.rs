@@ -140,6 +140,45 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             let value = b.int_float(bits, reg(n), i.bits(), i.bit(16));
             scalar(b.step(crate::ir::Op::Float(Float::Mul, bits), value, Imm(factor)))
         }
+        _ if w & 0xdfbffc00 == 0x5e21d800 || w & 0x9fbffc00 == 0x0e21d800 => {
+            let scalar = i.bit(28);
+            if !scalar && bits == 64 && !i.bit(30) {
+                return None;
+            }
+            let mut status = Reg(crate::FPSR);
+            let mut convert = |v| {
+                // A conversion is exact when the span from the highest
+                // to the lowest set bit fits in the significand.
+                let magnitude = if i.bit(29) {
+                    b.low(v, bits)
+                } else {
+                    let signed = b.signed(v, bits);
+                    b.select(b.bit(signed, 63), b.alu(Sub, Imm(0), signed), signed)
+                };
+                let zeros = b.alu(
+                    Add,
+                    b.alu(Clz, magnitude, Imm(0)),
+                    b.alu(Ctz, magnitude, Imm(0)),
+                );
+                let precision = if bits == 64 { 53 } else { 24 };
+                let lost = b.alu(Less, zeros, Imm(64 - precision));
+                status = b.alu(Or, status, b.alu(Shl, lost, Imm(4)));
+                b.int_float(bits, v, bits, i.bit(29))
+            };
+            for half in 0..2 {
+                let v = Reg(x + half);
+                let result = if half == 1 && (scalar || !i.bit(30)) {
+                    Imm(0)
+                } else if scalar || bits == 64 {
+                    convert(v)
+                } else {
+                    let high = convert(b.alu(Shr, v, Imm(32)));
+                    b.alu(Or, convert(v), b.alu(Shl, high, Imm(32)))
+                };
+                b.write(dst + half, result);
+            }
+            b.write(crate::FPSR, status);
+        }
         _ if w & 0x7fbefc00 == 0x1e220000 => scalar(b.int_float(bits, reg(n), i.bits(), i.bit(16))),
         _ if w & 0xffa01fe0 == 0x1e201000 => scalar(Imm(float_immediate(i.field(13, 8), bits))),
         _ if w & 0xffa00c00 == 0x1e200400 => {

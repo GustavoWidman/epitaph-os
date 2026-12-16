@@ -4,6 +4,27 @@ use super::{float, Arch, Case, Random, HOST, SEED};
 
 pub(super) fn selection() {
     let mut rng = Random(SEED ^ 0x5d5f);
+    for form in [0x5e21d800u32, 0x0e21d800, 0x4e21d800] {
+        for unsigned in [false, true] {
+            for wide in [false, true] {
+                if wide && form == 0x0e21d800 {
+                    continue;
+                }
+                for _ in 0..64 {
+                    let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+                    let src = rng.next() as u32 & 7;
+                    let dst = rng.next() as u32 & 7;
+                    let word =
+                        form | u32::from(unsigned) << 29 | u32::from(wide) << 22 | src << 5 | dst;
+                    case.bytes = word.to_le_bytes().to_vec();
+                    let actual = case.execute(false);
+                    if HOST == Arch::Arm {
+                        assert_eq!(actual, case.execute(true), "{word:08x}");
+                    }
+                }
+            }
+        }
+    }
     for mode in 0..4u32 {
         for wide in [false, true] {
             for n in 0..96 {
