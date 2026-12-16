@@ -76,6 +76,11 @@ const LEAVING: u32 = {
     let hooks = Hook::Output.bit() | Hook::Postrouting.bit();
     hooks | hooks << V6_HOOKS
 };
+/// The hooks of a packet from this machine to itself.
+const LOCAL: u32 = LEAVING | {
+    let hooks = Hook::Prerouting.bit() | Hook::Input.bit();
+    hooks | hooks << V6_HOOKS
+};
 /// Where the hooks of IPv6 start in the mask.
 const V6_HOOKS: u32 = 8;
 
@@ -104,6 +109,13 @@ impl Netfilter {
             Some(ruleset) => Arc::clone(&ruleset),
             None => Arc::new(Ruleset::new()),
         }
+    }
+
+    /// Whether a packet that this machine sends itself has anything to go
+    /// through.
+    #[inline]
+    pub fn sees_local(&self) -> bool {
+        self.active.load(Ordering::Acquire) & LOCAL != 0
     }
 
     /// Keeps others from changing the ruleset.

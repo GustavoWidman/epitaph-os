@@ -64,6 +64,7 @@ pub use links::{add_ethernet, end};
 
 use crate::{
     device,
+    inet::stats::Stat,
     namespace::Net,
     percpu::{self, MAX_CPUS},
     sync::Published,
@@ -528,6 +529,13 @@ impl Port {
                 tx_dropped: stats.tx_dropped + load(&counters.tx_dropped),
             });
         if self.kind == Kind::Loopback {
+            if let Some(place) = self.place.get() {
+                let counts = &place.net.inet.stats;
+                for v6 in [false, true] {
+                    stats.rx_packets += counts.get(v6, Stat::Straight);
+                    stats.rx_bytes += counts.get(v6, Stat::StraightOctets);
+                }
+            }
             stats.tx_packets = stats.rx_packets;
             stats.tx_bytes = stats.rx_bytes;
         }

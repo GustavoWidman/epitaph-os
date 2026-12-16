@@ -17,6 +17,7 @@ use alloc::{
 };
 use core::{
     net::{IpAddr, SocketAddr},
+    ops::Range,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -31,17 +32,23 @@ use net::{
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
-    diag::Shown, errno, filter::Filter, flow_hash, initial_sequence, now, ports::Entry,
-    stats::Stat, Common, Family, Owner, Path, Queue, Sender, SEGMENT_LIMIT,
+    diag::Shown,
+    errno,
+    filter::Filter,
+    flow_hash, initial_sequence, now,
+    pair::{self, End, Given, Pair, Wish},
+    ports::Entry,
+    stats::Stat,
+    Common, Family, Owner, Path, Queue, Sender, SEGMENT_LIMIT,
 };
 use crate::{
     fs::nameless::socket_inode,
     namespace::{Net, NetNs},
-    netdev::ioctl,
+    netdev::{ioctl, LOOPBACK},
     poll::Head,
     process::signal::Restart,
     sched::timer::{self, Expiry, TimerKey},
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, IrqSpinLockGuard},
     uaccess,
 };
 
@@ -225,9 +232,60 @@ struct State {
     hold: Option<NetNs>,
     /// A listener's is also that of the connections it accepts.
     filter: Filter,
+    /// The connection is with another socket of this machine.
+    pair: Option<Arc<End>>,
 }
 
 impl State {
+    /// Takes in what came without segments.
+    #[inline]
+    fn settle(&mut self) {
+        if self.pair.as_ref().is_some_and(|pair| pair.has_mail()) {
+            self.take_in();
+        }
+    }
+
+    #[inline(never)]
+    fn take_in(&mut self) {
+        let (Some(pair), Phase::Connected(connection)) = (&self.pair, &mut self.phase) else {
+            return;
+        };
+        if connection.state().synchronized() {
+            let at = now();
+            pair.take(|bytes| connection.take_over(at, bytes));
+        }
+    }
+
+    /// Lets the other end of a pair know how far the program has read. That
+    /// end, if it waits for it.
+    #[inline]
+    fn tell_read(&mut self) -> Option<Arc<End>> {
+        let (Some(pair), Phase::Connected(connection)) = (&self.pair, &mut self.phase) else {
+            return None;
+        };
+        match pair.read_to(connection.read_to(), connection.readable()) {
+            Wish::Nothing => None,
+            Wish::Call => Some(pair.clone()),
+            Wish::Window => {
+                connection.show_window();
+                None
+            }
+        }
+    }
+
+    /// The receive buffer and the filter, as the other end of a pair has to
+    /// know them.
+    fn tell_pair(&self) {
+        if let Some(pair) = &self.pair {
+            pair.changed(self.room(), self.filter.is_set());
+        }
+    }
+
+    fn room(&self) -> usize {
+        let room = self.options.common.receive_buffer;
+        room.unwrap_or(tcp::DEFAULT_RECEIVE_BUFFER)
+    }
+
     /// What sends the connection's packets.
     fn sender(&self) -> Sender {
         Sender {
@@ -246,6 +304,9 @@ pub struct TcpSocket {
     pub net: Net,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
+    /// The pair that a connection from this machine made here, until the other
+    /// end takes it.
+    offer: IrqSpinLock<Option<Arc<Pair>>>,
     /// When the connection, closed by the program, entered `TIME_WAIT`,
     /// in nanoseconds of the stack's clock; 0 before. Read without the
     /// lock when a new connection looks for addresses.
@@ -268,7 +329,7 @@ impl Data<'_> {
     }
 }
 
-const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
+pub(super) const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
 
 /// What a change of the connection may have made ready.
@@ -326,8 +387,10 @@ impl TcpSocket {
                 released: false,
                 hold: None,
                 filter: Filter::default(),
+                pair: None,
             }),
             head: Arc::new(Head::new()),
+            offer: IrqSpinLock::new(None),
             time_wait_since: AtomicU64::new(0),
             inode: socket_inode(),
         })
@@ -337,6 +400,98 @@ impl TcpSocket {
     fn recyclable(&self) -> bool {
         let since = self.time_wait_since.load(Ordering::Relaxed);
         since != 0 && now().since(net::Instant(since)) >= RECYCLE_AFTER
+    }
+
+    /// The state, with what came without segments taken in.
+    #[inline]
+    fn look(&self) -> IrqSpinLockGuard<'_, State> {
+        let mut state = self.state.lock();
+        state.settle();
+        state
+    }
+
+    pub(super) fn settle(&self) {
+        drop(self.look());
+    }
+
+    /// What the other end of a pair has to know of this one.
+    fn as_end(&self, state: &State) -> pair::Socket<'_> {
+        pair::Socket {
+            socket: self.me.clone(),
+            head: &self.head,
+            room: state.room(),
+            wants_segments: state.filter.is_set(),
+        }
+    }
+
+    /// Joins the pair of the connection that was made with `state`'s, if that
+    /// is another socket of this machine.
+    fn join(&self, state: &mut State) {
+        let Phase::Connected(connection) = &state.phase else {
+            return;
+        };
+        let key = (connection.remote(), connection.local());
+        let other = self.net.inet.connections.find(key);
+        if let Some(pair) = other.and_then(|other| other.offer.lock().take()) {
+            state.pair = pair.join(self.as_end(state), connection.begins());
+        }
+    }
+
+    /// Whether what the program sends next may go to the other end without
+    /// segments, and nothing has to see it on the way.
+    #[inline]
+    fn goes_straight(&self, state: &State) -> bool {
+        let Phase::Connected(connection) = &state.phase else {
+            return false;
+        };
+        let Some(pair) = &state.pair else {
+            return false;
+        };
+        connection.is_up_to_date()
+            && pair.is_open()
+            && !self.net.watches_lo()
+            && state.local_path == Some(self.net.generation())
+    }
+
+    /// Whether `poll` reports the socket writable.
+    fn is_writable(&self, state: &State, connection: &Connection) -> bool {
+        let Some(pair) = state.pair.as_ref().filter(|_| self.goes_straight(state)) else {
+            return connection.writable();
+        };
+        let below = writable_below(pair, connection);
+        let is_ready = || pair.unread(connection.written_to()) < below;
+        is_ready() || {
+            pair.call_below(below);
+            is_ready()
+        }
+    }
+
+    /// The bytes a program may write now.
+    fn send_space(&self, state: &State) -> usize {
+        let Phase::Connected(connection) = &state.phase else {
+            return 0;
+        };
+        match &state.pair {
+            Some(pair) if self.goes_straight(state) => {
+                let room = connection.config.send_buffer + pair.room();
+                room.saturating_sub(pair.unread(connection.written_to()))
+            }
+            _ => connection.send_space(),
+        }
+    }
+
+    /// Whether the program may write now. Otherwise a wait for room hears of
+    /// the next.
+    fn has_space(&self, state: &State) -> bool {
+        if self.send_space(state) > 0 {
+            return true;
+        }
+        if let (Some(pair), Phase::Connected(connection)) = (&state.pair, &state.phase) {
+            if self.goes_straight(state) {
+                pair.call_below(writable_below(pair, connection));
+            }
+        }
+        self.send_space(state) > 0
     }
 
     fn this(&self) -> Arc<TcpSocket> {
@@ -446,6 +601,7 @@ impl TcpSocket {
         let flow = state.options.common.flow(ip::TCP, bound, remote);
         let path = super::path(&self.net, flow)?;
         state.local_path = path.local;
+        state.pair = None;
         let tables = &self.net.inet;
         if let Some(key) = state.hashed.take() {
             tables.connections.remove(key, self);
@@ -583,27 +739,23 @@ impl TcpSocket {
         nonblocking: bool,
     ) -> Result<usize, Errno> {
         let total = data.len();
-        let shared;
-        let owned;
         let source = match data {
-            Data::Owned(vec) if vec.len() > COPY_LIMIT => {
-                shared = Bytes::from_vec(vec);
-                Source::Shared(&shared)
-            }
-            Data::Owned(vec) => {
-                owned = vec;
-                Source::Copied(&owned)
-            }
+            Data::Owned(vec) => Source::Shared(Bytes::from_vec(vec)),
             Data::Slice(slice) => Source::Copied(slice),
         };
         let nonblocking = nonblocking || flags.dont_wait;
-        let deadline = self.timeout(true);
+        let mut deadline = None;
         let mut sent = 0;
         loop {
             let mut out = Queue::new(&self.net);
+            let mut given = None;
             let step = {
                 let mut state = self.state.lock();
-                let step = self.queue_some(&mut state, &source, sent, total, flags.more, &mut out);
+                let left = source.slice(sent..total);
+                let step = match self.give_some(&mut state, &left, flags.more, &mut given) {
+                    Some(taken) => Ok(taken),
+                    None => self.queue_some(&mut state, &left, flags.more, &mut out),
+                };
                 if step.is_ok_and(|taken| sent + taken < total) {
                     // The queue is full: the room acknowledgments make is
                     // announced to this writer.
@@ -612,6 +764,9 @@ impl TcpSocket {
                 step
             };
             out.flush();
+            if let Some(given) = given {
+                given.tell();
+            }
             match step {
                 Ok(taken) => {
                     sent += taken;
@@ -631,13 +786,14 @@ impl TcpSocket {
             let ready = || {
                 let state = self.state.lock();
                 match &state.phase {
-                    Phase::Connected(connection) => (connection.send_space() > 0
+                    Phase::Connected(connection) => (self.has_space(&state)
                         || !connection.can_send() && connection.state().synchronized()
                         || connection.state() == TcpState::Closed)
                         .then_some(()),
                     _ => Some(()),
                 }
             };
+            let deadline = *deadline.get_or_insert_with(|| self.timeout(true));
             let restart = Restart::unless_timed(deadline);
             match self.head.wait(WRITABLE, deadline, restart, ready) {
                 Ok(Some(())) => {}
@@ -662,13 +818,78 @@ impl TcpSocket {
         result
     }
 
-    /// Queues what fits of `source[sent..total]`; 0 when nothing fits yet.
+    /// Gives the other end of a pair what it has room for of `source`; `None`
+    /// when it does not go there without segments.
+    fn give_some(
+        &self,
+        state: &mut State,
+        source: &Source<'_>,
+        more: bool,
+        given: &mut Option<Given>,
+    ) -> Option<usize> {
+        state.pair.as_ref()?;
+        self.renew_path(state);
+        if more || !self.goes_straight(state) {
+            return None;
+        }
+        let mut space = self.send_space(state);
+        let (Some(pair), Phase::Connected(connection)) = (&state.pair, &mut state.phase) else {
+            return None;
+        };
+        if connection.error().is_some() {
+            return None;
+        }
+        if space < source.len() {
+            pair.call_below(writable_below(pair, connection));
+            let room = connection.config.send_buffer + pair.room();
+            space = room.saturating_sub(pair.unread(connection.written_to()));
+        }
+        let taken = space.min(source.len());
+        if taken == 0 {
+            return Some(0);
+        }
+        match pair.give(source.slice(0..taken).into_bytes()) {
+            Ok(tell) => *given = tell,
+            Err(_) => return None,
+        }
+        connection.handed_over(now(), taken);
+        self.net
+            .count_straight(connection.remote(), taken, connection.mss());
+        Some(taken)
+    }
+
+    /// Looks again whether the connection stays on this machine once the
+    /// configuration is another.
+    #[inline]
+    fn renew_path(&self, state: &mut State) {
+        if state
+            .local_path
+            .is_some_and(|held| held != self.net.generation())
+        {
+            self.find_path(state);
+        }
+    }
+
+    #[cold]
+    fn find_path(&self, state: &mut State) {
+        let Phase::Connected(connection) = &state.phase else {
+            return;
+        };
+        let flow = state
+            .options
+            .common
+            .flow(ip::TCP, connection.local(), connection.remote());
+        let path = super::path(&self.net, flow);
+        if let Some(generation) = path.ok().and_then(|path| path.local) {
+            state.local_path = Some(generation);
+        }
+    }
+
+    /// Queues what fits of `source`; 0 when nothing fits yet.
     fn queue_some(
         &self,
         state: &mut State,
         source: &Source<'_>,
-        sent: usize,
-        total: usize,
         more: bool,
         out: &mut Queue,
     ) -> Result<usize, Errno> {
@@ -684,14 +905,24 @@ impl TcpSocket {
             _ if !connection.can_send() => return Err(Errno::EPIPE),
             _ => {}
         }
-        let take = connection.send_space().min(total - sent);
-        if take == 0 && total > 0 {
+        let take = connection.send_space().min(source.len());
+        if take == 0 && source.len() > 0 {
             return Ok(0);
         }
-        match source {
-            Source::Shared(bytes) => connection.write_bytes(bytes.slice(sent..sent + take), more),
+        if let Some(pair) = state.pair.as_ref().filter(|_| connection.is_up_to_date()) {
+            pair.goes_by_segments();
+            let unread = pair.unread(connection.written_to());
+            connection.saw_window(pair.room().saturating_sub(unread));
+        }
+        match source.slice(0..take) {
+            Source::Shared(bytes) if bytes.len() > COPY_LIMIT => {
+                connection.write_bytes(bytes, more);
+            }
+            Source::Shared(bytes) => {
+                connection.write(bytes.as_slice(), more);
+            }
             Source::Copied(slice) => {
-                connection.write(&slice[sent..sent + take], more);
+                connection.write(slice, more);
             }
         }
         connection.output(now(), &mut out.from(sender));
@@ -708,22 +939,28 @@ impl TcpSocket {
         sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
     ) -> Result<usize, Errno> {
         let nonblocking = nonblocking || flags.dont_wait;
-        let deadline = self.timeout(false);
+        let mut deadline = None;
         let mut copied = 0;
         loop {
             let mut out = Queue::new(&self.net);
             let mut pieces: [Bytes; PIECES] = Default::default();
-            let taken = {
-                let mut state = self.state.lock();
-                self.take(
+            let (taken, waiting) = {
+                let mut state = self.look();
+                let mut waiting = None;
+                let taken = self.take(
                     &mut state,
                     length - copied,
                     flags.peek,
                     &mut pieces,
+                    &mut waiting,
                     &mut out,
-                )
+                );
+                (taken, waiting)
             };
             out.flush();
+            if let Some(head) = waiting.as_ref().and_then(|pair| pair.other_head()) {
+                head.notify(WRITABLE);
+            }
             match taken {
                 Ok(Take::Data(count)) => {
                     for piece in &pieces[..count] {
@@ -756,7 +993,7 @@ impl TcpSocket {
                 };
             }
             let ready = || {
-                let state = self.state.lock();
+                let state = self.look();
                 match &state.phase {
                     Phase::Connected(connection) => (connection.readable() > 0
                         || connection.fin_received()
@@ -766,6 +1003,7 @@ impl TcpSocket {
                     _ => Some(()),
                 }
             };
+            let deadline = *deadline.get_or_insert_with(|| self.timeout(false));
             let restart = Restart::unless_timed(deadline);
             match self.head.wait(READABLE, deadline, restart, ready) {
                 Ok(Some(())) => {}
@@ -787,6 +1025,7 @@ impl TcpSocket {
         length: usize,
         peek: bool,
         pieces: &mut [Bytes; PIECES],
+        waiting: &mut Option<Arc<End>>,
         out: &mut Queue,
     ) -> Result<Take, Errno> {
         let read_shut = state.read_shut;
@@ -811,7 +1050,10 @@ impl TcpSocket {
                 count += 1;
             }
             if !peek {
-                connection.output(now(), &mut out.from(sender));
+                *waiting = state.tell_read();
+                if let Phase::Connected(connection) = &mut state.phase {
+                    connection.output(now(), &mut out.from(sender));
+                }
                 self.arm(state);
             }
             return Ok(Take::Data(count));
@@ -836,7 +1078,7 @@ impl TcpSocket {
         let mut out = Queue::new(&self.net);
         let mut children = VecDeque::new();
         let result = {
-            let mut state = self.state.lock();
+            let mut state = self.look();
             let sender = state.sender();
             match &mut state.phase {
                 Phase::Idle => Err(Errno::ENOTCONN),
@@ -908,7 +1150,10 @@ impl TcpSocket {
         &self,
         change: &mut dyn FnMut(&mut Filter) -> Result<(), Errno>,
     ) -> Result<(), Errno> {
-        change(&mut self.state.lock().filter)
+        let mut state = self.state.lock();
+        let changed = change(&mut state.filter);
+        state.tell_pair();
+        changed
     }
 
     pub fn options(&self) -> Options {
@@ -967,6 +1212,7 @@ impl TcpSocket {
                 connection.output(now(), &mut out.from(sender));
                 self.arm(&mut state);
             }
+            state.tell_pair();
         }
         out.flush();
     }
@@ -985,7 +1231,7 @@ impl TcpSocket {
 
     /// What `TCP_INFO` reports.
     pub fn info(&self) -> tcp::Info {
-        let state = self.state.lock();
+        let state = self.look();
         match &state.phase {
             Phase::Connected(connection) => connection.info(now()),
             Phase::Listening(listen) => tcp::Info {
@@ -1003,14 +1249,14 @@ impl TcpSocket {
 
     /// The bytes ready to read, for `FIONREAD`.
     pub fn readable_bytes(&self) -> usize {
-        match &self.state.lock().phase {
+        match &self.look().phase {
             Phase::Connected(connection) => connection.readable(),
             _ => 0,
         }
     }
 
     fn poll_events(&self) -> PollEvents {
-        let mut state = self.state.lock();
+        let mut state = self.look();
         let read_shut = state.read_shut;
         let mut ready = PollEvents(0);
         let mut no_space = false;
@@ -1035,7 +1281,7 @@ impl TcpSocket {
                     if connection.fin_received() || read_shut {
                         ready = ready | PollEvents::RDHUP;
                     }
-                    if connection.writable() || !connection.can_send() {
+                    if !connection.can_send() || self.is_writable(&state, connection) {
                         ready = ready | WRITABLE;
                     } else {
                         no_space = true;
@@ -1094,6 +1340,9 @@ impl TcpSocket {
             }
         }
         if events.has(Events::ESTABLISHED) {
+            if state.local_path.is_some() && state.pair.is_none() {
+                self.join(state);
+            }
             if let Some(parent) = state.parent.take() {
                 self.net.inet.stats.count(false, Stat::TcpPassiveOpens);
                 after.to_parent = parent.upgrade();
@@ -1124,6 +1373,9 @@ impl TcpSocket {
 
     /// Leaves the tables once the connection is over.
     fn forget(&self, state: &mut State) {
+        if let Some(pair) = &state.pair {
+            pair.close();
+        }
         if let Some(key) = state.hashed.take() {
             self.net.inet.connections.remove(key, self);
         }
@@ -1180,7 +1432,7 @@ impl TcpSocket {
     pub(super) fn abort(&self) {
         let mut out = Queue::new(&self.net);
         let after = {
-            let mut state = self.state.lock();
+            let mut state = self.look();
             let sender = state.sender();
             state.released = true;
             let events = match &mut state.phase {
@@ -1200,7 +1452,7 @@ impl TcpSocket {
     /// it ended `TIME_WAIT` for a new connection, which the listener takes.
     fn segment(&self, segment: &mut Segment, arrived: Arrived, syn: bool, out: &mut Queue) -> bool {
         let after = {
-            let mut state = self.state.lock();
+            let mut state = self.look();
             let sender = state.sender();
             let keep = arrived.kept(&state.filter);
             let Phase::Connected(connection) = &mut state.phase else {
@@ -1269,6 +1521,7 @@ impl TcpSocket {
         let iss = initial_sequence(local, remote);
         let ts_offset = flow_hash(local, remote, 4) as u32;
         let connection = Connection::accept(config, local, remote, segment, iss, ts_offset, now());
+        let begins = connection.begins();
         state.phase = Phase::Connected(connection);
         state.local = Some(local);
         state.bound = true;
@@ -1277,6 +1530,11 @@ impl TcpSocket {
         state.parent = Some(self.me.clone());
         state.filter = filter;
         state.local_path = path.local;
+        if path.local.is_some() && arrived.index == LOOPBACK {
+            let (pair, end) = Pair::new(child.as_end(&state), begins);
+            state.pair = Some(end);
+            *child.offer.lock() = Some(pair);
+        }
         let Ok(recycled) = tables.connections.add((local, remote), child.clone()) else {
             drop(state);
             if let Phase::Listening(listen) = &mut self.state.lock().phase {
@@ -1304,6 +1562,10 @@ impl TcpSocket {
         let hold;
         let after = {
             let mut state = self.state.lock();
+            if let Some(pair) = &state.pair {
+                pair.close();
+            }
+            state.settle();
             let sender = state.sender();
             state.released = true;
             hold = state.hold.take();
@@ -1388,7 +1650,7 @@ impl TcpSocket {
     }
 
     pub fn proc_entry(&self) -> super::proc::SocketLine {
-        let state = self.state.lock();
+        let state = self.look();
         let (local, remote, linux_state, send_queue, receive_queue) = match &state.phase {
             Phase::Connected(connection) => {
                 let info = connection.info(now());
@@ -1432,12 +1694,43 @@ impl TcpSocket {
     }
 }
 
+/// How few bytes the other end of a pair has not read when `poll` reports the
+/// socket writable: those past its receive buffer take at most two thirds of
+/// the send buffer, as Linux's `sk_stream_is_writeable` has it.
+fn writable_below(pair: &End, connection: &Connection) -> usize {
+    pair.room() + connection.config.send_buffer / 3 * 2 + 1
+}
+
 /// What a send takes its bytes from.
 enum Source<'a> {
-    /// A buffer of its own, queued in slices without a copy.
-    Shared(&'a Bytes),
+    /// A buffer of its own, queued in slices without a copy unless those are
+    /// short.
+    Shared(Bytes),
     /// Bytes copied into the send queue.
     Copied(&'a [u8]),
+}
+
+impl<'a> Source<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Source::Shared(bytes) => bytes.len(),
+            Source::Copied(slice) => slice.len(),
+        }
+    }
+
+    fn slice(&self, range: Range<usize>) -> Source<'a> {
+        match self {
+            Source::Shared(bytes) => Source::Shared(bytes.slice(range)),
+            Source::Copied(slice) => Source::Copied(&slice[range]),
+        }
+    }
+
+    fn into_bytes(self) -> Bytes {
+        match self {
+            Source::Shared(bytes) => bytes,
+            Source::Copied(slice) => Bytes::copy_from(slice),
+        }
+    }
 }
 
 /// What one receive step got.
@@ -1468,7 +1761,7 @@ impl Expiry for TcpSocket {
     fn expire(self: Arc<Self>, key: TimerKey) {
         let mut out = Queue::new(&self.net);
         let after = {
-            let mut state = self.state.lock();
+            let mut state = self.look();
             let sender = state.sender();
             if state.timer == Some(key) {
                 state.timer = None;
@@ -1511,7 +1804,7 @@ fn told(
         return false;
     };
     let after = {
-        let mut state = socket.state.lock();
+        let mut state = socket.look();
         let sender = state.sender();
         let Phase::Connected(connection) = &mut state.phase else {
             return false;

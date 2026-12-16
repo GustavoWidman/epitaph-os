@@ -27,6 +27,7 @@ pub mod forward;
 pub mod icmp;
 pub mod mib;
 pub mod netfilter;
+mod pair;
 pub mod ports;
 pub mod proc;
 pub mod settings;
@@ -567,6 +568,34 @@ fn peer_hash(peer: IpAddr) -> u32 {
 pub fn initial_sequence(local: SocketAddr, remote: SocketAddr) -> net::tcp::Seq {
     let clock = (crate::time::now().as_nanos() / 4000) as u32;
     net::tcp::Seq(clock.wrapping_add(flow_hash(local, remote, 1) as u32))
+}
+
+impl Net {
+    /// Whether something has to see each packet that this machine sends
+    /// itself.
+    #[inline]
+    pub fn watches_lo(&self) -> bool {
+        self.netfilter.sees_local() || self.packets.watched() || self.inet.raw.has_taps()
+    }
+
+    /// Counts `length` bytes that went to a socket of this machine without the
+    /// packets of `mss` bytes they would have filled.
+    #[inline]
+    pub fn count_straight(&self, peer: SocketAddr, length: usize, mss: usize) {
+        /// What each packet would have begun with: the headers and the
+        /// timestamps.
+        const TCP: usize = 32;
+        let v6 = peer.is_ipv6();
+        let ip = if v6 { ipv6::HEADER } else { ipv4::HEADER };
+        let packets = match length <= mss {
+            true => 1,
+            false => length.div_ceil(mss),
+        };
+        let stats = &self.inet.stats;
+        stats.add(v6, Stat::Straight, packets);
+        let octets = length + packets * (ip + TCP);
+        stats.add(v6, Stat::StraightOctets, octets);
+    }
 }
 
 /// A queue each CPU keeps, so a call's queue reuses its room.

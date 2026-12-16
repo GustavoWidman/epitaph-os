@@ -65,9 +65,15 @@ pub enum Stat {
     /// Handshakes a listener with a full queue did not take.
     ListenOverflows,
     ListenDrops,
+
+    /// What went from one socket of this machine to another without segments,
+    /// in the packets it would have taken. It is also in each count that those
+    /// would be in.
+    Straight,
+    StraightOctets,
 }
 
-const STATS: usize = Stat::ListenDrops as usize + 1;
+const STATS: usize = Stat::StraightOctets as usize + 1;
 
 /// One CPU's counters, IPv4's and IPv6's.
 #[repr(align(64))]
@@ -127,11 +133,17 @@ impl Stats {
                 .iter()
                 .fold(0u64, |sum, cpu| sum.wrapping_add(one(cpu)))
         };
-        match stat {
-            Stat::InDelivers => sum(v6, stat).wrapping_add(sum(v6, Stat::TcpIn)),
-            Stat::TcpIn => sum(false, stat).wrapping_add(sum(true, stat)),
-            _ => sum(v6, stat),
-        }
+        let packets = sum(v6, Stat::Straight);
+        let all = || sum(false, Stat::Straight).wrapping_add(sum(true, Stat::Straight));
+        let more = match stat {
+            Stat::InDelivers => sum(v6, Stat::TcpIn).wrapping_add(packets),
+            Stat::TcpIn => sum(!v6, stat).wrapping_add(all()),
+            Stat::TcpOut => all(),
+            Stat::InReceives | Stat::OutRequests => packets,
+            Stat::InOctets | Stat::OutOctets => sum(v6, Stat::StraightOctets),
+            _ => 0,
+        };
+        sum(v6, stat).wrapping_add(more)
     }
 
     /// Counts an ICMP message of type `kind` that arrived, or was sent.
