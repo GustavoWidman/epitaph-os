@@ -757,6 +757,9 @@ fn switch_user_state(prev: &Task, next: &Task) {
     if let Some(thread) = next.user() {
         unsafe { CurrentArch::restore_user_context(thread.context()) };
         thread.activate_address_space();
+        if thread.rseq.switched_in(percpu::this().id as u32) {
+            thread.notify();
+        }
     }
 }
 

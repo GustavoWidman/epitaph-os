@@ -92,6 +92,8 @@ pub trait TrapFrame: Sized {
 
     fn pc(&self) -> u64;
 
+    fn set_pc(&mut self, pc: u64);
+
     fn sp(&self) -> u64;
 
     /// The number of the system call, or all ones for an entry that was

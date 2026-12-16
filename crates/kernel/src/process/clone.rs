@@ -243,6 +243,10 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     let policy = thread.policy.load(Ordering::Relaxed);
     child.policy.store(policy, Ordering::Relaxed);
     child.timer_slack.inherit(&thread.timer_slack);
+    // A thread in the same memory registers a structure of its own.
+    if !args.has(CloneFlags::CLONE_VM) {
+        child.rseq.inherit(&thread.rseq);
+    }
     if args.has(CloneFlags::CLONE_CHILD_CLEARTID) {
         child.set_clear_child_tid(args.child_tid);
     }

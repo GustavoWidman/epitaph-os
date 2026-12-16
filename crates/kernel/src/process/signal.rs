@@ -1034,6 +1034,8 @@ fn run_handler(
     info: Siginfo,
     action: KernelSigaction,
 ) -> Result<(), ()> {
+    // The handler returns to where the section starts over.
+    thread.rseq.leave_section(frame);
     let signal = signal_of(&info);
     let flags = action.sa_flags;
     let sp = frame.sp();

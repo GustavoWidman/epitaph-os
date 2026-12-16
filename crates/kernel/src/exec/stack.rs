@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use abi::{AuxType, Errno, Personality};
+use abi::{rseq::Rseq, AuxType, Errno, Personality};
 
 use super::{
     elf::{LoadedElf, PHDR_SIZE},
@@ -98,6 +98,8 @@ pub(super) fn build(
         (AuxType::AT_HWCAP2, hwcap::hwcap2()),
         (AuxType::AT_EXECFN, execfn),
         (AuxType::AT_PLATFORM, platform),
+        (AuxType::AT_RSEQ_FEATURE_SIZE, Rseq::FEATURES as u64),
+        (AuxType::AT_RSEQ_ALIGN, Rseq::ALIGN as u64),
     ]);
     if let Some(vdso) = stack.space.vdso() {
         auxv.push((AuxType::AT_SYSINFO_EHDR, vdso.as_u64()));

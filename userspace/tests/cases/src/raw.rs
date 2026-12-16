@@ -168,6 +168,7 @@ numbers! {
     reboot 169 142
     removexattr 197 14
     renameat2 316 276
+    rseq 334 293
     rt_sigpending 127 136
     rt_sigprocmask 14 135
     rt_sigqueueinfo 129 138

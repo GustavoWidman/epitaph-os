@@ -198,10 +198,10 @@ fn held(task: &Arc<Task>, request: TraceRequest, address: u64, data: u64) -> Res
         TraceRequest::PTRACE_SECCOMP_GET_FILTER => return filter(task, address, data),
         TraceRequest::PTRACE_SECCOMP_GET_METADATA => return filter_metadata(task, address, data),
         TraceRequest::PTRACE_GET_RSEQ_CONFIGURATION => {
-            // No thread has a restartable sequence.
-            let none = RseqConfiguration::zeroed();
+            let thread = task.user().ok_or(Errno::ESRCH)?;
             let len = (address as usize).min(size_of::<RseqConfiguration>());
-            uaccess::copy_to_user(data, &none.as_bytes()[..len])?;
+            let configuration = thread.rseq.configuration();
+            uaccess::copy_to_user(data, &configuration.as_bytes()[..len])?;
             return Ok(len as u64);
         }
         other => return arch_request(task, other, address, data),

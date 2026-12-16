@@ -80,6 +80,19 @@ pub fn set_robust_list(head: u64, len: u64) -> Result {
     Ok(0)
 }
 
+/// Registers the `struct rseq` of `size` bytes at `address` for the calling
+/// thread, or ends that.
+pub fn rseq(address: u64, size: u32, flags: u32, signature: u32) -> Result {
+    let current = current();
+    let registration = &current.thread().rseq;
+    match flags {
+        0 => registration.register(address, size, signature)?,
+        abi::rseq::UNREGISTER => registration.unregister(address, size, signature)?,
+        _ => return Err(Errno::EINVAL),
+    }
+    Ok(0)
+}
+
 /// Where thread `tid`, the caller for 0, has its robust list, which the
 /// caller may know if it may look into the process.
 pub fn get_robust_list(tid: Pid, head: u64, len: u64) -> Result {
