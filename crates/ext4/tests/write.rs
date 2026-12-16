@@ -436,6 +436,14 @@ fn writeback_marks_blocks_written_after_their_data() {
     rig.fs
         .written(ino, 0, 64, data.len() as u64, Some(now))
         .unwrap();
+    // A change made after the write keeps its time.
+    let (wrote, changed) = (rig.now(), rig.now());
+    rig.fs
+        .set_attr(ino, ext4::Attr::default(), changed)
+        .unwrap();
+    let size = data.len() as u64;
+    let inode = rig.fs.written(ino, 0, 0, size, Some(wrote)).unwrap();
+    assert_eq!((inode.mtime, inode.ctime), (wrote, changed));
     rig.model.nodes.insert(ino, rw::Node::File(data));
     rig.check_live();
     rig.commit();
