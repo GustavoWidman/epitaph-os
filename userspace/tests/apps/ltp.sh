@@ -126,8 +126,6 @@ fanotify10 fanotify23
 lstat03 lstat03_64 stat04 stat04_64
 # Epitaph refuses the ext4 features these enable.
 statx05 statx09
-# Inode flags are unavailable.
-statx04 statx08 unlink09
 # No swap support.
 swapoff01 swapoff02 swapon01 swapon02
 # swapon returns ENOSYS.
@@ -153,8 +151,6 @@ fanotify16 fanotify17 fanotify18 fanotify19 fanotify20 fanotify21 fanotify22
 fanotify24 fanotify25
 # F_SETLEASE returns EINVAL.
 fcntl23 fcntl23_64 fcntl27 fcntl27_64
-# file_setattr is unavailable, ENOSYS.
-file_attr01 file_attr04 file_attr05
 # Shared futex wake and requeue accept inaccessible addresses.
 futex_cmp_requeue03 futex_wake05
 # Failed key lookup leaves an empty keyring.
