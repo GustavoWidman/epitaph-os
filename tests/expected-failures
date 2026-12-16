@@ -15,3 +15,5 @@ epitaph * user::unix_urgent
 epitaph * user::pipe_packets
 # Epitaph accounts for pipe capacity in bytes and can compact partial pages.
 epitaph * user::pipe_slots
+# Epitaph copies the data at vmsplice instead of holding the source pages.
+epitaph * user::vmsplice_pages
