@@ -8,8 +8,8 @@ use crate::{
 };
 
 /// Every right that exists.
-pub(crate) const FS_RIGHTS: Fs = Fs((Fs::LANDLOCK_ACCESS_FS_IOCTL_DEV.0 << 1) - 1);
-const NET_RIGHTS: Net = Net((Net::LANDLOCK_ACCESS_NET_CONNECT_TCP.0 << 1) - 1);
+pub(crate) const FS_RIGHTS: Fs = Fs((Fs::LANDLOCK_ACCESS_FS_RESOLVE_UNIX.0 << 1) - 1);
+const NET_RIGHTS: Net = Net((Net::LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP.0 << 1) - 1);
 const SCOPES: Scope = Scope((Scope::LANDLOCK_SCOPE_SIGNAL.0 << 1) - 1);
 
 /// The rights that say something about a file that is no directory.
@@ -17,7 +17,8 @@ pub const FILE_RIGHTS: Fs = Fs(Fs::LANDLOCK_ACCESS_FS_EXECUTE.0
     | Fs::LANDLOCK_ACCESS_FS_WRITE_FILE.0
     | Fs::LANDLOCK_ACCESS_FS_READ_FILE.0
     | Fs::LANDLOCK_ACCESS_FS_TRUNCATE.0
-    | Fs::LANDLOCK_ACCESS_FS_IOCTL_DEV.0);
+    | Fs::LANDLOCK_ACCESS_FS_IOCTL_DEV.0
+    | Fs::LANDLOCK_ACCESS_FS_RESOLVE_UNIX.0);
 
 /// What a ruleset takes away but for what its rules allow.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -124,7 +125,7 @@ impl Ruleset {
         Ok(())
     }
 
-    /// Allows `rights` on the TCP port `port`.
+    /// Allows `rights` on the port `port`.
     pub fn allow_port(&mut self, port: u64, rights: Net) -> Result<()> {
         if rights == Net(0) {
             return Err(Errno::ENOMSG);

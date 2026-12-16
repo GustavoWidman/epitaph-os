@@ -846,6 +846,10 @@ constants! {
 }
 bitflags!(LandlockFs);
 
+impl LandlockFs {
+    pub const LANDLOCK_ACCESS_FS_RESOLVE_UNIX: Self = Self(1 << 16);
+}
+
 constants! {
     /// `LANDLOCK_ACCESS_NET_*`: what a Landlock rule lets programs do with
     /// ports.
@@ -855,6 +859,11 @@ constants! {
     LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1;
 }
 bitflags!(LandlockNet);
+
+impl LandlockNet {
+    pub const LANDLOCK_ACCESS_NET_BIND_UDP: Self = Self(1 << 2);
+    pub const LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP: Self = Self(1 << 3);
+}
 
 constants! {
     /// `LANDLOCK_SCOPE_*`: what a Landlock domain keeps its programs from
@@ -884,6 +893,7 @@ bitflags!(LandlockRestrict);
 
 /// What is newer than the headers the tests compare with.
 impl LandlockRestrict {
+    pub const LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS: Self = Self(1 << 4);
     pub const LANDLOCK_RESTRICT_SELF_TSYNC: LandlockRestrict = LandlockRestrict(1 << 3);
 }
 

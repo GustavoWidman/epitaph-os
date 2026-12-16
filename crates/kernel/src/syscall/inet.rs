@@ -12,7 +12,7 @@ use core::{
 use abi::{socket::*, Errno, Iovec, Msghdr, SocketOption, Timeval};
 use buffer::{Buffer, Bytes};
 use cred::Capability;
-use landlock::Net as Ports;
+use landlock::{Domain, Net as Ports};
 use vfs::OpenFile;
 
 use super::{
@@ -34,7 +34,7 @@ use crate::{
         Arrival, Asked, Common, Discover, Family, Owner, Socket, Tells,
     },
     namespace::Net,
-    process::{capable, cred},
+    process::{self, capable, cred},
     stamp::Stamps,
     uaccess,
 };
@@ -378,23 +378,28 @@ fn local_address(socket: &Socket) -> SocketAddr {
     }
 }
 
-/// `taken`, which is what a socket takes `argument` for, unless it is a TCP
-/// socket and the Landlock domain of the caller withholds `right` on the port:
-/// `EACCES`. Such a domain also has `EINVAL` for an address of the other IP
-/// family.
+/// `taken`, which is what a socket takes `argument` for, unless it is a TCP or
+/// UDP socket and the Landlock domain of the caller withholds `right` on the
+/// port: `EACCES`. Such a domain also has `EINVAL` for an address of the other
+/// IP family.
 fn confine<T>(socket: &Socket, right: Ports, argument: &Argument, taken: Result<T>) -> Result<T> {
     let cred = cred();
     let domain = cred.domain.as_ref();
     let Some(domain) = domain.filter(|domain| domain.handles_port(right)) else {
         return taken;
     };
-    if !matches!(socket, Socket::Tcp(_)) {
+    if matches!(socket, Socket::Raw(_)) {
         return taken;
     }
     match (socket.family(), argument.family()) {
         (Family::V4, AF_INET6) | (Family::V6, AF_INET) => Err(Errno::EINVAL),
         // To end a connection is always allowed.
-        (_, AF_UNSPEC) if right == Ports::LANDLOCK_ACCESS_NET_CONNECT_TCP => taken,
+        (_, AF_UNSPEC)
+            if right == Ports::LANDLOCK_ACCESS_NET_CONNECT_TCP
+                || right == Ports::LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP =>
+        {
+            taken
+        }
         _ => {
             let taken = taken?;
             match domain.allows_port(right, argument.port()) {
@@ -405,10 +410,33 @@ fn confine<T>(socket: &Socket, right: Ports, argument: &Argument, taken: Result<
     }
 }
 
+/// Whether `domain` lets a UDP socket of `family` send to the port of `name`.
+fn may_send(domain: &Domain, family: Family, name: &Name) -> Result<()> {
+    let right = Ports::LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP;
+    if !domain.handles_port(right) {
+        return Ok(());
+    }
+    let argument = Argument::of(name)?;
+    match (family, argument.family()) {
+        (Family::V6, AF_UNSPEC) => return Err(Errno::EACCES),
+        (Family::V4, AF_INET6) | (Family::V6, AF_INET) => return Err(Errno::EINVAL),
+        (Family::V4, AF_INET | AF_UNSPEC) => argument.holds(SOCKADDR_IN)?,
+        (Family::V6, AF_INET6) => argument.holds(SOCKADDR_IN6_SHORT)?,
+        _ => return Err(Errno::EAFNOSUPPORT),
+    }
+    match domain.allows_port(right, argument.port()) {
+        true => Ok(()),
+        false => Err(Errno::EACCES),
+    }
+}
+
 pub fn bind(socket: Socket, name: &Name) -> Result {
     let argument = Argument::of(name)?;
     let address = argument.to_bind(socket.family());
-    let right = Ports::LANDLOCK_ACCESS_NET_BIND_TCP;
+    let right = match socket {
+        Socket::Udp(_) => Ports::LANDLOCK_ACCESS_NET_BIND_UDP,
+        _ => Ports::LANDLOCK_ACCESS_NET_BIND_TCP,
+    };
     let address = confine(&socket, right, &argument, address)?;
     check_bind(&socket, address)?;
     match socket {
@@ -469,7 +497,10 @@ pub fn connect(file: &OpenFile, socket: Socket, name: &Name) -> Result {
     let datagram = !matches!(socket, Socket::Tcp(_));
     let argument = Argument::of(name)?;
     let target = argument.target(socket.family(), datagram);
-    let right = Ports::LANDLOCK_ACCESS_NET_CONNECT_TCP;
+    let right = match socket {
+        Socket::Udp(_) => Ports::LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP,
+        _ => Ports::LANDLOCK_ACCESS_NET_CONNECT_TCP,
+    };
     let address = match confine(&socket, right, &argument, target)? {
         Target::Address(address) => Some(peer(&socket, address)?),
         Target::Unspecified => None,
@@ -1200,6 +1231,12 @@ pub fn send(
     let flags = flags(raw_flags)?;
     let nonblocking = file.nonblocking();
     let total = source.len();
+    if let (Socket::Udp(_), Some(name)) = (socket, to) {
+        process::with_cred(|cred| match &cred.domain {
+            Some(domain) => may_send(domain, socket.family(), name),
+            None => Ok(()),
+        })?;
+    }
     let pending = matches!(socket, Socket::Udp(udp) if udp.pending());
     let to = if pending { None } else { to };
     let asked = match socket {
