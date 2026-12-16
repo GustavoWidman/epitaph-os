@@ -31,8 +31,15 @@ impl Work<'_> {
     fn applet(&self) -> bool {
         matches!(self.name, "gzip" | "bzip2" | "sha256sum")
     }
+    fn binary(&self) -> &str {
+        match self.name {
+            "zstd" | "xz" | "sqlite" => self.name,
+            _ if self.applet() => "busybox",
+            _ => "work",
+        }
+    }
     fn input(&self) {
-        if self.applet() {
+        if self.applet() || matches!(self.name, "xz" | "zstd") {
             let mut input = File::create(INPUT).unwrap();
             let mut seed = 12345u32;
             let mut buf = [0u8; 65536];
@@ -48,7 +55,7 @@ impl Work<'_> {
         }
     }
     fn command(&self, tool: &str) -> Command {
-        let binary = if self.applet() { "busybox" } else { "work" };
+        let binary = self.binary();
         let mut cmd = if tool == "native" {
             Command::new(format!("/bin/{binary}-{HOST}"))
         } else {
@@ -66,11 +73,29 @@ impl Work<'_> {
                 Ok(())
             });
         }
-        cmd.arg(self.name);
-        if self.applet() {
-            cmd.stdin(File::open(INPUT).unwrap());
-        } else {
-            cmd.arg(self.count.to_string()).stdin(Stdio::null());
+        match self.name {
+            "zstd" => {
+                cmd.args(["-q", "--single-thread", "-c"])
+                    .stdin(File::open(INPUT).unwrap());
+            }
+            "xz" => {
+                cmd.args(["-0", "-T1", "-c"])
+                    .stdin(File::open(INPUT).unwrap());
+            }
+            "sqlite" => {
+                let rows = self.count * 4096;
+                let query=format!("WITH RECURSIVE numbers(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM numbers WHERE n<{rows}) SELECT sum((n*37)%65521) FROM numbers");
+                cmd.args(["-batch", "-init", "/dev/null", ":memory:", &query])
+                    .stdin(Stdio::null());
+            }
+            _ if self.applet() => {
+                cmd.arg(self.name).stdin(File::open(INPUT).unwrap());
+            }
+            _ => {
+                cmd.arg(self.name)
+                    .arg(self.count.to_string())
+                    .stdin(Stdio::null());
+            }
         }
         if tool == TRANSLATOR {
             cmd.env("EPITAPH_TRANSLATE_COMPILE_TIME", "1");
@@ -92,13 +117,13 @@ impl Work<'_> {
         let stderr = fs::read_to_string(ERR).unwrap_or_default();
         if !status.success()
             || result.is_empty()
-            || (!self.applet() && result.len() != 8)
+            || (self.binary() == "work" && result.len() != 8)
             || answer.as_ref().is_some_and(|a| a != &result)
         {
             println!(
                 "timing {HOST} {} {tool} {status} wrong or missing output: {}",
                 self.name,
-                stderr.lines().last().unwrap_or("")
+                stderr.lines().take(12).collect::<Vec<_>>().join(" | ")
             );
             return None;
         }
@@ -168,7 +193,14 @@ fn main() {
             }
             let factor = (400000. / native.max(1.)).ceil().clamp(2., 128.) as usize;
             work.count *= factor;
-            assert!(work.count <= if work.applet() { 8192 } else { 1000000 });
+            assert!(
+                work.count
+                    <= if work.binary() == "work" {
+                        1000000
+                    } else {
+                        8192
+                    }
+            );
         }
         for (i, &tool) in tools.iter().enumerate() {
             let Some((cold, _)) = startup[i] else {

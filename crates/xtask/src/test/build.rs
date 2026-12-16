@@ -286,13 +286,33 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 if bench.is_some() {
                     programs.push(("timing".into(), examples.join("timing")));
                     let work = guests.join("workloads");
-                    fs::write(
-                        &work,
-                        std::env::var("EPITAPH_TRANSLATE_WORK").unwrap_or_default(),
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let request = std::env::var("EPITAPH_TRANSLATE_WORK").unwrap_or_default();
+                    fs::write(&work, &request).map_err(|e| e.to_string())?;
                     programs.push(("workloads".into(), work));
                     for arch in [Target::X86_64, Target::Aarch64] {
+                        let names: Vec<_> = request
+                            .split_whitespace()
+                            .filter(|n| matches!(*n, "zstd" | "xz" | "sqlite"))
+                            .collect();
+                        if !names.is_empty() {
+                            let attrs: Vec<_> = names
+                                .iter()
+                                .map(|name| format!("pkgsStatic.{name}.bin"))
+                                .collect();
+                            let packages = nix_store::fetch_packages(arch, &attrs)?;
+                            for name in names {
+                                let bin = if name == "sqlite" { "sqlite3" } else { name };
+                                let path = packages
+                                    .programs
+                                    .iter()
+                                    .map(|p| p.join("bin").join(bin))
+                                    .find(|p| p.is_file())
+                                    .ok_or_else(|| {
+                                        format!("missing static {bin} for {}", arch.as_str())
+                                    })?;
+                                programs.push((format!("{name}-{}", arch.as_str()), path));
+                            }
+                        }
                         let dir = std::env::var_os(arch.busybox_env())
                             .ok_or_else(|| format!("missing {}", arch.busybox_env()))?;
                         programs.push((
