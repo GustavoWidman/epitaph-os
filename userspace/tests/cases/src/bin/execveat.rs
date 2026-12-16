@@ -53,8 +53,9 @@ fn run(dir: u64, path: &str, args: &[&str], flags: u64) -> i32 {
 }
 
 /// What the program run says of itself: it was started as `name` and its
-/// thread is called `comm`.
-fn report(name: &str, comm: &str) -> i32 {
+/// thread is called after the file `path`.
+fn report(name: &str, path: &str) -> i32 {
+    let comm = path.rsplit('/').next().unwrap();
     // SAFETY: a string the kernel put on the stack.
     let execfn = unsafe { CStr::from_ptr(getauxval(AT_EXECFN) as *const c_char) };
     let found = fs::read_to_string("/proc/self/comm").unwrap_or_default();
@@ -76,8 +77,8 @@ fn main() {
         assert_eq!(must(fs::read("/proc/self/cmdline"), "cmdline"), [0]);
         return;
     }
-    if let [_, name, comm] = &args[..] {
-        std::process::exit(report(name, comm));
+    if let [_, name, path] = &args[..] {
+        std::process::exit(report(name, path));
     }
     let _ = fs::remove_dir_all(DIR);
     must(fs::create_dir(DIR), "mkdir");
@@ -91,6 +92,12 @@ fn main() {
         "write",
     );
     drop(script);
+    // The interpreter is started as the script, which is its last argument.
+    let told = format!("{DIR}/told");
+    let line = format!("#!{DIR}/program {told}\n");
+    must(fs::write(&told, line), "write");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    must(fs::set_permissions(&told, mode), "chmod");
     must(fs::write(format!("{DIR}/plain"), "x"), "write");
 
     let dir = must(File::open(DIR), "open");
@@ -172,5 +179,6 @@ fn main() {
         7,
         "a script by its path",
     );
+    expect(run(CWD, &told, &["x"], 0), 0, "what an interpreter is told");
     let _ = fs::remove_dir_all(DIR);
 }

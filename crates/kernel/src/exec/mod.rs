@@ -62,10 +62,13 @@ pub struct Credentials {
     pub secure: bool,
 }
 
-/// What the new program sees: its path for `AT_EXECFN`, its arguments and
-/// environment, already copied out of the old address space.
+/// What the new program sees: its arguments and environment, already copied
+/// out of the old address space, and where it goes.
 pub struct ExecArgs<'a> {
     pub path: &'a [u8],
+    /// What `execve` was to run, for `AT_EXECFN`: a script, if `path` is its
+    /// interpreter.
+    pub started_as: &'a [u8],
     pub argv: &'a [&'a [u8]],
     pub envp: &'a [&'a [u8]],
     pub credentials: Credentials,

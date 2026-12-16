@@ -38,7 +38,9 @@ pub(super) fn build(
         protection = protection.union(Protection::EXEC);
     }
     let (top, below_strings) = (args.layout.stack_top, args.layout.below_strings);
-    let strings = [args.path].into_iter().chain(args.argv.iter().copied());
+    let strings = [args.started_as]
+        .into_iter()
+        .chain(args.argv.iter().copied());
     let strings = strings.chain(args.envp.iter().copied());
     let strings: u64 = strings.map(|string| string.len() as u64 + 1).sum();
     let pointers = 8 * (args.argv.len() + args.envp.len()) as u64;
@@ -57,7 +59,7 @@ pub(super) fn build(
     space.change_traits(start.as_u64()..top, Traits::GROWS_DOWN, Traits::NONE);
 
     let mut stack = Stack { space, top };
-    let execfn = stack.push_string(args.path)?;
+    let execfn = stack.push_string(args.started_as)?;
     let envp = stack.push_strings(args.envp)?;
     let env_start = stack.top;
     let argv = stack.push_strings(args.argv)?;
