@@ -90,8 +90,8 @@ fn main() {
         Ok(8)
     );
     let seed = option_env!("UNIX_SEED").map_or(u64::from_ne_bytes(seed), |s| s.parse().unwrap());
-    println!("UNIX_SEED={seed}");
-    let mut random = Random(seed);
+    std::fs::write("/dev/console", format!("unix_model: UNIX_SEED={seed}\n")).unwrap();
+    let mut random = Random(seed.max(1));
     for _ in 0..10 {
         for kind in KINDS {
             exercise(&mut random, kind);
