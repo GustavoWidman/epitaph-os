@@ -260,6 +260,31 @@ fn packets() {
     expect(carries(&packet, b"out"), true, "a datagram");
     expect(checksum(&packet[..20]), 0, "the checksum of its header");
     expect(packet[12..16] == HERE.octets(), true, "where it is from");
+    const SO_NO_CHECK: i32 = 11;
+    use cases::net::{get_int, set_int, SOL_SOCKET};
+    expect(
+        get_int(&socket, SOL_SOCKET, SO_NO_CHECK).ok(),
+        Some(0),
+        "checksums by default",
+    );
+    for value in [1, 0] {
+        must(
+            set_int(&socket, SOL_SOCKET, SO_NO_CHECK, value),
+            "SO_NO_CHECK",
+        );
+        must(socket.send_to(b"udp", (THERE, 7)), "a datagram");
+        let packet = must(tunnel.read(), "a packet");
+        expect(
+            packet[26..28] == [0, 0],
+            value != 0,
+            "UDP checksum on the device",
+        );
+        expect(
+            checksum(&packet[..20]),
+            0,
+            "the IP header still has a checksum",
+        );
+    }
 
     let answer = datagram((THERE, 7), (HERE, port), b"in");
     expect(tunnel.write(&answer), Ok(answer.len()), "a packet");

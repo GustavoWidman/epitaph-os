@@ -792,6 +792,7 @@ constants! {
     SO_RCVBUF = 8;
     SO_KEEPALIVE = 9;
     SO_OOBINLINE = 10;
+    SO_NO_CHECK = 11;
     SO_LINGER = 13;
     SO_REUSEPORT = 15;
     SO_PASSCRED = 16;
