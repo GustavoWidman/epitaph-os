@@ -1,5 +1,7 @@
 //! Layouts specific to [`Personality::LinuxAarch64`](crate::Personality::LinuxAarch64).
 
+pub mod hwcap;
+
 use crate::ipc::IpcPerm;
 use crate::pod::{offsets, pod};
 use crate::types::SigaltStack;

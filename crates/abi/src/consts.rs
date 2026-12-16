@@ -505,6 +505,7 @@ constants! {
     AT_HWCAP2 = 26;
     AT_RSEQ_FEATURE_SIZE = 27;
     AT_RSEQ_ALIGN = 28;
+    AT_HWCAP3 = 29;
     AT_EXECFN = 31;
     AT_SYSINFO_EHDR = 33;
     AT_MINSIGSTKSZ = 51;
