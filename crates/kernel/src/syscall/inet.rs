@@ -175,7 +175,7 @@ fn may_ping(net: &Net) -> Result<()> {
 
 /// A new socket, open without a descriptor.
 pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>> {
-    if raw_type & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+    if protocol >= 263 || raw_type & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return Err(Errno::EINVAL);
     }
     let family = if domain == AF_INET {
@@ -736,6 +736,10 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 }
                 SocketOption::SO_SNDBUF => int(buffers(&socket).0 as i64),
                 SocketOption::SO_RCVBUF => int(buffers(&socket).1 as i64),
+                SocketOption::SO_PEEK_OFF if matches!(socket, Socket::Raw(_)) => {
+                    return Err(Errno::EOPNOTSUPP)
+                }
+                SocketOption::SO_PEEK_OFF => int(options.peek_offset.into()),
                 SocketOption::SO_REUSEADDR => int(options.reuseaddr.into()),
                 SocketOption::SO_REUSEPORT => int(options.reuseport.into()),
                 SocketOption::SO_KEEPALIVE => int(options.keepalive.into()),
@@ -1033,6 +1037,13 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     let force = SocketOption(name) == SocketOption::SO_RCVBUFFORCE;
                     let size = buffer_size(read_int(value, length)?, force, &RECEIVE_BUFFER);
                     set_common(&socket, |options| options.receive_buffer = Some(size));
+                }
+                SocketOption::SO_PEEK_OFF => {
+                    if matches!(socket, Socket::Raw(_)) {
+                        return Err(Errno::EOPNOTSUPP);
+                    }
+                    let offset = read_int(value, length)?;
+                    set_common(&socket, |options| options.peek_offset = offset);
                 }
                 SocketOption::SO_REUSEADDR => {
                     let on = flag()?;

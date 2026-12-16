@@ -873,7 +873,7 @@ impl RawSocket {
             if let Some(error) = state.error.take() {
                 return Some(Err(error));
             }
-            state.inbox.take(flags.peek).map(Ok)
+            state.inbox.take(flags.peek, 0).map(Ok)
         };
         let message = match take() {
             Some(result) => result?,
@@ -1022,6 +1022,10 @@ impl FileOps for RawSocket {
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         match Ioctl(cmd) {
+            Ioctl::TIOCOUTQ if !self.ping => {
+                uaccess::write(arg, &0i32)?;
+                Ok(0)
+            }
             Ioctl::FIONREAD => {
                 let next = self.state.lock().inbox.next_len();
                 uaccess::write(arg, &(next as i32))?;

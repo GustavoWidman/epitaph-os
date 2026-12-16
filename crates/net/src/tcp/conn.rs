@@ -1666,6 +1666,7 @@ impl Connection {
             bytes_sent: self.stats.bytes_sent,
             bytes_retrans: self.stats.bytes_retrans,
             send_queue: self.snd_end.since(self.snd_una) as u32,
+            notsent_bytes: self.snd_end.since(self.snd_max) as u32,
             receive_queue: self.receive.ready() as u32,
         }
     }

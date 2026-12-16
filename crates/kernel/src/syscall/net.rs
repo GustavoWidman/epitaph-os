@@ -280,8 +280,29 @@ impl AnySocket {
         }
     }
 
+    fn supports_credentials(&self, name: u32) -> bool {
+        match self {
+            Self::Unix(_) => true,
+            Self::Link(socket)
+                if socket.domain() == AF_NETLINK && name == SocketOption::SO_PASSCRED.0 =>
+            {
+                true
+            }
+            _ => !matches!(
+                SocketOption(name),
+                SocketOption::SO_PASSCRED
+                    | SocketOption::SO_PASSPIDFD
+                    | SocketOption::SO_PASSRIGHTS
+                    | SocketOption(34)
+            ),
+        }
+    }
+
     pub fn option(self, level: u32, name: u32, room: OptionRoom) -> Result {
         if level == SocketOption::SOL_SOCKET.0 {
+            if !self.supports_credentials(name) {
+                return Err(Errno::EOPNOTSUPP);
+            }
             let name = SocketOption(name);
             if let Some(cookie) = self.cookie(name) {
                 let length = room.bytes()?;
@@ -299,6 +320,17 @@ impl AnySocket {
     }
 
     pub fn set_option(self, level: u32, name: u32, value: u64, length: u32) -> Result {
+        if level == SocketOption::SOL_SOCKET.0 {
+            if length < 4 && name != 25 {
+                return Err(Errno::EINVAL);
+            }
+            if !self.supports_credentials(name) {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            if SocketOption(name) == SocketOption::SO_SNDLOWAT {
+                return Err(Errno::ENOPROTOOPT);
+            }
+        }
         match self {
             AnySocket::Inet(socket) => inet::setsockopt(socket, level, name, value, length),
             AnySocket::Link(socket) => link::setsockopt(&socket, level, name, value, length),
@@ -730,6 +762,19 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
             let size = inet::buffer_size(int()?, force, &RECEIVE_BUFFER);
             socket.set(|settings| settings.receive_buffer = size);
         }
+        SocketOption(84) => {
+            if length != 4 {
+                return Err(Errno::EINVAL);
+            }
+            if socket.kind() != Kind::Stream {
+                return Err(Errno::ENOPROTOOPT);
+            }
+            let on = int()?;
+            if !(0..=1).contains(&on) {
+                return Err(Errno::EINVAL);
+            }
+            socket.set(|settings| settings.inq = on != 0);
+        }
         SocketOption::SO_PASSCRED => {
             let on = int()? != 0;
             socket.set(|settings| settings.passes.cred = on);
@@ -1042,7 +1087,12 @@ impl ControlRoom {
 /// Writes the control messages of `received` into the buffer `header`
 /// names, installing the descriptors, and returns the bytes used and
 /// whether some did not fit.
-fn write_control(header: &Msghdr, received: Received, raw_flags: u32) -> Result<(usize, bool)> {
+fn write_control(
+    header: &Msghdr,
+    received: Received,
+    raw_flags: u32,
+    inq: Option<i32>,
+) -> Result<(usize, bool)> {
     let mut control = ControlRoom {
         bytes: Vec::new(),
         room: match header.msg_control {
@@ -1061,6 +1111,9 @@ fn write_control(header: &Msghdr, received: Received, raw_flags: u32) -> Result<
     control.put_files(received.rights, raw_flags & MSG_CMSG_CLOEXEC != 0);
     if received.passes.pidfd {
         control.put_pidfd(received.sender);
+    }
+    if let Some(left) = inq {
+        control.put(84, &left.to_ne_bytes());
     }
     if !control.bytes.is_empty() {
         uaccess::copy_to_user(header.msg_control, &control.bytes)?;
@@ -1104,7 +1157,11 @@ fn receive_message(
         uaccess::copy_to_user(header.msg_name, &name[..copied])?;
         header.msg_namelen = whole as u32;
     }
-    let (used, cut) = write_control(header, received, raw_flags)?;
+    let inq = socket
+        .settings()
+        .inq
+        .then(|| socket.readable_bytes().min(i32::MAX as usize) as i32);
+    let (used, cut) = write_control(header, received, raw_flags, inq)?;
     header.msg_controllen = used as u64;
     if cut {
         out_flags |= MSG_CTRUNC;

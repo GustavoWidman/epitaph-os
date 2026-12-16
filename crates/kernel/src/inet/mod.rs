@@ -128,6 +128,8 @@ pub struct Common {
     pub multicast: multicast::Options,
     pub multicast6: multicast::Options,
     pub multicast_address: Ipv4Addr,
+    /// SO_PEEK_OFF. Negative offsets select the front of the queue.
+    pub peek_offset: i32,
     pub keepalive: bool,
     pub broadcast: bool,
     /// `SO_NO_CHECK`: UDP over IPv4 sends no checksums.
@@ -286,6 +288,7 @@ impl Default for Common {
             multicast: multicast::Options::default(),
             multicast6: multicast::Options::default(),
             multicast_address: Ipv4Addr::UNSPECIFIED,
+            peek_offset: -1,
             keepalive: false,
             broadcast: false,
             no_check: false,
@@ -303,6 +306,25 @@ impl Default for Common {
 }
 
 impl Common {
+    pub fn peek_start(&self, peek: bool) -> usize {
+        if peek {
+            self.peek_offset.max(0) as usize
+        } else {
+            0
+        }
+    }
+
+    pub fn read_bytes(&mut self, peek: bool, count: usize) {
+        if self.peek_offset >= 0 {
+            let count = count.min(i32::MAX as usize) as i32;
+            self.peek_offset = if peek {
+                self.peek_offset.saturating_add(count)
+            } else {
+                (self.peek_offset - count).max(0)
+            };
+        }
+    }
+
     pub fn group_options(&self, group: IpAddr) -> multicast::Options {
         if group.is_ipv6() {
             self.multicast6

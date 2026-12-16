@@ -108,6 +108,7 @@ pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> R
             SocketOption::SO_ERROR => int(socket.take_error().map_or(0, |error| error as i64)),
             SocketOption::SO_SNDBUF => int(settings.send_buffer as i64),
             SocketOption::SO_RCVBUF => int(settings.receive_buffer as i64),
+            SocketOption::SO_PEEK_OFF => return Err(Errno::EOPNOTSUPP),
             SocketOption::SO_PASSCRED => int(settings.pass_cred.into()),
             SocketOption::SO_REUSEADDR
             | SocketOption::SO_REUSEPORT
@@ -166,6 +167,7 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
                 let size = buffer_size(read_int(value, length)?, force, &RECEIVE_BUFFER);
                 socket.set_settings(&mut |settings| settings.receive_buffer = size);
             }
+            SocketOption::SO_PEEK_OFF => return Err(Errno::EOPNOTSUPP),
             SocketOption::SO_PASSCRED => {
                 let on = read_int(value, length)? != 0;
                 socket.set_settings(&mut |settings| settings.pass_cred = on);
