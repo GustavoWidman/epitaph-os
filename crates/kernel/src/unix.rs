@@ -943,9 +943,12 @@ impl Socket {
         Ok(received)
     }
 
-    /// The queue shrank: senders waiting for room in it may go on.
+    /// The queue shrank: senders waiting for room in it may go on. Those of a
+    /// stream wait at their own end.
     fn drained(&self) {
-        self.head.notify(WRITABLE);
+        if self.kind != Kind::Stream {
+            self.head.notify(WRITABLE);
+        }
         if let Some(peer) = self.peer() {
             peer.head.notify(WRITABLE);
         }
