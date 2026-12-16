@@ -617,6 +617,11 @@ pub(super) fn wake(task: &Arc<Task>) {
     sched::interrupt(task);
 }
 
+/// Whether another thread has `thread` end; see [`end_thread`].
+pub(super) fn is_to_end(thread: &Thread) -> bool {
+    thread.exit_requested.load(Ordering::Acquire)
+}
+
 /// Has the thread of `task` end on its way back to user mode.
 pub(super) fn end_thread(task: &Arc<Task>) {
     let thread = task.user().expect("a process's tasks are user tasks");

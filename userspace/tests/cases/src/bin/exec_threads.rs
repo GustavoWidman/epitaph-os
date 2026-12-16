@@ -4,12 +4,14 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::raw::{at, call, text, Sys};
 use cases::sys;
 
-const ROUNDS: usize = 60;
+/// For how long it goes on, as what can go wrong does so seldom.
+const LASTS: Duration = Duration::from_millis(500);
 const THREADS: u32 = 4;
 const RAN: i32 = 7;
 
@@ -40,7 +42,7 @@ fn run_at_once() -> i32 {
             over.store(true, Ordering::Relaxed);
         });
     }
-    thread::sleep(std::time::Duration::from_secs(5));
+    thread::sleep(Duration::from_secs(5));
     1
 }
 
@@ -48,7 +50,11 @@ fn main() {
     if std::env::args().next().as_deref() == Some("ran") {
         std::process::exit(RAN);
     }
-    for round in 0..ROUNDS {
+    let start = Instant::now();
+    for round in 0.. {
+        if start.elapsed() > LASTS {
+            return;
+        }
         let child = sys::spawn(run_at_once);
         let code = sys::exit_code(sys::wait(child));
         if code != Some(RAN) {

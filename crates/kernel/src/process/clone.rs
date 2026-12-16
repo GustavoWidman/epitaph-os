@@ -312,6 +312,12 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         None => {
             identity.ns().hold(tid);
             birthplace.add_thread(thread, &task);
+            // A thread that another has end, to run a program, leaves things
+            // as they are in the middle of making this one, which must not
+            // come upon them.
+            if signal::is_to_end(thread) {
+                signal::end_thread(&task);
+            }
         }
     }
     drop(number);
