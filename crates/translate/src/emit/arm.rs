@@ -12,6 +12,7 @@ pub(super) struct Arm {
     epilogue: Option<usize>,
     ordered: Vec<Ordered>,
     native_flags: bool,
+    flagm: bool,
 }
 
 struct Ordered {
@@ -24,15 +25,20 @@ const RET: u32 = 0xd65f03c0;
 const DMB_ISH: u32 = 0xd5033bbf;
 
 impl Arm {
-    pub(super) fn new(native_flags: bool) -> Self {
+    pub(super) fn new(native_flags: bool, flagm: bool) -> Self {
         Self {
             native_flags,
+            flagm,
             ..Self::default()
         }
     }
     // Keep inverted carry at links. A subtraction already has the
     // required polarity, so unsigned comparisons map directly to B.cond.
     fn invert_carry(&mut self) {
+        if self.flagm {
+            self.word(0xd500401f); // CFINV
+            return;
+        }
         self.word(0xd53b4205); // MRS X5,NZCV
         self.word(0xd26300a5); // EOR X5,X5,#1<<29
         self.word(0xd51b4205); // MSR NZCV,X5
@@ -212,6 +218,7 @@ impl Arm {
             _ => {
                 let b = self.operand(rhs, true);
                 let op = match alu {
+                    AddShift(shift) => 0x8b000000 | u32::from(shift) << 10,
                     Add => 0x8b000000,
                     Sub => 0xcb000000,
                     And => 0x8a000000,
@@ -232,12 +239,30 @@ impl Arm {
         self.word(base | a << 5 | d);
     }
 
-    fn access(&mut self, features: crate::Features, bits: u8, load: bool, addr: u32, data: u32) {
+    fn access(
+        &mut self,
+        features: crate::Features,
+        bits: u8,
+        load: bool,
+        addr: u32,
+        data: u32,
+        offset: i16,
+    ) {
         let size = bits.trailing_zeros() - 3;
         let operands = size << 30 | addr << 5 | data;
-        let plain = operands | if load { 0x39400000 } else { 0x39000000 };
-        if features.rcpc && !features.tso {
-            let ordered = operands | if load { 0x38bfc000 } else { 0x089ffc00 };
+        let unscaled = operands | (u32::from(load) << 22) | ((offset as u32 & 511) << 12);
+        let plain = if offset == 0 {
+            operands | if load { 0x39400000 } else { 0x39000000 }
+        } else {
+            unscaled | 0x38000000
+        };
+        if (features.rcpc || features.rcpc2) && !features.tso {
+            let ordered = if offset != 0 {
+                debug_assert!(features.rcpc2);
+                unscaled | 0x19000000
+            } else {
+                operands | if load { 0x38bfc000 } else { 0x089ffc00 }
+            };
             if self.epilogue.is_some() && size != 0 {
                 self.ordered.push(Ordered {
                     offset: self.code.len(),
@@ -428,7 +453,7 @@ impl Machine for Arm {
         for i in rest {
             if i.condition.is_some()
                 || i.steps.iter().filter(|s| s.live).any(|s| {
-                    !matches!(s.op, Op::Compute(_) | Op::Load(_) | Op::Store(_))
+                    !matches!(s.op, Op::Compute(_) | Op::Load(..) | Op::Store(..))
                         || s.args.iter().any(|v| matches!(v, Reg(crate::C..=crate::A)))
                 })
                 || i.writes.iter().any(|(r, v)| {
@@ -618,15 +643,15 @@ impl Machine for Arm {
                 let a = self.operand(args[0], false);
                 self.alu(alu, dst, a, args[1]);
             }
-            Op::Load(bits) | Op::Store(bits) if self.epilogue.is_some() => {
+            Op::Load(bits, offset) | Op::Store(bits, offset) if self.epilogue.is_some() => {
                 let a = self.operand(args[0], false);
-                let load = matches!(op, Op::Load(_));
+                let load = matches!(op, Op::Load(..));
                 let r = if load {
                     dst
                 } else {
                     self.operand(args[1], true)
                 };
-                self.access(features, bits, load, a, r);
+                self.access(features, bits, load, a, r, offset);
                 if !load {
                     return true;
                 }
@@ -663,8 +688,8 @@ impl Machine for Arm {
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
             Op::SkipZero(_) => unreachable!(),
             Op::Compute(_) => unreachable!(),
-            Op::Load(bits) => self.access(features, bits, true, 1, 1),
-            Op::Store(bits) => self.access(features, bits, false, 1, 2),
+            Op::Load(bits, offset) => self.access(features, bits, true, 1, 1, offset),
+            Op::Store(bits, offset) => self.access(features, bits, false, 1, 2, offset),
         }
     }
 }
@@ -781,4 +806,48 @@ fn branch(bytes: i64) -> Option<u32> {
 pub(super) fn direct(from: usize, to: Option<usize>) -> Option<Vec<u8>> {
     let bytes = to.map_or(4, |addr| addr as i128 - from as i128);
     Some(branch(i64::try_from(bytes).ok()?)?.to_le_bytes().to_vec())
+}
+
+/// Fold displacements only after liveness has fixed the fault boundaries.
+/// The incoming base remains live until the transfer itself.
+pub(crate) fn addresses(i: &mut crate::ir::Instruction, features: crate::Features) {
+    use crate::ir::{self, Value::*};
+    let mut changed = false;
+    for index in (0..i.steps.len()).rev() {
+        let (before, rest) = i.steps.split_at_mut(index);
+        let s = &mut rest[0];
+        if !s.live {
+            continue;
+        }
+        match (s.op, s.args) {
+            (Op::Compute(Add), [_, Temp(t)]) => {
+                if let (Op::Compute(Shl), [r, Imm(shift @ 1..=63)]) = (before[t].op, before[t].args)
+                {
+                    s.op = Op::Compute(AddShift(shift as u8));
+                    s.args[1] = r;
+                    changed = true;
+                }
+            }
+            (Op::Load(bits, 0) | Op::Store(bits, 0), [Temp(t), _])
+                if features.tso || features.rcpc2 || !features.rcpc =>
+            {
+                let (Op::Compute(Add), [base, Imm(d)]) = (before[t].op, before[t].args) else {
+                    continue;
+                };
+                if (-256..=255).contains(&(d as i64)) {
+                    s.op = if matches!(s.op, Op::Load(..)) {
+                        Op::Load(bits, d as i16)
+                    } else {
+                        Op::Store(bits, d as i16)
+                    };
+                    s.args[0] = base;
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if changed {
+        ir::liveness(core::slice::from_mut(i), ir::ALL, true);
+    }
 }

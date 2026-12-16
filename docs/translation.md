@@ -99,7 +99,8 @@ also live in the state. Guest SP is always distinct from host SP.
 
 On a baseline Arm host, x86 loads have a trailing DMB ISH and stores a
 leading DMB ISH. With RCpc, units use LDAPR and STLR at the operand
-width. A synchronous BUS_ADRALN at a recorded ordered instruction
+width. RCpc2 also allows LDAPUR and STLUR with a signed nine-bit
+displacement. A synchronous BUS_ADRALN at a recorded ordered instruction
 replaces it with a branch to an ordinary access and barrier, then
 retries. The fallback has its own PC record. The standalone block API
 has no signal handler and checks alignment before an ordered access.
@@ -111,8 +112,9 @@ on x86.
 
 Atomic operations use locked x86 instructions or a compare-exchange
 loop, and Arm load-exclusive/store-exclusive loops or LSE instructions.
-The runtime supplies RCpc and LSE from the host. The library probes
-nothing. LSE2, FlagM, AFP, BMI and AVX have no special lowering yet.
+The runtime supplies RCpc, RCpc2, FlagM and LSE from the host. FlagM
+allows CFINV to invert carry in one instruction. The library probes
+nothing. LSE2, AFP, BMI and AVX have no special lowering yet.
 The Arm guest exclusive monitor saves address, width and value. A
 conditional store checks the reservation and compares the saved value
 atomically. An intervening guest store, trap or CLREX clears the

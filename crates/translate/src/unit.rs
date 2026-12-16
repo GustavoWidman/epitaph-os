@@ -146,6 +146,7 @@ pub fn unit<'a>(
 ) -> Result<Unit, Illegal> {
     let mut nodes = graph(guest, pc, fetch)?;
     let native = guest == Arch::X86 && host == Arch::Arm;
+    features.tso |= guest == Arch::Arm;
     for node in &mut nodes {
         let mut previous = None;
         for i in &mut node.instructions {
@@ -162,9 +163,11 @@ pub fn unit<'a>(
             }
             previous = i.arithmetic.map(|a| a.op);
             ir::native_flags(i);
+            if native {
+                emit::addresses(i, features)
+            }
         }
     }
-    features.tso |= guest == Arch::Arm;
     Ok(emit::unit(host, features, base, &nodes, native))
 }
 

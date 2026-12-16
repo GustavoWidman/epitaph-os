@@ -109,11 +109,12 @@ impl Cpu {
                     }
                 }
                 Op::Compute(op) => op.eval(x, y),
-                Op::Load(bits) | Op::Store(bits) => {
+                Op::Load(bits, offset) | Op::Store(bits, offset) => {
+                    let x = x.wrapping_add_signed(i64::from(offset));
                     let len = usize::from(bits / 8);
                     let bytes = self.memory.get_mut(x as usize..)?.get_mut(..len)?;
                     let mut data = [0u8; 8];
-                    if matches!(s.op, Op::Load(_)) {
+                    if matches!(s.op, Op::Load(..)) {
                         data[..len].copy_from_slice(bytes)
                     } else {
                         bytes.copy_from_slice(&y.to_le_bytes()[..len])
@@ -867,4 +868,45 @@ fn compare_branches_use_host_conditions() {
         assert_eq!(decode(start), Opcode::SUBS);
         assert!(matches!(decode(branch), Opcode::Bcc(_)));
     }
+}
+
+#[test]
+fn ordered_displacements_and_scaled_indices() {
+    use yaxpeax_arch::{Decoder, U8Reader};
+    use yaxpeax_arm::armv8::a64::InstDecoder;
+    // MOV EAX,[RSI-1]; MOV [RSI+24],RDX; MOV EDI,[RDX+RCX*4]; ADD EAX,EDX
+    let bytes = [
+        0x8b, 0x46, 0xff, 0x48, 0x89, 0x56, 0x18, 0x8b, 0x3c, 0x8a, 0x01, 0xd0,
+    ];
+    let f = Features {
+        rcpc: true,
+        rcpc2: true,
+        flagm: true,
+        ..Features::default()
+    };
+    let u = unit(X86, Arm, f, 0, 0, |p| bytes.get(p as usize..)).unwrap();
+    let text = &u.text;
+    assert_eq!(u.alignment.len(), 3);
+    let decode = |at| {
+        let word = &text.code[at..at + 4];
+        let inst = InstDecoder::default()
+            .decode(&mut U8Reader::new(word))
+            .unwrap();
+        alloc::format!("{inst}")
+    };
+    let [load, store, indexed, add, ..] = text.sites.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(store.offset - load.offset, 4);
+    assert_eq!(indexed.offset - store.offset, 4);
+    assert_eq!(add.offset - indexed.offset, 8);
+    assert!(decode(load.offset).starts_with("ldapur "));
+    assert!(decode(store.offset).starts_with("stlur "));
+    assert!(decode(indexed.offset).starts_with("add "));
+    let instructions: Vec<_> = (add.offset..text.sites[4].offset)
+        .step_by(4)
+        .map(decode)
+        .collect();
+    // yaxpeax prints the generic PSTATE spelling of CFINV.
+    assert_eq!(instructions[2], "msr pstate.0x0, #0x0");
 }

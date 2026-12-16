@@ -17,6 +17,7 @@ use Value::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Alu {
     Add,
+    AddShift(u8),
     Sub,
     And,
     Or,
@@ -39,6 +40,7 @@ impl Alu {
     pub(super) fn eval(self, a: u64, b: u64) -> u64 {
         match self {
             Add => a.wrapping_add(b),
+            AddShift(s) => a.wrapping_add(b << s),
             Sub => a.wrapping_sub(b),
             And => a & b,
             Or => a | b,
@@ -78,8 +80,8 @@ pub(super) enum Op {
     Fence,
     Float(crate::simd::Float, u8),
     Compute(Alu),
-    Load(u8),
-    Store(u8),
+    Load(u8, i16),
+    Store(u8, i16),
     /// Return before touching memory if the first operand is zero.
     /// A failed exclusive store also sets its status register.
     SkipZero(Option<u8>),
@@ -148,7 +150,7 @@ impl Builder {
                     .steps
                     .borrow()
                     .iter()
-                    .any(|s| matches!(s.op, Op::Store(_) | Op::Atomic(..))))
+                    .any(|s| matches!(s.op, Op::Store(..) | Op::Atomic(..))))
         {
             self.write(crate::RESERVATION, Imm(0));
         }
@@ -185,7 +187,7 @@ impl Builder {
             let steps = self.steps.borrow();
             let step = &steps[t];
             match step.op {
-                Op::Load(width) | Op::Atomic(width, _) if width <= bits => return a,
+                Op::Load(width, _) | Op::Atomic(width, _) if width <= bits => return a,
                 Op::Compute(And) if matches!(step.args[1],Imm(k) if k<=mask(bits)) => return a,
                 Op::Compute(Eq | Less) => return a,
                 _ => {}
@@ -220,10 +222,10 @@ impl Builder {
         self.step(Op::Atomic(bits, op), address, source)
     }
     pub(super) fn load(&self, addr: Value, bits: u8) -> Value {
-        self.step(Op::Load(bits), addr, Imm(0))
+        self.step(Op::Load(bits, 0), addr, Imm(0))
     }
     pub(super) fn store(&self, addr: Value, bits: u8, data: Value) {
-        self.step(Op::Store(bits), addr, data);
+        self.step(Op::Store(bits, 0), addr, data);
     }
     pub(super) fn write(&self, r: u8, value: Value) {
         // Capture old registers before a parallel copy, e.g. LDP with

@@ -42,6 +42,10 @@ pub struct Features {
     pub lse: bool,
     /// Arm load-acquire RCpc instructions are available.
     pub rcpc: bool,
+    /// Arm unscaled RCpc transfers with a signed nine-bit displacement.
+    pub rcpc2: bool,
+    /// Arm flag manipulation instructions, including CFINV.
+    pub flagm: bool,
 }
 
 /// Where control goes after a block. The state holds the chosen address,

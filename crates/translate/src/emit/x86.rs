@@ -431,13 +431,13 @@ impl Machine for X86 {
             return false;
         }
         match i.steps[t].op {
-            Op::Load(bits) => self.indexed_load(i, dst, bits, i.steps[t].args[0]),
+            Op::Load(bits, 0) => self.indexed_load(i, dst, bits, i.steps[t].args[0]),
             Op::Compute(And | Add) => self.accumulate(i, dst, t),
             _ => false,
         }
     }
     fn select(&mut self, op: Op, args: [Place; 2], out: Place, _: crate::Features) -> bool {
-        if let Op::Load(bits) = op {
+        if let Op::Load(bits, 0) = op {
             if let Some(a) = self.reg(args[0]) {
                 self.load(bits, self.reg(out).unwrap_or(0), a, None, 0);
                 if self.reg(out).is_none() {
@@ -535,6 +535,7 @@ impl Machine for X86 {
             Op::Atomic(bits, kind) => self.atomic(kind, bits),
             Op::SkipZero(_) => unreachable!(),
             Op::Compute(alu) => self.bytes(match alu {
+                AddShift(_) => unreachable!(),
                 Add => &[0x48, 0x01, 0xc8],
                 Sub => &[0x48, 0x29, 0xc8],
                 And => &[0x48, 0x21, 0xc8],
@@ -560,14 +561,15 @@ impl Machine for X86 {
                 Eq => &[0x48, 0x39, 0xc8, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0],
                 Less => &[0x48, 0x39, 0xc8, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0],
             }),
-            Op::Load(bits) => self.bytes(match bits {
+            Op::Load(_, 1.. | ..=-1) | Op::Store(_, 1.. | ..=-1) => unreachable!(),
+            Op::Load(bits, 0) => self.bytes(match bits {
                 8 => &[0x0f, 0xb6, 0],
                 16 => &[0x0f, 0xb7, 0],
                 32 => &[0x8b, 0],
                 64 => &[0x48, 0x8b, 0],
                 _ => unreachable!(),
             }),
-            Op::Store(bits) => self.bytes(match bits {
+            Op::Store(bits, 0) => self.bytes(match bits {
                 8 => &[0x88, 8],
                 16 => &[0x66, 0x89, 8],
                 32 => &[0x89, 8],

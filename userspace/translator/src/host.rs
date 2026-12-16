@@ -7,6 +7,8 @@ pub(crate) fn features() -> Features {
     {
         Features {
             rcpc: std::arch::is_aarch64_feature_detected!("rcpc"),
+            rcpc2: std::arch::is_aarch64_feature_detected!("rcpc2"),
+            flagm: std::arch::is_aarch64_feature_detected!("flagm"),
             lse: std::arch::is_aarch64_feature_detected!("lse"),
             ..Features::default()
         }

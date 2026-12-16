@@ -4,6 +4,7 @@
 
 mod arm;
 mod x86;
+pub(super) use arm::addresses;
 pub(super) use x86::arm_condition;
 
 use crate::ir::{Arithmetic, Instruction, Op, Value};
@@ -46,7 +47,7 @@ fn allocate(i: &Instruction, registers: &[u8]) -> (Vec<Place>, usize) {
         if !s.live
             || matches!(
                 s.op,
-                Op::Store(_) | Op::SkipZero(_) | Op::Fence | Op::ComparePair(_)
+                Op::Store(..) | Op::SkipZero(_) | Op::Fence | Op::ComparePair(_)
             )
         {
             continue;
@@ -172,7 +173,7 @@ fn body<M: Machine>(
                 continue;
             }
             m.read(false, place(s.args[0]));
-            if !matches!(s.op, Op::Load(_)) {
+            if !matches!(s.op, Op::Load(..)) {
                 m.read(true, place(s.args[1]));
             }
             if let Op::SkipZero(status) = s.op {
@@ -195,7 +196,7 @@ fn body<M: Machine>(
             m.apply(s.op, features);
             if !matches!(
                 s.op,
-                Op::Store(_) | Op::SkipZero(_) | Op::Fence | Op::ComparePair(_)
+                Op::Store(..) | Op::SkipZero(_) | Op::Fence | Op::ComparePair(_)
             ) {
                 m.write(map[t]);
             }
@@ -223,7 +224,13 @@ pub(super) fn unit(
     native: bool,
 ) -> Unit {
     match host {
-        Arch::Arm => graph(arm::Arm::new(native), features, base, nodes, native),
+        Arch::Arm => graph(
+            arm::Arm::new(native, features.flagm),
+            features,
+            base,
+            nodes,
+            native,
+        ),
         Arch::X86 => graph(x86::X86::new(nodes), features, base, nodes, native),
     }
 }
