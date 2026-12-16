@@ -103,7 +103,15 @@ impl Loop {
         buffer: Option<Arc<Mutex<Bounce>>>,
     ) {
         let state = self.state.lock();
-        let Some(binding) = state.as_ref() else {
+        // A batch may have been built before a resize, or through a
+        // partition that outlived the old end of the disk.
+        let end = self.media.sectors.load(Ordering::Acquire);
+        let block = u64::from(self.media.block.load(Ordering::Acquire)) / SECTOR_SIZE;
+        let fits = |request: &Request| {
+            request.sector + request.sectors <= end
+                && (request.sector | request.sectors).is_multiple_of(block)
+        };
+        let Some(binding) = state.as_ref().filter(|_| requests.iter().all(fits)) else {
             for request in requests {
                 request.done.complete(request.op == Op::Flush);
             }
