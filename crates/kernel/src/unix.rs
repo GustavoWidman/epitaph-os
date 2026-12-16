@@ -722,7 +722,7 @@ impl Socket {
                 self.send_message(&target, data, ancillary, nonblocking)
             }
         };
-        if result == Err(Errno::EPIPE) && !flags.no_signal {
+        if self.kind == Kind::Stream && result == Err(Errno::EPIPE) && !flags.no_signal {
             raise_sigpipe();
         }
         result
@@ -840,7 +840,7 @@ impl Socket {
                     Errno::ECONNREFUSED
                 });
             }
-            if self.kind.connected() && state.read_shut {
+            if state.read_shut {
                 return Err(Errno::EPIPE);
             }
             if let Role::Connected(peer) = &state.role {
@@ -892,8 +892,7 @@ impl Socket {
                 }
             }
             if state.queue.is_empty() {
-                let ended = state.read_shut
-                    || (self.kind.connected() && matches!(state.role, Role::Disconnected));
+                let ended = state.read_shut && (self.kind.connected() || !nonblocking);
                 if ended {
                     return Ok(Some(Received {
                         copied: 0,
