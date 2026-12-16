@@ -132,7 +132,7 @@ impl TcpSocket {
                         false => Some(piece),
                     };
                     if let Some(piece) = refused {
-                        self.queue(&mut state, Source::Shared(piece), left > 0, &mut out);
+                        self.queue(&mut state, Source::Shared(piece), left > 0, false, &mut out);
                     }
                 }
                 self.has_room(&mut state)

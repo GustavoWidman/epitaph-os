@@ -62,6 +62,10 @@ pub struct Connection {
     snd_max: Seq,
     /// Where the data the program wrote ends.
     snd_end: Seq,
+    /// The outgoing pointer names the byte *after* the urgent byte.
+    urgent_out: Option<Seq>,
+    urgent_in: Option<Seq>,
+    urgent_read: bool,
     snd_wnd: usize,
     max_snd_wnd: usize,
     snd_wl1: Seq,
@@ -182,6 +186,9 @@ impl Connection {
             snd_nxt: iss,
             snd_max: iss,
             snd_end: iss + 1,
+            urgent_out: None,
+            urgent_in: None,
+            urgent_read: false,
             snd_wnd: 0,
             max_snd_wnd: 0,
             snd_wl1: Seq(0),
@@ -419,6 +426,33 @@ impl Connection {
         self.hold = more;
     }
 
+    /// Mark the last queued byte urgent until acknowledged.
+    pub fn mark_urgent(&mut self) {
+        self.urgent_out = Some(self.snd_end);
+    }
+
+    pub fn urgent_offset(&self) -> Option<usize> {
+        let at = self.urgent_in?;
+        usize::try_from(at.diff(self.read_to())).ok()
+    }
+
+    pub fn urgent_pending(&self) -> bool {
+        !self.urgent_read
+            && self
+                .urgent_offset()
+                .is_some_and(|offset| offset < self.readable())
+    }
+
+    /// An out-of-band read leaves the position of the mark intact.
+    pub fn urgent_byte(&mut self, peek: bool) -> Option<Bytes> {
+        if self.urgent_read {
+            return None;
+        }
+        let byte = self.peek(self.urgent_offset()?, 1)?;
+        self.urgent_read = !peek;
+        Some(byte)
+    }
+
     /// Bytes ready to read.
     pub fn readable(&self) -> usize {
         self.receive.ready()
@@ -436,6 +470,9 @@ impl Connection {
     /// Takes up to `max` bytes, in one slice.
     pub fn read(&mut self, max: usize) -> Option<Bytes> {
         let bytes = self.receive.take(max)?;
+        if self.urgent_in.is_some_and(|at| at < self.read_to()) {
+            self.urgent_in = None;
+        }
         self.check_window_update();
         Some(bytes)
     }
@@ -986,7 +1023,18 @@ impl Connection {
         if self.state == State::Closed {
             return events;
         }
+        let pending = self.urgent_pending();
+        if segment.header.flags.has(Flags::URG) && segment.header.urgent != 0 {
+            let at = segment.seq() + usize::from(segment.header.urgent) - 1;
+            if at >= self.read_to() && self.urgent_in.is_none_or(|old| at > old) {
+                self.urgent_in = Some(at);
+                self.urgent_read = false;
+            }
+        }
         events |= self.process_data(now, segment, out);
+        if !pending && self.urgent_pending() {
+            events |= Events::URGENT;
+        }
         if self.config.keepalive && self.state.synchronized() && self.state != State::TimeWait {
             self.rearm_keepalive(now);
         }
@@ -1047,6 +1095,9 @@ impl Connection {
         let data_acked = ack.min(self.snd_end).since(self.snd_una);
         self.send.consume(data_acked);
         self.snd_una = ack;
+        if self.urgent_out.is_some_and(|end| end <= ack) {
+            self.urgent_out = None;
+        }
         if self.snd_nxt < ack {
             self.snd_nxt = ack;
         }
@@ -1135,7 +1186,11 @@ impl Connection {
     /// was SACKed.
     fn retransmit_hole(&mut self, now: Instant, from: Seq, out: &mut impl Output) {
         let size = self.segment_size();
-        let limit = size.max(self.config.segment_limit);
+        let limit = if self.urgent_out.is_some() {
+            size
+        } else {
+            size.max(self.config.segment_limit)
+        };
         let (start, end, most) = match self.scoreboard.next_hole(from) {
             Some((start, end)) => (start, end, limit),
             None if from == self.snd_una => (from, self.snd_max, size),
@@ -1381,6 +1436,13 @@ impl Connection {
             }
             header.options.sack_count = count;
         }
+        if let Some(end) = self.urgent_out {
+            let pointer = end.since(seq);
+            if (1..=u16::MAX as usize).contains(&pointer) {
+                header.flags = header.flags | Flags::URG;
+                header.urgent = pointer as u16;
+            }
+        }
         let length = payload.len();
         let size = self.segment_size();
         let segments = length.div_ceil(size).max(1) as u32;
@@ -1544,7 +1606,13 @@ impl Connection {
             if length == 0 && !fin {
                 break;
             }
-            if length > 0 && length < size && !fin && !force && self.snd_nxt >= self.snd_max {
+            if length > 0
+                && length < size
+                && !fin
+                && !force
+                && self.urgent_out.is_none()
+                && self.snd_nxt >= self.snd_max
+            {
                 let window_limited = length < unsent;
                 let outstanding = self.snd_max > self.snd_una;
                 if self.config.cork || self.hold {
