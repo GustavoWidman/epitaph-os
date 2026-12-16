@@ -8,3 +8,7 @@ for program in c rust atomic float std; do
         cmp /tmp/native /tmp/translated
     done
 done
+# The native reference has to run on Armv8.0 CPUs without LSE.
+/bin/"atomic-$(uname -m)" >/tmp/native
+/bin/translator /bin/lse-aarch64 >/tmp/translated
+cmp /tmp/native /tmp/translated
