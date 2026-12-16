@@ -205,13 +205,18 @@ impl Arm {
 }
 
 impl Machine for Arm {
-    fn wide_run(
+    fn vector_run(
         &mut self,
         insns: &[crate::ir::Instruction],
+        features: crate::Features,
         flags: FlagSource,
         sites: &mut Vec<crate::Site>,
     ) -> usize {
-        self.upper_run(insns, flags, sites)
+        if insns[0].wide.is_some() {
+            self.upper_run(insns, flags, sites)
+        } else {
+            self.sha_run(insns, features, flags, sites)
+        }
     }
     fn guarded_prefix(
         &mut self,

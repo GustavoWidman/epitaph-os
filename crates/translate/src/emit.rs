@@ -141,9 +141,10 @@ trait Machine {
     fn environment(&mut self, enter: bool);
     fn enter(&mut self);
     fn countdown(&mut self, address: u64, pc: u64);
-    fn wide_run(
+    fn vector_run(
         &mut self,
         _insns: &[Instruction],
+        _features: Features,
         _flags: FlagSource,
         _sites: &mut Vec<Site>,
     ) -> usize {
@@ -250,8 +251,8 @@ fn body<M: Machine>(
         if index < emitted {
             continue;
         }
-        if i.wide.is_some() {
-            let count = m.wide_run(&insns[index..], flags, sites);
+        if i.wide.is_some() || i.vector.is_some() {
+            let count = m.vector_run(&insns[index..], features, flags, sites);
             if count > 0 {
                 emitted = index + count;
                 address = reuse::Address::default();

@@ -9,6 +9,7 @@ fn words(pair: [u64; 2]) -> [u32; 4] {
 
 pub(super) fn check() {
     let mut rng = Random(SEED ^ 0x5a1);
+    chains(&mut rng);
     for op in 0xc8..=0xce {
         for n in 0..128 {
             let mut c = sample(Arch::X86, &mut rng);
@@ -116,4 +117,44 @@ fn sha256(op: u8, mut x: [u32; 4], y: [u32; 4], wk: [u32; 4]) -> [u32; 4] {
         x = [state[5], state[4], state[1], state[0]];
     }
     x
+}
+
+fn chains(rng: &mut Random) {
+    for n in 0..96 {
+        let mut c = sample(Arch::X86, rng);
+        let x = 1 + rng.next() as u8 % 6;
+        let y = x + 1;
+        let round = |a: u8, b: u8| [0x0f, 0x38, 0xcb, 0xc0 | a << 3 | b];
+        for _ in 0..3 {
+            c.bytes.extend(round(x, y));
+            // A schedule operation can clobber the message or either
+            // state register. A different shuffle can change round three.
+            let dst = match n % 6 {
+                0 => x,
+                1 => y,
+                2 => 0,
+                _ => (y % 7) + 1,
+            };
+            c.bytes.extend([0x0f, 0x38, 0xcd, 0xc0 | dst << 3 | y]);
+            let control = if n % 6 == 3 {
+                rng.next() as u8
+            } else if n % 2 == 0 {
+                0x0e
+            } else {
+                0x4e
+            };
+            c.bytes.extend([0x66, 0x0f, 0x70, 0xc0, control]);
+            c.bytes.extend(round(y, x));
+            c.bytes.extend([0x66, 0x0f, 0xfe, 0x06]);
+        }
+        let actual = c.execute(false);
+        let mut fallback = host::features();
+        if fallback.sha {
+            fallback.sha = false;
+            assert_eq!(actual, c.linked_with(fallback), "{:02x?}", c.bytes);
+            if HOST == Arch::X86 {
+                assert_eq!(actual, c.execute(true));
+            }
+        }
+    }
 }
