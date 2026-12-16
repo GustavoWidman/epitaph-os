@@ -167,8 +167,11 @@ pub fn utimensat(dirfd: i32, path: u64, times: u64, flags: u32) -> Result {
     if atime.is_none() && mtime.is_none() {
         return Ok(0);
     }
-    let location = if path == 0 {
-        file(dirfd)?.path().cloned().ok_or(Errno::EBADF)?
+    let location = if path == 0 && dirfd != AT_FDCWD {
+        if flags.0 != 0 {
+            return Err(Errno::EINVAL);
+        }
+        location(dirfd)?
     } else {
         let path = read_path(path)?;
         with_caller(|caller| lookup(caller, dirfd, &path, flags))?
