@@ -1050,6 +1050,11 @@ fn run_handler(
     let use_altstack = flags & SigactionFlags::SA_ONSTACK.0 != 0
         && altstack.ss_flags & SS_DISABLE == 0
         && !on_stack(&altstack, sp);
+    let stack_top = match use_altstack {
+        // One that ends past the last address has no room for anything.
+        true => Some(altstack.ss_sp.checked_add(altstack.ss_size).ok_or(())?),
+        false => None,
+    };
     let delivery = SignalDelivery {
         info,
         action,
@@ -1058,7 +1063,7 @@ fn run_handler(
             ss_flags: stack_flags(&altstack, sp),
             ..altstack
         },
-        stack_top: use_altstack.then(|| altstack.ss_sp + altstack.ss_size),
+        stack_top,
         sigreturn: thread
             .mm()
             .with(|space| space.sigreturn())
