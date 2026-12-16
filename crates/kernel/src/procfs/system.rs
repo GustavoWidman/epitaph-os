@@ -38,7 +38,10 @@ use crate::{
     random::{self, NEEDED},
     sched,
     sync::IrqSpinLock,
-    syscall::keys,
+    syscall::{
+        inet::{BufferLimit, RECEIVE_BUFFER, SEND_BUFFER},
+        keys,
+    },
     sysrq,
     time::{self, user_hz_ticks},
     unix, uring,
@@ -160,12 +163,41 @@ macro_rules! connection_number {
 static SYS_NET: Table = Table {
     id: 8,
     entries: &[
+        ("core", Entry::Dir(&SYS_NET_CORE)),
         ("ipv4", Entry::Dir(&SYS_NET_IPV4)),
         ("ipv6", Entry::Dir(&SYS_NET_IPV6)),
         ("netfilter", Entry::Dir(&SYS_NET_NETFILTER)),
         ("nf_conntrack_max", connection_number!(Max)),
     ],
 };
+
+static SYS_NET_CORE: Table = Table {
+    id: 21,
+    entries: &[
+        (
+            "rmem_max",
+            Entry::Control(
+                || limit(&RECEIVE_BUFFER.maximum),
+                |text| set_socket_limit(&RECEIVE_BUFFER, text),
+            ),
+        ),
+        (
+            "wmem_max",
+            Entry::Control(
+                || limit(&SEND_BUFFER.maximum),
+                |text| set_socket_limit(&SEND_BUFFER, text),
+            ),
+        ),
+    ],
+};
+
+/// These limits apply to sockets in every network namespace.
+fn set_socket_limit(limit: &BufferLimit, text: &[u8]) -> vfs::Result<()> {
+    if *Net::current() != Net::INITIAL {
+        return Err(abi::Errno::EACCES);
+    }
+    set_within(&limit.maximum, limit.minimum..=i32::MAX as u32, text)
+}
 
 static SYS_NET_NETFILTER: Table = Table {
     id: 20,

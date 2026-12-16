@@ -5,6 +5,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -126,12 +127,26 @@ const IPV6_FREEBIND: u32 = 78;
 /// `ICMP_FILTER` at `SOL_RAW` and `ICMP6_FILTER` at `IPPROTO_ICMPV6`.
 const ICMP_FILTER: u32 = 1;
 
-/// Linux's `rmem_max` and `wmem_max`: the most `SO_RCVBUF` and
-/// `SO_SNDBUF` give without the `FORCE` variants.
-const BUFFER_MAX: usize = 212_992;
-/// Linux's `SOCK_MIN_SNDBUF` and `SOCK_MIN_RCVBUF`.
-pub(super) const MIN_SEND_BUFFER: usize = 4608;
-pub(super) const MIN_RECEIVE_BUFFER: usize = 2304;
+/// A system-wide limit on requests for socket buffer space and the
+/// smallest buffer a socket can have, including its bookkeeping.
+pub(crate) struct BufferLimit {
+    pub maximum: AtomicU32,
+    pub minimum: u32,
+}
+
+/// What a program may ask for unless somebody changes the limits.
+const MOST_BUFFER: u32 = 4 << 20;
+
+/// `wmem_max` and `SOCK_MIN_SNDBUF`.
+pub(crate) static SEND_BUFFER: BufferLimit = BufferLimit {
+    maximum: AtomicU32::new(MOST_BUFFER),
+    minimum: 4608,
+};
+/// `rmem_max` and `SOCK_MIN_RCVBUF`.
+pub(crate) static RECEIVE_BUFFER: BufferLimit = BufferLimit {
+    maximum: AtomicU32::new(MOST_BUFFER),
+    minimum: 2304,
+};
 
 pub fn is_inet(domain: u32) -> bool {
     domain == AF_INET || domain == AF_INET6
@@ -819,10 +834,14 @@ pub(super) fn read_timeval(value: u64, length: u32) -> Result<Option<Duration>> 
 
 /// What `SO_SNDBUF` or `SO_RCVBUF` set to `value` gives: doubled for the
 /// bookkeeping, as Linux does, within its bounds.
-pub(super) fn buffer_size(value: i32, force: bool, minimum: usize) -> usize {
+pub(super) fn buffer_size(value: i32, force: bool, limit: &BufferLimit) -> usize {
     let value = value.max(0) as usize;
-    let value = if force { value } else { value.min(BUFFER_MAX) };
-    (value * 2).max(minimum)
+    let value = if force {
+        value
+    } else {
+        value.min(limit.maximum.load(Ordering::Relaxed) as usize)
+    };
+    (value * 2).max(limit.minimum as usize)
 }
 
 pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32) -> Result {
@@ -891,12 +910,12 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 }
                 SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE => {
                     let force = SocketOption(name) == SocketOption::SO_SNDBUFFORCE;
-                    let size = buffer_size(read_int(value, length)?, force, MIN_SEND_BUFFER);
+                    let size = buffer_size(read_int(value, length)?, force, &SEND_BUFFER);
                     set_common(&socket, |options| options.send_buffer = Some(size));
                 }
                 SocketOption::SO_RCVBUF | SocketOption::SO_RCVBUFFORCE => {
                     let force = SocketOption(name) == SocketOption::SO_RCVBUFFORCE;
-                    let size = buffer_size(read_int(value, length)?, force, MIN_RECEIVE_BUFFER);
+                    let size = buffer_size(read_int(value, length)?, force, &RECEIVE_BUFFER);
                     set_common(&socket, |options| options.receive_buffer = Some(size));
                 }
                 SocketOption::SO_REUSEADDR => {

@@ -15,7 +15,7 @@ use vfs::{Access, Dev, FileOps, OpenFile, OwnedInode};
 
 use super::{
     event,
-    inet::{self, Source, MIN_RECEIVE_BUFFER, MIN_SEND_BUFFER},
+    inet::{self, Source, RECEIVE_BUFFER, SEND_BUFFER},
     link,
     rw::CallVectors,
     with_caller, Result,
@@ -722,12 +722,12 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
         }
         option @ (SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE) => {
             let force = option == SocketOption::SO_SNDBUFFORCE;
-            let size = inet::buffer_size(int()?, force, MIN_SEND_BUFFER);
+            let size = inet::buffer_size(int()?, force, &SEND_BUFFER);
             socket.set(|settings| settings.send_buffer = size);
         }
         option @ (SocketOption::SO_RCVBUF | SocketOption::SO_RCVBUFFORCE) => {
             let force = option == SocketOption::SO_RCVBUFFORCE;
-            let size = inet::buffer_size(int()?, force, MIN_RECEIVE_BUFFER);
+            let size = inet::buffer_size(int()?, force, &RECEIVE_BUFFER);
             socket.set(|settings| settings.receive_buffer = size);
         }
         SocketOption::SO_PASSCRED => {
