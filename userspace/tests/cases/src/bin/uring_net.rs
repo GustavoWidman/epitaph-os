@@ -371,6 +371,7 @@ fn until_told(flags: u32) {
     expect(taken.len(), 3, "a buffer each");
     must(client.write_all(b"four"), "write");
     expect(ring.wait().has_more(), true, "the last buffer");
+    ring.expect_none("nothing to put into another");
     must(client.write_all(b"five"), "write");
     let cqe = ring.wait();
     let got = (cqe.res, cqe.flags);

@@ -7,7 +7,8 @@ use abi::{socket::*, uring::*, Errno, Iovec, Msghdr, Pod, SocketOption};
 use vfs::{OpenFile, PollEvents};
 
 use super::{
-    plain, transfer::ROUNDS, Action, Context, Flow, How, Memory, Operation, Outcome, Stage,
+    plain, transfer::ROUNDS, without_memory, Action, Context, Flow, How, Memory, Operation,
+    Outcome, Stage,
 };
 use crate::{
     process::workers::Class,
@@ -342,7 +343,7 @@ impl Receive {
         loop {
             let exchange = &mut self.exchange;
             if let Err(err) = exchange.prepare(context) {
-                return Err(Flow::Done(Outcome::error(err)));
+                return Err(without_memory(context, file, err));
             }
             let flags = exchange.raw_flags();
             let vectors = &exchange.memory.vectors;

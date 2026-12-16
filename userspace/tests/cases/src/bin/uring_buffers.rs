@@ -196,6 +196,7 @@ fn until_told() {
         expect(got, (10, Some(id), true), "a part");
         expect(&buffers.buffer(id)[..10], &[id as u8; 10], "what it is");
     }
+    ring.expect_none("nothing to put into another buffer");
     must(writer.write_all(b"x"), "write");
     let cqe = ring.wait();
     expect((cqe.res, cqe.flags), (-ENOBUFS, 0), "no buffer is left");
