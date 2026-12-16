@@ -490,8 +490,9 @@ fn races() {
         to.set("cgroup.procs", busy);
         moves += 1;
     }
-    let total = group.number("pids.current", "");
-    expect((1..=4).contains(&total), true, &format!("{total} tasks"));
+    // A thread counts for a moment more after somebody joined it.
+    let settled = || (1..=4).contains(&group.number("pids.current", ""));
+    until("no more tasks than the process has", settled);
     over.store(1, Ordering::Relaxed);
     expect(sys::wait(busy), 0, "the process that moved");
     for group in [&a, &b, &group] {
