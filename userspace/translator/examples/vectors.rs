@@ -61,7 +61,7 @@ impl Code {
             assert_ne!(address, usize::MAX);
             ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, size);
             #[cfg(target_arch = "aarch64")]
-            cache::synchronize(address, size);
+            cache::publish(address, address, size);
             assert_eq!(mprotect(address as *mut _, size, 5), 0);
             Self { address, size }
         }

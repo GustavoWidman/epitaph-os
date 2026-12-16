@@ -243,15 +243,78 @@ impl Drop for Arena {
 }
 
 // Any pair of instructions in this reservation is in range of B or BL.
-// Page boundaries keep a patch from making a neighboring unit writable.
+// Reserve a writable alias on kernels which support shared executable files.
 const CODE_SIZE: u64 = 128 << 20;
 const HIGH_CODE: u64 = LIMIT - (32 << 30);
 
-struct Reservation(u64);
+struct Reservation {
+    execute: u64,
+    write: u64,
+}
+
+impl Reservation {
+    fn new(base: u64) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        if let Ok(shared) = Self::shared(base) {
+            return Some(shared);
+        }
+        reserve(base, CODE_SIZE, 0).ok()?;
+        Some(Self {
+            execute: base,
+            write: base,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shared(execute: u64) -> Result<Self> {
+        use std::fs::File;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        const SHARED: i32 = 1;
+        const CLOSE_ON_EXEC: u32 = 1;
+        unsafe extern "C" {
+            fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
+        }
+        // SAFETY: The name is terminated and static. A successful call
+        // transfers sole ownership of a fresh descriptor to File.
+        let file = unsafe {
+            let fd = memfd_create(c"translated code".as_ptr(), CLOSE_ON_EXEC);
+            if fd < 0 {
+                return Err(Error::last_os_error());
+            }
+            File::from_raw_fd(fd)
+        };
+        file.set_len(CODE_SIZE)?;
+        let write = execute - CODE_SIZE;
+        map_at(write, CODE_SIZE, READ | WRITE, SHARED, file.as_raw_fd(), 0)?;
+        if let Err(err) = map_at(execute, CODE_SIZE, READ | EXEC, SHARED, file.as_raw_fd(), 0) {
+            release(write, CODE_SIZE);
+            return Err(err);
+        }
+        let region = Self { write, execute };
+        // SAFETY: Both fresh mappings cover this byte and the first
+        // unit has yet to be published. A kernel that copied pages
+        // instead of sharing them must use the protection-change path.
+        let shared = unsafe {
+            (write as *mut u8).write_volatile(1);
+            (execute as *const u8).read_volatile() == 1
+        };
+        if !shared {
+            return Err(Error::other("code aliases are not shared"));
+        }
+        Ok(region)
+    }
+
+    fn aliased(&self) -> bool {
+        self.execute != self.write
+    }
+}
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        release(self.0, CODE_SIZE)
+        release(self.execute, CODE_SIZE);
+        if self.aliased() {
+            release(self.write, CODE_SIZE);
+        }
     }
 }
 
@@ -270,8 +333,8 @@ impl CodePool {
         let region = candidates
             .iter()
             .copied()
-            .find(|&base| reserve(base, CODE_SIZE, 0).is_ok())
-            .map(|base| Rc::new(Reservation(base)));
+            .find_map(Reservation::new)
+            .map(Rc::new);
         Self { region, used: 0 }
     }
 
@@ -294,18 +357,27 @@ impl CodePool {
         } else {
             PAGE
         };
-        let len = (len as u64).next_multiple_of(page);
+        // Keep a gap so the byte past the last instruction never
+        // identifies another unit, even when its size is a multiple of 64.
+        const ALIGNMENT: u64 = 64;
+        let len = if region.aliased() {
+            (len as u64 + 1).next_multiple_of(ALIGNMENT)
+        } else {
+            (len as u64).next_multiple_of(page)
+        };
         if len > CODE_SIZE - self.used {
             return Ok(None);
         }
-        let start = region.0 + self.used;
-        protect(start, len, READ | WRITE)?;
+        let start = region.execute + self.used;
+        if !region.aliased() {
+            protect(start, len, READ | WRITE)?;
+        }
         self.used += len;
         Ok(Some((start, Rc::clone(region))))
     }
 }
 
-/// Published text has no writable alias. Only the dispatcher patches it.
+/// Text executes from its read-only address. Only a stopped guest may be patched.
 pub(crate) struct Text {
     addr: *mut c_void,
     len: usize,
@@ -332,13 +404,32 @@ impl Text {
             unit,
             region,
         };
-        // SAFETY: Distinct allocations of the same length.
-        unsafe { ptr::copy_nonoverlapping(text.unit.text.code.as_ptr(), addr.cast(), len) };
-        #[cfg(target_arch = "aarch64")]
-        crate::cache::synchronize(addr as usize, len);
-        protect(addr as u64, len as u64, READ | EXEC)?;
+        let write = text.writable();
+        // SAFETY: The reservation supplies len writable bytes, disjoint
+        // from the Vec. Execution cannot start before publication.
+        unsafe { ptr::copy_nonoverlapping(text.unit.text.code.as_ptr(), write as *mut u8, len) };
+        text.publish(0, len)?;
         Ok(text)
     }
+    fn writable(&self) -> usize {
+        let address = self.addr as usize;
+        self.region.as_ref().map_or(address, |r| {
+            r.write as usize + (address - r.execute as usize)
+        })
+    }
+    fn publish(&self, offset: usize, len: usize) -> Result<()> {
+        let write = self.writable();
+        let execute = self.addr as usize;
+        #[cfg(target_arch = "aarch64")]
+        crate::cache::publish(write + offset, execute + offset, len);
+        #[cfg(target_arch = "x86_64")]
+        let _ = (offset, len);
+        if write == execute {
+            protect(execute as u64, self.len as u64, READ | EXEC)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn start(&self) -> u64 {
         self.addr as u64
     }
@@ -355,13 +446,16 @@ impl Text {
             return Ok(());
         };
         assert!(link.offset + jump.len() <= self.len);
-        protect(self.addr as u64, self.len as u64, READ | WRITE)?;
-        // SAFETY: The whole instruction is inside the now writable text
-        // mapping. Execution cannot resume until permissions are restored.
-        unsafe { ptr::copy_nonoverlapping(jump.as_ptr(), from as *mut u8, jump.len()) };
-        #[cfg(target_arch = "aarch64")]
-        crate::cache::synchronize(from, jump.len());
-        protect(self.addr as u64, self.len as u64, READ | EXEC)
+        let write = self.writable();
+        if write == self.addr as usize {
+            protect(self.start(), self.len as u64, READ | WRITE)?;
+        }
+        // SAFETY: The stopped guest cannot execute the patch. The
+        // bounds check above covers the same offsets in both views.
+        unsafe {
+            ptr::copy_nonoverlapping(jump.as_ptr(), (write + link.offset) as *mut u8, jump.len())
+        };
+        self.publish(link.offset, jump.len())
     }
     #[cfg(target_arch = "aarch64")]
     pub(crate) fn align(&self, host: u64) -> bool {
@@ -377,12 +471,14 @@ impl Text {
         // thread at this aligned instruction. The handler runs outside
         // the mapping. Do not allocate or report errors from the handler.
         unsafe {
-            if mprotect(self.addr, self.len, READ | WRITE) != 0 {
+            let write = self.writable();
+            let single = write == self.addr as usize;
+            if single && mprotect(self.addr, self.len, READ | WRITE) != 0 {
                 return false;
             }
-            (host as *mut u32).write(u32::from_le_bytes(replacement));
-            crate::cache::synchronize(host as usize, 4);
-            mprotect(self.addr, self.len, READ | EXEC) == 0
+            ((write + offset) as *mut u32).write(u32::from_le_bytes(replacement));
+            crate::cache::publish(write + offset, host as usize, 4);
+            !single || mprotect(self.addr, self.len, READ | EXEC) == 0
         }
     }
 
