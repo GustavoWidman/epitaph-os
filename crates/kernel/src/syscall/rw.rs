@@ -315,13 +315,10 @@ fn write_from(
         if let Some(written) = straight {
             return written;
         }
-        let mut chunk = Buffer::try_new(len).ok_or(Errno::ENOMEM)?;
-        if source.append(&mut chunk, len) < len {
-            return Err(Errno::EFAULT);
-        }
+        let gather = &mut |buffer: &mut Buffer, len: usize| source.append(buffer, len);
         match at {
-            None => file.write_owned(flags, chunk.freeze()),
-            Some(at) => file.pwrite_as(flags, &chunk, at),
+            None => file.write_with(flags, len, gather),
+            Some(at) => file.pwrite_as(flags, &vfs::gathered(len, gather)?, at),
         }
     };
     let mut write = || {

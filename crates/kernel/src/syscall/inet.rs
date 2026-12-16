@@ -9,7 +9,7 @@ use core::{
 };
 
 use abi::{socket::*, Errno, Iovec, Msghdr, SocketOption, Timeval};
-use buffer::{Buffer, Bytes};
+use buffer::Bytes;
 use cred::Capability;
 use landlock::Net as Ports;
 use vfs::OpenFile;
@@ -1156,15 +1156,15 @@ impl Source<'_> {
 
     /// Gathers `length` bytes from `offset` on.
     pub(super) fn gather(&self, offset: usize, length: usize) -> Result<Bytes> {
-        let mut cursor = match self {
+        let mut cursor = self.cursor();
+        cursor.skip(offset);
+        vfs::gathered(length, &mut |buffer, length| cursor.append(buffer, length))
+    }
+
+    fn cursor(&self) -> Cursor<'_> {
+        match self {
             Source::Buffer(address, length) => Cursor::one(*address, *length as u64),
             Source::Vectors(vectors) => Cursor::new(vectors),
-        };
-        cursor.skip(offset);
-        let mut data = Buffer::try_new(length).ok_or(Errno::ENOMEM)?;
-        match cursor.append(&mut data, length) == length {
-            true => Ok(data.freeze()),
-            false => Err(Errno::EFAULT),
         }
     }
 }

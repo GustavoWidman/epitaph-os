@@ -9,7 +9,7 @@ use core::ops::{BitAnd, BitOr, Range};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{Dirent64, OpenFlags, Pod, Stat, Statx, WatchMask};
-use buffer::Bytes;
+use buffer::{Buffer, Bytes};
 use landlock::Fs;
 use spin::{Mutex, Once};
 
@@ -20,6 +20,10 @@ use crate::{
     Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Metadata, Result, SetAttr, SleepyMutex,
     TimeSet, WriteAt, PAGE_SIZE,
 };
+
+/// Appends the next bytes that a program writes to a buffer, which has room
+/// for as many as it says, and returns how many it could.
+pub type Gather<'a> = &'a mut dyn FnMut(&mut Buffer, usize) -> usize;
 
 /// What the kernel implements for a file whose data does not live in an
 /// inode: character devices, FIFOs, pipes, sockets, and ttys.
@@ -36,6 +40,12 @@ pub trait FileOps: Send + Sync + Any {
     /// device, does so without a copy.
     fn write_owned(&self, file: &OpenFile, buf: Bytes) -> Result<usize> {
         self.write(file, &buf)
+    }
+
+    /// Writes `len` bytes like [`FileOps::write`], which `gather` copies to
+    /// where the file wants them.
+    fn write_with(&self, file: &OpenFile, len: usize, gather: Gather) -> Result<usize> {
+        self.write_owned(file, gathered(len, gather)?)
     }
 
     /// Reads like [`FileOps::read`], up to `len` bytes, handing them to
@@ -1088,13 +1098,14 @@ impl OpenFile {
         }
     }
 
-    /// Writes like [`OpenFile::write_as`], and gives `buf` away.
-    pub fn write_owned(&self, flags: OpenFlags, buf: Bytes) -> Result<usize> {
+    /// Writes `len` bytes like [`OpenFile::write_as`], which `gather` copies to
+    /// where the file wants them.
+    pub fn write_with(&self, flags: OpenFlags, len: usize, gather: Gather) -> Result<usize> {
         match &self.io {
             Io::Ops(access, ops) if access.writable() && ops.size().is_none() => {
-                ops.write_owned(self, buf)
+                ops.write_with(self, len, gather)
             }
-            _ => self.write_as(flags, &buf),
+            _ => self.write_as(flags, &gathered(len, gather)?),
         }
     }
 
@@ -1459,6 +1470,15 @@ impl Drop for OpenFile {
         if let Some(path) = self.path.as_ref().filter(|_| self.writes) {
             path.stop_writing();
         }
+    }
+}
+
+/// The `len` bytes that `gather` copies, in a buffer of their own.
+pub fn gathered(len: usize, gather: Gather) -> Result<Bytes> {
+    let mut buf = Buffer::try_new(len).ok_or(Errno::ENOMEM)?;
+    match gather(&mut buf, len) == len {
+        true => Ok(buf.freeze()),
+        false => Err(Errno::EFAULT),
     }
 }
 
