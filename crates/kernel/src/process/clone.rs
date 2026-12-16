@@ -216,8 +216,6 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         child.oom.inherit(&parent.oom);
         // The death signal starts afresh.
         child.controls.core.inherit(&parent.controls.core);
-        let persona = parent.controls.persona.load(Ordering::Relaxed);
-        child.controls.persona.store(persona, Ordering::Relaxed);
         (child, Some(family_parent))
     };
 
@@ -246,6 +244,8 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         ThreadSignals::new(mask, if shares_stack { altstack } else { NO_ALTSTACK }),
         context,
     );
+    let persona = thread.persona.load(Ordering::Relaxed);
+    child.persona.store(persona, Ordering::Relaxed);
     child.set_comm(&thread.comm());
     let policy = thread.policy.load(Ordering::Relaxed);
     child.policy.store(policy, Ordering::Relaxed);

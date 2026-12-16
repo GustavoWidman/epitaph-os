@@ -159,6 +159,7 @@ numbers! {
     pkey_alloc 330 289
     pkey_free 331 290
     pkey_mprotect 329 288
+    pselect6 270 72
     ppoll 271 73
     prctl 157 167
     pread64 17 67

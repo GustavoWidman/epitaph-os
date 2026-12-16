@@ -197,9 +197,6 @@ open_by_handle_at02
 name_to_handle_at03
 # perf_event_open is unavailable.
 perf_event_open01
-# personality rejects 0x800000, 0x4000000 and 0x20000 respectively with
-# EINVAL.
-personality01 personality02 uname04
 # No /proc/sys/kernel/ns_last_pid.
 pidfd_send_signal03
 # No /proc/sys/fs/pipe-user-pages-soft.

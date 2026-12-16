@@ -14,7 +14,7 @@ use super::{signal::check_set_size, time::deadline_after, time::read_duration, R
 use crate::{
     poll::{self, ALWAYS},
     process::{
-        current,
+        current, persona,
         signal::{self, Restart, UNBLOCKABLE},
         work,
     },
@@ -167,6 +167,10 @@ const SELECT_SETS: [PollEvents; 3] = [
     PollEvents::PRI,
 ];
 
+fn update_timeout(result: Result) -> bool {
+    result != Err(Errno::EFAULT) && !current().thread().has_persona(persona::STICKY_TIMEOUTS)
+}
+
 /// `select`, with its `timeval` timeout, which it updates to the time left.
 pub fn select(nfds: i32, sets: [u64; 3], timeout: u64) -> Result {
     let deadline = match timeout {
@@ -181,7 +185,7 @@ pub fn select(nfds: i32, sets: [u64; 3], timeout: u64) -> Result {
         }
     };
     let result = select_fds(nfds, sets, deadline);
-    if let Some(deadline) = deadline.filter(|_| result != Err(Errno::EFAULT)) {
+    if let Some(deadline) = deadline.filter(|_| update_timeout(result)) {
         let left = deadline.saturating_duration_since(time::now());
         let timeval = Timeval {
             tv_sec: left.as_secs() as i64,
@@ -205,7 +209,7 @@ pub fn pselect6(nfds: i32, sets: [u64; 3], timeout: u64, sigmask: u64) -> Result
         address => uaccess::read::<[u64; 2]>(address).map(|[mask, size]| (mask, size))?,
     };
     let result = with_sigmask(mask, set_size, || select_fds(nfds, sets, deadline));
-    if let Some(deadline) = deadline.filter(|_| result != Err(Errno::EFAULT)) {
+    if let Some(deadline) = deadline.filter(|_| update_timeout(result)) {
         let left = deadline.saturating_duration_since(time::now());
         let timespec = Timespec {
             tv_sec: left.as_secs() as i64,
