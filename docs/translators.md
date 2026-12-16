@@ -1,0 +1,64 @@
+# Programs of the other architecture
+
+Epitaph runs Linux programs for x86_64 on an aarch64 machine and the other way round, if it is given a *translator*: a program of Epitaph's that turns the instructions of one architecture into those of the other as it comes across them. The kernel does the rest of what an architecture means to a program. It lays the program out in memory as that architecture's Linux does, makes its calls with that architecture's numbers, flags and structures, and keeps its signals.
+
+So a translated program is a process like any other. It has its own name, file, arguments and memory in `/proc`, its children and its threads are the kernel's, and a call costs what it costs a program of the machine's own.
+
+No translator comes with the kernel. `install(fd)` names the file of one, for the whole system and from the next `execve` on, and takes `CAP_SYS_ADMIN`. Until then such programs fail with `ENOEXEC`.
+
+The crate `userspace/epitaph` has the calls in its module `translation`, and `abi::native::translation` the numbers and structures with what each field means. The test `user::translated_program` is a translator that translates nothing, and goes through all of the below.
+
+## How one starts
+
+| Part of the address space | What is in it |
+| --- | --- |
+| Below `0x7f00_0000_0000` | The program, its interpreter, heap, stack and mappings |
+| From there on, 1 TiB | The translator, its stack, vDSO and mappings |
+
+`execve` maps both and starts the translator, as it starts any program. The translator's auxiliary vector says where the program starts and what its stack pointer is (`AT_PROGRAM_ENTRY`, `AT_PROGRAM_STACK`). On that stack are the program's arguments, environment and auxiliary vector. What the program is to think of its CPU is zero there, and the translator fills it in: `AT_HWCAP`, its successors, and `AT_SYSINFO_EHDR`.
+
+A translator is linked statically. It is position-independent, or says an address in its part. A runtime that sets signal handlers of its own when it starts, as that of Rust's standard library does, sets those of the program: the translator has to do without it.
+
+## Calls
+
+Every call a translator makes is one of two kinds, by its number.
+
+With `PROGRAM` added it is the program's: `PROGRAM | 39` is `getpid` for a program for x86_64, on whatever machine. The arguments and the result go in the registers of the machine's own calls, so the translated code for a system call is a few moves and the instruction that enters the kernel.
+
+Without it, the call is the translator's, with the numbers and structures of the machine. `mmap` finds a place in the translator's part, and `brk` fails. The memory of the program stays below, whatever address it asks for. `munmap`, `mprotect` and their like take any address, so the translator has to look at those of the program, as it does anyway to learn of new code. Both kinds act on the one process: they have the same files, credentials and signal handlers.
+
+`seccomp` filters of the program see its calls under its architecture, as they expect. They cannot judge the translator's. A program could have taken the translator over, as nothing keeps them apart but the translator's care, so in a process with filters the translator's own calls fail with `EPERM` unless they concern nothing but the memory and the threads of the process.
+
+The program cannot make a few calls whose meaning lies in registers: `arch_prctl`, `rt_sigreturn`, `rseq` and `ptrace`. The first two are for the translator to do, and the others say that they do not exist.
+
+## Signals
+
+The kernel cannot run a handler of the program, since it does not know the program's registers: they are wherever the translator has them at that instruction. So it tells the translator that there is a signal, and the translator asks for it at a place where it knows them.
+
+Each thread gives the kernel an `Area`, a few words that both write. When a signal that has a handler comes for the thread, its `state` becomes `SIGNALLED`. Translated code looks at that where it goes back in a loop and after a call. The translator then sets the state to 0 and calls `signal`, which takes one signal and does all that Linux does besides moving registers: it blocks what is to be blocked, and puts the handler back for `SA_RESETHAND`. The `Delivery` says which handler is to run, on which stack and with what in its frame. Another thread may have taken the signal by then, and there is none. The translator writes the frame and goes on at the handler. When the program returns from it, the translator reads the registers from the frame and calls `restore` with the mask and the alternate stack.
+
+From the announcement on, signals with handlers do not interrupt the thread's calls, so the translator can finish what it is at. The program makes no more calls until the translator has asked.
+
+Other signals are no matter of the translator's. The kernel stops, continues or ends the process by itself, at any instruction, and has a tracer see each signal first.
+
+A call of the program that a signal interrupts, or that the program makes while one waits, fails with `INTERRUPTED`. Whether the program sees `EINTR` depends on the handler, so the next `Delivery` says: the call fails, is made again, or goes on as `restart_syscall`.
+
+## Faults
+
+An instruction that faults can be the program's or the translator's, and only the translator can tell. So a fault does not become a signal at first. The thread goes on at `Area.handler`, on `Area.stack`, with the registers that a signal handler has: the signal, its `siginfo` and a `ucontext` with the registers at the fault.
+
+The translator looks up which of its program's instructions that was. It may put the cause right and return, as for code that the program changes and that the translator has made read-only. Or it works out the program's registers and calls `signal` with the fault, which then is the program's, with its handlers and its mask.
+
+The kernel sets `Area.handler` to 0 each time. A fault that finds 0 there ends the process, so a translator that faults while it looks at a fault does not go round in circles.
+
+## Threads and processes
+
+`clone` starts a thread on the stack that the call names and with the thread pointer that it names, which are both to be the translator's. The program's are registers like others. A new thread has no area until it says where one is.
+
+A process that `fork` makes has a copy of everything, and its area is at the same address. One that shares its parent's memory, as with `vfork`, has none.
+
+When a thread ends or runs another program, its area's state becomes `GONE`, before anyone who waits for the thread hears of it. Nothing of the thread runs after that, and the translator can use its stack for something else.
+
+## What is missing
+
+A tracer sees the translator and its registers. A translated process leaves no core dump. `/proc/cpuinfo` is that of the machine.
