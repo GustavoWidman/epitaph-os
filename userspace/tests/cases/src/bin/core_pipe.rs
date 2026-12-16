@@ -79,6 +79,21 @@ fn program(task: &str, arguments: &[String]) {
             thread::sleep(Duration::from_millis(30));
             leave(DONE, b"");
         }
+        "pidfd" => {
+            assert_eq!(arguments[0], "3");
+            let mut info = [0u64; 11];
+            for size in [72u64, 80, 88] {
+                info[0] = 16;
+                let cmd = 0xc000_ff0b | (size << 16);
+                call(Sys::ioctl, [3, cmd, info.as_mut_ptr() as u64]).unwrap();
+                assert_eq!(info[0], if size < 80 { 87 } else { 215 });
+                assert_eq!(info[2] as u32, arguments[1].parse::<u32>().unwrap());
+                assert_eq!(info[8], 5 | ((SIGABRT as u64) << 32));
+                assert_eq!(info[9], 0); // kill sends SI_USER.
+            }
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+            leave(DONE, b"pidfd");
+        }
         "ignore" => {}
         "hold" => {
             leave(FACTS, b"");
@@ -256,6 +271,11 @@ fn main() {
     let pattern = get(PATTERN);
     let limit = get(PIPE_LIMIT);
     install(PROGRAM, 0, 0, 0o755);
+    clean();
+    set(PIPE_LIMIT, "1");
+    set(PATTERN, &format!("|{PROGRAM} pidfd %F %P"));
+    assert_eq!(sys::wait(abort()), SIGABRT | DUMPED);
+    assert_eq!(fs::read(DONE).unwrap(), b"pidfd");
     collects(0);
     collects(4);
     refused();

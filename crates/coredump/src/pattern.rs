@@ -36,7 +36,7 @@ pub struct Facts<'a> {
 pub enum Target {
     File(Vec<u8>),
     /// A program, which reads it from its standard input, and its arguments.
-    Program(Vec<Vec<u8>>),
+    Program(Vec<Vec<u8>>, bool),
 }
 
 /// What `/proc/sys/kernel/core_pattern` holds.
@@ -68,7 +68,7 @@ impl<'a> Pattern<'a> {
     pub fn expand(self, facts: &Facts, uses_pid: bool) -> Option<Target> {
         let Some(command) = self.command() else {
             let mut name = vec![];
-            let names_pid = expand(self.0, facts, &mut name);
+            let names_pid = expand(self.0, facts, &mut name, None);
             if uses_pid && !names_pid {
                 name.extend_from_slice(format!(".{}", facts.pid).as_bytes());
             }
@@ -78,19 +78,20 @@ impl<'a> Pattern<'a> {
         let mut words = command.split(|&byte| byte == b' ' || byte == b'\t');
         let first = words.next().filter(|word| !word.is_empty())?;
         let rest = words.filter(|word| !word.is_empty());
+        let mut pidfd = false;
         let argument = |word: &[u8]| {
             let mut argument = vec![];
-            expand(word, facts, &mut argument);
+            expand(word, facts, &mut argument, Some(&mut pidfd));
             argument
         };
         let arguments = core::iter::once(first).chain(rest).map(argument);
-        Some(Target::Program(arguments.collect()))
+        Some(Target::Program(arguments.collect(), pidfd))
     }
 }
 
 /// Appends `text` to `out` with its specifiers replaced. Reports whether the
 /// pid was among them.
-fn expand(text: &[u8], facts: &Facts, out: &mut Vec<u8>) -> bool {
+fn expand(text: &[u8], facts: &Facts, out: &mut Vec<u8>, mut pidfd: Option<&mut bool>) -> bool {
     let mut names_pid = false;
     let mut bytes = text.iter();
     while let Some(&byte) = bytes.next() {
@@ -106,6 +107,12 @@ fn expand(text: &[u8], facts: &Facts, out: &mut Vec<u8>) -> bool {
             Some(b'p') => {
                 names_pid = true;
                 number(out, facts.pid as u64);
+            }
+            Some(b'F') => {
+                if let Some(requested) = pidfd.as_deref_mut() {
+                    *requested = true;
+                    number(out, 3);
+                }
             }
             Some(b'P') => number(out, facts.global_pid as u64),
             Some(b'i') => number(out, facts.tid as u64),
@@ -229,7 +236,7 @@ mod tests {
     fn programs_take_arguments() {
         let words = |words: &[&str]| {
             let words = words.iter().map(|word| word.as_bytes().to_vec());
-            Some(Target::Program(words.collect()))
+            Some(Target::Program(words.collect(), false))
         };
         assert_eq!(
             expand("|/bin/dump %p  %e %h", true),
