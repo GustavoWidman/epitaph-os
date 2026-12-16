@@ -284,6 +284,8 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     if args.has(CloneFlags::CLONE_CHILD_SETTID) {
         let _ = mm.with(|space| space.copy_to_user(VirtAddr::new(args.child_tid), &tid_bytes));
     }
+    // The child is the last to hold its memory, and takes it down itself.
+    drop(mm);
     if args.has(CloneFlags::CLONE_PARENT_SETTID) {
         let _ = uaccess::write(args.parent_tid, &identity.shown(parent.pid_ns()));
     }
