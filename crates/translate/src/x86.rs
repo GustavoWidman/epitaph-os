@@ -3,6 +3,7 @@
 
 mod division;
 mod extended;
+mod lanes;
 mod repeat;
 mod sse4;
 mod ssse3;
