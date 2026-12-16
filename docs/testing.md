@@ -220,6 +220,8 @@ Programs share what they check with through the `cases` library. `cases::supervi
 
 `cases::unix` makes Unix socket pairs and sends and receives files over them. `user::unix_model` compares reads and peeks in both directions with a byte queue for streams and a queue of records for datagram and sequenced-packet sockets. It prints its seed and takes it again from `UNIX_SEED` at build time.
 
+`user::epoll_model` writes and reads pipes, changes their interests and waits for a few events at a time. It checks the bytes and the order of the ready list against a model over ten sequences, prints the seed on the console and takes it again from `EPOLL_SEED` at build time.
+
 `user::overlay_model` changes an overlay of one lower layer, then two, against a model of its names, files and open descriptors. It checks the merged tree before and after a fresh mount, the whiteouts and opaque directories in the upper layer, and that the counts of descriptors, mounts and free inodes return to where they began. `user::overlay_threads` does the same on two lower layers from three threads, each in a directory of its own, all changing and listing a fourth. Both print their seed on the console and take it again from `OVERLAY_SEED` at build time.
 
 `user::wake_bench` prints how late a timer fires and how long a request through a pipe takes to be answered, as the median, the 99th percentile and the worst, on a machine that has nothing else to do, one busy thread for each CPU, and two, and how much the busy threads get done meanwhile. Its last line, `wake_messages`, is the time many senders and receivers take to pass their messages.
