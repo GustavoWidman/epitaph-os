@@ -180,7 +180,13 @@ impl Match {
             context.host.random() & 0x7fff_ffff < fields.u32(4)
         } else {
             let every = fields.u32(4);
-            let next = |count: u32| if count == every { 0 } else { count + 1 };
+            let next = |count: u32| {
+                if count == every {
+                    0
+                } else {
+                    count.wrapping_add(1)
+                }
+            };
             let old = self
                 .count
                 .fetch_update(Relaxed, Relaxed, |count| Some(next(count)));
