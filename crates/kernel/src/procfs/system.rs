@@ -337,6 +337,10 @@ static SYS_NET_IPV4: Table = Table {
             Entry::NetSetting(inet::proc::port_range, inet::proc::set_port_range),
         ),
         (
+            "ip_local_port_step_width",
+            Entry::NetSetting(inet::proc::step_width, inet::proc::set_step_width),
+        ),
+        (
             "ip_unprivileged_port_start",
             Entry::NetSetting(inet::proc::port_start, inet::proc::set_port_start),
         ),

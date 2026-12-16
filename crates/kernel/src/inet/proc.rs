@@ -165,6 +165,16 @@ pub fn port_range(net: &Net) -> String {
     alloc::format!("{low}\t{high}\n")
 }
 
+pub fn step_width(net: &Net) -> String {
+    alloc::format!("{}\n", net.inet.range.width())
+}
+
+pub fn set_step_width(net: &Net, text: &[u8]) -> Result<(), Errno> {
+    let [width] = numbers(text)?;
+    net.inet.range.set_width(width);
+    Ok(())
+}
+
 /// Writing `/proc/sys/net/ipv4/ip_local_port_range`: two ports, the
 /// lower first, and neither one that takes a privilege.
 pub fn set_port_range(net: &Net, text: &[u8]) -> Result<(), Errno> {

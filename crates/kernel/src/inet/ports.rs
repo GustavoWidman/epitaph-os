@@ -23,17 +23,52 @@ const SHARDS: usize = 64;
 
 /// The ephemeral range, Linux's `ip_local_port_range`: low in the high
 /// half, high in the low half.
-pub struct Range(AtomicU32);
+pub struct Range {
+    bounds: AtomicU32,
+    width: AtomicU32,
+}
 
 impl Default for Range {
     fn default() -> Range {
-        Range(AtomicU32::new((32768 << 16) | 60999))
+        Range {
+            bounds: AtomicU32::new((32768 << 16) | 60999),
+            width: AtomicU32::new(0),
+        }
     }
 }
 
 impl Range {
+    pub fn width(&self) -> u32 {
+        self.width.load(Ordering::Relaxed)
+    }
+
+    pub fn set_width(&self, width: u32) {
+        self.width.store(width, Ordering::Relaxed);
+    }
+
+    /// A stride coprime to the number of ports visits each exactly once.
+    fn stride(&self, count: u64) -> u64 {
+        let limit = count.min(u64::from(self.width()));
+        if limit <= 1 {
+            return 1;
+        }
+        let mut bytes = [0; 4];
+        crate::random::fill(&mut bytes);
+        let first = 1 + u64::from(u32::from_ne_bytes(bytes)) % limit;
+        for stride in first..=limit {
+            let (mut a, mut b) = (count, stride);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            if a == 1 {
+                return stride;
+            }
+        }
+        1
+    }
+
     pub fn get(&self) -> (u16, u16) {
-        let packed = self.0.load(Ordering::Relaxed);
+        let packed = self.bounds.load(Ordering::Relaxed);
         ((packed >> 16) as u16, packed as u16)
     }
 
@@ -43,7 +78,7 @@ impl Range {
             return Err(Errno::EINVAL);
         }
         let packed = (u32::from(low) << 16) | u32::from(high);
-        self.0.store(packed, Ordering::Relaxed);
+        self.bounds.store(packed, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -183,8 +218,14 @@ impl<S> Ports<S> {
                 SocketAddr::new(entry.addr, 0),
                 self as *const Self as u64,
             );
+        let stride = if shares.is_some() {
+            range.stride(count)
+        } else {
+            1
+        };
+        let start = start % count;
         for step in 0..count {
-            let port = low + ((start.wrapping_add(step)) % count) as u16;
+            let port = low + ((start + step * stride) % count) as u16;
             let mut shard = self.shard(port).lock();
             let free = if let Some(shares) = shares {
                 shard.iter().filter(|held| held.port == port).all(shares)
