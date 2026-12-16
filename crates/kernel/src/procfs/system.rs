@@ -1,6 +1,6 @@
-//! The files about the whole system: `/proc/meminfo`, `/proc/cpuinfo`,
-//! `/proc/stat`, `/proc/cmdline`, `/proc/partitions`, `/proc/diskstats`, and
-//! the `/proc/sys` tree.
+//! The files about the whole system: `/proc/meminfo`, `/proc/stat`,
+//! `/proc/cmdline`, `/proc/partitions`, `/proc/diskstats`, and the `/proc/sys`
+//! tree.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
@@ -15,7 +15,7 @@ use cred::{Capability, NsKind, OVERFLOW_ID};
 use filter::conntrack::settings::Setting;
 use vfs::inotify::LIMITS;
 
-use super::{conf, next_id::NextId, Entry, Table};
+use super::{conf, cpuinfo, next_id::NextId, Entry, Table};
 #[cfg(feature = "profile")]
 use crate::profile;
 use crate::{
@@ -56,7 +56,7 @@ pub(super) static ROOT: Table = Table {
     entries: &[
         ("cgroups", Entry::File(cgroup::controllers)),
         ("cmdline", Entry::File(cmdline)),
-        ("cpuinfo", Entry::File(cpuinfo)),
+        ("cpuinfo", Entry::File(cpuinfo::show)),
         ("devices", Entry::File(devices)),
         ("misc", Entry::File(misc)),
         ("diskstats", Entry::File(diskstats)),
@@ -1134,160 +1134,5 @@ fn format_uuid(mut bytes: [u8; 16]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out.push('\n');
-    out
-}
-
-#[cfg(target_arch = "x86_64")]
-fn cpuinfo() -> String {
-    use core::arch::x86_64::__cpuid;
-
-    let leaf0 = __cpuid(0);
-    let mut vendor = [0u8; 12];
-    let words = [leaf0.ebx, leaf0.edx, leaf0.ecx];
-    for (chunk, word) in vendor.as_chunks_mut().0.iter_mut().zip(words) {
-        *chunk = word.to_le_bytes();
-    }
-    let leaf1 = __cpuid(1);
-    let family = (leaf1.eax >> 8) & 0xf;
-    let family = if family == 0xf {
-        family + ((leaf1.eax >> 20) & 0xff)
-    } else {
-        family
-    };
-    let model = ((leaf1.eax >> 4) & 0xf) | (((leaf1.eax >> 16) & 0xf) << 4);
-    let stepping = leaf1.eax & 0xf;
-    let mut brand = [0u8; 48];
-    if __cpuid(0x8000_0000).eax >= 0x8000_0004 {
-        for (index, leaf) in (0x8000_0002..=0x8000_0004).enumerate() {
-            let regs = __cpuid(leaf);
-            for (offset, word) in [regs.eax, regs.ebx, regs.ecx, regs.edx]
-                .into_iter()
-                .enumerate()
-            {
-                let at = index * 16 + offset * 4;
-                brand[at..at + 4].copy_from_slice(&word.to_le_bytes());
-            }
-        }
-    }
-    let brand = String::from_utf8_lossy(&brand);
-    let brand = brand.trim_end_matches('\0').trim();
-    const EDX: [&str; 32] = [
-        "fpu", "vme", "de", "pse", "tsc", "msr", "pae", "mce", "cx8", "apic", "", "sep", "mtrr",
-        "pge", "mca", "cmov", "pat", "pse36", "pn", "clflush", "", "dts", "acpi", "mmx", "fxsr",
-        "sse", "sse2", "ss", "ht", "tm", "ia64", "pbe",
-    ];
-    const ECX: [&str; 32] = [
-        "pni",
-        "pclmulqdq",
-        "dtes64",
-        "monitor",
-        "ds_cpl",
-        "vmx",
-        "smx",
-        "est",
-        "tm2",
-        "ssse3",
-        "cid",
-        "sdbg",
-        "fma",
-        "cx16",
-        "xtpr",
-        "pdcm",
-        "",
-        "pcid",
-        "dca",
-        "sse4_1",
-        "sse4_2",
-        "x2apic",
-        "movbe",
-        "popcnt",
-        "tsc_deadline_timer",
-        "aes",
-        "xsave",
-        "",
-        "avx",
-        "f16c",
-        "rdrand",
-        "hypervisor",
-    ];
-    let mut flags = String::new();
-    for (names, register) in [(&EDX, leaf1.edx), (&ECX, leaf1.ecx)] {
-        for (bit, name) in names.iter().enumerate() {
-            if register & (1 << bit) != 0 && !name.is_empty() {
-                if !flags.is_empty() {
-                    flags.push(' ');
-                }
-                flags.push_str(name);
-            }
-        }
-    }
-    let vendor = String::from_utf8_lossy(&vendor);
-    let cpus = percpu::online();
-    let count = cpus.len();
-    let mut out = String::new();
-    for cpu in cpus.iter().filter_map(percpu::get) {
-        let id = cpu.id;
-        let _ = write!(
-            out,
-            "processor\t: {id}\n\
-             vendor_id\t: {vendor}\n\
-             cpu family\t: {family}\n\
-             model\t\t: {model}\n\
-             model name\t: {brand}\n\
-             stepping\t: {stepping}\n\
-             physical id\t: 0\n\
-             siblings\t: {count}\n\
-             core id\t\t: {id}\n\
-             cpu cores\t: {count}\n\
-             apicid\t\t: {}\n\
-             flags\t\t: {flags}\n\
-             bogomips\t: 2000.00\n\
-             \n",
-            cpu.hardware_id
-        );
-    }
-    out
-}
-
-#[cfg(target_arch = "aarch64")]
-fn cpuinfo() -> String {
-    use core::arch::asm;
-
-    const FEATURES: [&str; 11] = [
-        "fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp",
-        "asimdhp",
-    ];
-    let midr: u64;
-    // SAFETY: MIDR_EL1 is readable at EL1 and has no side effects.
-    unsafe { asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack, preserves_flags)) };
-    let hwcap = crate::exec::hwcap();
-    let mut features = String::new();
-    for (bit, name) in FEATURES.iter().enumerate() {
-        if hwcap & (1 << bit) != 0 {
-            if !features.is_empty() {
-                features.push(' ');
-            }
-            features.push_str(name);
-        }
-    }
-    let mut out = String::new();
-    for id in percpu::online().iter() {
-        let _ = write!(
-            out,
-            "processor\t: {id}\n\
-             BogoMIPS\t: 125.00\n\
-             Features\t: {features}\n\
-             CPU implementer\t: {:#04x}\n\
-             CPU architecture: 8\n\
-             CPU variant\t: {:#x}\n\
-             CPU part\t: {:#05x}\n\
-             CPU revision\t: {}\n\
-             \n",
-            (midr >> 24) & 0xff,
-            (midr >> 20) & 0xf,
-            (midr >> 4) & 0xfff,
-            midr & 0xf,
-        );
-    }
     out
 }

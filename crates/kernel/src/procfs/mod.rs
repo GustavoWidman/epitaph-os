@@ -7,6 +7,7 @@
 //! file reads one text of it from the start to the end, see [`Text`].
 
 mod conf;
+mod cpuinfo;
 mod memory;
 pub mod mounts;
 mod next_id;
