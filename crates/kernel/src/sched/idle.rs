@@ -11,7 +11,7 @@ use core::{
     time::Duration,
 };
 
-use super::{on_kick, policy, schedule, steal};
+use super::{on_kick, policy, schedule, steal, IDLE};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     percpu::{self, PerCpu},
@@ -95,6 +95,23 @@ impl Idle {
     }
 }
 
+/// Takes `cpu`, which is idle, off the list of those that look for work, as
+/// there is some for it.
+pub(super) fn claim(cpu: &PerCpu) {
+    let bit = 1 << cpu.id;
+    if IDLE.load(Ordering::Relaxed) & bit != 0 {
+        IDLE.fetch_and(!bit, Ordering::AcqRel);
+    }
+}
+
+/// Puts `cpu` back on the list, as another one took what there was.
+fn unclaim(cpu: &PerCpu) {
+    let bit = 1 << cpu.id;
+    if IDLE.load(Ordering::Relaxed) & bit == 0 {
+        IDLE.fetch_or(bit, Ordering::AcqRel);
+    }
+}
+
 /// The idle task's loop: run whatever is runnable here or can be taken
 /// from another CPU, else wait until something is.
 pub fn idle() -> ! {
@@ -103,7 +120,10 @@ pub fn idle() -> ! {
         CurrentArch::cpu().disable_interrupts();
         if find_work(cpu) {
             schedule();
-        } else if cpu.idle.watch() {
+            continue;
+        }
+        unclaim(cpu);
+        if cpu.idle.watch() {
             on_kick();
         } else if !cpu.sched.lock().waits() {
             cpu.idle.halt();

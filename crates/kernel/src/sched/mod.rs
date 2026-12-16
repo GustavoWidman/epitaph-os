@@ -77,7 +77,8 @@ const GUARD: Duration = Duration::from_micros(500);
 /// a busier one.
 const BALANCE_TICKS: u32 = 4;
 
-/// The CPUs whose current task is their idle task.
+/// The CPUs whose current task is their idle task, less those that were sent
+/// a task since.
 static IDLE: AtomicU64 = AtomicU64::new(0);
 
 /// One CPU's scheduling state, under its lock in the per-CPU block.
@@ -417,6 +418,10 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     task.set_state(State::Runnable);
     let was_empty = !sched.waits();
     let (rank, running) = (task.rank(), cpu.rank());
+    if running == Rank::NOTHING {
+        // The next task that wakes up goes to another one.
+        idle::claim(cpu);
+    }
     let tell = if rank == Rank::ORDINARY && running == Rank::ORDINARY {
         sched.meet_equal(cpu, task)
     } else {
