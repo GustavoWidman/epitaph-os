@@ -91,6 +91,9 @@ fn big(model: &mut Model, rng: &mut Rng) {
     // A hole past the end, then data after it.
     set_len(model, &file, &path, len + 5 * PAGE);
     write_at(model, &file, &path, len + 7 * PAGE + 9, b"after a hole");
+    // Linux now and then loses a page alone after a hole that `sync` writes
+    // out, and shows what a removed file left in its block.
+    must(file.sync_all(), "fsync of the page after the hole");
 }
 
 fn fallocates(model: &mut Model, rng: &mut Rng) {
