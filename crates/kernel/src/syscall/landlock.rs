@@ -23,10 +23,9 @@ use crate::{
 /// Includes acquisition of no_new_privs on successful restriction.
 const VERSION: u64 = 11;
 
-/// What Linux calls its errata 1 to 3, none of which is the case here: TCP
-/// rules are for TCP alone, a process may signal itself, and a directory
-/// moved out of what a mount shows keeps its limits.
-const ERRATA: u64 = 0b111;
+/// Linux errata 1 through 5 cover TCP identification, signals within
+/// a process, moved directories, whiteouts and layers without file rights.
+const ERRATA: u64 = 0b1_1111;
 
 /// `struct landlock_ruleset_attr` as it first was.
 const FIRST_SIZE: u64 = 8;

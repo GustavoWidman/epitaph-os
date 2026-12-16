@@ -27,6 +27,7 @@ use cases::{fail, sys};
 fn interface() {
     let ask = |attr: u64, size, flags| call(Sys::landlock_create_ruleset, [attr, size, flags]);
     let version = must(ask(0, 0, 1), "the version");
+    assert_eq!(ask(0, 0, 2).unwrap() & 31, 31);
     expect(version >= 8, true, "the version is 8 or more");
     let attr = [READ_FILE, 0, 0, 0];
     let here = attr.as_ptr() as u64;
@@ -215,6 +216,16 @@ fn names() {
             errno(fs::rename(name("link"), name("fifo"))).err(),
         ]
     };
+    limited("whiteouts", || {
+        Rules::files(MAKE_CHAR | MAKE_REG)
+            .beneath("may", MAKE_REG)
+            .beneath("not", MAKE_CHAR)
+            .enforce();
+        let whiteout = |name| call(Sys::mknodat, [CWD, at(&text(&path(name))), 0o020000, 0]);
+        assert_eq!(whiteout("may/empty"), Ok(0));
+        assert_eq!(whiteout("not/empty"), Err(EACCES));
+        fs::hard_link(path("may/empty"), path("may/alias")).unwrap();
+    });
     limited("names", || {
         Rules::files(make | REMOVE_DIR | REMOVE_FILE)
             .beneath("may", make | REMOVE_DIR | REMOVE_FILE)
