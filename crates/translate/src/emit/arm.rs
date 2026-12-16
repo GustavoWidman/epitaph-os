@@ -133,6 +133,20 @@ impl Machine for Arm {
                 self.address();
                 let size = bits.trailing_zeros() - 3;
                 let load = matches!(op, Op::Load(_));
+                if features.rcpc && !features.tso {
+                    // Ordered accesses may require natural alignment.
+                    // Keep the ordinary unaligned path behind a branch.
+                    if size != 0 {
+                        self.word(0xf240003f | ((size - 1) << 10)); // TST X1, #(bytes-1)
+                        self.word(0x54000061); // B.NE to the fallback
+                    }
+                    let ordered = if load { 0x38bfc021 } else { 0x089ffc22 };
+                    self.word((size << 30) | ordered); // LDAPR or STLR
+                    if size == 0 {
+                        return;
+                    }
+                    self.word(0x14000003); // skip the access and barrier
+                }
                 if !features.tso && !load {
                     self.word(DMB_ISH)
                 }

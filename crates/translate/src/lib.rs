@@ -38,6 +38,8 @@ pub struct Features {
     pub tso: bool,
     /// Armv8.1 large system extensions for atomic read-modify-write.
     pub lse: bool,
+    /// Arm load-acquire RCpc instructions are available.
+    pub rcpc: bool,
 }
 
 /// Where control goes after a block. The state holds the chosen address,

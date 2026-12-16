@@ -4,6 +4,7 @@ mod cache;
 mod calls;
 mod elf;
 mod fault;
+mod host;
 mod memory;
 
 use abi::Personality;
@@ -11,7 +12,7 @@ use memory::{Arena, Text};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Error, Result};
 use std::time::{Duration, Instant};
-use translate::{translate, Arch, Exit, Features};
+use translate::{translate, Arch, Exit};
 
 #[cfg(target_arch = "x86_64")]
 const HOST: Arch = Arch::X86;
@@ -35,6 +36,7 @@ fn main() -> Result<()> {
         Personality::LinuxX86_64 => Arch::X86,
         Personality::LinuxAarch64 => Arch::Arm,
     };
+    let features = host::features();
     let mut cache = HashMap::<u64, Text>::new();
     let mut seen = BTreeSet::new();
     let profile = std::env::var_os("EPITAPH_TRANSLATE_PROFILE").is_some();
@@ -56,15 +58,14 @@ fn main() -> Result<()> {
                     eprintln!("translator: instruction fetch at {pc:#x}");
                     memory::fault(SIGSEGV)
                 };
-                let block =
-                    translate(guest, HOST, Features::default(), pc, bytes).unwrap_or_else(|_| {
-                        let n = bytes.len().min(if guest == Arch::Arm { 4 } else { 15 });
-                        eprintln!(
-                            "translator: illegal instruction at {pc:#x}: {:02x?}",
-                            &bytes[..n]
-                        );
-                        memory::fault(SIGILL)
-                    });
+                let block = translate(guest, HOST, features, pc, bytes).unwrap_or_else(|_| {
+                    let n = bytes.len().min(if guest == Arch::Arm { 4 } else { 15 });
+                    eprintln!(
+                        "translator: illegal instruction at {pc:#x}: {:02x?}",
+                        &bytes[..n]
+                    );
+                    memory::fault(SIGILL)
+                });
                 let text = entry.insert(Text::new(block)?);
                 if let Some(begin) = begin {
                     compilation += begin.elapsed();

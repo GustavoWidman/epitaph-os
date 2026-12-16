@@ -4,11 +4,13 @@
 
 #[path = "../src/cache.rs"]
 mod cache;
+#[path = "../src/host.rs"]
+mod host;
 #[path = "vectors/ordering.rs"]
 mod ordering;
 
 use std::{env, fs, ptr};
-use translate::{translate, Arch, Exit, Features, State};
+use translate::{translate, Arch, Exit, State};
 
 const HOST: Arch = if cfg!(target_arch = "x86_64") {
     Arch::X86
@@ -264,7 +266,7 @@ impl Case {
                 .fold(0, |bits, (i, v)| bits | (v << i));
             self.original()
         } else {
-            let block = translate(self.arch, HOST, Features::default(), 0, &self.bytes).unwrap();
+            let block = translate(self.arch, HOST, host::features(), 0, &self.bytes).unwrap();
             assert_eq!(block.exit, Exit::Direct(len), "{:02x?}", self.bytes);
             block.code
         };

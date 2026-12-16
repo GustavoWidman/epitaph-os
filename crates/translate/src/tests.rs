@@ -672,3 +672,35 @@ fn arm_accepted_encodings() {
         }
     }
 }
+
+#[test]
+fn rcpc_orders_aligned_accesses_and_keeps_the_unaligned_fallback() {
+    for (prefix, size) in [
+        (&[][..], 0),
+        (&[0x66][..], 1),
+        (&[][..], 2),
+        (&[0x48][..], 3),
+    ] {
+        let mut code = vec![];
+        for op in [0x8b, 0x89] {
+            code.extend(prefix);
+            code.extend([op - u8::from(size == 0), 0x01]);
+        }
+        let block = translate(
+            X86,
+            Arm,
+            Features {
+                rcpc: true,
+                ..Features::default()
+            },
+            0,
+            &code,
+        )
+        .unwrap();
+        let words = block.code.as_chunks::<4>().0;
+        for base in [0x38bfc021u32, 0x089ffc22] {
+            assert!(words.contains(&(base | (size << 30)).to_le_bytes()));
+        }
+        assert_eq!(words.contains(&0xd5033bbfu32.to_le_bytes()), size != 0);
+    }
+}
