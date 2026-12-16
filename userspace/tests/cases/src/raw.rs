@@ -228,6 +228,7 @@ numbers! {
     shmget 29 194
     socket 41 198
     socketpair 53 199
+    splice 275 76
     statfs 137 43
     statmount 457 457
     statx 332 291

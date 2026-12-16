@@ -260,7 +260,7 @@ fn check_splice(
     if (in_pipe && in_offset) || (out_pipe && out_offset) {
         return Err(Errno::ESPIPE);
     }
-    if output.flags().contains(OpenFlags::O_APPEND) && out_offset {
+    if !out_pipe && output.flags().contains(OpenFlags::O_APPEND) {
         return Err(Errno::EINVAL);
     }
     Ok(())
