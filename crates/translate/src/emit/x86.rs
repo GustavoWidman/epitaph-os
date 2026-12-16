@@ -1,6 +1,7 @@
 //! System V AMD64. RDI points to state. RAX and RCX are the operands,
 //! RDX holds the upper half of wide products.
 
+mod address;
 mod asm;
 mod atomic;
 mod forms;
@@ -91,37 +92,6 @@ impl X86 {
         }
     }
 
-    // A load on a loop back edge must leave RFLAGS intact even while
-    // forming its address. Restrict this path to MOV and indexed MOV.
-    fn loop_load(&mut self, i: &Instruction) -> bool {
-        let &[(dst, Value::Temp(t))] = i.writes.as_slice() else {
-            return false;
-        };
-        if dst >= 32
-            || i.steps
-                .iter()
-                .enumerate()
-                .any(|(n, s)| n != t && s.live && !matches!(s.op, Op::Compute(_)))
-        {
-            return false;
-        }
-        let Op::Load(bits, 0) = i.steps[t].op else {
-            return false;
-        };
-        let addr = i.steps[t].args[0];
-        if let Value::Reg(base @ 0..=31) = addr {
-            let b = self.input(base, 0);
-            let target = Place::State(dst);
-            self.load(bits, self.reg(target).unwrap_or(0), b, None, 0);
-            if self.reg(target).is_none() {
-                self.write(target)
-            }
-            true
-        } else {
-            self.indexed_load(i, dst, bits, addr)
-        }
-    }
-
     fn reg(&self, from: Place) -> Option<u8> {
         match from {
             Place::Register(r) => Some(r),
@@ -137,48 +107,6 @@ impl X86 {
                 }),
             _ => None,
         }
-    }
-    // A scalar load can use a pinned base and index even when the
-    // destination still lives in State. RAX and RCX are scratch.
-
-    fn input(&mut self, slot: u8, scratch: u8) -> u8 {
-        let place = Place::State(slot);
-        self.reg(place).unwrap_or_else(|| {
-            self.materialize(scratch, place);
-            scratch
-        })
-    }
-    fn indexed_load(&mut self, i: &Instruction, dst: u8, bits: u8, address: Value) -> bool {
-        use Value::*;
-        let Temp(t) = address else { return false };
-        let address = &i.steps[t];
-        let (Op::Compute(Add), [Reg(base), offset]) = (address.op, address.args) else {
-            return false;
-        };
-        let (index, disp) = match offset {
-            Imm(k) => {
-                let Ok(d) = i32::try_from(k as i64) else {
-                    return false;
-                };
-                (None, d)
-            }
-            Reg(r) => (Some((0, r)), 0),
-            Temp(t) => {
-                let step = &i.steps[t];
-                let (Op::Compute(Shl), [Reg(r), Imm(s @ 1..=3)]) = (step.op, step.args) else {
-                    return false;
-                };
-                (Some((s as u8, r)), 0)
-            }
-        };
-        let b = self.input(base, 0);
-        let x = index.map(|(s, r)| (s, self.input(r, 1)));
-        let target = Place::State(dst);
-        self.load(bits, self.reg(target).unwrap_or(0), b, x, disp);
-        if self.reg(target).is_none() {
-            self.write(target)
-        }
-        true
     }
     // IMUL and ADD can both consume a state slot as a memory operand.
     // Truncation to a W register is implicit in their 32-bit form.
@@ -224,8 +152,15 @@ impl Machine for X86 {
         let [Value::Reg(r @ 0..=31), Value::Imm(k)] = op.args else {
             return false;
         };
+        // SUBS of a loop counter has the same NZCV recovery rule
+        // as CMP. Commit the decrement before testing the back edge.
+        let group = match op.dst {
+            None => 7,
+            Some(d) if d == r && (op.bits == 64 || self.reg(Place::State(r)).is_some()) => 5,
+            _ => return false,
+        };
         if op.op != Sub
-            || op.dst.is_some()
+            || op.carry != crate::ir::Carry::Output
             || op.live == 0
             || (op.bits == 64 && i32::try_from(k as i64).is_err())
         {
@@ -295,7 +230,7 @@ impl Machine for X86 {
             offset: self.0.len(),
             flags: FlagSource::Inverted,
         });
-        assert!(self.immediate(7, Place::State(r), k, op.bits));
+        assert!(self.immediate(group, Place::State(r), k, op.bits));
         sites.push(Site {
             pc: branch.pc,
             offset: self.0.len(),
@@ -407,8 +342,16 @@ impl Machine for X86 {
         }
     }
     fn arithmetic(&mut self, op: Arithmetic, [a, b]: [Place; 2], _: crate::FlagSource) {
-        let compare = matches!((op.op,op.dst,b),(Sub,None,Place::Immediate(k)) if self.immediate(7,a,k,op.bits));
-        if !compare {
+        let immediate = match (op.op, op.dst, a, b) {
+            (Sub, None, _, Place::Immediate(k)) => self.immediate(7, a, k, op.bits),
+            (Add | Sub, Some(d), Place::State(r), Place::Immediate(k))
+                if d == r && op.carry == crate::ir::Carry::Output =>
+            {
+                self.immediate(if op.op == Add { 0 } else { 5 }, a, k, op.bits)
+            }
+            _ => false,
+        };
+        if !immediate {
             self.materialize(0, a);
             self.materialize(1, b);
             self.arithmetic_pair(op);

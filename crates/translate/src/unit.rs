@@ -246,6 +246,28 @@ mod tests {
     use crate::{Arch::*, C, Z};
 
     #[test]
+    fn decrement_loop_recovers_subtraction_flags_only_after_the_first_iteration() {
+        let bytes = [0xb86358c2u32, 0xf1000421, 0x54ffffc1]
+            .map(u32::to_le_bytes)
+            .concat();
+        let text = unit(Arm, X86, Features::default(), 0, 0, |p| {
+            bytes.get(p as usize..)
+        })
+        .unwrap()
+        .text;
+        let flags: Vec<_> = text
+            .sites
+            .iter()
+            .filter(|s| s.pc == 0)
+            .map(|s| s.flags)
+            .collect();
+        assert_eq!(
+            flags,
+            [crate::FlagSource::Inverted, crate::FlagSource::ArmCompare]
+        );
+    }
+
+    #[test]
     fn loop_load_faults_distinguish_first_and_later_iterations() {
         let bytes = [0xb86168c2u32, 0x91001021, 0xf101003f, 0x54ffffa1]
             .map(u32::to_le_bytes)

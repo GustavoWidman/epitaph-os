@@ -21,6 +21,7 @@ pub(super) fn check() {
     extensions(&mut rng);
     arm_data(&mut rng);
     arm_memory(&mut rng);
+    counters(&mut Random(SEED ^ 0x532c));
     operands::partial_registers(&mut rng);
     operands::counts_and_checksums(&mut rng);
     operands::exclusive_pairs(&mut rng);
@@ -438,6 +439,36 @@ fn unary(rng: &mut Random) {
                 case.bytes = vec![0x48, 0x63, 0xc0 | dst << 3 | r as u8];
                 compare(&case);
             }
+        }
+    }
+}
+
+fn counters(rng: &mut Random) {
+    for wide in [false, true] {
+        for count in 1..=16 {
+            let mut c = sample(Arch::Arm, rng);
+            c.before.r[1] = count | if wide { 0 } else { rng.next() << 32 };
+            c.before.r[3] = (rng.next() << 32) | (rng.next() & 15);
+            // LDR W2,[X6,W3,UXTW #2]; SUBS X1,X1,#1 (or W1); B.NE start.
+            c.bytes = [
+                0xb86358c2u32,
+                0x71000421 | (u32::from(wide) << 31),
+                0x54ffffc1,
+            ]
+            .map(u32::to_le_bytes)
+            .concat();
+            let result = c.linked();
+            if HOST == Arch::Arm {
+                assert_eq!(result, c.execute(true));
+            }
+            let mut expected = c.before.clone();
+            expected.r[1] = 0;
+            let index = expected.r[3] as u32;
+            let word = c.memory[index as usize / 2] >> (32 * (index % 2));
+            expected.r[2] = word & u64::from(u32::MAX);
+            expected.flags[..4].copy_from_slice(&[1, 1, 0, 0]);
+            expected.pc = 12;
+            assert_eq!(result, (expected, c.memory));
         }
     }
 }
