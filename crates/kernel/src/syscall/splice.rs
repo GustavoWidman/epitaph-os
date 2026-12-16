@@ -238,6 +238,15 @@ pub fn splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len: u64, flag
     Ok(moved)
 }
 
+/// Whether `file`, which is no pipe, can be one side of a `splice`: not a
+/// directory, nor what has no type of file, such as an eventfd.
+fn can_splice(file: &OpenFile) -> bool {
+    match file.path() {
+        Some(path) => !path.is_dir(),
+        None => FileType::from_mode(file.stat().mode).is_some(),
+    }
+}
+
 /// Checks the two files of a `splice`, each with whether it is given an
 /// offset.
 fn check_splice(
@@ -260,11 +269,7 @@ fn check_splice(
     if (in_pipe && in_offset) || (out_pipe && out_offset) {
         return Err(Errno::ESPIPE);
     }
-    // Anonymous event descriptors have no splice operation. Reject
-    // them before waiting for data or room in the other end.
-    let anonymous =
-        |file: &OpenFile| file.path().is_none() && FileType::from_mode(file.stat().mode).is_none();
-    if (!in_pipe && anonymous(input)) || (!out_pipe && anonymous(output)) {
+    if (!in_pipe && !can_splice(input)) || (!out_pipe && !can_splice(output)) {
         return Err(Errno::EINVAL);
     }
     if !out_pipe && output.flags().contains(OpenFlags::O_APPEND) {
