@@ -7,13 +7,14 @@
 //! addressed to, and announces `IN` there; a reader takes from its own
 //! queue and announces `OUT` to itself and its peer, whose writability the
 //! queue's room decides. A message carries its bytes, the open files of
-//! `SCM_RIGHTS`, which it holds by reference until they are received, and
-//! the sender's credentials.
+//! `SCM_RIGHTS`, which it holds by reference until they are received, and,
+//! if either end asked to be told, who sent it.
 //!
 //! A queue holds at most the sender's send buffer, counting a fixed
 //! overhead per message, so no process pins more kernel memory than that
 //! per socket it can reach. A stream reader joins messages, but stops
-//! after one that carried descriptors, so they arrive with their bytes.
+//! after one that carried descriptors, so they arrive with their bytes,
+//! and before one of another sender if it is told who sent them.
 //!
 //! A connected socket and its peer hold each other; closing either breaks
 //! the pair. A socket in flight inside its own queue is not collected;
@@ -203,7 +204,8 @@ struct Message {
     /// Gives back the sender's count of files in flight when dropped.
     _in_flight: InFlight,
     _charge: Option<Charge>,
-    cred: Sender,
+    /// Who sent it, if the sender said so or one of the ends asked.
+    sender: Option<Sender>,
     /// The name of who sent it. All of a stream is from the peer.
     from: Address,
     /// When it came, if its socket was to tell so.
@@ -259,12 +261,42 @@ impl Peer {
     }
 }
 
+/// What a socket's messages come with. One made for a connection has those
+/// of the listener.
+#[derive(Clone, Copy)]
+pub struct Passes {
+    /// `SO_PASSCRED`: who sent them, as a process, user and group id.
+    pub cred: bool,
+    /// `SO_PASSPIDFD`: a descriptor of the process that sent them.
+    pub pidfd: bool,
+    /// `SO_PASSRIGHTS`: open files. A message that has some is refused
+    /// without it.
+    pub rights: bool,
+}
+
+impl Passes {
+    /// Whether they tell who sent them.
+    fn sender(self) -> bool {
+        self.cred || self.pidfd
+    }
+}
+
+impl Default for Passes {
+    fn default() -> Passes {
+        Passes {
+            cred: false,
+            pidfd: false,
+            rights: true,
+        }
+    }
+}
+
 /// What `setsockopt` sets.
 #[derive(Clone, Copy)]
 pub struct Settings {
     pub send_buffer: usize,
     pub receive_buffer: usize,
-    pub pass_cred: bool,
+    pub passes: Passes,
     pub stamps: Stamps,
 }
 
@@ -273,7 +305,7 @@ impl Default for Settings {
         Settings {
             send_buffer: DEFAULT_BUFFER,
             receive_buffer: DEFAULT_BUFFER,
-            pass_cred: false,
+            passes: Passes::default(),
             stamps: Stamps::default(),
         }
     }
@@ -295,6 +327,8 @@ struct State {
     peer: Option<Peer>,
     /// What `SO_ERROR` takes.
     error: Option<Errno>,
+    /// The server end of a connection that nobody has accepted.
+    waiting: bool,
     closed: bool,
 }
 
@@ -308,6 +342,90 @@ impl State {
             }
             _ => Err(Errno::ECONNREFUSED),
         }
+    }
+
+    /// `EPERM` if a message with `rights` does not pass.
+    fn admit(&self, rights: &[Arc<OpenFile>]) -> Result<(), Errno> {
+        match rights.is_empty() || self.settings.passes.rights {
+            true => Ok(()),
+            false => Err(Errno::EPERM),
+        }
+    }
+
+    /// Puts `message` on the queue. It tells who sent it if this end wants
+    /// that or, with `named`, the other.
+    fn push(&mut self, mut message: Message, named: bool) {
+        if named || self.waiting || self.settings.passes.sender() {
+            message.sender.get_or_insert_with(Sender::sending);
+        }
+        self.queued += message.cost();
+        self.queue.push_back(message);
+    }
+
+    /// Takes the front message off the queue.
+    fn pop(&mut self) -> Option<Message> {
+        let message = self.queue.pop_front()?;
+        self.queued -= message.cost();
+        Some(message)
+    }
+
+    /// Takes stream bytes into `buf` from the front of the queue, after what
+    /// `received` has. `false` if there are none.
+    fn read_stream(&mut self, buf: &mut [u8], received: &mut Received) -> bool {
+        let found = !self.queue.is_empty();
+        while let Some(message) = self.queue.front_mut() {
+            if !received.joins(message, self.settings.passes) {
+                break;
+            }
+            message.taken += received.copy(message.left(), buf);
+            received.rights.append(&mut message.rights);
+            if message.left().is_empty() {
+                let message = self.pop().expect("the message is at the front");
+                received.spent.extend(message.sender);
+            }
+            if received.copied == buf.len() || !received.rights.is_empty() {
+                break;
+            }
+        }
+        found
+    }
+
+    /// [`State::read_stream`] that leaves the bytes where they are.
+    fn peek_stream(&self, buf: &mut [u8], received: &mut Received) -> bool {
+        for message in &self.queue {
+            if !received.joins(message, self.settings.passes) {
+                break;
+            }
+            received.copy(message.left(), buf);
+            received.rights = message.rights.clone();
+            if received.copied == buf.len() || !received.rights.is_empty() {
+                break;
+            }
+        }
+        !self.queue.is_empty()
+    }
+
+    /// Takes the front message into `buf`, cut to its size, or with `peek`
+    /// copies it. `false` if there is none.
+    fn read_message(&mut self, buf: &mut [u8], peek: bool, received: &mut Received) -> bool {
+        let Some(message) = self.queue.front() else {
+            return false;
+        };
+        received.copy(&message.data, buf);
+        received.length = message.data.len();
+        received.passes = self.settings.passes;
+        received.stamp = self.settings.stamps.told(message.at);
+        if peek {
+            received.rights = message.rights.clone();
+            received.sender = message.sender.clone();
+            received.from = message.from.clone();
+        } else {
+            let message = self.pop().expect("the message is at the front");
+            received.rights = message.rights;
+            received.sender = message.sender;
+            received.from = message.from;
+        }
+        true
     }
 }
 
@@ -335,18 +453,47 @@ pub struct Ancillary {
 }
 
 /// What a receive got.
+#[derive(Default)]
 pub struct Received {
     /// Bytes copied to the buffer.
     pub copied: usize,
     /// The whole message's length, larger than `copied` when it was cut.
     pub length: usize,
     pub rights: Vec<Arc<OpenFile>>,
-    /// The sender's credentials, when the socket passes them.
-    pub cred: Option<Sender>,
-    /// Who sent it; see [`Socket::sender`].
+    /// Who sent it, unless nobody wanted to know when it was sent.
+    pub sender: Option<Sender>,
+    /// What the socket passed at the time, of which `sender` is for the
+    /// receiver.
+    pub passes: Passes,
+    /// The sender's name; see [`Socket::sender_name`].
     from: Address,
     /// When the message came, when the socket tells so. A stream has none.
     pub stamp: Option<Control>,
+    /// Who sent the messages of a stream that are used up. The last of a
+    /// process may go with them, which is not for under the queue's lock.
+    spent: Vec<Sender>,
+}
+
+impl Received {
+    /// Copies what `buf` has room for after what it has, and returns how
+    /// much.
+    fn copy(&mut self, bytes: &[u8], buf: &mut [u8]) -> usize {
+        let room = &mut buf[self.copied..];
+        let count = bytes.len().min(room.len());
+        room[..count].copy_from_slice(&bytes[..count]);
+        self.copied += count;
+        count
+    }
+
+    /// Whether the bytes of `message` may follow what it has of a stream.
+    /// Those of another sender may not if the receiver is told who it is.
+    fn joins(&mut self, message: &Message, passes: Passes) -> bool {
+        if self.copied == 0 {
+            self.sender = message.sender.clone();
+            self.passes = passes;
+        }
+        !passes.sender() || self.sender == message.sender
+    }
 }
 
 /// `send` and `recv` flags the sockets act on.
@@ -414,6 +561,7 @@ impl Socket {
                 write_shut: false,
                 peer: None,
                 error: None,
+                waiting: false,
                 closed: false,
             }),
             head: Arc::new(Head::new()),
@@ -589,10 +737,11 @@ impl Socket {
         let client = Peer::caller();
         // It is in the namespace of who connects, as on Linux.
         let server = Socket::new(self.kind, self.net.clone());
-        let pass_cred = target.settings().pass_cred;
+        let passes = target.settings().passes;
         {
             let mut state = server.state.lock();
-            state.settings.pass_cred = pass_cred;
+            state.settings.passes = passes;
+            state.waiting = true;
             state.role = Role::Connected(self.this());
             state.peer = Some(client.clone());
         }
@@ -697,6 +846,7 @@ impl Socket {
                 .wait(READABLE, None, Restart::Sys, || next().transpose())?
                 .expect("an untimed wait ends with a value")?,
         };
+        server.state.lock().waiting = false;
         self.head.notify(WRITABLE);
         Ok(server)
     }
@@ -794,9 +944,19 @@ impl Socket {
             rights: ancillary.rights,
             _in_flight: ancillary.in_flight,
             _charge: None,
-            cred: ancillary.cred.unwrap_or_else(Sender::sending),
+            sender: ancillary.cred,
             from,
             at: None,
+        }
+    }
+
+    /// Whether its messages are to tell who sent them. `EPIPE` once writing
+    /// is shut down.
+    fn writer(&self) -> Result<bool, Errno> {
+        let state = self.state.lock();
+        match state.write_shut {
+            true => Err(Errno::EPIPE),
+            false => Ok(state.settings.passes.sender()),
         }
     }
 
@@ -820,23 +980,25 @@ impl Socket {
         while sent < data.len() {
             // Takes as much of the rest as the peer's queue has room for.
             let mut push = || -> Result<Option<usize>, Errno> {
-                if self.state.lock().write_shut {
-                    return Err(Errno::EPIPE);
-                }
+                let named = self.writer()?;
                 let mut state = peer.state.lock();
                 if state.closed || state.read_shut {
                     return Err(Errno::EPIPE);
                 }
                 let room = limit.saturating_sub(state.queued + MESSAGE_OVERHEAD);
+                state.admit(&ancillary.rights)?;
                 let chunk = (data.len() - sent).min(STREAM_CHUNK).min(room);
                 if chunk == 0 {
                     return Ok(None);
                 }
+                // The files go with the first bytes, the credentials with all.
+                let rest = Ancillary {
+                    cred: ancillary.cred.clone(),
+                    ..Ancillary::default()
+                };
+                let ancillary = core::mem::replace(&mut ancillary, rest);
                 let part = &data[sent..sent + chunk];
-                let ancillary = core::mem::take(&mut ancillary);
-                let message = Self::message(part, ancillary, Address::Unnamed);
-                state.queued += message.cost();
-                state.queue.push_back(message);
+                state.push(Self::message(part, ancillary, Address::Unnamed), named);
                 Ok(Some(chunk))
             };
             let pushed = match push() {
@@ -883,9 +1045,7 @@ impl Socket {
         let mut message = Some(message);
         let me = self.this();
         let mut push = || -> Result<Option<()>, Errno> {
-            if self.state.lock().write_shut {
-                return Err(Errno::EPIPE);
-            }
+            let named = self.writer()?;
             let mut state = target.state.lock();
             if state.closed {
                 return Err(if self.kind.connected() {
@@ -902,13 +1062,13 @@ impl Socket {
                     return Err(Errno::EPERM);
                 }
             }
+            state.admit(&message.as_ref().expect("a message is sent once").rights)?;
             if state.queued + charge > limit && !state.queue.is_empty() {
                 return Ok(None);
             }
-            state.queued += charge;
             let mut message = message.take().expect("a message is sent once");
             message.at = state.settings.stamps.now();
-            state.queue.push_back(message);
+            state.push(message, named);
             Ok(Some(()))
         };
         match push()? {
@@ -927,91 +1087,79 @@ impl Socket {
     }
 
     /// `recv` into `buf`, which waits for a message even without room for a
-    /// byte of it.
+    /// byte of it. `MSG_WAITALL` on a stream goes on until the buffer is
+    /// full.
     pub fn recv(&self, buf: &mut [u8], flags: Flags, nonblocking: bool) -> Result<Received, Errno> {
         let nonblocking = nonblocking || flags.dont_wait;
-        let mut take = || -> Result<Option<Received>, Errno> {
-            let mut state = self.state.lock();
-            if matches!(state.role, Role::Unconnected | Role::Listening { .. }) {
-                match self.kind {
-                    Kind::Stream => return Err(Errno::EINVAL),
-                    Kind::SeqPacket => return Err(Errno::ENOTCONN),
-                    Kind::Datagram => {}
-                }
-            }
-            if self.kind != Kind::Stream || state.queue.is_empty() {
-                if let Some(err) = state.error.take() {
-                    return Err(err);
-                }
-            }
-            if state.queue.is_empty() {
-                let ended = state.read_shut && (self.kind.connected() || !nonblocking);
-                if ended {
-                    return Ok(Some(Received {
-                        copied: 0,
-                        length: 0,
-                        rights: Vec::new(),
-                        cred: None,
-                        from: Address::Unnamed,
-                        stamp: None,
-                    }));
-                }
-                return Ok(None);
-            }
-            let pass_cred = state.settings.pass_cred;
-            let received = match self.kind {
-                Kind::Stream => take_stream(&mut state, buf, flags.peek),
-                Kind::Datagram | Kind::SeqPacket => take_message(&mut state, buf, flags.peek),
+        let is_stream = self.kind == Kind::Stream;
+        let mut received = Received::default();
+        loop {
+            let before = received.copied;
+            let mut take = || self.take(buf, flags, nonblocking, &mut received);
+            let taken = match take() {
+                Ok(None) if nonblocking => Err(Errno::EAGAIN),
+                Ok(None) => self
+                    .head
+                    .wait(READABLE, None, Restart::Sys, || take().transpose())
+                    .and_then(|taken| taken.expect("an untimed wait ends with a value")),
+                Ok(Some(())) => Ok(()),
+                Err(err) => Err(err),
             };
-            Ok(Some(Received {
-                cred: received.cred.filter(|_| pass_cred),
-                ..received
-            }))
-        };
-        let mut received = match take()? {
-            Some(received) => received,
-            None if nonblocking => return Err(Errno::EAGAIN),
-            None => self
-                .head
-                .wait(READABLE, None, Restart::Sys, || take().transpose())?
-                .expect("an untimed wait ends with a value")?,
-        };
-        // `MSG_WAITALL` on a stream keeps reading until the buffer is full.
-        while flags.wait_all
-            && !flags.peek
-            && self.kind == Kind::Stream
-            && received.copied > 0
-            && received.copied < buf.len()
-            && received.rights.is_empty()
-        {
-            self.drained();
-            let rest = &mut buf[received.copied..];
-            let more = match self.recv(
-                rest,
-                Flags {
-                    wait_all: false,
-                    ..flags
-                },
-                nonblocking,
-            ) {
-                Ok(more) => more,
+            match taken {
+                Err(err) if received.copied == 0 => return Err(err),
                 Err(_) => break,
-            };
-            if more.copied == 0 {
+                Ok(()) if flags.peek => break,
+                Ok(()) => self.drained(),
+            }
+            let goes_on = is_stream && flags.wait_all && received.rights.is_empty();
+            if !goes_on || received.copied == before || received.copied == buf.len() {
                 break;
             }
-            received.copied += more.copied;
-            received.length = received.copied;
-            received.rights = more.rights;
         }
-        if !flags.peek {
-            self.drained();
+        if is_stream {
+            received.length = received.copied;
         }
         Ok(received)
     }
 
+    /// Receives what there is into `buf`, after what `received` has. `None`
+    /// if there is nothing but may be later.
+    fn take(
+        &self,
+        buf: &mut [u8],
+        flags: Flags,
+        nonblocking: bool,
+        received: &mut Received,
+    ) -> Result<Option<()>, Errno> {
+        let mut state = self.state.lock();
+        if matches!(state.role, Role::Unconnected | Role::Listening { .. }) {
+            match self.kind {
+                Kind::Stream => return Err(Errno::EINVAL),
+                Kind::SeqPacket => return Err(Errno::ENOTCONN),
+                Kind::Datagram => {}
+            }
+        }
+        // An error comes before the messages, but after a stream's bytes.
+        if let Some(err) = state.error.take_if(|_| self.kind != Kind::Stream) {
+            return Err(err);
+        }
+        let found = match (self.kind, flags.peek) {
+            (Kind::Stream, false) => state.read_stream(buf, received),
+            (Kind::Stream, true) => state.peek_stream(buf, received),
+            (_, peek) => state.read_message(buf, peek, received),
+        };
+        if found {
+            return Ok(Some(()));
+        }
+        if let Some(err) = state.error.take() {
+            return Err(err);
+        }
+        let ended = state.read_shut && (self.kind.connected() || !nonblocking);
+        Ok(ended.then_some(()))
+    }
+
     /// The name of who sent what was received.
-    pub fn sender(&self, received: &Received) -> Address {
+    pub fn sender_name(&self, received: &Received) -> Address {
         match self.kind {
             Kind::Stream if received.copied > 0 => self.peer_address().unwrap_or_default(),
             _ => received.from.clone(),
@@ -1189,85 +1337,6 @@ impl Socket {
             }
         }
         self.head.notify(HANGUP);
-    }
-}
-
-/// Takes stream bytes into `buf` from the front of the queue, across
-/// messages, stopping after one that carried descriptors.
-fn take_stream(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
-    let mut copied = 0;
-    let mut rights = Vec::new();
-    let mut cred: Option<Sender> = None;
-    let mut index = 0;
-    while copied < buf.len() {
-        let Some(message) = state.queue.get_mut(index) else {
-            break;
-        };
-        if cred.as_ref().is_some_and(|cred| *cred != message.cred) {
-            break;
-        }
-        cred = Some(message.cred.clone());
-        let left = message.left();
-        let count = left.len().min(buf.len() - copied);
-        buf[copied..copied + count].copy_from_slice(&left[..count]);
-        copied += count;
-        let carried = !message.rights.is_empty();
-        if peek {
-            if carried {
-                rights = message.rights.clone();
-                break;
-            }
-            index += 1;
-            continue;
-        }
-        rights.append(&mut message.rights);
-        message.taken += count;
-        if message.left().is_empty() {
-            let message = state
-                .queue
-                .pop_front()
-                .expect("the message is at the front");
-            state.queued -= message.cost();
-        }
-        if carried {
-            break;
-        }
-    }
-    Received {
-        copied,
-        length: copied,
-        rights,
-        cred,
-        from: Address::Unnamed,
-        stamp: None,
-    }
-}
-
-/// Takes the first message into `buf`, cut to its size.
-fn take_message(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
-    let message = state.queue.front().expect("the queue is not empty");
-    let copied = message.data.len().min(buf.len());
-    buf[..copied].copy_from_slice(&message.data[..copied]);
-    let (length, cred, from) = (
-        message.data.len(),
-        message.cred.clone(),
-        message.from.clone(),
-    );
-    let stamp = state.settings.stamps.told(message.at);
-    let rights = if peek {
-        message.rights.clone()
-    } else {
-        let message = state.queue.pop_front().expect("the queue is not empty");
-        state.queued -= message.cost();
-        message.rights
-    };
-    Received {
-        copied,
-        length,
-        rights,
-        cred: Some(cred),
-        from,
-        stamp,
     }
 }
 

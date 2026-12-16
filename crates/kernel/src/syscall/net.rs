@@ -46,6 +46,12 @@ const CHUNK: usize = 1 << 20;
 /// `UIO_MAXIOV`, also the most messages `sendmmsg` and `recvmmsg` take.
 const MAX_MESSAGES: u32 = 1024;
 const S_IFSOCK: u32 = 0o140000;
+/// Who sent a message that came before anyone wanted to know.
+const NOBODY: Ucred = Ucred {
+    pid: 0,
+    uid: OVERFLOW_ID,
+    gid: OVERFLOW_ID,
+};
 
 /// A `struct sockaddr` copied out of user memory, for the socket it goes to
 /// to make sense of.
@@ -345,7 +351,7 @@ impl AnySocket {
         let received = socket.recv(&mut data, flags(raw_flags)?, file.nonblocking())?;
         uaccess::copy_to_user(buf, &data[..received.copied])?;
         if address != 0 {
-            match socket.sender(&received) {
+            match socket.sender_name(&received) {
                 // Not even the bytes of its family.
                 Address::Unnamed => put_address(address, address_length, &[])?,
                 name => write_address(address, address_length, &name)?,
@@ -596,6 +602,16 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
         let length = address_bytes(&socket.peer_address()?, &mut bytes);
         return room.name(&bytes[..length]);
     }
+    if SocketOption(name) == SocketOption::SO_PEERGROUPS {
+        let names = process::user_ns();
+        let groups = socket.peer_groups().ok_or(Errno::ENODATA)?;
+        let shown = groups.iter().map(|&gid| names.shown_gid(gid).to_ne_bytes());
+        let bytes = shown.collect::<Vec<_>>().concat();
+        return match bytes.len() <= room.bytes()? {
+            true => room.write(&bytes, bytes.len()),
+            false => room.write(&[], bytes.len()).and(Err(Errno::ERANGE)),
+        };
+    }
     let int = |v: usize| (v as i32).to_ne_bytes().to_vec();
     let settings = socket.settings();
     let bytes = match SocketOption(name) {
@@ -605,7 +621,9 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
         SocketOption::SO_ERROR => int(socket.take_error().map_or(0, |err| err as usize)),
         SocketOption::SO_SNDBUF => int(settings.send_buffer),
         SocketOption::SO_RCVBUF => int(settings.receive_buffer),
-        SocketOption::SO_PASSCRED => int(settings.pass_cred.into()),
+        SocketOption::SO_PASSCRED => int(settings.passes.cred.into()),
+        SocketOption::SO_PASSPIDFD => int(settings.passes.pidfd.into()),
+        SocketOption::SO_PASSRIGHTS => int(settings.passes.rights.into()),
         SocketOption(name) if Stamps::have(name) => int(settings.stamps.is_on(name).into()),
         SocketOption::SO_ACCEPTCONN => int(socket.listening().into()),
         SocketOption::SO_PEERPIDFD => {
@@ -616,16 +634,13 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
             });
         }
         SocketOption::SO_PEERCRED => {
-            // Linux reports no peer as pid 0 and the overflow ids.
-            let cred = socket.peer_cred().map_or(
-                Ucred {
-                    pid: 0,
-                    uid: OVERFLOW_ID,
-                    gid: OVERFLOW_ID,
-                },
-                |cred| cred.shown(),
-            );
-            cred.as_bytes().to_vec()
+            let nobody = Ucred {
+                uid: u32::MAX,
+                gid: u32::MAX,
+                ..NOBODY
+            };
+            let peer = socket.peer_cred().map_or(nobody, |peer| peer.shown());
+            peer.as_bytes().to_vec()
         }
         SocketOption::SO_REUSEADDR
         | SocketOption::SO_KEEPALIVE
@@ -672,7 +687,15 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
         }
         SocketOption::SO_PASSCRED => {
             let on = int()? != 0;
-            socket.set(|settings| settings.pass_cred = on);
+            socket.set(|settings| settings.passes.cred = on);
+        }
+        SocketOption::SO_PASSPIDFD => {
+            let on = int()? != 0;
+            socket.set(|settings| settings.passes.pidfd = on);
+        }
+        SocketOption::SO_PASSRIGHTS => {
+            let on = int()? != 0;
+            socket.set(|settings| settings.passes.rights = on);
         }
         SocketOption(name) if Stamps::have(name) => {
             let on = int()? != 0;
@@ -875,69 +898,103 @@ pub fn sendmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32) -> Result {
     Ok(sent)
 }
 
+/// The control messages a receive returns, in what room there is for them.
+struct ControlRoom {
+    bytes: Vec<u8>,
+    room: usize,
+    /// Some of them did not fit.
+    cut: bool,
+}
+
+impl ControlRoom {
+    const HEADER: usize = size_of::<Cmsghdr>();
+
+    fn left(&self) -> usize {
+        self.room - self.bytes.len()
+    }
+
+    /// Adds a message of `kind`, cut to what there is room for.
+    fn put(&mut self, kind: i32, data: &[u8]) {
+        let Some(most) = self.left().checked_sub(Self::HEADER) else {
+            self.cut = true;
+            return;
+        };
+        self.cut |= data.len() > most;
+        let data = &data[..data.len().min(most)];
+        let head = Cmsghdr {
+            cmsg_len: (Self::HEADER + data.len()) as u64,
+            cmsg_level: SocketOption::SOL_SOCKET.0 as i32,
+            cmsg_type: kind,
+        };
+        self.bytes.extend_from_slice(head.as_bytes());
+        self.bytes.extend_from_slice(data);
+        let end = cmsg_align(self.bytes.len()).min(self.room);
+        self.bytes.resize(end, 0);
+    }
+
+    /// Adds `files` as new descriptors, as many as fit.
+    fn put_files(&mut self, files: Vec<Arc<OpenFile>>, cloexec: bool) {
+        if files.is_empty() {
+            return;
+        }
+        let fits = self.left().saturating_sub(Self::HEADER) / size_of::<i32>();
+        self.cut |= files.len() > fits;
+        let table = current().thread().files();
+        let mut fds = Vec::new();
+        for file in files.into_iter().take(fits) {
+            let Ok(fd) = table.insert(file, cloexec) else {
+                self.cut = true;
+                break;
+            };
+            fds.extend_from_slice(&fd.to_ne_bytes());
+        }
+        if !fds.is_empty() {
+            self.put(SCM_RIGHTS, &fds);
+        }
+    }
+
+    /// Adds a descriptor of the process of `sender`, or the error there was
+    /// in its place. No descriptor is made without room for its number.
+    fn put_pidfd(&mut self, sender: Option<Sender>) {
+        if self.left() < Self::HEADER + size_of::<i32>() {
+            self.cut = true;
+            return;
+        }
+        if let Some(sender) = sender {
+            let pidfd = PidFd::of_process(sender.process);
+            let fd = pidfd::install(pidfd, OpenFlags::empty()).unwrap_or_else(|err| -(err as i32));
+            self.put(SCM_PIDFD, &fd.to_ne_bytes());
+        }
+    }
+}
+
 /// Writes the control messages of `received` into the buffer `header`
 /// names, installing the descriptors, and returns the bytes used and
 /// whether some did not fit.
 fn write_control(header: &Msghdr, received: Received, raw_flags: u32) -> Result<(usize, bool)> {
-    let room = if header.msg_control == 0 {
-        0
-    } else {
-        header.msg_controllen as usize
-    };
-    let mut out = Vec::new();
-    let mut cut = false;
-    let put = |out: &mut Vec<u8>, kind: i32, data: &[u8]| {
-        let length = size_of::<Cmsghdr>() + data.len();
-        let head = Cmsghdr {
-            cmsg_len: length as u64,
-            cmsg_level: SocketOption::SOL_SOCKET.0 as i32,
-            cmsg_type: kind,
-        };
-        out.extend_from_slice(head.as_bytes());
-        out.extend_from_slice(data);
-        out.resize(cmsg_align(out.len()), 0);
+    let mut control = ControlRoom {
+        bytes: Vec::new(),
+        room: match header.msg_control {
+            0 => 0,
+            _ => header.msg_controllen as usize,
+        },
+        cut: false,
     };
     if let Some(stamp) = received.stamp {
-        if size_of::<Cmsghdr>() + stamp.data.len() <= room {
-            put(&mut out, stamp.kind as i32, &stamp.data);
-        } else {
-            cut = true;
-        }
+        control.put(stamp.kind as i32, &stamp.data);
     }
-    if let Some(cred) = received.cred {
-        if out.len() + size_of::<Cmsghdr>() + size_of::<Ucred>() <= room {
-            put(&mut out, SCM_CREDENTIALS, cred.shown().as_bytes());
-        } else {
-            cut = true;
-        }
+    if received.passes.cred {
+        let shown = received.sender.as_ref().map_or(NOBODY, Sender::shown);
+        control.put(SCM_CREDENTIALS, shown.as_bytes());
     }
-    if !received.rights.is_empty() {
-        let fits = room.saturating_sub(out.len() + size_of::<Cmsghdr>()) / size_of::<i32>();
-        let files = current().thread().files();
-        let cloexec = raw_flags & MSG_CMSG_CLOEXEC != 0;
-        let mut fds = Vec::new();
-        for file in received.rights {
-            if fds.len() / size_of::<i32>() == fits {
-                cut = true;
-                break;
-            }
-            match files.insert(file, cloexec) {
-                Ok(fd) => fds.extend_from_slice(&fd.to_ne_bytes()),
-                Err(_) => {
-                    cut = true;
-                    break;
-                }
-            }
-        }
-        if !fds.is_empty() {
-            put(&mut out, SCM_RIGHTS, &fds);
-        }
+    control.put_files(received.rights, raw_flags & MSG_CMSG_CLOEXEC != 0);
+    if received.passes.pidfd {
+        control.put_pidfd(received.sender);
     }
-    let used = out.len().min(room);
-    if used > 0 {
-        uaccess::copy_to_user(header.msg_control, &out[..used])?;
+    if !control.bytes.is_empty() {
+        uaccess::copy_to_user(header.msg_control, &control.bytes)?;
     }
-    Ok((used, cut))
+    Ok((control.bytes.len(), control.cut))
 }
 
 fn receive_message(
@@ -967,7 +1024,7 @@ fn receive_message(
     }
     if header.msg_name != 0 {
         let mut name = [0u8; ADDRESS_ROOM];
-        let whole = match socket.sender(&received) {
+        let whole = match socket.sender_name(&received) {
             // Not even the bytes of its family.
             Address::Unnamed => 0,
             sender => address_bytes(&sender, &mut name),
