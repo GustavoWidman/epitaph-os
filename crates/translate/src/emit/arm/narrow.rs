@@ -10,6 +10,55 @@ impl Arm {
         let bits = u32::from(op.bits);
         let shift = 32 - bits;
         let a = self.operand(lhs, false);
+        let live = |flag: u8| op.live & (1 << flag) != 0;
+        let flags = [C, Z, N, V].into_iter().any(live);
+        if op.op == Alu::Sub && op.carry == Carry::Output && rhs == Place::Immediate(0) {
+            // Subtracting zero preserves the operand and clears AF and CF.
+            // Left-justify before CMP so bit 7 or bit 15 supplies N.
+            if flags {
+                self.left_justify(3, a, bits);
+                self.compare_zero(32, 3);
+            }
+            if live(P) {
+                self.mov(27, a);
+            }
+            if live(A) {
+                self.mov(28, 31);
+            }
+            return;
+        }
+        if let (Alu::And, Place::Immediate(k)) = (op.op, rhs) {
+            if let Some(mask) = Self::mask_field(k, 32) {
+                let out = if live(P) { 27 } else { 3 };
+                self.logical_mask(Alu::And, 32, out, a, mask);
+                if flags {
+                    if live(N) && k & (1 << (bits - 1)) != 0 {
+                        self.left_justify(4, out, bits);
+                        self.compare_zero(32, 4);
+                    } else {
+                        self.compare_zero(32, out);
+                    }
+                }
+                if live(A) {
+                    // The IR uses a ^ k ^ (a & k) for the undefined AF.
+                    // This is a | k and only its bit four is observed.
+                    if k & 16 == 0 {
+                        self.mov(28, a);
+                    } else {
+                        self.constant(28, 16);
+                    }
+                }
+                if let Some(r) = op.dst {
+                    self.insert_bits(
+                        self.reg(Place::State(r)).unwrap(),
+                        out,
+                        u8::from(op.high_byte) * 8,
+                        op.bits,
+                    );
+                }
+                return;
+            }
+        }
         let b = if rhs == Place::Immediate(0) {
             31
         } else if lhs == rhs {
@@ -17,11 +66,9 @@ impl Arm {
         } else {
             self.operand(rhs, true)
         };
-        let live = |flag: u8| op.live & (1 << flag) != 0;
         if live(A) {
             self.logical(Alu::Xor, 32, 28, a, b); // EOR W28,Wa,Wb
         }
-        let flags = [C, Z, N, V].into_iter().any(live);
         if matches!(op.op, Alu::Add | Alu::Sub) && flags {
             let preserve = op.carry == Carry::Preserve && live(C);
             if preserve {

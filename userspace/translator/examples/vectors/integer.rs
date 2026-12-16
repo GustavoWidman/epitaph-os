@@ -20,6 +20,7 @@ pub(super) fn check() {
     partial_registers(&mut rng);
     counts_and_checksums(&mut rng);
     exclusive_pairs(&mut rng);
+    narrow_immediates(&mut rng);
 }
 
 fn compare(case: &Case) {
@@ -792,5 +793,45 @@ fn exclusive_pairs(rng: &mut Random) {
             expected.expected_high = high;
         }
         assert_eq!((state, data), (expected, output), "{:02x?}", x.bytes);
+    }
+}
+
+/// Exercise sign-bit masks, high bytes and all low-word source bits.
+/// AND and TEST leave AF undefined. SUB and CMP define it.
+fn narrow_immediates(rng: &mut Random) {
+    for bits in [8u8, 16] {
+        for group in [4, 5, 7, 8] {
+            for n in 0..64 {
+                let mut x = sample(Arch::X86, rng);
+                if bits == 16 {
+                    x.bytes.push(0x66);
+                }
+                let test = group == 8;
+                x.bytes
+                    .push(if test { 0xf6 } else { 0x80 } + u8::from(bits == 16));
+                let reg = if test { 0 } else { group << 3 };
+                if n % 3 == 1 {
+                    x.bytes.extend([0x46 | reg, (rng.next() % 56) as u8]);
+                } else {
+                    let rm = rng.next() as u8 & if bits == 8 { 7 } else { 3 };
+                    x.bytes.push(0xc0 | reg | rm);
+                }
+                let mask = if matches!(group, 5 | 7) {
+                    0
+                } else {
+                    match n % 5 {
+                        0 => 0x1f,
+                        1 => 1 << (bits - 1),
+                        2 => 1 << (rng.next() % u64::from(bits)),
+                        3 => u16::MAX,
+                        _ => rng.next() as u16,
+                    }
+                };
+                x.bytes
+                    .extend_from_slice(&mask.to_le_bytes()[..usize::from(bits / 8)]);
+                x.auxiliary = matches!(group, 5 | 7);
+                compare(&x);
+            }
+        }
     }
 }
