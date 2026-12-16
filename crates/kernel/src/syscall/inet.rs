@@ -179,7 +179,6 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
         SOCK_RAW => {
-            net.require(Capability::NetRaw)?;
             // Any protocol but the wildcard. `IPPROTO_RAW` sends whole IPv4
             // packets; whole IPv6 ones are not supported.
             let protocol = match u8::try_from(protocol) {
@@ -189,6 +188,7 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
                 }
                 Ok(protocol) => protocol,
             };
+            net.require(Capability::NetRaw)?;
             RawSocket::new(family, protocol, owner, net)
         }
         _ => return Err(Errno::ESOCKTNOSUPPORT),
