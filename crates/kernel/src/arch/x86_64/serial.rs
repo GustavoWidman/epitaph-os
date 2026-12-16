@@ -1,5 +1,5 @@
 use super::cpu::{inb, outb};
-use crate::arch::contract::serial::{self, Input};
+use crate::arch::contract::serial::{self, Input, Names};
 
 /// COM1, a 16550.
 pub struct SerialPort;
@@ -43,6 +43,14 @@ impl SerialPort {
 }
 
 impl serial::Serial for SerialPort {
+    const NAMES: Names = Names {
+        terminal: "ttyS0",
+        number: (4, 64),
+        port: "serial8250",
+        driver: "serial8250",
+        modalias: "platform:serial8250",
+    };
+
     fn write_byte(&self, byte: u8) {
         while inb(LINE_STATUS) & LINE_TRANSMIT_EMPTY == 0 {
             core::hint::spin_loop();

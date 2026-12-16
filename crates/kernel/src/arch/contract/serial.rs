@@ -6,7 +6,20 @@ pub enum Input {
     Break,
 }
 
+/// What Linux calls a serial port and the terminal on it.
+pub struct Names {
+    pub terminal: &'static str,
+    /// The terminal's device number, major and minor.
+    pub number: (u32, u32),
+    /// The port among the platform's devices, and its driver.
+    pub port: &'static str,
+    pub driver: &'static str,
+    pub modalias: &'static str,
+}
+
 pub trait Serial {
+    const NAMES: Names;
+
     /// Makes the device reachable once the page allocator works.
     fn init(&self) {}
 

@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
-    arch::contract::serial::{self, Input},
+    arch::contract::serial::{self, Input, Names},
     mm::{paging::map_mmio, PhysAddr},
     mmio,
 };
@@ -57,6 +57,14 @@ impl SerialPort {
 }
 
 impl serial::Serial for SerialPort {
+    const NAMES: Names = Names {
+        terminal: "ttyAMA0",
+        number: (204, 64),
+        port: "ARMH0011:00",
+        driver: "uart-pl011",
+        modalias: "acpi:ARMH0011:",
+    };
+
     fn init(&self) {
         let base = map_mmio(PhysAddr::new(UART_PHYS), 4096).expect("cannot map the UART");
         self.base.store(base.as_u64() as usize, Ordering::Release);

@@ -1,26 +1,32 @@
-//! The serial console as a terminal. `/dev/console` never becomes anyone's
-//! controlling terminal by being opened, as on Linux: a session leader
-//! takes it with `TIOCSCTTY`.
+//! The serial console as a terminal, which has two names: that of the serial
+//! port, and `/dev/console`, which never becomes anyone's controlling
+//! terminal by being opened, as on Linux: a session leader takes it with
+//! `TIOCSCTTY`.
 
 use alloc::sync::Arc;
 
+use abi::{Errno, OpenFlags};
 use spin::Once;
 use tty::Tty;
 use vfs::Dev;
 
 use super::{Line, Terminal, TerminalFile, INPUT};
 use crate::{
-    arch::{Arch, CurrentArch, Input, Serial},
+    arch::{Arch, CurrentArch, Input, Serial, SerialNames},
     console, sysrq,
 };
 
+/// `/dev/console`
 pub const DEV: Dev = Dev::new(5, 1);
+pub const NAMES: SerialNames = CurrentArch::SERIAL;
+/// The serial port's terminal.
+pub const SERIAL: Dev = Dev::new(NAMES.number.0, NAMES.number.1);
 
 static CONSOLE: Once<Arc<Terminal>> = Once::new();
 
 /// Sets up the line discipline. Runs before the receive interrupt is on.
 pub fn init() {
-    CONSOLE.call_once(|| Arc::new(Terminal::new(DEV, Line::Serial, Tty::new())));
+    CONSOLE.call_once(|| Arc::new(Terminal::new(SERIAL, Line::Serial, Tty::new())));
 }
 
 fn terminal() -> &'static Arc<Terminal> {
@@ -33,6 +39,11 @@ pub fn open() -> TerminalFile {
         terminal: terminal().clone(),
         hangups: None,
     }
+}
+
+/// Opens the serial port's terminal, which a session leader gets as its own.
+pub fn open_serial(flags: OpenFlags) -> Result<TerminalFile, Errno> {
+    TerminalFile::open(terminal().clone(), flags, false)
 }
 
 /// The receive interrupt: feeds every waiting byte to the line discipline,
