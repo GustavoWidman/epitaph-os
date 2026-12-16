@@ -24,6 +24,7 @@
 use alloc::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Weak},
+    vec,
     vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -49,7 +50,7 @@ const EXCLUSIVE_OK: u32 = EpollFlags::EPOLLIN.0
     | EpollFlags::EPOLLWAKEUP.0
     | EpollFlags::EPOLLET.0
     | EpollFlags::EPOLLEXCLUSIVE.0;
-/// How deep epolls may nest, as Linux's `EP_MAX_NESTS`.
+/// How many epolls may be around another, as Linux's `EP_MAX_NESTS`.
 const MAX_NESTING: usize = 4;
 /// The `IN` an epoll announces when an interest becomes ready.
 const READY: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
@@ -62,9 +63,15 @@ struct Key {
     file: usize,
 }
 
+/// Held while an epoll goes into another, from the check that they may nest
+/// until they do.
+static NESTING: Mutex<()> = Mutex::new(());
+
 pub struct Epoll {
     /// Held by `epoll_ctl` from the first of its steps to the last.
     changing: Mutex<()>,
+    /// The epolls that this one went into; some may no longer have it.
+    outer: IrqSpinLock<Vec<Weak<Epoll>>>,
     state: IrqSpinLock<State>,
     /// `epoll_wait` callers, `poll` on the epoll and outer epolls watch it.
     head: Arc<Head>,
@@ -217,6 +224,7 @@ impl Epoll {
     pub fn new() -> Arc<Epoll> {
         Arc::new(Epoll {
             changing: Mutex::new(()),
+            outer: IrqSpinLock::new(Vec::new()),
             state: IrqSpinLock::new(State {
                 interest: BTreeMap::new(),
                 ready: VecDeque::new(),
@@ -267,10 +275,9 @@ impl Epoll {
         {
             return Err(Errno::EINVAL);
         }
+        let _nesting = inner.as_ref().map(|_| NESTING.lock());
         if let Some(inner) = &inner {
-            if inner.reaches(self, MAX_NESTING)? {
-                return Err(Errno::ELOOP);
-            }
+            self.may_hold(inner)?;
         }
         let events = event.events | PollEvents::ERR.0 | PollEvents::HUP.0;
         let interest = Arc::new_cyclic(|me| Interest {
@@ -293,6 +300,9 @@ impl Epoll {
             state.interest.insert(key, interest.clone());
             let room = state.interest.len() - state.ready.len();
             state.ready.reserve(room);
+        }
+        if let Some(inner) = inner {
+            inner.outer.lock().push(Arc::downgrade(self));
         }
         let watcher: Arc<dyn Watcher> = interest.clone();
         file.on_release(watcher.clone());
@@ -360,31 +370,36 @@ impl Epoll {
         state.take_off(interest);
     }
 
-    /// Whether `target` is this epoll or one nested in it, at most `depth`
-    /// levels down; `ELOOP` past that depth.
-    fn reaches(&self, target: &Epoll, depth: usize) -> Result<bool, Errno> {
-        if core::ptr::eq(self, target) {
-            return Ok(true);
-        }
-        let nested: Vec<Arc<Epoll>> = self
-            .state
-            .lock()
-            .interest
-            .values()
-            .filter_map(|interest| interest.file.upgrade()?.ops_as::<Epoll>())
-            .collect();
-        if nested.is_empty() {
-            return Ok(false);
-        }
-        if depth == 0 {
-            return Err(Errno::ELOOP);
-        }
-        for inner in nested {
-            if inner.reaches(target, depth - 1)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    /// Whether `inner` may go into this epoll: `ELOOP` if this one is in
+    /// that already, or if more than [`MAX_NESTING`] would be in one another.
+    /// The caller holds [`NESTING`].
+    fn may_hold(self: &Arc<Self>, inner: &Arc<Epoll>) -> Result<(), Errno> {
+        let below = levels(inner, Epoll::inside, self, MAX_NESTING - 1)?;
+        levels(self, Epoll::around, inner, MAX_NESTING - 1 - below)?;
+        Ok(())
+    }
+
+    /// The epolls in this one.
+    fn inside(self: &Arc<Self>) -> Vec<Arc<Epoll>> {
+        // Let go of outside the lock, as it may be the last to hold them.
+        let files: Vec<Arc<OpenFile>> = {
+            let state = self.state.lock();
+            let files = state.interest.values();
+            files
+                .filter_map(|interest| interest.file.upgrade())
+                .collect()
+        };
+        files.iter().filter_map(|file| file.ops_as()).collect()
+    }
+
+    /// The epolls that this one is in.
+    fn around(self: &Arc<Self>) -> Vec<Arc<Epoll>> {
+        let outer = core::mem::take(&mut *self.outer.lock());
+        let mut outer: Vec<Arc<Epoll>> = outer.iter().filter_map(Weak::upgrade).collect();
+        once_each(&mut outer);
+        outer.retain(|outer| outer.inside().iter().any(|inner| Arc::ptr_eq(inner, self)));
+        *self.outer.lock() = outer.iter().map(Arc::downgrade).collect();
+        outer
     }
 
     /// Hands up to `max` ready interests' events to `emit` and returns
@@ -509,6 +524,34 @@ impl Epoll {
             self.discard(&look);
         }
     }
+}
+
+fn once_each(epolls: &mut Vec<Arc<Epoll>>) {
+    epolls.sort_unstable_by_key(Arc::as_ptr);
+    epolls.dedup_by(|a, b| Arc::ptr_eq(a, b));
+}
+
+/// How many epolls one can go from `epoll`, each time to one of those that
+/// `next` gives. `ELOOP` if that is more than `most`, or if it leads to
+/// `end`.
+fn levels(
+    epoll: &Arc<Epoll>,
+    next: fn(&Arc<Epoll>) -> Vec<Arc<Epoll>>,
+    end: &Arc<Epoll>,
+    most: usize,
+) -> Result<usize, Errno> {
+    let mut level = vec![epoll.clone()];
+    for passed in 0..=most {
+        if level.iter().any(|epoll| Arc::ptr_eq(epoll, end)) {
+            return Err(Errno::ELOOP);
+        }
+        level = level.iter().flat_map(next).collect();
+        once_each(&mut level);
+        if level.is_empty() {
+            return Ok(passed);
+        }
+    }
+    Err(Errno::ELOOP)
 }
 
 impl FileOps for Epoll {
