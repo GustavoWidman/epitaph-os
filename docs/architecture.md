@@ -285,6 +285,8 @@ The `bpf` crate checks and interprets these programs, and those that [limit the 
 
 ## Landlock
 
+`lsm_list_modules` reports the capability, Landlock and Yama modules.
+
 With `landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self` a program without privileges gives up rights of its own and of every program it starts, for good. A ruleset says which rights it handles, and its rules which of those stay: on a file or everything beneath a directory, and on TCP ports. It may also keep the thread from signalling processes outside and from reaching their Unix sockets with abstract names. The interface is version 8 of Linux's, with every right on files up to `LANDLOCK_ACCESS_FS_IOCTL_DEV`. The flags that say what an audit log gets are accepted, and there is no such log.
 
 The `landlock` crate holds the rules and answers questions without knowing a filesystem. A domain, part of the credentials of a thread, is the list of the rulesets it took on itself, at most 16, and each has to allow a right. As every `landlock_restrict_self` makes a layer of its own, one domain is within another exactly when its list begins with the other's, which is what signals, sockets and looking into a process go by. A ruleset takes as many rules as there is memory for, and what a program adds to it later changes no domain.
