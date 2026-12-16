@@ -805,6 +805,7 @@ constants! {
     SO_RCVBUFFORCE = 33;
     SO_PROTOCOL = 38;
     SO_DOMAIN = 39;
+    SO_PEEK_OFF = 42;
     SO_PEERGROUPS = 59;
     SO_PASSPIDFD = 76;
     SO_PEERPIDFD = 77;

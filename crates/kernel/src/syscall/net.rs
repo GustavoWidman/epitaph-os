@@ -624,6 +624,7 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
         SocketOption::SO_PASSCRED => int(settings.passes.cred.into()),
         SocketOption::SO_PASSPIDFD => int(settings.passes.pidfd.into()),
         SocketOption::SO_PASSRIGHTS => int(settings.passes.rights.into()),
+        SocketOption::SO_PEEK_OFF => settings.peek_offset.to_ne_bytes().to_vec(),
         SocketOption(name) if Stamps::have(name) => int(settings.stamps.is_on(name).into()),
         SocketOption::SO_ACCEPTCONN => int(socket.listening().into()),
         SocketOption::SO_PEERPIDFD => {
@@ -696,6 +697,10 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
         SocketOption::SO_PASSRIGHTS => {
             let on = int()? != 0;
             socket.set(|settings| settings.passes.rights = on);
+        }
+        SocketOption::SO_PEEK_OFF => {
+            let offset = int()?;
+            socket.set(|settings| settings.peek_offset = offset);
         }
         SocketOption(name) if Stamps::have(name) => {
             let on = int()? != 0;

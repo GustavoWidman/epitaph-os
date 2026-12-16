@@ -200,6 +200,9 @@ struct Message {
     data: Vec<u8>,
     /// How much of `data` a stream reader has taken.
     taken: usize,
+    /// Somebody has peeked at it, so that the next peek at an offset goes
+    /// past it even if it is empty.
+    peeked: bool,
     rights: Vec<Arc<OpenFile>>,
     /// Gives back the sender's count of files in flight when dropped.
     _in_flight: InFlight,
@@ -298,6 +301,31 @@ pub struct Settings {
     pub receive_buffer: usize,
     pub passes: Passes,
     pub stamps: Stamps,
+    /// `SO_PEEK_OFF`: how far into the queue the next `MSG_PEEK` looks.
+    /// Below 0 each looks at the front.
+    pub peek_offset: i32,
+}
+
+impl Settings {
+    /// Where a peek starts.
+    fn peek_start(&self) -> usize {
+        self.peek_offset.max(0) as usize
+    }
+
+    /// Moves the offset past the `count` bytes that a peek got.
+    fn peeked(&mut self, count: usize) {
+        if self.peek_offset >= 0 {
+            self.peek_offset = self.peek_offset.saturating_add(count as i32);
+        }
+    }
+
+    /// Moves the offset back with the bytes behind the `count` that a read
+    /// took off the front.
+    fn consumed(&mut self, count: usize) {
+        if self.peek_offset >= 0 {
+            self.peek_offset = (self.peek_offset - count as i32).max(0);
+        }
+    }
 }
 
 impl Default for Settings {
@@ -307,6 +335,7 @@ impl Default for Settings {
             receive_buffer: DEFAULT_BUFFER,
             passes: Passes::default(),
             stamps: Stamps::default(),
+            peek_offset: -1,
         }
     }
 }
@@ -377,7 +406,9 @@ impl State {
             if !received.joins(message, self.settings.passes) {
                 break;
             }
-            message.taken += received.copy(message.left(), buf);
+            let count = received.copy(message.left(), buf);
+            message.taken += count;
+            self.settings.consumed(count);
             received.rights.append(&mut message.rights);
             if message.left().is_empty() {
                 let message = self.pop().expect("the message is at the front");
@@ -391,40 +422,65 @@ impl State {
     }
 
     /// [`State::read_stream`] that leaves the bytes where they are.
-    fn peek_stream(&self, buf: &mut [u8], received: &mut Received) -> bool {
+    fn peek_stream(&mut self, buf: &mut [u8], received: &mut Received) -> bool {
+        let mut skip = self.settings.peek_start();
+        let mut found = false;
         for message in &self.queue {
+            let Some(left) = message.left().get(skip..).filter(|left| !left.is_empty()) else {
+                skip -= message.left().len();
+                continue;
+            };
+            skip = 0;
+            found = true;
             if !received.joins(message, self.settings.passes) {
                 break;
             }
-            received.copy(message.left(), buf);
+            received.copy(left, buf);
             received.rights = message.rights.clone();
             if received.copied == buf.len() || !received.rights.is_empty() {
                 break;
             }
         }
-        !self.queue.is_empty()
+        self.settings.peeked(received.copied);
+        found
     }
 
-    /// Takes the front message into `buf`, cut to its size, or with `peek`
-    /// copies it. `false` if there is none.
-    fn read_message(&mut self, buf: &mut [u8], peek: bool, received: &mut Received) -> bool {
-        let Some(message) = self.queue.front() else {
+    /// Takes the front message into `buf`, cut to its size. `false` if there
+    /// is none.
+    fn read_message(&mut self, buf: &mut [u8], received: &mut Received) -> bool {
+        let Some(message) = self.pop() else {
             return false;
         };
-        received.copy(&message.data, buf);
-        received.length = message.data.len();
-        received.passes = self.settings.passes;
-        received.stamp = self.settings.stamps.told(message.at);
-        if peek {
-            received.rights = message.rights.clone();
-            received.sender = message.sender.clone();
-            received.from = message.from.clone();
-        } else {
-            let message = self.pop().expect("the message is at the front");
-            received.rights = message.rights;
-            received.sender = message.sender;
-            received.from = message.from;
-        }
+        self.settings.consumed(message.data.len());
+        received.take(&message, 0, &self.settings, buf);
+        received.rights = message.rights;
+        received.sender = message.sender;
+        received.from = message.from;
+        true
+    }
+
+    /// [`State::read_message`] that leaves the message where it is. At an
+    /// offset it passes over the messages that end before.
+    fn peek_message(&mut self, buf: &mut [u8], received: &mut Received) -> bool {
+        let mut skip = self.settings.peek_start();
+        let is_offset = self.settings.peek_offset >= 0;
+        let message = self.queue.iter_mut().find(|message| {
+            let length = message.data.len();
+            let is_past = is_offset && skip >= length && (skip > 0 || message.peeked);
+            if is_past {
+                skip -= length;
+            }
+            !is_past
+        });
+        let Some(message) = message else {
+            return false;
+        };
+        message.peeked = true;
+        received.take(message, skip, &self.settings, buf);
+        received.rights = message.rights.clone();
+        received.sender = message.sender.clone();
+        received.from = message.from.clone();
+        self.settings.peeked(received.copied);
         true
     }
 }
@@ -483,6 +539,16 @@ impl Received {
         room[..count].copy_from_slice(&bytes[..count]);
         self.copied += count;
         count
+    }
+
+    /// Copies the data of `message` from `skip` on, and what a socket with
+    /// `settings` tells of it.
+    fn take(&mut self, message: &Message, skip: usize, settings: &Settings, buf: &mut [u8]) {
+        let data = &message.data[skip..];
+        self.copy(data, buf);
+        self.length = data.len();
+        self.passes = settings.passes;
+        self.stamp = settings.stamps.told(message.at);
     }
 
     /// Whether the bytes of `message` may follow what it has of a stream.
@@ -941,6 +1007,7 @@ impl Socket {
         Message {
             data: data.to_vec(),
             taken: 0,
+            peeked: false,
             rights: ancillary.rights,
             _in_flight: ancillary.in_flight,
             _charge: None,
@@ -1146,7 +1213,8 @@ impl Socket {
         let found = match (self.kind, flags.peek) {
             (Kind::Stream, false) => state.read_stream(buf, received),
             (Kind::Stream, true) => state.peek_stream(buf, received),
-            (_, peek) => state.read_message(buf, peek, received),
+            (_, false) => state.read_message(buf, received),
+            (_, true) => state.peek_message(buf, received),
         };
         if found {
             return Ok(Some(()));
@@ -1206,10 +1274,16 @@ impl Socket {
         self.state.lock().settings
     }
 
-    /// Sets what `change` does. Room in the send buffer may come of it.
     pub fn set(&self, change: impl FnOnce(&mut Settings)) {
-        change(&mut self.state.lock().settings);
-        self.head.notify(WRITABLE);
+        let resized = {
+            let settings = &mut self.state.lock().settings;
+            let before = settings.send_buffer;
+            change(settings);
+            settings.send_buffer != before
+        };
+        if resized {
+            self.head.notify(WRITABLE);
+        }
     }
 
     /// `SO_PEERCRED`: the peer's credentials when it connected, or the
