@@ -47,6 +47,7 @@ impl KernelBuild {
 enum Initramfs {
     Default,
     User,
+    Translate,
     Nix,
     Disk,
     Services,
@@ -55,6 +56,7 @@ enum Initramfs {
 fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
     match kind {
         BootKind::Image(Image::Ktest) => (KernelBuild::Ktest, Initramfs::Default),
+        BootKind::Image(Image::Translate) => (KernelBuild::Default, Initramfs::Translate),
         BootKind::Image(Image::User) => (KernelBuild::Default, Initramfs::User),
         BootKind::Image(Image::Nix) => (KernelBuild::Default, Initramfs::Nix),
         BootKind::Image(Image::Services) => (KernelBuild::Default, Initramfs::Services),
@@ -93,6 +95,7 @@ pub(crate) fn kernel_path(target: Target, kind: BootKind) -> PathBuf {
 pub(crate) fn initramfs_path(target: Target, kernel: Kernel, kind: BootKind) -> PathBuf {
     match (parts(kind).1, kernel) {
         (Initramfs::Default, _) => target.initramfs_path(),
+        (Initramfs::Translate, _) => test_initramfs_path(target, "translate"),
         (Initramfs::User, Kernel::Linux) => test_initramfs_path(target, "user-linux"),
         (Initramfs::User, Kernel::Epitaph) => test_initramfs_path(target, "user"),
         (Initramfs::Nix, _) => test_initramfs_path(target, "nix"),
@@ -107,6 +110,7 @@ pub(crate) fn image_path(target: Target, kind: BootKind) -> PathBuf {
     let initramfs = match initramfs {
         Initramfs::Default => "default",
         Initramfs::User => "user",
+        Initramfs::Translate => "translate",
         Initramfs::Nix => "nix",
         Initramfs::Disk => "disk",
         Initramfs::Services => "services",
@@ -160,7 +164,17 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             uses(store_image_path(target, "debug")),
             needs(Initramfs::Services, None),
         );
-        if user || nix || disk || store || hello || apps || debug || services || !systems.is_empty()
+        let translate = needs(Initramfs::Translate, None);
+        if translate
+            || user
+            || nix
+            || disk
+            || store
+            || hello
+            || apps
+            || debug
+            || services
+            || !systems.is_empty()
         {
             let mut options = vec!["--locked", "-p", "runner"];
             for (needed, package) in [
@@ -207,6 +221,38 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     let tests = files(suites.of(image), &binaries);
                     nixos::build_disk(target, system, image.test_deadline(), &programs, &tests)?;
                 }
+            }
+            if translate {
+                let dir = workspace_root().join("userspace/translator");
+                run_command(
+                    Command::new("cargo").current_dir(&dir).args([
+                        "build",
+                        "--release",
+                        "--target",
+                        target.linux_target(),
+                    ]),
+                    "build the translator",
+                )?;
+                let binary = dir
+                    .join("target")
+                    .join(target.linux_target())
+                    .join("release/translator");
+                let guests = test_dir(target).join("guests");
+                run_command(
+                    Command::new(workspace_root().join("tests/translate/build")).arg(&guests),
+                    "build the guest programs",
+                )?;
+                let mut programs = vec![("translator".to_string(), binary)];
+                for name in ["c-aarch64", "c-x86_64", "rust-aarch64", "rust-x86_64"] {
+                    programs.push((name.to_string(), guests.join(name)));
+                }
+                crate::initramfs::build_translation_initramfs(
+                    target,
+                    Image::Translate.test_deadline(),
+                    &runner,
+                    &files(&suites.translate, &binaries),
+                    &programs,
+                )?;
             }
             if user {
                 let tests = files(&suites.user, &binaries);

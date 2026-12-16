@@ -110,6 +110,24 @@ pub(crate) fn build_test_initramfs(
     write(target, test_initramfs_path(target, &name), archive)
 }
 
+/// The runner sees only test scripts in /tests. Both sets of guest
+/// binaries sit beside the translator under /bin.
+pub(crate) fn build_translation_initramfs(
+    target: Target,
+    deadline: Duration,
+    runner: &Path,
+    tests: &[(String, PathBuf)],
+    programs: &[(String, PathBuf)],
+) -> Result<PathBuf, String> {
+    const SUITE: &str = "translate";
+    let mut extra = test_files(SUITE, deadline, runner, tests, None)?;
+    for (name, file) in programs {
+        extra.insert(format!("bin/{name}"), Node::file(0o755, read(file)?));
+    }
+    let archive = archive(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
+    write(target, test_initramfs_path(target, SUITE), archive)
+}
+
 /// The initramfs of the `services` boot. Its `/init` is the service manager,
 /// and `units` are in `/etc/systemd/system`. `programs` are in
 /// `/usr/lib/epitaph`, the runner among them, and `tests` in `/tests`.

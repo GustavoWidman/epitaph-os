@@ -1,0 +1,19 @@
+#!/bin/sh
+# The Rust toolchain ships both musl sysroots and the linker.
+set -eu
+out=$1
+root=$(rustc --print sysroot)
+host=$(rustc -vV | sed -n 's/^host: //p')
+link=$root/lib/rustlib/$host/bin/rust-lld
+mkdir -p "$out"
+cd "$(dirname "$0")"
+for arch in aarch64 x86_64; do
+    target=$arch-unknown-linux-musl
+    lib=$root/lib/rustlib/$target/lib/self-contained
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c answer.c -o "$out/c-$arch.o"
+    rustc --edition 2021 --target "$target" --emit obj -C panic=abort -C opt-level=2 answer.rs -o "$out/rust-$arch.o"
+    for name in c rust; do
+        "$link" -flavor gnu -static "$lib/crt1.o" "$lib/crti.o" "$out/$name-$arch.o" \
+            "$lib/libc.a" "$lib/crtn.o" -o "$out/$name-$arch"
+    done
+done
