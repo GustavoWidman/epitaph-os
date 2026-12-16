@@ -952,11 +952,9 @@ fn cpuinfo() -> String {
 
     let leaf0 = __cpuid(0);
     let mut vendor = [0u8; 12];
-    for (chunk, word) in vendor
-        .chunks_exact_mut(4)
-        .zip([leaf0.ebx, leaf0.edx, leaf0.ecx])
-    {
-        chunk.copy_from_slice(&word.to_le_bytes());
+    let words = [leaf0.ebx, leaf0.edx, leaf0.ecx];
+    for (chunk, word) in vendor.as_chunks_mut().0.iter_mut().zip(words) {
+        *chunk = word.to_le_bytes();
     }
     let leaf1 = __cpuid(1);
     let family = (leaf1.eax >> 8) & 0xf;

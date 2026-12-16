@@ -36,8 +36,10 @@ fn address(out: &mut String, address: SocketAddr, v6: bool) {
         (IpAddr::V4(v4), false) => alloc::vec![u32::from_ne_bytes(v4.octets())],
         (ip, _) => net::ip::map(ip)
             .octets()
-            .chunks_exact(4)
-            .map(|word| u32::from_ne_bytes(word.try_into().expect("4 bytes")))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|word| u32::from_ne_bytes(*word))
             .collect(),
     };
     for word in words {

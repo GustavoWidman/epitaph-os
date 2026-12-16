@@ -236,12 +236,14 @@ extern "C" {
 fn auxiliary() {
     let data = fs::read("/proc/self/auxv").unwrap_or_default();
     let words: Vec<_> = data
-        .chunks_exact(8)
-        .map(|word| u64::from_ne_bytes(word.try_into().unwrap()))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|word| u64::from_ne_bytes(*word))
         .collect();
     let find = |kind: u64| {
-        let pair = words.chunks_exact(2).find(|pair| pair[0] == kind);
-        pair.map(|pair| pair[1])
+        let mut pairs = words.as_chunks::<2>().0.iter();
+        pairs.find(|pair| pair[0] == kind).map(|pair| pair[1])
     };
     // AT_PHDR, AT_PAGESZ, AT_ENTRY, AT_RANDOM and AT_SYSINFO_EHDR.
     for kind in [3, 6, 9, 25, 33] {

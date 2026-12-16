@@ -147,7 +147,7 @@ fn build(at_once: usize) -> (Duration, Vec<Duration>) {
             thread::spawn(move || {
                 let next = |left: usize| left.checked_sub(1);
                 let order = Ordering::Relaxed;
-                while left.fetch_update(order, order, next).is_ok() {
+                while left.try_update(order, order, next).is_ok() {
                     let mut step = Command::new("/proc/self/exe");
                     match step.args([COMPILE, &rounds]).status() {
                         Ok(status) if status.success() => {}

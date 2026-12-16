@@ -127,10 +127,7 @@ fn poll_fds(files: &FdTable, address: u64, count: u64, deadline: Option<Instant>
     }
     let mut bytes = vec![0u8; count as usize * size_of::<Pollfd>()];
     uaccess::copy_from_user(address, &mut bytes)?;
-    let mut fds: Vec<Pollfd> = bytes
-        .chunks_exact(size_of::<Pollfd>())
-        .map(|chunk| Pollfd::read_from(chunk).expect("whole pollfd"))
-        .collect();
+    let mut fds: Vec<Pollfd> = Pollfd::all_from(&bytes).collect();
     // A negative descriptor is skipped: no events, never ready.
     let mut targets: Vec<Target> = fds
         .iter()
@@ -246,8 +243,8 @@ fn select_fds(files: &FdTable, nfds: i32, sets: [u64; 3], deadline: Option<Insta
         if address != 0 {
             let mut bytes = vec![0u8; words * 8];
             uaccess::copy_from_user(address, &mut bytes)?;
-            for (word, chunk) in set.iter_mut().zip(bytes.chunks_exact(8)) {
-                *word = u64::read_from(chunk).expect("whole word");
+            for (word, read) in set.iter_mut().zip(u64::all_from(&bytes)) {
+                *word = read;
             }
         }
     }

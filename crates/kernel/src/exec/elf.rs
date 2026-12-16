@@ -87,7 +87,9 @@ pub(super) fn load(
     let mut table = vec![0u8; phnum * PHDR_SIZE];
     read_exact(file, phoff, &mut table)?;
     let headers: Vec<ProgramHeader> = table
-        .chunks_exact(PHDR_SIZE)
+        .as_chunks::<PHDR_SIZE>()
+        .0
+        .iter()
         .map(|raw| ProgramHeader {
             kind: u32_at(raw, 0),
             flags: u32_at(raw, 4),

@@ -137,8 +137,8 @@ fn shared() {
         expect(sys::exit_code(sys::wait(reader)), Some(0), "a reader");
     }
     let mut times = [0; PAGES];
-    for page in read.chunks_exact(4) {
-        times[u32::from_le_bytes(page.try_into().expect("4 bytes")) as usize] += 1;
+    for &page in read.as_chunks().0 {
+        times[u32::from_le_bytes(page) as usize] += 1;
     }
     let wrong: Vec<_> = times
         .iter()

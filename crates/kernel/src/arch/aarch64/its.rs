@@ -232,7 +232,7 @@ pub(super) fn allocate_msi(
         return Err("too many MSIs for one device");
     }
     let first_lpi = NEXT_LPI
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(count)
                 .filter(|&end| (end - FIRST_LPI) as usize <= SLOTS)
         })

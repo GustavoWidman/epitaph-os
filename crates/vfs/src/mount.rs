@@ -110,7 +110,7 @@ impl Usage {
         };
         match self
             .0
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, change)
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, change)
         {
             Ok(_) => Ok(()),
             Err(_) => Err(Errno::EBUSY),
@@ -123,10 +123,7 @@ impl Usage {
             let read_only = MountFlags(usage as u32).contains(MountFlags::RDONLY);
             (!read_only).then_some(usage + Usage::WRITER)
         };
-        match self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, add)
-        {
+        match self.0.try_update(Ordering::AcqRel, Ordering::Relaxed, add) {
             Ok(_) => Ok(()),
             Err(_) => Err(Errno::EROFS),
         }

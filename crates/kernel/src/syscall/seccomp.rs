@@ -230,8 +230,9 @@ fn describe(personality: Personality, number: u32, frame: &TrapFrame) -> Seccomp
     let [pc_low, pc_high] = halves(frame.pc());
     let mut data = [0; 16];
     data[..4].copy_from_slice(&[number, audit_arch(personality), pc_low, pc_high]);
-    for (words, argument) in data[4..].chunks_exact_mut(2).zip(frame.syscall_args()) {
-        words.copy_from_slice(&halves(argument));
+    let arguments = data[4..].as_chunks_mut().0;
+    for (words, argument) in arguments.iter_mut().zip(frame.syscall_args()) {
+        *words = halves(argument);
     }
     data
 }

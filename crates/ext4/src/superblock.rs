@@ -228,7 +228,7 @@ impl Superblock {
         }
         let gdt_blocks = groups.div_ceil(block_size / desc_size);
         let first_meta_bg = (incompat & INCOMPAT_META_BG != 0).then(|| le32(b, 0x104));
-        let plain_gdt_blocks = first_meta_bg.map_or(gdt_blocks, |first| first);
+        let plain_gdt_blocks = first_meta_bg.unwrap_or(gdt_blocks);
         if plain_gdt_blocks > gdt_blocks
             || first_data_block as u64 + 1 + plain_gdt_blocks as u64 > blocks_count
         {

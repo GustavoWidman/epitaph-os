@@ -232,7 +232,7 @@ impl Function {
             }
             let bits = settable & !fixed;
             // The lowest bit that can be set is the length.
-            let len = bits & bits.wrapping_neg();
+            let len = bits.isolate_lowest_one();
             if len != 0 && value & !fixed != 0 {
                 regions[at] = Region {
                     start: value & !fixed,

@@ -39,7 +39,7 @@ impl Room {
         let mut taken = 0;
         let _ = self
             .used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 taken = count.min(limit.saturating_sub(used));
                 Some(used + taken)
             });

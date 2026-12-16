@@ -163,12 +163,8 @@ pub fn setgroups(count: i32, list: u64) -> Result {
     let cred = cred();
     cred.may_setgroups(count)?;
     let bytes = uaccess::read_vec(list, count * size_of::<u32>())?;
-    let groups = bytes
-        .chunks_exact(size_of::<u32>())
-        .map(|gid| {
-            let gid = u32::from_ne_bytes(gid.try_into().expect("four bytes"));
-            cred.user_ns.global_gid(gid).ok_or(Errno::EINVAL)
-        })
+    let groups = u32::all_from(&bytes)
+        .map(|gid| cred.user_ns.global_gid(gid).ok_or(Errno::EINVAL))
         .collect::<Result<_>>()?;
     change(|cred| cred.setgroups(groups))
 }
@@ -233,8 +229,7 @@ pub fn capset(header: u64, data: u64) -> Result {
     let mut bytes = vec![0u8; count * CAPABILITY_DATA_SIZE];
     uaccess::copy_from_user(data, &mut bytes)?;
     let mut sets = [0u64; 3];
-    for (index, word) in bytes.chunks_exact(size_of::<u32>()).enumerate() {
-        let bits = u32::read_from(word).expect("four bytes");
+    for (index, bits) in u32::all_from(&bytes).enumerate() {
         sets[index % 3] |= u64::from(bits) << (32 * (index / 3));
     }
     let [effective, permitted, inheritable] = sets.map(CapSet::from_bits);

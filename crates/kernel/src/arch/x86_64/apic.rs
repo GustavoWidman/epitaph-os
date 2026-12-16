@@ -279,7 +279,7 @@ fn acknowledge() {
 pub(super) fn allocate_msi(cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static str> {
     let count = u8::try_from(cpus.len()).map_err(|_| "too many MSI vectors")?;
     let first = NEXT_MSI_VECTOR
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(count)
                 .filter(|&end| end <= MSI_VECTORS.end)
         })

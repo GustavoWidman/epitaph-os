@@ -266,7 +266,7 @@ impl Init {
                     (*removes, is_last) = (true, false);
                 }
             }
-            gone[kind] = Some(id).filter(|_| is_last);
+            gone[kind] = is_last.then_some(id);
         }
         if let [None, None] = gone {
             return;

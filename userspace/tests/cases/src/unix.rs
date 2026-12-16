@@ -120,10 +120,9 @@ pub fn receive_files(
         assert!(length <= header.controllen as usize);
         assert_eq!(control[8..12], SOL_SOCKET.to_ne_bytes());
         assert_eq!(control[12..16], SCM_RIGHTS.to_ne_bytes());
-        for bytes in control[16..length].chunks_exact(4) {
-            let fd = i32::from_ne_bytes(bytes.try_into().unwrap());
+        for &fd in control[16..length].as_chunks().0 {
             // SAFETY: each descriptor was just installed by recvmsg.
-            files.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            files.push(unsafe { OwnedFd::from_raw_fd(i32::from_ne_bytes(fd)) });
         }
     }
     (count as usize, header.flags, files)

@@ -6,8 +6,8 @@
 /// as is, so the standard CRC-32C of `data` is `!crc32c(!0, data)`.
 pub(crate) fn crc32c(crc: u32, data: &[u8]) -> u32 {
     let mut crc = crc;
-    let mut words = data.chunks_exact(8);
-    for word in &mut words {
+    let (words, rest) = data.as_chunks::<8>();
+    for word in words {
         let low = crc ^ u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
         crc = CRC32C[7][(low & 0xff) as usize]
             ^ CRC32C[6][((low >> 8) & 0xff) as usize]
@@ -18,7 +18,7 @@ pub(crate) fn crc32c(crc: u32, data: &[u8]) -> u32 {
             ^ CRC32C[1][word[6] as usize]
             ^ CRC32C[0][word[7] as usize];
     }
-    for &byte in words.remainder() {
+    for &byte in rest {
         crc = CRC32C[0][((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     crc

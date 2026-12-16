@@ -83,22 +83,21 @@ const DSCP: u8 = 0xfc;
 pub fn flow(packet: &Packet) -> Option<Flow> {
     let front = packet.front();
     let mut flow;
-    let upper;
-    if front.first()? >> 4 == 4 {
+    let upper = if front.first()? >> 4 == 4 {
         let header = ipv4::Header::parse_unchecked(front, packet.len()).ok()?;
         flow = Flow::to(header.dst.into());
         flow.src = Some(header.src.into());
         flow.tos = header.tos & DSCP;
         flow.protocol = header.protocol;
-        upper = (!header.is_fragment()).then_some(header.header_len);
+        (!header.is_fragment()).then_some(header.header_len)
     } else {
         let header = ipv6::Header::parse(front, packet.len()).ok()?;
         flow = Flow::to(header.dst.into());
         flow.src = Some(header.src.into());
         flow.tos = header.traffic_class & DSCP;
         flow.protocol = header.protocol;
-        upper = (!header.fragmented).then_some(header.upper_offset);
-    }
+        (!header.fragmented).then_some(header.upper_offset)
+    };
     if let Some(upper) = upper {
         flow.read_ports(&front[upper.min(front.len())..]);
     }

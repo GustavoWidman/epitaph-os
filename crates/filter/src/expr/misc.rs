@@ -215,7 +215,7 @@ impl Expression for Numgen {
             false => {
                 let old = self
                     .last
-                    .fetch_update(Relaxed, Relaxed, |last| Some(next(last)));
+                    .try_update(Relaxed, Relaxed, |last| Some(next(last)));
                 next(old.unwrap_or(0))
             }
         };

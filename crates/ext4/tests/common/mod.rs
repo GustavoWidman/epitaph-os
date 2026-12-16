@@ -410,7 +410,7 @@ fn describe<S: BlockSource>(fs: &Filesystem<S>, inode: &Inode) -> Result<String,
         FileType::Regular => {
             let mut data = vec![0; inode.size.min(1 << 20) as usize];
             let n = fs.read(inode, 0, &mut data)?;
-            line += &format!(" data {:x?}", &crc(&data[..n]));
+            line += &format!(" data {:x?}", crc(&data[..n]));
             if !inode.is_inline() {
                 line += &format!(" maps {:?}", mappings(fs, inode)?);
             }

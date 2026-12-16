@@ -109,7 +109,7 @@ pub(crate) fn restore_generation(generation: u64) {
 /// good from the moment there are [`NEEDED`].
 pub fn credit(bits: u32) {
     let add = |had: u32| Some(had.saturating_add(bits).min(NEEDED));
-    let had = BITS.fetch_update(Ordering::AcqRel, Ordering::Acquire, add);
+    let had = BITS.try_update(Ordering::AcqRel, Ordering::Acquire, add);
     let had = had.expect("the sum is always taken");
     if had < NEEDED && had.saturating_add(bits) >= NEEDED {
         reseed();

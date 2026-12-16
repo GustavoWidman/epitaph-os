@@ -122,7 +122,7 @@ impl Bucket {
     /// Takes `cost` at time `now`, if that much is left of `size`.
     pub fn take(&self, now: u64, cost: u64, size: u64) -> bool {
         self.full
-            .fetch_update(Relaxed, Relaxed, |full| {
+            .try_update(Relaxed, Relaxed, |full| {
                 let full = full.max(now).checked_add(cost)?;
                 (full - now <= size).then_some(full)
             })

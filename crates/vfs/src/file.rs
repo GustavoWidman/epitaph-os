@@ -756,7 +756,7 @@ impl OpenFile {
     pub fn set_status_flags(&self, flags: OpenFlags) {
         let _ = self
             .flags
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
                 Some(old & !SETFL_MASK | flags.0 & SETFL_MASK)
             });
     }

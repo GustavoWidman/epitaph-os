@@ -28,6 +28,13 @@ pub unsafe trait Pod: Copy + 'static {
         // SAFETY: the length is checked above, and any bit pattern is a valid `Pod` value.
         Some(unsafe { bytes.as_ptr().cast::<Self>().read_unaligned() })
     }
+
+    /// The values that follow each other in `bytes`, but for one at the end
+    /// that is cut off.
+    fn all_from(bytes: &[u8]) -> impl Iterator<Item = Self> {
+        let starts = (0..bytes.len() / size_of::<Self>()).map(|index| index * size_of::<Self>());
+        starts.map(|at| Self::read_from(&bytes[at..]).expect("a whole value"))
+    }
 }
 
 macro_rules! pod_primitives {

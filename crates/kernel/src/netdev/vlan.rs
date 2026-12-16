@@ -41,7 +41,7 @@ impl Vlan {
         let next = |held| Some(held & !mask | flags & mask);
         let _ = self
             .flags
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next);
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, next);
     }
 
     pub fn is_loose(&self) -> bool {

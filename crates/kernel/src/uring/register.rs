@@ -82,10 +82,7 @@ pub fn io_uring_register(fd: i32, raw_opcode: u32, address: u64, count: u32) -> 
 /// Reads the `count` values at `address`.
 fn read_all<T: Pod>(address: u64, count: u32) -> Result<Vec<T>> {
     let bytes = uaccess::read_vec(address, count as usize * size_of::<T>())?;
-    let values = bytes.chunks_exact(size_of::<T>());
-    Ok(values
-        .map(|bytes| T::read_from(bytes).expect("a whole one"))
-        .collect())
+    Ok(T::all_from(&bytes).collect())
 }
 
 /// What `make` makes of every one of `items`. Of one that cannot be made,
@@ -696,8 +693,8 @@ fn probe(address: u64, count: u32) -> Result {
         ..Probe::zeroed()
     };
     bytes[..HEADER].copy_from_slice(header.as_bytes());
-    let entries = bytes[HEADER..].chunks_exact_mut(ENTRY);
-    for (place, &(_, op)) in entries.zip(Op::ALL) {
+    let entries = bytes[HEADER..].as_chunks_mut::<ENTRY>().0;
+    for (place, &(_, op)) in entries.iter_mut().zip(Op::ALL) {
         let entry = ProbeOp {
             op: op as u8,
             flags: match entry::rules(op) {
