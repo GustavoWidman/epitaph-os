@@ -78,9 +78,10 @@ fn main() {
             let at = |file: &str| format!("{task}/{other}/{file}");
 
             expect(read(&at("comm")), "other\n".into(), "its name");
-            let stat = read(&at("stat"));
             let start = format!("{other} (other) S ");
-            expect(stat.starts_with(&start), true, &stat);
+            until("a stat of a thread that sleeps", || {
+                read(&at("stat")).starts_with(&start)
+            });
             let status = read(&at("status"));
             for (name, want) in [
                 ("Name:", "other"),
