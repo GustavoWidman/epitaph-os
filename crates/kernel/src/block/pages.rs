@@ -10,7 +10,7 @@
 //! last passed it is spared once, and a page nobody else holds or maps is
 //! dropped.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     ops::Range,
     sync::atomic::{AtomicU64, Ordering},
@@ -27,11 +27,19 @@ use crate::{
     sync::IrqSpinLock,
 };
 
+/// Every cached page has one, so it is no larger than a ready page needs.
 enum Slot {
-    /// Being read: ready once `done` is, if the read succeeded.
-    Loading(Arc<Page>, Arc<Completion>),
+    Loading(Box<Load>),
     /// In memory, and whether it was used since reclaim's hand passed.
     Ready(Arc<Page>, bool),
+}
+
+const _: () = assert!(size_of::<Option<Slot>>() == 16);
+
+/// A page being read: ready once `done` is, if the read succeeded.
+struct Load {
+    page: Arc<Page>,
+    done: Arc<Completion>,
 }
 
 /// What a slot holds, as a reader finds it.
@@ -89,7 +97,7 @@ impl Pages {
                 *used = true;
                 Lookup::Ready(page.clone())
             }
-            Some(Slot::Loading(page, done)) => Lookup::Loading(page.clone(), done.clone()),
+            Some(Slot::Loading(load)) => Lookup::Loading(load.page.clone(), load.done.clone()),
             None => Lookup::Absent,
         }
     }
@@ -113,7 +121,7 @@ impl Pages {
         for (index, slot) in slots.range(range) {
             match slot {
                 Slot::Ready(page, _) => visit(index, page),
-                Slot::Loading(page, done) if done.succeeded() => visit(index, page),
+                Slot::Loading(load) if load.done.succeeded() => visit(index, &load.page),
                 Slot::Loading(..) => {}
             }
         }
@@ -123,7 +131,11 @@ impl Pages {
     /// `false` if the slot is taken.
     pub fn begin(&self, index: u64, page: &Arc<Page>, done: &Arc<Completion>) -> bool {
         self.charge(page);
-        let slot = Slot::Loading(page.clone(), done.clone());
+        let load = Load {
+            page: page.clone(),
+            done: done.clone(),
+        };
+        let slot = Slot::Loading(Box::new(load));
         self.slots.lock().insert(index, slot)
     }
 
@@ -162,10 +174,10 @@ impl Pages {
     /// only that of a part of it, stands behind.
     pub fn abandon(&self, index: u64, done: &Arc<Completion>) {
         let mut slots = self.slots.lock();
-        if let Some(Slot::Loading(_, loading)) = slots.get(index) {
-            if Arc::ptr_eq(loading, done) {
-                if let Some(Slot::Loading(page, done)) = slots.remove(index) {
-                    done.keep(page);
+        if let Some(Slot::Loading(load)) = slots.get(index) {
+            if Arc::ptr_eq(&load.done, done) {
+                if let Some(Slot::Loading(load)) = slots.remove(index) {
+                    load.done.keep(load.page);
                 }
             }
         }
@@ -195,7 +207,7 @@ impl Pages {
                 Slot::Ready(page, _) => Arc::strong_count(page) == 1,
                 // A page read ahead that no one asked for: once its read
                 // finished, the device no longer writes into it.
-                Slot::Loading(page, done) => done.is_done() && Arc::strong_count(page) == 1,
+                Slot::Loading(load) => load.done.is_done() && Arc::strong_count(&load.page) == 1,
             };
             dropped += usize::from(unused);
             !unused
@@ -227,7 +239,7 @@ impl Pages {
             let loading = {
                 let mut slots = self.slots.lock();
                 let loading = slots.range(range.clone()).find_map(|(_, slot)| match slot {
-                    Slot::Loading(_, done) if !done.is_done() => Some(done.clone()),
+                    Slot::Loading(load) if !load.done.is_done() => Some(load.done.clone()),
                     _ => None,
                 });
                 if loading.is_none() {
@@ -351,8 +363,8 @@ impl Drop for Pages {
     /// A file may go while the disk still reads ahead in it.
     fn drop(&mut self) {
         for (_, slot) in self.slots.lock().range(0..u64::MAX) {
-            if let Slot::Loading(page, done) = slot {
-                done.keep(page.clone());
+            if let Slot::Loading(load) = slot {
+                load.done.keep(load.page.clone());
             }
         }
     }
@@ -362,7 +374,7 @@ impl Drop for Pages {
 /// gone if the read failed.
 fn settled(slots: &mut PageMap<Slot>, index: u64) -> Option<&mut Slot> {
     let failed = match slots.get_mut(index)? {
-        Slot::Loading(_, done) => done.is_done() && !done.succeeded(),
+        Slot::Loading(load) => load.done.is_done() && !load.done.succeeded(),
         Slot::Ready(..) => false,
     };
     if failed {
@@ -370,9 +382,9 @@ fn settled(slots: &mut PageMap<Slot>, index: u64) -> Option<&mut Slot> {
         return None;
     }
     let slot = slots.get_mut(index)?;
-    if let Slot::Loading(page, done) = slot {
-        if done.is_done() {
-            *slot = Slot::Ready(page.clone(), true);
+    if let Slot::Loading(load) = slot {
+        if load.done.is_done() {
+            *slot = Slot::Ready(load.page.clone(), true);
         }
     }
     Some(slot)
