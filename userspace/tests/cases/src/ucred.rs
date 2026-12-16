@@ -67,10 +67,14 @@ pub fn peer(end: &OwnedFd) -> Ucred {
 
 /// Sends a byte, as `claimed` if given. Fails with the error number.
 pub fn send(end: &OwnedFd, claimed: Option<Ucred>) -> Result<(), i32> {
-    let mut byte = [b'.'];
+    send_all(end, b".", claimed)
+}
+
+/// Sends `bytes`, as `claimed` if given. Fails with the error number.
+pub fn send_all(end: &OwnedFd, bytes: &[u8], claimed: Option<Ucred>) -> Result<(), i32> {
     let mut vector = Iovec {
-        base: byte.as_mut_ptr().cast(),
-        len: 1,
+        base: bytes.as_ptr().cast_mut().cast(),
+        len: bytes.len(),
     };
     let mut message = MsgHdr::new(&mut vector, None);
     let mut control = Control {
@@ -87,8 +91,9 @@ pub fn send(end: &OwnedFd, claimed: Option<Ucred>) -> Result<(), i32> {
     // SAFETY: the message's vector and control data live until the call is
     // over.
     match unsafe { sendmsg(end.as_raw_fd(), &message, 0) } {
-        1 => Ok(()),
-        _ => Err(sys::errno()),
+        -1 => Err(sys::errno()),
+        sent if sent as usize == bytes.len() => Ok(()),
+        sent => fail(format!("sendmsg sent {sent} of {} bytes", bytes.len())),
     }
 }
 

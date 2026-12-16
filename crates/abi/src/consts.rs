@@ -805,7 +805,10 @@ constants! {
     SO_RCVBUFFORCE = 33;
     SO_PROTOCOL = 38;
     SO_DOMAIN = 39;
+    SO_PEERGROUPS = 59;
+    SO_PASSPIDFD = 76;
     SO_PEERPIDFD = 77;
+    SO_PASSRIGHTS = 83;
 }
 
 constants! {
@@ -915,6 +918,7 @@ pub mod socket {
 
     pub const SCM_RIGHTS: i32 = 1;
     pub const SCM_CREDENTIALS: i32 = 2;
+    pub const SCM_PIDFD: i32 = 4;
     /// The most descriptors one `SCM_RIGHTS` message carries.
     pub const SCM_MAX_FD: usize = 253;
 
