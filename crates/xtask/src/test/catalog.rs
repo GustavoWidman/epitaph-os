@@ -361,6 +361,11 @@ impl Image {
                     ("test-run", run),
                 ]
             }
+            Self::Apps => std::env::var("EPITAPH_LTP")
+                .ok()
+                .map(|names| ("test-ltp", names))
+                .into_iter()
+                .collect(),
             Self::Pressure => vec![
                 ("test-suite", "pressure\n".to_string()),
                 (

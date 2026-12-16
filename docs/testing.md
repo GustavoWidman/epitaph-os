@@ -260,6 +260,30 @@ A shell script `userspace/tests/apps/<name>.sh` is the test `apps::<name>`: a pr
 
 The dev shell names the store paths in `EPITAPH_APPS_X86_64` and `EPITAPH_APPS_AARCH64`. With their closure they come to almost two gigabytes, so the disk, `build/<arch>/apps.img`, is built only when a filter names one of these tests.
 
+### Linux Test Project
+
+`apps::ltp` runs the syscall, PTY, watch queue and file locking lists of LTP
+20260930. The syscall list includes pipes and System V IPC. Like the other
+apps tests it runs only on request.
+
+```sh
+nix develop -c cargo xtask test apps::ltp --arch aarch64 --kernel both --release
+EPITAPH_LTP="statx03 pipeio_1" nix develop -c cargo xtask test apps::ltp --arch aarch64 --kernel both --release
+```
+
+`userspace/tests/ltp` builds the programs and their helpers with the host's
+clang and the target's glibc. The apps disk carries them as a Nix package.
+`ltp-tests` reads names and arguments from the release lists. It runs four
+cases at a time, each in its own directory and mount, IPC, UTS and PID
+namespaces. After four seconds it kills the namespace's init along with the
+test's descendants. A line in the boot log under `build/test-logs` gives
+the name, result, exit status and any diagnostic. Only exit zero passes.
+
+`userspace/tests/apps/ltp.sh` lists exceptions by reason. The reference
+machine is the aarch64 Linux guest. `EPITAPH_LTP` takes space-separated
+names from the first column of the lists, including exceptions, so a case
+can be checked on its own. Unknown names fail the run.
+
 ### A debug test
 
 A shell script `userspace/tests/debug/<name>.sh` is the test `debug::<name>`: a debugger or a tracer at work on a real program, with its own idea of what it sees. It starts with `. /libexec/debug/setup.sh`, which makes the scratch directory `$dir` and gives `fail`, `has <file> <pattern>...`, which fails unless the file has a line for each pattern, and `debug`, which is gdb without questions. Most scripts debug `/libexec/debug/target`, built from `userspace/tests/debug/src/target.rs` without optimization and with its debug information, so a backtrace names its functions, arguments and lines. `debug::gdb` stops at breakpoints, steps, calls a function, walks through shared libraries and threads and watches a variable, `debug::gdb_attach` takes hold of a running process and lets it go, `debug::gdb_core` opens a core file the kernel wrote, and `debug::strace` follows a pipeline, counts calls, traces through a filter and injects faults. After the boot, `debug::fsck` has `e2fsck` look at the disk.
