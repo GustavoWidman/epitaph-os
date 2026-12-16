@@ -342,6 +342,7 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
             files.set_cloexec(fd, arg & u64::from(FcntlCmd::FD_CLOEXEC.0) != 0)?;
             Ok(0)
         }
+        FcntlCmd::F_CREATED_QUERY => Ok(u64::from(files.get(fd)?.created())),
         FcntlCmd::F_GETFL => Ok(files.get(fd)?.flags().encode(personality).into()),
         FcntlCmd::F_GET_SEALS => {
             let file = files.get(fd)?;

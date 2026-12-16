@@ -462,6 +462,8 @@ pub struct OpenFile {
     rights: Fs,
     /// Whether it counts as one that writes the file.
     writes: bool,
+    /// Whether this open created the file.
+    pub(crate) created: bool,
     /// Who opened it, when it was opened by a name.
     pub(crate) opener: Option<Arc<Cred>>,
     /// What held the data of a regular file when it was opened, if another
@@ -598,9 +600,15 @@ impl OpenFile {
             unlock: Once::new(),
             rights: !Fs(0),
             writes: false,
+            created: false,
             opener: None,
             backing: None,
         }
+    }
+
+    /// Whether this description came from creating the file with `O_CREAT`.
+    pub fn created(&self) -> bool {
+        self.created
     }
 
     /// The description with no more than `rights`.
