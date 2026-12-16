@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.98.1"
+version = "0.99.0"
 
 [[package]]
 name = "cases"
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "epitaph"
-version = "0.98.1"
+version = "0.99.0"
 dependencies = [
  "abi",
 ]
