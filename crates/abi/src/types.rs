@@ -9,6 +9,31 @@ use crate::pod::{offsets, pod};
 use crate::{aarch64, x86_64, Personality, Pod};
 
 pod! {
+    /// A BLKPG command and the address of its partition.
+    pub struct BlkpgArg {
+        pub op: i32,
+        pub flags: i32,
+        pub datalen: i32,
+        pub pad: u32,
+        pub data: u64,
+    }
+    size = 24;
+}
+
+pod! {
+    /// A partition extent in bytes. The two names are unused on Linux.
+    pub struct BlkpgPartition {
+        pub start: i64,
+        pub length: i64,
+        pub pno: i32,
+        pub devname: [u8;64],
+        pub volname: [u8;64],
+        pub pad: u32,
+    }
+    size = 152;
+}
+
+pod! {
     /// `struct __kernel_timespec`.
     pub struct Timespec {
         pub tv_sec: i64,

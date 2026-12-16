@@ -153,10 +153,11 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
             },
         )?;
     }
+    let disk = make(&root, "disk", NodeKind::Directory, 0o755)?;
+    make(&disk, "by-partuuid", NodeKind::Directory, 0o755)?;
     for device in block::devices() {
         add_block(&device)?;
     }
-    link_partitions(&root)?;
     let cred = Arc::new(Cred::root());
     let files = FdTable::new(0);
     let fs = FsContext::new(vfs.root());
@@ -178,6 +179,21 @@ pub fn add_block(device: &block::BlockDevice) -> vfs::Result<()> {
             NodeKind::BlockDevice(device.dev),
             0o600,
         )?;
+        if let Some(partition) = device.partition.as_ref().filter(|p| !p.uuid.is_empty()) {
+            let dir = partition_links(&fs.root())?;
+            let target = format!("../../{}", device.name);
+            match make(
+                &dir,
+                &partition.uuid,
+                NodeKind::Symlink {
+                    target: target.as_bytes(),
+                },
+                0o777,
+            ) {
+                Ok(_) | Err(Errno::EEXIST) => {}
+                Err(err) => return Err(err),
+            }
+        }
     }
     Ok(())
 }
@@ -192,6 +208,19 @@ pub fn remove_block(device: &block::BlockDevice) {
         .is_ok_and(|inode| inode.metadata().rdev == device.dev)
     {
         let _ = root.unlink(name);
+        if let Some(partition) = device.partition.as_ref().filter(|p| !p.uuid.is_empty()) {
+            if let Ok(dir) = partition_links(&root) {
+                let id = partition.uuid.as_bytes();
+                let target = format!("../../{}", device.name);
+                if dir
+                    .lookup(id)
+                    .and_then(|link| link.readlink())
+                    .is_ok_and(|path| path == target.as_bytes())
+                {
+                    let _ = dir.unlink(id);
+                }
+            }
+        }
     }
 }
 
@@ -211,28 +240,9 @@ fn make(
     dir.create(name.as_bytes(), node)
 }
 
-/// Links each partition's GUID to it under `disk/by-partuuid`, as udev
-/// does. The first partition with a GUID keeps it.
-fn link_partitions(devfs: &Arc<dyn Inode>) -> vfs::Result<()> {
-    let disk = make(devfs, "disk", NodeKind::Directory, 0o755)?;
-    let by_guid = make(&disk, "by-partuuid", NodeKind::Directory, 0o755)?;
-    for device in block::devices() {
-        let Some(partition) = &device.partition else {
-            continue;
-        };
-        let target = format!("../../{}", device.name);
-        let target = target.as_bytes();
-        match make(
-            &by_guid,
-            &partition.uuid(),
-            NodeKind::Symlink { target },
-            0o777,
-        ) {
-            Ok(_) | Err(Errno::EEXIST) => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
+/// The directory of links to live partitions, including hotplugged disks.
+fn partition_links(root: &Arc<dyn Inode>) -> vfs::Result<Arc<dyn Inode>> {
+    root.lookup(b"disk")?.lookup(b"by-partuuid")
 }
 
 /// The device number of a filesystem without a disk.

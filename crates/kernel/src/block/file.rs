@@ -1,7 +1,12 @@
 //! Block device files: `/dev/vda` and its partitions, read and written by
 //! position through the device's page cache.
 
-use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec::Vec,
+};
 
 use abi::Errno;
 use cred::Capability;
@@ -10,6 +15,9 @@ use vfs::{Dev, DirectIo, FileOps, OpenFile, PollEvents, Watcher, PAGE_SIZE};
 use super::{Batch, BlockDevice, Bounce, Completion, Op, Submitted, SECTOR_SIZE};
 use crate::{process, uaccess};
 
+const BLKPG: u32 = 0x1269;
+const BLKPG_ADD_PARTITION: i32 = 1;
+const BLKPG_DEL_PARTITION: i32 = 2;
 const BLKROSET: u32 = 0x125d;
 const BLKRASET: u32 = 0x1262;
 const BLKFRASET: u32 = 0x1264;
@@ -43,7 +51,8 @@ const BLKGETDISKSEQ: u32 = 0x8008_1280;
 #[derive(Default)]
 pub struct Users {
     pub(super) count: usize,
-    pub(super) partitions: usize,
+    /// Number of open descriptions of each partition.
+    pub(super) partitions: BTreeMap<Dev, usize>,
     /// A claim on the disk excludes claims on any partition and vice versa.
     whole_claimed: bool,
     claims: BTreeSet<Dev>,
@@ -68,7 +77,12 @@ impl Drop for BlockFile {
     fn drop(&mut self) {
         let mut users = self.device.disk.users.lock();
         users.count -= 1;
-        users.partitions -= usize::from(!self.device.is_whole());
+        if let Some(count) = users.partitions.get_mut(&self.device.dev) {
+            *count -= 1;
+            if *count == 0 {
+                users.partitions.remove(&self.device.dev);
+            }
+        }
         if self.exclusive {
             users.whole_claimed = false;
             users.claims.remove(&self.device.dev);
@@ -106,7 +120,9 @@ impl BlockFile {
             users.whole_claimed = device.is_whole();
         }
         users.count += 1;
-        users.partitions += usize::from(!device.is_whole());
+        if !device.is_whole() {
+            *users.partitions.entry(device.dev).or_default() += 1;
+        }
         drop(users);
         Ok(Self { device, exclusive })
     }
@@ -330,6 +346,19 @@ impl FileOps for BlockFile {
                 media
                     .read_only
                     .store(ro != 0 || locked, core::sync::atomic::Ordering::Release);
+            }
+            BLKPG => {
+                let command: abi::BlkpgArg = uaccess::read(arg)?;
+                if !process::capable(Capability::SysAdmin) {
+                    return Err(Errno::EACCES);
+                }
+                let part: abi::BlkpgPartition = uaccess::read(command.data)?;
+                let add = match command.op {
+                    BLKPG_ADD_PARTITION => true,
+                    BLKPG_DEL_PARTITION => false,
+                    _ => return Err(Errno::EINVAL),
+                };
+                device.edit_partition(&part, add)?;
             }
             BLKRRPART => {
                 process::require(Capability::SysAdmin)?;

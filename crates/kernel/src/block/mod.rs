@@ -303,24 +303,24 @@ pub struct Disk {
     pub namespace: Option<u32>,
 }
 
-/// What the GPT of a disk says of a partition besides where it is.
+/// What the disk says of a partition besides where it is.
 pub struct Partition {
     pub number: u32,
     pub label: String,
-    /// Its own GUID, as the entry holds it.
-    pub guid: [u8; 16],
+    /// GPT GUID or the disk signature and partition number of a DOS disk.
+    pub uuid: String,
 }
 
 impl Partition {
     /// The GUID as text: an entry has its first three fields low byte first.
-    pub fn uuid(&self) -> String {
+    fn gpt_uuid(guid: [u8; 16]) -> String {
         const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
         let mut text = String::new();
         for (at, &from) in ORDER.iter().enumerate() {
             if matches!(at, 4 | 6 | 8 | 10) {
                 text.push('-');
             }
-            text += &format!("{:02x}", self.guid[from]);
+            text += &format!("{:02x}", guid[from]);
         }
         text
     }
@@ -916,13 +916,84 @@ fn withdraw(entry: &Arc<Device>) {
 }
 
 impl BlockDevice {
+    fn numbers(&self) -> Numbers {
+        if self.dev.major == VIRTIO_MAJOR || SCSI_MAJORS.contains(&self.dev.major) {
+            Numbers::Range(self.dev)
+        } else {
+            Numbers::Extended
+        }
+    }
+
+    /// Adds or removes a single partition, as parted does before a rescan.
+    fn edit_partition(&self, part: &abi::BlkpgPartition, add: bool) -> Result<(), Errno> {
+        const MAX_PARTITIONS: i32 = 256;
+        if !self.is_whole() || part.pno <= 0 {
+            return Err(Errno::EINVAL);
+        }
+        let users = self.disk.users.lock();
+        let entries = device::all();
+        let number = part.pno as u32;
+        let mut parent = None;
+        let mut target = None;
+        let mut overlap = false;
+        let start = part.start as u64;
+        let len = part.length as u64;
+        if add
+            && (number >= MAX_PARTITIONS as u32
+                || part.start < 0
+                || part.length <= 0
+                || part.start.checked_add(part.length).is_none()
+                || start + len > self.bytes()
+                || !(start | len).is_multiple_of(u64::from(self.disk.logical())))
+        {
+            return Err(Errno::EINVAL);
+        }
+        for entry in &entries {
+            let What::Block(child) = &entry.what else {
+                continue;
+            };
+            if !Arc::ptr_eq(&self.disk, &child.disk) {
+                continue;
+            }
+            let Some(extent) = &child.partition else {
+                parent = Some(entry);
+                continue;
+            };
+            if extent.number == number {
+                target = Some((entry, child));
+            }
+            let at = child.start * SECTOR_SIZE;
+            overlap |= add && start < at + child.bytes() && at < start + len;
+        }
+        if !add {
+            let (entry, child) = target.ok_or(Errno::ENXIO)?;
+            if users.partitions.contains_key(&child.dev) {
+                return Err(Errno::EBUSY);
+            }
+            withdraw(entry);
+        } else {
+            if target.is_some() || overlap {
+                return Err(Errno::EBUSY);
+            }
+            let entry = Partition {
+                number,
+                uuid: String::new(),
+                label: String::new(),
+            };
+            let unit = u64::from(self.disk.logical());
+            let child = partition(self, &self.numbers(), entry, start / unit, len / unit);
+            publish(Some(parent.ok_or(Errno::ENXIO)?), child);
+        }
+        Ok(())
+    }
+
     /// Drops the partition devices and reads the table from disk again.
     /// An open partition keeps its number and extent until its last close.
     fn rescan(&self, users: &file::Users) -> Result<(), Errno> {
         if !self.is_whole() {
             return Err(Errno::EINVAL);
         }
-        if users.partitions != 0 {
+        if !users.partitions.is_empty() {
             return Err(Errno::EBUSY);
         }
         let entries = device::all();
@@ -942,11 +1013,7 @@ impl BlockDevice {
             }
         }
         self.cache.drop_unused();
-        let numbers = if self.dev.major == VIRTIO_MAJOR || SCSI_MAJORS.contains(&self.dev.major) {
-            Numbers::Range(self.dev)
-        } else {
-            Numbers::Extended
-        };
+        let numbers = self.numbers();
         if self.bytes() != 0 {
             for partition in partitions(self, &numbers) {
                 publish(Some(on), partition);
@@ -956,7 +1023,84 @@ impl BlockDevice {
     }
 }
 
-/// The partitions of `whole`'s GPT, numbered as Linux numbers them.
+/// Builds a partition from an extent in units of the disk's logical block.
+fn partition(
+    whole: &BlockDevice,
+    numbers: &Numbers,
+    entry: Partition,
+    first: u64,
+    count: u64,
+) -> Arc<BlockDevice> {
+    let per_sector = u64::from(whole.disk.logical()) / SECTOR_SIZE;
+    let start = first * per_sector;
+    let sectors = count * per_sector;
+    let name = partition_name(&whole.name, entry.number);
+    kprintln!("Epitaph partition {name} start={start} sectors={sectors}");
+    Arc::new(BlockDevice {
+        disk: whole.disk.clone(),
+        name,
+        dev: numbers.of(entry.number),
+        start,
+        sectors,
+        partition: Some(entry),
+        removed: AtomicBool::new(false),
+        cache: Cache::new(),
+        stats: IoStats::new(),
+    })
+}
+
+/// The four primary entries of a DOS partition table. A protective MBR
+/// alone does not make a damaged GPT into a disk with one partition.
+fn primary(whole: &BlockDevice, numbers: &Numbers, sectors: u64) -> Vec<Arc<BlockDevice>> {
+    const SIGNATURE: usize = 440;
+    const TABLE: usize = 446;
+    const ENTRY: usize = 16;
+    const END: usize = 510;
+    const GPT: u8 = 0xee;
+    let mut boot = [0; SECTOR_SIZE as usize];
+    if whole.bytes() < SECTOR_SIZE
+        || whole.cache.read(whole, 0, &mut boot).is_err()
+        || boot[END..] != [0x55, 0xaa]
+    {
+        return Vec::new();
+    }
+    let entries = boot[TABLE..END].as_chunks::<ENTRY>().0.iter();
+    if entries
+        .clone()
+        .any(|entry| !matches!(entry[0], 0 | 0x80) || entry[4] == GPT)
+    {
+        return Vec::new();
+    }
+    let word = |bytes: &[u8]| {
+        u32::from_le_bytes(bytes.try_into().expect("four bytes in a partition entry"))
+    };
+    let signature = word(&boot[SIGNATURE..SIGNATURE + 4]);
+    entries
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let first = u64::from(word(&entry[8..12]));
+            let count = u64::from(word(&entry[12..16]));
+            if entry[4] == 0 || count == 0 || first + count > sectors {
+                return None;
+            }
+            let number = index as u32 + 1;
+            let uuid = format!("{signature:08x}-{number:02x}");
+            Some(partition(
+                whole,
+                numbers,
+                Partition {
+                    number,
+                    uuid,
+                    label: String::new(),
+                },
+                first,
+                count,
+            ))
+        })
+        .collect()
+}
+
+/// The partitions of `whole`, numbered as Linux numbers them.
 fn partitions(whole: &BlockDevice, numbers: &Numbers) -> Vec<Arc<BlockDevice>> {
     let sector_size = whole.disk.logical() as usize;
     let per_sector = sector_size as u64 / SECTOR_SIZE;
@@ -964,46 +1108,31 @@ fn partitions(whole: &BlockDevice, numbers: &Numbers) -> Vec<Arc<BlockDevice>> {
     let table = gpt::read_partitions(sector_size, sectors, |lba, buf: &mut [u8]| {
         whole.cache.read(whole, lba * sector_size as u64, buf)
     });
-    let found = match table {
-        Ok(Some(found)) => found,
-        Ok(None) => return Vec::new(),
+    match table {
+        Ok(Some(found)) => found
+            .into_iter()
+            .map(|part| {
+                let sectors = part.sectors();
+                let entry = Partition {
+                    number: part.number,
+                    label: char::decode_utf16(part.name)
+                        .map(|char| char.unwrap_or(char::REPLACEMENT_CHARACTER))
+                        .collect(),
+                    uuid: Partition::gpt_uuid(part.unique_guid),
+                };
+                partition(whole, numbers, entry, part.first_lba, sectors)
+            })
+            .collect(),
+        Ok(None) => primary(whole, numbers, sectors),
         Err(err) => {
             log!(
                 Warning,
                 "Epitaph disk {} has an unreadable GPT: {err:?}",
                 whole.name
             );
-            return Vec::new();
+            Vec::new()
         }
-    };
-    found
-        .into_iter()
-        .map(|partition| {
-            let name = partition_name(&whole.name, partition.number);
-            kprintln!(
-                "Epitaph partition {name} start={} sectors={}",
-                partition.first_lba * per_sector,
-                partition.sectors() * per_sector,
-            );
-            Arc::new(BlockDevice {
-                disk: whole.disk.clone(),
-                name,
-                dev: numbers.of(partition.number),
-                start: partition.first_lba * per_sector,
-                sectors: partition.sectors() * per_sector,
-                partition: Some(Partition {
-                    number: partition.number,
-                    label: char::decode_utf16(partition.name)
-                        .map(|char| char.unwrap_or(char::REPLACEMENT_CHARACTER))
-                        .collect(),
-                    guid: partition.unique_guid,
-                }),
-                removed: AtomicBool::new(false),
-                cache: Cache::new(),
-                stats: IoStats::new(),
-            })
-        })
-        .collect()
+    }
 }
 
 /// Empties the disks' own caches and shuts their hardware down, before the

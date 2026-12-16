@@ -269,7 +269,9 @@ impl Device {
                 if !partition.label.is_empty() {
                     add("PARTNAME", &partition.label);
                 }
-                add("PARTUUID", &partition.uuid());
+                if !partition.uuid.is_empty() {
+                    add("PARTUUID", &partition.uuid);
+                }
             }
         }
         out

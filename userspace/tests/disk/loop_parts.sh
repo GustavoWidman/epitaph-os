@@ -16,3 +16,17 @@ blockdev --rereadpt "$loop"
 losetup -d "$loop"
 [ ! -e "$part" ]
 rm "$image"
+
+# The first primary partition of a DOS disk has the same device name.
+truncate -s 32M "$image"
+printf 'label: dos\nstart=2048,size=8192,type=83\n' | sfdisk "$image"
+loop=$(losetup -fP --show "$image")
+part=${loop}p1
+[ "$(blockdev --getsize64 "$part")" = 4194304 ]
+exec 7<"$part"
+if blockdev --rereadpt "$loop"; then exit 1; fi
+exec 7<&-
+blockdev --rereadpt "$loop"
+losetup -d "$loop"
+[ ! -e "$part" ]
+rm "$image"
