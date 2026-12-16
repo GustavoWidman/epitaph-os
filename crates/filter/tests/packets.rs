@@ -639,3 +639,30 @@ fn a_zero_limit_tracks_no_connections() {
     fate(&world, 53);
     assert_eq!(world.space.count(), 0);
 }
+
+#[test]
+fn an_old_fin_still_belongs_to_the_connection() {
+    let world = masquerading(family::IPV4);
+    let router = (ROUTER.into(), 1000);
+    out(&world, tcp(client(1000), server(80), SYN, 100_000, 0));
+    back(&world, tcp(server(80), router, SYN | ACK, 500, 100_001));
+    out(&world, tcp(client(1000), server(80), ACK, 100_001, 501));
+    let conn = world.space.all().next().unwrap();
+    let mut old = datagram(tcp(client(1000), server(80), ACK | 1, 1, 501));
+    let mut meta = Meta::default();
+    world.hook(Hook::Prerouting, &mut old, &mut meta, Some(&INSIDE), None);
+    assert_eq!(meta.track.state, State::Established);
+    assert_eq!(meta.track.conn.as_ref().unwrap().id, conn.id);
+    assert_eq!(
+        conn.tcp.lock().state,
+        filter::conntrack::tcp::State::Established
+    );
+    assert_eq!(
+        world
+            .space
+            .statistics
+            .invalid
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}

@@ -68,6 +68,7 @@ pub mod flag {
     pub const LIBERAL: u8 = 8;
     /// Its ACK may be for data that nobody saw.
     pub const UNACKNOWLEDGED: u8 = 0x10;
+    pub const MAX_ACK_SET: u8 = 0x20;
     pub const CHALLENGED: u8 = 0x40;
     pub const SIMULTANEOUS: u8 = 0x80;
 }
@@ -284,18 +285,27 @@ impl Tcp {
         if kind == Segment::Reset && self.stray_reset(header, reply) {
             return Seen::Invalid;
         }
-        if kind != Segment::Reset || old != State::SynSent {
-            if !self.in_window(header, len, reply, state) && !rules.liberal {
-                return Seen::Invalid;
-            }
-        } else if !header.flags.has(Flags::ACK) {
+        if kind == Segment::Reset && old == State::SynSent && !header.flags.has(Flags::ACK) {
             return Seen::Invalid;
         }
-        let same = self.remember(header, len, reply);
-        self.retransmitted = match same {
-            true if self.state == state => self.retransmitted.saturating_add(1),
-            _ => 0,
-        };
+        match self.in_window(header, len, reply) {
+            Err(seen)
+                if !rules.liberal && self.ends[usize::from(reply)].flags & flag::LIBERAL == 0 =>
+            {
+                return seen;
+            }
+            Ok(()) if kind == Segment::Ack => {
+                self.retransmitted = if self.remember(header, len, reply) {
+                    self.retransmitted.saturating_add(1)
+                } else {
+                    0
+                };
+            }
+            _ => {
+                self.last.reply = reply;
+                self.last.flags = header.flags.0;
+            }
+        }
         if kind == Segment::Fin {
             self.ends[usize::from(reply)].flags |= flag::CLOSING;
         }
@@ -333,21 +343,21 @@ impl Tcp {
             end: after(header, len),
             window: header.window,
         };
-        let same = self.last == last && last.seq != last.end;
+        let same = self.last == last;
         self.last = last;
         same
     }
 
     /// Whether the segment may be sent at all; notes what it says.
-    fn in_window(&mut self, header: &Header, len: usize, reply: bool, state: State) -> bool {
+    fn in_window(&mut self, header: &Header, len: usize, reply: bool) -> Result<(), Seen> {
         let (a, b) = self.ends.split_at_mut(1);
         let (sender, receiver) = match reply {
             false => (&mut a[0], &mut b[0]),
             true => (&mut b[0], &mut a[0]),
         };
-        let seq = header.seq;
-        let end = after(header, len);
-        let ack = header.ack;
+        let mut seq = header.seq;
+        let mut end = after(header, len);
+        let mut ack = header.ack;
         let syn = header.flags.has(Flags::SYN);
         let mut sack = match receiver.flags & flag::SACK != 0 {
             true => header
@@ -358,76 +368,72 @@ impl Tcp {
             false => ack,
         };
 
-        if sender.window == 0 {
-            // The first segment of this end.
-            sender.sent = end;
-            if syn {
-                sender.allowed = end;
-                sender.window = u32::from(header.window).max(1);
-                sender.offers(header);
-                if sender.flags & flag::WINDOW_SCALE == 0
-                    || receiver.flags & flag::WINDOW_SCALE == 0
-                {
-                    (sender.scale, receiver.scale) = (0, 0);
-                }
-                if !header.flags.has(Flags::ACK) {
-                    // The other end sent a SYN as well.
-                    return true;
-                }
-            } else {
-                let window = u32::from(header.window) << sender.scale;
-                sender.window = window.max(1);
-                sender.allowed = end.wrapping_add(sender.window);
-                if receiver.window == 0 {
-                    (receiver.sent, receiver.allowed) = (sack, sack);
-                } else if sack == receiver.sent.wrapping_add(1) {
-                    receiver.sent = receiver.sent.wrapping_add(1);
-                }
-            }
-        } else if syn && state == State::SynSent && !reply {
-            // Another try, which may begin elsewhere and say other things.
-            let window = u32::from(header.window).max(1);
+        // A new SYN can replace the first attempt while the handshake is open.
+        let restart =
+            matches!(self.state, State::SynSent | State::SynReceived) && before(sender.sent, end);
+        if syn && (sender.window == 0 || restart) {
             *sender = End {
                 sent: end,
                 allowed: end,
-                window,
+                window: u32::from(header.window).max(1),
+                flags: sender.flags & flag::LIBERAL,
                 ..End::default()
             };
             sender.offers(header);
-            return true;
+            if reply
+                && (sender.flags & flag::WINDOW_SCALE == 0
+                    || receiver.flags & flag::WINDOW_SCALE == 0)
+            {
+                (sender.scale, receiver.scale) = (0, 0);
+            }
+            if !header.flags.has(Flags::ACK) {
+                return Ok(());
+            }
+        } else if sender.window == 0 {
+            sender.sent = end;
+            let window = u32::from(header.window) << sender.scale;
+            sender.window = window.max(1);
+            sender.allowed = end.wrapping_add(sender.window);
+            if receiver.window == 0 {
+                (receiver.sent, receiver.allowed) = (sack, sack);
+            } else if sack == receiver.sent.wrapping_add(1) {
+                receiver.sent = receiver.sent.wrapping_add(1);
+            }
         }
 
-        if !header.flags.has(Flags::ACK) || header.flags.has(Flags::RST) && ack == 0 {
-            // Some send a reset with ACK and a zero there.
-            sack = receiver.sent;
+        let reset = header.flags.has(Flags::RST);
+        if !header.flags.has(Flags::ACK) || reset && ack == 0 {
+            ack = receiver.sent;
+            sack = ack;
         }
-        if header.flags.has(Flags::RST) && seq == 0 && state == State::SynSent {
-            return true;
+        if reset && seq == 0 && self.state == State::SynSent {
+            seq = sender.sent;
+            end = seq;
         }
 
-        let liberal = (sender.flags | receiver.flags) & flag::LIBERAL != 0;
-        // It ends within what the receiver lets it send,
-        let fits = !before(sender.allowed.wrapping_add(1), seq);
-        let window = receiver.window.max(1);
-        // is not all old,
-        let fresh = !before(end, sender.sent.wrapping_sub(window).wrapping_sub(1));
-        // acknowledges only what was sent,
-        let known = !before(receiver.sent, sack);
-        // and nothing that was long ago.
-        let recent = !before(
-            sack,
-            receiver
-                .sent
-                .wrapping_sub(LEAST_WINDOW.max(sender.window))
-                .wrapping_sub(1),
-        );
-        if !(fits && fresh && known && recent) {
-            if !liberal {
-                return false;
+        let lower = sender.sent.wrapping_sub(receiver.window).wrapping_sub(1);
+        let oldest = receiver
+            .sent
+            .wrapping_sub(LEAST_WINDOW.max(sender.window))
+            .wrapping_sub(1);
+        let fresh = before(lower, end);
+        let recent = before(oldest, sack);
+        let known = before(sack, receiver.sent.wrapping_add(1));
+        if !before(seq, sender.allowed.wrapping_add(1)) {
+            let excess = end.wrapping_sub(sender.allowed).wrapping_add(1);
+            if receiver.window != 0 && fresh && recent && known && excess <= receiver.window {
+                // The peer may acknowledge these bytes in its next segment.
+                sender.sent = end;
+                sender.flags |= flag::UNACKNOWLEDGED;
+                return Err(Seen::Ignored);
             }
-            if !known {
-                receiver.sent = sack;
-            }
+            return Err(Seen::Invalid);
+        }
+        if !known {
+            return Err(Seen::Invalid);
+        }
+        if receiver.window != 0 && !fresh || !recent {
+            return Err(Seen::Ignored);
         }
 
         let window = match syn {
@@ -436,22 +442,30 @@ impl Tcp {
         };
         sender.window = sender
             .window
-            .max(window.wrapping_add(sack.wrapping_sub(header.ack)));
+            .max(window.wrapping_add(sack.wrapping_sub(ack)));
         if before(sender.sent, end) {
             sender.sent = end;
             sender.flags |= flag::UNACKNOWLEDGED;
         }
-        if header.flags.has(Flags::ACK) && !before(header.ack, sender.acknowledged) {
-            sender.acknowledged = header.ack;
+        if header.flags.has(Flags::ACK)
+            && (sender.flags & flag::MAX_ACK_SET == 0 || before(sender.acknowledged, ack))
+        {
+            sender.acknowledged = ack;
+            sender.flags |= flag::MAX_ACK_SET;
         }
-        let allowed = sack.wrapping_add(window.max(1));
-        if before(receiver.allowed, allowed) {
-            receiver.allowed = allowed;
+        if receiver.window != 0 && before(sender.allowed, end) {
+            receiver.window = receiver
+                .window
+                .wrapping_add(end.wrapping_sub(sender.allowed));
         }
-        if header.ack == receiver.sent {
+        let allowed = sack.wrapping_add(window);
+        if before(receiver.allowed.wrapping_sub(1), allowed) {
+            receiver.allowed = allowed.wrapping_add(u32::from(window == 0));
+        }
+        if ack == receiver.sent {
             receiver.flags &= !flag::UNACKNOWLEDGED;
         }
-        true
+        Ok(())
     }
 
     /// The state a program gives a connection it makes or changes.
@@ -572,6 +586,81 @@ mod tests {
         assert_eq!(tcp.take(&reset, 0, true, RULES), Seen::Invalid);
         let reset = header(Flags::RST, 501, 0, 0);
         assert_eq!(state(tcp.take(&reset, 0, true, RULES)), State::Close);
+    }
+
+    #[test]
+    fn window_bounds_in_both_directions() {
+        use Seen::{Ignored, Invalid};
+        let fin = Flags::FIN | ACK;
+        // Each end has sent through 99,999 and may start at 101,000.
+        let end = End {
+            sent: 100_000,
+            allowed: 101_000,
+            window: 1000,
+            ..End::default()
+        };
+        let mut connection = open();
+        connection.ends = [end; 2];
+        for reply in [false, true] {
+            for (seq, ack, flags, length, expected, advances) in [
+                (101_001, 100_000, ACK, 998, Ignored, true),
+                (101_001, 100_000, ACK, 999, Invalid, false),
+                (101_001, 100_001, ACK, 0, Invalid, false),
+                (101_001, 33_999, ACK, 0, Invalid, false),
+                (100_000, 100_001, ACK, 0, Invalid, false),
+                (98_998, 100_000, fin, 0, Ignored, false),
+                (98_990, 100_000, ACK, 9, Ignored, false),
+                (100_000, 33_999, fin, 0, Ignored, false),
+            ] {
+                let packet = header(flags, seq, ack, 5000);
+                let mut tcp = connection;
+                let seen = tcp.take(&packet, length, reply, RULES);
+                assert_eq!(seen, expected, "{seq} {ack} {length} {reply}");
+                let mut wanted = connection;
+                if advances {
+                    wanted.ends[usize::from(reply)].sent = after(&packet, length);
+                    wanted.ends[usize::from(reply)].flags |= flag::UNACKNOWLEDGED;
+                }
+                assert_eq!(tcp, wanted);
+                if advances {
+                    let answer = header(ACK, 100_000, after(&packet, length), 1000);
+                    assert_eq!(
+                        state(tcp.take(&answer, 0, !reply, RULES)),
+                        State::Established
+                    );
+                    assert_eq!(tcp.ends[usize::from(reply)].flags & flag::UNACKNOWLEDGED, 0);
+                }
+                for liberal in [true, false] {
+                    let mut tcp = connection;
+                    if !liberal {
+                        tcp.ends[usize::from(reply)].flags |= flag::LIBERAL;
+                    }
+                    let seen = tcp.take(&packet, length, reply, Rules { liberal, ..RULES });
+                    assert!(matches!(seen, Seen::Good { .. }));
+                }
+            }
+            for (seq, ack) in [(101_000, 100_000), (99_000, 34_000)] {
+                let mut tcp = connection;
+                let seen = tcp.take(&header(ACK, seq, ack, 1000), 0, reply, RULES);
+                assert_eq!(state(seen), State::Established);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_must_acknowledge_the_syn_in_window() {
+        let syn = header(Flags::SYN, 100, 0, 1000);
+        let mut tcp = Tcp::begin(&syn, 0, RULES).unwrap();
+        let reset = |ack| header(Flags::RST | ACK, 0, ack, 0);
+        assert_eq!(tcp.take(&reset(5000), 0, true, RULES), Seen::Invalid);
+        assert_eq!(tcp.state, State::SynSent);
+        let mut accepted = tcp;
+        let answer = header(Flags::SYN | ACK, 500, 101, 1000);
+        assert_eq!(
+            state(accepted.take(&answer, 0, true, RULES)),
+            State::SynReceived
+        );
+        assert_eq!(state(tcp.take(&reset(101), 0, true, RULES)), State::Close);
     }
 
     #[test]
