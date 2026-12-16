@@ -222,12 +222,17 @@ impl Session {
         work_dir: &Path,
     ) -> Result<Self, String> {
         let root = boot.uses_disk().then(|| root_option(kernel, boot.disk));
-        let tests = (!boot.only.is_empty()).then(|| format!("tests={}", boot.only.join(",")));
+        let option = |name: &str, filters: &[String]| {
+            (!filters.is_empty()).then(|| format!("{name}={}", filters.join(",")))
+        };
+        let tests = option("tests", &boot.only);
+        let without = option("without", &boot.without);
         // Some of what QEMU emulates does not work, which a test may want to
         // know.
         let emulated = (boot.accel == Accel::Tcg).then(|| "emulated".to_string());
         let more = boot.variant.options.clone();
-        let options = root.into_iter().chain(tests).chain(emulated).chain(more);
+        let options = root.into_iter().chain(tests).chain(without);
+        let options = options.chain(emulated).chain(more);
         let options: Vec<String> = options.collect();
         let options = options.join(" ");
         let mut command = match kernel {

@@ -98,6 +98,7 @@ binaries, the median of three runs:
 | --- | --- | --- |
 | spawn `true` and wait for it | 130 µs | 37 µs |
 | `ssh localhost true` | 114 ms | 30 ms |
+| memory an idle nixos with nginx has touched | 260 MiB | 117 MiB |
 | pipe throughput | 1.1 GiB/s | 3.4 GiB/s |
 | udp round trip over loopback | 57 µs | 13 µs |
 | null system call | 115 ns | 112 ns |

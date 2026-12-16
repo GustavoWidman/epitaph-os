@@ -532,6 +532,8 @@ pub(crate) struct Boot<'a> {
     /// The filters that say which of its tests it runs: all, if there are
     /// none.
     pub(crate) only: Vec<String>,
+    /// The filters that say which it leaves out.
+    pub(crate) without: Vec<String>,
     pub(crate) variant: Variant,
 }
 
@@ -785,6 +787,7 @@ pub(crate) fn boots<'a>(
                     scripts: scripts.clone(),
                     expected: expected.clone(),
                     only: Vec::new(),
+                    without: Vec::new(),
                     variant: Variant::default(),
                 }));
             }
@@ -814,6 +817,7 @@ pub(crate) fn boots<'a>(
                     scripts: Vec::new(),
                     expected: Vec::new(),
                     only: Vec::new(),
+                    without: Vec::new(),
                     variant: Variant::default(),
                 }));
             }
@@ -828,6 +832,7 @@ pub(crate) fn boots<'a>(
                     scripts: Vec::new(),
                     expected: Vec::new(),
                     only: Vec::new(),
+                    without: Vec::new(),
                     variant: Variant::default(),
                 }));
             }

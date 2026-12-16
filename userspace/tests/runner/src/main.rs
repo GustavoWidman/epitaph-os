@@ -297,10 +297,14 @@ fn profile(command: &str) {
     }
 }
 
-/// The tests the kernel's command line asks for in `tests=`: those whose name
-/// has the `::` segments of one of its filters, which commas separate, in a
-/// row. All, if it has no such option.
-struct Wanted(Option<Vec<Vec<String>>>);
+/// The tests the kernel's command line asks for: those whose name has the `::`
+/// segments of one of the filters in `tests=`, which commas separate, in a row,
+/// or all if it has no such option, without those that a filter in `without=`
+/// names the same way.
+struct Wanted {
+    tests: Option<Vec<Vec<String>>>,
+    without: Vec<Vec<String>>,
+}
 
 fn segments(name: &str) -> Vec<String> {
     name.split("::").map(str::to_owned).collect()
@@ -309,19 +313,25 @@ fn segments(name: &str) -> Vec<String> {
 impl Wanted {
     fn read() -> Self {
         let line = fs::read_to_string(COMMAND_LINE_PATH).unwrap_or_default();
-        let option = line
-            .split_whitespace()
-            .find_map(|option| option.strip_prefix("tests="));
-        Self(option.map(|filters| filters.split(',').map(segments).collect()))
+        let filters = |name| {
+            let mut options = line.split_whitespace();
+            let filters = options.find_map(|option| option.strip_prefix(name))?;
+            Some(filters.split(',').map(segments).collect())
+        };
+        Self {
+            tests: filters("tests="),
+            without: filters("without=").unwrap_or_default(),
+        }
     }
 
     fn has(&self, name: &str) -> bool {
         let name = segments(name);
-        self.0.as_ref().is_none_or(|filters| {
+        let is_named = |filters: &Vec<Vec<String>>| {
             filters
                 .iter()
                 .any(|filter| name.windows(filter.len()).any(|part| part == filter))
-        })
+        };
+        self.tests.as_ref().is_none_or(is_named) && !is_named(&self.without)
     }
 }
 
