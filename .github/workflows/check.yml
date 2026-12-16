@@ -26,7 +26,9 @@ env:
 
 defaults:
   run:
-    shell: nix develop /tmp/shell --command bash -euo pipefail {0}
+    # The profile alone sends Nix to the registry for another copy of
+    # nixpkgs just to find bash.
+    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
 
 jobs:
   lint:
