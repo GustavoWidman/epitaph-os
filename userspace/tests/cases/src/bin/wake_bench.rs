@@ -95,11 +95,11 @@ fn sleeper() -> Vec<Duration> {
 }
 
 /// How long an answer takes, in order of size, from a thread that works for
-/// some 20 µs on it.
+/// 20 µs on it.
 fn requests() -> Vec<Duration> {
     let (ask_read, ask_write) = sys::pipe_pair();
     let (answer_read, answer_write) = sys::pipe_pair();
-    let work = cpu::calibrate(Duration::from_micros(20));
+    let work = cpu::spins_in(Duration::from_micros(20));
     let server = thread::spawn(move || {
         for _ in 0..SAMPLES {
             take(ask_read);

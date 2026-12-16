@@ -474,6 +474,21 @@ pub mod cpu {
         }
     }
 
+    /// Iterations of `spin` that take one thread `target`, as near as the
+    /// fastest of a few tries says.
+    pub fn spins_in(target: Duration) -> u64 {
+        const TRIES: usize = 5;
+        let iterations = calibrate(Duration::from_millis(1));
+        let time = || {
+            let start = Instant::now();
+            spin(iterations);
+            start.elapsed()
+        };
+        let least = (0..TRIES).map(|_| time()).min().unwrap_or(target);
+        let share = target.as_secs_f64() / least.as_secs_f64();
+        (iterations as f64 * share) as u64
+    }
+
     /// The wall time of `threads` threads that each run `spin(iterations)`,
     /// each kept on the CPUs of `mask`, from the moment all of them are
     /// ready until the last one ends.
