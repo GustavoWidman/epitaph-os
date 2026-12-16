@@ -77,7 +77,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `fsbench` | Epitaph, Linux | 4 | The disk boot running the timings of `userspace/tests/fsbench`. Only on request. |
 | `services` | Epitaph, Linux | 4 | An initramfs whose `/init` is Epitaph's service manager, with the units of `userspace/tests/services/units`. One of them runs the scripts of `userspace/tests/services`, then the manager stops everything and powers off. |
 | `nixos` | Epitaph, Linux | 4 | The NixOS system of `nixos/` on an ext4 disk, under Epitaph's service manager; see [nixos.md](nixos.md). A service of it runs the scripts of `userspace/tests/nixos` once the system is up. The machine has 2 GiB. |
-| `nixos-systemd` | Linux | 4 | The same system under systemd, to compare times with. Only on request. |
+| `nixos-systemd` | Epitaph, Linux | 4 | The same system under systemd. Only on request. |
 | `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
 | `exception::<kind>` | Epitaph | 4 | The `probe` kernel. xtask patches a faulting instruction in through the QEMU gdbstub and checks the exception report. |
 

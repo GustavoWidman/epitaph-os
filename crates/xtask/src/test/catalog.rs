@@ -92,8 +92,7 @@ pub(crate) enum Image {
     /// Epitaph's service manager by the disk image's initramfs. A service
     /// of it runs the tests under `userspace/tests/nixos`.
     Nixos,
-    /// The same under systemd, to compare times with. Only runs when a
-    /// filter names it.
+    /// The same under systemd. Only runs when a filter names it.
     NixosSystemd,
     /// What a user boots.
     Default,
@@ -179,8 +178,6 @@ impl Image {
     fn runs_on(self, kernel: Kernel) -> bool {
         match self {
             Self::Ktest => kernel == Kernel::Epitaph,
-            // systemd needs kernel interfaces that only it uses.
-            Self::NixosSystemd => kernel == Kernel::Linux,
             _ => true,
         }
     }

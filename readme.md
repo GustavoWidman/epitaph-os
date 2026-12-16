@@ -62,7 +62,7 @@ behind that sit the pieces a linux program expects to find:
   layer a file is in, and what it writes down about its layers is what linux writes down.
 - **nixos**: a configuration with openssh and nginx boots off an ext4 disk under epitaph's own pid 1,
   which reads the unit files nixos generated for systemd and gives each service the sandbox it asks
-  for. the same pid 1 boots the same disk on linux.
+  for. the same pid 1 boots the same disk on linux, and systemd itself boots it on epitaph.
 - **nix**, the one from nixpkgs, evaluates, builds, pulls from a binary cache, serves ordinary users
   through `nix-daemon` and collects its garbage on an ext4 root. it builds gnu hello from source, bit
   for bit what cache.nixos.org has. its sandbox hides the machine from a build.
@@ -240,10 +240,10 @@ add each kind of test.
 - **a binary runs only on its own architecture.** both personalities are compiled into every
   kernel, but an aarch64 elf on x86_64 gets `ENOEXEC`, since nothing translates the
   instructions yet.
-- **some of a unit file is only read.** services run in their sandbox, but what systemd does with
-  bpf programs, such as `DeviceAllow` and `IPAddressDeny`, is named in `systemctl status` as not
-  applied, and a service that wants a disk image for its root doesn't start. there is no d-bus and
-  no logind either. posix acls are refused rather than enforced.
+- **some of a unit file is only read.** under epitaph's own pid 1 services run in their sandbox,
+  but what systemd does with bpf programs, such as `DeviceAllow` and `IPAddressDeny`, is named in
+  `systemctl status` as not applied, and a service that wants a disk image for its root doesn't
+  start. there is no d-bus and no logind either. posix acls are refused rather than enforced.
 - **it has only met qemu.** the pl011, pl031 and gic addresses on aarch64 are the ones qemu's
   `virt` machine uses, and no real hardware has booted it.
 
