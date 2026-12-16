@@ -71,6 +71,7 @@ pub(super) fn check() {
     mmx(&mut rng, &mut cache);
     conversions(&mut rng, &mut cache);
     mmx_lanes(&mut rng, &mut cache);
+    fx_state(&mut rng, &mut cache);
     supplemental(&mut cache);
     for i in 0..384 {
         let mut case = Case::generate(Arch::X86, &mut rng, 0);
@@ -474,6 +475,41 @@ fn mmx_lanes(rng: &mut Random, cache: &mut Cache) {
                 c.bytes.extend([0x0f, 0xae, 0xf8, 0x5f]);
                 assert_eq!(data, c.execute(true).1);
             }
+        }
+    }
+}
+
+fn fx_state(rng: &mut Random, cache: &mut Cache) {
+    for n in 0..32 {
+        let mut c = super::integer::sample(Arch::X86, rng);
+        c.memory[0] = 0x1f80 | (rng.next() & 0xe07f);
+        c.bytes.extend([0xdb, 0xe3, 0x0f, 0xae, 0x16]);
+        for _ in 0..=n % 7 {
+            c.bytes.extend([0xdf, 0x6e, 8]); // FILD qword [RSI+8]
+        }
+        // Put the full save area beyond the observed 64 bytes. The
+        // wrapper owns a complete page, including the save area.
+        for restore in [false, true] {
+            if restore {
+                c.bytes.extend([0xdb, 0xe3, 0x66, 0x0f, 0xef, 0xc0]);
+            }
+            if n & 1 != 0 {
+                c.bytes.push(0x48);
+            }
+            c.bytes
+                .extend([0x0f, 0xae, if restore { 0x4e } else { 0x46 }, 64]);
+        }
+        c.bytes
+            .extend([0x0f, 0xae, 0x5e, 16, 0xdf, 0x7e, 24, 0xdb, 0xe3]);
+        let (state, data) = translated(&c, cache);
+        assert_eq!(state.v, c.before.v);
+        assert_eq!(data[2] as u32, c.memory[0] as u32);
+        assert_eq!(data[3], c.memory[1]);
+        if HOST == Arch::X86 {
+            let (expected, memory) = c.execute(true);
+            assert_eq!(state.mxcsr, expected.mxcsr);
+            assert_eq!(state.v, expected.v);
+            assert_eq!(data, memory);
         }
     }
 }

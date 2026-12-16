@@ -27,6 +27,7 @@ pub(super) enum Float {
 pub(super) enum Sse {
     Compare(bool),
     Precision,
+    Reciprocal { root: bool },
     Integer { width: u8, truncate: bool },
 }
 

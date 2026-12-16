@@ -179,3 +179,49 @@ impl Reader<'_> {
         Some(())
     }
 }
+
+impl Reader<'_> {
+    pub(super) fn reciprocal(&mut self, root: bool) -> Option<()> {
+        let b = self.b;
+        let (r, rm) = self.modrm(64)?;
+        let dst = VECTOR + 2 * r;
+        let scalar = self.repeat == 0xf3;
+        let source = if scalar && matches!(rm, Operand::Memory(..)) {
+            [self.get(rm, 32), Imm(0)]
+        } else {
+            self.xmm_source(rm, true)?
+        };
+        // Unlike arithmetic these estimates always flush both ways,
+        // including on hosts that use MXCSR for their own estimates.
+        let flush = |v| {
+            b.select(
+                b.alu(Less, b.low(v, 31), Imm(0x0080_0000)),
+                b.alu(And, v, Imm(0x8000_0000)),
+                v,
+            )
+        };
+        let estimate = |i| {
+            let x = flush(b.element_at(source, i, 32));
+            let y = flush(b.step(Op::Sse(Sse::Reciprocal { root }, 32), x, Imm(0)));
+            if !root {
+                return y;
+            }
+            // Negative nonzero inputs give the x86 indefinite NaN.
+            // Preserve a NaN input's own payload and sign.
+            let mag = b.low(x, 31);
+            let normal = b.alu(Less, Imm(0x007f_ffff), mag);
+            let number = b.alu(Less, mag, Imm(0x7f80_0001));
+            let invalid = b.alu(And, b.bit(x, 31), b.alu(And, normal, number));
+            b.select(invalid, Imm(0xffc0_0000), y)
+        };
+        for half in 0..if scalar { 1 } else { 2 } {
+            let high = if scalar {
+                b.alu(And, Reg(dst), Imm(0xffff_ffff_0000_0000))
+            } else {
+                b.alu(Shl, estimate(2 * half + 1), Imm(32))
+            };
+            b.write(dst + half, b.alu(Or, estimate(2 * half), high));
+        }
+        Some(())
+    }
+}

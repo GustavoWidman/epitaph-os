@@ -56,6 +56,13 @@ impl X86 {
                 }
                 self.0.extend([0x0f, 0x2e | u8::from(signaling), 0xc1]);
             }
+            Sse::Reciprocal { root } => {
+                const RSQRTSS: u8 = 0x52;
+                const RCPSS: u8 = 0x53;
+                self.0
+                    .extend([0xf3, 0x0f, if root { RSQRTSS } else { RCPSS }, 0xc0]);
+                self.0.extend([0x66, 0x0f, 0x7e, 0xc0]);
+            }
             Sse::Precision => {
                 self.0.extend([prefix, 0x0f, 0x5a, 0xc0]);
                 self.0.extend([0x66, rex ^ 8, 0x0f, 0x7e, 0xc0]);

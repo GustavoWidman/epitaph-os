@@ -55,6 +55,7 @@ pub(super) fn check() {
     assert_eq!(memory[0] as u32, 0x1f81);
     conversions(&mut rng);
     round_and_dot(&mut rng);
+    estimates(&mut rng);
 }
 
 fn conversions(rng: &mut Random) {
@@ -122,6 +123,63 @@ fn round_and_dot(rng: &mut Random) {
             let actual = c.execute(false);
             if HOST == Arch::X86 {
                 assert_eq!(actual, c.execute(true), "{:02x?}", c.bytes);
+            }
+        }
+    }
+}
+
+fn estimates(rng: &mut Random) {
+    for op in [0x52, 0x53] {
+        for n in 0..192 {
+            let mut c = sample(Arch::X86, rng);
+            let scalar = n & 1 != 0;
+            if scalar {
+                c.bytes.push(0xf3);
+            }
+            let src = [6, 0xc1, 0xc0][n % 3];
+            c.bytes.extend([0x0f, op, src]);
+            let input = if src == 6 {
+                [c.memory[0], c.memory[1]]
+            } else {
+                c.before.v[usize::from(src & 1)]
+            };
+            let actual = c.execute(false);
+            assert_eq!(actual.0.mxcsr, c.before.mxcsr);
+            if HOST == Arch::X86 {
+                // TCG applies DAZ to RSQRT only when the bit is set.
+                // Hardware estimates always flush, even in gradual mode.
+                let saved = c.before.mxcsr;
+                c.before.mxcsr.0 |= 0x8040;
+                let mut direct = c.execute(true);
+                assert_eq!(direct.0.mxcsr, c.before.mxcsr);
+                direct.0.mxcsr = saved;
+                assert_eq!(actual, direct);
+            }
+            let lane =
+                |pair: [u64; 2], i: usize| f32::from_bits((pair[i / 2] >> (32 * (i % 2))) as u32);
+            for i in 0..if scalar { 1 } else { 4 } {
+                let x = lane(input, i);
+                let value = lane(actual.0.v[0], i);
+                let flush = |v: f32| {
+                    if v.is_subnormal() {
+                        0f32.copysign(v)
+                    } else {
+                        v
+                    }
+                };
+                let x = flush(x);
+                let expected = flush(if op == 0x52 {
+                    x.sqrt().recip()
+                } else {
+                    x.recip()
+                });
+                if expected.is_nan() {
+                    assert!(value.is_nan());
+                } else if expected.is_normal() {
+                    assert!((value / expected - 1.).abs() <= 1.5 / 4096.);
+                } else {
+                    assert_eq!(value.to_bits(), expected.to_bits());
+                }
             }
         }
     }

@@ -2,6 +2,7 @@
 //! operation runs in generated code before committing status or a pop.
 //! Rounded stores are prepared whenever ST(0) or the control word changes.
 
+mod fx;
 mod mmx;
 mod number;
 use super::{Operand, Reader};
@@ -71,6 +72,7 @@ enum Input {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Initialize,
+    Restore,
     Empty,
     Mmx(Option<u8>),
     Clear,
@@ -206,11 +208,12 @@ impl X87 {
         };
         if !matches!(
             self.0,
-            Action::Control | Action::Clear | Action::Mmx(_) | Action::Empty
+            Action::Restore | Action::Control | Action::Clear | Action::Mmx(_) | Action::Empty
         ) {
             f.status &= !ROUNDED_UP;
         }
         match self.0 {
+            Action::Restore => {}
             Action::Initialize => *f = FloatingStack::default(),
             Action::Empty => f.empty = 0xff,
             Action::Mmx(dst) => {

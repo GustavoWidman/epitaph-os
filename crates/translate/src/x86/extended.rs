@@ -118,6 +118,7 @@ impl Reader<'_> {
                 let (group, rm) = self.modrm(64)?;
                 match (group & 7, rm) {
                     (5..=7, Operand::Register(0 | 8)) => b.fence(),
+                    (0 | 1, Operand::Memory(..)) => self.fx_state(rm, group & 1 != 0)?,
                     (2, Operand::Memory(..)) => {
                         b.step(crate::ir::Op::WriteMxcsr, self.get(rm, 32), Imm(0));
                     }
@@ -153,6 +154,9 @@ impl Reader<'_> {
             0x12 | 0x16 | 0x7c | 0x7d | 0xd0 | 0xf0 => self.sse3(op)?,
             0x10 | 0x11 if self.repeat != 0 => self.scalar(op)?,
             0x51 | 0x58 | 0x59 | 0x5c | 0x5e if self.repeat == 0 => self.vector(op)?,
+            0x52 | 0x53 if !self.word && matches!(self.repeat, 0 | 0xf3) => {
+                self.reciprocal(op == 0x52)?
+            }
             0x5a | 0x5b | 0xe6 => self.convert(op)?,
             0x2a | 0x2c | 0x2d if self.repeat == 0 => self.convert(op)?,
             0x2a | 0x2c..=0x2f | 0x51 | 0x58 | 0x59 | 0x5c | 0x5e => self.scalar(op)?,

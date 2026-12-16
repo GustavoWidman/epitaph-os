@@ -157,6 +157,24 @@ impl Arm {
                 self.sse_comparison(bits, signaling, 0, 1);
                 self.write_nzcv(2);
             }
+            Sse::Reciprocal { root } => {
+                // Estimates always flush and never report exceptions.
+                // Rounded division also meets the estimate error bound.
+                const FZ: u64 = 1 << 24;
+                const FMOV_S1_ONE: u32 = 0x1e2e1001;
+                self.word(MRS_FPCR | 3);
+                self.word(MRS_FPSR | 4);
+                self.constant(5, FZ);
+                self.word(MSR_FPCR | 5);
+                if root {
+                    self.scalar_fp(Float::Sqrt, bits, 0, 0);
+                }
+                self.word(FMOV_S1_ONE);
+                self.scalar_fp(Float::Div, bits, 1, 0);
+                self.float_to_integer_reg(bits, 1, 0);
+                self.word(MSR_FPCR | 3);
+                self.word(MSR_FPSR | 4);
+            }
             Sse::Precision => {
                 const FCVT_D_S: u32 = 0x1e22c000;
                 const FCVT_S_D: u32 = 0x1e624000;
