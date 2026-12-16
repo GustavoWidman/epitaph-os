@@ -73,10 +73,11 @@ impl Machine<'_> {
 /// random pool at boot; without it, getrandom blocks for seconds after boot.
 /// Epitaph reads its clock with RDTSCP. SMEP and SMAP keep each kernel from
 /// running or touching user pages outside its user-access routines. The rest
-/// makes it x86-64-v2, which programs are built for: numpy's wheels are.
+/// makes it x86-64-v3, which programs are built for.
 const X86_64_CPU: &str = concat!(
     "qemu64,+rdrand,+rdtscp,+smep,+smap",
-    ",+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16,+lahf-lm"
+    ",+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16,+lahf-lm",
+    ",+avx,+avx2,+bmi1,+bmi2,+f16c,+fma,+abm,+movbe,+xsave,+xsaveopt"
 );
 /// The emulated aarch64 CPU of both kernels' machines: an Armv8.2 core, which has
 /// Privileged Access Never.
