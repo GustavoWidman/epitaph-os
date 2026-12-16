@@ -1,21 +1,27 @@
-//! `NETLINK_GENERIC`: programs ask its controller for the number of a family
-//! of messages by name. The controller is the only family there is, and who
-//! asks for another hears that, as on a Linux without its module.
+//! Generic netlink. The controller resolves family names and numbers and
+//! lists the requests each family understands.
 
-use abi::Errno;
+use abi::{Errno, Pod, Taskstats};
+use cred::Capability;
 use net::netlink::{flags as nlm, AttributeWriter, Attributes, Body, Header, Message, Writer};
 
 use super::request::{refuse, Answer, Asker, Dump, Result};
+use crate::{mm::PAGE_SIZE, process, time};
 
 /// The controller's own family, `GENL_ID_CTRL`, and the group in which it
 /// would tell of new ones.
 const CONTROLLER: u16 = 0x10;
+const TASKSTATS: u16 = 0x11;
 const NAME: &[u8] = b"nlctrl";
-const VERSION: u32 = 2;
+const TASK_NAME: &[u8] = b"TASKSTATS";
+const VERSION: u8 = 2;
+const TASK_VERSION: u8 = 1;
 pub(super) const NOTIFY: u32 = 0x10;
 
 const NEW_FAMILY: u8 = 1;
 const GET_FAMILY: u8 = 3;
+const GET_TASK: u8 = 1;
+const NEW_TASK: u8 = 2;
 
 /// `CTRL_ATTR_*`
 const FAMILY_ID: u16 = 1;
@@ -27,11 +33,15 @@ const OPERATIONS: u16 = 6;
 const GROUPS: u16 = 7;
 /// The last one there is, `CTRL_ATTR_OP`.
 const LAST_ATTRIBUTE: u32 = 10;
+/// `TASKSTATS_CMD_ATTR_DEREGISTER_CPUMASK`.
+const LAST_TASK_ATTRIBUTE: u32 = 4;
 
 const OPERATION_ID: u16 = 1;
 const OPERATION_FLAGS: u16 = 2;
-/// What can be done: ask for one and list all.
-const CAN_DO_AND_DUMP: u32 = 0x2 | 0x4;
+/// `GENL_*`: who may ask, and whether for one or for a list of all.
+const ADMIN_ONLY: u32 = 0x1;
+const CAN_DO: u32 = 0x2;
+const CAN_DUMP: u32 = 0x4;
 
 const GROUP_NAME: u16 = 1;
 const GROUP_ID: u16 = 2;
@@ -57,35 +67,53 @@ impl Body for GenericBody {
     }
 }
 
-/// Writes what the controller is.
-fn family(writer: &mut Writer, header: Header) -> bool {
+/// Describes the family `id` with its one request.
+fn family(writer: &mut Writer, header: Header, id: &u16) -> bool {
+    let (name, version, max, command, flags) = if *id == TASKSTATS {
+        let flags = ADMIN_ONLY | CAN_DO;
+        (
+            TASK_NAME,
+            TASK_VERSION,
+            LAST_TASK_ATTRIBUTE,
+            GET_TASK,
+            flags,
+        )
+    } else {
+        let flags = CAN_DO | CAN_DUMP;
+        (NAME, VERSION, LAST_ATTRIBUTE, GET_FAMILY, flags)
+    };
     let body = GenericBody {
         command: NEW_FAMILY,
-        version: VERSION as u8,
+        version: VERSION,
     };
     writer.message(header, &body, |out: &mut AttributeWriter| {
-        out.string(FAMILY_NAME, NAME);
-        out.u16(FAMILY_ID, CONTROLLER);
-        out.u32(FAMILY_VERSION, VERSION);
+        out.string(FAMILY_NAME, name);
+        out.u16(FAMILY_ID, *id);
+        out.u32(FAMILY_VERSION, version.into());
         out.u32(HEADER_SIZE, 0);
-        out.u32(MOST_ATTRIBUTES, LAST_ATTRIBUTE);
+        out.u32(MOST_ATTRIBUTES, max);
         out.nested(OPERATIONS, |out| {
             out.nested(1, |out| {
-                out.u32(OPERATION_ID, GET_FAMILY.into());
-                out.u32(OPERATION_FLAGS, CAN_DO_AND_DUMP);
+                out.u32(OPERATION_ID, command.into());
+                out.u32(OPERATION_FLAGS, flags);
             });
         });
-        out.nested(GROUPS, |out| {
-            out.nested(1, |out| {
-                out.string(GROUP_NAME, b"notify");
-                out.u32(GROUP_ID, NOTIFY);
+        if *id == CONTROLLER {
+            out.nested(GROUPS, |out| {
+                out.nested(1, |out| {
+                    out.string(GROUP_NAME, b"notify");
+                    out.u32(GROUP_ID, NOTIFY);
+                });
             });
-        });
+        }
     })
 }
 
 pub(super) fn request(asker: &Asker, request: &Message) -> Result<Answer> {
     let header = request.header;
+    if header.kind == TASKSTATS {
+        return taskstats(asker, request);
+    }
     if header.kind != CONTROLLER {
         return Err(Errno::ENOENT.into());
     }
@@ -101,19 +129,106 @@ pub(super) fn request(asker: &Asker, request: &Message) -> Result<Answer> {
         port: asker.port,
     };
     if dump {
-        let write = |writer: &mut Writer, header: Header, _: &()| family(writer, header);
-        return Ok(Answer::Dump(Dump::new(reply, alloc::vec![()], write)));
+        return Ok(Answer::Dump(Dump::new(
+            reply,
+            alloc::vec![CONTROLLER, TASKSTATS],
+            family,
+        )));
     }
     let attributes = Attributes::new(rest);
-    let known = match (attributes.u16(FAMILY_ID)?, attributes.string(FAMILY_NAME)) {
+    let id = match (attributes.u16(FAMILY_ID)?, attributes.string(FAMILY_NAME)) {
         (None, None) => return refuse(Errno::EINVAL, "Missing family id or name"),
-        (_, Some(name)) => name == NAME,
-        (Some(id), None) => id == CONTROLLER,
+        (_, Some(NAME)) => CONTROLLER,
+        (_, Some(TASK_NAME)) => TASKSTATS,
+        (Some(id @ (CONTROLLER | TASKSTATS)), None) => id,
+        _ => return Err(Errno::ENOENT.into()),
     };
-    if !known {
-        return Err(Errno::ENOENT.into());
-    }
     let mut writer = Writer::new(usize::MAX);
-    family(&mut writer, reply);
+    family(&mut writer, reply, &id);
     Ok(Answer::Reply(writer.into_bytes()))
+}
+
+/// `TASKSTATS_CMD_GET` for one thread. There is no answer for a whole
+/// process, and nobody is told of threads that end.
+fn taskstats(asker: &Asker, request: &Message) -> Result<Answer> {
+    const PID: u16 = 1;
+    const STATS: u16 = 3;
+    const AGGR_PID: u16 = 4;
+
+    let (body, rest) = request.parse::<GenericBody>()?;
+    if body.command != GET_TASK {
+        return Err(Errno::EOPNOTSUPP.into());
+    }
+    let may_ask = process::capable(Capability::NetAdmin);
+    let opener = asker.rights.opener.as_ref();
+    if !may_ask || opener.is_some_and(|opener| !opener.capable(Capability::NetAdmin)) {
+        return Err(Errno::EPERM.into());
+    }
+    let pid = Attributes::new(rest).u32(PID)?.ok_or(Errno::EOPNOTSUPP)?;
+    let stats = stats_of(pid).ok_or(Errno::ESRCH)?;
+    let reply = Header {
+        kind: TASKSTATS,
+        flags: 0,
+        seq: request.header.seq,
+        port: asker.port,
+    };
+    let mut writer = Writer::new(usize::MAX);
+    writer.message(
+        reply,
+        &GenericBody {
+            command: NEW_TASK,
+            version: TASK_VERSION,
+        },
+        |out| {
+            out.nested(AGGR_PID, |out| {
+                out.u32(PID, pid);
+                out.bytes(STATS, stats.as_bytes());
+            });
+        },
+    );
+    Ok(Answer::Reply(writer.into_bytes()))
+}
+
+/// What the thread that the caller knows as `pid` used. Nobody measures how
+/// long threads wait or adds up their memory over time, so those stay zero.
+fn stats_of(pid: u32) -> Option<Taskstats> {
+    let task = process::named(pid as i32).and_then(process::find_thread)?;
+    let thread = task.user()?;
+    let usage = thread.usage(&task);
+    let io = usage.events.io;
+    let cred = thread.own_cred();
+    let names = process::user_ns();
+    let parent = thread.process().parent();
+    let elapsed = time::now().saturating_duration_since(thread.started);
+    let started = time::realtime().saturating_sub(elapsed);
+    let comm = thread.comm();
+
+    let mut stats = Taskstats {
+        version: Taskstats::VERSION,
+        ac_nice: task.nice() as i8,
+        ac_sched: task.scheduling().policy.number() as u8,
+        ac_uid: names.shown_uid(cred.uid),
+        ac_gid: names.shown_gid(cred.gid),
+        ac_pid: pid,
+        ac_ppid: parent.map_or(0, |parent| process::shown(parent.pid())) as u32,
+        ac_btime: started.as_secs() as u32,
+        ac_etime: elapsed.as_micros() as u64,
+        ac_utime: usage.time.user / 1000,
+        ac_stime: usage.time.system / 1000,
+        ac_minflt: usage.events.faults.minor,
+        ac_majflt: usage.events.faults.major,
+        hiwater_rss: usage.most_resident * (PAGE_SIZE as u64 / 1024),
+        read_char: io.read,
+        write_char: io.written,
+        read_syscalls: io.reads,
+        write_syscalls: io.writes,
+        read_bytes: io.disk_read,
+        write_bytes: io.disk_written,
+        cancelled_write_bytes: io.cancelled,
+        nvcsw: usage.events.switches.voluntary,
+        nivcsw: usage.events.switches.involuntary,
+        ..Taskstats::zeroed()
+    };
+    stats.ac_comm[..comm.len()].copy_from_slice(&comm);
+    Some(stats)
 }

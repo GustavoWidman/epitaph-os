@@ -8,12 +8,12 @@ use abi::{
     x86_64, CloneArgs, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
     KernelSigaction, LandlockNetPortAttr, LandlockPathBeneathAttr, LandlockRulesetAttr,
     Personality, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo, SignalfdSiginfo,
-    SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Timespec, Timeval, Utsname,
-    Winsize,
+    SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Taskstats, Termios, Timespec,
+    Timeval, Utsname, Winsize,
 };
 use common::CheckFile;
 
-const INCLUDES: [&str; 26] = [
+const INCLUDES: [&str; 27] = [
     "linux/types.h",
     "asm/fcntl.h",
     "asm/statfs.h",
@@ -27,6 +27,7 @@ const INCLUDES: [&str; 26] = [
     "asm/termios.h",
     "linux/resource.h",
     "linux/sysinfo.h",
+    "linux/taskstats.h",
     "asm/poll.h",
     "asm/signal.h",
     "asm/siginfo.h",
@@ -203,6 +204,50 @@ fn shared_layouts(file: &mut CheckFile) {
             ru_nsignals,
             ru_nvcsw,
             ru_nivcsw,
+        }
+    );
+    // The headers have the fields of later versions behind these.
+    offsets!(
+        file,
+        "struct taskstats",
+        Taskstats {
+            version,
+            ac_exitcode,
+            ac_flag,
+            ac_nice,
+            cpu_count,
+            cpu_delay_total,
+            blkio_count,
+            blkio_delay_total,
+            swapin_count,
+            swapin_delay_total,
+            cpu_run_real_total,
+            cpu_run_virtual_total,
+            ac_comm,
+            ac_sched,
+            ac_uid,
+            ac_gid,
+            ac_pid,
+            ac_ppid,
+            ac_btime,
+            ac_etime,
+            ac_utime,
+            ac_stime,
+            ac_minflt,
+            ac_majflt,
+            coremem,
+            virtmem,
+            hiwater_rss,
+            hiwater_vm,
+            read_char,
+            write_char,
+            read_syscalls,
+            write_syscalls,
+            read_bytes,
+            write_bytes,
+            cancelled_write_bytes,
+            nvcsw,
+            nivcsw,
         }
     );
     layout!(
