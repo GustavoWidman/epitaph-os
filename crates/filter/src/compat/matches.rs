@@ -1,0 +1,474 @@
+//! The matches of iptables.
+
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+use abi::Errno;
+use net::{netlink::AttributeWriter, wire::protocol};
+
+use super::{known, Fields, Info, Known};
+use crate::{
+    conntrack::{status, tuple},
+    context::{Context, Hook, State},
+    data::{Registers, Verdict},
+    expr::{need, packet_type, route, state::Bucket, Build, Expression, Place},
+    ruleset::Table,
+    wire::{Attrs, Result},
+};
+
+pub static KNOWN: &[Known] = &[
+    known("addrtype", &[(0, 12), (1, 8)]),
+    known("comment", &[(0, 256)]),
+    known("connmark", &[(1, 12)]),
+    known("conntrack", &[(1, 152), (2, 156), (3, 164)]),
+    known("icmp", &[(0, 4)]),
+    known("icmp6", &[(0, 4)]),
+    known("iprange", &[(1, 68)]),
+    known("length", &[(0, 6)]),
+    Known {
+        shown: Some(8),
+        ..known("limit", &[(0, 40)])
+    },
+    known("mac", &[(0, 12)]),
+    known("mark", &[(1, 12)]),
+    known("multiport", &[(1, 48)]),
+    known("owner", &[(1, 20)]),
+    known("physdev", &[(0, 66)]),
+    known("pkttype", &[(0, 8)]),
+    known("rpfilter", &[(0, 1)]),
+    known("state", &[(0, 4)]),
+    Known {
+        shown: Some(16),
+        ..known("statistic", &[(0, 24)])
+    },
+    known("tcp", &[(0, 12)]),
+    known("udp", &[(0, 10)]),
+];
+
+/// `XT_CONNTRACK_*`
+mod conntrack {
+    pub const STATE: u16 = 1;
+    pub const PROTOCOL: u16 = 2;
+    pub const ORIGINAL_SRC: u16 = 4;
+    pub const ORIGINAL_DST: u16 = 8;
+    pub const REPLY_SRC: u16 = 0x10;
+    pub const REPLY_DST: u16 = 0x20;
+    pub const STATUS: u16 = 0x40;
+    pub const EXPIRES: u16 = 0x80;
+    pub const ORIGINAL_SPORT: u16 = 0x100;
+    pub const ORIGINAL_DPORT: u16 = 0x200;
+    pub const REPLY_SPORT: u16 = 0x400;
+    pub const REPLY_DPORT: u16 = 0x800;
+    pub const DIRECTION: u16 = 0x1000;
+}
+
+pub struct Match {
+    info: Info,
+    /// Of `limit`, and what it counts with for `statistic`.
+    bucket: Bucket,
+    count: AtomicU32,
+}
+
+impl Match {
+    pub fn parse(attrs: &Attrs, build: &mut Build) -> Result<Match> {
+        let info = Info::parse(KNOWN, attrs)?;
+        let wanted = match info.name {
+            "tcp" => Some(protocol::TCP),
+            "udp" => Some(protocol::UDP),
+            "icmp" => Some(protocol::ICMP),
+            "icmp6" => Some(protocol::ICMPV6),
+            _ => None,
+        };
+        if wanted.is_some_and(|wanted| build.compat != Some((wanted.into(), false))) {
+            return Err(Errno::EINVAL.into());
+        }
+        let fields = info.fields();
+        let fits = match info.name {
+            "limit" => {
+                // Neither may be so large that its product is none.
+                let (average, burst) = (fields.u32(0), fields.u32(4));
+                burst != 0 && average.checked_mul(burst).is_some()
+            }
+            "multiport" => {
+                let has_ports = matches!(build.compat, Some((6 | 17 | 33 | 132 | 136, false)));
+                has_ports && fields.u8(1) <= 15 && fields.u8(0) <= 2
+            }
+            "statistic" => fields.u16(0) <= 1 && fields.u16(2) & !1 == 0,
+            "rpfilter" => fields.u8(0) & !0xf == 0,
+            _ => true,
+        };
+        if !fits {
+            return Err(Errno::EINVAL.into());
+        }
+        let count = AtomicU32::new(fields.u32(12));
+        Ok(Match {
+            info,
+            bucket: Bucket::default(),
+            count,
+        })
+    }
+
+    fn holds(&self, context: &Context) -> bool {
+        let fields = &self.info.fields();
+        match self.info.name {
+            "addrtype" => self.address_type(fields, context),
+            "comment" => true,
+            "conntrack" => self.connection(fields, context),
+            "connmark" => {
+                let conn = context.meta.track.conn.as_ref();
+                conn.is_some_and(|conn| masked(fields, conn.mark.load(Relaxed)))
+            }
+            "mark" => masked(fields, context.meta.mark),
+            "icmp" | "icmp6" => icmp(fields, context),
+            "iprange" => range(fields, context),
+            "length" => {
+                let length = context.datagram.packet.len();
+                let within = (fields.u16(0).into()..=fields.u16(2).into()).contains(&length);
+                within != (fields.u8(4) != 0)
+            }
+            "limit" => {
+                const SCALE: u64 = 10_000;
+                let cost = u64::from(fields.u32(0)) * (1_000_000_000 / SCALE);
+                let size = cost * u64::from(fields.u32(4));
+                self.bucket.take(context.host.now().nanos(), cost, size)
+            }
+            "mac" => {
+                let src = context.ethernet.and_then(|header| header.get(6..12));
+                src.is_some_and(|src| (*src == fields.array::<6>(0)) != (fields.u32(8) != 0))
+            }
+            "multiport" => multiport(fields, context),
+            "owner" => owner(fields, context),
+            "physdev" => {
+                // No packet that a bridge passed on comes to these chains.
+                const ONLY_BRIDGED: u8 = 0x1f;
+                fields.u8(65) & ONLY_BRIDGED & !fields.u8(64) == 0
+            }
+            "pkttype" => {
+                let same = u32::from(packet_type(context)) == fields.u32(0);
+                same != (fields.u32(4) != 0)
+            }
+            "rpfilter" => reverse_path(fields.u8(0), context),
+            "state" => {
+                let bit = match context.meta.track.state {
+                    State::Untracked => 1 << 6,
+                    State::Invalid | State::Unknown => 1,
+                    state => state_bit(state),
+                };
+                fields.u32(0) & bit != 0
+            }
+            "statistic" => self.statistic(fields, context),
+            "tcp" => tcp(fields, context),
+            "udp" => {
+                let Some((protocol::UDP, upper)) = context.upper() else {
+                    return false;
+                };
+                let inverted = fields.u8(8);
+                let port = |at: usize, upper_at: usize, bit: u8| {
+                    let port = be16(upper, upper_at);
+                    let within = (fields.u16(at)..=fields.u16(at + 2)).contains(&port);
+                    upper.len() >= 8 && within != (inverted & bit != 0)
+                };
+                port(0, 0, 1) && port(4, 2, 2)
+            }
+            _ => false,
+        }
+    }
+
+    fn statistic(&self, fields: &Fields, context: &Context) -> bool {
+        const RANDOM: u16 = 0;
+        let inverted = fields.u16(2) & 1 != 0;
+        let hit = if fields.u16(0) == RANDOM {
+            context.host.random() & 0x7fff_ffff < fields.u32(4)
+        } else {
+            let every = fields.u32(4);
+            let next = |count: u32| if count == every { 0 } else { count + 1 };
+            let old = self
+                .count
+                .fetch_update(Relaxed, Relaxed, |count| Some(next(count)));
+            next(old.unwrap_or(0)) == 0
+        };
+        hit != inverted
+    }
+
+    fn address_type(&self, fields: &Fields, context: &Context) -> bool {
+        let (source, destination) = (fields.u16(0), fields.u16(2));
+        let (not_source, not_destination, by_iif, by_oif) = match self.info.revision {
+            0 => (fields.u32(4) != 0, fields.u32(8) != 0, false, false),
+            _ => {
+                let flags = fields.u32(4);
+                (
+                    flags & 1 != 0,
+                    flags & 2 != 0,
+                    flags & 4 != 0,
+                    flags & 8 != 0,
+                )
+            }
+        };
+        let device = match () {
+            () if by_iif => context.iif,
+            () if by_oif => context.oif,
+            () => None,
+        };
+        let device = device.map(|device| device.index());
+        let is = |address, wanted: u16, inverted: bool| {
+            if wanted == 0 {
+                return true;
+            }
+            let kind = context.host.address_kind(address, device);
+            (u32::from(wanted) & 1 << (kind & 0xf) != 0) != inverted
+        };
+        is(context.datagram.src, source, not_source)
+            && is(context.datagram.dst, destination, not_destination)
+    }
+
+    fn connection(&self, fields: &Fields, context: &Context) -> bool {
+        use conntrack::*;
+        let (wanted, inverted) = (fields.u16(146), fields.u16(148));
+        let has = |flag: u16| wanted & flag != 0;
+        let not = |flag: u16| inverted & flag != 0;
+        let (states, bits) = match self.info.revision {
+            1 => (fields.u8(150).into(), fields.u8(151).into()),
+            _ => (fields.u16(150), fields.u16(152)),
+        };
+        let track = &context.meta.track;
+        let conn = track.conn.as_ref();
+        if has(STATE) {
+            /// `XT_CONNTRACK_STATE_*`
+            const SOURCE_NAT: u32 = 1 << 6;
+            const DESTINATION_NAT: u32 = 1 << 7;
+            const UNTRACKED: u32 = 1 << 8;
+            let mut bit = match track.state {
+                State::Untracked => UNTRACKED,
+                State::Invalid | State::Unknown => 1,
+                state => state_bit(state),
+            };
+            if conn.is_some_and(|conn| conn.has(status::SOURCE_NAT)) {
+                bit |= SOURCE_NAT;
+            }
+            if conn.is_some_and(|conn| conn.has(status::DESTINATION_NAT)) {
+                bit |= DESTINATION_NAT;
+            }
+            if (u32::from(states) & bit != 0) == not(STATE) {
+                return false;
+            }
+        }
+        let Some(conn) = conn else {
+            return wanted & !STATE == 0;
+        };
+        if has(DIRECTION) && track.reply != not(DIRECTION) {
+            return false;
+        }
+        let v6 = conn.original.v6;
+        let addresses = [
+            (ORIGINAL_SRC, 0, conn.original.src),
+            (ORIGINAL_DST, 32, conn.original.dst),
+            (REPLY_SRC, 64, conn.reply.src),
+            (REPLY_DST, 96, conn.reply.dst),
+        ];
+        for (flag, at, address) in addresses {
+            let (wanted, mask) = (fields.address(at, v6), fields.address(at + 16, v6));
+            if has(flag) && (address & mask == wanted & mask) == not(flag) {
+                return false;
+            }
+        }
+        if has(PROTOCOL) && (fields.u16(136) == conn.original.protocol.into()) == not(PROTOCOL) {
+            return false;
+        }
+        let ports = [
+            (ORIGINAL_SPORT, 138, 154, conn.original.sport),
+            (ORIGINAL_DPORT, 140, 156, conn.original.dport),
+            (REPLY_SPORT, 142, 158, conn.reply.sport),
+            (REPLY_DPORT, 144, 160, conn.reply.dport),
+        ];
+        for (flag, least, most, port) in ports {
+            // Ranges came with the last revision, in the machine's order.
+            let within = match self.info.revision {
+                3 => (fields.u16(least)..=fields.u16(most)).contains(&port),
+                _ => fields.be16(least) == port,
+            };
+            if has(flag) && within == not(flag) {
+                return false;
+            }
+        }
+        if has(STATUS) {
+            let bits = u32::from(bits);
+            let found = conn.status();
+            let is = match bits {
+                0 => found & status::CONFIRMED == 0,
+                bits => found & bits != 0,
+            };
+            if is == not(STATUS) {
+                return false;
+            }
+        }
+        if has(EXPIRES) {
+            let left = conn.left(context.host.now()).as_secs();
+            let within = (fields.u32(128).into()..=fields.u32(132).into()).contains(&left);
+            if within == not(EXPIRES) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// `XT_STATE_BIT`
+fn state_bit(state: State) -> u32 {
+    match state {
+        State::Established => 2,
+        State::Related => 4,
+        State::New => 8,
+        _ => 1,
+    }
+}
+
+fn be16(bytes: &[u8], at: usize) -> u16 {
+    bytes
+        .get(at..at + 2)
+        .map_or(0, |bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+/// A mark, a mask and whether neither must fit.
+fn masked(fields: &Fields, mark: u32) -> bool {
+    (mark & fields.u32(4) == fields.u32(0)) != (fields.u8(8) != 0)
+}
+
+fn icmp(fields: &Fields, context: &Context) -> bool {
+    const ANY: u8 = 0xff;
+    let Some((_, upper)) = context.upper() else {
+        return false;
+    };
+    let &[kind, code, ..] = upper else {
+        return false;
+    };
+    let wanted = fields.u8(0);
+    let codes = fields.u8(1)..=fields.u8(2);
+    let any = wanted == ANY && context.is_v4();
+    let same = any || wanted == kind && codes.contains(&code);
+    same != (fields.u8(3) & 1 != 0)
+}
+
+fn range(fields: &Fields, context: &Context) -> bool {
+    let flags = fields.u8(64);
+    let v6 = context.is_v6();
+    let is = |flag: u8, inverted: u8, at: usize, address| {
+        let range = fields.address(at, v6)..=fields.address(at + 16, v6);
+        let within = range.contains(&tuple::address(address));
+        flags & flag == 0 || within != (flags & inverted != 0)
+    };
+    is(1, 0x10, 0, context.datagram.src) && is(2, 0x20, 32, context.datagram.dst)
+}
+
+fn multiport(fields: &Fields, context: &Context) -> bool {
+    const SOURCE: u8 = 0;
+    const DESTINATION: u8 = 1;
+    let Some((_, upper)) = context.upper().filter(|(_, upper)| upper.len() >= 4) else {
+        return false;
+    };
+    let (source, destination) = (be16(upper, 0), be16(upper, 2));
+    let count = usize::from(fields.u8(1)).min(15);
+    let mut index = 0;
+    let mut found = false;
+    while index < count {
+        let first = fields.u16(2 + index * 2);
+        let mut last = first;
+        // The first of a range says that the next one is its end.
+        if fields.u8(32 + index) != 0 {
+            index += 1;
+            last = fields.u16(2 + index * 2);
+        }
+        index += 1;
+        let range = first..=last;
+        found |= match fields.u8(0) {
+            SOURCE => range.contains(&source),
+            DESTINATION => range.contains(&destination),
+            _ => range.contains(&source) || range.contains(&destination),
+        };
+    }
+    found != (fields.u8(47) != 0)
+}
+
+fn owner(fields: &Fields, context: &Context) -> bool {
+    const USER: u8 = 1;
+    const GROUP: u8 = 2;
+    const SOCKET: u8 = 4;
+    let (wanted, inverted) = (fields.u8(16), fields.u8(17));
+    let Some((user, group)) = context.owner else {
+        return (wanted ^ inverted) & wanted == 0;
+    };
+    if wanted & SOCKET != 0 && inverted & SOCKET != 0 {
+        return false;
+    }
+    let is = |flag: u8, at: usize, id: u32| {
+        let within = (fields.u32(at)..=fields.u32(at + 4)).contains(&id);
+        wanted & flag == 0 || within != (inverted & flag != 0)
+    };
+    is(USER, 0, user) && is(GROUP, 8, group)
+}
+
+fn reverse_path(flags: u8, context: &Context) -> bool {
+    const LOOSE: u8 = 1;
+    const WITH_MARK: u8 = 2;
+    const INVERTED: u8 = 8;
+    let inverted = flags & INVERTED != 0;
+    let back = route::comes_back(context, flags & WITH_MARK != 0, flags & LOOSE != 0);
+    back != inverted
+}
+
+fn tcp(fields: &Fields, context: &Context) -> bool {
+    const SOURCE: u8 = 1;
+    const DESTINATION: u8 = 2;
+    const FLAGS: u8 = 4;
+    const OPTION: u8 = 8;
+    let Some((protocol::TCP, upper)) = context.upper() else {
+        return false;
+    };
+    if upper.len() < net::wire::tcp::HEADER {
+        return false;
+    }
+    let inverted = fields.u8(11);
+    let is = |holds: bool, bit: u8| holds != (inverted & bit != 0);
+    let within = |at: usize, port: u16| (fields.u16(at)..=fields.u16(at + 2)).contains(&port);
+    let flags = upper[13] & fields.u8(9) == fields.u8(10);
+    let option = fields.u8(8);
+    is(within(0, be16(upper, 0)), SOURCE)
+        && is(within(4, be16(upper, 2)), DESTINATION)
+        && is(flags, FLAGS)
+        && (option == 0 || is(has_option(upper, option), OPTION))
+}
+
+fn has_option(upper: &[u8], wanted: u8) -> bool {
+    let header = usize::from(upper[12] >> 4) * 4;
+    let options = upper.get(net::wire::tcp::HEADER..header);
+    options.is_some_and(|options| crate::expr::option(options, wanted).is_some())
+}
+
+impl Expression for Match {
+    fn name(&self) -> &'static str {
+        "match"
+    }
+
+    fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
+        self.info.write(out);
+    }
+
+    fn run(&self, _: &mut Registers, context: &mut Context, _: &Table) -> Verdict {
+        match self.holds(context) {
+            true => Verdict::Continue,
+            false => Verdict::Break,
+        }
+    }
+
+    fn check(&self, place: &Place) -> Result<()> {
+        match self.info.name {
+            "rpfilter" => place.only(Hook::Prerouting.bit()),
+            _ => Ok(()),
+        }
+    }
+
+    fn needs(&self) -> u32 {
+        match self.info.name {
+            "conntrack" | "connmark" | "state" => need::TRACK,
+            _ => 0,
+        }
+    }
+}

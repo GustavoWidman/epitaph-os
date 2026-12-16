@@ -21,9 +21,15 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod compat;
 pub mod conntrack;
 pub mod context;
 pub mod data;
+pub mod expr;
+pub mod hooks;
 pub mod lock;
+pub mod log;
 pub mod map;
+pub mod ruleset;
+pub mod set;
 pub mod wire;
