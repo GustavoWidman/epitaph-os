@@ -27,6 +27,7 @@ pub(crate) fn bind_addr(address: &SocketAddr) -> io::Result<net::UnixListener> {
     ))]
     let backlog = 128;
     #[cfg(any(
+        target_os = "epitaph",
         target_os = "linux",
         target_os = "freebsd",
         target_os = "openbsd",
@@ -34,6 +35,7 @@ pub(crate) fn bind_addr(address: &SocketAddr) -> io::Result<net::UnixListener> {
     ))]
     let backlog = -1;
     #[cfg(not(any(
+        target_os = "epitaph",
         target_os = "linux",
         target_os = "freebsd",
         target_os = "openbsd",

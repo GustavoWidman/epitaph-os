@@ -126,7 +126,7 @@ impl AsRawFd for Selector {
     }
 }
 
-fn interests_to_epoll(interests: Interest) -> u32 {
+pub(super) fn interests_to_epoll(interests: Interest) -> u32 {
     let mut kind = EPOLLET;
 
     if interests.is_readable() {
@@ -238,9 +238,12 @@ pub mod event {
 }
 
 // No special requirement from the implementation around waking.
+#[cfg(not(target_os = "epitaph"))]
 pub(crate) use crate::sys::unix::waker::Waker;
 
 cfg_io_source! {
+    #[cfg(not(target_os = "epitaph"))]
     mod stateless_io_source;
+    #[cfg(not(target_os = "epitaph"))]
     pub(crate) use stateless_io_source::IoSourceState;
 }

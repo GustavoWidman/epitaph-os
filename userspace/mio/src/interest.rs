@@ -48,7 +48,7 @@ impl Interest {
     pub const LIO: Interest = Interest(unsafe { NonZeroU8::new_unchecked(LIO) });
 
     /// Returns a `Interest` set representing priority completion interests.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "epitaph", target_os = "linux", target_os = "android"))]
     pub const PRIORITY: Interest = Interest(unsafe { NonZeroU8::new_unchecked(PRIORITY) });
 
     /// Add together two `Interest`.
@@ -186,7 +186,7 @@ impl fmt::Debug for Interest {
                 one = true
             }
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "epitaph", target_os = "linux", target_os = "android"))]
         {
             if self.is_priority() {
                 if one {

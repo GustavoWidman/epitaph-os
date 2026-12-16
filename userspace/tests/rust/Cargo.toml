@@ -16,3 +16,6 @@ epitaph = { path = "../../epitaph" }
 [profile.dev]
 debug = false
 incremental = false
+
+[patch.crates-io]
+mio = { path = "../../mio" }

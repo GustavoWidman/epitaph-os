@@ -59,6 +59,7 @@ cfg_os_poll! {
         target_os = "wasi",
         target_os = "horizon"
     ), path = "selector/poll.rs")]
+    #[cfg_attr(all(target_os = "epitaph", not(mio_unsupported_force_poll_poll)), path = "selector/epitaph.rs")]
     mod selector;
     pub(crate) use self::selector::*;
 
@@ -67,6 +68,7 @@ cfg_os_poll! {
         any(
             target_os = "android",
             target_os = "espidf",
+            target_os = "epitaph",
             target_os = "nuttx",
             target_os = "fuchsia",
             target_os = "hermit",

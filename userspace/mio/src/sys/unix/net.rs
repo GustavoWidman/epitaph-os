@@ -20,6 +20,7 @@ pub(crate) fn new_socket(domain: libc::c_int, socket_type: libc::c_int) -> io::R
         target_os = "freebsd",
         target_os = "hurd",
         target_os = "illumos",
+        target_os = "epitaph",
         target_os = "linux",
         target_os = "netbsd",
         target_os = "openbsd",
