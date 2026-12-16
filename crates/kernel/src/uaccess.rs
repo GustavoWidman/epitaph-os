@@ -295,6 +295,13 @@ pub fn copy_from_user_in(space: &mut AddressSpace, src: u64, dst: &mut [u8]) -> 
     })
 }
 
+/// Copies `values` to user memory at `dst`.
+pub fn write_all<T: Pod>(dst: u64, values: &[T]) -> Result<(), Errno> {
+    // SAFETY: a `Pod` value has no padding.
+    let bytes = unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values)) };
+    copy_to_user(dst, bytes)
+}
+
 pub fn write<T: Pod>(dst: u64, value: &T) -> Result<(), Errno> {
     copy_to_user(dst, value.as_bytes())
 }

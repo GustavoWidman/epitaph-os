@@ -34,6 +34,7 @@ pub mod log;
 pub mod mm;
 mod mmio;
 pub mod namespace;
+mod native;
 pub mod netdev;
 pub mod pci;
 pub mod percpu;

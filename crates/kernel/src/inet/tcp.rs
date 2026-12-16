@@ -18,7 +18,7 @@ use alloc::{
 use core::{
     net::{IpAddr, SocketAddr},
     ops::Range,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -29,7 +29,7 @@ use net::{
     wire::{tcp::Flags, Malformed},
     Bytes,
 };
-use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
+use vfs::{FileOps, Gather, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
     diag::Shown,
@@ -52,6 +52,10 @@ use crate::{
     uaccess,
 };
 
+mod turns;
+
+pub use turns::{Take, PIECES};
+
 /// Linux's `somaxconn`, the longest accept queue.
 pub const MAX_BACKLOG: usize = 4096;
 /// The most connections a listener keeps half open, Linux's
@@ -60,8 +64,9 @@ const MAX_HALF_OPEN: usize = 4096;
 /// Writes up to this size are copied into the send queue, where small
 /// writes share buffers; larger ones keep the buffer they arrived in.
 const COPY_LIMIT: usize = 4096;
-/// The most slices one receive takes under the lock at a time.
-const PIECES: usize = 16;
+/// How much a send puts where the other end reads it before it says so. One
+/// that reads already finds it without that.
+const TELL_EVERY: usize = 256 << 10;
 
 type Key = (SocketAddr, SocketAddr);
 type Bucket = IrqSpinLock<Vec<(Key, Arc<TcpSocket>)>>;
@@ -322,6 +327,10 @@ pub struct TcpSocket {
     /// lock when a new connection looks for addresses.
     time_wait_since: AtomicU64,
     inode: OwnedInode,
+    /// Where the other end wants what is written here.
+    destination: turns::Destination,
+    /// A queue of a native program serves the connection.
+    is_served: AtomicBool,
 }
 
 /// What a send copies from.
@@ -403,6 +412,8 @@ impl TcpSocket {
             offer: IrqSpinLock::new(None),
             time_wait_since: AtomicU64::new(0),
             inode: socket_inode(),
+            destination: turns::Destination::default(),
+            is_served: AtomicBool::new(false),
         })
     }
 
@@ -740,6 +751,51 @@ impl TcpSocket {
         timeout.map(|timeout| crate::time::now() + timeout)
     }
 
+    /// Sends `length` bytes like [`Self::send`], which `gather` copies to where
+    /// they are sent from, or straight to where the other end reads them.
+    pub fn send_with(
+        &self,
+        length: usize,
+        gather: Gather,
+        flags: SendFlags,
+        nonblocking: bool,
+    ) -> Result<usize, Errno> {
+        let (mut sent, mut told) = (0, 0);
+        let mut given = None;
+        let result = loop {
+            let left = length - sent;
+            let Some(mut room) = self.room(left) else {
+                break Err(Errno::ENOMEM);
+            };
+            let count = room.room().min(left);
+            if gather(&mut room, count) < count {
+                break Err(Errno::EFAULT);
+            }
+            match self.send_some(Data::Owned(room.freeze()), flags, nonblocking, &mut given) {
+                Ok(taken) => {
+                    sent += taken;
+                    if sent == length || taken < count {
+                        break Ok(sent);
+                    }
+                }
+                Err(error) => break Err(error),
+            }
+            if sent - told >= TELL_EVERY {
+                told = sent;
+                if let Some(given) = given.take() {
+                    given.tell();
+                }
+            }
+        };
+        if let Some(given) = given {
+            given.tell();
+        }
+        match result {
+            Err(_) if sent > 0 => Ok(sent),
+            result => result,
+        }
+    }
+
     /// Queues `data`, waiting for room unless `nonblocking`, and returns
     /// the bytes queued. A large buffer the call owns is queued as it is.
     pub fn send(
@@ -747,6 +803,23 @@ impl TcpSocket {
         data: Data<'_>,
         flags: SendFlags,
         nonblocking: bool,
+    ) -> Result<usize, Errno> {
+        let mut given = None;
+        let result = self.send_some(data, flags, nonblocking, &mut given);
+        if let Some(given) = given {
+            given.tell();
+        }
+        result
+    }
+
+    /// [`Self::send`] for who has more to send before it tells the other end
+    /// of what it was `given`.
+    fn send_some(
+        &self,
+        data: Data<'_>,
+        flags: SendFlags,
+        nonblocking: bool,
+        given: &mut Option<Given>,
     ) -> Result<usize, Errno> {
         let total = data.len();
         let source = match data {
@@ -758,11 +831,10 @@ impl TcpSocket {
         let mut sent = 0;
         loop {
             let mut out = Queue::new(&self.net);
-            let mut given = None;
             let step = {
                 let mut state = self.state.lock();
                 let left = source.slice(sent..total);
-                let step = match self.give_some(&mut state, &left, flags.more, &mut given) {
+                let step = match self.give_some(&mut state, &left, flags.more, given) {
                     Some(taken) => Ok(taken),
                     None => self.queue_some(&mut state, &left, flags.more, &mut out),
                 };
@@ -774,9 +846,6 @@ impl TcpSocket {
                 step
             };
             out.flush();
-            if let Some(given) = given {
-                given.tell();
-            }
             match step {
                 Ok(taken) => {
                     sent += taken;
@@ -792,6 +861,10 @@ impl TcpSocket {
                 } else {
                     Err(Errno::EAGAIN)
                 };
+            }
+            // Who reads makes the room.
+            if let Some(given) = given.take() {
+                given.tell();
             }
             let ready = || {
                 let state = self.state.lock();
@@ -821,7 +894,10 @@ impl TcpSocket {
 
     /// `write`, which signals a program that nobody reads any more.
     fn write_data(&self, file: &OpenFile, data: Data<'_>) -> Result<usize, Errno> {
-        let result = self.send(data, SendFlags::default(), file.nonblocking());
+        self.signalled(self.send(data, SendFlags::default(), file.nonblocking()))
+    }
+
+    fn signalled(&self, result: Result<usize, Errno>) -> Result<usize, Errno> {
         if result == Err(Errno::EPIPE) {
             crate::unix::raise_sigpipe();
         }
@@ -837,6 +913,17 @@ impl TcpSocket {
         more: bool,
         given: &mut Option<Given>,
     ) -> Option<usize> {
+        let taken = self.give_room(state, source.len(), more)?;
+        if taken == 0 {
+            return Some(0);
+        }
+        let bytes = source.slice(0..taken).into_bytes();
+        self.hand_over(state, bytes, given).ok().map(|()| taken)
+    }
+
+    /// How many of `len` bytes the other end of a pair has room for; `None`
+    /// when they do not go there without segments.
+    fn give_room(&self, state: &mut State, len: usize, more: bool) -> Option<usize> {
         state.pair.as_ref()?;
         self.renew_path(state);
         if more || !self.goes_straight(state) {
@@ -849,23 +936,33 @@ impl TcpSocket {
         if connection.error().is_some() {
             return None;
         }
-        if space < source.len() {
+        if space < len {
             pair.call_below(writable_below(pair, connection));
             let room = connection.config.send_buffer + pair.room();
             space = room.saturating_sub(pair.unread(connection.written_to()));
         }
-        let taken = space.min(source.len());
-        if taken == 0 {
-            return Some(0);
-        }
-        match pair.give(source.slice(0..taken).into_bytes()) {
-            Ok(tell) => *given = tell,
-            Err(_) => return None,
+        Some(space.min(len))
+    }
+
+    /// Gives the other end of a pair `bytes`, for which [`Self::give_room`]
+    /// found room. Gives them back if it takes no more.
+    fn hand_over(
+        &self,
+        state: &mut State,
+        bytes: Bytes,
+        given: &mut Option<Given>,
+    ) -> Result<(), Bytes> {
+        let (Some(pair), Phase::Connected(connection)) = (&state.pair, &mut state.phase) else {
+            return Err(bytes);
+        };
+        let taken = bytes.len();
+        if let Some(tell) = pair.give(bytes)? {
+            *given = Some(tell.after(given.take()));
         }
         connection.handed_over(now(), taken);
         self.net
             .count_straight(connection.remote(), taken, connection.mss());
-        Some(taken)
+        Ok(())
     }
 
     /// Looks again whether the connection stays on this machine once the
@@ -903,7 +1000,6 @@ impl TcpSocket {
         more: bool,
         out: &mut Queue,
     ) -> Result<usize, Errno> {
-        let sender = state.sender();
         let Phase::Connected(connection) = &mut state.phase else {
             return Err(Errno::EPIPE);
         };
@@ -916,28 +1012,36 @@ impl TcpSocket {
             _ => {}
         }
         let take = connection.send_space().min(source.len());
-        if take == 0 && source.len() > 0 {
-            return Ok(0);
+        if take > 0 || source.len() == 0 {
+            self.queue(state, source.slice(0..take), more, out);
         }
+        Ok(take)
+    }
+
+    /// Queues all of `source` on a connection that can send.
+    fn queue(&self, state: &mut State, source: Source<'_>, more: bool, out: &mut Queue) {
+        let sender = state.sender();
+        let Phase::Connected(connection) = &mut state.phase else {
+            return;
+        };
         if let Some(pair) = state.pair.as_ref().filter(|_| connection.is_up_to_date()) {
             pair.goes_by_segments();
             let unread = pair.unread(connection.written_to());
             connection.saw_window(pair.room().saturating_sub(unread));
         }
-        match source.slice(0..take) {
+        match source {
             Source::Shared(bytes) if bytes.len() > COPY_LIMIT => {
                 connection.write_bytes(bytes, more);
             }
             Source::Shared(bytes) => {
-                connection.write(bytes.as_slice(), more);
+                connection.write_copy(bytes.as_slice(), more);
             }
             Source::Copied(slice) => {
-                connection.write(slice, more);
+                connection.write_copy(slice, more);
             }
         }
         connection.output(now(), &mut out.from(sender));
         self.arm(state);
-        Ok(take)
     }
 
     /// Receives up to `length` bytes into `sink`.
@@ -1747,15 +1851,6 @@ impl<'a> Source<'a> {
     }
 }
 
-/// What one receive step got.
-enum Take {
-    Data(usize),
-    /// The end of the stream.
-    End,
-    /// Nothing yet.
-    Empty,
-}
-
 /// `send` flags TCP acts on.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SendFlags {
@@ -1957,6 +2052,10 @@ impl FileOps for TcpSocket {
 
     fn write_owned(&self, file: &OpenFile, buf: Bytes) -> vfs::Result<usize> {
         self.write_data(file, Data::Owned(buf))
+    }
+
+    fn write_with(&self, file: &OpenFile, len: usize, gather: Gather) -> vfs::Result<usize> {
+        self.signalled(self.send_with(len, gather, SendFlags::default(), file.nonblocking()))
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
