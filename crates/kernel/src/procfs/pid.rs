@@ -228,7 +228,10 @@ fn with_task<R>(pid: Pid, f: impl FnOnce(&Arc<Process>, &Arc<Task>) -> Result<R>
     f(&process, &speaker(&process, pid).ok_or(Errno::ENOENT)?)
 }
 
-fn with_thread<R>(pid: Pid, f: impl FnOnce(&Arc<Process>, &Thread) -> Result<R>) -> Result<R> {
+pub(super) fn with_thread<R>(
+    pid: Pid,
+    f: impl FnOnce(&Arc<Process>, &Thread) -> Result<R>,
+) -> Result<R> {
     with_task(pid, |process, task| {
         f(process, task.user().ok_or(Errno::ENOENT)?)
     })
@@ -299,7 +302,7 @@ pub(super) fn open_memory(pid: Pid) -> Result<Memory> {
     with_thread(pid, |process, thread| {
         access::within_program(process, || {
             check_open(pid, File::Mem, Access::READ)?;
-            Ok(Memory::of(thread))
+            Ok(Memory::of(pid, thread))
         })
     })
 }

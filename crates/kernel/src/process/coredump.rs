@@ -603,7 +603,7 @@ fn describe(process: &Process, thread: &Thread, mm: &Mm) -> ElfPrpsinfo {
     let arguments = mm.with(|space| space.image().args.clone());
     let mut command = [0; 80];
     let len = (command.len() - 1).min(arguments.end.saturating_sub(arguments.start) as usize);
-    let len = memory::peek(mm, arguments.start, &mut command[..len]);
+    let len = memory::peek(mm, arguments.start, &mut command[..len], false);
     for byte in command[..len].iter_mut().filter(|byte| **byte == 0) {
         *byte = b' ';
     }
@@ -717,7 +717,7 @@ fn snapshot(mm: &Mm, filter: Filter, root: &vfs::Path) -> Option<Snapshot> {
             Extent::Whole => mapping.end - mapping.start,
             Extent::Header => {
                 let mut magic = [0; 4];
-                memory::peek(mm, mapping.start, &mut magic);
+                memory::peek(mm, mapping.start, &mut magic, false);
                 match magic == *b"\x7fELF" {
                     true => PAGE_SIZE as u64,
                     false => 0,
@@ -805,7 +805,7 @@ fn write_memory(output: &mut Output, mm: &Mm, mapping: &Mapping, buffer: &mut [u
             let page = &mut buffer[place..place + PAGE_SIZE];
             let address = at + place as u64;
             let holds = there != 0
-                && memory::peek(mm, address, page) == PAGE_SIZE
+                && memory::peek(mm, address, page, false) == PAGE_SIZE
                 && page.iter().any(|&byte| byte != 0);
             if holds {
                 run += PAGE_SIZE;

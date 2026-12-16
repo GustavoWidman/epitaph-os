@@ -36,7 +36,7 @@ pub(super) use self::tracer::{
     tell_of_end, unlink, Report, Seal,
 };
 pub use self::tracer::{attach, detach, interrupt, listen, resume, trace_me, tracee, with_held};
-use super::{Pid, Thread};
+use super::{current, Pid, Thread};
 use crate::namespace::PidNs;
 use crate::{
     arch::{Breakpoints, CurrentArch, Debug, Registers, TrapFrame, UserFrame},
@@ -315,6 +315,11 @@ impl Thread {
 pub(crate) fn tracer_ns(thread: &Thread) -> Option<PidNs> {
     let tracer = thread.trace().tracer()?;
     Some(tracer.user()?.process().pid_ns().clone())
+}
+
+/// Whether the calling thread traces `thread`.
+pub(crate) fn is_traced_by_caller(thread: &Thread) -> bool {
+    tracer::is_traced_by(thread, current().task())
 }
 
 /// Whether the calling thread has ever had a tracer.

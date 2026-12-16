@@ -59,23 +59,28 @@ impl AddressSpace {
         Ok(word)
     }
 
-    /// Reads for a debugger what the mapping may show, though it is
+    /// Reads for a debugger, without `check_protection` also what is
     /// `PROT_NONE`.
-    pub fn peek(&mut self, src: VirtAddr, dst: &mut [u8]) -> Result<(), Errno> {
+    pub fn peek(
+        &mut self,
+        src: VirtAddr,
+        dst: &mut [u8],
+        check_protection: bool,
+    ) -> Result<(), Errno> {
         let mut copied = 0;
-        self.for_each_chunk(src, dst.len(), Access::Read, false, |chunk| {
+        self.for_each_chunk(src, dst.len(), Access::Read, check_protection, |chunk| {
             dst[copied..copied + chunk.len()].copy_from_slice(chunk);
             copied += chunk.len();
             true
         })
     }
 
-    /// Writes for a debugger, also to private memory that the program itself
-    /// may not write: what it gets is a copy of its own. The program's CPUs
-    /// run what was written from then on.
-    pub fn poke(&mut self, dst: VirtAddr, src: &[u8]) -> Result<(), Errno> {
+    /// Writes for a debugger, without `check_protection` also to private
+    /// memory that the program itself may not write: what it gets is a copy
+    /// of its own. The program's CPUs run what was written from then on.
+    pub fn poke(&mut self, dst: VirtAddr, src: &[u8], check_protection: bool) -> Result<(), Errno> {
         let mut copied = 0;
-        self.for_each_chunk(dst, src.len(), Access::Write, false, |chunk| {
+        self.for_each_chunk(dst, src.len(), Access::Write, check_protection, |chunk| {
             chunk.copy_from_slice(&src[copied..copied + chunk.len()]);
             CurrentArch::sync_code(chunk);
             copied += chunk.len();
