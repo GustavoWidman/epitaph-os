@@ -283,6 +283,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     "files-aarch64",
                     "files-x86_64",
                     "fault-aarch64",
+                    "alignment-x86_64",
                     "divide-x86_64",
                     "fault-x86_64",
                     "illegal-aarch64",

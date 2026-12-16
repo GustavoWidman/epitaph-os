@@ -24,10 +24,11 @@ for arch in aarch64 x86_64; do
     fi
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 "$@" -c atomic.c -o "$out/atomic-$arch.o"
     faults="fault illegal"
-    if [ "$arch" = x86_64 ]; then faults="$faults divide"; fi
+    if [ "$arch" = x86_64 ]; then faults="$faults divide alignment"; fi
     for fault in $faults; do
         set --
         if [ "$fault" = illegal ]; then set -- -DILLEGAL; fi
+        if [ "$fault" = alignment ]; then set -- -DALIGNMENT; fi
         if [ "$fault" = divide ]; then set -- -DDIVIDE; fi
         "$EPITAPH_CLANG" --target="$target" "$@" -c fault.S -o "$out/$fault-$arch.o"
         "$link" -flavor gnu -static -Ttext=0x400000 "$out/$fault-$arch.o" -o "$out/$fault-$arch"

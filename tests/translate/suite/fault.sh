@@ -19,3 +19,7 @@ status=0
 translator /bin/divide-x86_64 2>/tmp/fault || status=$?
 test "$status" = 136
 grep 'divide error at 0x400001' /tmp/fault
+status=0
+translator /bin/alignment-x86_64 2>/tmp/fault || status=$?
+test "$status" = 139
+grep 'fault at 0x0000000000400001' /tmp/fault

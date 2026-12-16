@@ -28,14 +28,7 @@ impl Reader<'_> {
         } else {
             let pair = |r| [Reg(VECTOR + 2 * r), Reg(VECTOR + 2 * r + 1)];
             let x = pair(dst);
-            let y = match source {
-                Operand::Register(r) => pair(r),
-                _ => {
-                    let a = self.addr(source, true)?;
-                    let addr = b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0));
-                    [b.load(addr, 64), b.load(b.alu(Add, addr, Imm(8)), 64)]
-                }
-            };
+            let y = self.xmm_source(source, true)?;
             for half in 0..2 {
                 b.write(
                     VECTOR + dst * 2 + half,

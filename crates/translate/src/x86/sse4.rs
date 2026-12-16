@@ -47,24 +47,12 @@ impl Reader<'_> {
             _ => return None,
         }
         let string = matches!(op, 0x60..=0x63);
-        let y = match rm {
-            Operand::Register(_) if op == 0x2a => return None,
-            Operand::Register(n) => [Reg(VECTOR + n * 2), Reg(VECTOR + n * 2 + 1)],
-            _ => {
-                let a = self.addr(rm, true)?;
-                // PCMPxSTRx accepts an unaligned second string.
-                let addr = if string {
-                    a
-                } else {
-                    b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0))
-                };
-                if op == 0x2a {
-                    b.transfer(addr, dst, true);
-                    return Some(());
-                }
-                [b.load(addr, 64), b.load(b.alu(Add, addr, Imm(8)), 64)]
-            }
-        };
+        if op == 0x2a {
+            b.transfer(self.vector_address(rm, true)?, dst, true);
+            return Some(());
+        }
+        // PCMPxSTRx accepts an unaligned second string.
+        let y = self.xmm_source(rm, !string)?;
         if matches!(op, 0xdb..=0xdf) {
             use crate::simd::Aes;
             let round = match (map, op) {

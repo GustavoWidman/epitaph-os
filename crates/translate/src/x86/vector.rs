@@ -99,13 +99,7 @@ impl Reader<'_> {
     fn vector_halves(&mut self, op: u8, r: u8, rm: Operand, aligned: bool) -> Option<()> {
         let b = self.b;
         let base = VECTOR + 2 * r;
-        let addr = self.addr(rm, true).map(|a| {
-            if aligned {
-                b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0))
-            } else {
-                a
-            }
-        });
+        let addr = self.vector_address(rm, aligned);
         if let Some(a) = addr {
             if matches!(op, 0x10 | 0x11 | 0x28 | 0x29 | 0x6f | 0x7f) {
                 b.transfer(a, base, matches!(op, 0x10 | 0x28 | 0x6f));
@@ -309,13 +303,7 @@ impl Reader<'_> {
         };
         let (r, rm) = self.modrm(64)?;
         let predicate = if op == 0xc2 { self.byte()? & 7 } else { 0 };
-        let base = self.addr(rm, true).map(|addr| {
-            if scalar {
-                addr
-            } else {
-                b.select(b.alu(Eq, b.low(addr, 4), Imm(0)), addr, Imm(0))
-            }
-        });
+        let base = self.vector_address(rm, !scalar);
         for half in 0..if scalar { 1 } else { 2 } {
             let dst = VECTOR + r * 2 + half;
             let src = match rm {
@@ -382,24 +370,16 @@ impl Reader<'_> {
             b.transfer(self.addr(rm, true)?, dst, true);
             return Some(());
         }
-        let base = self.addr(rm, true).map(|addr| {
-            if double && op == 0x12 {
-                addr
-            } else {
-                b.select(b.alu(Eq, b.low(addr, 4), Imm(0)), addr, Imm(0))
-            }
-        });
-        let get = |half| match rm {
-            Operand::Register(n) => Some(Reg(VECTOR + 2 * n + half)),
-            _ => Some(b.load(b.alu(Add, base?, Imm(u64::from(half) * 8)), 64)),
-        };
-        let lo = get(0)?;
         if double && op == 0x12 {
+            let lo = match rm {
+                Operand::Register(n) => Reg(VECTOR + 2 * n),
+                _ => self.get(rm, 64),
+            };
             b.write(dst, lo);
             b.write(dst + 1, lo);
             return Some(());
         }
-        let src = [lo, get(1)?];
+        let src = self.xmm_source(rm, true)?;
         let old = [Reg(dst), Reg(dst + 1)];
         let split = |x| [b.low(x, 32), b.alu(Shr, x, Imm(32))];
         let pair = |x, y| b.alu(Or, x, b.alu(Shl, y, Imm(32)));

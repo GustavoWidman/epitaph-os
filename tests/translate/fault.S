@@ -2,7 +2,9 @@
 .globl _start
 _start:
     nop
-#ifdef DIVIDE
+#ifdef ALIGNMENT
+    movaps 1(%rsp), %xmm0
+#elif defined(DIVIDE)
     div %rax
 #elif defined(ILLEGAL)
 #ifdef __aarch64__

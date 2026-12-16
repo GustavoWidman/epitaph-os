@@ -514,3 +514,32 @@ fn whole_vector_store_checks_the_complete_range_before_writing() {
         assert_eq!(&cpu.memory[248..], &[255; 8]);
     }
 }
+
+#[test]
+fn legacy_alignment_faults_precede_the_commit() {
+    for code in [
+        &[0x0f, 0x28, 0x08][..],
+        &[0x0f, 0x29, 0x08],
+        &[0x0f, 0x2b, 0x08],
+        &[0x66, 0x0f, 0xe7, 0x08],
+        &[0x66, 0x0f, 0x70, 0x08, 0],
+        &[0x66, 0x0f, 0xd1, 0x08],
+        &[0x66, 0x0f, 0x38, 0x00, 0x08],
+        &[0x66, 0x0f, 0x38, 0x2a, 0x08],
+        &[0x0f, 0xc2, 0x08, 0],
+    ] {
+        for offset in 0..16 {
+            let mut cpu = Cpu::new();
+            cpu.slots[0] = offset;
+            cpu.memory.fill(0x3f);
+            let before = cpu.clone();
+            let result = cpu.run(X86, code);
+            if offset == 0 {
+                assert_eq!(result, Ok(Exit::Direct(code.len() as u64)));
+            } else {
+                assert_eq!(result, Err(0), "{code:02x?}");
+                assert_eq!(cpu, before);
+            }
+        }
+    }
+}

@@ -5,6 +5,7 @@ mod aes;
 mod division;
 mod extended;
 mod lanes;
+mod memory;
 mod packed_strings;
 mod repeat;
 mod sse4;

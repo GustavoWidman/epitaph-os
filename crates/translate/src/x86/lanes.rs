@@ -9,14 +9,7 @@ impl Reader<'_> {
         let b = self.b;
         let (r, rm) = self.modrm(64)?;
         let control = self.byte()?;
-        let input = match rm {
-            Operand::Register(n) => [Reg(VECTOR + n * 2), Reg(VECTOR + n * 2 + 1)],
-            _ => {
-                let a = self.addr(rm, true)?;
-                let addr = b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0));
-                [b.load(addr, 64), b.load(b.alu(Add, addr, Imm(8)), 64)]
-            }
-        };
+        let input = self.xmm_source(rm, true)?;
         let base = VECTOR + 2 * r;
         if self.repeat != 0 {
             let high = u8::from(self.repeat == 0xf3);
@@ -79,14 +72,7 @@ impl Reader<'_> {
         let b = self.b;
         let dst = VECTOR + 2 * r;
         let left = [Reg(dst), Reg(dst + 1)];
-        let right = match rm {
-            Operand::Register(n) => [Reg(VECTOR + 2 * n), Reg(VECTOR + 2 * n + 1)],
-            _ => {
-                let a = self.addr(rm, true)?;
-                let a = b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0));
-                [b.load(a, 64), b.load(b.alu(Add, a, Imm(8)), 64)]
-            }
-        };
+        let right = self.xmm_source(rm, true)?;
         let lane = |v, i: u8, width: u8| b.low(b.alu(Shr, v, Imm(u64::from(i * width))), width);
         for h in 0..2 {
             let (x, y) = (left[h], right[h]);
@@ -181,16 +167,7 @@ impl Reader<'_> {
     pub(super) fn variable_shift(&mut self, op: u8) -> Option<()> {
         let b = self.b;
         let (r, rm) = self.modrm(64)?;
-        let count = match rm {
-            Operand::Register(n) => Reg(VECTOR + 2 * n),
-            _ => {
-                let a = self.addr(rm, true)?;
-                let addr = b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0));
-                let low = b.load(addr, 64);
-                b.load(b.alu(Add, addr, Imm(8)), 64);
-                low
-            }
-        };
+        let count = self.xmm_source(rm, true)?[0];
         let how = match op >> 4 {
             0xd => Shr,
             0xe => Sar,

@@ -6,6 +6,7 @@ use super::{integer::sample, Arch, Random, SEED};
 pub(super) fn check() {
     loop_calls(&mut Random(SEED ^ 0x9400));
     super::program::shift_faults();
+    streaming_stores(&mut Random(SEED ^ 0x2be7));
     byte_swaps(&mut Random(SEED ^ 0x5ac0));
     movbe(&mut Random(SEED ^ 0xf038));
     float_branches(&mut Random(SEED ^ 0x2e2f));
@@ -229,6 +230,41 @@ fn loop_calls(rng: &mut Random) {
             assert_eq!(state.r[1], 0);
             assert_eq!(state.r[30], 16);
             assert_eq!(state.pc, 24);
+        }
+    }
+}
+
+fn streaming_stores(rng: &mut Random) {
+    for (prefix, op, bytes) in [
+        (0, 0x2b, 16),
+        (0x66, 0x2b, 16),
+        (0x66, 0xe7, 16),
+        (0, 0xc3, 4),
+        (0x48, 0xc3, 8),
+    ] {
+        for _ in 0..32 {
+            let mut c = sample(Arch::X86, rng);
+            let r = rng.next() as u8 & 3;
+            let offset = (rng.next() as u8 & 3) * 16;
+            if prefix != 0 {
+                c.bytes.push(prefix);
+            }
+            // SFENCE before the wrapper reads the test page.
+            c.bytes
+                .extend([0x0f, op, 0x46 | r << 3, offset, 0x0f, 0xae, 0xf8]);
+            let mut data = c.memory.map(u64::to_le_bytes).concat();
+            let src = if bytes == 16 {
+                c.before.v[r as usize]
+            } else {
+                [c.before.r[r as usize], 0]
+            };
+            data[offset as usize..][..bytes]
+                .copy_from_slice(&src.map(u64::to_le_bytes).concat()[..bytes]);
+            let actual = c.execute(false);
+            assert_eq!(actual.1.map(u64::to_le_bytes).concat(), data);
+            if super::HOST == Arch::X86 {
+                assert_eq!(actual, c.execute(true));
+            }
         }
     }
 }
