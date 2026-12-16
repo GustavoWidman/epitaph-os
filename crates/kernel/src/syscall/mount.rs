@@ -578,8 +578,13 @@ impl Setup {
             Phase::Made(_) | Phase::Failed => return Err(Errno::EBUSY),
         };
         match (key, value) {
-            (b"ro", Value::None) => taken.read_only = Some(true),
-            (b"rw", Value::None) => taken.read_only = Some(false),
+            // Generic superblock flags are recognized by key alone.
+            (b"ro", _) => taken.read_only = Some(true),
+            (b"rw", _) => taken.read_only = Some(false),
+            (
+                b"sync" | b"async" | b"dirsync" | b"lazytime" | b"nolazytime" | b"mand" | b"nomand",
+                _,
+            ) => {}
             (b"source", Value::Text(source)) if taken.source.is_none() => {
                 taken.source = Some(source.to_vec());
             }
