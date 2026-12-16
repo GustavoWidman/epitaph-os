@@ -302,15 +302,12 @@ constants! {
     CLONE_IO = 0x8000_0000;
     CLONE_CLEAR_SIGHAND = 0x1_0000_0000;
     CLONE_INTO_CGROUP = 0x2_0000_0000;
+    CLONE_AUTOREAP = 1 << 34;
+    CLONE_NNP = 1 << 35;
+    CLONE_PIDFD_AUTOKILL = 1 << 36;
+    CLONE_EMPTY_MNTNS = 1 << 37;
 }
 bitflags!(CloneFlags);
-
-impl CloneFlags {
-    pub const CLONE_AUTOREAP: Self = Self(1 << 34);
-    pub const CLONE_NNP: Self = Self(1 << 35);
-    pub const CLONE_PIDFD_AUTOKILL: Self = Self(1 << 36);
-    pub const CLONE_EMPTY_MNTNS: Self = Self(1 << 37);
-}
 
 constants! {
     /// Signal numbers.
@@ -827,6 +824,7 @@ constants! {
     SO_PASSPIDFD = 76;
     SO_PEERPIDFD = 77;
     SO_PASSRIGHTS = 83;
+    SO_RIGHTS_NOTRUNC = 85;
 }
 
 constants! {
@@ -850,12 +848,9 @@ constants! {
     LANDLOCK_ACCESS_FS_REFER = 1 << 13;
     LANDLOCK_ACCESS_FS_TRUNCATE = 1 << 14;
     LANDLOCK_ACCESS_FS_IOCTL_DEV = 1 << 15;
+    LANDLOCK_ACCESS_FS_RESOLVE_UNIX = 1 << 16;
 }
 bitflags!(LandlockFs);
-
-impl LandlockFs {
-    pub const LANDLOCK_ACCESS_FS_RESOLVE_UNIX: Self = Self(1 << 16);
-}
 
 constants! {
     /// `LANDLOCK_ACCESS_NET_*`: what a Landlock rule lets programs do with
@@ -864,13 +859,10 @@ constants! {
     pub struct LandlockNet(u64);
     LANDLOCK_ACCESS_NET_BIND_TCP = 1 << 0;
     LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1;
+    LANDLOCK_ACCESS_NET_BIND_UDP = 1 << 2;
+    LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP = 1 << 3;
 }
 bitflags!(LandlockNet);
-
-impl LandlockNet {
-    pub const LANDLOCK_ACCESS_NET_BIND_UDP: Self = Self(1 << 2);
-    pub const LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP: Self = Self(1 << 3);
-}
 
 constants! {
     /// `LANDLOCK_SCOPE_*`: what a Landlock domain keeps its programs from
@@ -895,14 +887,10 @@ constants! {
     LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF = 1 << 0;
     LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON = 1 << 1;
     LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF = 1 << 2;
+    LANDLOCK_RESTRICT_SELF_TSYNC = 1 << 3;
+    LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS = 1 << 4;
 }
 bitflags!(LandlockRestrict);
-
-/// What is newer than the headers the tests compare with.
-impl LandlockRestrict {
-    pub const LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS: Self = Self(1 << 4);
-    pub const LANDLOCK_RESTRICT_SELF_TSYNC: LandlockRestrict = LandlockRestrict(1 << 3);
-}
 
 constants! {
     /// `enum landlock_rule_type`.

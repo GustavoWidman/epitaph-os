@@ -6,14 +6,14 @@ use abi::{
     rseq::{Rseq, RseqCs},
     seccomp::{SeccompCall, SeccompNotif, SeccompNotifAddfd, SeccompNotifResp, SeccompNotifSizes},
     x86_64, CloneArgs, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
-    KernelSigaction, LandlockNetPortAttr, LandlockPathBeneathAttr, LandlockRulesetAttr,
-    Personality, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo, SignalfdSiginfo,
-    SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Taskstats, Termios, Timespec,
-    Timeval, Utsname, Winsize,
+    KernelSigaction, LandlockNetPortAttr, LandlockPathBeneathAttr, LandlockRulesetAttr, NsIdReq,
+    Personality, PidfdInfo, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo,
+    SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Taskstats, Termios,
+    Timespec, Timeval, Utsname, Winsize,
 };
 use common::CheckFile;
 
-const INCLUDES: [&str; 27] = [
+const INCLUDES: [&str; 29] = [
     "linux/types.h",
     "asm/fcntl.h",
     "asm/statfs.h",
@@ -38,12 +38,51 @@ const INCLUDES: [&str; 27] = [
     "linux/inotify.h",
     "linux/un.h",
     "linux/landlock.h",
+    "linux/nsfs.h",
+    "linux/pidfd.h",
     "linux/ptrace.h",
     "linux/rseq.h",
     "linux/seccomp.h",
 ];
 
 fn shared_layouts(file: &mut CheckFile) {
+    layout!(
+        file,
+        "struct ns_id_req",
+        NsIdReq {
+            size,
+            spare,
+            ns_id,
+            ns_type,
+            spare2,
+            user_ns_id
+        }
+    );
+    layout!(
+        file,
+        "struct pidfd_info",
+        PidfdInfo {
+            mask,
+            cgroupid,
+            pid,
+            tgid,
+            ppid,
+            ruid,
+            rgid,
+            euid,
+            egid,
+            suid,
+            sgid,
+            fsuid,
+            fsgid,
+            exit_code,
+            coredump_mask,
+            coredump_signal,
+            coredump_code,
+            coredump_pad,
+            supported_mask
+        }
+    );
     layout!(
         file,
         "struct flock",

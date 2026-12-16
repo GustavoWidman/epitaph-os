@@ -6,10 +6,6 @@ use crate::{
     Timespec,
 };
 
-pub const IORING_SETUP_SQE_MIXED: u32 = 1 << 19;
-pub const IORING_TIMEOUT_IMMEDIATE_ARG: u32 = 1 << 7;
-pub const IORING_REGISTER_QUERY: u32 = 35;
-
 pod! {
     /// One link in a chain of io_uring queries.
     pub struct QueryHeader {
@@ -340,6 +336,7 @@ values! {
     IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
     IORING_SETUP_HYBRID_IOPOLL: u32 = 1 << 17;
     IORING_SETUP_CQE_MIXED: u32 = 1 << 18;
+    IORING_SETUP_SQE_MIXED: u32 = 1 << 19;
 
     IORING_FSYNC_DATASYNC: u32 = 1 << 0;
 
@@ -350,6 +347,7 @@ values! {
     IORING_LINK_TIMEOUT_UPDATE: u32 = 1 << 4;
     IORING_TIMEOUT_ETIME_SUCCESS: u32 = 1 << 5;
     IORING_TIMEOUT_MULTISHOT: u32 = 1 << 6;
+    IORING_TIMEOUT_IMMEDIATE_ARG: u32 = 1 << 7;
 
     SPLICE_F_FD_IN_FIXED: u32 = 1 << 31;
 
@@ -471,6 +469,7 @@ values! {
     IORING_REGISTER_CLOCK: u32 = 29;
     IORING_REGISTER_CLONE_BUFFERS: u32 = 30;
     IORING_REGISTER_SEND_MSG_RING: u32 = 31;
+    IORING_REGISTER_QUERY: u32 = 35;
     IORING_REGISTER_LAST: u32 = 38;
     IORING_REGISTER_USE_REGISTERED_RING: u32 = 1 << 31;
 
