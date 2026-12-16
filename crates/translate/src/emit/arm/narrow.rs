@@ -27,6 +27,23 @@ impl Arm {
             }
             return;
         }
+        if let (Alu::Sub, Carry::Output, None, Place::Immediate(k)) = (op.op, op.carry, op.dst, rhs)
+        {
+            // CMP needs no destination. Keep the shifted subtraction
+            // for NZCV and extract the parity byte straight into X27.
+            self.constant(2, k);
+            self.left_justify(3, a, bits);
+            self.narrow_sum(true, 2, shift);
+            if live(P) {
+                self.shift_immediate(crate::ir::ShiftKind::Right, 32, 27, 3, shift as u8);
+            }
+            if live(A) {
+                // Only bit four of lhs ^ rhs ^ difference is observed.
+                // EON folds a set immediate bit into the shifted XOR.
+                self.auxiliary_difference(a, shift, k & 16 != 0);
+            }
+            return;
+        }
         if let (Alu::And, Place::Immediate(k)) = (op.op, rhs) {
             if let Some(mask) = Self::mask_field(k, 32) {
                 let out = if live(P) { 27 } else { 3 };

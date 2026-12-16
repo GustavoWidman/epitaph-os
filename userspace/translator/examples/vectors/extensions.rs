@@ -12,6 +12,7 @@ pub(super) fn check() {
     super::program::stack_runs();
     addresses(&mut Random(SEED ^ 0xc5e));
     jump_targets(&mut Random(SEED ^ 0x3a9));
+    immediate_comparisons(&mut Random(SEED ^ 0x86));
     streaming_stores(&mut Random(SEED ^ 0x2be7));
     byte_swaps(&mut Random(SEED ^ 0x5ac0));
     movbe(&mut Random(SEED ^ 0xf038));
@@ -319,5 +320,19 @@ fn jump_targets(rng: &mut Random) {
         let mut expected = c.before.clone();
         expected.pc = c.memory[index];
         assert_eq!(c.linked_with(super::host::features()), (expected, c.memory));
+    }
+}
+
+fn immediate_comparisons(rng: &mut Random) {
+    for k in 0..=255 {
+        let mut c = sample(Arch::X86, rng);
+        c.bytes.extend([0x3c, k]);
+        if k % 2 == 1 {
+            c.bytes = vec![0x66, 0x3d, k, rng.next() as u8];
+        }
+        let reference = c.execute(false);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(reference, c.execute(true));
+        assert_eq!(c.linked_with(super::host::features()), reference);
     }
 }

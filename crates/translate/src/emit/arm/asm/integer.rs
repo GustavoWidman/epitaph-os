@@ -2,6 +2,11 @@
 use super::*;
 
 impl Arm {
+    pub(in crate::emit::arm) fn auxiliary_difference(&mut self, a: u32, shift: u32, invert: bool) {
+        const EOR_W28_LSR_W3: u32 = 0x4a43001c;
+        const INVERT: u32 = 1 << 21;
+        self.word(EOR_W28_LSR_W3 | (u32::from(invert) * INVERT) | shift << 10 | a << 5);
+    }
     pub(in crate::emit::arm) fn conditional_select(
         &mut self,
         bits: u8,
