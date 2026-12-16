@@ -66,7 +66,7 @@ impl Profile {
         self.nodes.last().unwrap().1
     }
 
-    /// Alignment stubs duplicate sites but do not start a guest instruction.
+    /// Alignment and NaN stubs repeat sites without starting guest instructions.
     pub fn guest_counts(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
         self.nodes.windows(2).flat_map(move |pair| {
             let [(first, start), (limit, end)] = [pair[0], pair[1]];

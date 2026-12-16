@@ -336,6 +336,11 @@ impl Machine for Arm {
     }
     fn fallbacks(&mut self, sites: &mut Vec<crate::Site>) -> Vec<(usize, [u8; 4])> {
         for path in core::mem::take(&mut self.nan_paths) {
+            let site = sites[sites.partition_point(|s| s.offset <= path.branch) - 1];
+            sites.push(crate::Site {
+                offset: self.code.len(),
+                ..site
+            });
             self.append_nan_path(path);
         }
         let mut patches = Vec::new();

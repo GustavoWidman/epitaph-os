@@ -218,3 +218,39 @@ fn repeated_stores_count_elements_and_empty_invocations() {
     let p = &report.units[0].1;
     assert_eq!(p.guest_counts().map(|(_, n)| n).sum::<u64>(), 17);
 }
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn scalar_nan_path_is_charged_to_the_arithmetic_instruction() {
+    // ADDSD XMM0,XMM1 followed by ADD EAX,ECX and SYSCALL.
+    let bytes = [0xf2, 0x0f, 0x58, 0xc1, 0x01, 0xc8, 0x0f, 5];
+    let u = translate::unit(Arch::X86, HOST, Default::default(), 0, 0, |p| {
+        bytes.get(p as usize..)
+    })
+    .unwrap();
+    let mut report = Report::default();
+    let mut cache = crate::dispatch::Cache::default();
+    let i = cache.insert(0, report.install(0, u)).unwrap();
+    let p = &report.units[0].1;
+    let stub = p.text.sites[p.guest_counts().count()];
+    assert_eq!(stub.pc, 0);
+    for input in [1.0f64.to_bits(), 0x7ff0_0000_0000_00ff] {
+        let mut s = translate::State::default();
+        s.v[0] = [input, 42];
+        assert_eq!(cache.enter(i, &mut s, &mut crate::Arena::new()), Exit::Trap);
+        assert_eq!(
+            s.v[0],
+            [
+                input
+                    | if f64::from_bits(input).is_nan() {
+                        1 << 51
+                    } else {
+                        0
+                    },
+                42
+            ]
+        );
+    }
+    assert_eq!(p.at(stub.offset), 1);
+    assert_eq!(p.guest_counts().map(|(_, n)| n).sum::<u64>(), 6);
+}
