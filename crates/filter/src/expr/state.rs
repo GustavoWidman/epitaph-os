@@ -455,10 +455,11 @@ impl ObjectRef {
             let name = attrs.string(Self::SET, crate::ruleset::NAME)?;
             let id = attrs.be32(Self::SET_ID)?;
             let place = build.batch.find_set(build.table, name, id)?;
-            let set = build.batch.set(build.table, place)?;
+            let set = build.batch.set(build.table, place)?.clone();
             if set.flags & crate::set::flag::OBJECT == 0 {
                 return Err(Errno::EINVAL.into());
             }
+            build.bind(place, &set)?;
             let length = set.key_length;
             return Ok(ObjectRef::Map {
                 set: place,

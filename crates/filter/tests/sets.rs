@@ -201,3 +201,22 @@ fn dynset_uses_the_set_timeout_for_zero() {
         assert!(!contains(&world, 1));
     }
 }
+
+#[test]
+fn only_one_rule_can_bind_an_anonymous_object_map() {
+    let mut world = World::new();
+    let mut batch = Batch::new(family::IPV4);
+    set(&mut batch, flag::ANONYMOUS | flag::OBJECT, |out| {
+        out.be32(15, 1)
+    });
+    let object = common::expression("objref", |out| {
+        out.be32(3, 1);
+        out.be32(5, 1);
+    });
+    let rule = [common::load(1, &[1]), object];
+    batch.chain("c").rule("c", &rule).rule("c", &rule);
+    assert_eq!(
+        world.run(&batch.end()).first().and_then(|ack| ack.error),
+        Some(Errno::EBUSY)
+    );
+}
