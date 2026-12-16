@@ -120,20 +120,16 @@ ioctl_fiemap01
 mmap16
 # No /proc/self/pagemap.
 msync04
-# No access time updates or inode flag ioctls.
-statx06 statx08
 # No swap support.
 swapon03
 # The cache pressure sysctl is missing.
 fanotify10 fanotify23
 # These ask for a writable ext4 mount with 1 KiB blocks.
 lstat03 lstat03_64 stat04 stat04_64
-# Exceeds four seconds reading the file.
-readahead02
 # Epitaph refuses the ext4 features these enable.
 statx05 statx09
 # Inode flags are unavailable.
-statx04 unlink09
+statx04 statx08 unlink09
 # Swap file setup needs FIEMAP.
 swapoff01 swapoff02 swapon01 swapon02
 # swapon returns ENOSYS.
