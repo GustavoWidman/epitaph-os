@@ -1,7 +1,9 @@
 //! System V AMD64. RDI points to state. RAX and RCX are the operands,
 //! RDX holds the upper half of wide products.
 
+mod asm;
 mod atomic;
+use asm::{LOAD, STORE};
 mod division;
 mod shifted;
 mod vector;
@@ -69,48 +71,7 @@ impl X86 {
         }
         x
     }
-    fn movdqu(&mut self, load: bool, xmm: u8, slot: u8) {
-        self.bytes(&[
-            0xf3,
-            0x0f,
-            if load { 0x6f } else { 0x7f },
-            0x87 | (xmm << 3),
-        ]);
-        self.bytes(&(u32::from(slot) * 8).to_le_bytes());
-    }
-    fn sse2(&mut self, v: crate::simd::Vector) {
-        use crate::simd::Packed::*;
-        let size = v.bits.ilog2() as u8 - 3;
-        let (left, right) = if matches!(v.op, Bic) {
-            (v.y, v.x)
-        } else {
-            (v.x, v.y)
-        };
-        self.movdqu(true, 0, left);
-        let opcode = match v.op {
-            Copy => return self.movdqu(false, 0, v.dst),
-            Or => 0xeb,
-            And => 0xdb,
-            Xor => 0xef,
-            Bic => 0xdf,
-            Add if size == 3 => 0xd4,
-            Add => 0xfc + size,
-            Sub => 0xf8 + size,
-            Mul => 0xd5,
-            Equal => 0x74 + size,
-            Greater => 0x64 + size,
-            Min => 0xda + 16 * size,
-            Max => 0xde + 16 * size,
-            SaturatingAdd(signed) => 0xdc + 16 * u8::from(signed) + size,
-            SaturatingSub(signed) => 0xd8 + 16 * u8::from(signed) + size,
-            Average => 0xe0 + 3 * size,
-            Zip(high) if size == 3 => 0x6c + u8::from(high),
-            Zip(high) => 0x60 + 8 * u8::from(high) + size,
-        };
-        self.movdqu(true, 1, right);
-        self.bytes(&[0x66, 0x0f, opcode, 0xc1]);
-        self.movdqu(false, 0, v.dst);
-    }
+
     fn save_flags(&mut self, op: Arithmetic) {
         // Each flag home holds a canonical zero or one, so SETcc only
         // needs to update the low byte. The stores preserve RFLAGS.
@@ -121,8 +82,7 @@ impl X86 {
             (crate::V, 0),
         ] {
             if op.live & (1 << slot) != 0 {
-                self.bytes(&[0x0f, 0x90 | cc, 0x87]);
-                self.bytes(&(u32::from(slot) * 8).to_le_bytes())
+                self.set_condition(slot, cc)
             }
         }
     }
@@ -157,9 +117,7 @@ impl X86 {
             self.indexed_load(i, dst, bits, addr)
         }
     }
-    fn bytes(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes)
-    }
+
     fn reg(&self, from: Place) -> Option<u8> {
         match from {
             Place::Register(r) => Some(r),
@@ -178,38 +136,7 @@ impl X86 {
     }
     // A scalar load can use a pinned base and index even when the
     // destination still lives in State. RAX and RCX are scratch.
-    fn load(&mut self, bits: u8, dst: u8, base: u8, index: Option<(u8, u8)>, offset: i32) {
-        let (scale, idx) = index.unwrap_or((0, 4));
-        let rex =
-            0x40 | (u8::from(bits == 64) << 3) | (dst >> 3) << 2 | (idx >> 3) << 1 | base >> 3;
-        if rex != 0x40 {
-            self.0.push(rex)
-        }
-        match bits {
-            8 => self.bytes(&[0x0f, 0xb6]),
-            16 => self.bytes(&[0x0f, 0xb7]),
-            32 | 64 => self.0.push(0x8b),
-            _ => unreachable!(),
-        }
-        let mode = if offset == 0 && base & 7 != 5 {
-            0
-        } else if i8::try_from(offset).is_ok() {
-            1
-        } else {
-            2
-        };
-        let sib = index.is_some() || base & 7 == 4;
-        self.0
-            .push(mode << 6 | (dst & 7) << 3 | if sib { 4 } else { base & 7 });
-        if sib {
-            self.0.push(scale << 6 | (idx & 7) << 3 | base & 7)
-        }
-        match mode {
-            1 => self.0.push(offset as u8),
-            2 => self.bytes(&offset.to_le_bytes()),
-            _ => {}
-        }
-    }
+
     fn input(&mut self, slot: u8, scratch: u8) -> u8 {
         let place = Place::State(slot);
         self.reg(place).unwrap_or_else(|| {
@@ -268,155 +195,9 @@ impl X86 {
             return false;
         };
         self.materialize(0, Place::State(a));
-        for (src, opcode) in [(b, &[0x0f, 0xaf][..]), (acc, &[0x03][..])] {
-            let r = self.reg(Place::State(src));
-            let rex = 0x40 | u8::from(wide) << 3 | r.unwrap_or(0) >> 3;
-            if rex != 0x40 {
-                self.0.push(rex)
-            }
-            self.bytes(opcode);
-            if let Some(r) = r {
-                self.0.push(0xc0 | (r & 7));
-            } else {
-                self.0.push(0x87);
-                self.bytes(&(u32::from(src) * 8).to_le_bytes());
-            }
-        }
+        self.multiply_add(wide, b, acc);
         self.write(Place::State(dst));
         true
-    }
-    /// Group one with a sign-extended immediate, on a register or its
-    /// state home. A 32-bit memory destination cannot zero the high half.
-    fn immediate(&mut self, group: u8, dst: Place, k: u64, bits: u8) -> bool {
-        let k = if bits == 32 {
-            k as i32
-        } else {
-            let Ok(v) = i32::try_from(k as i64) else {
-                return false;
-            };
-            v
-        };
-        let short = i8::try_from(k).is_ok();
-        let opcode = if short { 0x83 } else { 0x81 };
-        if let Some(r) = self.reg(dst) {
-            if bits == 64 || r >= 8 {
-                self.0.push(0x40 | u8::from(bits == 64) << 3 | r >> 3)
-            }
-            self.bytes(&[opcode, 0xc0 | group << 3 | (r & 7)]);
-        } else if let Place::State(r) = dst {
-            if bits == 64 {
-                self.0.push(0x48)
-            } else if group != 7 {
-                return false;
-            }
-            let offset = u32::from(r) * 8;
-            if offset < 128 {
-                self.bytes(&[opcode, 0x47 | group << 3, offset as u8])
-            } else {
-                self.bytes(&[opcode, 0x87 | group << 3]);
-                self.bytes(&offset.to_le_bytes());
-            }
-        } else {
-            return false;
-        }
-        if short {
-            self.0.push(k as u8)
-        } else {
-            self.bytes(&k.to_le_bytes())
-        }
-        true
-    }
-    fn push(&mut self, r: u8) {
-        if r >= 8 {
-            self.0.push(0x41)
-        }
-        self.0.push(0x50 | (r & 7))
-    }
-    fn pop(&mut self, r: u8) {
-        if r >= 8 {
-            self.0.push(0x41)
-        }
-        self.0.push(0x58 | (r & 7))
-    }
-    fn jump_equal(&mut self, equal: bool) -> usize {
-        self.0.push(if equal { 0x74 } else { 0x75 });
-        let field = self.0.len();
-        self.0.push(0);
-        field
-    }
-    fn bind_short(&mut self, field: usize) {
-        let displacement = i8::try_from(self.0.len() - field - 1).unwrap();
-        self.0[field] = displacement as u8;
-    }
-    fn return_pop(&mut self, n: u16) {
-        if n == 0 {
-            self.0.push(0xc3)
-        } else {
-            self.0.push(0xc2);
-            self.bytes(&n.to_le_bytes());
-        }
-    }
-    fn call_relative(&mut self) -> usize {
-        let at = self.0.len();
-        self.bytes(&[0xe8, 0, 0, 0, 0]);
-        at
-    }
-    fn binary(&mut self, opcode: u8, dst: u8, src: u8) {
-        self.bytes(&[
-            0x48 | dst >> 3 | (src >> 3) << 2,
-            opcode,
-            0xc0 | (src & 7) << 3 | (dst & 7),
-        ]);
-    }
-    fn mov(&mut self, dst: u8, src: u8) {
-        if dst != src {
-            self.binary(0x89, dst, src)
-        }
-    }
-    fn materialize(&mut self, dst: u8, from: Place) {
-        if let Some(src) = self.reg(from) {
-            self.mov(dst, src);
-            return;
-        }
-        match from {
-            Place::Immediate(x) if u32::try_from(x).is_ok() => {
-                if dst >= 8 {
-                    self.0.push(0x41)
-                }
-                self.0.push(0xb8 + (dst & 7));
-                self.bytes(&(x as u32).to_le_bytes());
-            }
-            Place::Immediate(x) => {
-                self.bytes(&[0x48 | dst >> 3, 0xb8 + (dst & 7)]);
-                self.bytes(&x.to_le_bytes())
-            }
-            _ => self.raw_memory(0x8b, dst, from),
-        }
-    }
-    fn memory(&mut self, opcode: u8, reg: u8, place: Place) {
-        if let (Some(_), Place::State(slot)) = (self.1, place) {
-            if let Some(&(_, host)) = registers(Arch::X86).iter().find(|&&(g, _)| g == slot) {
-                self.bytes(&[0x48 | (host >> 3), opcode, 0xc0 | (reg << 3) | (host & 7)]);
-                return;
-            }
-        }
-        self.raw_memory(opcode, reg, place)
-    }
-    fn raw_memory(&mut self, opcode: u8, reg: u8, place: Place) {
-        self.bytes(&[0x48 | ((reg >> 3) << 2), opcode]);
-        let reg = reg & 7;
-        let offset = match place {
-            Place::State(r) => {
-                self.0.push(0x87 | (reg << 3));
-                usize::from(r) * 8
-            }
-            Place::Stack(n) => {
-                self.bytes(&[0x84 | (reg << 3), 0x24]);
-                n
-            }
-            _ => unreachable!(),
-        };
-        self.bytes(&(offset as u32).to_le_bytes());
     }
 }
 impl Machine for X86 {
@@ -522,7 +303,7 @@ impl Machine for X86 {
         for (n, r) in self.2.into_iter().enumerate() {
             if let Some(r) = r {
                 self.raw_memory(
-                    if load { 0x8b } else { 0x89 },
+                    if load { LOAD } else { STORE },
                     10 + n as u8,
                     Place::State(r),
                 );
@@ -545,12 +326,7 @@ impl Machine for X86 {
         &mut self.0
     }
     fn frame(&mut self, size: usize, enter: bool) {
-        if size != 0 {
-            // LEA preserves flags from the last operation for Jcc.
-            self.bytes(&[0x48, 0x8d, 0xa4, 0x24]);
-            let disp = if enter { -(size as i32) } else { size as i32 };
-            self.bytes(&disp.to_le_bytes());
-        }
+        self.assemble_frame(size, enter)
     }
     fn enter(&mut self) {
         const SAVED: [u8; 6] = [3, 5, 12, 13, 14, 15];
@@ -560,14 +336,14 @@ impl Machine for X86 {
         self.push(6);
         self.mov(15, 4);
         for &(slot, r) in registers(Arch::X86) {
-            self.raw_memory(0x8b, r, Place::State(slot))
+            self.raw_memory(LOAD, r, Place::State(slot))
         }
         let start = self.jump(false);
         self.1 = Some(self.0.len());
         self.mov(4, 15);
         self.pop(6);
         for &(slot, r) in registers(Arch::X86) {
-            self.raw_memory(0x89, r, Place::State(slot))
+            self.raw_memory(STORE, r, Place::State(slot))
         }
         for r in SAVED.into_iter().rev() {
             self.pop(r)
@@ -577,8 +353,8 @@ impl Machine for X86 {
     }
     fn call(&mut self, next: u64) -> usize {
         self.mov(0, 15);
-        self.binary(0x29, 0, 4); // SUB RAX,RSP
-        self.bytes(&[0xa9, 0, 0x10, 0, 0]); // TEST EAX,4096
+        self.subtract_stack_pointer(); // SUB RAX,RSP
+        self.test_stack_depth(); // TEST EAX,4096
         let room = self.jump_equal(true);
         self.mov(4, 15);
         self.bind_short(room);
@@ -587,10 +363,10 @@ impl Machine for X86 {
         self.call_relative()
     }
     fn matched_return(&mut self) {
-        self.memory(0x8b, 0, Place::State(crate::PC));
-        self.binary(0x39, 4, 15); // CMP RSP,R15
+        self.memory(LOAD, 0, Place::State(crate::PC));
+        self.compare_stack_base(); // CMP RSP,R15
         let empty = self.jump_equal(true);
-        self.bytes(&[0x48, 0x39, 0x44, 0x24, 8]); // CMP [RSP+8],RAX
+        self.compare_return_address(); // CMP [RSP+8],RAX
         let miss = self.jump_equal(false);
         self.return_pop(8);
         self.bind_short(miss);
@@ -601,16 +377,16 @@ impl Machine for X86 {
         self.integer_division(div)
     }
     fn indirect(&mut self) {
-        self.memory(0x8b, 0, Place::State(crate::PC));
+        self.memory(LOAD, 0, Place::State(crate::PC));
         self.mov(1, 0);
-        self.bytes(&[0x48, 0xc1, 0xe1, 2]); // SHL RCX,2
-        self.bytes(&[0x81, 0xe1, 0xf0, 0xff, 0, 0]); // AND ECX,0xfff0
-        self.bytes(&[0x49, 0x8b, 0x17]); // MOV RDX,[R15]
-        self.bytes(&[0x48, 0x39, 0x04, 0x0a]); // CMP [RDX+RCX],RAX
+        self.shift_table_index(); // SHL RCX,2
+        self.mask_table_index(); // AND ECX,0xfff0
+        self.load_table(); // MOV RDX,[R15]
+        self.compare_table_tag(); // CMP [RDX+RCX],RAX
         let miss = self.jump_equal(false);
-        self.bytes(&[0x48, 0x83, 0x7c, 0x0a, 8, 0]); // CMP [RDX+RCX+8],0
+        self.test_table_target(); // CMP [RDX+RCX+8],0
         let empty = self.jump_equal(true);
-        self.bytes(&[0xff, 0x64, 0x0a, 8]); // JMP [RDX+RCX+8]
+        self.jump_table_target(); // JMP [RDX+RCX+8]
         self.bind_short(empty);
         self.bind_short(miss)
     }
@@ -628,17 +404,7 @@ impl Machine for X86 {
         if !compare {
             self.materialize(0, a);
             self.materialize(1, b);
-            if op.bits == 64 {
-                self.0.push(0x48)
-            }
-            let opcode = match op.op {
-                Add => 0x01,
-                Sub if op.dst.is_none() => 0x39,
-                Sub => 0x29,
-                And => 0x21,
-                _ => unreachable!(),
-            };
-            self.bytes(&[opcode, 0xc8]);
+            self.arithmetic_pair(op);
             if let Some(dst) = op.dst {
                 self.write(Place::State(dst));
             }
@@ -646,30 +412,13 @@ impl Machine for X86 {
         self.save_flags(op)
     }
     fn condition(&mut self, code: Option<u8>) -> usize {
-        let Some(cc) = code else {
-            return self.jump(true);
-        };
-        let at = self.0.len();
-        self.bytes(&[0x0f, 0x80 | cc, 0, 0, 0, 0]);
-        at
+        self.assemble_condition(code)
     }
     fn jump(&mut self, conditional: bool) -> usize {
-        if conditional {
-            self.bytes(&[0x48, 0x85, 0xc0]);
-        }
-        let at = self.0.len();
-        if conditional {
-            self.bytes(&[0x0f, 0x85]);
-        } else {
-            self.0.push(0xe9)
-        }
-        self.bytes(&[0; 4]);
-        at
+        self.assemble_jump(conditional)
     }
     fn patch(&mut self, at: usize, to: usize) {
-        let end = at + if self.0[at] == 0x0f { 6 } else { 5 };
-        let distance = i32::try_from(to as i64 - end as i64).unwrap();
-        self.0[end - 4..end].copy_from_slice(&distance.to_le_bytes());
+        self.assemble_patch(at, to)
     }
     fn read(&mut self, second: bool, from: Place) {
         self.materialize(u8::from(second), from)
@@ -678,7 +427,7 @@ impl Machine for X86 {
         if let Some(r) = self.reg(to) {
             self.mov(r, 0)
         } else {
-            self.raw_memory(0x89, 0, to)
+            self.raw_memory(STORE, 0, to)
         }
     }
     fn copy(&mut self, from: Place, to: Place) {
@@ -688,7 +437,7 @@ impl Machine for X86 {
         if let Some(dst) = self.reg(to) {
             self.materialize(dst, from)
         } else if let Some(src) = self.reg(from) {
-            self.raw_memory(0x89, src, to)
+            self.raw_memory(STORE, src, to)
         } else {
             self.read(false, from);
             self.write(to)
@@ -767,146 +516,26 @@ impl Machine for X86 {
         if move_lhs && self.reg(b) == Some(dst) {
             return false;
         }
-        let rex = 0x48 | dst >> 3;
-        let rm = 0xc0 | (dst & 7);
-        if let Place::Immediate(k) = b {
-            if matches!(alu, Shl | Shr | Sar) {
-                let group = match alu {
-                    Shl => 4,
-                    Shr => 5,
-                    _ => 7,
-                };
-                self.materialize(dst, a);
-                self.bytes(&[rex, 0xc1, rm | group << 3, k as u8]);
-                return true;
-            }
-            if alu == And && k == u32::MAX as u64 {
-                self.materialize(dst, a);
-                if dst >= 8 {
-                    self.0.push(0x45)
-                }
-                self.bytes(&[0x89, rm | (dst & 7) << 3]);
-                return true;
-            }
-            let group = match alu {
-                Add => 0,
-                Or => 1,
-                And => 4,
-                Sub => 5,
-                Xor => 6,
-                _ => return false,
-            };
-            if i32::try_from(k as i64).is_err() {
-                return false;
-            }
-            self.materialize(dst, a);
-            if k == 0 && alu != And {
-                return true;
-            }
-            if let Ok(imm) = i8::try_from(k as i64) {
-                self.bytes(&[rex, 0x83, rm | group << 3, imm as u8])
-            } else {
-                self.bytes(&[rex, 0x81, rm | group << 3]);
-                self.bytes(&(k as u32).to_le_bytes())
-            }
-            return true;
-        }
-        let Some(src) = self.reg(b) else { return false };
-        let opcode = match alu {
-            Add => 0x01,
-            Sub => 0x29,
-            And => 0x21,
-            Or => 0x09,
-            Xor => 0x31,
-            _ => return false,
-        };
-        self.materialize(dst, a);
-        self.binary(opcode, dst, src);
-        true
+        self.register_alu(alu, a, b, dst)
     }
     fn apply(&mut self, op: Op, _: crate::Features) {
         match op {
-            Op::SignedFloat(bits) => {
-                self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x48, 0x0f, 0x2a, 0xc0]);
-                self.bytes(&[0x66, if bits == 64 { 0x48 } else { 0x40 }, 0x0f, 0x7e, 0xc0])
-            }
-            Op::Float(op, bits) => {
-                use crate::simd::Float::*;
-                let rex = if bits == 64 { 0x48 } else { 0x40 };
-                self.bytes(&[0x66, rex, 0x0f, 0x6e, 0xc0]);
-                self.bytes(&[0x66, rex, 0x0f, 0x6e, 0xc9]);
-                let opcode = match op {
-                    Add => 0x58,
-                    Sub => 0x5c,
-                    Mul => 0x59,
-                    Div => 0x5e,
-                };
-                self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x0f, opcode, 0xc1]);
-                self.bytes(&[0x66, rex, 0x0f, 0x7e, 0xc0])
-            }
+            Op::SignedFloat(bits) => self.signed_to_float(bits),
+            Op::Float(op, bits) => self.float_binary(op, bits),
             Op::Transfer { load, slot } => self.transfer_vector(slot, load),
-            Op::Fence => self.bytes(&[0x0f, 0xae, 0xf0]),
+            Op::Fence => self.mfence(),
             Op::ComparePair(bits) => self.compare_pair(bits),
             Op::Atomic(bits, kind) => self.atomic(kind, bits),
             Op::SkipZero(_) => unreachable!(),
-            Op::Compute(alu) => self.bytes(match alu {
-                AddShift(_) => unreachable!(),
-                Insert { at: 0, bits: 8 } => &[0x88, 0xc8], // MOV AL,CL
-                Insert { at: 8, bits: 8 } => &[0x88, 0xcc], // MOV AH,CL
-                Insert { at: 0, bits: 16 } => &[0x66, 0x89, 0xc8], // MOV AX,CX
-                Insert { .. } => unreachable!(),
-                Add => &[0x48, 0x01, 0xc8],
-                Sub => &[0x48, 0x29, 0xc8],
-                And => &[0x48, 0x21, 0xc8],
-                Or => &[0x48, 0x09, 0xc8],
-                Xor => &[0x48, 0x31, 0xc8],
-                Mul => &[0x48, 0x0f, 0xaf, 0xc1],
-                High => &[0x48, 0xf7, 0xe1, 0x48, 0x89, 0xd0],
-                SignedHigh => &[0x48, 0xf7, 0xe9, 0x48, 0x89, 0xd0],
-                // A64 division by zero returns zero.
-                Div => &[
-                    0x48, 0x85, 0xc9, 0x75, 4, 0x31, 0xc0, 0xeb, 5, 0x31, 0xd2, 0x48, 0xf7, 0xf1,
-                ],
-                // BSR leaves the result undefined for zero. Branch on
-                // ZF before complementing the bit index.
-                Clz => &[
-                    0x48, 0x0f, 0xbd, 0xc0, 0x75, 7, 0xb8, 64, 0, 0, 0, 0xeb, 4, 0x48, 0x83, 0xf0,
-                    63,
-                ],
-                // BSF followed by a zero-input fixup.
-                Ctz => &[0x48, 0x0f, 0xbc, 0xc0, 0x75, 5, 0xb8, 64, 0, 0, 0],
-                ReverseBytes => &[0x48, 0x0f, 0xc8],
-                Shl => &[0x48, 0xd3, 0xe0],
-                Shr => &[0x48, 0xd3, 0xe8],
-                Sar => &[0x48, 0xd3, 0xf8],
-                Eq => &[0x48, 0x39, 0xc8, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0],
-                Less => &[0x48, 0x39, 0xc8, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0],
-            }),
+            Op::Compute(alu) => self.accumulator_alu(alu),
             Op::Load(_, 1.. | ..=-1) | Op::Store(_, 1.. | ..=-1) => unreachable!(),
-            Op::Load(bits, 0) => self.bytes(match bits {
-                8 => &[0x0f, 0xb6, 0],
-                16 => &[0x0f, 0xb7, 0],
-                32 => &[0x8b, 0],
-                64 => &[0x48, 0x8b, 0],
-                _ => unreachable!(),
-            }),
-            Op::Store(bits, 0) => self.bytes(match bits {
-                8 => &[0x88, 8],
-                16 => &[0x66, 0x89, 8],
-                32 => &[0x89, 8],
-                64 => &[0x48, 0x89, 8],
-                _ => unreachable!(),
-            }),
+            Op::Load(bits, 0) => self.indirect_access(true, bits),
+            Op::Store(bits, 0) => self.indirect_access(false, bits),
         }
     }
 }
 
-pub(super) fn direct(from: usize, to: Option<usize>) -> Option<Vec<u8>> {
-    let disp = i32::try_from(to.map_or(0, |addr| addr as i128 - from as i128 - 5)).ok()?;
-    let mut code = Vec::from([0xe9]);
-    code.extend(disp.to_le_bytes());
-    Some(code)
-}
+pub(super) use asm::direct;
 
 pub(crate) fn arm_condition(op: Alu, code: u8) -> Option<u8> {
     let base = match code >> 1 {
