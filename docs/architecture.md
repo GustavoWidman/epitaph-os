@@ -21,6 +21,8 @@ A personality is one user ABI: a syscall number table, an argument register conv
 
 Each process carries its personality. A syscall arrives as raw registers, the personality decodes it into a canonical `Sysno` and canonical argument types, the handler runs on canonical types only, and the personality encodes any structure the handler writes back. Legacy calls fold into their modern form at decode time: `x86_64` `open` becomes `openat(AT_FDCWD, ...)`, and `fork` becomes `clone(SIGCHLD)`.
 
+A process of either personality may also make [calls of Epitaph's own](native.md) if its program carries a note that asks for them. Their numbers have a bit that no Linux call has. They work with the registers as they are, as their structures are the same on both architectures.
+
 Both personalities compile into every kernel. A process whose personality uses a different instruction set than the host CPU needs a binary translator, which does not exist yet. `execve` returns `ENOEXEC` for such a binary until it does. The translator will feed decoded syscalls into the same dispatcher, so it adds no second syscall implementation.
 
 ## Virtual memory layout
