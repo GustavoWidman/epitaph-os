@@ -139,6 +139,16 @@ struct Made {
     handle: u64,
 }
 
+/// Work left when removing a rule or a verdict map releases another chain.
+enum Release {
+    Clear(u32),
+    Chain(u32),
+    Rule(u32, Arc<Rule>),
+    Use(Use),
+    Set(u32),
+    Element(Arc<Element>),
+}
+
 /// A ruleset that changes.
 pub struct Batch<'a> {
     ruleset: Ruleset,
@@ -698,10 +708,10 @@ impl<'a> Batch<'a> {
     /// Takes out a table with everything in it.
     fn delete_table(&mut self, place: u32) {
         for (chain, _) in self.table(place).chains() {
-            self.clear_chain(place, chain);
+            self.release(place, Release::Clear(chain));
         }
         for (set, _) in self.table(place).sets() {
-            self.remove_set(place, set);
+            self.release(place, Release::Set(set));
         }
         for (object, _) in self.table(place).objects() {
             self.remove_object(place, object);
@@ -885,7 +895,7 @@ impl<'a> Batch<'a> {
         if flags & ONLY_EMPTY != 0 && chain.uses() > 0 {
             return in_use;
         }
-        self.clear_chain(table, place);
+        self.release(table, Release::Clear(place));
         let jumps = self
             .table(table)
             .chain(place)
@@ -921,20 +931,6 @@ impl<'a> Batch<'a> {
         }
         self.free(512);
         self.chain_ids.retain(|_, &mut chain| chain != place);
-    }
-
-    /// Takes all the rules out of a chain.
-    fn clear_chain(&mut self, table: u32, place: u32) {
-        let Some(chain) = self.table_mut(table).chains.get_mut(place) else {
-            return;
-        };
-        let rules = core::mem::take(&mut chain.rules);
-        chain.stale = true;
-        for rule in &*rules {
-            self.tell_of(Told::Rule(table, place, rule.clone()), kind::DEL_RULE, 0);
-            self.release(table, rule);
-        }
-        self.touched.insert(table);
     }
 
     fn new_rule(&mut self, family: u8, attrs: &Attrs, flags: u16) -> Result<()> {
@@ -1085,28 +1081,64 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// Lets go of what a rule used: its anonymous sets and chains go with
-    /// it.
-    fn release(&mut self, table: u32, rule: &Rule) {
-        self.free(rule.cost);
-        for &used in &rule.uses {
-            self.count_use(table, used, false);
-            match used {
-                Use::Set(place) => {
-                    let set = self.table(table).set(place);
-                    if set.is_some_and(|set| set.is(flag::ANONYMOUS) && set.uses == 0) {
-                        self.remove_set(table, place);
+    /// A batch may delete bound chains before their depth has been checked.
+    /// Visit their rules before removing the chains themselves.
+    fn release(&mut self, table: u32, first: Release) {
+        let mut work = alloc::vec![first];
+        while let Some(next) = work.pop() {
+            match next {
+                Release::Clear(place) => {
+                    let Some(chain) = self.table_mut(table).chains.get_mut(place) else {
+                        continue;
+                    };
+                    let rules = core::mem::take(&mut chain.rules);
+                    chain.stale = true;
+                    work.extend(
+                        rules
+                            .iter()
+                            .rev()
+                            .map(|rule| Release::Rule(place, rule.clone())),
+                    );
+                    self.touched.insert(table);
+                }
+                Release::Chain(place) => self.remove_chain(table, place),
+                Release::Rule(place, rule) => {
+                    self.tell_of(Told::Rule(table, place, rule.clone()), kind::DEL_RULE, 0);
+                    self.free(rule.cost);
+                    work.extend(rule.uses.iter().rev().copied().map(Release::Use));
+                }
+                Release::Set(place) => self.remove_set(table, place, &mut work),
+                Release::Element(element) => {
+                    self.free(element.cost());
+                    if let Some(object) = element.object {
+                        self.count_use(table, Use::Object(object), false);
+                    }
+                    if let Some(chain) = element.chain() {
+                        work.push(Release::Use(Use::Chain(chain)));
                     }
                 }
-                Use::Chain(place) => {
-                    let chain = self.table(table).chain(place);
-                    if chain.is_some_and(|chain| chain.bound && chain.jumps == 0) {
-                        self.clear_chain(table, place);
-                        self.remove_chain(table, place);
-                    }
-                }
-                Use::Object(_) => {}
+                Release::Use(used) => self.release_use(table, used, &mut work),
             }
+        }
+    }
+
+    fn release_use(&mut self, table: u32, used: Use, work: &mut Vec<Release>) {
+        self.count_use(table, used, false);
+        match used {
+            Use::Set(place) => {
+                let set = self.table(table).set(place);
+                if set.is_some_and(|set| set.is(flag::ANONYMOUS) && set.uses == 0) {
+                    work.push(Release::Set(place));
+                }
+            }
+            Use::Chain(place) => {
+                let chain = self.table(table).chain(place);
+                if chain.is_some_and(|chain| chain.bound && chain.jumps == 0) {
+                    work.push(Release::Chain(place));
+                    work.push(Release::Clear(place));
+                }
+            }
+            Use::Object(_) => {}
         }
     }
 
@@ -1117,8 +1149,7 @@ impl<'a> Batch<'a> {
         of_chain.stale = true;
         let rules = Arc::make_mut(&mut of_chain.rules);
         let rule = rules.remove(at);
-        self.tell_of(Told::Rule(table, chain, rule.clone()), kind::DEL_RULE, 0);
-        self.release(table, &rule);
+        self.release(table, Release::Rule(chain, rule));
         self.touched.insert(table);
     }
 
@@ -1129,7 +1160,7 @@ impl<'a> Batch<'a> {
             for (chain, _) in self.table(table).chains() {
                 let bound = self.table(table).chain(chain).is_none_or(|c| c.bound);
                 if !bound {
-                    self.clear_chain(table, chain);
+                    self.release(table, Release::Clear(chain));
                 }
             }
             return Ok(());
@@ -1147,7 +1178,7 @@ impl<'a> Batch<'a> {
                 None => return blame(Errno::ENOENT, attrs.get(ID)),
             }
         } else {
-            self.clear_chain(table, chain);
+            self.release(table, Release::Clear(chain));
             return Ok(());
         };
         let mut rules = of_chain.rules.iter();
@@ -1272,11 +1303,11 @@ impl<'a> Batch<'a> {
         if self.set(table, place)?.uses > 0 {
             return blame(Errno::EBUSY, attrs.get(NAME));
         }
-        self.remove_set(table, place);
+        self.release(table, Release::Set(place));
         Ok(())
     }
 
-    fn remove_set(&mut self, table: u32, place: u32) {
+    fn remove_set(&mut self, table: u32, place: u32, work: &mut Vec<Release>) {
         self.tell_of(Told::Set(table, place), kind::DEL_SET, 0);
         let target = self.table_mut(table);
         let Some(set) = target.sets.remove(place) else {
@@ -1285,9 +1316,7 @@ impl<'a> Batch<'a> {
         target.set_names.remove(&set.name);
         self.free(1024);
         if let Elements::Fixed(_) = &set.elements {
-            for element in set.list() {
-                self.let_go(table, &element);
-            }
+            work.extend(set.list().into_iter().rev().map(Release::Element));
         }
         let staged: Vec<_> = staged_in(&self.staged, table, place)
             .map(|(key, _)| *key)
@@ -1325,21 +1354,6 @@ impl<'a> Batch<'a> {
             self.count_use(table, Use::Object(object), true);
         }
         Ok(())
-    }
-
-    fn let_go(&mut self, table: u32, element: &Element) {
-        self.free(element.cost());
-        if let Some(chain) = element.chain() {
-            self.count_use(table, Use::Chain(chain), false);
-            let chain_of = self.table(table).chain(chain);
-            if chain_of.is_some_and(|chain| chain.bound && chain.jumps == 0) {
-                self.clear_chain(table, chain);
-                self.remove_chain(table, chain);
-            }
-        }
-        if let Some(object) = element.object {
-            self.count_use(table, Use::Object(object), false);
-        }
     }
 
     fn new_elements(&mut self, family: u8, attrs: &Attrs, flags: u16) -> Result<()> {
@@ -1518,7 +1532,7 @@ impl<'a> Batch<'a> {
         Arc::make_mut(fixed).remove(like);
         target.stale = true;
         self.tell_element(table, place, &old, kind::DEL_ELEMENT);
-        self.let_go(table, &old);
+        self.release(table, Release::Element(old));
         Ok(())
     }
 
@@ -1626,8 +1640,14 @@ impl<'a> Batch<'a> {
                     of: place,
                     chains: BTreeMap::new(),
                     sets: BTreeMap::new(),
+                    pending: Vec::new(),
                 };
                 walk.rules(chain, 1)?;
+                while let Some((place, depth)) = walk.pending.pop() {
+                    if let Some(chain) = table.chain(place) {
+                        walk.rules(chain, depth)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -1866,6 +1886,7 @@ struct Walk<'a> {
     /// is nothing new to see.
     chains: BTreeMap<u32, usize>,
     sets: BTreeMap<u32, usize>,
+    pending: Vec<(u32, usize)>,
 }
 
 impl Walk<'_> {
@@ -1893,10 +1914,8 @@ impl Walk<'_> {
             return Ok(());
         }
         self.chains.insert(place, depth);
-        match self.table.chain(place) {
-            Some(chain) => self.rules(chain, depth + 1),
-            None => Ok(()),
-        }
+        self.pending.push((place, depth + 1));
+        Ok(())
     }
 
     fn set(&mut self, place: u32, depth: usize) -> Result<()> {

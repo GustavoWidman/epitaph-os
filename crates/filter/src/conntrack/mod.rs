@@ -510,44 +510,46 @@ impl Space {
         else {
             return true;
         };
-        // The part with the lower number comes first, so that two CPUs never
-        // wait for each other.
-        let mut low = if first <= second { a } else { b }.lock();
-        let mut high = (first != second).then(|| if first <= second { b } else { a }.lock());
-        let mut taken = None;
-        for (reply, index) in [(false, first), (true, second)] {
-            let part = match &high {
-                Some(high) if index == first.max(second) => &**high,
-                _ => &*low,
-            };
-            let tuple = conn.tuple(reply);
-            let found = part.get(hashes[usize::from(reply)], |entry| {
-                entry.conn.tuple(entry.reply) == tuple
-            });
-            taken = taken.or(found.cloned());
-        }
-        if let Some(taken) = taken {
-            drop((low, high));
-            if taken.conn.is_expired(now) {
-                self.kill(&taken.conn, now);
-                return self.confirm(context);
+        loop {
+            // The part with the lower number comes first, so that two CPUs never
+            // wait for each other.
+            let mut low = if first <= second { a } else { b }.lock();
+            let mut high = (first != second).then(|| if first <= second { b } else { a }.lock());
+            let mut taken = None;
+            for (reply, index) in [(false, first), (true, second)] {
+                let part = match &high {
+                    Some(high) if index == first.max(second) => &**high,
+                    _ => &*low,
+                };
+                let tuple = conn.tuple(reply);
+                let found = part.get(hashes[usize::from(reply)], |entry| {
+                    entry.conn.tuple(entry.reply) == tuple
+                });
+                taken = taken.or(found.cloned());
             }
-            return self.clash(context, taken);
+            if let Some(taken) = taken {
+                drop((low, high));
+                if taken.conn.is_expired(now) {
+                    self.kill(&taken.conn, now);
+                    continue;
+                }
+                return self.clash(context, taken);
+            }
+            conn.mark_status(status::CONFIRMED);
+            for (reply, index) in [(false, first), (true, second)] {
+                let part = match &mut high {
+                    Some(high) if index == first.max(second) => &mut **high,
+                    _ => &mut *low,
+                };
+                let entry = Entry {
+                    conn: conn.clone(),
+                    reply,
+                };
+                part.insert(hashes[usize::from(reply)], entry);
+            }
+            self.count.fetch_add(1, Relaxed);
+            break;
         }
-        conn.mark_status(status::CONFIRMED);
-        for (reply, index) in [(false, first), (true, second)] {
-            let part = match &mut high {
-                Some(high) if index == first.max(second) => &mut **high,
-                _ => &mut *low,
-            };
-            let entry = Entry {
-                conn: conn.clone(),
-                reply,
-            };
-            part.insert(hashes[usize::from(reply)], entry);
-        }
-        self.count.fetch_add(1, Relaxed);
-        drop((low, high));
         let conn = conn.clone();
         self.tell(Event::New, &conn, now);
         true
