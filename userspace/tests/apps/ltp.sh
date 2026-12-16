@@ -114,8 +114,6 @@ preadv203_64
 # Several EPOLLEXCLUSIVE waiters wake on the first edge, then the case times
 # out.
 epoll_wait16
-# A write after filling the filesystem still returns ENOSPC.
-fallocate05 fallocate06
 # No ext4 FIEMAP.
 ioctl_fiemap01
 # The ext4 mount with the requested options returns EINVAL.
@@ -128,14 +126,8 @@ statx06 statx08
 swapon03
 # The cache pressure sysctl is missing.
 fanotify10 fanotify23
-# fsconfig accepts an invalid option.
-fsconfig03
-# Unmounting the root returns EBUSY until the timeout.
-listmount02
 # These ask for a writable ext4 mount with 1 KiB blocks.
 lstat03 lstat03_64 stat04 stat04_64
-# A missing source gives mount ENOENT instead of EINVAL.
-mount02
 # Exceeds four seconds reading the file.
 readahead02
 # Epitaph refuses the ext4 features these enable.
@@ -146,8 +138,6 @@ statx04 unlink09
 swapoff01 swapoff02 swapon01 swapon02
 # swapon returns ENOSYS.
 swapon04
-# MNT_EXPIRE still gives EAGAIN on retry.
-umount2_02
 # MCAST_JOIN_GROUP returns ENOPROTOOPT.
 accept02
 # Adding a key beyond the byte quota succeeds.
