@@ -207,7 +207,7 @@ impl Removal {
     }
 
     pub fn run(&self, ring: &Arc<Ring>) -> Result {
-        let is_meant = |request: &Request| request.op() == self.op;
+        let is_meant = |request: &Request| request.op() == self.op && !request.is_called_off();
         let request = ring
             .find(Some(self.user_data), is_meant)
             .ok_or(Errno::ENOENT)?;
@@ -228,6 +228,8 @@ impl Removal {
                 ring.stop_counting(&request, until);
             }
             timeout.count = None;
+            // As on Linux, one that repeats does so for ever from here on.
+            timeout.repeats = timeout.repeats.map(|_| 0);
         }
         request.resume(body);
         Ok(0)
