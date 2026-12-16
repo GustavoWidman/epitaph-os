@@ -92,6 +92,28 @@ fn a_mount_is_busy_whichever_cpu_holds_it() {
 }
 
 #[test]
+fn only_a_path_kept_from_the_mount_table_keeps_a_mount_busy() {
+    for hot in [false, true] {
+        let world = world();
+        let fs = mount(&world);
+        if hot {
+            use_a_lot(&world, "/mnt/dir/file");
+        }
+        let id = world.lookup("/mnt").unwrap().mount_id();
+        world.mounts.visit_roots(|at| {
+            if at.mount_id() == id {
+                let held = at.clone();
+                assert_eq!(on(1, || unmount(&world, "/mnt")), Err(Errno::EBUSY));
+                drop(held);
+                on(1, || unmount(&world, "/mnt")).unwrap();
+                assert_eq!(at.mount_id(), id);
+            }
+        });
+        assert!(is_gone(&world, &fs));
+    }
+}
+
+#[test]
 fn a_mount_out_of_the_tree_lasts_as_long_as_its_files() {
     let world = world();
     let fs = mount(&world);

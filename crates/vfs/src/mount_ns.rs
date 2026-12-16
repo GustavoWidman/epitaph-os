@@ -196,6 +196,16 @@ impl MountNs {
         self.mounts.lock().iter().map(|it| it.root_path()).collect()
     }
 
+    /// Shows the roots without making a concurrent unmount fail. The
+    /// visitor can keep a path by cloning it, which does hold the mount.
+    pub fn visit_roots(&self, mut visit: impl FnMut(&Path)) {
+        let roots: Vec<_> = self.mounts.lock().iter().map(Member::listed).collect();
+        for mount in roots {
+            let dentry = mount.root.clone();
+            visit(&Path { mount, dentry });
+        }
+    }
+
     /// What `/` is to a process that enters the namespace.
     pub fn root(&self) -> Path {
         let root = self.root.get().and_then(Weak::upgrade);
