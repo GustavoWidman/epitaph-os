@@ -149,7 +149,7 @@ A handled interrupt is acknowledged at the local APIC, which is a register write
 
 On `aarch64` the GICv3 delivers INTID 27 for the virtual timer, SGI 0 for the reschedule IPI, and INTID 33 for the PL011, which is SPI 1 on QEMU `virt`. The kernel finds the I/O APICs, the GIC distributor, and the GIC redistributors in the ACPI MADT.
 
-A device that signals interrupts by message, a PCI function with MSI-X, asks `irq::allocate_msi` for one message per target CPU. On `x86_64` each message is a local APIC vector, written to `0xfee00000` with the target's APIC ID in bits 12 to 19. On `aarch64` each is an LPI from 8192 up, translated by the GIC ITS that the MADT names: the kernel gives every redistributor a property and a pending table, maps the function's requester ID as the ITS DeviceID with room for 64 events, maps each event to the LPI and the target CPU's collection, and the device writes the event number to `GITS_TRANSLATER`. Either way the interrupt runs its handler on the CPU it targets, from one table of 256 handlers set once before the device learns the message.
+A device that signals interrupts by message, a PCI function with MSI-X, asks `irq::allocate_msi` for one message per target CPU. On `x86_64` each message is a local APIC vector, written to `0xfee00000` with the target's APIC ID in bits 12 to 19. On `aarch64` each is an LPI from 8192 up, translated by the GIC ITS that the MADT names: the kernel gives every redistributor a property and a pending table, maps the function's requester ID as the ITS DeviceID with room for 64 events, maps each event to the LPI and the target CPU's collection, and the device writes the event number to `GITS_TRANSLATER`. A machine without an ITS, as QEMU's with Apple's interrupt controller is, has a GICv2m frame instead: each message is one of the few shared interrupts that the MADT or the frame's own register sets aside, 64 of them in QEMU, and the device writes its number to the frame. In every case the interrupt runs its handler on the CPU it targets, from one table of 256 handlers set once before the device learns the message.
 
 ### The kernel's log
 
@@ -587,7 +587,7 @@ The tools speak to the manager over the socket `/run/systemd/manager`, where `SO
 
 ## Hardware discovery
 
-Both architectures discover hardware through ACPI, which OVMF and AAVMF provide. The loader passes the RSDP address. The MADT lists the CPUs: enabled or online-capable local APIC and x2APIC entries on `x86_64`, GIC CPU interface entries with their MPIDR on `aarch64`. `x86_64` uses the local APIC timer, the I/O APIC, and a 16550 UART. `aarch64` uses GICv3, the generic timer, and a PL011 UART. The MCFG lists the PCI ECAM windows, and on `aarch64` the MADT also names the GIC ITS that translates message-signalled interrupts.
+Both architectures discover hardware through ACPI, which OVMF and AAVMF provide. The loader passes the RSDP address. The MADT lists the CPUs: enabled or online-capable local APIC and x2APIC entries on `x86_64`, GIC CPU interface entries with their MPIDR on `aarch64`. `x86_64` uses the local APIC timer, the I/O APIC, and a 16550 UART. `aarch64` uses GICv3, the generic timer, and a PL011 UART. The MCFG lists the PCI ECAM windows, and on `aarch64` the MADT also names the GIC ITS that translates message-signalled interrupts, or the GICv2m frame that takes them.
 
 ### Devices as programs see them
 

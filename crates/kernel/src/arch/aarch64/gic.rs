@@ -2,8 +2,8 @@
 //! CPU interface.
 //!
 //! INTIDs: 0 the reschedule IPI (an SGI), 27 the EL1 virtual timer (a
-//! PPI), 33 the PL011 on QEMU `virt` (SPI 1), 8192 and up device MSIs as
-//! LPIs (see `its`).
+//! PPI), 33 the PL011 on QEMU `virt` (SPI 1). Device MSIs are LPIs, 8192 and
+//! up (see `its`), or where there is no ITS other SPIs (see `gicv2m`).
 
 use alloc::vec::Vec;
 use core::{
@@ -11,7 +11,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use super::{its, timer, uaccess::KernelFrame};
+use super::{gicv2m, its, timer, uaccess::KernelFrame};
 use crate::{
     acpi::{Madt, MPIDR_AFFINITY},
     mm::{paging::map_mmio, PhysAddr},
@@ -95,6 +95,7 @@ pub(super) fn init(madt: &Madt) {
     its::init_lpis(typer, &madt.gic_its);
     init_cpu();
     its::init_its(&madt.gic_its);
+    gicv2m::init(&madt.gic_msi_frames);
 }
 
 /// Wakes this CPU's redistributor, enables its reschedule SGI and timer
@@ -120,19 +121,39 @@ pub(super) fn init_cpu() {
     enable_cpu_interface();
 }
 
-/// Routes the UART's level-triggered SPI to this CPU.
+/// What raises an SPI.
+pub(super) enum Trigger {
+    Level,
+    Edge,
+}
+
+/// Routes the UART's SPI to this CPU.
 pub(super) fn enable_uart_interrupt() {
+    enable_spi(UART_INTID, affinity(), Trigger::Level);
+}
+
+/// Routes the SPI `intid` to the CPU with MPIDR affinity `affinity`, and lets
+/// it through.
+pub(super) fn enable_spi(intid: u32, affinity: u64, trigger: Trigger) {
+    // SPIs share the registers that have less than a byte for each.
+    static SHARED: IrqSpinLock<()> = IrqSpinLock::new(());
+    let _shared = SHARED.lock();
     let gicd = DISTRIBUTOR.load(Ordering::Relaxed);
-    let (word, bit) = ((UART_INTID / 32) as usize * 4, 1 << (UART_INTID % 32));
+    let (word, bit) = ((intid / 32) as usize * 4, 1 << (intid % 32));
     write32(
         gicd + GICD_IGROUPR + word,
         read32(gicd + GICD_IGROUPR + word) | bit,
     );
-    write8(gicd + GICD_IPRIORITYR + UART_INTID as usize, PRIORITY);
-    let config = gicd + GICD_ICFGR + (UART_INTID / 16) as usize * 4;
-    write32(config, read32(config) & !(0b11 << ((UART_INTID % 16) * 2)));
-    let router = gicd + GICD_IROUTER + UART_INTID as usize * 8;
-    unsafe { mmio::write::<u64>(router, affinity()) };
+    write8(gicd + GICD_IPRIORITYR + intid as usize, PRIORITY);
+    let config = gicd + GICD_ICFGR + (intid / 16) as usize * 4;
+    let shift = (intid % 16) * 2;
+    let kind = match trigger {
+        Trigger::Level => 0b00,
+        Trigger::Edge => 0b10,
+    };
+    write32(config, read32(config) & !(0b11 << shift) | kind << shift);
+    let router = gicd + GICD_IROUTER + intid as usize * 8;
+    unsafe { mmio::write::<u64>(router, affinity) };
     write32(gicd + GICD_ISENABLER + word, bit);
 }
 
@@ -260,7 +281,11 @@ pub(super) fn handle_irq(user: bool) {
             return;
         }
         its::FIRST_LPI.. => crate::irq::dispatch((intid - its::FIRST_LPI) as usize),
-        _ => {}
+        _ => {
+            if let Some(slot) = gicv2m::slot(intid) {
+                crate::irq::dispatch(slot);
+            }
+        }
     }
     end(intid);
 }
