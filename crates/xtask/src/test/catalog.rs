@@ -9,7 +9,7 @@ use clap::ValueEnum;
 use super::expect::{self, Script};
 use crate::commands::{scaled, DiskDevice, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::disk::{disk_image_path, store_image_path};
-use crate::nixos::{self, Manager};
+use crate::nixos::{self, System};
 use crate::platform::{Accel, ExceptionKind, Target};
 use crate::utils::workspace_root;
 
@@ -94,12 +94,16 @@ pub(crate) enum Image {
     Nixos,
     /// The same under systemd. Only runs when a filter names it.
     NixosSystemd,
+    /// A NixOS server with databases, monitoring and containers on a disk
+    /// of its own, under systemd. A service of it runs the tests under
+    /// `userspace/tests/server`. Only runs when a filter names it.
+    Server,
     /// What a user boots.
     Default,
 }
 
 impl Image {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Ktest,
         Self::User,
         Self::Nix,
@@ -116,6 +120,7 @@ impl Image {
         Self::Services,
         Self::Nixos,
         Self::NixosSystemd,
+        Self::Server,
         Self::Default,
     ];
 
@@ -135,8 +140,9 @@ impl Image {
             Self::Apps => "apps",
             Self::Debug => "debug",
             Self::Services => "services",
-            Self::Nixos => Manager::Epitaph.suite(),
-            Self::NixosSystemd => Manager::Systemd.suite(),
+            Self::Nixos => System::Epitaph.suite(),
+            Self::NixosSystemd => System::Systemd.suite(),
+            Self::Server => System::Server.suite(),
             Self::Default => "default",
         }
     }
@@ -162,7 +168,7 @@ impl Image {
             Self::Apps => Some("apps"),
             Self::Debug => Some("debug"),
             Self::Services => Some("services"),
-            Self::Nixos | Self::NixosSystemd => Some(self.as_str()),
+            Self::Nixos | Self::NixosSystemd | Self::Server => Some(self.as_str()),
             Self::Default => None,
         }
     }
@@ -171,7 +177,7 @@ impl Image {
     pub(crate) fn on_request(self) -> bool {
         matches!(
             self,
-            Self::Bench | Self::Hello | Self::Apps | Self::NixosSystemd
+            Self::Bench | Self::Hello | Self::Apps | Self::NixosSystemd | Self::Server
         )
     }
 
@@ -211,6 +217,7 @@ impl Image {
             | Self::Nixos
             | Self::NixosSystemd => "2G".to_string(),
             Self::User => "1G".to_string(),
+            Self::Server => "3G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
         }
@@ -225,7 +232,7 @@ impl Image {
                 Duration::from_secs(120)
             }
             Self::Hello => Duration::from_secs(660),
-            Self::Apps => Duration::from_secs(300),
+            Self::Apps | Self::Server => Duration::from_secs(300),
             _ => Duration::from_secs(60),
         }
     }
@@ -240,7 +247,7 @@ impl Image {
             Self::Store => Duration::from_secs(20),
             Self::Pressure => Duration::from_secs(30),
             Self::Hello => Duration::from_secs(600),
-            Self::Apps => Duration::from_secs(60),
+            Self::Apps | Self::Server => Duration::from_secs(60),
             _ => Duration::from_secs(10),
         }
     }
@@ -250,7 +257,7 @@ impl Image {
     /// last.
     pub(crate) fn idle_timeout(self) -> Duration {
         match self {
-            Self::Nixos | Self::NixosSystemd => Duration::from_secs(90),
+            Self::Nixos | Self::NixosSystemd | Self::Server => Duration::from_secs(90),
             _ => self.test_deadline() + Duration::from_secs(5),
         }
     }
@@ -261,7 +268,7 @@ impl Image {
     pub(crate) fn shutdown_timeout(self) -> Duration {
         match self {
             // systemd stops every unit of the system first.
-            Self::NixosSystemd => Duration::from_secs(60),
+            Self::NixosSystemd | Self::Server => Duration::from_secs(60),
             _ => Duration::from_secs(20),
         }
     }
@@ -275,8 +282,9 @@ impl Image {
             Self::Store | Self::Hello | Self::Apps | Self::Debug => {
                 Some(store_image_path(target, self.as_str()))
             }
-            Self::Nixos => Some(nixos::disk_path(target, Manager::Epitaph)),
-            Self::NixosSystemd => Some(nixos::disk_path(target, Manager::Systemd)),
+            Self::Nixos => Some(nixos::disk_path(target, System::Epitaph)),
+            Self::NixosSystemd => Some(nixos::disk_path(target, System::Systemd)),
+            Self::Server => Some(nixos::disk_path(target, System::Server)),
             Self::Ktest | Self::User | Self::Nix | Self::Services | Self::Default => None,
         }
     }
@@ -312,6 +320,7 @@ impl Image {
             Self::Debug => &["debug::fsck"],
             Self::Services => &[SHUTDOWN_TEST],
             Self::Nixos => &["nixos::fsck"],
+            Self::Server => &["server::fsck"],
             _ => &[],
         }
     }
@@ -654,6 +663,8 @@ pub(crate) struct Suites {
     pub(crate) debug: Vec<UserTest>,
     /// The scripts of `userspace/tests/nixos`.
     pub(crate) nixos: Vec<UserTest>,
+    /// The scripts of `userspace/tests/server`.
+    pub(crate) server: Vec<UserTest>,
     /// The scripts of `userspace/tests/services`.
     pub(crate) services: Vec<UserTest>,
 }
@@ -672,6 +683,7 @@ impl Suites {
             apps: suite(None, &dir.join("apps"))?,
             debug: suite(None, &dir.join("debug"))?,
             nixos: suite(None, &dir.join("nixos"))?,
+            server: suite(None, &dir.join("server"))?,
             services: suite(None, &dir.join("services"))?,
         })
     }
@@ -689,6 +701,7 @@ impl Suites {
             Image::Debug => &self.debug,
             Image::Services => &self.services,
             Image::Nixos | Image::NixosSystemd => &self.nixos,
+            Image::Server => &self.server,
             Image::Ktest | Image::Scsi | Image::Nvme | Image::Pressure | Image::Default => &[],
         }
     }

@@ -16,7 +16,7 @@ use crate::initramfs::{
 };
 use crate::linux_modules::{self, DISK, FILTER, USER, XTABLES};
 use crate::nix_store;
-use crate::nixos::{self, Manager};
+use crate::nixos::{self, System};
 use crate::platform::Target;
 use crate::utils::{build_dir, copy_file, run_command, workspace_root};
 
@@ -69,7 +69,8 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Apps
             | Image::Debug
             | Image::Nixos
-            | Image::NixosSystemd,
+            | Image::NixosSystemd
+            | Image::Server,
         )
         | BootKind::Crash(_) => (KernelBuild::Default, Initramfs::Disk),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
@@ -144,9 +145,9 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 BootKind::Exception(_) => false,
             })
         };
-        let managers: Vec<Manager> = [Manager::Epitaph, Manager::Systemd]
+        let systems: Vec<System> = System::ALL
             .into_iter()
-            .filter(|&manager| uses(nixos::disk_path(target, manager)))
+            .filter(|&system| uses(nixos::disk_path(target, system)))
             .collect();
         let (user, nix, disk, store, hello, apps, debug, services) = (
             needs(Initramfs::User, None),
@@ -158,15 +159,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             uses(store_image_path(target, "debug")),
             needs(Initramfs::Services, None),
         );
-        if user
-            || nix
-            || disk
-            || store
-            || hello
-            || apps
-            || debug
-            || services
-            || !managers.is_empty()
+        if user || nix || disk || store || hello || apps || debug || services || !systems.is_empty()
         {
             let binaries = build_userspace(target)?;
             let runner = binaries.join("runner");
@@ -174,7 +167,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 let file = |name: &&str| (name.to_string(), binaries.join(name));
                 names.iter().map(file).collect()
             };
-            if services || !managers.is_empty() {
+            if services || !systems.is_empty() {
                 let init = build_init(target)?;
                 if services {
                     let dir = userspace_dir().join("services");
@@ -192,10 +185,14 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 }
                 let mut programs = programs(&["runner", "listening"]);
                 programs.push(("init".to_string(), init));
-                let tests = files(&suites.nixos, &binaries);
-                for manager in managers {
-                    let deadline = Image::Nixos.test_deadline();
-                    nixos::build_disk(target, manager, deadline, &programs, &tests)?;
+                for system in systems {
+                    let image = match system {
+                        System::Epitaph => Image::Nixos,
+                        System::Systemd => Image::NixosSystemd,
+                        System::Server => Image::Server,
+                    };
+                    let tests = files(suites.of(image), &binaries);
+                    nixos::build_disk(target, system, image.test_deadline(), &programs, &tests)?;
                 }
             }
             if user {

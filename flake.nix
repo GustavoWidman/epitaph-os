@@ -168,6 +168,8 @@
           nixos-aarch64 = tested system "aarch64" [ ./nixos/epitaph.nix ];
           nixos-x86_64-systemd = tested system "x86_64" [ ./nixos/without-bus.nix ];
           nixos-aarch64-systemd = tested system "aarch64" [ ./nixos/without-bus.nix ];
+          nixos-x86_64-server = tested system "x86_64" [ ./nixos/server.nix ];
+          nixos-aarch64-server = tested system "aarch64" [ ./nixos/server.nix ];
           ltp-tests-x86_64 = ltpTests "x86_64-linux";
           ltp-tests-aarch64 = ltpTests "aarch64-linux";
           liburing-tests-x86_64 = liburingTests "x86_64-linux";

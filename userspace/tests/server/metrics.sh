@@ -1,0 +1,34 @@
+# Prometheus reads what the node exporter says of the kernel, the disk, the
+# network and systemd, and the blackbox exporter gets an answer from nginx and
+# to a ping.
+PATH=$PATH:/run/current-system/sw/bin
+# value <query>: the value of the one series of a query, when there is one.
+value() {
+    curl -sSfG http://127.0.0.1:9090/api/v1/query --data-urlencode "query=$1" \
+        | jq -r '.data.result | if length == 1 then .[0].value[1] else "\(length) series" end'
+}
+is() {
+    local tries=0 said
+    while said=$(value "$1"); [ "$said" != "$2" ]; do
+        tries=$((tries + 1))
+        [ $tries -lt 20 ] || { echo "$1 is '$said', not '$2'"; return 1; }
+        sleep 0.5
+    done
+}
+curl -sSf http://127.0.0.1:9100/metrics > /tmp/metrics || exit 1
+grep '^node_scrape_collector_success{.*} 0$' /tmp/metrics
+failed=0
+is 'up{job="node"}' 1 || failed=1
+is 'node_uname_info{nodename="epitaph"} * 1' 1 || failed=1
+is 'node_memory_MemTotal_bytes > bool 2e9' 1 || failed=1
+is 'node_filesystem_size_bytes{mountpoint="/"} > bool 1e9' 1 || failed=1
+is 'node_disk_writes_completed_total{device="vda"} > bool 0' 1 || failed=1
+is 'node_network_up{device=~"en.*|eth0"}' 1 || failed=1
+is 'node_systemd_unit_state{name="nginx.service", state="active"}' 1 || failed=1
+is 'count(count by (cpu) (node_cpu_seconds_total))' "$(nproc)" || failed=1
+
+for probe in module=http\&target=127.0.0.1:80 module=icmp\&target=127.0.0.1; do
+    curl -sSf "http://127.0.0.1:9115/probe?$probe&debug=true" > /tmp/probe || failed=1
+    grep -qx 'probe_success 1' /tmp/probe || { cat /tmp/probe; failed=1; }
+done
+exit $failed

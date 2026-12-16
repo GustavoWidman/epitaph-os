@@ -189,7 +189,7 @@ impl Session {
         }
         let card = match image {
             // For udev to name.
-            Image::Nixos | Image::NixosSystemd => Some(Card::default()),
+            Image::Nixos | Image::NixosSystemd | Image::Server => Some(Card::default()),
             _ => host.as_ref().map(Host::card),
         };
         let mut session = Self::spawn(
