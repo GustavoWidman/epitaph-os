@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 
 use super::extent::Extent;
 use super::{Attr, NewNode, NodeKind, Rename, Run, XattrSet};
-use crate::inode::{Inode, BLOCK_LEN, EXTENTS_FL, INLINE_DATA_FL};
+use crate::inode::{
+    inherited_flags, Inode, BLOCK_LEN, CHANGEABLE_FLAGS, EXTENTS_FL, INLINE_DATA_FL,
+};
 use crate::xattr::{inline_tail, INDEX_SYSTEM, INLINE_DATA_NAME};
 use crate::{le32, set32, BlockSource, Error, FileType, Filesystem, Time, Xattr};
 
@@ -98,9 +100,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let ino = self.alloc_inode(dir, is_dir)?;
         let mut inode = self.fresh_inode(ino, file_type, node.perm, node.uid, node.gid, now)?;
-        if matches!(file_type, FileType::Regular | FileType::Directory) {
-            inode.flags |= parent.flags & 0xc4;
-        }
+        inode.flags |= inherited_flags(file_type, parent.flags);
         self.start_with(&mut inode, node.xattrs, now)?;
         inode.links = 1;
         match node.kind {
@@ -196,7 +196,7 @@ impl<S: BlockSource> Filesystem<S> {
         let ino = self.alloc_inode(dir, false)?;
         let mut inode =
             self.fresh_inode(ino, FileType::Regular, node.perm, node.uid, node.gid, now)?;
-        inode.flags |= parent.flags & 0xc4;
+        inode.flags |= inherited_flags(FileType::Regular, parent.flags);
         self.start_with(&mut inode, node.xattrs, now)?;
         self.write_inode(&inode)?;
         self.orphan(ino)?;
@@ -450,19 +450,18 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(replaced)
     }
 
-    /// Updates the user flags without changing the block map or directory format.
+    /// Gives inode `ino` those of `flags` that are [`CHANGEABLE_FLAGS`].
     pub fn set_flags(&mut self, ino: u32, flags: u32, now: Time) -> Result<Inode, Error> {
         self.state()?;
         self.stamp(now)?;
         let mut inode = self.load(ino)?;
-        const CHANGEABLE: u32 = 0xf4;
-        inode.flags = (inode.flags & !CHANGEABLE) | (flags & CHANGEABLE);
+        inode.flags = inode.flags & !CHANGEABLE_FLAGS | flags & CHANGEABLE_FLAGS;
         inode.ctime = now;
         self.write_inode(&inode)?;
         Ok(inode)
     }
 
-    /// A read changes only the access time.
+    /// Records that inode `ino` was read, which changes only its access time.
     pub fn accessed(&mut self, ino: u32, now: Time) -> Result<Inode, Error> {
         self.state()?;
         self.stamp(now)?;

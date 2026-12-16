@@ -48,7 +48,7 @@ use core::fmt;
 
 pub use data::Mapping;
 pub use dir::{DirEntry, Entry};
-pub use inode::{Inode, Time};
+pub use inode::{Inode, Time, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
 pub use write::{Attr, Checkpoint, Commit, NewNode, NodeKind, Rename, Run, XattrSet};
 pub use xattr::Xattr;
 

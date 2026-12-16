@@ -62,7 +62,7 @@ const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 const STATX_ATTR_DAX: u64 = 0x20_0000;
 /// The attributes that a `statx` result says the file has or has not.
 pub(crate) const STATX_ATTRS_KNOWN: u64 =
-    STATX_ATTR_AUTOMOUNT | STATX_ATTR_MOUNT_ROOT | STATX_ATTR_DAX | 0x10_0000;
+    STATX_ATTR_AUTOMOUNT | STATX_ATTR_MOUNT_ROOT | STATX_ATTR_DAX;
 
 impl Path {
     pub fn inode(&self) -> &Arc<dyn Inode> {

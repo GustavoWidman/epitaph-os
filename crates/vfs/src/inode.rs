@@ -396,7 +396,8 @@ pub trait Inode: Any + Send + Sync {
     /// Records a read through a mount that updates access times.
     fn accessed(&self) {}
 
-    /// Filesystem-specific fields of a statx result.
+    /// Adds to a `statx` result what only the filesystem knows, with the
+    /// fields of `mask` that cost something.
     fn statx_fields(&self, _mask: u32, _stat: &mut abi::Statx) {}
 
     /// The `st_dev` of the object, if it is not that of its filesystem.

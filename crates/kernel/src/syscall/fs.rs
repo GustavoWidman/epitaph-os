@@ -236,13 +236,12 @@ pub(crate) fn stat_path(dirfd: i32, path: &[u8], flags: AtFlags, mask: u32, buf:
     let names = process::user_ns();
     statx.stx_uid = names.shown_uid(statx.stx_uid);
     statx.stx_gid = names.shown_gid(statx.stx_gid);
-    const STATX_DIOALIGN: u32 = 0x2000;
-    if mask & STATX_DIOALIGN != 0
+    if mask & vfs::flags::STATX_DIOALIGN != 0
         && FileType::from_mode(statx.stx_mode.into()) == Some(FileType::BlockDevice)
     {
         let dev = vfs::Dev::new(statx.stx_rdev_major, statx.stx_rdev_minor);
         if let Some(device) = crate::block::device(dev) {
-            statx.stx_mask |= STATX_DIOALIGN;
+            statx.stx_mask |= vfs::flags::STATX_DIOALIGN;
             statx.stx_dio_mem_align = crate::block::SECTOR_SIZE as u32;
             statx.stx_dio_offset_align = device.disk.logical();
         }

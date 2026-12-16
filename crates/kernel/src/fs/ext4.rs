@@ -66,9 +66,10 @@ use cred::FILE_CAPS_XATTR;
 use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
-    Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage,
-    FsStats, Handle, Inode, Known, Metadata, NewNode, Page, PageSet, PollEvents, RenameMode,
-    SetAttr, TimeSet, Watcher, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType,
+    FileUsage, FsStats, Handle, Inode, Known, Metadata, NewNode, Page, PageSet, PollEvents,
+    RenameMode, SetAttr, TimeSet, Watcher, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
+    XATTR_REPLACE,
 };
 
 use crate::{
@@ -2422,6 +2423,15 @@ impl Node {
         Ok(done)
     }
 
+    /// [`Node::data`] of a file that may change.
+    fn changeable(&self) -> Result<(), Errno> {
+        if self.raw.lock().flags & vfs::flags::IMMUTABLE != 0 {
+            return Err(Errno::EPERM);
+        }
+        self.data()?;
+        self.shared.writable()
+    }
+
     fn data(&self) -> Result<(), Errno> {
         match self.raw.lock().file_type() {
             ext4::FileType::Regular => Ok(()),
@@ -2831,7 +2841,7 @@ impl Inode for Node {
             raw.file_type(),
             ext4::FileType::Regular | ext4::FileType::Directory
         )
-        .then_some(raw.flags & 0x1008_1fff)
+        .then_some(raw.flags & ext4::VISIBLE_FLAGS)
     }
 
     fn set_file_flags(&self, flags: u32) -> vfs::Result<()> {
@@ -2839,11 +2849,11 @@ impl Inode for Node {
         let _io = self.alone();
         let mut fs = self.shared.fs.write();
         let old = self.raw.lock().flags;
-        let changeable = vfs::flags::COMMON | vfs::flags::COMPRESSED;
-        if flags & !changeable & !old != 0 {
+        if flags & !ext4::CHANGEABLE_FLAGS & !old != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
-        if old & flags & vfs::flags::IMMUTABLE != 0 && (old ^ flags) & changeable != 0 {
+        let changes = (old ^ flags) & ext4::CHANGEABLE_FLAGS != 0;
+        if changes && old & flags & vfs::flags::IMMUTABLE != 0 {
             return Err(Errno::EPERM);
         }
         let raw = fs.set_flags(self.ino, flags, now()).map_err(report)?;
@@ -2879,18 +2889,22 @@ impl Inode for Node {
 
     fn statx_fields(&self, mask: u32, stat: &mut abi::Statx) {
         let raw = self.raw.lock();
-        stat.stx_attributes_mask |= 0x874;
-        stat.stx_attributes |= u64::from(raw.flags & 0x874);
-        if mask & 0x800 != 0 {
+        const ATTRS: u32 = flags::STATX_ATTR_FLAGS
+            | flags::COMPRESSED
+            | flags::STATX_ATTR_ENCRYPTED
+            | flags::STATX_ATTR_VERITY;
+        stat.stx_attributes_mask |= u64::from(ATTRS);
+        stat.stx_attributes |= u64::from(raw.flags & ATTRS);
+        if mask & flags::STATX_BTIME != 0 {
             if let Some(birth) = raw.crtime {
                 let time = timespec(birth);
-                stat.stx_mask |= 0x800;
+                stat.stx_mask |= flags::STATX_BTIME;
                 stat.stx_btime.tv_sec = time.tv_sec;
                 stat.stx_btime.tv_nsec = time.tv_nsec as u32;
             }
         }
-        if mask & 0x2000 != 0 && raw.file_type() == ext4::FileType::Regular {
-            stat.stx_mask |= 0x2000;
+        if mask & flags::STATX_DIOALIGN != 0 && raw.file_type() == ext4::FileType::Regular {
+            stat.stx_mask |= flags::STATX_DIOALIGN;
             if !raw.is_inline() {
                 stat.stx_dio_mem_align = SECTOR_SIZE as u32;
                 stat.stx_dio_offset_align = self.shared.device.disk.logical();
@@ -3053,11 +3067,7 @@ impl Inode for Node {
         len: usize,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> vfs::Result<usize>,
     ) -> vfs::Result<(usize, u64)> {
-        if self.raw.lock().flags & vfs::flags::IMMUTABLE != 0 {
-            return Err(Errno::EPERM);
-        }
-        self.data()?;
-        self.shared.writable()?;
+        self.changeable()?;
         if !sched::may_wait() && (self.raw.lock().is_inline() || self.shared.throttles()) {
             return Err(Errno::EAGAIN);
         }
@@ -3216,11 +3226,7 @@ impl Inode for Node {
         len: usize,
         fill: &mut dyn FnMut(&mut [u8]) -> vfs::Result<()>,
     ) -> vfs::Result<Option<Box<dyn DirectIo>>> {
-        if self.raw.lock().flags & vfs::flags::IMMUTABLE != 0 {
-            return Err(Errno::EPERM);
-        }
-        self.data()?;
-        self.shared.writable()?;
+        self.changeable()?;
         let Some(end) = offset.checked_add(len as u64) else {
             return Err(Errno::EFBIG);
         };
@@ -3263,11 +3269,7 @@ impl Inode for Node {
     /// whole pages, or that meets pages the cache holds, goes through the
     /// cache and is written back before it returns.
     fn write_direct(&self, at: WriteAt, buf: &[u8]) -> vfs::Result<(usize, u64)> {
-        if self.raw.lock().flags & vfs::flags::IMMUTABLE != 0 {
-            return Err(Errno::EPERM);
-        }
-        self.data()?;
-        self.shared.writable()?;
+        self.changeable()?;
         if let WriteAt::Offset(offset) = at {
             let mut fill = |dst: &mut [u8]| {
                 dst.copy_from_slice(buf);
@@ -3452,11 +3454,7 @@ impl Inode for Node {
     }
 
     fn page_mkwrite(&self, index: u64) -> vfs::Result<()> {
-        if self.raw.lock().flags & vfs::flags::IMMUTABLE != 0 {
-            return Err(Errno::EPERM);
-        }
-        self.data()?;
-        self.shared.writable()?;
+        self.changeable()?;
         self.shared.throttle(self);
         let _io = self.io.write();
         if index >= self.file_pages() {

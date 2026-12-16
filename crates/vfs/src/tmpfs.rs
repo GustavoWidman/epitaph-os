@@ -24,6 +24,7 @@ use cred::{Cred, FILE_CAPS_XATTR};
 use spin::Mutex;
 
 use self::{options::Asked, pages::Pages, room::Room};
+use crate::flags::{STATX_ATTR_FLAGS, STATX_BTIME};
 use crate::{
     Acl, AclKind, Acls, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats, Handle,
     Host, Inode, Known, Metadata, NewNode, NodeKind, Page, RenameMode, Result, SetAttr,
@@ -773,10 +774,10 @@ impl Inode for Node {
     }
 
     fn statx_fields(&self, mask: u32, stat: &mut abi::Statx) {
-        stat.stx_attributes_mask |= 0x70;
-        stat.stx_attributes |= u64::from(self.state.lock().flags & 0x70);
-        if mask & 0x800 != 0 {
-            stat.stx_mask |= 0x800;
+        stat.stx_attributes_mask |= u64::from(STATX_ATTR_FLAGS);
+        stat.stx_attributes |= u64::from(self.state.lock().flags & STATX_ATTR_FLAGS);
+        if mask & STATX_BTIME != 0 {
+            stat.stx_mask |= STATX_BTIME;
             stat.stx_btime.tv_sec = self.birth.tv_sec;
             stat.stx_btime.tv_nsec = self.birth.tv_nsec as u32;
         }

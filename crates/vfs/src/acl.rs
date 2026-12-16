@@ -401,11 +401,11 @@ impl Path {
     /// them, or takes the one it has if `value` has no entries. Only the
     /// owner may, and a default list is for directories.
     pub fn set_acl(&self, cred: &Cred, kind: AclKind, value: &[u8]) -> Result<()> {
-        if self.has_flag(crate::flags::PROTECTED) {
-            return Err(Errno::EPERM);
-        }
         if self.read_only() {
             return Err(Errno::EROFS);
+        }
+        if self.has_flag(crate::flags::PROTECTED) {
+            return Err(Errno::EPERM);
         }
         let entries = AclEntries::read(value, |kind, id| cred.user_ns.global(kind, id))?;
         let meta = self.metadata();

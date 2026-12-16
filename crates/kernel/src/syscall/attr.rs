@@ -1,7 +1,7 @@
 //! Names and metadata: links, renames, permissions, owners, times, sizes,
 //! and what a filesystem reports about itself.
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use abi::{
     AtFlags, Cachestat, CachestatRange, Errno, FallocFlags, Pod, Statfs, Timespec, WatchMask,
@@ -45,12 +45,24 @@ fn lookup(caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Pa
     vfs().lookup(caller, dirfd, path, flags)
 }
 
-/// The extensible file_attr structure uses XFS flag numbers.
+/// The flags of `struct file_attr` that every filesystem with flags has, each
+/// beside its number there.
+const XFLAGS: [(u32, u64); 4] = [
+    (vfs::flags::IMMUTABLE, 0x8),
+    (vfs::flags::APPEND, 0x10),
+    (vfs::flags::NOATIME, 0x40),
+    (vfs::flags::NODUMP, 0x80),
+];
+/// All numbers that `struct file_attr` gives a meaning.
+const KNOWN_XFLAGS: u64 = 0x800f_ffff;
+/// The bytes of `struct file_attr` as it was first.
+const FILE_ATTR_BYTES: u64 = 24;
+
+/// `file_getattr`, or `file_setattr` with `set`.
 pub fn file_attr(dirfd: i32, name: u64, buf: u64, size: u64, flags: u32, set: bool) -> Result {
-    use vfs::flags::{APPEND, COMMON, IMMUTABLE, NOATIME, NODUMP};
     let flags = AtFlags(flags);
     let allowed = AtFlags::AT_EMPTY_PATH | AtFlags::AT_SYMLINK_NOFOLLOW;
-    if flags.0 & !allowed.0 != 0 || size < 24 {
+    if flags.0 & !allowed.0 != 0 || size < FILE_ATTR_BYTES {
         return Err(Errno::EINVAL);
     }
     if size > PAGE_SIZE as u64 {
@@ -58,7 +70,7 @@ pub fn file_attr(dirfd: i32, name: u64, buf: u64, size: u64, flags: u32, set: bo
     }
     let input = if set {
         let attr = uaccess::read_sized::<[u64; 3]>(buf, size as usize)?;
-        if attr[0] & !0x800f_ffff != 0 {
+        if attr[0] & !KNOWN_XFLAGS != 0 {
             return Err(Errno::EINVAL);
         }
         Some(attr)
@@ -72,34 +84,22 @@ pub fn file_attr(dirfd: i32, name: u64, buf: u64, size: u64, flags: u32, set: bo
     };
     let at = with_caller(|caller| lookup(caller, dirfd, &path, flags))?;
     let old = at.inode().file_flags().ok_or(Errno::EOPNOTSUPP)?;
-    let pairs = [
-        (IMMUTABLE, 8u64),
-        (APPEND, 16),
-        (NODUMP, 128),
-        (NOATIME, 64),
-    ];
     if let Some([xflags, extent, project]) = input {
-        if xflags & !0xd8 != 0 || extent as u32 != 0 || project != 0 {
+        // Nothing here has sizes of extents, for writes in place or copies,
+        // or projects.
+        let served: u64 = XFLAGS.iter().map(|&(_, xflag)| xflag).sum();
+        if xflags & !served != 0 || extent as u32 != 0 || project != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
-        let mut flags = old & !COMMON;
-        for (flag, xflag) in pairs {
-            if xflags & xflag != 0 {
-                flags |= flag;
-            }
-        }
+        let asked = XFLAGS.iter().filter(|&&(_, xflag)| xflags & xflag != 0);
+        let flags = asked.fold(old & !vfs::flags::COMMON, |flags, &(flag, _)| flags | flag);
         at.set_file_flags(&process::cred(), flags)?;
     } else {
-        let mut xflags = 0u64;
-        for (flag, xflag) in pairs {
-            if old & flag != 0 {
-                xflags |= xflag;
-            }
-        }
-        uaccess::write(buf, &[xflags, 0, 0])?;
-        if size > 24 {
-            uaccess::copy_to_user(buf + 24, &alloc::vec![0;size as usize-24])?;
-        }
+        let has = XFLAGS.iter().filter(|&&(flag, _)| old & flag != 0);
+        let xflags: u64 = has.map(|&(_, xflag)| xflag).sum();
+        let mut attr = vec![0; size as usize];
+        attr[..size_of::<u64>()].copy_from_slice(&xflags.to_ne_bytes());
+        uaccess::copy_to_user(buf, &attr)?;
     }
     Ok(0)
 }
@@ -396,6 +396,7 @@ pub(crate) fn allocate(file: &OpenFile, mode: u32, offset: i64, len: i64) -> Res
     Ok(0)
 }
 
+const ANON_INODE_FS_MAGIC: i64 = 0x0904_1934;
 const SYSFS_MAGIC: i64 = 0x6265_6572;
 const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
@@ -463,7 +464,7 @@ pub fn fstatfs(fd: i32, buf: u64) -> Result {
     let stats = match location {
         Some(path) => statfs_of(&path),
         None => Statfs {
-            f_type: 0x0904_1934, // ANON_INODE_FS_MAGIC
+            f_type: ANON_INODE_FS_MAGIC,
             f_bsize: PAGE_SIZE as i64,
             f_frsize: PAGE_SIZE as i64,
             f_namelen: vfs::NAME_MAX as i64,

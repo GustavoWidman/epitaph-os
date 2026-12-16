@@ -4,7 +4,7 @@
 
 mod rw;
 
-use ext4::{Error, NewNode, NodeKind, Rename, Xattr, XattrSet};
+use ext4::{Error, NewNode, NodeKind, Rename, Xattr, XattrSet, CHANGEABLE_FLAGS};
 use rw::churn::churn;
 use rw::{ext4_image, Rig};
 
@@ -18,15 +18,20 @@ fn mount_and_unmount_leave_the_image_clean() {
 }
 
 #[test]
-fn inode_flags_survive_remount() {
+fn inode_flags_last_and_pass_to_new_inodes() {
     let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
     let dir = rig.create(ROOT, b"dir", NodeKind::Directory).unwrap();
     let now = rig.now();
-    rig.fs.set_flags(dir, 0xf4, now).unwrap();
-    let file = rig.create(dir, b"child", NodeKind::Regular).unwrap();
+    const COMPR: u32 = 0x4;
+    const NODUMP_NOATIME: u32 = 0xc0;
+    rig.fs.set_flags(dir, u32::MAX, now).unwrap();
+    let file = rig.create(dir, b"file", NodeKind::Regular).unwrap();
+    let link = rig.create(dir, b"link", NodeKind::Symlink(b"to")).unwrap();
     let mut rig = Rig::mount(rig.finish());
-    assert_eq!(rig.fs.inode(dir).unwrap().flags & 0xf4, 0xf4);
-    assert_eq!(rig.fs.inode(file).unwrap().flags & 0xf4, 0xc4);
+    let flags = |ino| rig.fs.inode(ino).unwrap().flags & CHANGEABLE_FLAGS;
+    assert_eq!(flags(dir), CHANGEABLE_FLAGS);
+    assert_eq!(flags(file), NODUMP_NOATIME | COMPR);
+    assert_eq!(flags(link), NODUMP_NOATIME);
     rig.fs.set_flags(dir, 0, now).unwrap();
     rig.fs.set_flags(file, 0, now).unwrap();
     rig.finish();
