@@ -746,3 +746,36 @@ impl X86 {
         }
     }
 }
+
+impl X86 {
+    /// Branch to the fallback NZCV literal when a CCMP or CCMN
+    /// predicate is false. The four flag homes contain zero or one.
+    pub(super) fn skip_unless_arm_condition(&mut self, condition: u8) -> Option<usize> {
+        const JE: u8 = 4;
+        const JNE: u8 = 5;
+        const JBE: u8 = 6;
+        let skip = match condition >> 1 {
+            group @ 0..=3 => {
+                let slot = [crate::Z, crate::C, crate::N, crate::V][usize::from(group)];
+                assert!(self.immediate(7, Place::State(slot), 0, 32));
+                JE
+            }
+            4 => {
+                // C > Z is equivalent to C && !Z.
+                self.materialize(0, Place::State(crate::C));
+                self.binary_source(0x3b, 32, 0, Place::State(crate::Z));
+                JBE
+            }
+            group @ (5 | 6) => {
+                self.materialize(0, Place::State(crate::N));
+                self.binary_source(0x33, 32, 0, Place::State(crate::V));
+                if group == 6 {
+                    self.binary_source(0x0b, 32, 0, Place::State(crate::Z));
+                }
+                JNE
+            }
+            _ => return None,
+        };
+        Some(self.assemble_condition(Some(skip ^ (condition & 1))))
+    }
+}

@@ -83,7 +83,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 b.low(reg(m), bits)
             };
             let code = i.field(12, 4) as u8;
-            if code < 8 && n != SP {
+            if n != SP {
                 b.arm.set(Some(ArmForm::Compare {
                     lhs: n,
                     rhs: if i.bit(11) { Imm(m.into()) } else { reg(m) },

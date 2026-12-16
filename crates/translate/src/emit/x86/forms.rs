@@ -38,9 +38,7 @@ impl X86 {
                 if live == 0 {
                     return;
                 }
-                let slot = [crate::Z, crate::C, crate::N, crate::V][usize::from(cond >> 1)];
-                assert!(self.immediate(7, Place::State(slot), 0, 32));
-                let skip = self.jump_equal(cond & 1 == 0);
+                let skip = self.skip_unless_arm_condition(cond);
                 let b = match rhs {
                     Value::Reg(r) => Place::State(r),
                     Value::Imm(k) => Place::Immediate(k),
@@ -56,8 +54,11 @@ impl X86 {
                     live,
                 };
                 self.arithmetic(compare, [Place::State(lhs), b], crate::FlagSource::Inverted);
+                let Some(skip) = skip else {
+                    return;
+                };
                 let done = self.jump(false);
-                self.bind_short(skip);
+                self.patch(skip, self.0.len());
                 for (bit, slot) in [crate::V, crate::C, crate::Z, crate::N]
                     .into_iter()
                     .enumerate()
