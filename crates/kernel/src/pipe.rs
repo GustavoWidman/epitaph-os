@@ -210,7 +210,9 @@ pub fn open_fifo(fifo: &Path, flags: OpenFlags) -> Result<Arc<dyn FileOps>, Errn
     if let Some(nameless) = inode.downcast_ref::<Nameless>() {
         let ops: Arc<dyn Any + Send + Sync> = nameless.ops().clone();
         let end = ops.downcast::<End>().map_err(|_| Errno::ENXIO)?;
-        return Ok(Arc::new(end.pipe.end(access)));
+        let mut reopened = end.pipe.end(access);
+        reopened.alone_since = None;
+        return Ok(Arc::new(reopened));
     }
     let capacity = Pipe::initial_capacity();
     let pipe = {
