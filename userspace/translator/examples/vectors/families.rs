@@ -41,6 +41,7 @@ fn float(rng: &mut Random, wide: bool) -> u64 {
 
 pub(super) fn check(count: usize) {
     compare_pairs();
+    products();
     let mut rng = Random(SEED ^ 1234);
     let rows = match HOST {
         Arch::X86 => SSE2.len() + 12,
@@ -165,6 +166,35 @@ fn compare_pairs() {
                     assert_eq!(actual, case.execute(true))
                 }
                 assert_eq!(actual, (state, memory))
+            }
+        }
+    }
+}
+
+fn products() {
+    let mut rng = Random(SEED ^ 0xafe);
+    for wide in [false, true] {
+        for i in 0..96 {
+            let mut case = Case::generate(Arch::X86, &mut rng, 0);
+            case.bytes.clear();
+            if wide {
+                case.bytes.push(0x48)
+            }
+            case.bytes
+                .extend([0x0f, 0xaf, 0xc0 | (i % 3) << 3 | ((i / 3) % 3)]);
+            if i % 2 == 0 {
+                for r in &mut case.before.r[..3] {
+                    *r = (*r as i8) as u64
+                }
+            }
+            let actual = case.execute(false);
+            if HOST == Arch::X86 {
+                let mut expected = case.execute(true);
+                // IMUL defines CF and OF. ZF, SF, PF and AF are undefined.
+                for f in [1, 2, 4, 5] {
+                    expected.0.flags[f] = actual.0.flags[f]
+                }
+                assert_eq!(actual, expected)
             }
         }
     }

@@ -447,6 +447,30 @@ impl Machine for Arm {
                     self.invert_carry()
                 }
             }
+            Mul => {
+                // A signed multiply overflows when the discarded half
+                // differs from the sign extension of the retained half.
+                if !flags {
+                    self.word(wide | 0x1b007c00 | b << 16 | a << 5 | dst);
+                    return;
+                }
+                self.word(0xd53b4205); // MRS X5,NZCV
+                if op.bits == 32 {
+                    self.word(0x9b207c03 | b << 16 | a << 5); // SMULL X3,Wa,Wb
+                    self.word(0xeb23c07f); // CMP X3,W3,SXTW
+                    self.word(0x2a0303e0 | dst);
+                } else {
+                    self.word(0x9b407c04 | b << 16 | a << 5); // SMULH X4,Xa,Xb
+                    self.word(0x9b007c03 | b << 16 | a << 5);
+                    self.word(0xeb83fc9f); // CMP X4,X3,ASR #63
+                    self.mov(dst, 3)
+                }
+                // C:V is 10 when the product fits and 01 otherwise.
+                self.word(0x1a9f17e4); // CSET W4,EQ
+                self.word(0x11000484); // ADD W4,W4,#1
+                self.word(0xb3640485); // BFI X5,X4,#28,#2
+                self.word(0xd51b4205);
+            }
             And | Or | Xor => {
                 let base = match op.op {
                     And => 0x0a000000,

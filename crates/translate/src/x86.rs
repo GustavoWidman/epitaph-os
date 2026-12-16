@@ -439,6 +439,15 @@ impl Reader<'_> {
     }
     fn multiply(&self, bits: u8, x: Value, y: Value, signed: bool, destination: Option<u8>) {
         let b = self.b;
+        if signed && bits >= 32 && destination.is_some() {
+            b.arithmetic.set(Some(crate::ir::Arithmetic {
+                op: Mul,
+                args: [x, y],
+                bits,
+                dst: destination,
+                live: 0,
+            }));
+        }
         let widen = |v| {
             if signed {
                 b.signed(v, bits)

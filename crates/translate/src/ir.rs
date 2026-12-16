@@ -181,6 +181,16 @@ impl Builder {
         }
     }
     pub(super) fn low(&self, a: Value, bits: u8) -> Value {
+        if let Temp(t) = a {
+            let steps = self.steps.borrow();
+            let step = &steps[t];
+            match step.op {
+                Op::Load(width) | Op::Atomic(width, _) if width <= bits => return a,
+                Op::Compute(And) if matches!(step.args[1],Imm(k) if k<=mask(bits)) => return a,
+                Op::Compute(Eq | Less) => return a,
+                _ => {}
+            }
+        }
         self.alu(And, a, Imm(mask(bits)))
     }
     pub(super) fn signed(&self, a: Value, bits: u8) -> Value {
@@ -194,6 +204,12 @@ impl Builder {
         self.alu(Xor, a, Imm(1))
     }
     pub(super) fn select(&self, cond: Value, yes: Value, no: Value) -> Value {
+        if cond == Imm(1) || yes == no {
+            return yes;
+        }
+        if cond == Imm(0) {
+            return no;
+        }
         let m = self.alu(Sub, Imm(0), cond);
         self.alu(Xor, no, self.alu(And, m, self.alu(Xor, yes, no)))
     }
