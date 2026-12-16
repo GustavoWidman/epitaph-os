@@ -31,6 +31,7 @@ pub mod signals;
 pub mod supervise;
 pub mod trace;
 pub mod tunnel;
+pub mod turns;
 pub mod ucred;
 pub mod unix;
 pub mod unnamed_files;

@@ -5,6 +5,7 @@ use std::time::Duration;
 use super::fail;
 use super::identity::must;
 use super::raw::{call, Sys, EAGAIN};
+use super::sys;
 
 const SIG_BLOCK: u64 = 0;
 
@@ -75,4 +76,15 @@ pub fn pending(signal: i32) -> bool {
     let args = [&raw mut set as u64, 8];
     must(call(Sys::rt_sigpending, args), "rt_sigpending");
     set & 1 << (signal - 1) != 0
+}
+
+/// Interrupts the call that the process waits in with a signal whose handler
+/// does nothing, `delay` from the time of this call.
+pub fn interrupt_after(delay: Duration) {
+    const SIGALRM: i32 = 14;
+    extern "C" fn nothing(_signal: i32) {}
+    sys::set_handler(SIGALRM, nothing as extern "C" fn(i32) as usize, 0);
+    let once = [0, 0, delay.as_secs(), delay.subsec_micros().into()];
+    let args = [0, once.as_ptr() as u64, 0];
+    must(call(Sys::setitimer, args), "setitimer");
 }
