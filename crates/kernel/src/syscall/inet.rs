@@ -128,6 +128,9 @@ const ICMP_FILTER: u32 = 1;
 /// Linux's `rmem_max` and `wmem_max`: the most `SO_RCVBUF` and
 /// `SO_SNDBUF` give without the `FORCE` variants.
 const BUFFER_MAX: usize = 212_992;
+/// Linux's `SOCK_MIN_SNDBUF` and `SOCK_MIN_RCVBUF`.
+pub(super) const MIN_SEND_BUFFER: usize = 4608;
+pub(super) const MIN_RECEIVE_BUFFER: usize = 2304;
 
 pub fn is_inet(domain: u32) -> bool {
     domain == AF_INET || domain == AF_INET6
@@ -879,12 +882,12 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 }
                 SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE => {
                     let force = SocketOption(name) == SocketOption::SO_SNDBUFFORCE;
-                    let size = buffer_size(read_int(value, length)?, force, 4608);
+                    let size = buffer_size(read_int(value, length)?, force, MIN_SEND_BUFFER);
                     set_common(&socket, |options| options.send_buffer = Some(size));
                 }
                 SocketOption::SO_RCVBUF | SocketOption::SO_RCVBUFFORCE => {
                     let force = SocketOption(name) == SocketOption::SO_RCVBUFFORCE;
-                    let size = buffer_size(read_int(value, length)?, force, 2304);
+                    let size = buffer_size(read_int(value, length)?, force, MIN_RECEIVE_BUFFER);
                     set_common(&socket, |options| options.receive_buffer = Some(size));
                 }
                 SocketOption::SO_REUSEADDR => {

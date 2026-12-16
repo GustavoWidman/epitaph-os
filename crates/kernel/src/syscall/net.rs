@@ -15,7 +15,7 @@ use vfs::{Access, Dev, OpenFile};
 
 use super::{
     event,
-    inet::{self, Source},
+    inet::{self, Source, MIN_RECEIVE_BUFFER, MIN_SEND_BUFFER},
     link,
     rw::iovecs,
     with_caller, Result,
@@ -597,20 +597,20 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
         return room.name(&bytes[..length]);
     }
     let int = |v: usize| (v as i32).to_ne_bytes().to_vec();
-    let (send, receive) = socket.buffers();
+    let settings = socket.settings();
     let bytes = match SocketOption(name) {
         SocketOption::SO_TYPE => int(socket.kind().raw() as usize),
         SocketOption::SO_DOMAIN => int(AF_UNIX as usize),
         SocketOption::SO_PROTOCOL => int(0),
         SocketOption::SO_ERROR => int(socket.take_error().map_or(0, |err| err as usize)),
-        SocketOption::SO_SNDBUF => int(send),
-        SocketOption::SO_RCVBUF => int(receive),
-        SocketOption::SO_PASSCRED => int(socket.pass_cred().into()),
-        SocketOption(name) if Stamps::have(name) => int(socket.stamps().is_on(name).into()),
+        SocketOption::SO_SNDBUF => int(settings.send_buffer),
+        SocketOption::SO_RCVBUF => int(settings.receive_buffer),
+        SocketOption::SO_PASSCRED => int(settings.pass_cred.into()),
+        SocketOption(name) if Stamps::have(name) => int(settings.stamps.is_on(name).into()),
         SocketOption::SO_ACCEPTCONN => int(socket.listening().into()),
         SocketOption::SO_PEERPIDFD => {
-            let process = socket.peer_process().ok_or(Errno::ENODATA)?;
-            let fd = pidfd::install(PidFd::of_process(process), OpenFlags::empty())?;
+            let peer = socket.peer_cred().ok_or(Errno::ENODATA)?;
+            let fd = pidfd::install(PidFd::of_process(peer.process), OpenFlags::empty())?;
             return room.fill(&fd.to_ne_bytes()).inspect_err(|_| {
                 let _ = current().thread().files().close(fd);
             });
@@ -660,14 +660,24 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
         {
             return Err(Errno::EPERM);
         }
-        SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE => {
-            socket.set_buffer(true, int()?.max(0) as usize);
+        option @ (SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE) => {
+            let force = option == SocketOption::SO_SNDBUFFORCE;
+            let size = inet::buffer_size(int()?, force, MIN_SEND_BUFFER);
+            socket.set(|settings| settings.send_buffer = size);
         }
-        SocketOption::SO_RCVBUF | SocketOption::SO_RCVBUFFORCE => {
-            socket.set_buffer(false, int()?.max(0) as usize);
+        option @ (SocketOption::SO_RCVBUF | SocketOption::SO_RCVBUFFORCE) => {
+            let force = option == SocketOption::SO_RCVBUFFORCE;
+            let size = inet::buffer_size(int()?, force, MIN_RECEIVE_BUFFER);
+            socket.set(|settings| settings.receive_buffer = size);
         }
-        SocketOption::SO_PASSCRED => socket.set_pass_cred(int()? != 0),
-        SocketOption(name) if Stamps::have(name) => socket.set_stamps(name, int()? != 0),
+        SocketOption::SO_PASSCRED => {
+            let on = int()? != 0;
+            socket.set(|settings| settings.pass_cred = on);
+        }
+        SocketOption(name) if Stamps::have(name) => {
+            let on = int()? != 0;
+            socket.set(|settings| settings.stamps.set(name, on));
+        }
         SocketOption::SO_REUSEADDR
         | SocketOption::SO_KEEPALIVE
         | SocketOption::SO_BROADCAST
@@ -817,15 +827,11 @@ fn claimed_cred(claimed: Ucred) -> Result<Sender> {
     let names = &cred.user_ns;
     let current = current();
     let own = current.process().identity();
-    let pid_ok = claimed.pid == own.own();
-    if !pid_ok {
-        cred.require_in(own.ns().owner(), Capability::SysAdmin)?;
-    }
-    let process = match pid_ok {
-        true => own.clone(),
+    let process = match claimed.pid == own.own() {
+        true => current.process().clone(),
         false => {
-            let process = process::find_here(claimed.pid).ok_or(Errno::ESRCH)?;
-            process.identity().clone()
+            cred.require_in(own.ns().owner(), Capability::SysAdmin)?;
+            process::find_here(claimed.pid).ok_or(Errno::ESRCH)?
         }
     };
     let claimed = Sender {
