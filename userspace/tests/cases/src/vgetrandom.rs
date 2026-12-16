@@ -171,7 +171,7 @@ impl Vgetrandom {
 }
 
 /// The address of what the vDSO exports as `name`.
-fn symbol(name: &CStr) -> Option<usize> {
+pub fn symbol(name: &CStr) -> Option<usize> {
     const PT_LOAD: u32 = 1;
     const PT_DYNAMIC: u32 = 2;
     const DT_STRTAB: u64 = 5;

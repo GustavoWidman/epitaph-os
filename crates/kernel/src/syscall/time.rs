@@ -70,7 +70,8 @@ pub(crate) fn duration(spec: Timespec) -> Result<Duration> {
     Ok(Duration::new(spec.tv_sec as u64, spec.tv_nsec as u32))
 }
 
-/// Alarm clocks read the same time as the clocks their timers follow.
+/// The clock that `clock_gettime` reads for `id`: one whose timers would
+/// wake the machine has the time of the one like it.
 fn readable_clock(id: i32) -> Option<Clock> {
     match id {
         CLOCK_REALTIME_ALARM => Some(Clock::Realtime),
@@ -88,11 +89,14 @@ pub fn clock_gettime(id: i32, buf: u64) -> Result {
     Ok(0)
 }
 
-/// `clock_getres`: every clock reads the same nanosecond counter, coarse
-/// ones included, so each resolves to one nanosecond, but for the CPU
-/// clocks that count ticks.
+/// `clock_getres`: every clock reads the same nanosecond counter, so each
+/// resolves to a nanosecond, but for the CPU clocks, which count ticks, and
+/// the coarse ones, by which programs learn how long a tick is.
 pub fn clock_getres(id: i32, buf: u64) -> Result {
     let resolution = match readable_clock(id) {
+        Some(_) if matches!(id, CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE) => {
+            crate::sched::TICK
+        }
         Some(_) => Duration::from_nanos(1),
         None => CpuClock::from_id(id)?.resolution(),
     };

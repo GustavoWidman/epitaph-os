@@ -15,6 +15,9 @@
 // CLOCK_REALTIME, MONOTONIC, MONOTONIC_RAW, REALTIME_COARSE,
 // MONOTONIC_COARSE and BOOTTIME.
 .set SERVED_CLOCKS, 0xf3
+// Those of them that resolve to a nanosecond. The coarse ones resolve to a
+// tick, which the kernel says.
+.set EXACT_CLOCKS, 0x93
 
 // x9: nanoseconds on the monotonic clock; x10: how far the realtime clock is
 // ahead. Clobbers x11 to x15.
@@ -113,7 +116,7 @@ vdso_gettimeofday:
 vdso_clock_getres:
     cmp w0, #7
     b.hi 9f
-    mov w9, #SERVED_CLOCKS
+    mov w9, #EXACT_CLOCKS
     lsr w9, w9, w0
     tbz w9, #0, 9f
     cbz x1, 5f
