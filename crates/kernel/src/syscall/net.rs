@@ -398,7 +398,11 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
 }
 
 pub fn socketpair(domain: u32, raw_type: u32, protocol: u32, fds: u64) -> Result {
-    if inet::is_inet(domain) || link::is_link(domain) {
+    if inet::is_inet(domain) {
+        inet::socket(domain, raw_type, protocol)?;
+        return Err(Errno::EOPNOTSUPP);
+    }
+    if link::is_link(domain) {
         return Err(Errno::EOPNOTSUPP);
     }
     check_family(domain, protocol)?;
