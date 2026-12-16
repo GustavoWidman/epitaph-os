@@ -10,12 +10,11 @@ fn auxv() -> [u64; 3] {
         fn getauxval(kind: u64) -> u64;
     }
     let bytes = fs::read("/proc/self/auxv").unwrap();
+    let (entries, tail) = bytes.as_chunks::<16>();
+    assert!(tail.is_empty());
     let word = |b: &[u8]| u64::from_ne_bytes(b.try_into().unwrap());
     [AuxType::AT_HWCAP, AuxType::AT_HWCAP2, AuxType::AT_HWCAP3].map(|kind| {
-        let pair = bytes
-            .chunks_exact(16)
-            .find(|p| word(&p[..8]) == kind.0)
-            .unwrap();
+        let pair = entries.iter().find(|p| word(&p[..8]) == kind.0).unwrap();
         let value = word(&pair[8..]);
         // SAFETY: getauxval accepts any tag.
         assert_eq!(value, unsafe { getauxval(kind.0) });
