@@ -4,11 +4,12 @@
 //! spacing of the finest possible exact result) excludes subnormals
 //! even on cancellation. Rounding can only coarsen that spacing.
 
-use super::{And, Arm, Or, Place, ARM_VECTOR_BASE, VECTOR};
+use super::{And, Arm, Machine, Or, Place, ARM_VECTOR_BASE, VECTOR};
 use crate::{
     ir::Instruction,
     simd::{Float, Packed},
-    FlagSource, Site,
+    unit::Node,
+    Exit, Features, FlagSource, Site,
 };
 use alloc::vec::Vec;
 
@@ -46,41 +47,48 @@ fn index(slot: u8) -> usize {
     usize::from((slot - VECTOR) / 2)
 }
 
-fn prefix(insns: &[Instruction]) -> Option<(usize, u16)> {
-    let mut values = [None; 16];
-    let mut inputs = 0;
-    let mut operations = 0;
-    let mut count = 0;
-    for i in insns {
-        let mut read = |slot| {
-            let idx = index(slot);
-            values[idx].unwrap_or_else(|| {
-                inputs |= 1u16 << idx;
-                INPUT
-            })
-        };
-        if let Some(s) = i.scalar.filter(|s| s.bits == 64) {
-            let Some(bound) = read(s.x).combine(read(s.y), s.op) else {
-                break;
+#[derive(Default, Clone, Copy)]
+struct Bounds {
+    values: [Option<Bound>; 16],
+    inputs: u16,
+}
+
+impl Bounds {
+    fn prefix(&mut self, insns: &[Instruction]) -> Option<usize> {
+        let Self { values, inputs } = self;
+        let mut operations = 0;
+        let mut count = 0;
+        for i in insns {
+            let mut read = |slot| {
+                let idx = index(slot);
+                values[idx].unwrap_or_else(|| {
+                    *inputs |= 1u16 << idx;
+                    INPUT
+                })
             };
-            values[index(s.dst)] = Some(bound);
-            operations += 1;
-        } else if let Some(v) = i.vector.filter(|v| matches!(v.op, Packed::Copy)) {
-            let bound = read(v.x);
-            values[index(v.dst)] = Some(bound);
-        } else if let Some(c) = i.comparison.filter(|c| c.bits == 64 && c.branch_only) {
-            // A proved result can be zero but cannot be denormal. The
-            // same limits also cover a fresh operand of the final FCMP.
-            read(c.x);
-            read(c.y?);
+            if let Some(s) = i.scalar.filter(|s| s.bits == 64) {
+                let Some(bound) = read(s.x).combine(read(s.y), s.op) else {
+                    break;
+                };
+                values[index(s.dst)] = Some(bound);
+                operations += 1;
+            } else if let Some(v) = i.vector.filter(|v| matches!(v.op, Packed::Copy)) {
+                let bound = read(v.x);
+                values[index(v.dst)] = Some(bound);
+            } else if let Some(c) = i.comparison.filter(|c| c.bits == 64 && c.branch_only) {
+                // A proved result can be zero but cannot be denormal. The
+                // same limits also cover a fresh operand of the final FCMP.
+                read(c.x);
+                read(c.y?);
+                count += 1;
+                break;
+            } else {
+                break;
+            }
             count += 1;
-            break;
-        } else {
-            break;
         }
-        count += 1;
+        (operations >= 3).then_some(count)
     }
-    (operations >= 3).then_some((count, inputs))
 }
 
 impl Arm {
@@ -91,7 +99,12 @@ impl Arm {
         if !self.native_flags {
             return None;
         }
-        let (count, mut inputs) = prefix(insns)?;
+        let mut bounds = Bounds::default();
+        let count = bounds.prefix(insns)?;
+        Some((count, self.range_guard(bounds.inputs, true)))
+    }
+
+    fn range_guard(&mut self, mut inputs: u16, fast: bool) -> usize {
         // Subtract 896 from each biased exponent. Bits 8..10 are
         // clear exactly in the accepted interval. The sign bit is
         // above that mask. No instruction here modifies NZCV.
@@ -110,7 +123,7 @@ impl Arm {
             first = false;
         }
         self.alu(And, 2, 2, Place::Immediate(0x700));
-        Some((count, self.branch_zero(2, true)))
+        self.branch_zero(2, fast)
     }
     pub(in crate::emit::arm) fn arithmetic_run(
         &mut self,
@@ -155,5 +168,79 @@ impl Arm {
             }
         }
         flush(self, &mut low);
+    }
+}
+
+impl Arm {
+    /// Propagate the same proof along fallthrough edges. Each side exit
+    /// commits the preceding block before testing its original condition.
+    /// The other entries and a failed guard use the ordinary blocks.
+    pub(in crate::emit::arm) fn arithmetic_chain<'a>(
+        &mut self,
+        mut node: &'a Node,
+        nodes: &'a [Node],
+        features: Features,
+        sites: &mut Vec<Site>,
+        branches: &mut Vec<(usize, u64)>,
+    ) {
+        let mut bounds = Bounds::default();
+        let mut chain = Vec::new();
+        // Bound duplication even when a loop satisfies the proof for
+        // many successive iterations.
+        while chain.len() < 4 {
+            let i = &node.instructions;
+            let Some(last) = i.last() else { break };
+            if !matches!(node.exit, Exit::Branch(..))
+                || last.condition.is_none()
+                || last.repeat.is_some()
+            {
+                break;
+            }
+            let mut next = bounds;
+            let Some(n) = next.prefix(i) else { break };
+            if n >= i.len() {
+                break;
+            }
+            let compare = i[n - 1].comparison.is_some() && n + 1 == i.len();
+            // Accept a terminal counting branch. A load, store or
+            // other possible exit ends the trace before this block.
+            if !compare
+                && !i[n..i.len() - 1].iter().all(|i| {
+                    i.arithmetic.is_some()
+                        && i.steps
+                            .iter()
+                            .all(|s| matches!(s.op, crate::ir::Op::Compute(_)))
+                })
+            {
+                break;
+            }
+            chain.push((node, n));
+            bounds = next;
+            if !compare {
+                break;
+            }
+            let Some(successor) = nodes.iter().find(|x| x.pc == node.targets[0]) else {
+                break;
+            };
+            if chain.iter().any(|(x, _)| x.pc == successor.pc) {
+                break;
+            }
+            node = successor;
+        }
+        if chain.len() < 2 {
+            return;
+        }
+        let fallback = self.range_guard(bounds.inputs, false);
+        for &(block, n) in &chain {
+            let (prefix, tail) = block.instructions.split_at(n);
+            self.arithmetic_run(prefix, sites);
+            crate::emit::body(self, features, tail, sites, Some(block.exit));
+            branches.push((
+                self.condition(tail.last().unwrap().condition),
+                block.targets[1],
+            ));
+        }
+        branches.push((self.jump(false), chain.last().unwrap().0.targets[0]));
+        self.bind(fallback);
     }
 }

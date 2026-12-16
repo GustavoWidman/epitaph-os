@@ -5,6 +5,7 @@ use super::{integer::sample, Arch, Random, HOST, SEED};
 pub(super) fn check() {
     let mut rng = Random(SEED ^ 0x1f80);
     arithmetic_runs(&mut rng);
+    arithmetic_branches();
     nan_order(&mut rng);
     for (op, x, y, flags) in [
         (0x58, 1f32.to_bits(), 0x3380_0000, 0x20), // halfway
@@ -307,6 +308,67 @@ fn nan_order(rng: &mut Random) {
                 }
                 assert_eq!(actual, (expected, c.memory));
             }
+        }
+    }
+}
+
+/// Three straight-line reference fragments share registers. Compare
+/// the linked path with executing only the fragments before the exit.
+fn arithmetic_branches() {
+    let mut rng = Random(SEED ^ 0x3428);
+    for n in 0..128 {
+        let mut c = sample(Arch::X86, &mut rng);
+        for pair in &mut c.before.v[..6] {
+            let value = (rng.next() % 63 + 1) as f64;
+            pair[0] = value.to_bits();
+        }
+        if n % 4 == 0 {
+            // A later live-in outside the checked range forces a
+            // fallback even when the first fragment qualifies.
+            c.before.v[4][0] = 1;
+        }
+        let mut reference = sample(Arch::X86, &mut rng);
+        reference.before = c.before.clone();
+        reference.memory = c.memory;
+        for i in 0..3 {
+            // ADDSD, SUBSD, MULSD and UCOMISD, then JA to the join.
+            c.bytes.extend([
+                0xf2,
+                0x0f,
+                0x58,
+                0xc2 + i,
+                0xf2,
+                0x0f,
+                0x5c,
+                0xc1,
+                0xf2,
+                0x0f,
+                0x59,
+                0xc2,
+                0x66,
+                0x0f,
+                0x2e,
+                0xc5,
+                0x77,
+                (2 - i) * 18,
+            ]);
+        }
+        c.bytes.extend([0x39, 0xc9]);
+        for block in c.bytes[..54].as_chunks::<18>().0 {
+            reference.bytes = block[..16].to_vec();
+            reference.before.pc = 0;
+            reference.before = reference.execute(false).0;
+            if reference.before.flags[..2] == [0, 0] {
+                break;
+            }
+        }
+        let mut expected = reference.before;
+        expected.flags[..6].copy_from_slice(&[0, 1, 0, 0, 1, 0]);
+        expected.pc = c.bytes.len() as u64;
+        let actual = c.linked();
+        assert_eq!(actual, (expected, c.memory), "{n}");
+        if HOST == Arch::X86 {
+            assert_eq!(actual, c.execute(true));
         }
     }
 }

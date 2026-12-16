@@ -218,6 +218,16 @@ impl Machine for Arm {
             self.sha_run(insns, features, flags, sites)
         }
     }
+    fn arithmetic_trace(
+        &mut self,
+        node: &crate::unit::Node,
+        nodes: &[crate::unit::Node],
+        features: crate::Features,
+        sites: &mut Vec<crate::Site>,
+        branches: &mut Vec<(usize, u64)>,
+    ) {
+        self.arithmetic_chain(node, nodes, features, sites, branches)
+    }
     fn guarded_prefix(
         &mut self,
         insns: &[crate::ir::Instruction],

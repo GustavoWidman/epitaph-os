@@ -150,6 +150,15 @@ trait Machine {
     ) -> usize {
         0
     }
+    fn arithmetic_trace(
+        &mut self,
+        _node: &Node,
+        _nodes: &[Node],
+        _features: Features,
+        _sites: &mut Vec<Site>,
+        _branches: &mut Vec<(usize, u64)>,
+    ) {
+    }
     fn guarded_prefix(
         &mut self,
         _insns: &[Instruction],
@@ -434,6 +443,14 @@ fn graph<M: Machine>(
                 branches.push((m.jump(false), next));
             }
             continue;
+        }
+        if native_flags
+            && node
+                .instructions
+                .first()
+                .is_some_and(|i| i.scalar.is_some() || i.vector.is_some())
+        {
+            m.arithmetic_trace(node, nodes, features, &mut sites, &mut branches);
         }
         let mut instructions = &node.instructions[..];
         if let Some((count, fast)) = m.guarded_prefix(instructions, features) {
