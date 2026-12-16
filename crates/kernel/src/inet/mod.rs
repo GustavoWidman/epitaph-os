@@ -725,6 +725,22 @@ impl net::tcp::Output for From<'_, '_> {
         self.queue.send_from(packet, self.sender);
     }
 
+    fn count(&mut self, event: net::tcp::Counter) {
+        use net::tcp::Counter;
+        let stat = match event {
+            Counter::Timeout => Stat::Timeout,
+            Counter::SynRetransmit => Stat::SynRetransmit,
+            Counter::FastRetransmit => Stat::FastRetransmit,
+            Counter::OutOfOrder => Stat::OutOfOrder,
+            Counter::OutOfOrderDrop => Stat::OutOfOrderDrop,
+            Counter::ZeroWindowDrop => Stat::ZeroWindowDrop,
+            Counter::WindowProbe => Stat::WindowProbe,
+            Counter::KeepAlive => Stat::KeepAlive,
+            Counter::DelayedAck => Stat::DelayedAck,
+        };
+        self.queue.net.inet.stats.count(false, stat);
+    }
+
     fn resent(&mut self, segments: u32) {
         let stats = &self.queue.net.inet.stats;
         stats.add(false, Stat::TcpRetransmitted, segments as usize);

@@ -199,12 +199,28 @@ impl core::ops::BitOrAssign for Events {
     }
 }
 
+/// Events reported to the network namespace of a connection.
+#[derive(Clone, Copy, Debug)]
+pub enum Counter {
+    Timeout,
+    SynRetransmit,
+    FastRetransmit,
+    OutOfOrder,
+    OutOfOrderDrop,
+    ZeroWindowDrop,
+    WindowProbe,
+    KeepAlive,
+    DelayedAck,
+}
+
 /// Where a connection's packets go.
 pub trait Output {
     fn send(&mut self, packet: Packet);
 
     /// The last packet sent carries `segments` that went before.
     fn resent(&mut self, _segments: u32) {}
+
+    fn count(&mut self, _event: Counter) {}
 }
 
 impl Output for alloc::vec::Vec<Packet> {

@@ -192,7 +192,30 @@ fn raw_v6() {
     }
 }
 
+fn counter(file: &str, group: &str, name: &str) -> u64 {
+    let text = std::fs::read_to_string(format!("/proc/net/{file}")).unwrap();
+    let mut lines = text.lines().filter(|line| line.starts_with(group));
+    let at = lines
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .position(|field| field == name)
+        .unwrap();
+    lines
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(at)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
 fn tcp() {
+    let retransmits = || counter("snmp", "Tcp:", "RetransSegs");
+    let syns = || counter("netstat", "TcpExt:", "TCPSynRetrans");
+    let timeouts = || counter("netstat", "TcpExt:", "TCPTimeouts");
+    let before = (retransmits(), syns(), timeouts());
     let (listener, to) = bound_to(SOCK_STREAM, "127.0.0.1:0");
     must(listen(&listener, 8), "listen");
     let nothing = [insn(RET_K, 0, 0, 0)];
@@ -214,6 +237,10 @@ fn tcp() {
         fail("a listener whose filter keeps everything did not answer");
     }
     let (server, _) = must(accept(&listener, 0), "accept");
+    assert!(
+        retransmits() > before.0 && syns() > before.1 && timeouts() > before.2,
+        "the first SYN timed out and another reached the listener"
+    );
     if must(
         get_int(&server, SOL_SOCKET, SO_LOCK_FILTER),
         "SO_LOCK_FILTER",

@@ -65,6 +65,16 @@ pub enum Stat {
     /// Handshakes a listener with a full queue did not take.
     ListenOverflows,
     ListenDrops,
+    RequestQueueFull,
+    Timeout,
+    SynRetransmit,
+    FastRetransmit,
+    OutOfOrder,
+    OutOfOrderDrop,
+    ZeroWindowDrop,
+    WindowProbe,
+    KeepAlive,
+    DelayedAck,
 
     /// What went from one socket of this machine to another without segments,
     /// in the packets it would have taken. It is also in each count that those
