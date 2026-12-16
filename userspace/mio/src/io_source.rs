@@ -35,7 +35,7 @@ use crate::{event, Interest, Registry, Token};
 /// [`Poll`]: crate::Poll
 /// [`do_io`]: IoSource::do_io
 pub struct IoSource<T> {
-    state: IoSourceState,
+    pub(crate) state: IoSourceState,
     inner: T,
     #[cfg(debug_assertions)]
     selector_id: SelectorId,

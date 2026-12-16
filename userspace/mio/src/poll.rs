@@ -465,6 +465,17 @@ impl AsRawFd for Poll {
     }
 }
 
+#[cfg(all(
+    target_os = "epitaph",
+    feature = "os-poll",
+    not(mio_unsupported_force_poll_poll)
+))]
+impl Drop for Poll {
+    fn drop(&mut self) {
+        self.registry.selector.stop();
+    }
+}
+
 impl fmt::Debug for Poll {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_struct("Poll").finish()

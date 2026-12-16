@@ -116,6 +116,18 @@ impl TcpListener {
     /// If an accepted stream is returned, the remote address of the peer is
     /// returned along with it.
     pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        #[cfg(all(
+            target_os = "epitaph",
+            feature = "os-poll",
+            not(mio_unsupported_force_poll_poll)
+        ))]
+        if let Some(input) = &self.inner.state.inbox {
+            return input
+                .lock()
+                .unwrap()
+                .accept(&self.inner, &self.inner.state)
+                .map(|(stream, addr)| (TcpStream::from_std(stream), addr));
+        }
         self.inner.do_io(|inner| {
             sys::tcp::accept(inner).map(|(stream, addr)| (TcpStream::from_std(stream), addr))
         })
@@ -160,6 +172,12 @@ impl event::Source for TcpListener {
         token: Token,
         interests: Interest,
     ) -> io::Result<()> {
+        #[cfg(all(
+            target_os = "epitaph",
+            feature = "os-poll",
+            not(mio_unsupported_force_poll_poll)
+        ))]
+        self.inner.state.tcp(registry, true);
         self.inner.register(registry, token, interests)
     }
 

@@ -20,6 +20,14 @@
 //! Write use the descriptor and watch for room after a short write or EAGAIN.
 //! This preserves the exact accepted prefix on exit and SO_ERROR/EPIPE.
 
+#[path = "tcp_queue.rs"]
+mod tcp_queue;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Condvar,
+};
+use tcp_queue::Shared;
+
 #[path = "epoll.rs"]
 mod epoll;
 pub use epoll::{event, Event, Events};
@@ -45,7 +53,10 @@ pub(crate) enum Selector {
 
 #[derive(Debug)]
 pub(crate) struct Native {
-    queue: Queue,
+    queue: Arc<Queue>,
+    exclusive: bool,
+    dispatched: Condvar,
+    wake_requested: AtomicBool,
     owner: u32,
     table: Mutex<Table>,
 }
@@ -57,10 +68,21 @@ struct Table {
     ready: VecDeque<u32>,
     waker: Option<Token>,
     woken: bool,
+    // Temporary watches for streams whose send buffer filled.
+    writers: HashMap<u32, u32>,
+    waiting: bool,
+    stopped: bool,
+    retiring: HashMap<u32, Shared>,
+    dirty: Vec<u32>,
+    ops: Vec<Op>,
 }
 
 #[derive(Debug)]
 struct Source {
+    fd: RawFd,
+    inbox: Option<Shared>,
+    attached: bool,
+    writer: Option<u32>,
     token: Token,
     mask: u32,
     pending: u32,
@@ -70,11 +92,16 @@ impl Selector {
     pub fn new() -> io::Result<Self> {
         match Queue::new(16 << 20) {
             Ok(queue) => Ok(Self::Native(Arc::new(Native {
-                queue,
+                queue: Arc::new(queue),
+                exclusive: std::env::var_os("MIO_EPITAPH_TCP").is_some_and(|v| v == "1"),
+                dispatched: Condvar::new(),
+                wake_requested: AtomicBool::new(false),
                 owner: std::process::id(),
                 table: Mutex::default(),
             }))),
-            Err(::epitaph::Error(libc::ENOSYS | libc::ENOMEM)) => epoll::Selector::new().map(Self::Epoll),
+            Err(::epitaph::Error(libc::ENOSYS | libc::ENOMEM)) => {
+                epoll::Selector::new().map(Self::Epoll)
+            }
             Err(err) => Err(os(err)),
         }
     }
@@ -104,7 +131,7 @@ impl Selector {
     pub fn register(&self, fd: RawFd, token: Token, interests: Interest) -> io::Result<()> {
         match self {
             Self::Epoll(ep) => ep.register(fd, token, interests),
-            Self::Native(native) => native.watch(fd, token, interests, false),
+            Self::Native(native) => native.watch(fd, token, interests, false, None),
         }
     }
 
@@ -112,14 +139,14 @@ impl Selector {
         pub fn reregister(&self, fd: RawFd, token: Token, interests: Interest) -> io::Result<()> {
             match self {
                 Self::Epoll(ep) => ep.reregister(fd, token, interests),
-                Self::Native(native) => native.watch(fd, token, interests, true),
+                Self::Native(native) => native.watch(fd, token, interests, true, None),
             }
         }
 
         pub fn deregister(&self, fd: RawFd) -> io::Result<()> {
             match self {
                 Self::Epoll(ep) => ep.deregister(fd),
-                Self::Native(native) => native.remove(fd),
+                Self::Native(native) => native.remove(fd, true),
             }
         }
     }
@@ -151,34 +178,168 @@ impl Native {
 
     fn submit(&self, op: Op) -> io::Result<()> {
         // SAFETY: only CLOSE and WAKE, neither names user memory.
-        unsafe { self.queue.turn(&[op], &mut [], None) }.map(|_| ()).map_err(os)
+        unsafe { self.queue.turn(&[op], &mut [], None) }
+            .map(|_| ())
+            .map_err(os)
     }
 
-    fn watch(&self, fd: RawFd, token: Token, interests: Interest, replace: bool) -> io::Result<()> {
+    fn watch(
+        &self,
+        fd: RawFd,
+        token: Token,
+        interests: Interest,
+        replace: bool,
+        mut inbox: Option<Shared>,
+    ) -> io::Result<()> {
         self.check_owner()?;
-        let mut table = self.table.lock().unwrap();
-        if replace && !table.handles.contains_key(&fd) {
-            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        if let Some(input) = &inbox {
+            input.lock().unwrap().check_owner()?;
         }
-        // Installing a new watch samples readiness even without a new edge.
-        // A SourceFd may also reuse the number of a file closed without DEL.
-        let handle = self.queue.watch(fd).map_err(os)?;
-        if let Some(old) = table.handles.insert(fd, handle) {
-            table.sources.remove(&old);
-            self.submit(Op { code: CLOSE, handle: old, ..Op::default() })?;
+        let mut table = self.table.lock().unwrap();
+        if table.stopped {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
         let mask = epoll::interests_to_epoll(interests) | (libc::EPOLLERR | libc::EPOLLHUP) as u32;
-        table.sources.insert(handle, Source { token, mask, pending: 0 });
+        let old = table.handles.get(&fd).copied();
+        if replace {
+            let previous = old.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+            let source = table.sources.get_mut(&previous).unwrap();
+            inbox = source.inbox.clone();
+            if source.attached {
+                source.token = token;
+                source.mask = mask;
+                let mut bits = inbox.as_ref().unwrap().lock().unwrap().ready();
+                if source.writer.is_some() {
+                    bits &= !(libc::EPOLLOUT as u32);
+                }
+                let queued = source.pending != 0;
+                source.pending &= mask;
+                if queued && source.pending == 0 {
+                    table.ready.retain(|&h| h != previous);
+                }
+                return self.publish(&mut table, previous, bits);
+            }
+        } else if old.is_some_and(|h| table.sources[&h].inbox.is_some()) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+
+        // A connection in SYN_SENT is watchable before it can be served.
+        let served = inbox.as_ref().and_then(|_| {
+            // A refused connect can already have left SYN_SENT. Preserve
+            // the descriptor's error and hangup bits until take_error.
+            let mut sample = libc::pollfd {
+                fd,
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: sample is a writable array of one pollfd.
+            if unsafe { libc::poll(&mut sample, 1, 0) } != 0 {
+                return None;
+            }
+            self.queue.attach(fd).ok()
+        });
+        let handle = match served {
+            Some(handle) => handle,
+            None => self.queue.watch(fd).map_err(os)?,
+        };
+        if let Some(old) = table.handles.insert(fd, handle) {
+            table.sources.remove(&old);
+            self.submit(close(old))?;
+        }
+        let buffered = inbox.as_ref().map_or(0, |input| {
+            let mut input = input.lock().unwrap();
+            input.handle = served;
+            input.ready()
+        });
+        table.sources.insert(
+            handle,
+            Source {
+                fd,
+                token,
+                mask,
+                pending: 0,
+                attached: served.is_some(),
+                writer: None,
+                inbox,
+            },
+        );
+        self.publish(&mut table, handle, buffered)
+    }
+
+    fn publish(&self, table: &mut Table, handle: u32, bits: u32) -> io::Result<()> {
+        if bits != 0 {
+            table.ready(handle, bits);
+            if table.waiting && !table.ready.is_empty() {
+                self.submit(Op {
+                    code: WAKE,
+                    ..Op::default()
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "net")]
+    fn blocked(&self, fd: RawFd) -> io::Result<()> {
+        let mut table = self.table.lock().unwrap();
+        let Some(&handle) = table.handles.get(&fd) else {
+            return Ok(());
+        };
+        let source = table.sources.get_mut(&handle).unwrap();
+        if source.attached && source.writer.is_none() {
+            // The initial WATCH samples writability, including a transition
+            // between the write and the watch.
+            let watch = self.queue.watch(fd).map_err(os)?;
+            source.writer = Some(watch);
+            table.writers.insert(watch, handle);
+        }
         Ok(())
     }
 
     #[cfg(any(feature = "net", feature = "os-ext"))]
-    fn remove(&self, fd: RawFd) -> io::Result<()> {
+    fn remove(&self, fd: RawFd, handoff: bool) -> io::Result<()> {
         self.check_owner()?;
         let mut table = self.table.lock().unwrap();
-        let handle = table.handles.remove(&fd).ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
-        table.sources.remove(&handle);
-        self.submit(Op { code: CLOSE, handle, ..Op::default() })
+        let handle = table
+            .handles
+            .remove(&fd)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+        let source = table.sources.remove(&handle).unwrap();
+        self.submit(close(handle))?;
+        if let Some(watch) = source.writer {
+            table.writers.remove(&watch);
+            self.submit(close(watch))?;
+        }
+        if source.attached {
+            let served = handle;
+            let inbox = source.inbox.unwrap();
+            // CLOSE excludes future events, but a turn can have returned to
+            // user space without dispatching its final bytes yet.
+            if handoff && table.waiting {
+                table.retiring.insert(served, inbox.clone());
+                self.submit(Op {
+                    code: WAKE,
+                    ..Op::default()
+                })?;
+                table = self
+                    .dispatched
+                    .wait_while(table, |t| t.retiring.contains_key(&served))
+                    .unwrap();
+            }
+            inbox.lock().unwrap().detach(&mut table.ops);
+            self.flush(&mut table.ops)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&self, ops: &mut Vec<Op>) -> io::Result<()> {
+        if !ops.is_empty() {
+            // SAFETY: only CLOSE and RELEASE after the last borrow of a piece.
+            let result = unsafe { self.queue.turn(ops, &mut [], None) };
+            ops.clear();
+            result.map_err(os)?;
+        }
+        Ok(())
     }
 
     fn select(&self, events: &mut Events, timeout: Option<Duration>) -> io::Result<()> {
@@ -194,11 +355,16 @@ impl Native {
             if table.woken {
                 table.woken = false;
                 if let Some(token) = table.waker {
-                    events.push(Event { events: libc::EPOLLIN as u32, u64: token.0 as u64 });
+                    events.push(Event {
+                        events: libc::EPOLLIN as u32,
+                        u64: token.0 as u64,
+                    });
                 }
             }
             while events.len() < events.capacity() {
-                let Some(handle) = table.ready.pop_front() else { break };
+                let Some(handle) = table.ready.pop_front() else {
+                    break;
+                };
                 if let Some(source) = table.sources.get_mut(&handle) {
                     events.push(Event {
                         events: std::mem::take(&mut source.pending),
@@ -209,33 +375,198 @@ impl Native {
             if !events.is_empty() {
                 return Ok(());
             }
-            drop(table);
-            let wait = timeout.map(|limit| start.map_or(limit, |at| limit.saturating_sub(at.elapsed())));
-            // SAFETY: there are no ops. Only the Poll receives events.
-            let n = unsafe { self.queue.turn(&[], &mut notices, wait) }.map_err(os)?;
-            if n == 0 {
-                return Ok(());
+            // A deregistered socket may already have loans from a different
+            // queue. Only spill handles still owned by this table.
+            let Table {
+                dirty,
+                ops,
+                sources,
+                ..
+            } = &mut *table;
+            for served in dirty.drain(..) {
+                if let Some(input) = sources
+                    .get(&served)
+                    .and_then(|source| source.inbox.as_ref())
+                {
+                    input.lock().unwrap().spill(ops);
+                }
             }
+            let mut ops = std::mem::take(ops);
+            table.waiting = true;
+            drop(table);
+            let wait =
+                timeout.map(|limit| start.map_or(limit, |at| limit.saturating_sub(at.elapsed())));
+            // SAFETY: every RELEASE consumes a Piece or an ACCEPTED address.
+            // No reference to either remains. No op borrows other memory.
+            let result = unsafe { self.queue.turn(&ops, &mut notices, wait) }.map_err(os);
             table = self.table.lock().unwrap();
-            for notice in &notices[..n] {
-                if notice.kind == WOKEN {
-                    table.woken = true;
-                } else if notice.kind == READY {
-                    let Some(source) = table.sources.get_mut(&notice.handle) else { continue };
-                    let ready = notice.value & source.mask;
-                    if ready != 0 {
-                        let first = source.pending == 0;
-                        source.pending |= ready;
-                        if first {
-                            table.ready.push_back(notice.handle);
+            table.waiting = false;
+            // Even an interrupted or failed wait can have applied ops.
+            // Replaying RELEASE could free a block containing a live loan.
+            ops.clear();
+            table.ops = ops;
+            let n = result.as_ref().copied().unwrap_or(0);
+            for &notice in &notices[..n] {
+                // WATCH needs no separate readiness queue when this batch
+                // fits. Each READY carries the full poll mask for its fd.
+                if !self.exclusive && notice.kind == READY && n <= events.capacity() {
+                    if let Some(source) = table.sources.get(&notice.handle) {
+                        let ready = notice.value & source.mask;
+                        if ready != 0 {
+                            events.push(Event {
+                                events: ready,
+                                u64: source.token.0 as u64,
+                            });
                         }
                     }
+                } else {
+                    table.receive(self, notice);
                 }
+            }
+            if !table.retiring.is_empty() {
+                table.retiring.clear();
+                self.dispatched.notify_all();
+            }
+            // An accepted connection must be detached before its fd can be
+            // returned by accept and registered on a different selector.
+            if table.ops.iter().any(|op| op.code == CLOSE) {
+                self.flush(&mut table.ops)?;
+            }
+            if result? == 0 {
+                return Ok(());
             }
             if !table.woken && table.ready.is_empty() && wait == Some(Duration::ZERO) {
                 return Ok(());
             }
         }
+    }
+}
+
+fn close(handle: u32) -> Op {
+    Op {
+        code: CLOSE,
+        handle,
+        ..Op::default()
+    }
+}
+
+impl Table {
+    fn ready(&mut self, handle: u32, bits: u32) {
+        let Some(source) = self.sources.get_mut(&handle) else {
+            return;
+        };
+        let ready = bits & source.mask;
+        if ready != 0 {
+            if source.pending == 0 {
+                self.ready.push_back(handle);
+            }
+            source.pending |= ready;
+        }
+    }
+
+    fn receive(&mut self, native: &Native, notice: Notice) {
+        let handle = notice.handle;
+        match notice.kind {
+            WOKEN => self.woken |= native.wake_requested.swap(false, Ordering::Acquire),
+            READY => {
+                if let Some(&stream) = self.writers.get(&handle) {
+                    let bits =
+                        notice.value & (libc::EPOLLOUT | libc::EPOLLERR | libc::EPOLLHUP) as u32;
+                    if bits != 0 {
+                        self.writers.remove(&handle);
+                        self.sources.get_mut(&stream).unwrap().writer = None;
+                        self.ops.push(close(handle));
+                        self.ready(stream, bits);
+                    }
+                    return;
+                }
+                let Some(source) = self.sources.get(&handle) else {
+                    return;
+                };
+                if let Some(inbox) = &source.inbox {
+                    if notice.value & (libc::EPOLLERR | libc::EPOLLHUP) as u32 == 0 {
+                        let mut input = inbox.lock().unwrap();
+                        if let Ok(served) = native.queue.attach(source.fd) {
+                            input.handle = Some(served);
+                            drop(input);
+                            let mut source = self.sources.remove(&handle).unwrap();
+                            source.attached = true;
+                            self.handles.insert(source.fd, served);
+                            self.sources.insert(served, source);
+                            self.ops.push(close(handle));
+                            self.ready(served, notice.value & libc::EPOLLOUT as u32);
+                            return;
+                        }
+                    }
+                }
+                self.ready(handle, notice.value);
+            }
+            _ => {
+                let inbox = self
+                    .sources
+                    .get(&handle)
+                    .and_then(|s| s.inbox.as_ref())
+                    .or_else(|| self.retiring.get(&handle));
+                if let Some(inbox) = inbox {
+                    let mut input = inbox.lock().unwrap();
+                    let had_loans = input.has_loans();
+                    let bits = input.receive(&native.queue, notice, &mut self.ops);
+                    if !had_loans && input.has_loans() {
+                        self.dirty.push(handle);
+                    }
+                    drop(input);
+                    self.ready(handle, bits);
+                } else if matches!(notice.kind, ::epitaph::DATA | ::epitaph::ACCEPTED) {
+                    // A stream was dropped while Poll was returning from turn.
+                    self.ops.push(Op {
+                        code: ::epitaph::RELEASE,
+                        lent: native.queue.address(&notice),
+                        ..Op::default()
+                    });
+                    if notice.kind == ::epitaph::ACCEPTED {
+                        self.ops.push(Op {
+                            code: CLOSE,
+                            handle: notice.value,
+                            ..Op::default()
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Selector {
+    // A cloned Registry or a Waker can outlive the Poll. Nobody will take
+    // another turn, so detach sockets even if the queue fd stays open.
+    pub(crate) fn stop(&self) {
+        let Selector::Native(native) = self else {
+            return;
+        };
+        if !native.exclusive || native.check_owner().is_err() {
+            return;
+        }
+        let mut table = native.table.lock().unwrap();
+        let Table { sources, ops, .. } = &mut *table;
+        for (&handle, source) in sources.iter() {
+            if source.attached {
+                source.inbox.as_ref().unwrap().lock().unwrap().detach(ops);
+            }
+            ops.push(close(handle));
+            if let Some(watch) = source.writer {
+                ops.push(close(watch));
+            }
+        }
+        for batch in ops.chunks(::epitaph::MOST_OPS as usize) {
+            // SAFETY: all remaining borrows ended before detach. The poller
+            // owns its Poll exclusively here and no other thread takes loans.
+            let _ = unsafe { native.queue.turn(batch, &mut [], None) };
+        }
+        ops.clear();
+        *table = Table {
+            stopped: true,
+            ..Table::default()
+        };
     }
 }
 
@@ -260,52 +591,189 @@ impl Waker {
     pub(crate) fn wake(&self) -> io::Result<()> {
         match self {
             Self::Epoll(waker) => waker.wake(),
-            Self::Native(native) => native.submit(Op { code: WAKE, ..Op::default() }),
+            Self::Native(native) => {
+                native.wake_requested.store(true, Ordering::Release);
+                native.submit(Op {
+                    code: WAKE,
+                    ..Op::default()
+                })
+            }
         }
     }
 }
 
-cfg_io_source! {
-    use crate::Registry;
-    use std::sync::Weak;
+#[cfg(any(feature = "net", feature = "os-ext"))]
+use crate::Registry;
+#[cfg(any(feature = "net", feature = "os-ext"))]
+use std::sync::Weak;
 
-    pub(crate) struct IoSourceState(Option<(Weak<Native>, RawFd)>);
+#[cfg(any(feature = "net", feature = "os-ext"))]
+pub(crate) struct IoSourceState {
+    registered: Option<(Weak<Native>, RawFd)>,
+    pub(crate) inbox: Option<Shared>,
+}
 
-    impl IoSourceState {
-        pub(crate) fn new() -> Self { Self(None) }
-
-        pub(crate) fn do_io<T, F, R>(&self, f: F, io: &T) -> io::Result<R>
-        where F: FnOnce(&T) -> io::Result<R> {
-            f(io)
-        }
-
-        pub(crate) fn register(&mut self, registry: &Registry, token: Token, interests: Interest, fd: RawFd) -> io::Result<()> {
-            let selector = registry.selector();
-            selector.register(fd, token, interests)?;
-            if let Selector::Native(native) = selector {
-                self.0 = Some((Arc::downgrade(native), fd));
-            }
-            Ok(())
-        }
-
-        pub(crate) fn reregister(&mut self, registry: &Registry, token: Token, interests: Interest, fd: RawFd) -> io::Result<()> {
-            registry.selector().reregister(fd, token, interests)
-        }
-
-        pub(crate) fn deregister(&mut self, registry: &Registry, fd: RawFd) -> io::Result<()> {
-            registry.selector().deregister(fd)?;
-            self.0 = None;
-            Ok(())
+#[cfg(any(feature = "net", feature = "os-ext"))]
+impl IoSourceState {
+    pub(crate) fn new() -> Self {
+        Self {
+            registered: None,
+            inbox: None,
         }
     }
 
-    impl Drop for IoSourceState {
-        fn drop(&mut self) {
-            if let Some((weak, fd)) = self.0.take() {
-                if let Some(native) = weak.upgrade() {
-                    let _ = native.remove(fd);
+    pub(crate) fn do_io<T, F, R>(&self, f: F, io: &T) -> io::Result<R>
+    where
+        F: FnOnce(&T) -> io::Result<R>,
+    {
+        f(io)
+    }
+
+    pub(crate) fn register(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+        fd: RawFd,
+    ) -> io::Result<()> {
+        let selector = registry.selector();
+        if let Selector::Native(native) = selector {
+            native.watch(fd, token, interests, false, self.inbox.clone())?;
+            self.registered = Some((Arc::downgrade(native), fd));
+        } else {
+            selector.register(fd, token, interests)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reregister(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+        fd: RawFd,
+    ) -> io::Result<()> {
+        registry.selector().reregister(fd, token, interests)
+    }
+
+    pub(crate) fn deregister(&mut self, registry: &Registry, fd: RawFd) -> io::Result<()> {
+        registry.selector().deregister(fd)?;
+        self.registered = None;
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "net", feature = "os-ext"))]
+impl Drop for IoSourceState {
+    fn drop(&mut self) {
+        if let Some((weak, fd)) = self.registered.take() {
+            if let Some(native) = weak.upgrade() {
+                let _ = native.remove(fd, false);
+            }
+        }
+    }
+}
+#[cfg(feature = "net")]
+impl IoSourceState {
+    pub(crate) fn tcp(&mut self, registry: &Registry, listener: bool) {
+        if matches!(registry.selector(), Selector::Native(native) if native.exclusive) {
+            self.inbox
+                .get_or_insert_with(|| Arc::new(Mutex::new(tcp_queue::Inbox::new(listener))));
+        }
+    }
+
+    pub(crate) fn shutdown(&self, how: std::net::Shutdown) {
+        let Some(input) = &self.inbox else { return };
+        // END only describes the read half. If both halves are shut,
+        // include the descriptor's hangup even if END was delivered first.
+        let bits = input.lock().unwrap().shutdown(how);
+        if bits == 0 {
+            return;
+        }
+        if let Some((weak, fd)) = &self.registered {
+            if let Some(owner) = weak.upgrade() {
+                let mut table = owner.table.lock().unwrap();
+                if let Some(&handle) = table.handles.get(fd) {
+                    let _ = owner.publish(&mut table, handle, bits);
                 }
             }
         }
+    }
+
+    pub(crate) fn write(
+        &self,
+        len: usize,
+        send: impl FnOnce() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let Some(input) = &self.inbox else {
+            return send();
+        };
+        if let Some(error) = input.lock().unwrap().error() {
+            return Err(error);
+        }
+        let sent = send();
+        let blocked = match &sent {
+            Ok(n) => *n < len,
+            Err(e) => e.kind() == io::ErrorKind::WouldBlock,
+        };
+        if blocked {
+            if let Some((weak, fd)) = &self.registered {
+                if let Some(native) = weak.upgrade() {
+                    if let Err(error) = native.blocked(*fd) {
+                        if sent.is_err() {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        }
+        sent
+    }
+
+    // Reads, peeks and accepts are legal before the next poll. Never
+    // overtake a turn that took earlier bytes but has yet to dispatch
+    // them. With the inbox held, never wait for the table lock.
+    pub(crate) fn while_idle<T>(&self, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let blocked = || io::Error::from(io::ErrorKind::WouldBlock);
+        let owner = self
+            .registered
+            .as_ref()
+            .and_then(|(w, _)| w.upgrade())
+            .ok_or_else(blocked)?;
+        let table = owner.table.try_lock().map_err(|_| blocked())?;
+        if table.waiting {
+            return Err(blocked());
+        }
+        f()
+    }
+
+    pub(crate) fn read(
+        &self,
+        mut socket: &std::net::TcpStream,
+        bufs: &mut [io::IoSliceMut<'_>],
+        peek: bool,
+    ) -> Option<io::Result<usize>> {
+        let input = self.inbox.as_ref()?;
+        // Only a previously stalled reader needs a credit turn.
+        let mut input = input.lock().unwrap();
+        let native = if input.owes_credit() {
+            self.registered
+                .as_ref()
+                .and_then(|(weak, _)| weak.upgrade())
+        } else {
+            None
+        };
+        let result = input.read(native.as_deref(), bufs, peek);
+        if matches!(&result, Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock) {
+            return Some(self.while_idle(|| {
+                use std::io::Read;
+                if peek {
+                    socket.peek(&mut bufs[0])
+                } else {
+                    socket.read_vectored(bufs)
+                }
+            }));
+        }
+        result
     }
 }

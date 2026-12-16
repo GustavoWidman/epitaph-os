@@ -132,7 +132,14 @@ impl TcpStream {
     /// portions to return immediately with an appropriate value (see the
     /// documentation of `Shutdown`).
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        self.inner.shutdown(how)
+        self.inner.shutdown(how)?;
+        #[cfg(all(
+            target_os = "epitaph",
+            feature = "os-poll",
+            not(mio_unsupported_force_poll_poll)
+        ))]
+        self.inner.state.shutdown(how);
+        Ok(())
     }
 
     /// Sets the value of the `TCP_NODELAY` option on this socket.
@@ -202,6 +209,16 @@ impl TcpStream {
     /// the field in the process. This can be useful for checking errors between
     /// calls.
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
+        #[cfg(all(
+            target_os = "epitaph",
+            feature = "os-poll",
+            not(mio_unsupported_force_poll_poll)
+        ))]
+        if let Some(input) = &self.inner.state.inbox {
+            if let Some(error) = input.lock().unwrap().error() {
+                return Ok(Some(error));
+            }
+        }
         self.inner.take_error()
     }
 
@@ -214,6 +231,18 @@ impl TcpStream {
     pub fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
         // Need to re-register if `peek` returns `WouldBlock`
         // to ensure the socket will receive more events once it is ready again.
+        #[cfg(all(
+            target_os = "epitaph",
+            feature = "os-poll",
+            not(mio_unsupported_force_poll_poll)
+        ))]
+        if let Some(result) = self
+            .inner
+            .state
+            .read(&self.inner, &mut [IoSliceMut::new(buf)], true)
+        {
+            return result;
+        }
         self.inner.do_io(|inner| inner.peek(buf))
     }
 
@@ -278,44 +307,88 @@ impl TcpStream {
 
 impl Read for TcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.do_io(|mut inner| inner.read(buf))
+        (&*self).read(buf)
     }
 
     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-        self.inner.do_io(|mut inner| inner.read_vectored(bufs))
+        (&*self).read_vectored(bufs)
     }
 }
 
 impl Read for &'_ TcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(all(
+            target_os = "epitaph",
+            feature = "os-poll",
+            not(mio_unsupported_force_poll_poll)
+        ))]
+        if let Some(result) = self
+            .inner
+            .state
+            .read(&self.inner, &mut [IoSliceMut::new(buf)], false)
+        {
+            return result;
+        }
         self.inner.do_io(|mut inner| inner.read(buf))
     }
 
     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        #[cfg(all(
+            target_os = "epitaph",
+            feature = "os-poll",
+            not(mio_unsupported_force_poll_poll)
+        ))]
+        if let Some(result) = self.inner.state.read(&self.inner, bufs, false) {
+            return result;
+        }
         self.inner.do_io(|mut inner| inner.read_vectored(bufs))
     }
 }
 
 impl Write for TcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.do_io(|mut inner| inner.write(buf))
+        (&*self).write(buf)
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.inner.do_io(|mut inner| inner.write_vectored(bufs))
+        (&*self).write_vectored(bufs)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.do_io(|mut inner| inner.flush())
+        (&*self).flush()
     }
 }
 
 impl Write for &'_ TcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(all(
+            target_os = "epitaph",
+            feature = "os-poll",
+            not(mio_unsupported_force_poll_poll)
+        ))]
+        if self.inner.state.inbox.is_some() {
+            return self
+                .inner
+                .state
+                .write(buf.len(), || (&*self.inner).write(buf));
+        }
         self.inner.do_io(|mut inner| inner.write(buf))
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        #[cfg(all(
+            target_os = "epitaph",
+            feature = "os-poll",
+            not(mio_unsupported_force_poll_poll)
+        ))]
+        if self.inner.state.inbox.is_some() {
+            return self
+                .inner
+                .state
+                .write(bufs.iter().map(|b| b.len()).sum(), || {
+                    (&*self.inner).write_vectored(bufs)
+                });
+        }
         self.inner.do_io(|mut inner| inner.write_vectored(bufs))
     }
 
@@ -331,6 +404,12 @@ impl event::Source for TcpStream {
         token: Token,
         interests: Interest,
     ) -> io::Result<()> {
+        #[cfg(all(
+            target_os = "epitaph",
+            feature = "os-poll",
+            not(mio_unsupported_force_poll_poll)
+        ))]
+        self.inner.state.tcp(registry, false);
         self.inner.register(registry, token, interests)
     }
 
