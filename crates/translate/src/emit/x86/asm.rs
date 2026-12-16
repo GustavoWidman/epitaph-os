@@ -779,3 +779,44 @@ impl X86 {
         Some(self.assemble_condition(Some(skip ^ (condition & 1))))
     }
 }
+
+impl X86 {
+    /// MOVD/MOVQ followed by PUNPCKLDQ/PUNPCKLQDQ assembles both
+    /// values before the one potentially faulting guest store.
+    pub(super) fn pack_pair(&mut self, bits: u8, first: u8, second: u8) {
+        for (xmm, slot) in [(0, first), (1, second)] {
+            self.0.push(0x66);
+            if slot == 31 {
+                self.bytes(&[0x0f, 0xef, 0xc0 | (xmm << 3) | xmm]);
+            } else if let Some(r) = self.reg(Place::State(slot)) {
+                self.width_prefix(bits, xmm, r);
+                self.bytes(&[0x0f, 0x6e, 0xc0 | (xmm << 3) | (r & 7)]);
+            } else {
+                self.width_prefix(bits, xmm, 7);
+                self.bytes(&[0x0f, 0x6e, 0x87 | (xmm << 3)]);
+                self.bytes(&(u32::from(slot) * 8).to_le_bytes());
+            }
+        }
+        self.bytes(&[0x66, 0x0f, if bits == 32 { 0x62 } else { 0x6c }, 0xc1]);
+    }
+
+    pub(super) fn store_pair(&mut self, bits: u8, base: u8, offset: i32) {
+        self.0.push(if bits == 32 { 0x66 } else { 0xf3 });
+        self.width_prefix(32, 0, base);
+        self.bytes(&[
+            0x0f,
+            if bits == 32 { 0xd6 } else { 0x7f },
+            0x80 | (base & 7),
+        ]);
+        if base & 7 == 4 {
+            self.0.push(0x24);
+        }
+        self.bytes(&offset.to_le_bytes());
+    }
+
+    pub(super) fn clear_monitor(&mut self) {
+        self.bytes(&[0x48, 0xc7, 0x87]);
+        self.bytes(&(u32::from(crate::RESERVATION) * 8).to_le_bytes());
+        self.bytes(&0u32.to_le_bytes());
+    }
+}

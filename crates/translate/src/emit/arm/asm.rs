@@ -587,7 +587,6 @@ impl Arm {
     pub(super) fn load_double(&mut self, d: u32, base: u32) {
         self.word(0xf9400000 | base << 5 | d);
     }
-    #[cfg(feature = "profile")]
     pub(super) fn store_double(&mut self, d: u32, base: u32) {
         self.word(0xf9000000 | base << 5 | d);
     }

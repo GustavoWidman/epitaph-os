@@ -177,6 +177,11 @@ fn body<M: Machine>(
             pc: i.pc,
         });
         if m.instruction(i, features) {
+            // A standalone block includes the fallthrough PC among
+            // the final instruction's writes. Linked direct edges do not.
+            if let Some(&(_, Value::Imm(target))) = i.writes.iter().find(|w| w.0 == PC) {
+                m.copy(Place::Immediate(target), Place::State(PC));
+            }
             continue;
         }
         let number = i

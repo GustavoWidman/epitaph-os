@@ -208,6 +208,25 @@ pub(super) fn check() {
                 completed(split, c.before.v[0]);
                 assert_eq!((state, data), native, "{arch:?} split {split}");
             }
+            if arch == Arch::Arm {
+                // Use the same two halves through integer registers.
+                // No base writeback is allowed on a fault.
+                c.bytes.truncate(pc);
+                c.bytes.extend(0x9e660001u32.to_le_bytes()); // FMOV X1,D0
+                c.bytes.extend(0x9eae0003u32.to_le_bytes()); // FMOV X3,V0.D[1]
+                let pair_pc = c.bytes.len();
+                c.bytes.extend(0xa9000c41u32.to_le_bytes()); // STP X1,X3,[X2]
+                let (state, data, mut snapshot) = linked(&c, split);
+                assert_eq!(snapshot.pc, pair_pc as u64);
+                snapshot.pc = state.pc;
+                assert_eq!(snapshot, state, "STP split {split}");
+                if HOST == Arch::Arm {
+                    protect(ptr::null_mut());
+                    let native = c.execute(true);
+                    completed(split, c.before.v[0]);
+                    assert_eq!((state, data), native, "STP split {split}");
+                }
+            }
         }
     }
     fault::install().unwrap();

@@ -201,6 +201,14 @@ pub(super) enum Stack {
 /// operand on x86. The ordinary operations define their dependencies.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum ArmForm {
+    StorePair {
+        first: u8,
+        second: u8,
+        base: u8,
+        bits: u8,
+        offset: i32,
+        update: i32,
+    },
     Test {
         reg: u8,
         bits: u8,

@@ -6,6 +6,25 @@ use crate::ir::{ArmForm, Carry};
 impl X86 {
     pub(super) fn arm_form(&mut self, form: ArmForm, i: &Instruction) {
         match form {
+            ArmForm::StorePair {
+                first,
+                second,
+                base,
+                bits,
+                offset,
+                update,
+            } => {
+                let address = self.input(base, 0);
+                self.pack_pair(bits, first, second);
+                self.store_pair(bits, address, offset);
+                // A fault above must leave the base and monitor intact.
+                if update != 0 {
+                    assert!(self.immediate(0, Place::State(base), update as u64, 64));
+                }
+                if i.writes.iter().any(|&(slot, _)| slot == crate::RESERVATION) {
+                    self.clear_monitor();
+                }
+            }
             ArmForm::Test { reg, bits, bit, .. } => {
                 if let Some(n) = bit {
                     self.test_bit(reg, n);

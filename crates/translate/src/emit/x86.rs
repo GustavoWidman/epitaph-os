@@ -454,11 +454,12 @@ impl Machine for X86 {
         self.scalar_number(scalar)
     }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
-        self.1.is_some()
-            && (i.arm.is_some()
-                || i.comparison.is_some_and(|c| c.guest == Arch::Arm)
-                || i.vector.is_some()
-                || (i.shifted.is_some() && i.arithmetic.is_none_or(|a| a.live != 0)))
+        matches!(i.arm, Some(crate::ir::ArmForm::StorePair { .. }))
+            || self.1.is_some()
+                && (i.arm.is_some()
+                    || i.comparison.is_some_and(|c| c.guest == Arch::Arm)
+                    || i.vector.is_some()
+                    || (i.shifted.is_some() && i.arithmetic.is_none_or(|a| a.live != 0)))
     }
     fn instruction(&mut self, i: &Instruction, _: crate::Features) -> bool {
         if self.specialized(i) {

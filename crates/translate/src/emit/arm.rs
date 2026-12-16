@@ -188,15 +188,55 @@ impl Machine for Arm {
         self.scalar_number(scalar)
     }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
-        self.native_flags
-            && (i.stack.is_some()
-                || i.comparison.is_some()
-                || i.vector.is_some()
-                || i.repeat.is_some()
-                || i.shift.is_some())
+        matches!(i.arm, Some(crate::ir::ArmForm::StorePair { .. }))
+            || self.native_flags
+                && (i.stack.is_some()
+                    || i.comparison.is_some()
+                    || i.vector.is_some()
+                    || i.repeat.is_some()
+                    || i.shift.is_some())
     }
     fn instruction(&mut self, i: &crate::ir::Instruction, features: crate::Features) -> bool {
         if self.specialized(i) {
+            if let Some(crate::ir::ArmForm::StorePair {
+                first,
+                second,
+                base,
+                bits,
+                offset,
+                update,
+            }) = i.arm
+            {
+                self.memory(true, 1, Place::State(base));
+                if offset != 0 {
+                    self.alu(Add, 1, 1, Place::Immediate(offset as u64));
+                }
+                for (r, slot) in [(2, first), (3, second)] {
+                    if slot == 31 {
+                        self.mov(r, 31);
+                    } else {
+                        self.memory(true, r, Place::State(slot));
+                    }
+                }
+                if bits == 64 {
+                    self.vector_half(false, 2, 0, 0);
+                    self.vector_half(false, 3, 0, 1);
+                    self.quad(false, 0, 1);
+                } else {
+                    self.insert_bits(2, 3, 32, 32);
+                    self.store_double(2, 1);
+                }
+                if update != 0 {
+                    if offset == 0 {
+                        self.alu(Add, 1, 1, Place::Immediate(update as u64));
+                    }
+                    self.memory(false, 1, Place::State(base));
+                }
+                if i.writes.iter().any(|&(slot, _)| slot == crate::RESERVATION) {
+                    self.memory(false, 31, Place::State(crate::RESERVATION));
+                }
+                return true;
+            }
             if let Some(stack) = i.stack {
                 const SP: u32 = 10;
                 match stack {
