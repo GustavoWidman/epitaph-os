@@ -83,6 +83,8 @@ pub struct Link {
     pub promiscuity: u32,
     pub all_multicast: u32,
     pub multicast: Vec<(Mac, u32)>,
+    /// SIOCADDMULTI holds one reference independent of socket memberships.
+    pub global_multicast: Vec<Mac>,
     pub unicast: u32,
     /// The index of the bridge it is a port of, zero for none.
     pub master: u32,
@@ -130,6 +132,7 @@ impl Link {
             promiscuity: 0,
             all_multicast: 0,
             multicast: Vec::new(),
+            global_multicast: Vec::new(),
             unicast: 0,
             master: 0,
             group: 0,
@@ -1056,6 +1059,19 @@ impl Draft {
         for address in addresses {
             self.add_address_routes(link, &address);
         }
+    }
+
+    pub fn global_multicast(&mut self, index: u32, mac: Mac, add: bool) -> Result<(), Errno> {
+        let addresses = &mut self.link_mut(index)?.global_multicast;
+        match (add, addresses.iter().position(|&a| a == mac)) {
+            (true, None) => addresses.push(mac),
+            (true, Some(_)) => return Ok(()),
+            (false, None) => return Err(Errno::ENOENT),
+            (false, Some(at)) => {
+                addresses.swap_remove(at);
+            }
+        }
+        self.ask(index, Membership::Multicast(mac), add)
     }
 
     /// Counts one more or one less asking link `index` for the frames of

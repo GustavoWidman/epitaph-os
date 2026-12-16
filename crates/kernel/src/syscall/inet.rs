@@ -974,12 +974,13 @@ pub(super) fn read_timeval(value: u64, length: u32) -> Result<Option<Duration>> 
 /// What `SO_SNDBUF` or `SO_RCVBUF` set to `value` gives: doubled for the
 /// bookkeeping, as Linux does, within its bounds.
 pub(super) fn buffer_size(value: i32, force: bool, limit: &BufferLimit) -> usize {
-    let value = value.max(0) as usize;
+    // The ordinary options clamp an unsigned request before doubling.
     let value = if force {
-        value
+        value.max(0) as usize
     } else {
-        value.min(limit.maximum.load(Ordering::Relaxed) as usize)
-    };
+        (value as u32).min(limit.maximum.load(Ordering::Relaxed)) as usize
+    }
+    .min(i32::MAX as usize / 2);
     (value * 2).max(limit.minimum as usize)
 }
 
