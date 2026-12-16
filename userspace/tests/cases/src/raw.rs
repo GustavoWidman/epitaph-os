@@ -170,6 +170,7 @@ numbers! {
     pwritev2 328 287
     read 0 63
     readahead 187 213
+    readlinkat 267 78
     reboot 169 142
     removexattr 197 14
     renameat2 316 276

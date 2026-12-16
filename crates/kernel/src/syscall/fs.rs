@@ -259,6 +259,9 @@ pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: i64) -> Result {
             AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH,
         )
     })?;
+    if path.is_empty() && location.file_type() != FileType::Symlink {
+        return Err(Errno::ENOENT);
+    }
     let target = location.readlink()?;
     let len = target.len().min(size as usize);
     uaccess::copy_to_user(buf, &target[..len])?;
