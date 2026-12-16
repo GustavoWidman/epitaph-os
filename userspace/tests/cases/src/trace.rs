@@ -466,11 +466,9 @@ pub fn hardware_count(pid: Pid, what: Watch) -> usize {
 }
 
 /// Whether a watchpoint would hang the machine: a CPU that QEMU emulates
-/// never comes back from the first access to a watched word. `xtask` says so
-/// on the kernel's command line.
+/// never comes back from the first access to a watched word.
 pub fn watchpoints_hang() -> bool {
-    let line = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    line.split_whitespace().any(|option| option == "emulated")
+    crate::emulated()
 }
 
 /// The letter that `/proc/<pid>/stat` shows for the state of `pid`.

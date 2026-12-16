@@ -16,6 +16,7 @@ use super::hang;
 use super::net::Host;
 use super::protocol::{self, End, Suite};
 use super::report::{Raw, Status};
+use super::touched::{self, Monitor};
 use crate::commands::{
     boot_disk_args, drive_args, linux_command, null_drive_args, prepare_firmware_vars,
     prepare_runtime_image, qemu_command, run_exception_test, scaled, spawn_stderr_reader,
@@ -97,7 +98,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         ),
         BootKind::Image(image) => {
             let mut report = match Session::start(boot, work_dir) {
-                Ok(session) => session.run(boot, log),
+                Ok(session) => session.run(boot, work_dir, log),
                 Err(reason) => Report {
                     results: vec![Raw::fail(boot.name(), None, reason)],
                     tail: None,
@@ -131,6 +132,7 @@ pub(super) struct Session {
     pub(super) rx: mpsc::Receiver<QemuOutput>,
     /// The machine's gdbstub, when it runs Epitaph.
     gdb: Option<GdbSocket>,
+    monitor: Monitor,
     hooks: Vec<Hook>,
     /// The servers its network card reaches, until the boot ends.
     _host: Option<Host>,
@@ -251,6 +253,8 @@ impl Session {
         if let Some(gdb) = &gdb {
             command.args(gdb.args()?);
         }
+        let monitor = Monitor::new();
+        command.args(monitor.args()?);
         if let Some(card) = card {
             command.args(card.args());
         }
@@ -271,6 +275,7 @@ impl Session {
             stdin,
             rx,
             gdb,
+            monitor,
             hooks: Vec::new(),
             _host: None,
         })
@@ -304,7 +309,7 @@ impl Session {
         Some(hang::describe(snapshot, &printed, kernel))
     }
 
-    fn run(mut self, boot: &Boot, log: &Path) -> Report {
+    fn run(mut self, boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         let start = Instant::now();
         let BootKind::Image(image) = boot.kind else {
             unreachable!("exception and crash boots have their own drivers")
@@ -322,6 +327,7 @@ impl Session {
         let mut fatal: Option<(String, Instant)> = None;
         let mut done_at = None;
         let mut drained = false;
+        let mut looks = String::new();
 
         let stopped: Result<(), Stop> = loop {
             // QEMU writes the console a byte at a time, and what follows
@@ -352,6 +358,14 @@ impl Session {
                     fatal = Some((line.trim().to_string(), now));
                 }
                 hooks.see(line);
+                if let Some(name) = touched::asked(line) {
+                    let memory = image.memory();
+                    match self.monitor.report(boot.target, &memory, name, work_dir) {
+                        Ok(report) => looks.push_str(&report),
+                        Err(why) => looks.push_str(&format!("host: no look at {name}: {why}\n")),
+                    }
+                    last_output = Instant::now();
+                }
             }
             parsed = complete;
             if driver.poll(&text, &mut self.stdin, now) {
@@ -433,6 +447,7 @@ impl Session {
             }
         }
         let mut output = String::from_utf8_lossy(&console).into_owned();
+        output.push_str(&looks);
         let hooked = hooks.finish();
         for (_, note) in hooked.iter().filter(|(_, note)| !note.is_empty()) {
             output.push_str(&format!("{note}\n"));
