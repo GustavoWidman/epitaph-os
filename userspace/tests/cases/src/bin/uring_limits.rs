@@ -9,7 +9,8 @@ use cases::identity::{expect, must};
 use cases::raw::ENOMEM;
 use cases::sys;
 use cases::uring::{
-    register, register_on, setup, sqe, Op, Params, Resources, Ring, Sqe, Time, Update, Vector,
+    enter, register, register_on, setup, sqe, Op, Params, Resources, Ring, Sqe, Time, Update,
+    Vector,
 };
 
 const EBUSY: i32 = 16;
@@ -155,8 +156,9 @@ fn vectors() {
     repeat(&ring, read, 40_000);
 }
 
-/// `IORING_TIMEOUT_MULTISHOT`
+/// `IORING_TIMEOUT_MULTISHOT` and `IORING_TIMEOUT_ETIME_SUCCESS`
 const REPEATS: u32 = 1 << 6;
+const SUCCEEDS: u32 = 1 << 5;
 
 /// Makes and closes rings of some MiB each whose timeouts `leave` has run out
 /// but the thread has not looked at, as it must first ask for that.
@@ -178,6 +180,25 @@ fn repeating() {
     });
 }
 
+/// One that waits for a result or an hour, and finds the result that it was
+/// called for made up for by a timeout, which counts as one less.
+fn counting() {
+    closed(|ring| {
+        let (short, long) = (Time::millis(1), Time::millis(3_600_000));
+        let silent = Sqe::new(Op::TIMEOUT, 1)
+            .at(short.address(), 1)
+            .op_flags(SUCCEEDS)
+            .with(sqe::CQE_SKIP_SUCCESS);
+        ring.start(&[
+            silent,
+            Sqe::new(Op::TIMEOUT, 2).at(long.address(), 1).off(1),
+        ]);
+        std::thread::sleep(Duration::from_millis(3));
+        ring.start(&[Sqe::nop(3)]);
+        let _ = ring.enter(0, 0, enter::GETEVENTS);
+    });
+}
+
 fn main() {
     alone("results", results);
     alone("messages", messages);
@@ -185,4 +206,5 @@ fn main() {
     alone("drained", drained);
     alone("vectors", vectors);
     alone("repeating timeouts", repeating);
+    alone("counting timeouts", counting);
 }

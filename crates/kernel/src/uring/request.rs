@@ -377,8 +377,10 @@ impl Request {
                     if let Some(until) = until {
                         self.ring.count_for(self, until);
                     }
-                    let mut timer = self.timer.lock();
-                    *timer = Some(timer::arm(deadline, self.clone()));
+                    // One is still armed if something else called it.
+                    self.stop_timer();
+                    let timer = timer::arm(deadline, self.clone());
+                    *self.timer.lock() = Some(timer);
                 }
                 Flow::Enlist => {
                     let watcher: Arc<dyn Watcher> = self.clone();
