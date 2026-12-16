@@ -174,10 +174,14 @@ pub(crate) fn build_disk(
 const PACKAGES_ROOM: u64 = 8 * 1024 * MIB;
 
 /// Builds the disk that `cargo xtask run --with` boots into, with `store`
-/// under `/nix/store`.
-pub(crate) fn build_packages_disk(target: Target, store: &Store) -> Result<PathBuf, String> {
+/// under `/nix/store` and the key `ssh_host_key` for sshd, if it is to run.
+pub(crate) fn build_packages_disk(
+    target: Target,
+    store: &Store,
+    ssh_host_key: Option<&Path>,
+) -> Result<PathBuf, String> {
     let image = build_dir(target).join("root.img");
-    let tree = packages_root(target, store)?;
+    let tree = packages_root(target, store, ssh_host_key)?;
     write_disk(&image, &tree, &Size::of(&tree, PACKAGES_ROOM))?;
     Ok(image)
 }

@@ -17,6 +17,7 @@ use crate::initramfs::build_disk_initramfs;
 use crate::net::Card;
 use crate::nix_store::fetch_packages;
 use crate::platform::{Accel, AccelChoice, Target};
+use crate::ssh;
 use crate::stop::{describe_stop, stands_still};
 use crate::utils::{
     build_dir, copy_file, image_path_as_str, make_writable, path_as_str, required_env,
@@ -123,6 +124,11 @@ pub(crate) struct RunOptions {
     /// `--with python3,curl`.
     #[arg(long, value_delimiter = ',', value_name = "PACKAGES")]
     with: Vec<String>,
+    /// Run sshd, for this host alone to log in as root without a password.
+    /// Implies `--net` and `--with openssh`, and the machine says how to
+    /// reach it.
+    #[arg(long)]
+    ssh: bool,
     /// Build the kernel without its debug assertions.
     #[arg(long)]
     release: bool,
@@ -133,7 +139,11 @@ pub(crate) struct RunOptions {
 /// disk with them, which is its root.
 pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     let target = options.target;
-    let has_packages = !options.with.is_empty();
+    let mut packages = options.with.clone();
+    if options.ssh {
+        packages.push(ssh::PACKAGE.to_string());
+    }
+    let has_packages = !packages.is_empty();
     let memory = match has_packages {
         true => PACKAGES_MEMORY,
         false => DEFAULT_MEMORY,
@@ -151,8 +161,9 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     };
     let mut kernel_options = terminal_options();
     let root = if has_packages {
-        let store = fetch_packages(target, &options.with)?;
-        let root = build_packages_disk(target, &store)?;
+        let store = fetch_packages(target, &packages)?;
+        let host_key = options.ssh.then(ssh::host_key).transpose()?;
+        let root = build_packages_disk(target, &store, host_key.as_deref())?;
         image_with(target, flavor, &build_disk_initramfs(target, "run", &[])?)?;
         kernel_options.push(format!("root=LABEL={ROOT_LABEL}"));
         Some(root)
@@ -160,6 +171,13 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
         image(target, flavor)?;
         None
     };
+
+    let mut card = options.net.then(Card::default);
+    if options.ssh {
+        let port = ssh::host_port()?;
+        kernel_options.push(format!("ssh={port}"));
+        card.get_or_insert_default().hostfwd = Some((port, ssh::GUEST_PORT));
+    }
 
     let dir = build_dir(target);
     let firmware_vars = prepare_firmware_vars(target, &dir)?;
@@ -192,8 +210,8 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
         }
     };
     let mut command = qemu_command(machine, &firmware_vars, &disks)?;
-    if options.net {
-        command.args(Card::default().args());
+    if let Some(card) = card {
+        command.args(card.args());
     }
     command.args(RNG_ARGS);
     // A build while the machine runs replaces the kernel that its addresses

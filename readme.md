@@ -171,6 +171,18 @@ Hello, world!
 epitaph:~# nix-shell -p 'python3.withPackages (p: [ p.numpy ])'
 ```
 
+`--ssh` starts an sshd in the machine and has qemu forward a port of 127.0.0.1 to it. the boot says
+which one:
+
+```text
+$ cargo xtask run aarch64 --release --ssh --with python3
+log in with: ssh -p 2222 root@127.0.0.1
+epitaph init started
+```
+
+root has no password, since only your own computer can knock. scp and sftp work too, and the host
+key stays in `build/`, so ssh knows the machine the next time. a second machine gets 2223.
+
 ## testing
 
 `cargo xtask test` builds every image it needs, boots them in qemu in parallel and prints one

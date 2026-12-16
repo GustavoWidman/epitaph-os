@@ -142,8 +142,13 @@ pub(crate) fn test_root(
 /// The files of a disk that boots into a shell with the commands of `store`
 /// in its path. When nix is one of them, `/nix/registration` has what it is
 /// to know of the store paths, and `/etc/nix/nix.conf` sets it up for a
-/// machine whose only user is root.
-pub(crate) fn packages_root(target: Target, store: &Store) -> Result<Tree, String> {
+/// machine whose only user is root. `ssh_host_key` is at
+/// `/etc/ssh/ssh_host_ed25519_key`, which has `/init` start sshd.
+pub(crate) fn packages_root(
+    target: Target,
+    store: &Store,
+    ssh_host_key: Option<&Path>,
+) -> Result<Tree, String> {
     const NIX_CONF: &str = "build-users-group =\n\
         sandbox = false\n\
         experimental-features = nix-command flakes\n\
@@ -160,6 +165,13 @@ pub(crate) fn packages_root(target: Target, store: &Store) -> Result<Tree, Strin
         extra.insert(
             "nix/registration".to_string(),
             Node::file(0o444, registration(&store.closure)?),
+        );
+    }
+    if let Some(key) = ssh_host_key {
+        extra.insert("etc/ssh".to_string(), Node::directory(0o755));
+        extra.insert(
+            "etc/ssh/ssh_host_ed25519_key".to_string(),
+            Node::file(0o600, read(key)?),
         );
     }
     tree(&required_env(target.busybox_env())?, &overlay_dir(), extra)

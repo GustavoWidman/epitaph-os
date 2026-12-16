@@ -48,8 +48,8 @@ const IDLE: Duration = Duration::from_secs(60);
 /// into the guest and guest connections forwarded out.
 #[derive(Default)]
 pub(crate) struct Card {
-    /// The host port on 127.0.0.1 that QEMU forwards to [`GUEST_PORT`].
-    pub(crate) hostfwd: Option<u16>,
+    /// A host port on 127.0.0.1 and the guest port that QEMU forwards it to.
+    pub(crate) hostfwd: Option<(u16, u16)>,
     /// The host port on 127.0.0.1 of the DNS server that the guest reaches
     /// at [`DNS_SERVER`] port 53.
     pub(crate) dns: Option<u16>,
@@ -68,8 +68,8 @@ impl Card {
         if self.isolated {
             netdev.push_str(",restrict=on");
         }
-        if let Some(port) = self.hostfwd {
-            let _ = write!(netdev, ",hostfwd=tcp:127.0.0.1:{port}-:{GUEST_PORT}");
+        if let Some((host, guest)) = self.hostfwd {
+            let _ = write!(netdev, ",hostfwd=tcp:127.0.0.1:{host}-:{guest}");
         }
         if let Some(port) = self.dns {
             let _ = write!(netdev, ",guestfwd=tcp:{DNS_SERVER}:53-tcp:127.0.0.1:{port}");
