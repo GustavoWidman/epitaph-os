@@ -563,6 +563,12 @@ impl Reader<'_> {
                 b.exit.set(Some(Exit::Trap))
             }
             0x1e if self.repeat == 0xf3 && self.byte()? == 0xfa => {}
+            0x18 => {
+                let (hint, addr) = self.modrm(bits)?;
+                if hint & 7 > 3 || !matches!(addr, Operand::Memory(..)) {
+                    return None;
+                }
+            }
             0x1f => {
                 if self.modrm(bits)?.0 & 7 != 0 {
                     return None;

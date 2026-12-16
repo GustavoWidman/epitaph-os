@@ -76,18 +76,7 @@ impl Reader<'_> {
         };
         let width = 16 << (op - 0x71);
         for half in 0..2 {
-            let mut value = Imm(0);
-            for bit in (0..64).step_by(width as usize) {
-                let part = b.alu(Shr, Reg(base + half), Imm(bit));
-                let shifted = if how == Sar {
-                    b.alu(Sar, b.signed(part, width), Imm(count.min(width - 1).into()))
-                } else if count >= width {
-                    Imm(0)
-                } else {
-                    b.alu(how, b.low(part, width), Imm(count.into()))
-                };
-                value = b.alu(Or, value, b.alu(Shl, b.low(shifted, width), Imm(bit)))
-            }
+            let value = b.shift_lanes(how, width, Reg(base + half), count);
             b.write(base + half, value)
         }
         Some(())

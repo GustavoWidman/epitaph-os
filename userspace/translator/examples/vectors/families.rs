@@ -49,6 +49,7 @@ fn float(rng: &mut Random, wide: bool) -> u64 {
 
 pub(super) fn check(count: usize) {
     truncate();
+    shift_and_duplicate();
     int_float();
     move_lanes();
     structures();
@@ -525,6 +526,49 @@ fn truncate() {
                 if HOST == Arch::X86 {
                     assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes)
                 }
+            }
+        }
+    }
+}
+
+fn shift_and_duplicate() {
+    let mut rng = Random(SEED ^ 0x18);
+    for i in 0..144u32 {
+        let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+        let size = i % 4;
+        let width = 8 << size;
+        let imm = width | (rng.next() as u32 & (width - 1));
+        let q = u32::from(size == 3 || i & 4 != 0) << 30;
+        let scalar = if size == 3 && i & 4 != 0 { 1 << 28 } else { 0 };
+        let regs = rng.next() as u32 & 0xe7;
+        let word = match (i / 8) % 4 {
+            0 => 0x0f000400 | q | scalar | imm << 16,
+            1 => 0x2f000400 | q | scalar | imm << 16,
+            2 => 0x0f005400 | q | scalar | imm << 16,
+            _ => {
+                let index = (rng.next() as u32) % (16 >> size);
+                0x0e000400 | q | ((2 * index + 1) << size) << 16
+            }
+        } | regs;
+        case.bytes = word.to_le_bytes().to_vec();
+        let actual = case.execute(false);
+        if HOST == Arch::Arm {
+            assert_eq!(actual, case.execute(true), "{word:08x}")
+        }
+    }
+    for i in 0..4u8 {
+        for arch in [Arch::Arm, Arch::X86] {
+            let mut case = Case::generate(arch, &mut rng, 0);
+            case.before.r[1] = 8;
+            case.bytes = match arch {
+                Arch::X86 => vec![0x0f, 0x18, 0x46 | i << 3, rng.next() as u8 & 63],
+                Arch::Arm => [0xf98000c0u32, 0xf8a168c0, 0xf88000c0, 0xd8000000][i as usize]
+                    .to_le_bytes()
+                    .to_vec(),
+            };
+            let actual = case.execute(false);
+            if HOST == arch {
+                assert_eq!(actual, case.execute(true))
             }
         }
     }

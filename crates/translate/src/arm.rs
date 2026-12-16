@@ -64,6 +64,11 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
     let next = pc.wrapping_add(4);
     match w {
         NOP => {}
+        // Prefetch hints need no guest access and cannot fault.
+        _ if matches!(w & 0xffc00000, 0xf9800000)
+            || w & 0xffe04c00 == 0xf8a04800
+            || w & 0xffe00c00 == 0xf8800000
+            || w & 0xff000000 == 0xd8000000 => {}
         // DCZID_EL0.DZP advertises that DC ZVA is unavailable.
         _ if w & 0xffffffe0 == 0xd53b00e0 => put(b, d, Imm(1 << 4)),
         _ if w & 0x3fe00410 == 0x3a400000 => {
@@ -103,13 +108,25 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 b.write(dst, b.alu(Or, kept, b.alu(Shl, b.low(reg(n), width), at)))
             }
         }
-        _ if w & 0xbfe0fc00 == 0x0e000c00 => {
+        _ if matches!(w & 0xbfe0fc00, 0x0e000c00 | 0x0e000400) => {
             let size = i.field(16, 5).trailing_zeros();
             if size > 3 || (size == 3 && !i.bit(30)) {
                 return None;
             }
             let width = 8 << size;
-            let lane = b.low(reg(n), width);
+            let lane = if i.bit(11) {
+                b.low(reg(n), width)
+            } else {
+                let bit = (i.field(16, 5) >> (size + 1)) * u32::from(width);
+                b.low(
+                    b.alu(
+                        Shr,
+                        Reg(crate::VECTOR + 2 * n + (bit / 64) as u8),
+                        Imm(u64::from(bit % 64)),
+                    ),
+                    width,
+                )
+            };
             let value = b.alu(Mul, lane, Imm(u64::MAX / mask(width)));
             let lo = crate::VECTOR + d * 2;
             b.write(lo, value);
@@ -762,6 +779,33 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
         }
         _ if w & 0x7fbffc00 == 0x1e260000 && i.bit(31) == i.bit(22) => put(b, d, a),
         _ if w & 0x7fbffc00 == 0x1e270000 && i.bit(31) == i.bit(22) => scalar(reg(n)),
+        _ if matches!(w & 0x9f80fc00, 0x0f000400 | 0x0f005400) && i.field(19, 4) != 0
+            || matches!(w & 0xdf80fc00, 0x5f000400 | 0x5f005400) =>
+        {
+            let imm = i.field(16, 7) as u8;
+            let width = 1u8.checked_shl(7u32.checked_sub(imm.leading_zeros())?)?;
+            let scalar = i.bit(28);
+            if width < 8 || (width == 64 && !i.bit(30)) || (scalar && width != 64) {
+                return None;
+            }
+            let (op, count) = if i.bit(12) {
+                if i.bit(29) {
+                    return None;
+                }
+                (Shl, imm - width)
+            } else {
+                (if i.bit(29) { Shr } else { Sar }, 2 * width - imm)
+            };
+            b.write(dst, b.shift_lanes(op, width, Reg(x), count));
+            b.write(
+                dst + 1,
+                if !scalar && i.bit(30) {
+                    b.shift_lanes(op, width, Reg(x + 1), count)
+                } else {
+                    Imm(0)
+                },
+            );
+        }
         _ if w & 0x9ff80c00 == 0x0f000400 => modified_immediate(b, i, dst)?,
         _ if w & 0xbf20bc00 == 0x0e003800 => {
             let bits = 8 << i.field(22, 2);

@@ -233,6 +233,26 @@ impl Builder {
         result
     }
 
+    pub(super) fn shift_lanes(&self, how: Alu, width: u8, x: Value, count: u8) -> Value {
+        let mut value = Imm(0);
+        for bit in (0..64).step_by(width as usize) {
+            let part = self.alu(Shr, x, Imm(bit));
+            let shifted = if how == Sar {
+                self.alu(
+                    Sar,
+                    self.signed(part, width),
+                    Imm(count.min(width - 1).into()),
+                )
+            } else if count >= width {
+                Imm(0)
+            } else {
+                self.alu(how, self.low(part, width), Imm(count.into()))
+            };
+            value = self.alu(Or, value, self.alu(Shl, self.low(shifted, width), Imm(bit)))
+        }
+        value
+    }
+
     pub(super) fn interleave(&self, bits: u8, x: Value, y: Value) -> [Value; 2] {
         let mut halves = [Imm(0); 2];
         for n in 0..64 / bits {
