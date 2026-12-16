@@ -869,7 +869,7 @@ fn leave(
         return None;
     }
     if ip::packet_size(&packet) <= path.mtu {
-        netdev::ethernet::output(link, path, dst, packet);
+        netdev::backlog::around(|| netdev::ethernet::output(link, path, dst, packet));
         return None;
     }
     let (stats, v6) = (&out.net.inet.stats, dst.is_ipv6());
@@ -881,7 +881,7 @@ fn leave(
     stats.count(v6, Stat::Fragmented);
     stats.add(v6, Stat::FragmentsMade, fragments.len());
     for fragment in fragments {
-        netdev::ethernet::output(link, path, dst, fragment);
+        netdev::backlog::around(|| netdev::ethernet::output(link, path, dst, fragment));
     }
     None
 }

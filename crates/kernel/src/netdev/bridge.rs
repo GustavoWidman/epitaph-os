@@ -33,7 +33,7 @@ use net::{
 use spin::Once;
 
 use super::{
-    above, ethernet, Count, Device, Frame, Kind, Link, Offloads, Port, What, ETHERNET_MTU, MIN_MTU,
+    above, backlog, Count, Device, Frame, Kind, Link, Offloads, Port, What, ETHERNET_MTU, MIN_MTU,
 };
 use crate::{
     inet,
@@ -664,7 +664,7 @@ impl Bridge {
         };
         frame.header.tag = tag;
         if let Some(own) = self.own() {
-            ethernet::arrive(&own, frame, ours);
+            backlog::receive_as(own, frame, ours);
         }
     }
 
@@ -686,7 +686,7 @@ impl Bridge {
         let vlans = &layout.switch.ports[to].vlans;
         if let Some(tag) = layout.switch.leave(vlans, vid, frame.header.tag) {
             frame.header.tag = tag;
-            above::send_below(&layout.members[to].port, frame);
+            backlog::send(layout.members[to].port.clone(), frame);
         }
     }
 
@@ -698,7 +698,7 @@ impl Bridge {
             if let Some(tag) = switch.leave(vlans, vid, frame.header.tag) {
                 let mut frame = frame.clone();
                 frame.header.tag = tag;
-                above::send_below(&layout.members[to].port, frame);
+                backlog::send(layout.members[to].port.clone(), frame);
             }
         }
     }

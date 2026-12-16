@@ -5,8 +5,7 @@
 //!
 //! A frame reads one flag of the port it came to, and this CPU's copy of
 //! [`Above`] only when the flag is set. [`super::links`] alone changes what
-//! stands where, and keeps the pile low, for a frame goes up and down it
-//! within one call.
+//! stands where, and keeps the pile low.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
@@ -14,8 +13,8 @@ use core::sync::atomic::Ordering;
 use abi::Errno;
 
 use super::{
-    bridge::Bridge, config::Membership, ethernet, flags, macvlan, vlan::Vlan, Count, Frame, Port,
-    What,
+    backlog, bridge::Bridge, config::Membership, ethernet, flags, macvlan, vlan::Vlan, Count,
+    Frame, Port, What,
 };
 
 /// The most interfaces that stand on each other, Linux's `MAX_NEST_DEV`.
@@ -89,7 +88,7 @@ pub fn take(above: &Above, mut frame: Frame) -> Option<Frame> {
     if let Some(tag) = frame.header.tag {
         if let Some(vlan) = above.vlan(tag.protocol, tag.vid()) {
             frame.header.tag = None;
-            ethernet::receive_frame(vlan, frame);
+            backlog::receive(vlan.clone(), frame);
             return None;
         }
     }
@@ -106,7 +105,7 @@ pub fn take(above: &Above, mut frame: Frame) -> Option<Frame> {
 }
 
 /// Sends `frame` by the interface of `port`, for one that stands on it.
-pub fn send_below(port: &Port, frame: Frame) {
+pub(super) fn send_by(port: &Port, frame: Frame) {
     let Some(place) = port.place.get() else {
         return;
     };
