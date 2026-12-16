@@ -744,10 +744,17 @@ fn atime(bits: u64) -> Result<MountFlags> {
 /// `move_mount` to put somewhere. From then on `fd` changes the filesystem,
 /// as if `fspick` had opened it.
 pub fn fsmount(fd: i32, flags: u32, attrs: u64) -> Result {
-    let mounts = may_mount()?;
-    if flags & !1 != 0 {
+    const FSMOUNT_NAMESPACE: u32 = 2;
+    if flags & !(1 | FSMOUNT_NAMESPACE) != 0 {
         return Err(Errno::EINVAL);
     }
+    let namespace = flags & FSMOUNT_NAMESPACE != 0;
+    let mounts = if namespace {
+        process::cred().require_here(Capability::SysAdmin)?;
+        current().thread().namespaces().mounts.clone()
+    } else {
+        may_mount()?
+    };
     let flag = attributes(attrs)? | atime(attrs)?;
     let file = process::file(fd)?;
     let setup = setup_of(&file)?;
@@ -760,6 +767,18 @@ pub fn fsmount(fd: i32, flags: u32, attrs: u64) -> Result {
     let read_only = state.taken.read_only.unwrap_or_default();
     let source = state.taken.source.clone();
     let with = may_show(&mounts, &*made, flag, read_only, source)?;
+    if namespace {
+        let cred = process::cred();
+        let owner = &cred.user_ns;
+        let counted = owner.count(cred::NsKind::Mount, cred.euid)?;
+        let inode = crate::namespace::next_inode();
+        let tree = mounts.mount_namespace(owner.clone(), inode, counted.named(inode), made, with);
+        *state = SetupState::new(Phase::Change(tree.root().apart()));
+        drop(state);
+        let path = fs::nsfs::file(Namespace::Mount(tree));
+        let file = OpenFile::of_kernel(path, &cred, OpenFlags::O_RDONLY)?;
+        return Ok(process::install(file, flags & 1 != 0)? as u64);
+    }
     let (root, tree) = mounts.mount_apart(made, with);
     *state = SetupState::new(Phase::Change(root.apart()));
     drop(state);

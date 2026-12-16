@@ -75,7 +75,54 @@ fn information() {
     close(fd);
 }
 
+fn clone_options() {
+    const AUTOREAP: u64 = 1 << 34;
+    const NNP: u64 = 1 << 35;
+    const AUTOKILL: u64 = 1 << 36;
+    let mut args = CloneArgs {
+        flags: NNP,
+        ..CloneArgs::fork()
+    };
+    let child = clone3(&args, || call(Sys::prctl, [39, 0, 0, 0, 0]).unwrap() as i32).unwrap();
+    assert_eq!(sys::wait(child), 1 << 8);
+    args.flags = 1 << 37;
+    let child = clone3(&args, || i32::from(fs::exists("/proc").unwrap())).unwrap();
+    assert_eq!(sys::wait(child), 0);
+    args.flags = AUTOREAP;
+    assert_eq!(clone3(&args, || 0), Err(EINVAL));
+    args.exit_signal = 0;
+    args.flags |= AUTOKILL;
+    assert_eq!(clone3(&args, || 0), Err(EINVAL));
+    let mut fd = -1i32;
+    args.flags |= CLONE_PIDFD | NNP;
+    args.pidfd = &raw mut fd as u64;
+    let (read, write) = sys::pipe_pair();
+    let child = clone3(&args, || {
+        close(write);
+        let _ = sys::read_to_end(read);
+        0
+    })
+    .unwrap();
+    close(read);
+    let observer = open(child);
+    close(fd);
+    until("reaped on the last close", || {
+        ready(observer, POLLIN) & POLLHUP != 0
+    });
+    let mut info = [0u64; 11];
+    info[0] = 8;
+    call(
+        Sys::ioctl,
+        [observer as u64, 0xc058_ff0b, info.as_mut_ptr() as u64],
+    )
+    .unwrap();
+    assert_eq!(info[7] >> 32, sys::SIGKILL as u64);
+    close(observer);
+    close(write);
+}
+
 fn main() {
+    clone_options();
     information();
     exits();
     isolated(process_signals);
