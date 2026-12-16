@@ -27,7 +27,7 @@ use crate::{
     locks, log,
     mm::{self, PhysAddr, PAGE_SIZE},
     namespace::{CgroupNs, Net},
-    process, procfs, sysfs, time,
+    percpu, process, procfs, sysfs, time,
 };
 
 static VFS: Once<Vfs> = Once::new();
@@ -113,6 +113,10 @@ pub fn init() -> &'static Vfs {
         // SAFETY: the archive was only read by the unpacking above.
         unsafe { initrd::release() };
         vfs::set_relax(relax);
+        vfs::init_cpus(
+            || percpu::online().iter().max().map_or(1, |last| last + 1),
+            || percpu::this().id,
+        );
         let names = mm::stats().total_bytes as usize / NAMES_SHARE;
         vfs::init_names(names.min(MOST_NAMES));
         crate::mm::frame::set_reclaim(ext4::reclaim);

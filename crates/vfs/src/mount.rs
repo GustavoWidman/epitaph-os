@@ -19,6 +19,7 @@ use spin::{Mutex, Once, RwLock};
 
 use crate::confine::Ruled;
 use crate::dentry::Dentry;
+use crate::hold::{Hold, Shares};
 use crate::inotify;
 use crate::mount_ns::{MountNs, NewMount};
 use crate::names;
@@ -255,6 +256,7 @@ pub(crate) struct Mount {
     /// covering what they cover.
     covers: Mutex<Vec<Arc<Mount>>>,
     pub(crate) sharing: Mutex<Sharing>,
+    pub(crate) shares: Shares,
 }
 
 #[derive(Default)]
@@ -292,6 +294,7 @@ impl Mount {
             above: RwLock::default(),
             covers: Mutex::default(),
             sharing: Mutex::default(),
+            shares: Shares::default(),
         })
     }
 
@@ -311,6 +314,28 @@ impl Mount {
 
     pub(crate) fn flags(&self) -> MountFlags {
         self.usage.flags()
+    }
+
+    /// Counts a walk that came to the mount. One that many come to gets a
+    /// share for each CPU. The caller has no lock.
+    #[inline]
+    pub(crate) fn count_walk(self: &Arc<Self>) {
+        if self.shares.wanted() {
+            self.split();
+        }
+    }
+
+    fn split(self: &Arc<Self>) {
+        // If it goes here, then after the lock, which its end takes.
+        let Some(ns) = self.ns() else {
+            return;
+        };
+        // While somebody changes a tree, more walks will come.
+        if let Some(_tree) = TREE.try_lock() {
+            if self.is_in(&ns) {
+                ns.split(self);
+            }
+        }
     }
 
     /// `EBUSY` if the mount would become read-only with a file open for
@@ -391,7 +416,7 @@ impl Mount {
     pub(crate) fn root_path(self: &Arc<Self>) -> Path {
         Path {
             dentry: self.root.clone(),
-            mount: self.clone(),
+            mount: Hold::from(self),
         }
     }
 
@@ -460,7 +485,7 @@ impl Mount {
                 return true;
             }
             match at.mountpoint() {
-                Some(below) => at = below.mount,
+                Some(below) => at = Arc::clone(&below.mount),
                 None => return false,
             }
         }

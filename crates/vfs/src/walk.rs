@@ -42,6 +42,49 @@ pub(crate) struct Parent {
     pub(crate) trailing_slash: bool,
 }
 
+/// Where a walk begins.
+pub(crate) enum Start<'a> {
+    /// At the root of the context.
+    Root(&'a FsContext),
+    /// At its working directory.
+    Cwd(&'a FsContext),
+    At(Path),
+}
+
+impl Start<'_> {
+    pub(crate) fn path(self) -> Path {
+        match self {
+            Start::Root(fs) => fs.root(),
+            Start::Cwd(fs) => fs.cwd(),
+            Start::At(path) => path,
+        }
+    }
+
+    /// Goes along `rest` from here, as far as the table of names knows the
+    /// way. Threads that walk from the directory they share do not count a
+    /// reference to it each, as long as that gets them anywhere.
+    fn set_out<'p>(self, rest: Rest<'p>, cred: &Cred, parent: bool) -> Result<(Path, Rest<'p>)> {
+        let go = |start: &Path| {
+            // Nothing here waits: the context is locked.
+            let owners = start.mount.owners().is_some();
+            let (reached, left) = match names::is_known_to_let(&**start.inode(), cred, owners) {
+                true => names::run(&start.dentry, rest, cred, owners, parent)?,
+                false => (None, rest),
+            };
+            let reached = Path {
+                mount: start.mount.clone(),
+                dentry: reached.unwrap_or_else(|| start.dentry.clone()),
+            };
+            Ok((reached, left))
+        };
+        match self {
+            Start::Root(fs) => fs.look(|places| go(&places.root)),
+            Start::Cwd(fs) => fs.look(|places| go(&places.cwd)),
+            Start::At(path) => Ok((path, rest)),
+        }
+    }
+}
+
 /// Where a walk along a path ends.
 enum End {
     At(Path),
@@ -99,19 +142,23 @@ impl<'a> Walk<'a> {
 
     /// Where a path that starts with `/` starts, when it is the target of a
     /// link in `from`, or what the caller asked for, with the root in `from`.
-    fn jump_to_root(&self, from: Path) -> Result<Path> {
+    fn jump_to_root(&self, from: Start<'a>) -> Result<Start<'a>> {
         if self.rules & RESOLVE_BENEATH != 0 {
             return Err(Errno::EXDEV);
         }
-        match self.links {
-            0 => Ok(from),
-            _ => self.cross(&from, self.root().clone()),
+        match from {
+            Start::At(_) if self.links != 0 && self.rules == 0 => Ok(Start::Root(self.fs)),
+            Start::At(from) if self.links != 0 => {
+                let root = self.cross(&from, self.root().clone())?;
+                Ok(Start::At(root))
+            }
+            start => Ok(start),
         }
     }
 
     /// Resolves `path` from `start`, following a final symlink when `follow`
     /// is set or the path ends in `/`.
-    pub(crate) fn resolve(&mut self, start: Path, path: &[u8], follow: bool) -> Result<Path> {
+    pub(crate) fn resolve(&mut self, start: Start<'a>, path: &[u8], follow: bool) -> Result<Path> {
         match self.go(start, path, false)? {
             End::At(path) => Ok(path),
             End::Before(parent) => self.finish(parent, follow),
@@ -119,7 +166,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Resolves every component of `path` but the last.
-    pub(crate) fn parent(&mut self, start: Path, path: &[u8]) -> Result<Parent> {
+    pub(crate) fn parent(&mut self, start: Start<'a>, path: &[u8]) -> Result<Parent> {
         match self.go(start, path, true)? {
             End::Before(parent) => Ok(parent),
             End::At(_) => unreachable!("the last component is left"),
@@ -129,20 +176,20 @@ impl<'a> Walk<'a> {
     /// Goes along `path` from `start` to its last component, or to the file
     /// it names if the table of names knows that and `parent` does not ask
     /// for what it is in.
-    fn go(&mut self, start: Path, path: &[u8], parent: bool) -> Result<End> {
+    fn go(&mut self, start: Start<'a>, path: &[u8], parent: bool) -> Result<End> {
         if path.len() >= PATH_MAX {
             return Err(Errno::ENAMETOOLONG);
         }
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
-        let mut dir = if path[0] == b'/' {
+        let start = if path[0] == b'/' {
             self.jump_to_root(start)?
         } else {
             start
         };
         let trailing_slash = path.ends_with(b"/");
-        let mut rest = Rest::new(path);
+        let (mut dir, mut rest) = start.set_out(Rest::new(path), self.cred, parent)?;
         let last = loop {
             rest = self.run(&mut dir, rest, parent)?;
             let Some((name, after)) = rest.split() else {
@@ -173,7 +220,7 @@ impl<'a> Walk<'a> {
     /// it. Returns what is left to go.
     fn run<'p>(&self, dir: &mut Path, rest: Rest<'p>, parent: bool) -> Result<Rest<'p>> {
         // What says no says it again on the slow way.
-        if dir.inode().known().is_none() || self.search(dir).is_err() {
+        if rest.is_empty() || dir.inode().known().is_none() || self.search(dir).is_err() {
             return Ok(rest);
         }
         let owners = dir.mount.owners().is_some();
@@ -242,7 +289,7 @@ impl<'a> Walk<'a> {
             });
         }
         let target = link.inode().readlink()?;
-        self.parent(dir.clone(), &target)
+        self.parent(Start::At(dir.clone()), &target)
     }
 
     /// Steps through an intermediate component, which must end up a directory.

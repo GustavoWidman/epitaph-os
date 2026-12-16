@@ -16,7 +16,7 @@ use crate::inotify;
 use crate::mount::{cover, Mount, MountFlags, Mounted};
 use crate::mount_ns::{MountNs, NewMount};
 use crate::path::Path;
-use crate::walk::{Last, Parent, Walk};
+use crate::walk::{Last, Parent, Start, Walk};
 use crate::{
     Access, AclKind, Acls, Change, Dev, Errno, FdTable, FileSystem, FileType, FsContext, Handle,
     Inode, Metadata, NewNode, NodeKind, RenameMode, Result, SleepyMutex, PATH_MAX, S_ISGID,
@@ -80,6 +80,12 @@ fn locate(root: &Path, dir: Arc<dyn Inode>) -> Result<Path> {
     Ok(location)
 }
 
+/// Counts a walk of `caller` that came to `target`.
+fn count_walk(caller: &Caller, target: &Path) {
+    caller.fs.count_walk();
+    target.mount.count_walk();
+}
+
 /// The initial mount namespace and the kernel's special-file provider.
 pub struct Vfs {
     mounts: Arc<MountNs>,
@@ -139,23 +145,28 @@ impl Vfs {
     /// Where a relative `path` starts: the working directory for `AT_FDCWD`,
     /// otherwise the directory open as `dirfd`. With `empty_path` an empty
     /// `path` names `dirfd` itself, of any type.
-    fn start(&self, caller: &Caller, dirfd: i32, path: &[u8], empty_path: bool) -> Result<Path> {
+    fn start<'a>(
+        &self,
+        caller: &Caller<'a>,
+        dirfd: i32,
+        path: &[u8],
+        empty_path: bool,
+    ) -> Result<Start<'a>> {
         if path.first() == Some(&b'/') {
-            return Ok(caller.fs.root());
+            return Ok(Start::Root(caller.fs));
         }
         if path.is_empty() && !empty_path {
             return Err(Errno::ENOENT);
         }
-        let start = if dirfd == AT_FDCWD {
-            caller.fs.cwd()
-        } else {
-            let file = caller.files.get(dirfd)?;
-            file.path().cloned().ok_or(Errno::ENOTDIR)?
-        };
+        if dirfd == AT_FDCWD {
+            return Ok(Start::Cwd(caller.fs));
+        }
+        let file = caller.files.get(dirfd)?;
+        let start = file.path().ok_or(Errno::ENOTDIR)?;
         if !path.is_empty() && !start.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        Ok(start)
+        Ok(Start::At(start.clone()))
     }
 
     fn walk<'a>(&'a self, caller: &Caller<'a>) -> Walk<'a> {
@@ -173,10 +184,12 @@ impl Vfs {
     pub fn lookup(&self, caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
         let start = self.start(caller, dirfd, path, flags.contains(AtFlags::AT_EMPTY_PATH))?;
         if path.is_empty() {
-            return Ok(start);
+            return Ok(start.path());
         }
         let follow = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
-        self.walk(caller).resolve(start, path, follow)
+        let found = self.walk(caller).resolve(start, path, follow)?;
+        count_walk(caller, &found);
+        Ok(found)
     }
 
     /// `openat` without installing a descriptor: for `execve` and the like.
@@ -219,7 +232,12 @@ impl Vfs {
             Some(b'/') if rules & RESOLVE_IN_ROOT != 0 => self.start(caller, dirfd, b".", false)?,
             _ => self.start(caller, dirfd, path, false)?,
         };
-        let mut walk = self.walk(caller).within(&start, rules);
+        let (mut walk, mut start) = (self.walk(caller), start);
+        if rules != 0 {
+            let path = start.path();
+            walk = walk.within(&path, rules);
+            start = Start::At(path);
+        }
         if flags.contains(OpenFlags::__O_TMPFILE) {
             return self.open_unnamed(caller, walk, start, path, flags, mode);
         }
@@ -229,6 +247,7 @@ impl Vfs {
             let follow = !flags.contains(OpenFlags::O_NOFOLLOW);
             (walk.resolve(start, path, follow)?, false)
         };
+        count_walk(caller, &target);
         self.open_found(caller, target, created, flags)
     }
 
@@ -346,11 +365,11 @@ impl Vfs {
 
     /// The `O_TMPFILE` part of `open`: a file in the filesystem of the
     /// directory `path` names, that is in no directory.
-    fn open_unnamed(
+    fn open_unnamed<'a>(
         &self,
-        caller: &Caller,
-        mut walk: Walk,
-        start: Path,
+        caller: &Caller<'a>,
+        mut walk: Walk<'a>,
+        start: Start<'a>,
         path: &[u8],
         flags: OpenFlags,
         mode: u32,
@@ -522,11 +541,11 @@ impl Vfs {
 
     /// The `O_CREAT` part of `open`: finds or creates the last component,
     /// following a final symlink to create its target as Linux does.
-    fn open_create(
+    fn open_create<'a>(
         &self,
-        caller: &Caller,
-        mut walk: Walk,
-        start: Path,
+        caller: &Caller<'a>,
+        mut walk: Walk<'a>,
+        start: Start<'a>,
         path: &[u8],
         flags: OpenFlags,
         mode: u32,

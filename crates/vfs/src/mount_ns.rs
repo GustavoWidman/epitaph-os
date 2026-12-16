@@ -3,12 +3,14 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::ops::Deref;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cred::{Capability, Cred, NsCount, UserNs};
 use spin::{Mutex, Once};
 
 use crate::dentry::Dentry;
+use crate::hold::{holders, Member};
 use crate::mount::{cover, Mount, MountFlags, Mounted, TREE};
 use crate::propagation::{self, Copied, Echo, Propagation, Tree, Unbindable};
 use crate::{
@@ -36,7 +38,7 @@ pub struct MountNs {
     /// The mount that has no other below it, set once.
     root: Once<Weak<Mount>>,
     /// Every mount of the tree, in the order they came.
-    mounts: Mutex<Vec<Arc<Mount>>>,
+    mounts: Mutex<Vec<Member>>,
     /// How often the tree changed.
     changes: AtomicU64,
     family: Arc<Family>,
@@ -191,7 +193,7 @@ impl MountNs {
 
     /// The root of every mount of the tree, in the order they came.
     pub fn mount_roots(&self) -> Vec<Path> {
-        self.mounts.lock().iter().map(Mount::root_path).collect()
+        self.mounts.lock().iter().map(|it| it.root_path()).collect()
     }
 
     /// What `/` is to a process that enters the namespace.
@@ -211,8 +213,16 @@ impl MountNs {
         for mount in &tree {
             mount.set_ns(Arc::downgrade(self));
         }
-        self.mounts.lock().extend(tree);
+        let members = tree.into_iter().map(Member::from);
+        self.mounts.lock().extend(members);
         self.changed();
+    }
+
+    /// Gives `mount` a share for each CPU if it is in the tree.
+    pub(crate) fn split(&self, mount: &Arc<Mount>) {
+        let mut mounts = self.mounts.lock();
+        let member = mounts.iter_mut().find(|it| Arc::ptr_eq(it, mount));
+        member.into_iter().for_each(Member::split);
     }
 
     /// Whether a mount of the tree sits on `dentry`.
@@ -440,7 +450,8 @@ impl MountNs {
             return Err(Errno::ELOOP);
         }
         gone.places.extend(mount.take_off());
-        ns.let_go(&tree);
+        // Its shares go along.
+        let _members = ns.let_go(&tree);
         let attached = self.attach(&tree, to, gone);
         if attached.is_err() {
             if let Some(below) = below {
@@ -451,17 +462,15 @@ impl MountNs {
         attached
     }
 
-    /// Takes `gone` out of the list of the tree's mounts.
-    fn let_go(&self, gone: &[Arc<Mount>]) {
-        let before = {
-            let mut mounts = self.mounts.lock();
-            let before = mounts.len();
-            mounts.retain(|mount| !gone.iter().any(|one| Arc::ptr_eq(one, mount)));
-            before != mounts.len()
-        };
-        if before {
+    /// Takes `gone` out of the list of the tree's mounts, and returns what
+    /// the list had of them.
+    fn let_go(&self, gone: &[Arc<Mount>]) -> Vec<Member> {
+        let goes = |mount: &mut Member| gone.iter().any(|one| Arc::ptr_eq(one, mount));
+        let members: Vec<_> = self.mounts.lock().extract_if(.., goes).collect();
+        if !members.is_empty() {
             self.changed();
         }
+        members
     }
 
     /// `EINVAL` if `at` is no root of a mount here, or of one that must stay.
@@ -495,9 +504,9 @@ impl MountNs {
             if mount.mountpoint().is_none() || mount.is_locked() {
                 return Err(Errno::EINVAL);
             }
-            // The namespace and `at` hold the mount; anything more is a user.
-            let used =
-                |mount: &Arc<Mount>| !mount.children().is_empty() || Arc::strong_count(mount) > 2;
+            // `at` holds the mount, and the list of its echoes each of them;
+            // anything more is a user.
+            let used = |mount: &Arc<Mount>| !mount.children().is_empty() || holders(mount) > 1;
             let covered = |mount: &Arc<Mount>| mount.on(&mount.root).is_some();
             if !detach
                 && (used(mount)
@@ -656,7 +665,14 @@ impl MountNs {
         let tree = TREE.lock();
         for ns in &all {
             let on = |mount: &&Arc<Mount>| mount.sits_on(&path.dentry);
-            let found: Vec<_> = ns.mounts.lock().iter().filter(on).cloned().collect();
+            let mounts = ns.mounts.lock();
+            let found: Vec<_> = mounts
+                .iter()
+                .map(Deref::deref)
+                .filter(on)
+                .cloned()
+                .collect();
+            drop(mounts);
             for mount in found {
                 gone.take_out(mount.tree());
             }
@@ -686,7 +702,7 @@ impl MountNs {
         if old.is_unlinked() {
             return Err(Errno::ENOENT);
         }
-        let below = |mount: &Arc<Mount>| mount.mountpoint().map(|at| at.mount);
+        let below = |mount: &Arc<Mount>| mount.mountpoint().map(|at| Arc::clone(&at.mount));
         let shared =
             |mount: Option<Arc<Mount>>| mount.is_some_and(|it| propagation::is_shared(&it));
         if propagation::is_shared(&old.mount)
@@ -748,7 +764,7 @@ impl Drop for MountNs {
         let mounts = core::mem::take(self.mounts.get_mut());
         let mut gone = Gone::default();
         let tree = TREE.lock();
-        gone.dissolve(mounts);
+        gone.dissolve(mounts.iter().map(|it| Arc::clone(it)).collect());
         drop(tree);
     }
 }
@@ -879,7 +895,7 @@ impl Gone {
             self.places.push(at);
         }
         for ns in &spaces {
-            ns.let_go(&doomed);
+            drop(ns.let_go(&doomed));
         }
         self.dissolve(doomed);
     }
