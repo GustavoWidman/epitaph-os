@@ -35,6 +35,8 @@ use crate::{
 const PATH_OFFSET: usize = 2;
 /// `sizeof(struct sockaddr_un)`.
 const SOCKADDR_UN: usize = 110;
+/// A pathname filling sun_path gets a trailing zero on output.
+const ADDRESS_ROOM: usize = SOCKADDR_UN + 1;
 /// Linux's `somaxconn`, the longest `listen` backlog.
 const MAX_BACKLOG: usize = 4096;
 /// Linux's `optmem_max`: the most control data one message takes.
@@ -467,7 +469,7 @@ pub(super) fn put_address(address: u64, length: u64, name: &[u8]) -> Result<()> 
 }
 
 fn write_address(address: u64, length: u64, name: &Address) -> Result<()> {
-    let mut bytes = [0u8; SOCKADDR_UN];
+    let mut bytes = [0u8; ADDRESS_ROOM];
     let whole = address_bytes(name, &mut bytes);
     put_address(address, length, &bytes[..whole])
 }
@@ -583,7 +585,7 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
         return Err(Errno::EOPNOTSUPP);
     }
     if SocketOption(name) == SocketOption::SO_PEERNAME {
-        let mut bytes = [0u8; SOCKADDR_UN];
+        let mut bytes = [0u8; ADDRESS_ROOM];
         let length = address_bytes(&socket.peer_address()?, &mut bytes);
         return room.name(&bytes[..length]);
     }
@@ -951,7 +953,7 @@ fn receive_message(
         out_flags |= MSG_TRUNC;
     }
     if header.msg_name != 0 {
-        let mut name = [0u8; SOCKADDR_UN];
+        let mut name = [0u8; ADDRESS_ROOM];
         let whole = address_bytes(&received.from, &mut name);
         let copied = whole.min(header.msg_namelen as usize);
         uaccess::copy_to_user(header.msg_name, &name[..copied])?;
@@ -967,7 +969,7 @@ fn receive_message(
 }
 
 /// Encodes `name` as a `sockaddr_un` into `out` and returns its length.
-fn address_bytes(name: &Address, out: &mut [u8; SOCKADDR_UN]) -> usize {
+fn address_bytes(name: &Address, out: &mut [u8; ADDRESS_ROOM]) -> usize {
     out[..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
     let tail = match name {
         Address::Unnamed => return PATH_OFFSET,
