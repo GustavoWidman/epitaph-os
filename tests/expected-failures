@@ -13,3 +13,5 @@ linux * user::overlay_confined
 epitaph * user::unix_datagram_poll
 # A socket connected to another sender checks its peer only on send.
 epitaph * user::unix_foreign_peer
+# Unix sockets lack SO_PASSPIDFD.
+epitaph * user::unix_pass_pidfd
