@@ -472,6 +472,7 @@ impl Host {
                 fua: write_cache && caching.is_some_and(|c| c.fua),
                 discard: max_unmap > 0,
                 write_zeroes: false,
+                rotational: true,
             },
             limits: Limits {
                 max_segments,
@@ -492,6 +493,7 @@ impl Host {
             stats: Default::default(),
             sequence: 0,
             wwid: None,
+            namespace: None,
         };
         let what = What::ScsiUnit(scsi::identity(&inquiry));
         let device = device::add(Some(on), name, what);

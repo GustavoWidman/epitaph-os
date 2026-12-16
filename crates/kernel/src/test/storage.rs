@@ -253,6 +253,7 @@ fn ram_device_with(
             fua: false,
             discard: false,
             write_zeroes: false,
+            rotational: false,
         },
         limits: Limits {
             max_segments: 128,
@@ -266,6 +267,7 @@ fn ram_device_with(
         stats: Default::default(),
         sequence: 0,
         wwid: None,
+        namespace: None,
     };
     change(&mut disk);
     let device = Arc::new(BlockDevice {

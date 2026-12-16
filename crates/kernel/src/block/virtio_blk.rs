@@ -202,6 +202,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
             fua: false,
             discard,
             write_zeroes,
+            rotational: true,
         },
         limits: Limits {
             max_segments,
@@ -215,6 +216,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
         stats: Default::default(),
         sequence: 0,
         wwid: None,
+        namespace: None,
     };
     super::add_disk(device, Kind::Virtio, disk);
     Ok(())
