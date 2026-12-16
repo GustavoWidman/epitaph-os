@@ -111,16 +111,21 @@ impl Element {
         expires != 0 && expires <= now.nanos()
     }
 
-    /// Starts its time anew, with another one if one is given.
-    pub fn renew(&self, now: Instant, timeout: Option<u64>) {
-        if let Some(timeout) = timeout {
-            self.timeout.store(timeout, Relaxed);
-        }
+    /// Starts its time anew.
+    pub fn renew(&self, now: Instant) {
         let expires = match self.timeout.load(Relaxed) {
             0 => 0,
             timeout => now.nanos().saturating_add(timeout),
         };
         self.expires.store(expires, Relaxed);
+    }
+
+    /// Has it go `timeout` nanoseconds from now, unless it stays for good.
+    pub fn extend(&self, now: Instant, timeout: u64) {
+        if self.timeout.load(Relaxed) != 0 {
+            let expires = now.nanos().saturating_add(timeout);
+            self.expires.store(expires, Relaxed);
+        }
     }
 
     fn tracks(&self) -> bool {

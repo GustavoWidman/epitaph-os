@@ -261,7 +261,7 @@ impl Dynset {
             timeout: AtomicU64::new(timeout),
             ..Element::new(registers.value(self.key, self.key_length))
         };
-        element.renew(now, None);
+        element.renew(now);
         Arc::new(element)
     }
 }
@@ -332,7 +332,7 @@ impl Expression for Dynset {
             };
         };
         if old && self.operation == Self::UPDATE {
-            element.renew(now, Some(timeout));
+            element.extend(now, timeout);
         }
         for expression in &element.expressions {
             match expression.run(registers, context, table) {
