@@ -8,6 +8,9 @@ extern int fstat(int, void *);
 extern int stat(const char *, void *);
 extern long write(int, const void *, unsigned long);
 extern int pipe(int *);
+extern void *mmap(void *, unsigned long, int, int, int, long);
+extern int mprotect(void *, unsigned long, int);
+extern int munmap(void *, unsigned long);
 extern long read(int, void *, unsigned long);
 
 struct metadata {
@@ -31,6 +34,11 @@ int main(void) {
     if (fd < 0 || fstat(fd, &a) || stat(name, &b)) return 1;
     if (!a.links || (a.mode & 0170000) != 0100000 || a.ino != b.ino ||
         a.size != b.size || a.size != lseek(fd, 0, 2)) return 2;
+    // A private writable mapping can change without changing the file.
+    volatile unsigned *page = mmap(0, 4096, 3, 2, fd, 0);
+    if (page == (void *)-1 || *page != 0x464c457f) return 6;
+    *page = 0;
+    if (mprotect((void *)page, 4096, 1) || *page || munmap((void *)page, 4096)) return 7;
     unsigned header;
     if (pread(fd, &header, 4, 0) != 4 || header != 0x464c457f || close(fd)) return 3;
     int p[2];

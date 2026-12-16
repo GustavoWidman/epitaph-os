@@ -73,6 +73,10 @@ pub(crate) struct Arena {
 }
 
 fn reserve(addr: u64, len: u64, prot: i32) -> Result<()> {
+    map_at(addr, len, prot, PRIVATE | ANON, -1, 0)
+}
+
+fn map_at(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> Result<()> {
     // SAFETY: NOREPLACE cannot overwrite the runtime. Older kernels may
     // ignore the flag and return a different, still fresh, allocation.
     let p = unsafe {
@@ -80,9 +84,9 @@ fn reserve(addr: u64, len: u64, prot: i32) -> Result<()> {
             addr as *mut c_void,
             len as usize,
             prot,
-            PRIVATE | ANON | NOREPLACE,
-            -1,
-            0,
+            flags | NOREPLACE,
+            fd,
+            offset,
         )
     };
     if p == FAILED {
@@ -140,7 +144,7 @@ impl Arena {
         Ok(())
     }
     pub(crate) fn mapping(&mut self, call: Sysno, args: [u64; 6]) -> i64 {
-        let [addr, len, prot, flags, _, _] = args;
+        let [addr, len, prot, flags, fd, offset] = args;
         if call == Sysno::brk {
             if (self.heap..self.next).contains(&addr) {
                 let old = self.brk.next_multiple_of(PAGE);
@@ -163,15 +167,31 @@ impl Arena {
             return -12;
         };
         if call == Sysno::mmap {
-            if flags != (PRIVATE | ANON) as u64 || prot > 3 || size == 0 {
+            // Only accept non-fixed data mappings. File offsets have
+            // the same byte units on both guest architectures.
+            if !matches!(flags, 1 | 2 | 0x21 | 0x22)
+                || prot > 3
+                || size == 0
+                || !offset.is_multiple_of(PAGE)
+            {
                 return -22;
+            }
+            if offset > i64::MAX as u64 {
+                return -75;
             }
             if size > self.next - self.brk.next_multiple_of(PAGE) {
                 return -12;
             }
             let start = self.next - size;
-            if reserve(start, size, prot as i32).is_err() {
-                return -12;
+            if let Err(e) = map_at(
+                start,
+                size,
+                prot as i32,
+                flags as i32,
+                fd as i32,
+                offset as i64,
+            ) {
+                return -i64::from(e.raw_os_error().unwrap_or(12));
             }
             self.next = start;
             return start as i64;
