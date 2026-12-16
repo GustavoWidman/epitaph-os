@@ -77,7 +77,7 @@ impl Device for Vlan {
             control: self.id,
         };
         let Some(inner) = frame.header.tag.replace(tag) else {
-            return backlog::send(self.lower.clone(), frame);
+            return backlog::send(&self.lower, frame);
         };
         // The tag of a VLAN within this one is freight, in front of the
         // packet. Nothing below finds the packet's headers behind it.
@@ -86,7 +86,7 @@ impl Device for Vlan {
             let [c, d] = frame.header.ethertype.to_be_bytes();
             frame.packet.prepend(&[a, b, c, d]);
             frame.header.ethertype = inner.protocol;
-            backlog::send(self.lower.clone(), frame);
+            backlog::send(&self.lower, frame);
         });
         if sent.is_err() {
             self.lower.count(Count::SendError);

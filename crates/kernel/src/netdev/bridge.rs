@@ -678,7 +678,7 @@ impl Bridge {
         };
         frame.header.tag = tag;
         if let Some(own) = self.own() {
-            backlog::receive_as(own, frame, ours);
+            backlog::receive_as(&own, frame, ours);
         }
     }
 
@@ -700,7 +700,7 @@ impl Bridge {
         let vlans = &layout.switch.ports[to].vlans;
         if let Some(tag) = layout.switch.leave(vlans, vid, frame.header.tag) {
             frame.header.tag = tag;
-            backlog::send(layout.members[to].port.clone(), frame);
+            backlog::send(&layout.members[to].port, frame);
         }
     }
 
@@ -712,7 +712,7 @@ impl Bridge {
             if let Some(tag) = switch.leave(vlans, vid, frame.header.tag) {
                 let mut frame = frame.clone();
                 frame.header.tag = tag;
-                backlog::send(layout.members[to].port.clone(), frame);
+                backlog::send(&layout.members[to].port, frame);
             }
         }
     }

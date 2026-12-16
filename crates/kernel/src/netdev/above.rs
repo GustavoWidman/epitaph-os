@@ -88,7 +88,7 @@ pub fn take(above: &Above, mut frame: Frame) -> Option<Frame> {
     if let Some(tag) = frame.header.tag {
         if let Some(vlan) = above.vlan(tag.protocol, tag.vid()) {
             frame.header.tag = None;
-            backlog::receive(vlan.clone(), frame);
+            backlog::receive(vlan, frame);
             return None;
         }
     }

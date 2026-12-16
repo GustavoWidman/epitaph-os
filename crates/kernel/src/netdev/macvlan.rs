@@ -47,13 +47,13 @@ impl Device for Macvlan {
                     continue;
                 }
                 if dst.is_multicast() {
-                    backlog::receive(port.clone(), frame.clone());
+                    backlog::receive(port, frame.clone());
                 } else if port.interface().is_some_and(|i| i.mac == dst) {
-                    return backlog::receive(port.clone(), frame);
+                    return backlog::receive(port, frame);
                 }
             }
         }
-        backlog::send(self.lower.clone(), frame);
+        backlog::send(&self.lower, frame);
     }
 
     fn offloads(&self) -> Offloads {
@@ -77,7 +77,7 @@ pub fn take(above: &Above, frame: Frame) -> Option<Frame> {
     let Frame { header, .. } = &frame;
     let passes = |port: &Arc<Port>| matches!(port.what(), What::Macvlan(macvlan) if macvlan.mode() == mode::PASSTHRU);
     if let Some(port) = above.macvlans.iter().find(|port| passes(port)) {
-        backlog::receive(port.clone(), frame);
+        backlog::receive(port, frame);
         return None;
     }
     let station = |port: &&Arc<Port>, mac| port.interface().is_some_and(|i| i.mac == mac);
@@ -85,14 +85,14 @@ pub fn take(above: &Above, frame: Frame) -> Option<Frame> {
         let Some(port) = above.macvlans.iter().find(|port| station(port, header.dst)) else {
             return Some(frame);
         };
-        backlog::receive(port.clone(), frame);
+        backlog::receive(port, frame);
         return None;
     }
     // A station that speaks to a group by a switch that reflects hears
     // itself no more than one on a wire does.
     for port in &above.macvlans {
         if !station(&port, header.src) {
-            backlog::receive(port.clone(), frame.clone());
+            backlog::receive(port, frame.clone());
         }
     }
     Some(frame)
