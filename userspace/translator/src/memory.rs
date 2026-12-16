@@ -220,7 +220,7 @@ impl Text {
         // SAFETY: Distinct allocations of the same length.
         unsafe { ptr::copy_nonoverlapping(text.block.code.as_ptr(), addr.cast(), len) };
         #[cfg(target_arch = "aarch64")]
-        synchronize(addr as usize, len);
+        crate::cache::synchronize(addr as usize, len);
         protect(addr as u64, len as u64, READ | EXEC)?;
         Ok(text)
     }
@@ -238,26 +238,6 @@ impl Drop for Text {
     fn drop(&mut self) {
         // SAFETY: The block has returned and no entry point escapes.
         unsafe { munmap(self.addr, self.len) };
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn synchronize(addr: usize, len: usize) {
-    use std::arch::asm;
-    // SAFETY: Cache maintenance covers only the new mapping. CTR_EL0
-    // gives log2 of the minimum line sizes in words. Complete the data
-    // clean before invalidating instructions, then refetch on this CPU.
-    unsafe {
-        let ctr: u64;
-        asm!("mrs {}, ctr_el0",out(reg) ctr,options(nostack));
-        for p in (addr..addr + len).step_by(4 << ((ctr >> 16) & 15)) {
-            asm!("dc cvau, {}",in(reg)p,options(nostack))
-        }
-        asm!("dsb ish", options(nostack));
-        for p in (addr..addr + len).step_by(4 << (ctr & 15)) {
-            asm!("ic ivau, {}",in(reg)p,options(nostack))
-        }
-        asm!("dsb ish", "isb", options(nostack));
     }
 }
 

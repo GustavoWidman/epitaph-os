@@ -1,5 +1,6 @@
 //! Run a static guest on the other architecture or the same one.
 
+mod cache;
 mod calls;
 mod elf;
 mod memory;

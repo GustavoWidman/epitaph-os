@@ -73,7 +73,7 @@ pub(crate) fn lint() -> Result<(), String> {
         lints.clippy(
             &format!("the {arch} translator"),
             &translator,
-            &["--release", &linux],
+            &["--release", "--bins", "--examples", &linux],
         );
         lints.clippy(
             &format!("the {arch} userspace tests"),

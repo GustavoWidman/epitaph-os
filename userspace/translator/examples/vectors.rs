@@ -1,0 +1,306 @@
+//! Run random single instructions and short blocks directly and through
+//! the translator. On x86_64, `vectors record COUNT` writes the reference
+//! results. `vectors replay FILE` uses them on either architecture.
+
+#[path = "../src/cache.rs"]
+mod cache;
+
+use std::{env, fs, ptr};
+use translate::{translate, Arch, Exit, Features, State};
+
+const HOST: Arch = if cfg!(target_arch = "x86_64") {
+    Arch::X86
+} else {
+    Arch::Arm
+};
+const DATA: usize = 0x100000;
+const PAGE: usize = 4096;
+const DEFAULT: usize = 512;
+const SEED: u64 = 0x74da_28c0_8953_1aef;
+const STATUS: [u32; 6] = [0, 6, 7, 11, 2, 4];
+const NZCV: [u32; 4] = [29, 30, 31, 28];
+const BASE: usize = 6;
+const MEMORY: usize = 8;
+
+unsafe extern "C" {
+    fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
+    fn munmap(addr: usize, len: usize) -> i32;
+    fn mprotect(addr: usize, len: usize, prot: i32) -> i32;
+}
+
+struct Random(u64);
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+struct Case {
+    arch: Arch,
+    before: State,
+    memory: [u64; MEMORY],
+    bytes: Vec<u8>,
+    auxiliary: bool,
+}
+
+impl Case {
+    fn generate(arch: Arch, rng: &mut Random, index: usize) -> Self {
+        let mut before = State::default();
+        for x in &mut before.r {
+            *x = rng.next()
+        }
+        for x in &mut before.flags {
+            *x = rng.next() & 1
+        }
+        for pair in &mut before.v {
+            *pair = [rng.next(), rng.next()]
+        }
+        before.r[BASE] = DATA as u64;
+        let mut case = Self {
+            arch,
+            before,
+            memory: std::array::from_fn(|_| rng.next()),
+            bytes: Vec::new(),
+            auxiliary: true,
+        };
+        let len = if index.is_multiple_of(2) {
+            1
+        } else {
+            2 + rng.next() % 7
+        };
+        for _ in 0..len {
+            let op = (rng.next() % 7) as usize;
+            let dst = (rng.next() % 3) as u8;
+            let src = (rng.next() % 3) as u8;
+            let offset = (rng.next() % MEMORY as u64) as u8;
+            match arch {
+                Arch::X86 => {
+                    // RAX, RCX, RDX and eight words addressed through RSI.
+                    let opcode = [0x01, 0x29, 0x21, 0x09, 0x31, 0x8b, 0x89][op];
+                    let (a, b) = if op == 5 { (dst, src) } else { (src, dst) };
+                    case.bytes
+                        .extend([if rng.next() & 1 == 0 { 0x48 } else { 0x40 }, opcode]);
+                    if op >= 5 {
+                        case.bytes.extend([0x46 | (a << 3), offset * 8])
+                    } else {
+                        case.bytes.push(0xc0 | (a << 3) | b);
+                        // AND, OR and XOR leave AF undefined (APM vol. 3).
+                        case.auxiliary = op < 2;
+                    }
+                }
+                Arch::Arm => {
+                    // X1 to X3, X6 as the base. The arithmetic forms set NZCV.
+                    let mut word = [
+                        0xab000000u32,
+                        0xeb000000,
+                        0xea000000,
+                        0xaa000000,
+                        0xca000000,
+                        0xf9400000,
+                        0xf9000000,
+                    ][op];
+                    let d = u32::from(dst) + 1;
+                    let s = u32::from(src) + 1;
+                    if op >= 5 {
+                        word |= (u32::from(offset) << 10) | (6 << 5) | d
+                    } else {
+                        word |= (s << 16) | (d << 5) | d
+                    }
+                    if rng.next() & 1 != 0 {
+                        word &= if op < 5 { 0x7fffffff } else { 0xbfffffff }
+                    }
+                    case.bytes.extend(word.to_le_bytes())
+                }
+            }
+        }
+        case
+    }
+
+    fn slots(&self) -> [usize; 3] {
+        if self.arch == Arch::Arm {
+            [1, 2, 3]
+        } else {
+            [0, 1, 2]
+        }
+    }
+    fn flags(&self) -> &'static [u32] {
+        if self.arch == Arch::Arm {
+            &NZCV
+        } else {
+            &STATUS
+        }
+    }
+
+    /// The wrapper is independent of the translator. Its argument points
+    /// at State.r. Slot four carries the packed flags in and out.
+    fn original(&self) -> Vec<u8> {
+        let mut code = Vec::new();
+        match self.arch {
+            Arch::X86 => {
+                for n in [0, 1, 2, 6] {
+                    code.extend([0x48, 0x8b, 0x47 | (n << 3), n * 8])
+                }
+                code.extend([0xff, 0x77, 32, 0x9d]);
+                code.extend(&self.bytes);
+                code.extend([0x9c, 0x8f, 0x47, 32]);
+                for n in [0, 1, 2] {
+                    code.extend([0x48, 0x89, 0x47 | (n << 3), n * 8])
+                }
+                code.push(0xc3)
+            }
+            Arch::Arm => {
+                for n in [1, 2, 3, 4, 6] {
+                    code.extend((0xf9400000u32 | (n << 10) | n).to_le_bytes())
+                }
+                code.extend(0xd51b4204u32.to_le_bytes());
+                code.extend(&self.bytes);
+                code.extend(0xd53b4204u32.to_le_bytes());
+                for n in [1, 2, 3, 4] {
+                    code.extend((0xf9000000u32 | (n << 10) | n).to_le_bytes())
+                }
+                code.extend(0xd65f03c0u32.to_le_bytes())
+            }
+        }
+        code
+    }
+
+    fn execute(&self, direct: bool) -> (State, [u64; MEMORY]) {
+        let mut state = self.before.clone();
+        let len = self.bytes.len() as u64;
+        let code = if direct {
+            assert_eq!(self.arch, HOST);
+            state.r[4] = self
+                .flags()
+                .iter()
+                .zip(state.flags)
+                .fold(0, |bits, (i, v)| bits | (v << i));
+            self.original()
+        } else {
+            let block = translate(self.arch, HOST, Features::default(), 0, &self.bytes).unwrap();
+            assert_eq!(block.exit, Exit::Direct(len), "{:02x?}", self.bytes);
+            block.code
+        };
+        let mut data = self.memory;
+        let size = code.len();
+        // SAFETY: Generated inputs contain only the register operations
+        // above and accesses wholly in the reserved page. Both wrappers
+        // preserve the ABI, including the stack and direction flag. No
+        // bytes read from a recording ever become code or an address.
+        unsafe {
+            let address = mmap(0, size, 3, 0x22, -1, 0);
+            assert_ne!(address, usize::MAX);
+            ptr::copy_nonoverlapping(code.as_ptr(), address as *mut u8, size);
+            #[cfg(target_arch = "aarch64")]
+            cache::synchronize(address, size);
+            assert_eq!(mprotect(address, size, 5), 0);
+            ptr::copy_nonoverlapping(data.as_ptr(), DATA as *mut u64, MEMORY);
+            let run: extern "C" fn(*mut State) = std::mem::transmute(address);
+            run(&mut state);
+            ptr::copy_nonoverlapping(DATA as *const u64, data.as_mut_ptr(), MEMORY);
+            assert_eq!(munmap(address, size), 0)
+        }
+        if direct {
+            for (slot, i) in self.flags().iter().enumerate() {
+                state.flags[slot] = (state.r[4] >> i) & 1
+            }
+            state.r[4] = self.before.r[4];
+            state.pc = len;
+        }
+        if !self.auxiliary {
+            state.flags[5] = 0
+        }
+        (state, data)
+    }
+
+    fn record(&self) {
+        let (s, data) = self.execute(true);
+        let packed = s
+            .flags
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (i, v)| bits | (v << i));
+        print!("vector");
+        for n in self
+            .slots()
+            .map(|i| s.r[i])
+            .into_iter()
+            .chain([packed])
+            .chain(data)
+        {
+            print!(" {n:016x}")
+        }
+        println!()
+    }
+    fn replay(&self, line: &str) -> (State, [u64; MEMORY]) {
+        let mut fields = line.split_ascii_whitespace();
+        assert_eq!(fields.next(), Some("vector"));
+        let mut word = || u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let mut state = self.before.clone();
+        for slot in self.slots() {
+            state.r[slot] = word()
+        }
+        let flags = word();
+        for (i, f) in state.flags.iter_mut().enumerate() {
+            *f = (flags >> i) & 1
+        }
+        state.pc = self.bytes.len() as u64;
+        let data = std::array::from_fn(|_| word());
+        assert!(fields.next().is_none());
+        (state, data)
+    }
+}
+
+fn main() {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let mut rng = Random(SEED);
+    // SAFETY: This is an anonymous page reserved for the whole process.
+    // MAP_FIXED_NOREPLACE refuses a collision. Check the address as well.
+    assert_eq!(unsafe { mmap(DATA, PAGE, 3, 0x100022, -1, 0) }, DATA);
+    match args.first().map(String::as_str) {
+        Some("replay") => {
+            let file = fs::read_to_string(&args[1]).unwrap();
+            let mut lines = file.lines().filter(|s| !s.starts_with('#'));
+            let count: usize = lines
+                .next()
+                .unwrap()
+                .strip_prefix("x86-1 ")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_ne!(count, 0);
+            for index in 0..count {
+                let case = Case::generate(Arch::X86, &mut rng, index);
+                assert_eq!(
+                    case.execute(false),
+                    case.replay(lines.next().unwrap()),
+                    "case {index}: {:02x?}",
+                    case.bytes
+                )
+            }
+            assert!(lines.next().is_none());
+        }
+        mode => {
+            let count = args.get(1).map_or(DEFAULT, |n| n.parse().unwrap());
+            if mode == Some("record") {
+                assert_eq!(HOST, Arch::X86);
+                println!("x86-1 {count}")
+            }
+            for index in 0..count {
+                let case = Case::generate(HOST, &mut rng, index);
+                if mode == Some("record") {
+                    case.record()
+                } else {
+                    assert_eq!(
+                        case.execute(false),
+                        case.execute(true),
+                        "case {index}: {:02x?}",
+                        case.bytes
+                    )
+                }
+            }
+        }
+    }
+}

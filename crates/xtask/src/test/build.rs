@@ -227,6 +227,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 run_command(
                     Command::new("cargo").current_dir(&dir).args([
                         "build",
+                        "--bins",
+                        "--examples",
                         "--release",
                         "--target",
                         target.linux_target(),
@@ -242,7 +244,23 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     Command::new(workspace_root().join("tests/translate/build")).arg(&guests),
                     "build the guest programs",
                 )?;
-                let mut programs = vec![("translator".to_string(), binary)];
+                let vectors = binary.with_file_name("examples").join("vectors");
+                let mut programs = vec![
+                    ("translator".to_string(), binary),
+                    ("vectors".to_string(), vectors),
+                ];
+                let count =
+                    std::env::var("EPITAPH_TRANSLATE_CASES").unwrap_or_else(|_| "512".to_string());
+                let count = count
+                    .parse::<usize>()
+                    .map_err(|e| format!("EPITAPH_TRANSLATE_CASES: {e}"))?;
+                let config = guests.join("cases");
+                fs::write(&config, format!("{count}\n")).map_err(|e| e.to_string())?;
+                programs.push(("vector-count".to_string(), config));
+                programs.push((
+                    "x86_64.txt".to_string(),
+                    workspace_root().join("tests/translate/x86_64.txt"),
+                ));
                 for name in ["c-aarch64", "c-x86_64", "rust-aarch64", "rust-x86_64"] {
                     programs.push((name.to_string(), guests.join(name)));
                 }
