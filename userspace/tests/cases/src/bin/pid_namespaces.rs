@@ -403,8 +403,17 @@ fn elsewhere() {
     let maker = own(Sys::getpid);
     isolated(|| {
         let outside = own(Sys::getpid);
+        let parent = must(pidfd_open(outside), "parent pidfd");
         must(unshare(CLONE_NEWPID), "unshare");
         let first = spawn(|| {
+            let mut info = [0u64; 10];
+            info[0] = 8;
+            let args = [parent as u64, 0xc050_ff0b, info.as_mut_ptr() as u64];
+            expect(
+                call(Sys::ioctl, args),
+                Err(66),
+                "pidfd outside the namespace",
+            );
             expect(ucred::peer(&inner).pid, 0, "a peer outside");
             must(ucred::send(&inner, None), "send");
             let child = spawn(|| must(ucred::send(&inner, None), "send"));

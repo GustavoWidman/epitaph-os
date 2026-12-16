@@ -5,14 +5,27 @@
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
-use abi::{Errno, OpenFlags};
+use abi::{Errno, OpenFlags, PidfdInfo, Pod};
 use vfs::{AnonymousInode, Dev, FileOps, OpenFile, PollEvents, PollHead};
 
 use crate::{
     namespace::PidNs,
     process::{current, Life, Pid, Process, ThreadEnd},
     sched::Task,
+    uaccess,
 };
+
+/// The type of the requests a pidfd takes.
+const PIDFS_IOCTL: u32 = 0xff;
+/// The first and the last `PIDFD_GET_*_NAMESPACE`, in the order of the links
+/// in `/proc/<pid>/ns`.
+const FIRST_NAMESPACE: u32 = PIDFS_IOCTL << 8 | 1;
+const LAST_NAMESPACE: u32 = PIDFS_IOCTL << 8 | 10;
+/// `PIDFD_GET_INFO` without the size of the caller's structure, which is
+/// part of the request.
+const GET_INFO: u32 = 3 << 30 | PIDFS_IOCTL << 8 | 11;
+/// The size of the first version of that structure.
+const INFO_SIZE_VER0: usize = 64;
 
 const ENDED: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 const PIDFS_DEV: Dev = Dev::new(0, 6);
@@ -40,6 +53,78 @@ impl Target {
         match self {
             Target::Process(process) | Target::Thread(process, _) => process.pid_ns(),
         }
+    }
+
+    /// `PIDFD_GET_INFO`: writes what there is to know of the target into
+    /// the `size` bytes at `arg`, which start with what the caller asks for.
+    /// Once the process is collected that is how it ended.
+    fn info(&self, arg: u64, size: usize) -> vfs::Result<u64> {
+        const PID: u64 = 1;
+        const CREDS: u64 = 2;
+        const CGROUP: u64 = 4;
+        const EXIT: u64 = 8;
+        const SUPPORTED: u64 = 32;
+
+        if arg == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let request = uaccess::read::<u64>(arg)?;
+        let caller = current();
+        let reader = caller.process().pid_ns();
+        if !self.pid_ns().is_within(reader) {
+            return Err(Errno::EREMOTE);
+        }
+        let mut info = PidfdInfo::zeroed();
+        let process = match self {
+            Target::Process(process) | Target::Thread(process, _) => process,
+        };
+        info.cgroupid = crate::cgroup::files::inode_number(process.membership().group());
+        info.mask = CGROUP;
+        if let Some(id) = self.id() {
+            let cred = self
+                .task()
+                .and_then(|task| task.user().map(|thread| thread.cred()))
+                .unwrap_or_else(|| process.cred());
+            let names = crate::process::user_ns();
+            info.ruid = names.shown_uid(cred.uid);
+            info.rgid = names.shown_gid(cred.gid);
+            info.euid = names.shown_uid(cred.euid);
+            info.egid = names.shown_gid(cred.egid);
+            info.suid = names.shown_uid(cred.suid);
+            info.sgid = names.shown_gid(cred.sgid);
+            info.fsuid = names.shown_uid(cred.fsuid);
+            info.fsgid = names.shown_gid(cred.fsgid);
+            info.pid = reader.shown(id) as u32;
+            info.tgid = process.identity().shown(reader) as u32;
+            info.ppid = process.ppid(reader) as u32;
+            if info.pid == 0 || info.tgid == 0 {
+                return Err(Errno::ESRCH);
+            }
+            info.mask |= PID | CREDS;
+        } else {
+            // A zombie still has its ids. Only reaping makes its exit status available.
+            let (Target::Process(_), Life::Zombie(status)) = (self, process.life()) else {
+                return Err(Errno::ESRCH);
+            };
+            if request & EXIT == 0 {
+                return Err(Errno::ESRCH);
+            }
+            info.exit_code = status.wait_status();
+            info.mask |= EXIT;
+        }
+        if request & SUPPORTED != 0 {
+            info.mask |= SUPPORTED;
+            info.supported_mask = PID | CREDS | CGROUP | EXIT | SUPPORTED;
+        }
+        let bytes = info.as_bytes();
+        if size > bytes.len() {
+            uaccess::copy_to_user(
+                arg + bytes.len() as u64,
+                &alloc::vec![0; size - bytes.len()],
+            )?;
+        }
+        uaccess::copy_to_user(arg, &bytes[..size.min(bytes.len())])?;
+        Ok(0)
     }
 
     /// The id, as long as it names the target.
@@ -106,8 +191,11 @@ impl FileOps for PidFd {
     }
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
-        // PIDFD_GET_*_NAMESPACE follows the order of the links in /proc/pid/ns.
-        if !(0xff01..=0xff0a).contains(&cmd) {
+        let size = (cmd >> 16 & 0x3fff) as usize;
+        if cmd & !(0x3fff << 16) == GET_INFO && size >= INFO_SIZE_VER0 {
+            return self.target.info(arg, size);
+        }
+        if !(FIRST_NAMESPACE..=LAST_NAMESPACE).contains(&cmd) {
             return Err(Errno::ENOTTY);
         }
         let process = self.target.process()?;
@@ -119,7 +207,7 @@ impl FileOps for PidFd {
         let namespaces = thread.live_namespaces().ok_or(Errno::ESRCH)?;
         process.check_inspect().map_err(|_| Errno::EACCES)?;
         let namespace = namespaces
-            .link((cmd - 0xff01) as usize, process, &thread.cred())
+            .link((cmd - FIRST_NAMESPACE) as usize, process, &thread.cred())
             .ok_or(Errno::EOPNOTSUPP)?;
         crate::fs::nsfs::install(namespace)
     }
