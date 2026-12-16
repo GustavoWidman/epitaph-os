@@ -191,7 +191,9 @@ impl Vfs {
     pub fn lookup(&self, caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
         let start = self.start(caller, dirfd, path, flags.contains(AtFlags::AT_EMPTY_PATH))?;
         if path.is_empty() {
-            return Ok(start.path());
+            let path = start.path();
+            path.check_lookup()?;
+            return Ok(path);
         }
         let follow = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
         let found = self.walk(caller).resolve(start, path, follow)?;
@@ -260,7 +262,9 @@ impl Vfs {
             if flags.contains(OpenFlags::O_CREAT | OpenFlags::O_EXCL) {
                 return Err(Errno::EEXIST);
             }
-            (start.path(), false)
+            let target = start.path();
+            target.check_lookup()?;
+            (target, false)
         } else if flags.contains(OpenFlags::O_CREAT) {
             self.open_create(caller, walk, start, path, flags, mode)?
         } else {
@@ -411,7 +415,9 @@ impl Vfs {
         }
         let follow = !flags.contains(OpenFlags::O_NOFOLLOW);
         let dir = if path.is_empty() {
-            start.path()
+            let dir = start.path();
+            dir.check_lookup()?;
+            dir
         } else {
             walk.resolve(start, path, follow)?
         };

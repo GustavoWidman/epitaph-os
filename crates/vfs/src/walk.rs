@@ -207,6 +207,7 @@ impl<'a> Walk<'a> {
         };
         let trailing_slash = path.ends_with(b"/");
         let (mut dir, mut rest) = start.set_out(Rest::new(path), self.cred, parent)?;
+        dir.check_lookup()?;
         let last = loop {
             rest = self.run(&mut dir, rest, parent)?;
             let Some((name, after)) = rest.split() else {
@@ -299,6 +300,7 @@ impl<'a> Walk<'a> {
             if self.is_scoped() {
                 return Err(Errno::EXDEV);
             }
+            target.check_lookup()?;
             return Ok(Parent {
                 dir: self.cross(dir, target)?,
                 last: Last::Here,
