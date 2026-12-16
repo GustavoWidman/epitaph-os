@@ -14,7 +14,7 @@ use cases::aio::{Context, Iocb, FDSYNC, FSYNC, POLL, PREAD, PREADV, PWRITE, PWRI
 use cases::identity::{expect, must};
 use cases::memory::{Region, MAP_PRIVATE, PAGE};
 use cases::raw::{call, Sys, EAGAIN, EBADF, EFAULT, EINPROGRESS, EINTR, EINVAL, EOPNOTSUPP};
-use cases::{ev, sys};
+use cases::{cpu, ev, sys};
 
 const POLLIN: u64 = 1;
 const POLLOUT: u64 = 4;
@@ -490,7 +490,12 @@ fn main() {
     contexts();
     transfers();
     refusals();
-    ring();
+    // Linux keeps room in the ring back for the CPUs that submitted before.
+    let pinned = thread::spawn(|| {
+        cpu::pin(0);
+        ring();
+    });
+    must(pinned.join().map_err(|_| "a panic"), "a full ring");
     moved_rings();
     polls();
     interruptions();
