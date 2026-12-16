@@ -91,7 +91,7 @@ use crate::{
     poll::Head,
     profile::{self, Work},
     sched::{self, Split, Task, WaitQueue},
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, SpinLock},
     terminal::job::Controlling,
     time::Instant,
     uring,
@@ -1099,6 +1099,7 @@ pub struct Thread {
     process: Arc<Process>,
     cred: cred::Slot,
     no_new_privs: AtomicBool,
+    keyrings: SpinLock<keys::Held>,
     seccomp: Seccomp,
     /// Why a system call takes more than the call. A thread without limits
     /// and without a tracer has none, which is all its calls look at.
@@ -1177,6 +1178,7 @@ impl Thread {
             process,
             cred: cred::Slot::new(cred),
             no_new_privs: AtomicBool::new(false),
+            keyrings: SpinLock::new(keys::Held::default()),
             seccomp: Seccomp::new(),
             call_work: AtomicU8::new(0),
             trace: Trace::new(),

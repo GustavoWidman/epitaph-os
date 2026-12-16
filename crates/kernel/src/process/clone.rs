@@ -21,6 +21,7 @@ use crate::{
     namespace::{self, PidNs},
     pidfd::{self, PidFd},
     sched,
+    syscall::keys,
     terminal::job,
     uaccess, vdso,
 };
@@ -247,6 +248,10 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     if !args.has(CloneFlags::CLONE_VM) {
         child.rseq.inherit(&thread.rseq);
     }
+    *child.keyrings.lock() = match sibling {
+        true => keys::for_thread(thread),
+        false => thread.keyrings.lock().for_process(),
+    };
     if args.has(CloneFlags::CLONE_CHILD_CLEARTID) {
         child.set_clear_child_tid(args.child_tid);
     }

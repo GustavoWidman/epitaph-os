@@ -364,6 +364,7 @@ dependencies = [
  "ext4",
  "gpt 0.75.0",
  "ipc",
+ "keys",
  "klog",
  "landlock",
  "net",

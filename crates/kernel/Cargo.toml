@@ -26,6 +26,7 @@ cgroup.workspace = true
 clock.workspace = true
 coredump.workspace = true
 ipc.workspace = true
+keys.workspace = true
 klog.workspace = true
 landlock.workspace = true
 overlay.workspace = true
