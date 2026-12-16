@@ -25,7 +25,7 @@ use crate::{
     poll::Echoes,
     profile::CpuProfile,
     random,
-    sched::{CpuSched, Task},
+    sched::{CpuSched, Idle, Task},
     sync::IrqSpinLock,
 };
 
@@ -57,6 +57,7 @@ pub struct PerCpu {
     pub(crate) rank: AtomicU8,
     pub(crate) current: AtomicPtr<Task>,
     pub(crate) sched: IrqSpinLock<CpuSched>,
+    pub(crate) idle: Idle,
     /// TLB shootdown requests from other CPUs, and the user root this CPU
     /// translates through.
     pub(crate) tlb: tlb::CpuTlb,
@@ -133,6 +134,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         rank: AtomicU8::new(0),
         current: AtomicPtr::new(null_mut()),
         sched: IrqSpinLock::new(CpuSched::new(id)),
+        idle: Idle::new(),
         tlb: tlb::CpuTlb::new(),
         caches: mm::CpuCaches::new(),
         stock: Stock::new(),

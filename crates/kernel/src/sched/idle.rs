@@ -1,0 +1,126 @@
+//! What a CPU does that has nothing to run.
+//!
+//! To halt and to be woken by an interrupt takes microseconds, and tens of
+//! them in a virtual machine, where both leave it. So a CPU that was idle
+//! only for moments before watches for word from others for a while, and one
+//! that has something for it then sends no interrupt.
+
+use core::{
+    hint::spin_loop,
+    sync::atomic::{AtomicU32, AtomicU8, Ordering},
+    time::Duration,
+};
+
+use super::{on_kick, policy, schedule, steal};
+use crate::{
+    arch::{Arch, Cpu, CurrentArch},
+    percpu::{self, PerCpu},
+    time,
+};
+
+/// The longest that a CPU watches before it halts.
+const MOST: Duration = Duration::from_micros(200);
+/// How long it watches after the first halt that was shorter than [`MOST`].
+const FIRST: Duration = Duration::from_micros(50);
+
+/// The CPU waits for an interrupt, or is not idle.
+const AWAY: u8 = 0;
+/// The CPU looks at its [`Idle`].
+const WATCHES: u8 = 1 << 0;
+/// There is something to do for a CPU that watches.
+const TOLD: u8 = 1 << 1;
+
+/// Where a CPU without work hears of some.
+pub(crate) struct Idle {
+    state: AtomicU8,
+    /// How long the CPU watches next time, in nanoseconds. Only the CPU
+    /// itself touches it.
+    patience: AtomicU32,
+}
+
+impl Idle {
+    pub(crate) const fn new() -> Idle {
+        Idle {
+            state: AtomicU8::new(AWAY),
+            patience: AtomicU32::new(0),
+        }
+    }
+
+    /// Tells the CPU that there is something to do, if it watches. Reports
+    /// whether it does: any other takes an interrupt.
+    #[inline]
+    pub(crate) fn tell(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & WATCHES != 0
+            && self.state.fetch_or(TOLD, Ordering::AcqRel) & WATCHES != 0
+    }
+
+    fn patience(&self) -> Duration {
+        Duration::from_nanos(self.patience.load(Ordering::Relaxed).into())
+    }
+
+    /// Watches for a while, with interrupts enabled in between. Reports
+    /// whether there is something to do.
+    fn watch(&self) -> bool {
+        let patience = self.patience();
+        if patience.is_zero() {
+            return false;
+        }
+        let end = time::now() + patience;
+        self.state.store(WATCHES, Ordering::Release);
+        CurrentArch::cpu().enable_interrupts();
+        while self.state.load(Ordering::Relaxed) & TOLD == 0 && time::now() < end {
+            spin_loop();
+        }
+        CurrentArch::cpu().disable_interrupts();
+        self.state.swap(AWAY, Ordering::AcqRel) & TOLD != 0
+    }
+
+    /// Halts until an interrupt comes, and learns from how long that took:
+    /// a CPU that would have seen the end of it watches longer, and another
+    /// one less.
+    fn halt(&self) {
+        let began = time::now();
+        CurrentArch::cpu().wait_for_interrupt();
+        let halted = time::now().saturating_duration_since(began);
+        let patience = self.patience();
+        let next = if patience + halted <= MOST {
+            (patience * 2).clamp(FIRST, MOST)
+        } else if patience > FIRST {
+            patience / 2
+        } else {
+            Duration::ZERO
+        };
+        self.patience
+            .store(next.as_nanos() as u32, Ordering::Relaxed);
+    }
+}
+
+/// The idle task's loop: run whatever is runnable here or can be taken
+/// from another CPU, else wait until something is.
+pub fn idle() -> ! {
+    let cpu = percpu::this();
+    loop {
+        CurrentArch::cpu().disable_interrupts();
+        if find_work(cpu) {
+            schedule();
+        } else if cpu.idle.watch() {
+            on_kick();
+        } else if !cpu.sched.lock().waits() {
+            cpu.idle.halt();
+        }
+    }
+}
+
+/// Whether a task waits on `cpu`, this one, or did on another one and now
+/// waits here.
+fn find_work(cpu: &PerCpu) -> bool {
+    if cpu.sched.lock().waits() || policy::pull(cpu) {
+        return true;
+    }
+    let stolen = steal(cpu);
+    let found = stolen.is_some();
+    if let Some(task) = stolen {
+        cpu.sched.lock().add(task);
+    }
+    found
+}
