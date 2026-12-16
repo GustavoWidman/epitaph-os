@@ -11,6 +11,8 @@ extern crate alloc;
 
 mod arm;
 mod emit;
+#[cfg(feature = "profile")]
+pub use emit::profile;
 mod ir;
 mod simd;
 mod unit;

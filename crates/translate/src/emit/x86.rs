@@ -975,3 +975,8 @@ pub(crate) fn arm_condition(op: Alu, code: u8) -> Option<u8> {
     };
     Some(base ^ (code & 1))
 }
+
+#[cfg(feature = "profile")]
+mod probes;
+#[cfg(feature = "profile")]
+pub(super) use probes::*;

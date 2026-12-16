@@ -19,7 +19,7 @@ use crate::linux_modules::{self, DISK, FILTER, USER, XTABLES};
 use crate::nix_store;
 use crate::nixos::{self, System};
 use crate::platform::Target;
-use crate::utils::{build_dir, copy_file, run_command, run_pair};
+use crate::utils::{build_dir, copy_file, run_command, run_pair, workspace_root};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelBuild {
@@ -232,6 +232,12 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                         "--release",
                         "--target",
                         target.linux_target(),
+                        "--features",
+                        if std::env::var("EPITAPH_TRANSLATE_BENCH").as_deref() == Ok("profile") {
+                            "profile"
+                        } else {
+                            ""
+                        },
                     ]),
                     "build the translator",
                 )?;

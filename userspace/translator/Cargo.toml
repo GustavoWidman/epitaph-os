@@ -14,3 +14,23 @@ translate = { path = "../../crates/translate" }
 [profile.release]
 panic = "abort"
 strip = true
+
+[features]
+profile = ["translate/profile", "dep:iced-x86", "dep:yaxpeax-arch", "dep:yaxpeax-arm"]
+
+[dependencies.iced-x86]
+version = "1.21"
+optional = true
+default-features = false
+features = ["std", "decoder", "intel"]
+
+[dependencies.yaxpeax-arch]
+version = "0.3"
+optional = true
+default-features = false
+
+[dependencies.yaxpeax-arm]
+version = "0.4"
+optional = true
+default-features = false
+features = ["fmt"]

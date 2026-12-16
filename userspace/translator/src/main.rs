@@ -7,6 +7,8 @@ mod elf;
 mod fault;
 mod host;
 mod memory;
+#[cfg(feature = "profile")]
+mod profile;
 
 use abi::Personality;
 use memory::Arena;
@@ -38,6 +40,8 @@ fn main() -> Result<()> {
         Personality::LinuxAarch64 => Arch::Arm,
     };
     let features = host::features();
+    #[cfg(feature = "profile")]
+    let mut report = profile::Report::default();
     let mut cache = dispatch::Cache::reserved();
     let mut seen = BTreeSet::new();
     let profile = std::env::var_os("EPITAPH_TRANSLATE_PROFILE").is_some();
@@ -69,6 +73,8 @@ fn main() -> Result<()> {
                         );
                         memory::fault(SIGILL)
                     });
+                #[cfg(feature = "profile")]
+                let block = report.install(pc, block);
                 let text = cache.insert(pc, block)?;
                 if let Some(begin) = begin {
                     compilation += begin.elapsed();
@@ -79,6 +85,8 @@ fn main() -> Result<()> {
         };
         let begin = profile.then(Instant::now);
         let exit = cache.enter(index, &mut image.state, &mut arena);
+        #[cfg(feature = "profile")]
+        report.exit(exit);
         if let Some(begin) = begin {
             blocks += 1;
             execution += begin.elapsed();
@@ -89,12 +97,14 @@ fn main() -> Result<()> {
                 memory::fault(SIGFPE)
             }
         } else if exit == Exit::Trap {
-            if profile || compile_only {
+            if profile || compile_only || cfg!(feature = "profile") {
                 let nr = image.state.r[if guest == Arch::Arm { 8 } else { 0 }];
                 if matches!(
                     image.abi.sysno(nr as u32),
                     Some(abi::Sysno::exit | abi::Sysno::exit_group)
                 ) {
+                    #[cfg(feature = "profile")]
+                    report.print(guest, &image);
                     if compile_only {
                         eprintln!("compile_us={}", compilation.as_micros());
                     } else {

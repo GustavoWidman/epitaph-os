@@ -984,3 +984,8 @@ pub(crate) fn addresses(i: &mut crate::ir::Instruction, features: crate::Feature
         ir::liveness(core::slice::from_mut(i), ir::ALL, true);
     }
 }
+
+#[cfg(feature = "profile")]
+mod probes;
+#[cfg(feature = "profile")]
+pub(super) use probes::*;

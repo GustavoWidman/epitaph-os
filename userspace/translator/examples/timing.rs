@@ -130,6 +130,10 @@ impl Work<'_> {
         if answer.is_none() {
             *answer = Some(result);
         }
+        #[cfg(feature = "profile")]
+        for line in stderr.lines().filter(|line| line.starts_with("profile ")) {
+            println!("timing {HOST} {} {line}", self.name);
+        }
         let compile = stderr
             .lines()
             .find_map(|l| l.strip_prefix("compile_us=")?.parse().ok())
@@ -146,6 +150,27 @@ impl Work<'_> {
         compile.sort_unstable();
         Some((total[RUNS / 2], compile[RUNS / 2]))
     }
+}
+
+/// Calibrate a new workload once, then keep identical inputs across runs.
+/// Counts are for Arm hardware and an x86 VM under TCG, respectively.
+fn fixed_count(name: &str) -> Option<usize> {
+    let (arm, x86) = match name {
+        "sqlite" => (1536, 38),
+        "zstd" => (1280, 146),
+        "gzip" => (130, 21),
+        "bzip2" => (128, 13),
+        "sha256sum" => (2688, 384),
+        "links" => (3328, 1664),
+        "dense" => (1664, 128),
+        "vm" => (1664, 512),
+        _ => return None,
+    };
+    Some(if cfg!(target_arch = "aarch64") {
+        arm
+    } else {
+        x86
+    })
 }
 
 fn main() {
@@ -170,6 +195,15 @@ fn main() {
     let mut ratios = vec![Vec::<f64>::new(); tools.len()];
     for name in names.split_ascii_whitespace() {
         let mut work = Work { name, count: 0 };
+        if cfg!(feature = "profile") {
+            work.count = fixed_count(name).unwrap_or(1);
+            work.input();
+            let mut answer = None;
+            if work.run("native", &mut answer).is_some() {
+                work.run(TRANSLATOR, &mut answer);
+            }
+            continue;
+        }
         work.input();
         let mut answer = None;
         let startup: Vec<_> = tools
@@ -179,7 +213,8 @@ fn main() {
         if startup[0].is_none() {
             continue;
         }
-        work.count = 1;
+        let fixed = fixed_count(name);
+        work.count = fixed.unwrap_or(1);
         let mut native;
         loop {
             work.input();
@@ -188,7 +223,7 @@ fn main() {
                 panic!("native {name}")
             };
             native = base - startup[0].unwrap().0;
-            if short || native >= 300000. {
+            if short || fixed.is_some() || native >= 300000. {
                 break;
             }
             let factor = (400000. / native.max(1.)).ceil().clamp(2., 128.) as usize;

@@ -3,6 +3,8 @@
 //! Temporaries use the remaining volatile registers, then the host stack.
 
 mod arm;
+#[cfg(feature = "profile")]
+pub mod profile;
 mod x86;
 pub(super) use arm::addresses;
 pub(super) use x86::arm_condition;
@@ -261,7 +263,11 @@ fn graph<M: Machine>(
     let mut branches = Vec::new();
     let mut links = Vec::new();
     let mut stops = Vec::new();
+    #[cfg(feature = "profile")]
+    let mut layout = profile::Layout::default();
     for (index, node) in nodes.iter().enumerate() {
+        #[cfg(feature = "profile")]
+        layout.nodes.push((sites.len(), m.code().len()));
         labels.push((node.pc, m.code().len()));
         if node.targets.get(1) == Some(&node.pc) && m.loop_body(node, features, &mut sites) {
             let next = node.targets[0];
@@ -286,6 +292,8 @@ fn graph<M: Machine>(
                 let stub = m.code().len();
                 m.patch(call, stub);
                 m.indirect();
+                #[cfg(feature = "profile")]
+                layout.misses.push(m.code().len());
                 m.leave(0);
             }
         } else if let Some(&first) = node.targets.first() {
@@ -310,12 +318,16 @@ fn graph<M: Machine>(
                         m.matched_return()
                     }
                     m.indirect();
+                    #[cfg(feature = "profile")]
+                    layout.misses.push(m.code().len());
                     0
                 }
             };
             m.leave(token);
         }
     }
+    #[cfg(feature = "profile")]
+    layout.nodes.push((sites.len(), m.code().len()));
     for (at, target) in branches {
         if let Some(&(_, offset)) = labels.iter().find(|(pc, _)| *pc == target) {
             m.patch(at, offset);
@@ -334,6 +346,8 @@ fn graph<M: Machine>(
     }
     let alignment = m.fallbacks(&mut sites);
     Unit {
+        #[cfg(feature = "profile")]
+        layout,
         alignment,
         native_flags,
         locals: m.locals(),

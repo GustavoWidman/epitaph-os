@@ -37,6 +37,9 @@ pub struct Unit {
     pub locals: [Option<u8>; 2],
     /// Trap and division exits in the order of their return tokens.
     pub stops: Vec<Exit>,
+    /// Boundaries used only when installing execution counters.
+    #[cfg(feature = "profile")]
+    pub(crate) layout: emit::profile::Layout,
 }
 
 pub(super) struct Node {

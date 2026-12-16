@@ -343,13 +343,26 @@ same source at -O2 with loop and SLP vectorization disabled. One unit of
 96 by 96 integer matrices. `vm` dispatches through function pointers.
 
 [The driver](../userspace/translator/examples/timing.rs) first measures
-five launches with zero work, then increases the input until median native
-time after subtracting startup reaches 300 ms. It runs each tool five
+five launches with zero work. The count table in the driver fixes the
+input size per host across runs. A workload without a count doubles or
+scales its input until the native median after startup reaches 300 ms. It runs each tool five
 times on that input and compares every byte of output with native. Input
 generation and output comparison are outside the timer. Each child has
-a 30-second alarm. A failure has no ratio. Calibration can choose
-different counts on different hosts or runs. Each row compares identical
-inputs on one host.
+a 30-second alarm. A failure has no ratio. Each row compares identical inputs on one host.
+
+Use `tests/translate/bench profile` for one instrumented execution per
+workload, with output checked against native. This build alone links the
+disassemblers. It splits the selected host code at branches, continuations
+and destinations. Each run increments a private counter without changing
+the incoming flags. Relocation adjusts link sites, recovery offsets and
+alignment branches. The report counts the original instructions, including
+entry, exit and link code, and excludes probes and dispatcher work.
+Per-form totals use the guest PC map, excluding shared entry and link
+stubs. They are sorted by excess host instructions over guest instructions.
+The three units with the most host work show guest and host assembly
+together. Entry counts include internal jumps to the entry address.
+An alignment retry counts the replacement branch and the executed stub,
+excluding the faulting attempt. Profile runs do not measure throughput.
 
 The machine is an Apple M6. Both Linux VMs use four virtual CPUs.
 Native means the Linux binary compiled for that VM's instruction set.
