@@ -208,7 +208,9 @@ impl Stats {
     pub fn icmp_of(&self, v6: bool, out: bool, kind: u8) -> u64 {
         let line = usize::from(v6) * 2 + usize::from(out);
         self.icmp
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|cpu| cpu[line][usize::from(kind)].load(Ordering::Relaxed))
             .sum()
     }
