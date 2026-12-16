@@ -7,9 +7,9 @@
 //! end waits for the other, unless the caller does not wait.
 
 use alloc::{
+    boxed::Box,
     collections::BTreeMap,
     sync::{Arc, Weak},
-    vec,
     vec::Vec,
 };
 use core::{
@@ -23,6 +23,7 @@ use vfs::{AccessMode, FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead}
 
 use crate::{
     fs::nameless::{pipe_inode, Nameless},
+    mm::PAGE_SIZE,
     poll::{self, Head},
     process::{
         self, current,
@@ -49,11 +50,21 @@ const LARGEST_SIZE: usize = 1 << 26;
 /// The longest write that never interleaves with another.
 pub const PIPE_BUF: usize = 4096;
 
+/// The bytes of a pipe, in pages that come as they are first written to and
+/// that the pipe keeps for what comes next. One that runs empty gives those
+/// back that its bytes did not get to since it last did, so that a busy pipe
+/// allocates nothing and one that had a burst once does not hold on to it.
 struct Ring {
-    buf: alloc::boxed::Box<[u8]>,
+    /// The first pages of the ring. All of them are there once the bytes have
+    /// wrapped around.
+    pages: Vec<Box<[u8; PAGE_SIZE]>>,
+    /// How many bytes it has room for, a power of two of whole pages.
+    size: usize,
     /// Where the oldest byte is.
     head: usize,
     len: usize,
+    /// How many of the pages have had a byte since the ring last ran empty.
+    reached: usize,
     readers: usize,
     writers: usize,
     /// How often an end to write to was opened. A reader that did not wait
@@ -65,7 +76,7 @@ struct Ring {
 
 impl Ring {
     fn free(&self) -> usize {
-        self.buf.len() - self.len
+        self.size - self.len
     }
 
     fn pop(&mut self, out: &mut [u8]) -> usize {
@@ -74,43 +85,93 @@ impl Ring {
         count
     }
 
-    /// Moves the contents into a buffer of `size` bytes, which holds them.
+    /// Moves the contents into a ring of `size` bytes, which holds them.
     fn resize(&mut self, size: usize) -> Result<(), Errno> {
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
-        buf.resize(size, 0);
-        let len = self.peek(&mut buf);
-        self.buf = buf.into_boxed_slice();
+        let mut pages = Vec::new();
+        add_pages(&mut pages, self.len.div_ceil(PAGE_SIZE))?;
+        let mut at = self.head;
+        let mut left = self.len;
+        for page in &mut pages {
+            let count = left.min(PAGE_SIZE);
+            self.copy_from(at, &mut page[..count]);
+            at = (at + count) % self.size;
+            left -= count;
+        }
+        self.reached = pages.len();
+        self.pages = pages;
+        self.size = size;
         self.head = 0;
-        self.len = len;
         Ok(())
     }
 
     /// Copies up to `out.len()` of the oldest bytes without taking them.
     fn peek(&self, out: &mut [u8]) -> usize {
         let count = out.len().min(self.len);
-        let first = count.min(self.buf.len() - self.head);
-        out[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
-        out[first..count].copy_from_slice(&self.buf[..count - first]);
+        self.copy_from(self.head, &mut out[..count]);
         count
+    }
+
+    /// Fills `out` with the bytes from `at` on.
+    fn copy_from(&self, mut at: usize, out: &mut [u8]) {
+        let mut done = 0;
+        while done < out.len() {
+            let within = at % PAGE_SIZE;
+            let count = (out.len() - done).min(PAGE_SIZE - within);
+            let page = &self.pages[at / PAGE_SIZE];
+            out[done..done + count].copy_from_slice(&page[within..within + count]);
+            done += count;
+            at = (at + count) % self.size;
+        }
     }
 
     /// Drops the `count` oldest bytes.
     fn discard(&mut self, count: usize) {
         let count = count.min(self.len);
-        self.head = (self.head + count) % self.buf.len();
+        self.head = (self.head + count) % self.size;
         self.len -= count;
+        if self.len == 0 {
+            self.pages.truncate(self.reached);
+            self.head = 0;
+            self.reached = 0;
+        }
     }
 
-    fn push(&mut self, data: &[u8]) -> usize {
+    /// Adds as much of `data` as there is room for. `ENOMEM`, and nothing
+    /// added, if there are no pages for that.
+    fn push(&mut self, data: &[u8]) -> Result<usize, Errno> {
         let count = data.len().min(self.free());
-        let tail = (self.head + self.len) % self.buf.len();
-        let first = count.min(self.buf.len() - tail);
-        self.buf[tail..tail + first].copy_from_slice(&data[..first]);
-        self.buf[..count - first].copy_from_slice(&data[first..count]);
+        let end = (self.head + self.len + count).min(self.size);
+        let needed = end.div_ceil(PAGE_SIZE);
+        if needed > self.pages.len() {
+            add_pages(&mut self.pages, needed)?;
+        }
+        self.reached = self.reached.max(needed);
+        let mut at = (self.head + self.len) % self.size;
+        let mut done = 0;
+        while done < count {
+            let within = at % PAGE_SIZE;
+            let piece = (count - done).min(PAGE_SIZE - within);
+            let page = &mut self.pages[at / PAGE_SIZE];
+            page[within..within + piece].copy_from_slice(&data[done..done + piece]);
+            done += piece;
+            at = (at + piece) % self.size;
+        }
         self.len += count;
-        count
+        Ok(count)
     }
+}
+
+/// Adds zeroed pages to `pages` until there are `count`.
+fn add_pages(pages: &mut Vec<Box<[u8; PAGE_SIZE]>>, count: usize) -> Result<(), Errno> {
+    while pages.len() < count {
+        let mut page = Vec::new();
+        (page.try_reserve_exact(PAGE_SIZE)).map_err(|_| Errno::ENOMEM)?;
+        page.resize(PAGE_SIZE, 0);
+        let page = page.into_boxed_slice().try_into();
+        pages.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+        pages.push(page.expect("a page was filled"));
+    }
+    Ok(())
 }
 
 struct Pipe {
@@ -136,9 +197,11 @@ impl Pipe {
         Arc::new(Pipe {
             inode: pipe_inode(0o600),
             ring: IrqSpinLock::new(Ring {
-                buf: vec![0u8; capacity].into_boxed_slice(),
+                pages: Vec::new(),
+                size: capacity,
                 head: 0,
                 len: 0,
+                reached: 0,
                 readers: 0,
                 writers: 0,
                 writers_ever: 0,
@@ -324,8 +387,13 @@ impl FileOps for End {
                     };
                 }
                 if ring.free() >= room_needed {
-                    written += ring.push(&buf[written..]);
+                    let pushed = ring.push(&buf[written..]);
                     drop(ring);
+                    match pushed {
+                        Ok(count) => written += count,
+                        Err(_) if written > 0 => return Ok(written),
+                        Err(err) => return Err(err),
+                    }
                     self.pipe.head.notify(FILLED);
                     if written == buf.len() {
                         return Ok(written);
@@ -418,7 +486,7 @@ fn end(file: &OpenFile) -> Option<Arc<End>> {
 /// `F_GETPIPE_SZ`: the capacity of the pipe behind `file`.
 pub fn size(file: &OpenFile) -> Result<usize, Errno> {
     let end = end(file).ok_or(Errno::EBADF)?;
-    let size = end.pipe.ring.lock().buf.len();
+    let size = end.pipe.ring.lock().size;
     Ok(size)
 }
 
@@ -438,13 +506,13 @@ pub fn set_size(file: &OpenFile, size: u32, privileged: bool) -> Result<usize, E
     }
     let maximum = MAX_SIZE.load(Ordering::Relaxed) as usize;
     let mut ring = end.pipe.ring.lock();
-    if !privileged && size > ring.buf.len() && size > maximum {
+    if !privileged && size > ring.size && size > maximum {
         return Err(Errno::EPERM);
     }
     if ring.len > size {
         return Err(Errno::EBUSY);
     }
-    if ring.buf.len() != size {
+    if ring.size != size {
         ring.resize(size)?;
     }
     drop(ring);
