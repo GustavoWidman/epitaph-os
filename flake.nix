@@ -196,6 +196,12 @@
           shellHook = abiShellHook + imageShellHook;
         };
 
+        devShells.epitaph = import ./toolchain {
+          inherit pkgs;
+          rust = rustToolchain [ "rust-src" ];
+          linux = nixpkgs.legacyPackages;
+        };
+
         devShells.default = let toolchain = rustToolchain [ "rust-docs" "rust-src" ];
         in pkgs.mkShell {
           packages = (with pkgs; [

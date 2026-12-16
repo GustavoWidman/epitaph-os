@@ -1,0 +1,11 @@
+--- a/std/src/sys/env_consts.rs
++++ b/std/src/sys/env_consts.rs
+@@ -183,7 +183,7 @@
+ #[cfg(target_os = "linux")]
+ pub mod os {
+     pub const FAMILY: &str = "unix";
+-    pub const OS: &str = "linux";
++    pub const OS: &str = "epitaph";
+     pub const DLL_PREFIX: &str = "lib";
+     pub const DLL_SUFFIX: &str = ".so";
+     pub const DLL_EXTENSION: &str = "so";
