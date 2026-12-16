@@ -121,11 +121,17 @@ impl Hooks {
                 continue;
             }
             let chains = table.chains();
-            let of_table = chains
+            let mut of_table = chains
                 .iter()
                 .flat_map(|(_, chain)| &*chain.rules)
                 .flat_map(|rule| &rule.expressions)
                 .fold(0, |all, expression| all | expression.needs());
+            for (_, object) in table.objects() {
+                of_table |= object.state.needs();
+            }
+            for (_, set) in table.sets() {
+                of_table |= set.needs();
+            }
             for &of in families {
                 needs[of] |= of_table;
                 for (place, chain) in &chains {
