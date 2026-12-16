@@ -308,7 +308,7 @@ pub(crate) fn write_json(entries: &[Entry], path: &Path) -> Result<(), String> {
     fs::write(path, out).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
-fn json_string(text: &str) -> String {
+pub(crate) fn json_string(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         match c {

@@ -41,6 +41,9 @@ pub(crate) struct Machine<'a> {
     pub(crate) cpus: u32,
     /// As QEMU's `-m` takes it.
     pub(crate) memory: &'a str,
+    /// The host finds all of it before the machine starts, not page by page
+    /// as the machine uses it.
+    pub(crate) memory_is_ready: bool,
 }
 
 impl Machine<'_> {
@@ -59,6 +62,7 @@ impl Machine<'_> {
             .args(["-machine", board, "-accel", self.accel.qemu_option()])
             .args(["-cpu", cpu, "-smp", &self.cpus.to_string()])
             .args(["-m", self.memory])
+            .args(self.memory_is_ready.then_some("-mem-prealloc"))
             .args(EXIT_WITH_XTASK);
         command
     }
@@ -139,6 +143,7 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
         accel: options.accel.of(target)?,
         cpus: options.smp,
         memory: options.memory.as_deref().unwrap_or(memory),
+        memory_is_ready: false,
     };
     let flavor = match options.release {
         true => Flavor::Release,

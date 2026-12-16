@@ -2,6 +2,7 @@
 //! in parallel QEMU instances and reports one result per test. See
 //! `docs/testing.md`.
 
+mod bench;
 mod boot;
 mod build;
 mod catalog;
@@ -21,6 +22,8 @@ use std::thread;
 use std::time::Instant;
 
 use clap::{Args, ValueEnum};
+
+pub(crate) use self::bench::{run as bench, Options as BenchOptions};
 
 use self::catalog::{Boot, BootKind, Image, Kernel};
 use self::report::{Entry, ExpectedFailures, Outcome};
@@ -102,6 +105,16 @@ enum KernelChoice {
     Both,
 }
 
+impl KernelChoice {
+    fn kernels(self) -> Vec<Kernel> {
+        match self {
+            Self::Epitaph => vec![Kernel::Epitaph],
+            Self::Linux => vec![Kernel::Linux],
+            Self::Both => vec![Kernel::Linux, Kernel::Epitaph],
+        }
+    }
+}
+
 pub(crate) fn run(options: Options) -> Result<(), String> {
     let started = Instant::now();
     let targets = match options.arch {
@@ -123,9 +136,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
             return Err("only Epitaph has a profiler; use perf for Linux".to_string())
         }
         _ if options.profile => vec![Kernel::Epitaph],
-        KernelChoice::Epitaph => vec![Kernel::Epitaph],
-        KernelChoice::Linux => vec![Kernel::Linux],
-        KernelChoice::Both => vec![Kernel::Linux, Kernel::Epitaph],
+        choice => choice.kernels(),
     };
     let scripts = catalog::scripts()?;
     let suites = catalog::Suites::load()?;

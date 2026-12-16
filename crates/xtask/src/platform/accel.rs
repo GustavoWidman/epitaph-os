@@ -45,7 +45,7 @@ pub(crate) enum Accel {
 
 impl Accel {
     /// The hypervisor of this host, if it runs `target`.
-    fn native(target: Target) -> Option<Accel> {
+    pub(crate) fn native(target: Target) -> Option<Accel> {
         if ARCH != target.as_str() {
             return None;
         }
