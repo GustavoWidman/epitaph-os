@@ -11,6 +11,7 @@ pub(super) fn check() {
     super::program::promotions();
     super::program::stack_runs();
     addresses(&mut Random(SEED ^ 0xc5e));
+    jump_targets(&mut Random(SEED ^ 0x3a9));
     streaming_stores(&mut Random(SEED ^ 0x2be7));
     byte_swaps(&mut Random(SEED ^ 0x5ac0));
     movbe(&mut Random(SEED ^ 0xf038));
@@ -297,5 +298,26 @@ fn addresses(rng: &mut Random) {
             }),
             expected
         );
+    }
+}
+
+fn jump_targets(rng: &mut Random) {
+    for r in 0..16 {
+        let mut c = sample(Arch::X86, rng);
+        if r >= 8 {
+            c.bytes.push(0x41);
+        }
+        c.bytes.extend([0xff, 0xe0 | (r & 7) as u8]);
+        let mut expected = c.before.clone();
+        expected.pc = expected.r[r];
+        assert_eq!(c.linked_with(super::host::features()), (expected, c.memory));
+    }
+    for index in 0..8 {
+        let mut c = sample(Arch::X86, rng);
+        c.before.r[0] = index as u64;
+        c.bytes.extend([0xff, 0x24, 0xc6]); // JMP [RSI+8*RAX]
+        let mut expected = c.before.clone();
+        expected.pc = c.memory[index];
+        assert_eq!(c.linked_with(super::host::features()), (expected, c.memory));
     }
 }

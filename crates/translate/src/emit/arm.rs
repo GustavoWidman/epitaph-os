@@ -447,6 +447,10 @@ impl Machine for Arm {
     fn divide(&mut self, div: crate::Division) -> Vec<usize> {
         self.integer_division(div)
     }
+    fn jump_target(&mut self, from: Place) {
+        let target = self.operand(from, false);
+        self.stack = Some(stack::Prepared::Jump(target));
+    }
     fn indirect(&mut self) {
         self.lookup(false);
     }

@@ -351,7 +351,13 @@ impl Builder {
         *value = update(*value);
     }
     pub(super) fn jump(&self, target: Value, exit: Exit) {
-        self.write(PC, target);
+        // A lone indirect jump has no parallel writes that could
+        // overwrite a register target before the lookup.
+        if exit == Exit::Indirect && self.writes.borrow().is_empty() {
+            self.writes.borrow_mut().push((PC, target));
+        } else {
+            self.write(PC, target);
+        }
         self.exit.set(Some(exit));
     }
     pub(super) fn branch(&self, cond: Value, taken: u64, next: u64) {

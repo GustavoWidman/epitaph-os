@@ -235,7 +235,7 @@ impl Machine for X86 {
             }
             self.patch(skip, self.0.len());
         }
-        super::body(self, features, rest, sites, false);
+        super::body(self, features, rest, sites, None);
         sites.push(Site {
             pc: cmp.pc,
             offset: self.0.len(),

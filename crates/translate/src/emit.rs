@@ -158,6 +158,9 @@ trait Machine {
     fn locals(&self) -> [Option<u8>; 2] {
         [None; 2]
     }
+    fn jump_target(&mut self, from: Place) {
+        self.copy(from, Place::State(PC));
+    }
     fn indirect(&mut self);
     /// A combined lookup and call leaves a continuation branch to link.
     /// A miss falls through with the guest PC published.
@@ -198,7 +201,7 @@ pub(super) fn block(
 fn emit<M: Machine>(mut m: M, features: Features, insns: &[Instruction], exit: Exit) -> Block {
     let mut sites = Vec::with_capacity(insns.len());
     m.environment(true);
-    body(&mut m, features, insns, &mut sites, false);
+    body(&mut m, features, insns, &mut sites, None);
     m.leave(0);
     Block {
         code: core::mem::take(m.code()),
@@ -212,7 +215,7 @@ fn body<M: Machine>(
     features: Features,
     insns: &[Instruction],
     sites: &mut Vec<Site>,
-    branch: bool,
+    exit: Option<Exit>,
 ) {
     let mut scan = Scan::default();
     let mut size = 0;
@@ -327,10 +330,10 @@ fn body<M: Machine>(
             m.arithmetic(op, op.args.map(place), flags)
         }
         for &(r, v) in &i.writes {
-            if branch && r == PC {
-                m.read(false, place(v));
-            } else {
-                m.copy(place(v), Place::State(r));
+            match (r, exit) {
+                (PC, Some(Exit::Branch(..) | Exit::Divide(_))) => m.read(false, place(v)),
+                (PC, Some(Exit::Indirect)) => m.jump_target(place(v)),
+                _ => m.copy(place(v), Place::State(r)),
             }
         }
         if let Some((jump, start)) = number {
@@ -410,7 +413,7 @@ fn graph<M: Machine>(
         if let Some((count, fast)) = m.guarded_prefix(instructions, features) {
             // Both arms publish the same register and flag homes. A
             // failed guard executes the unmodified instruction sequence.
-            body(&mut m, features, &instructions[..count], &mut sites, false);
+            body(&mut m, features, &instructions[..count], &mut sites, None);
             let done = m.jump(false);
             let start = m.code().len();
             m.patch(fast, start);
@@ -419,13 +422,7 @@ fn graph<M: Machine>(
             m.patch(done, end);
             instructions = &instructions[count..];
         }
-        body(
-            &mut m,
-            features,
-            instructions,
-            &mut sites,
-            node.targets.len() == 2 || matches!(node.exit, Exit::Divide(_)),
-        );
+        body(&mut m, features, instructions, &mut sites, Some(node.exit));
         if let Exit::Divide(div) = node.exit {
             let checks = m.divide(div);
             let pc = node.instructions.last().unwrap().pc;

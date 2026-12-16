@@ -12,6 +12,8 @@ pub(super) enum Prepared {
     /// X2 holds the continuation. Keep the target in its pinned
     /// register unless the push itself would overwrite it.
     Call(Option<u32>),
+    // Keep a computed target in its register until a lookup misses.
+    Jump(u32),
     Return,
 }
 
@@ -89,7 +91,7 @@ impl Arm {
     pub(super) fn lookup(&mut self, call: bool) -> Option<usize> {
         let pending = self.stack.take();
         let pc = match pending {
-            Some(Prepared::Call(Some(r))) => r,
+            Some(Prepared::Call(Some(r)) | Prepared::Jump(r)) => r,
             Some(Prepared::Return) => TARGET,
             _ => {
                 self.memory(true, TARGET, Place::State(crate::PC));
