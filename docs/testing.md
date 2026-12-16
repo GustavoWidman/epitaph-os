@@ -241,6 +241,8 @@ Programs share what they check with through the `cases` library. `cases::supervi
 
 `user::epoll_model` writes and reads pipes, changes their interests and waits for a few events at a time. It checks the bytes and the order of the ready list against a model over ten sequences, prints the seed on the console and takes it again from `EPOLL_SEED` at build time.
 
+`user::local_streams` checks what both ends of a connection on one machine see of each other: sizes and order, full buffers, a slow reader, half-closed and reset connections, edge-triggered events and counters. `user::local_streams_watched` does so while rules, packet sockets, filters and changes of the addresses come and go, which makes such a connection go by segments and back.
+
 `user::overlay_model` changes an overlay of one lower layer, then two, against a model of its names, files and open descriptors. It checks the merged tree before and after a fresh mount, the whiteouts and opaque directories in the upper layer, and that the counts of descriptors, mounts and free inodes return to where they began. `user::overlay_threads` does the same on two lower layers from three threads, each in a directory of its own, all changing and listing a fourth. Both print their seed on the console and take it again from `OVERLAY_SEED` at build time.
 
 `user::wake_bench` prints how late a timer fires and how long a request through a pipe takes to be answered, as the median, the 99th percentile and the worst, on a machine that has nothing else to do, one busy thread for each CPU, and two, and how much the busy threads get done meanwhile. Its last line, `wake_messages`, is the time many senders and receivers take to pass their messages.

@@ -1,7 +1,7 @@
 //! Packet sockets on `lo` and classic BPF programs.
 
 use std::ffi::c_int;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 
 use crate::net::*;
 
@@ -118,7 +118,7 @@ pub fn receive(
 }
 
 /// `SO_ATTACH_FILTER` of `program` on `fd`.
-pub fn attach(fd: &OwnedFd, program: &[SockFilter]) -> std::io::Result<()> {
+pub fn attach(fd: &impl AsRawFd, program: &[SockFilter]) -> std::io::Result<()> {
     let fprog = SockFprog {
         len: program.len() as u16,
         filter: program.as_ptr(),
