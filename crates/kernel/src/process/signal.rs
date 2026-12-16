@@ -1111,7 +1111,8 @@ fn run_handler(
         return Err(());
     }
     thread.with_signals(|signals| {
-        let mut blocked = mask | action.sa_mask;
+        // The mask of a call that let the signal through still holds.
+        let mut blocked = signals.mask | action.sa_mask;
         if flags & SigactionFlags::SA_NODEFER.0 == 0 {
             blocked |= bit(signal);
         }
