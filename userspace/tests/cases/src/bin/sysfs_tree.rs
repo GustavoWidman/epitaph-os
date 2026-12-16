@@ -1,0 +1,261 @@
+//! The tree of `/sys`: every device found by a link in `class`, `bus`,
+//! `block` and `dev` is there, with the files that udev reads, and nothing
+//! but its own files takes changes.
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use cases::fail;
+use cases::identity::{expect, must};
+use cases::namespaces::with_sys;
+use cases::raw::{at, call, text, Sys, CWD, EACCES, EINVAL, EPERM};
+
+fn path(path: impl AsRef<Path>) -> PathBuf {
+    Path::new("/sys").join(path)
+}
+
+fn read(file: &Path) -> String {
+    must(fs::read_to_string(file), &file.display().to_string())
+}
+
+fn names(directory: &Path) -> Vec<String> {
+    let what = directory.display().to_string();
+    let entries = must(fs::read_dir(directory), &what);
+    let name = |entry: std::io::Result<fs::DirEntry>| must(entry, &what).file_name();
+    let mut names: Vec<String> = entries
+        .map(|entry| name(entry).into_string().unwrap_or_default())
+        .collect();
+    names.sort();
+    names
+}
+
+/// What a link leads to, which it says from where it is.
+fn followed(link: &Path) -> PathBuf {
+    let what = link.display().to_string();
+    let said = must(fs::read_link(link), &what);
+    expect(said.starts_with(".."), true, &what);
+    must(fs::canonicalize(link), &what)
+}
+
+/// The keys of the `uevent` file of a device.
+fn keys(device: &Path) -> BTreeMap<String, String> {
+    let file = device.join("uevent");
+    let lines = read(&file);
+    let lines = lines.lines().filter(|line| !line.is_empty());
+    let pairs = lines.map(|line| match line.split_once('=') {
+        Some((key, value)) => (key.to_string(), value.to_string()),
+        None => fail(format!("{}: {line:?}", file.display())),
+    });
+    pairs.collect()
+}
+
+/// A device that `link` in the directory `of` of a bus or a class leads to.
+fn device(of: &Path, link: &Path) {
+    let what = link.display().to_string();
+    let device = followed(link);
+    expect(device.starts_with("/sys/devices"), true, &what);
+    expect(device.file_name(), link.file_name(), &what);
+    expect(followed(&device.join("subsystem")), of.into(), &what);
+    let keys = keys(&device);
+    if let Some(major) = keys.get("MAJOR") {
+        let number = format!("{major}:{}", keys["MINOR"]);
+        expect(read(&device.join("dev")), number.clone() + "\n", &what);
+        let kind = match of.ends_with("block") {
+            true => "block",
+            false => "char",
+        };
+        let by_number = path("dev").join(kind).join(number);
+        expect(followed(&by_number), device.clone(), &what);
+        expect(keys.contains_key("DEVNAME"), true, &what);
+    }
+    if let Some(driver) = keys.get("DRIVER") {
+        let directory = of.join("drivers").join(driver);
+        expect(followed(&device.join("driver")), directory.clone(), &what);
+        let name = link.file_name().unwrap_or_default();
+        expect(followed(&directory.join(name)), device.clone(), &what);
+    }
+    // What is no part of the machine may still say which device it is about.
+    let on = device.join("device");
+    let part = !device.starts_with("/sys/devices/virtual");
+    if of.starts_with("/sys/class") && part && on.exists() {
+        expect(device.starts_with(followed(&on)), true, &what);
+    }
+}
+
+fn devices() {
+    let mut found = 0;
+    for class in names(&path("class")) {
+        let of = path("class").join(class);
+        for name in names(&of) {
+            let link = of.join(&name);
+            // A class may have files of its own.
+            if must(fs::symlink_metadata(&link), &name).is_symlink() {
+                device(&of, &link);
+                found += 1;
+            }
+        }
+    }
+    for bus in names(&path("bus")) {
+        let of = path("bus").join(bus);
+        for name in names(&of.join("devices")) {
+            device(&of, &of.join("devices").join(name));
+            found += 1;
+        }
+    }
+    expect(found > 10, true, "that there are devices");
+    for name in names(&path("block")) {
+        let found = followed(&path("block").join(&name));
+        expect(found, followed(&path("class/block").join(&name)), &name);
+    }
+    for (number, name) in [("1:3", "mem/null"), ("5:0", "tty/tty")] {
+        let found = followed(&path("dev/char").join(number));
+        expect(found, path("devices/virtual").join(name), number);
+    }
+    let null = path("class/mem/null");
+    let perm = keys(&null).remove("DEVMODE");
+    expect(perm, Some("0666".into()), "the permissions of null");
+    let console = read(&path("class/tty/console/active"));
+    let last = console.split_whitespace().last().unwrap_or_default();
+    expect(path("class/tty").join(last).exists(), true, "the console");
+}
+
+/// A listing says of each entry what `stat` does, and says the same again.
+fn listed() {
+    for directory in ["", "class", "class/mem", "class/mem/null", "bus/pci"] {
+        let directory = path(directory);
+        let what = directory.display().to_string();
+        for entry in must(fs::read_dir(&directory), &what) {
+            let entry = must(entry, &what);
+            let name = entry.path().display().to_string();
+            let seen = must(fs::symlink_metadata(entry.path()), &name);
+            expect(must(entry.file_type(), &name), seen.file_type(), &name);
+            let mounted = seen.dev() != must(fs::metadata(&directory), &what).dev();
+            expect(
+                mounted || entry.path().ends_with("..") || seen.ino() != 0,
+                true,
+                &name,
+            );
+        }
+        expect(names(&directory), names(&directory), &what);
+    }
+}
+
+fn processors() {
+    let cpus = path("devices/system/cpu");
+    let online = read(&cpus.join("online"));
+    expect(read(&cpus.join("present")), online, "the processors");
+    let first = cpus.join("cpu0");
+    for (file, wanted) in [("core_id", "0\n"), ("thread_siblings_list", "0\n")] {
+        let file = first.join("topology").join(file);
+        expect(read(&file), wanted.into(), &file.display().to_string());
+    }
+    let node = path("devices/system/node/node0");
+    expect(followed_to(&node.join("cpu0")), first, "node 0");
+    let memory = read(&node.join("meminfo"));
+    expect(memory.starts_with("Node 0 MemTotal:"), true, "its memory");
+}
+
+fn followed_to(link: &Path) -> PathBuf {
+    must(fs::canonicalize(link), &link.display().to_string())
+}
+
+/// The first function of the bus, whose configuration starts with what its
+/// files say.
+fn function() {
+    let bus = path("bus/pci/devices");
+    let name = names(&bus).remove(0);
+    let function = bus.join(&name);
+    let config = must(fs::read(function.join("config")), "its configuration");
+    let number = |file: &str| {
+        let text = read(&function.join(file));
+        let digits = text.trim().strip_prefix("0x").unwrap_or_default();
+        must(u32::from_str_radix(digits, 16), file)
+    };
+    let half = |at: usize| u32::from(u16::from_le_bytes([config[at], config[at + 1]]));
+    expect(number("vendor"), half(0), "its vendor");
+    expect(number("device"), half(2), "its device number");
+    let class = number("class");
+    expect(class >> 8, half(10), "its class");
+    expect(class & 0xff, u32::from(config[9]), "its interface");
+    expect(number("revision"), u32::from(config[8]), "its revision");
+    let size = must(fs::metadata(function.join("config")), "its length").len();
+    expect(config.len() as u64, size, "its length");
+    let keys = keys(&function);
+    expect(&keys["PCI_SLOT_NAME"], &name, "where it is");
+    let id = format!("{:04X}:{:04X}", half(0), half(2));
+    expect(&keys["PCI_ID"], &id, "what it is");
+    expect(
+        read(&function.join("modalias")).trim(),
+        &keys["MODALIAS"],
+        "modalias",
+    );
+    let resource = read(&function.join("resource"));
+    expect(resource.lines().count() >= 7, true, "its addresses");
+    for line in resource.lines() {
+        expect(line.split(' ').count(), 3, line);
+        expect(line.len(), 3 * 18 + 2, line);
+    }
+}
+
+fn code<T>(result: std::io::Result<T>) -> i32 {
+    result.err().and_then(|err| err.raw_os_error()).unwrap_or(0)
+}
+
+fn changes() {
+    let open = |file: &str, write: bool| {
+        let mut options = OpenOptions::new();
+        code(options.read(!write).write(write).open(path(file)))
+    };
+    expect(
+        open("bus/pci/uevent", false),
+        EACCES,
+        "what only takes writes",
+    );
+    expect(open("bus/pci/uevent", true), 0, "what takes writes");
+    expect(open("class/mem/null/dev", true), EACCES, "what only tells");
+    expect(open("class/mem/null/uevent", true), 0, "what does both");
+    let here = path("kernel");
+    let new = here.join("new");
+    let made = OpenOptions::new().write(true).create_new(true).open(&new);
+    expect(code(made), EACCES, "a new file");
+    expect(code(fs::create_dir(&new)), EPERM, "a new directory");
+    expect(code(symlink("x", &new)), EPERM, "a new link");
+    let file = here.join("uevent_seqnum");
+    expect(code(fs::remove_file(&file)), EPERM, "the end of a file");
+    expect(
+        code(fs::remove_dir(path("fs"))),
+        EPERM,
+        "that of a directory",
+    );
+    let renamed = fs::rename(&file, here.join("another"));
+    expect(code(renamed), EPERM, "another name");
+    // `test -w` and what systemd asks before it starts udevd.
+    const W_OK: u64 = 2;
+    let root: CString = text("/sys");
+    let writable = call(Sys::faccessat2, [CWD, at(&root), W_OK, 0]);
+    expect(writable, Ok(0), "that /sys takes changes");
+    // To truncate is nothing, which a shell does before it writes.
+    let uevent = path("class/mem/null/uevent");
+    let mut options = OpenOptions::new();
+    let truncated = options
+        .write(true)
+        .truncate(true)
+        .custom_flags(0)
+        .open(uevent);
+    expect(code(truncated), 0, "a file cut to nothing");
+    let wrong = fs::write(path("class/mem/null/uevent"), "nothing");
+    expect(code(wrong), EINVAL, "what it does not take");
+}
+
+fn main() {
+    with_sys(|| {
+        devices();
+        listed();
+        processors();
+        function();
+        changes();
+    });
+}

@@ -50,6 +50,15 @@ pub fn inside(flags: u64, body: impl FnOnce()) {
     });
 }
 
+/// Runs `body` in a child that has `/sys`, where no other process sees it.
+pub fn with_sys(body: impl FnOnce()) {
+    inside(0, || {
+        must(fs::create_dir_all("/sys"), "/sys");
+        must(mount("sysfs", "/sys", "sysfs", 0), "a mount of sysfs");
+        body();
+    });
+}
+
 /// The end of one of two processes that take turns.
 pub struct Turn {
     read: i32,
