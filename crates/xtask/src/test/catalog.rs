@@ -641,6 +641,7 @@ impl Boot<'_> {
 }
 
 /// A userspace test and the file it is built from.
+#[derive(Clone)]
 pub(crate) enum UserTest {
     /// `<crate>/src/bin/<name>.rs` of a crate of the `userspace/tests`
     /// workspace.
