@@ -3,7 +3,7 @@
 //! belongs to whoever reads or polls it: after `fork` the child reads its
 //! own signals through the same file.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{Errno, Pod, Siginfo, SignalfdSiginfo};
@@ -123,6 +123,11 @@ impl FileOps for SignalFd {
     /// signals.
     fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
         Some(current().process().signal_head().clone())
+    }
+
+    /// The current set of signals the descriptor can read.
+    fn fdinfo(&self) -> String {
+        format!("sigmask:\t{:016x}\n", self.mask())
     }
 
     fn name(&self) -> Vec<u8> {
