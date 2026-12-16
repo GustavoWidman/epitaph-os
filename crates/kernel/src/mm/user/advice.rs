@@ -256,6 +256,17 @@ impl AddressSpace {
         }
     }
 
+    /// Where in `range`, which lies in one mapping, a core dump has to look
+    /// first: before that nobody ever touched the memory. The end of `range`
+    /// if that holds for all of it.
+    pub fn first_dumpable(&self, range: Range<u64>) -> u64 {
+        if self.object_pages(&range).is_some() {
+            return range.start;
+        }
+        let first = paging::first_leaf(self.root.table(), range.clone());
+        first.map_or(range.end, |page| page.as_u64().max(range.start))
+    }
+
     /// The object behind `range`, which lies in one mapping, and which of
     /// its pages are there.
     pub fn object_pages(&self, range: &Range<u64>) -> Option<(Arc<dyn MemoryObject>, Range<u64>)> {

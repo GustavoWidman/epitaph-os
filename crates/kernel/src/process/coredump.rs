@@ -33,7 +33,7 @@ use crate::{
     },
     namespace::Namespaces,
     percpu, pipe,
-    sched::Task,
+    sched::{self, Task},
     sync::IrqSpinLock,
     time,
 };
@@ -542,8 +542,8 @@ impl Output<'_> {
     }
 
     /// Leaves out `len` bytes, which read as zeros.
-    fn skip(&mut self, len: usize) {
-        self.gap += len as u64;
+    fn skip(&mut self, len: u64) {
+        self.gap += len;
     }
 
     /// Gives the file its size if it ends in a hole.
@@ -781,10 +781,19 @@ fn extent(space: &AddressSpace, vma: &Vma, filter: Filter) -> Extent {
 /// Writes what `mapping` has in the file. Pages that nobody ever touched, and
 /// those of zeros, are left out.
 fn write_memory(output: &mut Output, mm: &Mm, mapping: &Mapping, buffer: &mut [u8]) -> bool {
+    let current = current();
     let end = mapping.start + mapping.dumped;
     let mut at = mapping.start;
     let mut there = Vec::with_capacity(CHUNK / PAGE_SIZE);
     while at < end {
+        // Nothing here waits, and the mapping may be of any size.
+        sched::reschedule_if_needed();
+        if !goes_on(current.thread()) {
+            return false;
+        }
+        let next = mm.with(|space| space.first_dumpable(at..end));
+        output.skip(next - at);
+        at = next;
         let len = (end - at).min(CHUNK as u64) as usize;
         there.clear();
         let range = at..at + len as u64;
@@ -806,7 +815,7 @@ fn write_memory(output: &mut Output, mm: &Mm, mapping: &Mapping, buffer: &mut [u
                 return false;
             }
             run = 0;
-            output.skip(PAGE_SIZE);
+            output.skip(PAGE_SIZE as u64);
         }
         if run > 0 && !output.put(&buffer[len - run..len]) {
             return false;
