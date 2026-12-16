@@ -66,12 +66,15 @@ numbers! {
     fchownat 260 54
     fcntl 72 25
     fgetxattr 193 10
+    file_getattr 468 468
+    file_setattr 469 469
     fremovexattr 199 16
     fsconfig 431 431
     fsetxattr 190 7
     fsmount 432 432
     fsopen 430 430
     fspick 433 433
+    fstatfs 138 44
     futex 202 98
     futex_requeue 456 456
     futex_wait 455 455
@@ -79,6 +82,7 @@ numbers! {
     futex_wake 454 454
     get_mempolicy 239 236
     get_robust_list 274 100
+    getdents64 217 61
     getgroups 115 158
     getitimer 36 102
     getpgid 121 155
