@@ -11,7 +11,7 @@ use crate::{
     context::Context,
     data::{Data, Reg, Registers, Verdict},
     ruleset::{Table, NAME},
-    set::{flag, Element, Elements, Set},
+    set::{flag, Element, Elements},
     wire::{Attrs, Put, Result},
 };
 
@@ -248,11 +248,7 @@ impl Dynset {
         })
     }
 
-    fn make(&self, set: &Set, registers: &Registers, now: net::Instant) -> Arc<Element> {
-        let timeout = self.timeout.unwrap_or(match set.is(flag::TIMEOUT) {
-            true => set.timeout,
-            false => 0,
-        });
+    fn make(&self, registers: &Registers, now: net::Instant, timeout: u64) -> Arc<Element> {
         let element = Element {
             data: self
                 .data
@@ -262,7 +258,7 @@ impl Dynset {
                 .iter()
                 .filter_map(|expression| expression.fresh())
                 .collect(),
-            timeout: AtomicU64::new(timeout.saturating_mul(1_000_000)),
+            timeout: AtomicU64::new(timeout),
             ..Element::new(registers.value(self.key, self.key_length))
         };
         element.renew(now, None);
@@ -323,7 +319,12 @@ impl Expression for Dynset {
             0 => usize::MAX,
             size => size as usize,
         };
-        let made = live.get_or_add(&key, now, most, || self.make(set, registers, now));
+        let timeout = self
+            .timeout
+            .filter(|&time| time != 0)
+            .unwrap_or(set.timeout);
+        let timeout = timeout.saturating_mul(1_000_000);
+        let made = live.get_or_add(&key, now, most, || self.make(registers, now, timeout));
         let Some((element, old)) = made else {
             return match self.inverted {
                 true => Verdict::Continue,
@@ -331,10 +332,7 @@ impl Expression for Dynset {
             };
         };
         if old && self.operation == Self::UPDATE {
-            let timeout = self
-                .timeout
-                .map(|timeout| timeout.saturating_mul(1_000_000));
-            element.renew(now, timeout);
+            element.renew(now, Some(timeout));
         }
         for expression in &element.expressions {
             match expression.run(registers, context, table) {
