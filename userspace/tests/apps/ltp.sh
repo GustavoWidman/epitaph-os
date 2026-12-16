@@ -4,7 +4,7 @@
 mountpoint -q /sys || mount -t sysfs none /sys
 mkdir -p /dev/shm /ltp
 # An LTP device image can fill /tmp. Give it a directory on disk and
-# default to the block size ext4 can write, unless the test sets its own.
+# use 4 KiB blocks unless the test sets its own size.
 printf '%s\n' '#!/bin/sh' 'exec /nix/profile/bin/mkfs.ext4 -b 4096 "$@"' > /ltp/mkfs.ext4
 chmod +x /ltp/mkfs.ext4
 set -f
@@ -114,16 +114,12 @@ preadv203_64
 # Several EPOLLEXCLUSIVE waiters wake on the first edge, then the case times
 # out.
 epoll_wait16
-# The ext4 mount with the requested options returns EINVAL.
-mmap16
 # No /proc/self/pagemap.
 msync04
 # No swap support.
 swapon03
 # The cache pressure sysctl is missing.
 fanotify10 fanotify23
-# These ask for a writable ext4 mount with 1 KiB blocks.
-lstat03 lstat03_64 stat04 stat04_64
 # Epitaph refuses the ext4 features these enable.
 statx05 statx09
 # No swap support.
