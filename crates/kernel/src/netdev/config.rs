@@ -470,6 +470,13 @@ impl Config {
             Ok(found) => found,
             // Who names the interface needs no route to send over IPv4.
             Err(_) if own && flow.oif != 0 => return self.on_link(flow.dst, flow.oif),
+            // A scoped IPv6 group names its link even on an upper
+            // interface without a separate ff00::/8 route.
+            Err(NoRoute::Network)
+                if flow.iif == LOOPBACK && flow.oif != 0 && flow.dst.is_multicast() =>
+            {
+                return self.on_link(flow.dst, flow.oif)
+            }
             Err(error) => return Err(error),
         };
         let (kind, gateway) = if flow.dst == IpAddr::V4(Ipv4Addr::BROADCAST) {
