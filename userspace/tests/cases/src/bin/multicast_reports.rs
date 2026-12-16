@@ -53,6 +53,17 @@ fn main() {
     drop(socket);
     legacy(0x17);
 
+    // A zero response code identifies an IGMPv1 querier. Join after
+    // hearing it so the unsolicited report uses the old format.
+    query[25..28].fill(0);
+    let sum = checksum(&query[24..]);
+    query[26..28].copy_from_slice(&sum.to_be_bytes());
+    tunnel.write(&query).unwrap();
+    let socket = host.on(|| UdpSocket::bind("0.0.0.0:0").unwrap());
+    socket.join_multicast_v4(&group, &local).unwrap();
+    legacy(0x12);
+    drop(socket);
+
     let socket = host.on(|| UdpSocket::bind("[::]:0").unwrap());
     let group: Ipv6Addr = "ff12::1234".parse().unwrap();
     let index = host.index("groups") as u32;
@@ -72,4 +83,31 @@ fn main() {
     mld(4);
     drop(socket);
     mld(3);
+
+    let socket = host.on(|| UdpSocket::bind("[::]:0").unwrap());
+    socket.join_multicast_v6(&group, index).unwrap();
+    mld(4);
+    // MLDv1 general query, including the hop-by-hop router alert.
+    let mut query = [0u8; 72];
+    query[..8].copy_from_slice(&[0x60, 0, 0, 0, 0, 32, 0, 1]);
+    query[8..24].copy_from_slice(&"fe80::2".parse::<Ipv6Addr>().unwrap().octets());
+    query[24..40].copy_from_slice(&"ff02::1".parse::<Ipv6Addr>().unwrap().octets());
+    query[40..48].copy_from_slice(&[58, 0, 5, 2, 0, 0, 1, 0]);
+    query[48] = 130;
+    query[53] = 100;
+    let icmp_sum = |packet: &[u8]| {
+        checksum(&[&packet[8..40], &[0, 0, 0, 24, 0, 0, 0, 58], &packet[48..]].concat())
+    };
+    let sum = icmp_sum(&query);
+    query[50..52].copy_from_slice(&sum.to_be_bytes());
+    tunnel.write(&query).unwrap();
+    let old_mld = |kind| {
+        let packet = tunnel.read_until(|p| {
+            p.len() == 72 && p[0] >> 4 == 6 && p[48] == kind && p[56..] == group.octets()
+        });
+        assert_eq!(icmp_sum(&packet), 0);
+    };
+    old_mld(131);
+    drop(socket);
+    old_mld(132);
 }
