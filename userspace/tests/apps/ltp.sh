@@ -152,8 +152,6 @@ delete_module02
 fanotify02 fanotify04 fanotify07 fanotify08 fanotify11 fanotify12 fanotify25
 # F_SETLEASE returns EINVAL.
 fcntl23 fcntl23_64 fcntl27 fcntl27_64
-# pipe-max-size is read-only and splice to it returns EINVAL.
-fcntl35 fcntl35_64 splice06
 # Opening loop block device 7,3 returns ENXIO.
 fgetxattr02
 # file_setattr is unavailable, ENOSYS.
@@ -215,8 +213,6 @@ setxattr03
 sockioctl01
 # A real-time signal exceeds RLIMIT_SIGPENDING.
 tgkill02
-# nr_open is read-only.
-unshare03
 # userfaultfd returns ENOSYS.
 userfaultfd01 userfaultfd02 userfaultfd03 userfaultfd04 userfaultfd05
 userfaultfd06 userfaultfd07

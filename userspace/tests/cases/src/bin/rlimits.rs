@@ -222,8 +222,45 @@ fn core_dumps() {
     }
 }
 
+fn descriptor_ceiling() {
+    let path = "/proc/sys/fs/nr_open";
+    let old = must(fs::read_to_string(path), "nr_open");
+    for value in ["63", "2147483585"] {
+        assert_eq!(
+            fs::write(path, value).unwrap_err().raw_os_error(),
+            Some(EINVAL)
+        );
+    }
+    must(fs::write(path, "2147483584"), "largest nr_open");
+    isolated(|| {
+        must(call(Sys::dup3, [2, 65, 0]), "dup3");
+        let mut args = cases::supervise::CloneArgs::fork();
+        args.flags = 0x400;
+        let child = must(
+            cases::supervise::clone3(&args, || {
+                must(fs::write(path, "64"), "smallest nr_open");
+                expect(
+                    set(0, NOFILE, 64, 65),
+                    Err(EPERM),
+                    "a hard limit above nr_open",
+                );
+                expect(
+                    call(Sys::unshare, [0x400]),
+                    Err(EMFILE),
+                    "a shared table too large to copy",
+                );
+                0
+            }),
+            "clone",
+        );
+        expect(sys::wait(child), 0, "child");
+    });
+    must(fs::write(path, old), "restore nr_open");
+}
+
 fn main() {
     report_if_asked();
+    descriptor_ceiling();
     changes();
     descriptors();
     processes();

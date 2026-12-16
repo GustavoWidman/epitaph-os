@@ -336,10 +336,27 @@ static SYS_FS: Table = Table {
         ("file-max", Entry::File(|| line(u64::MAX >> 1))),
         ("inotify", Entry::Dir(&SYS_FS_INOTIFY)),
         ("mqueue", Entry::Dir(&SYS_FS_MQUEUE)),
-        ("nr_open", Entry::File(|| line(1 << 20))),
+        (
+            "nr_open",
+            Entry::Control(
+                || limit(&vfs::NR_OPEN),
+                |text| set_within(&vfs::NR_OPEN, 64..=(i32::MAX as u32 & !63), text),
+            ),
+        ),
         (
             "pipe-max-size",
-            Entry::File(|| line(crate::pipe::MAX_SIZE as u64)),
+            Entry::Control(
+                || limit(&crate::pipe::MAX_SIZE),
+                |text| {
+                    let size = core::str::from_utf8(text.trim_ascii())
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or(abi::Errno::EINVAL)?;
+                    crate::pipe::MAX_SIZE
+                        .store(crate::pipe::capacity_for(size)?, Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
         ),
         (
             "suid_dumpable",

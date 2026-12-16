@@ -54,7 +54,7 @@ pub fn unshare(mut flags: u64) -> Result {
         .namespaces()
         .with_new(flags, &cred, &fs, current.process().pid_ns())?;
     if has(CloneFlags::CLONE_FILES) {
-        thread.unshare_files();
+        thread.unshare_files()?;
     }
     if has(CloneFlags::CLONE_SYSVSEM) || has(CloneFlags::CLONE_NEWIPC) {
         thread.leave_semaphores();

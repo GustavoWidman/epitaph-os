@@ -12,9 +12,13 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::any::Any;
+use core::{
+    any::Any,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use abi::{Errno, Ioctl, OpenFlags, Signal};
+use cred::Capability;
 use vfs::{AccessMode, FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 
 use crate::{
@@ -32,7 +36,14 @@ use crate::{
 pub const CAPACITY: usize = 16 * 4096;
 /// The most `F_SETPIPE_SZ` gives a process without privilege, Linux's
 /// default `/proc/sys/fs/pipe-max-size`.
-pub const MAX_SIZE: usize = 1 << 20;
+pub static MAX_SIZE: AtomicU32 = AtomicU32::new(1 << 20);
+
+pub fn capacity_for(size: u32) -> Result<u32, Errno> {
+    size.max(4096)
+        .checked_next_power_of_two()
+        .ok_or(Errno::EINVAL)
+}
+
 /// The most it gives root, which bounds the kernel memory one pipe holds.
 const LARGEST_SIZE: usize = 1 << 26;
 /// The longest write that never interleaves with another.
@@ -111,12 +122,21 @@ struct Pipe {
 }
 
 impl Pipe {
+    fn initial_capacity() -> usize {
+        let maximum = MAX_SIZE.load(Ordering::Relaxed) as usize;
+        if maximum < CAPACITY && !process::capable(Capability::SysResource) {
+            maximum
+        } else {
+            CAPACITY
+        }
+    }
+
     /// One with no end open.
-    fn new() -> Arc<Pipe> {
+    fn new(capacity: usize) -> Arc<Pipe> {
         Arc::new(Pipe {
             inode: pipe_inode(0o600),
             ring: IrqSpinLock::new(Ring {
-                buf: vec![0u8; CAPACITY].into_boxed_slice(),
+                buf: vec![0u8; capacity].into_boxed_slice(),
                 head: 0,
                 len: 0,
                 readers: 0,
@@ -169,7 +189,7 @@ struct End {
 /// A new pipe, the caller's: its read end and its write end.
 pub fn new() -> (Arc<dyn FileOps>, Arc<dyn FileOps>) {
     let cred = process::cred();
-    let pipe = Pipe::new();
+    let pipe = Pipe::new(Pipe::initial_capacity());
     pipe.inode.set_owner(cred.fsuid, cred.fsgid);
     let reader = pipe.end(AccessMode::Read);
     let writer = pipe.end(AccessMode::Write);
@@ -192,13 +212,14 @@ pub fn open_fifo(fifo: &Path, flags: OpenFlags) -> Result<Arc<dyn FileOps>, Errn
         let end = ops.downcast::<End>().map_err(|_| Errno::ENXIO)?;
         return Ok(Arc::new(end.pipe.end(access)));
     }
+    let capacity = Pipe::initial_capacity();
     let pipe = {
         let mut fifos = FIFOS.lock();
         fifos.retain(|_, pipe| pipe.strong_count() > 0);
         let address = Arc::as_ptr(fifo.inode()).cast::<u8>() as usize;
         let open = fifos.get(&address).and_then(Weak::upgrade);
         open.unwrap_or_else(|| {
-            let pipe = Pipe::new();
+            let pipe = Pipe::new(capacity);
             fifos.insert(address, Arc::downgrade(&pipe));
             pipe
         })
@@ -405,11 +426,7 @@ pub fn size(file: &OpenFile) -> Result<usize, Errno> {
 /// a size that 32 bits cannot hold once it is rounded up.
 pub fn set_size(file: &OpenFile, size: u32, privileged: bool) -> Result<usize, Errno> {
     let end = end(file).ok_or(Errno::EBADF)?;
-    let limit = if privileged { LARGEST_SIZE } else { MAX_SIZE };
-    if size > 1 << 31 {
-        return Err(Errno::EINVAL);
-    }
-    let size = size as usize;
+    let size = capacity_for(size)? as usize;
     if size > LARGEST_SIZE {
         return Err(if privileged {
             Errno::EINVAL
@@ -417,11 +434,11 @@ pub fn set_size(file: &OpenFile, size: u32, privileged: bool) -> Result<usize, E
             Errno::EPERM
         });
     }
-    let size = size.div_ceil(4096).max(1).next_power_of_two() * 4096;
-    if size > limit {
+    let maximum = MAX_SIZE.load(Ordering::Relaxed) as usize;
+    let mut ring = end.pipe.ring.lock();
+    if !privileged && size > ring.buf.len() && size > maximum {
         return Err(Errno::EPERM);
     }
-    let mut ring = end.pipe.ring.lock();
     if ring.len > size {
         return Err(Errno::EBUSY);
     }

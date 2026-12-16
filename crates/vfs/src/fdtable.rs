@@ -1,6 +1,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use abi::OpenFlags;
 use spin::{Mutex, Once};
 
@@ -8,6 +10,9 @@ use crate::{Errno, OpenFile, Result};
 
 /// The `RLIMIT_NOFILE` soft limit a new table starts with.
 pub const DEFAULT_NOFILE: u32 = 1024;
+
+/// The descriptor table ceiling in `/proc/sys/fs/nr_open`.
+pub static NR_OPEN: AtomicU32 = AtomicU32::new(1 << 20);
 
 /// A file descriptor table. The kernel holds one in an `Arc` and shares it
 /// per `CLONE_FILES`.
@@ -45,6 +50,16 @@ impl Table {
             .ok_or(Errno::EBADF)
     }
 
+    /// Lowering nr_open leaves existing slots usable, but limits growth.
+    fn check_growth(&self, fd: usize) -> Result<()> {
+        if fd >= self.slots.len().next_multiple_of(64).max(64)
+            && fd >= NR_OPEN.load(Ordering::Relaxed) as usize & !63
+        {
+            return Err(Errno::EMFILE);
+        }
+        Ok(())
+    }
+
     fn lowest_free(&mut self, min: usize) -> Result<usize> {
         let start = min.max(self.free_from);
         let fd = (start..self.slots.len())
@@ -56,6 +71,7 @@ impl Table {
         if fd >= self.limit as usize {
             return Err(Errno::EMFILE);
         }
+        self.check_growth(fd)?;
         Ok(fd)
     }
 
@@ -70,7 +86,9 @@ impl Table {
     /// Fills `fd` and returns what it held. `EBADF` past the limit.
     fn put_at(&mut self, fd: i32, slot: Slot) -> Result<Option<Slot>> {
         let fd = u32::try_from(fd).ok().filter(|&fd| fd < self.limit);
-        Ok(self.put(fd.ok_or(Errno::EBADF)? as usize, slot))
+        let fd = fd.ok_or(Errno::EBADF)? as usize;
+        self.check_growth(fd)?;
+        Ok(self.put(fd, slot))
     }
 
     /// Empties `fd`, which must be in range.
@@ -111,15 +129,31 @@ impl FdTable {
     /// An unshared copy for `fork` without `CLONE_FILES`. Both tables
     /// share the open file descriptions.
     pub fn fork(&self) -> FdTable {
+        self.copy(usize::MAX).expect("no descriptor ceiling")
+    }
+
+    /// A copy whose open descriptors must fit below the current ceiling.
+    pub fn try_fork(&self) -> Result<FdTable> {
+        self.copy(NR_OPEN.load(Ordering::Relaxed) as usize & !63)
+    }
+
+    fn copy(&self, ceiling: usize) -> Result<FdTable> {
         let table = self.inner.lock();
-        FdTable {
+        if table
+            .slots
+            .get(ceiling..)
+            .is_some_and(|tail| tail.iter().any(Option::is_some))
+        {
+            return Err(Errno::EMFILE);
+        }
+        Ok(FdTable {
             inner: Mutex::new(Table {
                 slots: table.slots.clone(),
                 free_from: table.free_from,
                 limit: table.limit,
             }),
             close_hook: Once::new(),
-        }
+        })
     }
 
     /// Every open descriptor and its file, in descriptor order.

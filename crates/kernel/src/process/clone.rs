@@ -149,7 +149,7 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     let files = if args.has(CloneFlags::CLONE_FILES) {
         files
     } else {
-        Arc::new(files.fork())
+        Arc::new(files.try_fork()?)
     };
     let fs = thread.fs();
     let fs = if args.has(CloneFlags::CLONE_FS) {

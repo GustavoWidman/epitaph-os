@@ -1355,11 +1355,14 @@ impl Thread {
 
     /// Gives the thread a descriptor table of its own, a copy of the one it
     /// shares.
-    pub fn unshare_files(&self) {
+    pub fn unshare_files(&self) -> Result<(), abi::Errno> {
         let mut resources = self.resources.lock();
         if let Some(files) = &resources.files {
-            resources.files = Some(Arc::new(files.fork()));
+            if Arc::strong_count(files) > 1 {
+                resources.files = Some(Arc::new(files.try_fork()?));
+            }
         }
+        Ok(())
     }
 
     /// What takes back the thread's semaphore operations at its end.

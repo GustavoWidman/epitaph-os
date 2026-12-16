@@ -45,7 +45,7 @@ pub use cred::Cred;
 
 pub use self::access::Access;
 pub use self::dentry::forget_removed;
-pub use self::fdtable::{CloseHook, FdTable, DEFAULT_NOFILE};
+pub use self::fdtable::{CloseHook, FdTable, DEFAULT_NOFILE, NR_OPEN};
 pub use self::file::{
     same_watcher, AccessMode, AnonymousInode, DeviceUse, FileOps, OpenFile, OwnedInode, PollEvents,
     PollHead, SpecialFiles, Watcher, Whence,
