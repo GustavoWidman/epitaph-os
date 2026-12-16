@@ -277,6 +277,10 @@ fn timeouts() {
     let seen = ring.results(3);
     expect(seen, vec![(1, 0), (4, 0), (5, 0)], "the higher one");
 
+    // So do others of the submission that makes it.
+    ring.start(&[Sqe::nop(3), timeout(1, &long, 2, 0), Sqe::nop(4)]);
+    expect(ring.results(3), vec![(1, 0), (3, 0), (4, 0)], "its own");
+
     // At a moment of a clock.
     for (clock, flags) in [(1, 0), (7, BOOTTIME), (0, REALTIME)] {
         let mut now = Time::default();

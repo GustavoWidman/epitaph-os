@@ -413,6 +413,7 @@ impl Request {
             name: &name,
             file: body.file.as_ref(),
             stage,
+            is_prompt: false,
             is_echo: self.is_echo.load(Ordering::Relaxed),
             has_posted: Cell::new(false),
         };

@@ -7,7 +7,7 @@
 //! is kept only as long as a submission would be taken.
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use abi::{uring::*, Errno};
 use uring::setup::{at, unread};
@@ -35,8 +35,6 @@ pub(super) struct Completion {
 struct State {
     /// The index of the next entry, which the program gets to see a copy of.
     tail: u32,
-    /// How many results found a place, of which `tail` is the end.
-    posted: u64,
     overflow: VecDeque<Completion>,
     /// For what is in `overflow`.
     room: Room,
@@ -55,6 +53,10 @@ struct Waiter {
 pub(super) struct Completions {
     state: IrqSpinLock<State>,
     tail: AtomicU32,
+    /// How many results found a place.
+    posted: AtomicU64,
+    /// What [`Completions::counted`] was when a submission last began.
+    begun: AtomicI64,
     /// How many results said that a timeout ran out, after which nobody
     /// goes on waiting.
     timeouts: AtomicU64,
@@ -68,11 +70,12 @@ impl Completions {
         Completions {
             state: IrqSpinLock::new(State {
                 tail: 0,
-                posted: 0,
                 overflow: VecDeque::new(),
                 room: Room(0),
             }),
             tail: AtomicU32::new(0),
+            posted: AtomicU64::new(0),
+            begun: AtomicI64::new(0),
             timeouts: AtomicU64::new(0),
             is_overflown: AtomicBool::new(false),
             waiters: IrqSpinLock::new(Vec::new()),
@@ -88,8 +91,19 @@ impl Completions {
     /// for a moment, when a timeout has been counted as one before its result
     /// is there.
     pub fn counted(&self) -> i64 {
-        let posted = self.state.lock().posted;
+        let posted = self.posted.load(Ordering::Acquire);
         posted as i64 - self.timeouts.load(Ordering::Relaxed) as i64
+    }
+
+    /// A submission begins: what it ends at once counts for the timeouts in
+    /// it, which may come after what they are to count.
+    pub fn begin_batch(&self) {
+        self.begun.store(self.counted(), Ordering::Relaxed);
+    }
+
+    /// What [`Completions::counted`] was when the submission began.
+    pub fn counted_before(&self) -> i64 {
+        self.begun.load(Ordering::Relaxed)
     }
 
     /// How many results there have been.
@@ -130,8 +144,10 @@ impl Ring {
             self.rings.write(place + 16, [0u64; 2]);
         }
         state.tail = state.tail.wrapping_add(1);
-        state.posted += 1;
         self.completions.tail.store(state.tail, Ordering::Release);
+        // Nobody else writes while this holds the lock.
+        let posted = self.completions.posted.load(Ordering::Relaxed);
+        self.completions.posted.store(posted + 1, Ordering::Release);
         self.rings
             .word(at::CQ_TAIL)
             .store(state.tail, Ordering::Release);
@@ -224,13 +240,13 @@ impl Ring {
     /// Tells whoever waits for results that some were posted, in a call that
     /// submits or else `from_elsewhere`.
     pub(super) fn announce(&self, from_elsewhere: bool) {
+        // Orders the tail before the look at who waits, against those in
+        // `count_for` and `rest`.
+        fence(Ordering::SeqCst);
         if self.has_listeners.load(Ordering::Acquire) {
             self.end_counted_timeouts();
             self.signal(from_elsewhere);
         }
-        // Orders the tail before the look at who waits, against the one in
-        // `rest`.
-        fence(Ordering::SeqCst);
         if self.completions.waiting.load(Ordering::Relaxed) > 0 {
             let tail = self.completions.tail.load(Ordering::Relaxed);
             self.rouse(|waiter| tail.wrapping_sub(waiter.until) as i32 >= 0);
