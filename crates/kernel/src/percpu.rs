@@ -22,7 +22,7 @@ use crate::{
         stack::{KernelStack, LARGE_STACK_PAGES},
         tlb,
     },
-    netdev::backlog::Backlog,
+    netdev::{backlog::Backlog, doorbell::Doorbells},
     poll::Echoes,
     profile::CpuProfile,
     random,
@@ -83,6 +83,7 @@ pub struct PerCpu {
     pub(crate) timing: random::Timing,
     /// Frames on their way between interfaces.
     pub(crate) backlog: Backlog,
+    pub(crate) doorbells: Doorbells,
     /// What interrupts are served on.
     pub(crate) interrupt_stack: KernelStack,
     pub(crate) arch: <CurrentArch as Context>::CpuLocal,
@@ -154,6 +155,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         random: IrqSpinLock::new(Generator::new()),
         timing: random::Timing::new(),
         backlog: Backlog::new(),
+        doorbells: Doorbells::new(),
         interrupt_stack: KernelStack::new(LARGE_STACK_PAGES)
             .expect("no memory for an interrupt stack"),
         arch: CurrentArch::new_cpu_local(),

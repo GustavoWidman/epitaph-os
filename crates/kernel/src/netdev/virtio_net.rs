@@ -49,7 +49,10 @@ use net::{
 use spin::Once;
 use virtio::{fill_indirect, Descriptor, Segment};
 
-use super::{Count, Device, Frame, Offloads, Port, ETHERNET_MTU, MIN_MTU};
+use super::{
+    doorbell::{self, Bell},
+    Count, Device, Frame, Offloads, Port, ETHERNET_MTU, MIN_MTU,
+};
 use crate::{
     device,
     irq::{self, Handler},
@@ -143,6 +146,9 @@ const COPIED_PART: usize = 8;
 pub const BUDGET: usize = 64;
 /// The frames that may wait for a full send ring.
 const BACKLOG: usize = 1024;
+/// How many frames the card is not told of while their sender holds its
+/// doorbell.
+const MOST_UNTOLD: u16 = 32;
 /// A frame's buffers: the headers for the device, the packet's headers,
 /// and its payload slices.
 const TX_SEGMENTS: usize = 2 + net::bytes::PIECES;
@@ -279,6 +285,7 @@ struct Net {
     ctrl: Once<IrqSpinLock<Queue>>,
     /// Its end of the interface, once there is one.
     port: Once<Arc<Port>>,
+    bell: Once<Bell>,
 }
 
 /// Brings up the virtio network card `function` and adds its interface.
@@ -364,6 +371,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         pairs: Once::new(),
         ctrl: Once::new(),
         port: Once::new(),
+        bell: Once::new(),
         features,
         transport,
     });
@@ -431,6 +439,9 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         net.command(CTRL_MQ, CTRL_MQ_VQ_PAIRS_SET, &(count as u16).to_le_bytes())?;
     }
     net.set_receive_mode(false, false);
+    if let Some(bell) = Bell::of(net.clone()) {
+        net.bell.call_once(|| bell);
+    }
     let interface = super::add_ethernet(net.clone(), mac, max_mtu, max_mtu);
     net.port.call_once(|| interface.port.clone());
     interface.set_carrier(!has(F_STATUS) || status & STATUS_LINK_UP != 0);
@@ -617,6 +628,7 @@ impl Net {
                 }
             }
             left -= taken;
+            let _held = doorbell::hold();
             for (frame, offload) in frames.drain(..) {
                 if let Some(port) = self.port.get() {
                     super::ethernet::receive(port, frame, &offload);
@@ -892,7 +904,11 @@ impl Device for Net {
                 Self::reclaim(&mut tx);
                 match self.add(&mut tx, slot) {
                     Ok(()) => {
-                        tx.queue.kick();
+                        let waits = || self.bell.get().is_some_and(|bell| bell.waits());
+                        match tx.queue.ring.unpublished() < MOST_UNTOLD && waits() {
+                            true => tx.queue.ring.expose(),
+                            false => tx.queue.kick(),
+                        }
                         return;
                     }
                     Err(slot) => slot,
@@ -911,6 +927,14 @@ impl Device for Net {
                 tx.queue.ring.disable_interrupts();
                 break;
             }
+        }
+    }
+
+    fn ring(&self) {
+        let pairs = self.pairs();
+        let mut tx = pairs[percpu::this().id % pairs.len()].tx.lock();
+        if tx.queue.ring.unpublished() > 0 {
+            tx.queue.kick();
         }
     }
 

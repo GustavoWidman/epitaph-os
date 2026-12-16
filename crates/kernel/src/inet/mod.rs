@@ -675,6 +675,7 @@ impl<'a> Queue<'a> {
     pub fn send(mut self) -> Result<(), Errno> {
         let mut config = None;
         let mut own = self.packets.len();
+        let _held = (own > 1).then(netdev::doorbell::hold);
         let mut result = Ok(());
         loop {
             while let Some((packet, sender, mut meta)) = self.answers.pop() {

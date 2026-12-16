@@ -26,6 +26,7 @@ pub mod above;
 pub mod backlog;
 pub mod bridge;
 pub mod config;
+pub mod doorbell;
 pub mod dummy;
 pub mod ethernet;
 pub mod ioctl;
@@ -232,6 +233,10 @@ pub trait Device: Send + Sync {
     fn queue_pairs(&self) -> usize {
         1
     }
+
+    /// Tells the device of the frames of the calling CPU that it was not told
+    /// of, as their sender held its [`doorbell`].
+    fn ring(&self) {}
 
     fn offloads(&self) -> Offloads;
 

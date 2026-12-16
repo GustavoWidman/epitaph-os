@@ -26,6 +26,7 @@ use crate::{
     epoll::Epoll,
     inet::tcp::{Take, TcpSocket, PIECES},
     mm::user::{Backing, Placement, Protection, Sharing, VmaName},
+    netdev::doorbell,
     process::{self, signal::Restart, RLIMIT_NOFILE},
     sched::{
         self,
@@ -516,6 +517,7 @@ impl Queue {
         if state.events.len() as u64 > 4 * MOST_OPS {
             return Err(Errno::EBUSY);
         }
+        let _held = (count > 1).then(doorbell::hold);
         let mut done = 0;
         while done < count {
             let part = (count - done).min(OPS as u64) as usize;
