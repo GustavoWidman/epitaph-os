@@ -48,6 +48,81 @@ impl Reader<'_> {
         Some(())
     }
 
+    pub(super) fn sign_mask(&mut self, bits: u8) -> Option<()> {
+        let (dst, Operand::Register(n)) = self.modrm(64)? else {
+            return None;
+        };
+        let b = self.b;
+        let mut value = Imm(0);
+        for i in 0..128 / bits {
+            let offset = (i + 1) * bits - 1;
+            let sign = b.bit(Reg(VECTOR + 2 * n + offset / 64), offset % 64);
+            value = b.alu(Or, value, b.alu(Shl, sign, Imm(i.into())));
+        }
+        b.write(dst, value);
+        Some(())
+    }
+    pub(super) fn reduce_lanes(&mut self, op: u8) -> Option<()> {
+        let (r, rm) = self.modrm(64)?;
+        let b = self.b;
+        let dst = VECTOR + 2 * r;
+        let left = [Reg(dst), Reg(dst + 1)];
+        let right = match rm {
+            Operand::Register(n) => [Reg(VECTOR + 2 * n), Reg(VECTOR + 2 * n + 1)],
+            _ => {
+                let a = self.addr(rm, true)?;
+                let a = b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0));
+                [b.load(a, 64), b.load(b.alu(Add, a, Imm(8)), 64)]
+            }
+        };
+        let lane = |v, i: u8, width: u8| b.low(b.alu(Shr, v, Imm(u64::from(i * width))), width);
+        for h in 0..2 {
+            let (x, y) = (left[h], right[h]);
+            let mut result = Imm(0);
+            match op {
+                0xf4 => result = b.alu(Mul, b.low(x, 32), b.low(y, 32)),
+                0xf5 => {
+                    for i in 0..2 {
+                        let product = |j| {
+                            b.alu(
+                                Mul,
+                                b.signed(lane(x, j, 16), 16),
+                                b.signed(lane(y, j, 16), 16),
+                            )
+                        };
+                        let sum = b.low(b.alu(Add, product(2 * i), product(2 * i + 1)), 32);
+                        result = b.alu(Or, result, b.alu(Shl, sum, Imm(u64::from(32 * i))));
+                    }
+                }
+                0xf6 => {
+                    for i in 0..8 {
+                        let (a, c) = (lane(x, i, 8), lane(y, i, 8));
+                        let diff = b.select(b.alu(Less, a, c), b.alu(Sub, c, a), b.alu(Sub, a, c));
+                        result = b.alu(Add, result, diff);
+                    }
+                }
+                _ => {
+                    // Each narrowed input occupies one half of the result.
+                    let input = if h == 0 { left } else { right };
+                    let bits = if op == 0x6b { 16 } else { 8 };
+                    let bias = if op == 0x67 { 0 } else { 1u64 << (bits - 1) };
+                    let max = Imm((1 << bits) - 1);
+                    for i in 0..64 / bits {
+                        let n = 32 / bits;
+                        let x = lane(input[usize::from(i / n)], i % n, bits * 2);
+                        let x = b.alu(Add, b.signed(x, bits * 2), Imm(bias));
+                        let clipped =
+                            b.select(b.bit(x, 63), Imm(0), b.select(b.alu(Less, max, x), max, x));
+                        let out = b.alu(Xor, clipped, Imm(bias));
+                        result = b.alu(Or, result, b.alu(Shl, out, Imm(u64::from(i * bits))));
+                    }
+                }
+            }
+            b.write(dst + h as u8, result);
+        }
+        Some(())
+    }
+
     pub(super) fn shift_lanes(&mut self, op: u8) -> Option<()> {
         let b = self.b;
         let (group, Operand::Register(n)) = self.modrm(64)? else {

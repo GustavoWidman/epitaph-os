@@ -59,6 +59,7 @@ pub(super) fn check(count: usize) {
     compare_zero();
     int_float();
     move_lanes();
+    packed_reductions();
     structures();
     compare_pairs();
     products();
@@ -750,6 +751,50 @@ fn compare_zero() {
             let actual = case.execute(false);
             if HOST == Arch::Arm {
                 assert_eq!(actual, case.execute(true), "{word:08x}")
+            }
+        }
+    }
+}
+
+fn packed_reductions() {
+    let mut rng = Random(SEED ^ 0x67);
+    for (prefix, op) in [
+        (false, 0x50),
+        (true, 0x50),
+        (true, 0xd7),
+        (true, 0x63),
+        (true, 0x67),
+        (true, 0x6b),
+        (true, 0xf4),
+        (true, 0xf5),
+        (true, 0xf6),
+    ] {
+        for i in 0..32 {
+            let mut case = Case::generate(Arch::X86, &mut rng, 0);
+            let mask = matches!(op, 0x50 | 0xd7);
+            let dst = if mask { i % 3 } else { i % 8 };
+            let n = if i % 4 == 1 {
+                dst
+            } else {
+                rng.next() as u8 & 7
+            };
+            case.bytes.clear();
+            if prefix {
+                case.bytes.push(0x66);
+            }
+            case.bytes.extend([0x0f, op]);
+            if !mask && i % 4 == 0 {
+                case.bytes.extend([0x46 | (dst << 3), (i / 4 % 4) * 16]);
+            } else {
+                case.bytes.push(0xc0 | (dst << 3) | n);
+            }
+            if i == 1 {
+                // PMADDWD wraps only for four copies of the most negative word.
+                case.before.v[n as usize] = [0x8000800080008000, 0x0080ff7f7fff0001];
+            }
+            let actual = case.execute(false);
+            if HOST == Arch::X86 {
+                assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
             }
         }
     }
