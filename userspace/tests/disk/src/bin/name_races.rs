@@ -1,6 +1,6 @@
 //! Names that one thread looks up or removes while another makes them, and
 //! a directory's parent after the directory moved: what a directory is said
-//! to hold is what it holds.
+//! to hold is what it holds, and what it does not hold takes no memory.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
@@ -95,9 +95,33 @@ fn moved() {
     }
 }
 
+/// Names that nothing has fill no memory, however many are asked for.
+fn missing() {
+    const MANY: u64 = 200_000;
+    let free = || {
+        let text = must(fs::read_to_string("/proc/meminfo"), "meminfo");
+        let line = text.lines().find_map(|line| line.strip_prefix("MemFree:"));
+        let kib = line.and_then(|line| line.split_whitespace().next()?.parse::<u64>().ok());
+        kib.unwrap_or_else(|| fail("no MemFree")) / 1024
+    };
+    let before = free();
+    let pad = "x".repeat(200);
+    for at in 0..MANY {
+        if fs::metadata(format!("{DIR}/{at}{pad}")).is_ok() {
+            fail("a file that nobody made");
+        }
+    }
+    must(fs::write("/proc/sys/vm/drop_caches", "3"), "drop caches");
+    let kept = before.saturating_sub(free());
+    if kept > 40 {
+        fail(format!("{MANY} names that nothing has keep {kept} MiB"));
+    }
+}
+
 fn main() {
     must(fs::create_dir(DIR), "mkdir");
     moved();
+    missing();
     made_while_looked_up();
     removed_while_made();
     must(fs::remove_dir_all(DIR), "remove the directory");
