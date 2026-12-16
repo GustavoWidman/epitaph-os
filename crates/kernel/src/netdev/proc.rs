@@ -408,7 +408,7 @@ pub fn dev_mcast(net: &Net) -> String {
                 link.index(),
                 link.interface.name.as_str(),
                 users,
-                0
+                u32::from(link.global_multicast.contains(&mac))
             );
             for byte in mac.0 {
                 let _ = write!(out, "{byte:02x}");

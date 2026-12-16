@@ -457,22 +457,8 @@ fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u6
         }
         FcntlCmd::F_GETSIG => Ok(sigio::signal(&*files.get(fd)?).into()),
         FcntlCmd::F_SETSIG => sigio::set_signal(&*files.get(fd)?, arg as u32).map(|()| 0),
-        FcntlCmd::F_SETOWN => {
-            let file = files.get(fd)?;
-            let pid = arg as i32;
-            let owner = match pid {
-                0 => Owner::Nobody,
-                1.. => owner_process(pid)?,
-                _ => owner_group(pid.checked_neg().ok_or(Errno::EINVAL)?)?,
-            };
-            sigio::set_owner(&file, owner);
-            Ok(0)
-        }
-        FcntlCmd::F_GETOWN => Ok(match sigio::owner(&*files.get(fd)?) {
-            Owner::Nobody => 0,
-            Owner::Thread(pid, _) | Owner::Process(pid, _) => process::shown(pid) as u64,
-            Owner::Group(pgid) => i64::from(-process::shown(pgid)) as u64,
-        }),
+        FcntlCmd::F_SETOWN => set_owner(&files.get(fd)?, arg as i32),
+        FcntlCmd::F_GETOWN => Ok(i64::from(get_owner(&files.get(fd)?)) as u64),
         FcntlCmd::F_SETOWN_EX => {
             let file = files.get(fd)?;
             let [kind, pid]: [i32; 2] = uaccess::read(arg)?;
@@ -590,9 +576,35 @@ pub fn dup3(personality: Personality, old: i32, new: i32, flags: u32) -> Result 
     Ok(with_files(|files| files.dup3(old, new, flags))? as u64)
 }
 
+fn set_owner(file: &Arc<OpenFile>, pid: i32) -> Result {
+    let owner = match pid {
+        0 => Owner::Nobody,
+        1.. => owner_process(pid)?,
+        _ => owner_group(pid.checked_neg().ok_or(Errno::EINVAL)?)?,
+    };
+    sigio::set_owner(file, owner);
+    Ok(0)
+}
+
+fn get_owner(file: &Arc<OpenFile>) -> i32 {
+    match sigio::owner(file) {
+        Owner::Nobody => 0,
+        Owner::Thread(pid, _) | Owner::Process(pid, _) => process::shown(pid),
+        Owner::Group(pgid) => -process::shown(pgid),
+    }
+}
+
 pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
     let file = file(fd)?;
     match Ioctl(cmd) {
+        // FIOSETOWN and SIOCSPGRP share the owner used by F_SETOWN.
+        Ioctl(0x8901..=0x8904) if super::net::AnySocket::of(&file).is_ok() => {
+            if cmd <= 0x8902 {
+                return set_owner(&file, uaccess::read(arg)?);
+            }
+            uaccess::write(arg, &get_owner(&file))?;
+            Ok(0)
+        }
         Ioctl::FIOCLEX => with_files(|files| files.set_cloexec(fd, true)).map(|()| 0),
         Ioctl::FIONCLEX => with_files(|files| files.set_cloexec(fd, false)).map(|()| 0),
         Ioctl::FS_IOC_GETFLAGS | Ioctl::FS_IOC_SETFLAGS if !is_device(&file) => {

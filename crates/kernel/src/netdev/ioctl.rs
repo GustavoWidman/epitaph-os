@@ -45,6 +45,9 @@ const SIOCSIFMTU: u32 = 0x8922;
 const SIOCSIFNAME: u32 = 0x8923;
 const SIOCSIFHWADDR: u32 = 0x8924;
 const SIOCGIFHWADDR: u32 = 0x8927;
+const SIOCADDMULTI: u32 = 0x8931;
+const SIOCDELMULTI: u32 = 0x8932;
+const SIOCGSKNS: u32 = 0x894c;
 const SIOCGIFINDEX: u32 = 0x8933;
 const SIOCGIFBR: u32 = 0x8940;
 const SIOCSIFBR: u32 = 0x8941;
@@ -91,41 +94,51 @@ pub enum Scope {
     Link,
 }
 
+/// Device operations dispatched to an optional driver after resolving
+/// the interface in the socket's namespace.
+fn driver_call(cmd: u32) -> bool {
+    matches!(cmd,0x891e | 0x8929 | 0x8930 | 0x8937 | 0x8947..=0x894a | 0x8971 | 0x8990..=0x8995 | 0x89b0..=0x89b1 | 0x89f0..=0x89ff)
+}
+
 /// Whether `cmd` is one of these calls.
 pub fn is_interface_call(cmd: u32) -> bool {
-    matches!(
-        cmd,
-        SIOCADDRT
-            | SIOCDELRT
-            | SIOCGIFNAME
-            | SIOCGIFCONF
-            | SIOCGIFFLAGS
-            | SIOCSIFFLAGS
-            | SIOCGIFADDR
-            | SIOCSIFADDR
-            | SIOCGIFDSTADDR
-            | SIOCGIFBRDADDR
-            | SIOCSIFBRDADDR
-            | SIOCGIFNETMASK
-            | SIOCSIFNETMASK
-            | SIOCGIFMETRIC
-            | SIOCGIFMTU
-            | SIOCSIFMTU
-            | SIOCSIFNAME
-            | SIOCSIFHWADDR
-            | SIOCGIFHWADDR
-            | SIOCGIFINDEX
-            | SIOCGIFBR
-            | SIOCSIFBR
-            | SIOCGIFTXQLEN
-            | SIOCSIFTXQLEN
-            | SIOCETHTOOL
-            | SIOCGIFMAP
-            | SIOCBRADDBR
-            | SIOCBRDELBR
-            | SIOCBRADDIF
-            | SIOCBRDELIF
-    )
+    driver_call(cmd)
+        || matches!(
+            cmd,
+            SIOCGSKNS
+                | SIOCADDMULTI
+                | SIOCDELMULTI
+                | SIOCADDRT
+                | SIOCDELRT
+                | SIOCGIFNAME
+                | SIOCGIFCONF
+                | SIOCGIFFLAGS
+                | SIOCSIFFLAGS
+                | SIOCGIFADDR
+                | SIOCSIFADDR
+                | SIOCGIFDSTADDR
+                | SIOCGIFBRDADDR
+                | SIOCSIFBRDADDR
+                | SIOCGIFNETMASK
+                | SIOCSIFNETMASK
+                | SIOCGIFMETRIC
+                | SIOCGIFMTU
+                | SIOCSIFMTU
+                | SIOCSIFNAME
+                | SIOCSIFHWADDR
+                | SIOCGIFHWADDR
+                | SIOCGIFINDEX
+                | SIOCGIFBR
+                | SIOCSIFBR
+                | SIOCGIFTXQLEN
+                | SIOCSIFTXQLEN
+                | SIOCETHTOOL
+                | SIOCGIFMAP
+                | SIOCBRADDBR
+                | SIOCBRDELBR
+                | SIOCBRADDIF
+                | SIOCBRDELIF
+        )
 }
 
 /// An interface call on a socket of `scope` in `net`; `ENOTTY` for any other
@@ -147,6 +160,10 @@ pub fn ioctl(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> 
         return Err(Errno::ENOTTY);
     }
     match cmd {
+        SIOCGSKNS => {
+            net.require(Capability::NetAdmin)?;
+            return crate::fs::nsfs::install(crate::namespace::Namespace::Net(net.hold()));
+        }
         SIOCGIFCONF => return list(net, arg),
         SIOCADDRT | SIOCDELRT => return route(net, cmd, arg),
         SIOCGIFBR | SIOCSIFBR => return bridges(net, arg),
@@ -176,6 +193,20 @@ pub fn ioctl(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> 
     let index = link.index();
     let value = &mut request[NAME_SIZE..];
     match cmd {
+        SIOCADDMULTI | SIOCDELMULTI => {
+            net.require(Capability::NetAdmin)?;
+            if value[..2] != [0, 0] {
+                return Err(Errno::EINVAL);
+            }
+            if link.interface.kind != Kind::Ethernet {
+                return Err(Errno::EINVAL);
+            }
+            let mac = Mac::from_slice(&value[2..8]);
+            drop(config);
+            net.change(|draft| draft.global_multicast(index, mac, cmd == SIOCADDMULTI))?;
+            return Ok(0);
+        }
+        _ if driver_call(cmd) => return Err(Errno::EOPNOTSUPP),
         SIOCGIFFLAGS => {
             value[..2].copy_from_slice(&(link.all_flags() as u16).to_ne_bytes());
         }
