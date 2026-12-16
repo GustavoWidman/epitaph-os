@@ -174,10 +174,12 @@ impl Clock {
             Clock::Raw => time::raw(),
             Clock::Monotonic | Clock::Boottime => Duration::from_nanos(time::now().as_nanos()),
         };
-        match self.offset() {
-            0 => boot,
-            offset => Duration::from_nanos(nanos(boot).saturating_add_signed(offset)),
-        }
+        Duration::from_nanos(self.shown(nanos(boot)))
+    }
+
+    /// Nanoseconds on this clock in the reader's time namespace.
+    pub fn shown(self, nanos: u64) -> u64 {
+        nanos.saturating_add_signed(self.offset())
     }
 
     /// When it says `time` to the calling thread.

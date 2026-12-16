@@ -18,7 +18,7 @@ use crate::{
     cgroup,
     fs::nameless,
     mm::{VirtAddr, PAGE_SIZE},
-    namespace::{self, Namespace, NetNs, PidNs, TimeNs},
+    namespace::{self, Clock, Namespace, NetNs, PidNs, TimeNs},
     process::{self, capable, current, events_of, trace::access, Events, Mm, Pid, Process, Thread},
     sched::Task,
     terminal::job,
@@ -698,6 +698,11 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<String> {
         }
         _ => (0..0, 0..0),
     };
+    let started = match thread {
+        Some(thread) if pid != process.pid() => thread.started,
+        _ => process.started,
+    };
+    let start = user_hz_ticks(Clock::Boottime.shown(started.as_nanos()));
     let exit_signal = Signal::SIGCHLD.0;
     let own = match (scope, &task, thread) {
         (Scope::Thread, Some(task), Some(thread)) => thread.usage(task),
@@ -712,7 +717,7 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<String> {
         None => (0, -1),
     };
     let mut out = format!(
-        "{} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 {} {} {} {} {} {} {} {} {} {nice} {threads} 0 0 {} {resident}",
+        "{} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 {} {} {} {} {} {} {} {} {} {nice} {threads} 0 {start} {} {resident}",
         number(process, pid, view),
         thread::state(process, own_task.as_ref()).0,
         process.ppid(view),
