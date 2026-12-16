@@ -335,7 +335,7 @@ static SYS_KERNEL: Table = Table {
 };
 
 static SYS_KERNEL_YAMA: Table = Table {
-    id: 15,
+    id: 19,
     entries: &[(
         "ptrace_scope",
         Entry::Control(|| line(access::scope() as u64), set_ptrace_scope),
