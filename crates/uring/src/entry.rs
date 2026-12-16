@@ -7,7 +7,7 @@ use abi::{
     Errno,
 };
 
-const FLAGS: u8 = IOSQE_FIXED_FILE
+pub const FLAGS: u8 = IOSQE_FIXED_FILE
     | IOSQE_IO_DRAIN
     | IOSQE_IO_LINK
     | IOSQE_IO_HARDLINK
@@ -114,7 +114,7 @@ pub const fn rules(op: Op) -> Option<Rules> {
     const RW: Rules = Rules::new(Fields::NONE).file().priority().polls_disk();
     const EXTRA: Fields = BUF_INDEX.and(FILE_INDEX);
     Some(match op {
-        Op::NOP => Rules::new(Fields::NONE).polls_disk(),
+        Op::NOP | Op::NOP128 => Rules::new(Fields::NONE).polls_disk(),
         Op::READ | Op::READV => RW.selects(),
         Op::WRITE
         | Op::WRITEV
@@ -166,7 +166,7 @@ pub const fn rules(op: Op) -> Option<Rules> {
         Op::FUTEX_WAITV => Rules::new(OFF.and(OP_FLAGS).and(EXTRA).and(ADDR3)),
         Op::PIPE => Rules::new(OFF.and(ADDR3)),
         Op::URING_CMD => Rules::new(BUF_INDEX.and(LEN)).file(),
-        Op::RECV_ZC | Op::NOP128 | Op::URING_CMD128 => return None,
+        Op::RECV_ZC | Op::URING_CMD128 => return None,
     })
 }
 
@@ -221,8 +221,9 @@ mod tests {
                 .iter()
                 .filter(|(_, op)| rules(*op).is_none())
                 .count(),
-            3
+            2
         );
+        assert!(rules(Op::NOP128).is_some());
         let beyond = Sqe {
             opcode: Op::ALL.len() as u8,
             ..Sqe::zeroed()

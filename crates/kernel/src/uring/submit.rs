@@ -61,6 +61,8 @@ impl Submissions {
 /// Some entries, copied.
 struct Batch {
     entries: [Sqe; BATCH],
+    /// Submission slots consumed by each request, including a mixed SQE's tail.
+    slots: [u8; BATCH],
     count: usize,
     /// Where the next one is.
     end: u32,
@@ -124,6 +126,14 @@ pub(super) struct Drain {
     pub is_impossible: bool,
 }
 
+pub(super) const ENTER_FLAGS: u32 = IORING_ENTER_GETEVENTS
+    | IORING_ENTER_SQ_WAKEUP
+    | IORING_ENTER_SQ_WAIT
+    | IORING_ENTER_EXT_ARG
+    | IORING_ENTER_REGISTERED_RING
+    | IORING_ENTER_ABS_TIMER
+    | IORING_ENTER_NO_IOWAIT;
+
 pub fn io_uring_enter(
     fd: i32,
     wanted: u32,
@@ -132,14 +142,7 @@ pub fn io_uring_enter(
     argument: u64,
     size: u64,
 ) -> Result {
-    const KNOWN: u32 = IORING_ENTER_GETEVENTS
-        | IORING_ENTER_SQ_WAKEUP
-        | IORING_ENTER_SQ_WAIT
-        | IORING_ENTER_EXT_ARG
-        | IORING_ENTER_REGISTERED_RING
-        | IORING_ENTER_ABS_TIMER
-        | IORING_ENTER_NO_IOWAIT;
-    if flags & !KNOWN != 0 {
+    if flags & !ENTER_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
     let (_file, ring) = find(fd, flags & IORING_ENTER_REGISTERED_RING != 0)?;
@@ -283,13 +286,16 @@ impl Ring {
         let mut state = self.submissions.lock();
         let mut batch = Batch {
             entries: [Sqe::zeroed(); BATCH],
+            slots: [1; BATCH],
             count: 0,
             end: state.head,
             is_cut: false,
         };
         let tail = self.rings.word(at::SQ_TAIL).load(Ordering::Acquire);
         let there = submitted(state.head, tail, self.layout.sq_entries);
-        for _ in 0..there.min(most).min(BATCH as u32) {
+        let mut left = there.min(most);
+        while left != 0 && batch.count < BATCH {
+            left -= 1;
             let at = match self.layout.slot(batch.end) {
                 Some(slot) => self.rings.word(slot).load(Ordering::Relaxed),
                 None => batch.end & (self.layout.sq_entries - 1),
@@ -301,7 +307,24 @@ impl Ring {
                 batch.is_cut = true;
                 break;
             }
-            batch.entries[batch.count] = self.sqes.read(self.layout.sqe(at));
+            let mut sqe: Sqe = self.sqes.read(self.layout.sqe(at));
+            if matches!(
+                Op::from_raw(sqe.opcode),
+                Some(Op::NOP128 | Op::URING_CMD128)
+            ) && !self.has(IORING_SETUP_SQE128)
+            {
+                if self.has(IORING_SETUP_SQE_MIXED) && left != 0 && at + 1 < self.layout.sq_entries
+                {
+                    batch.end = batch.end.wrapping_add(1);
+                    batch.slots[batch.count] = 2;
+                    left -= 1;
+                } else {
+                    // A malformed entry consumes just its own slot and fails
+                    // through the usual invalid-opcode path, including links.
+                    sqe.opcode = u8::MAX;
+                }
+            }
+            batch.entries[batch.count] = sqe;
             batch.count += 1;
         }
         state.head = batch.end;
@@ -348,11 +371,16 @@ impl Ring {
             let batch = self.take(wanted - submitted);
             let mut stops = batch.count < BATCH || batch.is_cut;
             for (at, sqe) in batch.entries[..batch.count].iter().enumerate() {
-                submitted += 1;
+                submitted += u32::from(batch.slots[at]);
                 if self.submit_one(&files, &mut chain, sqe) || self.has(IORING_SETUP_SUBMIT_ALL) {
                     continue;
                 }
-                let left = (batch.count - at - 1) as u32 + u32::from(batch.is_cut);
+                let left = batch.slots[at + 1..batch.count]
+                    .iter()
+                    .copied()
+                    .map(u32::from)
+                    .sum::<u32>()
+                    + u32::from(batch.is_cut);
                 if self.give_back(&batch, left) {
                     stops = true;
                     break;

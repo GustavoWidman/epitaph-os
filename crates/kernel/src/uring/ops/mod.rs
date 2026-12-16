@@ -410,7 +410,7 @@ impl Memory {
 /// while the caller keeps it as it is.
 pub(super) fn read(ring: &Arc<Ring>, op: Op, sqe: &Sqe) -> Result<Action> {
     match op {
-        Op::NOP => control::nop(sqe),
+        Op::NOP | Op::NOP128 => control::nop(sqe),
         Op::READ
         | Op::WRITE
         | Op::READV
