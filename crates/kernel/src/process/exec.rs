@@ -9,7 +9,8 @@ use super::{
     coredump::Dumpable,
     current,
     signal::{self, SI_KERNEL, SI_USER},
-    trace, work, Current, Life, Mm, Pid, Process, Thread,
+    trace::{self, Seal},
+    work, Current, Life, Mm, Pid, Process, Thread,
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
@@ -34,17 +35,18 @@ pub fn execve(
     envp: Vec<Vec<u8>>,
     frame: &mut TrapFrame,
 ) -> Result<(), Errno> {
-    current().thread().check_exec_limit()?;
-    let confined = current().thread().no_new_privs();
-    let Program {
-        image,
-        executed: Executed { cred, secure },
-        readable,
-        comm,
-    } = load(named, argv, envp)?;
     let current = current();
     let thread = current.thread();
     let process = thread.process();
+    thread.check_exec_limit()?;
+    let confined = thread.no_new_privs();
+    let Program {
+        image,
+        executed: Executed { cred, secure },
+        seal,
+        readable,
+        comm,
+    } = load(thread, named, argv, envp)?;
     end_other_threads(process, current.task())?;
     let old_tid = trace::tracer_ns(thread).map_or(0, |ns| ns.shown(thread.tid()));
     if thread.tid() != process.pid() {
@@ -84,6 +86,7 @@ pub fn execve(
     };
     thread.set_cred(cred);
     thread.keyrings.lock().exec();
+    drop(seal);
     if secure {
         process.cap_stack_limit();
     }
@@ -155,9 +158,12 @@ fn tell_tracer(current: &Current, frame: &mut TrapFrame, old_tid: Pid) {
 }
 
 /// A program loaded and ready to run.
-struct Program {
+struct Program<'a> {
     image: Image,
     executed: Executed,
+    /// Holds while the thread does not have its new credentials yet, if the
+    /// file says what they are.
+    seal: Option<Seal<'a>>,
     /// The caller may read every file the program comes from.
     readable: bool,
     /// What the thread is called while it runs it.
@@ -226,9 +232,12 @@ impl Named<'_> {
 
 /// Loads the program `named` into a new address space, following `#!`
 /// interpreters, whose files then say what privileges the program has.
-fn load(named: Named, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Program, Errno> {
-    let current = current();
-    let thread = current.thread();
+fn load<'a>(
+    thread: &'a Thread,
+    named: Named,
+    mut argv: Vec<Vec<u8>>,
+    envp: Vec<Vec<u8>>,
+) -> Result<Program<'a>, Errno> {
     let cred = thread.cred();
     let (files, fs_context) = (thread.files(), thread.fs());
     let caller = Caller {
@@ -258,7 +267,7 @@ fn load(named: Named, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Prog
     for _ in 0..=MAX_INTERPRETERS {
         let executed = file_credentials(thread, &cred, &file);
         let (ids, secure) = match &executed {
-            Ok(executed) => (&executed.cred, executed.secure),
+            Ok((executed, _)) => (&executed.cred, executed.secure),
             Err(_) => (&*cred, false),
         };
         let names = &ids.user_ns;
@@ -301,9 +310,11 @@ fn load(named: Named, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Prog
             }
             Loaded::Image(mut image) => {
                 image.address_space.image_mut().exe = Some(file.running);
+                let (executed, seal) = executed?;
                 return Ok(Program {
                     image: *image,
-                    executed: executed?,
+                    executed,
+                    seal,
                     readable: readable.get(),
                     comm: comm.to_vec(),
                 });
@@ -314,8 +325,13 @@ fn load(named: Named, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Prog
 }
 
 /// The credentials `thread`, which has `cred`, runs the program in `file`
-/// with. A mount with `nosuid` gives its programs none of their own.
-fn file_credentials(thread: &Thread, cred: &Cred, file: &VfsFile) -> Result<Executed, Errno> {
+/// with. A mount with `nosuid` gives its programs none of their own. The seal
+/// is for a file that has some, and sees to it that the answer holds.
+fn file_credentials<'a>(
+    thread: &'a Thread,
+    cred: &Cred,
+    file: &VfsFile,
+) -> Result<(Executed, Option<Seal<'a>>), Errno> {
     let mut program = cred::ExecFile {
         no_new_privs: thread.no_new_privs(),
         ..cred::ExecFile::default()
@@ -323,6 +339,7 @@ fn file_credentials(thread: &Thread, cred: &Cred, file: &VfsFile) -> Result<Exec
     let location = &*file.running;
     let privileged = location.inode().privileged();
     let mounts = &thread.namespaces().mounts;
+    let mut seal = None;
     if privileged && may_give_privileges(location, cred, mounts) {
         let meta = location.metadata();
         // Without the group's execute bit, set-group-ID means something else.
@@ -343,9 +360,10 @@ fn file_credentials(thread: &Thread, cred: &Cred, file: &VfsFile) -> Result<Exec
             .filter(|caps| caps.holds_in(&cred.user_ns));
         let own = thread.process().pid();
         program.shared_fs = shares_fs_with(thread, |process| process.pid() != own);
+        seal = Some(thread.trace().seal());
         program.traced = thread.trace().is_held_by_unprivileged();
     }
-    cred.exec(&program)
+    Ok((cred.exec(&program)?, seal))
 }
 
 /// Whether another thread, of any process, shares `thread`'s root and

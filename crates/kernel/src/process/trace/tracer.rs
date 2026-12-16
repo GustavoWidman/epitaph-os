@@ -11,18 +11,46 @@ use super::{access, tracee::trap_is_due, Answer, End, Held, Link, Mode, State, T
 use crate::{
     process::{
         current, exit, parent_thread,
-        signal::{self, SI_KERNEL},
+        signal::{self, Restart, SI_KERNEL},
         ExitStatus, Family, Life, Pid, Process, Thread, NSIG,
     },
-    sched::{self, Task},
+    sched::{self, Task, WaitQueue},
 };
 
 fn thread_of(task: &Arc<Task>) -> &Thread {
     task.user().expect("a tracee is a user task")
 }
 
+/// Those who wait for a [`Seal`] to go.
+static UNSEALED: WaitQueue = WaitQueue::new();
+
+/// Keeps new tracers off a thread. One that runs a program with privileges of
+/// its own has this from before it looks who traces it until it has got them,
+/// so that nobody who may hold the thread before ends up holding the program.
+pub(in crate::process) struct Seal<'a>(&'a Trace);
+
+impl Trace {
+    pub(in crate::process) fn seal(&self) -> Seal<'_> {
+        self.state.lock().sealed = true;
+        Seal(self)
+    }
+}
+
+impl Drop for Seal<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().sealed = false;
+        UNSEALED.wake_all();
+    }
+}
+
 /// Puts `link` on `task`, whose tracer's process has `family`.
-fn join(family: &mut Family, task: &Arc<Task>, link: Link) -> Result<(), Errno> {
+/// `false` if `allows` says no to the state the thread is in.
+fn join(
+    family: &mut Family,
+    task: &Arc<Task>,
+    link: Link,
+    allows: impl FnOnce(&State) -> bool,
+) -> Result<bool, Errno> {
     let thread = thread_of(task);
     let (process, trace) = (thread.process(), thread.trace());
     let (stopped, stops) = process.group_stop();
@@ -30,6 +58,9 @@ fn join(family: &mut Family, task: &Arc<Task>, link: Link) -> Result<(), Errno> 
     let mut state = trace.state.lock();
     if state.link.is_some() || state.end != End::Alive {
         return Err(Errno::EPERM);
+    }
+    if !allows(&state) {
+        return Ok(false);
     }
     state.link = Some(link);
     (state.interrupt, state.continued) = (false, false);
@@ -43,7 +74,7 @@ fn join(family: &mut Family, task: &Arc<Task>, link: Link) -> Result<(), Errno> 
         process.state.lock().tracer = Some(tracer);
     }
     family.tracees.push(task.clone());
-    Ok(())
+    Ok(true)
 }
 
 /// `PTRACE_ATTACH`, or `PTRACE_SEIZE` with the options in `seizes`: the
@@ -52,19 +83,15 @@ pub fn attach(target: &Arc<Task>, seizes: Option<TraceOptions>) -> Result<(), Er
     let current = current();
     let thread = thread_of(target);
     let process = thread.process();
-    let (cred, theirs) = (crate::process::cred(), thread.own_cred());
-    if Arc::ptr_eq(process, current.process())
-        || !access::may_attach(process, &theirs, access::Ids::Real)
-    {
+    if Arc::ptr_eq(process, current.process()) {
         return Err(Errno::EPERM);
     }
-    let link = Link {
-        tracer: current.task().clone(),
-        seized: seizes.is_some(),
-        options: seizes.unwrap_or(TraceOptions::empty()),
-        privileged: cred.capable_in(&theirs.user_ns, Capability::SysPtrace),
-    };
-    join(&mut current.process().family.lock(), target, link)?;
+    while !check_and_join(target, seizes)? {
+        let sealed = || thread.trace().state.lock().sealed;
+        signal::wait(&UNSEALED, None, Restart::Always, || {
+            (!sealed()).then_some(())
+        })?;
+    }
     if seizes.is_none() {
         let _ = signal::send_thread(target, signal::info(Signal::SIGSTOP, SI_KERNEL));
     }
@@ -86,6 +113,26 @@ pub fn attach(target: &Arc<Task>, seizes: Option<TraceOptions>) -> Result<(), Er
             .wait_until(|| turned().then_some(()));
     }
     Ok(())
+}
+
+/// Makes the calling thread the tracer of `target` if it may be. `false` if
+/// that gets new credentials, so that the question has to be asked again.
+fn check_and_join(target: &Arc<Task>, seizes: Option<TraceOptions>) -> Result<bool, Errno> {
+    let current = current();
+    let thread = thread_of(target);
+    let (cred, theirs) = (crate::process::cred(), thread.own_cred());
+    if !access::may_attach(thread.process(), &theirs, access::Ids::Real) {
+        return Err(Errno::EPERM);
+    }
+    let link = Link {
+        tracer: current.task().clone(),
+        seized: seizes.is_some(),
+        options: seizes.unwrap_or(TraceOptions::empty()),
+        privileged: cred.capable_in(&theirs.user_ns, Capability::SysPtrace),
+    };
+    let mut family = current.process().family.lock();
+    let same = |state: &State| !state.sealed && Arc::ptr_eq(&thread.own_cred(), &theirs);
+    join(&mut family, target, link, same)
 }
 
 /// `PTRACE_TRACEME`: the thread that forked the caller's process becomes
@@ -118,7 +165,7 @@ pub fn trace_me() -> Result<(), Errno> {
         // program of the caller's gets.
         privileged: own.capable_here(Capability::SysPtrace),
     };
-    join(&mut family, task, link)
+    join(&mut family, task, link, |_| true).map(|_| ())
 }
 
 /// Has the tracer of the calling `parent`, if it has one, trace `child` too,
@@ -139,7 +186,7 @@ pub(in crate::process) fn inherit(parent: &Thread, child: &Arc<Task>) {
         return;
     };
     let seized = link.seized;
-    if join(&mut family, child, link).is_err() {
+    if join(&mut family, child, link, |_| true).is_err() {
         return;
     }
     if seized {

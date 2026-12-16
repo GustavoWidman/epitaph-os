@@ -102,8 +102,8 @@ pub enum Restart {
     /// Restart unless a handler without `SA_RESTART` runs
     /// (`ERESTARTSYS`): reads, writes, `wait4`, `futex`.
     Sys,
-    /// Restart whatever runs (`ERESTARTNOINTR`). No call asks for it, but a
-    /// tracer may.
+    /// Restart whatever runs (`ERESTARTNOINTR`): attaching to a thread in
+    /// `execve`.
     Always,
     /// Restart only when no handler runs (`ERESTARTNOHAND`): `poll`,
     /// `rt_sigsuspend`, `pause`.
