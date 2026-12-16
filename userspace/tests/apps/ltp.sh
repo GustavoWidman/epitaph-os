@@ -160,8 +160,6 @@ file_attr04
 futex_cmp_requeue03 futex_wake05
 # PROCMAP_QUERY returns ENOTTY.
 ioctl10
-# KCMP_IO returns EINVAL.
-kcmp03
 # Failed key lookup leaves an empty keyring.
 keyctl07
 # KEYCTL_GET_SECURITY without view rights returns EACCES.

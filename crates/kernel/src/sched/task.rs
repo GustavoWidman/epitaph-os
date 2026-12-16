@@ -1,14 +1,12 @@
 use core::{
     array,
     cell::UnsafeCell,
-    sync::atomic::{
-        AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
-    },
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
 use ::{
     cgroup::cpu::Standing,
-    sched::{ioprio, Rank, Scheduling},
+    sched::{Rank, Scheduling},
 };
 
 use super::{cputime::Counter, group::Place};
@@ -81,7 +79,6 @@ pub struct Task {
     /// The nanoseconds the task has left before another of its real-time
     /// priority runs, which only `SCHED_RR` uses up.
     pub(super) turn: AtomicI64,
-    io_priority: AtomicU16,
     /// Set while a CPU runs on the task's stack, from the switch to it
     /// until the switch away from it has finished; another CPU waits for
     /// it to clear before it switches to the task.
@@ -159,7 +156,6 @@ impl Task {
             rank: AtomicU8::new(Rank::ORDINARY.to_bits()),
             standing: Standing::new(),
             turn: AtomicI64::new(super::ROUND.as_nanos() as i64),
-            io_priority: AtomicU16::new(ioprio::Priority::NONE.to_bits()),
             on_cpu: AtomicBool::new(false),
             wake_lock: IrqSpinLock::new(()),
             state: AtomicU8::new(State::Blocked as u8),
@@ -190,7 +186,6 @@ impl Task {
             rank: AtomicU8::new(Rank::NOTHING.to_bits()),
             standing: Standing::new(),
             turn: AtomicI64::new(super::ROUND.as_nanos() as i64),
-            io_priority: AtomicU16::new(ioprio::Priority::NONE.to_bits()),
             on_cpu: AtomicBool::new(true),
             wake_lock: IrqSpinLock::new(()),
             state: AtomicU8::new(State::Running as u8),
@@ -270,21 +265,11 @@ impl Task {
         Scheduling::nice_of(self.scheduling.load(Ordering::Relaxed))
     }
 
-    pub fn io_priority(&self) -> ioprio::Priority {
-        ioprio::Priority::from_bits(self.io_priority.load(Ordering::Relaxed))
-    }
-
-    pub fn set_io_priority(&self, priority: ioprio::Priority) {
-        self.io_priority
-            .store(priority.to_bits(), Ordering::Relaxed);
-    }
-
     /// Makes the task, which `parent` makes, one that starts as `parent`
     /// says.
     pub(super) fn inherit(&self, parent: &Task) {
         self.store_scheduling(parent.scheduling().forked());
         self.standing.follow(&parent.standing);
-        self.set_io_priority(parent.io_priority());
     }
 
     pub fn state(&self) -> State {

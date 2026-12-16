@@ -45,7 +45,7 @@ use core::{
     cell::UnsafeCell,
     fmt,
     ops::{Bound, Range},
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering},
 };
 
 use ::cred::{Cred, UserNs};
@@ -1167,6 +1167,9 @@ pub struct Thread {
     vfork: IrqSpinLock<Option<Arc<Completion>>>,
     /// The compatibility flags and execution domain set by `personality`.
     pub persona: AtomicU32,
+    /// The priority of its I/O, as `ioprio_set` gives the first one, which
+    /// threads made with `CLONE_IO` share.
+    pub io_context: Once<Arc<AtomicU16>>,
     /// What `set_mempolicy` set, as `syscall::numa` packs it.
     pub policy: AtomicU64,
     pub timer_slack: TimerSlack,
@@ -1232,6 +1235,7 @@ impl Thread {
             robust_list: AtomicU64::new(0),
             rseq: rseq::Registration::default(),
             vfork: IrqSpinLock::new(None),
+            io_context: Once::new(),
             policy: AtomicU64::new(0),
             timer_slack: TimerSlack::new(),
             end: IrqSpinLock::new(None),

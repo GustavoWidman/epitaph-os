@@ -132,7 +132,36 @@ fn personalities() {
     expect(personality(ASK), Ok(0), "what is left");
 }
 
+fn io_contexts() {
+    const IO: u64 = 5;
+    const CLONE_IO: u64 = 0x8000_0000;
+    let set = |priority| must(call(Sys::ioprio_set, [1, 0, priority]), "ioprio_set");
+    let get = || must(call(Sys::ioprio_get, [1, 0]), "ioprio_get");
+    let parent = std::process::id() as i32;
+    for shared in [false, true] {
+        set(0x4003);
+        let mut args = cases::supervise::CloneArgs::fork();
+        if shared {
+            args.flags = CLONE_IO;
+        }
+        let child = must(
+            cases::supervise::clone3(&args, || {
+                let me = std::process::id() as i32;
+                let order = must(compare([parent, me], IO, [0; 2]), "KCMP_IO");
+                assert_eq!(order == 0, shared);
+                assert_eq!(get(), 0x4003);
+                set(0x4005);
+                0
+            }),
+            "clone3",
+        );
+        expect(sys::wait(child), 0, "I/O child");
+        assert_eq!(get(), if shared { 0x4005 } else { 0x4003 });
+    }
+}
+
 fn main() {
+    isolated(io_contexts);
     isolated(comparisons);
     isolated(personalities);
 }
