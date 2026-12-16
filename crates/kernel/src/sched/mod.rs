@@ -21,6 +21,7 @@
 mod attempt;
 mod cputime;
 mod group;
+mod idle;
 mod policy;
 pub(crate) mod report;
 mod task;
@@ -38,6 +39,8 @@ use core::{
 pub use attempt::{attempt, may_wait, patiently};
 pub use cputime::{cpu_times, Sample, Split, TICK};
 pub use group::{set_place, Group, Place, Throttling};
+pub(crate) use idle::Idle;
+pub use idle::idle;
 pub use policy::{set_scheduling, ROUND};
 pub use task::{State, Switches, Task, TaskId};
 pub use wait::WaitQueue;
@@ -423,6 +426,7 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     };
     if ptr::eq(cpu, percpu::this()) {
         sched.arm();
+        cpu.idle.tell();
     } else if was_empty || tell {
         drop(sched);
         smp::kick(cpu);
@@ -589,6 +593,7 @@ pub(crate) fn on_timer_interrupt(user: bool) {
 /// that may have filled, and moves the current task on if it may no longer
 /// run here.
 pub(crate) fn on_kick() {
+    percpu::this().idle.tell();
     tlb::poll();
     crate::mm::drain_if_asked();
     crate::log::deliver();
@@ -895,26 +900,5 @@ fn balance(cpu: &PerCpu) {
             return;
         }
         loads[busiest] = 0;
-    }
-}
-
-/// The idle task's loop: run whatever is runnable here or can be taken
-/// from another CPU, else sleep until an interrupt makes something
-/// runnable.
-pub fn idle() -> ! {
-    loop {
-        CurrentArch::cpu().disable_interrupts();
-        let cpu = percpu::this();
-        let empty = !cpu.sched.lock().waits();
-        if empty && !policy::pull(cpu) {
-            match steal(cpu) {
-                Some(task) => cpu.sched.lock().add(task),
-                None => {
-                    CurrentArch::cpu().wait_for_interrupt();
-                    continue;
-                }
-            }
-        }
-        schedule();
     }
 }

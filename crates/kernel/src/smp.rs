@@ -44,9 +44,10 @@ static CLOCK_LAST: AtomicU64 = AtomicU64::new(0);
 static BEHIND: AtomicI64 = AtomicI64::new(0);
 static AHEAD: AtomicI64 = AtomicI64::new(0);
 
-/// Sends `cpu` the reschedule IPI, unless it is the calling CPU.
+/// Sends `cpu` the reschedule IPI, unless it is the calling CPU or idle and
+/// on the watch for word from others.
 pub fn kick(cpu: &PerCpu) {
-    if cpu.id != percpu::this().id {
+    if cpu.id != percpu::this().id && !cpu.idle.tell() {
         CurrentArch::send_kick(cpu.hardware_id);
     }
 }
