@@ -47,7 +47,7 @@ pub use cred::Cred;
 
 pub use self::access::Access;
 pub use self::acl::{Acl, AclEntries, AclKind, Acls};
-pub use self::fdtable::{CloseHook, FdTable, DEFAULT_NOFILE, NR_OPEN};
+pub use self::fdtable::{CloseHook, FdTable, Reserved, DEFAULT_NOFILE, NR_OPEN};
 pub use self::file::{
     same_watcher, AccessMode, AnonymousInode, DeviceUse, FileOps, OpenFile, OwnedInode, PollEvents,
     PollHead, SpecialFiles, Watcher, Whence,
