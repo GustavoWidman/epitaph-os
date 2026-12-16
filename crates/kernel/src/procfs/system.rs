@@ -30,7 +30,7 @@ use crate::{
     mm::{
         self, promise,
         tally::{self, Use},
-        user::layout,
+        user::{layout, Traits, Vma},
     },
     namespace::{Clock, Net},
     netdev, percpu,
@@ -81,6 +81,7 @@ pub(super) static ROOT: Table = Table {
         ("sysvipc", Entry::Dir(&SYSVIPC)),
         ("uptime", Entry::File(uptime)),
         ("version", Entry::File(version)),
+        ("vmstat", Entry::File(vmstat)),
     ],
 };
 
@@ -839,6 +840,60 @@ fn uptime_seconds() -> (u64, u32) {
     (uptime.as_secs(), uptime.subsec_millis() / 10)
 }
 
+fn vmstat() -> String {
+    let faults = process::faults();
+    let [input, output] = block::paging();
+    let shared = memory::in_use(Kind::Shared);
+    let buffers: usize = block::devices().iter().map(|disk| disk.cache.len()).sum();
+    let mut out = String::new();
+    for (name, value) in [
+        (
+            "nr_free_pages",
+            mm::stats().free_bytes / mm::PAGE_SIZE as u64,
+        ),
+        ("nr_anon_pages", memory::in_use(Kind::Private)),
+        (
+            "nr_file_pages",
+            memory::in_use(Kind::File) + shared + buffers as u64,
+        ),
+        ("nr_shmem", shared),
+        ("nr_dirty", ext4::dirty_pages() as u64),
+        ("nr_slab_reclaimable", 0),
+        ("nr_slab_unreclaimable", tally::pages(Use::Slabs)),
+        (
+            "nr_kernel_stack",
+            tally::pages(Use::Stacks) * (mm::PAGE_SIZE as u64 / 1024),
+        ),
+        ("nr_page_table_pages", tally::pages(Use::Tables)),
+        ("pgpgin", input),
+        ("pgpgout", output),
+        ("pswpin", 0),
+        ("pswpout", 0),
+        ("pgfault", faults.minor + faults.major),
+        ("pgmajfault", faults.major),
+        ("oom_kill", cgroup::with_tree(|tree| tree.oom_kills())),
+    ] {
+        let _ = writeln!(out, "{name} {value}");
+    }
+    out
+}
+
+/// How many pages programs asked for. Whoever may write to a private mapping
+/// can need a copy of each of its pages. Those that are shared count once,
+/// however often they are mapped.
+fn committed(shared: u64) -> u64 {
+    let mut total = shared;
+    process::for_each_mm(|mm| {
+        mm.with(|space| {
+            let is_asked_for =
+                |vma: &&Vma| vma.is_asked_for() || vma.traits.contains(Traits::GROWS_DOWN);
+            let pages = space.vmas().filter(is_asked_for).map(Vma::pages);
+            total += pages.sum::<u64>();
+        })
+    });
+    total
+}
+
 fn meminfo() -> String {
     let stats = mm::stats();
     let kib = |bytes: u64| bytes / 1024;
@@ -854,22 +909,42 @@ fn meminfo() -> String {
         ("Buffers", pages(buffers as u64)),
         ("Cached", pages(memory::in_use(Kind::File) + shared)),
         ("SwapCached", 0),
-        ("Active", 0),
-        ("Inactive", 0),
         ("SwapTotal", 0),
         ("SwapFree", 0),
+        ("Zswap", 0),
+        ("Zswapped", 0),
         ("Dirty", pages(ext4::dirty_pages() as u64)),
         ("AnonPages", pages(memory::in_use(Kind::Private))),
         ("Shmem", pages(shared)),
+        ("KReclaimable", 0),
         ("Slab", pages(slabs)),
         ("SReclaimable", 0),
         ("SUnreclaim", pages(slabs)),
         ("KernelStack", pages(tally::pages(Use::Stacks))),
         ("PageTables", pages(tally::pages(Use::Tables))),
+        ("SecPageTables", 0),
+        ("NFS_Unstable", 0),
+        ("Bounce", 0),
+        ("WritebackTmp", 0),
         ("CommitLimit", kib(stats.total_bytes)),
-        ("Committed_AS", kib(stats.total_bytes - stats.free_bytes)),
+        ("Committed_AS", pages(committed(shared))),
+        (
+            "VmallocTotal",
+            kib(mm::SCATTERED_END - mm::KERNEL_DYNAMIC_START),
+        ),
         ("VmallocUsed", pages(tally::pages(Use::Buffers))),
+        ("VmallocChunk", 0),
+        ("HardwareCorrupted", 0),
+        ("AnonHugePages", 0),
+        ("ShmemHugePages", 0),
+        ("ShmemPmdMapped", 0),
+        ("FileHugePages", 0),
+        ("FilePmdMapped", 0),
         ("HugePages_Total", 0),
+        ("HugePages_Free", 0),
+        ("HugePages_Rsvd", 0),
+        ("HugePages_Surp", 0),
+        ("Hugetlb", 0),
         ("Hugepagesize", 2048),
     ] {
         let unit = if name.starts_with("HugePages_") {

@@ -9,6 +9,15 @@ use core::{
 use super::{BlockDevice, Completion, Op};
 use crate::time;
 
+// Paging counts sectors submitted, including a loop device after detach.
+// Discards, cache flushes and write-zeroes carry no user data.
+static READ: AtomicU64 = AtomicU64::new(0);
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+pub fn paging() -> [u64; 2] {
+    [&READ, &WRITTEN].map(|sectors| sectors.load(Relaxed) / 2)
+}
+
 const NS_PER_MS: u64 = 1_000_000;
 
 #[derive(Default)]
@@ -119,6 +128,15 @@ impl Ticket {
     pub(super) fn submit(&mut self, sectors: u64) {
         self.start = time::now().as_nanos();
         self.sectors = sectors;
+        match self.op {
+            Op::Read => {
+                READ.fetch_add(sectors, Relaxed);
+            }
+            Op::Write => {
+                WRITTEN.fetch_add(sectors, Relaxed);
+            }
+            _ => {}
+        }
         for stats in self.accounts() {
             stats.advance(self.start);
             self.pending(stats).fetch_add(1, Relaxed);

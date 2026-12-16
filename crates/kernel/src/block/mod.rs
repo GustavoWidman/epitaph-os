@@ -21,7 +21,7 @@ pub mod nvme;
 pub mod pages;
 mod partition;
 mod stats;
-pub use stats::IoStats;
+pub use stats::{paging, IoStats};
 pub mod virtio_blk;
 pub mod virtio_scsi;
 pub mod watchdog;
