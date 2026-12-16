@@ -11,3 +11,5 @@ linux aarch64 user::rseq
 linux * user::overlay_confined
 # Unix streams reject MSG_OOB.
 epitaph * user::unix_urgent
+# Epitaph treats O_DIRECT pipes as byte streams.
+epitaph * user::pipe_packets
