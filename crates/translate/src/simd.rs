@@ -1,6 +1,8 @@
-//! Scalar arithmetic uses the host's default round-to-nearest mode.
+//! Host arithmetic supplies rounding and cumulative IEEE status.
 //! Keep the guest's NaN choice explicit. For a comparison, order the
 //! bit patterns as integers after folding the two zeros together.
+
+pub(crate) mod round;
 
 use crate::ir::{
     mask,
@@ -19,11 +21,21 @@ pub(super) enum Float {
     Sqrt,
 }
 
+/// Operations with observable SSE exception state, including comparisons
+/// whose numeric predicate is computed from the input bit patterns.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Sse {
+    Compare(bool),
+    Precision,
+    Integer { width: u8, truncate: bool },
+}
+
 /// Scalar comparisons with a register or an implicit positive zero.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Comparison {
     /// A following branch is the only reader of these flags.
     pub branch_only: bool,
+    pub signaling: bool,
     pub guest: Arch,
     pub bits: u8,
     pub x: u8,
@@ -217,6 +229,27 @@ impl Builder {
             self.float(op, 32, get(x), get(y))
         };
         self.alu(Or, lane(0), self.alu(Shl, lane(32), Imm(32)))
+    }
+
+    pub(super) fn sse_compare(&self, bits: u8, x: Value, y: Value, signaling: bool) -> [Value; 2] {
+        self.step(Op::Sse(Sse::Compare(signaling), bits), x, y);
+        // Integer ordering and MIN/MAX selection must see the same
+        // signed zeros as the hardware comparison with DAZ set.
+        [x, y].map(|v| self.sse_input(bits, v))
+    }
+
+    pub(super) fn sse_input(&self, bits: u8, v: Value) -> Value {
+        let daz = self.bit(Reg(crate::MXCSR), 6);
+        let tiny = self.alu(
+            Less,
+            self.low(v, bits - 1),
+            Imm(if bits == 64 { 1 << 52 } else { 1 << 23 }),
+        );
+        self.select(
+            self.alu(And, tiny, daz),
+            self.alu(And, v, Imm(1 << (bits - 1))),
+            v,
+        )
     }
 
     /// Return ordered less-than, ordered equality and unordered.

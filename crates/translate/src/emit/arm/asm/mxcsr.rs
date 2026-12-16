@@ -1,0 +1,189 @@
+//! MXCSR has independent input and output flush controls. Keep Arm in
+//! gradual underflow mode and apply those two controls at lane boundaries.
+
+use super::{Arm, Machine, Or, Place};
+use crate::MXCSR;
+
+const MRS_FPCR: u32 = 0xd53b4400;
+const MRS_FPSR: u32 = 0xd53b4420;
+const MSR_FPCR: u32 = 0xd51b4400;
+const MSR_FPSR: u32 = 0xd51b4420;
+
+impl Arm {
+    fn install_rounding(&mut self, source: u32) {
+        // Rounding toward negative and positive infinity exchange codes.
+        self.extract(4, source, 13, 1);
+        self.extract(5, source, 14, 1);
+        self.or_shifted(4, 31, 4, 23);
+        self.or_shifted(4, 4, 5, 22);
+        self.word(MSR_FPCR | 4);
+        // Flags already present reside in State. New ones accumulate
+        // until STMXCSR, a fault or a return to the dispatcher.
+        self.word(MSR_FPSR | 31);
+    }
+
+    fn collect_status(&mut self, dst: u32) {
+        self.raw_memory(true, dst, Place::State(MXCSR));
+        self.word(MRS_FPSR | 4);
+        self.extract(5, 4, 0, 1);
+        self.logical(Or, 32, dst, dst, 5);
+        self.extract(5, 4, 1, 4);
+        self.or_shifted(dst, dst, 5, 2);
+    }
+
+    pub(in crate::emit::arm) fn sse_environment(&mut self, enter: bool) {
+        // X1 carries the table on entry and the exit token on return.
+        if enter {
+            self.word(MRS_FPCR | 4);
+            self.word(MRS_FPSR | 5);
+            self.push_pair(4, 5);
+            self.raw_memory(true, 3, Place::State(MXCSR));
+            self.install_rounding(3);
+        } else {
+            self.collect_status(3);
+            self.raw_memory(false, 3, Place::State(MXCSR));
+            self.pop_pair(4, 5);
+            self.word(MSR_FPCR | 4);
+            self.word(MSR_FPSR | 5);
+        }
+    }
+
+    pub(in crate::emit::arm) fn read_mxcsr(&mut self) {
+        self.collect_status(1);
+    }
+
+    pub(in crate::emit::arm) fn write_mxcsr(&mut self) {
+        self.extract(3, 1, 16, 16);
+        let valid = self.branch_zero(3, true);
+        // A reserved bit raises #GP before either register changes.
+        self.constant(3, 1 << 55);
+        const LDR_XZR_X3: u32 = 0xf940007f;
+        self.word(LDR_XZR_X3);
+        self.bind(valid);
+        self.raw_memory(false, 1, Place::State(MXCSR));
+        self.install_rounding(1);
+    }
+}
+
+use crate::simd::{Float, Sse};
+
+impl Arm {
+    fn move_to_float(&mut self, bits: u8, d: u32, n: u32) {
+        const FMOV_S_W: u32 = 0x1e270000;
+        const FMOV_D_X: u32 = 0x9e670000;
+        self.word(if bits == 64 { FMOV_D_X } else { FMOV_S_W } | n << 5 | d);
+    }
+
+    // Work on copies. The destination can alias either source, and a
+    // NaN fallback still needs the original inputs. No step changes NZCV.
+    fn lane(&mut self, bits: u8, src: u32, dst: u32, output: bool, report: bool) {
+        let fraction = if bits == 64 { 52 } else { 23 };
+        self.float_to_integer_reg(bits, 3, src);
+        if src != dst {
+            self.move_to_float(bits, dst, 3);
+        }
+        self.extract(4, 3, fraction, u32::from(bits) - fraction - 1);
+        let normal = self.branch_zero(4, false);
+        self.extract(4, 3, 0, fraction);
+        let zero = self.branch_zero(4, true);
+        self.raw_memory(true, 5, Place::State(MXCSR));
+        self.extract(4, 5, if output { 15 } else { 6 }, 1);
+        let keep = self.branch_zero(4, true);
+        self.alu(super::And, 3, 3, Place::Immediate(1 << (bits - 1)));
+        self.move_to_float(bits, dst, 3);
+        if output {
+            // Flushing an exact subnormal also raises UE and PE.
+            self.alu(Or, 5, 5, Place::Immediate(0x30));
+            self.raw_memory(false, 5, Place::State(MXCSR));
+            self.bind(keep);
+        } else if report {
+            let done = self.jump(false);
+            self.bind(keep);
+            self.alu(Or, 5, 5, Place::Immediate(2));
+            self.raw_memory(false, 5, Place::State(MXCSR));
+            self.bind(done);
+        } else {
+            self.bind(keep);
+        }
+        self.bind(zero);
+        self.bind(normal);
+    }
+
+    pub(in crate::emit::arm) fn sse_scalar(&mut self, op: Float, bits: u8, x: u32, y: u32) {
+        if !matches!(op, Float::Sqrt) {
+            self.lane(bits, x, 0, false, true);
+        }
+        self.lane(bits, y, 1, false, true);
+        self.scalar_fp(op, bits, 0, 1);
+        self.lane(bits, 0, 0, true, false);
+    }
+
+    pub(in crate::emit::arm) fn sse_comparison(
+        &mut self,
+        bits: u8,
+        signaling: bool,
+        x: u32,
+        y: u32,
+    ) {
+        self.lane(bits, x, 0, false, true);
+        self.lane(bits, y, 1, false, true);
+        self.compare_lanes(bits, signaling, 0, 1);
+    }
+
+    pub(in crate::emit::arm) fn compare_lanes(
+        &mut self,
+        bits: u8,
+        signaling: bool,
+        x: u32,
+        y: u32,
+    ) {
+        const FCMP: u32 = 0x1e202000;
+        const SIGNAL: u32 = 1 << 4;
+        self.word(
+            FCMP | (u32::from(bits == 64) << 22)
+                | y << 16
+                | x << 5
+                | if signaling { SIGNAL } else { 0 },
+        );
+    }
+
+    pub(in crate::emit::arm) fn sse_operation(&mut self, op: Sse, bits: u8) {
+        let precision = u32::from(bits == 64) << 22;
+        self.move_to_float(bits, 0, 1);
+        match op {
+            Sse::Compare(signaling) => {
+                self.move_to_float(bits, 1, 2);
+                self.read_nzcv(2);
+                self.sse_comparison(bits, signaling, 0, 1);
+                self.write_nzcv(2);
+            }
+            Sse::Precision => {
+                const FCVT_D_S: u32 = 0x1e22c000;
+                const FCVT_S_D: u32 = 0x1e624000;
+                self.lane(bits, 0, 0, false, true);
+                self.word(if bits == 32 { FCVT_D_S } else { FCVT_S_D });
+                let to = 96 - bits;
+                self.lane(to, 0, 0, true, false);
+                self.float_to_integer_reg(to, 1, 0);
+            }
+            Sse::Integer { width, truncate } => {
+                const FRINTX: u32 = 0x1e274000;
+                const FCVTZS: u32 = 0x1e380000;
+                self.lane(bits, 0, 0, false, false);
+                if !truncate {
+                    self.word(FRINTX | precision);
+                }
+                // Arm saturates on invalid conversion, x86 returns the
+                // signed minimum. Isolate IOC from earlier sticky flags.
+                self.word(MRS_FPSR | 3);
+                self.word(MSR_FPSR | 31);
+                self.word(FCVTZS | precision | (u32::from(width == 64) << 31) | 1);
+                self.word(MRS_FPSR | 4);
+                self.logical(Or, 32, 3, 3, 4);
+                self.word(MSR_FPSR | 3);
+                self.branch_bit_clear(4, 0, 2);
+                self.constant(1, 1 << (width - 1));
+            }
+        }
+    }
+}

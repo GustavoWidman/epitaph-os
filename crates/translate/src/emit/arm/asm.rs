@@ -4,6 +4,7 @@
 mod aes;
 mod integer;
 mod memory;
+mod mxcsr;
 use super::*;
 use crate::ir::Carry;
 use crate::ir::ShiftKind::{self, *};
@@ -304,7 +305,11 @@ impl Arm {
         let to = if bits == 64 { 0x9e670000 } else { 0x1e270000 };
         self.word(to | 0x20);
         self.word(to | 0x41);
-        self.scalar_fp(op, bits, 0, 1);
+        if self.sse {
+            self.sse_scalar(op, bits, 0, 1);
+        } else {
+            self.scalar_fp(op, bits, 0, 1);
+        }
         self.float_to_integer_reg(bits, 1, 0);
     }
     pub(super) fn vector_half(&mut self, load: bool, r: u32, v: u32, lane: u32) {

@@ -2,6 +2,7 @@
 //! RIP-relative addresses unevaluated until the immediate has been read.
 
 mod aes;
+mod convert;
 mod division;
 mod extended;
 mod lanes;

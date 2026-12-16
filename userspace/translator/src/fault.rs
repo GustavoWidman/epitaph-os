@@ -162,7 +162,10 @@ unsafe fn restore(site: translate::Site, unit: &translate::Unit, context: &Ucont
         state.flags[..6].copy_from_slice(&site.flags.recover(host.pstate, &gprs));
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(bytes) = vectors(&host.__reserved.bytes) {
+    if let Some((status, bytes)) = vectors(&host.__reserved.bytes) {
+        if unit.native_flags {
+            state.mxcsr.accumulate(status);
+        }
         for (pair, src) in state.v[..16].iter_mut().zip(bytes.as_chunks::<16>().0) {
             pair[0] = u64::from_le_bytes(src[..8].try_into().unwrap());
             pair[1] = u64::from_le_bytes(src[8..].try_into().unwrap());
@@ -171,7 +174,7 @@ unsafe fn restore(site: translate::Site, unit: &translate::Unit, context: &Ucont
 }
 
 #[cfg(target_arch = "aarch64")]
-fn vectors(mut records: &[u8]) -> Option<&[u8]> {
+fn vectors(mut records: &[u8]) -> Option<(u32, &[u8])> {
     use abi::aarch64::{FpsimdContext, FPSIMD_MAGIC};
     while let Some(header) = records.first_chunk::<8>() {
         let magic = u32::from_le_bytes(header[..4].try_into().ok()?);
@@ -183,7 +186,12 @@ fn vectors(mut records: &[u8]) -> Option<&[u8]> {
         if magic == FPSIMD_MAGIC {
             let start = std::mem::offset_of!(FpsimdContext, vregs)
                 + usize::from(translate::ARM_VECTOR_BASE) * 16;
-            return record.get(start..start + 16 * 16);
+            let offset = std::mem::offset_of!(FpsimdContext, fpsr);
+            let status = record.get(offset..offset + 4)?.try_into().ok()?;
+            return Some((
+                u32::from_le_bytes(status),
+                record.get(start..start + 16 * 16)?,
+            ));
         }
         records = rest;
     }
@@ -223,6 +231,7 @@ fn interrupted_product_restores_pinned_registers_and_flags() {
     host.regs[28] = 16;
     host.pstate = 1 << 31;
     let mut fp = FpsimdContext::zeroed();
+    fp.fpsr = 0x0800_009f;
     fp.head.magic = FPSIMD_MAGIC;
     fp.head.size = std::mem::size_of_val(&fp) as u32;
     for (i, v) in fp.vregs.iter_mut().enumerate() {
@@ -241,6 +250,7 @@ fn interrupted_product_restores_pinned_registers_and_flags() {
         // borrowed state above, in the documented unit entry register.
         unsafe { restore(*site, &u, &context) }
         assert_eq!(state.pc, 3);
+        assert_eq!(state.mxcsr.0, 0x1fbd);
         assert_eq!(state.flags[..6], [1, 0, 1, 1, 1, 1]);
         for i in 0..16 {
             assert_eq!(state.r[i], 0x100 + i as u64);

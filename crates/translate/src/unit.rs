@@ -221,7 +221,7 @@ pub fn unit<'a>(
             }
         }
     }
-    Ok(emit::unit(host, features, base, &nodes, native))
+    Ok(emit::unit(guest, host, features, base, &nodes))
 }
 
 /// Put an independent comparison next to its branch so x86 can

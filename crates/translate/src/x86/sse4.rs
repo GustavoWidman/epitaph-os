@@ -16,6 +16,7 @@ impl Reader<'_> {
         let b = self.b;
         let control = if map == 0x3a { self.byte()? } else { 0 };
         match (map, op) {
+            (0x3a, 0x08..=0x0b | 0x40 | 0x41) => return self.round_or_dot(op, dst, rm, control),
             (0x3a, 0x14..=0x17 | 0x20..=0x22) => return self.element(op, dst, rm, control),
             (0x38, 0x20..=0x25 | 0x30..=0x35) => {
                 let (from, to) =

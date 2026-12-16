@@ -25,9 +25,11 @@ pub(super) struct Arm {
     epilogue: Option<usize>,
     ordered: Vec<Ordered>,
     nan_paths: Vec<NanPath>,
+    float_branch: Option<crate::simd::Comparison>,
     stack: Option<stack::Prepared>,
     native_flags: bool,
     flagm: bool,
+    sse: bool,
     #[cfg(feature = "profile")]
     iterations: super::profile::Iterations,
 }
@@ -45,6 +47,10 @@ struct Ordered {
 }
 
 impl Arm {
+    pub(super) fn with_sse(mut self, enabled: bool) -> Self {
+        self.sse = enabled;
+        self
+    }
     pub(super) fn new(native_flags: bool, flagm: bool) -> Self {
         Self {
             native_flags,
@@ -271,9 +277,7 @@ impl Machine for Arm {
                 return true;
             }
             if let Some(c) = i.comparison {
-                if !i.writes.is_empty() {
-                    self.compare_scalar(c)
-                }
+                self.compare_scalar(c);
                 return true;
             }
             if let Some(shift) = i.shift {
@@ -311,7 +315,13 @@ impl Machine for Arm {
     fn frame(&mut self, size: usize, enter: bool) {
         self.assemble_frame(size, enter)
     }
+    fn environment(&mut self, enter: bool) {
+        if self.sse {
+            self.sse_environment(enter);
+        }
+    }
     fn enter(&mut self) {
+        self.environment(true);
         for r in (19..=29).step_by(2) {
             self.push_pair(r, r + 1);
         }
@@ -328,6 +338,7 @@ impl Machine for Arm {
         for r in (19u32..=29).rev().step_by(2) {
             self.pop_pair(r, r + 1);
         }
+        self.environment(false);
         self.mov(0, 1);
         self.ret(30);
         self.patch(start, self.code.len());
@@ -433,6 +444,7 @@ impl Machine for Arm {
             let at = self.jump(false);
             self.patch(at, epilogue);
         } else {
+            self.environment(false);
             self.ret(30)
         }
     }
@@ -454,6 +466,9 @@ impl Machine for Arm {
         self.integer_arithmetic(op, args, source);
     }
     fn condition(&mut self, code: Option<u8>) -> usize {
+        if let Some(c) = self.float_branch.take() {
+            self.check_float_branch(c);
+        }
         let Some(code) = code.filter(|_| self.native_flags) else {
             return self.jump(true);
         };
@@ -533,6 +548,9 @@ impl Machine for Arm {
     }
     fn apply(&mut self, op: Op, features: crate::Features) {
         match op {
+            Op::Sse(op, bits) => self.sse_operation(op, bits),
+            Op::ReadMxcsr => self.read_mxcsr(),
+            Op::WriteMxcsr => self.write_mxcsr(),
             Op::Population => self.population(),
             Op::Crc { bits, castagnoli } => self.crc(bits, castagnoli, features.crc32),
             Op::SignedFloat(bits) => self.signed_float(bits),

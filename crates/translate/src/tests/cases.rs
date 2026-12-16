@@ -231,7 +231,7 @@ fn arbitrary_input_is_bounded() {
             };
             ir::prune(&mut insns);
             for host in [Arm, X86] {
-                let block = emit::block(host, Features::default(), &insns, exit);
+                let block = emit::block(guest, host, Features::default(), &insns, exit);
                 assert!(!block.code.is_empty());
                 assert_eq!(block.sites.len(), insns.len());
             }

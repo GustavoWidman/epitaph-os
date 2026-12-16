@@ -69,6 +69,7 @@ pub(super) fn check() {
     let mut rng = Random(SEED ^ 0x87);
     let mut cache = Cache::reserved();
     mmx(&mut rng, &mut cache);
+    conversions(&mut rng, &mut cache);
     supplemental(&mut cache);
     for i in 0..384 {
         let mut case = Case::generate(Arch::X86, &mut rng, 0);
@@ -369,6 +370,36 @@ fn supplemental(cache: &mut Cache) {
                     ]);
                     compare(&case, cache);
                 }
+            }
+        }
+    }
+}
+
+fn conversions(rng: &mut Random, cache: &mut Cache) {
+    for op in [0x2a, 0x2c, 0x2d, 0xe7] {
+        for i in 0..48 {
+            let mut c = super::integer::sample(Arch::X86, rng);
+            // FNINIT empties the stack but does not set the register bits.
+            // Seed both registers before observing a preserved MM0.
+            c.bytes
+                .extend([0xdb, 0xe3, 0x0f, 0x6f, 0x0e, 0x0f, 0x6f, 0x46, 8]);
+            if op == 0xe7 {
+                c.bytes.extend([0x0f, 0xe7, 0x4e, 16, 0x0f, 0xae, 0xf8]);
+            } else {
+                if i & 1 != 0 {
+                    c.bytes.push(0x66);
+                }
+                c.bytes
+                    .extend([0x0f, op, if i & 2 == 0 { 0xc1 } else { 6 }]);
+                c.bytes.extend([0x0f, 0x7f, 0x46, 16]); // MM0
+            }
+            c.bytes.extend([0x0f, 0x77]);
+            let (state, data) = translated(&c, cache);
+            if HOST == Arch::X86 {
+                let (expected, memory) = c.execute(true);
+                assert_eq!(state.v, expected.v);
+                assert_eq!(state.mxcsr, expected.mxcsr);
+                assert_eq!(data, memory, "{:02x?}", c.bytes);
             }
         }
     }

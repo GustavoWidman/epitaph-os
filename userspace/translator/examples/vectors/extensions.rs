@@ -4,6 +4,7 @@
 use super::{integer::sample, Arch, Random, SEED};
 
 pub(super) fn check() {
+    super::mxcsr::check();
     loop_calls(&mut Random(SEED ^ 0x9400));
     super::program::shift_faults();
     streaming_stores(&mut Random(SEED ^ 0x2be7));
@@ -142,6 +143,9 @@ fn float_branches(rng: &mut Random) {
                     };
                     let mut state = c.before.clone();
                     state.pc = c.bytes.len() as u64;
+                    if op == 0x2f && (x.is_nan() || y.is_nan()) {
+                        state.mxcsr.0 |= 1;
+                    }
                     if !taken {
                         state.r[0] = 1;
                     }

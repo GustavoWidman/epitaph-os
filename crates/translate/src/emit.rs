@@ -133,6 +133,7 @@ trait Machine {
     fn saves_rbx(&self) -> bool {
         false
     }
+    fn environment(&mut self, enter: bool);
     fn enter(&mut self);
     fn loop_body(&mut self, _node: &Node, _features: Features, _sites: &mut Vec<Site>) -> bool {
         false
@@ -153,15 +154,29 @@ trait Machine {
     fn code(&mut self) -> &mut Vec<u8>;
 }
 
-pub(super) fn block(host: Arch, features: Features, insns: &[Instruction], exit: Exit) -> Block {
+pub(super) fn block(
+    guest: Arch,
+    host: Arch,
+    features: Features,
+    insns: &[Instruction],
+    exit: Exit,
+) -> Block {
+    let sse = guest == Arch::X86
+        && insns.iter().flat_map(|i| &i.steps).any(|s| {
+            matches!(
+                s.op,
+                Op::Sse(..) | Op::Float(..) | Op::SignedFloat(_) | Op::ReadMxcsr | Op::WriteMxcsr
+            )
+        });
     match host {
-        Arch::Arm => emit(arm::Arm::default(), features, insns, exit),
-        Arch::X86 => emit(x86::X86::default(), features, insns, exit),
+        Arch::Arm => emit(arm::Arm::default().with_sse(sse), features, insns, exit),
+        Arch::X86 => emit(x86::X86::default().with_sse(sse), features, insns, exit),
     }
 }
 
 fn emit<M: Machine>(mut m: M, features: Features, insns: &[Instruction], exit: Exit) -> Block {
     let mut sites = Vec::with_capacity(insns.len());
+    m.environment(true);
     body(&mut m, features, insns, &mut sites, false);
     m.leave(0);
     Block {
@@ -299,21 +314,29 @@ fn body<M: Machine>(
 }
 
 pub(super) fn unit(
+    guest: Arch,
     host: Arch,
     features: Features,
     base: usize,
     nodes: &[Node],
-    native: bool,
 ) -> Unit {
+    let sse = guest == Arch::X86;
+    let native = sse && host == Arch::Arm;
     match host {
         Arch::Arm => graph(
-            arm::Arm::new(native, features.flagm),
+            arm::Arm::new(native, features.flagm).with_sse(sse),
             features,
             base,
             nodes,
             native,
         ),
-        Arch::X86 => graph(x86::X86::new(nodes), features, base, nodes, native),
+        Arch::X86 => graph(
+            x86::X86::new(nodes).with_sse(sse),
+            features,
+            base,
+            nodes,
+            native,
+        ),
     }
 }
 

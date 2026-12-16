@@ -5,6 +5,7 @@ mod address;
 mod asm;
 mod atomic;
 mod forms;
+mod mxcsr;
 use asm::{LOAD, STORE};
 mod division;
 mod shifted;
@@ -16,9 +17,13 @@ use crate::{registers, Arch};
 use alloc::vec::Vec;
 
 #[derive(Default)]
-pub(super) struct X86(Vec<u8>, Option<usize>, [Option<u8>; 2]);
+pub(super) struct X86(Vec<u8>, Option<usize>, [Option<u8>; 2], bool);
 
 impl X86 {
+    pub(super) fn with_sse(mut self, enabled: bool) -> Self {
+        self.3 = enabled;
+        self
+    }
     pub(super) fn new(nodes: &[super::Node]) -> Self {
         let mut counts = [0usize; 32];
         let loops = |n: &super::Node| n.targets.contains(&n.pc);
@@ -276,7 +281,13 @@ impl Machine for X86 {
     fn frame(&mut self, size: usize, enter: bool) {
         self.assemble_frame(size, enter)
     }
+    fn environment(&mut self, enter: bool) {
+        if self.3 {
+            self.sse_environment(enter);
+        }
+    }
     fn enter(&mut self) {
+        self.environment(true);
         const SAVED: [u8; 6] = [3, 5, 12, 13, 14, 15];
         for r in SAVED {
             self.push(r)
@@ -296,6 +307,7 @@ impl Machine for X86 {
         for r in SAVED.into_iter().rev() {
             self.pop(r)
         }
+        self.environment(false);
         self.return_pop(0);
         self.patch(start, self.0.len());
     }
@@ -344,6 +356,7 @@ impl Machine for X86 {
             let at = self.jump(false);
             self.patch(at, epilogue);
         } else {
+            self.environment(false);
             self.return_pop(0)
         }
     }
@@ -482,6 +495,9 @@ impl Machine for X86 {
     }
     fn apply(&mut self, op: Op, features: crate::Features) {
         match op {
+            Op::Sse(op, bits) => self.sse_operation(op, bits),
+            Op::ReadMxcsr => self.read_mxcsr(),
+            Op::WriteMxcsr => self.write_mxcsr(),
             Op::Population => self.population(features.popcnt),
             Op::Crc { bits, castagnoli } => self.crc(bits, castagnoli, features.crc32),
             Op::SignedFloat(bits) => self.signed_to_float(bits),

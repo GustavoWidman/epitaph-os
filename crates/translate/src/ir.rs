@@ -106,6 +106,9 @@ pub(super) enum Op {
         slot: u8,
     },
     Fence,
+    Sse(crate::simd::Sse, u8),
+    ReadMxcsr,
+    WriteMxcsr,
     Float(crate::simd::Float, u8),
     SignedFloat(u8),
     Compute(Alu),
@@ -454,7 +457,7 @@ pub(super) fn prune(block: &mut [Instruction]) {
     liveness(block, ALL, true);
 }
 
-pub(super) const ALL: u128 = (1 << SLOTS) - 1;
+pub(super) const ALL: u128 = u128::MAX >> (128 - SLOTS);
 
 /// Intermediate iterations only compute the input set. Discarding a
 /// write before a back edge reaches a fixed point would lose loop inputs.
@@ -499,13 +502,16 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
             let effect = !matches!(
                 step.op,
                 Op::Compute(_)
+                    | Op::Sse(..)
                     | Op::Float(..)
                     | Op::SignedFloat(_)
                     | Op::Crc { .. }
                     | Op::Population
             );
             fault |= effect;
-            step.live |= effect;
+            // An unused arithmetic result can still raise an exception.
+            step.live |=
+                effect || matches!(step.op, Op::Sse(..) | Op::Float(..) | Op::SignedFloat(_));
             if step.live {
                 for arg in step.args {
                     match arg {

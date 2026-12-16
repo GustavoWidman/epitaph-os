@@ -246,21 +246,27 @@ impl Reader<'_> {
                 b.write(dst + 1, Imm(0))
             }
             0x10 => write(dst, source),
-            0x2c => {
+            0x2c | 0x2d => {
                 let width = if self.rex & 8 != 0 { 64 } else { 32 };
-                b.write(r, b.truncate_float(bits, source, width, false))
+                let op = crate::simd::Sse::Integer {
+                    width,
+                    truncate: op == 0x2c,
+                };
+                b.write(r, b.step(crate::ir::Op::Sse(op, bits), source, Imm(0)))
             }
             0x2e | 0x2f => {
                 if let Operand::Register(reg) = rm {
                     b.comparison.set(Some(crate::simd::Comparison {
                         branch_only: false,
+                        signaling: op == 0x2f,
                         guest: b.guest,
                         bits,
                         x: dst,
                         y: Some(VECTOR + reg * 2),
                     }));
                 }
-                b.compare_float(bits, value, source)
+                let [x, y] = b.sse_compare(bits, value, source, op == 0x2f);
+                b.compare_float(bits, x, y)
             }
             _ => {
                 let op = match op {
@@ -322,6 +328,8 @@ impl Reader<'_> {
                 let offset = Imm(shift.into());
                 let lane = |v| b.low(b.alu(Shr, v, offset), bits);
                 let (x, y) = (lane(Reg(dst)), lane(src));
+                let signaling = op != 0xc2 || matches!(predicate & 3, 1 | 2);
+                let [x, y] = b.sse_compare(bits, x, y, signaling);
                 let value = if op == 0xc2 {
                     let [less, equal, unordered] = b.float_order(bits, x, y);
                     let matched = match predicate & 3 {

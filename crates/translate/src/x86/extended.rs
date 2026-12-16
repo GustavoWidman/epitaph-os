@@ -114,11 +114,18 @@ impl Reader<'_> {
                 b.write(r, b.step(op, Reg(r), self.get(rm, width)));
             }
             0xa4 | 0xa5 | 0xac | 0xad => self.double_shift(op, bits)?,
-            0xae if !self.word
-                && self.repeat == 0
-                && matches!(self.byte()?, 0xe8 | 0xf0 | 0xf8) =>
-            {
-                b.fence()
+            0xae if !self.word && self.repeat == 0 => {
+                let (group, rm) = self.modrm(64)?;
+                match (group & 7, rm) {
+                    (5..=7, Operand::Register(0 | 8)) => b.fence(),
+                    (2, Operand::Memory(..)) => {
+                        b.step(crate::ir::Op::WriteMxcsr, self.get(rm, 32), Imm(0));
+                    }
+                    (3, Operand::Memory(..)) => {
+                        self.put(rm, 32, b.step(crate::ir::Op::ReadMxcsr, Imm(0), Imm(0)));
+                    }
+                    _ => return None,
+                }
             }
             0xb0 | 0xb1 | 0xc0 | 0xc1 | 0xc7 => self.exchange(op)?,
             0x05 => {
@@ -143,7 +150,9 @@ impl Reader<'_> {
             0x12 | 0x16 | 0x7c | 0x7d | 0xd0 | 0xf0 => self.sse3(op)?,
             0x10 | 0x11 if self.repeat != 0 => self.scalar(op)?,
             0x51 | 0x58 | 0x59 | 0x5c | 0x5e if self.repeat == 0 => self.vector(op)?,
-            0x2a | 0x2c | 0x2e | 0x2f | 0x51 | 0x58 | 0x59 | 0x5c | 0x5e => self.scalar(op)?,
+            0x5a | 0x5b | 0xe6 => self.convert(op)?,
+            0x2a | 0x2c | 0x2d if self.repeat == 0 => self.convert(op)?,
+            0x2a | 0x2c..=0x2f | 0x51 | 0x58 | 0x59 | 0x5c | 0x5e => self.scalar(op)?,
             0x5d | 0x5f | 0xc2 => self.float_selection(op)?,
             0x50 if self.repeat == 0 => self.sign_mask(if self.word { 64 } else { 32 })?,
             0xd7 if self.word && self.repeat == 0 => self.sign_mask(8)?,

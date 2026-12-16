@@ -26,6 +26,8 @@ mod integer;
 )]
 #[path = "../src/memory.rs"]
 mod memory;
+#[path = "vectors/mxcsr.rs"]
+mod mxcsr;
 #[path = "vectors/ordering.rs"]
 mod ordering;
 #[path = "vectors/packed_strings.rs"]
@@ -249,6 +251,10 @@ impl Case {
         let mut code = Vec::new();
         match self.arch {
             Arch::X86 => {
+                let mxcsr = std::mem::offset_of!(State, mxcsr) as u32;
+                code.extend([0x50, 0x0f, 0xae, 0x1c, 0x24]); // Save the caller's MXCSR.
+                code.extend([0x0f, 0xae, 0x97]);
+                code.extend(mxcsr.to_le_bytes());
                 code.push(0x53); // Preserve the host RBX.
                 for n in [0, 1, 2, 3, 6] {
                     code.extend([0x48, 0x8b, 0x47 | (n << 3), n * 8])
@@ -268,7 +274,9 @@ impl Case {
                 for n in [0, 1, 2, 3] {
                     code.extend([0x48, 0x89, 0x47 | (n << 3), n * 8])
                 }
-                code.extend([0x5b, 0xc3])
+                code.extend([0x0f, 0xae, 0x9f]);
+                code.extend(mxcsr.to_le_bytes());
+                code.extend([0x5b, 0x0f, 0xae, 0x14, 0x24, 0x58, 0xc3])
             }
             Arch::Arm => {
                 for n in [1, 2, 3, 4, 6] {

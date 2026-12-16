@@ -22,6 +22,7 @@ impl Cpu {
     fn step(&mut self, i: &Instruction, pruned: bool) -> Option<()> {
         let mut temps = vec![0; i.steps.len()];
         let mut vector = None;
+        let mut mxcsr = None;
         let get = |v, temps: &[u64]| match v {
             Reg(r) => self.slots[r as usize],
             Imm(c) => c,
@@ -43,6 +44,16 @@ impl Cpu {
                 }
                 Op::SkipZero(_) => 0,
                 Op::Fence => 0,
+                Op::Sse(crate::simd::Sse::Compare(_), _) => 0,
+                Op::Sse(_, _) => unreachable!("conversion tests execute emitted code"),
+                Op::ReadMxcsr => self.slots[MXCSR as usize],
+                Op::WriteMxcsr => {
+                    if x > 0xffff {
+                        return None;
+                    }
+                    mxcsr = Some(x);
+                    0
+                }
                 Op::Transfer { load, slot } => {
                     let bytes = self.memory.get_mut(x as usize..)?.get_mut(..16)?;
                     let low = usize::from(slot);
@@ -185,6 +196,9 @@ impl Cpu {
         let writes: Vec<_> = i.writes.iter().map(|&(r, v)| (r, get(v, &temps))).collect();
         if let Some((slot, pair)) = vector {
             self.slots[slot..slot + 2].copy_from_slice(&pair);
+        }
+        if let Some(x) = mxcsr {
+            self.slots[MXCSR as usize] = x;
         }
         for (r, x) in writes {
             self.slots[r as usize] = x

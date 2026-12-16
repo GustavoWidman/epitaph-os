@@ -223,6 +223,25 @@ impl Block {
     }
 }
 
+/// SSE control and accumulated exceptions, zero extended to a state slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Mxcsr(pub u64);
+
+impl Default for Mxcsr {
+    fn default() -> Self {
+        Self(0x1f80)
+    }
+}
+
+impl Mxcsr {
+    /// Merge the five IEEE exceptions. Input denormals are handled
+    /// separately because FPSR.IDC applies only in flush mode.
+    pub fn accumulate(&mut self, fpsr: u32) {
+        self.0 |= u64::from((fpsr & 1) | ((fpsr & 0x1e) << 1));
+    }
+}
+
 /// State shared with generated code. Registers follow instruction encoding
 /// order. SP on Arm is register 31, RSP on x86 is register 4.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -252,6 +271,8 @@ pub struct State {
     pub x87: FloatingStack,
     /// Arm floating-point control register.
     pub fpcr: u64,
+    /// x86 SSE control and status.
+    pub mxcsr: Mxcsr,
 }
 
 const PC: u8 = 32;
@@ -271,8 +292,9 @@ const FPSR: u8 = DIVISOR + 1;
 const EXPECTED_HIGH: u8 = FPSR + 1;
 const X87: u8 = EXPECTED_HIGH + 1;
 const FPCR: u8 = X87 + 16;
+const MXCSR: u8 = FPCR + 1;
 const SLOTS: usize = size_of::<State>() / size_of::<u64>();
-const _: () = assert!(SLOTS == FPCR as usize + 1 && SLOTS < 128);
+const _: () = assert!(SLOTS == MXCSR as usize + 1 && SLOTS <= 128);
 
 /// Exclusive upper limit for guest allocations. Generated accesses use
 /// the guest pointer directly and rely on the process page tables.
@@ -305,6 +327,7 @@ pub fn translate(
     let (mut instructions, exit) = decode(guest, pc, bytes)?;
     ir::prune(&mut instructions);
     Ok(emit::block(
+        guest,
         host,
         Features {
             tso: features.tso || features.private_memory || guest == Arch::Arm,

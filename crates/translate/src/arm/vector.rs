@@ -184,7 +184,12 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             }));
             scalar(b.float(op, bits, a, c))
         }
-        _ if w & 0xffbe7c00 == 0x1e244000 => scalar(round_integral(b, a, bits, i.field(15, 2))),
+        _ if w & 0xffbe7c00 == 0x1e244000 => {
+            let mode = [0, 2, 1, 3][i.field(15, 2) as usize];
+            let (result, invalid, _) = crate::simd::round::integral(b, a, bits, Imm(mode));
+            b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), invalid));
+            scalar(result)
+        }
         _ if w & 0xffbffc00 == 0x1e20c000 => scalar(b.low(a, bits - 1)),
         _ if w & 0xffbffc00 == 0x1e214000 => scalar(b.alu(Xor, a, Imm(1 << (bits - 1)))),
         _ if w & 0xffbffc00 == 0x1e21c000 => {
@@ -220,6 +225,7 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             }
             b.comparison.set(Some(crate::simd::Comparison {
                 branch_only: false,
+                signaling: false,
                 guest: b.guest,
                 bits,
                 x,
