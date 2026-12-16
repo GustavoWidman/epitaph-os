@@ -117,7 +117,6 @@ pub(super) fn pop(frame: &mut TrapFrame) -> Result<SignalReturn, Errno> {
     if registers[PSTATE] & PSTATE_MODE != 0 {
         return Err(Errno::EINVAL);
     }
-    let fpsimd = fpsimd_record(base + RECORDS)?;
     let altstack: SigaltStack = read(base + UC_STACK)?;
     let mask: u64 = read(base + UC_SIGMASK)?;
 
@@ -126,6 +125,7 @@ pub(super) fn pop(frame: &mut TrapFrame) -> Result<SignalReturn, Errno> {
     frame.pc = registers[PC];
     frame.pstate = registers[PSTATE] & PSTATE_USER;
     frame.number = u64::MAX;
+    let fpsimd = fpsimd_record(base + RECORDS)?;
     let mut context = Aarch64::new_user_context();
     context.v = fpsimd.vregs;
     context.fpsr = u64::from(fpsimd.fpsr);

@@ -71,7 +71,8 @@ pub trait User {
     ) -> Result<(), Errno>;
 
     /// `rt_sigreturn`: restores `frame` and the FPU and SIMD registers from
-    /// the signal frame at the user stack pointer.
+    /// the signal frame at the user stack pointer. Of a frame that is no good,
+    /// `frame` may have the registers before that shows.
     fn pop_signal_frame(frame: &mut Self::TrapFrame) -> Result<SignalReturn, Errno>;
 
     /// Restores `frame` and drops to user mode, with this stack empty above
