@@ -539,3 +539,27 @@ fn rules_of_iptables_work() {
         assert_eq!(fate(port), Outcome::Reject(Reject::Reset), "port {port}");
     }
 }
+
+#[test]
+fn statistic_wraps_the_packet_count() {
+    let mut world = World::new();
+    let mut info = [0; 24];
+    info[..2].copy_from_slice(&1_u16.to_ne_bytes());
+    info[4..8].copy_from_slice(&1_u32.to_ne_bytes());
+    info[12..16].copy_from_slice(&u32::MAX.to_ne_bytes());
+    world.load(
+        &Batch::new(family::IPV4)
+            .table()
+            .base("f", "filter", (hook::FORWARD, FILTER), ACCEPT)
+            .rule(
+                "f",
+                &[
+                    extension("match", "statistic", 0, &info),
+                    verdict(DROP, None),
+                ],
+            )
+            .end(),
+    );
+    assert_eq!(fate(&world, 1), Outcome::Drop);
+    assert_eq!(fate(&world, 1), Outcome::Accept);
+}
