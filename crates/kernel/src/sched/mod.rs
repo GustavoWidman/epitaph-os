@@ -137,6 +137,16 @@ impl CpuSched {
         }
     }
 
+    /// Lets others see how many ordinary tasks wait on `cpu`, whose state
+    /// this is.
+    #[inline]
+    fn show(&self, cpu: &PerCpu) {
+        let waiting = self.queue.len() as u32;
+        if cpu.waiting.load(Ordering::Relaxed) != waiting {
+            cpu.waiting.store(waiting, Ordering::Relaxed);
+        }
+    }
+
     fn is_idle(&self, task: *const Task) -> bool {
         self.idle
             .as_ref()
@@ -416,6 +426,7 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     task.set_state(State::Runnable);
     let was_empty = !sched.waits();
     let (rank, running) = (task.rank(), cpu.rank());
+    let allowed = task.affinity();
     let tell = if running == Rank::NOTHING {
         // The next task that wakes up goes to another one.
         idle::claim(cpu);
@@ -429,12 +440,20 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
         sched.add(task);
         rank != running && sched.meet(cpu, rank, running) || was_empty
     };
+    sched.show(cpu);
     if ptr::eq(cpu, percpu::this()) {
         sched.arm();
         cpu.idle.tell();
-    } else if tell {
         drop(sched);
-        smp::kick(cpu);
+    } else {
+        drop(sched);
+        if tell {
+            smp::kick(cpu);
+        }
+    }
+    if running != Rank::NOTHING {
+        // One may have run out of work since `cpu` was chosen.
+        kick_idle_cpu(allowed);
     }
 }
 
@@ -744,6 +763,7 @@ fn switch(yields: bool) {
     CurrentArch::set_kernel_stack(&cpu.arch, next.kernel_stack_top());
     profile::follow(next_idle);
     sched.arm();
+    sched.show(cpu);
     let waiting = sched.waits();
 
     let goes_on = Arc::ptr_eq(&prev, &next);
@@ -792,6 +812,7 @@ fn kick_idle_cpu(cpus: CpuSet) {
     let idle = IDLE.load(Ordering::Acquire) & cpus.0 & !(1 << me);
     if idle != 0 {
         if let Some(cpu) = percpu::get(idle.trailing_zeros() as usize) {
+            idle::claim(cpu);
             smp::kick(cpu);
         }
     }
@@ -841,23 +862,25 @@ fn finish_switch() {
 }
 
 /// Takes a runnable task that may run on `cpu` from the back of another
-/// CPU's queue.
+/// CPU's queue. A task stays that waits for an idle CPU on the watch, which
+/// is about to run it. One that halted takes longer to wake up than this CPU
+/// does to run the task.
 fn steal(cpu: &PerCpu) -> Option<Arc<Task>> {
     let online = percpu::online();
-    for step in 1..MAX_CPUS {
-        let id = (cpu.id + step) % MAX_CPUS;
-        if !online.contains(id) {
+    let others = (1..MAX_CPUS).map(|step| (cpu.id + step) % MAX_CPUS);
+    for other in others.filter(|&id| online.contains(id)) {
+        let Some(other) = percpu::get(other) else {
+            continue;
+        };
+        let own = u32::from(other.idle.watches());
+        if other.waiting.load(Ordering::Relaxed) <= own {
             continue;
         }
-        let Some(other) = percpu::get(id) else {
-            continue;
-        };
-        let Some(mut sched) = other.sched.try_lock() else {
-            continue;
-        };
+        let mut sched = other.sched.lock();
         let fits = |task: &Task| task.affinity().contains(cpu.id);
         if let Some(task) = sched.queue.steal(fits) {
             task.set_cpu(cpu.id);
+            sched.show(other);
             return Some(task);
         }
     }
@@ -895,11 +918,13 @@ fn balance(cpu: &PerCpu) {
             let room = load(other, &sched).saturating_sub(own);
             let fits = |task: &Task| task.affinity().contains(cpu.id);
             let taken = sched.queue.take_lighter(room, fits);
+            sched.show(other);
             taken.inspect(|task| task.set_cpu(cpu.id))
         };
         if let Some(task) = taken {
             let mut sched = cpu.sched.lock();
             sched.add(task);
+            sched.show(cpu);
             sched.arm();
             return;
         }

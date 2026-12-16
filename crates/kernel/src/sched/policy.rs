@@ -365,6 +365,7 @@ pub fn set_scheduling(
                 smp::kick(cpu);
             }
         } else if let Some(task) = queued {
+            sched.show(cpu);
             drop(sched);
             let target = choose_cpu(&task, cpu.id);
             enqueue(
