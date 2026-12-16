@@ -137,6 +137,13 @@ trait Machine {
     fn environment(&mut self, enter: bool);
     fn enter(&mut self);
     fn countdown(&mut self, address: u64, pc: u64);
+    fn guarded_prefix(
+        &mut self,
+        _insns: &[Instruction],
+        _sites: &mut Vec<Site>,
+    ) -> Option<(usize, usize)> {
+        None
+    }
     fn loop_body(&mut self, _node: &Node, _features: Features, _sites: &mut Vec<Site>) -> bool {
         false
     }
@@ -387,10 +394,20 @@ fn graph<M: Machine>(
             }
             continue;
         }
+        let mut instructions = &node.instructions[..];
+        if let Some((count, fallback)) = m.guarded_prefix(instructions, &mut sites) {
+            let done = m.jump(false);
+            let start = m.code().len();
+            m.patch(fallback, start);
+            body(&mut m, features, &instructions[..count], &mut sites, false);
+            let end = m.code().len();
+            m.patch(done, end);
+            instructions = &instructions[count..];
+        }
         body(
             &mut m,
             features,
-            &node.instructions,
+            instructions,
             &mut sites,
             node.targets.len() == 2 || matches!(node.exit, Exit::Divide(_)),
         );

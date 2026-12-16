@@ -3,6 +3,7 @@
 
 mod aes;
 mod integer;
+mod interval;
 mod memory;
 mod mxcsr;
 mod sha;

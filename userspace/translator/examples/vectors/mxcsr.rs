@@ -4,6 +4,8 @@ use super::{integer::sample, Arch, Random, HOST, SEED};
 
 pub(super) fn check() {
     let mut rng = Random(SEED ^ 0x1f80);
+    arithmetic_runs(&mut rng);
+    nan_order(&mut rng);
     for (op, x, y, flags) in [
         (0x58, 1f32.to_bits(), 0x3380_0000, 0x20), // halfway
         (0x5e, 1f32.to_bits(), 0, 4),
@@ -180,6 +182,92 @@ fn estimates(rng: &mut Random) {
                 } else {
                     assert_eq!(value.to_bits(), expected.to_bits());
                 }
+            }
+        }
+    }
+}
+
+fn arithmetic_runs(rng: &mut Random) {
+    for n in 0..256 {
+        let mut c = sample(Arch::X86, rng);
+        c.before.mxcsr.0 |= (rng.next() & 0xe040) | (rng.next() & 63);
+        for (lane, pair) in c.before.v[..4].iter_mut().enumerate() {
+            let exp = match n % 8 {
+                0 => 895,
+                1 => 896,
+                2 => 1151,
+                3 => 1152,
+                4 => 0,
+                5 => {
+                    if lane == 0 {
+                        2047
+                    } else {
+                        1023
+                    }
+                }
+                _ => 896 + (rng.next() & 255),
+            };
+            pair[0] = (pair[0] & !(2047 << 52)) | exp << 52;
+        }
+        // The second subtract can cancel exactly, independently of
+        // rounding. Exercise copies, aliases and the upper halves.
+        c.bytes.extend([0x66, 0x0f, 0x28, 0xd0]);
+        for (op, rm) in [
+            (0x59, 0xc1),
+            (0x5c, 0xd3),
+            (0x5c, 0xc9),
+            (0x58, 0xc2),
+            (0x59, 0xc0),
+        ] {
+            c.bytes.extend([0xf2, 0x0f, op, rm]);
+        }
+        let actual = c.execute(false);
+        if HOST == Arch::X86 {
+            assert_eq!(actual, c.execute(true));
+        }
+    }
+}
+
+// TCG can apply the x87 larger-significand rule even to SSE. Check
+// the documented SSE payload independently of the host's selection.
+fn nan_order(rng: &mut Random) {
+    for wide in [false, true] {
+        let quiet = if wide { 1 << 51 } else { 1 << 22 };
+        let inf = if wide {
+            f64::INFINITY.to_bits()
+        } else {
+            u64::from(f32::INFINITY.to_bits())
+        };
+        let sign = if wide { 1 << 63 } else { 1 << 31 };
+        for op in [0x58, 0x59, 0x5c, 0x5e] {
+            for mode in 0..16 {
+                let mut c = sample(Arch::X86, rng);
+                let mut payload = |i| {
+                    inf | (rng.next() & (quiet - 1))
+                        | 1
+                        | if mode & (1 << i) != 0 { quiet } else { 0 }
+                        | if mode & (4 << i) != 0 { sign } else { 0 }
+                };
+                let (a, b) = (payload(0), payload(1));
+                c.before.v[0][0] = a;
+                c.before.v[1][0] = b;
+                c.bytes
+                    .extend([if wide { 0xf2 } else { 0xf3 }, 0x0f, op, 0xc1]);
+                let mut expected = c.before.clone();
+                expected.pc = 4;
+                expected.v[0][0] |= quiet;
+                expected.mxcsr.0 |= u64::from(mode & 3 != 3);
+                let actual = c.execute(false);
+                if HOST == Arch::X86 {
+                    let (native, data) = c.execute(true);
+                    assert_eq!(actual, (native.clone(), data));
+                    assert_eq!(native.mxcsr, actual.0.mxcsr);
+                    assert_eq!(data, actual.1);
+                    let tcg = if a & !sign >= b & !sign { a } else { b } | quiet;
+                    assert!([a | quiet, tcg].contains(&native.v[0][0]));
+                    expected.v[0][0] = native.v[0][0];
+                }
+                assert_eq!(actual, (expected, c.memory));
             }
         }
     }

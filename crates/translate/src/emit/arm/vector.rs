@@ -36,20 +36,37 @@ impl Arm {
             return None;
         }
         let reg = |slot| u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
-        self.sse_scalar(s.op, s.bits, reg(s.x), reg(s.y));
-        // A fault or a consumer of the incoming flags requires FCMEQ.
-        // Otherwise FCMP sets V for an unordered result directly.
-        let nan = if s.flags_live {
+        use super::Machine;
+        // Read pinned lanes directly on the common path. Only a zero
+        // exponent can trigger DAZ, FTZ or the denormal-operand flag.
+        // Check inputs before arithmetic so a flushed operand cannot
+        // raise a spurious sticky exception.
+        let (x, y) = (reg(s.x), reg(s.y));
+        let left =
+            (x != y && !matches!(s.op, crate::simd::Float::Sqrt)).then(|| self.tiny(s.bits, x));
+        let right = self.tiny(s.bits, y);
+        self.scalar_fp(s.op, s.bits, x, y);
+        let output = self.tiny(s.bits, 0);
+        // An unordered result needs the original inputs to choose
+        // the guest NaN payload. FCMEQ preserves incoming NZCV.
+        let ordered = if s.flags_live {
             self.ordered_mask(s.bits);
             self.float_to_integer_reg(32, 1, 1);
-            self.branch_zero(1, true)
+            self.branch_zero(1, false)
         } else {
-            const VS: u8 = 6;
+            const VC: u8 = 7;
             self.compare_fp(s.bits, 0, 0);
             let at = self.code.len();
-            self.conditional_branch(VS);
+            self.conditional_branch(VC);
             at
         };
+        if let Some(left) = left {
+            self.bind(left);
+        }
+        self.bind(right);
+        self.bind(output);
+        let nan = self.jump(false);
+        self.bind(ordered);
         self.insert_low_lane(reg(s.dst), 0, s.bits);
         Some(nan)
     }
@@ -81,6 +98,13 @@ impl Arm {
 }
 
 impl Arm {
+    fn tiny(&mut self, bits: u8, src: u32) -> usize {
+        let (start, width) = if bits == 64 { (52, 11) } else { (23, 8) };
+        self.float_to_integer_reg(bits, 1, src);
+        self.extract(1, 1, start, width);
+        self.branch_zero(1, true)
+    }
+
     /// The fused branch reads FCMP directly. Only a zero exponent can
     /// require a correction for DAZ or a denormal-operand exception.
     /// The exponent tests preserve the host comparison flags.
@@ -88,16 +112,11 @@ impl Arm {
         use super::Machine;
         let reg = |slot| u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
         let (x, y) = (reg(c.x), reg(c.y.unwrap()));
-        let (start, width) = if c.bits == 64 { (52, 11) } else { (23, 8) };
-        let exponent = |m: &mut Arm, src| {
-            m.float_to_integer_reg(c.bits, 1, src);
-            m.extract(1, 1, start, width);
-        };
-        exponent(self, x);
-        let tiny = self.branch_zero(1, true);
-        exponent(self, y);
-        let normal = self.branch_zero(1, false);
-        self.bind(tiny);
+        let left = self.tiny(c.bits, x);
+        let right = self.tiny(c.bits, y);
+        let normal = self.jump(false);
+        self.bind(left);
+        self.bind(right);
         let slow = self.jump(false);
         self.bind(normal);
         let resume = self.code.len();

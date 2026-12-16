@@ -203,6 +203,13 @@ impl Arm {
 }
 
 impl Machine for Arm {
+    fn guarded_prefix(
+        &mut self,
+        insns: &[crate::ir::Instruction],
+        sites: &mut Vec<crate::Site>,
+    ) -> Option<(usize, usize)> {
+        self.bounded_arithmetic(insns, sites)
+    }
     fn numeric(&mut self, scalar: crate::simd::Scalar) -> Option<usize> {
         self.scalar_number(scalar)
     }

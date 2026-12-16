@@ -1,0 +1,124 @@
+//! One input check can cover a run of scalar double arithmetic. Limit
+//! each live-in exponent to a central range and propagate two powers
+//! of two. The magnitude bound excludes overflow. The quantum (the
+//! spacing of the finest possible exact result) excludes subnormals
+//! even on cancellation. Rounding can only coarsen that spacing.
+
+use super::{And, Arm, Or, Place, ARM_VECTOR_BASE, VECTOR};
+use crate::{
+    ir::Instruction,
+    simd::{Float, Packed},
+    FlagSource, Site,
+};
+use alloc::vec::Vec;
+
+#[derive(Clone, Copy)]
+struct Bound {
+    magnitude: i32,
+    quantum: i32,
+}
+
+// Biased exponents 896..1151 give -127..128. The lowest significand
+// bit is 52 places below the exponent. Both signs are admissible.
+const INPUT: Bound = Bound {
+    magnitude: 129,
+    quantum: -179,
+};
+
+impl Bound {
+    fn combine(self, other: Self, op: Float) -> Option<Self> {
+        let result = match op {
+            Float::Add | Float::Sub => Self {
+                magnitude: self.magnitude.max(other.magnitude) + 1,
+                quantum: self.quantum.min(other.quantum),
+            },
+            Float::Mul => Self {
+                magnitude: self.magnitude + other.magnitude,
+                quantum: self.quantum + other.quantum,
+            },
+            _ => return None,
+        };
+        (result.magnitude <= 1023 && result.quantum >= -1022).then_some(result)
+    }
+}
+
+fn index(slot: u8) -> usize {
+    usize::from((slot - VECTOR) / 2)
+}
+
+fn prefix(insns: &[Instruction]) -> Option<(usize, u16)> {
+    let mut values = [None; 16];
+    let mut inputs = 0;
+    let mut operations = 0;
+    let mut count = 0;
+    for i in insns {
+        let mut read = |slot| {
+            let idx = index(slot);
+            values[idx].unwrap_or_else(|| {
+                inputs |= 1u16 << idx;
+                INPUT
+            })
+        };
+        if let Some(s) = i.scalar.filter(|s| s.bits == 64) {
+            let Some(bound) = read(s.x).combine(read(s.y), s.op) else {
+                break;
+            };
+            values[index(s.dst)] = Some(bound);
+            operations += 1;
+        } else if let Some(v) = i.vector.filter(|v| matches!(v.op, Packed::Copy)) {
+            let bound = read(v.x);
+            values[index(v.dst)] = Some(bound);
+        } else {
+            break;
+        }
+        count += 1;
+    }
+    (operations >= 3).then_some((count, inputs))
+}
+
+impl Arm {
+    pub(in crate::emit::arm) fn bounded_arithmetic(
+        &mut self,
+        insns: &[Instruction],
+        sites: &mut Vec<Site>,
+    ) -> Option<(usize, usize)> {
+        if !self.native_flags {
+            return None;
+        }
+        let (count, mut inputs) = prefix(insns)?;
+        // Subtract 896 from each biased exponent. Bits 8..10 are
+        // clear exactly in the accepted interval. The sign bit is
+        // above that mask. No instruction here modifies NZCV.
+        const ADD_LSR: u32 = 0x8b400000;
+        self.constant(3, (-896i64) as u64);
+        let mut first = true;
+        while inputs != 0 {
+            let r = u32::from(ARM_VECTOR_BASE) + inputs.trailing_zeros();
+            inputs &= inputs - 1;
+            self.float_to_integer_reg(64, 1, r);
+            let dst = if first { 2 } else { 1 };
+            self.word(ADD_LSR | 1 << 16 | 52 << 10 | 3 << 5 | dst);
+            if !first {
+                self.logical(Or, 64, 2, 2, 1);
+            }
+            first = false;
+        }
+        self.alu(And, 2, 2, Place::Immediate(0x700));
+        let fallback = self.branch_zero(2, false);
+        let reg = |slot| u32::from(ARM_VECTOR_BASE) + index(slot) as u32;
+        for i in &insns[..count] {
+            sites.push(Site {
+                pc: i.pc,
+                flags: FlagSource::Inverted,
+                offset: self.code.len(),
+            });
+            if let Some(s) = i.scalar {
+                self.scalar_fp(s.op, 64, reg(s.x), reg(s.y));
+                self.insert_low_lane(reg(s.dst), 0, 64);
+            } else {
+                self.neon(i.vector.unwrap());
+            }
+        }
+        Some((count, fallback))
+    }
+}
