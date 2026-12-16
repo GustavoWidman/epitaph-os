@@ -338,6 +338,10 @@ static SYS_FS: Table = Table {
         ("mqueue", Entry::Dir(&SYS_FS_MQUEUE)),
         ("nr_open", Entry::File(|| line(1 << 20))),
         (
+            "pipe-max-size",
+            Entry::File(|| line(crate::pipe::MAX_SIZE as u64)),
+        ),
+        (
             "suid_dumpable",
             Entry::Control(
                 || line(coredump::guard().into()),
