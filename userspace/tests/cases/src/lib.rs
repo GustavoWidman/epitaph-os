@@ -19,6 +19,7 @@ pub mod mount_fds;
 pub mod namespaces;
 pub mod netlink;
 pub mod networks;
+pub mod nftables;
 pub mod overlays;
 pub mod packet;
 pub mod pty;
