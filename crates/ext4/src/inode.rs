@@ -75,6 +75,12 @@ impl Inode {
         self.file_type
     }
 
+    /// Whether the inode may have extended attributes; one that has none
+    /// says so without a look at the disk.
+    pub fn may_have_xattrs(&self) -> bool {
+        self.file_acl != 0 || !self.ibody.is_empty()
+    }
+
     /// Permission bits with setuid, setgid and sticky: `mode & 0o7777`.
     pub fn perm(&self) -> u32 {
         (self.mode & 0o7777) as u32

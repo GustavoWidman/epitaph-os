@@ -7,7 +7,7 @@ use super::extent::Extent;
 use super::{Attr, NewNode, NodeKind, Rename, Run, XattrSet};
 use crate::inode::{Inode, BLOCK_LEN, EXTENTS_FL, INLINE_DATA_FL};
 use crate::xattr::{inline_tail, INDEX_SYSTEM, INLINE_DATA_NAME};
-use crate::{le32, set32, BlockSource, Error, FileType, Filesystem, Time};
+use crate::{le32, set32, BlockSource, Error, FileType, Filesystem, Time, Xattr};
 
 /// The most links an inode takes; a directory with `dir_nlink` counts as
 /// 1 past it.
@@ -98,6 +98,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let ino = self.alloc_inode(dir, is_dir)?;
         let mut inode = self.fresh_inode(ino, file_type, node.perm, node.uid, node.gid, now)?;
+        self.start_with(&mut inode, node.xattrs, now)?;
         inode.links = 1;
         match node.kind {
             NodeKind::Directory => {
@@ -118,6 +119,28 @@ impl<S: BlockSource> Filesystem<S> {
         parent.ctime = now;
         self.write_inode(&parent)?;
         Ok(inode)
+    }
+
+    /// Gives `inode`, which was made just now and has nothing else yet, its
+    /// first attributes, or frees it if they have no room.
+    fn start_with(&mut self, inode: &mut Inode, xattrs: &[Xattr], now: Time) -> Result<(), Error> {
+        for Xattr { name, value } in xattrs {
+            let set = self.change_xattr(inode, name, Some(value), XattrSet::Any);
+            if set.is_err() {
+                self.erase_inode(inode, now)?;
+                return set;
+            }
+        }
+        Ok(())
+    }
+
+    /// Frees an inode that nothing names, and its blocks.
+    fn erase_inode(&mut self, inode: &mut Inode, now: Time) -> Result<(), Error> {
+        self.free_contents(inode)?;
+        inode.dtime = now.sec as u32;
+        inode.size = 0;
+        self.write_inode(inode)?;
+        self.free_inode(inode.ino, inode.file_type() == FileType::Directory)
     }
 
     /// Stores a symlink's target: in `i_block` when it fits, else in a
@@ -152,22 +175,26 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
-    /// Creates a regular file that no directory names, near `dir`, and
-    /// returns it. It is on the orphan list, until [`Filesystem::link`]
+    /// Creates `node`, a regular file, that no directory names, near `dir`,
+    /// and returns it. It is on the orphan list, until [`Filesystem::link`]
     /// gives it a name or [`Filesystem::release`] frees it.
     pub fn create_unnamed(
         &mut self,
         dir: u32,
-        perm: u16,
-        uid: u32,
-        gid: u32,
+        node: NewNode<'_>,
         now: Time,
     ) -> Result<Inode, Error> {
         self.state()?;
         self.stamp(now)?;
+        if node.kind != NodeKind::Regular {
+            return Err(Error::Invalid);
+        }
         self.directory(dir)?;
         let ino = self.alloc_inode(dir, false)?;
-        self.fresh_inode(ino, FileType::Regular, perm, uid, gid, now)?;
+        let mut inode =
+            self.fresh_inode(ino, FileType::Regular, node.perm, node.uid, node.gid, now)?;
+        self.start_with(&mut inode, node.xattrs, now)?;
+        self.write_inode(&inode)?;
         self.orphan(ino)?;
         self.load(ino)
     }
@@ -883,11 +910,7 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::Invalid);
         }
         self.unorphan(ino)?;
-        self.free_contents(&mut inode)?;
-        inode.dtime = now.sec as u32;
-        inode.size = 0;
-        self.write_inode(&inode)?;
-        self.free_inode(ino, inode.file_type() == FileType::Directory)
+        self.erase_inode(&mut inode, now)
     }
 
     fn free_contents(&mut self, inode: &mut Inode) -> Result<(), Error> {

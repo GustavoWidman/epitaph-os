@@ -135,7 +135,10 @@ fn a_cut_frees_files_without_a_name() {
     let data = rw::pattern(5, 200_000);
     let files = [(); 3].map(|()| {
         let now = rig.now();
-        let inode = rig.fs.create_unnamed(2, 0o600, 0, 0, now).unwrap();
+        let inode = rig
+            .fs
+            .create_unnamed(2, Rig::new_node(NodeKind::Regular), now)
+            .unwrap();
         assert_eq!(inode.links, 0);
         rig.model.nodes.insert(inode.ino, Node::File(Vec::new()));
         rig.write(inode.ino, 0, &data).unwrap();
@@ -174,7 +177,10 @@ fn a_cut_frees_files_without_a_name() {
 fn a_freed_inode_takes_no_name() {
     let mut rig = Rig::mount(ext4_image(16 * MIB, &[]));
     let now = rig.now();
-    let inode = rig.fs.create_unnamed(2, 0o600, 0, 0, now).unwrap();
+    let inode = rig
+        .fs
+        .create_unnamed(2, Rig::new_node(NodeKind::Regular), now)
+        .unwrap();
     rig.fs.release(inode.ino, now).unwrap();
     let linked = rig.fs.link(2, b"late", inode.ino, now);
     assert!(matches!(linked, Err(Error::NotFound)), "{linked:?}");
