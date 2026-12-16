@@ -191,13 +191,6 @@ pub fn sigaltstack(personality: Personality, frame: &TrapFrame, new: u64, old: u
     let thread = current.thread();
     let sp = frame.sp();
     let stack = thread.with_signals(|signals| signals.altstack);
-    if old != 0 {
-        let reported = SigaltStack {
-            ss_flags: signal::stack_flags(&stack, sp),
-            ..stack
-        };
-        uaccess::write(old, &reported)?;
-    }
     if new != 0 {
         let requested: SigaltStack = uaccess::read(new)?;
         if signal::on_stack(&stack, sp) {
@@ -210,6 +203,13 @@ pub fn sigaltstack(personality: Personality, frame: &TrapFrame, new: u64, old: u
             return Err(Errno::ENOMEM);
         }
         thread.with_signals(|signals| signals.altstack = setting);
+    }
+    if old != 0 {
+        let reported = SigaltStack {
+            ss_flags: signal::stack_flags(&stack, sp),
+            ..stack
+        };
+        uaccess::write(old, &reported)?;
     }
     Ok(0)
 }
