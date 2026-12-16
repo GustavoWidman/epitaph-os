@@ -223,7 +223,7 @@ enum Role {
     /// default destination.
     Connected(Arc<Socket>),
     /// A connection whose peer has gone.
-    Disconnected,
+    Disconnected(Address),
 }
 
 /// Who was at the other end of a connection when it was made.
@@ -514,9 +514,12 @@ impl Socket {
     }
 
     pub fn peer_address(&self) -> Result<Address, Errno> {
-        let peer = self.peer().ok_or(Errno::ENOTCONN)?;
-        let address = peer.address();
-        Ok(address)
+        let peer = match &self.state.lock().role {
+            Role::Connected(peer) => peer.clone(),
+            Role::Disconnected(address) => return Ok(address.clone()),
+            _ => return Err(Errno::ENOTCONN),
+        };
+        Ok(peer.address())
     }
 
     pub fn listen(&self, backlog: usize) -> Result<(), Errno> {
@@ -567,7 +570,7 @@ impl Socket {
             match self.state.lock().role {
                 Role::Unconnected => {}
                 Role::Listening { .. } => return Err(Errno::EINVAL),
-                Role::Connected(_) | Role::Disconnected => return Err(Errno::EISCONN),
+                Role::Connected(_) | Role::Disconnected(_) => return Err(Errno::EISCONN),
             }
             self.may_reach(target)?;
             let mut state = target.state.lock();
@@ -746,7 +749,7 @@ impl Socket {
         }
         match &state.role {
             Role::Connected(peer) => Ok(peer.clone()),
-            Role::Disconnected => Err(Errno::EPIPE),
+            Role::Disconnected(_) => Err(Errno::EPIPE),
             _ => Err(Errno::ENOTCONN),
         }
     }
@@ -1065,7 +1068,7 @@ impl Socket {
                 return events;
             }
             Role::Connected(peer) => Some(peer.clone()),
-            Role::Disconnected => {
+            Role::Disconnected(_) => {
                 return events | PollEvents::HUP | READABLE | WRITABLE;
             }
             Role::Unconnected if self.kind.connected() => {
@@ -1123,8 +1126,8 @@ impl Socket {
         // Descriptors in flight close here, outside every lock.
         drop(queue);
         match role {
-            Role::Connected(peer) if self.kind.connected() => peer.disconnected(reset),
-            Role::Connected(_) | Role::Unconnected | Role::Disconnected => {}
+            Role::Connected(peer) if self.kind.connected() => peer.disconnected(reset, self.address()),
+            Role::Connected(_) | Role::Unconnected | Role::Disconnected(_) => {}
             Role::Listening { pending, .. } => {
                 for server in pending {
                     server.close(true);
@@ -1137,11 +1140,11 @@ impl Socket {
     /// The peer closed: no more to read once the queue is empty, and
     /// nothing more to write. `reset` makes the next read fail with
     /// `ECONNRESET` before queued packets or after queued stream bytes.
-    fn disconnected(&self, reset: bool) {
+    fn disconnected(&self, reset: bool, address: Address) {
         {
             let mut state = self.state.lock();
             if matches!(state.role, Role::Connected(_)) {
-                state.role = Role::Disconnected;
+                state.role = Role::Disconnected(address);
             }
             state.read_shut = true;
             state.write_shut = true;
@@ -1321,7 +1324,7 @@ impl Socket {
                     peer = Some(other.clone());
                     (Shown::ESTABLISHED, 0)
                 }
-                Role::Unconnected | Role::Disconnected => (Shown::CLOSED, 0),
+                Role::Unconnected | Role::Disconnected(_) => (Shown::CLOSED, 0),
             };
             bound = state.bound.clone();
             Shown {
