@@ -85,6 +85,12 @@ impl ReceiveQueue {
         moved
     }
 
+    /// Takes in the next bytes expected, when nothing is ahead of them.
+    pub fn push(&mut self, bytes: Bytes) {
+        debug_assert!(!self.has_gap());
+        self.push_ready(bytes);
+    }
+
     fn push_ready(&mut self, mut piece: Bytes) {
         self.ready_len += piece.len();
         if piece.len() <= COALESCE {
