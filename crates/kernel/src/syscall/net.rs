@@ -203,7 +203,9 @@ impl AnySocket {
         let server = socket.accept(file.nonblocking())?;
         let peer = server.peer_address().unwrap_or_default();
         let server = event::open(server, nonblocking)?;
-        write_address(address, length, &peer)?;
+        if address != 0 {
+            write_address(address, length, &peer)?;
+        }
         Ok(server)
     }
 
@@ -326,7 +328,9 @@ impl AnySocket {
         let mut data = vec![0u8; (length as usize).min(CHUNK)];
         let received = socket.recv(&mut data, flags(raw_flags)?, file.nonblocking())?;
         uaccess::copy_to_user(buf, &data[..received.copied])?;
-        write_address(address, address_length, &received.from)?;
+        if address != 0 {
+            write_address(address, address_length, &received.from)?;
+        }
         Ok(reported_length(&received, raw_flags))
     }
 
@@ -439,21 +443,18 @@ fn address_in(bytes: &[u8]) -> Result<Address> {
     })
 }
 
-/// Writes `name` as a `sockaddr_un` to `address`, cut to the length at
-/// `length`, and the whole length back to `length`. Nothing for a null
-/// `address`.
-fn write_address(address: u64, length: u64, name: &Address) -> Result<()> {
-    if address == 0 {
-        return Ok(());
-    }
+/// Writes as much of a socket address as fits and returns its full size.
+pub(super) fn put_address(address: u64, length: u64, name: &[u8]) -> Result<()> {
     let room: i32 = uaccess::read(length)?;
-    if room < 0 {
-        return Err(Errno::EINVAL);
-    }
+    let room = usize::try_from(room).map_err(|_| Errno::EINVAL)?;
+    uaccess::copy_to_user(address, &name[..name.len().min(room)])?;
+    uaccess::write(length, &(name.len() as u32))
+}
+
+fn write_address(address: u64, length: u64, name: &Address) -> Result<()> {
     let mut bytes = [0u8; SOCKADDR_UN];
     let whole = address_bytes(name, &mut bytes);
-    uaccess::copy_to_user(address, &bytes[..whole.min(room as usize)])?;
-    uaccess::write(length, &(whole as u32))
+    put_address(address, length, &bytes[..whole])
 }
 
 /// The socket bound at `address` for `from`; connecting to a path takes write

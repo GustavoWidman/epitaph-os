@@ -67,18 +67,6 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
     }
 }
 
-/// Writes `name` to `address`, cut to the length at `length`, and its whole
-/// length back to `length`. Nothing for a null `address`.
-fn write_address(address: u64, length: u64, name: &[u8]) -> Result<()> {
-    if address == 0 {
-        return Ok(());
-    }
-    let room: i32 = uaccess::read(length)?;
-    let room = usize::try_from(room).map_err(|_| Errno::EINVAL)?;
-    uaccess::copy_to_user(address, &name[..name.len().min(room)])?;
-    uaccess::write(length, &(name.len() as u32))
-}
-
 pub fn bind(socket: &Socket, name: &Name) -> Result {
     socket.bind(name)?;
     Ok(0)
@@ -90,12 +78,12 @@ pub fn connect(socket: &Socket, name: &Name) -> Result {
 }
 
 pub fn getsockname(socket: &Socket, address: u64, length: u64) -> Result {
-    write_address(address, length, &socket.local_address())?;
+    super::net::put_address(address, length, &socket.local_address())?;
     Ok(0)
 }
 
 pub fn getpeername(socket: &Socket, address: u64, length: u64) -> Result {
-    write_address(address, length, &socket.peer_address()?)?;
+    super::net::put_address(address, length, &socket.peer_address()?)?;
     Ok(0)
 }
 
@@ -253,7 +241,9 @@ pub fn recvfrom(
         iov_len: length,
     };
     let (got, length) = receive(file, socket, &[vector], flags)?;
-    write_address(address, address_length, &got.from)?;
+    if address != 0 {
+        super::net::put_address(address, address_length, &got.from)?;
+    }
     Ok(length)
 }
 

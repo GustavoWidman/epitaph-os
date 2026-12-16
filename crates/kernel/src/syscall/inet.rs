@@ -305,19 +305,9 @@ fn encode(family: Family, address: SocketAddr) -> ([u8; SOCKADDR_IN6], usize) {
     }
 }
 
-/// Writes `address` to `buffer`, cut to the length at `length`, and the
-/// whole length back to `length`. Nothing for a null `buffer`.
 fn write_address(family: Family, buffer: u64, length: u64, address: SocketAddr) -> Result<()> {
-    if buffer == 0 {
-        return Ok(());
-    }
-    let room: i32 = uaccess::read(length)?;
-    if room < 0 {
-        return Err(Errno::EINVAL);
-    }
     let (bytes, whole) = encode(family, address);
-    uaccess::copy_to_user(buffer, &bytes[..whole.min(room as usize)])?;
-    uaccess::write(length, &(whole as u32))
+    super::net::put_address(buffer, length, &bytes[..whole])
 }
 
 /// Checks an address to bind: one of this machine's or the wildcard, unless
@@ -499,7 +489,9 @@ pub fn accept(
     };
     let family = socket.family;
     let child = open(child, nonblocking)?;
-    write_address(family, address, length, peer)?;
+    if address != 0 {
+        write_address(family, address, length, peer)?;
+    }
     Ok(child)
 }
 
@@ -1329,7 +1321,7 @@ pub fn recvfrom(
     }];
     let mut sink = Sink::new(vectors, stream && flags.trunc);
     let got = receive(file, socket, &mut sink, flags)?;
-    if !stream {
+    if !stream && address != 0 {
         if let Some(from) = got.from {
             write_address(socket.family(), address, address_length, from)?;
         }
