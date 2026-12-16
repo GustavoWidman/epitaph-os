@@ -454,6 +454,23 @@ pub fn sendfile(out_fd: i32, in_fd: i32, offset: u64, count: u64) -> Result {
     Ok(moved as u64)
 }
 
+/// Type checks precede access mode checks, including on a read-only directory.
+pub(super) fn check_copy(input: &OpenFile, output: &OpenFile) -> Result<()> {
+    let types = [input, output].map(|file| file.path().map(|path| path.file_type()));
+    if types.contains(&Some(FileType::Directory)) {
+        return Err(Errno::EISDIR);
+    }
+    if types != [Some(FileType::Regular); 2] {
+        return Err(Errno::EINVAL);
+    }
+    readable(input)?;
+    writable(output)?;
+    if output.flags().contains(OpenFlags::O_APPEND) {
+        return Err(Errno::EBADF);
+    }
+    Ok(())
+}
+
 pub fn copy_file_range(
     fd_in: i32,
     off_in: u64,
@@ -466,17 +483,9 @@ pub fn copy_file_range(
         return Err(Errno::EINVAL);
     }
     let (input, output) = (file(fd_in)?, file(fd_out)?);
-    readable(&input)?;
-    writable(&output)?;
-    if output.flags().contains(OpenFlags::O_APPEND) {
-        return Err(Errno::EBADF);
-    }
-    for file in [&input, &output] {
-        match file.path().map(|path| path.file_type()) {
-            Some(FileType::Regular) if file.ops().is_none() => {}
-            Some(FileType::Directory) => return Err(Errno::EISDIR),
-            _ => return Err(Errno::EINVAL),
-        }
+    check_copy(&input, &output)?;
+    if input.ops().is_some() || output.ops().is_some() {
+        return Err(Errno::EINVAL);
     }
     let mut in_offset = Offset::read(off_in)?;
     let mut out_offset = Offset::read(off_out)?;
