@@ -282,3 +282,41 @@ fn only_the_owner_can_delete_a_table_by_handle() {
     );
     assert!(outcome.ruleset.is_none());
 }
+
+#[test]
+fn flushing_a_chain_releases_all_bound_chains() {
+    use filter::wire::Put;
+    const COUNT: u32 = 1024;
+    let mut batch = common::Batch::new(1);
+    batch.table().chain("root");
+    for id in 1..=COUNT {
+        batch.message(3, net::netlink::flags::CREATE, |out| {
+            out.string(1, b"t");
+            out.be32(10, 4);
+            out.be32(11, id);
+        });
+    }
+    let name = |id| format!("__chain{}", id + 1);
+    for id in (1..COUNT).rev() {
+        batch.rule(
+            &name(id),
+            &[common::verdict(common::JUMP, Some(&name(id + 1)))],
+        );
+    }
+    batch.rule("root", &[common::verdict(common::JUMP, Some(&name(1)))]);
+    batch.message(8, 0, |out| {
+        out.string(1, b"t");
+        out.string(2, b"root");
+    });
+    let bytes = batch.end();
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut world = World::new();
+            world.load(&bytes);
+            assert_eq!(world.ruleset.tables(1)[0].1.chains().len(), 1);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
