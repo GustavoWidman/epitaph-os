@@ -16,6 +16,7 @@ pub(super) enum Float {
     Sub,
     Mul,
     Div,
+    Sqrt,
 }
 
 /// Scalar comparisons with a register or an implicit positive zero.
@@ -159,6 +160,9 @@ impl Builder {
     }
 
     pub(super) fn float(&self, how: Float, bits: u8, x: Value, y: Value) -> Value {
+        // Square root has just the source operand. A NaN in the old
+        // destination must never influence the result.
+        let x = if matches!(how, Float::Sqrt) { y } else { x };
         let raw = self.step(Op::Float(how, bits), x, y);
         let quiet = if bits == 64 { 1 << 51 } else { 1 << 22 };
         let sign = if self.guest == Arch::X86 {

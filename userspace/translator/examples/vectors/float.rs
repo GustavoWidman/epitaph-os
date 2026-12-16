@@ -4,6 +4,29 @@ use super::{float, Arch, Case, Random, HOST, SEED};
 
 pub(super) fn selection() {
     let mut rng = Random(SEED ^ 0x5d5f);
+    for mode in 0..4u32 {
+        for wide in [false, true] {
+            for n in 0..96 {
+                let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+                let src = rng.next() as u32 & 7;
+                let dst = rng.next() as u32 & 7;
+                let word = 0x1e244000 | u32::from(wide) << 22 | mode << 15 | src << 5 | dst;
+                let half = (n - 8) as f64 + 0.5;
+                case.before.v[src as usize][0] = if n >= 16 {
+                    float(&mut rng, wide)
+                } else if wide {
+                    half.to_bits()
+                } else {
+                    u64::from((half as f32).to_bits())
+                };
+                case.bytes = word.to_le_bytes().to_vec();
+                let actual = case.execute(false);
+                if HOST == Arch::Arm {
+                    assert_eq!(actual, case.execute(true), "{word:08x}");
+                }
+            }
+        }
+    }
     for (reg, mask) in [(0xd51b4400u32, 0x07c0_0000), (0xd51b4420, 0xf800_009f)] {
         for _ in 0..64 {
             let mut case = Case::generate(Arch::Arm, &mut rng, 0);
@@ -36,9 +59,42 @@ pub(super) fn selection() {
             assert_eq!(actual, case.execute(true), "{op:08x}");
         }
     }
+    for opcode in [
+        0x1e20c000u32,
+        0x1e214000,
+        0x1e21c000,
+        0x2ea1f800,
+        0x6ea1f800,
+    ] {
+        for wide in [false, true] {
+            if wide && opcode == 0x2ea1f800 {
+                continue;
+            }
+            for _ in 0..96 {
+                let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+                let src = rng.next() as u32 & 7;
+                let dst = rng.next() as u32 & 7;
+                let word = opcode | u32::from(wide) << 22 | src << 5 | dst;
+                for half in &mut case.before.v[src as usize] {
+                    *half = float(&mut rng, wide);
+                    if !wide {
+                        *half = (*half & 0xffff_ffff) | (float(&mut rng, false) << 32);
+                    }
+                }
+                case.bytes = word.to_le_bytes().to_vec();
+                let actual = case.execute(false);
+                if HOST == Arch::Arm {
+                    let mut expected = case.execute(true);
+                    // Floating-point arithmetic currently tracks QC only.
+                    expected.0.fpsr &= 1 << 27;
+                    assert_eq!(actual, expected, "{word:08x}");
+                }
+            }
+        }
+    }
     for prefix in [0, 0x66, 0xf2, 0xf3] {
         let wide = matches!(prefix, 0x66 | 0xf2);
-        for op in [0x5d, 0x5f, 0xc2] {
+        for op in [0x5d, 0x5f, 0xc2, 0x51] {
             for n in 0..96 {
                 let mut case = Case::generate(Arch::X86, &mut rng, 0);
                 case.auxiliary = true;

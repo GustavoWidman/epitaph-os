@@ -158,6 +158,34 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             }));
             scalar(b.float(op, bits, a, c))
         }
+        _ if w & 0xffbe7c00 == 0x1e244000 => scalar(round_integral(b, a, bits, i.field(15, 2))),
+        _ if w & 0xffbffc00 == 0x1e20c000 => scalar(b.low(a, bits - 1)),
+        _ if w & 0xffbffc00 == 0x1e214000 => scalar(b.alu(Xor, a, Imm(1 << (bits - 1)))),
+        _ if w & 0xffbffc00 == 0x1e21c000 => {
+            b.scalar.set(Some(crate::simd::Scalar {
+                guest: b.guest,
+                op: Float::Sqrt,
+                bits,
+                dst,
+                x,
+                y: x,
+            }));
+            scalar(b.float(Float::Sqrt, bits, a, a))
+        }
+        _ if w & 0xbfbffc00 == 0x2ea1f800 => {
+            if bits == 64 && !i.bit(30) {
+                return None;
+            }
+            for half in 0..2 {
+                let value = Reg(x + half);
+                let result = if half == 0 || i.bit(30) {
+                    b.packed_float(Float::Sqrt, bits, value, value)
+                } else {
+                    Imm(0)
+                };
+                b.write(dst + half, result);
+            }
+        }
         _ if w & 0xffbffc00 == 0x1e204000 => scalar(a),
         _ if w & 0xffa0fc07 == 0x1e202000 => {
             if i.bit(3) && m != 0 {
@@ -710,4 +738,54 @@ fn widen(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> {
         b.write(dst + half, word)
     }
     Some(())
+}
+
+/// FRINTN, FRINTP, FRINTM and FRINTZ. Work in the encoding so values
+/// beyond the integer conversion range and signed zeros stay intact.
+fn round_integral(b: &Builder, value: Value, bits: u8, mode: u32) -> Value {
+    let (bias, fraction) = if bits == 64 { (1023, 52) } else { (127, 23) };
+    let magnitude = b.low(value, bits - 1);
+    let negative = b.bit(value, bits - 1);
+    let sign = b.alu(And, value, Imm(1 << (bits - 1)));
+    let exponent = b.alu(Shr, magnitude, Imm(fraction));
+    let one = Imm(bias << fraction);
+    let below_one = b.alu(Less, magnitude, one);
+    let already_integer = b.alu(Less, Imm(bias + fraction - 1), exponent);
+    let shift = b.alu(Sub, Imm(bias + fraction), exponent);
+    let unit = b.alu(Shl, Imm(1), shift);
+    let lost = b.alu(And, magnitude, b.alu(Sub, unit, Imm(1)));
+    let truncated = b.alu(Sub, magnitude, lost);
+    let (up, tiny_up) = if mode == 0 {
+        let half = b.alu(Shr, unit, Imm(1));
+        let odd = b.invert(b.alu(Eq, b.alu(And, magnitude, unit), Imm(0)));
+        let tie = b.alu(And, odd, b.alu(Eq, lost, half));
+        (
+            b.alu(Or, b.alu(Less, half, lost), tie),
+            b.alu(Less, Imm((bias - 1) << fraction), magnitude),
+        )
+    } else {
+        let away = match mode {
+            1 => b.invert(negative),
+            2 => negative,
+            _ => Imm(0),
+        };
+        let increase = |x| b.alu(And, away, b.invert(b.alu(Eq, x, Imm(0))));
+        (increase(lost), increase(magnitude))
+    };
+    let rounded = b.alu(Add, truncated, b.select(up, unit, Imm(0)));
+    let rounded = b.select(below_one, b.select(tiny_up, one, Imm(0)), rounded);
+    let result = b.select(already_integer, magnitude, rounded);
+    let nan = b.alu(Less, Imm((2 * bias + 1) << fraction), magnitude);
+    let quiet = 1 << (fraction - 1);
+    let signaling = b.alu(
+        And,
+        nan,
+        b.alu(Eq, b.alu(And, magnitude, Imm(quiet)), Imm(0)),
+    );
+    b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), signaling));
+    b.alu(
+        Or,
+        sign,
+        b.alu(Or, result, b.select(nan, Imm(quiet), Imm(0))),
+    )
 }

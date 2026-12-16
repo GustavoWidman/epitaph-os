@@ -306,6 +306,10 @@ impl Arm {
             Div => 1,
             Add => 2,
             Sub => 3,
+            Sqrt => {
+                self.word(0x1e21c000 | u32::from(bits == 64) << 22 | y << 5);
+                return;
+            }
         };
         let precision = u32::from(bits == 64) << 22;
         self.word(0x1e200800 | precision | y << 16 | operation << 12 | x << 5);

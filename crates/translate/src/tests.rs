@@ -132,6 +132,7 @@ impl Cpu {
                             Sub => a - b,
                             Mul => a * b,
                             Div => a / b,
+                            Sqrt => b.sqrt(),
                         }
                         .to_bits()
                     } else {
@@ -141,6 +142,7 @@ impl Cpu {
                             Sub => a - b,
                             Mul => a * b,
                             Div => a / b,
+                            Sqrt => b.sqrt(),
                         }
                         .to_bits()
                         .into()

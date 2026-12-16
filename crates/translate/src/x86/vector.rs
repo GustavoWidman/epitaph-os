@@ -210,7 +210,7 @@ impl Reader<'_> {
         let b = self.b;
         let aligned = match op {
             0x10 | 0x11 if self.repeat == 0 => false,
-            0x28 | 0x29 | 0x54..=0x59 | 0x5c | 0x5e if self.repeat == 0 => true,
+            0x28 | 0x29 | 0x51 | 0x54..=0x59 | 0x5c | 0x5e if self.repeat == 0 => true,
             0x6f | 0x7f if self.repeat == 0xf3 && !self.word => false,
             _ if self.word && self.repeat == 0 => true,
             _ => return None,
@@ -323,8 +323,9 @@ impl Reader<'_> {
                 _ => self.get(operand, 64),
             };
             let v = match op {
-                0x58 | 0x59 | 0x5c | 0x5e => {
+                0x51 | 0x58 | 0x59 | 0x5c | 0x5e => {
                     let how = match op {
+                        0x51 => Float::Sqrt,
                         0x58 => Float::Add,
                         0x59 => Float::Mul,
                         0x5c => Float::Sub,
@@ -486,6 +487,7 @@ impl Reader<'_> {
             }
             _ => {
                 let op = match op {
+                    0x51 => Float::Sqrt,
                     0x58 => Float::Add,
                     0x59 => Float::Mul,
                     0x5c => Float::Sub,

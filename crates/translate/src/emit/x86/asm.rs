@@ -360,6 +360,7 @@ impl X86 {
             Sub => 0x5c,
             Mul => 0x59,
             Div => 0x5e,
+            Sqrt => 0x51,
         };
         self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x0f, opcode, 0xc1]);
         self.bytes(&[0x66, rex, 0x0f, 0x7e, 0xc0])
@@ -542,6 +543,7 @@ impl X86 {
             Some(Mul) => 0x59,
             Some(Sub) => 0x5c,
             Some(Div) => 0x5e,
+            Some(Sqrt) => 0x51,
         };
         self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x0f, opcode, 0x87]);
         self.bytes(&(u32::from(slot) * 8).to_le_bytes());
