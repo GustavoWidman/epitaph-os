@@ -1,10 +1,14 @@
 //! `fallocate` on a range that reaches past the end of a file whose last
-//! page is partly used, which must still sync.
+//! page is partly used, which must still sync, and links to a file whose
+//! last name goes meanwhile.
 
 use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+use std::thread;
 
+use cases::fail;
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys};
 
@@ -46,6 +50,23 @@ fn past_the_end() {
     must(fs::remove_file(PATH), "remove");
 }
 
+/// A link made while the last name of its file goes is made or finds no
+/// file.
+fn lost_names() {
+    let (name, other) = ("/file-ends-a", "/file-ends-b");
+    for _ in 0..300 {
+        must(File::create(name), "create");
+        let remover = thread::spawn(move || must(fs::remove_file(name), "remove"));
+        match fs::hard_link(name, other) {
+            Ok(()) => must(fs::remove_file(other), "remove the link"),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => fail(format!("link to a file that goes: {err}")),
+        }
+        must(remover.join().map_err(|_| "panic"), "join");
+    }
+}
+
 fn main() {
     past_the_end();
+    lost_names();
 }
