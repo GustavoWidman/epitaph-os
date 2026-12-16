@@ -1,0 +1,22 @@
+#!/bin/sh
+# The shell of the console. The kernel's command line may have TERM=, the type
+# of the terminal at the other end, terminal=ROWSxCOLUMNS, its size, and
+# ssh=PORT, the port of the host that leads to port 22 here.
+
+. /libexec/environment
+export TERM=vt100
+for option in $(cat /proc/cmdline); do
+    case $option in
+    TERM=*) export "$option" ;;
+    terminal=*x*)
+        size=${option#terminal=}
+        stty rows "${size%x*}" cols "${size#*x}"
+        ;;
+    ssh=*) echo "log in with: ssh -p ${option#ssh=} root@127.0.0.1" ;;
+    esac
+done
+[ "$shell" = /bin/sh ] || cd
+echo "epitaph init started"
+# It reads and writes one descriptor, as after a login: tmux writes to the one
+# it reads from.
+exec "$shell" -i >&0 2>&0

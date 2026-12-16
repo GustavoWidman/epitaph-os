@@ -1,0 +1,8 @@
+[Unit]
+Description=What nix is to know of the paths the disk came with
+ConditionPathExists=/nix/registration
+
+[Service]
+Type=oneshot
+Environment=HOME=/root PATH=/nix/profile/bin:/bin
+ExecStart=/bin/sh -c 'nix-store --load-db < /nix/registration && rm /nix/registration'

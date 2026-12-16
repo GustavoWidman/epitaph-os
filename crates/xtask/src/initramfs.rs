@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use cpio::Device;
 
+use crate::commands::build::build_service_manager;
 use crate::commands::scaled;
 use crate::nix_store::{registration, Store};
 use crate::platform::Target;
@@ -41,13 +42,26 @@ const APPLET_DIRS: [&str; 2] = ["bin", "sbin"];
 /// Linux opens it for the first process before any devtmpfs is mounted.
 const CONSOLE: Device = Device { major: 5, minor: 1 };
 
+/// The initramfs that boots into a shell.
 pub(crate) fn build_initramfs(target: Target) -> Result<PathBuf, String> {
+    let console = console_files(&build_service_manager(target)?)?;
     let archive = archive(
         &required_env(target.busybox_env())?,
         &overlay_dir(),
-        Tree::new(),
+        console,
     )?;
     write(target, target.initramfs_path(), archive)
+}
+
+/// What has a machine boot into a shell on its console: `/init`, which is
+/// the service manager `manager`, and the units of `userspace/console`.
+fn console_files(manager: &Path) -> Result<Tree, String> {
+    let mut files = Tree::new();
+    add_service_manager(&mut files, manager)?;
+    files.insert("var".to_string(), Node::directory(0o755));
+    let units = workspace_root().join("userspace").join("console");
+    add_overlay(&mut files, &units, "")?;
+    Ok(files)
 }
 
 /// Adds the service manager `file` as `/init`, its tools, which go before
@@ -162,7 +176,7 @@ pub(crate) fn test_root(
 /// [`add_loader`] has it. When nix is one of them, `/nix/registration` has what it is
 /// to know of the store paths, and `/etc/nix/nix.conf` sets it up for a
 /// machine whose only user is root. `ssh_host_key` is at
-/// `/etc/ssh/ssh_host_ed25519_key`, which has `/init` start sshd.
+/// `/etc/ssh/ssh_host_ed25519_key`, which has sshd take connections.
 pub(crate) fn packages_root(
     target: Target,
     store: &Store,
@@ -172,10 +186,8 @@ pub(crate) fn packages_root(
         sandbox = false\n\
         experimental-features = nix-command flakes\n\
         nix-path = nixpkgs=flake:nixpkgs\n";
-    let mut extra = Tree::new();
-    for dir in ["run", "usr", "usr/bin", "var"] {
-        extra.insert(dir.to_string(), Node::directory(0o755));
-    }
+    let mut extra = console_files(&build_service_manager(target)?)?;
+    extra.insert("usr/bin".to_string(), Node::directory(0o755));
     extra.insert("usr/bin/env".to_string(), Node::symlink("/bin/env"));
     add_store(&mut extra, store, "nix/profile/bin")?;
     add_loader(&mut extra, store)?;
@@ -188,13 +200,35 @@ pub(crate) fn packages_root(
         );
     }
     if let Some(key) = ssh_host_key {
-        extra.insert("etc/ssh".to_string(), Node::directory(0o755));
+        for dir in ["etc/ssh", "var/empty"] {
+            extra.insert(dir.to_string(), Node::directory(0o755));
+        }
         extra.insert(
             "etc/ssh/ssh_host_ed25519_key".to_string(),
             Node::file(0o600, read(key)?),
         );
     }
-    tree(&required_env(target.busybox_env())?, &overlay_dir(), extra)
+    let mut tree = tree(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
+    if let (Some(_), Some(Node::File { data, .. })) = (ssh_host_key, tree.get_mut("etc/passwd")) {
+        open_root(data);
+    }
+    Ok(tree)
+}
+
+/// Has root log in to the shell of the console without a password, in
+/// `passwd`, the contents of `/etc/passwd`.
+fn open_root(passwd: &mut Vec<u8>) {
+    const ROOT: &str = "root::0:0:root:/root:/nix/profile/bin/bash";
+    let mut users = String::new();
+    for line in String::from_utf8_lossy(passwd).lines() {
+        users += if line.starts_with("root:") {
+            ROOT
+        } else {
+            line
+        };
+        users += "\n";
+    }
+    *passwd = users.into_bytes();
 }
 
 /// The initramfs of the disk boot: busybox and the `/init` of
@@ -436,9 +470,11 @@ pub(crate) fn add_store(tree: &mut Tree, store: &Store, bin_dir: &str) -> Result
     Ok(())
 }
 
-/// Where nix-ld looks for libraries, and for the loader of glibc as `ld.so`,
-/// when no variable of the environment says otherwise.
-const LIBRARIES: &str = "run/current-system/sw/share/nix-ld/lib";
+/// What `/run/current-system` leads to once the machine is up.
+const SYSTEM: &str = "nix/system";
+/// Where nix-ld looks for libraries in there, and for the loader of glibc as
+/// `ld.so`, when no variable of the environment says otherwise.
+const LIBRARIES: &str = "nix/system/sw/share/nix-ld/lib";
 
 /// Has programs run that were built for other distributions, when nix-ld is
 /// one of the programs of `store`. It takes the place of the loader they name
@@ -464,6 +500,12 @@ fn add_loader(tree: &mut Tree, store: &Store) -> Result<(), String> {
         .ok_or_else(|| format!("no package has the loader {name}"))?;
 
     add_link(tree, &path, &nix_ld.join("libexec/nix-ld"))?;
+    tree.insert("etc/tmpfiles.d".to_string(), Node::directory(0o755));
+    let system = format!("L+ /run/current-system - - - - /{SYSTEM}\n");
+    tree.insert(
+        "etc/tmpfiles.d/system.conf".to_string(),
+        Node::file(0o644, system),
+    );
     add_link(tree, &format!("{LIBRARIES}/ld.so"), &loader)?;
     for program in &store.programs {
         let dir = program.join("lib");
@@ -537,7 +579,9 @@ mod tests {
 
     fn build(target: Target) -> Vec<u8> {
         let busybox = required_env(target.busybox_env()).unwrap();
-        archive(&busybox, &overlay_dir(), Tree::new()).unwrap()
+        let manager = busybox.join("bin/busybox");
+        let console = console_files(&manager).unwrap();
+        archive(&busybox, &overlay_dir(), console).unwrap()
     }
 
     fn check_archive(target: Target, machine: u16) {
@@ -553,7 +597,12 @@ mod tests {
         let init = find("init");
         assert_eq!(init.file_type, FileType::Regular);
         assert_eq!(init.permissions, 0o755);
-        assert!(init.data.starts_with(b"#!/bin/sh\n"));
+        for (tool, target) in [("poweroff", "/init"), ("ls", "busybox")] {
+            let link = find(&format!("bin/{tool}")).symlink_target();
+            assert_eq!(link, Some(target.as_bytes()), "{tool}");
+        }
+        assert_eq!(find("libexec/console").permissions, 0o755);
+        find("etc/systemd/system/default.target");
 
         let busybox = find("bin/busybox");
         assert_eq!(busybox.file_type, FileType::Regular);

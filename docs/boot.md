@@ -10,7 +10,7 @@ The image layout is:
 
 - `/EFI/BOOT/BOOTX64.EFI` or `/EFI/BOOT/BOOTAA64.EFI`: systemd-boot
 - `/EFI/epitaph/loader-<arch>.efi`: Epitaph loader
-- `/EFI/epitaph/initramfs-<arch>.cpio`: the initramfs, a `newc` cpio archive built by `cargo xtask initramfs <arch>` from static busybox and the files in `userspace/rootfs/`, or the one of the disk boot, as under `cargo xtask run --with`
+- `/EFI/epitaph/initramfs-<arch>.cpio`: the initramfs, a `newc` cpio archive built by `cargo xtask initramfs <arch>` from static busybox, the service manager and the files in `userspace/rootfs/` and `userspace/console/`, or the one of the disk boot, as under `cargo xtask run --with`
 - `/loader/loader.conf`
 - `/loader/entries/epitaph.conf`
 

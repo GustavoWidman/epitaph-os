@@ -80,6 +80,13 @@ pub(crate) fn service_manager(target: Target) -> (Command, PathBuf) {
     (command, file)
 }
 
+pub(crate) fn build_service_manager(target: Target) -> Result<PathBuf, String> {
+    let (mut command, file) = service_manager(target);
+    let action = format!("build the service manager for {}", target.as_str());
+    run_command(&mut command, &action)?;
+    Ok(file)
+}
+
 pub(crate) fn build_loader(target: Target) -> Result<(), String> {
     let mut command = Command::new("cargo");
     command.current_dir(workspace_root());

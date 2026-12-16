@@ -1,0 +1,6 @@
+[Unit]
+Description=A shell on the console, and the network
+Requires=basic.target
+After=basic.target
+Wants=console.service dhcp.service sshd.socket
+Conflicts=shutdown.target

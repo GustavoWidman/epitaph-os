@@ -28,9 +28,10 @@ systemd-boot as the firmware's boot entry. systemd-boot starts `/EFI/epitaph/loa
 epitaph's own uefi loader. the loader reads the kernel elf and the initramfs, builds the kernel's
 page tables, takes the memory map as it exits boot services, and jumps to the kernel at its
 high-half address. the kernel brings up every cpu the acpi tables list, unpacks the
-initramfs into tmpfs, mounts devtmpfs on `/dev`, and runs `/init` as pid 1. in the default image
-`/init` is a short shell script that mounts `/proc`, `/sys` and the like, runs busybox `sh` on the
-serial console and powers the machine off when that exits.
+initramfs into tmpfs, mounts devtmpfs on `/dev`, and runs `/init` as pid 1. that is epitaph's own
+service manager, which reads systemd's unit files. in the default image the units of
+`userspace/console` lease an address and run busybox `sh` on the serial console, and the machine
+powers off when that exits.
 
 ## how linux programs run on it
 
@@ -198,6 +199,17 @@ epitaph init started
 root has no password, since only your own computer can knock. scp and sftp work too, and the host
 key stays in `build/`, so ssh knows the machine the next time. a second machine gets 2223.
 
+pid 1 of all these is epitaph's service manager, so `systemctl` and `journalctl` do what your fingers
+expect, and a unit file in `/etc/systemd/system` is a service after `systemctl daemon-reload`:
+
+```text
+/ # systemctl status dhcp
+● dhcp.service - The address of eth0
+     Active: active (running) since 2026-12-16 15:45:35 UTC; 4s ago
+/ # journalctl -u dhcp -n 1
+Dec 16 15:45:35 epitaph udhcpc[2]: udhcpc: lease of 10.0.2.15 obtained from 10.0.2.2, lease time 86400
+```
+
 ## testing
 
 `cargo xtask test` builds every image it needs, boots them in qemu in parallel and prints one
@@ -314,9 +326,10 @@ add each kind of test.
 │   ├── unit/          # systemd's unit files and the state machine that runs them, without i/o
 │   └── xtask/         # images, qemu, the test runner and the abi generator
 ├── userspace/
-│   ├── rootfs/        # files laid over busybox in the default image, /init among them
+│   ├── rootfs/        # files laid over busybox in every image
+│   ├── console/       # the units of the images that boot into a shell
 │   ├── disk-initramfs/ # the init that mounts the disk and switches root
-│   ├── init/          # the service manager, pid 1 of a nixos system, and its systemctl
+│   ├── init/          # the service manager, pid 1 of the shell's images and of nixos, and its systemctl
 │   └── tests/         # the userspace tests, their runner, and the suites of the other images
 ├── nixos/             # the nixos system the tests boot, and how any host evaluates one
 ├── tests/

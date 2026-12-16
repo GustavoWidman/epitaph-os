@@ -1,0 +1,7 @@
+[Unit]
+Description=Files that each boot makes
+ConditionPathExists=/etc/tmpfiles.d
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemd-tmpfiles --create

@@ -1,0 +1,7 @@
+[Unit]
+Description=Connections over ssh
+ConditionPathExists=/etc/ssh/ssh_host_ed25519_key
+
+[Socket]
+ListenStream=22
+Accept=yes

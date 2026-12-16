@@ -1,0 +1,10 @@
+# The shell of the console and of logins over ssh, with its environment. With
+# packages from nixpkgs it is bash, which has their commands.
+export HOME=/root PATH=/bin:/sbin
+shell=/bin/sh
+if [ -d /nix/profile/bin ]; then
+    shell=/nix/profile/bin/bash
+    export PATH=/root/.nix-profile/bin:/nix/profile/bin:/bin:/sbin
+    export LANG=C.UTF-8 PS1='\[\e[1;35m\]epitaph\[\e[0m\]:\w# '
+fi
+export SHELL="$shell"

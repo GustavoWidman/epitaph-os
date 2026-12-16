@@ -1,0 +1,8 @@
+[Unit]
+Description=The address of eth0
+ConditionPathExists=/sys/class/net/eth0
+
+[Service]
+ExecStart=/bin/udhcpc -f -i eth0 -s /etc/udhcpc.script
+Restart=on-failure
+RestartSec=1
