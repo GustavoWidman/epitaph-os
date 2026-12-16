@@ -3,6 +3,7 @@
 //! and a single commit. No temporary register assignment is visible
 //! to a fault on the upper half of a memory operand.
 
+mod lanes;
 use super::*;
 use crate::simd::{Packed, Vector};
 use crate::{
@@ -59,8 +60,23 @@ impl Reader<'_> {
                 }
                 Some(())
             }
-            (1, 0 | 1, 0x10 | 0x11 | 0x28 | 0x29) | (1, 1 | 2, 0x6f | 0x7f) if v.input == 0 => {
+            (1, 0 | 1, 0x10 | 0x11 | 0x28 | 0x29 | 0x2b)
+            | (1, 1 | 2, 0x6f | 0x7f)
+            | (1, 1, 0xe7)
+            | (2, 1, 0x2a)
+                if v.input == 0 =>
+            {
                 self.vex_move(&v)
+            }
+            (1, 1, 0x71..=0x73) => self.immediate_shift(&v),
+            (1, 1, 0xd1..=0xd3 | 0xe1 | 0xe2 | 0xf1..=0xf3) => self.shared_shift(&v),
+            (1, 0..=2, 0x5b) | (1, 1..=3, 0xe6) | (1, 0 | 1, 0x5a) if v.input == 0 => {
+                self.packed_convert(&v)
+            }
+            (2, 1, 0x20..=0x25 | 0x30..=0x35) if v.input == 0 => self.widen(&v),
+            (1, 0 | 1, 0x50) | (1, 1, 0xd7) if v.input == 0 => self.vex_mask(&v),
+            (2, 1, 0x18 | 0x19 | 0x1a | 0x5a | 0x58 | 0x59 | 0x78 | 0x79) if v.input == 0 => {
+                self.broadcast(&v)
             }
             _ => self.lane_operation(&v),
         }
@@ -68,8 +84,12 @@ impl Reader<'_> {
 
     fn vex_move(&mut self, v: &Vex) -> Option<()> {
         let (r, rm) = self.modrm(64)?;
-        let load = matches!(v.op, 0x10 | 0x28 | 0x6f);
-        let aligned = matches!(v.op, 0x28 | 0x29) || v.prefix == 1 && v.op >= 0x6f;
+        let stream = matches!(v.op, 0x2a | 0x2b | 0xe7);
+        if stream && matches!(rm, Operand::Register(_)) {
+            return None;
+        }
+        let load = matches!(v.op, 0x10 | 0x28 | 0x2a | 0x6f);
+        let aligned = stream || matches!(v.op, 0x28 | 0x29) || v.prefix == 1 && v.op >= 0x6f;
         match rm {
             Operand::Register(n) => {
                 let (to, from) = if load { (r, n) } else { (n, r) };
@@ -110,6 +130,11 @@ impl Reader<'_> {
                         let value = self.b.load_lane(addr, high);
                         self.b.write_vector(r, high, value);
                     }
+                } else if aligned {
+                    // A 32-byte aligned transfer cannot straddle pages.
+                    self.b.transfer(addr, VECTOR + 2 * r, false);
+                    self.b
+                        .transfer(self.b.alu(Add, addr, Imm(16)), UPPER + 2 * r, false);
                 } else {
                     // Two stores would expose a partial result if the
                     // upper page were protected.
@@ -123,6 +148,14 @@ impl Reader<'_> {
     fn lane_operation(&mut self, v: &Vex) -> Option<()> {
         let (map, p, op) = (v.map, v.prefix, v.op);
         let scalar = match (map, p, op) {
+            (1, 0 | 1, 0xc2) => 0,
+            (1, 2 | 3, 0xc2) => {
+                if p == 2 {
+                    32
+                } else {
+                    64
+                }
+            }
             (1, 2 | 3, 0x51 | 0x58 | 0x59 | 0x5a | 0x5c..=0x5f) => {
                 if p == 2 {
                     32
@@ -173,7 +206,7 @@ impl Reader<'_> {
             return None;
         }
         let (dst, rm) = self.modrm(64)?;
-        let immediate = if map == 3 || map == 1 && matches!(op, 0xc6 | 0x70) {
+        let immediate = if map == 3 || map == 1 && matches!(op, 0xc2 | 0xc6 | 0x70) {
             self.byte()?
         } else {
             0
@@ -235,10 +268,13 @@ impl Vex {
         // XMM0 and XMM1 are formal parameters, independent even if the
         // actual operands alias. This is the register spelling of the
         // equivalent legacy instruction, including its immediate.
+        self.register_form(parent, 0xc1, control)
+    }
+    fn register_form(&self, parent: &Builder, modrm: u8, control: u8) -> Option<Instruction> {
         let bytes = [
             if self.map == 2 { 0x38 } else { 0x3a },
             self.op,
-            0xc1,
+            modrm,
             control,
         ];
         let mut lane = Builder::new(crate::Arch::X86);
@@ -255,7 +291,12 @@ impl Vex {
             short_addr: false,
             lock: false,
         };
-        reader.escape()?;
+        if self.map == 1 && self.op == 0xc2 {
+            reader.pos += 1;
+            reader.float_selection(self.op, true)?;
+        } else {
+            reader.escape()?;
+        }
         Some(lane.finish(0))
     }
 }
@@ -274,6 +315,7 @@ impl Builder {
         let map = |value, temps: &[Value]| match value {
             Imm(_) => Some(value),
             Temp(t) => temps.get(t).copied(),
+            Reg(crate::MXCSR) => Some(value),
             Reg(r) => [x[0], x[1], y[0], y[1]]
                 .get(usize::from(r.checked_sub(VECTOR)?))
                 .copied(),

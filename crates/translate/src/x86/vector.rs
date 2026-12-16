@@ -307,8 +307,8 @@ impl Reader<'_> {
 
 impl Reader<'_> {
     /// Legacy MIN and MAX choose the second operand on ties and NaNs.
-    /// CMP uses three predicate bits and produces a full lane mask.
-    pub(super) fn float_selection(&mut self, op: u8) -> Option<()> {
+    /// VEX comparisons extend the eight legacy predicates to 32.
+    pub(super) fn float_selection(&mut self, op: u8, vex: bool) -> Option<()> {
         let b = self.b;
         let (bits, scalar) = match (self.word, self.repeat) {
             (false, 0) => (32, false),
@@ -318,7 +318,11 @@ impl Reader<'_> {
             _ => return None,
         };
         let (r, rm) = self.modrm(64)?;
-        let predicate = if op == 0xc2 { self.byte()? & 7 } else { 0 };
+        let predicate = if op == 0xc2 {
+            self.byte()? & if vex { 31 } else { 7 }
+        } else {
+            0
+        };
         let base = self.vector_address(rm, !scalar);
         for half in 0..if scalar { 1 } else { 2 } {
             let dst = VECTOR + r * 2 + half;
@@ -338,15 +342,21 @@ impl Reader<'_> {
                 let offset = Imm(shift.into());
                 let lane = |v| b.low(b.alu(Shr, v, offset), bits);
                 let (x, y) = (lane(Reg(dst)), lane(src));
-                let signaling = op != 0xc2 || matches!(predicate & 3, 1 | 2);
+                // Bit four reverses the choice of signaling comparison.
+                let signaling =
+                    op != 0xc2 || (matches!(predicate & 3, 1 | 2) ^ (predicate & 16 != 0));
                 let [x, y] = b.sse_compare(bits, x, y, signaling);
                 let value = if op == 0xc2 {
                     let [less, equal, unordered] = b.float_order(bits, x, y);
-                    let matched = match predicate & 3 {
+                    let matched = match predicate & 11 {
                         0 => equal,
                         1 => less,
                         2 => b.alu(Or, less, equal),
-                        _ => unordered,
+                        3 => unordered,
+                        8 => b.alu(Or, equal, unordered),
+                        9 => b.alu(Or, less, unordered),
+                        10 => b.alu(Or, b.alu(Or, less, equal), unordered),
+                        _ => Imm(0),
                     };
                     let bit = if predicate & 4 == 0 {
                         matched

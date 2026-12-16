@@ -101,6 +101,16 @@ fn inventory() {
             required(c) && !forms.contains_key(&(c, false)) && !forms.contains_key(&(c, true))
         })
         .collect();
+    verify(
+        forms,
+        &missing,
+        include_str!("../../../../tests/translate/v2.txt"),
+    );
+}
+
+type Forms = BTreeMap<(Code, bool), Vec<u8>>;
+
+fn verify(forms: Forms, missing: &[Code], recorded: &str) {
     let mut inventory = String::new();
     let mut illegal = Vec::new();
     let mut previous = None;
@@ -123,13 +133,11 @@ fn inventory() {
             }
         }
     }
-    const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/translate/v2.txt");
     inventory.push('\n');
     assert!(
         missing.is_empty() && illegal.is_empty(),
         "missing {missing:?}\nillegal {illegal:?}"
     );
-    let recorded = std::fs::read_to_string(PATH).unwrap();
     let mut expected = String::new();
     for line in recorded.lines() {
         let (encoding, digest) = line.rsplit_once(' ').unwrap();
@@ -149,7 +157,12 @@ fn avx_inventory() {
         for op in 0..=255 {
             for control in 0x68..=0x7f {
                 for wide in [0, 128] {
-                    for rm in [0xc1, 6] {
+                    let operands: &[u8] = if map == 1 && matches!(op, 0x71..=0x73) {
+                        &[0xd1, 0xd9, 0xe1, 0xf1, 0xf9]
+                    } else {
+                        &[0xc1, 6]
+                    };
+                    for &rm in operands {
                         let bytes = [0xc4, 0xe0 | map, wide | control, op, rm, 0x35];
                         let decoded = Decoder::new(64, &bytes, DecoderOptions::NONE).decode();
                         let code = decoded.code();
@@ -177,26 +190,9 @@ fn avx_inventory() {
             }
         }
     }
-    let mut text = String::new();
-    let mut previous = None;
-    for ((code, _), bytes) in forms {
-        if previous != Some(code) {
-            if previous.is_some() {
-                text.push('\n');
-            }
-            write!(text, "{code:?}").unwrap();
-            previous = Some(code);
-        }
-        text.push(' ');
-        for b in &bytes {
-            write!(text, "{b:02x}").unwrap();
-        }
-    }
-    text.push('\n');
-    let expected = include_str!("../../../../tests/translate/avx.txt")
-        .lines()
-        .map(|line| line.rsplit_once(' ').unwrap().0)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(text.trim_end(), expected);
+    verify(
+        forms,
+        &[],
+        include_str!("../../../../tests/translate/avx.txt"),
+    );
 }

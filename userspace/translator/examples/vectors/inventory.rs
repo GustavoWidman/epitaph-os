@@ -50,7 +50,8 @@ pub(super) fn check(record: bool, avx: bool) {
                 || name.starts_with("Rsqrt")
                 || name.starts_with("VEX_Vrcp")
                 || name.starts_with("VEX_Vrsqrt");
-            for n in 0..4 {
+            let compare = avx && bytes.get(3) == Some(&0xc2);
+            for n in 0..if compare { 32 } else { 4 } {
                 let mut c = sample(Arch::X86, &mut rng);
                 if name.starts_with("Ldmxcsr") {
                     c.memory[0] = (c.memory[0] & 0xe07f) | 0x1f80;
@@ -90,6 +91,9 @@ pub(super) fn check(record: bool, avx: bool) {
                     c.bytes.extend([0x0f, 0xae, 0x4e, 64]);
                 } else {
                     c.bytes.extend(&bytes);
+                    if compare {
+                        *c.bytes.last_mut().unwrap() = n;
+                    }
                 }
                 if mmx {
                     c.bytes
