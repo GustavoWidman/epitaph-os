@@ -37,6 +37,15 @@
     '';
   };
 
+  services.restic.backups.local = {
+    paths = [ "/srv/archive" ];
+    repository = "/var/lib/backups";
+    passwordFile = "/run/backup-password";
+    initialize = true;
+    createWrapper = true;
+    timerConfig = null;
+  };
+
   services.postgresql = {
     enable = true;
     ensureDatabases = [ "app" ];
