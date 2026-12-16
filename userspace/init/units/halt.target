@@ -1,0 +1,6 @@
+[Unit]
+Description=Halt
+DefaultDependencies=no
+Requires=systemd-halt.service
+After=systemd-halt.service
+AllowIsolate=yes

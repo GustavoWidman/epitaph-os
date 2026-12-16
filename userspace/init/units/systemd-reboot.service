@@ -1,0 +1,10 @@
+[Unit]
+Description=Starts the machine again
+DefaultDependencies=no
+Requires=shutdown.target umount.target final.target
+After=shutdown.target umount.target final.target
+SuccessAction=reboot-force
+
+[Service]
+Type=oneshot
+ExecStart=:true
