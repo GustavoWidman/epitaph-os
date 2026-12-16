@@ -172,9 +172,13 @@ pub fn rt_sigtimedwait(set: u64, info: u64, timeout: u64, set_size: u64) -> Resu
         thread_signals(&mut |signals| {
             saved = signals.mask;
             signals.mask &= !set;
+            signals.awaited = saved & set;
         });
         sched::sleep_until_woken(deadline, signal::pending);
-        thread_signals(&mut |signals| signals.mask = saved);
+        thread_signals(&mut |signals| {
+            signals.mask = saved;
+            signals.awaited = 0;
+        });
         work::run();
         if signal::pending_set() & set == 0 && signal::has_arrived() {
             return Err(Errno::EINTR);

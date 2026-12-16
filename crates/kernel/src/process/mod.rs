@@ -1015,6 +1015,10 @@ pub struct ThreadSignals {
     /// The mask to restore once a handler is set up or the call returns:
     /// `rt_sigsuspend` and `ppoll` replace the mask for their wait only.
     pub saved_mask: Option<u64>,
+    /// The blocked signals that `rt_sigtimedwait` waits for, which are not
+    /// in `mask` meanwhile. One is kept as a blocked signal is, whatever its
+    /// action.
+    pub awaited: u64,
 }
 
 impl ThreadSignals {
@@ -1024,6 +1028,7 @@ impl ThreadSignals {
             altstack,
             pending: Pending::default(),
             saved_mask: None,
+            awaited: 0,
         }
     }
 }
