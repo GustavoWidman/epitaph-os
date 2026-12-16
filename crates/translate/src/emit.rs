@@ -4,6 +4,7 @@
 
 mod arm;
 mod x86;
+pub(super) use x86::arm_condition;
 
 use crate::ir::{Arithmetic, Instruction, Op, Value};
 use crate::{unit::Node, Arch, Block, Exit, Features, Link, Site, Unit, PC};

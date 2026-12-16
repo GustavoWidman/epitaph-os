@@ -2,7 +2,7 @@
 //! RDX holds the upper half of wide products.
 
 use super::{Machine, Op, Place};
-use crate::ir::{Alu::*, Atomic};
+use crate::ir::{Alu, Alu::*, Arithmetic, Atomic};
 use crate::{registers, Arch};
 use alloc::vec::Vec;
 
@@ -93,8 +93,10 @@ impl Machine for X86 {
     }
     fn frame(&mut self, size: usize, enter: bool) {
         if size != 0 {
-            self.bytes(&[0x48, 0x81, if enter { 0xec } else { 0xc4 }]);
-            self.bytes(&(size as u32).to_le_bytes());
+            // LEA preserves flags from the last operation for Jcc.
+            self.bytes(&[0x48, 0x8d, 0xa4, 0x24]);
+            let disp = if enter { -(size as i32) } else { size as i32 };
+            self.bytes(&disp.to_le_bytes());
         }
     }
     fn enter(&mut self) {
@@ -148,6 +150,45 @@ impl Machine for X86 {
         } else {
             self.0.push(0xc3)
         }
+    }
+    fn arithmetic(&mut self, op: Arithmetic, [a, b]: [Place; 2]) {
+        self.materialize(0, a);
+        self.materialize(1, b);
+        if op.bits == 64 {
+            self.0.push(0x48)
+        }
+        let opcode = match op.op {
+            Add => 0x01,
+            Sub if op.dst.is_none() => 0x39,
+            Sub => 0x29,
+            And => 0x21,
+            _ => unreachable!(),
+        };
+        self.bytes(&[opcode, 0xc8]);
+        if let Some(dst) = op.dst {
+            self.write(Place::State(dst));
+        }
+        // Each flag home holds a canonical zero or one, so SETcc only
+        // needs to update the low byte. The stores preserve RFLAGS.
+        for (slot, cc) in [
+            (crate::C, if op.op == Sub { 3 } else { 2 }),
+            (crate::Z, 4),
+            (crate::N, 8),
+            (crate::V, 0),
+        ] {
+            if op.live & (1 << slot) != 0 {
+                self.bytes(&[0x0f, 0x90 | cc, 0x87]);
+                self.bytes(&(u32::from(slot) * 8).to_le_bytes())
+            }
+        }
+    }
+    fn condition(&mut self, code: Option<u8>) -> usize {
+        let Some(cc) = code else {
+            return self.jump(true);
+        };
+        let at = self.0.len();
+        self.bytes(&[0x0f, 0x80 | cc, 0, 0, 0, 0]);
+        at
     }
     fn jump(&mut self, conditional: bool) -> usize {
         if conditional {
@@ -394,4 +435,19 @@ pub(super) fn direct(from: usize, to: Option<usize>) -> Option<Vec<u8>> {
     let mut code = Vec::from([0xe9]);
     code.extend(disp.to_le_bytes());
     Some(code)
+}
+
+pub(crate) fn arm_condition(op: Alu, code: u8) -> Option<u8> {
+    let base = match code >> 1 {
+        0 => 4,
+        1 if op == Sub => 3,
+        1 => 2,
+        2 => 8,
+        3 => 0,
+        4 if op == Sub => 7,
+        5 => 13,
+        6 => 15,
+        _ => return None,
+    };
+    Some(base ^ (code & 1))
 }

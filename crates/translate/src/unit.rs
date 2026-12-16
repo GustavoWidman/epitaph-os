@@ -143,8 +143,21 @@ pub fn unit<'a>(
 ) -> Result<Unit, Illegal> {
     let mut nodes = graph(guest, pc, fetch)?;
     let native = guest == Arch::X86 && host == Arch::Arm;
-    if native {
-        for i in nodes.iter_mut().flat_map(|n| &mut n.instructions) {
+    for node in &mut nodes {
+        let mut previous = None;
+        for i in &mut node.instructions {
+            if guest == host {
+                i.condition = None;
+                continue;
+            }
+            if !native {
+                // x86 arithmetic can clobber host flags. Fuse only the
+                // immediate consumer and materialize the other uses.
+                i.condition = i
+                    .condition
+                    .and_then(|code| emit::arm_condition(previous?, code));
+            }
+            previous = i.arithmetic.map(|a| a.op);
             ir::native_flags(i);
         }
     }

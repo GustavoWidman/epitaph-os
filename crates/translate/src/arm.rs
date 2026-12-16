@@ -135,11 +135,11 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             };
             b.jump(reg(n), exit)
         }
-        _ if w & 0xff000010 == 0x54000000 => b.branch(
-            b.condition((w & 15) as u8),
-            pc.wrapping_add(i.offset(5, 19, 2)),
-            next,
-        ),
+        _ if w & 0xff000010 == 0x54000000 => {
+            let code = (w & 15) as u8;
+            b.branch_code.set(Some(code));
+            b.branch(b.condition(code), pc.wrapping_add(i.offset(5, 19, 2)), next)
+        }
         _ if w & 0x7e000000 == 0x34000000 || w & 0x7e000000 == 0x36000000 => {
             let (value, width) = if i.bit(25) {
                 (b.bit(reg(d), i.r(19) | ((w >> 26) as u8 & 32)), 14)
@@ -415,6 +415,13 @@ fn add_sub(b: &Builder, i: &Word) -> Option<()> {
     let op = if i.bit(30) { Sub } else { Add };
     let result = b.low(b.alu(op, x, y), bits);
     if i.bit(29) {
+        b.arithmetic.set(Some(crate::ir::Arithmetic {
+            op,
+            args: [x, y],
+            bits,
+            dst: (d != SP).then_some(d),
+            live: 0,
+        }));
         b.flags(op, b.low(x, bits), b.low(y, bits), result, bits)
     }
     if !i.bit(29) && (!i.bit(27) || i.bit(21)) {
@@ -467,6 +474,14 @@ fn logical(b: &Builder, i: &Word) -> Option<()> {
     let x = reg(i.r(5));
     let result = b.low(b.alu(op, x, y), bits);
     if i.field(29, 2) == 3 {
+        let d = i.r(0);
+        b.arithmetic.set(Some(crate::ir::Arithmetic {
+            op,
+            args: [x, y],
+            bits,
+            dst: (d != SP).then_some(d),
+            live: 0,
+        }));
         b.flags(op, x, y, result, bits);
         put(b, i.r(0), result)
     } else if immediate {
