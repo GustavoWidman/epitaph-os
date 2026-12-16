@@ -148,8 +148,6 @@ clone09
 connect02
 # delete_module returns ENOSYS.
 delete_module02
-# execve with empty argv passes argc zero.
-execve06
 # LTP reports fanotify unavailable.
 fanotify02 fanotify04 fanotify07 fanotify08 fanotify11 fanotify12 fanotify25
 # F_SETLEASE returns EINVAL.

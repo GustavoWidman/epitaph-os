@@ -70,6 +70,11 @@ fn report(name: &str, comm: &str) -> i32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.is_empty() || args == [""] {
+        assert_eq!(args, [""]);
+        assert_eq!(must(fs::read("/proc/self/cmdline"), "cmdline"), [0]);
+        return;
+    }
     if let [_, name, comm] = &args[..] {
         std::process::exit(report(name, comm));
     }
@@ -92,6 +97,14 @@ fn main() {
     let program = must(File::open(format!("{DIR}/program")), "open");
     let program = program.as_raw_fd() as u64;
 
+    expect(run(dir, "program", &[], 0), 0, "empty argument vector");
+    let child = sys::spawn(|| {
+        let path = c"/proc/self/exe".as_ptr() as u64;
+        let env = [c"KEY=value".as_ptr() as u64, 0];
+        let _ = call(Sys::execve, [path, 0, env.as_ptr() as u64]);
+        1
+    });
+    expect(sys::exit_code(sys::wait(child)), Some(0), "null argv");
     let full = format!("{DIR}/program");
     expect(
         run(CWD, &full, &["x", &full, "program"], 0),
