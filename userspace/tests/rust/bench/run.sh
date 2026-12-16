@@ -15,6 +15,7 @@ if [ "${1-}" = build ]; then
     mkdir -p "$out/src"
     cp "$suite/bench/"Cargo.* "$out/"
     cp "$suite/bench/src/main.rs" "$out/src/"
+    touch "$out/src/main.rs"
     export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
     build_server . aarch64-unknown-linux-musl linux --locked
     build_server .#epitaph aarch64-unknown-epitaph epoll --locked
@@ -46,16 +47,23 @@ done
     cat "$suite/measure_native.sh"
 } > "$suite/measure_attached.sh"
 
+samples=${1:-5}
 i=1
-while [ "$i" -le "${1:-5}" ]; do
+while [ "$i" -le "$samples" ]; do
     for kernel in linux epitaph; do
-        cases=rust::measure_linux
+        set -- rust::measure_linux
+        expected=16
         if [ "$kernel" = epitaph ]; then
-            cases="$cases rust::measure_epoll rust::measure_native rust::measure_attached"
+            expected=64
+            set -- "$@" rust::measure_epoll rust::measure_native rust::measure_attached
         fi
-        cargo xtask test $cases --arch aarch64 --jobs 2 --release --kernel "$kernel"
+        cargo xtask test "$@" --arch aarch64 --jobs 2 --release --kernel "$kernel"
         cp "build/test-logs/$kernel-aarch64-smp4-boot-rust.log" "$out/$kernel-$i.log"
         grep -E 'EPT test measure_.* start|^bench ' "$out/$kernel-$i.log"
+        if [ "$(grep -c '^bench ' "$out/$kernel-$i.log")" -ne "$expected" ]; then
+            echo "incomplete $kernel sample $i" >&2
+            exit 1
+        fi
     done
     i=$((i + 1))
 done
