@@ -39,7 +39,7 @@ struct Hop {
 
 /// The frames on their way on one CPU, which alone touches them. The flags
 /// spare a frame that finds room the lock.
-pub struct Backlog {
+pub(crate) struct Backlog {
     hops: IrqSpinLock<VecDeque<Hop>>,
     /// There are some in `hops`. It changes under the lock.
     waiting: AtomicBool,
@@ -49,7 +49,7 @@ pub struct Backlog {
 }
 
 impl Backlog {
-    pub const fn new() -> Backlog {
+    pub(crate) const fn new() -> Backlog {
         Backlog {
             hops: IrqSpinLock::new(VecDeque::new()),
             waiting: AtomicBool::new(false),
