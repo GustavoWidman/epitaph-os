@@ -390,7 +390,12 @@ pub fn request(space: &Space, asker: &Asker, message: &Message, host: &dyn Host)
         }
         kind::GET_CPU_STATISTICS if dump => Ok(Answer::Dump(
             reply(kind::GET_CPU_STATISTICS),
-            alloc::vec![cpu_statistics(space)],
+            space
+                .statistics
+                .iter()
+                .enumerate()
+                .map(|(cpu, stats)| cpu_statistics(cpu, stats))
+                .collect(),
         )),
         kind::GET_STATISTICS => {
             let mut writer = Writer::new(usize::MAX);
@@ -411,9 +416,8 @@ pub(super) fn seconds(left: Duration) -> u32 {
     (left + TICK).as_secs() as u32
 }
 
-/// The numbers of `conntrack -S`, which all the CPUs share here.
-fn cpu_statistics(space: &Space) -> Item {
-    let all = &space.statistics;
+/// One CPU's line of `conntrack -S`.
+fn cpu_statistics(cpu: usize, all: &super::Statistics) -> Item {
     // `CTA_STATS_*`
     const RESTARTS: u16 = 13;
     const TOO_LONG: u16 = 15;
@@ -429,15 +433,22 @@ fn cpu_statistics(space: &Space) -> Item {
     ]
     .map(|(kind, value)| (kind, value.load(Relaxed)));
     Box::new(move |writer, header| {
-        writer.message(header, &Generic::default(), |out| {
-            for (kind, value) in values {
-                out.be32(kind, value);
-            }
-            // Readers of the table hold its locks, so none starts over, and no
-            // chain of it has a longest length.
-            out.be32(RESTARTS, 0);
-            out.be32(TOO_LONG, 0);
-        })
+        writer.message(
+            header,
+            &Generic {
+                resource: cpu as u16,
+                ..Generic::default()
+            },
+            |out| {
+                for (kind, value) in values {
+                    out.be32(kind, value);
+                }
+                // Readers of the table hold its locks, so none starts over, and no
+                // chain of it has a longest length.
+                out.be32(RESTARTS, 0);
+                out.be32(TOO_LONG, 0);
+            },
+        )
     })
 }
 

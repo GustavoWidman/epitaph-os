@@ -90,11 +90,30 @@ fn heard(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
 }
 
 /// Clients with the same port are told apart, and each hears its own answer.
+fn collisions(router: &Machine) -> u64 {
+    router.on(|| {
+        let text = std::fs::read_to_string("/proc/net/stat/nf_conntrack").unwrap();
+        let mut lines = text.lines();
+        let found = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .position(|s| s == "found")
+            .unwrap();
+        lines
+            .map(|line| {
+                u64::from_str_radix(line.split_whitespace().nth(found).unwrap(), 16).unwrap()
+            })
+            .sum()
+    })
+}
+
 fn clients(net: &Network, server: &str, addresses: [&str; 2], router: &str) {
     let far = datagrams(&net.server, server, PORT);
     let to = must(far.local_addr(), "an address");
     let [one, two] = [0, 1].map(|at| datagrams(&net.clients[at], addresses[at], 5000));
     let mut seen = Vec::new();
+    let before = collisions(&net.router);
     for (socket, text) in [(&one, &b"one"[..]), (&two, b"two")] {
         must(socket.send_to(text, to), "a datagram");
         let (bytes, from) = heard(&far);
@@ -102,6 +121,10 @@ fn clients(net: &Network, server: &str, addresses: [&str; 2], router: &str) {
         expect(from.ip().to_string(), router.into(), "who it comes from");
         seen.push(from);
     }
+    assert!(
+        collisions(&net.router) > before,
+        "NAT found a port already taken"
+    );
     expect(seen[0].port(), 5000, "a port that was free");
     expect(seen[0] == seen[1], false, "two clients that look the same");
     for (at, socket) in [&one, &two].into_iter().enumerate().rev() {

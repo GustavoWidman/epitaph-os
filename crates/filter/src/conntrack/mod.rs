@@ -20,7 +20,7 @@ use spin::Once;
 
 use crate::{
     context::{Context, Host, State, Track},
-    lock::Lock,
+    lock::{Lock, PerCpu},
     map::{Map, Secret},
 };
 
@@ -44,7 +44,7 @@ const MOST_EVENTS: usize = 4096;
 /// After this time of packets both ways UDP counts as a stream.
 const STREAM: Duration = Duration::from_secs(2);
 
-/// What `conntrack -S` shows of the whole namespace.
+/// What `conntrack -S` shows of one CPU in a namespace.
 #[derive(Default)]
 pub struct Statistics {
     pub found: AtomicU32,
@@ -92,7 +92,7 @@ impl Event {
 pub struct Space {
     table: Once<Table>,
     pub settings: Settings,
-    pub statistics: Statistics,
+    pub statistics: PerCpu<Statistics>,
     count: AtomicUsize,
     next: AtomicU32,
     /// The groups that somebody listens to, a bit each.
@@ -269,7 +269,7 @@ impl Space {
         }
         let now = context.host.now();
         context.meta.track = self.look(context, now).unwrap_or_else(|| {
-            self.statistics.invalid.fetch_add(1, Relaxed);
+            self.statistics.own().invalid.fetch_add(1, Relaxed);
             Track {
                 state: State::Invalid,
                 ..Track::default()
@@ -286,7 +286,10 @@ impl Space {
         let proto = context.datagram.protocol;
         let upper = context.datagram.upper_front();
         if matches!(proto, protocol::ICMP | protocol::ICMPV6) {
-            let kind = *upper.first()?;
+            let Some(&kind) = upper.first() else {
+                self.statistics.own().errors.fetch_add(1, Relaxed);
+                return None;
+            };
             if proto == protocol::ICMPV6 && is_link_message(kind) {
                 return Some(Track {
                     state: State::Untracked,
@@ -295,10 +298,15 @@ impl Space {
             }
             let v6 = context.is_v6();
             if checked && !context.datagram.verify() {
+                self.statistics.own().errors.fetch_add(1, Relaxed);
                 return None;
             }
             if is_error(kind, v6) {
-                return self.look_for_error(context, now);
+                let related = self.look_for_error(context, now);
+                if related.is_none() {
+                    self.statistics.own().errors.fetch_add(1, Relaxed);
+                }
+                return related;
             }
         } else if checked && !context.datagram.verify() {
             return None;
@@ -460,11 +468,11 @@ impl Space {
                 .into_iter()
                 .find(|conn| !conn.has(status::ASSURED) || conn.is_expired(now));
             if loose.is_some_and(|conn| self.kill(&conn, now)) {
-                self.statistics.early_drop.fetch_add(1, Relaxed);
+                self.statistics.own().early_drop.fetch_add(1, Relaxed);
                 return true;
             }
         }
-        self.statistics.dropped.fetch_add(1, Relaxed);
+        self.statistics.own().dropped.fetch_add(1, Relaxed);
         let last = self.complained.load(Relaxed);
         if now.nanos().saturating_sub(last) > 5_000_000_000 || last == 0 {
             self.complained.store(now.nanos(), Relaxed);
@@ -565,12 +573,12 @@ impl Space {
             conn.original == taken.conn.original && conn.reply == taken.conn.reply
         });
         if same && taken.conn.original.protocol != protocol::TCP {
-            self.statistics.clash.fetch_add(1, Relaxed);
+            self.statistics.own().clash.fetch_add(1, Relaxed);
             track.conn = Some(taken.conn);
             return true;
         }
-        self.statistics.insert_failed.fetch_add(1, Relaxed);
-        self.statistics.dropped.fetch_add(1, Relaxed);
+        self.statistics.own().insert_failed.fetch_add(1, Relaxed);
+        self.statistics.own().dropped.fetch_add(1, Relaxed);
         false
     }
 
@@ -578,7 +586,7 @@ impl Space {
     fn add(&self, conn: Arc<Conn>, now: Instant) -> bool {
         let added = self.insert(&conn, now).is_ok();
         if added {
-            self.statistics.insert.fetch_add(1, Relaxed);
+            self.statistics.own().insert.fetch_add(1, Relaxed);
         }
         added
     }

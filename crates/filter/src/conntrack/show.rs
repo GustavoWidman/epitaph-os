@@ -18,6 +18,38 @@ use super::{
 };
 
 impl Space {
+    /// `/proc/net/stat/nf_conntrack`. The namespace count repeats for each CPU.
+    /// No expectations, lockless retries or hash chain limits are in use.
+    pub fn counters(&self) -> String {
+        let mut out = String::from("entries clashres found new invalid ignore delete chainlength insert insert_failed drop early_drop icmp_error expect_new expect_create expect_delete search_restart\n");
+        let entries = self.count() as u32;
+        for cpu in self.statistics.iter() {
+            let _ = write!(out, "{entries:08x}");
+            for field in [
+                Some(&cpu.clash),
+                Some(&cpu.found),
+                None,
+                Some(&cpu.invalid),
+                None,
+                None,
+                None,
+                Some(&cpu.insert),
+                Some(&cpu.insert_failed),
+                Some(&cpu.dropped),
+                Some(&cpu.early_drop),
+                Some(&cpu.errors),
+                None,
+                None,
+                None,
+                None,
+            ] {
+                let _ = write!(out, " {:08x}", field.map_or(0, |value| value.load(Relaxed)));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     /// A line for each connection.
     pub fn list(&self, now: Instant) -> String {
         let counted = self.settings.is_on(Setting::Accounting);

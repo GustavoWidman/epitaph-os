@@ -338,6 +338,7 @@ fn masquerading_gives_each_client_a_port() {
         world
             .space
             .statistics
+            .own()
             .found
             .load(std::sync::atomic::Ordering::Relaxed),
         1
@@ -669,6 +670,7 @@ fn an_old_fin_still_belongs_to_the_connection() {
         world
             .space
             .statistics
+            .own()
             .invalid
             .load(std::sync::atomic::Ordering::Relaxed),
         0
@@ -756,7 +758,7 @@ fn only_netlink_insertions_count_as_inserts() {
     let world = masquerading(family::IPV4);
     world.space.listen(1 << Event::New.group());
     fate(&world, 53);
-    assert_eq!(world.space.statistics.insert.load(Relaxed), 0);
+    assert_eq!(world.space.statistics.own().insert.load(Relaxed), 0);
     let (_, bytes) = world.space.events().pop_front().unwrap();
     let message = net::netlink::messages(&bytes).next().unwrap();
     let other = World::new();
@@ -765,5 +767,5 @@ fn only_netlink_insertions_count_as_inserts() {
     assert_eq!(insert().err().map(|error| error.errno), Some(Errno::ENOMEM));
     other.space.settings.set(Setting::Max, 1);
     assert!(insert().is_ok());
-    assert_eq!(other.space.statistics.insert.load(Relaxed), 1);
+    assert_eq!(other.space.statistics.own().insert.load(Relaxed), 1);
 }
