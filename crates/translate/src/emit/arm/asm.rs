@@ -98,9 +98,6 @@ impl Arm {
     pub(super) fn pop_pair(&mut self, a: u32, b: u32) {
         self.word(0xa8c103e0 | b << 10 | a)
     }
-    pub(super) fn mov_sp(&mut self, dst: u32, src: u32) {
-        self.word(0x91000000 | src << 5 | dst)
-    }
     pub(super) fn branch_zero(&mut self, r: u32, zero: bool) -> usize {
         let at = self.code.len();
         self.word((if zero { 0xb4000000 } else { 0xb5000000 }) | r);
@@ -339,7 +336,13 @@ impl Arm {
         let form = if op.carry == Carry::InputOutput {
             0x1a000000 | b << 16
         } else if let Some(k) = imm {
-            0x11000000 | k << 10
+            const SHIFT_12: u32 = 1 << 22;
+            let field = if k > 4095 {
+                SHIFT_12 | (k >> 12) << 10
+            } else {
+                k << 10
+            };
+            0x11000000 | field
         } else {
             0x0b000000 | b << 16
         };
@@ -462,11 +465,10 @@ impl Arm {
     pub(super) fn sub_shifted(&mut self, dst: u32, a: u32, b: u32, shift: u32) {
         self.word(0xcb000000 | b << 16 | shift << 10 | a << 5 | dst);
     }
-    pub(super) fn branch_register(&mut self, r: u32) {
-        self.word(0xd61f0000 | r << 5);
-    }
-    pub(super) fn branch_bit_clear(&mut self, r: u32, bit: u32, distance: u32) {
-        self.word(0x36000000 | bit << 19 | distance << 5 | r);
+    pub(super) fn branch_register(&mut self, r: u32, link: bool) {
+        const BR: u32 = 0xd61f0000;
+        const BLR: u32 = 0xd63f0000;
+        self.word(if link { BLR } else { BR } | r << 5);
     }
     pub(super) fn load_pair(&mut self, x: u32, y: u32, base: u32) {
         self.word(0xa9400000 | y << 10 | base << 5 | x);

@@ -1,7 +1,7 @@
 //! A writeback transfer commits guest RSP only when the access succeeds.
 //! Ordered transfers need separate arithmetic and alignment fallback sites.
 
-use super::{Arm, Place};
+use super::{Arm, Machine, Place, Xor};
 use crate::{ir::Stack, Features};
 
 const SP: u32 = 10;
@@ -9,9 +9,9 @@ const TARGET: u32 = 1;
 const NEXT: u32 = 2;
 
 pub(super) enum Prepared {
-    /// X2 holds the guest continuation. An indirect call also has X1
-    /// ready for the lookup, which only spills it on a miss.
-    Call(bool),
+    /// X2 holds the continuation. Keep the target in its pinned
+    /// register unless the push itself would overwrite it.
+    Call(Option<u32>),
     Return,
 }
 
@@ -50,17 +50,65 @@ impl Arm {
             Stack::Push(r) => self.push_guest(self.reg(Place::State(r)).unwrap(), features),
             Stack::Pop(r) => self.pop_guest(self.reg(Place::State(r)).unwrap(), 8, features),
             Stack::Call { next, target } => {
-                if let Some(r) = target {
-                    self.mov(TARGET, self.reg(Place::State(r)).unwrap());
-                }
+                let target = target.map(|r| {
+                    let r = self.reg(Place::State(r)).unwrap();
+                    if r == SP {
+                        self.mov(TARGET, r);
+                        TARGET
+                    } else {
+                        r
+                    }
+                });
                 self.constant(NEXT, next);
                 self.push_guest(NEXT, features);
-                self.stack = Some(Prepared::Call(target.is_some()));
+                self.stack = Some(Prepared::Call(target));
             }
             Stack::Return(delta) => {
                 self.pop_guest(TARGET, delta, features);
                 self.stack = Some(Prepared::Return);
             }
         }
+    }
+
+    pub(super) fn record_call(&mut self, next: u64) {
+        // A prediction occupies 16 bytes. At 256 outstanding calls,
+        // discard predictions without disturbing the guest stack.
+        let room = self.return_stack_room();
+        self.reset_returns();
+        self.mov(30, 31);
+        self.bind(room);
+        if !matches!(self.stack, Some(Prepared::Call(_))) {
+            self.read(true, Place::Immediate(next));
+        }
+        if matches!(self.stack, Some(Prepared::Call(None))) {
+            self.stack = None;
+        }
+        self.push_pair(NEXT, 30);
+    }
+
+    pub(super) fn lookup(&mut self, call: bool) -> Option<usize> {
+        let pending = self.stack.take();
+        let pc = match pending {
+            Some(Prepared::Call(Some(r))) => r,
+            Some(Prepared::Return) => TARGET,
+            _ => {
+                self.memory(true, TARGET, Place::State(crate::PC));
+                TARGET
+            }
+        };
+        self.extract(2, pc, 2, 12);
+        self.add_shifted(2, 29, 2, 4);
+        self.load_pair(3, 4, 2);
+        self.logical(Xor, 64, 3, pc, 3);
+        let miss = self.branch_zero(3, false);
+        let empty = self.branch_zero(4, true);
+        self.branch_register(4, call);
+        let ret = call.then(|| self.jump(false));
+        self.bind(empty);
+        self.bind(miss);
+        if pending.is_some() {
+            self.memory(false, pc, Place::State(crate::PC));
+        }
+        ret
     }
 }

@@ -3,6 +3,20 @@
 use super::{Arm, Ordered, DMB_ISH};
 
 impl Arm {
+    pub(in crate::emit::arm) fn return_stack_limit(&mut self) {
+        const SUB_X26_SP_4096: u32 = 0xd14007fa;
+        self.word(SUB_X26_SP_4096);
+    }
+    pub(in crate::emit::arm) fn return_stack_room(&mut self) -> usize {
+        const SUB_X3_SP_X26: u32 = 0xcb3a63e3;
+        self.word(SUB_X3_SP_X26);
+        self.branch_zero(3, false)
+    }
+    pub(in crate::emit::arm) fn reset_returns(&mut self) {
+        const ADD_SP_X26_4096: u32 = 0x9140075f;
+        self.word(ADD_SP_X26_4096);
+    }
+
     pub(in crate::emit::arm) fn store_quad_post(&mut self, data: u32, base: u32) {
         const STR_Q_POST: u32 = 0x3c800400;
         self.word(STR_Q_POST | 16 << 12 | base << 5 | data);

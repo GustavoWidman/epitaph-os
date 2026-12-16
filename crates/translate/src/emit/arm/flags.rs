@@ -177,8 +177,10 @@ impl Arm {
                 31
             });
         let imm = match rhs {
-            Place::Immediate(k @ 0..=4095)
-                if matches!(op.op, Add | Sub) && op.carry != Carry::InputOutput =>
+            Place::Immediate(k)
+                if matches!(op.op, Add | Sub)
+                    && op.carry != Carry::InputOutput
+                    && (k <= 4095 || (k.is_multiple_of(4096) && k >> 12 <= 4095)) =>
             {
                 Some(k as u32)
             }

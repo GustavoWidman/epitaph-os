@@ -145,6 +145,11 @@ trait Machine {
         [None; 2]
     }
     fn indirect(&mut self);
+    /// A combined lookup and call leaves a continuation branch to link.
+    /// A miss falls through with the guest PC published.
+    fn indirect_call(&mut self, _next: u64) -> Option<usize> {
+        None
+    }
     /// Branches to the checked exit must leave the divisor in operand one.
     fn divide(&mut self, div: crate::Division) -> Vec<usize>;
     fn call(&mut self, next: u64) -> usize;
@@ -396,6 +401,15 @@ fn graph<M: Machine>(
             slow.push((checks, pc, base + stops.len()));
         }
         if let Exit::Call(next) = node.exit {
+            if node.targets.is_empty() {
+                if let Some(ret) = m.indirect_call(next) {
+                    branches.push((ret, next));
+                    #[cfg(feature = "profile")]
+                    layout.misses.push(m.code().len());
+                    m.leave(0);
+                    continue;
+                }
+            }
             let call = m.call(next);
             // All matched returns publish the callee's locals. The
             // caller may use the same registers for different slots.

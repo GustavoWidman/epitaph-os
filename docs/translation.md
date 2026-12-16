@@ -39,7 +39,7 @@ generation that issued them.
 [The register table](../crates/translate/src/lib.rs) uses instruction
 encoding numbers. The same mapping applies inside a unit and at links.
 On Arm, X0 holds the state pointer, X29 the lookup table and SP the host
-stack. X26 is the stack base for return records and X30 carries the
+stack. X26 is the lower bound for return records and X30 carries the
 host return address. X18 stays free. V16 through V31 hold XMM0 through
 XMM15. The x86 Linux system call number is in X6. Arguments in order
 are X13, X12, X8, X16, X14 and X15.
@@ -167,8 +167,18 @@ when publishing or patching. If neither range is available or the
 reservation fills, the dispatcher asks the host for fresh anonymous
 pages. A cache flush discards all pointers before reusing any page.
 
-The cache indexes units by guest entry PC. Each miss translates and
-publishes one unit. Known external direct targets
+The cache indexes units by guest entry PC. A new entry initially
+compiles just its first basic block. A countdown runs on entry from
+C or a link. On the 32nd visit, the unit returns before executing a
+guest instruction. The dispatcher recompiles the root with observed
+successors, preferring the busier arm of each branch. It redirects
+the old entry to the new one when within branch range. The old code
+and its fault map remain valid until the next flush. Self-contained
+loops can stay entirely inside the first unit. Setting
+`EPITAPH_TRANSLATE_EAGER=1` uses speculative graph translation on
+the first visit.
+
+Known external direct targets
 are patched with a relative jump while the guest is stopped. A target
 out of reach retains the dispatcher stub. Restoring the original jump
 unlinks an edge. Indirect transfers probe a 4096-entry table indexed
@@ -288,3 +298,9 @@ checking for subnormal inputs and outputs.
 | sha256 | 1.447× | 1.446× |
 | strings | 1.988× | 2.613× |
 | mandelbrot | 6.702× | 6.684× |
+
+With entry counters and the combined Arm lookup and indirect call,
+`vm` took 1.413× native time over three boots. It used 2.848 host
+instructions per guest instruction. An indirect call in the hot loop
+used 14 host instructions, including its guest stack write and host
+return prediction.

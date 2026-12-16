@@ -341,13 +341,13 @@ impl Machine for Arm {
             self.push_pair(r, r + 1);
         }
         self.mov(29, 1);
-        self.mov_sp(26, 31);
+        self.return_stack_limit();
         self.mov(30, 31);
         self.homes(true);
         self.transfer_flags(true);
         let start = self.jump(false);
         self.epilogue = Some(self.code.len());
-        self.mov_sp(31, 26);
+        self.reset_returns();
         self.transfer_flags(false);
         self.homes(false);
         for r in (19u32..=29).rev().step_by(2) {
@@ -397,21 +397,12 @@ impl Machine for Arm {
         patches
     }
     fn call(&mut self, next: u64) -> usize {
-        // At 256 outstanding calls forget predictions. The architectural
-        // return addresses are independent of these host records.
-        self.mov_sp(3, 31);
-        self.sub_shifted(3, 26, 3, 0); // SUB X3,X26,X3
-        self.branch_bit_clear(3, 12, 3); // TBZ X3,#12,room
-        self.mov_sp(31, 26);
-        self.mov(30, 31);
-        if !matches!(self.stack, Some(stack::Prepared::Call(_))) {
-            self.read(true, Place::Immediate(next));
-        }
-        if matches!(self.stack, Some(stack::Prepared::Call(false))) {
-            self.stack = None;
-        }
-        self.push_pair(2, 30);
+        self.record_call(next);
         self.branch_link()
+    }
+    fn indirect_call(&mut self, next: u64) -> Option<usize> {
+        self.record_call(next);
+        self.lookup(true)
     }
     fn matched_return(&mut self) {
         let ready = matches!(self.stack.take(), Some(stack::Prepared::Return));
@@ -427,7 +418,7 @@ impl Machine for Arm {
         let miss = self.branch_zero(2, false);
         self.ret(3);
         self.bind(miss);
-        self.mov_sp(31, 26);
+        self.reset_returns();
         self.mov(30, 31);
         self.bind(empty);
         self.stack = Some(stack::Prepared::Return);
@@ -436,22 +427,7 @@ impl Machine for Arm {
         self.integer_division(div)
     }
     fn indirect(&mut self) {
-        let pending = self.stack.take().is_some();
-        if !pending {
-            self.memory(true, 1, Place::State(crate::PC));
-        }
-        self.extract(2, 1, 2, 12); // UBFX X2,X1,#2,#12
-        self.add_shifted(2, 29, 2, 4); // ADD X2,X29,X2,LSL #4
-        self.load_pair(3, 4, 2); // LDP X3,X4,[X2]
-        self.logical(Xor, 64, 3, 1, 3); // EOR X3,X1,X3
-        let miss = self.branch_zero(3, false);
-        let empty = self.branch_zero(4, true);
-        self.branch_register(4); // BR X4
-        self.bind(empty);
-        self.bind(miss);
-        if pending {
-            self.memory(false, 1, Place::State(crate::PC));
-        }
+        self.lookup(false);
     }
     fn leave(&mut self, token: usize) {
         if let Some(epilogue) = self.epilogue {
@@ -515,6 +491,10 @@ impl Machine for Arm {
     }
     fn copy(&mut self, from: Place, to: Place) {
         if from == to {
+            return;
+        }
+        if let (Place::Immediate(value), Some(dst)) = (from, self.reg(to)) {
+            self.constant(dst, value);
             return;
         }
         let r = self.operand(from, false);
