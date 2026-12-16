@@ -562,6 +562,35 @@ impl Machine for Arm {
         if preserve && !flags && !aux && !parity && op.dst.is_none() {
             return;
         }
+        // TEST r,r has no destination. The input itself is both
+        // deferred flag operands, including for a 32-bit test.
+        if lhs == rhs && op.op == And && op.dst.is_none() {
+            if flags {
+                self.word(wide | 0x7100001f | a << 5)
+            } // CMP r,#0
+            if parity {
+                self.mov(27, a)
+            }
+            if aux {
+                self.mov(28, a)
+            }
+            return;
+        }
+        if lhs == rhs && matches!(op.op, Xor | Sub) && op.carry == Carry::Output {
+            if flags {
+                self.word(0xeb1f03ff)
+            } // CMP XZR,XZR
+            if let Some(r) = op.dst {
+                self.mov(self.reg(Place::State(r)).unwrap(), 31)
+            }
+            if parity {
+                self.mov(27, 31)
+            }
+            if aux {
+                self.mov(28, 31)
+            }
+            return;
+        }
         let dst = op
             .dst
             .map(|r| self.reg(Place::State(r)).unwrap())

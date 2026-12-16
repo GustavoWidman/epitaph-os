@@ -219,6 +219,20 @@ mod tests {
     use crate::{Arch::*, C, Z};
 
     #[test]
+    fn self_test_and_branch_use_two_instructions_when_flags_die() {
+        // TEST EAX,EAX; JZ next; ADD EAX,1; SYSCALL
+        let bytes = [0x85, 0xc0, 0x74, 0, 0x83, 0xc0, 1, 0x0f, 0x05];
+        let code = unit(X86, Arm, Features::default(), 0, 0, |p| {
+            bytes.get(p as usize..)
+        })
+        .unwrap()
+        .text;
+        let at = |pc| code.sites.iter().find(|s| s.pc == pc).unwrap().offset;
+        assert_eq!(at(2) - at(0), 4);
+        assert_eq!(at(4) - at(2), 4);
+    }
+
+    #[test]
     fn compare_scheduling_respects_sources_and_faults() {
         for (middle, moves) in [
             (0x910005efu32, true),
