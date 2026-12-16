@@ -248,7 +248,7 @@ A shell script `userspace/tests/store/<name>.sh` is the test `store::<name>`, ru
 
 The dev shell names the store paths in `EPITAPH_STORE_X86_64` and `EPITAPH_STORE_AARCH64`, which are fetched as the nix boot's are. The disk is `build/<arch>/store.img`.
 
-`store::liburing` runs liburing's own tests of `io_uring`, four at a time, each in a directory of its own. `userspace/tests/liburing` builds them for both architectures from the version nixpkgs has, as a package that xtask adds to the disks, with `liburing-tests <name>...` to run them: a test fails when it exits with anything but 0 or 77, which says that it was skipped, or takes more than 15 seconds, and one that failed is tried once more alone, since some of them measure time. The script names those it leaves out, each with the reason; those that only take long are in `apps::liburing`.
+`store::liburing` runs liburing's own tests of `io_uring`, four at a time, each in a directory and a network of its own. `userspace/tests/liburing` builds them for both architectures from the version nixpkgs has, as a package that xtask adds to the disks, with `liburing-tests <name>...` to run them: a test fails when it exits with anything but 0 or 77, which says that it was skipped, or takes more than 15 seconds, and one that failed is tried once more alone, since some of them measure time. The script names those it leaves out, each with the reason; those that only take long are in `apps::liburing`.
 
 ### The hello boot
 
