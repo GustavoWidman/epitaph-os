@@ -13,11 +13,11 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::Range;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use abi::{FallocFlags, Seals, Timespec};
 use cred::{Cred, FILE_CAPS_XATTR};
@@ -42,6 +42,10 @@ const DIRENT_SIZE: u64 = 20;
 const RELATIME_INTERVAL: i64 = 24 * 60 * 60;
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 const RAMFS_MAGIC: i64 = 0x8584_58f6;
+
+/// What the handle of a file starts with: numbers are used once, so there is
+/// one generation of each.
+const GENERATION: [u8; 4] = [0; 4];
 
 /// How many pages `fallocate` fills while it holds the file.
 const FILL_PAGES: u64 = 64;
@@ -74,6 +78,8 @@ struct Shared {
     pages: Room,
     /// One for each inode, and one for each further name it has.
     inodes: Room,
+    /// The inodes that gave a handle, by their numbers.
+    handed_out: Mutex<BTreeMap<u64, Weak<Node>>>,
 }
 
 /// The most pages and the most inodes of a tmpfs that is mounted without a
@@ -146,6 +152,7 @@ impl Tmpfs {
             namespace: Mutex::new(()),
             pages: Room::new(pages),
             inodes: Room::new(inodes),
+            handed_out: Mutex::new(BTreeMap::new()),
         });
         let root = Node::new(
             &shared,
@@ -156,7 +163,11 @@ impl Tmpfs {
             options.gid,
         )
         .expect("any limit leaves room for the root");
-        root.state.lock().nlink = 2;
+        {
+            let mut state = root.state.lock();
+            state.nlink = 2;
+            state.above = root.this.clone();
+        }
         Arc::new(Tmpfs {
             shared,
             root,
@@ -220,10 +231,22 @@ impl FileSystem for Tmpfs {
         self.shared.name == "tmpfs"
     }
 
+    /// Its handles name no directory, so they cannot be connectable.
+    fn finds_by_handle(&self, connectable: bool) -> bool {
+        self.shared.name != "ramfs" && !connectable
+    }
+
+    fn by_handle(&self, handle: &Handle) -> Result<Arc<dyn Inode>> {
+        let ino = self.inode_of(handle).ok_or(Errno::ESTALE)?;
+        let node = self.shared.handed_out.lock().get(&ino).cloned();
+        let node = node.and_then(|node| node.upgrade());
+        Ok(node.ok_or(Errno::ESTALE)?)
+    }
+
     /// Whether or not the file is still there: no other gets its number.
     fn inode_of(&self, handle: &Handle) -> Option<u64> {
-        let id = handle.bytes.get(4..12).filter(|_| handle.kind == 1)?;
-        Some(u64::from_le_bytes(id.try_into().ok()?))
+        let id = handle.bytes.strip_prefix(&GENERATION)?.get(..8)?;
+        (handle.kind == 1).then_some(u64::from_le_bytes(id.try_into().ok()?))
     }
 
     /// Without a limit the counts of what it limits are 0.
@@ -305,6 +328,7 @@ impl FileSystem for Tmpfs {
 }
 
 struct Node {
+    this: Weak<Node>,
     ino: u64,
     file_type: FileType,
     fs: Arc<Shared>,
@@ -313,6 +337,8 @@ struct Node {
     writer: SleepyMutex<()>,
     state: Mutex<State>,
     usage: FileUsage,
+    /// Whether it is in [`Shared::handed_out`].
+    handed_out: AtomicBool,
 }
 
 struct State {
@@ -321,6 +347,8 @@ struct State {
     /// A name may be given to it though it has none, as to a new file of
     /// `O_TMPFILE`.
     linkable: bool,
+    /// The directory that has the name it got last; the root is in itself.
+    above: Weak<Node>,
     uid: u32,
     gid: u32,
     atime: Timespec,
@@ -498,7 +526,8 @@ impl Node {
             return Err(Errno::ENOSPC);
         }
         let now = fs.host.now();
-        Ok(Arc::new(Node {
+        Ok(Arc::new_cyclic(|this| Node {
+            this: this.clone(),
             ino: fs.next_ino.fetch_add(1, Ordering::Relaxed),
             file_type,
             fs: fs.clone(),
@@ -507,6 +536,7 @@ impl Node {
                 perm,
                 nlink: 1,
                 linkable: false,
+                above: Weak::new(),
                 uid,
                 gid,
                 atime: now,
@@ -516,6 +546,7 @@ impl Node {
                 body,
             }),
             usage: FileUsage::default(),
+            handed_out: AtomicBool::new(false),
         }))
     }
 
@@ -690,6 +721,9 @@ impl Node {
 impl Drop for Node {
     fn drop(&mut self) {
         self.fs.inodes.give(1);
+        if *self.handed_out.get_mut() {
+            self.fs.handed_out.lock().remove(&self.ino);
+        }
     }
 }
 
@@ -731,10 +765,19 @@ impl Inode for Node {
         }
     }
 
-    /// A generation, which is always 0, and the inode number.
     fn handle(&self) -> Option<Handle> {
-        let bytes = [&[0; 4][..], &self.ino.to_le_bytes()].concat();
+        if !self.handed_out.load(Ordering::Acquire) {
+            let mut handed_out = self.fs.handed_out.lock();
+            handed_out.insert(self.ino, self.this.clone());
+            self.handed_out.store(true, Ordering::Release);
+        }
+        let bytes = [&GENERATION[..], &self.ino.to_le_bytes()].concat();
         Some(Handle { kind: 1, bytes })
+    }
+
+    fn above(&self) -> Result<Arc<dyn Inode>> {
+        let above = self.state.lock().above.upgrade();
+        Ok(above.ok_or(Errno::ESTALE)?)
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
@@ -1051,6 +1094,7 @@ impl Inode for Node {
                 Node::new(&self.fs, FileType::Socket, Body::Special, perm, uid, gid)
             }
         }?;
+        child.state.lock().above = self.this.clone();
         self.with_dir(|dir| dir.insert(name, child.clone()))?;
         let subdir = i32::from(child.file_type == FileType::Directory);
         let created = child.state.lock().ctime;
@@ -1092,6 +1136,7 @@ impl Inode for Node {
         }
         self.with_dir(|dir| dir.insert(name, node.clone()))?;
         let now = self.now();
+        node.state.lock().above = self.this.clone();
         node.link_changed(|nlink| nlink + 1, now);
         self.dir_changed(0, now);
         Ok(())
@@ -1168,6 +1213,8 @@ impl Inode for Node {
             }
             new_dir.with_dir(|dir| dir.insert(new_name, source.clone()))?;
             self.with_dir(|dir| dir.insert(old_name, target.clone()))?;
+            source.state.lock().above = new_dir.this.clone();
+            target.state.lock().above = self.this.clone();
             let moved = i32::from(source_dir) - i32::from(target_dir);
             if !same_dir {
                 self.dir_changed(-moved, now);
@@ -1205,6 +1252,7 @@ impl Inode for Node {
             Some(whiteout) => dir.insert(old_name, whiteout),
             None => drop(dir.remove(old_name)),
         })?;
+        source.state.lock().above = new_dir.this.clone();
         if let Some(target) = &target {
             target.loses_name();
             target.link_changed(|nlink| if target_dir { 0 } else { nlink - 1 }, now);

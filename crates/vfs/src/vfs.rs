@@ -36,16 +36,48 @@ pub struct Caller<'a> {
     pub cred: &'a Arc<Cred>,
 }
 
-/// The name of the entry of `dir` that is inode `ino`.
-fn entry_of(dir: &Arc<dyn Inode>, ino: u64) -> Result<Vec<u8>> {
-    let mut found = None;
-    dir.readdir(0, &mut |entry| {
+/// `FILEID_INO32_GEN`: an inode number and a generation of 32 bits each.
+const INO32_GENERATION: i32 = 1;
+/// `FILEID_INO32_GEN_PARENT`: those of a file and those of its directory.
+const INO32_GENERATION_PARENT: i32 = 2;
+
+/// A location of `inode` in the directory `dir`; `ESTALE` if it has none.
+fn named(dir: &Path, inode: &Arc<dyn Inode>) -> Result<Path> {
+    let ino = inode.metadata().ino;
+    let mut name = None;
+    dir.inode().readdir(0, &mut |entry| {
         if entry.ino == ino {
-            found = Some(entry.name.to_vec());
+            name = Some(entry.name.to_vec());
         }
-        found.is_none()
+        name.is_none()
     })?;
-    found.ok_or(Errno::ESTALE)
+    let dentry = dir.dentry.lookup(&name.ok_or(Errno::ESTALE)?)?;
+    match same_inode(dentry.inode(), inode) {
+        true => Ok(Path {
+            mount: dir.mount.clone(),
+            dentry,
+        }),
+        false => Err(Errno::ESTALE),
+    }
+}
+
+/// The location of the directory `dir` under `root`; `ESTALE` if it is
+/// elsewhere.
+fn locate(root: &Path, dir: Arc<dyn Inode>) -> Result<Path> {
+    let mut below = Vec::new();
+    let mut at = dir;
+    while !same_inode(root.inode(), &at) {
+        let above = at.above()?;
+        if same_inode(&above, &at) {
+            return Err(Errno::ESTALE);
+        }
+        below.push(core::mem::replace(&mut at, above));
+    }
+    let mut location = root.clone();
+    while let Some(dir) = below.pop() {
+        location = named(&location, &dir)?;
+    }
+    Ok(location)
 }
 
 /// The initial mount namespace and the kernel's special-file provider.
@@ -404,37 +436,46 @@ impl Vfs {
         }))
     }
 
+    /// The handle of the file at `location` that says which directory has
+    /// the file too. A directory says so itself, as do handles that are not
+    /// an inode number and a generation.
+    pub fn connectable_handle(&self, location: &Path) -> Option<Handle> {
+        let mut handle = location.inode().handle()?;
+        if handle.kind == INO32_GENERATION && !location.is_dir() {
+            let dir = location.dentry.parent()?.inode().handle()?;
+            handle.kind = INO32_GENERATION_PARENT;
+            handle.bytes.extend(dir.bytes);
+        }
+        Some(handle)
+    }
+
     /// The file of the mount `on` is in that gave `handle`. A directory is
-    /// found with its name, under whose directory the filesystem says it is;
-    /// any other file has none, as it may have several.
+    /// found with its name, under whose directory the filesystem says it is.
+    /// Any other file, which may have several, has one only if the handle or
+    /// the filesystem names a directory that has it.
     pub fn by_handle(&self, on: &Path, handle: &Handle) -> Result<Path> {
-        let root = &on.mount.root;
-        let found = on.filesystem().by_handle(handle)?;
-        if found.metadata().file_type != FileType::Directory {
-            let root = Path {
-                mount: on.mount.clone(),
-                dentry: root.clone(),
-            };
-            return Ok(root.unnamed(b"", found));
+        let root = on.mount.root_path();
+        let fs = on.filesystem();
+        if handle.kind == INO32_GENERATION_PARENT {
+            let [file, dir] = [0, 8].map(|at| {
+                let bytes = handle.bytes.get(at..at + 8)?.to_vec();
+                Some(Handle {
+                    kind: INO32_GENERATION,
+                    bytes,
+                })
+            });
+            let file = fs.by_handle(&file.ok_or(Errno::ESTALE)?)?;
+            let dir = fs.by_handle(&dir.ok_or(Errno::ESTALE)?)?;
+            return named(&locate(&root, dir)?, &file);
         }
-        let mut below = Vec::new();
-        let mut at = found;
-        while !same_inode(root.inode(), &at) {
-            let above = at.above()?;
-            if same_inode(&above, &at) {
-                return Err(Errno::ESTALE);
-            }
-            below.push(core::mem::replace(&mut at, above));
+        let found = fs.by_handle(handle)?;
+        if found.metadata().is_dir() {
+            return locate(&root, found);
         }
-        let mut dentry = root.clone();
-        while let Some(inode) = below.pop() {
-            let name = entry_of(dentry.inode(), inode.metadata().ino)?;
-            dentry = dentry.lookup(&name)?;
-        }
-        Ok(Path {
-            mount: on.mount.clone(),
-            dentry,
-        })
+        let named = found
+            .above()
+            .and_then(|dir| named(&locate(&root, dir)?, &found));
+        Ok(named.unwrap_or_else(|_| root.unnamed(b"", found)))
     }
 
     /// Opens the program `path` names for `execve`, which needs execute

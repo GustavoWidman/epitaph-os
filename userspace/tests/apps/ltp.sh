@@ -178,11 +178,6 @@ mprotect01
 mseal01
 # A mapping can split at the map count limit.
 munmap04
-# Handle lookup gives EOPNOTSUPP before size and pointer checks.
-name_to_handle_at01 name_to_handle_at02 open_by_handle_at01
-open_by_handle_at02
-# AT_HANDLE_CONNECTABLE returns EINVAL.
-name_to_handle_at03
 # perf_event_open is unavailable.
 perf_event_open01
 # No /proc/sys/fs/pipe-user-pages-soft.
