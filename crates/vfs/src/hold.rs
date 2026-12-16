@@ -10,12 +10,14 @@ use spin::Once;
 use crate::cpus::{self, Heat};
 use crate::mount::Mount;
 
-/// Keeps a mount, and keeps it busy.
+/// Keeps a mount alive. Only paths in use keep it busy.
 pub(crate) enum Hold {
     /// Counted at the mount itself.
     Whole(Arc<Mount>),
     /// Counted at the share of the CPU that it was made on.
     Part(Arc<Share>),
+    /// Shares the namespace's reference while describing a mount.
+    Listed(Arc<Entry>),
 }
 
 /// Where one CPU counts the holds it makes of one mount.
@@ -57,6 +59,14 @@ impl Shares {
 }
 
 impl Hold {
+    /// Looking up the name of a listed mount is still part of the listing.
+    pub fn for_walk(&self) -> Self {
+        match self {
+            Hold::Listed(entry) => Hold::Listed(entry.clone()),
+            _ => self.clone(),
+        }
+    }
+
     /// Whether both are of the same mount.
     #[inline]
     pub fn is_of(&self, mount: &Arc<Mount>) -> bool {
@@ -75,6 +85,8 @@ impl Clone for Hold {
     #[inline]
     fn clone(&self) -> Hold {
         self.shares.hold().unwrap_or_else(|| match self {
+            // A path retained by a reader is a use in its own right.
+            Hold::Listed(entry) => Hold::Whole(entry.mount.clone()),
             Hold::Whole(mount) => Hold::Whole(mount.clone()),
             // The mount went out of its tree, and this CPU's share with it.
             Hold::Part(share) => Hold::Part(share.clone()),
@@ -88,22 +100,33 @@ impl Deref for Hold {
     #[inline]
     fn deref(&self) -> &Arc<Mount> {
         match self {
+            Hold::Listed(entry) => &entry.mount,
             Hold::Whole(mount) => mount,
             Hold::Part(share) => &share.mount,
         }
     }
 }
 
+/// One reference per mount in the namespace, shared by all readers of
+/// the mount table. Readers need no references to the CPU shares.
+pub(crate) struct Entry {
+    mount: Arc<Mount>,
+}
+
 /// A mount in the list of those of a namespace, with the shares it has.
 pub(crate) struct Member {
-    mount: Arc<Mount>,
+    entry: Arc<Entry>,
     shares: Vec<Arc<Share>>,
 }
 
 impl Member {
+    pub fn listed(&self) -> Hold {
+        Hold::Listed(self.entry.clone())
+    }
+
     /// Gives the mount a share for each CPU.
     pub fn split(&mut self) {
-        let mount = &self.mount;
+        let mount = &self.entry.mount;
         mount.shares.each.call_once(|| {
             let share = || Share {
                 mount: mount.clone(),
@@ -120,7 +143,7 @@ impl From<Arc<Mount>> for Member {
     fn from(mount: Arc<Mount>) -> Member {
         Member {
             shares: mount.shares.living(),
-            mount,
+            entry: Arc::new(Entry { mount }),
         }
     }
 }
@@ -129,7 +152,7 @@ impl Deref for Member {
     type Target = Arc<Mount>;
 
     fn deref(&self) -> &Arc<Mount> {
-        &self.mount
+        &self.entry.mount
     }
 }
 

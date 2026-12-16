@@ -190,8 +190,12 @@ pub(super) fn show_unique(statx: &mut Statx, mask: u32) {
 
 /// The mount `id` of `ns`, for who sees it from `root` or has a say there.
 fn mount_in(ns: &MountNs, root: &Path, id: u64) -> Result<Path> {
-    let mounts = ns.mount_roots();
-    let found = mounts.into_iter().find(|at| unique(at.mount_id()) == id);
+    let mut found = None;
+    ns.visit_roots(|at| {
+        if unique(at.mount_id()) == id {
+            found = Some(at.clone());
+        }
+    });
     let found = found.ok_or(Errno::ENOENT)?;
     if found.is_under(root) || administers(ns) {
         Ok(found)
@@ -361,10 +365,13 @@ pub fn listmount(request: u64, ids: u64, room: u64, flags: u32) -> Result {
         ROOT => root,
         id => mount_in(&ns, &root, id)?,
     };
-    let mounts = ns.mount_roots().into_iter();
-    let below = mounts.filter(|mount| mount.is_under(&top));
-    let mut found: Vec<u64> = below.map(|mount| unique(mount.mount_id())).collect();
-    found.retain(|&id| id != request.id);
+    let mut found = Vec::new();
+    ns.visit_roots(|mount| {
+        let id = unique(mount.mount_id());
+        if id != request.id && mount.is_under(&top) {
+            found.push(id);
+        }
+    });
     found.sort_unstable();
     if flags & LISTMOUNT_REVERSE != 0 {
         found.reverse();

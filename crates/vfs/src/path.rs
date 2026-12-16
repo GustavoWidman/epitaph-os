@@ -234,7 +234,10 @@ impl Path {
 
     /// Whether `..` from here comes to `root`.
     pub fn is_under(&self, root: &Path) -> bool {
-        let mut at = self.clone();
+        let mut at = Path {
+            mount: self.mount.for_walk(),
+            dentry: self.dentry.clone(),
+        };
         while !Arc::ptr_eq(&at.mount, &root.mount) {
             match at.mount.mountpoint() {
                 Some(below) => at = below,
@@ -323,7 +326,10 @@ impl Path {
             }
         }
         let mut components = Vec::new();
-        let mut at = self.clone();
+        let mut at = Path {
+            mount: self.mount.for_walk(),
+            dentry: self.dentry.clone(),
+        };
         let mut reachable = true;
         loop {
             if at.same(root) {

@@ -15,33 +15,33 @@ pub(super) fn changes() -> u64 {
 /// `/proc/<pid>/mounts`, as seen from `root`.
 pub(super) fn table(mounts: &MountNs, root: &Path) -> String {
     let mut out = String::new();
-    for (mount, at) in seen_from(mounts, root) {
+    seen_from(mounts, root, |mount, at| {
         let mode = if mount.read_only() { "ro" } else { "rw" };
         let _ = writeln!(
             out,
             "{} {} {} {mode}{}{} 0 0",
             escape(&mount.filesystem_source()),
-            escape(&at),
+            escape(at),
             mount.filesystem_name(),
-            held(&mount),
+            held(mount),
             mount.filesystem().options()
         );
-    }
+    });
     out
 }
 
 /// `/proc/<pid>/mountstats`, as seen from `root`.
 pub(super) fn stats(mounts: &MountNs, root: &Path) -> String {
     let mut out = String::new();
-    for (mount, at) in seen_from(mounts, root) {
+    seen_from(mounts, root, |mount, at| {
         let _ = writeln!(
             out,
             "device {} mounted on {} with fstype {}",
             escape(&mount.filesystem_source()),
-            escape(&at),
+            escape(at),
             mount.filesystem_name(),
         );
-    }
+    });
     out
 }
 
@@ -49,7 +49,7 @@ pub(super) fn stats(mounts: &MountNs, root: &Path) -> String {
 pub(super) fn info(mounts: &MountNs, root: &Path) -> String {
     let mode = |read_only| if read_only { "ro" } else { "rw" };
     let mut out = String::new();
-    for (mount, at) in seen_from(mounts, root) {
+    seen_from(mounts, root, |mount, at| {
         let dev = mount.filesystem().dev();
         let _ = writeln!(
             out,
@@ -58,31 +58,28 @@ pub(super) fn info(mounts: &MountNs, root: &Path) -> String {
             mount.parent_mount_id(),
             dev.major,
             dev.minor,
-            escape(&shown_part(&mount)),
-            escape(&at),
+            escape(&shown_part(mount)),
+            escape(at),
             mode(mount.mount_flags().contains(MountFlags::RDONLY)),
-            held(&mount),
-            shared(&mount, root),
+            held(mount),
+            shared(mount, root),
             mount.filesystem_name(),
             escape(&mount.filesystem_source()),
             mode(mount.filesystem_read_only()),
             mount.filesystem().options()
         );
-    }
+    });
     out
 }
 
 /// The root of every mount with the name it has from `root`. One outside
 /// it, such as the initramfs after `switch_root`, is left out.
-fn seen_from(mounts: &MountNs, root: &Path) -> Vec<(Path, Vec<u8>)> {
-    mounts
-        .mount_roots()
-        .into_iter()
-        .filter_map(|mount| {
-            let at = mount.name_within(root)?;
-            Some((mount, at))
-        })
-        .collect()
+fn seen_from(mounts: &MountNs, root: &Path, mut visit: impl FnMut(&Path, &[u8])) {
+    mounts.visit_roots(|mount| {
+        if let Some(at) = mount.name_within(root) {
+            visit(mount, &at);
+        }
+    });
 }
 
 /// The part of its filesystem that the mount at `mount` shows the caller.

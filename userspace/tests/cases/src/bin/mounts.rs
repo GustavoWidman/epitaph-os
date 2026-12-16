@@ -183,6 +183,27 @@ fn watched() {
     }
 }
 
+/// Reading the mount table does not make the mounts in it busy.
+fn listed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let place = path("shown");
+    let target = text(&place);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                must(fs::read("/proc/self/mountinfo"), "mountinfo");
+            }
+        });
+        for _ in 0..128 {
+            bind(&path("tree/sub"), &place, 0);
+            must(call(Sys::umount2, [at(&target), 0]), "unmount while listed");
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+}
+
 /// A tmpfs gives its root the owner and the permissions its options say.
 fn owned() {
     let place = path("shown");
@@ -339,6 +360,7 @@ fn main() {
     trees();
     moved_away();
     watched();
+    listed();
     owned();
     twice();
     over_proc();
