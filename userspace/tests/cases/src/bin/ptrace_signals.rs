@@ -312,6 +312,15 @@ fn attaches() {
     put_down(pid);
 }
 
+/// Attaching also stops process 1, which no `SIGSTOP` of a program does.
+fn attaches_to_the_first_process() {
+    must(ptrace(ATTACH, 1, 0, 0), "PTRACE_ATTACH");
+    expect_next(1, Event::Signal(SIGSTOP), "the stop of an attach");
+    must(ptrace(DETACH, 1, 0, 0), "PTRACE_DETACH");
+    must(kill(1, SIGSTOP), "kill");
+    until("process 1 goes on", || matches!(state_of(1), 'R' | 'S'));
+}
+
 /// Attaching to a process that already stands takes it over, and leaves it
 /// as it was.
 fn attaches_to_a_stopped_process() {
@@ -464,6 +473,7 @@ fn main() {
     mask_of_a_suspended_thread();
     group_stop_after_attach();
     attaches();
+    attaches_to_the_first_process();
     attaches_to_a_stopped_process();
     seizes();
     waits();
