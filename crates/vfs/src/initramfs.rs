@@ -9,7 +9,9 @@ use core::fmt;
 use abi::Timespec;
 use cpio::{Entry, FileType as CpioType, Reader};
 
-use crate::{Dev, Errno, FileType, Inode, NewNode, NodeKind, Result, SetAttr, TimeSet, WriteAt};
+use crate::{
+    Acls, Dev, Errno, FileType, Inode, NewNode, NodeKind, Result, SetAttr, TimeSet, WriteAt,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnpackError {
@@ -131,6 +133,7 @@ fn unpack_entry(
                     perm: entry.permissions,
                     uid: entry.uid,
                     gid: entry.gid,
+                    acls: Acls::default(),
                 },
             )?;
             if hard_link {

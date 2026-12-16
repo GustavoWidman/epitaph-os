@@ -308,6 +308,7 @@ impl Inode for Node {
             nlink: 1,
             uid: uid.unwrap_or(0),
             gid: gid.unwrap_or(0),
+            may_have_acl: false,
             rdev: Dev::default(),
             size: match self.content {
                 Content::File { size, .. } => size,

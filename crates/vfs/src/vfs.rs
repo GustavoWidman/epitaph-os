@@ -19,8 +19,9 @@ use crate::mount_ns::{MountNs, NewMount};
 use crate::path::Path;
 use crate::walk::{Last, Parent, Walk};
 use crate::{
-    Access, Change, Dev, Errno, FdTable, FileSystem, FileType, FsContext, Handle, Inode, Metadata,
-    NewNode, NodeKind, RenameMode, Result, SleepyMutex, PATH_MAX, S_ISGID, WHITEOUT_DEV,
+    Access, AclKind, Acls, Change, Dev, Errno, FdTable, FileSystem, FileType, FsContext, Handle,
+    Inode, Metadata, NewNode, NodeKind, RenameMode, Result, SleepyMutex, PATH_MAX, S_ISGID,
+    WHITEOUT_DEV,
 };
 
 pub const RENAME_NOREPLACE: u32 = 1;
@@ -365,8 +366,7 @@ impl Vfs {
             return Err(Errno::ENOTDIR);
         }
         dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
-        let perm = mode & 0o7777 & !caller.fs.umask();
-        let node = new_node(caller, &dir, NodeKind::Regular, perm)?;
+        let node = new_node(caller, &dir, NodeKind::Regular, mode & 0o7777)?;
         let linkable = !flags.contains(OpenFlags::O_EXCL);
         let inode = dir.inode().unnamed(node, linkable)?;
         let name = format!("#{}", inode.metadata().ino);
@@ -555,7 +555,7 @@ impl Vfs {
                     if parent.dir.read_only() {
                         return Err(Errno::EROFS);
                     }
-                    let perm = mode & 0o7777 & !caller.fs.umask();
+                    let perm = mode & 0o7777;
                     match self.create(caller, &parent.dir, name, NodeKind::Regular, perm) {
                         Ok(created) => return Ok((created, true)),
                         Err(Errno::EEXIST) if !flags.contains(OpenFlags::O_EXCL) => {}
@@ -567,8 +567,8 @@ impl Vfs {
         }
     }
 
-    /// Creates entry `name` in `dir` owned by the caller, after the
-    /// permission check, with the group inherited from a setgid directory.
+    /// Creates entry `name` in `dir` after the permission check, as
+    /// [`new_node`] says. `perm` is what the caller asks for.
     fn create(
         &self,
         caller: &Caller,
@@ -642,8 +642,7 @@ impl Vfs {
 
     pub fn mkdirat(&self, caller: &Caller, dirfd: i32, path: &[u8], mode: u32) -> Result<()> {
         let (dir, name) = self.new_entry(caller, dirfd, path, true)?;
-        let perm = mode & 0o1777 & !caller.fs.umask();
-        self.create(caller, &dir, &name, NodeKind::Directory, perm)?;
+        self.create(caller, &dir, &name, NodeKind::Directory, mode & 0o1777)?;
         Ok(())
     }
 
@@ -668,8 +667,7 @@ impl Vfs {
             Some(FileType::Symlink) | None => return Err(Errno::EINVAL),
         };
         let (dir, name) = self.new_entry(caller, dirfd, path, false)?;
-        let perm = mode & 0o7777 & !caller.fs.umask();
-        self.create(caller, &dir, &name, kind, perm)?;
+        self.create(caller, &dir, &name, kind, mode & 0o7777)?;
         Ok(())
     }
 
@@ -1020,8 +1018,10 @@ fn takes_names(dir: &Path) -> Result<()> {
     }
 }
 
-/// What `caller` makes in `dir`: its own, with the group inherited from a
-/// set-group-ID directory.
+/// What `caller` makes in `dir` with the permissions `perm`: its own, with
+/// the group inherited from a set-group-ID directory, and without the
+/// permissions that a default access control list of the directory or else
+/// the umask takes.
 fn new_node<'a>(
     caller: &Caller,
     dir: &Path,
@@ -1047,11 +1047,19 @@ fn new_node<'a>(
     {
         perm &= !S_ISGID;
     }
+    let mut acls = Acls::default();
+    if kind.file_type() != FileType::Symlink {
+        match dir.inode().acl(AclKind::Default)? {
+            Some(default) => (acls, perm) = default.inherited(kind, perm),
+            None => perm &= !caller.fs.umask(),
+        }
+    }
     Ok(NewNode {
         kind,
         perm,
         uid,
         gid: stored_gid,
+        acls,
     })
 }
 

@@ -664,6 +664,7 @@ fn new_node(kind: vfs::NodeKind<'_>) -> vfs::NewNode<'_> {
         perm: 0o644,
         uid: 0,
         gid: 0,
+        acls: vfs::Acls::default(),
     }
 }
 

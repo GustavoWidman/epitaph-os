@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use abi::{FallocFlags, Timespec};
 use vfs::{
-    tmpfs::Tmpfs, Cred, Dev, Errno, FileSystem, Host, Inode, NewNode, NodeKind, RenameMode, Result,
-    SetAttr, WriteAt, PAGE_SIZE,
+    tmpfs::Tmpfs, Acls, Cred, Dev, Errno, FileSystem, Host, Inode, NewNode, NodeKind, RenameMode,
+    Result, SetAttr, WriteAt, PAGE_SIZE,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -39,6 +39,7 @@ fn make(fs: &Tmpfs, name: &str, kind: NodeKind<'_>) -> Result<Arc<dyn Inode>> {
         perm: 0o644,
         uid: 0,
         gid: 0,
+        acls: Acls::default(),
     };
     fs.root().create(name.as_bytes(), node)
 }

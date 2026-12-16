@@ -17,8 +17,8 @@ use abi::{AtFlags, Errno, Seals, Timespec, AT_FDCWD};
 use overlay::{options::Asked, Overlay};
 use spin::Once;
 use vfs::{
-    tmpfs::Tmpfs, unpack_initramfs, Caller, Cred, Dev, FdTable, FileSystem, FsContext, Host, Inode,
-    MountFlags, NewNode, NodeKind, Page, Path, Vfs,
+    tmpfs::Tmpfs, unpack_initramfs, Acls, Caller, Cred, Dev, FdTable, FileSystem, FsContext, Host,
+    Inode, MountFlags, NewNode, NodeKind, Page, Path, Vfs,
 };
 
 use crate::{
@@ -138,6 +138,7 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
                 perm: node.perm,
                 uid: 0,
                 gid: 0,
+                acls: Acls::default(),
             },
         )?;
     }
@@ -149,6 +150,7 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
                 perm: 0o600,
                 uid: 0,
                 gid: 0,
+                acls: Acls::default(),
             },
         )?;
     }
@@ -176,6 +178,7 @@ fn make(
         perm,
         uid: 0,
         gid: 0,
+        acls: Acls::default(),
     };
     dir.create(name.as_bytes(), node)
 }

@@ -8,7 +8,9 @@ use abi::{
     AT_FDCWD,
 };
 use cred::{Capability, FileCaps, IdKind, FILE_CAPS_XATTR};
-use vfs::{Access, Cached, Caller, Dev, FileType, FsStats, OpenFile, Path, TimeSet, S_ISVTX};
+use vfs::{
+    Access, AclKind, Cached, Caller, Dev, FileType, FsStats, OpenFile, Path, TimeSet, S_ISVTX,
+};
 
 use super::{read_path, with_caller, Result};
 use crate::{
@@ -591,38 +593,22 @@ pub(crate) fn read_attribute(
     value: u64,
     size: u64,
 ) -> Result {
+    if let Some(kind) = AclKind::of_xattr(name) {
+        let location = location.ok_or(Errno::EOPNOTSUPP)?;
+        let acl = with_caller(|caller| location.acl(caller.cred, kind))?;
+        return xattr_out(&acl, value, size);
+    }
     let location = location.ok_or(Errno::ENODATA)?;
     with_caller(|caller| may_use_xattr(caller, location, name, Access::READ))?;
     let mut value_bytes = location.inode().getxattr(name)?;
     if name == FILE_CAPS_XATTR {
         let shown = |root| location.shown_id(IdKind::User, root);
         value_bytes = FileCaps::for_member(value_bytes, &process::user_ns(), shown)?;
-    } else if name.starts_with(b"system.posix_acl_") {
-        name_owners(location, &mut value_bytes);
     }
     if value_bytes.len() > XATTR_SIZE_MAX {
         return Err(Errno::E2BIG);
     }
     xattr_out(&value_bytes, value, size)
-}
-
-/// Puts the users and groups in an access control list of `location` as the
-/// caller knows them: a header of 4 bytes, and entries of 8 with a tag, the
-/// permissions and the id.
-fn name_owners(location: &Path, list: &mut [u8]) {
-    const USER: [u8; 2] = 2u16.to_le_bytes();
-    const GROUP: [u8; 2] = 8u16.to_le_bytes();
-    let names = process::user_ns();
-    for entry in list.get_mut(4..).unwrap_or_default().chunks_exact_mut(8) {
-        let kind = match [entry[0], entry[1]] {
-            USER => IdKind::User,
-            GROUP => IdKind::Group,
-            _ => continue,
-        };
-        let id = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
-        let owner = location.shown_id(kind, id).unwrap_or(u32::MAX);
-        entry[4..].copy_from_slice(&names.shown(kind, owner).to_le_bytes());
-    }
 }
 
 /// The names of a file's extended attributes, each ended by a NUL. Those
@@ -694,7 +680,6 @@ fn may_change_xattr(location: &Path, name: &[u8], value: Option<&[u8]>) -> Resul
             let owner = location.filesystem_owner();
             return caller.cred.require_in(owner, Capability::SysAdmin);
         }
-        // Access control lists, which no check here follows.
         if name.starts_with(b"system.") {
             return Err(Errno::EOPNOTSUPP);
         }
@@ -722,6 +707,11 @@ pub(crate) fn xattr_value(value: u64, size: u64, flags: u32) -> Result<Vec<u8>> 
 }
 
 pub(crate) fn write_attribute(location: &Path, name: &[u8], value: &[u8], flags: u32) -> Result {
+    if let Some(kind) = AclKind::of_xattr(name) {
+        // It takes the place of one or not, whatever `flags` ask for.
+        with_caller(|caller| location.set_acl(caller.cred, kind, value))?;
+        return Ok(0);
+    }
     may_change_xattr(location, name, Some(value))?;
     let for_member;
     let value = match name == FILE_CAPS_XATTR {
@@ -740,6 +730,10 @@ pub(crate) fn write_attribute(location: &Path, name: &[u8], value: &[u8], flags:
 pub fn removexattr(target: XattrTarget, name: u64) -> Result {
     let location = target.resolve()?.ok_or(Errno::EOPNOTSUPP)?;
     let name = xattr_name(name)?;
+    if let Some(kind) = AclKind::of_xattr(&name) {
+        with_caller(|caller| location.set_acl(caller.cred, kind, b""))?;
+        return Ok(0);
+    }
     may_change_xattr(&location, &name, None)?;
     location.inode().removexattr(&name)?;
     location.tell(WatchMask::IN_ATTRIB);

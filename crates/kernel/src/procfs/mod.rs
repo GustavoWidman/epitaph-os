@@ -475,6 +475,7 @@ impl Inode for ProcInode {
             nlink,
             uid,
             gid,
+            may_have_acl: false,
             rdev: Dev::default(),
             size: 0,
             blocks: 0,

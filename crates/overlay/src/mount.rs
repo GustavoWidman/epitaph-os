@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cred::{Capability, Cred};
 use spin::Mutex;
 use vfs::{
-    Dev, Errno, FileSystem, FsStats, Host, Inode, Metadata, NewNode, NodeKind, Path, Result,
+    Acls, Dev, Errno, FileSystem, FsStats, Host, Inode, Metadata, NewNode, NodeKind, Path, Result,
     SleepyMutex,
 };
 
@@ -407,6 +407,7 @@ fn directory(owner: (u32, u32)) -> NewNode<'static> {
         perm: 0,
         uid: owner.0,
         gid: owner.1,
+        acls: Acls::default(),
     }
 }
 

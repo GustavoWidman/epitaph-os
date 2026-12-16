@@ -7,7 +7,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-use vfs::{Errno, FileType, NewNode, NodeKind, RenameMode, Result, WHITEOUT_DEV};
+use vfs::{Acls, Errno, FileType, NewNode, NodeKind, RenameMode, Result, WHITEOUT_DEV};
 
 use crate::{
     layer::Real,
@@ -74,7 +74,7 @@ impl Node {
         self.takes(name)?;
         let is_dir = node.kind == NodeKind::Directory;
         let mut opaque = false;
-        let real = match dir.inode.create(name, node) {
+        let real = match dir.inode.create(name, node.clone()) {
             Ok(inode) => {
                 let real = dir.at(inode);
                 if is_dir && !self.body().lower.is_empty() && !shared.config.lower_may_change() {
@@ -396,6 +396,7 @@ impl Node {
             perm: meta.perm,
             uid: meta.uid,
             gid: meta.gid,
+            acls: Acls::default(),
         })?;
         let marked = shared.set_mark(&empty, Mark::Opaque, b"y", Err(Errno::EIO));
         if marked.is_err() {

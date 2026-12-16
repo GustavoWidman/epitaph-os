@@ -1,11 +1,13 @@
-//! What a file's owner, group and permission bits let a thread do.
+//! What a file's owner, group, permission bits and access control list let a
+//! thread do.
 
 use core::ops::BitOr;
 
 use cred::{Capability, Cred, FILE_CAPS_XATTR};
 
 use crate::path::Path;
-use crate::{Errno, FileType, Inode, Metadata, Result, SetAttr, S_ISGID, S_ISUID, S_ISVTX};
+use crate::{AclKind, Errno, FileType, Inode, Metadata, Result, SetAttr};
+use crate::{S_ISGID, S_ISUID, S_ISVTX};
 
 /// The `MAY_*` permission bits, laid out as in a mode's permission class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +28,15 @@ impl Access {
         }
     }
 
+    /// What one class has in a mode, by its lowest three bits.
+    pub(crate) const fn from_mode(mode: u32) -> Access {
+        Access(mode & 7)
+    }
+
+    pub(crate) const fn bits(self) -> u32 {
+        self.0
+    }
+
     pub const fn contains(self, other: Access) -> bool {
         self.0 & other.0 == other.0
     }
@@ -40,9 +51,8 @@ impl BitOr for Access {
 
 impl Metadata {
     /// The `EACCES` check of the permission bits, and of the capabilities
-    /// that stand in for them: `CAP_DAC_READ_SEARCH` to read files and to
-    /// read and search directories, `CAP_DAC_OVERRIDE` for everything but
-    /// running a file with no execute bit at all.
+    /// that stand in for them. [`Path::permits`] is the one for a file that
+    /// may have an access control list.
     pub fn permits(&self, cred: &Cred, access: Access) -> Result<()> {
         let class = if cred.fsuid == self.uid {
             self.perm >> 6
@@ -51,9 +61,17 @@ impl Metadata {
         } else {
             self.perm
         };
-        if class & access.0 == access.0 {
-            return Ok(());
+        match Access::from_mode(class).contains(access) {
+            true => Ok(()),
+            false => self.overridden(cred, access),
         }
+    }
+
+    /// `EACCES` unless `cred` has a capability that stands in for the right
+    /// to `access`: `CAP_DAC_READ_SEARCH` to read files and to read and
+    /// search directories, `CAP_DAC_OVERRIDE` for everything but running a
+    /// file with no execute bit at all.
+    fn overridden(&self, cred: &Cred, access: Access) -> Result<()> {
         let reads_only = match self.is_dir() {
             true => !access.contains(Access::WRITE),
             false => access == Access::READ,
@@ -105,9 +123,37 @@ impl Metadata {
 }
 
 impl Path {
+    /// Whether `cred` may use `inode`, a file of this mount's filesystem, in
+    /// the ways `access` says: `EACCES` where the access control list says
+    /// no, or without one the permission bits, and no capability stands in.
+    /// `meta` is what [`Path::shown`] makes of the file's metadata.
+    ///
+    /// The owner goes by the permission bits alone, and so does everyone
+    /// where the group has none, as then the mask takes all that the list
+    /// gives by name.
+    #[inline]
+    pub fn permits(
+        &self,
+        inode: &dyn Inode,
+        meta: &Metadata,
+        cred: &Cred,
+        access: Access,
+    ) -> Result<()> {
+        if meta.may_have_acl && cred.fsuid != meta.uid && meta.perm & 0o070 != 0 {
+            if let Some(acl) = inode.acl(AclKind::Access)? {
+                let shown = |kind, id| self.shown_id(kind, id);
+                return match acl.allows(cred, meta.gid, access, shown) {
+                    true => Ok(()),
+                    false => meta.overridden(cred, access),
+                };
+            }
+        }
+        meta.permits(cred, access)
+    }
+
     /// Checks that `cred` may use the located file in the ways `access`
     /// says: `EROFS` for changes to a filesystem that takes none, `EACCES`
-    /// where the permission bits say no.
+    /// where [`Path::permits`] says no.
     pub fn access(&self, cred: &Cred, access: Access) -> Result<()> {
         let meta = self.metadata();
         let stored = matches!(
@@ -121,7 +167,7 @@ impl Path {
         {
             return Err(Errno::EACCES);
         }
-        match meta.permits(cred, access) {
+        match self.permits(&**self.inode(), &meta, cred, access) {
             Err(Errno::EACCES) if self.inode().grants(access) => {}
             checked => checked?,
         }

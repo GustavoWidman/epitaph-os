@@ -13,8 +13,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cred::{Cred, UserNs};
 use spin::Mutex;
 use vfs::{
-    Access, Dev, Errno, FileSystem, FileType, Metadata, NewNode, NodeKind, RenameMode, Result,
-    SleepyMutex, WHITEOUT_DEV,
+    Access, Acls, Dev, Errno, FileSystem, FileType, Metadata, NewNode, NodeKind, RenameMode,
+    Result, SleepyMutex, WHITEOUT_DEV,
 };
 
 use crate::{
@@ -241,7 +241,7 @@ impl Shared {
         let work = self.writable()?;
         loop {
             let name = self.temporary();
-            match work.inode.create(&name, node) {
+            match work.inode.create(&name, node.clone()) {
                 Ok(inode) => return Ok((name, work.at(inode))),
                 // Left by an overlay that did not get to clean up.
                 Err(Errno::EEXIST) => {}
@@ -259,6 +259,7 @@ impl Shared {
             perm: 0,
             uid: self.owner.0,
             gid: self.owner.1,
+            acls: Acls::default(),
         };
         let Some(is_dir) = replaced else {
             return dir.inode.create(name, whiteout).map(drop);

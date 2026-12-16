@@ -66,6 +66,7 @@ impl<'a> Seat<'a> {
                 perm: 0o755,
                 uid: 0,
                 gid: 0,
+                acls: vfs::Acls::default(),
             };
             root.inode().create(name.as_bytes(), node).unwrap();
         }
