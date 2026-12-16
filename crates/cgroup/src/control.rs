@@ -118,9 +118,16 @@ impl<T: Clone> Tree<T> {
         self.group(id).memory.settings
     }
 
+    /// The root has no memory.events file, but its totals include every
+    /// group, even ones removed since an event.
+    pub fn oom_kills(&self) -> u64 {
+        self.group(ROOT).memory.events.kills()
+    }
+
     /// Counts `event`, which happened to group `id`.
     pub fn count_memory_event(&mut self, id: Id, event: memory::Event) {
         let above: Vec<Id> = self.upward(id).filter(|&id| id != ROOT).collect();
+        self.group_mut(ROOT).memory.events.count(event);
         self.group_mut(id).memory.local_events.count(event);
         self.change(id, File::MemoryEventsLocal);
         for id in above {

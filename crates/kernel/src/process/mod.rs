@@ -75,7 +75,7 @@ pub use self::signal::Restart;
 use self::slack::TimerSlack;
 use self::timers::Timers;
 use self::trace::{access::Exception, Trace};
-pub use self::usage::{count_disk_read, count_read, count_write, events_of, Events, Usage};
+pub use self::usage::{count_disk_read, count_read, count_write, events_of, faults, Events, Usage};
 use self::usage::{FaultCounter, IoCounter};
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
 use crate::{

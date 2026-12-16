@@ -136,6 +136,24 @@ pub struct Faults {
     pub major: u64,
 }
 
+/// Lifetime totals survive the last wait for a process. Each CPU updates
+/// its own pair where the same fault goes into the thread's rusage.
+#[repr(align(64))]
+struct CpuFaults(FaultCounter);
+
+static FAULTS: [CpuFaults; crate::percpu::MAX_CPUS] =
+    [const { CpuFaults(FaultCounter::new()) }; crate::percpu::MAX_CPUS];
+
+pub fn faults() -> Faults {
+    let mut all = Faults::default();
+    for cpu in crate::percpu::all() {
+        let part = FAULTS[cpu.id].0.get();
+        all.minor += part.minor;
+        all.major += part.major;
+    }
+    all
+}
+
 /// The faults of a thread, which nobody else counts.
 pub(super) struct FaultCounter {
     minor: AtomicU64,
@@ -151,6 +169,11 @@ impl FaultCounter {
     }
 
     pub fn count(&self, major: bool) {
+        FAULTS[crate::percpu::this().id].0.record(major);
+        self.record(major);
+    }
+
+    fn record(&self, major: bool) {
         let counter = match major {
             true => &self.major,
             false => &self.minor,

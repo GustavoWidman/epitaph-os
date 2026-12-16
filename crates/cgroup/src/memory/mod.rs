@@ -131,6 +131,10 @@ pub enum Event {
 pub(crate) struct Events([u64; 5]);
 
 impl Events {
+    pub(crate) fn kills(self) -> u64 {
+        self.0[Event::Kill as usize]
+    }
+
     pub(crate) fn count(&mut self, event: Event) {
         self.0[event as usize] += 1;
     }
