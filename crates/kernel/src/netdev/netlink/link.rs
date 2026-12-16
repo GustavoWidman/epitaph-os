@@ -519,7 +519,8 @@ fn create_veth(
         Some(end) => (LinkBody::parse(end), &end[LinkBody::LEN..]),
     };
     let peer = Attributes::new(peer);
-    unsupported(&peer, &[ifla::LINKINFO, ifla::MASTER])?;
+    // It is a veth whatever its own IFLA_LINKINFO says, as netavark's does.
+    unsupported(&peer, &[ifla::MASTER])?;
     let other = wanted(&peer_body, &peer, usual())?;
     let peer_target = destination(rights, &peer)?;
     let peer_place = peer_target.as_deref().unwrap_or(net);
