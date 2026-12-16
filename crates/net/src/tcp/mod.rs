@@ -151,6 +151,8 @@ pub enum Error {
     Refused,
     /// The peer reset the connection: `ECONNRESET`.
     Reset,
+    /// It did so after its FIN, as it wants nothing more either: `EPIPE`.
+    Broken,
     /// Retransmissions or keepalive probes went unanswered: `ETIMEDOUT`.
     TimedOut,
     /// A router knows no way to the peer: `ENETUNREACH`, or the peer is not

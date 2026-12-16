@@ -802,6 +802,7 @@ impl Connection {
             }
             let error = match self.state {
                 State::SynReceived | State::Closing | State::LastAck | State::TimeWait => None,
+                State::CloseWait => Some(Error::Broken),
                 _ => Some(Error::Reset),
             };
             return self.finish(error);

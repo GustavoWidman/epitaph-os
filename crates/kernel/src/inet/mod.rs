@@ -1160,6 +1160,7 @@ pub fn errno(error: net::tcp::Error) -> Errno {
     match error {
         net::tcp::Error::Refused => Errno::ECONNREFUSED,
         net::tcp::Error::Reset => Errno::ECONNRESET,
+        net::tcp::Error::Broken => Errno::EPIPE,
         net::tcp::Error::TimedOut => Errno::ETIMEDOUT,
         net::tcp::Error::NoRoute => Errno::ENETUNREACH,
         net::tcp::Error::NoHost => Errno::EHOSTUNREACH,
