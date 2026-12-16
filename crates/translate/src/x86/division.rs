@@ -9,9 +9,9 @@ use crate::State;
 /// including any memory faults, but has left PC on the instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Division {
-    pub(super) bits: u8,
-    pub(super) signed: bool,
-    pub(super) next: u64,
+    pub(crate) bits: u8,
+    pub(crate) signed: bool,
+    pub(crate) next: u64,
 }
 
 impl Division {

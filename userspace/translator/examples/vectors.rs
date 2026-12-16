@@ -6,6 +6,8 @@
 mod cache;
 #[path = "../src/dispatch.rs"]
 mod dispatch;
+#[path = "vectors/division.rs"]
+mod division;
 #[path = "vectors/families.rs"]
 mod families;
 #[path = "../src/fault.rs"]
@@ -448,6 +450,7 @@ fn main() {
             if mode == Some("check") {
                 families::check(count);
                 integer::check();
+                division::check();
                 let other = if HOST == Arch::Arm {
                     Arch::X86
                 } else {

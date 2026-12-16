@@ -401,3 +401,57 @@ mod tests {
         assert_eq!(state.r[4], stack.as_ptr().wrapping_add(600) as u64);
     }
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn checked_division_preserves_inputs_until_the_quotient_fits() {
+    use translate::{unit, Arch, Features};
+    let mut arena = Arena::new();
+    for (wide, signed, hi, lo, divisor, slow, success) in [
+        (true, false, 0, u64::MAX, 7, false, true),
+        (true, true, u64::MAX, 1 << 63, 1, false, true),
+        (true, true, u64::MAX, 1 << 63, u64::MAX, true, false),
+        (true, true, 0, 1 << 63, 2, true, true),
+        (true, false, 1, 0, 2, true, true),
+        (true, false, 2, 0, 2, true, false),
+        (false, false, 1, 0, 2, false, true),
+        (false, false, 2, 0, 2, true, false),
+        (false, true, 1 << 31, 0, u64::MAX, true, false),
+        (false, true, u64::MAX, 1 << 31, u64::MAX, true, false),
+        (false, true, 0, 1, 1 << 32, true, false),
+    ] {
+        let mut bytes = vec![0x90];
+        if wide {
+            bytes.push(0x48);
+        }
+        bytes.extend([0xf7, if signed { 0xf9 } else { 0xf1 }]);
+        let mut cache = Cache::default();
+        let u = unit(Arch::X86, crate::HOST, Features::default(), 0, 0, |pc| {
+            bytes.get(pc as usize..)
+        })
+        .unwrap();
+        let Exit::Divide(d) = u.text.exit else {
+            unreachable!()
+        };
+        let i = cache.insert(0, u).unwrap();
+        let mut state = State::default();
+        state.flags = [1, 0, 1, 1, 0, 1, 0];
+        state.r[..3].copy_from_slice(&[lo, divisor, hi]);
+        let mut expected = state.clone();
+        expected.divisor = divisor;
+        expected.pc = 1;
+        assert_eq!(d.complete(&mut expected).is_some(), success);
+        let exit = cache.enter(i, &mut state, &mut arena);
+        if slow {
+            assert_eq!(exit, Exit::Divide(d));
+            assert_eq!(state.pc, 1);
+            assert_eq!(state.r[..3], [lo, divisor, hi]);
+            assert_eq!(d.complete(&mut state).is_some(), success);
+        } else {
+            assert_eq!(exit, Exit::Indirect);
+        }
+        state.divisor = 0;
+        expected.divisor = 0;
+        assert_eq!(state, expected);
+    }
+}

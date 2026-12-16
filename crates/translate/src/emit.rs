@@ -110,6 +110,8 @@ trait Machine {
         [None; 2]
     }
     fn indirect(&mut self);
+    /// Branches to the checked exit must leave the divisor in operand one.
+    fn divide(&mut self, div: crate::Division) -> Vec<usize>;
     fn call(&mut self, next: u64) -> usize;
     fn matched_return(&mut self);
     fn fallbacks(&mut self, _: &mut Vec<Site>) -> Vec<(usize, [u8; 4])> {
@@ -263,6 +265,7 @@ fn graph<M: Machine>(
     let mut branches = Vec::new();
     let mut links = Vec::new();
     let mut stops = Vec::new();
+    let mut slow = Vec::new();
     #[cfg(feature = "profile")]
     let mut layout = profile::Layout::default();
     for (index, node) in nodes.iter().enumerate() {
@@ -281,8 +284,14 @@ fn graph<M: Machine>(
             features,
             &node.instructions,
             &mut sites,
-            node.targets.len() == 2,
+            node.targets.len() == 2 || matches!(node.exit, Exit::Divide(_)),
         );
+        if let Exit::Divide(div) = node.exit {
+            let checks = m.divide(div);
+            let pc = node.instructions.last().unwrap().pc;
+            stops.push(node.exit);
+            slow.push((checks, pc, base + stops.len()));
+        }
         if let Exit::Call(next) = node.exit {
             let call = m.call(next);
             branches.push((m.jump(false), next));
@@ -309,7 +318,7 @@ fn graph<M: Machine>(
         } else {
             m.cache(false);
             let token = match node.exit {
-                Exit::Trap | Exit::Divide(_) => {
+                Exit::Trap => {
                     stops.push(node.exit);
                     base + stops.len()
                 }
@@ -328,6 +337,17 @@ fn graph<M: Machine>(
     }
     #[cfg(feature = "profile")]
     layout.nodes.push((sites.len(), m.code().len()));
+    for (checks, pc, token) in slow {
+        let target = m.code().len();
+        for at in checks {
+            m.patch(at, target);
+        }
+        m.write(Place::State(crate::DIVISOR));
+        m.read(false, Place::Immediate(pc));
+        m.write(Place::State(PC));
+        m.cache(false);
+        m.leave(token);
+    }
     for (at, target) in branches {
         if let Some(&(_, offset)) = labels.iter().find(|(pc, _)| *pc == target) {
             m.patch(at, offset);

@@ -73,6 +73,7 @@ fn graph<'a>(
         let mut targets = Vec::new();
         match exit {
             Exit::Direct(target) => targets.push(target),
+            Exit::Divide(div) => targets.push(div.next),
             Exit::Branch(yes, no) => targets.extend([no, yes]),
             Exit::Call(_) => {
                 if let Some(&(_, Value::Imm(target))) = last.writes.iter().find(|w| w.0 == PC) {
@@ -85,6 +86,12 @@ fn graph<'a>(
             // Keep the decision as a live result but avoid materializing
             // either address along an internal edge.
             last.writes.retain(|w| w.0 != PC);
+            if matches!(exit, Exit::Divide(_)) {
+                // Pass the fetched divisor in the branch operand register.
+                // Only the slow path needs its memory home.
+                debug_assert_eq!(last.writes[0].0, crate::DIVISOR);
+                last.writes[0].0 = PC;
+            }
             if let Some(cond) = last.predicate {
                 last.writes.push((PC, cond));
             }
@@ -109,7 +116,7 @@ fn graph<'a>(
     loop {
         let mut changed = false;
         for (idx, node) in nodes.iter_mut().enumerate().rev() {
-            let mut live = if node.targets.is_empty() {
+            let mut live = if node.targets.is_empty() || matches!(node.exit, Exit::Divide(_)) {
                 ir::ALL
             } else {
                 1 << PC

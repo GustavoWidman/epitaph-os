@@ -21,8 +21,14 @@ function taking a state pointer, a sorted list of guest PCs and host byte
 offsets, and an exit. Direct and conditional exits retain their targets.
 The state holds the chosen next PC. Calls retain the return PC, and
 returns are distinct from other indirect jumps. A supervisor trap saves
-the following PC. A checked x86 division leaves the PC on the instruction
-until the caller completes it with the library's double-width arithmetic.
+the following PC. Standalone blocks return a checked division token with the PC on the
+instruction. Linked units fetch the divisor before touching the dividend.
+On Arm they concatenate the two halves for widths up to 32 bits and
+check that extending the low quotient reproduces the full result. A
+64-bit dividend with zero or sign-extension in RDX uses UDIV or SDIV
+and MSUB. Wider dividends, zero divisors and overflow take the checked
+exit. On x86 the host DIV or IDIV operates on copies of the dividend
+registers, so a host overflow trap preserves the original guest inputs.
 
 [The IR](../crates/translate/src/ir.rs) is a sequence of guest instructions.
 Each instruction has an ordered list of operations with two operands each.

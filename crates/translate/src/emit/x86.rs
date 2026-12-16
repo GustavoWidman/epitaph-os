@@ -1,6 +1,8 @@
 //! System V AMD64. RDI points to state. RAX and RCX are the operands,
 //! RDX holds the upper half of wide products.
 
+mod division;
+
 use super::{Machine, Op, Place};
 use crate::ir::{Alu, Alu::*, Arithmetic, Atomic, Instruction, Value};
 use crate::{registers, Arch};
@@ -591,6 +593,9 @@ impl Machine for X86 {
         self.bind_short(miss);
         self.mov(4, 15);
         self.bind_short(empty);
+    }
+    fn divide(&mut self, div: crate::Division) -> Vec<usize> {
+        self.integer_division(div)
     }
     fn indirect(&mut self) {
         self.memory(0x8b, 0, Place::State(crate::PC));

@@ -1,6 +1,8 @@
 //! AAPCS64. X0 is the state pointer. X1 and X2 are the operands.
 //! Keep X18 free on platforms where it belongs to the system.
 
+mod division;
+
 use super::{Machine, Op, Place};
 use crate::ir::{Alu::*, Atomic, Carry};
 use crate::{registers, Arch, FlagSource, ARM_VECTOR_BASE, VECTOR};
@@ -485,6 +487,9 @@ impl Machine for Arm {
         self.mov_sp(31, 26);
         self.mov(30, 31);
         self.bind(empty);
+    }
+    fn divide(&mut self, div: crate::Division) -> Vec<usize> {
+        self.integer_division(div)
     }
     fn indirect(&mut self) {
         self.memory(true, 1, Place::State(crate::PC));
