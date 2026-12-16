@@ -2489,7 +2489,7 @@ impl Node {
         let mut holes = Vec::new();
         let mut index = range.start;
         while index < range.end {
-            let mapping = fs.map(&raw, index).map_err(report)?;
+            let (mapping, _) = fs.allocation(&raw, index).map_err(report)?;
             let len = mapping.len.clamp(1, range.end - index);
             if mapping.physical.is_none() {
                 holes.push(index..index + len);
@@ -2912,8 +2912,13 @@ impl Inode for Node {
             let run = index..index + mapping.len.clamp(1, pages - index);
             let data = match mapping.physical {
                 Some(_) => Some(run.clone()),
-                // What was written and has no block yet.
-                None => self.delayed.lock().runs(run.clone()).next(),
+                // Dirty pages count as data in holes and unwritten extents.
+                None => {
+                    let pending = self.unsaved.lock();
+                    [&pending.dirty, &pending.writing].into_iter()
+                        .filter_map(|set| set.runs(run.clone()).next())
+                        .min_by_key(|range| range.start)
+                }
             };
             if let Some(data) = data {
                 return Ok(Some(from.max(data.start * PAGE)..size.min(data.end * PAGE)));

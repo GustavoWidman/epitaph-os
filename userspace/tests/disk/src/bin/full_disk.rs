@@ -11,7 +11,9 @@ use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
 
 use cases::fail;
+use cases::raw::{call, Sys};
 use disk::written::{finish, must, write_new, Model, Rng};
+use std::os::unix::fs::FileExt;
 
 const ROOT: &str = "/written/full";
 /// What stays free beside the filler: one file fits, two do not. Kernels
@@ -84,6 +86,10 @@ fn main() {
         );
     }
 
+    let reserved = format!("{ROOT}/reserved");
+    let space = must(File::create(&reserved), "create for preallocation");
+    let fd = space.as_raw_fd() as u64;
+    cases::identity::must(call(Sys::fallocate, [fd, 0, 512, 65536]), "preallocate");
     let path = format!("{ROOT}/too-big");
     let mut file = must(File::create(&path), "creating");
     let chunk = rng.bytes(1 << 20);
@@ -99,6 +105,15 @@ fn main() {
         fail(format!("a write past the disk's room failed with {err}"));
     }
     must(file.sync_all(), "fsync of what fitted");
+    must(
+        space.write_all_at(&[1; 65536], 512),
+        "write reserved blocks on a full disk",
+    );
+    cases::identity::must(call(Sys::fallocate, [fd, 3, 512, 32768]), "punch a hole");
+    must(space.write_all_at(&[2; 10], 69632), "write after punch");
+    must(space.sync_all(), "sync after punch");
+    drop(space);
+    must(fs::remove_file(&reserved), "remove preallocation");
     drop(file);
     must(fs::remove_file(&path), "removing what fitted");
     must(fs::remove_file(&filler), "removing the filler");

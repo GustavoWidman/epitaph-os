@@ -390,6 +390,11 @@ fn fallocate_punch_and_unwritten_extents() {
     // Reserve 4 MiB without changing the size, then 1 MiB past the end.
     rig.fs.fallocate(ino, 0, 4 * MIB, true, now).unwrap();
     assert_eq!(rig.fs.inode(ino).unwrap().size, 0);
+    let inode = rig.fs.inode(ino).unwrap();
+    let (blocks, unwritten) = rig.fs.allocation(&inode, 0).unwrap();
+    assert!(unwritten && blocks.physical.is_some());
+    assert_eq!(rig.fs.map(&inode, 0).unwrap().physical, None);
+    assert_eq!(rig.fs.allocation(&inode, 1024).unwrap().0.physical, None);
     rig.fs.fallocate(ino, 4 * MIB, MIB, false, now).unwrap();
     rig.model
         .nodes
