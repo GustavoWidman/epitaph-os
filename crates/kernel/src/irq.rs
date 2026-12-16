@@ -12,7 +12,7 @@ use core::ptr;
 use spin::Once;
 
 use crate::{
-    arch::{Context, CurrentArch, Platform},
+    arch::{Arch, Context, Cpu, CurrentArch, Platform},
     percpu,
     profile::{self, Interrupt, Interrupted},
 };
@@ -60,26 +60,61 @@ pub fn dispatch(slot: usize) {
 /// task deep in a system call has room for on its own stack. When each
 /// interrupt came goes to the random number generator.
 pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) {
-    extern "C" fn enter<F: FnMut()>(handle: usize) {
-        // SAFETY: `on_interrupt_stack` holds it until this returns.
-        let handle = unsafe { &mut *(handle as *mut F) };
-        handle();
-    }
     let interrupt = profile::ON.then(|| Interrupt::enter(from));
     let cpu = percpu::this();
     cpu.timing.interrupt();
-    let handle = ptr::from_mut(&mut handle).addr();
-    let top = cpu.interrupt_stack.top();
-    // SAFETY: the stack is the calling CPU's. Interrupts are masked, so no
-    // other is served on it, and serving one switches no task: it sets
-    // `need_resched` at most.
+    // SAFETY: an interrupt masks the others and none is served yet, so the
+    // stack is free.
+    unsafe { switch_stack(&mut handle) };
+    if let Some(interrupt) = interrupt {
+        interrupt.leave();
+    }
+}
+
+/// Runs `work` on the CPU's interrupt stack too, with interrupts masked
+/// meanwhile: it needs more room than a task may have left on its own, and
+/// is as short as what an interrupt does.
+pub(crate) fn with_room(work: impl FnOnce()) {
+    let mut work = Some(work);
+    let mut work = || {
+        if let Some(work) = work.take() {
+            work();
+        }
+    };
+    let enabled = CurrentArch::cpu().disable_interrupts();
+    let here = 0u8;
+    if percpu::this()
+        .interrupt_stack
+        .holds(ptr::from_ref(&here).addr())
+    {
+        work();
+    } else {
+        // SAFETY: interrupts are masked and none is being served, so the
+        // stack is free.
+        unsafe { switch_stack(&mut work) };
+    }
+    CurrentArch::cpu().restore_interrupts(enabled);
+}
+
+/// Calls `handle` on the calling CPU's interrupt stack.
+///
+/// # Safety
+///
+/// Interrupts are masked and nothing uses the stack. `handle` switches no
+/// task: it sets `need_resched` at most.
+unsafe fn switch_stack<F: FnMut()>(handle: &mut F) {
+    extern "C" fn enter<F: FnMut()>(handle: usize) {
+        // SAFETY: `switch_stack` holds it until this returns.
+        let handle = unsafe { &mut *(handle as *mut F) };
+        handle();
+    }
+    let handle = ptr::from_mut(handle).addr();
+    let top = percpu::this().interrupt_stack.top();
+    // SAFETY: the caller's.
     unsafe {
         // The last word leads to the interrupted stack, for whoever reads
         // the CPU's calls from outside. The stack stays 16-byte aligned.
         ptr::with_exposed_provenance_mut::<usize>(top - 8).write_volatile(handle);
         CurrentArch::call_on_stack(top - 16, enter::<F>, handle);
-    }
-    if let Some(interrupt) = interrupt {
-        interrupt.leave();
     }
 }
