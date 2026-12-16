@@ -935,15 +935,15 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
         else {
             break;
         };
-        let taken = signal_of(&info);
-        if thread.trace().is_attached()
-            && !trace::signal_stop(current.task(), frame, &mut restart, &mut info)
-        {
+        let traced = thread.trace().is_attached();
+        if traced && !trace::signal_stop(current.task(), frame, &mut restart, &mut info) {
             continue;
         }
         let signal = signal_of(&info);
-        if signal != taken && mask & bit(signal) != 0 {
-            // The tracer's choice waits until the thread lets it through.
+        let blocks = || thread.with_signals(|signals| signals.mask & bit(signal) != 0);
+        if traced && blocks() {
+            // The tracer chose one that the thread blocks, or had the thread
+            // block this one. It waits until the thread lets it through.
             if for_all {
                 let _ = process.pending.lock().add(info.into());
             } else {
