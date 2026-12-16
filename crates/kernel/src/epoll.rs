@@ -7,9 +7,15 @@
 //! its own head, where `epoll_wait` callers and outer pollers watch. So a
 //! wait costs the ready interests, not the watched ones. `epoll_wait`
 //! checks each ready interest's file again: a level-triggered one that is
-//! still ready goes back to the end of the list, an edge-triggered one
-//! waits for the next event, and a one-shot one is disabled until
+//! still ready stays on the list, at its end, an edge-triggered one waits
+//! for the next event, and a one-shot one is disabled until
 //! `EPOLL_CTL_MOD`.
+//!
+//! Several may look at once. Files are asked without the lock, as letting
+//! go of one may end it and so come back here. A level-triggered interest
+//! is on the list all the while, so that nobody else finds the list empty
+//! and waits for an event that has been. It leaves once its file is found
+//! not ready, unless something happened to it since that look began.
 //!
 //! An interest is known by its descriptor and open file, as on Linux. It
 //! holds neither strongly; when the open file goes away, its release hook
@@ -27,7 +33,7 @@ use vfs::{FileOps, OpenFile, PollEvents, PollHead, Watcher};
 
 use crate::{
     poll::{Head, BY_RING},
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, Mutex},
 };
 
 /// Flags that change how an interest reports rather than what it waits for.
@@ -57,6 +63,8 @@ struct Key {
 }
 
 pub struct Epoll {
+    /// Held by `epoll_ctl` from the first of its steps to the last.
+    changing: Mutex<()>,
     state: IrqSpinLock<State>,
     /// `epoll_wait` callers, `poll` on the epoll and outer epolls watch it.
     head: Arc<Head>,
@@ -67,6 +75,8 @@ struct State {
     /// Each interest is here at most once, and the list keeps room for all
     /// of them, so a wakeup never allocates.
     ready: VecDeque<Arc<Interest>>,
+    /// Goes on with everything that happens to the ready list.
+    clock: u64,
 }
 
 struct Interest {
@@ -80,8 +90,41 @@ struct Interest {
     /// state lock.
     events: AtomicU32,
     data: AtomicU64,
-    /// Whether it is on the ready list; changed under the state lock.
+    /// Whether it is on the ready list; changed under the state lock, as
+    /// are the two below.
     queued: AtomicBool,
+    /// When it last came to the end of the ready list.
+    placed: AtomicU64,
+    /// When something last happened that may have made it ready.
+    stirred: AtomicU64,
+}
+
+/// An interest as it was when somebody began to look at its file.
+struct Look {
+    interest: Arc<Interest>,
+    events: u32,
+    data: u64,
+    at: u64,
+}
+
+impl Look {
+    fn begin(interest: Arc<Interest>, state: &State) -> Look {
+        Look {
+            events: interest.events.load(Ordering::Relaxed),
+            data: interest.data.load(Ordering::Relaxed),
+            interest,
+            at: state.clock,
+        }
+    }
+
+    /// What it waits for and `file` has ready.
+    fn found(&self, file: &OpenFile) -> PollEvents {
+        file.poll() & PollEvents(self.events & !PRIVATE)
+    }
+
+    fn flag(&self, flag: EpollFlags) -> bool {
+        self.events & flag.0 != 0
+    }
 }
 
 impl Interest {
@@ -100,12 +143,41 @@ impl Interest {
         self.events.load(Ordering::Relaxed) & flag.0 != 0
     }
 
-    /// Puts it on the ready list unless it is there; the caller holds the
-    /// state lock.
-    fn enqueue(self: &Arc<Self>, state: &mut State) {
-        if !self.queued.swap(true, Ordering::Relaxed) {
-            state.ready.push_back(self.clone());
+    /// It may be ready: puts it on the ready list unless it is there.
+    fn stir(self: &Arc<Self>, state: &mut State) {
+        state.clock += 1;
+        self.stirred.store(state.clock, Ordering::Relaxed);
+        if !self.queued.load(Ordering::Relaxed) {
+            self.place(state);
         }
+    }
+
+    /// Puts it, which is not on the ready list, at the end of that.
+    fn place(self: &Arc<Self>, state: &mut State) {
+        state.clock += 1;
+        self.placed.store(state.clock, Ordering::Relaxed);
+        self.queued.store(true, Ordering::Relaxed);
+        state.ready.push_back(self.clone());
+    }
+}
+
+impl State {
+    /// Takes `interest` off the ready list if it is there.
+    fn take_off(&mut self, interest: &Arc<Interest>) {
+        if !interest.queued.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        // One that was looked at is at either end, unless others came.
+        let last = self.ready.len() - 1;
+        let at = match Arc::ptr_eq(&self.ready[last], interest) {
+            true => Some(last),
+            false => self
+                .ready
+                .iter()
+                .position(|other| Arc::ptr_eq(other, interest)),
+        };
+        self.ready
+            .remove(at.expect("a queued interest is on the ready list"));
     }
 }
 
@@ -119,16 +191,17 @@ impl Watcher for Interest {
             if !self.wanted().intersects(events) {
                 return;
             }
-            self.enqueue(&mut state);
+            self.stir(&mut state);
         }
         epoll.head.notify(READY | events & BY_RING);
     }
 
     fn released(self: Arc<Self>) {
+        // No event puts it back on the list once the head has let go of it.
+        self.head.unwatch(&self.watcher());
         if let Some(epoll) = self.epoll.upgrade() {
             epoll.forget(&self);
         }
-        self.head.unwatch(&self.watcher());
     }
 }
 
@@ -143,9 +216,11 @@ pub enum Control {
 impl Epoll {
     pub fn new() -> Arc<Epoll> {
         Arc::new(Epoll {
+            changing: Mutex::new(()),
             state: IrqSpinLock::new(State {
                 interest: BTreeMap::new(),
                 ready: VecDeque::new(),
+                clock: 0,
             }),
             head: Arc::new(Head::new()),
         })
@@ -171,21 +246,11 @@ impl Epoll {
             fd,
             file: Arc::as_ptr(file) as usize,
         };
+        let _changing = self.changing.lock();
         match control {
             Control::Add(event) => self.add(key, file, event),
             Control::Modify(event) => self.modify(key, file, event),
-            Control::Delete => {
-                let interest = {
-                    let mut state = self.state.lock();
-                    let interest = state.interest.remove(&key).ok_or(Errno::ENOENT)?;
-                    remove_ready(&mut state, &interest);
-                    interest
-                };
-                let watcher = interest.watcher();
-                interest.head.unwatch(&watcher);
-                file.forget_release(&watcher);
-                Ok(())
-            }
+            Control::Delete => self.delete(key, file),
         }
     }
 
@@ -217,6 +282,8 @@ impl Epoll {
             events: AtomicU32::new(events),
             data: AtomicU64::new(event.data),
             queued: AtomicBool::new(false),
+            placed: AtomicU64::new(0),
+            stirred: AtomicU64::new(0),
         });
         {
             let mut state = self.state.lock();
@@ -258,16 +325,29 @@ impl Epoll {
         Ok(())
     }
 
+    fn delete(&self, key: Key, file: &OpenFile) -> Result<(), Errno> {
+        let interest = {
+            let state = self.state.lock();
+            state.interest.get(&key).ok_or(Errno::ENOENT)?.clone()
+        };
+        let watcher = interest.watcher();
+        // First, so that no event puts it back on the list.
+        interest.head.unwatch(&watcher);
+        file.forget_release(&watcher);
+        self.forget(&interest);
+        Ok(())
+    }
+
     /// Queues `interest` if its file is ready now.
     fn check_now(&self, interest: &Arc<Interest>, file: &OpenFile) {
         if !file.poll().intersects(interest.wanted()) {
             return;
         }
-        interest.enqueue(&mut self.state.lock());
+        interest.stir(&mut self.state.lock());
         self.head.notify(READY);
     }
 
-    /// Takes a released interest out of both lists.
+    /// Takes an interest that no head calls any more out of both lists.
     fn forget(&self, interest: &Arc<Interest>) {
         let mut state = self.state.lock();
         if state
@@ -277,7 +357,7 @@ impl Epoll {
         {
             state.interest.remove(&interest.key);
         }
-        remove_ready(&mut state, interest);
+        state.take_off(interest);
     }
 
     /// Whether `target` is this epoll or one nested in it, at most `depth`
@@ -308,79 +388,126 @@ impl Epoll {
     }
 
     /// Hands up to `max` ready interests' events to `emit` and returns
-    /// how many. Only the interests on the list when it starts are
-    /// checked, so a level-triggered one that goes back on it is reported
-    /// again by the next call, not this one. An interest whose event `emit`
-    /// refuses goes back on the list.
+    /// how many. What came to the list after the first was reported is for
+    /// the next call, so that this one reports each once. An interest whose
+    /// event `emit` refuses stays on the list.
     pub fn collect(
         &self,
         max: usize,
         mut emit: impl FnMut(EpollEvent) -> Result<(), Errno>,
     ) -> Result<usize, Errno> {
-        let pending = self.state.lock().ready.len();
         let mut count = 0;
-        for _ in 0..pending {
-            if count == max {
-                break;
-            }
-            let Some(interest) = self.pop() else {
+        let mut last = u64::MAX;
+        while count < max {
+            let Some(mut look) = self.next(last) else {
                 break;
             };
-            let Some(file) = interest.file.upgrade() else {
+            // Let go of outside the lock, as it may be the last to hold it.
+            let Some(file) = look.interest.file.upgrade() else {
+                self.discard(&look);
                 continue;
             };
-            let revents = file.poll() & interest.wanted();
-            if revents.0 == 0 {
+            let found = loop {
+                let found = look.found(&file);
+                if found.0 == 0 || self.claim(&mut look) {
+                    break found;
+                }
+            };
+            if found.0 == 0 {
+                self.discard(&look);
                 continue;
             }
             let event = EpollEvent {
-                events: revents.0,
-                data: interest.data.load(Ordering::Relaxed),
+                events: found.0,
+                data: look.data,
             };
             if let Err(err) = emit(event) {
-                interest.enqueue(&mut self.state.lock());
+                self.refused(&look);
                 return Err(err);
             }
-            count += 1;
-            let mut state = self.state.lock();
-            if interest.flag(EpollFlags::EPOLLONESHOT) {
-                interest.events.fetch_and(PRIVATE, Ordering::Relaxed);
-            } else if !interest.flag(EpollFlags::EPOLLET) {
-                interest.enqueue(&mut state);
+            if count == 0 {
+                last = look.at;
             }
+            count += 1;
         }
         Ok(count)
     }
 
-    fn pop(&self) -> Option<Arc<Interest>> {
-        let interest = self.state.lock().ready.pop_front()?;
+    /// Begins to look at the first interest on the ready list, if that came
+    /// there no later than `last`. One that is level-triggered goes to the
+    /// end, any other leaves.
+    fn next(&self, last: u64) -> Option<Look> {
+        let mut state = self.state.lock();
+        if state.ready.front()?.placed.load(Ordering::Relaxed) > last {
+            return None;
+        }
+        let interest = state.ready.pop_front()?;
         interest.queued.store(false, Ordering::Relaxed);
-        Some(interest)
+        let look = Look::begin(interest, &state);
+        if !look.flag(EpollFlags::EPOLLET) && !look.flag(EpollFlags::EPOLLONESHOT) {
+            look.interest.place(&mut state);
+        }
+        Some(look)
+    }
+
+    /// Whether the event of `look` is the caller's to report. A one-shot
+    /// interest has one event for all who look, and is disabled with that.
+    /// If it is another by now, `look` begins anew.
+    fn claim(&self, look: &mut Look) -> bool {
+        if !look.flag(EpollFlags::EPOLLONESHOT) {
+            return true;
+        }
+        let state = self.state.lock();
+        let now = Look::begin(look.interest.clone(), &state);
+        let same = (now.events, now.data) == (look.events, look.data);
+        if same {
+            let events = look.events & PRIVATE;
+            look.interest.events.store(events, Ordering::Relaxed);
+        } else {
+            *look = now;
+        }
+        same
+    }
+
+    /// Nobody took the event of `look`, which the caller claimed.
+    fn refused(&self, look: &Look) {
+        {
+            let mut state = self.state.lock();
+            let interest = &look.interest;
+            if interest.events.load(Ordering::Relaxed) == look.events & PRIVATE {
+                interest.events.store(look.events, Ordering::Relaxed);
+            }
+            interest.stir(&mut state);
+        }
+        self.head.notify(READY);
+    }
+
+    /// `look` found nothing: takes its interest off the ready list, unless
+    /// something happened to it since.
+    fn discard(&self, look: &Look) {
+        let mut state = self.state.lock();
+        if look.interest.stirred.load(Ordering::Relaxed) <= look.at {
+            state.take_off(&look.interest);
+        }
     }
 
     /// Whether some interest on the ready list is ready now. Interests
     /// found not ready leave the list.
     fn any_ready(&self) -> bool {
-        let mut state = self.state.lock();
-        let mut ready = false;
-        state.ready.retain(|interest| {
-            let now = interest
-                .file
-                .upgrade()
-                .is_some_and(|file| file.poll().intersects(interest.wanted()));
-            if !now {
-                interest.queued.store(false, Ordering::Relaxed);
+        loop {
+            let look = {
+                let state = self.state.lock();
+                let Some(first) = state.ready.front() else {
+                    return false;
+                };
+                Look::begin(first.clone(), &state)
+            };
+            let file = look.interest.file.upgrade();
+            if file.is_some_and(|file| look.found(&file).0 != 0) {
+                return true;
             }
-            ready |= now;
-            now
-        });
-        ready
-    }
-}
-
-fn remove_ready(state: &mut State, interest: &Arc<Interest>) {
-    if interest.queued.swap(false, Ordering::Relaxed) {
-        state.ready.retain(|other| !Arc::ptr_eq(other, interest));
+            self.discard(&look);
+        }
     }
 }
 
@@ -408,7 +535,9 @@ impl FileOps for Epoll {
     fn release(&self, _file: &OpenFile) {
         let interests = {
             let mut state = self.state.lock();
-            state.ready.clear();
+            for interest in state.ready.drain(..) {
+                interest.queued.store(false, Ordering::Relaxed);
+            }
             core::mem::take(&mut state.interest)
         };
         for interest in interests.into_values() {
