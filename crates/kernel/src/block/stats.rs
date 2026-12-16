@@ -94,7 +94,7 @@ impl IoStats {
 
 /// One request's share of a batch. It travels with the command through
 /// retries, including when a driver converts it to another command type.
-pub(super) struct Ticket {
+pub(crate) struct Ticket {
     batch: Arc<Completion>,
     disk: Arc<IoStats>,
     partition: Option<Arc<IoStats>>,
@@ -149,7 +149,7 @@ impl Ticket {
         }
     }
 
-    pub(super) fn complete(&self, ok: bool) {
+    pub(crate) fn complete(&self, ok: bool) {
         let end = time::now().as_nanos();
         for stats in self.accounts() {
             stats.advance(end);

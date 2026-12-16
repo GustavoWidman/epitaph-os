@@ -97,7 +97,7 @@ pub struct Request {
     /// Whether a write is on stable storage when it completes. Only set
     /// for a disk with [`Features::fua`].
     pub fua: bool,
-    done: stats::Ticket,
+    pub(crate) done: stats::Ticket,
 }
 
 /// What a disk's driver does.
