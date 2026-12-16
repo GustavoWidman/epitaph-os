@@ -1574,7 +1574,8 @@ struct Node {
     data_changed: AtomicU64,
     usage: FileUsage,
     reads: SpinLock<Reads>,
-    faults: SpinLock<Faults>,
+    /// Of a file that was mapped and not in memory.
+    faults: SpinLock<Option<Box<Faults>>>,
     marks: Marks,
     /// Somebody mapped the file to run code in it.
     runs: AtomicBool,
@@ -1668,7 +1669,7 @@ impl Node {
             data_changed: AtomicU64::new(sequence),
             usage: FileUsage::default(),
             reads: SpinLock::new(Reads::default()),
-            faults: SpinLock::new(Faults::default()),
+            faults: SpinLock::new(None),
             marks: Marks::default(),
             runs: AtomicBool::new(false),
             names: SpinLock::new(BTreeMap::new()),
@@ -3222,7 +3223,11 @@ impl Inode for Node {
 
     fn read_on(&self, mapped: &Range<u64>) {
         let holds = |index| !matches!(self.pages.get(index), Lookup::Absent);
-        let next = self.faults.lock().read_on(&self.marks, mapped, holds);
+        let next = {
+            let mut faults = self.faults.lock();
+            let faults = faults.get_or_insert_default();
+            faults.read_on(&self.marks, mapped, holds)
+        };
         if let Some(next) = next {
             // A page that cannot be read fails its own reader.
             let _ = self.load(next);
@@ -3240,7 +3245,11 @@ impl Inode for Node {
         }
         if matches!(self.pages.get(index), Lookup::Absent) {
             let runs = self.runs.load(Ordering::Relaxed);
-            let (first, all) = self.faults.lock().plan(&self.marks, index, nearby, runs);
+            let (first, all) = {
+                let mut faults = self.faults.lock();
+                let faults = faults.get_or_insert_default();
+                faults.plan(&self.marks, index, nearby, runs)
+            };
             // In requests of their own, so that this fault waits for few.
             // A page that cannot be read fails its own reader.
             for range in [first.clone(), first.end..all.end, all.start..first.start] {
