@@ -234,7 +234,7 @@ pub fn sched_getattr(tid: Pid, attr: u64, size: u32, flags: u32) -> Result {
         answer.sched_priority = scheduling.priority.into();
     } else {
         answer.sched_nice = scheduling.nice.into();
-        answer.sched_runtime = sched::slice(scheduling.nice.into()).as_nanos() as u64;
+        answer.sched_runtime = sched::SLICE.as_nanos() as u64;
     }
     let known = answer.size as usize;
     uaccess::copy_to_user(attr, &answer.as_bytes()[..known])?;
@@ -252,7 +252,7 @@ pub fn sched_rr_get_interval(tid: Pid, interval: u64) -> Result {
     let turn = match scheduling.policy {
         Policy::Fifo => Duration::ZERO,
         Policy::RoundRobin => sched::ROUND,
-        _ => sched::slice(scheduling.nice.into()),
+        _ => sched::SLICE,
     };
     let turn = Timespec {
         tv_sec: turn.as_secs() as i64,

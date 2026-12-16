@@ -6,7 +6,10 @@ use core::{
     },
 };
 
-use ::sched::{ioprio, Rank, Scheduling};
+use ::{
+    cgroup::cpu::Standing,
+    sched::{ioprio, Rank, Scheduling},
+};
 
 use super::{cputime::Counter, group::Place};
 use crate::{
@@ -73,6 +76,8 @@ pub struct Task {
     /// The [`Rank`] that gives the task. It changes under the lock of the
     /// CPU the task is on.
     rank: AtomicU8,
+    /// Where it is among the ordinary tasks of its control group.
+    pub(super) standing: Standing,
     /// The nanoseconds the task has left before another of its real-time
     /// priority runs, which only `SCHED_RR` uses up.
     pub(super) turn: AtomicI64,
@@ -116,6 +121,14 @@ pub struct Task {
 unsafe impl Sync for Task {}
 
 impl cgroup::cpu::Task for Task {
+    fn standing(&self) -> &Standing {
+        &self.standing
+    }
+
+    fn shares(&self) -> u32 {
+        cgroup::cpu::shares(self.nice())
+    }
+
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
     }
@@ -144,6 +157,7 @@ impl Task {
             affinity: AtomicU64::new(CpuSet::ALL.0),
             scheduling: AtomicU32::new(Scheduling::DEFAULT.to_bits()),
             rank: AtomicU8::new(Rank::ORDINARY.to_bits()),
+            standing: Standing::new(),
             turn: AtomicI64::new(super::ROUND.as_nanos() as i64),
             io_priority: AtomicU16::new(ioprio::Priority::NONE.to_bits()),
             on_cpu: AtomicBool::new(false),
@@ -174,6 +188,7 @@ impl Task {
             affinity: AtomicU64::new(1 << cpu),
             scheduling: AtomicU32::new(Scheduling::DEFAULT.to_bits()),
             rank: AtomicU8::new(Rank::NOTHING.to_bits()),
+            standing: Standing::new(),
             turn: AtomicI64::new(super::ROUND.as_nanos() as i64),
             io_priority: AtomicU16::new(ioprio::Priority::NONE.to_bits()),
             on_cpu: AtomicBool::new(true),
@@ -250,8 +265,7 @@ impl Task {
             .store(scheduling.rank().to_bits(), Ordering::Relaxed);
     }
 
-    /// How much the task gives way to others, -20 to 19: the length of its
-    /// time slice, from the next on.
+    /// How much the task gives way to others, -20 to 19.
     pub fn nice(&self) -> i32 {
         Scheduling::nice_of(self.scheduling.load(Ordering::Relaxed))
     }
@@ -269,6 +283,7 @@ impl Task {
     /// says.
     pub(super) fn inherit(&self, parent: &Task) {
         self.store_scheduling(parent.scheduling().forked());
+        self.standing.follow(&parent.standing);
         self.set_io_priority(parent.io_priority());
     }
 

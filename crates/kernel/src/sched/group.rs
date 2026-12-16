@@ -20,7 +20,7 @@ use core::{
 };
 
 use cgroup::{
-    cpu::{Pool, Settings, Share, Task as _, SLICE},
+    cpu::{Pool, Settings, Share, SLICE as PORTION},
     Id,
 };
 
@@ -28,7 +28,7 @@ use super::{
     cputime::Counter,
     current, schedule,
     timer::{self, Expiry, TimerKey},
-    CpuSched, Sample, Split, State, Task, WaitQueue,
+    CpuSched, Sample, Split, State, Task, WaitQueue, SLICE,
 };
 use crate::{
     percpu::{self, PerCpu},
@@ -145,10 +145,10 @@ impl Group {
         }
     }
 
-    /// How many tasks the group and those below it have to run, and how many
-    /// of them are busy.
+    /// What the tasks of the group and those below it weigh that have
+    /// something to run, and the busy ones of them.
     #[cfg(feature = "ktest")]
-    pub fn tasks(&self) -> (u32, u32) {
+    pub fn tasks(&self) -> (u64, u64) {
         self.share.tasks()
     }
 
@@ -207,7 +207,7 @@ impl Group {
             let left = &self.parts[cpu].left;
             let now = time::now().as_nanos();
             let has = left.load(Ordering::Relaxed);
-            let got = budget.pool.take((SLICE as i64 - has) as u64, now) as i64;
+            let got = budget.pool.take((PORTION as i64 - has) as u64, now) as i64;
             if left.fetch_add(got, Ordering::Relaxed) + got > 0 {
                 return Ok(());
             }
@@ -291,7 +291,7 @@ impl CpuSched {
             return self.add_realtime(task);
         }
         task.clone().in_place(|place| {
-            self.queue.join(weighed(place), task.is_busy());
+            self.queue.join(weighed(place), &task);
             self.queue.push(weighed(place), task);
         });
     }
@@ -299,7 +299,7 @@ impl CpuSched {
     /// Counts `task`, which this CPU runs, after it left as something else.
     pub(super) fn join(&mut self, task: &Task) {
         if !task.rank().is_realtime() {
-            task.in_place(|place| self.queue.join(weighed(place), task.is_busy()));
+            task.in_place(|place| self.queue.join(weighed(place), task));
         }
     }
 
@@ -323,7 +323,13 @@ impl CpuSched {
 
     /// The current task `task` turns out to be busy.
     pub(super) fn turn_busy(&mut self, task: &Task) {
-        task.in_place(|place| self.queue.turn_busy(weighed(place)));
+        task.in_place(|place| self.queue.turn_busy(weighed(place), task));
+    }
+
+    /// The current task `task` lets others run that could do with its turn.
+    pub(super) fn give_turn(&mut self, task: &Task) {
+        let turn = SLICE.as_nanos() as u64;
+        task.in_place(|place| self.queue.give_turn(weighed(place), task, turn));
     }
 
     /// `task`, which this CPU ran, has nothing to run any more, or not
@@ -334,7 +340,7 @@ impl CpuSched {
         }
         task.in_place(|place| {
             let group = weighed(place);
-            self.queue.leave(group, task.is_busy());
+            self.queue.leave(group, task);
             for group in group.into_iter().flat_map(Group::limits) {
                 if self.queue.count(group) == 0 && group.give_back(self.id) {
                     self.add_timer(now, group.clone());
@@ -349,7 +355,7 @@ impl CpuSched {
             return self.charge_realtime(task, spent);
         }
         task.in_place(|place| {
-            self.queue.charge(weighed(place), spent);
+            self.queue.charge(weighed(place), task, spent);
             let Some(place) = place else {
                 return;
             };

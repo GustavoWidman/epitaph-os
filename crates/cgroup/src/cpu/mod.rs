@@ -5,6 +5,7 @@ mod pool;
 mod queue;
 #[cfg(test)]
 mod tests;
+mod timeline;
 
 use alloc::{format, string::String};
 
@@ -12,6 +13,7 @@ use abi::Errno;
 
 pub use self::pool::{Pool, SLICE};
 pub use self::queue::{Group, RunQueue, Share, Task};
+pub use self::timeline::Standing;
 use super::{number::integer, Result};
 
 /// What a task weighs, and a group whose `cpu.weight` is 100.
@@ -25,6 +27,11 @@ const NICE_SHARES: [u32; 40] = [
     3906, 3121, 2501, 1991, 1586, 1277, 1024, 820, 655, 526, 423, 335, 272, 215, 172, 137, 110, 87,
     70, 56, 45, 36, 29, 23, 18, 15,
 ];
+
+/// What a task of a nice value weighs.
+pub fn shares(nice: i32) -> u32 {
+    NICE_SHARES[(nice.clamp(-20, 19) + 20) as usize]
+}
 
 const MILLISECOND: u64 = 1000;
 /// The longest quota in microseconds.
