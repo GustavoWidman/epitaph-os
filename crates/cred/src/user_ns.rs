@@ -51,15 +51,50 @@ pub enum IdKind {
     Group,
 }
 
+/// The ID of a namespace file. Linux reserves 1 through 8 for the initial
+/// namespaces, in descending order of inode number. Other inodes increase
+/// in creation order across all kinds.
+pub fn namespace_id(inode: u32) -> u64 {
+    match inode {
+        0xefff_fff8..=0xefff_ffff => u64::from(0xf000_0000 - inode),
+        _ => u64::from(inode),
+    }
+}
+
 /// One namespace in the count of who made it, until it is dropped.
 pub struct NsCount {
+    id: Option<u64>,
     kind: NsKind,
     uid: u32,
     ns: UserNs,
 }
 
+impl NsCount {
+    /// Associates this charge with its nsfs inode for the life of the namespace.
+    pub fn named(mut self, inode: u32) -> Self {
+        let id = namespace_id(inode);
+        INITIAL_QUOTAS.record(id, self.kind, namespace_id(self.ns.inode()));
+        self.id = Some(id);
+        self
+    }
+
+    /// The first namespace created after `after`, with its kind and owner.
+    /// The initial user namespace has no parent.
+    pub fn next_after(after: u64) -> Option<(u64, NsKind, u64)> {
+        use NsKind::*;
+        let initial = [Ipc, Uts, User, Pid, Cgroup, Time, Net, Mount];
+        if let Some(&kind) = initial.get(after as usize) {
+            return Some((after + 1, kind, if kind == User { 0 } else { 3 }));
+        }
+        INITIAL_QUOTAS.next(after)
+    }
+}
+
 impl Drop for NsCount {
     fn drop(&mut self) {
+        if let Some(id) = self.id {
+            INITIAL_QUOTAS.forget(id);
+        }
         give_back(&self.ns, self.kind, self.uid, None);
     }
 }
@@ -186,7 +221,12 @@ impl UserNs {
             at = &nested.parent;
         }
         let ns = self.clone();
-        Ok(NsCount { kind, uid, ns })
+        Ok(NsCount {
+            kind,
+            uid,
+            ns,
+            id: None,
+        })
     }
 
     fn map(nested: &Nested, kind: IdKind) -> &Once<IdMap> {
@@ -464,7 +504,7 @@ impl Cred {
             gids: Once::new(),
             setgroups: Mutex::new(parent.allows_setgroups()),
             quotas: Quotas::new(),
-            _counted: counted,
+            _counted: counted.named(inode),
         })));
         Ok(self.in_user_ns(ns))
     }

@@ -181,3 +181,91 @@ fn may_enter(cred: &Cred, owner: &UserNs) -> Result<()> {
     cred.require_in(owner, Capability::SysAdmin)?;
     cred.require_here(Capability::SysAdmin)
 }
+
+fn type_bit(kind: cred::NsKind) -> u32 {
+    use cred::NsKind::*;
+    let flag = match kind {
+        User => CloneFlags::CLONE_NEWUSER,
+        Pid => CloneFlags::CLONE_NEWPID,
+        Mount => CloneFlags::CLONE_NEWNS,
+        Net => CloneFlags::CLONE_NEWNET,
+        Time => CloneFlags::CLONE_NEWTIME,
+        Ipc => CloneFlags::CLONE_NEWIPC,
+        Cgroup => CloneFlags::CLONE_NEWCGROUP,
+        Uts => CloneFlags::CLONE_NEWUTS,
+    };
+    flag.0 as u32
+}
+
+/// A cursor is exclusive. Linux seeks in the owner's index, the index for
+/// one type, or the combined index before applying visibility and other filters.
+pub fn listns(address: u64, ids: u64, count: u64, flags: u32) -> Result {
+    use crate::{
+        mm::{PAGE_SIZE, USER_END},
+        uaccess,
+    };
+    use cred::{namespace_id, NsCount, NsKind};
+    if flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if count > 1_000_000 {
+        return Err(Errno::EOVERFLOW);
+    }
+    if ids > USER_END - count * 8 {
+        return Err(Errno::EFAULT);
+    }
+    let size = uaccess::read::<u32>(address)? as usize;
+    if size > PAGE_SIZE {
+        return Err(Errno::E2BIG);
+    }
+    if size < size_of::<abi::NsIdReq>() {
+        return Err(Errno::EINVAL);
+    }
+    let req: abi::NsIdReq = uaccess::read_sized(address, size)?;
+    if req.spare != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if req.ns_type & !(namespace::KINDS as u32) != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let current = current();
+    let process = current.process();
+    let cred = current.thread().cred();
+    let owner = match req.user_ns_id {
+        0 => 0,
+        u64::MAX => namespace_id(cred.user_ns.inode()),
+        id => match NsCount::next_after(id - 1) {
+            Some((found, NsKind::User, _)) if found == id => id,
+            _ => return Err(Errno::EINVAL),
+        },
+    };
+    let all = process.pid_ns().is_initial() && cred.capable(Capability::SysAdmin);
+    let own = current
+        .thread()
+        .namespaces()
+        .of_kinds(namespace::KINDS, process, &cred);
+    let by_type = owner == 0 && req.ns_type.is_power_of_two();
+    let mut cursor = req.ns_id;
+    let mut found = cursor == 0;
+    let mut written = 0;
+    while let Some((id, kind, user)) = NsCount::next_after(cursor) {
+        cursor = id;
+        let matches = req.ns_type == 0 || req.ns_type & type_bit(kind) != 0;
+        if owner != 0 && user != owner || by_type && !matches {
+            continue;
+        }
+        found = true;
+        if written == count {
+            break;
+        }
+        if matches && (all || own.iter().any(|ns| namespace_id(ns.inode()) == id)) {
+            uaccess::write(ids + written * 8, &id)?;
+            written += 1;
+        }
+    }
+    if found {
+        Ok(written)
+    } else {
+        Err(Errno::ENOENT)
+    }
+}

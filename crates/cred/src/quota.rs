@@ -39,6 +39,9 @@ struct State {
     /// What `/proc/sys/user/max_<kind>_namespaces` says, for each user.
     limits: [u32; NsKind::ALL.len()],
     used: BTreeMap<(NsKind, u32), u32>,
+    /// The initial namespace accounts for every live namespace. Keep only
+    /// the id, kind and owning user namespace so a listing pins nothing.
+    live: BTreeMap<u64, (NsKind, u64)>,
 }
 
 impl Quotas {
@@ -46,7 +49,23 @@ impl Quotas {
         Quotas(Mutex::new(State {
             limits: [i32::MAX as u32; NsKind::ALL.len()],
             used: BTreeMap::new(),
+            live: BTreeMap::new(),
         }))
+    }
+
+    pub(crate) fn record(&self, id: u64, kind: NsKind, owner: u64) {
+        self.0.lock().live.insert(id, (kind, owner));
+    }
+
+    pub(crate) fn forget(&self, id: u64) {
+        self.0.lock().live.remove(&id);
+    }
+
+    pub(crate) fn next(&self, after: u64) -> Option<(u64, NsKind, u64)> {
+        let first = after.checked_add(1)?;
+        let state = self.0.lock();
+        let (&id, &(kind, owner)) = state.live.range(first..).next()?;
+        Some((id, kind, owner))
     }
 
     pub(crate) fn limit(&self, kind: NsKind) -> u32 {

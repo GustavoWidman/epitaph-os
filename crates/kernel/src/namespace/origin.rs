@@ -22,9 +22,10 @@ impl Origin {
     /// Of a new one, for a thread with `cred`. `ENOSPC` past the number its
     /// user may have.
     pub fn new(kind: NsKind, cred: &Cred) -> Result<Origin, Errno> {
+        let inode = super::next_inode();
         Ok(Origin {
-            _counted: Some(cred.user_ns.count(kind, cred.euid)?),
-            inode: super::next_inode(),
+            _counted: Some(cred.user_ns.count(kind, cred.euid)?.named(inode)),
+            inode,
             owner: cred.user_ns.clone(),
         })
     }

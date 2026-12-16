@@ -24,6 +24,7 @@ const NS_GET_USERNS: u32 = 0xb701;
 const NS_GET_PARENT: u32 = 0xb702;
 const NS_GET_NSTYPE: u32 = 0xb703;
 const NS_GET_OWNER_UID: u32 = 0xb704;
+const NS_GET_ID: u32 = 0x8008_b70d;
 const NS_GET_MNTNS_ID: u32 = 0x8008_b705;
 const NS_GET_PID_FROM_PIDNS: u32 = 0x8004_b706;
 const NS_GET_TGID_FROM_PIDNS: u32 = 0x8004_b707;
@@ -172,13 +173,11 @@ impl FileOps for NsFile {
                 },
                 _ => Err(Errno::EINVAL),
             },
-            NS_GET_MNTNS_ID => match &self.0 {
-                Namespace::Mount(ns) => {
-                    uaccess::write(arg, &ns.serial())?;
-                    Ok(0)
-                }
-                _ => Err(Errno::EINVAL),
-            },
+            NS_GET_MNTNS_ID if !matches!(self.0, Namespace::Mount(_)) => Err(Errno::EINVAL),
+            NS_GET_MNTNS_ID | NS_GET_ID => {
+                uaccess::write(arg, &cred::namespace_id(self.0.inode()))?;
+                Ok(0)
+            }
             NS_GET_PID_FROM_PIDNS
             | NS_GET_TGID_FROM_PIDNS
             | NS_GET_PID_IN_PIDNS

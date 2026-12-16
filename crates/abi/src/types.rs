@@ -235,6 +235,19 @@ pod! {
 }
 
 pod! {
+    /// The request of listns.
+    pub struct NsIdReq {
+        pub size: u32,
+        pub spare: u32,
+        pub ns_id: u64,
+        pub ns_type: u32,
+        pub spare2: u32,
+        pub user_ns_id: u64,
+    }
+    size = 32;
+}
+
+pod! {
     /// The version of `struct pidfd_info` with a supported mask.
     pub struct PidfdInfo {
         pub mask: u64,
