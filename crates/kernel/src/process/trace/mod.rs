@@ -33,7 +33,7 @@ pub(super) use self::tracee::{
 };
 pub(super) use self::tracer::{
     adopt_thread, end, expect_trap, forget_leader, inherit, is_traced_by, report, retire,
-    tell_of_end, unlink, Report,
+    tell_of_end, unlink, Report, Seal,
 };
 pub use self::tracer::{attach, detach, interrupt, listen, resume, trace_me, tracee, with_held};
 use super::{Pid, Thread};
@@ -115,6 +115,8 @@ struct State {
     /// hears of.
     continued: bool,
     breakpoints: Option<Box<Breakpoints>>,
+    /// A [`Seal`] keeps tracers off.
+    sealed: bool,
     end: End,
 }
 
