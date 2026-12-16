@@ -39,7 +39,7 @@ impl Reader<'_> {
         let b = self.b;
         let aligned = match op {
             0x10 | 0x11 if self.repeat == 0 => false,
-            0x28 | 0x29 | 0x54..=0x57 if self.repeat == 0 => true,
+            0x28 | 0x29 | 0x54..=0x59 | 0x5c | 0x5e if self.repeat == 0 => true,
             0x6f | 0x7f if self.repeat == 0xf3 && !self.word => false,
             _ if self.word && self.repeat == 0 => true,
             _ => return None,
@@ -73,6 +73,15 @@ impl Reader<'_> {
                 _ => self.get(operand, 64),
             };
             let v = match op {
+                0x58 | 0x59 | 0x5c | 0x5e => {
+                    let how = match op {
+                        0x58 => Float::Add,
+                        0x59 => Float::Mul,
+                        0x5c => Float::Sub,
+                        _ => Float::Div,
+                    };
+                    b.packed_float(how, if self.word { 64 } else { 32 }, Reg(dest), value)
+                }
                 0x54 | 0xdb => b.alu(And, Reg(dest), value),
                 0x55 | 0xdf => b.alu(And, b.alu(Xor, Reg(dest), Imm(u64::MAX)), value),
                 0x56 | 0xeb => b.alu(Or, Reg(dest), value),

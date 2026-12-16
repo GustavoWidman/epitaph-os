@@ -65,6 +65,17 @@ impl Builder {
         self.select(self.nan(raw, bits), nan, raw)
     }
 
+    pub(super) fn packed_float(&self, op: Float, bits: u8, x: Value, y: Value) -> Value {
+        if bits == 64 {
+            return self.float(op, bits, x, y);
+        }
+        let lane = |n| {
+            let get = |v| self.low(self.alu(Shr, v, Imm(n)), 32);
+            self.float(op, 32, get(x), get(y))
+        };
+        self.alu(Or, lane(0), self.alu(Shl, lane(32), Imm(32)))
+    }
+
     pub(super) fn compare_float(&self, bits: u8, x: Value, y: Value) {
         let key = |v| {
             let magnitude = self.low(v, bits - 1);

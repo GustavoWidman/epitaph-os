@@ -674,6 +674,29 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
     let a = b.low(Reg(x), bits);
     let c = b.low(Reg(y), bits);
     match w {
+        _ if matches!(
+            w & 0xbfa0fc00,
+            0x0e20d400 | 0x0ea0d400 | 0x2e20dc00 | 0x2e20fc00
+        ) =>
+        {
+            if bits == 64 && !i.bit(30) {
+                return None;
+            }
+            let op = match w & 0xbfa0fc00 {
+                0x0e20d400 => Float::Add,
+                0x0ea0d400 => Float::Sub,
+                0x2e20dc00 => Float::Mul,
+                _ => Float::Div,
+            };
+            for half in 0..2 {
+                let value = if half == 0 || i.bit(30) {
+                    b.packed_float(op, bits, Reg(x + half), Reg(y + half))
+                } else {
+                    Imm(0)
+                };
+                b.write(dst + half, value)
+            }
+        }
         _ if w & 0xff20fc00 == 0x7e202c00 => {
             let width = 8 << i.field(22, 2);
             let a = b.low(Reg(x), width);

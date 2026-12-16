@@ -43,6 +43,7 @@ pub(super) fn check(count: usize) {
     compare_pairs();
     products();
     indexed_products();
+    packed_arithmetic();
     let mut rng = Random(SEED ^ 1234);
     let rows = match HOST {
         Arch::X86 => SSE2.len() + 12,
@@ -233,6 +234,58 @@ fn indexed_products() {
         let actual = case.execute(false);
         if HOST == Arch::Arm {
             assert_eq!(actual, case.execute(true))
+        }
+    }
+}
+
+fn packed_arithmetic() {
+    let mut rng = Random(SEED ^ 0xdead);
+    for arch in [Arch::X86, Arch::Arm] {
+        for (op, arm) in [
+            (0x58, 0x0e20d400u32),
+            (0x59, 0x2e20dc00),
+            (0x5c, 0x0ea0d400),
+            (0x5e, 0x2e20fc00),
+        ] {
+            for i in 0..36 {
+                let wide = i % 3 == 0;
+                let mut case = Case::generate(arch, &mut rng, 0);
+                let d = (rng.next() & 7) as u8;
+                let m = (rng.next() & 7) as u8;
+                let n = (rng.next() & 7) as u32;
+                for v in case.before.v[..8].iter_mut().flatten() {
+                    *v = float(&mut rng, wide);
+                    if !wide {
+                        *v = (*v & 0xffff_ffff) | (float(&mut rng, false) << 32)
+                    }
+                }
+                case.bytes.clear();
+                match arch {
+                    Arch::X86 => {
+                        if wide {
+                            case.bytes.push(0x66)
+                        }
+                        case.bytes.extend([0x0f, op, 0xc0 | d << 3 | m]);
+                    }
+                    Arch::Arm => {
+                        let q = u32::from(i % 3 != 1);
+                        let word = arm
+                            | q << 30
+                            | u32::from(wide) << 22
+                            | u32::from(m) << 16
+                            | n << 5
+                            | u32::from(d);
+                        case.bytes.extend(word.to_le_bytes())
+                    }
+                }
+                let actual = case.execute(false);
+                if arch == HOST {
+                    let mut expected = case.execute(true);
+                    // Only QC is modeled in the guest FPSR.
+                    expected.0.fpsr &= 1 << 27;
+                    assert_eq!(actual, expected, "{:02x?}", case.bytes)
+                }
+            }
         }
     }
 }
