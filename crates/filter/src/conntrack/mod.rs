@@ -1,0 +1,653 @@
+//! Connection tracking: which connection a packet is part of, from the
+//! first one to the last, and what address translation makes of it.
+//!
+//! The connections of a network namespace are in a hash table by the tuples
+//! of both directions, in parts that each have a lock. A packet takes the
+//! lock of one part for a moment to find its connection, and one of TCP that
+//! of the connection to follow its windows.
+
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use core::{
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    time::Duration,
+};
+
+use net::{
+    wire::{icmp, ipv4, ipv6, protocol, tcp::Header},
+    Instant,
+};
+use spin::Once;
+
+use crate::{
+    context::{Context, Host, State, Track},
+    lock::Lock,
+    map::{Map, Secret},
+};
+
+mod conn;
+pub mod nat;
+pub mod netlink;
+pub mod settings;
+mod show;
+pub mod tcp;
+pub mod tuple;
+
+pub use conn::{status, Conn, Counter};
+use settings::{Setting, Settings};
+use tcp::{Seen, Tcp};
+use tuple::Tuple;
+
+/// The parts of the table, each with a lock.
+const PARTS: usize = 256;
+/// The events that wait for the kernel to tell them, at most.
+const MOST_EVENTS: usize = 4096;
+/// After this time of packets both ways UDP counts as a stream.
+const STREAM: Duration = Duration::from_secs(2);
+
+/// What `conntrack -S` shows of the whole namespace.
+#[derive(Default)]
+pub struct Statistics {
+    pub found: AtomicU32,
+    pub invalid: AtomicU32,
+    pub insert: AtomicU32,
+    pub insert_failed: AtomicU32,
+    pub dropped: AtomicU32,
+    pub early_drop: AtomicU32,
+    pub errors: AtomicU32,
+    pub clash: AtomicU32,
+}
+
+#[derive(Clone)]
+struct Entry {
+    conn: Arc<Conn>,
+    reply: bool,
+}
+
+struct Table {
+    secret: Secret,
+    parts: Box<[Lock<Map<Entry>>]>,
+}
+
+/// What happened to a connection, as `conntrack -E` tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    New,
+    Update,
+    Destroy,
+}
+
+impl Event {
+    /// `NFNLGRP_CONNTRACK_*`
+    pub fn group(self) -> u32 {
+        match self {
+            Event::New => 1,
+            Event::Update => 2,
+            Event::Destroy => 3,
+        }
+    }
+}
+
+/// The connections of one network namespace.
+#[derive(Default)]
+pub struct Space {
+    table: Once<Table>,
+    pub settings: Settings,
+    pub statistics: Statistics,
+    count: AtomicUsize,
+    next: AtomicU32,
+    /// The groups that somebody listens to, a bit each.
+    listening: AtomicU32,
+    events: Lock<VecDeque<(Event, Vec<u8>)>>,
+    waiting: AtomicBool,
+    /// When the table was last full in the log.
+    complained: AtomicU64,
+}
+
+impl Space {
+    /// Makes the table, before the first packet is tracked.
+    pub fn open(&self, host: &dyn Host) {
+        self.table.call_once(|| {
+            let half = || u64::from(host.random()) << 32 | u64::from(host.random());
+            let secret = Secret([half(), half()]);
+            Table {
+                secret,
+                parts: (0..PARTS).map(|_| Lock::default()).collect(),
+            }
+        });
+        let _ = self
+            .next
+            .compare_exchange(0, host.random() | 1, Relaxed, Relaxed);
+    }
+
+    pub fn count(&self) -> usize {
+        self.count.load(Relaxed)
+    }
+
+    /// The lists the table counts as having, which `nf_conntrack_buckets`
+    /// shows.
+    pub fn buckets(&self) -> u32 {
+        self.settings.get(Setting::Max)
+    }
+
+    fn hash(&self, tuple: &Tuple) -> u64 {
+        self.table
+            .get()
+            .map_or(0, |table| tuple.hash(&table.secret))
+    }
+
+    fn part(&self, hash: u64) -> Option<(usize, &Lock<Map<Entry>>)> {
+        let index = (hash >> 32) as usize % PARTS;
+        Some((index, &self.table.get()?.parts[index]))
+    }
+
+    /// The connection with packets of `tuple`, and whether they are its
+    /// answers.
+    pub fn find(&self, tuple: &Tuple, now: Instant) -> Option<(Arc<Conn>, bool)> {
+        let hash = self.hash(tuple);
+        let (_, part) = self.part(hash)?;
+        let entry = part
+            .lock()
+            .get(hash, |entry| entry.conn.tuple(entry.reply) == tuple)?
+            .clone();
+        if entry.conn.is_expired(now) {
+            self.kill(&entry.conn, now);
+            return None;
+        }
+        Some((entry.conn, entry.reply))
+    }
+
+    /// Takes a connection out of the table; whether it was this call that
+    /// did.
+    pub fn kill(&self, conn: &Arc<Conn>, now: Instant) -> bool {
+        if !conn.has(status::CONFIRMED) || !conn.mark_status(status::DYING) {
+            return false;
+        }
+        for reply in [false, true] {
+            let hash = self.hash(conn.tuple(reply));
+            if let Some((_, part)) = self.part(hash) {
+                part.lock().remove(hash, |entry| {
+                    entry.reply == reply && Arc::ptr_eq(&entry.conn, conn)
+                });
+            }
+        }
+        self.count.fetch_sub(1, Relaxed);
+        let lived = now.since(conn.start).as_nanos() as u64;
+        conn.died.store(conn.born.saturating_add(lived), Relaxed);
+        self.tell(Event::Destroy, conn, now);
+        true
+    }
+
+    /// Every connection there is in one part of the table.
+    fn of_part(&self, index: usize) -> Vec<Arc<Conn>> {
+        let Some(table) = self.table.get() else {
+            return Vec::new();
+        };
+        let part = table.parts[index].lock();
+        part.iter()
+            .filter(|entry| !entry.reply)
+            .map(|entry| entry.conn.clone())
+            .collect()
+    }
+
+    /// The connections, a part of them at a time.
+    pub fn all(&self) -> impl Iterator<Item = Arc<Conn>> + '_ {
+        (0..PARTS).flat_map(|index| self.of_part(index))
+    }
+
+    /// Forgets the connections `which` says.
+    pub fn forget(&self, now: Instant, which: impl Fn(&Conn) -> bool) {
+        for conn in self.all().filter(|conn| which(conn)) {
+            self.kill(&conn, now);
+        }
+    }
+
+    /// Forgets those that are past their time, in one of 16 shares of the
+    /// table at a call.
+    pub fn sweep(&self, now: Instant, share: usize) {
+        const SHARES: usize = 16;
+        if self.count() == 0 {
+            return;
+        }
+        for index in (share % SHARES..PARTS).step_by(SHARES) {
+            let Some((_, part)) = self.part((index as u64) << 32) else {
+                return;
+            };
+            let expired: Vec<Arc<Conn>> = part
+                .lock()
+                .iter()
+                .filter(|entry| entry.conn.is_expired(now))
+                .map(|entry| entry.conn.clone())
+                .collect();
+            for conn in expired {
+                self.kill(&conn, now);
+            }
+        }
+    }
+
+    /// Who listens to which groups, a bit each.
+    pub fn listen(&self, groups: u32) {
+        self.listening.store(groups, Relaxed);
+    }
+
+    /// Tells of a change that a rule made.
+    pub fn changed(&self, conn: &Arc<Conn>, now: Instant) {
+        if conn.has(status::CONFIRMED) {
+            self.tell(Event::Update, conn, now);
+        }
+    }
+
+    /// Puts an event with those to tell, when somebody listens.
+    fn tell(&self, event: Event, conn: &Arc<Conn>, now: Instant) {
+        if self.listening.load(Relaxed) & 1 << event.group() == 0 {
+            return;
+        }
+        let message = netlink::event(self, conn, event, now);
+        let mut events = self.events.lock();
+        if events.len() < MOST_EVENTS {
+            events.push_back((event, message));
+            self.waiting.store(true, Relaxed);
+        }
+    }
+
+    /// Whether [`Space::events`] has any.
+    #[inline]
+    pub fn has_events(&self) -> bool {
+        self.waiting.load(Relaxed)
+    }
+
+    /// The events since the last call, with the group of each.
+    pub fn events(&self) -> VecDeque<(Event, Vec<u8>)> {
+        self.waiting.store(false, Relaxed);
+        core::mem::take(&mut *self.events.lock())
+    }
+
+    /// Finds the connection of a packet that comes to the machine or leaves
+    /// it, or begins one.
+    pub fn track(&self, context: &mut Context) {
+        if context.meta.track.state != State::Unknown {
+            return;
+        }
+        let now = context.host.now();
+        context.meta.track = self.look(context, now).unwrap_or_else(|| {
+            self.statistics.invalid.fetch_add(1, Relaxed);
+            Track {
+                state: State::Invalid,
+                ..Track::default()
+            }
+        });
+    }
+
+    fn look(&self, context: &mut Context, now: Instant) -> Option<Track> {
+        if context.datagram.fragment || !context.is_ip() {
+            return None;
+        }
+        let checked = self.settings.is_on(Setting::Checksum)
+            && context.hook == crate::context::Hook::Prerouting;
+        let proto = context.datagram.protocol;
+        let upper = context.datagram.upper_front();
+        if matches!(proto, protocol::ICMP | protocol::ICMPV6) {
+            let kind = *upper.first()?;
+            if proto == protocol::ICMPV6 && is_link_message(kind) {
+                return Some(Track {
+                    state: State::Untracked,
+                    ..Track::default()
+                });
+            }
+            let v6 = context.is_v6();
+            if checked && !context.datagram.verify() {
+                return None;
+            }
+            if is_error(kind, v6) {
+                return self.look_for_error(context, now);
+            }
+        } else if checked && !context.datagram.verify() {
+            return None;
+        }
+        let datagram = &*context.datagram;
+        let upper = datagram.upper_front();
+        let tuple = Tuple::read(datagram.src, datagram.dst, proto, upper)?;
+        let segment = match proto {
+            protocol::TCP => {
+                let header = Header::parse(upper, datagram.upper_len()).ok()?;
+                if tcp::absurd(header.flags) {
+                    return None;
+                }
+                Some((header, datagram.upper_len() - header.header_len))
+            }
+            protocol::UDP if upper.len() < net::wire::udp::HEADER => return None,
+            _ => None,
+        };
+        let bytes = datagram.end;
+        // Once more when the connection there is makes way for another one.
+        for _ in 0..2 {
+            let track = match self.find(&tuple, now) {
+                Some((conn, reply)) => {
+                    if !self.follow(&conn, reply, segment.as_ref(), now)? {
+                        self.kill(&conn, now);
+                        continue;
+                    }
+                    let state = match reply || conn.has(status::SEEN_REPLY) {
+                        true => State::Established,
+                        false => State::New,
+                    };
+                    Track {
+                        conn: Some(conn),
+                        state,
+                        reply,
+                    }
+                }
+                None => Track {
+                    conn: Some(self.begin(&tuple, segment.as_ref(), context, now)?),
+                    state: State::New,
+                    reply: false,
+                },
+            };
+            if self.settings.is_on(Setting::Accounting) {
+                if let Some(conn) = &track.conn {
+                    conn.count(track.reply, bytes);
+                }
+            }
+            return Some(track);
+        }
+        None
+    }
+
+    /// Takes a packet of a connection that is there; false when it begins
+    /// another one in its place, and nothing when it cannot be.
+    fn follow(
+        &self,
+        conn: &Arc<Conn>,
+        reply: bool,
+        segment: Option<&(Header, usize)>,
+        now: Instant,
+    ) -> Option<bool> {
+        let settings = &self.settings;
+        let mut changed = false;
+        if let Some((header, len)) = segment {
+            let seen = conn.tcp.lock().take(header, *len, reply, settings.rules());
+            match seen {
+                Seen::Invalid => return None,
+                Seen::Reopens => return Some(false),
+                Seen::Ignored => return Some(true),
+                Seen::Good {
+                    state,
+                    changed: moved,
+                    assured,
+                    retransmitted,
+                    unacknowledged,
+                } => {
+                    changed |= moved;
+                    let mut time = settings.of_state(state);
+                    if retransmitted {
+                        time = time.min(settings.timeout(Setting::TcpMaxRetransmissions));
+                    } else if unacknowledged {
+                        time = time.min(settings.timeout(Setting::TcpUnacknowledged));
+                    }
+                    let reset = state == tcp::State::Close && !conn.has(status::SEEN_REPLY);
+                    if reset && reply {
+                        // Refused: nothing more comes of it.
+                        self.kill(conn, now);
+                        return Some(true);
+                    }
+                    if assured && (reply || conn.has(status::SEEN_REPLY)) {
+                        changed |= conn.mark_status(status::ASSURED);
+                    }
+                    conn.keep(now, time);
+                }
+            }
+        } else {
+            let replied = conn.has(status::SEEN_REPLY);
+            let is_udp = matches!(conn.original.protocol, protocol::UDP | tuple::UDP_LITE);
+            let stream = match is_udp {
+                true => replied && now.since(conn.start) > STREAM,
+                false => replied || reply,
+            };
+            let time = settings.idle(conn.original.protocol, stream);
+            conn.keep(now, time);
+            if stream && !conn.original.is_icmp() {
+                changed |= conn.mark_status(status::ASSURED);
+            }
+        }
+        if reply {
+            changed |= conn.mark_status(status::SEEN_REPLY);
+        }
+        if changed {
+            self.tell(Event::Update, conn, now);
+        }
+        Some(true)
+    }
+
+    /// Begins a connection with the first packet of it, or nothing when none
+    /// begins so.
+    fn begin(
+        &self,
+        tuple: &Tuple,
+        segment: Option<&(Header, usize)>,
+        context: &Context,
+        now: Instant,
+    ) -> Option<Arc<Conn>> {
+        let reply = tuple.invert()?;
+        if tuple.is_icmp() && !tuple::asks(tuple.dport.to_be_bytes()[0], tuple.v6) {
+            return None;
+        }
+        let state = match segment {
+            Some((header, len)) => Some(Tcp::begin(header, *len, self.settings.rules())?),
+            None => None,
+        };
+        if !self.make_room(tuple, context.host, now) {
+            return None;
+        }
+        let id = self.next.fetch_add(1, Relaxed);
+        let conn = Conn::new(*tuple, reply, id, now, context.host.clock());
+        let time = match state {
+            Some(state) => {
+                *conn.tcp.lock() = state;
+                self.settings.of_state(state.state)
+            }
+            None => self.settings.idle(tuple.protocol, false),
+        };
+        conn.keep(now, time);
+        Some(Arc::new(conn))
+    }
+
+    /// Sees to it that another connection fits: one that nobody answered
+    /// goes when there are too many.
+    fn make_room(&self, tuple: &Tuple, host: &dyn Host, now: Instant) -> bool {
+        const TRIED: usize = 8;
+        let max = self.settings.get(Setting::Max) as usize;
+        if max == 0 || self.count() < max {
+            return true;
+        }
+        let start = self.hash(tuple) as usize;
+        for index in 0..TRIED {
+            let loose = self
+                .of_part((start + index) % PARTS)
+                .into_iter()
+                .find(|conn| !conn.has(status::ASSURED) || conn.is_expired(now));
+            if loose.is_some_and(|conn| self.kill(&conn, now)) {
+                self.statistics.early_drop.fetch_add(1, Relaxed);
+                return true;
+            }
+        }
+        self.statistics.dropped.fetch_add(1, Relaxed);
+        let last = self.complained.load(Relaxed);
+        if now.nanos().saturating_sub(last) > 5_000_000_000 || last == 0 {
+            self.complained.store(now.nanos(), Relaxed);
+            host.log(
+                4,
+                b"nf_conntrack: nf_conntrack: table full, dropping packet",
+            );
+        }
+        false
+    }
+
+    /// The connection that an error of ICMP is about.
+    fn look_for_error(&self, context: &Context, now: Instant) -> Option<Track> {
+        let quote = Quote::read(context, context.datagram.upper + icmp::HEADER)?;
+        let (conn, reply) = self.find(&quote.tuple.invert()?, now)?;
+        Some(Track {
+            conn: Some(conn),
+            state: State::Related,
+            reply,
+        })
+    }
+
+    /// Puts the connection of a packet in the table, once the packet is past
+    /// everything that may drop it; false when it has to go because another
+    /// one has taken its place.
+    pub fn confirm(&self, context: &mut Context) -> bool {
+        let track = &mut context.meta.track;
+        let Some(conn) = &track.conn else {
+            return true;
+        };
+        if conn.has(status::CONFIRMED) || track.state == State::Related {
+            return true;
+        }
+        let now = context.host.now();
+        let hashes = [self.hash(&conn.original), self.hash(&conn.reply)];
+        let (Some((first, a)), Some((second, b))) = (self.part(hashes[0]), self.part(hashes[1]))
+        else {
+            return true;
+        };
+        // The part with the lower number comes first, so that two CPUs never
+        // wait for each other.
+        let mut low = if first <= second { a } else { b }.lock();
+        let mut high = (first != second).then(|| if first <= second { b } else { a }.lock());
+        let mut taken = None;
+        for (reply, index) in [(false, first), (true, second)] {
+            let part = match &high {
+                Some(high) if index == first.max(second) => &**high,
+                _ => &*low,
+            };
+            let tuple = conn.tuple(reply);
+            let found = part.get(hashes[usize::from(reply)], |entry| {
+                entry.conn.tuple(entry.reply) == tuple
+            });
+            taken = taken.or(found.cloned());
+        }
+        if let Some(taken) = taken {
+            drop((low, high));
+            if taken.conn.is_expired(now) {
+                self.kill(&taken.conn, now);
+                return self.confirm(context);
+            }
+            return self.clash(context, taken);
+        }
+        conn.mark_status(status::CONFIRMED);
+        for (reply, index) in [(false, first), (true, second)] {
+            let part = match &mut high {
+                Some(high) if index == first.max(second) => &mut **high,
+                _ => &mut *low,
+            };
+            let entry = Entry {
+                conn: conn.clone(),
+                reply,
+            };
+            part.insert(hashes[usize::from(reply)], entry);
+        }
+        self.count.fetch_add(1, Relaxed);
+        drop((low, high));
+        let conn = conn.clone();
+        self.tell(Event::New, &conn, now);
+        true
+    }
+
+    /// Two packets of one connection were both the first. Where nothing
+    /// depends on their order, the later one joins the connection.
+    fn clash(&self, context: &mut Context, taken: Entry) -> bool {
+        let track = &mut context.meta.track;
+        let same = track.conn.as_ref().is_some_and(|conn| {
+            conn.original == taken.conn.original && conn.reply == taken.conn.reply
+        });
+        if same && taken.conn.original.protocol != protocol::TCP {
+            self.statistics.clash.fetch_add(1, Relaxed);
+            track.conn = Some(taken.conn);
+            return true;
+        }
+        self.statistics.insert_failed.fetch_add(1, Relaxed);
+        self.statistics.dropped.fetch_add(1, Relaxed);
+        false
+    }
+
+    /// Adds a connection that a program describes.
+    fn add(&self, conn: Arc<Conn>, now: Instant) -> bool {
+        for reply in [false, true] {
+            if self.find(conn.tuple(reply), now).is_some() {
+                return false;
+            }
+        }
+        conn.mark_status(status::CONFIRMED);
+        for reply in [false, true] {
+            let hash = self.hash(conn.tuple(reply));
+            if let Some((_, part)) = self.part(hash) {
+                let entry = Entry {
+                    conn: conn.clone(),
+                    reply,
+                };
+                part.lock().insert(hash, entry);
+            }
+        }
+        self.count.fetch_add(1, Relaxed);
+        self.tell(Event::New, &conn, now);
+        true
+    }
+}
+
+/// A packet that an error of ICMP quotes.
+pub(crate) struct Quote {
+    pub tuple: Tuple,
+    /// Where its upper-layer header starts in the packet that quotes it.
+    pub upper: usize,
+}
+
+impl Quote {
+    /// The packet quoted from `at` on.
+    pub fn read(context: &Context, at: usize) -> Option<Quote> {
+        /// An IPv6 header with a few extension headers, and the ports.
+        const MOST: usize = 128;
+        let mut bytes = [0; MOST];
+        let there = context.datagram.end.checked_sub(at)?.min(MOST);
+        let bytes = &mut bytes[..there];
+        if !context.load(at, bytes) {
+            return None;
+        }
+        let (src, dst, proto, upper) = if context.is_v6() {
+            let header = ipv6::Header::parse(bytes, usize::MAX).ok()?;
+            let (src, dst) = (header.src.into(), header.dst.into());
+            (src, dst, header.protocol, header.upper_offset)
+        } else {
+            let header = ipv4::Header::parse_unchecked(bytes, usize::MAX).ok()?;
+            if header.fragment_offset != 0 {
+                return None;
+            }
+            let (src, dst) = (header.src.into(), header.dst.into());
+            (src, dst, header.protocol, header.header_len)
+        };
+        Some(Quote {
+            tuple: Tuple::read(src, dst, proto, bytes.get(upper..)?)?,
+            upper: at + upper,
+        })
+    }
+}
+
+/// Whether a message of ICMP of type `kind` is an error about a packet.
+pub(crate) fn is_error(kind: u8, v6: bool) -> bool {
+    const SOURCE_QUENCH: u8 = 4;
+    match v6 {
+        true => kind < 128,
+        false => matches!(
+            kind,
+            icmp::v4::DEST_UNREACHABLE
+                | SOURCE_QUENCH
+                | icmp::v4::REDIRECT
+                | icmp::v4::TIME_EXCEEDED
+                | icmp::v4::PARAMETER_PROBLEM
+        ),
+    }
+}
+
+/// Messages of Neighbor Discovery and of groups, which are part of no
+/// connection.
+fn is_link_message(kind: u8) -> bool {
+    matches!(kind, 130..=136 | 143)
+}
