@@ -89,6 +89,14 @@ pub(super) enum Packed {
     Average,
     Zip(bool),
     Carryless(u8),
+    Aes(Aes),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Aes {
+    Round { decrypt: bool, last: bool },
+    InverseMix,
+    Keygen(u8),
 }
 
 fn infinity(bits: u8) -> u64 {

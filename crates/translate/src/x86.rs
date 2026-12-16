@@ -1,6 +1,7 @@
 //! Long mode, AMD64 APM volume 3, chapter 1 and appendix A. Keep
 //! RIP-relative addresses unevaluated until the immediate has been read.
 
+mod aes;
 mod division;
 mod extended;
 mod lanes;

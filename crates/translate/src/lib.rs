@@ -58,6 +58,8 @@ pub struct Features {
     pub popcnt: bool,
     /// PMULL on Arm or PCLMULQDQ on x86.
     pub carryless: bool,
+    /// Arm AES instructions or x86 AES-NI.
+    pub aes: bool,
 }
 
 /// Where control goes after a block. The state holds the chosen address,

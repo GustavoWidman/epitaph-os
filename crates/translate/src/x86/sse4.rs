@@ -40,7 +40,9 @@ impl Reader<'_> {
                 }
                 return Some(());
             }
-            (0x38, 0x10 | 0x14 | 0x15 | 0x17 | 0x28..=0x2b | 0x37..=0x41)
+            (0x38, 0xdb..=0xdf)
+            | (0x3a, 0xdf)
+            | (0x38, 0x10 | 0x14 | 0x15 | 0x17 | 0x28..=0x2b | 0x37..=0x41)
             | (0x3a, 0x0c..=0x0e | 0x42 | 0x44 | 0x60..=0x63) => {}
             _ => return None,
         }
@@ -63,6 +65,19 @@ impl Reader<'_> {
                 [b.load(addr, 64), b.load(b.alu(Add, addr, Imm(8)), 64)]
             }
         };
+        if matches!(op, 0xdb..=0xdf) {
+            use crate::simd::Aes;
+            let round = match (map, op) {
+                (0x3a, _) => Aes::Keygen(control),
+                (_, 0xdb) => Aes::InverseMix,
+                _ => Aes::Round {
+                    decrypt: op & 2 != 0,
+                    last: op & 1 != 0,
+                },
+            };
+            b.aes(dst, rm, x, y, round);
+            return Some(());
+        }
         if string {
             self.compare_strings(x, y, op, control);
             return Some(());

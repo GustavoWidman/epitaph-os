@@ -22,6 +22,22 @@ impl X86 {
         };
         self.movdqu(true, 0, left);
         let opcode = match v.op {
+            Aes(op) => {
+                use crate::simd::Aes::*;
+                self.movdqu(true, 1, right);
+                const AESIMC: u8 = 0xdb;
+                const AESENC: u8 = 0xdc;
+                const AESKEYGENASSIST: u8 = 0xdf;
+                match op {
+                    Keygen(rc) => self.bytes(&[0x66, 0x0f, 0x3a, AESKEYGENASSIST, 0xc1, rc]),
+                    InverseMix => self.bytes(&[0x66, 0x0f, 0x38, AESIMC, 0xc1]),
+                    Round { decrypt, last } => {
+                        let opcode = AESENC | u8::from(decrypt) << 1 | u8::from(last);
+                        self.bytes(&[0x66, 0x0f, 0x38, opcode, 0xc1]);
+                    }
+                }
+                return self.movdqu(false, 0, v.dst);
+            }
             Carryless(control) => {
                 const PCLMULQDQ: [u8; 5] = [0x66, 0x0f, 0x3a, 0x44, 0xc1];
                 self.movdqu(true, 1, right);

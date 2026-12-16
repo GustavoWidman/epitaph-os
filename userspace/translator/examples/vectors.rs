@@ -2,6 +2,8 @@
 //! the translator. On x86_64, `vectors record COUNT` writes the reference
 //! results. `vectors replay FILE` uses them on either architecture.
 
+#[path = "vectors/aes.rs"]
+mod aes;
 #[path = "../src/cache.rs"]
 mod cache;
 #[path = "../src/dispatch.rs"]
@@ -468,6 +470,7 @@ fn main() {
         fault::install().unwrap();
     }
     match args.first().map(String::as_str) {
+        Some("aes") => aes::check(),
         Some("lanes") => families::lanes(),
         Some("families") => families::check(args[1].parse().unwrap()),
         Some("integer") => integer::check(),

@@ -1,6 +1,7 @@
 //! A64 instruction constructors. Register 31 denotes SP for the
 //! addressing forms and the zero register for logical operations.
 
+mod aes;
 mod integer;
 mod memory;
 use super::*;
@@ -50,6 +51,7 @@ impl Arm {
         let size = (v.bits.ilog2() - 3) << 22;
         let unsigned = |signed: bool| u32::from(!signed) << 29;
         let opcode = match v.op {
+            Aes(op) => return self.aes(reg(v.dst), reg(v.y), op),
             Carryless(control) => {
                 const PMULL: u32 = 0x0ee0e000;
                 const PMULL2: u32 = PMULL | 1 << 30;

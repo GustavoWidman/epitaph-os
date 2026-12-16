@@ -185,10 +185,11 @@ pub fn unit<'a>(
         }
         let mut previous = None;
         for i in &mut node.instructions {
-            if !features.carryless
-                && i.vector
-                    .is_some_and(|v| matches!(v.op, crate::simd::Packed::Carryless(_)))
-            {
+            if i.vector.is_some_and(|v| match v.op {
+                crate::simd::Packed::Carryless(_) => !features.carryless,
+                crate::simd::Packed::Aes(_) => !features.aes,
+                _ => false,
+            }) {
                 i.vector = None;
             }
             if guest == host {

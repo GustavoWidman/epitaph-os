@@ -1,0 +1,48 @@
+//! Arm adds the key before substitution. An initially zero V0 lets
+//! AESE or AESD take the input as its key, leaving the x86 round key
+//! untouched until after the column transform, even for aliases.
+
+use super::Arm;
+use crate::simd::Aes;
+
+const AESE: u32 = 0x4e284800;
+const AESD: u32 = 0x4e285800;
+const AESMC: u32 = 0x4e286800;
+const AESIMC: u32 = 0x4e287800;
+const EOR: u32 = 0x6e201c00;
+const TBL: u32 = 0x4e000000;
+
+impl Arm {
+    pub(super) fn aes(&mut self, dst: u32, src: u32, op: Aes) {
+        match op {
+            Aes::InverseMix => self.word(AESIMC | src << 5 | dst),
+            Aes::Round { decrypt, last } => {
+                self.word(EOR);
+                self.word((if decrypt { AESD } else { AESE }) | dst << 5);
+                if !last {
+                    self.word(if decrypt { AESIMC } else { AESMC });
+                }
+                self.word(EOR | src << 16 | dst);
+            }
+            Aes::Keygen(rc) => {
+                self.word(EOR);
+                self.word(AESE | src << 5);
+                // Pick columns one and three after ShiftRows, with a
+                // second copy of each rotated forward by one byte.
+                for (lane, [a, b, c, d]) in [[4, 1, 14, 11], [12, 9, 6, 3]].into_iter().enumerate()
+                {
+                    self.constant(2, u64::from_le_bytes([a, b, c, d, b, c, d, a]));
+                    self.vector_half(false, 2, 1, lane as u32);
+                }
+                self.word(TBL | 1 << 16 | dst);
+                if rc != 0 {
+                    self.constant(2, u64::from(rc) << 32);
+                    for lane in 0..2 {
+                        self.vector_half(false, 2, 0, lane);
+                    }
+                    self.word(EOR | dst << 5 | dst);
+                }
+            }
+        }
+    }
+}
