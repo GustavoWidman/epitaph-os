@@ -1,0 +1,34 @@
+//! SIOCINQ counts every packet on a sequenced socket and refuses a listener.
+
+use cases::net::*;
+use cases::raw::{call, Sys, EINVAL};
+use cases::unix::*;
+use std::os::fd::AsRawFd;
+
+fn queued(end: &impl AsRawFd) -> Result<i32, i32> {
+    let mut bytes = 0i32;
+    call(
+        Sys::ioctl,
+        [end.as_raw_fd() as u64, 0x541b, (&raw mut bytes) as u64],
+    )?;
+    Ok(bytes)
+}
+
+fn main() {
+    for _ in 0..10 {
+        for kind in KINDS {
+            let [a, b] = pair(kind);
+            send(&a, b"ab", 0).unwrap();
+            send(&a, b"cde", 0).unwrap();
+            assert_eq!(queued(&b), Ok(if kind == SOCK_DGRAM { 2 } else { 5 }));
+            assert_eq!(recv(&b, &mut [0; 2], 0).unwrap(), 2);
+            assert_eq!(queued(&b), Ok(3));
+        }
+        for kind in [SOCK_STREAM, SOCK_SEQPACKET] {
+            let listener = socket(AF_UNIX, kind).unwrap();
+            bind_raw(&listener, &(AF_UNIX as u16)).unwrap();
+            listen(&listener, 1).unwrap();
+            assert_eq!(queued(&listener), Err(EINVAL));
+        }
+    }
+}
