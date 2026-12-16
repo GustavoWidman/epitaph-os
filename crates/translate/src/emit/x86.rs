@@ -21,19 +21,25 @@ pub(super) struct X86(Vec<u8>, Option<usize>, [Option<u8>; 2]);
 impl X86 {
     pub(super) fn new(nodes: &[super::Node]) -> Self {
         let mut counts = [0usize; 32];
+        let loops = |n: &super::Node| n.targets.contains(&n.pc);
+        // A cold call on the way out of a loop should not evict its
+        // indices. Without a loop the reload at each return dominates.
+        if !nodes.iter().any(loops) && nodes.iter().any(|n| matches!(n.exit, crate::Exit::Call(_)))
+        {
+            return Self::default();
+        }
         for node in nodes {
-            // Call continuations can re-enter after another unit has
-            // reused the locals. Wide arithmetic needs RDX and atomics
-            // also need RSI, which normally hold the temporaries.
-            if matches!(node.exit, crate::Exit::Call(_)) {
-                return Self::default();
-            }
+            // Give a repeated use priority over one use in each of
+            // the other blocks. Four pays for a load and a spill.
+            let weight = if loops(node) { nodes.len().max(4) } else { 1 };
             for i in &node.instructions {
                 let mut read = |v| {
                     if let Value::Reg(r @ 0..=31) = v {
-                        counts[r as usize] += 1
+                        counts[r as usize] += weight
                     }
                 };
+                // Wide arithmetic and atomics need the same RDX and
+                // RSI that hold temporaries when locals are in use.
                 for s in i.steps.iter().filter(|s| s.live) {
                     if matches!(
                         s.op,

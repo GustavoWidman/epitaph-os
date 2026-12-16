@@ -361,12 +361,16 @@ fn graph<M: Machine>(
         }
         if let Exit::Call(next) = node.exit {
             let call = m.call(next);
+            // All matched returns publish the callee's locals. The
+            // caller may use the same registers for different slots.
+            m.cache(true);
             branches.push((m.jump(false), next));
             if let Some(&target) = node.targets.first() {
                 branches.push((call, target))
             } else {
                 let stub = m.code().len();
                 m.patch(call, stub);
+                m.cache(false);
                 m.indirect();
                 #[cfg(feature = "profile")]
                 layout.misses.push(m.code().len());

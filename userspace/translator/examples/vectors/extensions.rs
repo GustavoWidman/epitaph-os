@@ -4,6 +4,7 @@
 use super::{integer::sample, Arch, Random, SEED};
 
 pub(super) fn check() {
+    loop_calls(&mut Random(SEED ^ 0x9400));
     super::program::shift_faults();
     byte_swaps(&mut Random(SEED ^ 0x5ac0));
     movbe(&mut Random(SEED ^ 0xf038));
@@ -183,6 +184,51 @@ fn byte_swaps(rng: &mut Random) {
                     assert_eq!(actual, c.execute(true));
                 }
             }
+        }
+    }
+}
+
+fn loop_calls(rng: &mut Random) {
+    use super::{dispatch::Cache, host, memory::Arena, HOST};
+    use translate::{unit, Exit, State};
+    for call in [0x94000003, 0xd63f0040] {
+        // X4 is hot in the loop. Its callee must see the accumulated
+        // value and its update must reach the return continuation.
+        let words = [
+            0x91000484u32, // ADD X4,X4,#1
+            0xf1000421,    // SUBS X1,X1,#1
+            0x54ffffc1,    // B.NE start
+            call,          // BL 24 or BLR X2
+            0xaa0403e0,    // MOV X0,X4
+            0xd4000001,    // SVC #0
+            0x91001c84,    // ADD X4,X4,#7
+            0xd65f03c0,    // RET
+        ];
+        let bytes = words.map(u32::to_le_bytes).concat();
+        let mut cache = Cache::default();
+        for pc in [0, 16, 24] {
+            let u = unit(Arch::Arm, HOST, host::features(), pc, cache.base(), |at| {
+                bytes.get(at as usize..)
+            })
+            .unwrap();
+            if pc == 0 && HOST == Arch::X86 {
+                assert!(u.locals.contains(&Some(4)));
+            }
+            cache.insert(pc, u).unwrap();
+        }
+        assert!(cache.get(24).is_some());
+        for n in 1..=32 {
+            let mut state = State::default();
+            state.r[1] = n;
+            state.r[2] = 24;
+            state.r[4] = rng.next();
+            let result = state.r[4].wrapping_add(n + 7);
+            assert_eq!(cache.enter(0, &mut state, &mut Arena::new()), Exit::Trap);
+            assert_eq!(state.r[0], result);
+            assert_eq!(state.r[4], result);
+            assert_eq!(state.r[1], 0);
+            assert_eq!(state.r[30], 16);
+            assert_eq!(state.pc, 24);
         }
     }
 }
