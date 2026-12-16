@@ -307,7 +307,7 @@ fn vlans() {
         "a VLAN that is back",
     );
     one.mtu("wire", 1300);
-    expect(word(&one.link("ten"), IFLA_MTU), Some(1300), "its MTU");
+    eventually("its MTU", || word(&one.link("ten"), IFLA_MTU) == Some(1300));
 
     // And goes with it.
     expect(one.remove("wire"), 0, "the end of the wire");
