@@ -32,10 +32,18 @@ fn main() {
             let tx = a.on(|| UdpSocket::bind(any).unwrap());
             let rx = b.on(|| UdpSocket::bind(any).unwrap());
             let port = rx.local_addr().unwrap().port();
+            // Linux updates the multicast filter on a macvlan's lower
+            // interface from a work queue. Let that run before the one send.
+            let wait_for_filter = || {
+                if kind == "macvlan" {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            };
             if six {
                 let group = "ff12::fa".parse::<Ipv6Addr>().unwrap();
                 rx.join_multicast_v6(&group, b.index("top") as u32).unwrap();
                 set_opt(&tx, 41, 17, &a.index("top")).unwrap();
+                wait_for_filter();
                 tx.send_to(b"one", (group, port))
                     .unwrap_or_else(|error| panic!("{kind} IPv6 {six} {error}"));
             } else {
@@ -43,6 +51,7 @@ fn main() {
                 rx.join_multicast_v4(&group, &Ipv4Addr::new(10, 47, 0, 2))
                     .unwrap();
                 set_opt(&tx, 0, 32, &[10, 47, 0, 1u8]).unwrap();
+                wait_for_filter();
                 tx.send_to(b"one", (group, port))
                     .unwrap_or_else(|error| panic!("{kind} IPv6 {six} {error}"));
             }
