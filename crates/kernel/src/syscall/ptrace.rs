@@ -236,6 +236,9 @@ fn arch_request(task: &Arc<Task>, request: TraceRequest, address: u64, data: u64
             }
             _ => return Err(Errno::EINVAL),
         },
+        ArchRequest::SetOptions => {
+            return held(task, TraceRequest::PTRACE_SETOPTIONS, address, data);
+        }
     }
     Ok(0)
 }

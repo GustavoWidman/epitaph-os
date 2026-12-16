@@ -255,7 +255,14 @@ fn of_aarch64() {
 fn of_x86_64() {
     const GET_FS: u64 = 0x1003;
     const SET_FS: u64 = 0x1002;
+    const OLD_SETOPTIONS: u64 = 21;
     let pid = traced(0, pause);
+    must(ptrace(OLD_SETOPTIONS, pid, 0, 0), "PTRACE_OLDSETOPTIONS");
+    expect(
+        ptrace(OLD_SETOPTIONS, pid, 0, 1 << 30),
+        Err(raw::EINVAL),
+        "an option that does not exist, by the old number",
+    );
     let registers = Registers::of(pid);
     let user = |offset: u64| {
         let mut word = 0u64;
@@ -268,6 +275,8 @@ fn of_x86_64() {
     expect(user(4), Err(raw::EIO), "an odd offset");
     expect(user(10_000), Err(raw::EIO), "an offset past the end");
     expect(user(600), Ok(0), "the rest of struct user");
+    expect(user(920), Ok(0), "the last word of struct user");
+    expect(user(928), Err(raw::EIO), "the word after struct user");
     must(ptrace(POKEUSER, pid, 5 * 8, 55), "setting rbx");
     expect(Registers::of(pid).0[5], 55, "rbx");
     expect(

@@ -24,6 +24,8 @@ pub enum Request {
     SetSet(NoteType),
     /// `arch_prctl` with the code in `data`.
     ArchPrctl,
+    /// `PTRACE_SETOPTIONS` by a number from before all had one.
+    SetOptions,
 }
 
 /// What a debugger needs of the processor: single steps, the breakpoints and

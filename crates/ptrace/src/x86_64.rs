@@ -11,7 +11,7 @@ const FLAGS_USER: u64 = 0x0005_4dd5;
 /// start.
 const DEBUG_REGISTERS: u64 = 848;
 /// `sizeof(struct user)`.
-const USER_SIZE: u64 = 912;
+const USER_SIZE: u64 = 928;
 
 /// A word of `struct user`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +31,7 @@ impl UserWord {
         }
         Some(if offset < size_of::<UserRegs>() as u64 {
             UserWord::Register(offset as usize / 8)
-        } else if offset >= DEBUG_REGISTERS {
+        } else if (DEBUG_REGISTERS..DEBUG_REGISTERS + 64).contains(&offset) {
             UserWord::Debug((offset - DEBUG_REGISTERS) as usize / 8)
         } else {
             UserWord::Nothing
@@ -280,7 +280,9 @@ mod tests {
         assert_eq!(UserWord::at(216), Some(UserWord::Nothing));
         assert_eq!(UserWord::at(848), Some(UserWord::Debug(0)));
         assert_eq!(UserWord::at(904), Some(UserWord::Debug(7)));
-        assert_eq!(UserWord::at(912), None);
+        assert_eq!(UserWord::at(912), Some(UserWord::Nothing));
+        assert_eq!(UserWord::at(920), Some(UserWord::Nothing));
+        assert_eq!(UserWord::at(928), None);
         assert_eq!(UserWord::at(4), None);
     }
 
