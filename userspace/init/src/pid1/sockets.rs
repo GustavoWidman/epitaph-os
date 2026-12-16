@@ -183,6 +183,9 @@ fn bind_ip(address: SocketAddr, kind: i32, socket: &Socket) -> io::Result<OwnedF
             set_option(&fd, level, option, 1)?;
         }
     }
+    if let Some(interface) = &socket.interface {
+        sys::bind_to_interface(&fd, interface)?;
+    }
     if let (SocketAddr::V6(_), Some(only)) = (address, socket.v6_only) {
         let only = i32::from(only);
         set_option(&fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, only)?;

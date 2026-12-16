@@ -256,6 +256,21 @@ pub fn set_option(fd: &impl AsRawFd, level: i32, option: i32, value: i32) -> io:
     .map(drop)
 }
 
+/// Has a socket send and receive through one network interface only.
+pub fn bind_to_interface(fd: &impl AsRawFd, name: &str) -> io::Result<()> {
+    // SAFETY: `name` outlives the call, and its size is the one given.
+    check(unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            name.as_ptr().cast(),
+            name.len() as libc::socklen_t,
+        )
+    })
+    .map(drop)
+}
+
 pub fn set_non_blocking(fd: RawFd, on: bool) -> io::Result<()> {
     // SAFETY: no pointers.
     let flags = check(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;

@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::fs;
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
 use unit::config::exec::capability;
@@ -51,6 +52,7 @@ impl Checks<'_> {
             "PathExistsGlob" => !sys::glob(argument).is_empty(),
             "PathIsDirectory" => path.is_dir(),
             "PathIsSymbolicLink" => path.is_symlink(),
+            "PathIsSocket" => fs::metadata(path).is_ok_and(|found| found.file_type().is_socket()),
             "PathIsMountPoint" => is_mount_point(argument),
             "PathIsReadWrite" => path.exists() && !is_read_only(argument),
             "DirectoryNotEmpty" => not_empty(argument),
