@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use super::{
     frame,
     paging::{self, kernel_root, MapError, PageFlags},
+    tally::{self, Use},
     tlb::{Batch, Scope},
     VirtAddr, PAGE_SIZE,
 };
@@ -47,6 +48,7 @@ impl KernelStack {
                     paging::map(kernel_root(), page, frame, PageFlags::WRITE)
                         .inspect_err(|_| frame::free_frames(frame, 0))
                 });
+            tally::add(Use::Stacks, i64::from(result.is_ok()));
             if let Err(err) = result {
                 // The addresses are not reused: they were never all mapped.
                 unmap(bottom, mapped);
@@ -81,6 +83,7 @@ impl Drop for KernelStack {
 /// frees their frames.
 fn unmap(bottom: VirtAddr, pages: usize) {
     let mut batch = Batch::new(Scope::Kernel);
+    tally::add(Use::Stacks, -(pages as i64));
     for page in 0..pages {
         let virt = VirtAddr::new(bottom.as_u64() + (page * PAGE_SIZE) as u64);
         let frame = paging::unmap(kernel_root(), virt).expect("kernel stack page went missing");
