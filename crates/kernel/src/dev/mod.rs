@@ -37,7 +37,13 @@ const KMSG: Dev = Dev::new(1, 11);
 const TTY: Dev = Dev::new(5, 0);
 const TUN: Dev = Dev::new(10, 200);
 
-pub static NODES: [Node; 11] = [
+pub static NODES: [Node; 12] = [
+    Node {
+        name: b"loop-control",
+        dev: crate::block::loop_device::CONTROL,
+        perm: 0o600,
+        class: "misc",
+    },
     Node {
         name: b"console",
         dev: console::DEV,
@@ -144,6 +150,7 @@ impl SpecialFiles for Devices {
         flags: OpenFlags,
     ) -> vfs::Result<Arc<dyn FileOps>> {
         Ok(match rdev {
+            crate::block::loop_device::CONTROL => Arc::new(crate::block::loop_device::Control),
             NULL => Arc::new(mem::Null),
             ZERO | FULL => Arc::new(mem::Zero { full: rdev == FULL }),
             RANDOM | URANDOM => Arc::new(random::Random {

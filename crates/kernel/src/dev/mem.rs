@@ -5,7 +5,7 @@ use vfs::{Errno, FileOps, OpenFile, PollEvents, Whence};
 use super::in_pieces;
 use crate::mm::PAGE_SIZE;
 
-pub(super) const ALWAYS_READY: PollEvents =
+pub(crate) const ALWAYS_READY: PollEvents =
     PollEvents(PollEvents::IN.0 | PollEvents::OUT.0 | PollEvents::RDNORM.0 | PollEvents::WRNORM.0);
 
 pub struct Null;

@@ -3,7 +3,10 @@
 use alloc::{format, string::String};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::Errno;
+use abi::{
+    loop_device::{LO_FLAGS_AUTOCLEAR, LO_FLAGS_DIRECT_IO, LO_FLAGS_PARTSCAN},
+    Errno,
+};
 use vfs::Result;
 
 use super::file::{says, File, Files, Read, Table};
@@ -12,12 +15,27 @@ use crate::{
     mm::PAGE_SIZE,
 };
 
+const LOOP: &[File<crate::block::loop_device::Loop>] = &[
+    File::text("backing_file", |driver| driver.backing_name()),
+    File::text("offset", |driver| line(driver.info()?.lo_offset)),
+    File::text("sizelimit", |driver| line(driver.info()?.lo_sizelimit)),
+    File::text("autoclear", |driver| {
+        line((driver.info()?.lo_flags & LO_FLAGS_AUTOCLEAR != 0).into())
+    }),
+    File::text("partscan", |driver| {
+        line((driver.info()?.lo_flags & LO_FLAGS_PARTSCAN != 0).into())
+    }),
+    File::text("dio", |driver| {
+        line((driver.info()?.lo_flags & LO_FLAGS_DIRECT_IO != 0).into())
+    }),
+];
+
 const OWN: &[File<BlockDevice>] = &[
     File::fixed("alignment_offset", "0\n"),
     File::fixed("discard_alignment", "0\n"),
     File::fixed("inflight", "       0        0\n"),
     File::text("ro", |device| line(device.read_only().into())),
-    File::text("size", |device| line(device.sectors)),
+    File::text("size", |device| line(device.sectors())),
     File::text("stat", |device| Ok(requests(device))),
 ];
 
@@ -31,7 +49,7 @@ const PARTITION: &[File<BlockDevice>] = &[
 
 const DISK: &[File<Disk>] = &[
     File::fixed("capability", "0\n"),
-    File::text("diskseq", |disk| line(disk.sequence)),
+    File::text("diskseq", |disk| line(disk.diskseq())),
     File::fixed("events", "\n"),
     File::fixed("events_async", "\n"),
     File::fixed("events_poll_msecs", "-1\n"),
@@ -55,18 +73,18 @@ const QUEUE: &[File<Disk>] = &[
     File::fixed("chunk_sectors", "0\n"),
     File::fixed("dax", "0\n"),
     File::text("discard_granularity", |disk| {
-        let block = u64::from(disk.sector_size);
+        let block = u64::from(disk.logical());
         line(if disk.features.discard { block } else { 0 })
     }),
     File::text("discard_max_bytes", |disk| line(discard_max(disk))),
     File::text("discard_max_hw_bytes", |disk| line(discard_max(disk))),
     File::fixed("discard_zeroes_data", "0\n"),
     File::text("fua", |disk| line(disk.features.fua.into())),
-    File::text("hw_sector_size", |disk| line(disk.sector_size.into())),
+    File::text("hw_sector_size", |disk| line(disk.logical().into())),
     File::fixed("io_poll", "0\n"),
     File::fixed("io_poll_delay", "-1\n"),
     File::fixed("iostats", "1\n"),
-    File::text("logical_block_size", |disk| line(disk.sector_size.into())),
+    File::text("logical_block_size", |disk| line(disk.logical().into())),
     File::text("max_discard_segments", |disk| {
         line(disk.features.discard.into())
     }),
@@ -77,15 +95,11 @@ const QUEUE: &[File<Disk>] = &[
         line(disk.limits.max_segment_bytes.into())
     }),
     File::text("max_segments", |disk| line(disk.limits.max_segments as u64)),
-    File::text("minimum_io_size", |disk| {
-        line(disk.physical_sector_size.into())
-    }),
+    File::text("minimum_io_size", |disk| line(disk.physical().into())),
     File::fixed("nomerges", "0\n"),
     File::fixed("nr_zones", "0\n"),
     File::fixed("optimal_io_size", "0\n"),
-    File::text("physical_block_size", |disk| {
-        line(disk.physical_sector_size.into())
-    }),
+    File::text("physical_block_size", |disk| line(disk.physical().into())),
     File::text("read_ahead_kb", |_| {
         line(READAHEAD * PAGE_SIZE as u64 / 1024)
     }),
@@ -172,12 +186,21 @@ pub fn with_files<R>(device: &BlockDevice, then: impl FnOnce(&[&dyn Files]) -> R
         return then(&[&own, &of_device(PARTITION), &holders]);
     }
     let named = device.disk.wwid.as_ref().map_or(&[][..], |_| NAMED);
-    then(&[
-        &own,
-        &of_disk("", DISK),
-        &of_disk("", named),
-        &of_disk("queue", QUEUE),
-        &holders,
-        &of_disk("slaves", &[]),
-    ])
+    let loop_files = device
+        .disk
+        .loop_device()
+        .filter(|driver| driver.bound())
+        .map(|driver| Table {
+            directory: "loop",
+            files: LOOP,
+            of: &**driver,
+        });
+    let disk = of_disk("", DISK);
+    let names = of_disk("", named);
+    let queue = of_disk("queue", QUEUE);
+    let slaves = of_disk("slaves", &[]);
+    match loop_files {
+        None => then(&[&own, &disk, &names, &queue, &holders, &slaves]),
+        Some(extra) => then(&[&own, &disk, &names, &queue, &holders, &slaves, &extra]),
+    }
 }

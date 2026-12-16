@@ -263,7 +263,7 @@ fn ram_device_with(
             max_discard_sectors: 0,
             max_write_zeroes_sectors: 0,
         },
-        driver: ram.clone(),
+        driver: crate::block::Backend::Hardware(ram.clone()),
         stats: Default::default(),
         sequence: 0,
         users: Default::default(),

@@ -54,6 +54,8 @@ pub(super) static ROOT: Table = Table {
         ("cgroups", Entry::File(cgroup::controllers)),
         ("cmdline", Entry::File(cmdline)),
         ("cpuinfo", Entry::File(cpuinfo)),
+        ("devices", Entry::File(devices)),
+        ("misc", Entry::File(misc)),
         ("diskstats", Entry::File(diskstats)),
         ("filesystems", Entry::File(filesystems)),
         (
@@ -888,10 +890,44 @@ fn filesystems() -> String {
     out
 }
 
+/// Device majors with names for the drivers that have them.
+fn devices() -> String {
+    let mut out = String::from(
+        "Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n 10 misc\n\nBlock devices:\n",
+    );
+    let _ = writeln!(out, "{:3} loop", block::loop_device::MAJOR);
+    for major in block::SCSI_MAJORS {
+        let _ = writeln!(out, "{major:3} sd");
+    }
+    let _ = writeln!(out, "{:3} virtblk", block::VIRTIO_MAJOR);
+    let _ = writeln!(out, "{:3} blkext", block::EXTENDED_MAJOR);
+    out
+}
+
+/// Minor numbers served by the miscellaneous character driver.
+fn misc() -> String {
+    let mut out = String::new();
+    for node in &crate::dev::NODES {
+        if node.class == "misc" {
+            let name = node.name.rsplit(|&b| b == b'/').next().unwrap_or(node.name);
+            let _ = writeln!(
+                out,
+                "{:3} {}",
+                node.dev.minor,
+                String::from_utf8_lossy(name)
+            );
+        }
+    }
+    out
+}
+
 /// Every block device and its size in KiB.
 fn partitions() -> String {
     let mut out = String::from("major minor  #blocks  name\n\n");
     for device in block::devices() {
+        if device.sectors() == 0 {
+            continue;
+        }
         let _ = writeln!(
             out,
             "{:4}  {:7} {:10} {}",

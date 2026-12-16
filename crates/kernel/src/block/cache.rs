@@ -13,7 +13,7 @@ use vfs::{Page, PAGE_SIZE};
 
 use super::{
     pages::{Lookup, Pages},
-    Batch, BlockDevice, Segment, SECTOR_SIZE,
+    Batch, BlockDevice, Op, SECTOR_SIZE,
 };
 use crate::mm::{self, PhysAddr, Row};
 
@@ -57,7 +57,7 @@ impl Cache {
     /// when the disk fails the read of the page: one that failed together
     /// with other pages is read once more on its own.
     pub fn page(&self, device: &BlockDevice, index: u64) -> Result<Arc<Page>, Errno> {
-        let pages = device.sectors.div_ceil(SECTORS_PER_PAGE);
+        let pages = device.sectors().div_ceil(SECTORS_PER_PAGE);
         if index >= pages {
             return Err(Errno::EIO);
         }
@@ -92,7 +92,13 @@ impl Cache {
         let mut row = Row::default();
         for next in index..end {
             let sector = next * SECTORS_PER_PAGE;
-            let sectors = SECTORS_PER_PAGE.min(device.sectors - sector);
+            let sectors = SECTORS_PER_PAGE.min(device.sectors().saturating_sub(sector));
+            if sectors == 0 {
+                if next == index {
+                    return Err(Errno::EIO);
+                }
+                break;
+            }
             // The disk fills the page but past the device's end.
             let page = match sectors {
                 SECTORS_PER_PAGE => row.page(next, end),
@@ -107,11 +113,9 @@ impl Cache {
             if !self.shard(next).begin(next, &page, &done) {
                 break;
             }
-            let segment = Segment {
-                phys: page_address(&page, 0),
-                len: (sectors * SECTOR_SIZE) as u32,
-            };
-            if let Err(err) = batch.read(sector, segment) {
+            if let Err(err) =
+                batch.page(Op::Read, sector, &page, 0, (sectors * SECTOR_SIZE) as usize)
+            {
                 self.shard(next).abandon(next, &done);
                 if next == index {
                     return Err(err);
@@ -131,14 +135,7 @@ impl Cache {
             let (index, within) = (at / PAGE, (at % PAGE) as usize);
             let len = (PAGE_SIZE - within).min(buf.len() - done);
             let page = self.page(device, index)?;
-            // SAFETY: the range lies inside the page, which the Arc keeps alive.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    page.as_ptr().add(within),
-                    buf[done..].as_mut_ptr(),
-                    len,
-                );
-            }
+            page.read(within, &mut buf[done..done + len]);
             done += len;
         }
         Ok(())
@@ -154,7 +151,7 @@ impl Cache {
             .checked_add(data.len() as u64)
             .filter(|&end| end <= device.bytes())
             .ok_or(Errno::ENOSPC)?;
-        let block = u64::from(device.disk.sector_size);
+        let block = u64::from(device.disk.logical());
         let mut batch = Batch::new(device);
         let mut pages = Vec::new();
         let mut at = offset;
@@ -163,23 +160,17 @@ impl Cache {
             let len = (PAGE_SIZE - within).min((end - at) as usize);
             let page = self.page(device, index)?;
             let from = (at - offset) as usize;
-            // SAFETY: the range lies inside the page. Writers of the same
-            // bytes race as they do on Linux; readers see one or the other.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    data[from..].as_ptr(),
-                    page.as_ptr().add(within),
-                    len,
-                );
-            }
+            store(&page, within, &data[from..from + len]);
             // The whole logical blocks the bytes fall in.
             let first = within as u64 / block * block;
             let last = ((within + len) as u64).div_ceil(block) * block;
-            let segment = Segment {
-                phys: page_address(&page, first as usize),
-                len: (last - first) as u32,
-            };
-            batch.write((index * PAGE + first) / SECTOR_SIZE, segment)?;
+            batch.page(
+                Op::Write,
+                (index * PAGE + first) / SECTOR_SIZE,
+                &page,
+                first as usize,
+                (last - first) as usize,
+            )?;
             pages.push(page);
             at += len as u64;
         }
@@ -222,7 +213,7 @@ impl Cache {
         if device.read_only() {
             return Err(Errno::EROFS);
         }
-        let block = u64::from(device.disk.sector_size);
+        let block = u64::from(device.disk.logical());
         let mut writing = batch();
         let mut pages = Vec::with_capacity(writes.len());
         let mut kept = 0;
@@ -257,21 +248,8 @@ impl Cache {
                     })
                 }
             };
-            // SAFETY: the range lies inside the page. Readers of a cached
-            // page see the old bytes or the new; the filesystem keeps its
-            // own readers out while it writes.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    page.as_ptr().add(within),
-                    data.len(),
-                );
-            }
-            let segment = Segment {
-                phys: page_address(&page, within),
-                len: data.len() as u32,
-            };
-            writing.write(offset / SECTOR_SIZE, segment)?;
+            store(&page, within, data);
+            writing.page(Op::Write, offset / SECTOR_SIZE, &page, within, data.len())?;
             pages.push(page);
         }
         let result = writing.submit().wait();
@@ -292,17 +270,21 @@ impl Cache {
         dropped
     }
 
+    /// Discards even pages held by readers when the medium changes.
+    pub(super) fn invalidate(&self) {
+        self.forget(0..u64::MAX);
+    }
+
     /// Drops the pages nobody else holds, as `BLKFLSBUF` and
     /// `drop_caches` do. Returns how many it dropped.
     pub fn drop_unused(&self) -> usize {
         self.shards.iter().map(Pages::drop_unused).sum()
     }
 
-    /// Drops the ready pages in `range` of page indexes, so the next read
-    /// goes to the disk. Pages being read stay.
+    /// Drops cached pages in `range`, so the next read goes to the disk.
     pub fn forget(&self, range: Range<u64>) {
-        for shard in &self.shards {
-            shard.forget(range.clone());
+        for index in range.clone().take(SHARDS) {
+            self.shard(index).forget(range.clone());
         }
     }
 
@@ -313,5 +295,16 @@ impl Cache {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// Copies data into a range of a cache page.
+pub(super) fn store(page: &Page, within: usize, data: &[u8]) {
+    assert!(within <= PAGE_SIZE && data.len() <= PAGE_SIZE - within);
+    // SAFETY: the range lies inside the page. Readers of a cached
+    // page see the old bytes or the new; the filesystem keeps its
+    // own readers out while it writes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(data.as_ptr(), page.as_ptr().add(within), data.len());
     }
 }

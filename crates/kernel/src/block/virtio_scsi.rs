@@ -482,14 +482,14 @@ impl Host {
                 max_discard_sectors: max_unmap.min(u64::from(u32::MAX)) << block_shift,
                 max_write_zeroes_sectors: 0,
             },
-            driver: Arc::new(Unit {
+            driver: crate::block::Backend::Hardware(Arc::new(Unit {
                 host: self.clone(),
                 address: unit,
                 addressing,
                 block_shift,
                 unmap,
                 lost_write: Arc::default(),
-            }),
+            })),
             stats: Default::default(),
             sequence: 0,
             users: Default::default(),

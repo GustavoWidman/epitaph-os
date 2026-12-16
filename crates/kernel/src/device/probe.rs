@@ -72,6 +72,7 @@ const DRIVERS: [Driver; 5] = [
 /// leaves it without a driver.
 pub fn probe() {
     super::add_fixed();
+    crate::block::loop_device::init();
     let mut found: Vec<(Arc<Device>, Function)> = Vec::new();
     let mut roots = BTreeMap::new();
     let mut bridges = BTreeMap::new();

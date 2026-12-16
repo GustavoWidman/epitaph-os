@@ -1,0 +1,592 @@
+//! A loop disk maps a range of a file to sectors.
+//!
+//! Each binding has a worker and a queue of its own. A filesystem waiting
+//! for writeback can hold its locks while the worker enters the filesystem
+//! below, even with several layers of mounts. Attaching and changing files
+//! serialize the walk down that chain and reject a return to the same disk.
+//! The worker uses the backing inode's ordinary write path. Throttling writes
+//! back that inode alone, and reclaim only tries locks and drops clean pages.
+//! Neither waits for writeback on the filesystem above. A flush follows the
+//! same path down through fsync, including both barriers of a journal commit.
+
+mod io;
+
+#[cfg(target_arch = "aarch64")]
+use abi::loop_device::LoopInfoArm as Legacy;
+#[cfg(target_arch = "x86_64")]
+use abi::loop_device::LoopInfoX86 as Legacy;
+use abi::{loop_device::*, Errno, OpenFlags, Pod};
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::String,
+    sync::{Arc, Weak},
+};
+use core::sync::atomic::{AtomicBool, Ordering};
+use cred::Capability;
+use spin::Once;
+use uevent::Action;
+use vfs::{Dev, FileOps, FileType, Inode, OpenFile, PollEvents, Result};
+
+use super::{
+    file::Users, Backend, BlockDevice, BlockFile, Disk, Features, Limits, Media, MAX_LOGICAL_BLOCK,
+    SECTOR_SIZE,
+};
+use crate::{
+    device::{Device, What},
+    process,
+    sync::Mutex,
+    uaccess,
+};
+
+/// The miscellaneous character device that allocates loop disks.
+pub const CONTROL: Dev = Dev::new(10, 237);
+/// Block major shared by all the whole loop disks.
+pub const MAJOR: u32 = 7;
+/// Linux's initial disks and the first minor outside dev_t.
+const INITIAL: u32 = 8;
+const MINORS: u32 = 1 << 20;
+const MAX_SECTORS: u64 = 2560;
+const MAX_SEGMENTS: usize = 128;
+const MAX_ERASE: u64 = u32::MAX as u64 / SECTOR_SIZE;
+const FLAGS: u32 = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN | LO_FLAGS_DIRECT_IO;
+
+/// Only the control device takes the table lock.
+static DISKS: Mutex<BTreeMap<u32, Arc<Device>>> = Mutex::new(BTreeMap::new());
+/// Two concurrent changes must not both find the other's chain acyclic.
+static ATTACH: Mutex<()> = Mutex::new(());
+
+/// The character device that allocates and removes disks.
+pub struct Control;
+
+/// A numbered disk lives across bindings. Its entry is weak because that
+/// entry holds the disk itself.
+pub struct Loop {
+    pub(super) media: Media,
+    entry: Once<Weak<Device>>,
+    state: Mutex<Option<Binding>>,
+    /// The sole opener cleared the binding and has yet to close it.
+    pub(super) rundown: AtomicBool,
+}
+
+/// A binding stays until explicitly cleared or the last user leaves it.
+struct Binding {
+    backing: Arc<Backing>,
+    queue: Arc<io::Queue>,
+}
+
+/// An immutable view of the file for one or more batches.
+#[derive(Clone)]
+struct Backing {
+    file: Arc<OpenFile>,
+    inode: Arc<dyn Inode>,
+    block: Option<Arc<BlockFile>>,
+    /// The disk under the file, including the device of a mounted filesystem.
+    below: Option<Arc<BlockDevice>>,
+    info: LoopInfo64,
+}
+
+fn block(entry: &Device) -> &Arc<BlockDevice> {
+    let What::Block(device) = &entry.what else {
+        unreachable!("a loop disk is a block device")
+    };
+    device
+}
+
+fn add(disks: &mut BTreeMap<u32, Arc<Device>>, number: u32) -> Result<u64> {
+    if number >= MINORS {
+        return Err(Errno::EINVAL);
+    }
+    if disks.contains_key(&number) {
+        return Err(Errno::EEXIST);
+    }
+    let driver = Arc::new(Loop {
+        media: Media::empty(),
+        state: Mutex::new(None),
+        entry: Once::new(),
+        rundown: AtomicBool::new(false),
+    });
+    driver.media.replace(0, SECTOR_SIZE as u32, false);
+    let disk = Disk {
+        name: format!("loop{number}"),
+        sectors: 0,
+        sector_size: SECTOR_SIZE as u32,
+        physical_sector_size: SECTOR_SIZE as u32,
+        driver: Backend::File(driver.clone()),
+        limits: Limits {
+            max_segments: MAX_SEGMENTS,
+            max_segment_bytes: u32::MAX,
+            max_sectors: MAX_SECTORS,
+            whole_pages: false,
+            max_discard_sectors: MAX_ERASE,
+            max_write_zeroes_sectors: MAX_ERASE,
+        },
+        features: Features {
+            flush: true,
+            discard: true,
+            write_zeroes: true,
+            ..Features::default()
+        },
+        stats: Default::default(),
+        sequence: 0,
+        users: Default::default(),
+        wwid: None,
+        namespace: None,
+    };
+    let whole = super::whole_disk(disk, Dev::new(MAJOR, number));
+    let _users = whole.disk.users.lock();
+    let entry = super::publish(None, whole.clone());
+    driver.entry.call_once(|| Arc::downgrade(&entry));
+    disks.insert(number, entry);
+    Ok(number.into())
+}
+
+/// Makes the disks Linux provides before the first control request.
+pub fn init() {
+    let mut disks = DISKS.lock();
+    for i in 0..INITIAL {
+        let _ = add(&mut disks, i);
+    }
+}
+
+impl FileOps for Control {
+    fn read(&self, _: &OpenFile, _: &mut [u8]) -> Result<usize> {
+        Err(Errno::EINVAL)
+    }
+    fn write(&self, _: &OpenFile, _: &[u8]) -> Result<usize> {
+        Err(Errno::EINVAL)
+    }
+    fn poll(&self, _: &OpenFile) -> PollEvents {
+        crate::dev::mem::ALWAYS_READY
+    }
+    fn ioctl(&self, _: &OpenFile, cmd: u32, arg: u64) -> Result<u64> {
+        let mut disks = DISKS.lock();
+        let number = arg as u32;
+        match cmd {
+            LOOP_CTL_REMOVE => {
+                if (number as i32) < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let entry = disks.get(&number).ok_or(Errno::ENODEV)?.clone();
+                let device = block(&entry);
+                let users = device.disk.users.lock();
+                if users.count != 0
+                    || device
+                        .disk
+                        .loop_device()
+                        .is_some_and(|driver| driver.bound())
+                {
+                    return Err(Errno::EBUSY);
+                }
+                super::withdraw(&entry);
+                disks.remove(&number);
+                return Ok(0);
+            }
+            LOOP_CTL_GET_FREE => {
+                for (&number, entry) in disks.iter() {
+                    if block(entry)
+                        .disk
+                        .loop_device()
+                        .is_some_and(|driver| !driver.bound())
+                    {
+                        return Ok(number.into());
+                    }
+                }
+            }
+            LOOP_CTL_ADD if number as i32 >= 0 => return add(&mut disks, number),
+            LOOP_CTL_ADD => {}
+            _ => return Err(Errno::ENOSYS),
+        }
+        let free = (0..MINORS)
+            .find(|i| !disks.contains_key(i))
+            .ok_or(Errno::ENOSPC)?;
+        add(&mut disks, free)
+    }
+}
+
+impl Backing {
+    fn new(file: Arc<OpenFile>, info: LoopInfo64, disk: &Arc<Disk>) -> Result<Self> {
+        let path = file.path().ok_or(Errno::EINVAL)?;
+        let block = file.ops_as::<BlockFile>();
+        let below = match path.file_type() {
+            FileType::Regular => super::device(path.dev()),
+            FileType::BlockDevice => block.as_ref().map(|block| block.device.clone()),
+            _ => return Err(Errno::EINVAL),
+        };
+        let mut next = below.clone();
+        while let Some(device) = next {
+            if Arc::ptr_eq(disk, &device.disk) {
+                return Err(Errno::EBADF);
+            }
+            let Some(driver) = device.disk.loop_device() else {
+                break;
+            };
+            next = driver.snapshot().map_err(|_| Errno::EINVAL)?.below.clone();
+        }
+        let inode = file.holder().ok_or(Errno::EINVAL)?;
+        Ok(Self {
+            file,
+            inode,
+            block,
+            below,
+            info,
+        })
+    }
+
+    fn sectors(&self) -> u64 {
+        let size = match &self.block {
+            Some(block) => block.device.bytes(),
+            None => self.inode.metadata().size,
+        };
+        let bytes = size.saturating_sub(self.info.lo_offset);
+        let limit = self.info.lo_sizelimit;
+        (if limit == 0 { bytes } else { bytes.min(limit) }) / SECTOR_SIZE
+    }
+
+    fn flush(&self) -> Result<()> {
+        match &self.block {
+            Some(block) => block.device.flush(),
+            None => self.inode.fsync(false),
+        }
+    }
+
+    fn alignment(&self) -> Option<u64> {
+        match &self.block {
+            Some(block) => Some(block.device.disk.logical().into()),
+            None => self.inode.direct_alignment(),
+        }
+    }
+
+    fn can_direct(&self, block: u32) -> bool {
+        self.alignment().is_some_and(|align| {
+            u64::from(block) >= align && self.info.lo_offset.is_multiple_of(align)
+        })
+    }
+
+    fn check_direct(&mut self, block: u32) {
+        if !self.can_direct(block) {
+            self.info.lo_flags &= !LO_FLAGS_DIRECT_IO;
+        }
+    }
+
+    fn block_size(&self, asked: u32) -> Result<u32> {
+        let size = match asked {
+            0 if self.info.lo_flags & LO_FLAGS_DIRECT_IO != 0 => {
+                self.alignment().unwrap_or(SECTOR_SIZE) as u32
+            }
+            0 => SECTOR_SIZE as u32,
+            other => other,
+        };
+        if size.is_power_of_two() && (SECTOR_SIZE as u32..=MAX_LOGICAL_BLOCK).contains(&size) {
+            Ok(size)
+        } else {
+            Err(Errno::EINVAL)
+        }
+    }
+}
+
+fn check(info: &mut LoopInfo64) -> Result<()> {
+    if info.lo_encrypt_type != 0 || info.lo_encrypt_key_size as usize > LO_KEY_SIZE {
+        return Err(Errno::EINVAL);
+    }
+    if info.lo_offset > i64::MAX as u64 || info.lo_sizelimit > i64::MAX as u64 {
+        return Err(Errno::EOVERFLOW);
+    }
+    info.lo_file_name[LO_NAME_SIZE - 1] = 0;
+    Ok(())
+}
+
+fn writable(file: &OpenFile) -> bool {
+    file.access().is_some_and(|access| access.writable())
+}
+
+/// Descriptor lookup precedes the check that the disk is free.
+fn backing_file(fd: u32) -> Result<Arc<OpenFile>> {
+    let file = process::file(fd as i32)?;
+    if file.is_path_only() {
+        return Err(Errno::EBADF);
+    }
+    if file.path().is_none_or(|path| path.is_dir()) {
+        return Err(Errno::EINVAL);
+    }
+    Ok(file)
+}
+
+impl Loop {
+    fn snapshot(&self) -> Result<Arc<Backing>> {
+        self.state
+            .lock()
+            .as_ref()
+            .map(|binding| binding.backing.clone())
+            .ok_or(Errno::ENXIO)
+    }
+
+    /// Whether the disk has a backing file and a loop directory in sysfs.
+    pub fn bound(&self) -> bool {
+        self.state.lock().is_some()
+    }
+
+    /// The current status for sysfs.
+    pub fn info(&self) -> Result<LoopInfo64> {
+        Ok(self.snapshot()?.info)
+    }
+
+    /// Follows renames and reports an unlinked backing file as deleted.
+    pub fn backing_name(&self) -> Result<String> {
+        let backing = self.snapshot()?;
+        let path = backing.file.path().ok_or(Errno::ENXIO)?;
+        let root = process::with_fs(|fs| fs.root());
+        let mut name = path.name_from(&root);
+        if path.is_unlinked() {
+            name.extend_from_slice(b" (deleted)");
+        }
+        name.push(b'\n');
+        Ok(String::from_utf8_lossy(&name).into_owned())
+    }
+
+    fn entry(&self) -> Result<Arc<Device>> {
+        self.entry
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(Errno::ENODEV)
+    }
+
+    fn changed(&self, users: &Users, scan: bool) {
+        if let Ok(entry) = self.entry() {
+            let _ = entry.announce(Action::Change, &[]);
+            if scan {
+                let _ = block(&entry).rescan(users);
+            }
+        }
+    }
+
+    /// The last close also releases a binding cleared while it was mounted.
+    pub(super) fn last_close(&self, users: &Users) -> Option<Arc<OpenFile>> {
+        let mut state = self.state.lock();
+        let binding = state.as_ref()?;
+        if binding.backing.info.lo_flags & LO_FLAGS_AUTOCLEAR == 0 {
+            return None;
+        }
+        let binding = state.take()?;
+        binding.queue.stop();
+        self.media.replace(0, SECTOR_SIZE as u32, false);
+        if let Ok(entry) = self.entry() {
+            block(&entry).cache.invalidate();
+        }
+        self.rundown.store(false, Ordering::Release);
+        drop(state);
+        self.changed(users, true);
+        Some(binding.backing.file.clone())
+    }
+
+    fn configure(&self, open: &BlockFile, file: &OpenFile, config: LoopConfig) -> Result<()> {
+        let source = backing_file(config.fd)?;
+        let _attach = ATTACH.lock();
+        let disk = &open.device.disk;
+        let users = disk.users.lock();
+        if (!open.exclusive && users.claimed(&open.device)) || self.bound() {
+            return Err(Errno::EBUSY);
+        }
+        let mut backing = Backing::new(source.clone(), config.info, disk)?;
+        let info = &mut backing.info;
+        if info.lo_flags & !FLAGS != 0 {
+            return Err(Errno::EINVAL);
+        }
+        check(info)?;
+        if !writable(file) || !writable(&source) {
+            info.lo_flags |= LO_FLAGS_READ_ONLY;
+        }
+        if source.flags().contains(OpenFlags::O_DIRECT) {
+            info.lo_flags |= LO_FLAGS_DIRECT_IO;
+        }
+        let size = backing.block_size(config.block_size)?;
+        backing.check_direct(size);
+        let _ = backing.flush();
+        let flags = backing.info.lo_flags;
+        let queue = io::Queue::start()?;
+        let sectors = backing.sectors();
+        let mut state = self.state.lock();
+        self.media
+            .replace(sectors, size, flags & LO_FLAGS_READ_ONLY != 0);
+        *state = Some(Binding {
+            backing: Arc::new(backing),
+            queue,
+        });
+        drop(state);
+        self.changed(&users, flags & LO_FLAGS_PARTSCAN != 0);
+        Ok(())
+    }
+
+    fn status(&self, cmd: u32, arg: u64) -> Result<()> {
+        if arg == 0 {
+            return Err(Errno::EINVAL);
+        }
+        if self.rundown.load(Ordering::Acquire) {
+            return Err(Errno::ENXIO);
+        }
+        let backing = self.snapshot()?;
+        let stat = backing.file.stat();
+        let mut info = LoopInfo64::zeroed();
+        info.lo_number = block(&*self.entry()?).dev.minor;
+        info.lo_device = stat.dev;
+        info.lo_inode = stat.ino;
+        info.lo_rdevice = stat.rdev;
+        info.lo_offset = backing.info.lo_offset;
+        info.lo_sizelimit = backing.info.lo_sizelimit;
+        info.lo_flags = backing.info.lo_flags;
+        info.lo_file_name = backing.info.lo_file_name;
+        if cmd == LOOP_GET_STATUS64 {
+            return uaccess::write(arg, &info);
+        }
+        let mut legacy = Legacy::zeroed();
+        legacy.lo_number = info.lo_number as i32;
+        legacy.lo_device = stat.dev as _;
+        legacy.lo_inode = stat.ino;
+        legacy.lo_rdevice = stat.rdev as _;
+        legacy.lo_offset = info.lo_offset.try_into().map_err(|_| Errno::EOVERFLOW)?;
+        legacy.lo_flags = info.lo_flags as i32;
+        legacy.lo_name = info.lo_file_name;
+        uaccess::write(arg, &legacy)
+    }
+
+    fn change(&self, open: &BlockFile, source: Arc<OpenFile>) -> Result<()> {
+        let _attach = ATTACH.lock();
+        let disk = &open.device.disk;
+        let users = disk.users.lock();
+        let old = self.snapshot()?;
+        if self.rundown.load(Ordering::Acquire) {
+            return Err(Errno::ENXIO);
+        }
+        if old.info.lo_flags & LO_FLAGS_READ_ONLY == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let mut new = Backing::new(source, old.info, disk)?;
+        if new.sectors() != old.sectors() {
+            return Err(Errno::EINVAL);
+        }
+        if new.file.flags().contains(OpenFlags::O_DIRECT) {
+            new.info.lo_flags |= LO_FLAGS_DIRECT_IO;
+        }
+        new.check_direct(disk.logical());
+        let _ = new.flush();
+        let mut state = self.state.lock();
+        let binding = state.as_mut().ok_or(Errno::ENXIO)?;
+        binding.queue.drain();
+        binding.backing = Arc::new(new);
+        open.device.cache.invalidate();
+        self.media.sequence.store(
+            super::SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1,
+            Ordering::Release,
+        );
+        drop(state);
+        self.changed(&users, old.info.lo_flags & LO_FLAGS_PARTSCAN != 0);
+        drop(users);
+        drop(_attach);
+        drop(old);
+        Ok(())
+    }
+
+    pub(super) fn ioctl(
+        &self,
+        open: &BlockFile,
+        file: &OpenFile,
+        cmd: u32,
+        arg: u64,
+    ) -> Result<u64> {
+        let mut info = match cmd {
+            LOOP_SET_FD | LOOP_CONFIGURE => {
+                let config = if cmd == LOOP_SET_FD {
+                    LoopConfig {
+                        fd: arg as u32,
+                        ..LoopConfig::zeroed()
+                    }
+                } else {
+                    uaccess::read(arg)?
+                };
+                return self.configure(open, file, config).map(|()| 0);
+            }
+            LOOP_CHANGE_FD => return self.change(open, backing_file(arg as u32)?).map(|()| 0),
+            LOOP_GET_STATUS | LOOP_GET_STATUS64 => return self.status(cmd, arg).map(|()| 0),
+            LOOP_CLR_FD => LoopInfo64::zeroed(),
+            LOOP_SET_STATUS | LOOP_SET_STATUS64 | LOOP_SET_CAPACITY | LOOP_SET_BLOCK_SIZE
+            | LOOP_SET_DIRECT_IO => {
+                if !writable(file) {
+                    process::require(Capability::SysAdmin)?;
+                }
+                match cmd {
+                    LOOP_SET_STATUS => {
+                        let old: Legacy = uaccess::read(arg)?;
+                        LoopInfo64 {
+                            lo_offset: old.lo_offset as u64,
+                            lo_flags: old.lo_flags as u32,
+                            lo_file_name: old.lo_name,
+                            ..LoopInfo64::zeroed()
+                        }
+                    }
+                    LOOP_SET_STATUS64 => uaccess::read(arg)?,
+                    _ => LoopInfo64::zeroed(),
+                }
+            }
+            _ => return Err(Errno::EINVAL),
+        };
+        let disk = &open.device.disk;
+        let users = disk.users.lock();
+        if cmd == LOOP_SET_BLOCK_SIZE && !open.exclusive && users.claimed(&open.device) {
+            return Err(Errno::EBUSY);
+        }
+        if self.rundown.load(Ordering::Acquire) {
+            return Err(Errno::ENXIO);
+        }
+        let mut state = self.state.lock();
+        let binding = state.as_mut().ok_or(Errno::ENXIO)?;
+        binding.queue.drain();
+        let backing = Arc::make_mut(&mut binding.backing);
+        let mut size = disk.logical();
+        let mut resize = false;
+        let mut scan = false;
+        match cmd {
+            LOOP_CLR_FD => {
+                backing.info.lo_flags |= LO_FLAGS_AUTOCLEAR;
+                self.rundown.store(users.count == 1, Ordering::Release);
+            }
+            LOOP_SET_CAPACITY => resize = true,
+            LOOP_SET_BLOCK_SIZE => {
+                size = backing.block_size(arg as u32)?;
+                self.media.block.store(size, Ordering::Release);
+            }
+            LOOP_SET_DIRECT_IO if arg != 0 => {
+                if !backing.can_direct(size) {
+                    return Err(Errno::EINVAL);
+                }
+                if backing.info.lo_flags & LO_FLAGS_DIRECT_IO == 0 {
+                    let _ = backing.flush();
+                    backing.info.lo_flags |= LO_FLAGS_DIRECT_IO;
+                }
+            }
+            LOOP_SET_DIRECT_IO => backing.info.lo_flags &= !LO_FLAGS_DIRECT_IO,
+            _ => {
+                check(&mut info)?;
+                let old = &backing.info;
+                resize = info.lo_offset != old.lo_offset || info.lo_sizelimit != old.lo_sizelimit;
+                scan = (info.lo_flags & !old.lo_flags) & LO_FLAGS_PARTSCAN != 0;
+                info.lo_flags = (old.lo_flags & !LO_FLAGS_AUTOCLEAR)
+                    | (info.lo_flags & (LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN));
+                backing.info = info;
+            }
+        }
+        backing.check_direct(size);
+        if resize || cmd == LOOP_SET_BLOCK_SIZE {
+            open.device.cache.invalidate();
+        }
+        if resize {
+            self.media
+                .sectors
+                .store(backing.sectors(), Ordering::Release);
+        }
+        drop(state);
+        if resize || scan {
+            self.changed(&users, scan);
+        }
+        Ok(0)
+    }
+}

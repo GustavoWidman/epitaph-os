@@ -12,8 +12,11 @@
 //! pages ([`cache`]), which filesystems read their metadata through and
 //! `/dev/vda` reads through.
 
+mod buffer;
+pub use buffer::{Bounce, Submitted};
 pub mod cache;
 mod file;
+pub mod loop_device;
 pub mod nvme;
 pub mod pages;
 pub mod virtio_blk;
@@ -46,15 +49,15 @@ pub const MAX_LOGICAL_BLOCK: u32 = PAGE_SIZE as u32;
 const ZEROS_AT_ONCE: u64 = 16384;
 /// The major number of virtio disks, which Linux assigns as the first
 /// dynamic block major.
-const VIRTIO_MAJOR: u32 = 254;
+pub(crate) const VIRTIO_MAJOR: u32 = 254;
 /// The major numbers of SCSI disks, for 16 disks each.
-const SCSI_MAJORS: [u32; 16] = [
+pub(crate) const SCSI_MAJORS: [u32; 16] = [
     8, 65, 66, 67, 68, 69, 70, 71, 128, 129, 130, 131, 132, 133, 134, 135,
 ];
 /// The major number whose minors go one by one to the devices that have no
 /// numbers of their own: NVMe namespaces, and partitions past a disk's
 /// 15th.
-const EXTENDED_MAJOR: u32 = 259;
+pub(crate) const EXTENDED_MAJOR: u32 = 259;
 /// Minor numbers a virtio or SCSI disk takes: the disk and 15 partitions.
 const MINORS_PER_DISK: u32 = 16;
 
@@ -187,6 +190,74 @@ pub enum Kind {
     },
 }
 
+/// Hardware takes physical addresses. A file needs the pages themselves.
+pub enum Backend {
+    Hardware(Arc<dyn Driver>),
+    File(Arc<loop_device::Loop>),
+}
+
+/// Geometry of a disk whose medium can change while a node is open.
+pub struct Media {
+    sectors: AtomicU64,
+    block: AtomicU32,
+    read_only: AtomicBool,
+    sequence: AtomicU64,
+}
+
+impl Media {
+    fn empty() -> Self {
+        Self {
+            sectors: AtomicU64::new(0),
+            block: AtomicU32::new(SECTOR_SIZE as u32),
+            read_only: AtomicBool::new(false),
+            sequence: AtomicU64::new(0),
+        }
+    }
+
+    fn replace(&self, sectors: u64, block: u32, read_only: bool) {
+        self.block.store(block, Ordering::Release);
+        self.read_only.store(read_only, Ordering::Release);
+        self.sectors.store(sectors, Ordering::Release);
+        self.sequence.store(
+            SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1,
+            Ordering::Release,
+        );
+    }
+}
+
+impl Disk {
+    /// The file driver of a virtual disk.
+    pub fn loop_device(&self) -> Option<&Arc<loop_device::Loop>> {
+        match &self.driver {
+            Backend::Hardware(_) => None,
+            Backend::File(driver) => Some(driver),
+        }
+    }
+
+    fn media(&self) -> Option<&Media> {
+        self.loop_device().map(|driver| &driver.media)
+    }
+
+    /// The smallest transfer the medium accepts, in bytes.
+    pub fn logical(&self) -> u32 {
+        self.media()
+            .map_or(self.sector_size, |m| m.block.load(Ordering::Acquire))
+    }
+
+    /// The physical block in bytes, equal to the logical one on a file.
+    pub fn physical(&self) -> u32 {
+        self.media().map_or(self.physical_sector_size, |m| {
+            m.block.load(Ordering::Acquire)
+        })
+    }
+
+    /// Which medium is in the drive.
+    pub fn diskseq(&self) -> u64 {
+        self.media()
+            .map_or(self.sequence, |m| m.sequence.load(Ordering::Acquire))
+    }
+}
+
 /// A disk a driver found.
 pub struct Disk {
     /// Given by [`add_disk`].
@@ -199,7 +270,7 @@ pub struct Disk {
     pub physical_sector_size: u32,
     pub features: Features,
     pub limits: Limits,
-    pub driver: Arc<dyn Driver>,
+    pub driver: Backend,
     /// Every request sent to the disk, through any of its devices.
     pub stats: IoStats,
     /// Tells the disk from every other that was there before, given by
@@ -271,11 +342,23 @@ impl BlockDevice {
     }
 
     pub fn bytes(&self) -> u64 {
-        self.sectors * SECTOR_SIZE
+        self.sectors() * SECTOR_SIZE
+    }
+
+    /// The length of this partition or of the current medium.
+    pub fn sectors(&self) -> u64 {
+        if self.is_whole() {
+            if let Some(media) = self.disk.media() {
+                return media.sectors.load(Ordering::Acquire);
+            }
+        }
+        self.sectors
     }
 
     pub fn read_only(&self) -> bool {
-        self.disk.features.read_only
+        self.disk.media().map_or(self.disk.features.read_only, |m| {
+            m.read_only.load(Ordering::Acquire)
+        })
     }
 
     /// Writes completed writes out to stable storage, when the disk has a
@@ -305,7 +388,7 @@ impl BlockDevice {
             _ => return Err(Errno::EINVAL),
         };
         // The drivers count in 32 bits; a whole number of logical blocks.
-        let block_sectors = u64::from(self.disk.sector_size) / SECTOR_SIZE;
+        let block_sectors = u64::from(self.disk.logical()) / SECTOR_SIZE;
         let most = most.min(1 << 31) / block_sectors * block_sectors;
         let mut batch = Batch::new(self);
         for (sector, sectors) in runs {
@@ -430,6 +513,14 @@ impl Completion {
     }
 }
 
+/// The part of a page or a direct I/O buffer named by a segment.
+/// Segments can merge while the pages stay separate.
+struct Piece {
+    page: Option<Arc<Page>>,
+    start: usize,
+    len: usize,
+}
+
 /// Requests gathered for one block device before they go to its driver.
 ///
 /// The batch holds its completion open until it is submitted, so a reader
@@ -438,6 +529,8 @@ impl Completion {
 pub struct Batch<'a> {
     device: &'a BlockDevice,
     requests: Vec<Request>,
+    /// Memory retained only for disks that cannot do DMA.
+    pieces: Vec<Piece>,
     done: Arc<Completion>,
     fua: bool,
     submitted: bool,
@@ -448,6 +541,7 @@ impl<'a> Batch<'a> {
         Batch {
             device,
             requests: Vec::new(),
+            pieces: Vec::new(),
             done: Completion::new(),
             fua: false,
             submitted: false,
@@ -459,6 +553,48 @@ impl<'a> Batch<'a> {
     pub fn write_through(mut self) -> Batch<'a> {
         self.fua = true;
         self
+    }
+
+    /// Adds a range of a page, retaining it for a driver that copies
+    /// directly between the page and a file.
+    pub fn page(
+        &mut self,
+        op: Op,
+        sector: u64,
+        page: &Arc<Page>,
+        start: usize,
+        len: usize,
+    ) -> Result<(), Errno> {
+        let segment = Segment {
+            phys: cache::page_address(page, start),
+            len: len as u32,
+        };
+        self.push(op, sector, len as u64 / SECTOR_SIZE, Some(segment))?;
+        if self.device.disk.loop_device().is_some() {
+            self.pieces.push(Piece {
+                page: Some(page.clone()),
+                start,
+                len,
+            });
+        }
+        Ok(())
+    }
+
+    /// Adds the part of a direct I/O buffer beginning at `pos`.
+    fn buffer(&mut self, op: Op, sector: u64, segment: Segment, pos: usize) -> Result<(), Errno> {
+        match op {
+            Op::Read => self.read(sector, segment)?,
+            Op::Write => self.write(sector, segment)?,
+            _ => return Err(Errno::EINVAL),
+        }
+        if self.device.disk.loop_device().is_some() {
+            self.pieces.push(Piece {
+                page: None,
+                start: pos,
+                len: segment.len as usize,
+            });
+        }
+        Ok(())
     }
 
     /// Adds a read of `segment` into memory from `sector` of the device.
@@ -485,23 +621,24 @@ impl<'a> Batch<'a> {
         segment: Option<Segment>,
     ) -> Result<(), Errno> {
         let disk = &self.device.disk;
+        let read_only = self.device.read_only();
         let allowed = match op {
             Op::Read => true,
-            Op::Write => !disk.features.read_only,
+            Op::Write => !read_only,
             Op::Flush => disk.features.flush,
-            Op::Discard => disk.features.discard && !disk.features.read_only,
-            Op::WriteZeroes => disk.features.write_zeroes && !disk.features.read_only,
+            Op::Discard => disk.features.discard && !read_only,
+            Op::WriteZeroes => disk.features.write_zeroes && !read_only,
         };
         if !allowed {
-            return Err(if disk.features.read_only {
+            return Err(if read_only {
                 Errno::EROFS
             } else {
                 Errno::EOPNOTSUPP
             });
         }
         let end = sector.checked_add(sectors).ok_or(Errno::EIO)?;
-        let block_sectors = u64::from(disk.sector_size) / SECTOR_SIZE;
-        if end > self.device.sectors || (sector | sectors) & (block_sectors - 1) != 0 {
+        let block_sectors = u64::from(disk.logical()) / SECTOR_SIZE;
+        if end > self.device.sectors() || (sector | sectors) & (block_sectors - 1) != 0 {
             return Err(Errno::EIO);
         }
         let sector = self.device.start + sector;
@@ -545,7 +682,22 @@ impl<'a> Batch<'a> {
 
     /// Hands every request to the driver and returns the completion that
     /// signals when all are done. An empty batch is done at once.
-    pub fn submit(mut self) -> Arc<Completion> {
+    pub fn submit(self) -> Arc<Completion> {
+        self.send(None)
+    }
+
+    /// Sends a direct transfer and retains its buffer until the disk has
+    /// returned every byte. Hardware only needs its bus addresses.
+    pub fn submit_buffer(self, buffer: Bounce) -> (Arc<Completion>, Submitted) {
+        if self.device.disk.loop_device().is_some() {
+            let shared = Arc::new(Mutex::new(buffer));
+            (self.send(Some(shared.clone())), Submitted::Shared(shared))
+        } else {
+            (self.submit(), Submitted::Dma(buffer))
+        }
+    }
+
+    fn send(mut self, buffer: Option<Arc<Mutex<Bounce>>>) -> Arc<Completion> {
         let requests = core::mem::take(&mut self.requests);
         let whole = self.device.is_whole();
         for request in &requests {
@@ -555,7 +707,12 @@ impl<'a> Batch<'a> {
             }
         }
         if !requests.is_empty() {
-            self.device.disk.driver.submit(requests);
+            match &self.device.disk.driver {
+                Backend::Hardware(driver) => driver.submit(requests),
+                Backend::File(driver) => {
+                    driver.submit(requests, core::mem::take(&mut self.pieces), buffer)
+                }
+            }
         }
         self.submitted = true;
         self.done.complete(true);
@@ -682,18 +839,8 @@ pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
     let (name, numbers) = kind.identity();
     disk.name = name;
     disk.sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
-    let disk = Arc::new(disk);
-    let whole = Arc::new(BlockDevice {
-        disk: disk.clone(),
-        name: disk.name.clone(),
-        dev: numbers.of(0),
-        start: 0,
-        sectors: disk.sectors,
-        partition: None,
-        removed: AtomicBool::new(false),
-        cache: Cache::new(),
-        stats: IoStats::new(),
-    });
+    let whole = whole_disk(disk, numbers.of(0));
+    let disk = &whole.disk;
     kprintln!(
         "Epitaph disk {} sectors={} sector_size={} read_only={} flush={} fua={} discard={} write_zeroes={}",
         disk.name,
@@ -710,6 +857,21 @@ pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
     for partition in partitions {
         publish(Some(&on), partition);
     }
+}
+
+fn whole_disk(disk: Disk, dev: Dev) -> Arc<BlockDevice> {
+    let disk = Arc::new(disk);
+    Arc::new(BlockDevice {
+        disk: disk.clone(),
+        name: disk.name.clone(),
+        dev,
+        start: 0,
+        sectors: disk.sectors,
+        partition: None,
+        removed: AtomicBool::new(false),
+        cache: Cache::new(),
+        stats: IoStats::new(),
+    })
 }
 
 /// Publishes the node before announcing it, so udev can open it at once.
@@ -778,9 +940,9 @@ impl BlockDevice {
 
 /// The partitions of `whole`'s GPT, numbered as Linux numbers them.
 fn partitions(whole: &BlockDevice, numbers: &Numbers) -> Vec<Arc<BlockDevice>> {
-    let sector_size = whole.disk.sector_size as usize;
+    let sector_size = whole.disk.logical() as usize;
     let per_sector = sector_size as u64 / SECTOR_SIZE;
-    let sectors = whole.sectors / per_sector;
+    let sectors = whole.sectors() / per_sector;
     let table = gpt::read_partitions(sector_size, sectors, |lba, buf: &mut [u8]| {
         whole.cache.read(whole, lba * sector_size as u64, buf)
     });
@@ -842,7 +1004,9 @@ pub fn shut_down() {
         }
     }
     for disk in &disks {
-        disk.disk.driver.shut_down();
+        if let Backend::Hardware(driver) = &disk.disk.driver {
+            driver.shut_down();
+        }
     }
 }
 

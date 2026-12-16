@@ -63,11 +63,13 @@ impl Page {
         self.ptr.as_ptr()
     }
 
+    /// Copies a range of the page into a separate buffer.
+    ///
     /// # Panics
     ///
     /// If the range leaves the page.
-    pub(crate) fn read(&self, offset: usize, out: &mut [u8]) {
-        assert!(offset + out.len() <= PAGE_SIZE);
+    pub fn read(&self, offset: usize, out: &mut [u8]) {
+        assert!(offset <= PAGE_SIZE && out.len() <= PAGE_SIZE - offset);
         // SAFETY: the range is inside the allocation and `out` is a separate buffer.
         unsafe {
             core::ptr::copy_nonoverlapping(self.as_ptr().add(offset), out.as_mut_ptr(), out.len())

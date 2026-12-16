@@ -224,11 +224,15 @@ impl Pages {
         });
     }
 
-    /// Drops the ready pages in `range`, so the next read goes to the disk.
+    /// Retires a range without waiting for a batch still being built.
+    /// Its completion keeps the old memory until the transfer ends.
     pub fn forget(&self, range: Range<u64>) {
-        self.slots
-            .lock()
-            .retain(range, |_, slot| matches!(slot, Slot::Loading(..)));
+        self.slots.lock().retain(range, |_, slot| {
+            if let Slot::Loading(load) = slot {
+                load.done.keep(load.page.clone());
+            }
+            false
+        });
     }
 
     /// Drops every page in `range`, ready or being read, whoever else
