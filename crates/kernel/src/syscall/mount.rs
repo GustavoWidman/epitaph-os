@@ -187,18 +187,19 @@ fn remount(mounts: &MountNs, at: &Path, flags: u64, options: &[u8]) -> Result<()
         if !at.is_mount_root() {
             return Err(Errno::EINVAL);
         }
-        reconfigure(at, options, flags & MS_RDONLY != 0)?;
+        reconfigure(at, options, Some(flags & MS_RDONLY != 0))?;
     }
     mounts.set_flags(at, false, None, change)
 }
 
 /// Changes the filesystem at `at` as a whole, which belongs to who may
-/// administer the user namespace it was mounted from.
-fn reconfigure(at: &Path, options: &[u8], read_only: bool) -> Result<()> {
+/// administer the user namespace it was mounted from. Without `read_only`
+/// it goes on taking changes or not.
+fn reconfigure(at: &Path, options: &[u8], read_only: Option<bool>) -> Result<()> {
     let cred = process::cred();
     cred.require_in(at.filesystem_owner(), Capability::SysAdmin)?;
     at.filesystem().reconfigure(options, &cred)?;
-    at.remount_filesystem(read_only)
+    read_only.map_or(Ok(()), |read_only| at.remount_filesystem(read_only))
 }
 
 /// The one way of taking part that `kind`, a set of `MS_*` flags, names.
@@ -401,33 +402,37 @@ pub fn move_mount(from_dirfd: i32, from: u64, to_dirfd: i32, to: u64, flags: u32
     Ok(0)
 }
 
-/// A filesystem being set up: what `fsopen` and `fspick` open. Finding the
-/// layers of an overlay and making a filesystem may sleep.
+/// A filesystem being made or changed: what `fsopen` and `fspick` open.
+/// Finding the layers of an overlay and making a filesystem may sleep.
 struct Setup(SleepyMutex<SetupState>);
 
-#[derive(Default)]
 struct SetupState {
-    /// The type, or for `fspick` the filesystem there is.
-    kind: Vec<u8>,
-    picked: Option<Path>,
+    phase: Phase,
+    taken: Taken,
+}
+
+/// The options so far.
+#[derive(Default)]
+struct Taken {
     source: Option<Vec<u8>>,
-    /// The options so far, each with a comma before it.
+    /// What `ro` or `rw` said, the last of them.
+    read_only: Option<bool>,
+    /// Those of the filesystem, each with a comma before it.
     options: Vec<u8>,
     /// Those of an overlay.
     overlay: Asked,
-    read_only: bool,
-    phase: Phase,
 }
 
-#[derive(Clone, Default)]
 enum Phase {
-    /// Takes options.
-    #[default]
-    Open,
+    /// Takes options for a filesystem of this type to make.
+    Make(Vec<u8>),
     /// Waits for `fsmount`.
     Made(Arc<dyn FileSystem>),
-    /// Is mounted, or could not be made.
-    Over,
+    /// Takes options to change the filesystem at this place with, which is
+    /// in a mount of its own: the one it is seen through may go.
+    Change(Path),
+    /// Could not be made or changed.
+    Failed,
 }
 
 impl FileOps for Setup {
@@ -449,8 +454,8 @@ impl FileOps for Setup {
     }
 }
 
-fn install_setup(state: SetupState, cloexec: bool) -> Result {
-    let setup = Arc::new(Setup(SleepyMutex::new(state)));
+fn install_setup(phase: Phase, cloexec: bool) -> Result {
+    let setup = Arc::new(Setup(SleepyMutex::new(SetupState::new(phase))));
     let file = OpenFile::anonymous(setup, OpenFlags::O_RDWR)?;
     Ok(current().thread().files().insert(file, cloexec)? as u64)
 }
@@ -465,11 +470,7 @@ pub fn fsopen(kind: u64, flags: u32) -> Result {
     if !fs::has_type(&kind) {
         return Err(Errno::ENODEV);
     }
-    let state = SetupState {
-        kind,
-        ..SetupState::default()
-    };
-    install_setup(state, flags & 1 != 0)
+    install_setup(Phase::Make(kind), flags & 1 != 0)
 }
 
 const FSPICK_CLOEXEC: u32 = 1;
@@ -495,13 +496,8 @@ pub fn fspick(dirfd: i32, path: u64, flags: u32) -> Result {
     if !found.is_mount_root() {
         return Err(Errno::EINVAL);
     }
-    let state = SetupState {
-        kind: found.filesystem_name().as_bytes().to_vec(),
-        read_only: found.filesystem_read_only(),
-        picked: Some(found),
-        ..SetupState::default()
-    };
-    install_setup(state, flags & FSPICK_CLOEXEC != 0)
+    let phase = Phase::Change(found.apart());
+    install_setup(phase, flags & FSPICK_CLOEXEC != 0)
 }
 
 const FSCONFIG_SET_FLAG: u32 = 0;
@@ -558,86 +554,90 @@ pub fn fsconfig(fd: i32, command: u32, key: u64, value: u64, aux: i32) -> Result
     Ok(0)
 }
 
+impl SetupState {
+    fn new(phase: Phase) -> SetupState {
+        SetupState {
+            phase,
+            taken: Taken::default(),
+        }
+    }
+}
+
 impl Setup {
     fn take(&self, key: &[u8], value: Value) -> Result<()> {
         let mut state = self.0.lock();
-        if !matches!(state.phase, Phase::Open) {
-            return Err(Errno::EBUSY);
-        }
+        let SetupState { phase, taken } = &mut *state;
+        let overlay = match phase {
+            Phase::Make(kind) => kind == b"overlay",
+            Phase::Change(at) => at.filesystem_name() == "overlay",
+            Phase::Made(_) | Phase::Failed => return Err(Errno::EBUSY),
+        };
         match (key, value) {
-            (b"ro", Value::None) => state.read_only = true,
-            (b"rw", Value::None) => state.read_only = false,
-            (b"source", Value::Text(source)) if state.source.is_none() => {
-                state.source = Some(source.to_vec());
+            (b"ro", Value::None) => taken.read_only = Some(true),
+            (b"rw", Value::None) => taken.read_only = Some(false),
+            (b"source", Value::Text(source)) if taken.source.is_none() => {
+                taken.source = Some(source.to_vec());
             }
             (b"source", _) => return Err(Errno::EINVAL),
-            (key, value) if state.kind == b"overlay" => {
+            (key, value) if overlay => match phase {
+                Phase::Make(_) => taken.overlay.take(key, value, &layer)?,
                 // One that is mounted keeps its options.
-                if state.picked.is_some() {
-                    return Err(Errno::EINVAL);
-                }
-                state.overlay.take(key, value, &layer)?;
-            }
+                _ => return Err(Errno::EINVAL),
+            },
             (_, Value::File(..)) => return Err(Errno::EINVAL),
             (key, value) => {
-                state.options.push(b',');
-                state.options.extend_from_slice(key);
+                taken.options.push(b',');
+                taken.options.extend_from_slice(key);
                 if let Value::Text(value) = value {
-                    state.options.push(b'=');
-                    state.options.extend_from_slice(value);
+                    taken.options.push(b'=');
+                    taken.options.extend_from_slice(value);
                 }
             }
         }
         Ok(())
     }
 
-    /// Goes to `phase` from taking options, and returns what was taken.
-    fn close(&self) -> Result<SetupState> {
-        let mut state = self.0.lock();
-        if !matches!(state.phase, Phase::Open) {
-            return Err(Errno::EBUSY);
-        }
-        state.phase = Phase::Over;
-        Ok(SetupState {
-            kind: state.kind.clone(),
-            picked: state.picked.clone(),
-            source: state.source.clone(),
-            options: state.options.get(1..).unwrap_or_default().to_vec(),
-            overlay: core::mem::take(&mut state.overlay),
-            read_only: state.read_only,
-            phase: Phase::Open,
-        })
-    }
-
     fn create(&self) -> Result<()> {
-        let state = self.close()?;
-        if state.picked.is_some() {
+        let mut state = self.0.lock();
+        let SetupState { phase, taken } = &mut *state;
+        let Phase::Make(kind) = phase else {
             return Err(Errno::EBUSY);
-        }
-        let made = if state.kind == b"overlay" {
+        };
+        let kind = core::mem::take(kind);
+        *phase = Phase::Failed;
+        let made = if kind == b"overlay" {
             let cred = process::cred();
             cred.require_here(Capability::SysAdmin)?;
-            fs::overlay(state.overlay, &cred)?
+            fs::overlay(core::mem::take(&mut taken.overlay), &cred)?
         } else {
             filesystem(
-                &state.kind,
-                state.source.as_deref(),
-                &state.options,
-                state.read_only,
+                &kind,
+                taken.source.as_deref(),
+                taken.options(),
+                taken.read_only.unwrap_or_default(),
             )?
         };
-        self.0.lock().phase = Phase::Made(made);
+        *phase = Phase::Made(made);
         Ok(())
     }
 
     fn reconfigure(&self) -> Result<()> {
-        let state = self.close()?;
-        let at = state.picked.ok_or(Errno::EBUSY)?;
-        reconfigure(&at, &state.options, state.read_only)?;
         let mut state = self.0.lock();
-        state.phase = Phase::Open;
-        state.options.clear();
+        let Phase::Change(at) = &state.phase else {
+            return Err(Errno::EBUSY);
+        };
+        let at = at.clone();
+        state.phase = Phase::Failed;
+        reconfigure(&at, state.taken.options(), state.taken.read_only)?;
+        *state = SetupState::new(Phase::Change(at));
         Ok(())
+    }
+}
+
+impl Taken {
+    /// Those of the filesystem, with a comma between them.
+    fn options(&self) -> &[u8] {
+        self.options.get(1..).unwrap_or_default()
     }
 }
 
@@ -702,7 +702,8 @@ fn atime(bits: u64) -> Result<MountFlags> {
 }
 
 /// `fsmount`: a descriptor of a mount of the filesystem `fd` made, for
-/// `move_mount` to put somewhere.
+/// `move_mount` to put somewhere. From then on `fd` changes the filesystem,
+/// as if `fspick` had opened it.
 pub fn fsmount(fd: i32, flags: u32, attrs: u64) -> Result {
     let mounts = may_mount()?;
     if flags & !1 != 0 {
@@ -711,18 +712,18 @@ pub fn fsmount(fd: i32, flags: u32, attrs: u64) -> Result {
     let flag = attributes(attrs)? | atime(attrs)?;
     let file = current().thread().files().get(fd)?;
     let setup = setup_of(&file)?;
-    let (phase, read_only, source) = {
-        let state = setup.0.lock();
-        (state.phase.clone(), state.read_only, state.source.clone())
+    let mut state = setup.0.lock();
+    let made = match &state.phase {
+        Phase::Made(made) => made.clone(),
+        Phase::Make(_) | Phase::Failed => return Err(Errno::EINVAL),
+        Phase::Change(_) => return Err(Errno::EBUSY),
     };
-    let made = match phase {
-        Phase::Made(made) => made,
-        Phase::Open => return Err(Errno::EINVAL),
-        Phase::Over => return Err(Errno::EBUSY),
-    };
+    let read_only = state.taken.read_only.unwrap_or_default();
+    let source = state.taken.source.clone();
     let with = may_show(&mounts, &*made, flag, read_only, source)?;
-    setup.0.lock().phase = Phase::Over;
     let (root, tree) = mounts.mount_apart(made, with);
+    *state = SetupState::new(Phase::Change(root.apart()));
+    drop(state);
     install(root, Some(tree), flags & 1 != 0)
 }
 
