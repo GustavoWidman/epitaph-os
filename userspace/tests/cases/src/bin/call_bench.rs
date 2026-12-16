@@ -1,7 +1,8 @@
-//! Timings of the cheapest system calls, which show what every call pays, and
-//! of a terminal. Each prints one line `bench <name> <value> <unit>` to
-//! /dev/console, where it lands in the boot's log on any kernel. The numbers
-//! are not judged: the test passes whenever it runs to the end.
+//! Timings of the cheapest system calls, which show what every call pays, of
+//! the way to a file on a tmpfs, and of a terminal. Each prints one line
+//! `bench <name> <value> <unit>` to /dev/console, where it lands in the boot's
+//! log on any kernel. The numbers are not judged: the test passes whenever it
+//! runs to the end.
 
 use std::time::Instant;
 
@@ -20,6 +21,7 @@ fn main() {
 
     report("null_syscall", null_syscall(), "ns");
     report("open_close", least_micros_per(OPENS, open_close), "us");
+    bench::walks("/tmp", "", &mut report);
     if let Ok(master) = pty::open("/dev/ptmx", pty::O_RDWR | pty::O_NOCTTY) {
         pty::close(master);
         report("pty_throughput", pty_throughput(), "MiB/s");
