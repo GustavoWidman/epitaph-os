@@ -86,6 +86,54 @@ fn deliveries() {
     expect_next(pid, Event::Exited(0b1111), "what arrived");
 }
 
+/// A siginfo that is not of the signal a thread goes on with is made anew:
+/// the tracer sent that signal.
+fn siginfo_of_another_signal() {
+    const WRONG: [c_int; 5] = [SIGUSR2, 0, 65, -1, c_int::MIN];
+    let pid = traced(0, || {
+        catch(sys::SIGUSR1);
+        catch(SIGUSR2);
+        // SAFETY: plain libc call.
+        let tracer = unsafe { sys::getppid() };
+        let right = WRONG.iter().all(|_| {
+            raise(sys::SIGUSR1);
+            SIGNAL.swap(0, Ordering::Relaxed) == sys::SIGUSR1
+                && CODE.load(Ordering::Relaxed) == sys::SI_USER
+                && SENDER.load(Ordering::Relaxed) == tracer
+        });
+        c_int::from(right)
+    });
+    go_on(pid, 0);
+    for signal in WRONG {
+        expect_next(pid, Event::Signal(sys::SIGUSR1), "a delivery");
+        let mut info = must(siginfo(pid), "the siginfo of a delivery");
+        info.signo = signal;
+        must(set_siginfo(pid, &info), "PTRACE_SETSIGINFO");
+        go_on(pid, sys::SIGUSR1);
+    }
+    expect_next(pid, Event::Exited(1), "what arrived");
+}
+
+/// A signal that the tracer has the thread block at its delivery waits.
+fn blocked_at_its_delivery() {
+    let pid = traced(0, || {
+        catch(sys::SIGUSR1);
+        raise(sys::SIGUSR1);
+        let early = SIGNAL.load(Ordering::Relaxed);
+        let mut waiting = 0u64;
+        let _ = call(Sys::rt_sigpending, [&raw mut waiting as u64, 8]);
+        let waits = std::hint::black_box(waiting) == 1 << (sys::SIGUSR1 - 1);
+        c_int::from(early == 0 && waits)
+    });
+    go_on(pid, 0);
+    expect_next(pid, Event::Signal(sys::SIGUSR1), "a delivery");
+    let mask = 1u64 << (sys::SIGUSR1 - 1);
+    let set = ptrace(SETSIGMASK, pid, 8, &raw const mask as u64);
+    must(set, "PTRACE_SETSIGMASK");
+    go_on(pid, sys::SIGUSR1);
+    expect_next(pid, Event::Exited(1), "what arrived");
+}
+
 /// A signal that its tracee ignores is shown too, one it blocks is not.
 fn ignored_and_blocked() {
     let pid = traced(0, || {
@@ -408,6 +456,8 @@ fn tells_with_a_signal() {
 
 fn main() {
     deliveries();
+    siginfo_of_another_signal();
+    blocked_at_its_delivery();
     ignored_and_blocked();
     detaches_with_a_signal();
     pending_and_masks();
