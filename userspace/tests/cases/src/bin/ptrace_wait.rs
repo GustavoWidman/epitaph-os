@@ -140,12 +140,20 @@ fn waitid() {
     for options in [WNOWAIT, 0] {
         let info = must(wait_id(pid, WEXITED | options), "waitid");
         expect((info.code, info.status()), (CLD_EXITED, 22), "the end");
+        if options == WNOWAIT {
+            let stop = wait_id(pid, WSTOPPED).map(|info| info.pid());
+            expect(stop, Err(sys::ECHILD), "stops of a tracee that ended");
+        }
     }
     // A child that is not traced is stopped, not trapped.
     let child = sleeper();
     must(kill(child, SIGSTOP), "kill");
     let info = must(wait_id(child, WSTOPPED), "waitid");
     expect((info.code, info.status()), (CLD_STOPPED, SIGSTOP), "a stop");
+    must(kill(child, sys::SIGKILL), "kill");
+    must(wait_id(child, WEXITED | WNOWAIT), "waitid");
+    let stop = wait_id(child, WSTOPPED | WCONTINUED).map(|info| info.pid());
+    expect(stop, Err(sys::ECHILD), "stops of a child that ended");
     put_down(child);
 }
 
