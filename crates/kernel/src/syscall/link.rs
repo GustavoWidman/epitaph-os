@@ -14,7 +14,7 @@ use super::{
     filter,
     inet::{
         buffer_size, int, read_int, read_timeval, set_priority, timeval, Sink, Source,
-        MIN_RECEIVE_BUFFER, MIN_SEND_BUFFER,
+        MIN_RECEIVE_BUFFER, MIN_SEND_BUFFER, SO_PRIORITY, SO_RCVTIMEO, SO_SNDTIMEO,
     },
     net::{Name, OptionRoom},
     Result,
@@ -33,10 +33,6 @@ use crate::{
 /// The longest message a call gathers from user memory. One so long takes
 /// `SO_SNDBUFFORCE`, for a ruleset that goes in one piece.
 const MAX_MESSAGE: usize = 128 << 20;
-
-const SO_PRIORITY: u32 = 12;
-const SO_RCVTIMEO: u32 = 20;
-const SO_SNDTIMEO: u32 = 21;
 
 pub type Socket = Arc<dyn LinkSocket>;
 

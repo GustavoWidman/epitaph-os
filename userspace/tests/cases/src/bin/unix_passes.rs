@@ -2,7 +2,7 @@
 //! of that process and open files.
 
 use cases::net::*;
-use cases::raw::{at, call, Sys, EPERM, ERANGE};
+use cases::raw::{call, Sys, EPERM, ERANGE};
 use cases::sys;
 use cases::ucred::{self, Ucred};
 use cases::unix::*;

@@ -115,6 +115,17 @@ pub enum Restart {
     Never,
 }
 
+impl Restart {
+    /// For a call on a socket that waits until `deadline`, if its timeout
+    /// gives it one. Restarted, it would wait the whole timeout again.
+    pub fn unless_timed(deadline: Option<Instant>) -> Restart {
+        match deadline {
+            Some(_) => Restart::Never,
+            None => Restart::Sys,
+        }
+    }
+}
+
 /// What became of a signal that was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fate {
