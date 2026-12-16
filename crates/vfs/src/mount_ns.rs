@@ -164,7 +164,7 @@ impl MountNs {
     /// The namespace with `serial`, of all that came from the first one.
     pub fn family_member(&self, serial: u64) -> Option<Arc<MountNs>> {
         let mut all = self.family.all().into_iter();
-        all.find(|ns| ns.serial == serial && !ns.anonymous)
+        all.find(|ns| cred::namespace_id(ns.inode) == serial && !ns.anonymous)
     }
 
     /// A number that those made later have higher ones than.

@@ -132,6 +132,7 @@ numbers! {
     llistxattr 195 12
     lremovexattr 198 15
     lsm_list_modules 461 461
+    listns 470 470
     lseek 8 62
     lsetxattr 189 6
     madvise 28 233

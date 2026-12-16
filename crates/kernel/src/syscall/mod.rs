@@ -211,6 +211,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::add_key => keys::add_key(a0, a1, a2, a3, a4 as i32),
         Sysno::request_key => keys::request_key(a0, a1, a2, a3 as i32),
         Sysno::keyctl => keys::keyctl(a0 as i32, [a1, a2, a3, a4]),
+        Sysno::listns => namespace::listns(a0, a1, a2, a3 as u32),
         Sysno::unshare => namespace::unshare(a0),
         Sysno::setns => namespace::setns(a0 as i32, a1),
         Sysno::brk => mm::brk(a0),

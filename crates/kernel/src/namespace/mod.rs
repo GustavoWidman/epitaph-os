@@ -176,7 +176,10 @@ impl Namespaces {
         let has = |flag: CloneFlags| flags & flag.0 != 0;
         if has(CloneFlags::CLONE_NEWNS) {
             let counted = owner.count(NsKind::Mount, cred.euid)?;
-            new.mounts = self.mounts.copy(owner.clone(), next_inode(), counted, fs);
+            let inode = next_inode();
+            new.mounts = self
+                .mounts
+                .copy(owner.clone(), inode, counted.named(inode), fs);
         }
         if has(CloneFlags::CLONE_NEWUTS) {
             new.uts = self.uts.copy(cred)?;

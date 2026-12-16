@@ -289,7 +289,7 @@ fn describe(mount: &Path, ns: &MountNs, root: &Path, asked: u64) -> (Statmount, 
     }
     if asked & MNT_NS_ID != 0 {
         out.mask |= MNT_NS_ID;
-        out.mnt_ns_id = ns.serial();
+        out.mnt_ns_id = cred::namespace_id(ns.inode());
     }
     if asked & SUPPORTED_MASK != 0 {
         out.mask |= SUPPORTED_MASK;

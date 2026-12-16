@@ -75,7 +75,7 @@ impl PidNs {
             numbers: IrqSpinLock::new(Numbers::new()),
             reaper: IrqSpinLock::new(Weak::new()),
             reboot: AtomicU32::new(0),
-            _counted: cred.user_ns.count(NsKind::Pid, cred.euid)?,
+            _counted: cred.user_ns.count(NsKind::Pid, cred.euid)?.named(inode),
         }))))
     }
 

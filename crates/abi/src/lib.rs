@@ -45,8 +45,8 @@ pub use self::syscall::{syscall_return, Syscall};
 pub use self::types::{
     BlkpgArg, BlkpgPartition, Cachestat, CachestatRange, CloneArgs, Cmsghdr, Dirent64, EpollEvent,
     FileHandle, Flock, InotifyEvent, Iovec, Itimerspec, KernelSigaction, LandlockNetPortAttr,
-    LandlockPathBeneathAttr, LandlockRulesetAttr, Mmsghdr, MqAttr, Msghdr, OpenHow, PidfdInfo,
-    Pollfd, ProcmapQuery, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo, SignalfdSiginfo,
-    SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Taskstats, Termio, Termios, Termios2,
-    Timespec, Timeval, Ucred, Utsname, Winsize, XattrArgs,
+    LandlockPathBeneathAttr, LandlockRulesetAttr, Mmsghdr, MqAttr, Msghdr, NsIdReq, OpenHow,
+    PidfdInfo, Pollfd, ProcmapQuery, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo,
+    SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Taskstats, Termio,
+    Termios, Termios2, Timespec, Timeval, Ucred, Utsname, Winsize, XattrArgs,
 };
