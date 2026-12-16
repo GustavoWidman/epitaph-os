@@ -208,7 +208,7 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             cred: cred.clone(),
             program_ns: parent.program_ns.lock().clone(),
             personality: parent.personality(),
-            rlimits: *parent.rlimits.lock(),
+            rlimits: parent.rlimits.all(),
             signal_handlers: handlers,
         };
         let child = Process::new(identity.clone(), birth);
@@ -386,7 +386,7 @@ fn join_family(child: &Arc<Process>, mut parent: Arc<Process>, caller: &Arc<Proc
         }
         core::hint::spin_loop();
         if let Some(next) = caller.parent() {
-            child.family.lock().parent = Arc::downgrade(&next);
+            child.set_parent(&mut child.family.lock(), &next);
             parent = next;
         }
     }

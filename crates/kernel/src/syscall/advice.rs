@@ -194,7 +194,7 @@ pub(super) fn populate_new(mm: &Mm, range: Range<u64>) {
 
 /// `EPERM` for a caller that may lock no memory at all.
 pub(super) fn may_lock() -> Result<()> {
-    let limit = current().process().rlimit(RLIMIT_MEMLOCK).rlim_cur;
+    let limit = current().process().soft_limit(RLIMIT_MEMLOCK);
     match limit != 0 || capable(Capability::IpcLock) {
         true => Ok(()),
         false => Err(Errno::EPERM),

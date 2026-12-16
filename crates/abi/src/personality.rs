@@ -23,6 +23,7 @@ pub enum Personality {
 }
 
 impl Personality {
+    /// Each is at the index that it is as a number.
     pub const ALL: [Personality; 2] = [Personality::LinuxX86_64, Personality::LinuxAarch64];
 
     /// The personality of an ELF binary with this `e_machine`.

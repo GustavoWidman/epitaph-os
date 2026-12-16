@@ -63,7 +63,7 @@ pub fn sched_setaffinity(tid: Pid, len: u64, mask: u64) -> Result {
 fn rights(target: &Task) -> Result<Rights> {
     let user = target.user().ok_or(Errno::ESRCH)?;
     let cred = process::cred();
-    let limit = |resource| user.process().rlimit(resource).rlim_cur;
+    let limit = |resource| user.process().soft_limit(resource);
     Ok(Rights {
         owner: cred.may_schedule(&user.own_cred()),
         capable: cred.capable(Capability::SysNice),
