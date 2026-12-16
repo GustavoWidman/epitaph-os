@@ -6,6 +6,9 @@
 //! A small object comes from this CPU's magazine for its size class, which
 //! refills from and drains to the shared slab caches in batches.
 //!
+//! Slabs hold nothing but objects. What the heap has to know of one is in the
+//! `PageInfo` of its first page.
+//!
 //! A whole block starts with one reference in its `PageInfo`, the heap's.
 //! Freeing it drops that reference, so a block someone else took a
 //! reference to, such as a file page mapped into user space, stays
@@ -13,56 +16,90 @@
 
 use core::{
     alloc::{GlobalAlloc, Layout},
-    ptr::null_mut,
+    ptr::{self, null_mut},
 };
 
 use super::{
     cache,
-    frame::{self, Purpose, MAX_ORDER},
+    frame::{self, FrameState, Purpose, MAX_ORDER, NO_PFN},
     scattered, PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
 };
 use crate::sync::IrqSpinLock;
 
-const SIZE_CLASSES: [usize; 7] = [16, 32, 64, 128, 256, 512, 1024];
+/// The sizes of small objects. Above 128 bytes there are four to a doubling,
+/// so that an object wastes a fifth of its memory at most.
+const SIZE_CLASSES: [usize; cache::CLASSES] = [
+    16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
+    1280, 1536, 1792, 2048, 2560, 3072,
+];
 const LARGEST_CLASS: usize = SIZE_CLASSES[SIZE_CLASSES.len() - 1];
+/// What every class is a multiple of, and the alignment of all objects.
+const STEP: usize = SIZE_CLASSES[0];
 
-/// The first bytes of every slab page. Objects follow at the first multiple
-/// of the object size past the header, so each object is aligned to its
-/// size class.
-struct Slab {
-    free: *mut FreeObject,
-    in_use: usize,
-    next: *mut Slab,
-    prev: *mut Slab,
+/// The smallest class for each number of steps.
+static CLASS_OF_STEPS: [u8; LARGEST_CLASS / STEP + 1] = {
+    let mut classes = [0; LARGEST_CLASS / STEP + 1];
+    let mut steps = 1;
+    let mut class = 0;
+    while steps < classes.len() {
+        if steps * STEP > SIZE_CLASSES[class] {
+            class += 1;
+        }
+        classes[steps] = class as u8;
+        steps += 1;
+    }
+    classes
+};
+
+/// The most bytes of objects of one class that a CPU keeps for itself.
+const KEPT_BYTES: usize = 16 << 10;
+
+/// How many objects of each class a CPU keeps at most, an even number.
+pub(super) const fn kept_objects(class: usize) -> usize {
+    let objects = KEPT_BYTES / SIZE_CLASSES[class] / 2 * 2;
+    if objects < cache::OBJECTS {
+        objects
+    } else {
+        cache::OBJECTS
+    }
 }
 
+/// How many pages the slabs of each class have, as the order of a block: the
+/// fewest that leave less than a tenth of the slab over.
+static SLAB_ORDERS: [u8; SIZE_CLASSES.len()] = {
+    let mut orders = [0; SIZE_CLASSES.len()];
+    let mut class = 0;
+    while class < orders.len() {
+        while (PAGE_SIZE << orders[class]) % SIZE_CLASSES[class]
+            >= (PAGE_SIZE << orders[class]) / 10
+        {
+            orders[class] += 1;
+        }
+        class += 1;
+    }
+    orders
+};
+
+/// A free object holds where the next free one of its slab is.
 struct FreeObject {
     next: *mut FreeObject,
 }
 
 const _: () = assert!(size_of::<FreeObject>() <= SIZE_CLASSES[0]);
-const _: () = assert!(SIZE_CLASSES.len() == cache::CLASSES);
 
-/// Slabs with at least one free object. Full slabs belong to no list and
+/// Slabs with at least one free object, by the frame number of their first
+/// page, linked through its `PageInfo`. Full slabs belong to no list and
 /// empty ones go back to the frame allocator.
 struct Cache {
-    partial: *mut Slab,
+    partial: u32,
 }
 
 struct Heap {
     caches: [Cache; SIZE_CLASSES.len()],
 }
 
-// SAFETY: the raw pointers address slab pages owned by the heap, reached
-// only under the heap lock.
-unsafe impl Send for Heap {}
-
 static HEAP: IrqSpinLock<Heap> = IrqSpinLock::new(Heap {
-    caches: [const {
-        Cache {
-            partial: null_mut(),
-        }
-    }; SIZE_CLASSES.len()],
+    caches: [const { Cache { partial: NO_PFN } }; SIZE_CLASSES.len()],
 });
 
 struct KernelAllocator;
@@ -137,24 +174,48 @@ unsafe impl GlobalAlloc for KernelAllocator {
             }
         }
     }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: the caller's promise about `size`.
+        let wanted = unsafe { Layout::from_size_align_unchecked(size, layout.align()) };
+        let fits = match (size_class(layout), size_class(wanted)) {
+            (Some(class), Some(wanted)) => class == wanted,
+            (None, None) => pages_of(layout) == pages_of(wanted),
+            _ => false,
+        };
+        if fits {
+            return ptr;
+        }
+        // SAFETY: as above, and the objects do not overlap, as the old one is
+        // in use until it is freed.
+        unsafe {
+            let new = self.alloc(wanted);
+            if !new.is_null() {
+                ptr::copy_nonoverlapping(ptr, new, layout.size().min(size));
+                self.dealloc(ptr, layout);
+            }
+            new
+        }
+    }
 }
 
 impl Heap {
     fn allocate(&mut self, class: usize) -> *mut u8 {
         let cache = &mut self.caches[class];
-        if cache.partial.is_null() {
-            let Some(page) = frame::alloc_frames_once(0) else {
+        if cache.partial == NO_PFN {
+            let Some(slab) = new_slab(class) else {
                 return null_mut();
             };
-            let slab = unsafe { Slab::create(page.to_virt(), SIZE_CLASSES[class]) };
             cache.push(slab);
         }
 
-        let slab = unsafe { &mut *cache.partial };
-        let object = slab.free;
-        slab.free = unsafe { (*object).next };
-        slab.in_use += 1;
-        if slab.free.is_null() {
+        let slab = cache.partial as usize;
+        let info = frame::page_info(PhysAddr::from_pfn(slab));
+        let object = address_of(slab, info.free_object()).cast::<FreeObject>();
+        // SAFETY: the object is free, so it holds the link to the next.
+        let next = unsafe { (*object).next };
+        info.set_slab(steps_into(slab, next), info.objects() + 1);
+        if next.is_null() {
             cache.remove(slab);
         }
         object.cast()
@@ -165,90 +226,121 @@ impl Heap {
     /// `ptr` came from `allocate(class)` and is not in use.
     unsafe fn free(&mut self, class: usize, ptr: *mut u8) {
         let cache = &mut self.caches[class];
-        let slab = (ptr as usize & !(PAGE_SIZE - 1)) as *mut Slab;
-        let slab_ref = unsafe { &mut *slab };
-        let was_full = slab_ref.free.is_null();
-        let object = ptr.cast::<FreeObject>();
-        unsafe {
-            object.write(FreeObject {
-                next: slab_ref.free,
-            })
+        let slab = slab_of(class, ptr);
+        let info = frame::page_info(PhysAddr::from_pfn(slab));
+        let next = match info.free_object() {
+            NO_OBJECT => null_mut(),
+            steps => address_of(slab, steps).cast(),
         };
-        slab_ref.free = object;
-        slab_ref.in_use -= 1;
+        // SAFETY: the object is the caller's to give away, and any has room
+        // for the link.
+        unsafe { ptr.cast::<FreeObject>().write(FreeObject { next }) };
+        let objects = info.objects() - 1;
+        info.set_slab(steps_into(slab, ptr.cast()), objects);
 
-        if slab_ref.in_use == 0 {
-            if !was_full {
+        if objects == 0 {
+            if !next.is_null() {
                 cache.remove(slab);
             }
-            frame::free_frames(direct_map_phys(slab.cast()), 0);
-        } else if was_full {
+            let order = info.order();
+            info.set_note(0);
+            frame::free_frames(PhysAddr::from_pfn(slab), order);
+        } else if next.is_null() {
             cache.push(slab);
         }
     }
 }
 
-impl Slab {
-    /// # Safety
-    ///
-    /// `page` is a whole page the caller owns.
-    unsafe fn create(page: VirtAddr, object_size: usize) -> *mut Slab {
-        let slab = page.as_ptr::<Slab>();
-        let first = size_of::<Slab>().next_multiple_of(object_size);
-        let mut free = null_mut();
-        for offset in (first..PAGE_SIZE - object_size + 1)
-            .step_by(object_size)
-            .rev()
-        {
-            let object = (page.as_u64() as usize + offset) as *mut FreeObject;
-            unsafe { object.write(FreeObject { next: free }) };
-            free = object;
-        }
-        unsafe {
-            slab.write(Slab {
-                free,
-                in_use: 0,
-                next: null_mut(),
-                prev: null_mut(),
-            })
-        };
-        slab
+/// A slab of free objects, linked in order of their addresses. When there is
+/// no block of the size a class asks for, a page has to do.
+fn new_slab(class: usize) -> Option<usize> {
+    let wanted = usize::from(SLAB_ORDERS[class]);
+    let (slab, order) = match frame::alloc_frames_once(wanted) {
+        Some(slab) => (slab, wanted),
+        None if wanted > 0 => (frame::alloc_frames_once(0)?, 0),
+        None => return None,
+    };
+    let size = SIZE_CLASSES[class];
+    let mut next = null_mut();
+    for index in (0..(PAGE_SIZE << order) / size).rev() {
+        let object = (slab.to_virt().as_ptr::<u8>()).wrapping_add(index * size);
+        let object = object.cast::<FreeObject>();
+        // SAFETY: the object is in the block, which is new.
+        unsafe { object.write(FreeObject { next }) };
+        next = object;
     }
+    frame::page_info(slab).set_slab(0, 0);
+    Some(slab.pfn())
+}
+
+/// The first page of the slab of `class` that `object` is in.
+fn slab_of(class: usize, object: *mut u8) -> usize {
+    let page = direct_map_phys(object).pfn();
+    match SLAB_ORDERS[class] {
+        0 => page,
+        order => match frame::page_info(PhysAddr::from_pfn(page)).state() {
+            FrameState::Allocated => page,
+            _ => page & !((1 << order) - 1),
+        },
+    }
+}
+
+/// What `PageInfo` says of the first free object of a slab without one.
+const NO_OBJECT: u16 = u16::MAX;
+
+/// How far into the slab `object` is, in steps, or [`NO_OBJECT`] for none.
+fn steps_into(slab: usize, object: *mut FreeObject) -> u16 {
+    match object.is_null() {
+        true => NO_OBJECT,
+        false => ((object.addr() - address_of(slab, 0).addr()) / STEP) as u16,
+    }
+}
+
+fn address_of(slab: usize, steps: u16) -> *mut u8 {
+    let start = PhysAddr::from_pfn(slab).to_virt().as_ptr::<u8>();
+    start.wrapping_add(usize::from(steps) * STEP)
 }
 
 impl Cache {
-    fn push(&mut self, slab: *mut Slab) {
-        unsafe {
-            (*slab).prev = null_mut();
-            (*slab).next = self.partial;
-            if !self.partial.is_null() {
-                (*self.partial).prev = slab;
-            }
+    fn push(&mut self, slab: usize) {
+        let info = frame::page_info(PhysAddr::from_pfn(slab));
+        info.set_neighbours(NO_PFN, self.partial);
+        if self.partial != NO_PFN {
+            let first = frame::page_info(PhysAddr::from_pfn(self.partial as usize));
+            first.set_neighbours(slab as u32, first.neighbours().1);
         }
-        self.partial = slab;
+        self.partial = slab as u32;
     }
 
-    fn remove(&mut self, slab: *mut Slab) {
-        unsafe {
-            let (next, prev) = ((*slab).next, (*slab).prev);
-            if prev.is_null() {
-                self.partial = next;
-            } else {
-                (*prev).next = next;
-            }
-            if !next.is_null() {
-                (*next).prev = prev;
-            }
+    fn remove(&mut self, slab: usize) {
+        let (prev, next) = frame::page_info(PhysAddr::from_pfn(slab)).neighbours();
+        if prev == NO_PFN {
+            self.partial = next;
+        } else {
+            let before = frame::page_info(PhysAddr::from_pfn(prev as usize));
+            before.set_neighbours(before.neighbours().0, next);
+        }
+        if next != NO_PFN {
+            let after = frame::page_info(PhysAddr::from_pfn(next as usize));
+            after.set_neighbours(prev, after.neighbours().1);
         }
     }
 }
 
+/// The class of objects that fit `layout`. Objects lie at multiples of their
+/// size from the start of a block, which is aligned to more than any asks for.
+#[inline]
 fn size_class(layout: Layout) -> Option<usize> {
-    let size = layout.size().max(layout.align());
-    if size > LARGEST_CLASS {
+    let (size, align) = (layout.size(), layout.align());
+    if size.max(align) > LARGEST_CLASS {
         return None;
     }
-    SIZE_CLASSES.iter().position(|&class| class >= size)
+    if align <= STEP {
+        return Some(usize::from(CLASS_OF_STEPS[size.div_ceil(STEP)]));
+    }
+    let first = CLASS_OF_STEPS[size.max(align).div_ceil(STEP)];
+    (usize::from(first)..SIZE_CLASSES.len())
+        .find(|&class| SIZE_CLASSES[class].is_multiple_of(align))
 }
 
 fn pages_of(layout: Layout) -> usize {
