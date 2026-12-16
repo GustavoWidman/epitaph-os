@@ -177,9 +177,13 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             || !systems.is_empty()
         {
             let mut bins = vec!["runner"];
+            let user_tests = user_tests(&boots, &suites.user);
             if user {
-                bins.push("programs");
-                bins.extend(standalone(&suites.user));
+                let is_applet = |test: &UserTest| matches!(test, UserTest::Applet(_));
+                if user_tests.iter().any(is_applet) {
+                    bins.push("programs");
+                }
+                bins.extend(standalone(&user_tests));
             }
             if disk {
                 bins.extend(DISK_PROGRAMS);
@@ -240,7 +244,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 )?;
             }
             if user {
-                let tests = files(&suites.user, &binaries);
+                let tests = files(&user_tests, &binaries);
                 if needs(Initramfs::User, Some(Kernel::Linux)) {
                     let modules = linux_modules::modules(target, &[&USER[..], &FILTER].concat())?;
                     build_test_initramfs(
@@ -460,6 +464,27 @@ const DISK_PROGRAMS: [&str; 5] = [
     "fsync_append",
     "direct_reads",
 ];
+
+/// Up to this many tests build faster one by one than with all others.
+const FEW: usize = 8;
+
+/// What goes into the image of the `user` boots: every test of `all`, or only
+/// those that `boots` run if they are few, each as a program of its own.
+fn user_tests(boots: &[&Boot], all: &[UserTest]) -> Vec<UserTest> {
+    let wanted = |test: &&UserTest| {
+        let name = format!("{}::{}", Image::User.as_str(), test.name());
+        boots.iter().any(|boot| boot.expected.contains(&name))
+    };
+    let wanted: Vec<&UserTest> = all.iter().filter(wanted).collect();
+    if wanted.len() > FEW {
+        return all.to_vec();
+    }
+    let alone = |test: &UserTest| match test {
+        UserTest::Applet(name) => UserTest::Program(name.clone()),
+        test => test.clone(),
+    };
+    wanted.into_iter().map(alone).collect()
+}
 
 /// Cargo also discovers the sources of the applets as binary targets.
 /// Only ask for those that need to be linked separately.
