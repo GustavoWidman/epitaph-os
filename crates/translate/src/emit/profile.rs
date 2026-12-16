@@ -7,11 +7,18 @@ use crate::{Arch, Block, Unit};
 use alloc::{collections::BTreeSet, vec, vec::Vec};
 use core::cell::Cell;
 
+/// Offsets of the scalar and optional grouped repeat loop heads.
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct Iterations {
+    pub(super) scalar: usize,
+    pub(super) wide: Option<(usize, u8)>,
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Layout {
     pub(super) nodes: Vec<(usize, usize)>,
     pub(super) misses: Vec<usize>,
-    pub(super) repeats: Vec<usize>,
+    pub(super) repeats: Vec<(usize, Iterations)>,
 }
 
 /// A run of host instructions with one entry and no interior branches.
@@ -41,7 +48,7 @@ pub struct Profile {
     nodes: Vec<(usize, usize)>,
     direct: Vec<usize>,
     misses: Vec<usize>,
-    repeats: Vec<usize>,
+    repeats: Vec<(usize, Iterations)>,
 }
 
 impl Profile {
@@ -80,13 +87,17 @@ impl Profile {
                     offset
                 };
                 let mut hits = self.at(at);
-                if self.repeats.binary_search(&index).is_ok() {
+                if let Ok(slot) = self.repeats.binary_search_by_key(&index, |r| r.0) {
                     // CBZ skips the stride calculation and the loop for
                     // an empty input. Charge one guest step in that case,
                     // and one per completed iteration otherwise.
                     let first = self.runs.partition_point(|r| r.offset <= at);
                     hits -= self.runs[first].hits();
-                    hits += self.runs[first + 1].hits();
+                    let loops = self.repeats[slot].1;
+                    hits += self.at(loops.scalar);
+                    if let Some((wide, count)) = loops.wide {
+                        hits += self.at(wide) * u64::from(count);
+                    }
                 }
                 (index, hits)
             })

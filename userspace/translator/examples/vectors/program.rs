@@ -165,7 +165,7 @@ fn linked(c: &Case, split: usize) -> (State, [u64; MEMORY], State) {
     let mut features = host::features();
     let result = run_units(c, split, features);
     if c.arch == Arch::X86 && HOST == Arch::Arm {
-        features.tso = true;
+        features.private_memory = true;
         assert_eq!(
             result,
             run_units(c, split, features),

@@ -304,7 +304,7 @@ impl Case {
         let mut features = host::features();
         let result = self.linked_with(features);
         if self.arch == Arch::X86 && HOST == Arch::Arm {
-            features.tso = true;
+            features.private_memory = true;
             assert_eq!(
                 result,
                 self.linked_with(features),

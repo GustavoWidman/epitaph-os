@@ -13,7 +13,7 @@ pub(crate) struct Translations {
 impl Translations {
     pub fn fresh(guest: Arch, host: Arch, ordered: bool) -> Self {
         let mut features = crate::host::features();
-        features.tso = guest == Arch::X86 && host == Arch::Arm && !ordered;
+        features.private_memory = guest == Arch::X86 && host == Arch::Arm && !ordered;
         Self {
             cache: Cache::reserved(),
             features,
@@ -29,7 +29,7 @@ impl Translations {
     /// change even under a read-only or private mapping. Treat failed
     /// attempts conservatively and never infer privacy from munmap.
     pub fn before_call(&mut self, call: Option<Sysno>, args: [u64; 6]) {
-        if !self.features.tso {
+        if !self.features.private_memory {
             return;
         }
         // Placement flags such as MAP_FIXED cannot turn private
@@ -48,7 +48,7 @@ impl Translations {
             self.cache.len()
         );
         self.cache.flush();
-        self.features.tso = false;
+        self.features.private_memory = false;
     }
 }
 
@@ -83,7 +83,7 @@ mod tests {
             for private in [0x22, 0x32] {
                 t.before_call(Some(Sysno::mmap), [0, 4096, 3, private, 0, 0]);
             }
-            assert!(t.features().tso);
+            assert!(t.features().private_memory);
             assert_eq!(t.cache.get(1), Some(0));
             let args = [0, 4096, 1, flags, 0, 0];
             t.before_call(Some(op), args);
@@ -93,7 +93,7 @@ mod tests {
             populate(&mut t);
             t.before_call(Some(Sysno::munmap), args);
             t.before_call(Some(op), args);
-            assert!(!t.features().tso);
+            assert!(!t.features().private_memory);
             assert_eq!(t.cache.get(1), Some(0));
         }
     }
@@ -105,8 +105,12 @@ mod tests {
             (Arch::Arm, Arch::X86, false),
             (Arch::X86, Arch::X86, false),
         ] {
-            assert!(!Translations::fresh(guest, host, ordered).features().tso);
+            assert!(
+                !Translations::fresh(guest, host, ordered)
+                    .features()
+                    .private_memory
+            );
         }
-        assert!(!Features::default().tso);
+        assert!(!Features::default().private_memory);
     }
 }

@@ -3,6 +3,51 @@ use super::{compare, sample, Arch, Random, HOST};
 /// The native wrapper normally uses RDI for State. Save it and use
 /// RDX and RBX to return the final destination and source indices.
 pub(super) fn strings(rng: &mut Random) {
+    let mut extra = Random(0x514ca82);
+    // Compare complete groups, tails, aliases and overlapping copies
+    // with one-element-at-a-time execution in both directions.
+    for size in [1usize, 2, 4, 8] {
+        for (source, dest) in [(0, 16), (16, 0), (0, 0), (1, 16), (0, 1)] {
+            for backwards in [false, true] {
+                for bytes in [16 - size, 16, 16 + size, 32, 32 + size] {
+                    let mut c = sample(Arch::X86, &mut extra);
+                    c.before.r[1] = (bytes / size) as u64;
+                    let initial = if backwards { bytes - size } else { 0 };
+                    c.before.r[6] = (crate::DATA + source + initial) as u64;
+                    c.before.r[7] = (crate::DATA + dest + initial) as u64;
+                    c.before.flags[6] = u64::from(backwards);
+                    c.bytes.push(0xf3);
+                    match size {
+                        2 => c.bytes.push(0x66),
+                        8 => c.bytes.push(0x48),
+                        _ => {}
+                    }
+                    c.bytes.push(0xa4 | u8::from(size != 1));
+                    let (state, data) = c.linked();
+                    let mut expected = c.memory.map(u64::to_le_bytes).concat();
+                    for n in (0..bytes).step_by(size) {
+                        let k = if backwards { initial - n } else { n };
+                        expected.copy_within(source + k..source + k + size, dest + k);
+                    }
+                    assert_eq!(data.map(u64::to_le_bytes).concat(), expected);
+                    assert_eq!(state.r[1], 0);
+                    for reg in [6, 7] {
+                        let step = if backwards {
+                            -(bytes as i64)
+                        } else {
+                            bytes as i64
+                        };
+                        assert_eq!(state.r[reg], c.before.r[reg].wrapping_add_signed(step));
+                    }
+                    assert_eq!(state.flags, c.before.flags);
+                }
+            }
+        }
+    }
+    native_strings(rng);
+}
+
+fn native_strings(rng: &mut Random) {
     for size in [1, 2, 4, 8] {
         for copy in [false, true] {
             for backwards in [false, true] {

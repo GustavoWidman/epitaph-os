@@ -28,6 +28,8 @@ pub(super) struct Arm {
     stack: Option<stack::Prepared>,
     native_flags: bool,
     flagm: bool,
+    #[cfg(feature = "profile")]
+    iterations: super::profile::Iterations,
 }
 
 struct NanPath {
@@ -289,6 +291,11 @@ impl Machine for Arm {
         }
         false
     }
+    #[cfg(feature = "profile")]
+    fn iterations(&self) -> super::profile::Iterations {
+        self.iterations
+    }
+
     fn temps(&self) -> &'static [u8] {
         if self.native_flags {
             &[23, 24, 25]

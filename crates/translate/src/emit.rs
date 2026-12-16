@@ -76,6 +76,10 @@ fn allocate(i: &Instruction, registers: &[u8]) -> (Vec<Place>, usize) {
 }
 
 trait Machine {
+    #[cfg(feature = "profile")]
+    fn iterations(&self) -> profile::Iterations {
+        unreachable!()
+    }
     fn temps(&self) -> &'static [u8];
     fn frame(&mut self, size: usize, enter: bool);
     fn read(&mut self, second: bool, from: Place);
@@ -345,7 +349,7 @@ fn graph<M: Machine>(
                 if native_flags && last.repeat.is_some() {
                     // The string loop tests RCX at its own back edge.
                     #[cfg(feature = "profile")]
-                    layout.repeats.push(sites.len() - 1);
+                    layout.repeats.push((sites.len() - 1, m.iterations()));
                 } else {
                     branches.push((m.condition(last.condition), taken));
                 }

@@ -156,7 +156,7 @@ pub fn unit<'a>(
 ) -> Result<Unit, Illegal> {
     let mut nodes = graph(guest, pc, fetch)?;
     let native = guest == Arch::X86 && host == Arch::Arm;
-    features.tso |= guest == Arch::Arm;
+    features.tso |= features.private_memory || guest == Arch::Arm;
     for node in &mut nodes {
         if guest == Arch::Arm && host == Arch::X86 {
             schedule_compare(&mut node.instructions);

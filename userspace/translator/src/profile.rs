@@ -254,3 +254,32 @@ fn scalar_nan_path_is_charged_to_the_arithmetic_instruction() {
     assert_eq!(p.at(stub.offset), 1);
     assert_eq!(p.guest_counts().map(|(_, n)| n).sum::<u64>(), 6);
 }
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn grouped_copies_count_elements_including_the_tail() {
+    #[repr(align(16))]
+    struct Buffer([u8; 64]);
+    let mut data = Buffer([0; 64]);
+    data.0[..32].fill(7);
+    let bytes = [0xf3, 0x48, 0xa5, 0x0f, 5];
+    let features = translate::Features {
+        private_memory: true,
+        ..Default::default()
+    };
+    let u = translate::unit(Arch::X86, HOST, features, 0, 0, |p| bytes.get(p as usize..)).unwrap();
+    let mut report = Report::default();
+    let mut cache = crate::dispatch::Cache::default();
+    let i = cache.insert(0, report.install(0, u)).unwrap();
+    for count in 0..=4 {
+        let mut s = translate::State::default();
+        s.r[1] = count;
+        s.r[6] = data.0.as_mut_ptr() as u64;
+        s.r[7] = s.r[6] + 32;
+        assert_eq!(cache.enter(i, &mut s, &mut crate::Arena::new()), Exit::Trap);
+        assert_eq!(s.r[6], data.0.as_ptr() as u64 + 8 * count);
+    }
+    assert_eq!(data.0, [7; 64]);
+    let p = &report.units[0].1;
+    assert_eq!(p.guest_counts().next(), Some((0, 11)));
+}

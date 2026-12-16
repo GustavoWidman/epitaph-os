@@ -39,8 +39,10 @@ pub enum Arch {
 /// Host properties the caller knows when it makes the code.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Features {
-    /// Ordinary Arm accesses suffice for this unit. Requires hardware TSO
-    /// or a private address space for the lifetime of the generated code.
+    /// No other observer can access guest memory for this unit's lifetime.
+    /// Allows batching accesses within a page as well as ordinary ordering.
+    pub private_memory: bool,
+    /// Hardware supplies x86 ordering even on shared memory.
     pub tso: bool,
     /// Armv8.1 large system extensions for atomic read-modify-write.
     pub lse: bool,
@@ -247,7 +249,7 @@ pub fn translate(
     Ok(emit::block(
         host,
         Features {
-            tso: features.tso || guest == Arch::Arm,
+            tso: features.tso || features.private_memory || guest == Arch::Arm,
             ..features
         },
         &instructions,
