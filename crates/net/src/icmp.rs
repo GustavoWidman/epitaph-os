@@ -35,13 +35,20 @@ pub enum Error {
     /// The sender had better send to this router itself. IPv6 has a Neighbor
     /// Discovery message for that.
     Redirect(Ipv4Addr),
+    /// A rule of the packet filter has it told this.
+    Filtered {
+        kind: u8,
+        code: u8,
+    },
 }
 
 impl Error {
     /// The header of the message: `None` for an error the family lacks.
     fn header(self, to_v6: bool) -> Option<Header> {
         let mut rest = [0; 4];
-        let (kind, code) = if to_v6 {
+        let (kind, code) = if let Error::Filtered { kind, code } = self {
+            (kind, code)
+        } else if to_v6 {
             match self {
                 Error::NoRoute => (v6::DEST_UNREACHABLE, v6::NO_ROUTE),
                 Error::Prohibited => (v6::DEST_UNREACHABLE, v6::PROHIBITED),
@@ -59,7 +66,7 @@ impl Error {
                     rest = 6u32.to_be_bytes();
                     (v6::PARAMETER_PROBLEM, v6::UNKNOWN_NEXT_HEADER)
                 }
-                Error::Redirect(_) => return None,
+                Error::Redirect(_) | Error::Filtered { .. } => return None,
             }
         } else {
             match self {
@@ -78,7 +85,7 @@ impl Error {
                     rest = gateway.octets();
                     (v4::REDIRECT, v4::REDIRECT_HOST)
                 }
-                Error::BeyondScope => return None,
+                Error::BeyondScope | Error::Filtered { .. } => return None,
             }
         };
         Some(Header {
