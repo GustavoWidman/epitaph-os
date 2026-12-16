@@ -216,12 +216,16 @@ impl Session {
         // Some of what QEMU emulates does not work, which a test may want to
         // know.
         let emulated = (boot.accel == Accel::Tcg).then(|| "emulated".to_string());
-        let options: Vec<String> = root.into_iter().chain(tests).chain(emulated).collect();
+        let more = boot.variant.options.clone();
+        let options = root.into_iter().chain(tests).chain(emulated).chain(more);
+        let options: Vec<String> = options.collect();
         let options = options.join(" ");
         let mut command = match kernel {
             Kernel::Epitaph => {
                 let vars = prepare_firmware_vars(boot.target, work_dir)?;
-                let image = prepare_runtime_image(work_dir, &image_path(boot.target, boot.kind))?;
+                let built = boot.variant.image.clone();
+                let built = built.unwrap_or_else(|| image_path(boot.target, boot.kind));
+                let image = prepare_runtime_image(work_dir, &built)?;
                 if !options.is_empty() {
                     set_kernel_options(boot.target, &image, &options, work_dir)?;
                 }

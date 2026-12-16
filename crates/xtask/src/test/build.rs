@@ -115,6 +115,17 @@ pub(crate) fn image_path(target: Target, kind: BootKind) -> PathBuf {
     test_dir(target).join(format!("{}-{initramfs}.img", kernel.as_str()))
 }
 
+/// Builds an image like the one of `boot`, which is built already, with
+/// `kernel` in it, and returns its path, which has `name` in it.
+pub(crate) fn image_with_kernel(boot: &Boot, kernel: &Path, name: &str) -> Result<PathBuf, String> {
+    let like = image_path(boot.target, boot.kind);
+    let file = like.file_name().expect("an image has a name");
+    let image = like.with_file_name(format!("{name}-{}", file.to_string_lossy()));
+    let initramfs = initramfs_path(boot.target, Kernel::Epitaph, boot.kind);
+    assemble(boot.target, kernel, &initramfs, &image)?;
+    Ok(image)
+}
+
 /// Builds every image `boots` need, with kernels of the given flavor.
 pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(), String> {
     let mut targets: Vec<Target> = boots.iter().map(|boot| boot.target).collect();

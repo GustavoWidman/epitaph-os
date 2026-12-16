@@ -38,6 +38,20 @@ nix develop -c cargo xtask test --json build/results.json
 
 The `fsbench`, `hello`, `apps` and `nixos-systemd` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
+## Comparing kernels
+
+`cargo xtask bench` takes the timings that tests print as lines `bench <name> <value> <unit>`, on optimized kernels and one machine at a time:
+
+```sh
+nix develop -c cargo xtask bench user::wake_bench user::smp_bench
+nix develop -c cargo xtask bench user::call_bench --linux-options mitigations=off
+nix develop -c cargo xtask bench user::call_bench --against old=/tmp/kernel.elf --rounds 9
+```
+
+It boots Linux, Epitaph and each kernel named with `--against` in turn for `--rounds` rounds, five by default, with another one first in each round. Then it prints the median and the range of every timing, how many times as good each kernel did as the first one, whichever way the unit goes, and the geometric mean of that. `--against` runs another Epitaph kernel under the same programs; a run of `cargo xtask test --release` leaves the one of its checkout as `build/<arch>/test/kernel-default.elf`, which the next build replaces. The host allocates all of a machine's memory before it starts, so that no timing holds what that takes. `--cpus` says how many CPUs the machines have, and `--json` keeps every value. The run fails if a test does, and leaves its logs in `build/bench-logs`.
+
+A range that overlaps that of the other side is no difference. Linux guards system calls and switches against the side channels of CPUs, which costs it time and which Epitaph does not do: `--linux-options mitigations=off` compares like with like.
+
 ## What runs
 
 Every test runs in a boot. A boot is one QEMU instance of one image on one kernel, arch and CPU count.

@@ -26,6 +26,7 @@ impl Cli {
             } => commands::flash(target, &destination, force),
             CommandLine::Run(options) => commands::run_qemu(&options),
             CommandLine::Test(options) => test::run(options),
+            CommandLine::Bench(options) => test::bench(options),
             CommandLine::Lint => commands::lint(),
             CommandLine::GenAbi => gen_abi::gen_abi(),
         }
@@ -51,6 +52,8 @@ enum CommandLine {
     Run(commands::RunOptions),
     #[command(about = "Run the QEMU test suites on Epitaph and Linux")]
     Test(test::Options),
+    #[command(about = "Take the timings of tests on several kernels in turn and compare them")]
+    Bench(test::BenchOptions),
     #[command(about = "Check the format and the lints of every crate, workflow and script")]
     Lint,
     #[command(

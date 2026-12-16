@@ -518,6 +518,18 @@ pub(crate) struct Boot<'a> {
     /// The filters that say which of its tests it runs: all, if there are
     /// none.
     pub(crate) only: Vec<String>,
+    pub(crate) variant: Variant,
+}
+
+/// What sets a boot apart from that of the catalog.
+#[derive(Clone, Default)]
+pub(crate) struct Variant {
+    /// Epitaph's image, if not the one built for the boot's kind.
+    pub(crate) image: Option<PathBuf>,
+    /// More for the kernel's command line.
+    pub(crate) options: Option<String>,
+    /// See [`Machine::memory_is_ready`].
+    pub(crate) memory_is_ready: bool,
 }
 
 impl Boot<'_> {
@@ -528,6 +540,7 @@ impl Boot<'_> {
             accel: self.accel,
             cpus: self.cpus,
             memory,
+            memory_is_ready: self.variant.memory_is_ready,
         }
     }
 
@@ -754,6 +767,7 @@ pub(crate) fn boots<'a>(
                     scripts: scripts.clone(),
                     expected: expected.clone(),
                     only: Vec::new(),
+                    variant: Variant::default(),
                 }));
             }
             for (writer, checker, workload, disk, seeds) in CRASHES {
@@ -782,6 +796,7 @@ pub(crate) fn boots<'a>(
                     scripts: Vec::new(),
                     expected: Vec::new(),
                     only: Vec::new(),
+                    variant: Variant::default(),
                 }));
             }
             if kernel == Kernel::Epitaph {
@@ -795,6 +810,7 @@ pub(crate) fn boots<'a>(
                     scripts: Vec::new(),
                     expected: Vec::new(),
                     only: Vec::new(),
+                    variant: Variant::default(),
                 }));
             }
         }
