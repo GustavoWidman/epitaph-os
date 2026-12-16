@@ -505,7 +505,30 @@ fn threads() {
     });
 }
 
+fn modules() {
+    let list = |ids, size, flags| call(Sys::lsm_list_modules, [ids, size, flags]);
+    expect(list(0, 0, 1), Err(EINVAL), "flags before pointers");
+    expect(list(0, 0, 0), Err(EFAULT), "missing size");
+    let mut size = 0u32;
+    let address = &raw mut size as u64;
+    expect(list(0, address, 0), Err(E2BIG), "query size");
+    assert!(size > 0 && size.is_multiple_of(8));
+    expect(list(0, address, 0), Err(EFAULT), "missing list");
+    let mut ids = vec![0u64; size as usize / 8];
+    expect(
+        list(ids.as_mut_ptr() as u64, address, 0),
+        Ok(ids.len() as u64),
+        "module count",
+    );
+    assert!(ids.contains(&100));
+    assert!(ids.contains(&110));
+    if std::path::Path::new("/proc/sys/kernel/yama/ptrace_scope").exists() {
+        assert!(ids.contains(&105));
+    }
+}
+
 fn main() {
+    modules();
     interface();
     files();
     names();

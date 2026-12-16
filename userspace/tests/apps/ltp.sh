@@ -166,8 +166,6 @@ kcmp03
 keyctl07
 # KEYCTL_GET_SECURITY without view rights returns EACCES.
 keyctl17
-# lsm_list_modules returns ENOSYS.
-lsm_list_modules01
 # Merge and unmerge advice succeeds without a KSM sysfs entry.
 madvise02
 # MADV_HWPOISON returns EINVAL.

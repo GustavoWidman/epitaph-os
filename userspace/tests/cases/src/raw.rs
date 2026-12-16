@@ -117,6 +117,7 @@ numbers! {
     listen 50 201
     listmount 458 458
     listxattr 194 11
+    lsm_list_modules 461 461
     lseek 8 62
     lsetxattr 189 6
     madvise 28 233

@@ -71,6 +71,25 @@ pub fn set_name(which: fn(&UtsNs) -> &Name, text: u64, len: i32) -> Result {
     Ok(0)
 }
 
+/// The security modules that enforce policy here, by Linux's numbers.
+pub fn lsm_list_modules(ids: u64, size: u64, flags: u32) -> Result {
+    const CAPABILITY: u64 = 100;
+    const YAMA: u64 = 105;
+    const LANDLOCK: u64 = 110;
+    let modules = [CAPABILITY, LANDLOCK, YAMA];
+    if flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let room: u32 = uaccess::read(size)?;
+    let bytes = size_of_val(&modules) as u32;
+    uaccess::write(size, &bytes)?;
+    if room < bytes {
+        return Err(Errno::E2BIG);
+    }
+    uaccess::write(ids, &modules)?;
+    Ok(modules.len() as u64)
+}
+
 pub fn sysinfo(buf: u64) -> Result {
     let stats = mm::stats();
     let mut info = Sysinfo::zeroed();
