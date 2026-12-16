@@ -182,6 +182,8 @@ pub struct Fixed {
     catch_all: Option<Arc<Element>>,
     /// The start that waits for its end.
     open: Option<Value>,
+    /// No element expires before this time.
+    expires: Option<u64>,
     /// Where the boxes are, while a batch adds to them.
     near: Option<Near>,
 }
@@ -334,6 +336,13 @@ pub enum Added {
     Same(Arc<Element>),
 }
 
+fn note_expiry(first: &mut Option<u64>, element: &Element) {
+    let expires = element.expires.load(Relaxed);
+    if expires != 0 && first.is_none_or(|old| expires < old) {
+        *first = Some(expires);
+    }
+}
+
 impl Fixed {
     pub fn len(&self) -> usize {
         self.tree.len() + usize::from(self.catch_all.is_some())
@@ -343,9 +352,44 @@ impl Fixed {
         self.len() == 0
     }
 
+    /// Take an expired interval out with its exclusive end, if it has one.
+    pub(crate) fn expire(&mut self, now: Instant) -> Vec<Arc<Element>> {
+        let mut gone = Vec::new();
+        if self.expires.is_none_or(|first| first > now.nanos()) {
+            return gone;
+        }
+        self.expires = None;
+        let mut remove_end = false;
+        self.tree.retain(|_, element| {
+            let remove = if element.is_end() {
+                core::mem::take(&mut remove_end)
+            } else {
+                remove_end = element.is_expired(now);
+                if remove_end && self.open == Some(element.key) {
+                    self.open = None;
+                }
+                remove_end
+            };
+            if remove {
+                gone.push(element.clone());
+            } else {
+                note_expiry(&mut self.expires, element);
+            }
+            !remove
+        });
+        if let Some(old) = self.catch_all.take_if(|element| element.is_expired(now)) {
+            gone.push(old);
+        } else if let Some(element) = &self.catch_all {
+            note_expiry(&mut self.expires, element);
+        }
+        self.near = None;
+        gone
+    }
+
     /// Adds an element, or fails with `EEXIST` when another one has one of
     /// its keys.
     pub fn add(&mut self, set: &Shape, element: Arc<Element>) -> Result<Added> {
+        note_expiry(&mut self.expires, &element);
         let exists = |old: &Arc<Element>| match old.is_like(&element) {
             true => Ok(Added::Same(old.clone())),
             false => Err(Errno::EEXIST.into()),

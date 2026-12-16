@@ -1365,6 +1365,21 @@ impl<'a> Batch<'a> {
             return Err(Errno::EBUSY.into());
         }
         let list = attrs.nested(LIST).ok_or(Errno::EINVAL)?;
+        if set.is(flag::TIMEOUT) && set.is(flag::INTERVAL) {
+            let now = self.now();
+            let set = self
+                .table_mut(table)
+                .sets
+                .get_mut(place)
+                .ok_or(Errno::ENOENT)?;
+            if let Elements::Fixed(fixed) = &mut set.elements {
+                let expired = Arc::make_mut(fixed).expire(now);
+                set.stale |= !expired.is_empty();
+                for element in expired {
+                    self.release(table, Release::Element(element));
+                }
+            }
+        }
         for (_, one) in list.iter() {
             let one = Attrs::new(one);
             let element = self.read_element(table, place, &one, false)?;
