@@ -31,7 +31,7 @@ pub struct Mapping {
 
 /// What one extent tree node says about the logical block sought.
 enum Step {
-    Found(Mapping),
+    Found(Mapping, bool),
     /// Nothing maps it; `next` is the first logical block mapped after it,
     /// as far as this node knows.
     Hole {
@@ -56,6 +56,16 @@ impl<S: BlockSource> Filesystem<S> {
     ///
     /// Costs one source read per extent tree level or indirect block.
     pub fn map(&self, inode: &Inode, block: u64) -> Result<Mapping, Error> {
+        let (mut mapping, unwritten) = self.allocation(inode, block)?;
+        if unwritten {
+            mapping.physical = None;
+        }
+        Ok(mapping)
+    }
+
+    /// The disk blocks that belong to the file, including preallocation.
+    /// An unwritten run has an address but its contents must never be read.
+    pub fn allocation(&self, inode: &Inode, block: u64) -> Result<(Mapping, bool), Error> {
         if !self.has_blocks(inode) {
             return Err(Error::Corrupt("inode without a block map"));
         }
@@ -63,7 +73,7 @@ impl<S: BlockSource> Filesystem<S> {
         if inode.has_extents() {
             self.map_extents(inode, block, end)
         } else {
-            self.map_indirect(inode, block, end)
+            self.map_indirect(inode, block, end).map(|mapping| (mapping, false))
         }
     }
 
@@ -201,9 +211,9 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(block)
     }
 
-    fn map_extents(&self, inode: &Inode, block: u64, end: u64) -> Result<Mapping, Error> {
+    fn map_extents(&self, inode: &Inode, block: u64, end: u64) -> Result<(Mapping, bool), Error> {
         if block >= LOGICAL_LIMIT {
-            return Ok(hole(block, u64::MAX, end));
+            return Ok((hole(block, u64::MAX, end), false));
         }
         let mut step =
             self.extent_node(inode, &inode.block, None, None, (0, LOGICAL_LIMIT), block)?;
@@ -211,8 +221,8 @@ impl<S: BlockSource> Filesystem<S> {
         // MAX_DEPTH times.
         loop {
             match step {
-                Step::Found(mapping) => return Ok(mapping),
-                Step::Hole { next } => return Ok(hole(block, next, end)),
+                Step::Found(mapping, unwritten) => return Ok((mapping, unwritten)),
+                Step::Hole { next } => return Ok((hole(block, next, end), false)),
                 Step::Child {
                     block: child,
                     depth,
@@ -319,17 +329,17 @@ impl<S: BlockSource> Filesystem<S> {
             let physical = self.data_block((le16(e, 6) as u64) << 32 | le32(e, 8) as u64, len)?;
             if found.is_none() && next == high {
                 if (start..start + len).contains(&block) {
-                    found = Some(Mapping {
-                        physical: (!unwritten).then_some(physical + (block - start)),
+                    found = Some((Mapping {
+                        physical: Some(physical + (block - start)),
                         len: start + len - block,
-                    });
+                    }, unwritten));
                 } else if start > block {
                     next = start;
                 }
             }
         }
         Ok(match found {
-            Some(mapping) => Step::Found(mapping),
+            Some((mapping, unwritten)) => Step::Found(mapping, unwritten),
             None => Step::Hole { next },
         })
     }
