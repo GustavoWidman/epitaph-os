@@ -784,7 +784,7 @@ fn read_control(Control { address, length }: Control) -> Result<Ancillary> {
             match cmsg.cmsg_type {
                 SCM_RIGHTS => {
                     let count = data.len() / 4;
-                    if count == 0 || ancillary.rights.len() + count > SCM_MAX_FD {
+                    if ancillary.rights.len() + count > SCM_MAX_FD {
                         return Err(Errno::EINVAL);
                     }
                     for fd in data.chunks_exact(4) {
