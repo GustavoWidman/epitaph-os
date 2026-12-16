@@ -426,6 +426,15 @@ impl State {
         }
     }
 
+    /// Whether `connect` may give it a peer.
+    fn may_connect(&self) -> Result<(), Errno> {
+        match self.role {
+            Role::Unconnected => Ok(()),
+            Role::Listening { .. } => Err(Errno::EINVAL),
+            Role::Connected(_) | Role::Disconnected(_) => Err(Errno::EISCONN),
+        }
+    }
+
     /// Whether it is connected to a socket other than `sender`, so that a
     /// datagram socket takes nothing from that.
     fn is_for_another(&self, sender: &Socket) -> bool {
@@ -902,38 +911,39 @@ impl Socket {
         // It is in the namespace of who connects, as on Linux.
         let server = Socket::new(self.kind, self.net.clone());
         let passes = target.settings().passes;
+        let address = target.address();
         {
             let mut state = server.state.lock();
             state.settings.passes = passes;
             state.waiting = true;
+            state.address = address;
             state.role = Role::Connected(self.this());
             state.peer = Some(client.clone());
         }
-        let queued = || -> Result<Option<Peer>, Errno> {
+        let connected = || -> Result<Option<()>, Errno> {
             if target.state.lock().pending()?.is_none() {
                 return Ok(None);
             }
-            match self.state.lock().role {
-                Role::Unconnected => {}
-                Role::Listening { .. } => return Err(Errno::EINVAL),
-                Role::Connected(_) | Role::Disconnected(_) => return Err(Errno::EISCONN),
-            }
+            self.state.lock().may_connect()?;
             self.may_reach(&target)?;
+            // The target listens, which it does to its end, and this one does
+            // not. So nobody who has the second lock waits for the first.
+            let mut own = self.state.lock();
+            own.may_connect()?;
             let mut state = target.state.lock();
             let listener = state.peer.clone();
-            Ok(state.pending()?.map(|pending| {
-                pending.push_back(server.clone());
-                listener.unwrap_or_else(|| client.clone())
-            }))
+            let Some(pending) = state.pending()? else {
+                return Ok(None);
+            };
+            // Once it is there, another CPU may accept, write to and close
+            // it: both ends are connected by then.
+            pending.push_back(server.clone());
+            own.role = Role::Connected(server.clone());
+            own.peer = Some(listener.unwrap_or_else(|| client.clone()));
+            Ok(Some(()))
         };
         let patience = Patience::new(nonblocking, self.settings().send_timeout);
-        let listener = patience.wait(&target.head, WRITABLE, queued)?;
-        server.state.lock().address = target.address();
-        {
-            let mut state = self.state.lock();
-            state.role = Role::Connected(server);
-            state.peer = Some(listener);
-        }
+        patience.wait(&target.head, WRITABLE, connected)?;
         target.head.notify(READABLE);
         Ok(())
     }

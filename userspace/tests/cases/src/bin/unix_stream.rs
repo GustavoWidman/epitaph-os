@@ -2,7 +2,7 @@
 //! processes, the abstract namespace, socket names, shutdown, and the
 //! families that do not exist yet.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use cases::{fail, sys};
@@ -19,6 +19,7 @@ extern "C" {
 
 fn main() {
     path_server();
+    accepted_at_once();
     abstract_names();
     shutdown_and_eof();
     refused();
@@ -83,6 +84,49 @@ fn path_server() {
         Err(err) if err.raw_os_error() == Some(ECONNREFUSED) => {}
         other => fail(format!("connecting to a closed listener gave {other:?}")),
     }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Whoever waits for a connection on another CPU may have it, write to it and
+/// close it before `connect` returns. Both ends are whole by then.
+fn accepted_at_once() {
+    const ROUNDS: usize = 3000;
+    let path = std::path::Path::new("/tmp/at-once.sock");
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).unwrap_or_else(|err| fail(format!("bind: {err}")));
+    listener
+        .set_nonblocking(true)
+        .unwrap_or_else(|err| fail(err));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0..ROUNDS {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => std::thread::yield_now(),
+                        Err(err) => fail(format!("accept: {err}")),
+                    }
+                };
+                let local = stream.local_addr().unwrap_or_else(|err| fail(err));
+                if local.as_pathname() != Some(path) {
+                    fail(format!("round {round}: accepted one named {local:?}"));
+                }
+                stream.write_all(b"done").unwrap_or_else(|err| fail(err));
+            }
+        });
+        for round in 0..ROUNDS {
+            let mut stream = UnixStream::connect(path).unwrap_or_else(|err| fail(err));
+            let mut said = Vec::new();
+            let end = stream.read_to_end(&mut said);
+            if end.is_err() || said != b"done" {
+                fail(format!("round {round}: {end:?} with {said:?}"));
+            }
+            let peer = stream.peer_addr().unwrap_or_else(|err| fail(err));
+            if peer.as_pathname() != Some(path) {
+                fail(format!("round {round}: the peer is {peer:?}"));
+            }
+        }
+    });
     let _ = std::fs::remove_file(path);
 }
 
