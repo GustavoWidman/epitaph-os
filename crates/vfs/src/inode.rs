@@ -379,6 +379,11 @@ pub const WHITEOUT_DEV: Dev = Dev::new(0, 0);
 pub trait Inode: Any + Send + Sync {
     fn metadata(&self) -> Metadata;
 
+    /// Preferred I/O size for stat and statx.
+    fn block_size(&self) -> u32 {
+        crate::PAGE_SIZE as u32
+    }
+
     /// The flags visible to FS_IOC_GETFLAGS, if the inode supports them.
     fn file_flags(&self) -> Option<u32> {
         None

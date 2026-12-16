@@ -19,7 +19,7 @@ use crate::mount_ns::MountNs;
 use crate::propagation;
 use crate::{
     Access, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags, Result,
-    SetAttr, TimeSet, PAGE_SIZE, S_ISGID,
+    SetAttr, TimeSet, S_ISGID,
 };
 
 /// A location in the tree: a dentry as seen through a mount.
@@ -369,7 +369,7 @@ impl Path {
             gid: meta.gid,
             rdev: meta.rdev.encode(),
             size: meta.size as i64,
-            blksize: PAGE_SIZE as u32,
+            blksize: self.inode().block_size(),
             blocks: meta.blocks as i64,
             atime: meta.atime,
             mtime: meta.mtime,
@@ -383,7 +383,7 @@ impl Path {
         let dev = self.dev();
         let mut statx = <Statx as abi::Pod>::zeroed();
         statx.stx_mask = STATX_BASIC_STATS | STATX_MNT_ID;
-        statx.stx_blksize = PAGE_SIZE as u32;
+        statx.stx_blksize = self.inode().block_size();
         statx.stx_nlink = meta.nlink;
         statx.stx_uid = meta.uid;
         statx.stx_gid = meta.gid;
