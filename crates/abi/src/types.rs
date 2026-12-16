@@ -220,6 +220,28 @@ pod! {
 }
 
 pod! {
+    /// The argument and result of `PROCMAP_QUERY`.
+    pub struct ProcmapQuery {
+        pub size: u64,
+        pub query_flags: u64,
+        pub query_addr: u64,
+        pub vma_start: u64,
+        pub vma_end: u64,
+        pub vma_flags: u64,
+        pub vma_page_size: u64,
+        pub vma_offset: u64,
+        pub inode: u64,
+        pub dev_major: u32,
+        pub dev_minor: u32,
+        pub vma_name_size: u32,
+        pub build_id_size: u32,
+        pub vma_name_addr: u64,
+        pub build_id_addr: u64,
+    }
+    size = 104;
+}
+
+pod! {
     /// The older terminal settings passed to `TCGETA`.
     pub struct Termio {
         pub flags: [u16; 4],

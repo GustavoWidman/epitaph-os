@@ -793,6 +793,18 @@ struct Opened {
 }
 
 impl FileOps for Opened {
+    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> Result<u64> {
+        /// `PROCMAP_QUERY`.
+        const QUERY: u32 = 0xc068_6611;
+        if cmd == QUERY {
+            if let Node::File(File::Pid(pid, pid::File::Maps)) = self.inode.live()? {
+                let mm = pid::mm_for(pid, pid::File::Maps)?;
+                return memory::query(&mm, arg);
+            }
+        }
+        Err(Errno::ENOTTY)
+    }
+
     fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> Result<usize> {
         self.read_at(0, buf)
     }

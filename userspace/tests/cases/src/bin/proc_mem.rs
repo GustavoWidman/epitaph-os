@@ -179,7 +179,92 @@ fn breakpoint() {
     expect(target(), 7, "the code of this process");
 }
 
+fn query() {
+    let maps = must(File::open("/proc/self/maps"), "maps");
+    let ask = |words: &mut [u64; 13]| {
+        call(
+            Sys::ioctl,
+            [
+                maps.as_raw_fd() as u64,
+                0xc068_6611,
+                words.as_mut_ptr() as u64,
+            ],
+        )
+    };
+    let mut words = [0u64; 13];
+    expect(ask(&mut words), Err(raw::EINVAL), "short query");
+    words[0] = 4097;
+    expect(ask(&mut words), Err(raw::E2BIG), "large query");
+    words[0] = 104;
+    words[1] = 64;
+    expect(ask(&mut words), Err(raw::EINVAL), "unknown query flags");
+    words[1] = 0;
+    expect(ask(&mut words), Err(raw::ENOENT), "address zero");
+    words[1] = 0x10 | 0x20 | 4;
+    let mut name = [0u8; 4096];
+    words[10] = name.len() as u64;
+    words[11] = name.as_mut_ptr() as u64;
+    must(ask(&mut words), "first executable file mapping");
+    assert_eq!(words[6], PAGE as u64);
+    assert_ne!(words[5] & 4, 0);
+    assert_ne!(words[8], 0);
+    let path = std::env::current_exe().unwrap();
+    assert_eq!(
+        &name[..words[10] as usize - 1],
+        path.as_os_str().as_encoded_bytes()
+    );
+    words[1] = 2;
+    words[2] = words[3];
+    expect(ask(&mut words), Err(raw::ENOENT), "not writable");
+    words[1] = 0;
+    words[10] = 1;
+    expect(ask(&mut words), Err(36), "short name");
+    words[10] = 0;
+    expect(
+        ask(&mut words),
+        Err(raw::EINVAL),
+        "address without a length",
+    );
+
+    // A single ELF64 PT_NOTE containing a four-byte GNU build ID.
+    let fd = must(
+        call(Sys::memfd_create, [c"notes".as_ptr() as u64, 0]),
+        "memfd_create",
+    );
+    let mut elf = [0u8; PAGE];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16] = 3;
+    elf[32] = 64;
+    elf[54] = 56;
+    elf[56] = 1;
+    elf[64] = 4;
+    elf[72] = 120;
+    elf[96] = 20;
+    elf[120] = 4;
+    elf[124] = 4;
+    elf[128] = 3;
+    elf[132..140].copy_from_slice(b"GNU\0abcd");
+    must(sys::write_all(fd as i32, &elf), "ELF note");
+    let addr = must(
+        call(Sys::mmap, [0, PAGE as u64, PROT_READ, MAP_PRIVATE, fd, 0]),
+        "map notes",
+    );
+    let mut id = [0u8; 20];
+    words[2] = addr;
+    words[11] = 0;
+    words[12] = id.as_mut_ptr() as u64;
+    words[10] = 1 << 32;
+    expect(ask(&mut words), Err(36), "short build ID");
+    words[10] = 20 << 32;
+    must(ask(&mut words), "build ID");
+    assert_eq!(words[10], 4 << 32);
+    assert_eq!(&id[..4], b"abcd");
+    close(fd as i32);
+    must(call(Sys::munmap, [addr, PAGE as u64]), "munmap notes");
+}
+
 fn main() {
+    query();
     if std::env::args().nth(1).as_deref() == Some("pause") {
         pause();
     }

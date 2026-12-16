@@ -305,7 +305,7 @@ pub(super) fn open_memory(pid: Pid) -> Result<Memory> {
 }
 
 /// The memory of `pid`, for who may open `file`, which is about it.
-fn mm_for(pid: Pid, file: File) -> Result<Arc<Mm>> {
+pub(super) fn mm_for(pid: Pid, file: File) -> Result<Arc<Mm>> {
     access::within_program(&*process(pid)?, || {
         check_open(pid, file, Access::READ)?;
         mm(pid)

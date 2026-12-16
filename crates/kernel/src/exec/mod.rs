@@ -14,6 +14,7 @@ use crate::mm::{
     VirtAddr,
 };
 
+pub use self::elf::build_id;
 use self::elf::Role;
 pub use self::stack::hwcap;
 
