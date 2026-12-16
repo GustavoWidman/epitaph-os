@@ -33,6 +33,8 @@ const CLOCK_MONOTONIC_RAW: i32 = 4;
 const CLOCK_REALTIME_COARSE: i32 = 5;
 const CLOCK_MONOTONIC_COARSE: i32 = 6;
 const CLOCK_BOOTTIME: i32 = 7;
+const CLOCK_REALTIME_ALARM: i32 = 8;
+const CLOCK_BOOTTIME_ALARM: i32 = 9;
 const CLOCK_TAI: i32 = 11;
 const TIMER_ABSTIME: u32 = 1;
 
@@ -68,8 +70,17 @@ pub(crate) fn duration(spec: Timespec) -> Result<Duration> {
     Ok(Duration::new(spec.tv_sec as u64, spec.tv_nsec as u32))
 }
 
+/// Alarm clocks read the same time as the clocks their timers follow.
+fn readable_clock(id: i32) -> Option<Clock> {
+    match id {
+        CLOCK_REALTIME_ALARM => Some(Clock::Realtime),
+        CLOCK_BOOTTIME_ALARM => Some(Clock::Boottime),
+        _ => clock(id),
+    }
+}
+
 pub fn clock_gettime(id: i32, buf: u64) -> Result {
-    let now = match clock(id) {
+    let now = match readable_clock(id) {
         Some(clock) => clock.now(),
         None => CpuClock::from_id(id)?.now(),
     };
@@ -81,7 +92,7 @@ pub fn clock_gettime(id: i32, buf: u64) -> Result {
 /// ones included, so each resolves to one nanosecond, but for the CPU
 /// clocks that count ticks.
 pub fn clock_getres(id: i32, buf: u64) -> Result {
-    let resolution = match clock(id) {
+    let resolution = match readable_clock(id) {
         Some(_) => Duration::from_nanos(1),
         None => CpuClock::from_id(id)?.resolution(),
     };

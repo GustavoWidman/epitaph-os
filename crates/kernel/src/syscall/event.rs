@@ -8,6 +8,7 @@ use abi::{
     AtFlags, EpollCtl, EpollEvent, Errno, EventFlags, Itimerspec, OpenFlags, Personality,
     WatchMask, AT_FDCWD,
 };
+use cred::Capability;
 use vfs::{Access, FileOps, OpenFile, PollEvents};
 
 use super::{
@@ -228,6 +229,9 @@ const CLOCK_REALTIME_ALARM: i32 = 8;
 const CLOCK_BOOTTIME_ALARM: i32 = 9;
 
 pub fn timerfd_create(clock: i32, flags: u32) -> Result {
+    if matches!(clock, CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM) {
+        process::require(Capability::WakeAlarm)?;
+    }
     let clock = match clock {
         CLOCK_REALTIME | CLOCK_REALTIME_ALARM => Clock::Realtime,
         CLOCK_MONOTONIC => Clock::Monotonic,
