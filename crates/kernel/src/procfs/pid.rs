@@ -1,6 +1,6 @@
 //! `/proc/<pid>`: one directory per process.
 
-use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{fmt::Write, sync::atomic::Ordering};
 
 use abi::{Errno, OpenFlags, Signal};
@@ -640,7 +640,13 @@ fn user_bytes(
 ) -> Vec<u8> {
     mm.with(|space| {
         let range = range(space.image());
-        let mut bytes = vec![0u8; (range.end.saturating_sub(range.start)) as usize];
+        let len = range.end.saturating_sub(range.start) as usize;
+        // `PR_SET_MM` makes it as long as it likes.
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(len).is_err() {
+            return bytes;
+        }
+        bytes.resize(len, 0u8);
         match space.copy_from_user(VirtAddr::new(range.start), &mut bytes) {
             Ok(()) => bytes,
             Err(_) => Vec::new(),
