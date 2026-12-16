@@ -13,6 +13,47 @@ impl X86 {
     fn bytes(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes)
     }
+    fn reg(&self, from: Place) -> Option<u8> {
+        match from {
+            Place::Register(r) => Some(r),
+            Place::State(g) if self.1.is_some() => {
+                registers(Arch::X86).iter().find(|p| p.0 == g).map(|p| p.1)
+            }
+            _ => None,
+        }
+    }
+    fn binary(&mut self, opcode: u8, dst: u8, src: u8) {
+        self.bytes(&[
+            0x48 | dst >> 3 | (src >> 3) << 2,
+            opcode,
+            0xc0 | (src & 7) << 3 | (dst & 7),
+        ]);
+    }
+    fn mov(&mut self, dst: u8, src: u8) {
+        if dst != src {
+            self.binary(0x89, dst, src)
+        }
+    }
+    fn materialize(&mut self, dst: u8, from: Place) {
+        if let Some(src) = self.reg(from) {
+            self.mov(dst, src);
+            return;
+        }
+        match from {
+            Place::Immediate(x) if u32::try_from(x).is_ok() => {
+                if dst >= 8 {
+                    self.0.push(0x41)
+                }
+                self.0.push(0xb8 + (dst & 7));
+                self.bytes(&(x as u32).to_le_bytes());
+            }
+            Place::Immediate(x) => {
+                self.bytes(&[0x48 | dst >> 3, 0xb8 + (dst & 7)]);
+                self.bytes(&x.to_le_bytes())
+            }
+            _ => self.raw_memory(0x8b, dst, from),
+        }
+    }
     fn memory(&mut self, opcode: u8, reg: u8, place: Place) {
         if let (Some(_), Place::State(slot)) = (self.1, place) {
             if let Some(&(_, host)) = registers(Arch::X86).iter().find(|&&(g, _)| g == slot) {
@@ -108,25 +149,96 @@ impl Machine for X86 {
         self.0[end - 4..end].copy_from_slice(&distance.to_le_bytes());
     }
     fn read(&mut self, second: bool, from: Place) {
-        let reg = u8::from(second);
-        match from {
-            Place::Register(r) => self.bytes(&[0x48 | (r >> 3), 0x8b, 0xc0 | (reg << 3) | (r & 7)]),
-            Place::Immediate(x) if u32::try_from(x).is_ok() => {
-                self.0.push(0xb8 + reg);
-                self.bytes(&(x as u32).to_le_bytes())
-            }
-            Place::Immediate(x) => {
-                self.bytes(&[0x48, 0xb8 + reg]);
-                self.bytes(&x.to_le_bytes())
-            }
-            _ => self.memory(0x8b, reg, from),
-        }
+        self.materialize(u8::from(second), from)
     }
     fn write(&mut self, to: Place) {
-        match to {
-            Place::Register(r) => self.bytes(&[0x48 | (r >> 3), 0x89, 0xc0 | (r & 7)]),
-            _ => self.memory(0x89, 0, to),
+        if let Some(r) = self.reg(to) {
+            self.mov(r, 0)
+        } else {
+            self.raw_memory(0x89, 0, to)
         }
+    }
+    fn copy(&mut self, from: Place, to: Place) {
+        if from == to {
+            return;
+        }
+        if let Some(dst) = self.reg(to) {
+            self.materialize(dst, from)
+        } else if let Some(src) = self.reg(from) {
+            self.raw_memory(0x89, src, to)
+        } else {
+            self.read(false, from);
+            self.write(to)
+        }
+    }
+    fn select(&mut self, op: Op, args: [Place; 2], out: Place, _: crate::Features) -> bool {
+        let Op::Compute(alu) = op else { return false };
+        let [a, b] = args;
+        let Some(dst) = self.reg(out) else {
+            return false;
+        };
+        let move_lhs = self.reg(a) != Some(dst);
+        // A last-use temporary can occupy either operand. Copying the
+        // left input over the right one would lose its original value.
+        if move_lhs && self.reg(b) == Some(dst) {
+            return false;
+        }
+        let rex = 0x48 | dst >> 3;
+        let rm = 0xc0 | (dst & 7);
+        if let Place::Immediate(k) = b {
+            if matches!(alu, Shl | Shr | Sar) {
+                let group = match alu {
+                    Shl => 4,
+                    Shr => 5,
+                    _ => 7,
+                };
+                self.materialize(dst, a);
+                self.bytes(&[rex, 0xc1, rm | group << 3, k as u8]);
+                return true;
+            }
+            if alu == And && k == u32::MAX as u64 {
+                self.materialize(dst, a);
+                if dst >= 8 {
+                    self.0.push(0x45)
+                }
+                self.bytes(&[0x89, rm | (dst & 7) << 3]);
+                return true;
+            }
+            let group = match alu {
+                Add => 0,
+                Or => 1,
+                And => 4,
+                Sub => 5,
+                Xor => 6,
+                _ => return false,
+            };
+            if i32::try_from(k as i64).is_err() {
+                return false;
+            }
+            self.materialize(dst, a);
+            if k == 0 && alu != And {
+                return true;
+            }
+            if let Ok(imm) = i8::try_from(k as i64) {
+                self.bytes(&[rex, 0x83, rm | group << 3, imm as u8])
+            } else {
+                self.bytes(&[rex, 0x81, rm | group << 3]);
+                self.bytes(&(k as u32).to_le_bytes())
+            }
+            return true;
+        }
+        let Some(src) = self.reg(b) else { return false };
+        let opcode = match alu {
+            Add => 0x01,
+            Sub => 0x29,
+            And => 0x21,
+            Or => 0x09,
+            Xor => 0x31,
+            _ => return false,
+        };
+        self.materialize(dst, a);
+        self.binary(opcode, dst, src);
+        true
     }
     fn apply(&mut self, op: Op, _: crate::Features) {
         match op {
