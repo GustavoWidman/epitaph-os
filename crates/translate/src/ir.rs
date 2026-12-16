@@ -105,6 +105,8 @@ pub(super) enum Op {
     SignedFloat(u8),
     Compute(Alu),
     Load(u8, i16),
+    /// Base plus index, optionally scaled by the transfer width.
+    IndexedLoad(u8, bool),
     Store(u8, i16),
     /// Return before touching memory if the first operand is zero.
     /// A failed exclusive store also sets its status register.

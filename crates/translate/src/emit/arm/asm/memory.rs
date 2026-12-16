@@ -1,0 +1,75 @@
+//! Addressing forms used for guest memory. Ordered forms have their own
+//! displacement limits and a plain instruction for alignment retries.
+use super::{Arm, Ordered, DMB_ISH};
+
+impl Arm {
+    pub(in crate::emit::arm) fn indexed_load(
+        &mut self,
+        bits: u8,
+        scaled: bool,
+        data: u32,
+        base: u32,
+        index: u32,
+    ) {
+        const LDR_REG: u32 = 0x38606800;
+        let size = bits.trailing_zeros() - 3;
+        self.word(LDR_REG | size << 30 | index << 16 | u32::from(scaled) << 12 | base << 5 | data);
+    }
+
+    pub(in crate::emit::arm) fn access(
+        &mut self,
+        features: crate::Features,
+        bits: u8,
+        load: bool,
+        addr: u32,
+        data: u32,
+        offset: i16,
+    ) {
+        let size = bits.trailing_zeros() - 3;
+        let operands = size << 30 | addr << 5 | data;
+        let unscaled = operands | (u32::from(load) << 22) | ((offset as u32 & 511) << 12);
+        let plain = if offset >= 0 && (offset as u32).is_multiple_of(1 << size) {
+            const UNSIGNED: u32 = 0x39000000;
+            let imm = (offset as u32) >> size;
+            debug_assert!(imm < 4096);
+            UNSIGNED | operands | (u32::from(load) << 22) | (imm << 10)
+        } else {
+            debug_assert!((-256..=255).contains(&offset));
+            unscaled | 0x38000000
+        };
+        if (features.rcpc || features.rcpc2) && !features.tso {
+            let ordered = if offset != 0 {
+                debug_assert!(features.rcpc2);
+                unscaled | 0x19000000
+            } else {
+                operands | if load { 0x38bfc000 } else { 0x089ffc00 }
+            };
+            if self.epilogue.is_some() && size != 0 {
+                self.ordered.push(Ordered {
+                    offset: self.code.len(),
+                    load,
+                    plain,
+                });
+                self.word(ordered);
+                return;
+            }
+            // A standalone C function has no signal handler.
+            if size != 0 {
+                self.word(0xf240001f | (size - 1) << 10 | addr << 5);
+                self.word(0x54000061);
+            }
+            self.word(ordered);
+            if size == 0 {
+                return;
+            }
+            self.word(0x14000003);
+        }
+        if !features.tso && !load {
+            self.word(DMB_ISH)
+        }
+        self.word(plain);
+        if !features.tso && load {
+            self.word(DMB_ISH)
+        }
+    }
+}

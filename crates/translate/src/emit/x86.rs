@@ -544,7 +544,9 @@ impl Machine for X86 {
             Op::Atomic(bits, kind) => self.atomic(kind, bits),
             Op::SkipZero(_) => unreachable!(),
             Op::Compute(alu) => self.accumulator_alu(alu),
-            Op::Load(_, 1.. | ..=-1) | Op::Store(_, 1.. | ..=-1) => unreachable!(),
+            Op::IndexedLoad(..) | Op::Load(_, 1.. | ..=-1) | Op::Store(_, 1.. | ..=-1) => {
+                unreachable!()
+            }
             Op::Load(bits, 0) => self.indirect_access(true, bits),
             Op::Store(bits, 0) => self.indirect_access(false, bits),
         }

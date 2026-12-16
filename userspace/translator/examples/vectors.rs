@@ -301,11 +301,26 @@ impl Case {
     }
 
     fn linked(&self) -> (State, [u64; MEMORY]) {
+        let mut features = host::features();
+        let result = self.linked_with(features);
+        if self.arch == Arch::X86 && HOST == Arch::Arm {
+            features.tso = true;
+            assert_eq!(
+                result,
+                self.linked_with(features),
+                "private {:02x?}",
+                self.bytes
+            );
+        }
+        result
+    }
+
+    fn linked_with(&self, features: translate::Features) -> (State, [u64; MEMORY]) {
         thread_local! {
             static CACHE:std::cell::RefCell<dispatch::Cache>=std::cell::RefCell::new(dispatch::Cache::reserved());
         }
         CACHE.with_borrow_mut(|cache| {
-            let unit = translate::unit(self.arch, HOST, host::features(), 0, cache.base(), |pc| {
+            let unit = translate::unit(self.arch, HOST, features, 0, cache.base(), |pc| {
                 self.bytes.get(pc as usize..)
             })
             .unwrap();

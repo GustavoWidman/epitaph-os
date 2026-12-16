@@ -1,6 +1,8 @@
 //! AAPCS64. X0 is the state pointer. X1 and X2 are the operands.
 //! Keep X18 free on platforms where it belongs to the system.
 
+mod address;
+pub(crate) use address::addresses;
 mod asm;
 mod atomic;
 mod division;
@@ -454,8 +456,10 @@ impl Machine for Arm {
         for i in rest {
             if i.condition.is_some()
                 || i.steps.iter().filter(|s| s.live).any(|s| {
-                    !matches!(s.op, Op::Compute(_) | Op::Load(..) | Op::Store(..))
-                        || s.args.iter().any(|v| matches!(v, Reg(crate::C..=crate::A)))
+                    !matches!(
+                        s.op,
+                        Op::Compute(_) | Op::Load(..) | Op::IndexedLoad(..) | Op::Store(..)
+                    ) || s.args.iter().any(|v| matches!(v, Reg(crate::C..=crate::A)))
                 })
                 || i.writes.iter().any(|(r, v)| {
                     (crate::C..=crate::A).contains(r) || matches!(v, Reg(crate::C..=crate::A))
@@ -692,6 +696,11 @@ impl Machine for Arm {
                 let a = self.operand(args[0], false);
                 self.alu(alu, dst, a, args[1]);
             }
+            Op::IndexedLoad(bits, scaled) => {
+                let base = self.operand(args[0], false);
+                let index = self.operand(args[1], true);
+                self.indexed_load(bits, scaled, dst, base, index);
+            }
             Op::Load(bits, offset) | Op::Store(bits, offset) if self.epilogue.is_some() => {
                 let a = self.operand(args[0], false);
                 let load = matches!(op, Op::Load(..));
@@ -722,7 +731,7 @@ impl Machine for Arm {
             Op::ComparePair(bits) => self.compare_pair(bits),
             Op::StoreExclusivePair(first, second) => self.store_exclusive_pair(first, second),
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
-            Op::SkipZero(_) | Op::Transfer { .. } => unreachable!(),
+            Op::SkipZero(_) | Op::Transfer { .. } | Op::IndexedLoad(..) => unreachable!(),
             Op::Compute(_) => unreachable!(),
             Op::Load(bits, offset) => self.access(features, bits, true, 1, 1, offset),
             Op::Store(bits, offset) => self.access(features, bits, false, 1, 2, offset),
@@ -733,50 +742,6 @@ impl Machine for Arm {
 pub(super) fn direct(from: usize, to: Option<usize>) -> Option<Vec<u8>> {
     let bytes = to.map_or(4, |addr| addr as i128 - from as i128);
     Some(branch(i64::try_from(bytes).ok()?)?.to_le_bytes().to_vec())
-}
-
-/// Fold displacements only after liveness has fixed the fault boundaries.
-/// The incoming base remains live until the transfer itself.
-pub(crate) fn addresses(i: &mut crate::ir::Instruction, features: crate::Features) {
-    use crate::ir::{self, Value::*};
-    let mut changed = false;
-    for index in (0..i.steps.len()).rev() {
-        let (before, rest) = i.steps.split_at_mut(index);
-        let s = &mut rest[0];
-        if !s.live {
-            continue;
-        }
-        match (s.op, s.args) {
-            (Op::Compute(Add), [_, Temp(t)]) => {
-                if let (Op::Compute(Shl), [r, Imm(shift @ 1..=63)]) = (before[t].op, before[t].args)
-                {
-                    s.op = Op::Compute(AddShift(shift as u8));
-                    s.args[1] = r;
-                    changed = true;
-                }
-            }
-            (Op::Load(bits, 0) | Op::Store(bits, 0), [Temp(t), _])
-                if features.tso || features.rcpc2 || !features.rcpc =>
-            {
-                let (Op::Compute(Add), [base, Imm(d)]) = (before[t].op, before[t].args) else {
-                    continue;
-                };
-                if (-256..=255).contains(&(d as i64)) {
-                    s.op = if matches!(s.op, Op::Load(..)) {
-                        Op::Load(bits, d as i16)
-                    } else {
-                        Op::Store(bits, d as i16)
-                    };
-                    s.args[0] = base;
-                    changed = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    if changed {
-        ir::liveness(core::slice::from_mut(i), ir::ALL, true);
-    }
 }
 
 #[cfg(feature = "profile")]

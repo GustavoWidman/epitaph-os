@@ -1,6 +1,7 @@
 //! A64 instruction constructors. Register 31 denotes SP for the
 //! addressing forms and the zero register for logical operations.
 
+mod memory;
 use super::*;
 use crate::ir::ShiftKind::{self, *};
 
@@ -200,58 +201,6 @@ impl Arm {
             }
         };
         self.word(base | a << 5 | d);
-    }
-    pub(super) fn access(
-        &mut self,
-        features: crate::Features,
-        bits: u8,
-        load: bool,
-        addr: u32,
-        data: u32,
-        offset: i16,
-    ) {
-        let size = bits.trailing_zeros() - 3;
-        let operands = size << 30 | addr << 5 | data;
-        let unscaled = operands | (u32::from(load) << 22) | ((offset as u32 & 511) << 12);
-        let plain = if offset == 0 {
-            operands | if load { 0x39400000 } else { 0x39000000 }
-        } else {
-            unscaled | 0x38000000
-        };
-        if (features.rcpc || features.rcpc2) && !features.tso {
-            let ordered = if offset != 0 {
-                debug_assert!(features.rcpc2);
-                unscaled | 0x19000000
-            } else {
-                operands | if load { 0x38bfc000 } else { 0x089ffc00 }
-            };
-            if self.epilogue.is_some() && size != 0 {
-                self.ordered.push(Ordered {
-                    offset: self.code.len(),
-                    load,
-                    plain,
-                });
-                self.word(ordered);
-                return;
-            }
-            // A standalone C function has no signal handler.
-            if size != 0 {
-                self.word(0xf240001f | (size - 1) << 10 | addr << 5);
-                self.word(0x54000061);
-            }
-            self.word(ordered);
-            if size == 0 {
-                return;
-            }
-            self.word(0x14000003);
-        }
-        if !features.tso && !load {
-            self.word(DMB_ISH)
-        }
-        self.word(plain);
-        if !features.tso && load {
-            self.word(DMB_ISH)
-        }
     }
     pub(super) fn assemble_patch(&mut self, at: usize, to: usize) {
         let offset = (to as i64 - at as i64) / 4;

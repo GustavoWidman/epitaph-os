@@ -158,12 +158,22 @@ impl Cpu {
                     }
                     u64::from(crc)
                 }
-                Op::Load(bits, offset) | Op::Store(bits, offset) => {
-                    let x = x.wrapping_add_signed(i64::from(offset));
+                Op::IndexedLoad(bits, _) | Op::Load(bits, _) | Op::Store(bits, _) => {
+                    let x = match s.op {
+                        Op::IndexedLoad(_, scaled) => x.wrapping_add(y.wrapping_mul(if scaled {
+                            u64::from(bits / 8)
+                        } else {
+                            1
+                        })),
+                        Op::Load(_, offset) | Op::Store(_, offset) => {
+                            x.wrapping_add_signed(i64::from(offset))
+                        }
+                        _ => unreachable!(),
+                    };
                     let len = usize::from(bits / 8);
                     let bytes = self.memory.get_mut(x as usize..)?.get_mut(..len)?;
                     let mut data = [0u8; 8];
-                    if matches!(s.op, Op::Load(..)) {
+                    if matches!(s.op, Op::Load(..) | Op::IndexedLoad(..)) {
                         data[..len].copy_from_slice(bytes)
                     } else {
                         bytes.copy_from_slice(&y.to_le_bytes()[..len])
