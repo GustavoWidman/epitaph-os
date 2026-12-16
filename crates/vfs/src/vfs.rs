@@ -192,6 +192,12 @@ impl Vfs {
         Ok(found)
     }
 
+    /// Resolves the target of umount without counting a visit to the mount.
+    pub fn unmount_target(&self, caller: &Caller, path: &[u8], follow: bool) -> Result<Path> {
+        let start = self.start(caller, AT_FDCWD, path, false)?;
+        self.walk(caller).unmounting().resolve(start, path, follow)
+    }
+
     /// `openat` without installing a descriptor: for `execve` and the like.
     pub fn open(
         &self,

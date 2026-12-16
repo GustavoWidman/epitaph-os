@@ -495,6 +495,15 @@ impl MountNs {
     /// mounts inside it, and the filesystem learns it is unmounted once the
     /// last place in it goes.
     pub fn unmount(&self, at: Path, detach: bool) -> Result<()> {
+        self.remove_mount(at, detach, false)
+    }
+
+    /// Marks a free mount and removes it on a second request without a visit.
+    pub fn expire(&self, at: Path) -> Result<()> {
+        self.remove_mount(at, false, true)
+    }
+
+    fn remove_mount(&self, at: Path, detach: bool, expire: bool) -> Result<()> {
         self.may_unmount(&at)?;
         let at = cover(at);
         let mut gone = Gone::default();
@@ -515,6 +524,9 @@ impl MountNs {
                         .any(|echo| !covered(echo) && echo.children().is_empty() && used(echo)))
             {
                 return Err(Errno::EBUSY);
+            }
+            if expire && !mount.expiring.swap(true, Ordering::Relaxed) {
+                return Err(Errno::EAGAIN);
             }
             let mut doomed = mount.tree();
             doomed.extend(propagation::echoes_of_unmount(&doomed));

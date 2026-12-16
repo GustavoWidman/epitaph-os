@@ -93,24 +93,26 @@ pub fn umount2(target: u64, flags: u32) -> Result {
         return Err(Errno::EINVAL);
     }
     let target = read_path(target)?;
-    let follow = match flags & UMOUNT_NOFOLLOW {
-        0 => AtFlags::empty(),
-        _ => AtFlags::AT_SYMLINK_NOFOLLOW,
-    };
-    let at = named(AT_FDCWD, &target, follow)?;
+    let follow = flags & UMOUNT_NOFOLLOW == 0;
+    let at = with_caller(|caller| vfs().unmount_target(caller, &target, follow))?;
     let mounts = may_mount()?;
     mounts.may_unmount(&at)?;
     may_rearrange()?;
     if flags & MNT_FORCE != 0 {
         process::cred().require_in(at.filesystem_owner(), Capability::SysAdmin)?;
     }
+    let root = at.mount_id() == current().thread().fs().root().mount_id();
     if flags & MNT_EXPIRE != 0 {
-        return Err(match flags & (MNT_FORCE | MNT_DETACH) {
-            0 => Errno::EAGAIN,
-            _ => Errno::EINVAL,
-        });
+        if root || flags & (MNT_FORCE | MNT_DETACH) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        mounts.expire(at)?;
+    } else if root && flags & MNT_DETACH == 0 {
+        // A normal unmount of the process root makes its filesystem read-only.
+        reconfigure(&at, &[], Some(true))?;
+    } else {
+        mounts.unmount(at, flags & MNT_DETACH != 0)?;
     }
-    mounts.unmount(at, flags & MNT_DETACH != 0)?;
     procfs::mounts_changed();
     Ok(0)
 }
