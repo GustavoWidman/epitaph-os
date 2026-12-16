@@ -647,19 +647,39 @@ impl MountNs {
     /// `open_tree` with `OPEN_TREE_CLONE`: a copy of what `from` shows, as a
     /// tree that only the namespace returned holds.
     pub fn copy_apart(&self, from: &Path, recursive: bool) -> Result<(Path, Arc<MountNs>)> {
-        self.copy_with(from, recursive, Copied::Alike)
+        self.copy_with(from, recursive, None)
     }
 
     /// A clone for open_tree_attr that clears or replaces the inherited
     /// ID map before the caller can observe the new tree.
-    pub fn copy_unmapped(&self, from: &Path, recursive: bool) -> Result<(Path, Arc<MountNs>)> {
-        self.copy_with(from, recursive, Copied::Unmapped)
+    pub fn copy_unmapped(
+        &self,
+        from: &Path,
+        recursive: bool,
+        cred: &Cred,
+    ) -> Result<(Path, Arc<MountNs>)> {
+        self.copy_with(from, recursive, Some(cred))
     }
 
-    fn copy_with(&self, from: &Path, recursive: bool, how: Copied) -> Result<(Path, Arc<MountNs>)> {
+    fn copy_with(
+        &self,
+        from: &Path,
+        recursive: bool,
+        reset: Option<&Cred>,
+    ) -> Result<(Path, Arc<MountNs>)> {
         let ns = self.apart();
         let _tree = TREE.lock();
+        let how = if reset.is_some() {
+            Copied::Unmapped
+        } else {
+            Copied::Alike
+        };
         let copy = self.copied(from, recursive, how)?;
+        if let Some(cred) = reset {
+            for mount in &copy {
+                may_map(mount, cred)?;
+            }
+        }
         let root = copy[0].root_path();
         ns.settle(copy);
         Ok((root, ns))
@@ -838,14 +858,20 @@ fn may_own(mount: &Mount, owners: &UserNs, cred: &Cred, apart: bool) -> Result<(
     if mount.owners().is_some() {
         return Err(Errno::EPERM);
     }
-    if !mount.fs.takes_owners() {
-        return Err(Errno::EINVAL);
-    }
-    cred.require_in(own, Capability::SysAdmin)?;
+    may_map(mount, cred)?;
     match apart {
         true => Ok(()),
         false => Err(Errno::EINVAL),
     }
+}
+
+/// Creating, replacing and removing a mapping all require authority
+/// over the filesystem behind each mount in the copy.
+fn may_map(mount: &Mount, cred: &Cred) -> Result<()> {
+    if !mount.fs.takes_owners() {
+        return Err(Errno::EINVAL);
+    }
+    cred.require_in(&mount.fs.owner, Capability::SysAdmin)
 }
 
 fn new_mount(fs: Arc<dyn FileSystem>, with: NewMount) -> Arc<Mount> {

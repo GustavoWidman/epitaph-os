@@ -326,6 +326,15 @@ fn clone_with_attributes() {
     assert_eq!(clone(ptr, 31), Err(EINVAL));
     assert_eq!(clone(1, 32), Err(cases::raw::EFAULT));
     close(clone(0, 0).unwrap());
+    let reset = [0u64, 0x10_0000, 0, 0];
+    let proc = text("/proc");
+    assert_eq!(
+        call(
+            Sys::open_tree_attr,
+            [CWD, at(&proc), OPEN_TREE_CLONE, reset.as_ptr() as u64, 32]
+        ),
+        Err(EINVAL)
+    );
     let copy = clone(ptr, 32).unwrap();
     must(attach(copy, "to"), "attach read-only copy");
     close(copy);

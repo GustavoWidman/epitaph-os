@@ -370,7 +370,7 @@ pub fn open_tree_attr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) -
                 Some(mounts) => {
                     let reset = change.as_ref().is_some_and(|c| c.reset_mapping);
                     let (copy, tree) = if reset {
-                        mounts.copy_unmapped(&found, recursive)?
+                        mounts.copy_unmapped(&found, recursive, &process::cred())?
                     } else {
                         mounts.copy_apart(&found, recursive)?
                     };
