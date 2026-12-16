@@ -862,7 +862,7 @@ impl Socket {
         let mut message = Some(self.message(data, ancillary, self.address()));
         let me = self.this();
         let mut push = || -> Result<Option<()>, Errno> {
-            if self.kind.connected() && self.state.lock().write_shut {
+            if self.state.lock().write_shut {
                 return Err(Errno::EPIPE);
             }
             let mut state = target.state.lock();
