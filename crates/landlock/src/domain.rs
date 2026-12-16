@@ -79,12 +79,17 @@ impl Domain {
     }
 
     /// What each layer has to allow of `rights` by a rule. To give a file
-    /// another directory is for rules to allow whether a layer handles it
-    /// or not: a layer from before that right existed counted on it.
+    /// another directory is for rules to allow in any layer that limits what
+    /// is done with files, whether it handles that right or not: one from
+    /// before the right existed counted on it.
     pub(crate) fn missing(&self, rights: Fs) -> Missing {
         let mut missing = Missing([Fs(0); MAX_LAYERS]);
         for (missing, layer) in missing.0.iter_mut().zip(self.0.iter()) {
-            *missing = rights & (layer.handled.fs | Fs::LANDLOCK_ACCESS_FS_REFER);
+            let handled = layer.handled.fs;
+            *missing = match handled == Fs(0) {
+                true => Fs(0),
+                false => rights & (handled | Fs::LANDLOCK_ACCESS_FS_REFER),
+            };
         }
         missing
     }

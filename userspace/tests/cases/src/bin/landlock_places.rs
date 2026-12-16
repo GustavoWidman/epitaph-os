@@ -112,8 +112,8 @@ fn referred() {
     expect(across, Err(EXDEV), "a move between two mounts");
 }
 
-/// A domain that says nothing of files still forbids moves between
-/// directories, whatever another allows.
+/// A domain that says nothing of files leaves moves between directories to
+/// the others.
 fn layers() {
     let files = || Rules::files(REFER).beneath("", REFER);
     let others = [(BIND_TCP, 0), (0, SIGNAL)];
@@ -126,12 +126,14 @@ fn layers() {
                 }
                 files().enforce();
                 if !first {
-                    expect(rename("real/file", "other/file"), Ok(()), "a move");
-                    expect(rename("other/file", "real/file"), Ok(()), "and back");
                     other.enforce();
                 }
+                expect(rename("real/file", "other/file"), Ok(()), "a move");
+                expect(rename("other/file", "real/file"), Ok(()), "and back");
+                // One that limits files forbids them unless it allows them.
+                Rules::files(READ_FILE).beneath("", READ_FILE).enforce();
                 let moved = rename("real/file", "other/file");
-                expect(moved, Err(EXDEV), "a move in both domains");
+                expect(moved, Err(EXDEV), "a move in all domains");
             });
         }
     }
