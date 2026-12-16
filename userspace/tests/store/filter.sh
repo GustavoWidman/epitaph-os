@@ -1,0 +1,186 @@
+# nft, iptables and conntrack: a router between two hosts that lets some of
+# what crosses it through, translates addresses and tells of its connections.
+. /libexec/store/setup.sh
+mkdir -p /var/run
+cd $(mktemp -d)
+all="router left right"
+trap 'pkill iperf3 || true
+for name in $all; do ip netns delete $name 2>/dev/null || true; done' EXIT
+
+for name in $all; do
+    ip netns add $name
+    ip -n $name link set lo up
+done
+host() {
+    local name=$1 net=$2
+    ip -n router link add to-$name type veth peer name eth0 netns $name
+    ip -n router address add $net.1/24 dev to-$name
+    ip -n router link set to-$name up
+    ip -n $name address add $net.2/24 dev eth0
+    ip -n $name link set eth0 up
+}
+host left 10.83.1
+host right 10.83.2
+ip -n left route add default via 10.83.1.1
+router="ip netns exec router"
+left="ip netns exec left"
+$router sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+ip netns exec right iperf3 --server --daemon --port 80
+$router iperf3 --server --daemon --port 22
+# connects <address> <port>: whether the left host reaches it.
+connects() { timeout ${limit:-10} $left bash -c "exec 3<>/dev/tcp/$1/$2" 2> said; }
+
+# The right host knows no way back, so only what is masqueraded is answered.
+cat > rules <<'RULES'
+table inet filter {
+	counter crossed {
+	}
+
+	set open {
+		type inet_service
+		elements = { 22, 80, 443 }
+	}
+
+	map ports {
+		type inet_service : ipv4_addr . inet_service
+		elements = { 8080 : 10.83.2.2 . 80 }
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+		ct state vmap { invalid : drop, established : accept, related : accept }
+		tcp dport @open accept
+		icmp type echo-request limit rate 10/second burst 5 packets accept
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		ct state vmap { invalid : drop, established : accept, related : accept }
+		tcp dport 25 reject with tcp reset
+		tcp dport 26 reject with icmpx admin-prohibited
+		iifname "to-left" ether saddr != 00:00:00:00:00:00 ip daddr 10.83.2.0/24 counter name "crossed" accept
+	}
+
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		dnat ip to tcp dport map @ports
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		ip saddr 10.83.1.0/24 oifname "to-right" masquerade
+	}
+}
+RULES
+$router nft -f rules
+is "nft list ruleset" "$($router nft -s list ruleset)" "$(cat rules)"
+$left ping -c 1 -W 5 10.83.2.2 > /dev/null || fail "nothing crosses"
+connects 10.83.2.2 80 || fail "no way to a port beyond: $(cat said)"
+connects 10.83.1.1 22 || fail "no way to the open port: $(cat said)"
+connects 10.83.1.1 8080 || fail "no way to the published port: $(cat said)"
+! limit=0.5 connects 10.83.1.1 23 || fail "a way to a closed port"
+! connects 10.83.2.2 25 || fail "a way to a rejected port"
+grep -q "Connection refused" said || fail "a reset gave: $(cat said)"
+! connects 10.83.2.2 26 || fail "a way to a prohibited port"
+grep -q "No route to host" said || fail "a prohibition gave: $(cat said)"
+# Two connections and a ping began, each with one packet that counts here.
+is "the counter" "$($router nft list counter inet filter crossed | grep -o 'packets [0-9]*')" \
+    "packets 3"
+! $router nft add rule inet filter input jump nowhere 2> said || fail "a jump to nowhere"
+grep -q "No such file or directory" said || fail "nft said: $(cat said)"
+
+# What a program changes others hear of, and a batch that fails changes nothing.
+$router timeout 10 nft monitor > heard &
+monitor=$!
+until grep -q "element.*{ 993 }" heard; do
+    $router nft add element inet filter open '{ 993 }'
+    $router nft delete element inet filter open '{ 993 }'
+    sleep 0.1
+done
+kill $monitor
+! $router nft -f - 2> /dev/null <<'RULES' || fail "half a batch"
+add element inet filter open { 994 }
+add element inet filter closed { 995 }
+RULES
+! $router nft get element inet filter open '{ 994 }' 2> /dev/null || fail "half of it stayed"
+
+# conntrack: the connections, by both their addresses.
+listed=$($router conntrack -L -p tcp --orig-port-dst 8080 2> /dev/null | tr -s ' ')
+case $listed in
+*"src=10.83.1.2 dst=10.83.1.1 "*" dport=8080 src=10.83.2.2 dst=10.83.2.1 sport=80 "*) ;;
+*) fail "conntrack -L gave: $listed" ;;
+esac
+is "its count" "$($router conntrack -C)" "$($router conntrack -L 2> /dev/null | wc -l)"
+$router conntrack -D -p icmp > /dev/null 2>&1 || fail "conntrack -D"
+! $router grep icmp /proc/net/nf_conntrack || fail "a deleted connection stayed"
+$router conntrack -F 2> /dev/null
+$router timeout 10 conntrack -E -p icmp > heard 2> /dev/null &
+monitor=$!
+until grep -q "NEW.*src=10.83.1.2 dst=10.83.2.2 type=8 .*UNREPLIED" heard; do
+    $left ping -c 1 -W 1 10.83.2.2 > /dev/null
+done
+kill $monitor
+
+# The rules apart from address translation, then all of them.
+ip -n right route add default via 10.83.2.1
+$router nft flush chain inet filter postrouting
+stream left right 10.83.2.2 store_filtered
+$router nft add rule inet filter postrouting masquerade
+stream left right 10.83.2.2 store_masqueraded
+$router nft flush ruleset
+is "an empty ruleset" "$($router nft list ruleset)" ""
+
+# A blocklist, which goes to the kernel as one message of megabytes.
+{
+    echo "table ip blocklist { set blocked { type ipv4_addr; size 60000; elements = {"
+    seq 0 49999 | awk '{ printf "10.%d.%d.%d,\n", $1 / 65536, $1 / 256 % 256, $1 % 256 }'
+    printf "}\n}\n}\n"
+} | $router nft -f -
+$router nft get element ip blocklist blocked '{ 10.0.195.79 }' > /dev/null || fail "an element is missing"
+! $router nft get element ip blocklist blocked '{ 10.0.195.80 }' 2> /dev/null || fail "an element is too many"
+$router nft delete table ip blocklist
+
+# iptables, whose matches and targets are extensions of their own.
+cat > rules <<'RULES'
+*mangle
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A PREROUTING -m rpfilter --validmark --invert -j DROP
+-A FORWARD -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+COMMIT
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+:user - [0:0]
+-A FORWARD -j user
+-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A FORWARD -p tcp -m multiport --dports 25,26 -m comment --comment "no mail" -j REJECT --reject-with tcp-reset
+-A FORWARD -i to-left -m mark --mark 0x40000/0xff0000 -j ACCEPT
+-A user -i to-left -j MARK --set-xmark 0x40000/0xff0000
+-A user -j RETURN
+COMMIT
+*nat
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A PREROUTING -p tcp -m addrtype --dst-type LOCAL -m tcp --dport 8080 -j DNAT --to-destination 10.83.2.2:80
+-A PREROUTING -p tcp -m tcp --dport 8022 -j REDIRECT --to-ports 22
+-A POSTROUTING -s 10.83.1.0/24 ! -o to-left -j MASQUERADE
+COMMIT
+RULES
+ip -n right route delete default
+$router iptables-restore < rules
+is "iptables-save" "$($router iptables-save | grep -v '^#' | sed 's/\[.*\]/[0:0]/')" "$(cat rules)"
+connects 10.83.2.2 80 || fail "iptables: no way to a port beyond: $(cat said)"
+connects 10.83.1.1 8080 || fail "iptables: no way to the published port: $(cat said)"
+connects 10.83.1.1 8022 || fail "iptables: no way to the redirected port: $(cat said)"
+! connects 10.83.2.2 26 || fail "iptables: a way to a rejected port"
+$router iptables -t nat -C POSTROUTING -s 10.83.1.0/24 ! -o to-left -j MASQUERADE \
+    || fail "iptables -C does not find a rule"
+$router iptables -t nat -F PREROUTING
+! connects 10.83.1.1 8080 || fail "iptables: the published port stayed"
