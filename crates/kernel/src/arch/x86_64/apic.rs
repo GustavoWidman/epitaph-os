@@ -8,7 +8,7 @@
 use alloc::vec::Vec;
 use core::{
     ops::{Range, RangeInclusive},
-    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{fence, AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 
 use super::cpu::{self, outb, read_msr, write_msr};
@@ -36,7 +36,9 @@ const APIC_BASE_ENABLE: u64 = 1 << 11;
 const APIC_BASE_X2APIC: u64 = 1 << 10;
 const APIC_BASE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 const CPUID_X2APIC: u32 = 1 << 21;
+const CPUID_TSC_DEADLINE: u32 = 1 << 24;
 const X2APIC_MSR_BASE: u32 = 0x800;
+const IA32_TSC_DEADLINE: u32 = 0x6e0;
 
 const ID: u32 = 0x20;
 const EOI: u32 = 0xb0;
@@ -55,6 +57,7 @@ const TIMER_INITIAL_COUNT: u32 = 0x380;
 const TIMER_CURRENT_COUNT: u32 = 0x390;
 const TIMER_DIVIDE: u32 = 0x3e0;
 const LVT_MASKED: u32 = 1 << 16;
+const LVT_TSC_DEADLINE: u32 = 0b10 << 17;
 const SOFTWARE_ENABLE: u32 = 1 << 8;
 const DIVIDE_BY_16: u32 = 0b0011;
 
@@ -68,6 +71,8 @@ const REDIRECT_MASKED: u32 = 1 << 16;
 
 /// The local APIC's MMIO mapping, or zero in x2APIC mode.
 static XAPIC_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Whether the timers wait for a value of the TSC and not for a count.
+static TIMER_TAKES_DEADLINES: AtomicBool = AtomicBool::new(false);
 static CONSOLE_VECTOR: AtomicU8 = AtomicU8::new(0);
 static NEXT_MSI_VECTOR: AtomicU8 = AtomicU8::new(MSI_VECTORS.start);
 
@@ -196,10 +201,30 @@ fn id() -> u32 {
     }
 }
 
-/// Starts the one-shot timer; it interrupts after `count` ticks at the
-/// rate `clock::calibrate` measured.
+/// Lets this CPU's timer interrupt once it is started, at a value of the TSC
+/// where the CPU can do that: that takes one write, which hypervisors are
+/// quick about, and no conversion between two clocks.
+pub(super) fn enable_timer() {
+    let takes_deadlines = cpu::feature_ecx() & CPUID_TSC_DEADLINE != 0;
+    let mode = if takes_deadlines { LVT_TSC_DEADLINE } else { 0 };
+    write(LVT_TIMER, mode | u32::from(TIMER_VECTOR));
+    // A deadline written before the mode takes effect is lost.
+    fence(Ordering::SeqCst);
+    TIMER_TAKES_DEADLINES.store(takes_deadlines, Ordering::Relaxed);
+}
+
+pub(super) fn timer_takes_deadlines() -> bool {
+    TIMER_TAKES_DEADLINES.load(Ordering::Relaxed)
+}
+
+/// Has the timer interrupt once the TSC reads `deadline`, at once if it does.
+pub(super) fn start_timer_until(deadline: u64) {
+    write_msr(IA32_TSC_DEADLINE, deadline);
+}
+
+/// Has the timer interrupt after `count` ticks at the rate
+/// `clock::calibrate` measured.
 pub(super) fn start_timer(count: u32) {
-    write(LVT_TIMER, u32::from(TIMER_VECTOR));
     write(TIMER_INITIAL_COUNT, count);
 }
 
