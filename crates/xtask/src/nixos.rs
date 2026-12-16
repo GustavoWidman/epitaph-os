@@ -12,19 +12,26 @@ use crate::platform::Target;
 use crate::tree::{add_store_path, read, Node, Tree};
 use crate::utils::{build_dir, path_as_str};
 
-/// The service manager a system boots with.
+/// A system of `nixos/`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Manager {
+pub(crate) enum System {
+    /// The small machine under Epitaph's service manager.
     Epitaph,
+    /// The small machine under systemd.
     Systemd,
+    /// The server, under systemd.
+    Server,
 }
 
-impl Manager {
+impl System {
+    pub(crate) const ALL: [Self; 3] = [Self::Epitaph, Self::Systemd, Self::Server];
+
     /// The suite the tests report, and the name of the disk image.
     pub(crate) fn suite(self) -> &'static str {
         match self {
             Self::Epitaph => "nixos",
             Self::Systemd => "nixos-systemd",
+            Self::Server => "server",
         }
     }
 
@@ -33,6 +40,7 @@ impl Manager {
         let suffix = match self {
             Self::Epitaph => "",
             Self::Systemd => "-systemd",
+            Self::Server => "-server",
         };
         format!("nixos-{}{suffix}", target.as_str())
     }
@@ -65,44 +73,39 @@ const PROFILE: &str = "nix/var/nix/profiles/system";
 /// Where the image keeps what is not of the NixOS system.
 const PROGRAMS: &str = "usr/lib/epitaph";
 
-pub(crate) fn disk_path(target: Target, manager: Manager) -> PathBuf {
-    build_dir(target).join(format!("{}.img", manager.suite()))
+pub(crate) fn disk_path(target: Target, system: System) -> PathBuf {
+    build_dir(target).join(format!("{}.img", system.suite()))
 }
 
-/// The NixOS system of `target`, built if the store has it not. Its
-/// packages come from the binary cache and the rest is put together here,
-/// so no builder is asked for.
-pub(crate) fn system(target: Target, manager: Manager) -> Result<PathBuf, String> {
-    nix_store::build(&manager.package(target))
-}
-
-/// Builds the disk of `target` that boots under `manager`: each `(name,
+/// Builds the disk of `target` that `system` boots from: each `(name,
 /// file)` of `programs` is at `/usr/lib/epitaph/<name>` and each of `tests`
 /// likewise at `/tests/<name>`.
 pub(crate) fn build_disk(
     target: Target,
-    manager: Manager,
+    system: System,
     deadline: Duration,
     programs: &[(String, PathBuf)],
     tests: &[(String, PathBuf)],
 ) -> Result<(), String> {
-    let system = system(target, manager)?;
+    // Its packages come from the binary cache and the rest is put together
+    // here, so no builder is asked for.
+    let profile = nix_store::build(&system.package(target))?;
     let mut tree = Tree::new();
     for (name, permissions) in DIRECTORIES {
         tree.insert(name.to_string(), Node::directory(permissions));
     }
-    tree.insert(PROFILE.to_string(), Node::symlink(path_as_str(&system)?));
+    tree.insert(PROFILE.to_string(), Node::symlink(path_as_str(&profile)?));
     tree.insert("init".into(), Node::symlink(format!("/{PROFILE}/init")));
-    add_tests(&mut tree, manager.suite(), deadline, tests)?;
+    add_tests(&mut tree, system.suite(), deadline, tests)?;
     for (name, file) in programs {
         tree.insert(format!("{PROGRAMS}/{name}"), Node::file(0o755, read(file)?));
     }
-    for path in closure(&[system])? {
+    for path in closure(&[profile])? {
         add_store_path(
             &mut tree,
             &path,
             path_as_str(&path)?.trim_start_matches('/'),
         )?;
     }
-    write_disk(&disk_path(target, manager), &tree, &Size::of(&tree, ROOM)).map(drop)
+    write_disk(&disk_path(target, system), &tree, &Size::of(&tree, ROOM)).map(drop)
 }

@@ -1,0 +1,125 @@
+# What the `server` boot adds to the machine: the services of a server that
+# watches others and runs containers, under systemd with its message bus.
+# Nothing checks their settings before the boot, as that takes programs of the
+# server's on the host that puts it together.
+{ lib, pkgs, ... }:
+{
+  networking.useDHCP = lib.mkForce true;
+  networking.resolvconf.enable = lib.mkForce true;
+  # The card of a test machine reaches nothing beyond QEMU, which tells
+  # neither a router nor a name server over DHCP then.
+  networking.nameservers = [ "10.0.2.3" ];
+  # dhcpcd 10.3 keeps a timer for an interface that went soon after it came up,
+  # and crashes when it runs out.
+  networking.dhcpcd.denyInterfaces = [ "veth*" ];
+  services.dbus.implementation = "broker";
+
+  services.postgresql = {
+    enable = true;
+    ensureDatabases = [ "app" ];
+    ensureUsers = [
+      {
+        name = "app";
+        ensureDBOwnership = true;
+      }
+    ];
+  };
+
+  services.prometheus = {
+    enable = true;
+    checkConfig = false;
+    globalConfig.scrape_interval = "1s";
+    scrapeConfigs = [
+      {
+        job_name = "node";
+        static_configs = [ { targets = [ "127.0.0.1:9100" ]; } ];
+      }
+    ];
+    exporters.node = {
+      enable = true;
+      enabledCollectors = [ "systemd" "processes" ];
+    };
+    exporters.blackbox = {
+      enable = true;
+      enableConfigCheck = false;
+      configFile = pkgs.writeText "blackbox.yml" ''
+        modules:
+          icmp:
+            prober: icmp
+          http:
+            prober: http
+      '';
+    };
+    alertmanager = {
+      enable = true;
+      checkConfig = false;
+      configuration = {
+        route.receiver = "nobody";
+        receivers = [ { name = "nobody"; } ];
+      };
+    };
+  };
+
+  services.loki = {
+    enable = true;
+    configFile = pkgs.writeText "loki.json" (builtins.toJSON {
+      auth_enabled = false;
+      server.http_listen_port = 3100;
+      common = {
+        path_prefix = "/var/lib/loki";
+        replication_factor = 1;
+        ring = {
+          instance_addr = "127.0.0.1";
+          kvstore.store = "inmemory";
+        };
+        storage.filesystem = {
+          chunks_directory = "/var/lib/loki/chunks";
+          rules_directory = "/var/lib/loki/rules";
+        };
+      };
+      schema_config.configs = [
+        {
+          from = "2024-01-01";
+          store = "tsdb";
+          object_store = "filesystem";
+          schema = "v13";
+          index = {
+            prefix = "index_";
+            period = "24h";
+          };
+        }
+      ];
+    });
+  };
+
+  # The journal goes to Loki. Vector stops first, as it waits for whom it has
+  # something left to tell.
+  systemd.services.vector.after = [ "loki.service" ];
+  services.vector = {
+    enable = true;
+    journaldAccess = true;
+    validateConfig = false;
+    settings = {
+      sources.journal.type = "journald";
+      sinks.loki = {
+        type = "loki";
+        inputs = [ "journal" ];
+        endpoint = "http://127.0.0.1:3100";
+        encoding.codec = "json";
+        labels.source = "journal";
+      };
+    };
+  };
+
+  services.tailscale = {
+    enable = true;
+    disableUpstreamLogging = true;
+  };
+  virtualisation.podman.enable = true;
+  virtualisation.docker.enable = true;
+  # A user who runs containers has a range of ids for those inside.
+  users.users.visitor.autoSubUidGidRange = true;
+
+  # What its tests use besides.
+  environment.systemPackages = [ pkgs.jq pkgs.socat ];
+}
