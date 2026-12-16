@@ -362,6 +362,17 @@ fn unprivileged() {
 }
 
 fn fresh_namespaces() {
+    let name = text(&path("from"));
+    fs::write(path("from/marker"), "inside").unwrap();
+    let tree = |flags| call(Sys::open_tree_attr, [CWD, at(&name), flags, 0, 0]);
+    assert_eq!(tree(3), Err(EINVAL));
+    let ns = tree(2).unwrap();
+    cases::identity::isolated(|| {
+        call(Sys::setns, [ns, 0x2_0000]).unwrap();
+        assert_eq!(fs::read_to_string("/marker").unwrap(), "inside");
+    });
+    close(ns);
+    fs::remove_file(path("from/marker")).unwrap();
     cases::identity::isolated(|| {
         std::env::set_current_dir(HERE).unwrap();
         call(Sys::unshare, [0x10_0000]).unwrap();

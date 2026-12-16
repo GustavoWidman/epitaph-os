@@ -59,6 +59,16 @@ fn main() {
     assert!([user, old, new].iter().all(|id| both.contains(id)));
     assert_eq!(list(old, UTS, user, 1).unwrap(), vec![new]);
     assert_eq!(list(new, UTS, 0, 1), Err(ENOENT));
+    cases::identity::isolated(|| {
+        call(Sys::unshare, [USER | UTS]).unwrap();
+        let nested = id(&File::open("/proc/self/ns/user").unwrap());
+        let local = id(&File::open("/proc/self/ns/uts").unwrap());
+        assert_eq!(list(0, UTS, nested, 8).unwrap(), vec![local]);
+        assert_eq!(list(0, UTS, u64::MAX, 8).unwrap(), vec![local]);
+        assert!(list(0, UTS, user, 8).unwrap().is_empty());
+        assert_eq!(list(0, USER, user, 8).unwrap(), vec![nested]);
+        assert_eq!(list(local, UTS, nested, 8), Err(ENOENT));
+    });
     cases::identity::become_user(1000, 1000, &[]);
     assert_eq!(list(0, UTS, 0, 64).unwrap(), vec![new]);
     assert_eq!(list(0, UTS, user, 64).unwrap(), vec![new]);

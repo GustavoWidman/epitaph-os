@@ -4,7 +4,7 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 
 use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
-use cred::{Capability, Cred, UserNs};
+use cred::{Capability, Cred, NsCount, NsKind, UserNs};
 use overlay::options::{Asked, Value};
 use vfs::{
     Access, FileOps, FileSystem, FileType, MountFlags, MountNs, NewMount, OpenFile, Path,
@@ -332,6 +332,7 @@ pub fn pivot_root(new: u64, old: u64) -> Result {
 }
 
 const OPEN_TREE_CLONE: u32 = 1;
+const OPEN_TREE_NAMESPACE: u32 = 2;
 const CLOEXEC: u32 = OpenFlags::O_CLOEXEC.0;
 const AT_RECURSIVE: u32 = 0x8000;
 
@@ -342,48 +343,72 @@ fn install(path: Path, tree: Option<Arc<MountNs>>, cloexec: bool) -> Result {
     Ok(process::install(file, cloexec)? as u64)
 }
 
-/// `open_tree`: a descriptor of the file `path` names, or with
+/// `open_tree_attr`: a descriptor of the file `path` names, or with
 /// `OPEN_TREE_CLONE` of a copy of the mount that shows it, for `move_mount`
-/// to put somewhere.
+/// to put somewhere, or with `OPEN_TREE_NAMESPACE` of a new mount namespace
+/// that shows such a copy. It changes the mounts as `attr` says first, so
+/// that nobody sees them as they were. `open_tree` is the same without `attr`.
 pub fn open_tree_attr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) -> Result {
     if attr == 0 && size != 0 {
         return Err(Errno::EINVAL);
     }
-    Ok(
-        process::install_with(flags & CLOEXEC != 0, || -> Result<Arc<OpenFile>> {
-            let at = flags & !(OPEN_TREE_CLONE | CLOEXEC | AT_RECURSIVE);
-            let allowed =
-                AtFlags::AT_EMPTY_PATH | AtFlags::AT_NO_AUTOMOUNT | AtFlags::AT_SYMLINK_NOFOLLOW;
-            let recursive = flags & AT_RECURSIVE != 0;
-            let clone = flags & OPEN_TREE_CLONE != 0;
-            if at & !allowed.0 != 0 || recursive && !clone {
-                return Err(Errno::EINVAL);
-            }
-            let mounts = if clone { Some(may_mount()?) } else { None };
-            let found = named(dirfd, &read_path(path)?, AtFlags(at))?;
-            let change = if attr == 0 {
-                None
-            } else {
-                mount_change(attr, size, clone)?
-            };
-            let (target, tree) = match mounts {
-                Some(mounts) => {
-                    let reset = change.as_ref().is_some_and(|c| c.reset_mapping);
-                    let (copy, tree) = if reset {
-                        mounts.copy_unmapped(&found, recursive, &process::cred())?
-                    } else {
-                        mounts.copy_apart(&found, recursive)?
-                    };
-                    (copy, Some(tree))
+    let open = || open_mounts(dirfd, path, flags, attr, size);
+    Ok(process::install_with(flags & CLOEXEC != 0, open)? as u64)
+}
+
+fn open_mounts(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) -> Result<Arc<OpenFile>> {
+    let at = flags & !(OPEN_TREE_CLONE | OPEN_TREE_NAMESPACE | CLOEXEC | AT_RECURSIVE);
+    let allowed = AtFlags::AT_EMPTY_PATH | AtFlags::AT_NO_AUTOMOUNT | AtFlags::AT_SYMLINK_NOFOLLOW;
+    let has = |flag| flags & flag != 0;
+    let recursive = has(AT_RECURSIVE);
+    let (clone, namespace) = (has(OPEN_TREE_CLONE), has(OPEN_TREE_NAMESPACE));
+    if at & !allowed.0 != 0 || recursive && !(clone || namespace) || clone && namespace {
+        return Err(Errno::EINVAL);
+    }
+    let cred = process::cred();
+    if namespace {
+        cred.require_here(Capability::SysAdmin)?;
+    }
+    let mounts = if clone { Some(may_mount()?) } else { None };
+    let found = named(dirfd, &read_path(path)?, AtFlags(at))?;
+    let change = match attr {
+        0 => None,
+        _ => mount_change(attr, size, clone)?,
+    };
+    let (target, tree) = match mounts {
+        _ if namespace => {
+            let mounts = current().thread().namespaces().mounts.clone();
+            let (inode, counted) = counted_mounts(&cred)?;
+            let owner = cred.user_ns.clone();
+            let tree = mounts.copy_namespace(owner, inode, counted, &found, recursive)?;
+            (fs::nsfs::file(Namespace::Mount(tree)), None)
+        }
+        Some(mounts) => {
+            let (copy, tree) = match &change {
+                Some(change) if change.reset_mapping => {
+                    mounts.copy_unmapped(&found, recursive, &cred)?
                 }
-                None => (found, None),
+                _ => mounts.copy_apart(&found, recursive)?,
             };
-            if let Some(change) = change {
-                change.apply(&target, recursive)?;
-            }
-            Ok(OpenFile::naming(target, Arc::new(tree)))
-        })? as u64,
-    )
+            (copy, Some(tree))
+        }
+        None => (found, None),
+    };
+    if let Some(change) = change {
+        change.apply(&target, recursive)?;
+    }
+    match namespace {
+        true => OpenFile::of_kernel(target, &cred, OpenFlags::O_RDONLY),
+        false => Ok(OpenFile::naming(target, Arc::new(tree))),
+    }
+}
+
+/// The inode of a new mount namespace and its place in the count of who has
+/// `cred`.
+fn counted_mounts(cred: &Cred) -> Result<(u32, NsCount)> {
+    let counted = cred.user_ns.count(NsKind::Mount, cred.euid)?;
+    let inode = crate::namespace::next_inode();
+    Ok((inode, counted.named(inode)))
 }
 
 const MOVE_MOUNT_F_SYMLINKS: u32 = 0x01;
@@ -769,10 +794,8 @@ pub fn fsmount(fd: i32, flags: u32, attrs: u64) -> Result {
     let with = may_show(&mounts, &*made, flag, read_only, source)?;
     if namespace {
         let cred = process::cred();
-        let owner = &cred.user_ns;
-        let counted = owner.count(cred::NsKind::Mount, cred.euid)?;
-        let inode = crate::namespace::next_inode();
-        let tree = mounts.mount_namespace(owner.clone(), inode, counted.named(inode), made, with);
+        let (inode, counted) = counted_mounts(&cred)?;
+        let tree = mounts.mount_namespace(cred.user_ns.clone(), inode, counted, made, with);
         *state = SetupState::new(Phase::Change(tree.root().apart()));
         drop(state);
         let path = fs::nsfs::file(Namespace::Mount(tree));
