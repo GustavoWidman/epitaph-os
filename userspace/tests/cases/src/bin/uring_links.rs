@@ -353,6 +353,17 @@ fn multishot_timeouts() {
     };
     expect(last, -ECANCELED, "no more of them");
     while ring.peek().is_some() {}
+
+    // With another time it goes off for ever.
+    let long = Time::millis(60_000);
+    ring.start(&[timeout(1, &long, 2, MULTISHOT)]);
+    let update = remove.off(short.address()).op_flags(UPDATE);
+    ring.start(&[update]);
+    expect(order(ring, 1), vec![(2, 0)], "another time for it");
+    for _ in 0..4 {
+        let cqe = ring.wait();
+        expect((cqe.res, cqe.has_more()), (-ETIME, true), "one of many");
+    }
 }
 
 fn removed_timeouts() {
@@ -364,6 +375,20 @@ fn removed_timeouts() {
     ring.start(&[remove]);
     let want = vec![(1, -ECANCELED), (9, 0)];
     expect(ring.results(2), want, "remove a timeout");
+    ring.start(&[timeout(1, &long, 0, 0), remove, remove]);
+    let want = vec![(1, -ECANCELED), (9, -ENOENT), (9, 0)];
+    expect(ring.results(3), want, "remove it twice");
+    let cancel = Sqe::new(Op::ASYNC_CANCEL, 9).at(1, 0);
+    let one = timeout(1, &long, 0, 0);
+    ring.start(&[one, one, cancel, remove, cancel]);
+    let want = vec![
+        (1, -ECANCELED),
+        (1, -ECANCELED),
+        (9, -ENOENT),
+        (9, 0),
+        (9, 0),
+    ];
+    expect(ring.results(5), want, "remove two of one name");
     ring.start(&[timeout(1, &long, 0, 0)]);
     let update = remove.off(short.address()).op_flags(UPDATE);
     let start = Instant::now();

@@ -560,6 +560,7 @@ impl Request {
         if self.waits_for(Waits::Timer) {
             // One that has run out ends by itself.
             let body = self.seize().ok_or(Errno::EALREADY)?;
+            self.state.fetch_or(CANCELLED, Ordering::AcqRel);
             self.end_soon(body);
             return Ok(0);
         }
@@ -570,6 +571,12 @@ impl Request {
         // Linux counts these, and programs look for it.
         let is_counted = matches!(self.op, Op::FUTEX_WAIT | Op::FUTEX_WAITV | Op::WAITID);
         Ok(is_counted.into())
+    }
+
+    /// Whether it is a timeout that was cancelled, and of which only the result
+    /// is yet to come.
+    pub(super) fn is_called_off(&self) -> bool {
+        self.waits_for(Waits::Timer) && self.state.load(Ordering::Acquire) & CANCELLED != 0
     }
 
     /// Leaves it to the request's thread to say that it was cancelled.
