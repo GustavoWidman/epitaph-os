@@ -25,6 +25,7 @@ pub struct ReceiveQueue {
     /// Pieces past the next expected byte, by sequence, disjoint.
     ahead: VecDeque<(Seq, Bytes)>,
     ahead_len: usize,
+    dropped: bool,
     /// Where the latest out-of-order piece started, for the first SACK
     /// block.
     latest: Option<Seq>,
@@ -41,6 +42,11 @@ impl ReceiveQueue {
         self.ready_len + self.ahead_len
     }
 
+    /// Whether the last out-of-order insertion hit the fragment limit.
+    pub fn dropped(&self) -> bool {
+        self.dropped
+    }
+
     pub fn has_gap(&self) -> bool {
         !self.ahead.is_empty()
     }
@@ -50,6 +56,7 @@ impl ReceiveQueue {
     /// inside the window. Returns how far `next` moves.
     pub fn insert(&mut self, next: Seq, seq: Seq, payload: Payload) -> usize {
         if seq != next {
+            self.dropped = false;
             let mut at = seq;
             for piece in payload.into_pieces() {
                 let length = piece.len();
@@ -127,6 +134,7 @@ impl ReceiveQueue {
                 next => {
                     let gap_end = next.map_or(end, |&(at, _)| at.min(end));
                     if self.ahead.len() >= MAX_AHEAD {
+                        self.dropped = true;
                         return;
                     }
                     let part = piece.slice(cursor.since(start)..gap_end.since(start));

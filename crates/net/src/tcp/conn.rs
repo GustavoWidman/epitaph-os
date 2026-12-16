@@ -7,7 +7,7 @@ use super::{
     build,
     recv::ReceiveQueue,
     send::{Scoreboard, SendQueue},
-    Config, Error, Events, Info, Output, Segment, Seq, State, Timer,
+    Config, Counter, Error, Events, Info, Output, Segment, Seq, State, Timer,
 };
 use crate::{
     bytes::{Bytes, Payload},
@@ -695,6 +695,9 @@ impl Connection {
         let mut events = Events::NONE;
         if due(self.rto_at) {
             self.rto_at = None;
+            if self.snd_una != self.snd_max {
+                out.count(Counter::Timeout);
+            }
             events |= self.retransmit_timeout(now);
             if self.state == State::Closed {
                 return events;
@@ -703,6 +706,7 @@ impl Connection {
         if due(self.persist_at) {
             self.persist_at = None;
             if self.snd_wnd == 0 && self.snd_end > self.snd_nxt {
+                out.count(Counter::WindowProbe);
                 self.send_probe(out);
                 self.persist_probes += 1;
                 let wait = self
@@ -720,11 +724,13 @@ impl Connection {
                 events |= Events::ERROR;
                 return events;
             }
+            out.count(Counter::KeepAlive);
             self.send_probe(out);
             self.keepalive_probes += 1;
             self.keepalive_at = Some(now + self.config.keep_interval);
         }
         if due(self.ack_at) {
+            out.count(Counter::DelayedAck);
             self.ack_at = None;
             self.ack_now = true;
         }
@@ -1180,6 +1186,9 @@ impl Connection {
             .max(self.window_space())
             .saturating_sub(seq.since(self.rcv_nxt));
         if payload.len() > room {
+            if room == 0 {
+                out.count(Counter::ZeroWindowDrop);
+            }
             payload.truncate(room);
             fin = false;
             self.ack_now = true;
@@ -1198,6 +1207,13 @@ impl Connection {
             let in_order = seq == self.rcv_nxt;
             let had_gap = self.receive.has_gap();
             let moved = self.receive.insert(self.rcv_nxt, seq, payload);
+            if !in_order {
+                out.count(if self.receive.dropped() {
+                    Counter::OutOfOrderDrop
+                } else {
+                    Counter::OutOfOrder
+                });
+            }
             self.rcv_nxt = self.rcv_nxt + moved;
             self.stats.bytes_received += moved as u64;
             if moved > 0 {
@@ -1377,6 +1393,11 @@ impl Connection {
         }
         if seq < self.snd_max && end > seq {
             out.resent(segments);
+            if syn {
+                out.count(Counter::SynRetransmit);
+            } else if self.recovery.is_some() {
+                out.count(Counter::FastRetransmit);
+            }
         }
         if seq < self.snd_max {
             // Karn: a retransmitted segment is not timed.

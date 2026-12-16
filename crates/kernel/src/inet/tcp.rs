@@ -1621,7 +1621,11 @@ impl TcpSocket {
             };
             if listen.queue.len() > listen.backlog || listen.half_open >= MAX_HALF_OPEN {
                 let stats = &self.net.inet.stats;
-                stats.count(false, Stat::ListenOverflows);
+                if listen.half_open >= MAX_HALF_OPEN {
+                    stats.count(false, Stat::RequestQueueFull);
+                } else {
+                    stats.count(false, Stat::ListenOverflows);
+                }
                 stats.count(false, Stat::ListenDrops);
                 return;
             }

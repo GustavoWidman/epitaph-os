@@ -247,6 +247,22 @@ pub fn netstat(net: &Net) -> String {
         &[
             ("ListenOverflows", get(Stat::ListenOverflows)),
             ("ListenDrops", get(Stat::ListenDrops)),
+            ("TCPReqQFullDrop", get(Stat::RequestQueueFull)),
+            // There are no SYN cookies or TCP receive memory reservations.
+            // A full advertised window is a separate event.
+            ("SyncookiesSent", 0),
+            ("SyncookiesRecv", 0),
+            ("SyncookiesFailed", 0),
+            ("TCPRcvQDrop", 0),
+            ("TCPTimeouts", get(Stat::Timeout)),
+            ("TCPSynRetrans", get(Stat::SynRetransmit)),
+            ("TCPFastRetrans", get(Stat::FastRetransmit)),
+            ("TCPOFOQueue", get(Stat::OutOfOrder)),
+            ("TCPOFODrop", get(Stat::OutOfOrderDrop)),
+            ("TCPZeroWindowDrop", get(Stat::ZeroWindowDrop)),
+            ("TCPWinProbe", get(Stat::WindowProbe)),
+            ("TCPKeepAlive", get(Stat::KeepAlive)),
+            ("DelayedACKs", get(Stat::DelayedAck)),
         ],
     );
     table(
