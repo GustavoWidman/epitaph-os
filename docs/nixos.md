@@ -6,7 +6,7 @@ A NixOS configuration boots on Epitaph, and on Linux, under Epitaph's own servic
 
 | File | What it holds |
 | --- | --- |
-| `nixos/configuration.nix` | The machine the `nixos` boot runs: an ext4 root, OpenSSH and nginx. An ordinary module. |
+| `nixos/configuration.nix` | The machine the `nixos` boot runs: an ext4 root, OpenSSH, nginx and the firewall. An ordinary module. |
 | `nixos/epitaph.nix` | Boots a configuration under Epitaph's service manager. Add it to any module list. |
 | `nixos/without-bus.nix` | Turns off logind, oomd and lingering users, which ask the service manager for things over D-Bus. `epitaph.nix` imports it. |
 | `nixos/tests.nix` | A user to log in as, and the service that runs the tests of `userspace/tests/nixos`. |
