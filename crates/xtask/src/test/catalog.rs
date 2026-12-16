@@ -388,6 +388,7 @@ impl Image {
                     "test-run",
                     format!(
                         "{PRESSURE_TEST} /libexec/pressure {PRESSURE_FILE_MIB} {PRESSURE_FREE_MIB}\n\
+                         {LOOP_TEST} /bin/sh /tests/loop_mount.sh pressure\n\
                          {OUT_OF_MEMORY_TEST} /libexec/out_of_memory\n"
                     ),
                 ),
@@ -404,7 +405,7 @@ impl Image {
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
     fn own_tests(self) -> Vec<String> {
         match self {
-            Self::Pressure => [PRESSURE_TEST, OUT_OF_MEMORY_TEST]
+            Self::Pressure => [PRESSURE_TEST, LOOP_TEST, OUT_OF_MEMORY_TEST]
                 .iter()
                 .map(|test| format!("pressure::{test}"))
                 .collect(),
@@ -439,6 +440,7 @@ const DEVICE_TESTS: [&str; 9] = [
 const PRESSURE_MEMORY_MIB: u32 = 256;
 const PRESSURE_FILE_MIB: u32 = 48;
 const PRESSURE_FREE_MIB: u32 = 24;
+const LOOP_TEST: &str = "loop";
 const PRESSURE_TEST: &str = "write_beyond_memory";
 /// The boot's other test, which runs the machine out of memory.
 const OUT_OF_MEMORY_TEST: &str = "out_of_memory";
@@ -470,6 +472,8 @@ pub(crate) enum Workload {
     /// Files of the lower layer of overlays changed, each copied to the
     /// upper layer first.
     CopyUp,
+    /// An ext4 filesystem in a file on the root disk.
+    Loop,
 }
 
 impl Workload {
@@ -479,6 +483,7 @@ impl Workload {
             Self::Journal => "journal",
             Self::Datasync => "datasync",
             Self::CopyUp => "copy_up",
+            Self::Loop => "loop",
         }
     }
 }
@@ -486,10 +491,10 @@ impl Workload {
 /// The crash tests of each kernel pair, workload and disk, by seed: each
 /// kernel's own crashes, each replaying the other's, and Linux's own as a
 /// baseline.
-const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 12] = {
+const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 15] = {
     use DiskDevice::{Nvme, VirtioBlk, VirtioScsi};
     use Kernel::{Epitaph, Linux};
-    use Workload::{CopyUp, Datasync, Journal, Mixed};
+    use Workload::{CopyUp, Datasync, Journal, Loop, Mixed};
     [
         (Epitaph, Epitaph, Mixed, VirtioBlk, 3),
         (Epitaph, Epitaph, Mixed, VirtioScsi, 1),
@@ -503,6 +508,9 @@ const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 12] = {
         (Linux, Epitaph, Journal, VirtioBlk, 1),
         (Linux, Epitaph, CopyUp, VirtioBlk, 1),
         (Linux, Linux, Mixed, VirtioBlk, 1),
+        (Linux, Linux, Loop, VirtioBlk, 1),
+        (Epitaph, Linux, Loop, VirtioBlk, 1),
+        (Epitaph, Epitaph, Loop, VirtioBlk, 1),
     ]
 };
 

@@ -10,7 +10,6 @@ use std::os::unix::fs::FileExt;
 use cases::fail;
 use disk::written::{must, Rng};
 
-const PATH: &str = "/pressure";
 const MIB: usize = 1 << 20;
 const PAGE: usize = 4096;
 
@@ -38,6 +37,9 @@ fn arg(n: usize) -> usize {
 }
 
 fn main() {
+    let path = std::env::args()
+        .nth(3)
+        .unwrap_or_else(|| "/pressure".into());
     let (mib, leave) = (arg(1), arg(2) * MIB);
     // Memory with no file behind it stays until the process exits.
     let mut held = vec![0u8; free_memory().saturating_sub(leave)];
@@ -54,7 +56,7 @@ fn main() {
             .write(true)
             .create(true)
             .truncate(true)
-            .open(PATH),
+            .open(&path),
         "creating the file",
     );
     for index in 0..mib {
@@ -75,6 +77,6 @@ fn main() {
         }
     }
     drop(file);
-    must(fs::remove_file(PATH), "removing the file");
+    must(fs::remove_file(path), "removing the file");
     drop(held);
 }

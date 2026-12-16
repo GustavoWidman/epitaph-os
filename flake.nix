@@ -67,6 +67,8 @@
         # builds that image.
         nixPrograms = system:
           storePaths (p: [ p.bash p.coreutils p.python3 p.openssh p.curl p.cacert ]) system;
+        # Tools for mounting and checking images in the disk boot.
+        diskTools = storePaths (p: [ p.util-linux p.e2fsprogs ]);
         # What the store image's disk holds, likewise: nix, what its tests
         # build with, programs that isolate others with namespaces, and a
         # tunnel and what measures it.
@@ -150,6 +152,8 @@
           export EPITAPH_BUSYBOX_AARCH64="${busybox.aarch64}"
           export EPITAPH_NIX_X86_64="${nixPrograms "x86_64-linux"}"
           export EPITAPH_NIX_AARCH64="${nixPrograms "aarch64-linux"}"
+          export EPITAPH_DISK_X86_64="$EPITAPH_NIX_X86_64 ${diskTools "x86_64-linux"}"
+          export EPITAPH_DISK_AARCH64="$EPITAPH_NIX_AARCH64 ${diskTools "aarch64-linux"}"
           export EPITAPH_STORE_X86_64="${storePrograms "x86_64-linux"}"
           export EPITAPH_STORE_AARCH64="${storePrograms "aarch64-linux"}"
           export EPITAPH_APPS_X86_64="${appPrograms "x86_64-linux"}"
