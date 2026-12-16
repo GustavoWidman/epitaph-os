@@ -136,7 +136,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     netdev::init();
     random::start();
 
-    if let Err(err) = sched::spawn("init", finish_boot) {
+    if let Err(err) = sched::spawn_large("init", finish_boot) {
         fail(format_args!("cannot start the init thread: {err:?}"));
     }
     sched::idle()

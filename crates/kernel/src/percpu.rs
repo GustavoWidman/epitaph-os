@@ -19,7 +19,7 @@ use crate::{
     cgroup::memory,
     mm::{
         self,
-        stack::{KernelStack, INTERRUPT_STACK_PAGES},
+        stack::{KernelStack, LARGE_STACK_PAGES},
         tlb,
     },
     poll::Echoes,
@@ -150,7 +150,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         echoes: Echoes::new(),
         random: IrqSpinLock::new(Generator::new()),
         timing: random::Timing::new(),
-        interrupt_stack: KernelStack::new(INTERRUPT_STACK_PAGES)
+        interrupt_stack: KernelStack::new(LARGE_STACK_PAGES)
             .expect("no memory for an interrupt stack"),
         arch: CurrentArch::new_cpu_local(),
     }));

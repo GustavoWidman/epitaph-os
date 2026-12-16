@@ -54,7 +54,7 @@ use crate::{
     arch::{Arch, Context, Cpu, CurrentArch, Platform, User},
     mm::{
         paging::MapError,
-        stack::{KernelStack, TASK_STACK_PAGES},
+        stack::{KernelStack, LARGE_STACK_PAGES, TASK_STACK_PAGES},
         tlb,
     },
     percpu::{self, CpuSet, PerCpu, MAX_CPUS},
@@ -223,7 +223,15 @@ pub fn spawn(
     name: &'static str,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    spawn_task(name, None, CpuSet::ALL, body)
+    spawn_task(name, None, CpuSet::ALL, TASK_STACK_PAGES, body)
+}
+
+/// [`spawn`] on a stack of `LARGE_STACK_PAGES`.
+pub fn spawn_large(
+    name: &'static str,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<Arc<Task>, MapError> {
+    spawn_task(name, None, CpuSet::ALL, LARGE_STACK_PAGES, body)
 }
 
 /// Starts a kernel thread that runs only on `cpus`.
@@ -232,7 +240,7 @@ pub fn spawn_on(
     cpus: CpuSet,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    spawn_task(name, None, cpus, body)
+    spawn_task(name, None, cpus, TASK_STACK_PAGES, body)
 }
 
 /// What a task does for the rest of its life once its body has run: enter
@@ -248,20 +256,21 @@ pub fn new_user_task(
     cpus: CpuSet,
     body: impl FnOnce() -> Next + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    new_task(name, Some(thread), cpus, body)
+    new_task(name, Some(thread), cpus, TASK_STACK_PAGES, body)
 }
 
 fn spawn_task(
     name: &'static str,
     thread: Option<Thread>,
     cpus: CpuSet,
+    stack_pages: usize,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
     let body = move || {
         body();
         exit as Next
     };
-    let task = new_task(name, thread, cpus, body)?;
+    let task = new_task(name, thread, cpus, stack_pages, body)?;
     report::remember(&task);
     wake(&task);
     Ok(task)
@@ -271,9 +280,10 @@ fn new_task(
     name: &'static str,
     thread: Option<Thread>,
     cpus: CpuSet,
+    stack_pages: usize,
     body: impl FnOnce() -> Next + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    let stack = KernelStack::new(TASK_STACK_PAGES)?;
+    let stack = KernelStack::new(stack_pages)?;
     let body: Box<Box<dyn FnOnce() -> Next + Send>> = Box::new(Box::new(body));
     let task = Arc::new(Task::new(
         name,
