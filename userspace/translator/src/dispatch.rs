@@ -1,5 +1,5 @@
 use crate::memory::{Arena, CodePool, Text};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Result;
 use translate::{Exit, Link, State, Unit};
 
@@ -12,6 +12,8 @@ pub(crate) struct Cache {
     lookup: Vec<[u64; 2]>,
     index: HashMap<u64, usize>,
     text: Vec<Text>,
+    // Anonymous mappings can arrive in either order outside the pool.
+    by_address: BTreeMap<u64, usize>,
     waiting: HashMap<u64, Vec<(usize, Link)>>,
     stops: Vec<Exit>,
     pool: CodePool,
@@ -43,15 +45,17 @@ impl Cache {
         self.index.clear();
         self.waiting.clear();
         self.stops.clear();
+        self.by_address.clear();
         self.text.clear();
         self.pool.clear();
     }
 
     pub(crate) fn insert(&mut self, pc: u64, unit: Unit) -> Result<usize> {
         let index = self.text.len();
-        self.index.insert(pc, index);
-        self.stops.extend_from_slice(&unit.stops);
         let text = Text::new(unit, &mut self.pool)?;
+        self.index.insert(pc, index);
+        self.stops.extend_from_slice(&text.unit.stops);
+        self.by_address.insert(text.start(), index);
         for &edge in &text.unit.links {
             self.waiting
                 .entry(edge.target)
@@ -79,15 +83,21 @@ impl Cache {
         Ok(())
     }
 
+    /// Find the preceding mapping without allocating in the signal
+    /// handler. Text checks the upper bound to exclude padding and gaps.
+    fn preceding(&self, host: u64) -> Option<&Text> {
+        let (_, &index) = self.by_address.range(..=host).next_back()?;
+        self.text.get(index)
+    }
+
     #[cfg(target_arch = "aarch64")]
     pub(crate) fn align(&self, host: u64) -> bool {
-        self.text.iter().any(|t| t.align(host))
+        self.preceding(host).is_some_and(|t| t.align(host))
     }
 
     pub(crate) fn site(&self, host: u64) -> Option<(translate::Site, &Unit)> {
-        self.text
-            .iter()
-            .find_map(|t| t.site(host).map(|site| (site, &t.unit)))
+        let t = self.preceding(host)?;
+        Some((t.site(host)?, &t.unit))
     }
 
     pub(crate) fn enter(&self, index: usize, state: &mut State, arena: &mut Arena) -> Exit {
@@ -106,6 +116,38 @@ mod tests {
     use super::*;
     use crate::HOST;
     use translate::{unit, Arch, Features};
+
+    #[test]
+    fn indexed_faults_exclude_padding_and_expired_mappings() {
+        for mut cache in [Cache::reserved(), Cache::default()] {
+            let mut addresses = Vec::new();
+            for pc in 1..=64 {
+                let u = unit(
+                    Arch::X86,
+                    HOST,
+                    Features::default(),
+                    pc,
+                    cache.base(),
+                    |_| Some(&[0x0f, 0x05]),
+                )
+                .unwrap();
+                let i = cache.insert(pc, u).unwrap();
+                let text = &cache.text[i];
+                let at = text.start() + text.unit.text.sites[0].offset as u64;
+                let end = text.start() + text.unit.text.code.len() as u64;
+                addresses.push((pc, at, end));
+            }
+            assert!(cache.site(0).is_none());
+            assert!(cache.site(u64::MAX).is_none());
+            for &(pc, at, end) in &addresses {
+                assert_eq!(cache.site(at).unwrap().0.pc, pc);
+                assert_eq!(cache.site(end - 1).unwrap().0.pc, pc);
+                assert!(cache.site(end).is_none());
+            }
+            cache.flush();
+            assert!(addresses.iter().all(|&(_, at, _)| cache.site(at).is_none()));
+        }
+    }
 
     #[test]
     fn reuse_code_pages_after_flush() {

@@ -339,6 +339,9 @@ impl Text {
         protect(addr as u64, len as u64, READ | EXEC)?;
         Ok(text)
     }
+    pub(crate) fn start(&self) -> u64 {
+        self.addr as u64
+    }
     pub(crate) fn entry(&self) -> usize {
         self.addr as usize + self.unit.entry
     }

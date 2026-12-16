@@ -194,7 +194,9 @@ matching guest return can use the host return instruction. On a
 mismatch, or after 256 outstanding calls, generated code drops the
 predictions. The guest stack always determines control flow.
 
-A fault may belong to any published unit. At 8192 units the dispatcher
+The signal handler finds the preceding code base in an ordered address
+index and checks that the fault lies inside its text. This covers both
+pooled pages and independent mappings. At 8192 units the dispatcher
 clears all links, addresses and exit tokens together.
 
 [The supervisor boundary](../userspace/translator/src/calls.rs) reads the
