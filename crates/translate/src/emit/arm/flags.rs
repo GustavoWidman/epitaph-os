@@ -1,0 +1,278 @@
+//! Flag consumers share NZCV and the same carry convention as branches.
+use super::*;
+use crate::ir::{Carry, Selection};
+
+pub(super) fn condition(code: u8) -> u8 {
+    (match code >> 1 {
+        0 => 6,
+        1 => 3,
+        2 => 0,
+        3 => 9,
+        4 => 4,
+        6 => 11,
+        7 => 13,
+        _ => unreachable!(),
+    }) ^ (code & 1)
+}
+
+impl Arm {
+    pub(super) fn choose(&mut self, select: Selection) {
+        let reg = |r| self.reg(Place::State(r)).unwrap();
+        match select {
+            Selection::Move {
+                code,
+                dst,
+                src,
+                bits,
+            } => {
+                let (src, dst) = (reg(src), reg(dst));
+                let result = if bits == 16 { 1 } else { dst };
+                self.conditional_select(bits, result, src, dst, condition(code));
+                if bits == 16 {
+                    self.insert_bits(dst, result, 0, bits);
+                }
+            }
+            Selection::Set { code, dst, high } => {
+                let dst = reg(dst);
+                self.conditional_bit(1, condition(code).into());
+                self.insert_bits(dst, 1, u8::from(high) * 8, 8);
+            }
+        }
+    }
+
+    pub(super) fn deferred_flags(
+        &self,
+        op: crate::ir::Arithmetic,
+        rest: &[crate::ir::Instruction],
+    ) -> FlagSource {
+        use crate::ir::Value::Reg;
+        let source = match op.op {
+            Add if op.bits >= 32
+                && op.carry != Carry::Preserve
+                && op.live & (1 << crate::C) != 0 =>
+            {
+                FlagSource::Direct
+            }
+            Mul if op.bits == 32 && op.live & ((1 << crate::C) | (1 << crate::V)) != 0 => {
+                FlagSource::Product
+            }
+            _ => return FlagSource::Inverted,
+        };
+        // The next full flag writer must be reachable without observing
+        // flags, using X4 as scratch, or taking an early exit. Loads and
+        // stores are safe because their signal sites retain this recipe.
+        for i in rest {
+            if i.condition.is_some()
+                || i.steps.iter().filter(|s| s.live).any(|s| {
+                    !matches!(
+                        s.op,
+                        Op::Compute(_) | Op::Load(..) | Op::IndexedLoad(..) | Op::Store(..)
+                    ) || s.args.iter().any(|v| matches!(v, Reg(crate::C..=crate::A)))
+                })
+                || i.writes.iter().any(|(r, v)| {
+                    (crate::C..=crate::A).contains(r) || matches!(v, Reg(crate::C..=crate::A))
+                })
+            {
+                break;
+            }
+            if let Some(next) = i.arithmetic.filter(|a| a.live != 0) {
+                if next.carry == Carry::Output
+                    && !next
+                        .args
+                        .iter()
+                        .any(|v| matches!(v, Reg(crate::C..=crate::A)))
+                {
+                    return source;
+                }
+                break;
+            }
+        }
+        FlagSource::Inverted
+    }
+    pub(super) fn integer_arithmetic(
+        &mut self,
+        op: crate::ir::Arithmetic,
+        args: [Place; 2],
+        source: FlagSource,
+    ) {
+        if op.bits < 32 {
+            return self.narrow_arithmetic(op, args);
+        }
+        let [lhs, rhs] = args;
+        // Register SUB accepts XZR, whereas immediate SUB interprets
+        // register 31 as SP. NEG always has a register right operand.
+        let a = if lhs == Place::Immediate(0)
+            && matches!(rhs, Place::Register(_) | Place::State(_))
+            && op.op == Sub
+        {
+            31
+        } else {
+            self.operand(lhs, false)
+        };
+
+        let aux = op.live & (1 << crate::A) != 0;
+        let parity = op.live & (1 << crate::P) != 0;
+        let preserve = op.carry == Carry::Preserve && op.live & (1 << crate::C) != 0;
+        let flags = op.live & ((if preserve { 14 } else { 15 }) << crate::C) != 0;
+        if preserve && !flags && !aux && !parity && op.dst.is_none() {
+            return;
+        }
+        // TEST r,r has no destination. The input itself is both
+        // deferred flag operands, including for a 32-bit test.
+        if lhs == rhs && op.op == And && op.dst.is_none() {
+            if flags {
+                self.compare_zero(op.bits, a)
+            } // CMP r,#0
+            if parity {
+                self.mov(27, a)
+            }
+            if aux {
+                self.mov(28, a)
+            }
+            return;
+        }
+        if lhs == rhs && matches!(op.op, Xor | Sub) && op.carry == Carry::Output {
+            if flags {
+                self.compare_zeros()
+            } // CMP XZR,XZR
+            if let Some(r) = op.dst {
+                self.mov(self.reg(Place::State(r)).unwrap(), 31)
+            }
+            if parity {
+                self.mov(27, 31)
+            }
+            if aux {
+                self.mov(28, 31)
+            }
+            return;
+        }
+        let dst = op
+            .dst
+            .map(|r| self.reg(Place::State(r)).unwrap())
+            .unwrap_or(if parity {
+                27
+            } else if aux || !matches!(op.op, Add | Sub) {
+                3
+            } else {
+                31
+            });
+        let imm = match rhs {
+            Place::Immediate(k @ 0..=4095)
+                if matches!(op.op, Add | Sub) && op.carry != Carry::InputOutput =>
+            {
+                Some(k as u32)
+            }
+            _ => None,
+        };
+        let mask = match rhs {
+            Place::Immediate(k) if matches!(op.op, And | Or | Xor) => Self::mask_field(k, op.bits),
+            _ => None,
+        };
+        let b = if imm.is_some() || mask.is_some() {
+            0
+        } else {
+            self.operand(rhs, true)
+        };
+        // The IR defines AF as bit four of a ^ b ^ result. For logic
+        // this reduces to OR, AND or zero, computed before aliasing dst.
+        let logical_aux = matches!(op.op, And | Or | Xor);
+        if aux && logical_aux {
+            match op.op {
+                Xor => self.mov(28, 31),
+                And | Or => {
+                    let aux_op = if op.op == And { Or } else { And };
+                    if let Place::Immediate(k) = rhs {
+                        match (aux_op, k & 16) {
+                            (Or, 16) => self.constant(28, 16),
+                            (And, 0) => self.mov(28, 31),
+                            _ => self.mov(28, a),
+                        }
+                    } else {
+                        self.logical(aux_op, 64, 28, a, b);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        } else if aux {
+            if let Place::Immediate(k) = rhs {
+                // Only bit four of the deferred auxiliary carry matters.
+                if k & 16 == 0 {
+                    self.mov(28, a)
+                } else {
+                    self.alu(Xor, 28, a, Place::Immediate(16))
+                }
+            } else {
+                self.logical(Xor, 64, 28, a, b)
+            }
+        }
+        match op.op {
+            Add | Sub => {
+                if op.carry == Carry::InputOutput && op.op == Add {
+                    self.invert_carry()
+                }
+                if preserve && flags {
+                    self.read_nzcv(5)
+                }
+                self.sum(op, dst, a, b, imm, flags);
+                if preserve {
+                    if flags {
+                        self.restore_carry()
+                    }
+                } else if op.op == Add
+                    && op.live & (1 << crate::C) != 0
+                    && source != FlagSource::Direct
+                {
+                    self.invert_carry()
+                }
+            }
+            Mul => {
+                // A signed multiply overflows when the discarded half
+                // differs from the sign extension of the retained half.
+                if !flags {
+                    self.multiply(op.bits, dst, a, b);
+                    return;
+                }
+                if source == FlagSource::Product {
+                    self.signed_long_product(4, a, b); // SMULL X4,Wa,Wb
+                    if op.dst.is_some() {
+                        self.mov_word(dst, 4)
+                    }
+                    return;
+                }
+                self.read_nzcv(5); // MRS X5,NZCV
+                if op.bits == 32 {
+                    self.signed_long_product(3, a, b); // SMULL X3,Wa,Wb
+                    self.compare_sign_extended_word(3, 3); // CMP X3,W3,SXTW
+                    self.mov_word(dst, 3);
+                } else {
+                    self.signed_high_product(4, a, b); // SMULH X4,Xa,Xb
+                    self.multiply(64, 3, a, b);
+                    self.compare_sign(4, 3); // CMP X4,X3,ASR #63
+                    self.mov(dst, 3)
+                }
+                // C:V is 10 when the product fits and 01 otherwise.
+                self.conditional_bit(4, 0); // CSET W4,EQ
+                self.add_immediate(4, 4, 1); // ADD W4,W4,#1
+                self.insert_bits(5, 4, 28, 2); // BFI X5,X4,#28,#2
+                self.write_nzcv(5);
+            }
+            And | Or | Xor => {
+                if let Some(field) = mask {
+                    self.logical_mask(op.op, op.bits, dst, a, field);
+                } else {
+                    self.logical(op.op, op.bits, dst, a, b);
+                }
+                if flags {
+                    self.compare_zero(op.bits, dst)
+                } // CMP result,#0
+            }
+            _ => unreachable!(),
+        }
+        if parity {
+            self.mov(27, dst)
+        }
+        if aux && !logical_aux {
+            self.logical(Xor, 64, 28, 28, dst)
+        }
+    }
+}

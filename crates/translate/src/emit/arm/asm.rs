@@ -1,8 +1,10 @@
 //! A64 instruction constructors. Register 31 denotes SP for the
 //! addressing forms and the zero register for logical operations.
 
+mod integer;
 mod memory;
 use super::*;
+use crate::ir::Carry;
 use crate::ir::ShiftKind::{self, *};
 
 const DMB_ISH: u32 = 0xd5033bbf;
@@ -103,104 +105,6 @@ impl Arm {
             _ => unreachable!(),
         };
         self.word(0xf9000000 | (u32::from(load) << 22) | (index << 10) | (base << 5) | r)
-    }
-    pub(super) fn alu(&mut self, alu: crate::ir::Alu, d: u32, a: u32, rhs: Place) {
-        if let Place::Immediate(k) = rhs {
-            let shift = k as u32 & 63;
-            let immediate = match alu {
-                Add | Sub if k == 0 => {
-                    self.mov(d, a);
-                    return;
-                }
-                Add | Sub if k < 4096 || k.wrapping_neg() < 4096 => {
-                    let neg = k >= 4096;
-                    let sub = (alu == Sub) ^ neg;
-                    let imm = if neg { k.wrapping_neg() } else { k };
-                    Some(0x91000000 | (u32::from(sub) << 30) | (imm as u32) << 10)
-                }
-                And if k == u32::MAX as u64 => {
-                    self.word(0x2a0003e0 | a << 16 | d); // MOV Wd,Wa
-                    return;
-                }
-                And if k != 0 && k.wrapping_add(1).is_power_of_two() => {
-                    Some(0xd3400000 | ((k.trailing_ones() - 1) << 10))
-                }
-                Xor if k == u64::MAX => {
-                    self.word(0xaa2003e0 | a << 16 | d); // MVN
-                    return;
-                }
-                And | Xor | Or => {
-                    if let Some(field) = bitmask(k, 64) {
-                        self.logical_mask(alu, 64, d, a, field);
-                        return;
-                    }
-                    None
-                }
-                Shl => Some(0xd3400000 | ((64 - shift) & 63) << 16 | (63 - shift) << 10),
-                Shr => Some(0xd340fc00 | shift << 16),
-                Sar => Some(0x9340fc00 | shift << 16),
-                _ => None,
-            };
-            if let Some(base) = immediate {
-                self.word(base | a << 5 | d);
-                return;
-            }
-        }
-        let base = match alu {
-            Insert { at, bits } => {
-                let b = self.operand(rhs, true);
-                // A dying right input can share the result register.
-                let target = if d == b && d != a { 3 } else { d };
-                self.mov(target, a);
-                self.insert_bits(target, b, at, bits);
-                self.mov(d, target);
-                return;
-            }
-            Ctz => {
-                self.word(0xdac00000 | a << 5 | d); // RBIT
-                self.word(0xdac01000 | d << 5 | d); // CLZ
-                return;
-            }
-            Clz => 0xdac01000,
-            ReverseBytes => 0xdac00c00,
-            Eq | Less => {
-                if self.native_flags {
-                    self.word(0xd53b4205)
-                }
-                if let Place::Immediate(k @ 0..=4095) = rhs {
-                    self.word(0xf100001f | ((k as u32) << 10) | a << 5)
-                } else {
-                    let b = self.operand(rhs, true);
-                    self.word(0xeb00001f | b << 16 | a << 5)
-                }
-                self.word((if alu == Eq { 0x9a9f17e0 } else { 0x9a9f27e0 }) | d);
-                if self.native_flags {
-                    self.word(0xd51b4205)
-                }
-                return;
-            }
-            _ => {
-                let b = self.operand(rhs, true);
-                let op = match alu {
-                    AddShift(shift) => 0x8b000000 | u32::from(shift) << 10,
-                    Add => 0x8b000000,
-                    Sub => 0xcb000000,
-                    And => 0x8a000000,
-                    Or => 0xaa000000,
-                    Xor => 0xca000000,
-                    Mul => 0x9b007c00,
-                    High => 0x9bc07c00,
-                    SignedHigh => 0x9b407c00,
-                    Div => 0x9ac00800,
-                    Shl => 0x9ac02000,
-                    Shr => 0x9ac02400,
-                    Sar => 0x9ac02800,
-                    _ => unreachable!(),
-                };
-                op | b << 16
-            }
-        };
-        self.word(base | a << 5 | d);
     }
     pub(super) fn assemble_patch(&mut self, at: usize, to: usize) {
         let offset = (to as i64 - at as i64) / 4;
@@ -634,72 +538,7 @@ impl Arm {
 #[cfg(feature = "profile")]
 pub(crate) use probes::{defer_exclusive_probes, flow, probe, relocate};
 #[cfg(feature = "profile")]
-mod probes {
-    //! Relocation and counter instructions for instrumented A64 text.
-
-    use super::{Arm, Machine, Place};
-    use alloc::{collections::BTreeSet, vec::Vec};
-
-    fn field(word: u32) -> Option<(u32, u32)> {
-        match word >> 24 {
-            0x14..=0x17 | 0x94..=0x97 => Some((0, 26)), // B, BL
-            0x54 | 0x34 | 0x35 | 0xb4 | 0xb5 => Some((5, 19)), // B.cond, CBZ, CBNZ
-            0x36 | 0x37 | 0xb6 | 0xb7 => Some((5, 14)), // TBZ, TBNZ
-            _ => None,
-        }
-    }
-
-    fn word(bytes: &[u8]) -> u32 {
-        u32::from_le_bytes(bytes[..4].try_into().unwrap())
-    }
-
-    /// None for straight-line code, Some(None) for a register branch.
-    pub(crate) fn flow(bytes: &[u8]) -> Option<Option<isize>> {
-        let op = word(bytes);
-        if op >> 24 == 0xd6 {
-            return Some(None);
-        }
-        let (shift, width) = field(op)?;
-        let signed = ((op << (32 - width - shift)) as i32) >> (32 - width);
-        Some(Some(signed as isize * 4))
-    }
-
-    pub(crate) fn relocate(code: &mut [u8], at: usize, target: usize) {
-        let op = word(&code[at..]);
-        let (shift, width) = field(op).unwrap();
-        let delta = (target as i64 - at as i64) / 4;
-        let limit = 1 << (width - 1);
-        assert!((-limit..limit).contains(&delta));
-        let mask = ((1 << width) - 1) << shift;
-        let updated = (op & !mask) | (((delta as u32) << shift) & mask);
-        code[at..at + 4].copy_from_slice(&updated.to_le_bytes());
-    }
-
-    /// Move the probes on conditional paths to just after STLXR or STLXP.
-    /// A store there always executes before the retry test.
-    pub(crate) fn defer_exclusive_probes(code: &[u8], cuts: &mut BTreeSet<usize>) -> Vec<usize> {
-        let mut deferred = Vec::new();
-        for at in (0..code.len()).step_by(4) {
-            if matches!(word(&code[at..]) & 0x3fe08000, 0x08008000 | 0x08208000) && cuts.remove(&at)
-            {
-                cuts.insert(at + 4);
-                deferred.push(at);
-            }
-        }
-        deferred
-    }
-
-    pub(crate) fn probe(code: &mut Vec<u8>, address: usize) {
-        let mut a = Arm::default();
-        a.push_pair(1, 2);
-        a.read(false, Place::Immediate(address as u64));
-        a.load_double(2, 1); // LDR X2,[X1]
-        a.add_immediate(2, 2, 1); // ADD X2,X2,#1
-        a.store_double(2, 1); // STR X2,[X1]
-        a.pop_pair(1, 2);
-        code.extend(a.code);
-    }
-}
+mod probes;
 
 #[cfg(test)]
 mod tests {

@@ -10,6 +10,7 @@ pub(super) fn check() {
     let mut rng = Random(SEED ^ 0x1743);
     operands::indexed(&mut rng);
     conditions(&mut rng);
+    unary(&mut Random(SEED ^ 0x9e6));
     operands::strings(&mut rng);
     operands::memory_flags(&mut rng);
     operands::register_shifts(&mut rng);
@@ -64,6 +65,9 @@ fn conditions(rng: &mut Random) {
             let d = (rng.next() & 3) as u8;
             let n = (rng.next() & 3) as u8;
             x.bytes = vec![0x0f, 0x90 | cc, 0xc0 | n];
+            compare(&x);
+            // High byte destinations share the register with a low byte.
+            x.bytes[2] |= 4;
             compare(&x);
             x.bytes = vec![0x0f, 0x40 | cc, 0xc0 | (d << 3) | n];
             match i % 3 {
@@ -406,6 +410,33 @@ fn arm_memory(rng: &mut Random) {
                     | 2;
                 c.bytes = word.to_le_bytes().to_vec();
                 compare(&c)
+            }
+        }
+    }
+}
+
+fn unary(rng: &mut Random) {
+    for value in [0, 1, 128, 1 << 15, 1 << 31, 1 << 63, u64::MAX, rng.next()] {
+        for r in 0..3 {
+            let mut case = sample(Arch::X86, rng);
+            case.before.r[r] = value;
+            for (prefix, opcode) in [
+                (&[][..], 0xf6),
+                (&[0x66], 0xf7),
+                (&[], 0xf7),
+                (&[0x48], 0xf7),
+            ] {
+                case.bytes = prefix.to_vec();
+                case.bytes.extend([opcode, 0xd8 | r as u8]);
+                compare(&case);
+                if opcode == 0xf6 {
+                    case.bytes[1] |= 4;
+                    compare(&case);
+                }
+            }
+            for dst in 0..3 {
+                case.bytes = vec![0x48, 0x63, 0xc0 | dst << 3 | r as u8];
+                compare(&case);
             }
         }
     }

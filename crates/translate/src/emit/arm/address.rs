@@ -1,4 +1,4 @@
-use super::{Add, AddShift, Op, Shl};
+use super::{Add, AddShift, And, Op, Sar, Shl, SignExtend};
 
 /// Fold displacements only after liveness has fixed the fault boundaries.
 /// The incoming base remains live until the transfer itself.
@@ -12,6 +12,27 @@ pub(crate) fn addresses(i: &mut crate::ir::Instruction, features: crate::Feature
             continue;
         }
         match (s.op, s.args) {
+            // Sign extension discards every bit above the source.
+            // A preceding width mask on those bits is redundant.
+            (Op::Compute(Sar), [Temp(t), Imm(shift @ 1..=63)]) => {
+                let (Op::Compute(Shl), [mut src, amount]) = (before[t].op, before[t].args) else {
+                    continue;
+                };
+                if amount != Imm(shift) {
+                    continue;
+                }
+                let bits = (64 - shift) as u8;
+                if let Temp(n) = src {
+                    if matches!(before[n].op, Op::Compute(And))
+                        && before[n].args[1] == Imm(ir::mask(bits))
+                    {
+                        src = before[n].args[0];
+                    }
+                }
+                s.op = Op::Compute(SignExtend(bits));
+                s.args = [src, Imm(0)];
+                changed = true;
+            }
             (Op::Compute(Add), [_, Temp(t)]) => {
                 if let (Op::Compute(Shl), [r, Imm(shift @ 1..=63)]) = (before[t].op, before[t].args)
                 {

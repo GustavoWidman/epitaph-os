@@ -367,7 +367,7 @@ impl X86 {
     }
     pub(super) fn accumulator_alu(&mut self, alu: Alu) {
         self.bytes(match alu {
-            AddShift(_) => unreachable!(),
+            AddShift(_) | SignExtend(_) => unreachable!(),
             Insert { at: 0, bits: 8 } => &[0x88, 0xc8], // MOV AL,CL
             Insert { at: 8, bits: 8 } => &[0x88, 0xcc], // MOV AH,CL
             Insert { at: 0, bits: 16 } => &[0x66, 0x89, 0xc8], // MOV AX,CX
