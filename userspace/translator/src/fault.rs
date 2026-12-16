@@ -158,3 +158,64 @@ fn vectors(mut records: &[u8]) -> Option<&[u8]> {
     }
     None
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn interrupted_product_restores_pinned_registers_and_flags() {
+    use abi::{
+        aarch64::{FpsimdContext, FPSIMD_MAGIC},
+        Pod,
+    };
+    use translate::{Arch, Features, State};
+    // IMUL EAX,ECX; MOV EBX,[RSI-1]; ADD EAX,EDX.
+    let bytes = [0x0f, 0xaf, 0xc1, 0x8b, 0x5e, 0xff, 0x01, 0xd0];
+    let u = translate::unit(
+        Arch::X86,
+        Arch::Arm,
+        Features {
+            rcpc: true,
+            rcpc2: true,
+            ..Features::default()
+        },
+        0,
+        0,
+        |pc| bytes.get(pc as usize..),
+    )
+    .unwrap();
+    let mut context = Ucontext::zeroed();
+    let host = &mut context.uc_mcontext;
+    for &(guest, r) in translate::registers(Arch::Arm) {
+        host.regs[r as usize] = 0x100 + u64::from(guest);
+    }
+    host.regs[4] = 1 << 34;
+    host.regs[27] = 3;
+    host.regs[28] = 16;
+    host.pstate = 1 << 31;
+    let mut fp = FpsimdContext::zeroed();
+    fp.head.magic = FPSIMD_MAGIC;
+    fp.head.size = std::mem::size_of_val(&fp) as u32;
+    for (i, v) in fp.vregs.iter_mut().enumerate() {
+        *v = (i as u128) << 64 | (i as u128 + 50)
+    }
+    let bytes = &mut host.__reserved.bytes;
+    // A preceding record tests the size walk in the signal context.
+    bytes[..4].copy_from_slice(&abi::aarch64::ESR_MAGIC.to_le_bytes());
+    bytes[4..8].copy_from_slice(&16u32.to_le_bytes());
+    bytes[16..16 + fp.as_bytes().len()].copy_from_slice(fp.as_bytes());
+    let mut count = 0;
+    for site in u.text.sites.iter().filter(|s| s.pc == 3) {
+        let mut state = State::default();
+        context.uc_mcontext.regs[0] = std::ptr::from_mut(&mut state) as u64;
+        // SAFETY: The synthetic frame points at the live, exclusively
+        // borrowed state above, in the documented unit entry register.
+        unsafe { restore(*site, &u, &context) }
+        assert_eq!(state.pc, 3);
+        assert_eq!(state.flags[..6], [1, 0, 1, 1, 1, 1]);
+        for i in 0..16 {
+            assert_eq!(state.r[i], 0x100 + i as u64);
+            assert_eq!(state.v[i], [66 + i as u64, 16 + i as u64]);
+        }
+        count += 1;
+    }
+    assert_eq!(count, 2);
+}

@@ -21,7 +21,6 @@ struct Ordered {
     load: bool,
 }
 
-const RET: u32 = 0xd65f03c0;
 const DMB_ISH: u32 = 0xd5033bbf;
 
 impl Arm {
@@ -302,6 +301,31 @@ impl Arm {
             self.word(DMB_ISH)
         }
     }
+    fn push_pair(&mut self, a: u32, b: u32) {
+        self.word(0xa9bf03e0 | b << 10 | a)
+    }
+    fn pop_pair(&mut self, a: u32, b: u32) {
+        self.word(0xa8c103e0 | b << 10 | a)
+    }
+    fn mov_sp(&mut self, dst: u32, src: u32) {
+        self.word(0x91000000 | src << 5 | dst)
+    }
+    fn branch_zero(&mut self, r: u32, zero: bool) -> usize {
+        let at = self.code.len();
+        self.word((if zero { 0xb4000000 } else { 0xb5000000 }) | r);
+        at
+    }
+    fn bind(&mut self, at: usize) {
+        self.patch(at, self.code.len())
+    }
+    fn ret(&mut self, r: u32) {
+        self.word(0xd65f0000 | r << 5)
+    }
+    fn branch_link(&mut self) -> usize {
+        let at = self.code.len();
+        self.word(0x94000000);
+        at
+    }
     fn mov(&mut self, dst: u32, src: u32) {
         if dst != src {
             self.word(0xaa0003e0 | (src << 16) | dst)
@@ -351,23 +375,23 @@ impl Machine for Arm {
     }
     fn enter(&mut self) {
         for r in (19..=29).step_by(2) {
-            self.word(0xa9bf03e0 | (r + 1) << 10 | r); // STP pre-index
+            self.push_pair(r, r + 1);
         }
         self.mov(29, 1);
-        self.word(0x910003fa); // MOV X26,SP
+        self.mov_sp(26, 31);
         self.mov(30, 31);
         self.homes(true);
         self.transfer_flags(true);
         let start = self.jump(false);
         self.epilogue = Some(self.code.len());
-        self.word(0x9100035f); // MOV SP,X26
+        self.mov_sp(31, 26);
         self.transfer_flags(false);
         self.homes(false);
         for r in (19u32..=29).rev().step_by(2) {
-            self.word(0xa8c103e0 | (r + 1) << 10 | r); // LDP post-index
+            self.pop_pair(r, r + 1);
         }
         self.mov(0, 1);
-        self.word(RET);
+        self.ret(30);
         self.patch(start, self.code.len());
     }
     fn fallbacks(&mut self, sites: &mut Vec<crate::Site>) -> Vec<(usize, [u8; 4])> {
@@ -403,28 +427,28 @@ impl Machine for Arm {
     fn call(&mut self, next: u64) -> usize {
         // At 256 outstanding calls forget predictions. The architectural
         // return addresses are independent of these host records.
-        self.word(0x910003e3); // MOV X3,SP
+        self.mov_sp(3, 31);
         self.word(0xcb030343); // SUB X3,X26,X3
         self.word(0x36600063); // TBZ X3,#12,room
-        self.word(0x9100035f);
+        self.mov_sp(31, 26);
         self.mov(30, 31);
         self.read(true, Place::Immediate(next));
-        self.word(0xa9bf7be2); // STP X2,X30,[SP,#-16]!
-        let at = self.code.len();
-        self.word(0x94000000); // BL
-        at
+        self.push_pair(2, 30);
+        self.branch_link()
     }
     fn matched_return(&mut self) {
-        self.word(0xb400015e); // CBZ X30,lookup
+        let empty = self.branch_zero(30, true);
         self.memory(true, 1, Place::State(crate::PC));
         self.word(0xf94003e2); // LDR X2,[SP]
         self.word(0xca020023); // EOR X3,X1,X2
-        self.word(0xb5000083); // CBNZ X3,miss
+        let miss = self.branch_zero(3, false);
         self.mov(3, 30);
-        self.word(0xa8c17be2); // LDP X2,X30,[SP],#16
-        self.word(0xd65f0060); // RET X3
-        self.word(0x9100035f); // MOV SP,X26
+        self.pop_pair(2, 30);
+        self.ret(3);
+        self.bind(miss);
+        self.mov_sp(31, 26);
         self.mov(30, 31);
+        self.bind(empty);
     }
     fn indirect(&mut self) {
         self.memory(true, 1, Place::State(crate::PC));
@@ -432,9 +456,11 @@ impl Machine for Arm {
         self.word(0x8b0213a2); // ADD X2,X29,X2,LSL #4
         self.word(0xa9401043); // LDP X3,X4,[X2]
         self.word(0xca030023); // EOR X3,X1,X3
-        self.word(0xb5000063); // CBNZ X3,miss
-        self.word(0xb4000044); // CBZ X4,miss
+        let miss = self.branch_zero(3, false);
+        let empty = self.branch_zero(4, true);
         self.word(0xd61f0080); // BR X4
+        self.bind(empty);
+        self.bind(miss);
     }
     fn leave(&mut self, token: usize) {
         if let Some(epilogue) = self.epilogue {
@@ -442,7 +468,7 @@ impl Machine for Arm {
             let at = self.jump(false);
             self.patch(at, epilogue);
         } else {
-            self.word(RET)
+            self.ret(30)
         }
     }
     fn fault_flags(
@@ -633,7 +659,7 @@ impl Machine for Arm {
     }
     fn patch(&mut self, at: usize, to: usize) {
         let offset = (to as i64 - at as i64) / 4;
-        let insn = if matches!(self.code[at + 3], 0xb5 | 0x54) {
+        let insn = if matches!(self.code[at + 3], 0xb4 | 0xb5 | 0x54) {
             assert!((-262144..262144).contains(&offset));
             (u32::from(self.code[at + 3]) << 24)
                 | u32::from(self.code[at] & 31)
@@ -754,8 +780,7 @@ impl Arm {
         self.word(word | 0x4a060024); // EOR R4,R1,R6
         self.word(word | 0x4a080045); // EOR R5,R2,R8
         self.word(0xaa050084); // ORR X4,X4,X5
-        let mismatch = self.code.len();
-        self.word(0);
+        let mismatch = self.branch_zero(4, false);
         self.word(pair | 0x88249c69); // STLXP W4,R9,R7,[X3]
         self.retry_pair(retry);
         if bits == 32 {
@@ -766,9 +791,7 @@ impl Arm {
         }
         self.word(0xd2800025); // MOV X5,#1
         self.word(0x14000004);
-        let skip = ((self.code.len() - mismatch) / 4) as u32;
-        self.code[mismatch..mismatch + 4]
-            .copy_from_slice(&(0xb5000004u32 | skip << 5).to_le_bytes());
+        self.bind(mismatch);
         // A failed comparison still has a write cycle. A successful
         // store-exclusive also validates the pair read on Armv8.0.
         self.word(pair | 0x88248861); // STLXP W4,R1,R2,[X3]

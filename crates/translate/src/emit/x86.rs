@@ -233,6 +233,41 @@ impl X86 {
         }
         true
     }
+    fn push(&mut self, r: u8) {
+        if r >= 8 {
+            self.0.push(0x41)
+        }
+        self.0.push(0x50 | (r & 7))
+    }
+    fn pop(&mut self, r: u8) {
+        if r >= 8 {
+            self.0.push(0x41)
+        }
+        self.0.push(0x58 | (r & 7))
+    }
+    fn jump_equal(&mut self, equal: bool) -> usize {
+        self.0.push(if equal { 0x74 } else { 0x75 });
+        let field = self.0.len();
+        self.0.push(0);
+        field
+    }
+    fn bind_short(&mut self, field: usize) {
+        let displacement = i8::try_from(self.0.len() - field - 1).unwrap();
+        self.0[field] = displacement as u8;
+    }
+    fn return_pop(&mut self, n: u16) {
+        if n == 0 {
+            self.0.push(0xc3)
+        } else {
+            self.0.push(0xc2);
+            self.bytes(&n.to_le_bytes());
+        }
+    }
+    fn call_relative(&mut self) -> usize {
+        let at = self.0.len();
+        self.bytes(&[0xe8, 0, 0, 0, 0]);
+        at
+    }
     fn binary(&mut self, opcode: u8, dst: u8, src: u8) {
         self.bytes(&[
             0x48 | dst >> 3 | (src >> 3) << 2,
@@ -327,47 +362,63 @@ impl Machine for X86 {
         }
     }
     fn enter(&mut self) {
-        self.bytes(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
-        self.bytes(&[0x56, 0x49, 0x89, 0xe7]); // PUSH RSI; MOV R15,RSP
+        const SAVED: [u8; 6] = [3, 5, 12, 13, 14, 15];
+        for r in SAVED {
+            self.push(r)
+        }
+        self.push(6);
+        self.mov(15, 4);
         for &(slot, r) in registers(Arch::X86) {
             self.raw_memory(0x8b, r, Place::State(slot))
         }
         let start = self.jump(false);
         self.1 = Some(self.0.len());
-        self.bytes(&[0x4c, 0x89, 0xfc, 0x5e]); // MOV RSP,R15; POP RSI
+        self.mov(4, 15);
+        self.pop(6);
         for &(slot, r) in registers(Arch::X86) {
             self.raw_memory(0x89, r, Place::State(slot))
         }
-        self.bytes(&[
-            0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3,
-        ]);
+        for r in SAVED.into_iter().rev() {
+            self.pop(r)
+        }
+        self.return_pop(0);
         self.patch(start, self.0.len());
     }
     fn call(&mut self, next: u64) -> usize {
-        self.bytes(&[0x4c, 0x89, 0xf8, 0x48, 0x29, 0xe0]); // RAX = R15 - RSP
-        self.bytes(&[0xa9, 0, 0x10, 0, 0, 0x74, 3]); // TEST EAX,4096; JZ room
-        self.bytes(&[0x4c, 0x89, 0xfc]); // Discard a full prediction stack.
+        self.mov(0, 15);
+        self.binary(0x29, 0, 4); // SUB RAX,RSP
+        self.bytes(&[0xa9, 0, 0x10, 0, 0]); // TEST EAX,4096
+        let room = self.jump_equal(true);
+        self.mov(4, 15);
+        self.bind_short(room);
         self.materialize(0, Place::Immediate(next));
-        self.0.push(0x50); // PUSH RAX
-        let at = self.0.len();
-        self.bytes(&[0xe8, 0, 0, 0, 0]);
-        at
+        self.push(0);
+        self.call_relative()
     }
     fn matched_return(&mut self) {
         self.memory(0x8b, 0, Place::State(crate::PC));
-        self.bytes(&[0x4c, 0x39, 0xfc, 0x74, 13]); // CMP RSP,R15; JE lookup
-        self.bytes(&[0x48, 0x39, 0x44, 0x24, 8, 0x75, 3]); // CMP [RSP+8],RAX; JNE miss
-        self.bytes(&[0xc2, 8, 0]); // RET 8
-        self.bytes(&[0x4c, 0x89, 0xfc]); // MOV RSP,R15
+        self.binary(0x39, 4, 15); // CMP RSP,R15
+        let empty = self.jump_equal(true);
+        self.bytes(&[0x48, 0x39, 0x44, 0x24, 8]); // CMP [RSP+8],RAX
+        let miss = self.jump_equal(false);
+        self.return_pop(8);
+        self.bind_short(miss);
+        self.mov(4, 15);
+        self.bind_short(empty);
     }
     fn indirect(&mut self) {
         self.memory(0x8b, 0, Place::State(crate::PC));
-        self.bytes(&[0x48, 0x89, 0xc1, 0x48, 0xc1, 0xe1, 2]); // RCX = PC << 2
-        self.bytes(&[0x81, 0xe1, 0xf0, 0xff, 0, 0]); // 16-byte entries
+        self.mov(1, 0);
+        self.bytes(&[0x48, 0xc1, 0xe1, 2]); // SHL RCX,2
+        self.bytes(&[0x81, 0xe1, 0xf0, 0xff, 0, 0]); // AND ECX,0xfff0
         self.bytes(&[0x49, 0x8b, 0x17]); // MOV RDX,[R15]
-        self.bytes(&[0x48, 0x39, 0x04, 0x0a, 0x75, 12]); // CMP [RDX+RCX],RAX; JNE miss
-        self.bytes(&[0x48, 0x83, 0x7c, 0x0a, 8, 0, 0x74, 4]); // empty slot
+        self.bytes(&[0x48, 0x39, 0x04, 0x0a]); // CMP [RDX+RCX],RAX
+        let miss = self.jump_equal(false);
+        self.bytes(&[0x48, 0x83, 0x7c, 0x0a, 8, 0]); // CMP [RDX+RCX+8],0
+        let empty = self.jump_equal(true);
         self.bytes(&[0xff, 0x64, 0x0a, 8]); // JMP [RDX+RCX+8]
+        self.bind_short(empty);
+        self.bind_short(miss)
     }
     fn leave(&mut self, token: usize) {
         if let Some(epilogue) = self.1 {
@@ -375,7 +426,7 @@ impl Machine for X86 {
             let at = self.jump(false);
             self.patch(at, epilogue);
         } else {
-            self.0.push(0xc3)
+            self.return_pop(0)
         }
     }
     fn arithmetic(&mut self, op: Arithmetic, [a, b]: [Place; 2], _: crate::FlagSource) {
@@ -669,7 +720,7 @@ impl X86 {
     }
     fn compare_pair(&mut self, bits: u8) {
         self.mov(6, 0); // Keep the effective address in RSI.
-        self.0.push(0x53);
+        self.push(3);
         for r in [0, 1, 2, 3] {
             self.materialize(r, Place::State(r));
         }
@@ -678,7 +729,7 @@ impl X86 {
             self.0.push(0x48)
         }
         self.bytes(&[0x0f, 0xc7, 0x0e]);
-        self.0.push(0x5b);
+        self.pop(3);
         self.memory(0x89, 0, Place::State(0));
         self.memory(0x89, 2, Place::State(2));
         self.bytes(&[0x0f, 0x94, 0x87]);
