@@ -8,9 +8,9 @@
 //! Each CPU has its own run queue under its own lock, and pops only its
 //! own. A woken task goes back to the CPU it ran on last unless that CPU is
 //! busy and another is idle. An idle CPU steals a runnable task from the
-//! back of another CPU's queue before it halts, and a CPU that queues work
-//! for another sends it a reschedule IPI when that queue was empty, which
-//! wakes it from its halt or starts the time slice of the task it runs.
+//! back of another CPU's queue before it waits for one. A CPU that queues
+//! work for another sends it a reschedule IPI if that one halted, or is to
+//! switch sooner than its timer comes.
 //!
 //! A task's stack is in use from the switch to it until the switch away
 //! has finished, which `on_cpu` marks; a CPU about to run a task another
