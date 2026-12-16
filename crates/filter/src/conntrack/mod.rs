@@ -455,11 +455,12 @@ impl Space {
     fn make_room(&self, tuple: &Tuple, host: &dyn Host, now: Instant) -> bool {
         const TRIED: usize = 8;
         let max = self.settings.get(Setting::Max) as usize;
-        if max == 0 || self.count() < max {
+        if self.count() < max {
             return true;
         }
-        let start = self.hash(tuple) as usize;
-        for index in 0..TRIED {
+        let start = self.hash(tuple) as usize % PARTS;
+        let tries = if max == 0 { 0 } else { TRIED };
+        for index in 0..tries {
             let loose = self
                 .of_part((start + index) % PARTS)
                 .into_iter()
