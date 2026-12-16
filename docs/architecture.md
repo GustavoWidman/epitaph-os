@@ -387,7 +387,7 @@ Advisory locks live in `locks.rs`, in a table by inode that has an entry only wh
 
 A file without a path, such as a pipe end, still has an inode for `fstat` and `statx` on its descriptor: a pipe is a FIFO with mode 0600 and the inode number its `/proc` link shows. glibc programs stat their standard streams before they use them. Pipes and sockets belong to who made them, and `fchown` and `fchmod` change that; the file that `bind` makes for a Unix socket has the mode of the socket. Other files without a path are nobody's, and refuse with `EOPNOTSUPP`.
 
-sysfs is a small read-only tree: the CPU ranges `online`, `possible` and `present` in `devices/system/cpu`, which libc counts CPUs by, and the empty directories programs mount other filesystems on.
+sysfs is a small tree: the CPU ranges `online`, `possible` and `present` in `devices/system/cpu`, which libc counts CPUs by, the network interfaces in `class/net`, and the empty directories programs mount other filesystems on. It calls itself read-only, so that systemd leaves udev, which lives off device events the kernel does not send, alone. The files in it that are settings, such as a bridge's, are written unless the mount is read-only.
 
 ## Overlayfs
 

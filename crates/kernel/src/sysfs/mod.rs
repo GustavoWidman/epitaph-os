@@ -73,6 +73,13 @@ impl FileSystem for SysFs {
     fn name(&self) -> &'static str {
         "sysfs"
     }
+
+    /// Device managers such as udev run where `/sys` takes changes, and wait
+    /// for events about devices, of which the kernel sends none. The settings
+    /// among the files are written all the same.
+    fn read_only(&self) -> bool {
+        true
+    }
 }
 
 /// The processors that run, as ranges: `0-3`.
@@ -198,6 +205,10 @@ impl Inode for Node {
             mtime: start,
             ctime: start,
         }
+    }
+
+    fn is_setting(&self) -> bool {
+        self.file_type() == FileType::Regular
     }
 
     /// The bits hold for root.
