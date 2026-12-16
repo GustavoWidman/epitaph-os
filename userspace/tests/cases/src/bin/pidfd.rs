@@ -4,13 +4,14 @@
 //! on what it is.
 
 use std::fs;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use cases::ev;
+use cases::handles::Handle;
 use cases::identity::{become_user, expect, isolated, must};
 use cases::raw::*;
 use cases::supervise::*;
@@ -132,6 +133,7 @@ fn main() {
     signals();
     busy();
     descriptors();
+    handles();
     cloning();
     peers();
 }
@@ -381,6 +383,71 @@ fn waiting() {
     for fd in [nonblocking, pidfd, own] {
         close(fd);
     }
+}
+
+/// A handle is the number that tells a process or a thread from all others, and
+/// opens another pidfd of it for as long as it can be seen.
+fn handles() {
+    const EMPTY_PATH: u64 = 0x1000;
+    const ONLY_TELLS: u64 = 0x200;
+    const PIDFS_ROOT: u64 = -10002i64 as u64;
+    const NUMBER: i32 = 0xfe;
+    const O_TRUNC: u64 = 0x200;
+    const O_APPEND: u64 = 0x400;
+    let number_of = |fd: i32| {
+        // SAFETY: the descriptor is open for as long as this looks at it.
+        let file = unsafe { BorrowedFd::borrow_raw(fd) };
+        let file = fs::File::from(file.try_clone_to_owned().expect("dup"));
+        file.metadata().map(|meta| meta.ino()).expect("fstat")
+    };
+    let handle_of = |fd: i32, flags: u64| {
+        Handle::of_at(fd as u64, "", EMPTY_PATH | flags).map(|(handle, _)| handle)
+    };
+    let (child, hold) = held(3);
+    let pidfd = open(child);
+    let handle = must(handle_of(pidfd, 0), "the handle of a pidfd");
+    let said = (handle.kind, handle.len, handle.bytes[..8].to_vec());
+    let number = number_of(pidfd).to_ne_bytes().to_vec();
+    expect(said, (NUMBER, 8, number), "a handle");
+    expect(handle_of(pidfd, ONLY_TELLS), Ok(handle), "AT_HANDLE_FID");
+
+    for (on, what) in [(PIDFS_ROOT, "the root"), (pidfd as u64, "a pidfd")] {
+        let other = must(handle.open_at(on), what);
+        expect(fdinfo_pid(other.as_raw_fd()), child, what);
+        expect(number_of(other.as_raw_fd()), number_of(pidfd), what);
+    }
+    let refused = |flags: u64| handle.open_with(PIDFS_ROOT, flags).map(drop);
+    expect(refused(O_APPEND), Err(EINVAL), "O_APPEND");
+    expect(refused(O_TRUNC), Err(EINVAL), "O_TRUNC");
+    let mut wrong = handle;
+    wrong.kind = 1;
+    let opened = wrong.open_at(PIDFS_ROOT).map(drop);
+    expect(opened, Err(ESTALE), "a handle of another type");
+    wrong = handle;
+    wrong.bytes[6] ^= 0x55;
+    let opened = wrong.open_at(PIDFS_ROOT).map(drop);
+    expect(opened, Err(ESTALE), "a number that nothing has");
+
+    // It takes no privileges.
+    isolated(|| {
+        become_user(1000, 1000, &[]);
+        let opened = handle.open_at(PIDFS_ROOT).map(drop);
+        expect(opened, Ok(()), "the handle of another user's process");
+    });
+
+    close(hold);
+    expect(poll(pidfd, ENDED, PATIENCE), ENDED, "the end");
+    let opened = handle.open_at(PIDFS_ROOT).map(drop);
+    expect(opened, Ok(()), "the handle of a zombie");
+    sys::wait(child);
+    let opened = handle.open_at(PIDFS_ROOT).map(drop);
+    expect(opened, Err(ESTALE), "the handle of a process that is gone");
+    close(pidfd);
+
+    let (read, write) = sys::pipe_pair();
+    expect(handle_of(read, 0), Err(EOPNOTSUPP), "the handle of a pipe");
+    close(read);
+    close(write);
 }
 
 /// A process that never enters the kernel hears a signal too, though it has

@@ -6,7 +6,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
 use abi::{Errno, OpenFlags, PidfdInfo, Pod};
-use vfs::{AnonymousInode, Dev, FileOps, OpenFile, PollEvents, PollHead};
+use vfs::{AnonymousInode, Dev, FileOps, Handle, OpenFile, PollEvents, PollHead};
 
 use crate::{
     namespace::PidNs,
@@ -29,6 +29,8 @@ const INFO_SIZE_VER0: usize = 64;
 
 const ENDED: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 const PIDFS_DEV: Dev = Dev::new(0, 6);
+/// `FILEID_KERNFS`: the type of a handle that is an inode number.
+const INODE_NUMBER: i32 = 0xfe;
 
 /// What a pidfd names.
 #[derive(Clone)]
@@ -202,16 +204,42 @@ impl PidFd {
         }
     }
 
+    /// One of what `handle` names, as long as the caller's pid namespace has
+    /// a number for that.
+    pub fn by_handle(handle: &Handle) -> Option<PidFd> {
+        let serial = handle.bytes.first_chunk().copied().map(u64::from_ne_bytes);
+        let serial = serial.filter(|_| handle.kind == INODE_NUMBER)?;
+        let target = match process::find_serial(serial)? {
+            (process, None) => Target::Process(process),
+            (process, Some(end)) => Target::Thread(process, end),
+        };
+        let reader = current().process().pid_ns().clone();
+        let is_there = target.id().is_some() && target.pid_ns().is_within(&reader);
+        is_there.then_some(PidFd { target })
+    }
+
+    /// What tells its target from every other of this boot.
+    pub fn handle(&self) -> Handle {
+        Handle {
+            kind: INODE_NUMBER,
+            bytes: self.inode().ino.to_ne_bytes().to_vec(),
+        }
+    }
+
     pub fn target(&self) -> &Target {
         &self.target
+    }
+
+    /// Opens it with the status flags in `flags`.
+    pub fn open(self, flags: OpenFlags) -> Result<Arc<OpenFile>, Errno> {
+        OpenFile::anonymous(Arc::new(self), flags | OpenFlags::O_RDWR)
     }
 }
 
 /// Opens `pidfd` with the status flags in `flags` at the lowest free
 /// descriptor, which `execve` closes.
 pub fn install(pidfd: PidFd, flags: OpenFlags) -> Result<i32, Errno> {
-    let file = OpenFile::anonymous(Arc::new(pidfd), flags | OpenFlags::O_RDWR)?;
-    process::install(file, true)
+    process::install(pidfd.open(flags)?, true)
 }
 
 impl FileOps for PidFd {

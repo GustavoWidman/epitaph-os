@@ -184,6 +184,28 @@ pub fn find_thread_end(tid: Pid) -> Option<(Arc<Process>, Arc<ThreadEnd>)> {
     found
 }
 
+/// What the number `serial` is of: a process, or one thread of it.
+pub fn find_serial(serial: u64) -> Option<(Arc<Process>, Option<Arc<ThreadEnd>>)> {
+    let mut found = None;
+    for_each(|process| {
+        if found.is_some() {
+            return;
+        }
+        if process.serial.load(Ordering::Relaxed) == serial {
+            found = Some((process.clone(), None));
+            return;
+        }
+        let end = process.with_threads(|threads| {
+            let mut ends = threads
+                .iter()
+                .filter_map(|task| task.user()?.end.lock().clone());
+            ends.find(|end| end.serial == serial)
+        });
+        found = end.map(|end| (process.clone(), Some(end)));
+    });
+    found.filter(|_| serial != 0)
+}
+
 /// The living thread `tid`.
 pub fn find_thread(tid: Pid) -> Option<Arc<Task>> {
     let mut found = None;
