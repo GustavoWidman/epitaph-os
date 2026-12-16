@@ -258,6 +258,11 @@ impl Reader<'_> {
                 },
             )
         };
+        if op == 0x2a {
+            let width = if self.rex & 8 != 0 { 64 } else { 32 };
+            write(dst, b.int_float(bits, self.get(rm, width), width, false));
+            return Some(());
+        }
         if op == 0x11 {
             match rm {
                 Operand::Register(reg) => write(VECTOR + 2 * reg, value),

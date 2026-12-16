@@ -46,6 +46,7 @@ fn float(rng: &mut Random, wide: bool) -> u64 {
 }
 
 pub(super) fn check(count: usize) {
+    int_float();
     move_lanes();
     structures();
     compare_pairs();
@@ -414,6 +415,51 @@ fn structures() {
         let actual = case.execute(false);
         if HOST == Arch::X86 {
             assert_eq!(actual, case.execute(true))
+        }
+    }
+}
+
+fn int_float() {
+    let mut rng = Random(SEED ^ 0x2a);
+    for arch in [Arch::Arm, Arch::X86] {
+        for i in 0..160u32 {
+            let mut case = Case::generate(arch, &mut rng, 0);
+            let double = i & 1;
+            let long = (i >> 1) & 1;
+            let unsigned = (i >> 2) & 1;
+            let d = (rng.next() & 7) as u32;
+            let n = i % 3 + 1;
+            let x = match i / 8 {
+                0 => 0,
+                1 => u64::MAX,
+                2 => 1 << 63,
+                3 => 1 << 31,
+                4..=8 => (1 << 63) + (1 << 10) + u64::from(i / 8) - 6,
+                _ => rng.next(),
+            };
+            case.before.r[n as usize] = x;
+            case.bytes.clear();
+            match arch {
+                Arch::X86 => {
+                    case.bytes.push(if double == 1 { 0xf2 } else { 0xf3 });
+                    if long == 1 {
+                        case.bytes.push(0x48)
+                    }
+                    case.bytes
+                        .extend([0x0f, 0x2a, 0xc0 | (d as u8) << 3 | n as u8]);
+                }
+                Arch::Arm => {
+                    let word = 0x1e220000 | long << 31 | double << 22 | unsigned << 16 | n << 5 | d;
+                    case.bytes.extend(word.to_le_bytes())
+                }
+            }
+            let actual = case.execute(false);
+            if HOST == arch {
+                let mut expected = case.execute(true);
+                // The IR does not expose the inexact exception.
+                expected.0.fpsr &= 1 << 27;
+                assert_eq!(actual, expected, "{:02x?}", case.bytes)
+            }
         }
     }
 }

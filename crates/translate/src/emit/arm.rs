@@ -706,6 +706,10 @@ impl Machine for Arm {
     }
     fn apply(&mut self, op: Op, features: crate::Features) {
         match op {
+            Op::SignedFloat(bits) => {
+                self.word(0x9e220020 | (u32::from(bits == 64) << 22)); // SCVTF from X1
+                self.word(if bits == 64 { 0x9e660001 } else { 0x1e260001 });
+            }
             Op::Float(op, bits) => {
                 use crate::simd::Float::*;
                 let (to, from, precision) = if bits == 64 {

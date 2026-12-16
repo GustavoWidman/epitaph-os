@@ -516,6 +516,10 @@ impl Machine for X86 {
     }
     fn apply(&mut self, op: Op, _: crate::Features) {
         match op {
+            Op::SignedFloat(bits) => {
+                self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x48, 0x0f, 0x2a, 0xc0]);
+                self.bytes(&[0x66, if bits == 64 { 0x48 } else { 0x40 }, 0x0f, 0x7e, 0xc0])
+            }
             Op::Float(op, bits) => {
                 use crate::simd::Float::*;
                 let rex = if bits == 64 { 0x48 } else { 0x40 };

@@ -85,6 +85,13 @@ impl Cpu {
                     bytes.copy_from_slice(&next.to_le_bytes()[..len]);
                     old
                 }
+                Op::SignedFloat(bits) => {
+                    if bits == 64 {
+                        (x as i64 as f64).to_bits()
+                    } else {
+                        (x as i64 as f32).to_bits().into()
+                    }
+                }
                 Op::Float(op, bits) => {
                     use crate::simd::Float::*;
                     if bits == 64 {

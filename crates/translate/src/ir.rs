@@ -79,6 +79,7 @@ pub(super) enum Op {
     ComparePair(u8),
     Fence,
     Float(crate::simd::Float, u8),
+    SignedFloat(u8),
     Compute(Alu),
     Load(u8, i16),
     Store(u8, i16),
@@ -398,7 +399,7 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
         let mut fault = false;
         for n in (0..i.steps.len()).rev() {
             let step = &mut i.steps[n];
-            let effect = !matches!(step.op, Op::Compute(_) | Op::Float(..));
+            let effect = !matches!(step.op, Op::Compute(_) | Op::Float(..) | Op::SignedFloat(_));
             fault |= effect;
             step.live = effect || needed[n];
             if step.live {

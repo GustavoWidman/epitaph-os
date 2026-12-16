@@ -740,6 +740,7 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
                 b.alu(Or, Reg(crate::FPSR), b.alu(Shl, borrow, Imm(27))),
             );
         }
+        _ if w & 0x7fbefc00 == 0x1e220000 => scalar(b.int_float(bits, reg(n), i.bits(), i.bit(16))),
         _ if w & 0xffa01fe0 == 0x1e201000 => scalar(Imm(float_immediate(i.field(13, 8), bits))),
         _ if w & 0xffa00c00 == 0x1e200400 => {
             b.compare_float(bits, a, c);

@@ -38,6 +38,25 @@ fn infinity(bits: u8) -> u64 {
 }
 
 impl Builder {
+    pub(super) fn int_float(&self, bits: u8, x: Value, width: u8, unsigned: bool) -> Value {
+        if !unsigned || width == 32 {
+            let arg = if unsigned {
+                self.low(x, width)
+            } else {
+                self.signed(x, width)
+            };
+            return self.step(Op::SignedFloat(bits), arg, Imm(0));
+        }
+        // Both hosts can convert signed 64-bit integers. For the upper
+        // unsigned half, retain a sticky low bit before scaling back.
+        // This keeps halfway cases distinct from values just above them.
+        let high = self.bit(x, 63);
+        let half = self.alu(Or, self.alu(Shr, x, Imm(1)), self.low(x, 1));
+        let rounded = self.step(Op::SignedFloat(bits), self.select(high, half, x), Imm(0));
+        let double = self.step(Op::Float(Float::Add, bits), rounded, rounded);
+        self.select(high, double, rounded)
+    }
+
     fn nan(&self, x: Value, bits: u8) -> Value {
         self.alu(Less, Imm(infinity(bits)), self.low(x, bits - 1))
     }
