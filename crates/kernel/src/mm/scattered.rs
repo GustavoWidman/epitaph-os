@@ -98,7 +98,7 @@ fn take_slots(count: usize) -> Option<usize> {
     let place = |taken: u64| (0..=64 - count).find(|&at| taken & (run << at) == 0);
     TAKEN.iter().enumerate().find_map(|(index, word)| {
         let take = |taken: u64| place(taken).map(|at| taken | run << at);
-        let before = word.fetch_update(Ordering::Acquire, Ordering::Relaxed, take);
+        let before = word.try_update(Ordering::Acquire, Ordering::Relaxed, take);
         Some(index * 64 + place(before.ok()?)?)
     })
 }

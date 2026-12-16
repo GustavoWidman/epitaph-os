@@ -194,7 +194,7 @@ fn refused() {
     std::fs::write("/tmp/epoll-file", b"x").unwrap_or_else(|err| fail(err));
     // SAFETY: the path is NUL-terminated.
     let file = must(
-        unsafe { ev::open(c"/tmp/epoll-file".as_ptr().cast(), 0) } as isize,
+        unsafe { ev::open(c"/tmp/epoll-file".as_ptr(), 0) } as isize,
         "open",
     ) as i32;
     let mut event = EpollEvent {

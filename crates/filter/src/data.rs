@@ -158,8 +158,8 @@ impl Registers {
     pub fn short(&self, reg: Reg) -> [u8; 16] {
         let mut bytes = [0; 16];
         let from = &self.0[reg.word()..];
-        for (chunk, word) in bytes.chunks_exact_mut(4).zip(from) {
-            chunk.copy_from_slice(&word.to_ne_bytes());
+        for (chunk, word) in bytes.as_chunks_mut().0.iter_mut().zip(from) {
+            *chunk = word.to_ne_bytes();
         }
         bytes
     }
@@ -177,11 +177,9 @@ impl Registers {
             bytes: [0; MOST_DATA],
         };
         let from = &self.0[reg.word()..];
-        for (chunk, word) in value.bytes[..words(length).min(WORDS) * 4]
-            .chunks_exact_mut(4)
-            .zip(from)
-        {
-            chunk.copy_from_slice(&word.to_ne_bytes());
+        let room = &mut value.bytes[..words(length).min(WORDS) * 4];
+        for (chunk, word) in room.as_chunks_mut().0.iter_mut().zip(from) {
+            *chunk = word.to_ne_bytes();
         }
         value.bytes[length.min(MOST_DATA)..].fill(0);
         value

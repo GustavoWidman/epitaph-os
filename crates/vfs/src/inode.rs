@@ -340,9 +340,7 @@ impl FileUsage {
 
     fn add(&self, one: i32) -> Result<()> {
         let add = |count: i32| (count * one >= 0).then_some(count + one);
-        let added = self
-            .0
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, add);
+        let added = self.0.try_update(Ordering::Acquire, Ordering::Relaxed, add);
         added.map(drop).map_err(|_| Errno::ETXTBSY)
     }
 }

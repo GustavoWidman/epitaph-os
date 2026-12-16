@@ -189,7 +189,7 @@ impl Match {
             };
             let old = self
                 .count
-                .fetch_update(Relaxed, Relaxed, |count| Some(next(count)));
+                .try_update(Relaxed, Relaxed, |count| Some(next(count)));
             next(old.unwrap_or(0)) == 0
         };
         hit != inverted

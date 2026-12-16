@@ -17,5 +17,5 @@ fn main() {
     page.set(0, b'b');
     let mut got = [0];
     must(reader.read_exact(&mut got), "read");
-    expect(got, [b'b'], "byte still in the page");
+    expect(got, *b"b", "byte still in the page");
 }

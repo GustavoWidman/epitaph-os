@@ -245,7 +245,7 @@ pub mod sys {
 /// The event, socket and memfd calls their tests share. musl lays out
 /// `struct epoll_event` packed on x86_64, as the kernel does.
 pub mod ev {
-    use std::ffi::{c_int, c_uint, c_void};
+    use std::ffi::{c_char, c_int, c_uint, c_void};
     use std::io;
 
     use super::fail;
@@ -290,7 +290,7 @@ pub mod ev {
             timeout: c_int,
         ) -> c_int;
         pub fn eventfd(value: c_uint, flags: c_int) -> c_int;
-        pub fn open(path: *const u8, flags: c_int, ...) -> c_int;
+        pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
         pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         pub fn close(fd: c_int) -> c_int;
@@ -1272,10 +1272,10 @@ pub mod net {
 
     impl Fletcher {
         pub fn update(&mut self, data: &[u8]) {
-            assert!(data.len().is_multiple_of(8), "Fletcher takes whole words");
-            for word in data.chunks_exact(8) {
-                let word = u64::from_le_bytes(word.try_into().unwrap());
-                self.sum = self.sum.wrapping_add(word);
+            let (words, rest) = data.as_chunks();
+            assert!(rest.is_empty(), "Fletcher takes whole words");
+            for &word in words {
+                self.sum = self.sum.wrapping_add(u64::from_le_bytes(word));
                 self.weighted = self.weighted.wrapping_add(self.sum);
             }
         }

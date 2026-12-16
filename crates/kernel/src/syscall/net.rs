@@ -885,8 +885,7 @@ fn read_control(Control { address, length }: Control) -> Result<Ancillary> {
                     if ancillary.rights.len() + count > SCM_MAX_FD {
                         return Err(Errno::EINVAL);
                     }
-                    for fd in data.chunks_exact(4) {
-                        let fd = i32::from_ne_bytes(fd.try_into().expect("4 bytes"));
+                    for fd in i32::all_from(data) {
                         let file = files.get(fd)?;
                         if uring::is_ring(&file) {
                             return Err(Errno::EINVAL);

@@ -33,7 +33,7 @@ fn reach(counter: &AtomicU64, value: u64) {
 fn reader() {
     Rules::files(READ_FILE).beneath("a", READ_FILE).enforce();
     let (dir, file) = (text(&path("a/d")), text("file"));
-    for round in 1.. {
+    for round in 1..=u64::MAX {
         reach(&BEGUN, round);
         let mut last = None;
         for _ in 0..50 {
@@ -64,7 +64,7 @@ fn main() {
     }
     let (inside, outside) = (path("a/d"), path("b/d"));
     let start = Instant::now();
-    for round in 1.. {
+    for round in 1..=u64::MAX {
         BEGUN.store(round, SeqCst);
         // The move meets the readers at another point each round.
         for _ in 0..round % 64 * 20 {

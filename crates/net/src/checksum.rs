@@ -28,13 +28,12 @@ impl Sum {
             self.sum += u64::from(u16::from_be_bytes([high, low]));
             data = rest;
         }
-        let mut words = data.chunks_exact(8);
-        for word in &mut words {
-            let value = u64::from_be_bytes(word.try_into().expect("8 bytes"));
+        let (words, mut rest) = data.as_chunks();
+        for &word in words {
+            let value = u64::from_be_bytes(word);
             self.sum += value >> 32;
             self.sum += value & 0xffff_ffff;
         }
-        let mut rest = words.remainder();
         while rest.len() >= 2 {
             self.sum += u64::from(u16::from_be_bytes([rest[0], rest[1]]));
             rest = &rest[2..];

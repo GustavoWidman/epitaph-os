@@ -218,7 +218,9 @@ pub fn luns(data: &[u8]) -> Vec<u16> {
     let listed = u32_at(data, 0).map_or(0, |len| len as usize);
     let entries = data.get(8..).unwrap_or(&[]);
     let mut luns: Vec<u16> = entries[..listed.min(entries.len())]
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .filter(|entry| entry[2..].iter().all(|&byte| byte == 0))
         .filter_map(|entry| match entry[0] >> 6 {
             // Peripheral device addressing, on the target's own bus.

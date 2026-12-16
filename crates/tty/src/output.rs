@@ -37,7 +37,7 @@ impl Output {
         }
         if termios.oflag(OutputFlags::OPOST) {
             if byte == b'\n' && termios.oflag(OutputFlags::ONLCR) {
-                self.queue.extend([b'\r', b'\n']);
+                self.queue.extend(*b"\r\n");
                 self.column = 0;
                 return;
             }

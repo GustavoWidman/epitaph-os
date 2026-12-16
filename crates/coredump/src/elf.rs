@@ -191,8 +191,8 @@ impl Segment {
             self.in_memory,
             self.align,
         ];
-        for (place, word) in header[8..].chunks_exact_mut(8).zip(words) {
-            place.copy_from_slice(&word.to_le_bytes());
+        for (place, word) in header[8..].as_chunks_mut().0.iter_mut().zip(words) {
+            *place = word.to_le_bytes();
         }
         header
     }

@@ -81,7 +81,7 @@ pub(crate) fn segments_end(head: &[u8]) -> Option<usize> {
     let len = count.checked_mul(PROGRAM_HEADER_SIZE)?;
     let headers = head.get(start..start.checked_add(len)?)?;
     let mut last = 0;
-    for header in headers.chunks_exact(PROGRAM_HEADER_SIZE) {
+    for header in headers.as_chunks::<PROGRAM_HEADER_SIZE>().0 {
         if read_u32(header, 0).ok()? == PT_LOAD {
             let offset = to_usize(read_u64(header, 8)).ok()?;
             let len = to_usize(read_u64(header, 32)).ok()?;

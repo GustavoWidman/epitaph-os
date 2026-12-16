@@ -111,7 +111,7 @@ impl Net {
             let more = |holds: usize| (holds > 0).then(|| holds + 1);
             stack
                 .holds
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, more)
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, more)
                 .ok()?;
         }
         Some(NetNs(self.clone()))

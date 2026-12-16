@@ -958,7 +958,7 @@ mod tests {
     #[test]
     fn an_entry_is_read_whole() {
         const ROUNDS: usize = 500_000;
-        let names = [b'a', b'b'].map(|last| [[b'x'; NAME_MAX - 1].as_slice(), &[last]].concat());
+        let names = b"ab".map(|last| [[b'x'; NAME_MAX - 1].as_slice(), &[last]].concat());
         let names = [&names[0], &names[1]].map(|name| Name::new(name).unwrap());
         let entries = [Kind::Directory, Kind::Other].map(|kind| {
             let of = usize::from(kind == Kind::Other);

@@ -91,7 +91,7 @@ impl Stock {
     /// Replaces what is held by what `f` makes of it, and returns what was.
     fn change(&self, f: impl Fn((u32, u32)) -> Option<(u32, u32)>) -> Option<(u32, u32)> {
         self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |value| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |value| {
                 f(unpack(value)).map(|(account, pages)| pack(account, pages))
             })
             .ok()

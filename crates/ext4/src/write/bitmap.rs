@@ -478,18 +478,16 @@ impl<S: BlockSource> Filesystem<S> {
 
 /// The index of the first clear bit of `bitmap`, if it has one.
 fn first_clear(bitmap: &[u8]) -> Option<usize> {
-    let mut words = bitmap.chunks_exact(8);
+    let (words, rest) = bitmap.as_chunks();
     let mut base = 0;
-    for word in &mut words {
-        let word = u64::from_le_bytes(word.try_into().expect("8 bytes"));
+    for &word in words {
+        let word = u64::from_le_bytes(word);
         if word != u64::MAX {
             return Some(base + (!word).trailing_zeros() as usize);
         }
         base += 64;
     }
-    words
-        .remainder()
-        .iter()
+    rest.iter()
         .enumerate()
         .find(|(_, &byte)| byte != 0xFF)
         .map(|(at, &byte)| base + at * 8 + (!byte).trailing_zeros() as usize)

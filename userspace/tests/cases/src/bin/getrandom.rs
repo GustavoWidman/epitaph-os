@@ -97,7 +97,7 @@ fn nothing_repeats() {
         fail(format!("only {} bytes came", all.len()));
     }
     let mut seen = HashSet::new();
-    for words in all.chunks_exact(16) {
+    for words in all.as_chunks::<16>().0 {
         if !seen.insert(words) {
             fail(format!("{words:x?} came twice"));
         }

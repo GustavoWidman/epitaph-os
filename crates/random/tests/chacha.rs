@@ -26,8 +26,8 @@ fn block(state: [u32; 16]) -> [u8; BLOCK] {
         }
     }
     let mut out = [0; BLOCK];
-    for (bytes, (mixed, start)) in out.chunks_exact_mut(4).zip(v.iter().zip(state)) {
-        bytes.copy_from_slice(&mixed.wrapping_add(start).to_le_bytes());
+    for (bytes, (mixed, start)) in out.as_chunks_mut().0.iter_mut().zip(v.iter().zip(state)) {
+        *bytes = mixed.wrapping_add(start).to_le_bytes();
     }
     out
 }
@@ -35,8 +35,8 @@ fn block(state: [u32; 16]) -> [u8; BLOCK] {
 fn state(key: &[u8; 32], tail: [u32; 4]) -> [u32; 16] {
     let mut state = [0; 16];
     state[..4].copy_from_slice(&CONSTANTS);
-    for (word, bytes) in state[4..12].iter_mut().zip(key.chunks_exact(4)) {
-        *word = u32::from_le_bytes(bytes.try_into().unwrap());
+    for (word, bytes) in state[4..12].iter_mut().zip(key.as_chunks().0) {
+        *word = u32::from_le_bytes(*bytes);
     }
     state[12..].copy_from_slice(&tail);
     state

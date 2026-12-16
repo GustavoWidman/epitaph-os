@@ -164,7 +164,8 @@ fn copy_events(context: &Context, most: u64, to: u64) -> Result {
         let wanted = (most - copied).min(BATCH as u64) as usize;
         let (count, head) = context.take(&mut batch[..wanted]);
         let mut bytes = [0; BATCH * size_of::<IoEvent>()];
-        for (slot, event) in bytes.chunks_exact_mut(size_of::<IoEvent>()).zip(&batch) {
+        let slots = bytes.as_chunks_mut::<{ size_of::<IoEvent>() }>().0;
+        for (slot, event) in slots.iter_mut().zip(&batch) {
             slot.copy_from_slice(event.as_bytes());
         }
         let bytes = &bytes[..count * size_of::<IoEvent>()];

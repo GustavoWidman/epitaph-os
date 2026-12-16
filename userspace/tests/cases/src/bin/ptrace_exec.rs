@@ -106,12 +106,14 @@ fn threads_of(pid: Pid) -> Vec<Pid> {
 fn shows_privileges(pid: Pid) -> Option<bool> {
     let bytes = fs::read(format!("/proc/{pid}/auxv")).ok()?;
     let words: Vec<u64> = bytes
-        .chunks_exact(8)
-        .map(|word| u64::from_ne_bytes(word.try_into().expect("8 bytes")))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|word| u64::from_ne_bytes(*word))
         .collect();
-    let mut pairs = words.chunks_exact(2);
-    let found = pairs.find(|pair| pair[0] == AT_SECURE || pair[0] == AT_NULL)?;
-    Some(found[0] == AT_SECURE && found[1] != 0)
+    let mut pairs = words.as_chunks().0.iter();
+    let [kind, value] = pairs.find(|[kind, _]| [AT_SECURE, AT_NULL].contains(kind))?;
+    Some(*kind == AT_SECURE && *value != 0)
 }
 
 /// Where a process keeps a word to itself, and the word.

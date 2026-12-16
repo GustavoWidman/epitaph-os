@@ -80,11 +80,11 @@ impl Options {
                 (3, 3) => options.window_scale = Some(body[0].min(MAX_WINDOW_SCALE)),
                 (4, 2) => options.sack_permitted = true,
                 (5, _) if (length - 2) % 8 == 0 && length > 2 => {
-                    let count = ((length - 2) / 8).min(MAX_SACK);
-                    for index in 0..count {
-                        options.sack[index] = (be32(body, index * 8), be32(body, index * 8 + 4));
+                    let blocks = body.as_chunks::<8>().0;
+                    for (sack, block) in options.sack.iter_mut().zip(blocks) {
+                        *sack = (be32(block, 0), be32(block, 4));
                     }
-                    options.sack_count = count;
+                    options.sack_count = blocks.len().min(MAX_SACK);
                 }
                 (8, 10) => options.timestamp = Some((be32(body, 0), be32(body, 4))),
                 _ => {}

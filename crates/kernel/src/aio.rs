@@ -45,7 +45,7 @@ impl Share {
     fn take(wanted: u32) -> Result<Share, Errno> {
         let most = MAX_REQUESTS.load(Ordering::Relaxed);
         REQUESTS
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |all| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |all| {
                 all.checked_add(wanted).filter(|&all| all <= most)
             })
             .map(|_| Share(wanted))

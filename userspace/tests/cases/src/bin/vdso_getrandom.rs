@@ -64,7 +64,7 @@ fn every_length(vdso: &Vgetrandom) {
         let inner = &mut bytes[1..=len];
         expect(vdso.fill(inner, 0, &mut state), len as i64, "its result");
         if len >= 48 {
-            let distinct: HashSet<&[u8]> = inner.chunks_exact(16).collect();
+            let distinct: HashSet<_> = inner.as_chunks::<16>().0.iter().collect();
             expect(
                 distinct.len(),
                 len / 16,

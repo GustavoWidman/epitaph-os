@@ -180,8 +180,7 @@ pub fn semtimedop(id: i32, ops: u64, count: u32, timeout: u64) -> Result {
         return Err(Errno::E2BIG);
     }
     let raw = uaccess::read_vec(ops, count as usize * size_of::<Sembuf>())?;
-    let ops = raw.chunks_exact(size_of::<Sembuf>()).map(|bytes| {
-        let op = Sembuf::read_from(bytes).expect("a whole operation");
+    let ops = Sembuf::all_from(&raw).map(|op| {
         let flags = op.sem_flg as u32;
         Op {
             semaphore: op.sem_num.into(),
@@ -270,10 +269,7 @@ pub fn semctl(personality: Personality, id: i32, number: i32, command: i32, arg:
         SETALL => {
             let count = sem.writable_len(id)?;
             let bytes = uaccess::read_vec(arg, count * size_of::<u16>())?;
-            let values = bytes
-                .chunks_exact(2)
-                .map(|it| u16::from_ne_bytes([it[0], it[1]]));
-            let values: Vec<u16> = values.collect();
+            let values: Vec<u16> = u16::all_from(&bytes).collect();
             sem.set_values(id, &values).map(|()| 0)
         }
         IPC_SET => {

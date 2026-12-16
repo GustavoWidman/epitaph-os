@@ -595,12 +595,12 @@ impl Shared {
         }
         let stats = fs.stats();
         let margin = (stats.blocks / 50).clamp(16, 4096);
-        let promised =
-            self.reserved
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
-                    let free = stats.free_blocks - stats.uncommitted_blocks;
-                    (promised + blocks + margin <= free).then_some(promised + blocks)
-                });
+        let promised = self
+            .reserved
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
+                let free = stats.free_blocks - stats.uncommitted_blocks;
+                (promised + blocks + margin <= free).then_some(promised + blocks)
+            });
         match promised {
             Ok(_) => Ok(Some(())),
             Err(promised) => self.after_commit(&stats, promised + blocks + margin),

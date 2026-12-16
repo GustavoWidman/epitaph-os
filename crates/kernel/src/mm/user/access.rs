@@ -53,7 +53,7 @@ impl AddressSpace {
             // SAFETY: the word is aligned, so it lies in one page, which
             // this maps; others that map it use it as an atomic.
             let found = unsafe { AtomicU32::from_ptr(chunk.as_mut_ptr().cast()) };
-            word = found.fetch_update(Ordering::SeqCst, Ordering::SeqCst, &change);
+            word = found.try_update(Ordering::SeqCst, Ordering::SeqCst, &change);
             true
         })?;
         Ok(word)

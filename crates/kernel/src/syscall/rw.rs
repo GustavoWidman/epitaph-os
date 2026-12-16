@@ -494,10 +494,8 @@ pub(crate) fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
     let mut bytes = vec![0u8; count as usize * size_of::<Iovec>()];
     uaccess::copy_from_user(iov, &mut bytes)?;
     let mut left = MAX_COUNT as u64;
-    bytes
-        .chunks_exact(size_of::<Iovec>())
-        .map(|chunk| {
-            let mut vector = Iovec::read_from(chunk).expect("whole iovec");
+    Iovec::all_from(&bytes)
+        .map(|mut vector| {
             if i64::try_from(vector.iov_len).is_err() {
                 return Err(Errno::EINVAL);
             }

@@ -40,9 +40,9 @@ fn ids(data: &[u8]) -> [u32; 3] {
 
 /// The descriptors in a control message, which the test owns from here on.
 fn files(data: &[u8]) -> Vec<OwnedFd> {
-    let fds = data.chunks_exact(4);
+    let fds = data.as_chunks().0.iter();
     fds.map(|fd| {
-        let fd = i32::from_ne_bytes(fd.try_into().unwrap());
+        let fd = i32::from_ne_bytes(*fd);
         assert!(fd >= 0, "no descriptor but error {fd}");
         // SAFETY: recvmsg has just made it.
         unsafe { OwnedFd::from_raw_fd(fd) }
