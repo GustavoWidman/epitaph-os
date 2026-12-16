@@ -690,3 +690,53 @@ fn a_named_connection_limit_starts_tracking() {
     assert_eq!(fate(&world, 1), Outcome::Accept);
     assert_eq!(fate(&world, 2), Outcome::Drop);
 }
+
+#[test]
+fn a_quota_cannot_start_past_its_limit() {
+    let mut world = World::new();
+    let quota = expression("quota", |out| {
+        out.be64(1, 100);
+        out.be64(4, 101);
+    });
+    let batch = Batch::new(family::IPV4)
+        .table()
+        .chain("c")
+        .rule("c", &[quota])
+        .end();
+    assert_eq!(
+        world.run(&batch).first().and_then(|ack| ack.error),
+        Some(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn concurrent_quota_resets_count_each_byte_once() {
+    use filter::wire::Attrs;
+    const COUNT: usize = 10_000;
+    let mut world = World::new();
+    let quota = expression("quota", |out| out.be64(1, 1_000_000));
+    world.load(
+        &Batch::new(family::IPV4)
+            .table()
+            .base("f", "filter", (hook::FORWARD, FILTER), ACCEPT)
+            .rule("f", &[quota])
+            .end(),
+    );
+    let table = world.ruleset.table(0).unwrap();
+    let quota = &table.chain(0).unwrap().rules[0].expressions[0];
+    let reset = || {
+        let bytes = common::attributes(|out| quota.write(out, table, true));
+        Attrs::new(&bytes).be64(4).unwrap().unwrap()
+    };
+    let read = || (0..COUNT).map(|_| reset()).sum::<u64>();
+    let mut packet = datagram(udp(client(1000), server(53), b"?"));
+    let total = std::thread::scope(|scope| {
+        let first = scope.spawn(read);
+        let second = scope.spawn(read);
+        for _ in 0..COUNT {
+            world.forward(&mut packet, &INSIDE, &OUTSIDE);
+        }
+        first.join().unwrap() + second.join().unwrap() + reset()
+    });
+    assert_eq!(usize::try_from(total).unwrap(), COUNT * packet.packet.len());
+}

@@ -256,10 +256,14 @@ impl Quota {
         if flags & !(Self::INVERTED | Self::DEPLETED) != 0 {
             return Err(Errno::EOPNOTSUPP.into());
         }
+        let used = attrs.be64(Self::USED)?.unwrap_or(0);
+        if used > bytes {
+            return Err(Errno::EINVAL.into());
+        }
         Ok(Quota {
             bytes,
             inverted: flags & Self::INVERTED != 0,
-            used: AtomicU64::new(attrs.be64(Self::USED)?.unwrap_or(0)),
+            used: AtomicU64::new(used),
         })
     }
 }
@@ -270,7 +274,10 @@ impl Expression for Quota {
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, reset: bool) {
-        let used = self.used.load(Relaxed);
+        let used = match reset {
+            true => self.used.swap(0, Relaxed),
+            false => self.used.load(Relaxed),
+        };
         let shown = used.min(self.bytes);
         let mut flags = u32::from(self.inverted);
         if used >= self.bytes {
@@ -279,9 +286,6 @@ impl Expression for Quota {
         out.be64(Self::BYTES, self.bytes);
         out.be64(Self::USED, shown);
         out.be32(Self::FLAGS, flags);
-        if reset {
-            self.used.fetch_sub(used, Relaxed);
-        }
     }
 
     fn run(&self, _: &mut Registers, context: &mut Context, _: &Table) -> Verdict {
