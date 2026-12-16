@@ -78,15 +78,25 @@ pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
         // A signal may have come while a supervisor was asked.
         return current().thread().take_restart();
     }
-    let result = personality
-        .decode_syscall(frame.syscall_number(), frame.syscall_args())
-        .and_then(|call| {
-            let work = Work::call(call.sysno);
-            profile::measure(work, || handle(personality, frame, call))
-        });
+    let number = frame.syscall_number();
+    let result = if number & abi::native::CALL != 0 && is_native() {
+        crate::native::call(number, frame.syscall_args())
+    } else {
+        personality
+            .decode_syscall(number, frame.syscall_args())
+            .and_then(|call| {
+                let work = Work::call(call.sysno);
+                profile::measure(work, || handle(personality, frame, call))
+            })
+    };
     frame.set_return(syscall_return(result));
     let restart = with_thread(Thread::take_restart);
     restart.filter(|_| result == Err(Errno::EINTR))
+}
+
+/// Whether the calling process may make calls of Epitaph's own.
+fn is_native() -> bool {
+    with_thread(|thread| thread.process().is_native())
 }
 
 /// Shows the call in `frame` to the thread's tracer and its filters. Reports

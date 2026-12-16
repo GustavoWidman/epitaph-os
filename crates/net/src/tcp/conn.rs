@@ -373,16 +373,18 @@ impl Connection {
 
     /// Bytes the send queue has room for.
     pub fn send_space(&self) -> usize {
-        self.config
-            .send_buffer
-            .saturating_sub(self.snd_end.since(self.snd_una))
+        self.config.send_buffer.saturating_sub(self.queued())
+    }
+
+    /// The bytes written that the peer did not acknowledge yet.
+    pub fn queued(&self) -> usize {
+        self.snd_end.since(self.snd_una)
     }
 
     /// Whether `poll` reports the socket writable: the queue at most two
     /// thirds full, as Linux's `sk_stream_is_writeable` has it.
     pub fn writable(&self) -> bool {
-        let queued = self.snd_end.since(self.snd_una);
-        self.can_send() && self.send_space() >= queued / 2 && self.send_space() > 0
+        self.can_send() && self.send_space() >= self.queued() / 2 && self.send_space() > 0
     }
 
     /// Whether the program may still write.
@@ -394,13 +396,18 @@ impl Connection {
     /// `more` holds a partial segment back for the next write.
     pub fn write(&mut self, data: &[u8], more: bool) -> usize {
         let taken = data.len().min(self.send_space());
-        self.send.write(&data[..taken]);
-        self.snd_end = self.snd_end + taken;
-        self.hold = more;
+        self.write_copy(&data[..taken], more);
         taken
     }
 
-    /// Queues a whole buffer, which the caller sized to the room.
+    /// Queues a copy of all of `data`, even if there is no room for it.
+    pub fn write_copy(&mut self, data: &[u8], more: bool) {
+        self.snd_end = self.snd_end + data.len();
+        self.send.write(data);
+        self.hold = more;
+    }
+
+    /// Queues a whole buffer, even if there is no room for it.
     pub fn write_bytes(&mut self, bytes: Bytes, more: bool) {
         self.snd_end = self.snd_end + bytes.len();
         self.send.push(bytes);
@@ -426,6 +433,12 @@ impl Connection {
         let bytes = self.receive.take(max)?;
         self.check_window_update();
         Some(bytes)
+    }
+
+    /// Puts back what [`Self::read`] returned last. The window that was told
+    /// in between stays.
+    pub fn put_back(&mut self, bytes: Bytes) {
+        self.receive.put_back(bytes);
     }
 
     /// Up to `max` bytes from `offset` on, left queued.

@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use net::tcp::{Config, Error, Events, Seq, State};
+use net::Bytes;
 use sim::{pattern, v4, v6, Faults, Key, Net, Rng};
 
 const SERVER_PORT: u16 = 80;
@@ -729,6 +730,42 @@ fn keepalive_gives_up_on_a_silent_peer() {
     assert_eq!(error, Some(Error::TimedOut));
     let took = net.now.since(cut_at);
     assert!(took <= Duration::from_secs(10 + 3 * 2 + 2), "{took:?}");
+}
+
+/// Who has to take all that a program says queues it even without room.
+#[test]
+fn what_found_no_room_arrives() {
+    let mut net = Net::new(v4(1), v4(2), config(), Faults::default(), 17);
+    let (client, server) = handshake(&mut net);
+    let data = pattern(3 * config().send_buffer, 17);
+    net.act(true, |host, now, out| {
+        let connection = host.conn(client);
+        let mut rest = &data[..];
+        for length in [31, 5000, 1, 4096].into_iter().cycle() {
+            let (piece, others) = rest.split_at(length.min(rest.len()));
+            match length {
+                5000 => connection.write_bytes(Bytes::copy_from(piece), false),
+                _ => connection.write_copy(piece, false),
+            }
+            rest = others;
+            if rest.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            (connection.queued(), connection.send_space()),
+            (data.len(), 0)
+        );
+        connection.output(now, out);
+    });
+    let mut got = Vec::new();
+    net.run(Duration::from_secs(60), |net| {
+        net.act(false, |host, now, out| {
+            host.read(now, server, &mut got, out)
+        });
+        got.len() >= data.len()
+    });
+    assert!(got == data, "{} of {} bytes", got.len(), data.len());
 }
 
 #[test]

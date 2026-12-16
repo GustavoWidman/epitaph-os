@@ -1,0 +1,247 @@
+//! What a queue serves, and how it hears that there is something to do.
+
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use abi::Errno;
+use vfs::{OpenFile, PollEvents, PollHead, Watcher};
+
+use super::pool::Pool;
+use crate::{
+    inet::tcp::TcpSocket,
+    poll::Head,
+    sched::timer::{Expiry, TimerKey},
+    sync::IrqSpinLock,
+};
+
+pub const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
+
+/// Where those that have something for the queue say so, from interrupts too.
+pub struct Gate {
+    called: IrqSpinLock<Vec<Arc<Bell>>>,
+    count: AtomicU32,
+    /// The queue should look at what it put off.
+    is_due: AtomicBool,
+    /// Who sent the `WAKE`s that nobody took, or 0.
+    waker: AtomicU64,
+    /// Whoever waits for the queue watches it.
+    pub head: Arc<Head>,
+}
+
+impl Gate {
+    pub fn new() -> Arc<Gate> {
+        Arc::new(Gate {
+            called: IrqSpinLock::new(Vec::new()),
+            count: AtomicU32::new(0),
+            is_due: AtomicBool::new(false),
+            waker: AtomicU64::new(0),
+            head: Arc::new(Head::new()),
+        })
+    }
+
+    /// Whether a turn of `call` would find something to look at.
+    pub fn has_some(&self, call: u64) -> bool {
+        let waker = self.waker.load(Ordering::Relaxed);
+        self.count.load(Ordering::Acquire) != 0
+            || self.is_due.load(Ordering::Relaxed)
+            || (waker != 0 && waker != call)
+    }
+
+    /// Makes room for `count` to call at once, so that none has to allocate.
+    pub fn reserve(&self, count: usize) {
+        let mut called = self.called.lock();
+        let room = count.saturating_sub(called.len());
+        called.reserve(room);
+    }
+
+    /// Swaps those that called for `empty`.
+    pub fn swap(&self, empty: &mut Vec<Arc<Bell>>) {
+        let mut called = self.called.lock();
+        core::mem::swap(&mut *called, empty);
+        self.count.store(0, Ordering::Relaxed);
+    }
+
+    /// Has the queue look again even if nobody calls.
+    pub fn remind(&self) {
+        self.is_due.store(true, Ordering::Release);
+        self.head.echo(READABLE);
+    }
+
+    pub fn was_reminded(&self) -> bool {
+        self.is_due.load(Ordering::Relaxed) && self.is_due.swap(false, Ordering::Acquire)
+    }
+
+    /// `waker` is the only call whose `WAKE`s are left, which those are not
+    /// for, or something that no call is.
+    pub fn set_waker(&self, waker: u64) {
+        self.waker.store(waker, Ordering::Release);
+    }
+}
+
+impl Expiry for Gate {
+    fn expire(self: Arc<Self>, _key: TimerKey) {
+        self.remind();
+    }
+}
+
+/// What a connection or a file rings when something happens to it.
+pub struct Bell {
+    pub index: u32,
+    gate: Arc<Gate>,
+    /// It is in the gate. Who takes it out clears this before looking at what
+    /// it is of, and so sees what it did not ring for while this was set.
+    is_called: AtomicBool,
+}
+
+impl Bell {
+    pub fn new(index: u32, gate: &Arc<Gate>) -> Arc<Bell> {
+        Arc::new(Bell {
+            index,
+            gate: gate.clone(),
+            is_called: AtomicBool::new(false),
+        })
+    }
+
+    pub fn ring(self: Arc<Self>) {
+        if self.is_called.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let gate = self.gate.clone();
+        let is_first = {
+            let mut called = gate.called.lock();
+            called.push(self);
+            gate.count.store(called.len() as u32, Ordering::Release);
+            called.len() == 1
+        };
+        if is_first && gate.head.is_watched() {
+            gate.head.echo(READABLE);
+        }
+    }
+
+    pub fn was_heard(&self) {
+        self.is_called.swap(false, Ordering::AcqRel);
+    }
+}
+
+impl Watcher for Bell {
+    fn wake(self: Arc<Self>, _events: PollEvents) {
+        self.ring();
+    }
+}
+
+/// What a handle of a queue names.
+pub struct Served {
+    pub bell: Arc<Bell>,
+    /// It is on the list of those to look at.
+    pub is_ready: bool,
+    /// It is on the list of those for which there was no memory.
+    pub is_starved: bool,
+    pub what: What,
+}
+
+pub enum What {
+    Connection(Connection),
+    Listener {
+        socket: Arc<TcpSocket>,
+        /// Keeps it open.
+        _file: Arc<OpenFile>,
+    },
+    /// A file that the program wants to hear of.
+    Watched {
+        file: Weak<OpenFile>,
+        head: Arc<dyn PollHead>,
+    },
+}
+
+pub struct Connection {
+    pub socket: Arc<TcpSocket>,
+    /// Keeps it open, if it has been a file.
+    pub file: Option<Arc<OpenFile>>,
+    /// How many of its bytes the program has.
+    pub held: usize,
+    /// The program was told to wait before it sends more.
+    pub is_behind: bool,
+    /// The program knows that no more arrives.
+    pub has_ended: bool,
+    /// The program knows what the connection failed with.
+    pub has_failed: bool,
+}
+
+impl Connection {
+    pub fn new(socket: Arc<TcpSocket>, file: Option<Arc<OpenFile>>) -> Connection {
+        Connection {
+            socket,
+            file,
+            held: 0,
+            is_behind: false,
+            has_ended: false,
+            has_failed: false,
+        }
+    }
+
+    /// What it failed with, once the program knows that the stream ended.
+    pub fn failure(&mut self) -> Option<Errno> {
+        let error = self.socket.take_failure()?;
+        self.has_failed = true;
+        Some(error)
+    }
+}
+
+impl Served {
+    /// Starts to serve `what`, as number `index` of the queue that has `gate`
+    /// and `pool`. Fails with `EBUSY` for a connection that a queue serves
+    /// already.
+    pub fn new(
+        index: u32,
+        gate: &Arc<Gate>,
+        pool: &Arc<Pool>,
+        what: What,
+    ) -> Result<Served, Errno> {
+        if let What::Connection(Connection { socket, .. }) = &what {
+            if socket.is_served_from_now(true) {
+                return Err(Errno::EBUSY);
+            }
+            socket.receive_in(Some(pool));
+        }
+        let served = Served {
+            bell: Bell::new(index, gate),
+            is_ready: false,
+            is_starved: false,
+            what,
+        };
+        served.watch();
+        // Something may have happened before.
+        served.bell.clone().ring();
+        Ok(served)
+    }
+
+    fn watch(&self) {
+        let bell: Arc<dyn Watcher> = self.bell.clone();
+        match &self.what {
+            What::Connection(Connection { socket, .. }) | What::Listener { socket, .. } => {
+                socket.head().watch(bell, TcpSocket::NEWS)
+            }
+            What::Watched { head, .. } => head.watch(bell, PollEvents(u32::MAX)),
+        }
+    }
+
+    /// Lets go of it. What it has to send still goes out.
+    pub fn end(self) {
+        let bell: Arc<dyn Watcher> = self.bell;
+        match self.what {
+            What::Connection(connection) => {
+                connection.socket.head().unwatch(&bell);
+                connection.socket.receive_in(None);
+                connection.socket.is_served_from_now(false);
+                if connection.file.is_none() {
+                    connection.socket.release();
+                }
+            }
+            What::Listener { socket, .. } => socket.head().unwatch(&bell),
+            What::Watched { head, .. } => head.unwatch(&bell),
+        }
+    }
+}

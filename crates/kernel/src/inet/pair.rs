@@ -303,6 +303,17 @@ impl End {
         }
     }
 
+    /// The program here has read no further than `next` after all.
+    pub fn back_to(&self, next: Seq) {
+        let reader = &self.inward().reader.0;
+        reader.next.store(next.0, Ordering::SeqCst);
+    }
+
+    pub fn other(&self) -> Option<Arc<TcpSocket>> {
+        let place = self.outward().reader.0.place.get();
+        place.and_then(|place| place.socket.upgrade())
+    }
+
     /// The head of the other end.
     pub fn other_head(&self) -> Option<&Arc<Head>> {
         let place = self.outward().reader.0.place.get();
@@ -316,6 +327,15 @@ impl End {
 }
 
 impl Given {
+    /// What there is to do for a piece given before and then this one.
+    pub fn after(mut self, before: Option<Given>) -> Given {
+        if let Some(before) = before {
+            self.is_first |= before.is_first;
+            self.is_crowd |= before.is_crowd;
+        }
+        self
+    }
+
     /// Tells whoever waits for the bytes.
     pub fn tell(self) {
         let Some(place) = self.end.outward().reader.0.place.get() else {

@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// Opens `ops` read-write, without giving it a descriptor.
-pub(super) fn open(ops: Arc<dyn FileOps>, nonblocking: bool) -> Result<Arc<OpenFile>> {
+pub(crate) fn open(ops: Arc<dyn FileOps>, nonblocking: bool) -> Result<Arc<OpenFile>> {
     let mut flags = OpenFlags::O_RDWR;
     if nonblocking {
         flags |= OpenFlags::O_NONBLOCK;

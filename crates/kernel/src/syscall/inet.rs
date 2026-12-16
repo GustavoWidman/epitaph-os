@@ -9,7 +9,7 @@ use core::{
 };
 
 use abi::{socket::*, Errno, Iovec, Msghdr, SocketOption, Timeval};
-use buffer::Bytes;
+use buffer::{Buffer, Bytes};
 use cred::Capability;
 use landlock::Net as Ports;
 use vfs::OpenFile;
@@ -28,7 +28,7 @@ use crate::{
         filter::Filter,
         icmp::RawSocket,
         netfilter,
-        tcp::{self, Data, TcpSocket},
+        tcp::{self, TcpSocket},
         udp::{self, UdpSocket},
         Arrival, Asked, Common, Discover, Family, Owner, Socket, Tells,
     },
@@ -1202,11 +1202,12 @@ pub fn send(
                 dont_wait: flags.dont_wait,
                 more: flags.more,
             };
+            let mut cursor = source.cursor();
+            let gather = &mut |buffer: &mut Buffer, length: usize| cursor.append(buffer, length);
             let mut done = 0;
             loop {
                 let take = (total - done).min(CHUNK);
-                let chunk = source.gather(done, take)?;
-                match tcp.send(Data::Owned(chunk), send_flags, nonblocking) {
+                match tcp.send_with(take, gather, send_flags, nonblocking) {
                     Ok(sent) => {
                         done += sent;
                         if done == total || sent < take {

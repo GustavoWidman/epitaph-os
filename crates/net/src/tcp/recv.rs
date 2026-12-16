@@ -156,6 +156,12 @@ impl ReceiveQueue {
         Some(piece)
     }
 
+    /// Puts back what [`Self::take`] returned last.
+    pub fn put_back(&mut self, piece: Bytes) {
+        self.ready_len += piece.len();
+        self.ready.push_front(piece);
+    }
+
     /// Up to `max` ready bytes from `offset` on, in one slice, leaving
     /// them queued.
     pub fn peek(&self, offset: usize, max: usize) -> Option<Bytes> {
