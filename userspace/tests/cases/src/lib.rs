@@ -31,6 +31,7 @@ pub mod supervise;
 pub mod trace;
 pub mod tunnel;
 pub mod ucred;
+pub mod unix;
 pub mod unnamed_files;
 pub mod uring;
 pub mod vgetrandom;
