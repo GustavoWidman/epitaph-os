@@ -56,14 +56,15 @@ const ROUTER_SOLICITATIONS: u32 = 3;
 const SOLICITATION_INTERVAL: Duration = Duration::from_secs(4);
 
 /// A frame `port`'s card received, without its frame check sequence, and
-/// what the card says of its checksum.
-pub fn receive(port: &Port, frame: Bytes, offload: &vnet::Header) {
-    let length = frame.len();
-    let Ok(header) = Header::parse(frame.as_slice()) else {
+/// what the card says of its checksum. Its first piece has all headers.
+pub fn receive(port: &Port, mut frame: Payload, offload: &vnet::Header) {
+    let front = frame.pieces().first().map_or(&[][..], Bytes::as_slice);
+    let Ok(header) = Header::parse(front) else {
         port.count(Count::ReceiveError);
         return;
     };
-    let mut packet = Packet::from_wire(frame.slice(header.len()..length));
+    frame.advance(header.len());
+    let mut packet = Packet::from_pieces(frame);
     if offload.apply(header.len(), &mut packet).is_err() {
         port.count(Count::ReceiveError);
         return;
