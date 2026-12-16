@@ -1,7 +1,8 @@
 //! `eventfd`: a 64-bit counter as a file. A write adds to it; a read takes
 //! all of it, or one in semaphore mode, and waits while it is zero.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Errno;
 use vfs::{FileOps, OpenFile, PollEvents, PollHead};
@@ -12,6 +13,8 @@ use crate::{poll::Head, process::signal::Restart, sync::IrqSpinLock};
 const MAX: u64 = u64::MAX - 1;
 
 pub struct EventFd {
+    /// Identifies this counter across duplicated descriptors in fdinfo.
+    id: u64,
     count: IrqSpinLock<u64>,
     semaphore: bool,
     /// Readers wait for `IN`, writers for `OUT`.
@@ -20,7 +23,9 @@ pub struct EventFd {
 
 impl EventFd {
     pub fn new(initial: u64, semaphore: bool) -> Arc<EventFd> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Arc::new(EventFd {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             count: IrqSpinLock::new(initial),
             semaphore,
             head: Arc::new(Head::new()),
@@ -111,6 +116,16 @@ impl FileOps for EventFd {
 
     fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
         Some(self.head.clone())
+    }
+
+    /// The count is hexadecimal even though the identifier is decimal.
+    fn fdinfo(&self) -> String {
+        let count = *self.count.lock();
+        format!(
+            "eventfd-count: {count:16x}\neventfd-id: {}\neventfd-semaphore: {}\n",
+            self.id,
+            u8::from(self.semaphore)
+        )
     }
 
     fn name(&self) -> Vec<u8> {
