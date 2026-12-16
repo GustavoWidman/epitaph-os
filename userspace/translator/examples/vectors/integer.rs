@@ -35,7 +35,7 @@ fn compare(case: &Case) {
     }
 }
 
-fn sample(arch: Arch, rng: &mut Random) -> Case {
+pub(super) fn sample(arch: Arch, rng: &mut Random) -> Case {
     let mut c = Case::generate(arch, rng, 0);
     c.bytes.clear();
     c.auxiliary = true;

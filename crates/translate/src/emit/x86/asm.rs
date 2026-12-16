@@ -1,6 +1,8 @@
 //! x86-64 encodings, with RDI as the state pointer. RAX and RCX
 //! carry the operands for the general two-input forms.
 
+mod bits;
+mod packed;
 use super::*;
 use crate::ir::{ShiftKind::*, Shifted};
 
@@ -10,48 +12,6 @@ pub(super) const STORE: u8 = 0x89;
 impl X86 {
     fn bytes(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes)
-    }
-    pub(super) fn movdqu(&mut self, load: bool, xmm: u8, slot: u8) {
-        self.bytes(&[
-            0xf3,
-            0x0f,
-            if load { 0x6f } else { 0x7f },
-            0x87 | (xmm << 3),
-        ]);
-        self.bytes(&(u32::from(slot) * 8).to_le_bytes());
-    }
-    pub(super) fn sse2(&mut self, v: crate::simd::Vector) {
-        use crate::simd::Packed::*;
-        let size = v.bits.ilog2() as u8 - 3;
-        let (left, right) = if matches!(v.op, Bic) {
-            (v.y, v.x)
-        } else {
-            (v.x, v.y)
-        };
-        self.movdqu(true, 0, left);
-        let opcode = match v.op {
-            Copy => return self.movdqu(false, 0, v.dst),
-            Or => 0xeb,
-            And => 0xdb,
-            Xor => 0xef,
-            Bic => 0xdf,
-            Add if size == 3 => 0xd4,
-            Add => 0xfc + size,
-            Sub => 0xf8 + size,
-            Mul => 0xd5,
-            Equal => 0x74 + size,
-            Greater => 0x64 + size,
-            Min => 0xda + 16 * size,
-            Max => 0xde + 16 * size,
-            SaturatingAdd(signed) => 0xdc + 16 * u8::from(signed) + size,
-            SaturatingSub(signed) => 0xd8 + 16 * u8::from(signed) + size,
-            Average => 0xe0 + 3 * size,
-            Zip(high) if size == 3 => 0x6c + u8::from(high),
-            Zip(high) => 0x60 + 8 * u8::from(high) + size,
-        };
-        self.movdqu(true, 1, right);
-        self.bytes(&[0x66, 0x0f, opcode, 0xc1]);
-        self.movdqu(false, 0, v.dst);
     }
     pub(super) fn load(
         &mut self,
@@ -346,25 +306,6 @@ impl X86 {
         self.binary(opcode, dst, src);
         true
     }
-    pub(super) fn signed_to_float(&mut self, bits: u8) {
-        self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x48, 0x0f, 0x2a, 0xc0]);
-        self.bytes(&[0x66, if bits == 64 { 0x48 } else { 0x40 }, 0x0f, 0x7e, 0xc0])
-    }
-    pub(super) fn float_binary(&mut self, op: crate::simd::Float, bits: u8) {
-        use crate::simd::Float::*;
-        let rex = if bits == 64 { 0x48 } else { 0x40 };
-        self.bytes(&[0x66, rex, 0x0f, 0x6e, 0xc0]);
-        self.bytes(&[0x66, rex, 0x0f, 0x6e, 0xc9]);
-        let opcode = match op {
-            Add => 0x58,
-            Sub => 0x5c,
-            Mul => 0x59,
-            Div => 0x5e,
-            Sqrt => 0x51,
-        };
-        self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x0f, opcode, 0xc1]);
-        self.bytes(&[0x66, rex, 0x0f, 0x7e, 0xc0])
-    }
     pub(super) fn accumulator_alu(&mut self, alu: Alu) {
         self.bytes(match alu {
             AddShift(_) | SignExtend(_) => unreachable!(),
@@ -529,41 +470,6 @@ impl X86 {
 }
 
 impl X86 {
-    pub(super) fn movdqu_indirect(&mut self, load: bool) {
-        self.bytes(&[0xf3, 0x0f, if load { 0x6f } else { 0x7f }, 0]);
-    }
-    pub(super) fn zero_xmm(&mut self) {
-        self.bytes(&[0x66, 0x0f, 0xef, 0xc0]);
-    }
-    pub(super) fn scalar_home(&mut self, bits: u8, op: Option<crate::simd::Float>, slot: u8) {
-        use crate::simd::Float::*;
-        let opcode = match op {
-            None => 0x10,
-            Some(Add) => 0x58,
-            Some(Mul) => 0x59,
-            Some(Sub) => 0x5c,
-            Some(Div) => 0x5e,
-            Some(Sqrt) => 0x51,
-        };
-        self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x0f, opcode, 0x87]);
-        self.bytes(&(u32::from(slot) * 8).to_le_bytes());
-    }
-    pub(super) fn unordered_compare(&mut self, bits: u8, slot: Option<u8>) {
-        if bits == 64 {
-            self.0.push(0x66);
-        }
-        if let Some(slot) = slot {
-            self.bytes(&[0x0f, 0x2e, 0x87]);
-            self.bytes(&(u32::from(slot) * 8).to_le_bytes());
-        } else {
-            self.bytes(&[0x0f, 0x2e, 0xc0]);
-        }
-    }
-    pub(super) fn save_ordered_equal(&mut self, slot: u8) {
-        self.bytes(&[0x0f, 0x94, 0xc0, 0x0f, 0x9b, 0xc1]); // SETE AL, SETNP CL
-        self.bytes(&[0x20, 0xc8, 0x88, 0x87]); // AND AL,CL, MOV [RDI+slot],AL
-        self.bytes(&(u32::from(slot) * 8).to_le_bytes());
-    }
     pub(super) fn locked_pair(&mut self, bits: u8) {
         self.0.push(0xf0);
         if bits == 64 {
@@ -649,171 +555,6 @@ mod instrumentation {
 pub(crate) use instrumentation::*;
 
 impl X86 {
-    pub(super) fn population(&mut self, hardware: bool) {
-        if hardware {
-            self.bytes(&[0xf3, 0x48, 0x0f, 0xb8, 0xc0]);
-            return;
-        }
-        self.bytes(&[0x31, 0xc9]); // XOR ECX,ECX
-        let top = self.0.len();
-        self.bytes(&[0x48, 0xd1, 0xe8, 0x83, 0xd1, 0]); // SHR RAX,1 and ADC ECX,0
-        self.test_accumulator();
-        self.retry_mismatch(top);
-        self.mov(0, 1);
-    }
-
-    pub(super) fn crc(&mut self, bits: u8, castagnoli: bool, hardware: bool) {
-        if hardware && castagnoli {
-            if bits == 16 {
-                self.0.push(0x66);
-            }
-            self.0.push(0xf2);
-            if bits == 64 {
-                self.0.push(0x48);
-            }
-            self.bytes(&[0x0f, 0x38, 0xf0 | u8::from(bits != 8), 0xc1]);
-            return;
-        }
-        let polynomial = crate::ir::polynomial(castagnoli);
-        for n in 0..bits / 8 {
-            if n != 0 {
-                self.bytes(&[0x48, 0xc1, 0xe9, 8]); // SHR RCX,8
-            }
-            self.bytes(&[0x30, 0xc8]); // XOR AL,CL
-            for _ in 0..8 {
-                self.bytes(&[0xd1, 0xe8, 0x73, 5, 0x35]); // SHR EAX,1 and skip XOR if CF is clear
-                self.bytes(&polynomial.to_le_bytes());
-            }
-        }
-    }
-}
-
-impl X86 {
-    pub(super) fn not_equal_accumulator(&mut self) {
-        self.bytes(&[0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0]); // SETNE AL, MOVZX EAX,AL
-    }
-}
-
-impl X86 {
-    /// BT r/m64,imm8 leaves the selected bit in carry.
-    pub(super) fn test_bit(&mut self, slot: u8, bit: u8) {
-        if let Some(r) = self.reg(Place::State(slot)) {
-            self.bytes(&[0x48 | r >> 3, 0x0f, 0xba, 0xe0 | (r & 7)]);
-        } else {
-            self.bytes(&[0x48, 0x0f, 0xba, 0xa7]);
-            self.bytes(&(u32::from(slot) * 8).to_le_bytes());
-        }
-        self.0.push(bit);
-    }
-
-    pub(super) fn flag_literal(&mut self, slot: u8, bit: u8) {
-        self.bytes(&[0xc6, 0x87]);
-        self.bytes(&(u32::from(slot) * 8).to_le_bytes());
-        self.0.push(bit);
-    }
-
-    /// MOVK updates one 16-bit field. Rotate a pinned register to put
-    /// the selected halfword in the low position for MOV r16,imm16.
-    pub(super) fn insert_word(&mut self, slot: u8, bits: u8, shift: u8, value: u16) {
-        if let Some(r) = self.reg(Place::State(slot)) {
-            if shift != 0 {
-                self.width_prefix(bits, 0, r);
-                self.bytes(&[0xc1, 0xc8 | (r & 7), shift]);
-            }
-            self.0.push(0x66);
-            if r >= 8 {
-                self.0.push(0x41);
-            }
-            self.0.push(0xb8 | (r & 7));
-            self.bytes(&value.to_le_bytes());
-            if shift != 0 {
-                self.width_prefix(bits, 0, r);
-                self.bytes(&[0xc1, 0xc0 | (r & 7), shift]);
-            } else if bits == 32 {
-                self.width_prefix(32, r, r);
-                self.bytes(&[0x89, 0xc0 | (r & 7) << 3 | (r & 7)]);
-            }
-        } else {
-            let base = u32::from(slot) * 8;
-            self.bytes(&[0x66, 0xc7, 0x87]);
-            self.bytes(&(base + u32::from(shift / 8)).to_le_bytes());
-            self.bytes(&value.to_le_bytes());
-            if bits == 32 {
-                self.bytes(&[0xc7, 0x87]);
-                self.bytes(&(base + 4).to_le_bytes());
-                self.bytes(&[0; 4]);
-            }
-        }
-    }
-}
-
-impl X86 {
-    /// Branch to the fallback NZCV literal when a CCMP or CCMN
-    /// predicate is false. The four flag homes contain zero or one.
-    pub(super) fn skip_unless_arm_condition(&mut self, condition: u8) -> Option<usize> {
-        const JE: u8 = 4;
-        const JNE: u8 = 5;
-        const JBE: u8 = 6;
-        let skip = match condition >> 1 {
-            group @ 0..=3 => {
-                let slot = [crate::Z, crate::C, crate::N, crate::V][usize::from(group)];
-                assert!(self.immediate(7, Place::State(slot), 0, 32));
-                JE
-            }
-            4 => {
-                // C > Z is equivalent to C && !Z.
-                self.materialize(0, Place::State(crate::C));
-                self.binary_source(0x3b, 32, 0, Place::State(crate::Z));
-                JBE
-            }
-            group @ (5 | 6) => {
-                self.materialize(0, Place::State(crate::N));
-                self.binary_source(0x33, 32, 0, Place::State(crate::V));
-                if group == 6 {
-                    self.binary_source(0x0b, 32, 0, Place::State(crate::Z));
-                }
-                JNE
-            }
-            _ => return None,
-        };
-        Some(self.assemble_condition(Some(skip ^ (condition & 1))))
-    }
-}
-
-impl X86 {
-    /// MOVD/MOVQ followed by PUNPCKLDQ/PUNPCKLQDQ assembles both
-    /// values before the one potentially faulting guest store.
-    pub(super) fn pack_pair(&mut self, bits: u8, first: u8, second: u8) {
-        for (xmm, slot) in [(0, first), (1, second)] {
-            self.0.push(0x66);
-            if slot == 31 {
-                self.bytes(&[0x0f, 0xef, 0xc0 | (xmm << 3) | xmm]);
-            } else if let Some(r) = self.reg(Place::State(slot)) {
-                self.width_prefix(bits, xmm, r);
-                self.bytes(&[0x0f, 0x6e, 0xc0 | (xmm << 3) | (r & 7)]);
-            } else {
-                self.width_prefix(bits, xmm, 7);
-                self.bytes(&[0x0f, 0x6e, 0x87 | (xmm << 3)]);
-                self.bytes(&(u32::from(slot) * 8).to_le_bytes());
-            }
-        }
-        self.bytes(&[0x66, 0x0f, if bits == 32 { 0x62 } else { 0x6c }, 0xc1]);
-    }
-
-    pub(super) fn store_pair(&mut self, bits: u8, base: u8, offset: i32) {
-        self.0.push(if bits == 32 { 0x66 } else { 0xf3 });
-        self.width_prefix(32, 0, base);
-        self.bytes(&[
-            0x0f,
-            if bits == 32 { 0xd6 } else { 0x7f },
-            0x80 | (base & 7),
-        ]);
-        if base & 7 == 4 {
-            self.0.push(0x24);
-        }
-        self.bytes(&offset.to_le_bytes());
-    }
-
     pub(super) fn clear_monitor(&mut self) {
         self.bytes(&[0x48, 0xc7, 0x87]);
         self.bytes(&(u32::from(crate::RESERVATION) * 8).to_le_bytes());

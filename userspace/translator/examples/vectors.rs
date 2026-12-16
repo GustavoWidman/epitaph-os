@@ -8,6 +8,8 @@ mod cache;
 mod dispatch;
 #[path = "vectors/division.rs"]
 mod division;
+#[path = "vectors/extensions.rs"]
+mod extensions;
 #[path = "vectors/families.rs"]
 mod families;
 #[path = "../src/fault.rs"]
@@ -450,6 +452,7 @@ fn main() {
         fault::install().unwrap();
     }
     match args.first().map(String::as_str) {
+        Some("extensions") => extensions::check(),
         Some("ordering") => ordering::check(args[1].parse().unwrap()),
         Some("replay") => {
             let file = fs::read_to_string(&args[1]).unwrap();

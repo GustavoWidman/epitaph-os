@@ -86,6 +86,7 @@ pub(super) enum Packed {
     SaturatingSub(bool),
     Average,
     Zip(bool),
+    Carryless(u8),
 }
 
 fn infinity(bits: u8) -> u64 {

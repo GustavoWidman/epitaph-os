@@ -56,6 +56,8 @@ pub struct Features {
     pub crc32: bool,
     /// Hardware population count on an x86 host.
     pub popcnt: bool,
+    /// PMULL on Arm or PCLMULQDQ on x86.
+    pub carryless: bool,
 }
 
 /// Where control goes after a block. The state holds the chosen address,

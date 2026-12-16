@@ -41,7 +41,7 @@ impl Reader<'_> {
                 return Some(());
             }
             (0x38, 0x10 | 0x14 | 0x15 | 0x17 | 0x28..=0x2b | 0x37..=0x41)
-            | (0x3a, 0x0c..=0x0e | 0x42) => {}
+            | (0x3a, 0x0c..=0x0e | 0x42 | 0x44) => {}
             _ => return None,
         }
         let y = match rm {
@@ -57,6 +57,25 @@ impl Reader<'_> {
                 [b.load(addr, 64), b.load(b.alu(Add, addr, Imm(8)), 64)]
             }
         };
+        if op == 0x44 {
+            if let Operand::Register(n) = rm {
+                b.vector.set(Some(crate::simd::Vector {
+                    dst,
+                    x: dst,
+                    y: VECTOR + n * 2,
+                    bits: 64,
+                    op: crate::simd::Packed::Carryless(control & 0x11),
+                }));
+            }
+            let lhs = x[usize::from(control & 1)];
+            let rhs = y[usize::from((control >> 4) & 1)];
+            let lo = b.polynomial_low(lhs, rhs);
+            // Reversing both factors reverses the 127 coefficients.
+            let rev = b.polynomial_low(b.reverse_bits(lhs), b.reverse_bits(rhs));
+            b.write(dst, lo);
+            b.write(dst + 1, b.alu(Shr, b.reverse_bits(rev), Imm(1)));
+            return Some(());
+        }
         if op == 0x17 {
             let empty = |invert| {
                 let common = |h: usize| b.alu(And, b.alu(Xor, x[h], Imm(invert)), y[h]);
@@ -209,6 +228,27 @@ impl Reader<'_> {
 }
 
 impl Builder {
+    /// Space coefficients four bits apart. In one product there are
+    /// at most 16 terms per coefficient, and 16 is only possible at
+    /// bit 60 or above. Its carry falls outside the low word. XOR the
+    /// products with equal offsets and retain only their parity bits.
+    fn polynomial_low(&self, a: Value, b: Value) -> Value {
+        let mask = |n| Imm(0x1111_1111_1111_1111u64 << n);
+        let split = |v| [0, 1, 2, 3].map(|i| self.alu(And, v, mask(i)));
+        let x = split(a);
+        let y = split(b);
+        let mut result = Imm(0);
+        for n in 0..4 {
+            let mut product = Imm(0);
+            for (i, &part) in x.iter().enumerate() {
+                let term = self.alu(Mul, part, y[(n + 4 - i) % 4]);
+                product = self.alu(Xor, product, term);
+            }
+            result = self.alu(Or, result, self.alu(And, product, mask(n)));
+        }
+        result
+    }
+
     fn element_at(&self, pair: Pair, i: u8, bits: u8) -> Value {
         self.low(
             self.alu(

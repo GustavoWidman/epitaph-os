@@ -1,0 +1,98 @@
+//! Independent byte and polynomial references also run on machines
+//! where the native instruction would trap.
+
+use super::{integer::sample, Arch, Random, SEED};
+
+pub(super) fn check() {
+    movbe(&mut Random(SEED ^ 0xf038));
+    carryless(&mut Random(SEED ^ 0x443a));
+}
+
+fn movbe(rng: &mut Random) {
+    for bytes in [2, 4, 8] {
+        for store in [false, true] {
+            for offset in [0, 1, 7, 16, 41, 56] {
+                let mut c = sample(Arch::X86, rng);
+                let r = rng.next() as usize % 4;
+                match bytes {
+                    2 => c.bytes.push(0x66),
+                    8 => c.bytes.push(0x48),
+                    _ => {}
+                }
+                c.bytes.extend([
+                    0x0f,
+                    0x38,
+                    0xf0 | u8::from(store),
+                    0x46 | (r as u8) << 3,
+                    offset as u8,
+                ]);
+                let mut state = c.before.clone();
+                state.pc = c.bytes.len() as u64;
+                let mut data = c.memory.map(u64::to_le_bytes).concat();
+                let mut reg = state.r[r].to_le_bytes();
+                let mem = &mut data[offset..offset + bytes];
+                if store {
+                    mem.copy_from_slice(&reg[..bytes]);
+                    mem.reverse();
+                } else {
+                    if bytes == 4 {
+                        reg.fill(0);
+                    }
+                    reg[..bytes].copy_from_slice(mem);
+                    reg[..bytes].reverse();
+                    state.r[r] = u64::from_le_bytes(reg);
+                }
+                let actual = c.execute(false);
+                assert_eq!(actual.0, state);
+                assert_eq!(actual.1.map(u64::to_le_bytes).concat(), data);
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("movbe") {
+                    assert_eq!(actual, c.execute(true));
+                }
+            }
+        }
+    }
+}
+
+fn carryless(rng: &mut Random) {
+    for select in [0u8, 1, 0x10, 0x11] {
+        for source in [0xc0, 0xc1, 0x06] {
+            for iteration in 0..8 {
+                let mut c = sample(Arch::X86, rng);
+                let control = select | (rng.next() as u8 & !0x11);
+                c.bytes = vec![0x66, 0x0f, 0x3a, 0x44, source, control];
+                if iteration == 0 {
+                    // Exercise the largest possible coefficient.
+                    c.before.v[0] = [u64::MAX; 2];
+                    c.before.v[1] = [u64::MAX; 2];
+                    c.memory.fill(u64::MAX);
+                }
+                let lhs = c.before.v[0][usize::from(select & 1)];
+                let index = usize::from(select >> 4);
+                let rhs = if source == 6 {
+                    c.memory[index]
+                } else {
+                    c.before.v[usize::from(source & 1)][index]
+                };
+                let mut product = 0u128;
+                for bit in 0..64 {
+                    if lhs & (1 << bit) != 0 {
+                        product ^= u128::from(rhs) << bit;
+                    }
+                }
+                let mut expected = c.before.clone();
+                expected.v[0] = [product as u64, (product >> 64) as u64];
+                expected.pc = c.bytes.len() as u64;
+                let result = c.execute(false);
+                assert_eq!(result, (expected, c.memory));
+                let mut features = super::host::features();
+                if features.carryless {
+                    features.carryless = false;
+                    assert_eq!(result, c.linked_with(features));
+                    #[cfg(target_arch = "x86_64")]
+                    assert_eq!(result, c.execute(true));
+                }
+            }
+        }
+    }
+}

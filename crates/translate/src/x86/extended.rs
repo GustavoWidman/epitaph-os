@@ -3,6 +3,28 @@
 use super::*;
 
 impl Reader<'_> {
+    fn byte_swap(&self, to: Operand, from: Operand, bits: u8) {
+        // High register bits shift out. Memory must read the exact width.
+        let input = match from {
+            Operand::Register(r) => Reg(r),
+            _ => self.get(from, bits),
+        };
+        let full = self.b.alu(ReverseBytes, input, Imm(0));
+        let value = self.b.alu(Shr, full, Imm((64 - bits).into()));
+        self.put(to, bits, value)
+    }
+
+    pub(super) fn movbe(&mut self, store: bool) -> Option<()> {
+        let bits = self.bits();
+        let (r, mem @ Operand::Memory(..)) = self.modrm(bits)? else {
+            return None;
+        };
+        let reg = Operand::Register(r);
+        let (to, from) = if store { (mem, reg) } else { (reg, mem) };
+        self.byte_swap(to, from, bits);
+        Some(())
+    }
+
     fn cpuid(&self) {
         // Describe the guest independently of the host. Partial support
         // for SSE2 does not suffice to advertise the whole extension.
@@ -210,9 +232,8 @@ impl Reader<'_> {
                 self.put(Operand::Register(r), bits, b.select(zero, Reg(r), index))
             }
             0xc8..=0xcf if bits != 16 => {
-                let r = self.ext(op);
-                let full = b.alu(ReverseBytes, Reg(r), Imm(0));
-                b.write(r, b.alu(Shr, full, Imm((64 - bits).into())))
+                let reg = Operand::Register(self.ext(op));
+                self.byte_swap(reg, reg, bits)
             }
             0xba | 0xa3 | 0xab | 0xb3 | 0xbb => self.test_bit(op, bits)?,
             0xb6 | 0xb7 | 0xbe | 0xbf => {

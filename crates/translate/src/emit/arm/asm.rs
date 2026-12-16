@@ -50,6 +50,25 @@ impl Arm {
         let size = (v.bits.ilog2() - 3) << 22;
         let unsigned = |signed: bool| u32::from(!signed) << 29;
         let opcode = match v.op {
+            Carryless(control) => {
+                const PMULL: u32 = 0x0ee0e000;
+                const PMULL2: u32 = PMULL | 1 << 30;
+                const EXT_EIGHT: u32 = 0x6e004000;
+                let (mut x, mut y) = (reg(v.x), reg(v.y));
+                let opcode = match control {
+                    0 => PMULL,
+                    0x11 => PMULL2,
+                    _ => {
+                        // Move just the high input into V0.D[0]. The
+                        // pinned inputs remain intact even for aliases.
+                        let high = if control == 1 { &mut x } else { &mut y };
+                        self.word(EXT_EIGHT | *high << 16 | *high << 5);
+                        *high = 0;
+                        PMULL
+                    }
+                };
+                return self.word(opcode | y << 16 | x << 5 | reg(v.dst));
+            }
             Copy | Or => 0x4ea01c00,
             And => 0x4e201c00,
             Xor => 0x6e201c00,

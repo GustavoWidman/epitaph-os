@@ -10,6 +10,7 @@ pub(crate) fn features() -> Features {
             rcpc: std::arch::is_aarch64_feature_detected!("rcpc"),
             rcpc2: std::arch::is_aarch64_feature_detected!("rcpc2"),
             flagm: std::arch::is_aarch64_feature_detected!("flagm"),
+            carryless: std::arch::is_aarch64_feature_detected!("pmull"),
             lse: std::arch::is_aarch64_feature_detected!("lse"),
             ..Features::default()
         }
@@ -18,6 +19,7 @@ pub(crate) fn features() -> Features {
     {
         Features {
             crc32: std::arch::is_x86_feature_detected!("sse4.2"),
+            carryless: std::arch::is_x86_feature_detected!("pclmulqdq"),
             popcnt: std::arch::is_x86_feature_detected!("popcnt"),
             ..Features::default()
         }
