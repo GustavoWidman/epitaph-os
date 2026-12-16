@@ -46,6 +46,15 @@ fn information() {
     assert_eq!(&info[4..8], &[0; 4]);
     assert_eq!(info[8..10], [0; 2]);
     assert_eq!(info[10] & 47, 47);
+    assert_eq!(info[10] & 255, 255);
+    for size in [64u64, 71, 72, 80, 88] {
+        info[0] = 16;
+        expect(ask(size, ptr), Ok(0), "dumpability");
+        assert_eq!(info[0], if size < 72 { 7 } else { 23 });
+        if size >= 72 {
+            assert_eq!(info[8], 4);
+        }
+    }
     info[0] = SUPPORTED;
     info[10] = 42;
     expect(ask(80u64, ptr), Ok(0), "without the supported mask");

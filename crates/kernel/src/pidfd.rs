@@ -63,7 +63,10 @@ impl Target {
         const CREDS: u64 = 2;
         const CGROUP: u64 = 4;
         const EXIT: u64 = 8;
+        const CORE: u64 = 16;
         const SUPPORTED: u64 = 32;
+        const SIGNAL: u64 = 64;
+        const CODE: u64 = 128;
 
         if arg == 0 {
             return Err(Errno::EINVAL);
@@ -112,9 +115,36 @@ impl Target {
             info.exit_code = status.wait_status();
             info.mask |= EXIT;
         }
+        if request & CORE != 0 {
+            use crate::process::coredump::Dumpable;
+            let core = &process.controls.core;
+            let cause = matches!(self, Target::Process(_))
+                .then(|| core.cause())
+                .flatten();
+            if info.mask & PID != 0 || cause.is_some() {
+                info.mask |= CORE;
+                info.coredump_mask = match core.dumpable() {
+                    Dumpable::No => 2,
+                    Dumpable::ToUser => 4,
+                    Dumpable::ToRoot => 8,
+                };
+                if let Some((signal, code)) = cause {
+                    info.mask |= SIGNAL | CODE;
+                    info.coredump_mask |= 1;
+                    info.coredump_signal = signal;
+                    info.coredump_code = code;
+                }
+            }
+        }
         if request & SUPPORTED != 0 {
             info.mask |= SUPPORTED;
-            info.supported_mask = PID | CREDS | CGROUP | EXIT | SUPPORTED;
+            info.supported_mask = PID | CREDS | CGROUP | EXIT | CORE | SUPPORTED | SIGNAL | CODE;
+        }
+        if size < 72 {
+            info.mask &= !(CORE | SIGNAL);
+        }
+        if size < 80 {
+            info.mask &= !CODE;
         }
         if size < size_of::<PidfdInfo>() {
             info.mask &= !SUPPORTED;

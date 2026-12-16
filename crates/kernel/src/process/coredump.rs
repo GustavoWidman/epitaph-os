@@ -8,7 +8,7 @@
 //! writing thread, and cuts the file short.
 
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use abi::{
     ptrace::{ElfPrpsinfo, ElfPrstatusHead, NoteType},
@@ -103,6 +103,8 @@ pub fn set_guard(value: u32) -> Result<(), Errno> {
 /// What a process says about its core dumps.
 pub struct Choice {
     dumpable: AtomicU32,
+    /// Signal and si_code published together when a helper receives a pidfd.
+    cause: AtomicU64,
     /// `/proc/<pid>/coredump_filter`.
     filter: AtomicU32,
 }
@@ -111,12 +113,18 @@ impl Default for Choice {
     fn default() -> Choice {
         Choice {
             dumpable: AtomicU32::new(Dumpable::ToUser as u32),
+            cause: AtomicU64::new(0),
             filter: AtomicU32::new(Filter::DEFAULT.0),
         }
     }
 }
 
 impl Choice {
+    pub fn cause(&self) -> Option<(u32, u32)> {
+        let cause = self.cause.load(Ordering::Relaxed);
+        (cause != 0).then_some((cause as u32, (cause >> 32) as u32))
+    }
+
     pub fn dumpable(&self) -> Dumpable {
         let raw = self.dumpable.load(Ordering::Relaxed);
         Dumpable::from_raw(raw).expect("only known values are stored")
@@ -226,7 +234,7 @@ enum Destination {
     /// The name of a file, and whether root makes it, for a process that is
     /// not its user's to look into.
     File(Vec<u8>, bool),
-    Program(Vec<Vec<u8>>),
+    Program(Vec<Vec<u8>>, bool),
 }
 
 /// Ends the process of the calling thread for the signal in `info`, which the
@@ -316,7 +324,7 @@ fn destination(thread: &Thread, info: &Siginfo) -> Option<Destination> {
             }
             Some(Destination::File(name, guarded))
         }
-        Some(Target::Program(arguments)) => Some(Destination::Program(arguments)),
+        Some(Target::Program(arguments, pidfd)) => Some(Destination::Program(arguments, pidfd)),
         None => None,
     }
 }
@@ -377,7 +385,7 @@ fn open_and_write(
             let mut output = Output::new(process, &file, Some(limit));
             write(&mut output, process, &threads, info)
         }
-        Destination::Program(arguments) => {
+        Destination::Program(arguments, pidfd) => {
             let limit = PIPE_LIMIT.load(Ordering::Relaxed);
             let others = PIPING.fetch_add(1, Ordering::Relaxed);
             let dumped = if limit != 0 && others >= limit {
@@ -388,7 +396,7 @@ fn open_and_write(
                 );
                 false
             } else {
-                match start_program(arguments) {
+                match start_program(arguments, pidfd.then_some((process, info))) {
                     Some(stdin) => {
                         let mut output = Output::new(process, &stdin, None);
                         let dumped = write(&mut output, process, &threads, info);
@@ -454,12 +462,22 @@ fn surroundings() -> Option<(Arc<FsContext>, Arc<Namespaces>)> {
 
 /// Starts the program that `arguments` name as root's, and returns what it
 /// reads from its standard input. `None` if there is no such program.
-fn start_program(arguments: Vec<Vec<u8>>) -> Option<Arc<OpenFile>> {
+fn start_program(
+    arguments: Vec<Vec<u8>>,
+    target: Option<(&Arc<Process>, &Siginfo)>,
+) -> Option<Arc<OpenFile>> {
     let (reader, writer) = pipe::new();
     let reader = OpenFile::anonymous(reader, OpenFlags::O_RDONLY).ok()?;
     let writer = OpenFile::anonymous(writer, OpenFlags::O_WRONLY).ok()?;
     let files = Arc::new(FdTable::new(vfs::DEFAULT_NOFILE));
     files.insert(reader, false).ok()?;
+    if let Some((process, info)) = target {
+        let pidfd = crate::pidfd::PidFd::of_process(process.clone());
+        let file = OpenFile::anonymous(Arc::new(pidfd), OpenFlags::O_RDWR).ok()?;
+        files.insert_at(3, file, false).ok()?;
+        let cause = u64::from(info.si_signo as u32) | (u64::from(info.si_code as u32) << 32);
+        process.controls.core.cause.store(cause, Ordering::Relaxed);
+    }
     let limit = Rlimit {
         rlim_cur: 1,
         rlim_max: 1,
