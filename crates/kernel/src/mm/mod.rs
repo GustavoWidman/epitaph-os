@@ -5,6 +5,7 @@ mod cache;
 pub mod frame;
 mod heap;
 pub mod paging;
+pub mod promise;
 mod row;
 mod scattered;
 pub mod stack;

@@ -208,11 +208,19 @@ impl AddressSpace {
 
     /// The pages of `range` that mappings `wanted` picks cover.
     pub fn pages_within(&self, range: Range<u64>, wanted: impl Fn(&Vma) -> bool) -> u64 {
-        self.overlapping(range.start, range.end)
-            .filter(|vma| wanted(vma))
-            .map(|vma| vma.end.as_u64().min(range.end) - vma.start.as_u64().max(range.start))
-            .sum::<u64>()
-            / PAGE_SIZE as u64
+        self.pieces(range)
+            .filter(|(vma, _)| wanted(vma))
+            .map(|(_, pages)| pages)
+            .sum()
+    }
+
+    /// The mappings in `range`, each with how many of its pages are in it.
+    pub fn pieces(&self, range: Range<u64>) -> impl Iterator<Item = (&Vma, u64)> {
+        self.overlapping(range.start, range.end).map(move |vma| {
+            let end = vma.end.as_u64().min(range.end);
+            let len = end - vma.start.as_u64().max(range.start);
+            (vma, len / PAGE_SIZE as u64)
+        })
     }
 
     /// Has every mapping made from here on start out with `traits`.

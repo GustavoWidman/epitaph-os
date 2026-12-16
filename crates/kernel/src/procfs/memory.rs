@@ -286,7 +286,11 @@ fn flags(vma: &Vma) -> String {
         ("rr", is(Traits::RANDOM)),
         ("dc", is(Traits::DONT_FORK)),
         ("lf", is(Traits::ON_FAULT)),
-        ("ac", !shared && may(Protection::WRITE)),
+        (
+            "ac",
+            !shared && may(Protection::WRITE) && !is(Traits::NO_RESERVE),
+        ),
+        ("nr", is(Traits::NO_RESERVE)),
         ("wf", is(Traits::WIPE_ON_FORK)),
         ("dd", is(Traits::DONT_DUMP)),
         ("hg", is(Traits::HUGE)),

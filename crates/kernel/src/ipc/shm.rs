@@ -21,7 +21,7 @@ use super::{now, Limit, Namespace};
 use crate::{
     fs,
     mm::{
-        self,
+        promise,
         user::{AddressSpace, Backing, FileObject, Placement, Protection, Sharing, VmaName},
         VirtAddr, PAGE_SIZE,
     },
@@ -186,7 +186,7 @@ impl Segments {
             return Err(Errno::EINVAL);
         }
         let pages = size.div_ceil(PAGE_SIZE as u64);
-        if reserve && size > mm::stats().total_bytes {
+        if reserve && !promise::may_ask_for(pages) {
             return Err(Errno::ENOMEM);
         }
         let file = fs::unnamed(format!("SYSV{key:08x}").as_bytes(), flags & 0o777, &cred)?;

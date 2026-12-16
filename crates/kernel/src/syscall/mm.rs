@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     mm::{
+        promise,
         user::{Backing, FileObject, Placement, Protection, Sharing, Traits, Vma, VmaName},
         VirtAddr, PAGE_SIZE,
     },
@@ -26,7 +27,9 @@ pub fn brk(address: u64) -> Result {
             let traits = space.future_traits();
             let more = address.saturating_sub(old);
             let pages = more.div_ceil(PAGE_SIZE as u64);
-            if pages > 0 && !current.process().may_map(space, pages, true)
+            let may_grow =
+                || promise::may_ask_for(pages) && current.process().may_map(space, pages, true);
+            if pages > 0 && !may_grow()
                 || traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), more)
             {
                 return (old, old, traits);
@@ -83,7 +86,8 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
             if flags.0 & refused.0 != 0 {
                 return Err(Errno::EINVAL);
             }
-            asked = Traits::DROPPABLE | Traits::WIPE_ON_FORK | Traits::DONT_DUMP;
+            asked =
+                Traits::DROPPABLE | Traits::WIPE_ON_FORK | Traits::DONT_DUMP | Traits::NO_RESERVE;
             Sharing::Private
         }
         _ => return Err(Errno::EINVAL),
@@ -93,6 +97,9 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
             return Err(Errno::EINVAL);
         }
         asked = asked | Traits::GROWS_DOWN;
+    }
+    if flags.contains(MapFlags::MAP_NORESERVE) {
+        asked = asked | Traits::NO_RESERVE;
     }
     let validate = flags & MapFlags::MAP_TYPE == MapFlags::MAP_SHARED_VALIDATE;
     if validate && flags.intersects(!KNOWN_FLAGS) {
@@ -117,6 +124,13 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     };
     let protection = Protection::from_prot(ProtFlags(prot));
     let len = usize::try_from(len).map_err(|_| Errno::ENOMEM)?;
+    let pages = (len as u64).div_ceil(PAGE_SIZE as u64);
+    let data = sharing == Sharing::Private && protection.contains(Protection::WRITE);
+    // Memory that is shared is asked for whatever may be done with it.
+    let is_new = sharing == Sharing::Shared && flags.contains(MapFlags::MAP_ANONYMOUS);
+    if (data || is_new) && !asked.contains(Traits::NO_RESERVE) && !promise::may_ask_for(pages) {
+        return Err(Errno::ENOMEM);
+    }
     let thread = current();
     if flags.contains(MapFlags::MAP_LOCKED) {
         may_lock()?;
@@ -134,8 +148,6 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
             if traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), len as u64) {
                 return Err(Errno::EAGAIN);
             }
-            let pages = (len as u64).div_ceil(PAGE_SIZE as u64);
-            let data = sharing == Sharing::Private && protection.contains(Protection::WRITE);
             let process = thread.process();
             if !process.may_map(space, pages, data) {
                 let replaced = match placement {
@@ -243,8 +255,16 @@ pub fn mprotect(mut address: u64, mut len: u64, prot: u32) -> Result {
                 let is_stack = vma.traits.contains(Traits::GROWS_DOWN);
                 vma.sharing == Sharing::Private && !is_stack && !vma.is_data()
             };
-            let more = space.pages_within(range, becomes_data);
+            let more = space.pages_within(range.clone(), becomes_data);
             if more > 0 && !current.process().may_change(space, more) {
+                return Err(Errno::ENOMEM);
+            }
+            let may_become = |(vma, pages): (&Vma, u64)| {
+                !becomes_data(vma)
+                    || vma.traits.contains(Traits::NO_RESERVE)
+                    || promise::may_ask_for(pages)
+            };
+            if !space.pieces(range).all(may_become) {
                 return Err(Errno::ENOMEM);
             }
         }
@@ -312,11 +332,13 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_address: u64
     let more = (new_len as u64).saturating_sub(old_len as u64);
     let (start, locked) = mm.with(|space| {
         let old = VirtAddr::new(old);
-        let (data, traits) = space
-            .vma_at(old)
-            .map_or((false, Traits::NONE), |vma| (vma.is_data(), vma.traits));
+        let vma = space.vma_at(old);
+        let is = |what: fn(&Vma) -> bool| vma.is_some_and(what);
+        let traits = vma.map_or(Traits::NONE, |vma| vma.traits);
         let pages = more.div_ceil(PAGE_SIZE as u64);
-        if pages > 0 && !current.process().may_map(space, pages, data) {
+        if is(Vma::is_asked_for) && !promise::may_ask_for(pages)
+            || pages > 0 && !current.process().may_map(space, pages, is(Vma::is_data))
+        {
             return Err(Errno::ENOMEM);
         }
         if traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), more) {
