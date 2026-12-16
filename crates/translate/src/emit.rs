@@ -21,58 +21,70 @@ enum Place {
     Immediate(u64),
 }
 
-fn allocate(i: &Instruction, registers: &[u8]) -> (Vec<Place>, usize) {
-    let mut end = vec![0; i.steps.len()];
-    for (index, s) in i.steps.iter().enumerate().filter(|(_, s)| s.live) {
-        for v in s.args {
-            if let Value::Temp(t) = v {
-                end[t] = index;
+/// Only the final locations survive until emission. Lifetime and
+/// occupancy scratch space can serve every instruction of the block.
+#[derive(Default)]
+struct Scan {
+    end: Vec<usize>,
+    busy: Vec<usize>,
+}
+
+impl Scan {
+    fn allocate(&mut self, i: &Instruction, registers: &[u8], places: &mut [Place]) -> usize {
+        let Self { end, busy } = self;
+        end.clear();
+        end.resize(i.steps.len(), 0);
+        for (index, s) in i.steps.iter().enumerate().filter(|(_, s)| s.live) {
+            for v in s.args {
+                if let Value::Temp(t) = v {
+                    end[t] = index;
+                }
             }
         }
-    }
-    for &(_, v) in &i.writes {
-        if let Value::Temp(t) = v {
-            end[t] = i.steps.len()
-        }
-    }
-    if let Some(arith) = i.arithmetic.filter(|a| a.live != 0) {
-        for v in arith.args {
+        for &(_, v) in &i.writes {
             if let Value::Temp(t) = v {
-                end[t] = i.steps.len();
+                end[t] = i.steps.len()
             }
         }
-    }
-    let mut busy = vec![0; registers.len()];
-    let mut places = vec![Place::Immediate(0); i.steps.len()];
-    for (t, s) in i.steps.iter().enumerate() {
-        if !s.live
-            || matches!(
-                s.op,
-                Op::Store(..)
-                    | Op::SkipZero(_)
-                    | Op::Fence
-                    | Op::ComparePair(_)
-                    | Op::Transfer { .. }
-            )
-        {
-            continue;
+        if let Some(arith) = i.arithmetic.filter(|a| a.live != 0) {
+            for v in arith.args {
+                if let Value::Temp(t) = v {
+                    end[t] = i.steps.len();
+                }
+            }
         }
-        // Inputs have moved to the operand registers before the output
-        // needs a home, so a last use can make room for the result.
-        let n = busy
-            .iter()
-            .position(|&until| until <= t)
-            .unwrap_or_else(|| {
-                busy.push(0);
-                busy.len() - 1
-            });
-        busy[n] = end[t];
-        places[t] = match registers.get(n) {
-            Some(&r) => Place::Register(r),
-            None => Place::Stack((n - registers.len()) * 8),
-        };
+        busy.clear();
+        busy.resize(registers.len(), 0);
+        for (t, s) in i.steps.iter().enumerate() {
+            if !s.live
+                || matches!(
+                    s.op,
+                    Op::Store(..)
+                        | Op::SkipZero(_)
+                        | Op::Fence
+                        | Op::ComparePair(_)
+                        | Op::Transfer { .. }
+                )
+            {
+                continue;
+            }
+            // Inputs have moved to the operand registers before the output
+            // needs a home, so a last use can make room for the result.
+            let n = busy
+                .iter()
+                .position(|&until| until <= t)
+                .unwrap_or_else(|| {
+                    busy.push(0);
+                    busy.len() - 1
+                });
+            busy[n] = end[t];
+            places[t] = match registers.get(n) {
+                Some(&r) => Place::Register(r),
+                None => Place::Stack((n - registers.len()) * 8),
+            };
+        }
+        (busy.len() - registers.len()) * 8
     }
-    (places, (busy.len() - registers.len()) * 8)
 }
 
 trait Machine {
@@ -163,22 +175,30 @@ fn body<M: Machine>(
     sites: &mut Vec<Site>,
     branch: bool,
 ) {
+    let mut scan = Scan::default();
     let mut size = 0;
-    let maps: Vec<_> = insns
+    let mut slots = 0;
+    let ranges: Vec<_> = insns
         .iter()
         .map(|i| {
-            if m.specialized(i) {
-                return Vec::new();
+            let start = slots;
+            if !m.specialized(i) {
+                slots += i.steps.len();
             }
-            let (map, bytes) = allocate(i, m.temps());
-            size = size.max(bytes);
-            map
+            start..slots
         })
         .collect();
+    let mut maps = vec![Place::Immediate(0); slots];
+    for (i, range) in insns.iter().zip(&ranges) {
+        if !range.is_empty() {
+            size = size.max(scan.allocate(i, m.temps(), &mut maps[range.clone()]));
+        }
+    }
     let size = size.next_multiple_of(16);
     m.frame(size, true);
     let mut flags = FlagSource::Inverted;
-    for (index, (i, mut map)) in insns.iter().zip(maps).enumerate() {
+    for (index, (i, range)) in insns.iter().zip(ranges).enumerate() {
+        let map = &mut maps[range];
         sites.push(Site {
             flags,
             offset: m.code().len(),
@@ -450,7 +470,9 @@ fn spill_frame_depends_on_simultaneous_lifetimes() {
     for step in &mut i.steps {
         step.live = true
     }
-    assert_eq!(allocate(&i, &[]).1, 16);
-    assert_eq!(allocate(&i, &[1]).1, 8);
-    assert_eq!(allocate(&i, &[1, 2]).1, 0);
+    let mut scan = Scan::default();
+    let mut places = vec![Place::Immediate(0); i.steps.len()];
+    assert_eq!(scan.allocate(&i, &[], &mut places), 16);
+    assert_eq!(scan.allocate(&i, &[1], &mut places), 8);
+    assert_eq!(scan.allocate(&i, &[1, 2], &mut places), 0);
 }

@@ -459,7 +459,11 @@ pub(super) const ALL: u128 = (1 << SLOTS) - 1;
 /// write before a back edge reaches a fixed point would lose loop inputs.
 pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -> u128 {
     for i in block.iter_mut().rev() {
-        let mut needed = alloc::vec![false; i.steps.len()];
+        // Definitions precede every use. Mark their existing bits on
+        // the backward walk, including on fixed-point iterations.
+        for step in &mut i.steps {
+            step.live = false;
+        }
         let output = live;
         let keep = |&(r, _): &(u8, Value)| output & (1 << r) != 0;
         if prune {
@@ -474,7 +478,7 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
         }
         let mut mark = |v| match v {
             Reg(r) => live |= 1 << r,
-            Temp(t) => needed[t] = true,
+            Temp(t) => i.steps[t].live = true,
             Imm(_) => {}
         };
         for &write in &i.writes {
@@ -489,7 +493,8 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
         }
         let mut fault = false;
         for n in (0..i.steps.len()).rev() {
-            let step = &mut i.steps[n];
+            let (defs, rest) = i.steps.split_at_mut(n);
+            let step = &mut rest[0];
             let effect = !matches!(
                 step.op,
                 Op::Compute(_)
@@ -499,12 +504,12 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
                     | Op::Population
             );
             fault |= effect;
-            step.live = effect || needed[n];
+            step.live |= effect;
             if step.live {
                 for arg in step.args {
                     match arg {
                         Reg(r) => live |= 1 << r,
-                        Temp(t) => needed[t] = true,
+                        Temp(t) => defs[t].live = true,
                         Imm(_) => {}
                     }
                 }
