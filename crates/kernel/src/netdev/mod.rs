@@ -556,8 +556,10 @@ impl Port {
             if let Some(place) = self.place.get() {
                 let counts = &place.net.inet.stats;
                 for v6 in [false, true] {
-                    stats.rx_packets += counts.get(v6, Stat::Straight);
-                    stats.rx_bytes += counts.get(v6, Stat::StraightOctets);
+                    stats.rx_packets +=
+                        counts.get(v6, Stat::Straight) + counts.get(v6, Stat::LocalOutput);
+                    stats.rx_bytes +=
+                        counts.get(v6, Stat::StraightOctets) + counts.get(v6, Stat::LocalOctets);
                 }
             }
             stats.tx_packets = stats.rx_packets;

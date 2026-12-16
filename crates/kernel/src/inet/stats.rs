@@ -44,6 +44,7 @@ pub enum Stat {
     InDelivers,
     /// Unfiltered local output makes a request and a transmission together.
     LocalOutput,
+    LocalOctets,
     OutRequests,
     OutOctets,
     OutForwarded,
@@ -175,7 +176,10 @@ impl Stats {
                 packets.wrapping_add(sum(v6, Stat::LocalOutput))
             }
             Stat::InNoECTPkts => packets,
-            Stat::InOctets | Stat::OutOctets => sum(v6, Stat::StraightOctets),
+            Stat::InOctets => sum(v6, Stat::StraightOctets),
+            Stat::OutOctets => {
+                sum(v6, Stat::StraightOctets).wrapping_add(sum(v6, Stat::LocalOctets))
+            }
             _ => 0,
         };
         sum(v6, stat).wrapping_add(more)
