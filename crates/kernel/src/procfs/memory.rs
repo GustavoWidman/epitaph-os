@@ -4,6 +4,8 @@
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
 
+use abi::{Errno, Pod, ProcmapQuery};
+
 use super::pid::{caller_root, path_name};
 use crate::{
     mm::{
@@ -11,6 +13,7 @@ use crate::{
         VirtAddr, PAGE_SIZE,
     },
     process::Mm,
+    uaccess,
 };
 
 const fn kib(pages: u64) -> u64 {
@@ -30,12 +33,8 @@ fn for_each_mapping(mm: &Mm, mut f: impl FnMut(&AddressSpace, &Vma)) {
     }
 }
 
-/// The line that `maps` and `smaps` have for a mapping.
-fn line(vma: &Vma, root: &vfs::Path) -> String {
-    let flag = |right: Protection, letter: char| match vma.protection.contains(right) {
-        true => letter,
-        false => '-',
-    };
+/// The offset, device, inode number and name that a mapping is listed with.
+fn describe(vma: &Vma, root: &vfs::Path) -> (u64, vfs::Dev, u64, Vec<u8>) {
     let file = match &vma.backing {
         Backing::Object { object, first_page } => object.file().map(|file| (file, *first_page)),
         Backing::Anonymous => None,
@@ -57,6 +56,107 @@ fn line(vma: &Vma, root: &vfs::Path) -> String {
         (VmaName::Vvar, None) => b"[vvar]".to_vec(),
         (VmaName::Anonymous | VmaName::Segment(_), None) => Vec::new(),
     };
+    (offset, dev, ino, name)
+}
+
+/// `PROCMAP_QUERY` on `maps`: what it says about the mapping at an address.
+pub(super) fn query(mm: &Mm, arg: u64) -> vfs::Result<u64> {
+    /// Readable, writable, executable and shared, which a mapping has and a
+    /// query may ask for.
+    const RIGHTS: u64 = 15;
+    /// Takes the first one after the address if there is none at it.
+    const NEXT: u64 = 16;
+    /// Takes only one of a file.
+    const FILE: u64 = 32;
+    /// The size of the structure up to the address, the least there is.
+    const LEAST: usize = 24;
+    let size = uaccess::read::<u64>(arg)? as usize;
+    if size > PAGE_SIZE {
+        return Err(Errno::E2BIG);
+    }
+    if size < LEAST {
+        return Err(Errno::EINVAL);
+    }
+    let mut query = uaccess::read_sized::<ProcmapQuery>(arg, size)?;
+    let flags = query.query_flags;
+    if flags & !(RIGHTS | NEXT | FILE) != 0
+        || (query.vma_name_size == 0) != (query.vma_name_addr == 0)
+        || (query.build_id_size == 0) != (query.build_id_addr == 0)
+    {
+        return Err(Errno::EINVAL);
+    }
+    let root = caller_root();
+    let mut at = VirtAddr::new(query.query_addr);
+    let (mut name, inode) = mm.with(|space| loop {
+        let vma = space.mapping_from(at).ok_or(Errno::ENOENT)?;
+        let rights = u64::from(vma.protection.contains(Protection::READ))
+            | (u64::from(vma.protection.contains(Protection::WRITE)) << 1)
+            | (u64::from(vma.protection.contains(Protection::EXEC)) << 2)
+            | (u64::from(vma.sharing == Sharing::Shared) << 3);
+        let inode = match &vma.backing {
+            Backing::Object { object, .. } => object.inode(),
+            Backing::Anonymous => None,
+        };
+        if flags & NEXT == 0 && vma.start > at {
+            return Err(Errno::ENOENT);
+        }
+        if flags & RIGHTS & !rights != 0 || (flags & FILE != 0 && inode.is_none()) {
+            if flags & NEXT == 0 {
+                return Err(Errno::ENOENT);
+            }
+            at = vma.end;
+            continue;
+        }
+        let (offset, dev, ino, name) = describe(vma, &root);
+        query.vma_start = vma.start.as_u64();
+        query.vma_end = vma.end.as_u64();
+        query.vma_page_size = PAGE_SIZE as u64;
+        query.vma_flags = rights;
+        query.vma_offset = offset;
+        query.dev_major = dev.major;
+        query.dev_minor = dev.minor;
+        query.inode = ino;
+        return Ok((name, inode.cloned()));
+    })?;
+    if query.vma_name_size != 0 && !name.is_empty() {
+        name.push(0);
+        if name.len() > query.vma_name_size.min(4096) as usize {
+            return Err(Errno::ENAMETOOLONG);
+        }
+    } else {
+        name.clear();
+    }
+    query.vma_name_size = name.len() as u32;
+    // Reading a note or touching the caller's buffers can fault or sleep.
+    let mut id = Vec::new();
+    if query.build_id_size != 0 {
+        id = inode
+            .as_deref()
+            .and_then(crate::exec::build_id)
+            .unwrap_or_default();
+        if id.len() > query.build_id_size as usize {
+            return Err(Errno::ENAMETOOLONG);
+        }
+    }
+    query.build_id_size = id.len() as u32;
+    if !name.is_empty() {
+        uaccess::copy_to_user(query.vma_name_addr, &name)?;
+    }
+    if !id.is_empty() {
+        uaccess::copy_to_user(query.build_id_addr, &id)?;
+    }
+    let bytes = query.as_bytes();
+    uaccess::copy_to_user(arg, &bytes[..size.min(bytes.len())])?;
+    Ok(0)
+}
+
+/// The line that `maps` and `smaps` have for a mapping.
+fn line(vma: &Vma, root: &vfs::Path) -> String {
+    let flag = |right: Protection, letter: char| match vma.protection.contains(right) {
+        true => letter,
+        false => '-',
+    };
+    let (offset, dev, ino, name) = describe(vma, root);
     let mut line = format!(
         "{:08x}-{:08x} {}{}{}{} {offset:08x} {:02x}:{:02x} {ino}",
         vma.start.as_u64(),

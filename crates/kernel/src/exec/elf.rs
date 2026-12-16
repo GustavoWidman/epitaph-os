@@ -15,8 +15,11 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
+const PT_NOTE: u32 = 4;
 const PT_PHDR: u32 = 6;
 const PT_GNU_STACK: u32 = 0x6474_e551;
+/// The type of a note named "GNU" that holds the build ID.
+const NT_GNU_BUILD_ID: u32 = 3;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -292,6 +295,55 @@ fn read_exact(file: &dyn ExecFile, offset: u64, buf: &mut [u8]) -> Result<(), Er
     } else {
         Err(Errno::ENOEXEC)
     }
+}
+
+/// The GNU build ID of `file`, if it is an ELF file that has one. The file
+/// may never have been a program, so only so much of it is looked at.
+pub fn build_id(file: &dyn vfs::Inode) -> Option<Vec<u8>> {
+    let mut header = [0; HEADER_SIZE];
+    if file.read_at(0, &mut header).ok()? != HEADER_SIZE
+        || header[..4] != *b"\x7fELF"
+        || !matches!(u16_at(&header, 16), ET_EXEC | ET_DYN)
+    {
+        return None;
+    }
+    let (offset, count, stride) = match header[4] {
+        1 => (u64::from(u32_at(&header, 28)), u16_at(&header, 44), 32),
+        2 => (u64_at(&header, 32), u16_at(&header, 56), PHDR_SIZE),
+        _ => return None,
+    };
+    let mut table = vec![0; stride * usize::from(count.min(256))];
+    offset.checked_add(table.len() as u64)?;
+    let len = file.read_at(offset, &mut table).ok()?;
+    for ph in table[..len].chunks_exact(stride) {
+        if u32_at(ph, 0) != PT_NOTE {
+            continue;
+        }
+        let (offset, size) = if stride == PHDR_SIZE {
+            (u64_at(ph, 8), u64_at(ph, 32))
+        } else {
+            (u64::from(u32_at(ph, 4)), u64::from(u32_at(ph, 16)))
+        };
+        let mut data = vec![0; size.min(PAGE) as usize];
+        offset.checked_add(data.len() as u64)?;
+        let len = file.read_at(offset, &mut data).ok()?;
+        let mut notes = &data[..len];
+        while notes.len() >= 16 {
+            let name = u32_at(notes, 0) as usize;
+            let desc = u32_at(notes, 4) as usize;
+            if name == 4
+                && (1..=20).contains(&desc)
+                && u32_at(notes, 8) == NT_GNU_BUILD_ID
+                && notes[12..16] == *b"GNU\0"
+            {
+                return Some(notes.get(16..16 + desc)?.to_vec());
+            }
+            notes = notes
+                .get(12 + name.next_multiple_of(4) + desc.next_multiple_of(4)..)
+                .unwrap_or_default();
+        }
+    }
+    None
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
