@@ -45,6 +45,16 @@ pub struct Prog {
     ops: *const Op,
 }
 
+impl Prog {
+    /// The program is read until `ops` goes away.
+    pub fn new(ops: &[Op]) -> Prog {
+        Prog {
+            len: ops.len() as u16,
+            ops: ops.as_ptr(),
+        }
+    }
+}
+
 pub const fn load(offset: u32) -> Op {
     Op {
         code: 0x20,
@@ -73,10 +83,7 @@ pub const fn ret(action: u32) -> Op {
 }
 
 pub fn seccomp(operation: u64, flags: u64, ops: &[Op]) -> Result<u64, i32> {
-    let prog = Prog {
-        len: ops.len() as u16,
-        ops: ops.as_ptr(),
-    };
+    let prog = Prog::new(ops);
     call(Sys::seccomp, [operation, flags, &raw const prog as u64])
 }
 
