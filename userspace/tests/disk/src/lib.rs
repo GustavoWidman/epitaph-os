@@ -149,13 +149,16 @@ pub mod written {
 /// to the page for `O_DIRECT`.
 pub mod device {
     use std::alloc::{alloc_zeroed, dealloc, Layout};
-    use std::fs;
+    use std::fs::{self, OpenOptions};
     use std::ops::{Deref, DerefMut};
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
 
     use cases::fail;
 
     use super::written::{must, PAGE};
+    use super::{RANDOM_BYTES, RANDOM_PATH};
 
     #[cfg(target_arch = "x86_64")]
     pub const O_DIRECT: i32 = 0o40000;
@@ -171,6 +174,31 @@ pub mod device {
         pub write_sectors: u64,
         pub discard_sectors: u64,
         pub flushes: u64,
+    }
+
+    /// Runs `test` while others keep the disk of the root busy, so that what
+    /// the test asks of it is not there at once.
+    pub fn while_busy(test: impl FnOnce()) {
+        const PIECE: usize = 1 << 20;
+        let over = AtomicBool::new(false);
+        let read = |from: u64| {
+            let mut options = OpenOptions::new();
+            let options = options.read(true).custom_flags(O_DIRECT);
+            let file = must(options.open(RANDOM_PATH), "open with O_DIRECT");
+            let mut piece = Aligned::new(PIECE);
+            let pieces = RANDOM_BYTES / PIECE as u64;
+            for at in (from..).take_while(|_| !over.load(Ordering::Relaxed)) {
+                let offset = at % pieces * PIECE as u64;
+                must(file.read_exact_at(&mut piece, offset), "O_DIRECT");
+            }
+        };
+        thread::scope(|scope| {
+            for from in [0, 50] {
+                scope.spawn(move || read(from));
+            }
+            test();
+            over.store(true, Ordering::Relaxed);
+        });
     }
 
     /// The device that holds `path`, as its `(major, minor)`.

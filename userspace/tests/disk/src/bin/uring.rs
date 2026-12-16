@@ -10,7 +10,7 @@ use cases::identity::{expect, must};
 use cases::raw::{EAGAIN, EINVAL};
 use cases::sys;
 use cases::uring::{enter, register, setup, sqe, Op, Ring, Sqe, Vector};
-use disk::device::{Aligned, O_DIRECT};
+use disk::device::{while_busy, Aligned, O_DIRECT};
 use disk::{random_byte, RANDOM_BYTES, RANDOM_PATH};
 
 const BLOCK: usize = 4096;
@@ -137,15 +137,17 @@ fn misses() {
     // A read that must not wait starts the disk and then looks whether the
     // disk is done, which it may be, but not every time.
     let mut cold = 0;
-    for at in 1..=COLD {
-        let read = Sqe::new(Op::READ, 1).on(&file).into(buf).off(place(at));
-        if ring.run(read.op_flags(NOWAIT)) == -EAGAIN {
-            cold += 1;
-            expect(ring.run(read), BLOCK as i32, "fetched");
+    while_busy(|| {
+        for at in 1..=COLD {
+            let read = Sqe::new(Op::READ, 1).on(&file).into(buf).off(place(at));
+            if ring.run(read.op_flags(NOWAIT)) == -EAGAIN {
+                cold += 1;
+                expect(ring.run(read), BLOCK as i32, "fetched");
+            }
+            expect(is_right(buf, place(at)), true, "what was fetched");
+            expect(ring.run(read.op_flags(NOWAIT)), BLOCK as i32, "in memory");
         }
-        expect(is_right(buf, place(at)), true, "what was fetched");
-        expect(ring.run(read.op_flags(NOWAIT)), BLOCK as i32, "in memory");
-    }
+    });
     expect(cold > 0, true, "some were not in memory");
     drop_caches();
     queue(&ring, "a cold read", &mut bufs, |data, buf| {

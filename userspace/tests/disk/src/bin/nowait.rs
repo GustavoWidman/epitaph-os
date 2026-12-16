@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys, EAGAIN};
-use disk::device::{Aligned, O_DIRECT};
+use disk::device::{while_busy, Aligned, O_DIRECT};
 use disk::{random_byte, RANDOM_BYTES, RANDOM_PATH};
 
 const RWF_NOWAIT: u64 = 8;
@@ -44,21 +44,23 @@ fn main() {
     );
     let mut buf = Aligned::new(BLOCK);
     let mut cold = 0;
-    for offset in (0..BLOCKS).map(|block| block * STRIDE) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while let Err(errno) = read(&file, &mut buf, offset) {
-            expect(errno, EAGAIN, "a read of what is not in memory");
-            expect(Instant::now() < deadline, true, "the block comes");
-            cold += 1;
-            std::thread::sleep(Duration::from_micros(200));
+    while_busy(|| {
+        for offset in (0..BLOCKS).map(|block| block * STRIDE) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while let Err(errno) = read(&file, &mut buf, offset) {
+                expect(errno, EAGAIN, "a read of what is not in memory");
+                expect(Instant::now() < deadline, true, "the block comes");
+                cold += 1;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            check(&buf, offset);
+            expect(
+                read(&file, &mut buf, offset),
+                Ok(BLOCK as u64),
+                "a read again",
+            );
         }
-        check(&buf, offset);
-        expect(
-            read(&file, &mut buf, offset),
-            Ok(BLOCK as u64),
-            "a read again",
-        );
-    }
+    });
     expect(cold > 0, true, "some read would have waited");
     expect(
         read(&file, &mut buf, RANDOM_BYTES),
