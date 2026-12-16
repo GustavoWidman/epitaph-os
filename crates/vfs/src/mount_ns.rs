@@ -266,7 +266,7 @@ impl MountNs {
 
     fn graft_locked(&self, new: &Tree, to: &Path, gone: &mut Gone) -> Result<()> {
         let to = cover(to.clone());
-        if to.is_unlinked() {
+        if to.is_unlinked() || !to.inode().mountable() {
             return Err(Errno::ENOENT);
         }
         self.check(&to)?;
@@ -415,7 +415,7 @@ impl MountNs {
     }
 
     fn move_locked(&self, from: &Path, to: Path, gone: &mut Gone) -> Result<()> {
-        if to.is_unlinked() {
+        if to.is_unlinked() || !to.inode().mountable() {
             return Err(Errno::ENOENT);
         }
         self.check(&to)?;
