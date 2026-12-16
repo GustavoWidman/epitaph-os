@@ -239,11 +239,15 @@ pub fn splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len: u64, flag
 }
 
 /// Whether `file`, which is no pipe, can be one side of a `splice`: not a
-/// directory, nor what has no type of file, such as an eventfd.
-fn can_splice(file: &OpenFile) -> bool {
+/// directory, a socket with a position, or an untyped file like an eventfd.
+fn can_splice(file: &OpenFile, positioned: bool) -> bool {
     match file.path() {
         Some(path) => !path.is_dir(),
-        None => FileType::from_mode(file.stat().mode).is_some(),
+        None => match FileType::from_mode(file.stat().mode) {
+            Some(FileType::Socket) => !positioned,
+            Some(_) => true,
+            None => false,
+        },
     }
 }
 
@@ -269,7 +273,8 @@ fn check_splice(
     if (in_pipe && in_offset) || (out_pipe && out_offset) {
         return Err(Errno::ESPIPE);
     }
-    if (!in_pipe && !can_splice(input)) || (!out_pipe && !can_splice(output)) {
+    if (!in_pipe && !can_splice(input, in_offset)) || (!out_pipe && !can_splice(output, out_offset))
+    {
         return Err(Errno::EINVAL);
     }
     if !out_pipe && output.flags().contains(OpenFlags::O_APPEND) {
