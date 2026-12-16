@@ -556,7 +556,7 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
     match Ioctl(cmd) {
         Ioctl::FIOCLEX => with_files(|files| files.set_cloexec(fd, true)).map(|()| 0),
         Ioctl::FIONCLEX => with_files(|files| files.set_cloexec(fd, false)).map(|()| 0),
-        Ioctl::FS_IOC_GETFLAGS | Ioctl::FS_IOC_SETFLAGS => {
+        Ioctl::FS_IOC_GETFLAGS | Ioctl::FS_IOC_SETFLAGS if !is_device(&file) => {
             if file.is_path_only() {
                 return Err(Errno::EBADF);
             }
