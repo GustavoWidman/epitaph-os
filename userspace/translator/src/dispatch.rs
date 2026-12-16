@@ -19,6 +19,10 @@ pub(crate) struct Cache {
     pool: CodePool,
 }
 
+fn slot(pc: u64) -> usize {
+    (pc as usize >> 2) % SLOTS
+}
+
 impl Cache {
     pub(crate) fn reserved() -> Self {
         Self {
@@ -31,7 +35,7 @@ impl Cache {
     }
     pub(crate) fn get(&mut self, pc: u64) -> Option<usize> {
         let index = *self.index.get(&pc)?;
-        self.lookup[(pc as usize >> 2) % SLOTS] = [pc, self.text[index].entry() as u64];
+        self.lookup[slot(pc)] = [pc, self.text[index].entry() as u64];
         Some(index)
     }
 
@@ -41,7 +45,15 @@ impl Cache {
 
     pub(crate) fn flush(&mut self) {
         // No entry is executing and every link dies with its source.
-        self.lookup.fill([0, 0]);
+        // Only indexed PCs can populate the indirect branch table. Avoid
+        // writing all 64 KiB when discarding a handful of translations.
+        if self.index.len() < SLOTS {
+            for &pc in self.index.keys() {
+                self.lookup[slot(pc)] = [0, 0];
+            }
+        } else {
+            self.lookup.fill([0, 0]);
+        }
         self.index.clear();
         self.waiting.clear();
         self.stops.clear();
