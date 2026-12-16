@@ -649,7 +649,10 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
         | SocketOption::SO_DONTROUTE
         | SocketOption::SO_OOBINLINE
         | SocketOption::SO_REUSEPORT => int(0),
-        SocketOption::SO_RCVLOWAT | SocketOption::SO_SNDLOWAT => int(1),
+        SocketOption::SO_RCVLOWAT => settings.low_water.to_ne_bytes().to_vec(),
+        SocketOption::SO_SNDLOWAT => int(1),
+        SocketOption::SO_RCVTIMEO => inet::timeval(settings.receive_timeout),
+        SocketOption::SO_SNDTIMEO => inet::timeval(settings.send_timeout),
         SocketOption::SO_LINGER => vec![0; 8],
         _ => return Err(Errno::ENOPROTOOPT),
     };
@@ -706,13 +709,28 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
             let on = int()? != 0;
             socket.set(|settings| settings.stamps.set(name, on));
         }
+        SocketOption::SO_RCVLOWAT => {
+            let bytes = match int()? {
+                0 => 1,
+                ..0 => i32::MAX,
+                bytes => bytes,
+            };
+            socket.set(|settings| settings.low_water = bytes);
+        }
+        SocketOption::SO_RCVTIMEO => {
+            let timeout = inet::read_timeval(value, length)?;
+            socket.set(|settings| settings.receive_timeout = timeout);
+        }
+        SocketOption::SO_SNDTIMEO => {
+            let timeout = inet::read_timeval(value, length)?;
+            socket.set(|settings| settings.send_timeout = timeout);
+        }
         SocketOption::SO_REUSEADDR
         | SocketOption::SO_KEEPALIVE
         | SocketOption::SO_BROADCAST
         | SocketOption::SO_DONTROUTE
         | SocketOption::SO_OOBINLINE
         | SocketOption::SO_REUSEPORT
-        | SocketOption::SO_RCVLOWAT
         | SocketOption::SO_SNDLOWAT => {
             int()?;
         }

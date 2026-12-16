@@ -421,7 +421,7 @@ impl UdpSocket {
             None => {
                 let deadline = self.receive_deadline();
                 self.head
-                    .wait(READABLE, deadline, Restart::Sys, take)?
+                    .wait(READABLE, deadline, Restart::unless_timed(deadline), take)?
                     .ok_or(Errno::EAGAIN)??
             }
         };

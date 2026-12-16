@@ -147,7 +147,7 @@ pub fn wait_for<T>(
         return Err(Errno::EAGAIN);
     }
     let deadline = timeout.map(|timeout| crate::time::now() + timeout);
-    head.wait(events, deadline, Restart::Sys, take)?
+    head.wait(events, deadline, Restart::unless_timed(deadline), take)?
         .ok_or(Errno::EAGAIN)?
 }
 

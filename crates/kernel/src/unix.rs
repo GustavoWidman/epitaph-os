@@ -52,6 +52,7 @@ use crate::{
     },
     stamp::Stamps,
     sync::IrqSpinLock,
+    time::{self, Instant},
     uaccess,
 };
 
@@ -226,6 +227,45 @@ impl Message {
     }
 }
 
+/// How long a call waits.
+#[derive(Clone, Copy)]
+enum Patience {
+    None,
+    Until(Instant),
+    Endless,
+}
+
+impl Patience {
+    fn new(nonblocking: bool, timeout: Option<Duration>) -> Patience {
+        match timeout {
+            _ if nonblocking => Patience::None,
+            Some(timeout) => Patience::Until(time::now() + timeout),
+            None => Patience::Endless,
+        }
+    }
+
+    /// Waits until `ready` gives a value or fails, and has it look again
+    /// whenever `head` tells of `events`. `EAGAIN` once it has waited enough.
+    fn wait<T>(
+        self,
+        head: &Head,
+        events: PollEvents,
+        mut ready: impl FnMut() -> Result<Option<T>, Errno>,
+    ) -> Result<T, Errno> {
+        if let Some(value) = ready()? {
+            return Ok(value);
+        }
+        let deadline = match self {
+            Patience::None => return Err(Errno::EAGAIN),
+            Patience::Until(deadline) => Some(deadline),
+            Patience::Endless => None,
+        };
+        let restart = Restart::unless_timed(deadline);
+        head.wait(events, deadline, restart, || ready().transpose())?
+            .ok_or(Errno::EAGAIN)?
+    }
+}
+
 enum Role {
     /// Not connected: a new socket, or a datagram socket without a default
     /// peer.
@@ -304,6 +344,11 @@ pub struct Settings {
     /// `SO_PEEK_OFF`: how far into the queue the next `MSG_PEEK` looks.
     /// Below 0 each looks at the front.
     pub peek_offset: i32,
+    /// `SO_RCVLOWAT`: how many bytes a read of a stream waits for.
+    pub low_water: i32,
+    /// `SO_RCVTIMEO` and `SO_SNDTIMEO`: how long calls wait, if not forever.
+    pub receive_timeout: Option<Duration>,
+    pub send_timeout: Option<Duration>,
 }
 
 impl Settings {
@@ -336,6 +381,9 @@ impl Default for Settings {
             passes: Passes::default(),
             stamps: Stamps::default(),
             peek_offset: -1,
+            low_water: 1,
+            receive_timeout: None,
+            send_timeout: None,
         }
     }
 }
@@ -811,7 +859,7 @@ impl Socket {
             state.role = Role::Connected(self.this());
             state.peer = Some(client.clone());
         }
-        let queued = |target: &Arc<Socket>| -> Result<Option<Peer>, Errno> {
+        let queued = || -> Result<Option<Peer>, Errno> {
             if target.state.lock().pending()?.is_none() {
                 return Ok(None);
             }
@@ -820,7 +868,7 @@ impl Socket {
                 Role::Listening { .. } => return Err(Errno::EINVAL),
                 Role::Connected(_) | Role::Disconnected(_) => return Err(Errno::EISCONN),
             }
-            self.may_reach(target)?;
+            self.may_reach(&target)?;
             let mut state = target.state.lock();
             let listener = state.peer.clone();
             Ok(state.pending()?.map(|pending| {
@@ -828,14 +876,8 @@ impl Socket {
                 listener.unwrap_or_else(|| client.clone())
             }))
         };
-        let listener = match queued(&target)? {
-            Some(listener) => listener,
-            None if nonblocking => return Err(Errno::EAGAIN),
-            None => target
-                .head
-                .wait(WRITABLE, None, Restart::Sys, || queued(&target).transpose())?
-                .expect("an untimed wait ends with a value")?,
-        };
+        let patience = Patience::new(nonblocking, self.settings().send_timeout);
+        let listener = patience.wait(&target.head, WRITABLE, queued)?;
         server.state.lock().address = target.address();
         {
             let mut state = self.state.lock();
@@ -904,14 +946,8 @@ impl Socket {
                 _ => Err(Errno::EINVAL),
             }
         };
-        let server = match next()? {
-            Some(server) => server,
-            None if nonblocking => return Err(Errno::EAGAIN),
-            None => self
-                .head
-                .wait(READABLE, None, Restart::Sys, || next().transpose())?
-                .expect("an untimed wait ends with a value")?,
-        };
+        let patience = Patience::new(nonblocking, self.settings().receive_timeout);
+        let server = patience.wait(&self.head, READABLE, next)?;
         server.state.lock().waiting = false;
         self.head.notify(WRITABLE);
         Ok(server)
@@ -1027,11 +1063,6 @@ impl Socket {
         }
     }
 
-    /// How much of the send buffer a message to `target` may use.
-    fn limit(&self) -> usize {
-        self.state.lock().settings.send_buffer
-    }
-
     fn send_stream(
         &self,
         data: &[u8],
@@ -1042,11 +1073,13 @@ impl Socket {
         if data.is_empty() {
             return Ok(0);
         }
-        let limit = self.limit();
+        let settings = self.settings();
+        let limit = settings.send_buffer;
+        let patience = Patience::new(nonblocking, settings.send_timeout);
         let mut sent = 0;
         while sent < data.len() {
             // Takes as much of the rest as the peer's queue has room for.
-            let mut push = || -> Result<Option<usize>, Errno> {
+            let push = || -> Result<Option<usize>, Errno> {
                 let named = self.writer()?;
                 let mut state = peer.state.lock();
                 if state.closed || state.read_shut {
@@ -1068,21 +1101,13 @@ impl Socket {
                 state.push(Self::message(part, ancillary, Address::Unnamed), named);
                 Ok(Some(chunk))
             };
-            let pushed = match push() {
-                Ok(None) if !nonblocking => self
-                    .head
-                    .wait(WRITABLE, None, Restart::Sys, || push().transpose())
-                    .and_then(|pushed| pushed.transpose()),
-                other => other,
-            };
-            match pushed {
-                Ok(Some(chunk)) => {
+            match patience.wait(&self.head, WRITABLE, push) {
+                Ok(chunk) => {
                     sent += chunk;
                     peer.head.notify(READABLE);
                 }
-                Ok(None) if sent == 0 => return Err(Errno::EAGAIN),
                 Err(err) if sent == 0 => return Err(err),
-                Ok(None) | Err(_) => break,
+                Err(_) => break,
             }
         }
         Ok(sent)
@@ -1096,7 +1121,8 @@ impl Socket {
         ancillary: Ancillary,
         nonblocking: bool,
     ) -> Result<usize, Errno> {
-        let limit = self.limit();
+        let settings = self.settings();
+        let limit = settings.send_buffer;
         if data.len() > limit.saturating_sub(32) {
             return Err(Errno::EMSGSIZE);
         }
@@ -1111,7 +1137,7 @@ impl Socket {
         }
         let mut message = Some(message);
         let me = self.this();
-        let mut push = || -> Result<Option<()>, Errno> {
+        let push = || -> Result<Option<()>, Errno> {
             let named = self.writer()?;
             let mut state = target.state.lock();
             if state.closed {
@@ -1138,48 +1164,37 @@ impl Socket {
             state.push(message, named);
             Ok(Some(()))
         };
-        match push()? {
-            Some(()) => {}
-            None if nonblocking => return Err(Errno::EAGAIN),
-            None => {
-                // Room in `target`'s queue is announced on its head.
-                target
-                    .head
-                    .wait(WRITABLE, None, Restart::Sys, || push().transpose())?
-                    .expect("an untimed wait ends with a value")?;
-            }
-        }
+        // Room in `target`'s queue is announced on its head.
+        let patience = Patience::new(nonblocking, settings.send_timeout);
+        patience.wait(&target.head, WRITABLE, push)?;
         target.head.notify(READABLE);
         Ok(data.len())
     }
 
     /// `recv` into `buf`, which waits for a message even without room for a
-    /// byte of it. `MSG_WAITALL` on a stream goes on until the buffer is
-    /// full.
+    /// byte of it. On a stream it goes on until there are as many bytes as
+    /// `SO_RCVLOWAT` says, or with `MSG_WAITALL` until the buffer is full.
     pub fn recv(&self, buf: &mut [u8], flags: Flags, nonblocking: bool) -> Result<Received, Errno> {
         let nonblocking = nonblocking || flags.dont_wait;
         let is_stream = self.kind == Kind::Stream;
+        let settings = self.settings();
+        let patience = Patience::new(nonblocking, settings.receive_timeout);
+        let enough = match flags.wait_all {
+            true => buf.len(),
+            false => buf.len().min(settings.low_water as usize),
+        };
         let mut received = Received::default();
         loop {
             let before = received.copied;
-            let mut take = || self.take(buf, flags, nonblocking, &mut received);
-            let taken = match take() {
-                Ok(None) if nonblocking => Err(Errno::EAGAIN),
-                Ok(None) => self
-                    .head
-                    .wait(READABLE, None, Restart::Sys, || take().transpose())
-                    .and_then(|taken| taken.expect("an untimed wait ends with a value")),
-                Ok(Some(())) => Ok(()),
-                Err(err) => Err(err),
-            };
-            match taken {
+            let take = || self.take(buf, flags, nonblocking, &mut received);
+            match patience.wait(&self.head, READABLE, take) {
                 Err(err) if received.copied == 0 => return Err(err),
                 Err(_) => break,
                 Ok(()) if flags.peek => break,
                 Ok(()) => self.drained(),
             }
-            let goes_on = is_stream && flags.wait_all && received.rights.is_empty();
-            if !goes_on || received.copied == before || received.copied == buf.len() {
+            let goes_on = is_stream && received.rights.is_empty();
+            if !goes_on || received.copied == before || received.copied >= enough {
                 break;
             }
         }

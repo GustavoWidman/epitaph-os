@@ -868,7 +868,7 @@ impl RawSocket {
                 let deadline = timeout.map(|timeout| crate::time::now() + timeout);
                 let events = PollEvents::IN | PollEvents::RDNORM;
                 self.head
-                    .wait(events, deadline, Restart::Sys, take)?
+                    .wait(events, deadline, Restart::unless_timed(deadline), take)?
                     .ok_or(Errno::EAGAIN)??
             }
         };

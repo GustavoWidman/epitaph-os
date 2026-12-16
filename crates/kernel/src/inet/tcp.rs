@@ -532,9 +532,10 @@ impl TcpSocket {
                 _ => Some(Ok(())),
             }
         };
+        let deadline = self.timeout(true);
         self.head
-            .wait(WRITABLE, None, Restart::Sys, check)?
-            .expect("an untimed wait ends with a value")
+            .wait(WRITABLE, deadline, Restart::unless_timed(deadline), check)?
+            .ok_or(Errno::EINPROGRESS)?
     }
 
     pub fn accept(&self, nonblocking: bool) -> Result<Arc<TcpSocket>, Errno> {
@@ -551,7 +552,7 @@ impl TcpSocket {
             None => {
                 let deadline = self.timeout(false);
                 self.head
-                    .wait(READABLE, deadline, Restart::Sys, take)?
+                    .wait(READABLE, deadline, Restart::unless_timed(deadline), take)?
                     .ok_or(Errno::EAGAIN)??
             }
         };
@@ -637,7 +638,8 @@ impl TcpSocket {
                     _ => Some(()),
                 }
             };
-            match self.head.wait(WRITABLE, deadline, Restart::Sys, ready) {
+            let restart = Restart::unless_timed(deadline);
+            match self.head.wait(WRITABLE, deadline, restart, ready) {
                 Ok(Some(())) => {}
                 Ok(None) => {
                     return if sent > 0 {
@@ -764,7 +766,8 @@ impl TcpSocket {
                     _ => Some(()),
                 }
             };
-            match self.head.wait(READABLE, deadline, Restart::Sys, ready) {
+            let restart = Restart::unless_timed(deadline);
+            match self.head.wait(READABLE, deadline, restart, ready) {
                 Ok(Some(())) => {}
                 Ok(None) => {
                     return if copied > 0 {

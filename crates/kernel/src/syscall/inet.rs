@@ -55,11 +55,10 @@ const SOL_RAW: u32 = 255;
 
 const MSG_MORE: u32 = 0x8000;
 
-/// `SO_RCVTIMEO` and `SO_SNDTIMEO` with the `timeval` of 64-bit
-/// programs; `SO_PRIORITY` is accepted.
-const SO_PRIORITY: u32 = 12;
-const SO_RCVTIMEO: u32 = 20;
-const SO_SNDTIMEO: u32 = 21;
+/// Accepted.
+pub(super) const SO_PRIORITY: u32 = 12;
+pub(super) const SO_RCVTIMEO: u32 = SocketOption::SO_RCVTIMEO.0;
+pub(super) const SO_SNDTIMEO: u32 = SocketOption::SO_SNDTIMEO.0;
 const SO_BINDTODEVICE: u32 = 25;
 pub(super) const SO_MARK: u32 = 36;
 
@@ -793,6 +792,8 @@ pub(super) fn read_int(value: u64, length: u32) -> Result<i32> {
     }
 }
 
+/// The timeout at `value`: none is forever, and one below zero is over as it
+/// starts.
 pub(super) fn read_timeval(value: u64, length: u32) -> Result<Option<Duration>> {
     if (length as usize) < size_of::<Timeval>() {
         return Err(Errno::EINVAL);
@@ -802,10 +803,12 @@ pub(super) fn read_timeval(value: u64, length: u32) -> Result<Option<Duration>> 
         return Err(Errno::EDOM);
     }
     if timeval.tv_sec < 0 {
-        return Ok(None);
+        return Ok(Some(Duration::ZERO));
     }
     let timeout = Duration::new(timeval.tv_sec as u64, timeval.tv_usec as u32 * 1000);
-    Ok((!timeout.is_zero()).then_some(timeout))
+    // The longest are no limit either, as Linux counts in ticks of 4 ms.
+    let is_limit = !timeout.is_zero() && timeout.as_secs() < i64::MAX as u64 / 250 - 1;
+    Ok(is_limit.then_some(timeout))
 }
 
 /// What `SO_SNDBUF` or `SO_RCVBUF` set to `value` gives: doubled for the
