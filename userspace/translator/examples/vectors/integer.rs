@@ -11,6 +11,7 @@ pub(super) fn check() {
     memory_flags(&mut rng);
     register_shifts(&mut rng);
     vector_transfers(&mut rng);
+    shifted_operands(&mut rng);
     bit_strings(&mut rng);
     locked(&mut rng);
     extensions(&mut rng);
@@ -556,6 +557,50 @@ fn vector_transfers(rng: &mut Random) {
                 }
             }
             compare(&c);
+        }
+    }
+}
+
+/// Use both widths, aliases, ZR and all legal shift operators.
+fn shifted_operands(rng: &mut Random) {
+    for base in [
+        0x0b000000u32,
+        0x2b000000,
+        0x4b000000,
+        0x6b000000,
+        0x0a000000,
+        0x2a000000,
+        0x4a000000,
+        0x6a000000,
+        0x0a200000,
+        0x2a200000,
+        0x4a200000,
+        0x6a200000,
+    ] {
+        for shift in 0..=3 {
+            if shift == 3 && base & (1 << 24) != 0 {
+                continue;
+            }
+            for n in 0..24 {
+                let mut c = sample(Arch::Arm, rng);
+                let wide = n & 1;
+                let mask = if wide != 0 { 63 } else { 31 };
+                let count = match n {
+                    0 | 1 => 0,
+                    2 | 3 => mask,
+                    _ => rng.next() as u32 & mask,
+                };
+                let mut reg = || [1, 2, 3, 31][rng.next() as usize & 3];
+                let word = base
+                    | wide << 31
+                    | shift << 22
+                    | reg() << 16
+                    | count << 10
+                    | reg() << 5
+                    | reg();
+                c.bytes.extend(word.to_le_bytes());
+                compare(&c);
+            }
         }
     }
 }

@@ -236,6 +236,17 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             if count >= bits || i.bit(22) != i.bit(31) {
                 return None;
             }
+            if n == m {
+                b.shifted.set(Some(crate::ir::Shifted {
+                    op: Or,
+                    bits,
+                    lhs: SP,
+                    rhs: m,
+                    kind: crate::ir::ShiftKind::RotateRight,
+                    count,
+                    invert: false,
+                }));
+            }
             let low = b.low(reg(m), bits);
             let value = if count == 0 {
                 low
@@ -443,6 +454,19 @@ fn extend(b: &Builder, x: Value, option: u32, shift: u32) -> Value {
     b.alu(Shl, value, Imm(shift.into()))
 }
 
+fn shifted_operand(i: &Word, op: Alu) -> crate::ir::Shifted {
+    use crate::ir::ShiftKind::*;
+    crate::ir::Shifted {
+        op,
+        bits: i.bits(),
+        lhs: i.r(5),
+        rhs: i.r(16),
+        kind: [Left, Right, SignedRight, RotateRight][i.field(22, 2) as usize],
+        count: i.field(10, 6) as u8,
+        invert: i.bit(21),
+    }
+}
+
 fn add_sub(b: &Builder, i: &Word) -> Option<()> {
     let bits = i.bits();
     let (d, n, m) = (i.r(0), i.r(5), i.r(16));
@@ -467,6 +491,9 @@ fn add_sub(b: &Builder, i: &Word) -> Option<()> {
         )
     };
     let op = if i.bit(30) { Sub } else { Add };
+    if i.bit(27) && !i.bit(21) {
+        b.shifted.set(Some(shifted_operand(i, op)));
+    }
     let result = b.low(b.alu(op, x, y), bits);
     if i.bit(29) {
         b.arithmetic.set(Some(crate::ir::Arithmetic {
@@ -526,6 +553,9 @@ fn logical(b: &Builder, i: &Word) -> Option<()> {
     };
     let op: [Alu; 4] = [And, Or, Xor, And];
     let op = op[i.field(29, 2) as usize];
+    if !immediate {
+        b.shifted.set(Some(shifted_operand(i, op)));
+    }
     let x = reg(i.r(5));
     let result = b.low(b.alu(op, x, y), bits);
     if i.field(29, 2) == 3 {

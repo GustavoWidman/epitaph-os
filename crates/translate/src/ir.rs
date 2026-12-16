@@ -120,6 +120,19 @@ pub(super) struct Arithmetic {
     pub live: u128,
 }
 
+/// An A64 binary operation whose right operand is shifted before use.
+/// Register 31 denotes zero on both sides.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Shifted {
+    pub op: Alu,
+    pub bits: u8,
+    pub lhs: u8,
+    pub rhs: u8,
+    pub kind: ShiftKind,
+    pub count: u8,
+    pub invert: bool,
+}
+
 /// Register shifts keep the encoded count for native selection. The
 /// ordinary IR still specifies flags including the zero-count case.
 #[derive(Clone, Copy, Debug)]
@@ -149,6 +162,7 @@ pub(super) struct Repeat {
 
 #[derive(Debug)]
 pub(super) struct Instruction {
+    pub shifted: Option<Shifted>,
     pub shift: Option<Shift>,
     pub repeat: Option<Repeat>,
     pub vector: Option<crate::simd::Vector>,
@@ -161,6 +175,7 @@ pub(super) struct Instruction {
 }
 
 pub(super) struct Builder {
+    pub shifted: Cell<Option<Shifted>>,
     pub shift: Cell<Option<Shift>>,
     pub repeat: Cell<Option<Repeat>>,
     pub vector: Cell<Option<crate::simd::Vector>>,
@@ -180,7 +195,8 @@ pub(super) fn mask(bits: u8) -> u64 {
 impl Builder {
     pub(super) fn new(guest: Arch) -> Self {
         Self {
-    shift: Cell::new(None),
+            shifted: Cell::new(None),
+            shift: Cell::new(None),
             repeat: Cell::new(None),
             vector: Cell::new(None),
             guest,
@@ -207,7 +223,8 @@ impl Builder {
             self.write(crate::RESERVATION, Imm(0));
         }
         Instruction {
-    shift: self.shift.get(),
+            shifted: self.shifted.get(),
+            shift: self.shift.get(),
             repeat: self.repeat.get(),
             vector: self.vector.get(),
             pc,

@@ -2,6 +2,7 @@
 //! RDX holds the upper half of wide products.
 
 mod division;
+mod shifted;
 mod vector;
 
 use super::{Machine, Op, Place};
@@ -693,10 +694,16 @@ impl Machine for X86 {
         }
     }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
-        self.1.is_some() && i.vector.is_some()
+        self.1.is_some()
+            && (i.vector.is_some()
+                || (i.shifted.is_some() && i.arithmetic.is_none_or(|a| a.live != 0)))
     }
     fn instruction(&mut self, i: &Instruction, _: crate::Features) -> bool {
         if self.specialized(i) {
+            if let Some(op) = i.shifted {
+                self.shifted(op, i);
+                return true;
+            }
             if !i.writes.is_empty() {
                 self.sse2(i.vector.unwrap())
             }
