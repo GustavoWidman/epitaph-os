@@ -27,8 +27,15 @@ const KNOWN: u64 = ALONE
 
 /// `unshare`: parts of their own for the calling thread.
 pub fn unshare(mut flags: u64) -> Result {
-    if flags & !KNOWN != 0 {
+    // unshare has a 32-bit alias for CLONE_EMPTY_MNTNS.
+    const UNSHARE_EMPTY_MNTNS: u64 = 0x10_0000;
+    if flags & !(KNOWN | UNSHARE_EMPTY_MNTNS) != 0 {
         return Err(Errno::EINVAL);
+    }
+    if flags & UNSHARE_EMPTY_MNTNS != 0 {
+        flags = flags & !UNSHARE_EMPTY_MNTNS
+            | CloneFlags::CLONE_NEWNS.0
+            | CloneFlags::CLONE_EMPTY_MNTNS.0;
     }
     // Who is in a user namespace by itself shares nothing that another's
     // ids and capabilities matter to.

@@ -215,6 +215,16 @@ pub fn install(pidfd: PidFd, flags: OpenFlags) -> Result<i32, Errno> {
 }
 
 impl FileOps for PidFd {
+    fn release(&self, file: &OpenFile) {
+        use crate::process::signal;
+        if file.flags().contains(OpenFlags::O_TRUNC) {
+            if let Ok(process) = self.target.process() {
+                let info = signal::info(abi::Signal::SIGKILL, signal::SI_KERNEL);
+                let _ = signal::send_process(process, info);
+            }
+        }
+    }
+
     fn read(&self, _file: &OpenFile, _buf: &mut [u8]) -> vfs::Result<usize> {
         Err(Errno::EINVAL)
     }

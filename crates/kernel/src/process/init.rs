@@ -75,6 +75,7 @@ pub(crate) fn orphan(
 ) -> Result<(Arc<Process>, Arc<Task>), MapError> {
     let pid = number.get();
     let birth = Birth {
+        autoreap: false,
         parent: Weak::new(),
         mother: Weak::new(),
         exit_signal: None,

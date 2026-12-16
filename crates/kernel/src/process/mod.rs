@@ -405,6 +405,8 @@ pub struct Process {
     pid: Pid,
     /// The start of the first thread, kept through exec and until reap.
     pub started: Instant,
+    /// The parent receives neither a zombie nor a signal when this process exits.
+    autoreap: bool,
     /// Its numbers in the pid namespaces that can name it.
     identity: Identity,
     /// The process holds its numbers and those of its group and session.
@@ -486,6 +488,7 @@ pub struct Process {
 
 /// What a process starts with.
 struct Birth {
+    autoreap: bool,
     parent: Weak<Process>,
     mother: Weak<Task>,
     exit_signal: Option<Signal>,
@@ -533,6 +536,7 @@ impl Process {
     #[inline(never)]
     fn new(identity: Identity, birth: Birth) -> Arc<Process> {
         let Birth {
+            autoreap,
             parent,
             mother,
             exit_signal,
@@ -546,6 +550,7 @@ impl Process {
         } = birth;
         let shown = |parent: Arc<Process>| parent.identity.shown(identity.ns());
         Arc::new(Process {
+            autoreap,
             pid: identity.pid(),
             started: time::now(),
             own_ppid: AtomicI32::new(parent.upgrade().map_or(0, shown)),

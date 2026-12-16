@@ -161,6 +161,38 @@ impl MountNs {
         ns
     }
 
+    /// A named namespace containing just the inaccessible bottom of
+    /// the mount stack. It cannot expose any of the caller's files.
+    pub fn empty(&self, owner: UserNs, inode: u32, counted: NsCount) -> Arc<MountNs> {
+        let ns = MountNs::new(&self.family, inode, owner, Some(counted));
+        let bottom = new_mount(Arc::new(Nothing), MountFlags::RDONLY.into());
+        ns.settle(alloc::vec![bottom]);
+        ns
+    }
+
+    /// FSMOUNT_NAMESPACE puts the new filesystem over nullfs. A namespace
+    /// owned by a less privileged user keeps the inherited restrictions.
+    pub fn mount_namespace(
+        &self,
+        owner: UserNs,
+        inode: u32,
+        counted: NsCount,
+        fs: Arc<dyn FileSystem>,
+        with: NewMount,
+    ) -> Arc<MountNs> {
+        let ns = MountNs::new(&self.family, inode, owner, Some(counted));
+        let bottom = new_mount(Arc::new(Nothing), MountFlags::RDONLY.into());
+        let root = new_mount(fs, with);
+        root.put(bottom.root_path());
+        root.lock(self.root().mount.is_locked());
+        let tree = alloc::vec![bottom, root];
+        if ns.owner != self.owner {
+            lock_tree(&tree);
+        }
+        ns.settle(tree);
+        ns
+    }
+
     /// The namespace with `serial`, of all that came from the first one.
     pub fn family_member(&self, serial: u64) -> Option<Arc<MountNs>> {
         let mut all = self.family.all().into_iter();

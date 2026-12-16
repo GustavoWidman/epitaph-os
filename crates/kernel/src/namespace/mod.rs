@@ -177,9 +177,17 @@ impl Namespaces {
         if has(CloneFlags::CLONE_NEWNS) {
             let counted = owner.count(NsKind::Mount, cred.euid)?;
             let inode = next_inode();
-            new.mounts = self
-                .mounts
-                .copy(owner.clone(), inode, counted.named(inode), fs);
+            let counted = counted.named(inode);
+            new.mounts = if has(CloneFlags::CLONE_EMPTY_MNTNS) {
+                if !fs.root().same(&self.mounts.root()) {
+                    cred.require_here(Capability::SysChroot)?;
+                }
+                let mounts = self.mounts.empty(owner.clone(), inode, counted);
+                fs.enter(mounts.root());
+                mounts
+            } else {
+                self.mounts.copy(owner.clone(), inode, counted, fs)
+            };
         }
         if has(CloneFlags::CLONE_NEWUTS) {
             new.uts = self.uts.copy(cred)?;

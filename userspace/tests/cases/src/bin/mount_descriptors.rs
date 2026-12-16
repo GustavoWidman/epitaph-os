@@ -361,6 +361,25 @@ fn unprivileged() {
     );
 }
 
+fn fresh_namespaces() {
+    cases::identity::isolated(|| {
+        std::env::set_current_dir(HERE).unwrap();
+        call(Sys::unshare, [0x10_0000]).unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new("/"));
+        assert!(!fs::exists("/proc").unwrap());
+    });
+    let setup = fsopen("tmpfs").unwrap();
+    command(setup, CREATE).unwrap();
+    let ns = call(Sys::fsmount, [setup, 2, 0]).unwrap();
+    close(setup);
+    cases::identity::isolated(|| {
+        call(Sys::setns, [ns, 0x2_0000]).unwrap();
+        assert!(!fs::exists("/proc").unwrap());
+        fs::write("/mark", b"inside").unwrap();
+    });
+    close(ns);
+}
+
 fn main() {
     let _ = fs::create_dir_all(HERE);
     inside(0, || {
@@ -368,6 +387,7 @@ fn main() {
         for name in ["made", "from", "to"] {
             must(fs::create_dir(path(name)), name);
         }
+        fresh_namespaces();
         clone_with_attributes();
         made();
         changed();

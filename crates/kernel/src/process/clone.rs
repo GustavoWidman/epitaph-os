@@ -53,6 +53,10 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
     | CloneFlags::CLONE_IO.0
     | CloneFlags::CLONE_CLEAR_SIGHAND.0
     | CloneFlags::CLONE_INTO_CGROUP.0
+    | CloneFlags::CLONE_AUTOREAP.0
+    | CloneFlags::CLONE_NNP.0
+    | CloneFlags::CLONE_PIDFD_AUTOKILL.0
+    | CloneFlags::CLONE_EMPTY_MNTNS.0
     | namespace::KINDS;
 
 /// A `clone` or `clone3` request in one form.
@@ -83,6 +87,25 @@ impl CloneArgs {
     fn validate(&self) -> Result<(), Errno> {
         if self.flags & !SUPPORTED != 0 || self.exit_signal > 64 {
             return Err(Errno::EINVAL);
+        }
+        let autoreap = self.has(CloneFlags::CLONE_AUTOREAP);
+        let nnp = self.has(CloneFlags::CLONE_NNP);
+        if autoreap && (self.exit_signal != 0 || self.has(CloneFlags::CLONE_PARENT))
+            || (autoreap || nnp) && self.has(CloneFlags::CLONE_THREAD)
+            || self.has(CloneFlags::CLONE_PARENT) && current().process().autoreap
+        {
+            return Err(Errno::EINVAL);
+        }
+        if self.has(CloneFlags::CLONE_PIDFD_AUTOKILL) {
+            if !self.has(CloneFlags::CLONE_PIDFD) || !autoreap {
+                return Err(Errno::EINVAL);
+            }
+            if !nnp {
+                current()
+                    .thread()
+                    .cred()
+                    .require_here(Capability::SysAdmin)?;
+            }
         }
         // A new tree of mounts takes a root and a working directory in it,
         // and who is in a new user namespace may change them.
@@ -126,7 +149,10 @@ impl CloneArgs {
 /// new child process otherwise, that returns 0 to user mode from a copy of
 /// `frame`. Returns the new thread's id. With `CLONE_VFORK`, returns only
 /// once the child has called `execve` or exited.
-pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
+pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
+    if args.has(CloneFlags::CLONE_EMPTY_MNTNS) {
+        args.flags |= CloneFlags::CLONE_NEWNS.0;
+    }
     args.validate()?;
     let current = current();
     let thread = current.thread();
@@ -209,6 +235,7 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             Arc::downgrade(current.task())
         };
         let birth = Birth {
+            autoreap: args.has(CloneFlags::CLONE_AUTOREAP),
             parent: Arc::downgrade(&family_parent),
             mother,
             exit_signal,
@@ -267,6 +294,9 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     let policy = thread.policy.load(Ordering::Relaxed);
     child.policy.store(policy, Ordering::Relaxed);
     child.timer_slack.inherit(&thread.timer_slack);
+    if args.has(CloneFlags::CLONE_NNP) {
+        child.set_no_new_privs();
+    }
     // A thread in the same memory registers a structure of its own.
     if !args.has(CloneFlags::CLONE_VM) {
         child.rseq.inherit(&thread.rseq);
@@ -287,7 +317,12 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         } else {
             PidFd::of_process(process.clone())
         };
-        Some(NewFd::install(target, args.pidfd)?)
+        let flags = if args.has(CloneFlags::CLONE_PIDFD_AUTOKILL) {
+            OpenFlags::O_TRUNC
+        } else {
+            OpenFlags::empty()
+        };
+        Some(NewFd::install(target, args.pidfd, flags)?)
     } else {
         None
     };
@@ -411,8 +446,8 @@ struct NewFd {
 
 impl NewFd {
     /// Opens `target` and writes its descriptor to `address`.
-    fn install(target: PidFd, address: u64) -> Result<NewFd, Errno> {
-        let fd = pidfd::install(target, OpenFlags::empty())?;
+    fn install(target: PidFd, address: u64, flags: OpenFlags) -> Result<NewFd, Errno> {
+        let fd = pidfd::install(target, flags)?;
         let new = NewFd { fd, kept: false };
         uaccess::write(address, &fd)?;
         Ok(new)

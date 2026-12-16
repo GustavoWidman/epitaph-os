@@ -305,6 +305,13 @@ constants! {
 }
 bitflags!(CloneFlags);
 
+impl CloneFlags {
+    pub const CLONE_AUTOREAP: Self = Self(1 << 34);
+    pub const CLONE_NNP: Self = Self(1 << 35);
+    pub const CLONE_PIDFD_AUTOKILL: Self = Self(1 << 36);
+    pub const CLONE_EMPTY_MNTNS: Self = Self(1 << 37);
+}
+
 constants! {
     /// Signal numbers.
     pub struct Signal(u32);

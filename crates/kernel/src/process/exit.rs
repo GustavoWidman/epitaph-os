@@ -263,7 +263,8 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
         let mut state = process.state.lock();
         let tracer = state.tracer.as_ref().and_then(|tracer| tracer.upgrade());
         state.alone = tracer.is_none()
-            && (parent.as_ref()).is_some_and(|parent| ends_alone(parent, family.exit_signal));
+            && (process.autoreap
+                || (parent.as_ref()).is_some_and(|parent| ends_alone(parent, family.exit_signal)));
         state.life = Life::Zombie(status);
         (parent, family.exit_signal, tracer)
     };
@@ -291,7 +292,8 @@ pub(super) fn tell_parent(process: &Arc<Process>) {
     let (parent, exit_signal) = {
         let family = process.family.lock();
         let parent = family.parent.upgrade();
-        let alone = (parent.as_ref()).is_some_and(|parent| ends_alone(parent, family.exit_signal));
+        let alone = process.autoreap
+            || (parent.as_ref()).is_some_and(|parent| ends_alone(parent, family.exit_signal));
         process.state.lock().alone = alone;
         (parent, family.exit_signal)
     };
@@ -370,11 +372,11 @@ fn adopt(process: &Process, orphans: Vec<Arc<Process>>) {
             for orphan in &orphans {
                 let mut family = orphan.family.lock();
                 orphan.set_parent(&mut family, &reaper);
-                family.exit_signal = Some(Signal::SIGCHLD);
+                family.exit_signal = (!orphan.autoreap).then_some(Signal::SIGCHLD);
                 *orphan.mother.lock() = Weak::new();
                 let mut state = orphan.state.lock();
                 if matches!(state.life, Life::Zombie(_)) && state.tracer.is_none() {
-                    state.alone = alone;
+                    state.alone = alone || orphan.autoreap;
                 }
             }
             let mut family = reaper.family.lock();
