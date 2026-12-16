@@ -825,7 +825,7 @@ impl Socket {
         nonblocking: bool,
     ) -> Result<usize, Errno> {
         let limit = self.limit();
-        if data.len() + MESSAGE_OVERHEAD > limit {
+        if data.len() > limit.saturating_sub(32) {
             return Err(Errno::EMSGSIZE);
         }
         let mut message = Some(Self::message(data, ancillary, self.address()));
