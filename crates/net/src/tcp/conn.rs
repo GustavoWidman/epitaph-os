@@ -747,7 +747,8 @@ impl Connection {
     }
 
     /// Whether a segment falls in the receive window, RFC 9293 section
-    /// 3.10.7.4's four cases.
+    /// 3.10.7.4's four cases. A FIN alone needs no room, so that it is taken
+    /// even when the window is closed, as on Linux.
     fn acceptable(&self, segment: &Segment) -> bool {
         let window = self.rcv_adv.since(self.rcv_nxt);
         let seq = segment.seq();
@@ -756,7 +757,7 @@ impl Connection {
         match (len, window) {
             (0, 0) => seq == self.rcv_nxt,
             (0, _) => inside(seq),
-            (_, 0) => false,
+            (_, 0) => seq == self.rcv_nxt && segment.payload.is_empty(),
             _ => inside(seq) || inside(seq + len - 1),
         }
     }
