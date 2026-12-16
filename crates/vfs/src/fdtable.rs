@@ -171,6 +171,11 @@ impl FdTable {
         Ok(self.inner.lock().slot(fd)?.file.clone())
     }
 
+    /// Check for a full table before an open with side effects.
+    pub fn check_room(&self) -> Result<()> {
+        self.inner.lock().lowest_free(0).map(|_| ())
+    }
+
     /// Installs `file` at the lowest free descriptor.
     pub fn insert(&self, file: Arc<OpenFile>, cloexec: bool) -> Result<i32> {
         let mut table = self.inner.lock();

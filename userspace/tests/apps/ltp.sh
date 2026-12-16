@@ -180,8 +180,6 @@ mmap08
 mmap12
 # Shared mapping of /dev/zero fails before mprotect.
 mprotect01
-# mq_open at the queue limit returns EACCES.
-mq_open01
 # Moving a sealed mapping returns EFAULT.
 mseal01
 # A mapping can split at the map count limit.
