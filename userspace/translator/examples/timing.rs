@@ -1,138 +1,204 @@
-//! Compare cold process runs in one guest. Keep startup costs in the
-//! measurement and refuse a time for any wrong or missing answer.
+//! Calibrate on the native executable, then give each tool identical
+//! inputs. Keep startup and compilation visible alongside the total.
 
 use std::fs::{self, File};
+use std::io::Write;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-const WORK: &[&str] = &[
-    "integer",
-    "compress",
-    "hash",
-    "sort",
-    "vm",
-    "parse",
-    "memory",
-    "recursion",
-    "threads",
-];
+const SHORT: &str = "integer compress hash sort vm parse memory recursion threads";
+const LONG: &str = "gzip bzip2 sha256sum links dense vm";
 const HOST: &str = std::env::consts::ARCH;
 const OTHER: &str = if cfg!(target_arch = "aarch64") {
     "x86_64"
 } else {
     "aarch64"
 };
-const RUNS: usize = 3;
+const RUNS: usize = 5;
+const INPUT: &str = "/tmp/input";
+const OUT: &str = "/tmp/digest";
+const ERR: &str = "/tmp/diagnostics";
+const TRANSLATOR: &str = "/bin/translator";
 
-fn command(tool: &str, name: &str) -> Command {
-    let mut cmd = if tool == "native" {
-        Command::new(format!("/bin/work-{HOST}"))
-    } else {
-        let mut cmd = Command::new(tool);
-        cmd.arg(format!("/bin/work-{OTHER}"));
-        cmd
-    };
-    unsafe extern "C" {
-        fn alarm(seconds: u32) -> u32;
-    }
-    // SAFETY: alarm is async-signal-safe. The timer follows the child
-    // through exec, so a stuck guest cannot hide later measurements.
-    unsafe {
-        cmd.pre_exec(|| {
-            alarm(2);
-            Ok(())
-        });
-    }
-    cmd.arg(name)
-        .env("BOX64_NOBANNER", "1")
-        .env("BOX64_LOG", "0")
-        .env("FEX_ROOTFS", "/");
-    cmd
+struct Work<'a> {
+    name: &'a str,
+    count: usize,
 }
 
-fn time(tool: &str, name: &str, answer: &mut Vec<u8>) -> Option<f64> {
-    let mut samples = [0.; RUNS];
-    for elapsed in &mut samples {
-        let mut cmd = command(tool, name);
-        // An emulator may leave a server holding its output descriptors.
-        // Time its main process, without waiting for a pipe to close.
-        const OUT: &str = "/tmp/digest";
-        const ERR: &str = "/tmp/diagnostics";
-        cmd.stdin(Stdio::null())
-            .stdout(File::create(OUT).unwrap())
+impl Work<'_> {
+    fn applet(&self) -> bool {
+        matches!(self.name, "gzip" | "bzip2" | "sha256sum")
+    }
+    fn input(&self) {
+        if self.applet() {
+            let mut input = File::create(INPUT).unwrap();
+            let mut seed = 12345u32;
+            let mut buf = [0u8; 65536];
+            for byte in &mut buf {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = (seed >> 29) as u8;
+            }
+            for _ in 0..self.count {
+                input.write_all(&buf).unwrap()
+            }
+        }
+    }
+    fn command(&self, tool: &str) -> Command {
+        let binary = if self.applet() { "busybox" } else { "work" };
+        let mut cmd = if tool == "native" {
+            Command::new(format!("/bin/{binary}-{HOST}"))
+        } else {
+            let mut cmd = Command::new(tool);
+            cmd.arg(format!("/bin/{binary}-{OTHER}"));
+            cmd
+        };
+        unsafe extern "C" {
+            fn alarm(seconds: u32) -> u32;
+        }
+        // SAFETY: alarm is async-signal-safe and survives exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                alarm(30);
+                Ok(())
+            });
+        }
+        cmd.arg(self.name);
+        if self.applet() {
+            cmd.stdin(File::open(INPUT).unwrap());
+        } else {
+            cmd.arg(self.count.to_string()).stdin(Stdio::null());
+        }
+        if tool == TRANSLATOR {
+            cmd.env("EPITAPH_TRANSLATE_COMPILE_TIME", "1");
+        }
+        cmd.env("BOX64_NOBANNER", "1")
+            .env("BOX64_LOG", "0")
+            .env("FEX_ROOTFS", "/");
+        cmd
+    }
+    fn run(&self, tool: &str, answer: &mut Option<Vec<u8>>) -> Option<(f64, u64)> {
+        let mut cmd = self.command(tool);
+        // A server started by an emulator may inherit its descriptors.
+        cmd.stdout(File::create(OUT).unwrap())
             .stderr(File::create(ERR).unwrap());
         let start = Instant::now();
         let status = cmd.status().unwrap();
-        *elapsed = start.elapsed().as_secs_f64() * 1e6;
+        let elapsed = start.elapsed().as_secs_f64() * 1e6;
         let result = fs::read(OUT).unwrap();
-        if !status.success() || result.len() != 8 || (!answer.is_empty() && result != *answer) {
-            let stderr = fs::read_to_string(ERR).unwrap_or_default();
+        let stderr = fs::read_to_string(ERR).unwrap_or_default();
+        if !status.success()
+            || result.is_empty()
+            || (!self.applet() && result.len() != 8)
+            || answer.as_ref().is_some_and(|a| a != &result)
+        {
             println!(
-                "timing {name} {tool} {status} {}",
-                stderr.lines().last().unwrap_or("missing or wrong digest")
+                "timing {HOST} {} {tool} {status} wrong or missing output: {}",
+                self.name,
+                stderr.lines().last().unwrap_or("")
             );
             return None;
         }
-        if answer.is_empty() {
-            *answer = result
+        if answer.is_none() {
+            *answer = Some(result);
         }
+        let compile = stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("compile_us=")?.parse().ok())
+            .unwrap_or(0);
+        Some((elapsed, compile))
     }
-    samples.sort_by(f64::total_cmp);
-    Some(samples[RUNS / 2])
+    fn median(&self, tool: &str, answer: &mut Option<Vec<u8>>) -> Option<(f64, u64)> {
+        let mut total = [0.; RUNS];
+        let mut compile = [0; RUNS];
+        for i in 0..RUNS {
+            (total[i], compile[i]) = self.run(tool, answer)?;
+        }
+        total.sort_by(f64::total_cmp);
+        compile.sort_unstable();
+        Some((total[RUNS / 2], compile[RUNS / 2]))
+    }
 }
 
 fn main() {
-    let mut native = Vec::new();
-    for &name in WORK {
-        let mut answer = Vec::new();
-        let micros = time("native", name, &mut answer).expect("native workload");
-        native.push((name, micros, answer));
-    }
-    let mut tools = vec!["/bin/translator"];
-    for path in [
-        "/nix/profile/bin/qemu-x86_64",
-        "/nix/profile/bin/box64",
-        "/nix/profile/bin/FEX",
+    let request = fs::read_to_string("/bin/workloads").unwrap();
+    let short = request.starts_with("short");
+    let names = match request.trim() {
+        "" => LONG,
+        "short" => SHORT,
+        names => names.strip_prefix("short ").unwrap_or(names),
+    };
+    let mut tools = vec!["native", TRANSLATOR];
+    for tool in [
+        format!("/nix/profile/bin/qemu-{OTHER}"),
+        "/nix/profile/bin/box64".into(),
+        "/nix/profile/bin/FEX".into(),
     ] {
-        if std::path::Path::new(path).exists() {
-            tools.push(path)
+        if Path::new(&tool).exists() {
+            tools.push(String::leak(tool))
         }
     }
-    for tool in tools {
-        println!("timing {HOST} {tool}  workload native_us translated_us ratio");
-        let mut ratios = Vec::new();
-        for (name, base, answer) in &mut native {
-            if let Some(elapsed) = time(tool, name, answer) {
-                let ratio = elapsed / *base;
-                println!("timing {HOST} {tool} {name} {base:.1} {elapsed:.1} {ratio:.2}");
-                ratios.push((ratio, *name));
+    println!("timing {HOST} tool workload count startup_us total_us compile_us net_ratio");
+    let mut ratios = vec![Vec::<f64>::new(); tools.len()];
+    for name in names.split_ascii_whitespace() {
+        let mut work = Work { name, count: 0 };
+        work.input();
+        let mut answer = None;
+        let startup: Vec<_> = tools
+            .iter()
+            .map(|tool| work.median(tool, &mut answer))
+            .collect();
+        if startup[0].is_none() {
+            continue;
+        }
+        work.count = 1;
+        let mut native;
+        loop {
+            work.input();
+            answer = None;
+            let Some((base, _)) = work.median("native", &mut answer) else {
+                panic!("native {name}")
+            };
+            native = base - startup[0].unwrap().0;
+            if short || native >= 300000. {
+                break;
+            }
+            let factor = (400000. / native.max(1.)).ceil().clamp(2., 128.) as usize;
+            work.count *= factor;
+            assert!(work.count <= if work.applet() { 8192 } else { 1000000 });
+        }
+        for (i, &tool) in tools.iter().enumerate() {
+            let Some((cold, _)) = startup[i] else {
+                continue;
+            };
+            let (total, compile) = if i == 0 {
+                (native + cold, 0)
             } else {
-                println!("timing {HOST} {tool} {name} {base:.1} - -")
-            }
-        }
-        if !ratios.is_empty() {
-            let mean = (ratios.iter().map(|(ratio, _)| ratio.ln()).sum::<f64>()
-                / ratios.len() as f64)
-                .exp();
+                let Some(sample) = work.median(tool, &mut answer) else {
+                    continue;
+                };
+                sample
+            };
+            let ratio = if short {
+                total / (native + startup[0].unwrap().0)
+            } else {
+                (total - cold) / native
+            };
             println!(
-                "timing {HOST} {tool} geometric-mean {mean:.2} ({} programs)",
-                ratios.len()
+                "timing {HOST} {tool} {name} {} {cold:.1} {total:.1} {compile} {ratio:.3}",
+                work.count
             );
+            ratios[i].push(ratio);
         }
-        if tool == "/bin/translator" {
-            ratios.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (_, name) in ratios.iter().take(2) {
-                let result = command(tool, name)
-                    .env("EPITAPH_TRANSLATE_PROFILE", "1")
-                    .output()
-                    .unwrap();
-                assert!(result.status.success());
-                println!(
-                    "timing {HOST} profile {name} {}",
-                    String::from_utf8_lossy(&result.stderr).trim()
-                )
-            }
+    }
+    for (tool, r) in tools.iter().zip(ratios) {
+        if !r.is_empty() {
+            let mean = (r.iter().map(|x| x.ln()).sum::<f64>() / r.len() as f64).exp();
+            println!(
+                "timing {HOST} {tool} geometric-mean {mean:.3} ({} programs)",
+                r.len()
+            )
         }
     }
 }

@@ -285,13 +285,32 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 let bench = std::env::var("EPITAPH_TRANSLATE_BENCH").ok();
                 if bench.is_some() {
                     programs.push(("timing".into(), examples.join("timing")));
+                    let work = guests.join("workloads");
+                    fs::write(
+                        &work,
+                        std::env::var("EPITAPH_TRANSLATE_WORK").unwrap_or_default(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    programs.push(("workloads".into(), work));
+                    for arch in [Target::X86_64, Target::Aarch64] {
+                        let dir = std::env::var_os(arch.busybox_env())
+                            .ok_or_else(|| format!("missing {}", arch.busybox_env()))?;
+                        programs.push((
+                            format!("busybox-{}", arch.as_str()),
+                            PathBuf::from(dir).join("bin/busybox"),
+                        ));
+                    }
                     for name in ["work-x86_64", "work-aarch64"] {
                         programs.push((name.into(), guests.join(name)));
                     }
                 }
                 let mut store = None;
-                if target == Target::Aarch64 && bench.as_deref() == Some("compare") {
-                    for package in ["qemu-user", "box64", "fex-headless"] {
+                if bench.as_deref() == Some("compare") {
+                    let mut packages = vec!["qemu-user"];
+                    if target == Target::Aarch64 {
+                        packages.extend(["box64", "fex-headless"])
+                    }
+                    for package in packages {
                         match nix_store::fetch_packages(target, &[package.to_owned()]) {
                             Ok(other) => {
                                 let store = store.get_or_insert_with(|| nix_store::Store {

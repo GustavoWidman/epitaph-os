@@ -40,6 +40,7 @@ fn main() -> Result<()> {
     let mut cache = HashMap::<u64, Text>::new();
     let mut seen = BTreeSet::new();
     let profile = std::env::var_os("EPITAPH_TRANSLATE_PROFILE").is_some();
+    let compile_only = std::env::var_os("EPITAPH_TRANSLATE_COMPILE_TIME").is_some();
     let mut blocks = 0u64;
     let mut misses = 0;
     let mut execution = Duration::ZERO;
@@ -53,7 +54,7 @@ fn main() -> Result<()> {
         let text = match cache.entry(pc) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let begin = profile.then(Instant::now);
+                let begin = (profile || compile_only).then(Instant::now);
                 let Some(bytes) = image.at(pc) else {
                     eprintln!("translator: instruction fetch at {pc:#x}");
                     memory::fault(SIGSEGV)
@@ -88,15 +89,19 @@ fn main() -> Result<()> {
                 memory::fault(SIGFPE)
             }
         } else if text.block.exit == Exit::Trap {
-            if profile {
+            if profile || compile_only {
                 let nr = image.state.r[if guest == Arch::Arm { 8 } else { 0 }];
                 if matches!(
                     image.abi.sysno(nr as u32),
                     Some(abi::Sysno::exit | abi::Sysno::exit_group)
                 ) {
-                    let total = start.elapsed();
-                    let other = total.saturating_sub(execution + compilation);
-                    eprintln!("blocks={blocks} misses={misses} compile_us={} code_us={} dispatch_and_clock_us={}",compilation.as_micros(),execution.as_micros(),other.as_micros())
+                    if compile_only {
+                        eprintln!("compile_us={}", compilation.as_micros());
+                    } else {
+                        let total = start.elapsed();
+                        let other = total.saturating_sub(execution + compilation);
+                        eprintln!("blocks={blocks} misses={misses} compile_us={} code_us={} dispatch_and_clock_us={}",compilation.as_micros(),execution.as_micros(),other.as_micros())
+                    }
                 }
             }
             calls::handle(image.abi, &mut image.state, &mut arena, &mut seen)
