@@ -7,7 +7,8 @@ mod common;
 use std::sync::Arc;
 
 use abi::{Errno, OpenFlags};
-use common::{mkdirs, mount, setxattr, survey, unmount, write_at, World};
+use common::{acl, mkdirs, mount, setxattr, survey, unmount, write_at, World};
+use common::{ACCESS_ACL, DEFAULT_ACL};
 use overlay::Overlay;
 
 struct Rng(u64);
@@ -118,7 +119,7 @@ impl Rig {
         let (one, other) = (path(rng), path(rng));
         let byte = [rng.next() as u8];
         let number = rng.below(20000);
-        match rng.below(if self.case.links { 18 } else { 12 }) {
+        match rng.below(if self.case.links { 19 } else { 13 }) {
             0 | 1 => {
                 let what = format!("mkdir {one}");
                 self.both(&what, |world, root| world.mkdir(&format!("{root}{one}")));
@@ -179,6 +180,16 @@ impl Rig {
                 self.both(&what, |world, root| {
                     world.lookup(&format!("{root}{one}"))?;
                     setxattr(world, &format!("{root}{one}"), "user.note", &byte)
+                });
+                what
+            }
+            12 => {
+                let name = [ACCESS_ACL, DEFAULT_ACL][usize::from(byte[0] >> 7)];
+                let what = format!("setxattr {one} {name}");
+                let list = acl(0o640, byte[0].into(), u16::from(byte[0]) & 7);
+                self.both(&what, |world, root| {
+                    world.lookup(&format!("{root}{one}"))?;
+                    setxattr(world, &format!("{root}{one}"), name, &list)
                 });
                 what
             }

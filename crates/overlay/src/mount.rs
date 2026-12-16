@@ -268,6 +268,10 @@ impl FileSystem for Overlay {
         Some(stats)
     }
 
+    fn keeps_acls(&self) -> bool {
+        true
+    }
+
     fn takes_owners(&self) -> bool {
         true
     }

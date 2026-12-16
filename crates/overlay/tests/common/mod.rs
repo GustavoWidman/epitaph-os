@@ -13,7 +13,7 @@ use std::{
 
 use abi::{AtFlags, OpenFlags, AT_FDCWD};
 use overlay::{options::Asked, Overlay};
-use vfs::{Dev, FileSystem, Host, Path, Result};
+use vfs::{AclKind, Dev, FileSystem, Host, Path, Result};
 pub use world::World;
 
 /// Parses `options` as `mount` does.
@@ -62,11 +62,46 @@ pub fn getxattr(world: &World, path: &str, name: &str) -> Result<Vec<u8>> {
         path.as_bytes(),
         AtFlags::AT_SYMLINK_NOFOLLOW,
     )?;
-    at.inode().getxattr(name.as_bytes())
+    attribute(world, &at, name.as_bytes())
+}
+
+/// Attribute `name` of the file, which may be an access control list.
+fn attribute(world: &World, at: &Path, name: &[u8]) -> Result<Vec<u8>> {
+    match AclKind::of_xattr(name) {
+        Some(kind) => at.acl(&world.cred, kind),
+        None => at.inode().getxattr(name),
+    }
 }
 
 pub fn setxattr(world: &World, path: &str, name: &str, value: &[u8]) -> Result<()> {
-    at(world, path).inode().setxattr(name.as_bytes(), value, 0)
+    let (at, name) = (at(world, path), name.as_bytes());
+    match AclKind::of_xattr(name) {
+        Some(kind) => at.set_acl(&world.cred, kind, value),
+        None => at.inode().setxattr(name, value, 0),
+    }
+}
+
+pub const ACCESS_ACL: &str = "system.posix_acl_access";
+pub const DEFAULT_ACL: &str = "system.posix_acl_default";
+
+/// An access control list that gives everyone what `mode` says, and user and
+/// group `id` all that `mask` lets them.
+pub fn acl(mode: u16, id: u32, mask: u16) -> Vec<u8> {
+    let entries = [
+        (1, mode >> 6 & 7, u32::MAX),
+        (2, 7, id),
+        (4, mode >> 3 & 7, u32::MAX),
+        (8, 7, id),
+        (16, mask, u32::MAX),
+        (32, mode & 7, u32::MAX),
+    ];
+    let mut value = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in entries {
+        value.extend(u16::to_le_bytes(tag));
+        value.extend(u16::to_le_bytes(perm));
+        value.extend(u32::to_le_bytes(id));
+    }
+    value
 }
 
 /// The file at `path`, which may be a link.
@@ -115,12 +150,12 @@ pub fn survey(world: &World, root: &str) -> BTreeMap<String, Seen> {
                 0o120000 => at(world, &full).readlink().unwrap(),
                 _ => Vec::new(),
             };
-            let inode = at(world, &full).inode().clone();
-            let names = inode.listxattr().unwrap();
+            let file = at(world, &full);
+            let names = file.inode().listxattr().unwrap();
             let names = names
                 .split(|&byte| byte == 0)
                 .filter(|name| !name.is_empty());
-            let xattrs = names.map(|name| (name.to_vec(), inode.getxattr(name).unwrap()));
+            let xattrs = names.map(|name| (name.to_vec(), attribute(world, &file, name).unwrap()));
             let seen = Seen {
                 mode: stat.mode,
                 uid: stat.uid,
