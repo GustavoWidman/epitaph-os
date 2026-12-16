@@ -194,12 +194,10 @@ impl ext4::BlockDevice for Source {
     }
 
     fn discard(&self, runs: &[(u64, u64)]) {
-        // A writable mount has 4 KiB blocks.
-        const SECTORS: u64 = PAGE / SECTOR_SIZE;
         if self.device.disk.features.discard {
             let runs = runs
                 .iter()
-                .map(|&(start, len)| (start * SECTORS, len * SECTORS));
+                .map(|&(start, len)| (start / SECTOR_SIZE, len / SECTOR_SIZE));
             let _ = self.device.erase(Op::Discard, runs);
         }
     }

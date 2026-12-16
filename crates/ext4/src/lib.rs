@@ -142,7 +142,7 @@ pub trait BlockDevice: BlockSource {
         self.flush()
     }
 
-    /// Tells the device that the blocks of `runs`, each a start and a
+    /// Tells the device that the byte ranges of `runs`, each a start and a
     /// length, hold nothing worth keeping, and returns once it knows. Freed
     /// blocks are discarded after the transaction that freed them is
     /// durable; a device without discard ignores it.
