@@ -120,13 +120,59 @@ fn names(found: &str) -> Vec<String> {
         .0
         .iter()
         .map(|[function, place]| {
-            let function = demangle(function);
+            let function = without_generics(&format!("{:#}", demangle(function)));
             match source_line(place) {
-                Some(place) => format!("{function:#} at {place}"),
-                None => format!("{function:#}"),
+                Some(place) => format!("{function} at {place}"),
+                None => function,
             }
         })
         .collect()
+}
+
+/// `name` without the generic arguments of its functions and types, which can
+/// be longer than the rest of a report: `<a::B<u8>>::c::<d::E>` is `a::B::c`.
+/// What is left in angle brackets is a type and the trait it has the function
+/// from, as in `<a::B as d::E>::f`.
+fn without_generics(name: &str) -> String {
+    let mut short = String::new();
+    let mut rest = name;
+    while let Some((before, group)) = rest.find('<').map(|at| rest.split_at(at)) {
+        let Some(len) = bracketed(group) else {
+            break;
+        };
+        let (group, after) = group.split_at(len);
+        short.push_str(before);
+        rest = after;
+        if short.ends_with(|last: char| last.is_alphanumeric() || "_:}".contains(last)) {
+            short.truncate(short.trim_end_matches(':').len());
+            continue;
+        }
+        let inner = without_generics(&group[1..len - 1]);
+        match inner.contains(" as ") {
+            true => short.extend(["<", &inner, ">"]),
+            false => short.push_str(&inner),
+        }
+    }
+    short + rest
+}
+
+/// How long the `<…>` that `text` starts with is.
+fn bracketed(text: &str) -> Option<usize> {
+    let mut depth = 0;
+    let mut last = ' ';
+    for (at, char) in text.char_indices() {
+        match char {
+            '<' => depth += 1,
+            // The other one is the arrow of a function's type.
+            '>' if last != '-' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(at + 1);
+        }
+        last = char;
+    }
+    None
 }
 
 /// The place `<path>:<line>:<column>` with a short path. None for code that
@@ -148,6 +194,37 @@ fn short_path(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_arguments_are_left_out() {
+        for (name, short) in [
+            ("kernel::sched::schedule", "kernel::sched::schedule"),
+            (
+                "<kernel::sched::idle::Idle>::halt",
+                "kernel::sched::idle::Idle::halt",
+            ),
+            (
+                "kernel::sched::wait::<fn(u8) -> bool, core::option::Option<u8>>::{closure#0}",
+                "kernel::sched::wait::{closure#0}",
+            ),
+            (
+                "<kernel::sync::Lock<alloc::vec::Vec<u8>>>::with::<()>",
+                "kernel::sync::Lock::with",
+            ),
+            (
+                "<kernel::a::B<u8> as core::ops::Index<usize>>::index::<u8>",
+                "<kernel::a::B as core::ops::Index>::index",
+            ),
+            (
+                "<&<a::B as a::C>::D as a::E>::f",
+                "<&<a::B as a::C>::D as a::E>::f",
+            ),
+            ("a::b::{closure#1}::<u8>::c", "a::b::{closure#1}::c"),
+            ("core::ops::<", "core::ops::<"),
+        ] {
+            assert_eq!(without_generics(name), short);
+        }
+    }
 
     #[test]
     fn code_of_no_line_has_no_place() {
