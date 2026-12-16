@@ -210,6 +210,13 @@ expect, and a unit file in `/etc/systemd/system` is a service after `systemctl d
 Dec 16 15:45:35 epitaph udhcpc[2]: udhcpc: lease of 10.0.2.15 obtained from 10.0.2.2, lease time 86400
 ```
 
+## building rust programs for epitaph
+
+`nix develop .#epitaph` gives cargo a standard library for each architecture.
+`cargo build --target aarch64-unknown-epitaph` and `cargo build --target x86_64-unknown-epitaph`
+link static musl programs with an elf note identifying their abi. [docs/rust.md](docs/rust.md)
+shows how to run one.
+
 ## testing
 
 `cargo xtask test` builds every image it needs, boots them in qemu in parallel and prints one
