@@ -94,7 +94,7 @@ use crate::{
     sched::{self, with_current, Split, Task, WaitQueue},
     sync::{IrqSpinLock, Own, SpinLock},
     terminal::job::Controlling,
-    time::Instant,
+    time::{self, Instant},
     uring,
 };
 
@@ -401,6 +401,8 @@ impl Family {
 /// A thread group.
 pub struct Process {
     pid: Pid,
+    /// The start of the first thread, kept through exec and until reap.
+    pub started: Instant,
     /// Its numbers in the pid namespaces that can name it.
     identity: Identity,
     /// The process holds its numbers and those of its group and session.
@@ -543,6 +545,7 @@ impl Process {
         let shown = |parent: Arc<Process>| parent.identity.shown(identity.ns());
         Arc::new(Process {
             pid: identity.pid(),
+            started: time::now(),
             own_ppid: AtomicI32::new(parent.upgrade().map_or(0, shown)),
             holds_numbers: AtomicBool::new(false),
             spared: AtomicBool::new(identity.own() == pids::REAPER),
@@ -1174,6 +1177,8 @@ impl Completion {
 
 /// The user side of a task.
 pub struct Thread {
+    /// When this thread was created, on the host clock.
+    pub started: Instant,
     /// `execve` gives the process's id to the thread that calls it.
     tid: AtomicI32,
     process: Arc<Process>,
@@ -1267,6 +1272,11 @@ impl Thread {
     ) -> Thread {
         Thread {
             tid: AtomicI32::new(tid),
+            started: if tid == process.pid() {
+                process.started
+            } else {
+                time::now()
+            },
             process,
             cred: cred::Slot::new(cred),
             no_new_privs: AtomicBool::new(false),

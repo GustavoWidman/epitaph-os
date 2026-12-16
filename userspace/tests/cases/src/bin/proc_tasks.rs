@@ -58,11 +58,31 @@ fn named(name: &'static str, go: &'static AtomicI32) -> (thread::JoinHandle<()>,
     (handle, TID.load(Ordering::SeqCst))
 }
 
+/// Field 22 counts ticks of the boot clock at the creation of the task.
+fn ticks() -> u64 {
+    const CLOCK_BOOTTIME: i32 = 7;
+    const USER_HZ: u64 = 100;
+    cases::cputime::clock(CLOCK_BOOTTIME).as_nanos() as u64 / (1_000_000_000 / USER_HZ)
+}
+
+fn started(pid: Pid) -> u64 {
+    const STARTTIME: usize = 22;
+    must(
+        stat(&format!("/proc/{pid}/stat"), STARTTIME).parse(),
+        "start time",
+    )
+}
+
 fn threads() {
     static GO: AtomicI32 = AtomicI32::new(0);
     let pid = own_tid();
     expect(list("/proc/self/task"), vec![pid], "one thread");
+    let leader = started(pid);
+    until("another tick", || ticks() > leader);
+    let before = ticks();
     let (first, one) = named("one", &GO);
+    assert!((before..=ticks()).contains(&started(one)));
+    expect(started(pid), leader, "the first thread's start");
     let (second, two) = named("two", &GO);
     let mut all = vec![pid, one, two];
     all.sort();
@@ -116,7 +136,10 @@ fn sleepers_child() -> Pid {
 }
 
 fn states() {
+    let before = ticks();
     let pid = sleeper();
+    let start = started(pid);
+    assert!((before..=ticks()).contains(&start));
     let state = || stat(&format!("/proc/{pid}/stat"), 3);
     until("it sleeps", || state() == "S");
     must(kill(pid, SIGSTOP), "kill");
@@ -141,6 +164,7 @@ fn states() {
         Some("Z (zombie)".to_owned()),
         "the state",
     );
+    expect(started(pid), start, "the zombie's start");
     expect_next(pid, Event::Killed(sys::SIGKILL, false), "its end");
 }
 
