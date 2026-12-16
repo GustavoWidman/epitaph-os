@@ -26,6 +26,9 @@ const DELAYED_ACK: Duration = Duration::from_millis(40);
 const TIME_WAIT: Duration = Duration::from_secs(60);
 /// How long `TCP_CORK` or `MSG_MORE` may hold a partial segment.
 const CORK_TIMEOUT: Duration = Duration::from_millis(200);
+/// How often at most a segment without data that is out of place gets an
+/// answer, `tcp_invalid_ratelimit` of Linux.
+const OBJECTION_INTERVAL: Duration = Duration::from_millis(500);
 /// Linux's `tcp_retries2` and `tcp_synack_retries`.
 const MAX_RETRIES: u32 = 15;
 const SYNACK_RETRIES: u32 = 5;
@@ -118,6 +121,8 @@ pub struct Connection {
     cork_at: Option<Instant>,
     /// Zero window probes since the window closed.
     persist_probes: u32,
+    /// The last answer to a segment without data that was not as it should be.
+    objected_at: Option<Instant>,
     /// Keepalive probes since the peer was last heard.
     keepalive_probes: u32,
     last_heard: Instant,
@@ -218,6 +223,7 @@ impl Connection {
             close_at: None,
             cork_at: None,
             persist_probes: 0,
+            objected_at: None,
             keepalive_probes: 0,
             last_heard: now,
             ack_now: false,
@@ -578,10 +584,11 @@ impl Connection {
         self.stats.last_ack_received = now;
     }
 
-    /// The peer has room for `window` bytes, which no segment said.
-    pub fn saw_window(&mut self, window: usize) {
-        self.snd_wnd = window;
-        self.max_snd_wnd = self.max_snd_wnd.max(window);
+    /// The peer has room for `room` bytes, which no segment said. The window
+    /// is what one could say of that.
+    pub fn saw_window(&mut self, room: usize) {
+        self.snd_wnd = room >> self.snd_wscale << self.snd_wscale;
+        self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
     }
 
     /// The peer goes by segments again and may know of less room than there
@@ -835,19 +842,32 @@ impl Connection {
     }
 
     /// Whether a segment falls in the receive window, RFC 9293 section
-    /// 3.10.7.4's four cases. A FIN alone needs no room, so that it is taken
-    /// even when the window is closed, as on Linux.
+    /// 3.10.7.4's four cases. What comes next is good even when the window is
+    /// closed: its acknowledgment counts, and a FIN needs no room. So is one
+    /// without data at the end of the window, behind all that the peer may
+    /// send.
     fn acceptable(&self, segment: &Segment) -> bool {
         let window = self.rcv_adv.since(self.rcv_nxt);
         let seq = segment.seq();
-        let len = segment.len();
         let inside = |s: Seq| self.rcv_nxt <= s && s < self.rcv_nxt + window;
-        match (len, window) {
-            (0, 0) => seq == self.rcv_nxt,
-            (0, _) => inside(seq),
-            (_, 0) => seq == self.rcv_nxt && segment.payload.is_empty(),
-            _ => inside(seq) || inside(seq + len - 1),
+        match segment.len() {
+            0 => inside(seq) || seq == self.rcv_nxt + window,
+            len => seq == self.rcv_nxt || inside(seq) || inside(seq + len - 1),
         }
+    }
+
+    /// Answers `segment`, which is not as it should be, with what would be.
+    /// One without data may be such an answer itself, and two ends that do
+    /// not agree would go on for ever, so those get one only now and then.
+    fn object(&mut self, now: Instant, segment: &Segment) {
+        if segment.payload.is_empty() {
+            let last = self.objected_at.replace(now);
+            if last.is_some_and(|at| now.since(at) < OBJECTION_INTERVAL) {
+                self.objected_at = last;
+                return;
+            }
+        }
+        self.ack_now = true;
     }
 
     fn input_synchronized(
@@ -861,7 +881,7 @@ impl Connection {
         if self.timestamps && !flags.has(Flags::RST) {
             if let Some((value, _)) = segment.header.options.timestamp {
                 if (value.wrapping_sub(self.ts_recent) as i32) < 0 {
-                    self.ack_now = true;
+                    self.object(now, segment);
                     return Events::NONE;
                 }
             }
@@ -870,7 +890,7 @@ impl Connection {
             // A SYN for a connection still in TIME_WAIT is the caller's,
             // through `time_wait_accepts`.
             if !flags.has(Flags::RST) {
-                self.ack_now = true;
+                self.object(now, segment);
             }
             return Events::NONE;
         }
@@ -886,7 +906,7 @@ impl Connection {
         if flags.has(Flags::RST) {
             if segment.seq() != self.rcv_nxt {
                 // RFC 5961 section 3: a challenge acknowledgment.
-                self.ack_now = true;
+                self.object(now, segment);
                 return Events::NONE;
             }
             let error = match self.state {
@@ -903,7 +923,7 @@ impl Connection {
                 return Events::NONE;
             }
             // RFC 5961 section 4.
-            self.ack_now = true;
+            self.object(now, segment);
             return Events::NONE;
         }
         if !flags.has(Flags::ACK) {
@@ -958,7 +978,7 @@ impl Connection {
     ) -> Option<Events> {
         let ack = segment.ack();
         if ack > self.snd_max {
-            self.ack_now = true;
+            self.object(now, segment);
             return None;
         }
         self.stats.last_ack_received = now;
@@ -1149,6 +1169,7 @@ impl Connection {
         if payload.len() > room {
             payload.truncate(room);
             fin = false;
+            self.ack_now = true;
         }
         let mut events = Events::NONE;
         if !payload.is_empty() {
@@ -1219,15 +1240,14 @@ impl Connection {
         space / unit * unit
     }
 
-    /// The window field to send, never moving the right edge back.
+    /// The window field to send. What was promised before stays good, also
+    /// where the field has no room to say so.
     fn advertise(&mut self) -> u16 {
-        let mut window = self.window_space();
         let promised = self.rcv_adv.since(self.rcv_nxt);
-        if window < promised {
-            window = promised;
-        }
+        let window = self.window_space().max(promised);
         let field = (window >> self.rcv_wscale).min(65535);
-        self.rcv_adv = self.rcv_nxt + (field << self.rcv_wscale);
+        let edge = self.rcv_nxt + (field << self.rcv_wscale);
+        self.rcv_adv = self.rcv_adv.max(edge);
         field as u16
     }
 
@@ -1415,13 +1435,7 @@ impl Connection {
         }
         self.send_data(now, out, false);
         if self.ack_now {
-            self.transmit(
-                now,
-                self.snd_nxt.max(self.snd_una),
-                Flags::ACK,
-                Payload::new(),
-                out,
-            );
+            self.transmit(now, self.after_all(), Flags::ACK, Payload::new(), out);
         }
         let unsent = self.snd_end.since(self.snd_nxt);
         if self.snd_wnd == 0
@@ -1431,6 +1445,12 @@ impl Connection {
         {
             self.persist_at = Some(now + self.rto());
         }
+    }
+
+    /// The sequence number of a segment without data: behind all that was sent,
+    /// as far as the peer has room for it.
+    fn after_all(&self) -> Seq {
+        self.snd_max.min(self.snd_una + self.snd_wnd)
     }
 
     fn ack_options(&self, now: Instant) -> Options {
