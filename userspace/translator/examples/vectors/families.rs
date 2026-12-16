@@ -51,6 +51,7 @@ pub(super) fn check(count: usize) {
     truncate();
     shift_and_duplicate();
     shuffle_narrow();
+    permute();
     int_float();
     move_lanes();
     structures();
@@ -603,6 +604,29 @@ fn shuffle_narrow() {
             let actual = case.execute(false);
             if arch == HOST {
                 assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes)
+            }
+        }
+    }
+}
+
+fn permute() {
+    let mut rng = Random(SEED ^ 0x7e);
+    for op in [0x0e001800, 0x0e005800, 0x0e002800, 0x0e006800, 0x5e000400] {
+        for i in 0..32u32 {
+            let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+            let size = i % 4;
+            let regs = rng.next() as u32 & 0xe7;
+            let word = if op == 0x5e000400 {
+                let index = (rng.next() as u32) % (16 >> size);
+                op | regs | ((index * 2 + 1) << size) << 16
+            } else {
+                let q = u32::from(size == 3 || i & 4 != 0);
+                op | regs | size << 22 | q << 30 | (rng.next() as u32 & 7) << 16
+            };
+            case.bytes = word.to_le_bytes().to_vec();
+            let actual = case.execute(false);
+            if HOST == Arch::Arm {
+                assert_eq!(actual, case.execute(true), "{word:08x}")
             }
         }
     }

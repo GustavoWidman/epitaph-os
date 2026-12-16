@@ -108,7 +108,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 b.write(dst, b.alu(Or, kept, b.alu(Shl, b.low(reg(n), width), at)))
             }
         }
-        _ if matches!(w & 0xbfe0fc00, 0x0e000c00 | 0x0e000400) => {
+        _ if matches!(w & 0xbfe0fc00, 0x0e000c00 | 0x0e000400) || w & 0xffe0fc00 == 0x5e000400 => {
             let size = i.field(16, 5).trailing_zeros();
             if size > 3 || (size == 3 && !i.bit(30)) {
                 return None;
@@ -127,10 +127,21 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                     width,
                 )
             };
-            let value = b.alu(Mul, lane, Imm(u64::MAX / mask(width)));
+            let value = if i.bit(28) {
+                lane
+            } else {
+                b.alu(Mul, lane, Imm(u64::MAX / mask(width)))
+            };
             let lo = crate::VECTOR + d * 2;
             b.write(lo, value);
-            b.write(lo + 1, if i.bit(30) { value } else { Imm(0) })
+            b.write(
+                lo + 1,
+                if i.bit(30) && !i.bit(28) {
+                    value
+                } else {
+                    Imm(0)
+                },
+            )
         }
         SVC => b.exit.set(Some(Exit::Trap)),
         _ if w & 0xffdfffe0 == 0xd51b4200 => {
@@ -832,6 +843,33 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
             );
         }
         _ if w & 0x9ff80c00 == 0x0f000400 => modified_immediate(b, i, dst)?,
+        _ if matches!(w & 0xbf20bc00, 0x0e001800 | 0x0e002800) => {
+            let width = 8 << i.field(22, 2);
+            if width == 64 && !i.bit(30) {
+                return None;
+            }
+            let count = if i.bit(30) { 128 / width } else { 64 / width };
+            let mut result = [Imm(0); 2];
+            // UZP concatenates the even or odd lanes. TRN alternates
+            // sources while selecting the same parity in each pair.
+            for j in 0..count {
+                let (base, pair) = if i.bit(13) {
+                    (if j % 2 == 0 { x } else { y }, j / 2)
+                } else {
+                    (if j < count / 2 { x } else { y }, j % (count / 2))
+                };
+                let bit = (pair * 2 + u8::from(i.bit(14))) * width;
+                let lane = b.low(
+                    b.alu(Shr, Reg(base + bit / 64), Imm(u64::from(bit % 64))),
+                    width,
+                );
+                let out = j * width;
+                let word = &mut result[usize::from(out / 64)];
+                *word = b.alu(Or, *word, b.alu(Shl, lane, Imm(u64::from(out % 64))));
+            }
+            b.write(dst, result[0]);
+            b.write(dst + 1, result[1])
+        }
         _ if w & 0xbf20bc00 == 0x0e003800 => {
             let bits = 8 << i.field(22, 2);
             let high = u8::from(i.bit(14));
