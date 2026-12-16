@@ -67,13 +67,17 @@ const NAMED: &[File<Disk>] = &[
     }),
 ];
 
-const READ_AHEAD: File<Disk> = File::setting("read_ahead_kb",
+const READ_AHEAD: File<Disk> = File::setting(
+    "read_ahead_kb",
     |disk| line(disk.read_ahead() * (PAGE_SIZE as u64 / 1024)),
     |disk, text| {
-        let kb = core::str::from_utf8(text).ok()
-            .and_then(|s| s.trim().parse::<u64>().ok()).ok_or(Errno::EINVAL)?;
+        let kb = core::str::from_utf8(text)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or(Errno::EINVAL)?;
         disk.set_read_ahead(kb / (PAGE_SIZE as u64 / 1024))
-    });
+    },
+);
 
 /// `queue`: how the disk takes requests.
 const QUEUE: &[File<Disk>] = &[

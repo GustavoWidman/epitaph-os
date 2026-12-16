@@ -194,6 +194,11 @@ fn inline_files_and_directories_grow_out_of_the_inode() {
     }
     // Fill an inline directory until it moves to a block, then empty it.
     let mut rig = Rig::mount(image);
+    let small = rig.model_lookup(ROOT, b"small-3");
+    let inode = rig.fs.inode(small).unwrap();
+    let (offset, len, inline) = rig.fs.resident_extent(&inode, false).unwrap().unwrap();
+    assert!(inline && offset != 0);
+    assert_eq!(len, inode.size);
     let dir = rig.model_lookup(ROOT, b"dir-2");
     for i in 0..200 {
         rig.create(dir, format!("entry-{i}").as_bytes(), NodeKind::Regular)

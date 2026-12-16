@@ -85,6 +85,9 @@ use crate::{
     time,
 };
 
+mod fiemap;
+pub use fiemap::fiemap;
+
 const PAGE: u64 = PAGE_SIZE as u64;
 /// Files whose writeback is in flight at once.
 const WRITEBACK_WAVE: usize = 64;
@@ -2937,7 +2940,8 @@ impl Inode for Node {
                 // Dirty pages count as data in holes and unwritten extents.
                 None => {
                     let pending = self.unsaved.lock();
-                    [&pending.dirty, &pending.writing].into_iter()
+                    [&pending.dirty, &pending.writing]
+                        .into_iter()
                         .filter_map(|set| set.runs(run.clone()).next())
                         .min_by_key(|range| range.start)
                 }
