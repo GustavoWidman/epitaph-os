@@ -471,7 +471,7 @@ pub fn copy_file_range(
     }
     let mut in_offset = Offset::read(off_in)?;
     let mut out_offset = Offset::read(off_out)?;
-    let len = (len as usize).min(MAX_COUNT);
+    let mut len = (len as usize).min(MAX_COUNT);
     let same = input
         .path()
         .zip(output.path())
@@ -484,8 +484,10 @@ pub fn copy_file_range(
             )
         };
         let (from, to) = (start(&in_offset, &input)?, start(&out_offset, &output)?);
-        let len = len as i64;
-        if from < to.saturating_add(len) && to < from.saturating_add(len) {
+        // The destination can extend the file as we copy.
+        let available = input.stat().size.saturating_sub(from).max(0);
+        len = len.min(available as usize);
+        if from.abs_diff(to) < len as u64 {
             return Err(Errno::EINVAL);
         }
     }
