@@ -22,10 +22,10 @@ use vfs::{ahead::Nearby, MountFlags};
 
 pub use self::{
     advice::Advice,
-    fault::{Access, Fault},
+    fault::{Access, Fault, Outcome},
     file::FileObject,
     object::{KernelPages, MemoryObject, SharedAnonymous},
-    usage::{Resident, Share, Usage},
+    usage::{Faulted, Resident, Share, Usage},
     vma::{Backing, Protection, Sharing, Traits, Vma, VmaName},
 };
 use self::{
@@ -169,6 +169,12 @@ impl AddressSpace {
             counts: Counts::default(),
             gaps: Gaps::new(layout.mmap_top),
         })
+    }
+
+    /// Counts what the faults of a CPU that shared the address space did.
+    #[inline]
+    pub fn settle(&mut self, faulted: &Faulted) {
+        self.counts.settle(faulted);
     }
 
     /// Takes the page the last fault returned [`Fault::Missing`] for, for

@@ -87,14 +87,14 @@ use crate::{
     ipc::sem::Undo,
     mm::{
         tlb::{self, Root, Scope},
-        user::{self, Access, AddressSpace, Fault, Missing},
+        user::{self, Access, AddressSpace, Fault, Faulted, Missing, Outcome},
         VirtAddr, PAGE_SIZE,
     },
     namespace::{Identity, Namespaces, PidNs},
     poll::Head,
     profile::{self, Work},
     sched::{self, with_current, Split, Task, WaitQueue},
-    sync::{IrqSpinLock, Own, SpinLock},
+    sync::{IrqSpinLock, Own, SpinLock, SplitLock, SplitLockGuard},
     terminal::job::Controlling,
     time::{self, Instant},
     uring,
@@ -904,7 +904,7 @@ impl PollHead for Process {
 /// that share it (`CLONE_VM`) share the `Arc`.
 pub struct Mm {
     root: Arc<Root>,
-    space: IrqSpinLock<AddressSpace>,
+    space: SplitLock<AddressSpace, Faulted>,
     /// The barriers its threads said they would ask for, as the commands of
     /// `membarrier` that say so.
     barriers: AtomicU32,
@@ -916,7 +916,7 @@ impl Mm {
     pub fn new(space: AddressSpace) -> Arc<Mm> {
         Arc::new(Mm {
             root: space.root().clone(),
-            space: IrqSpinLock::new(space),
+            space: SplitLock::new(space),
             barriers: AtomicU32::new(0),
             aio: aio::Contexts::new(),
         })
@@ -942,7 +942,7 @@ impl Mm {
 
     /// Runs `f` on the address space. `f` must not block.
     pub fn with<R>(&self, f: impl FnOnce(&mut AddressSpace) -> R) -> R {
-        f(&mut self.space.lock())
+        f(&mut self.alone())
     }
 
     /// Runs `f` on the address space like [`Mm::with`], and when a fault in
@@ -951,8 +951,13 @@ impl Mm {
     /// safe to run again from the start. A page that cannot be read leaves
     /// `f`'s result as it was. Pages that a program may need after those
     /// that `f` mapped are read ahead, and `f` does not wait for them.
-    pub fn with_faults<R>(&self, f: impl FnMut(&mut AddressSpace) -> R) -> R {
-        self.with_reads(f).0
+    pub fn with_faults<R>(&self, mut f: impl FnMut(&mut AddressSpace) -> R) -> R {
+        let result = self.with_reads(|| {
+            let mut space = self.alone();
+            let result = f(&mut space);
+            (result, space.take_missing())
+        });
+        result.0
     }
 
     /// Runs `copy` on each page's part of the `len` bytes at `start`, with
@@ -979,15 +984,21 @@ impl Mm {
         done
     }
 
-    /// [`Mm::with_faults`], which also says whether a page was read.
-    fn with_reads<R>(&self, mut f: impl FnMut(&mut AddressSpace) -> R) -> (R, bool) {
+    /// The address space with nobody else in it.
+    #[inline]
+    fn alone(&self) -> SplitLockGuard<'_, AddressSpace, Faulted> {
+        let mut space = self.space.lock();
+        space.notes().for_each(|faulted| space.settle(faulted));
+        space
+    }
+
+    /// Runs `f`, which says what page it misses, until it misses none or
+    /// that cannot be read, with none of the locks that `f` takes held while
+    /// it is. Also says whether a page was read.
+    fn with_reads<R>(&self, mut f: impl FnMut() -> (R, Option<Missing>)) -> (R, bool) {
         let mut has_read = false;
         loop {
-            let (result, missing) = {
-                let mut space = self.space.lock();
-                let result = f(&mut space);
-                (result, space.take_missing())
-            };
+            let (result, missing) = f();
             let read = |missing: &Missing| {
                 profile::measure(Work::PAGE_READ, || sched::patiently(|| missing.resolve()))
             };
@@ -1008,11 +1019,28 @@ impl Mm {
     /// Resolves the fault of `thread`, the caller, at `address`, and counts
     /// it.
     pub fn fault(&self, thread: &Thread, address: VirtAddr, access: Access) -> Result<(), Fault> {
-        let (resolved, read) = self.with_reads(|space| space.handle_fault(address, access));
+        let (resolved, read) = self.with_reads(|| self.resolve(address, access));
         if resolved.is_ok() {
             thread.faults.count(read);
         }
         resolved
+    }
+
+    /// Resolves a fault as far as it goes without sleeping, with others at
+    /// the same time if threads share the address space.
+    fn resolve(&self, address: VirtAddr, access: Access) -> (Result<(), Fault>, Option<Missing>) {
+        if let Some(space) = self.space.share() {
+            let mut outcome = Outcome::default();
+            let resolved = space.resolve(address, access, true, &mut outcome);
+            space.note().add(&outcome);
+            // What nothing maps may be for a stack to grow to.
+            if resolved != Err(Fault::Unmapped) {
+                return (resolved.map(|_| ()), outcome.missing);
+            }
+        }
+        let mut space = self.alone();
+        let resolved = space.handle_fault(address, access);
+        (resolved, space.take_missing())
     }
 
     fn activate(&self) {

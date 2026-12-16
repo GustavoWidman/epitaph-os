@@ -129,18 +129,20 @@ impl MemoryObject for SharedAnonymous {
         if index >= self.pages {
             return Err(Fault::Bus);
         }
+        if let Some(&frame) = self.frames.lock().get(&index) {
+            return Ok(shared_ref(frame));
+        }
+        // Zeroing takes longer than all the rest, and other pages of the
+        // object need not wait for it.
+        let new = frame::alloc_zeroed_frame(Purpose::Program).ok_or(Fault::OutOfMemory)?;
+        memory::charge(new, Kind::Shared);
         let mut frames = self.frames.lock();
-        let frame = match frames.get(&index) {
-            Some(&frame) => frame,
-            None => {
-                let frame = frame::alloc_zeroed_frame(Purpose::Program);
-                let frame = frame.ok_or(Fault::OutOfMemory)?;
-                memory::charge(frame, Kind::Shared);
-                frames.insert(index, frame);
-                frame
-            }
-        };
-        Ok(shared_ref(frame))
+        let frame = shared_ref(*frames.entry(index).or_insert(new));
+        drop(frames);
+        if frame != new {
+            frame::put_frames(new);
+        }
+        Ok(frame)
     }
 
     fn frames_in(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, PhysAddr)) {

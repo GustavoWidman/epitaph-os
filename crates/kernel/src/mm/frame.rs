@@ -15,7 +15,7 @@ use epitaph_boot::{
 use super::{cache, InitError, MemoryStats, PhysAddr, PAGE_SIZE};
 use crate::{
     cgroup::memory,
-    sync::{IrqSpinLock, IrqSpinLockGuard},
+    sync::{relax, IrqSpinLock, IrqSpinLockGuard},
 };
 
 /// Largest block is `2^MAX_ORDER` frames (4 MiB).
@@ -54,6 +54,8 @@ pub struct PageInfo {
     /// The next free block. While the block is allocated, what
     /// `cgroup::memory` notes of it, or 0.
     next: AtomicU32,
+    /// The free block before. While the block is a page table, whether a CPU
+    /// holds it.
     prev: AtomicU32,
 }
 
@@ -131,6 +133,23 @@ impl PageInfo {
     pub(super) fn set_neighbours(&self, prev: u32, next: u32) {
         self.prev.store(prev, Ordering::Relaxed);
         self.next.store(next, Ordering::Relaxed);
+    }
+
+    /// Waits until no other CPU holds the page table in the block, and holds
+    /// it. Until then `prev` is 0, as [`PageInfo::release_table`] leaves it,
+    /// which comes first for every table.
+    pub(super) fn hold_table(&self) {
+        while self
+            .prev
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            relax();
+        }
+    }
+
+    pub(super) fn release_table(&self) {
+        self.prev.store(0, Ordering::Release);
     }
 
     fn set(&self, state: FrameState, order: usize) {

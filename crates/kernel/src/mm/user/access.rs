@@ -193,7 +193,7 @@ impl AddressSpace {
                 return Ok(frame);
             }
         }
-        self.resolve(page, access, check_protection)
+        self.resolve_alone(page, access, check_protection)
             .map_err(|fault| match fault {
                 Fault::OutOfMemory => Errno::ENOMEM,
                 Fault::Unmapped | Fault::Forbidden | Fault::Bus | Fault::Missing => Errno::EFAULT,

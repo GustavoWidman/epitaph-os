@@ -1,13 +1,16 @@
 //! What of an address space is in memory, for the files in `/proc/<pid>`
 //! and for picking what to end when memory runs out.
 
-use core::ops::{AddAssign, SubAssign};
+use core::{
+    ops::{AddAssign, SubAssign},
+    sync::atomic::{AtomicI64, Ordering},
+};
 
 use cgroup::memory::Kind;
 
 use super::{
     object::{is_guard, zero_page},
-    AddressSpace, Backing, Traits, Vma,
+    AddressSpace, Backing, Outcome, Traits, Vma,
 };
 use crate::{
     cgroup::memory,
@@ -26,6 +29,11 @@ pub struct Resident {
 impl Resident {
     pub fn total(&self) -> u64 {
         self.anonymous + self.file + self.shared
+    }
+
+    #[inline]
+    fn each(&self) -> [u64; 3] {
+        [self.anonymous, self.file, self.shared]
     }
 
     /// Counts the page at `frame`, which is mapped or goes out of a mapping.
@@ -58,8 +66,37 @@ impl SubAssign for Resident {
     }
 }
 
+/// The pages that the faults of one CPU brought, less those they took, while
+/// they shared the address space. Only that CPU adds to it, with interrupts
+/// masked.
+#[derive(Default)]
+pub struct Faulted {
+    anonymous: AtomicI64,
+    file: AtomicI64,
+    shared: AtomicI64,
+}
+
+impl Faulted {
+    #[inline]
+    fn each(&self) -> [&AtomicI64; 3] {
+        [&self.anonymous, &self.file, &self.shared]
+    }
+
+    /// Counts what a fault of the calling CPU did.
+    #[inline]
+    pub fn add(&self, outcome: &Outcome) {
+        let (come, gone) = (outcome.come.each(), outcome.gone.each());
+        for ((count, come), gone) in self.each().into_iter().zip(come).zip(gone) {
+            if come != gone {
+                let pages = count.load(Ordering::Relaxed) + come as i64 - gone as i64;
+                count.store(pages, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// The size of an address space, which everything that changes it keeps up
-/// to date.
+/// to date, but for what is still in a [`Faulted`].
 #[derive(Default)]
 pub(super) struct Counts {
     /// The pages that mappings cover, and the most they ever did.
@@ -82,6 +119,23 @@ impl Counts {
 
     pub fn bring(&mut self, pages: Resident) {
         self.resident += pages;
+    }
+
+    /// Adds what the faults of one CPU left to count.
+    #[inline]
+    pub fn settle(&mut self, faulted: &Faulted) {
+        let Resident {
+            anonymous,
+            file,
+            shared,
+        } = &mut self.resident;
+        for (count, faulted) in [anonymous, file, shared].into_iter().zip(faulted.each()) {
+            let pages = faulted.load(Ordering::Relaxed);
+            if pages != 0 {
+                *count = count.wrapping_add_signed(pages);
+                faulted.store(0, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn take(&mut self, pages: Resident) {
