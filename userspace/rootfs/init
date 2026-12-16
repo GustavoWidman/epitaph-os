@@ -6,6 +6,7 @@
 # terminal=ROWSxCOLUMNS, its size, and ssh=PORT, the port of the host that leads
 # to port 22 here. The machine powers off when the shell exits.
 
+export PATH=/bin:/sbin
 [ -c /dev/null ] || mount -t devtmpfs devtmpfs /dev
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys

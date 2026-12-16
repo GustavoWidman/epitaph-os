@@ -172,6 +172,18 @@ Hello, world!
 epitaph:~# nix-shell -p 'python3.withPackages (p: [ p.numpy ])'
 ```
 
+binaries that nix did not build run as well. the disk has [nix-ld] where they look for their loader,
+and the libraries they usually want, so the pythons that uv downloads and the wheels it installs
+work as they are:
+
+```text
+$ cargo xtask run aarch64 --net --release --with uv
+epitaph:~# uv run --with numpy python -c 'import numpy; print(numpy.arange(4).sum())'
+6
+```
+
+[nix-ld]: https://github.com/nix-community/nix-ld
+
 `--ssh` starts an sshd in the machine and has qemu forward a port of 127.0.0.1 to it. the boot says
 which one:
 
