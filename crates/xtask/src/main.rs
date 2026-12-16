@@ -11,6 +11,7 @@ mod net;
 mod nix_store;
 mod nixos;
 mod platform;
+mod ssh;
 mod stop;
 mod test;
 mod tree;

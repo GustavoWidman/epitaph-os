@@ -42,7 +42,7 @@ impl Host {
 
     pub(super) fn card(&self) -> Card {
         Card {
-            hostfwd: Some(self.hostfwd),
+            hostfwd: Some((self.hostfwd, net::GUEST_PORT)),
             dns: Some(self.dns.port()),
             ..Card::default()
         }
