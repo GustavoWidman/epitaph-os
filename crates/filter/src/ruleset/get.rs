@@ -36,21 +36,7 @@ pub fn request(ruleset: &Ruleset, asker: &Asker, message: &Message) -> Result<An
     };
     let what = message.header.kind as u8;
     match what {
-        kind::GET_GENERATION => {
-            let body = Generic {
-                family: 0,
-                ..write::body(ruleset, 0)
-            };
-            let mut writer = Writer::new(usize::MAX);
-            let header = write::header(get.header, kind::NEW_GENERATION);
-            writer.message(header, &body, |out| {
-                out.be32(1, ruleset.generation);
-                out.be32(2, asker.pid);
-                let name = asker.name.split(|&byte| byte == 0).next();
-                out.string(3, name.unwrap_or_default());
-            });
-            Ok(Answer::Reply(writer.into_bytes()))
-        }
+        kind::GET_GENERATION => Ok(Answer::Reply(generation(ruleset, asker, get.header.seq))),
         kind::GET_TABLE => get.tables(),
         kind::GET_CHAIN => get.chains(),
         kind::GET_RULE | kind::GET_RULE_RESET => get.rules(what == kind::GET_RULE_RESET),

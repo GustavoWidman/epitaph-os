@@ -37,13 +37,13 @@ impl Secret {
 
     /// The hash of `bytes`, at most 64 of them.
     pub fn hash_bytes(&self, bytes: &[u8]) -> u64 {
-        let mut words = [0; 9];
+        let mut words = [0; 8];
         for (word, chunk) in words.iter_mut().zip(bytes.chunks(8)) {
             let mut raw = [0; 8];
             raw[..chunk.len()].copy_from_slice(chunk);
             *word = u64::from_le_bytes(raw);
         }
-        self.hash(&words[..bytes.len().div_ceil(8).min(8)])
+        self.hash(&words[..bytes.len().div_ceil(8).min(words.len())])
     }
 }
 
