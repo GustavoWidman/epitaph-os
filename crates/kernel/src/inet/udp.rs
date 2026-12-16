@@ -97,7 +97,7 @@ impl Inbox {
         }
         let message = self.messages.pop_front()?;
         if message.arrival.at.is_none() {
-            self.last = Some(crate::time::realtime());
+            self.last = Some(crate::time::timestamp());
         }
         self.bytes -= message.data.len() + OVERHEAD;
         Some(message)
@@ -180,6 +180,9 @@ struct State {
     /// IPv4-mapped address holds the IPv4 one.
     local: Option<SocketAddr>,
     remote: Option<SocketAddr>,
+    /// A connected unicast route that stays on this host. Any address,
+    /// route or socket option change invalidates it.
+    local_path: Option<super::Path>,
     options: Common,
     inbox: Inbox,
     error: Option<Errno>,
@@ -238,6 +241,7 @@ impl UdpSocket {
             state: IrqSpinLock::new(State {
                 local: None,
                 remote: None,
+                local_path: None,
                 options: Common {
                     owner,
                     ..Common::default()
@@ -298,6 +302,7 @@ impl UdpSocket {
     /// `connect`: `None` dissolves the association, as `AF_UNSPEC` does.
     pub fn connect(&self, remote: Option<SocketAddr>) -> Result<(), Errno> {
         let mut state = self.state.lock();
+        state.local_path = None;
         let Some(remote) = remote else {
             state.remote = None;
             if let Some(local) = state.local {
@@ -332,6 +337,7 @@ impl UdpSocket {
     /// `SO_BINDTODEVICE`
     pub fn bind_device(&self, device: u32) -> Result<(), Errno> {
         let mut state = self.state.lock();
+        state.local_path = None;
         state.options.device = device;
         let Some(local) = state.local.filter(|local| local.port() != 0) else {
             return Ok(());
@@ -409,9 +415,29 @@ impl UdpSocket {
         if state.write_shut {
             return Err(Errno::EPIPE);
         }
+        // Only the connected destination without per-message routing
+        // overrides can use a route saved by an earlier send.
+        let connected = to.is_none()
+            && asked.source.is_none()
+            && asked.device.is_none()
+            && asked.mark.is_none()
+            && asked.tos.is_none()
+            && !state.options.freebind;
         let outgoing = if let Some(mut first) = state.pending.take() {
             join(&mut first.data, &data);
             first
+        } else if let Some(path) = state
+            .local_path
+            .filter(|p| connected && p.local == Some(self.net.generation()))
+        {
+            Outgoing {
+                src: state.local.expect("connected"),
+                dst: state.remote.expect("connected"),
+                options: asked.over(state.options),
+                path,
+                segment: asked.segment.unwrap_or(state.segment),
+                data,
+            }
         } else {
             let dst = match to {
                 Some(to) => destination(to),
@@ -446,6 +472,9 @@ impl UdpSocket {
                 ip if !ip.is_unspecified() => return Err(Errno::ENETUNREACH),
                 _ => source,
             };
+            if connected && path.local.is_some() && src == local.ip() && !dst.ip().is_multicast() {
+                state.local_path = Some(path);
+            }
             Outgoing {
                 src: SocketAddr::new(src, local.port()),
                 dst,
@@ -663,7 +692,9 @@ impl UdpSocket {
     }
 
     pub fn set_options(&self, change: impl FnOnce(&mut Common)) {
-        change(&mut self.state.lock().options);
+        let mut state = self.state.lock();
+        state.local_path = None;
+        change(&mut state.options);
     }
 
     pub fn take_error(&self) -> Option<Errno> {

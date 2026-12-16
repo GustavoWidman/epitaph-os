@@ -1412,10 +1412,13 @@ pub fn send(
             None => Ok(()),
         })?;
     }
-    let pending = matches!(socket, Socket::Udp(udp) if udp.pending());
+    // A corked datagram keeps its original destination and controls.
+    // A connected send without either has nothing to override.
+    let pending =
+        (to.is_some() || asks.length != 0) && matches!(socket, Socket::Udp(udp) if udp.pending());
     let to = if pending { None } else { to };
     let asked = match socket {
-        _ if pending => Asked::default(),
+        _ if pending || asks.length == 0 => Asked::default(),
         Socket::Tcp(_) => Asked::default(),
         _ => control::asked(socket.net(), socket.family(), asks)?,
     };
