@@ -7,23 +7,45 @@ use abi::Errno;
 use cred::Capability;
 use vfs::{FileOps, OpenFile, PollEvents, PAGE_SIZE};
 
-use super::{BlockDevice, Op, SECTOR_SIZE};
+use super::{cache::READAHEAD, BlockDevice, Op, SECTOR_SIZE};
 use crate::{process, uaccess};
 
 const BLKROGET: u32 = 0x125e;
 const BLKGETSIZE: u32 = 0x1260;
 const BLKFLSBUF: u32 = 0x1261;
+const BLKRAGET: u32 = 0x1263;
+const BLKFRAGET: u32 = 0x1265;
+const BLKSECTGET: u32 = 0x1267;
 const BLKSSZGET: u32 = 0x1268;
 const BLKDISCARD: u32 = 0x1277;
+const BLKIOMIN: u32 = 0x1278;
+const BLKIOOPT: u32 = 0x1279;
+const BLKALIGNOFF: u32 = 0x127a;
 const BLKPBSZGET: u32 = 0x127b;
+const BLKDISCARDZEROES: u32 = 0x127c;
+const BLKROTATIONAL: u32 = 0x127e;
 const BLKZEROOUT: u32 = 0x127f;
+const BLKGETZONESZ: u32 = 0x8004_1284;
+const BLKGETNRZONES: u32 = 0x8004_1285;
+const BLKBSZGET: u32 = 0x8008_1270;
 const BLKGETSIZE64: u32 = 0x8008_1272;
+const BLKGETDISKSEQ: u32 = 0x8008_1280;
 
 pub struct BlockFile {
     pub device: Arc<BlockDevice>,
 }
 
 impl BlockFile {
+    /// The unit Linux would cache the device in: the largest block, up to a
+    /// page, that its length is a multiple of.
+    fn buffer_size(&self) -> i32 {
+        let mut size = u64::from(self.device.disk.sector_size);
+        while size < PAGE_SIZE as u64 && self.device.bytes().is_multiple_of(size * 2) {
+            size *= 2;
+        }
+        size as i32
+    }
+
     /// Discards or zeroes the byte range `arg` points at, a `u64` start and
     /// length, which must be whole logical blocks.
     /// Takes a descriptor open for writing.
@@ -93,12 +115,30 @@ impl FileOps for BlockFile {
 
     fn ioctl(&self, file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         let device = &self.device;
+        let disk = &device.disk;
         match cmd {
             BLKGETSIZE64 => uaccess::write(arg, &device.bytes())?,
             BLKGETSIZE => uaccess::write(arg, &device.sectors)?,
-            BLKSSZGET => uaccess::write(arg, &(device.disk.sector_size as i32))?,
-            BLKPBSZGET => uaccess::write(arg, &device.disk.physical_sector_size)?,
+            BLKSSZGET => uaccess::write(arg, &(disk.sector_size as i32))?,
+            BLKPBSZGET | BLKIOMIN => uaccess::write(arg, &disk.physical_sector_size)?,
+            BLKBSZGET => uaccess::write(arg, &self.buffer_size())?,
             BLKROGET => uaccess::write(arg, &i32::from(device.read_only()))?,
+            BLKROTATIONAL => uaccess::write(arg, &u16::from(disk.features.rotational))?,
+            BLKSECTGET => {
+                let most = disk.limits.max_sectors.min(u16::MAX.into());
+                uaccess::write(arg, &(most as u16))?;
+            }
+            BLKRAGET | BLKFRAGET => {
+                let ahead = READAHEAD * PAGE_SIZE as u64 / SECTOR_SIZE;
+                uaccess::write(arg, &ahead)?;
+            }
+            BLKGETDISKSEQ => uaccess::write(arg, &disk.sequence)?,
+            // The kernel takes no disk to have a best request size, blocks
+            // that start elsewhere than at 0, or zones, or to promise zeros
+            // after a discard.
+            BLKIOOPT | BLKALIGNOFF | BLKDISCARDZEROES | BLKGETZONESZ | BLKGETNRZONES => {
+                uaccess::write(arg, &0u32)?;
+            }
             BLKFLSBUF => {
                 if !process::capable(Capability::SysAdmin) {
                     return Err(Errno::EACCES);
