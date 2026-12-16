@@ -81,3 +81,30 @@ fn a_failed_batch_cannot_renew_an_interval() {
     world.machine.wait(Duration::from_secs(2));
     assert!(!contains(&world, 10));
 }
+
+#[test]
+fn expired_intervals_make_room_for_both_ends() {
+    let mut world = World::new();
+    world.limits.memory = 512 + 1024 + 2 * 320;
+    let add = |batch: &mut Batch, start| {
+        elements(batch, 12, flags::CREATE | flags::EXCL, |out| {
+            out.nested(1, |out| key(out, start));
+            out.nested(1, |out| {
+                key(out, 20);
+                out.be32(3, element::END);
+            });
+        });
+    };
+    let mut batch = timed(flag::INTERVAL, 1);
+    add(&mut batch, 10);
+    world.load(&batch.end());
+    for start in [10, 11] {
+        world.machine.wait(Duration::from_secs(6));
+        let mut batch = Batch::new(family::IPV4);
+        add(&mut batch, start);
+        world.load(&batch.end());
+        assert_eq!(current(&world).len(), 2);
+        assert!(contains(&world, start));
+        assert!(!contains(&world, 20));
+    }
+}
