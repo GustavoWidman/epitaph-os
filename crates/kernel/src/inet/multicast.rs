@@ -103,6 +103,7 @@ impl Memberships {
         let settings = &net.inet.settings;
         let mut groups = self.groups.lock();
         let key = (index, group);
+        let joined = groups.contains_key(&key);
         let before = reports::aggregate(groups.get(&key));
         let old = groups.get(&key).and_then(|members| members.get(&socket));
         let next = match change {
@@ -168,7 +169,11 @@ impl Memberships {
         self.reports
             .lock()
             .change(net, key, before, reports::aggregate(groups.get(&key)));
+        let changed = joined != groups.contains_key(&key);
         drop(groups);
+        if changed {
+            crate::netdev::netlink::group_changed(net, index, group, !joined);
+        }
         refresh(net, index);
         Ok(())
     }
@@ -182,13 +187,14 @@ impl Memberships {
                 self.reports
                     .lock()
                     .change(net, key, before, reports::aggregate(Some(members)));
-                changed.push(key.0);
+                if members.is_empty() {
+                    changed.push(key);
+                }
             }
             !members.is_empty()
         });
-        changed.sort_unstable();
-        changed.dedup();
-        for index in changed {
+        for (index, group) in changed {
+            crate::netdev::netlink::group_changed(net, index, group, false);
             refresh(net, index);
         }
     }

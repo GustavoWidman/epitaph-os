@@ -257,6 +257,9 @@ pub(super) fn get(socket: &Socket, six: bool, name: u32, room: OptionRoom) -> Re
     uaccess::copy_from_user(room.address, &mut data)?;
     let (group, index) = if name == IP_MSFILTER {
         let group = IpAddr::V4(v4(&data, 0));
+        if !group.is_multicast() {
+            return Err(Errno::EINVAL);
+        }
         (
             group,
             interface(socket.net(), 0, v4(&data, 4), group).ok_or(Errno::ENODEV)?,
