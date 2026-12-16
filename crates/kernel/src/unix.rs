@@ -702,6 +702,10 @@ impl Socket {
         socket
     }
 
+    pub fn net(&self) -> &Net {
+        &self.net
+    }
+
     /// Two sockets connected to each other, as `socketpair` makes.
     pub fn pair(kind: Kind) -> (Arc<Socket>, Arc<Socket>) {
         let net = Net::current();
