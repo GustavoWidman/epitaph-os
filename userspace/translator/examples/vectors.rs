@@ -26,6 +26,8 @@ mod memory;
 mod ordering;
 #[path = "vectors/program.rs"]
 mod program;
+#[path = "vectors/x87.rs"]
+mod x87;
 
 use std::{env, fs, ptr};
 use translate::{translate, Arch, Exit, State};
@@ -462,6 +464,7 @@ fn main() {
                 families::check(count);
                 integer::check();
                 division::check();
+                x87::check();
                 program::check();
                 let other = if HOST == Arch::Arm {
                     Arch::X86

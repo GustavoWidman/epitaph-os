@@ -19,7 +19,7 @@ mod unit;
 mod x86;
 pub use unit::{unit, Link, Unit};
 
-pub use x86::Division;
+pub use x86::{Division, FloatingStack, X87};
 
 #[cfg(test)]
 mod tests;
@@ -73,6 +73,8 @@ pub enum Exit {
     Trap,
     /// Complete a double-width x86 division or report a divide error.
     Divide(Division),
+    /// Finish a register-stack operation after its last guest memory access.
+    X87(X87),
 }
 
 /// Where to recover guest flags at a synchronous fault.
@@ -189,6 +191,8 @@ pub struct State {
     pub fpsr: u64,
     /// High half of the value read by a 128-bit Arm exclusive load.
     pub expected_high: u64,
+    /// x86 extended-precision stack and status.
+    pub x87: FloatingStack,
 }
 
 const PC: u8 = 32;
@@ -206,8 +210,9 @@ const EXPECTED: u8 = RESERVATION + 1;
 const DIVISOR: u8 = EXPECTED + 1;
 const FPSR: u8 = DIVISOR + 1;
 const EXPECTED_HIGH: u8 = FPSR + 1;
+const X87: u8 = EXPECTED_HIGH + 1;
 const SLOTS: usize = size_of::<State>() / size_of::<u64>();
-const _: () = assert!(SLOTS == EXPECTED_HIGH as usize + 1);
+const _: () = assert!(SLOTS == X87 as usize + 16 && SLOTS < 128);
 
 /// Exclusive upper limit for guest allocations. Generated accesses use
 /// the guest pointer directly and rely on the process page tables.

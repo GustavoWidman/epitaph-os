@@ -96,6 +96,8 @@ fn main() -> Result<()> {
                 eprintln!("translator: divide error at {:#x}", image.state.pc);
                 memory::fault(SIGFPE)
             }
+        } else if let Exit::X87(operation) = exit {
+            operation.complete(&mut image.state);
         } else if exit == Exit::Trap {
             if profile || compile_only || cfg!(feature = "profile") {
                 let nr = image.state.r[if guest == Arch::Arm { 8 } else { 0 }];

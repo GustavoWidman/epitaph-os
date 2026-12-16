@@ -4,6 +4,8 @@
 mod division;
 mod repeat;
 mod vector;
+mod x87;
+pub use x87::{FloatingStack, X87};
 
 pub use division::Division;
 
@@ -265,6 +267,7 @@ impl Reader<'_> {
         let bits = if op & 1 == 0 { 8 } else { width };
         match op {
             0x0f => self.escape()?,
+            0xd8..=0xdf => self.x87(op)?,
             0x00..=0x3d if op & 7 < 6 => {
                 let (dest, y) = if op & 4 != 0 {
                     (Register(RAX), Imm(self.signed(bits.min(32))? & mask(bits)))

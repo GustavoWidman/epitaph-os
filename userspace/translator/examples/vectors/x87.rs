@@ -1,0 +1,201 @@
+//! Exercise the register stack between independent dispatcher entries.
+//! FSTP m80 stores every significand bit for comparison with the CPU.
+
+use super::{
+    dispatch::Cache, host, memory, Arch, Case, Exit, Random, State, DATA, HOST, MEMORY, SEED,
+};
+use std::ptr;
+
+fn translated(case: &Case, cache: &mut Cache) -> (State, [u64; MEMORY]) {
+    let mut state = case.before.clone();
+    let mut data = case.memory;
+    // SAFETY: The test process exclusively owns the page at DATA.
+    unsafe { ptr::copy_nonoverlapping(data.as_ptr(), DATA as *mut u64, MEMORY) };
+    let mut arena = memory::Arena::new();
+    while (state.pc as usize) < case.bytes.len() {
+        let pc = state.pc;
+        let unit = translate::unit(Arch::X86, HOST, host::features(), pc, cache.base(), |p| {
+            case.bytes.get(p as usize..)
+        })
+        .unwrap();
+        let index = cache.insert(pc, unit).unwrap();
+        match cache.enter(index, &mut state, &mut arena) {
+            Exit::X87(op) => op.complete(&mut state),
+            Exit::Indirect => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(state.pc > pc);
+    }
+    cache.flush();
+    // SAFETY: Execution returned and the entire data array fits in the page.
+    unsafe { ptr::copy_nonoverlapping(DATA as *const u64, data.as_mut_ptr(), MEMORY) };
+    (state, data)
+}
+
+fn compare(case: &Case, cache: &mut Cache) {
+    let (state, data) = translated(case, cache);
+    if HOST == Arch::X86 {
+        let (mut reference, output) = case.execute(true);
+        assert_eq!(
+            data, output,
+            "{:02x?} input {:016x?}",
+            case.bytes, case.memory
+        );
+        // TCG can return zero quotient bits for a completed FPREM1.
+        // Compute the exact nearest-even quotient for this integer-input
+        // sequence, and require agreement on every other status bit.
+        if case.bytes.get(10..12) == Some(&[0xd9, 0xf5]) {
+            let x = (case.memory[1] as i64).unsigned_abs();
+            let d = case.memory[0];
+            let mut q = x / d;
+            let rem = x % d;
+            q += u64::from(2 * rem > d || (2 * rem == d && q & 1 != 0));
+            let bits = (q & 4) << 6 | (q & 2) << 13 | (q & 1) << 9;
+            assert_eq!(state.r[0] & 0x4700, bits);
+            if reference.r[0] as u16 == 0x3000 {
+                reference.r[0] |= bits;
+            }
+        }
+        assert_eq!(
+            state.r, reference.r,
+            "{:02x?} input {:016x}",
+            case.bytes, case.memory[0]
+        );
+        assert_eq!(state.flags, reference.flags, "{:02x?}", case.bytes);
+    }
+}
+
+pub(super) fn check() {
+    let mut rng = Random(SEED ^ 0x87);
+    let mut cache = Cache::reserved();
+    for i in 0..384 {
+        let mut case = Case::generate(Arch::X86, &mut rng, 0);
+        case.auxiliary = true;
+        // FNINIT, FLDCW, FILD qword, FILD qword. The two inputs
+        // routinely need more than a binary64 significand.
+        case.memory[2] = (case.memory[2] & !0xffff) | 0x037f | ((i % 4) << 10);
+        case.bytes = vec![0xdb, 0xe3, 0xd9, 0x6e, 16, 0xdf, 0x2e, 0xdf, 0x6e, 8];
+        let group = [0, 1, 4, 5, 6, 7][(i / 4 % 6) as usize];
+        match (i / 24) % 4 {
+            0 => case.bytes.extend([0xde, 0xc1 | group << 3]),
+            1 => case.bytes.extend([0xd8, 0xc1 | group << 3]),
+            2 => case.bytes.extend([0xdc, 0xc1 | group << 3, 0xd9, 0xc9]),
+            _ => case.bytes.extend([0xda, 0x46 | group << 3, 8]),
+        }
+        case.bytes.extend([0xdb, 0x7e, 24, 0xdb, 0xe3]);
+        compare(&case, &mut cache);
+    }
+    for i in 0..256 {
+        let mut case = Case::generate(Arch::X86, &mut rng, 0);
+        case.auxiliary = true;
+        case.bytes = vec![0xdb, 0xe3];
+        let input = match i % 8 {
+            0 => 0,
+            1 => 1u64 << 63,
+            2 => f64::INFINITY.to_bits(),
+            3 => 0x7ff8_0000_0000_0042,
+            _ => rng.next(),
+        };
+        case.memory[0] = input;
+        case.bytes.extend([0xdd, 0x06, 0xd9, 0xe8]);
+        match (i / 8) % 8 {
+            0 => case.bytes.extend([0xdb, 0xf1]),
+            1 => case.bytes.extend([0xdf, 0xe9]),
+            2 => case.bytes.extend([0xdd, 0xe1, 0xdf, 0xe0]),
+            3 => case.bytes.extend([0xde, 0xd9, 0xdd, 0x7e, 40]),
+            4 => case.bytes.extend([0xd9, 0xc9, 0xd9, 0xe0, 0xdd, 0x5e, 24]),
+            5 => case.bytes.extend([0xd9, 0xc9, 0xd9, 0xe1, 0xd9, 0x5e, 24]),
+            6 => case.bytes.extend([0xd9, 0xc9, 0xdf, 0x7e, 24]),
+            _ => case
+                .bytes
+                .extend([0xd9, 0xc1, 0xd9, 0xee, 0xde, 0xc1, 0xdb, 0x7e, 24]),
+        }
+        case.bytes.extend([0xdb, 0xe3]);
+        compare(&case, &mut cache);
+    }
+
+    for i in 0..256 {
+        let mut case = Case::generate(Arch::X86, &mut rng, 0);
+        case.auxiliary = true;
+        case.bytes = vec![0xdb, 0xe3, 0xd9, 0x7e, 48, 0xdb, 0xe2];
+        let input = [0xd9, 0xdd, 0xdb, 0xdf][i % 4];
+        case.bytes
+            .extend([input, 0x06, 0xdb, 0x7e, 16, 0xdb, 0x6e, 16]);
+        // Save and reload the unrounded value, then exercise each
+        // memory format with an independent operand.
+        let opcode = [0xd8, 0xdc, 0xda, 0xde][i / 4 % 4];
+        let group = (i / 16 % 8) as u8;
+        case.bytes.extend([opcode, 0x46 | group << 3, 8]);
+        if matches!(group, 2 | 3) {
+            case.bytes.extend([0xdf, 0xe0]);
+        } else {
+            let out = [0xdf, 0xdb, 0xdd, 0xd9][i / 4 % 4];
+            case.bytes.extend([out, 0x56, 32, out, 0x5e, 40]);
+        }
+        case.bytes.extend([0xdb, 0xe3]);
+        compare(&case, &mut cache);
+    }
+    for op in [
+        [0xdd, 0xd1],
+        [0xdd, 0xd9],
+        [0xd9, 0xe4],
+        [0xda, 0xe9],
+        [0xdd, 0xe9],
+        [0xd8, 0xd1],
+        [0xd8, 0xd9],
+        [0xdb, 0xe9],
+        [0xdf, 0xf1],
+    ] {
+        for _ in 0..16 {
+            let mut case = Case::generate(Arch::X86, &mut rng, 0);
+            case.auxiliary = true;
+            case.bytes = vec![0xdb, 0xe3, 0xdf, 0x2e, 0xdf, 0x6e, 8];
+            case.bytes.extend(op);
+            if op[0] == 0xdd && op[1] < 0xe0 {
+                if op[1] == 0xd1 {
+                    case.bytes.extend([0xd9, 0xc9]);
+                }
+                case.bytes.extend([0xdb, 0x7e, 24]);
+            } else {
+                case.bytes.extend([0xdf, 0xe0]);
+            }
+            case.bytes.extend([0xdb, 0xe3]);
+            compare(&case, &mut cache);
+        }
+    }
+
+    for i in 0..320 {
+        let mut case = Case::generate(Arch::X86, &mut rng, 0);
+        case.auxiliary = true;
+        case.memory[2] = 0x037f | ((i % 4) << 10);
+        case.bytes = vec![0xdb, 0xe3, 0xd9, 0x6e, 16];
+        match i / 4 % 4 {
+            0 | 1 => {
+                case.memory[0] = 1 + rng.next() % 4096;
+                case.bytes.extend([0xdf, 0x2e, 0xdf, 0x6e, 8]);
+                let op = if i / 4 % 4 == 0 { 0xf5 } else { 0xf8 };
+                case.bytes.extend([0xd9, op, 0xdf, 0xe0]);
+            }
+            _ => {
+                let op = if i / 4 % 4 == 2 { 0xfa } else { 0xfc };
+                case.bytes.extend([0xdd, 0x06, 0xd9, op]);
+            }
+        }
+        case.bytes.extend([0xdb, 0x7e, 24, 0xdb, 0xe3]);
+        compare(&case, &mut cache);
+    }
+    for op in [0xf8, 0xf5] {
+        for _ in 0..8 {
+            let mut case = Case::generate(Arch::X86, &mut rng, 0);
+            case.auxiliary = true;
+            case.memory[0] = (rng.next() >> 12) | (1023 << 52);
+            case.memory[1] = (rng.next() >> 12) | (1200 << 52);
+            case.bytes = vec![0xdb, 0xe3, 0xdd, 0x06, 0xdd, 0x46, 8];
+            for _ in 0..8 {
+                case.bytes.extend([0xd9, op]);
+            }
+            case.bytes.extend([0xdf, 0xe0, 0xdb, 0x7e, 24, 0xdb, 0xe3]);
+            compare(&case, &mut cache);
+        }
+    }
+}

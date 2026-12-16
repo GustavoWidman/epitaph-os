@@ -18,6 +18,7 @@ pub(crate) struct Report {
     units: Vec<(u64, Profile)>,
     calls: u64,
     divisions: u64,
+    x87: u64,
     dispatches: u64,
 }
 
@@ -83,6 +84,7 @@ impl Report {
         match exit {
             Exit::Trap => self.calls += 1,
             Exit::Divide(_) => self.divisions += 1,
+            Exit::X87(_) => self.x87 += 1,
             _ => {}
         }
     }
@@ -125,8 +127,8 @@ impl Report {
             }
         }
         let ratio = |h, g: u64| h as f64 / g.max(1) as f64;
-        let other = self.dispatches - self.calls - self.divisions - direct - indirect;
-        eprintln!("profile guest={guests} host={hosts} host/guest={:.3} units={} indirect={indirect} unlinked={direct} divide={} syscall={} other={other}", ratio(hosts, guests), self.units.len(), self.divisions, self.calls);
+        let other = self.dispatches - self.calls - self.divisions - self.x87 - direct - indirect;
+        eprintln!("profile guest={guests} host={hosts} host/guest={:.3} units={} indirect={indirect} unlinked={direct} divide={} x87={} syscall={} other={other}", ratio(hosts, guests), self.units.len(), self.divisions, self.x87, self.calls);
         let mut forms = BTreeMap::<String, [u64; 2]>::new();
         for (pc, [g, h]) in pcs {
             let form = disassemble(guest, pc, image.at(pc).unwrap()).0;
