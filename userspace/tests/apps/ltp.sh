@@ -114,8 +114,6 @@ preadv203_64
 # Several EPOLLEXCLUSIVE waiters wake on the first edge, then the case times
 # out.
 epoll_wait16
-# No ext4 FIEMAP.
-ioctl_fiemap01
 # The ext4 mount with the requested options returns EINVAL.
 mmap16
 # No /proc/self/pagemap.
@@ -130,7 +128,7 @@ lstat03 lstat03_64 stat04 stat04_64
 statx05 statx09
 # Inode flags are unavailable.
 statx04 statx08 unlink09
-# Swap file setup needs FIEMAP.
+# No swap support.
 swapoff01 swapoff02 swapon01 swapon02
 # swapon returns ENOSYS.
 swapon04
