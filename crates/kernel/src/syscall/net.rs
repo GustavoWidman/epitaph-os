@@ -165,7 +165,9 @@ impl AnySocket {
         };
         socket.bind(address_in(name)?, |path| {
             with_caller(|caller| {
-                let mode = S_IFSOCK | socket.perm();
+                // Takes the umask also where a default access control list
+                // has its place.
+                let mode = S_IFSOCK | socket.perm() & !caller.fs.umask();
                 vfs().mknodat(caller, AT_FDCWD, path, mode, Dev::default())?;
                 vfs().lookup(caller, AT_FDCWD, path, AtFlags::AT_SYMLINK_NOFOLLOW)
             })

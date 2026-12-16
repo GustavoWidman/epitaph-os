@@ -10,7 +10,7 @@ use abi::{FallocFlags, Seals, Timespec};
 
 use crate::ahead::Nearby;
 use crate::inotify::Identity;
-use crate::{Access, Cred, Errno, FileOps, Page, Path, Result, Watcher};
+use crate::{Access, Acl, AclKind, Acls, Cred, Errno, FileOps, Page, Path, Result, Watcher};
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -130,6 +130,9 @@ pub struct Metadata {
     pub nlink: u32,
     pub uid: u32,
     pub gid: u32,
+    /// Whether [`Inode::acl`] may have a list of who may use the file. If
+    /// not, `perm` says it all.
+    pub may_have_acl: bool,
     /// The device a character or block device node stands for.
     pub rdev: Dev,
     pub size: u64,
@@ -150,6 +153,7 @@ impl Metadata {
             nlink: 1,
             uid: 0,
             gid: 0,
+            may_have_acl: false,
             rdev: Dev::default(),
             size: 0,
             blocks: 0,
@@ -175,7 +179,9 @@ pub enum TimeSet {
 }
 
 /// A metadata change. Every change also sets `ctime` to now, and a size
-/// change sets `mtime` to now unless `mtime` is given.
+/// change sets `mtime` to now unless `mtime` is given. New permission bits
+/// go into the access control list of a file that has one, as
+/// [`Acl::with_perm`] says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SetAttr {
     pub perm: Option<u32>,
@@ -211,14 +217,17 @@ impl NodeKind<'_> {
     }
 }
 
-/// A node to create in a directory, with its final permissions and owner.
-/// The caller has applied the umask and the setgid inheritance rules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A node to create in a directory, with its final permissions, owner and
+/// access control lists. The caller has applied the umask and what comes from
+/// the directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewNode<'a> {
     pub kind: NodeKind<'a>,
     pub perm: u32,
     pub uid: u32,
     pub gid: u32,
+    /// None on a filesystem that does not keep them.
+    pub acls: Acls,
 }
 
 /// One directory entry. `next` is the cookie that resumes a listing after it.
@@ -759,7 +768,23 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// The access control list of `kind` that the object has, with the ids
+    /// the filesystem stores.
+    fn acl(&self, _kind: AclKind) -> Result<Option<Arc<Acl>>> {
+        Ok(None)
+    }
+
+    /// Gives the object `acl` as its list of `kind`, or takes the one it has.
+    /// An access list also sets the permission bits, as [`Acl::perm`] says,
+    /// and is kept only if they do not say it all. Without `keeps_group_id`
+    /// such a change takes the set-group-ID bit away.
+    fn set_acl(&self, _kind: AclKind, _acl: Option<Arc<Acl>>, _keeps_group_id: bool) -> Result<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
     /// The value of the extended attribute `name`, such as `user.note`.
+    /// Access control lists are not among them, only their names are in
+    /// [`Inode::listxattr`].
     fn getxattr(&self, _name: &[u8]) -> Result<Vec<u8>> {
         Err(Errno::ENODATA)
     }
@@ -862,6 +887,11 @@ pub trait FileSystem: Send + Sync {
     /// Whether a mount may give the files other owners: whether the
     /// filesystem leaves every look at an owner to who calls it.
     fn takes_owners(&self) -> bool {
+        false
+    }
+
+    /// Whether files may have access control lists.
+    fn keeps_acls(&self) -> bool {
         false
     }
 

@@ -117,6 +117,8 @@ numbers! {
     listen 50 201
     listmount 458 458
     listxattr 194 11
+    llistxattr 195 12
+    lremovexattr 198 15
     lsm_list_modules 461 461
     lseek 8 62
     lsetxattr 189 6
@@ -257,6 +259,7 @@ numbers! {
     times 100 153
     tkill 200 130
     truncate 76 45
+    umask 95 166
     umount2 166 39
     uname 63 160
     unlinkat 263 35

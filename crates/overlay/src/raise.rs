@@ -9,8 +9,8 @@
 use alloc::vec::Vec;
 
 use vfs::{
-    Errno, FileType, Inode, Metadata, NewNode, NodeKind, RenameMode, Result, SetAttr, TimeSet,
-    WriteAt,
+    Acls, Errno, FileType, Inode, Metadata, NewNode, NodeKind, RenameMode, Result, SetAttr,
+    TimeSet, WriteAt,
 };
 
 use crate::{
@@ -121,6 +121,7 @@ impl Node {
             perm: meta.perm,
             uid: meta.uid,
             gid: meta.gid,
+            acls: Acls::default(),
         };
         let node = shared.writable()?.owned(node)?;
         let (temporary, copy) = match regular {

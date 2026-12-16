@@ -25,9 +25,9 @@ use spin::Mutex;
 
 use self::{options::Asked, pages::Pages, room::Room};
 use crate::{
-    Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats, Handle, Host, Inode, Metadata,
-    NewNode, NodeKind, Page, RenameMode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt, Xattrs,
-    NAME_MAX, PAGE_SIZE, S_ISGID, S_ISUID, WHITEOUT_DEV,
+    Acl, AclKind, Acls, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats, Handle,
+    Host, Inode, Metadata, NewNode, NodeKind, Page, RenameMode, Result, SetAttr, SleepyMutex,
+    TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID, S_ISUID, WHITEOUT_DEV,
 };
 
 mod options;
@@ -231,6 +231,10 @@ impl FileSystem for Tmpfs {
         self.shared.name == "tmpfs"
     }
 
+    fn keeps_acls(&self) -> bool {
+        self.shared.name != "ramfs"
+    }
+
     /// Its handles name no directory, so they cannot be connectable.
     fn finds_by_handle(&self, connectable: bool) -> bool {
         self.shared.name != "ramfs" && !connectable
@@ -356,6 +360,7 @@ struct State {
     ctime: Timespec,
     /// The extended attributes, by full name.
     xattrs: Xattrs,
+    acls: Acls,
     body: Body,
 }
 
@@ -543,6 +548,7 @@ impl Node {
                 mtime: now,
                 ctime: now,
                 xattrs: Xattrs::new(),
+                acls: Acls::default(),
                 body,
             }),
             usage: FileUsage::default(),
@@ -756,6 +762,7 @@ impl Inode for Node {
             nlink: state.nlink,
             uid: state.uid,
             gid: state.gid,
+            may_have_acl: state.acls.access.is_some(),
             rdev,
             size,
             blocks,
@@ -811,6 +818,7 @@ impl Inode for Node {
                 return Err(Errno::EPERM);
             }
             state.perm = perm & 0o7777;
+            state.acls.set_perm(perm);
         }
         if let Some(uid) = attr.uid {
             state.uid = uid;
@@ -1056,60 +1064,44 @@ impl Inode for Node {
             perm,
             uid,
             gid,
+            acls,
         } = node;
-        let perm = perm & 0o7777;
-        let child = match kind {
-            NodeKind::Regular => {
-                let data = Body::Regular(Data::new(&self.fs));
-                Node::new(&self.fs, FileType::Regular, data, perm, uid, gid)
-            }
-            NodeKind::Directory => {
-                let dir = Body::Directory(Directory::default());
-                let dir = Node::new(&self.fs, FileType::Directory, dir, perm, uid, gid)?;
-                dir.state.lock().nlink = 2;
-                Ok(dir)
-            }
-            NodeKind::Symlink { target } => {
-                let link = Body::Symlink(target.to_vec());
-                Node::new(&self.fs, FileType::Symlink, link, perm, uid, gid)
-            }
-            NodeKind::CharDevice(rdev) => Node::new(
-                &self.fs,
-                FileType::CharDevice,
-                Body::Device(rdev),
-                perm,
-                uid,
-                gid,
-            ),
-            NodeKind::BlockDevice(rdev) => Node::new(
-                &self.fs,
-                FileType::BlockDevice,
-                Body::Device(rdev),
-                perm,
-                uid,
-                gid,
-            ),
-            NodeKind::Fifo => Node::new(&self.fs, FileType::Fifo, Body::Special, perm, uid, gid),
-            NodeKind::Socket => {
-                Node::new(&self.fs, FileType::Socket, Body::Special, perm, uid, gid)
-            }
-        }?;
-        child.state.lock().above = self.this.clone();
-        self.with_dir(|dir| dir.insert(name, child.clone()))?;
+        let body = match kind {
+            NodeKind::Regular => Body::Regular(Data::new(&self.fs)),
+            NodeKind::Directory => Body::Directory(Directory::default()),
+            NodeKind::Symlink { target } => Body::Symlink(target.to_vec()),
+            NodeKind::CharDevice(rdev) | NodeKind::BlockDevice(rdev) => Body::Device(rdev),
+            NodeKind::Fifo | NodeKind::Socket => Body::Special,
+        };
+        let child = Node::new(&self.fs, kind.file_type(), body, perm & 0o7777, uid, gid)?;
         let subdir = i32::from(child.file_type == FileType::Directory);
-        let created = child.state.lock().ctime;
+        let created = {
+            let mut state = child.state.lock();
+            state.nlink += subdir as u32;
+            state.above = self.this.clone();
+            state.acls = acls;
+            state.ctime
+        };
+        self.with_dir(|dir| dir.insert(name, child.clone()))?;
         self.dir_changed(subdir, created);
         Ok(child)
     }
 
     fn unnamed(&self, node: NewNode<'_>, linkable: bool) -> Result<Arc<dyn Inode>> {
-        let NewNode { perm, uid, gid, .. } = node;
+        let NewNode {
+            perm,
+            uid,
+            gid,
+            acls,
+            ..
+        } = node;
         let data = Body::Regular(Data::new(&self.fs));
         let perm = perm & 0o7777;
         let file = Node::new(&self.fs, FileType::Regular, data, perm, uid, gid)?;
         {
             let mut state = file.state.lock();
             (state.nlink, state.linkable) = (0, linkable);
+            state.acls = acls;
         }
         Ok(file)
     }
@@ -1305,12 +1297,29 @@ impl Inode for Node {
         state.perm & (S_ISUID | S_ISGID) != 0 || state.xattrs.contains(FILE_CAPS_XATTR)
     }
 
+    fn acl(&self, kind: AclKind) -> Result<Option<Arc<Acl>>> {
+        Ok(self.state.lock().acls.get(kind).cloned())
+    }
+
+    fn set_acl(&self, kind: AclKind, acl: Option<Arc<Acl>>, keeps_group_id: bool) -> Result<()> {
+        let now = self.now();
+        let mut state = self.state.lock();
+        let perm = state.perm;
+        state.perm = state.acls.set(kind, acl, perm);
+        if kind == AclKind::Access && !keeps_group_id {
+            state.perm &= !S_ISGID;
+        }
+        state.ctime = now;
+        Ok(())
+    }
+
     fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {
         self.state.lock().xattrs.get(name)
     }
 
     fn listxattr(&self) -> Result<Vec<u8>> {
-        Ok(self.state.lock().xattrs.list())
+        let state = self.state.lock();
+        Ok([state.acls.names(), state.xattrs.list()].concat())
     }
 
     fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {

@@ -2690,6 +2690,7 @@ impl Inode for Node {
             nlink: u32::from(raw.links),
             uid: raw.uid,
             gid: raw.gid,
+            may_have_acl: false,
             rdev: Dev::new(raw.rdev.0, raw.rdev.1),
             size,
             blocks,
