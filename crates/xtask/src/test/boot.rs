@@ -188,8 +188,12 @@ impl Session {
             disks = drive_args(boot.disk, &drives)?;
         }
         let card = match image {
-            // For udev to name.
-            Image::Nixos | Image::NixosSystemd | Image::Server => Some(Card::default()),
+            // For udev to name. What its services ask of the world would
+            // leave the host otherwise.
+            Image::Nixos | Image::NixosSystemd | Image::Server => Some(Card {
+                isolated: true,
+                ..Card::default()
+            }),
             _ => host.as_ref().map(Host::card),
         };
         let mut session = Self::spawn(

@@ -44,6 +44,7 @@ impl Host {
         Card {
             hostfwd: Some(self.hostfwd),
             dns: Some(self.dns.port()),
+            ..Card::default()
         }
     }
 
