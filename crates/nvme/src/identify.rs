@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 /// Bytes of an identify page.
-const LEN: usize = 4096;
+pub(crate) const LEN: usize = 4096;
 
 fn u16_at(page: &[u8; LEN], at: usize) -> u16 {
     u16::from_le_bytes([page[at], page[at + 1]])

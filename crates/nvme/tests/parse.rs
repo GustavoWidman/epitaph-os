@@ -3,7 +3,7 @@
 
 use nvme::{
     active_namespaces, controller, dataset_range, describe, granted_queues, namespace,
-    Capabilities, Command, Identify, Namespace, PAGE,
+    Capabilities, Command, Identify, Identity, Names, Namespace, PAGE,
 };
 
 /// An identify namespace page of `blocks` blocks of `1 << shift` bytes.
@@ -160,4 +160,57 @@ fn memory_with_a_gap_or_too_many_pages_is_refused() {
     assert!(of(&[(0x1000, 3 * PAGE as u32)]).is_some());
     assert_eq!(of(&[]), None);
     assert_eq!(of(&[(u64::MAX, 512)]), None);
+}
+
+#[test]
+fn a_controller_says_what_it_is() {
+    let mut page = [b' '; 4096];
+    page[..2].copy_from_slice(&0x1b36u16.to_le_bytes());
+    page[4..8].copy_from_slice(b"S-01");
+    page[24..38].copy_from_slice(b"QEMU NVMe Ctrl");
+    page[64..69].copy_from_slice(b"9.1.0");
+    page[78..80].copy_from_slice(&3u16.to_le_bytes());
+    page[10] = b'\n';
+    let found = Identity::read(&page);
+    assert_eq!((found.vendor, found.id), (0x1b36, 3));
+    assert_eq!(found.serial, format!("{:20}", "S-01"));
+    assert_eq!(found.model, format!("{:40}", "QEMU NVMe Ctrl"));
+    assert_eq!(found.revision, "9.1.0   ");
+    assert_eq!(
+        Names::default().best(&found, 2),
+        "nvme.1b36-532d3031-51454d55204e564d65204374726c-00000002"
+    );
+}
+
+#[test]
+fn a_namespace_goes_by_its_best_name() {
+    let on = Identity::read(&[0; 4096]);
+    let mut page = [0u8; 4096];
+    page[120..128].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let mut names = Names::read(&page);
+    assert_eq!(names.best(&on, 1), "eui.0102030405060708");
+    let mut list = [0u8; 4096];
+    list[..4].copy_from_slice(&[2, 16, 0, 0]);
+    list[4..20].fill(0xab);
+    names.add(&list);
+    assert_eq!(names.best(&on, 1), format!("eui.{}", "ab".repeat(16)));
+    // An unknown kind and one of another length are passed over.
+    list[20..24].copy_from_slice(&[9, 3, 0, 0]);
+    list[27..31].copy_from_slice(&[1, 2, 0, 0]);
+    list[33..37].copy_from_slice(&[3, 16, 0, 0]);
+    list[37..53].copy_from_slice(&core::array::from_fn::<u8, 16, _>(|at| at as u8));
+    names.add(&list);
+    assert_eq!(names.eui64, [1, 2, 3, 4, 5, 6, 7, 8]);
+    let best = names.best(&on, 1);
+    assert_eq!(best, "uuid.00010203-0405-0607-0809-0a0b0c0d0e0f");
+}
+
+#[test]
+fn hostile_lists_of_names_end() {
+    for seed in 0..=255u8 {
+        let page = core::array::from_fn(|at| (at as u8).wrapping_mul(seed).wrapping_add(seed));
+        let mut names = Names::read(&page);
+        names.add(&page);
+        let _ = names.best(&Identity::read(&page), u32::MAX);
+    }
 }

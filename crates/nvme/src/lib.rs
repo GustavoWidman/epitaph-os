@@ -11,9 +11,11 @@
 extern crate alloc;
 
 mod identify;
+mod name;
 mod queue;
 
 pub use identify::{active_namespaces, controller, namespace, Controller, Namespace};
+pub use name::{Identity, Names};
 pub use queue::{Completion, Pair};
 
 /// The page the driver has the controller use, in every list and queue.
@@ -70,6 +72,8 @@ pub enum Identify {
     Controller,
     /// The active namespaces numbered above this one.
     NamespacesAfter(u32),
+    /// The names of a namespace that no other has.
+    NamesOf(u32),
 }
 
 /// A submission queue entry. Its command ID is the queue's to set.
@@ -100,6 +104,7 @@ impl Command {
             Identify::Namespace(id) => (id, 0),
             Identify::Controller => (0, 1),
             Identify::NamespacesAfter(id) => (id, 2),
+            Identify::NamesOf(id) => (id, 3),
         };
         let mut command = Command::new(ADMIN_IDENTIFY, namespace).with_memory([page, 0]);
         command.0[10] = structure;
