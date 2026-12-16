@@ -1,18 +1,29 @@
-//! Logical and physical byte ranges reported by FS_IOC_FIEMAP.
+//! `FS_IOC_FIEMAP`: where on the disk the parts of a file are.
 
-use super::{report, Node};
-use crate::uaccess;
 use abi::Errno;
 use vfs::{Inode, Result};
 
+use super::{report, Node};
+use crate::{process, sched, uaccess};
+
+/// The flags of a request: `FIEMAP_FLAG_*`.
 const SYNC: u32 = 1;
 const XATTR: u32 = 2;
 const CACHE: u32 = 4;
+
+/// The flags of an extent: `FIEMAP_EXTENT_*`.
 const LAST: u64 = 1;
-const DELAYED: u64 = 2 | 4; // UNKNOWN | DELALLOC
-const INLINE: u64 = 0x200 | 0x100; // DATA_INLINE | NOT_ALIGNED
+const UNKNOWN: u64 = 2;
+const DELALLOC: u64 = 4;
+const NOT_ALIGNED: u64 = 0x100;
+const DATA_INLINE: u64 = 0x200;
 const UNWRITTEN: u64 = 0x800;
 
+/// The bytes of `struct fiemap` and of each `struct fiemap_extent` after it.
+const HEADER_BYTES: u64 = 32;
+const EXTENT_BYTES: u64 = 56;
+
+/// A run of the file's bytes and where it is.
 struct Extent {
     logical: u64,
     physical: u64,
@@ -21,7 +32,8 @@ struct Extent {
 }
 
 impl Node {
-    /// Finds one extent at a time so no filesystem lock spans a user copy.
+    /// The first extent that has bytes of `start..end`, or where the
+    /// extended attributes are.
     fn next_extent(&self, start: u64, end: u64, xattrs: bool) -> Result<Option<Extent>> {
         let fs = self.shared.fs.read();
         let raw = self.raw();
@@ -35,15 +47,18 @@ impl Node {
                 logical: 0,
                 physical,
                 length,
-                flags: if inline { INLINE } else { 0 },
+                flags: match inline {
+                    true => DATA_INLINE | NOT_ALIGNED,
+                    false => 0,
+                },
             }));
         }
-        let bs = u64::from(fs.block_size());
+        let bs = self.shared.block_size;
         let mut block = start / bs;
         let limit = end.div_ceil(bs).min(1 << 32);
         while block < limit {
             let (mapping, unwritten) = fs.allocation(&raw, block).map_err(report)?;
-            let next = block + mapping.len.min(limit - block);
+            let next = block + mapping.len.clamp(1, limit - block);
             if let Some(physical) = mapping.physical {
                 return Ok(Some(Extent {
                     logical: block * bs,
@@ -57,7 +72,7 @@ impl Node {
                     logical: run.start * bs,
                     physical: 0,
                     length: (run.end - run.start) * bs,
-                    flags: DELAYED,
+                    flags: UNKNOWN | DELALLOC,
                 }));
             }
             block = next;
@@ -66,14 +81,16 @@ impl Node {
     }
 }
 
-/// The header holds the range, flags, result count, capacity and a reserved word.
+/// Answers the request at `arg`: a header with the range asked for, the
+/// request's flags, how many extents there are and how many fit, then those
+/// that do. With room for none it only counts them.
 pub fn fiemap(inode: &dyn Inode, arg: u64) -> Result<()> {
     let any: &dyn core::any::Any = inode;
     let node = any.downcast_ref::<Node>().ok_or(Errno::EOPNOTSUPP)?;
     let mut header = uaccess::read::<[u64; 4]>(arg)?;
     let [start, length, options, capacity] = header;
     let capacity = capacity as u32;
-    if capacity > u32::MAX / 56 || length == 0 {
+    if u64::from(capacity) > u64::from(u32::MAX) / EXTENT_BYTES || length == 0 {
         return Err(Errno::EINVAL);
     }
     if start >= node.max_file() {
@@ -90,7 +107,14 @@ pub fn fiemap(inode: &dyn Inode, arg: u64) -> Result<()> {
         node.write_back()?;
     }
     let end = start.saturating_add(length);
-    let next = |at| node.next_extent(at, end, flags & XATTR != 0);
+    let next = |at| {
+        // A file may have millions of them.
+        sched::reschedule_if_needed();
+        if process::signal::is_ending(process::current().process()) {
+            return Err(Errno::EINTR);
+        }
+        node.next_extent(at, end, flags & XATTR != 0)
+    };
     let mut extent = next(start)?;
     let mut count = 0u32;
     while let Some(mut run) = extent {
@@ -100,7 +124,7 @@ pub fn fiemap(inode: &dyn Inode, arg: u64) -> Result<()> {
         }
         if capacity != 0 {
             let address = arg
-                .checked_add(32 + 56 * u64::from(count))
+                .checked_add(HEADER_BYTES + EXTENT_BYTES * u64::from(count))
                 .ok_or(Errno::EFAULT)?;
             uaccess::write(
                 address,
