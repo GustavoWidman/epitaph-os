@@ -150,7 +150,7 @@ impl Path {
 
     /// Changes the file's data with `change`, as whoever has it open for
     /// writing may.
-    pub(crate) fn while_writing(&self, change: impl FnOnce() -> Result<()>) -> Result<()> {
+    pub(crate) fn while_writing<T>(&self, change: impl FnOnce() -> Result<T>) -> Result<T> {
         self.start_writing()?;
         let changed = change();
         self.stop_writing();

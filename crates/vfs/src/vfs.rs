@@ -19,7 +19,8 @@ use crate::mount_ns::{MountNs, NewMount};
 use crate::path::Path;
 use crate::walk::{Last, Parent, Walk};
 use crate::{
-    Access, Change, Dev, Errno, FdTable, FileSystem, FileType, FsContext, Handle, Inode, Metadata, NewNode, NodeKind, RenameMode, Result, SleepyMutex, PATH_MAX, S_ISGID, WHITEOUT_DEV,
+    Access, Change, Dev, Errno, FdTable, FileSystem, FileType, FsContext, Handle, Inode, Metadata,
+    NewNode, NodeKind, RenameMode, Result, SleepyMutex, PATH_MAX, S_ISGID, WHITEOUT_DEV,
 };
 
 pub const RENAME_NOREPLACE: u32 = 1;
@@ -246,22 +247,25 @@ impl Vfs {
             target.access(caller.cred, wanted)?;
             self.permit_device(&meta, wanted)?;
             target.inode().check_open(wanted)?;
-            if wanted.contains(Access::WRITE) && meta.file_type == FileType::Regular {
-                let change = match truncate {
-                    true => Change::Emptied,
-                    false => Change::Data,
-                };
-                target.inode().ready_change(change)?;
-            }
         }
         if flags.contains(OpenFlags::O_NOATIME) && !meta.owned_by(caller.cred) {
             return Err(Errno::EPERM);
         }
         let rights = target.confine_opening(caller.cred, access, false)?;
+        let empties = truncate && !created && meta.file_type == FileType::Regular;
+        if empties && !rights.contains(Fs::LANDLOCK_ACCESS_FS_TRUNCATE) {
+            return Err(Errno::EACCES);
+        }
         let file = match meta.file_type {
             FileType::Regular => match target.inode().open(caller.cred)? {
                 Some(ops) => OpenFile::open_ops(Some(target), access, ops, flags)?,
-                None => OpenFile::open_inode(target, access, flags)?,
+                None => {
+                    let change = match (empties, access.writable()) {
+                        (true, _) => Some(Change::Emptied),
+                        (false, writable) => writable.then_some(Change::Data),
+                    };
+                    self.open_regular(target, access, flags, change)?
+                }
             },
             FileType::Directory => OpenFile::open_inode(target, access, flags)?,
             FileType::CharDevice => {
@@ -282,13 +286,29 @@ impl Vfs {
         };
         let file = file.with_rights(rights);
         file.opened();
-        if truncate && !created && meta.file_type == FileType::Regular {
-            if !file.has_rights(Fs::LANDLOCK_ACCESS_FS_TRUNCATE) {
-                return Err(Errno::EACCES);
-            }
+        if empties {
             file.empty(caller.cred)?;
         }
         Ok(opened(file, caller))
+    }
+
+    /// Opens the regular file at `target`, which its filesystem readies for
+    /// `change` if the file has its data from another one.
+    fn open_regular(
+        &self,
+        target: Path,
+        access: AccessMode,
+        flags: OpenFlags,
+        change: Option<Change>,
+    ) -> Result<OpenFile> {
+        match change.filter(|_| target.inode().backing().is_some()) {
+            // A program that runs is not touched.
+            Some(change) => target.while_writing(|| {
+                target.inode().ready_change(change)?;
+                OpenFile::open_inode(target.clone(), access, flags)
+            }),
+            None => OpenFile::open_inode(target, access, flags),
+        }
     }
 
     /// The `O_TMPFILE` part of `open`: a file in the filesystem of the
@@ -664,7 +684,11 @@ impl Vfs {
             return Err(Errno::EXDEV);
         }
         // What fails here fails again below, in the order errors have.
-        if !old.is_dir() && dir.access(caller.cred, Access::WRITE | Access::EXEC).is_ok() {
+        if !old.is_dir()
+            && dir
+                .access(caller.cred, Access::WRITE | Access::EXEC)
+                .is_ok()
+        {
             old.inode().ready_change(Change::Names)?;
         }
         let _namespace = self.namespace.lock();
