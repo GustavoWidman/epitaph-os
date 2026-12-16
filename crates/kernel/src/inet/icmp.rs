@@ -223,6 +223,10 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     };
     stats.icmp(v6, false, header.kind);
     deliver_icmp(out.net, datagram, header, index);
+    if v6 && matches!(header.kind, 130 | 131) {
+        super::multicast::reports::input(out.net, index, datagram);
+        return;
+    }
     if v6
         && matches!(
             header.kind,
@@ -1032,7 +1036,7 @@ impl FileOps for RawSocket {
     }
 
     fn release(&self, _file: &OpenFile) {
-        self.net.inet.groups.close(self.inode.ino);
+        self.net.inet.groups.close(&self.net, self.inode.ino);
         self.net.inet.raw.remove(self);
     }
 

@@ -1743,7 +1743,7 @@ impl Net {
 /// Tells `interface`'s card which frames its link is asked for. Two calls
 /// that change that may come here in either order: each tells the card what
 /// the configuration says by then, so the last leaves it right.
-fn set_receive_mode(interface: &Interface) {
+pub(crate) fn set_receive_mode(interface: &Interface) {
     static TELLING: IrqSpinLock<()> = IrqSpinLock::new(());
     let Some(device) = interface.device() else {
         return;
