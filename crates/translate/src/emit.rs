@@ -9,7 +9,7 @@ use crate::ir::{Instruction, Op, Value};
 use crate::{unit::Node, Arch, Block, Exit, Features, Link, Site, Unit, PC};
 use alloc::{vec, vec::Vec};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
     Register(u8),
     Stack(usize),
@@ -57,6 +57,15 @@ trait Machine {
     fn read(&mut self, second: bool, from: Place);
     fn write(&mut self, to: Place);
     fn apply(&mut self, op: Op, features: Features);
+    fn select(&mut self, _op: Op, _args: [Place; 2], _out: Place, _features: Features) -> bool {
+        false
+    }
+    fn copy(&mut self, from: Place, to: Place) {
+        if from != to {
+            self.read(false, from);
+            self.write(to);
+        }
+    }
     fn jump(&mut self, conditional: bool) -> usize;
     fn patch(&mut self, at: usize, to: usize);
     fn enter(&mut self);
@@ -104,7 +113,15 @@ fn body<M: Machine>(
         .collect();
     let size = size.next_multiple_of(16);
     m.frame(size, true);
-    for (i, map) in insns.iter().zip(maps) {
+    for (i, mut map) in insns.iter().zip(maps) {
+        // A sole result may land in its final register at the last
+        // operation. Earlier operations still see the incoming value,
+        // including on every fault path.
+        if let [(r, Value::Temp(t))] = i.writes.as_slice() {
+            if *r != PC && !i.steps[t + 1..].iter().any(|s| s.live) {
+                map[*t] = Place::State(*r);
+            }
+        }
         sites.push(Site {
             offset: m.code().len(),
             pc: i.pc,
@@ -115,6 +132,9 @@ fn body<M: Machine>(
             Value::Temp(t) => map[t],
         };
         for (t, s) in i.steps.iter().enumerate().filter(|(_, s)| s.live) {
+            if m.select(s.op, s.args.map(place), map[t], features) {
+                continue;
+            }
             m.read(false, place(s.args[0]));
             if !matches!(s.op, Op::Load(_)) {
                 m.read(true, place(s.args[1]));
@@ -141,9 +161,10 @@ fn body<M: Machine>(
             }
         }
         for &(r, v) in &i.writes {
-            m.read(false, place(v));
-            if !branch || r != PC {
-                m.write(Place::State(r));
+            if branch && r == PC {
+                m.read(false, place(v));
+            } else {
+                m.copy(place(v), Place::State(r));
             }
         }
     }

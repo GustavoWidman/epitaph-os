@@ -760,3 +760,56 @@ fn register_contract_is_injective_and_reserves_the_runtime() {
         }
     }
 }
+
+#[test]
+fn independent_decoders_accept_unit_text_and_link_patches() {
+    use iced_x86::{Decoder as Intel, DecoderOptions};
+    use yaxpeax_arch::{Decoder, U8Reader};
+    use yaxpeax_arm::armv8::a64::InstDecoder;
+    let mut seed = 0x9245eca1;
+    for _ in 0..1024 {
+        let bytes: [u8; 16] = core::array::from_fn(|_| random(&mut seed) as u8);
+        for guest in [X86, Arm] {
+            for host in [X86, Arm] {
+                let Ok(unit) = unit(guest, host, Features::default(), 0, 0, |p| {
+                    bytes.get(p as usize..)
+                }) else {
+                    continue;
+                };
+                let check = |code: &[u8]| match host {
+                    X86 => {
+                        let mut decoder = Intel::new(64, code, DecoderOptions::NONE);
+                        while decoder.can_decode() {
+                            let start = decoder.position();
+                            assert!(
+                                !decoder.decode().is_invalid(),
+                                "at {start} for {guest:?} {bytes:02x?}"
+                            );
+                        }
+                    }
+                    Arm => {
+                        let (words, tail) = code.as_chunks::<4>();
+                        assert!(tail.is_empty());
+                        for word in words {
+                            assert!(
+                                InstDecoder::default()
+                                    .decode(&mut U8Reader::new(word))
+                                    .is_ok(),
+                                "{word:02x?} for {guest:?} {bytes:02x?}"
+                            );
+                        }
+                    }
+                };
+                check(&unit.text.code);
+                for edge in unit.links {
+                    let original = edge.encoding(host, edge.offset, None).unwrap();
+                    assert_eq!(
+                        original,
+                        unit.text.code[edge.offset..edge.offset + original.len()]
+                    );
+                    check(&edge.encoding(host, edge.offset, Some(unit.entry)).unwrap());
+                }
+            }
+        }
+    }
+}

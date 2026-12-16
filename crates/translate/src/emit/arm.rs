@@ -48,6 +48,128 @@ impl Arm {
         }
         self.raw_memory(load, r, place)
     }
+    fn reg(&self, place: Place) -> Option<u32> {
+        match place {
+            Place::Register(r) => Some(r.into()),
+            Place::State(slot) if self.1.is_some() => registers(Arch::Arm)
+                .get(slot as usize)
+                .map(|&(_, r)| r.into()),
+            _ => None,
+        }
+    }
+    fn operand(&mut self, place: Place, second: bool) -> u32 {
+        if let Some(r) = self.reg(place) {
+            return r;
+        }
+        self.read(second, place);
+        1 + u32::from(second)
+    }
+    fn alu(&mut self, alu: crate::ir::Alu, d: u32, a: u32, rhs: Place) {
+        if let Place::Immediate(k) = rhs {
+            let shift = k as u32 & 63;
+            let immediate = match alu {
+                Add | Sub if k == 0 => {
+                    self.mov(d, a);
+                    return;
+                }
+                Add | Sub if k < 4096 || k.wrapping_neg() < 4096 => {
+                    let neg = k >= 4096;
+                    let sub = (alu == Sub) ^ neg;
+                    let imm = if neg { k.wrapping_neg() } else { k };
+                    Some(0x91000000 | (u32::from(sub) << 30) | (imm as u32) << 10)
+                }
+                And if k == u32::MAX as u64 => {
+                    self.word(0x2a0003e0 | a << 16 | d); // MOV Wd,Wa
+                    return;
+                }
+                And if k != 0 && k.wrapping_add(1).is_power_of_two() => {
+                    Some(0xd3400000 | ((k.trailing_ones() - 1) << 10))
+                }
+                Xor if k == u64::MAX => {
+                    self.word(0xaa2003e0 | a << 16 | d); // MVN
+                    return;
+                }
+                Xor if k == 1 => Some(0xd2400000),
+                Shl => Some(0xd3400000 | ((64 - shift) & 63) << 16 | (63 - shift) << 10),
+                Shr => Some(0xd340fc00 | shift << 16),
+                Sar => Some(0x9340fc00 | shift << 16),
+                _ => None,
+            };
+            if let Some(base) = immediate {
+                self.word(base | a << 5 | d);
+                return;
+            }
+        }
+        let base = match alu {
+            Clz => 0xdac01000,
+            ReverseBytes => 0xdac00c00,
+            Eq | Less => {
+                if let Place::Immediate(k @ 0..=4095) = rhs {
+                    self.word(0xf100001f | ((k as u32) << 10) | a << 5)
+                } else {
+                    let b = self.operand(rhs, true);
+                    self.word(0xeb00001f | b << 16 | a << 5)
+                }
+                self.word((if alu == Eq { 0x9a9f17e0 } else { 0x9a9f27e0 }) | d);
+                return;
+            }
+            _ => {
+                let b = self.operand(rhs, true);
+                let op = match alu {
+                    Add => 0x8b000000,
+                    Sub => 0xcb000000,
+                    And => 0x8a000000,
+                    Or => 0xaa000000,
+                    Xor => 0xca000000,
+                    Mul => 0x9b007c00,
+                    High => 0x9bc07c00,
+                    SignedHigh => 0x9b407c00,
+                    Div => 0x9ac00800,
+                    Shl => 0x9ac02000,
+                    Shr => 0x9ac02400,
+                    Sar => 0x9ac02800,
+                    _ => unreachable!(),
+                };
+                op | b << 16
+            }
+        };
+        self.word(base | a << 5 | d);
+    }
+
+    fn access(&mut self, features: crate::Features, bits: u8, load: bool, addr: u32, data: u32) {
+        let size = bits.trailing_zeros() - 3;
+        let operands = size << 30 | addr << 5 | data;
+        let plain = operands | if load { 0x39400000 } else { 0x39000000 };
+        if features.rcpc && !features.tso {
+            let ordered = operands | if load { 0x38bfc000 } else { 0x089ffc00 };
+            if self.1.is_some() && size != 0 {
+                self.2.push(Ordered {
+                    offset: self.0.len(),
+                    load,
+                    plain,
+                });
+                self.word(ordered);
+                return;
+            }
+            // A standalone C function has no signal handler.
+            if size != 0 {
+                self.word(0xf240001f | (size - 1) << 10 | addr << 5);
+                self.word(0x54000061);
+            }
+            self.word(ordered);
+            if size == 0 {
+                return;
+            }
+            self.word(0x14000003);
+        }
+        if !features.tso && !load {
+            self.word(DMB_ISH)
+        }
+        self.word(plain);
+        if !features.tso && load {
+            self.word(DMB_ISH)
+        }
+    }
     fn mov(&mut self, dst: u32, src: u32) {
         if dst != src {
             self.word(0xaa0003e0 | (src << 16) | dst)
@@ -193,6 +315,44 @@ impl Machine for Arm {
             _ => self.memory(false, 1, to),
         }
     }
+    fn copy(&mut self, from: Place, to: Place) {
+        if from == to {
+            return;
+        }
+        let r = self.operand(from, false);
+        if let Some(dst) = self.reg(to) {
+            self.mov(dst, r)
+        } else {
+            self.memory(false, r, to)
+        }
+    }
+    fn select(&mut self, op: Op, args: [Place; 2], out: Place, features: crate::Features) -> bool {
+        let dst = self.reg(out).unwrap_or(1);
+        match op {
+            Op::Compute(alu) => {
+                let a = self.operand(args[0], false);
+                self.alu(alu, dst, a, args[1]);
+            }
+            Op::Load(bits) | Op::Store(bits) if self.1.is_some() => {
+                let a = self.operand(args[0], false);
+                let load = matches!(op, Op::Load(_));
+                let r = if load {
+                    dst
+                } else {
+                    self.operand(args[1], true)
+                };
+                self.access(features, bits, load, a, r);
+                if !load {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+        if self.reg(out).is_none() {
+            self.write(out)
+        }
+        true
+    }
     fn apply(&mut self, op: Op, features: crate::Features) {
         match op {
             Op::Float(op, bits) => {
@@ -216,67 +376,9 @@ impl Machine for Arm {
             Op::Fence => self.word(DMB_ISH),
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
             Op::SkipZero(_) => unreachable!(),
-            Op::Compute(alu) => {
-                let word = match alu {
-                    Add => 0x8b020021,
-                    Sub => 0xcb020021,
-                    And => 0x8a020021,
-                    Or => 0xaa020021,
-                    Xor => 0xca020021,
-                    Mul => 0x9b027c21,
-                    High => 0x9bc27c21,
-                    SignedHigh => 0x9b427c21,
-                    Div => 0x9ac20821,
-                    Clz => 0xdac01021,
-                    ReverseBytes => 0xdac00c21,
-                    Shl => 0x9ac22021,
-                    Shr => 0x9ac22421,
-                    Sar => 0x9ac22821,
-                    Eq | Less => {
-                        self.word(0xeb02003f);
-                        if alu == Eq {
-                            0x9a9f17e1
-                        } else {
-                            0x9a9f27e1
-                        }
-                    }
-                };
-                self.word(word)
-            }
-            Op::Load(bits) | Op::Store(bits) => {
-                let size = bits.trailing_zeros() - 3;
-                let load = matches!(op, Op::Load(_));
-                if features.rcpc && !features.tso {
-                    let ordered = if load { 0x38bfc021 } else { 0x089ffc22 };
-                    // Only the runtime installs a signal handler. A standalone
-                    // C function must handle an odd address by itself.
-                    if self.1.is_some() && size != 0 {
-                        self.2.push(Ordered {
-                            offset: self.0.len(),
-                            load,
-                            plain: (size << 30) | if load { 0x39400021 } else { 0x39000022 },
-                        });
-                        self.word((size << 30) | ordered);
-                        return;
-                    }
-                    if size != 0 {
-                        self.word(0xf240003f | ((size - 1) << 10)); // TST X1, #(bytes-1)
-                        self.word(0x54000061); // B.NE to the fallback
-                    }
-                    self.word((size << 30) | ordered); // LDAPR or STLR
-                    if size == 0 {
-                        return;
-                    }
-                    self.word(0x14000003); // skip the access and barrier
-                }
-                if !features.tso && !load {
-                    self.word(DMB_ISH)
-                }
-                self.word((size << 30) | if load { 0x39400021 } else { 0x39000022 });
-                if !features.tso && load {
-                    self.word(DMB_ISH)
-                }
-            }
+            Op::Compute(_) => unreachable!(),
+            Op::Load(bits) => self.access(features, bits, true, 1, 1),
+            Op::Store(bits) => self.access(features, bits, false, 1, 2),
         }
     }
 }
