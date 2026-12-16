@@ -9,6 +9,7 @@ pub(super) fn check() {
     loop_calls(&mut Random(SEED ^ 0x9400));
     super::program::shift_faults();
     super::program::promotions();
+    super::program::stack_runs();
     streaming_stores(&mut Random(SEED ^ 0x2be7));
     byte_swaps(&mut Random(SEED ^ 0x5ac0));
     movbe(&mut Random(SEED ^ 0xf038));

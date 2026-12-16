@@ -112,3 +112,62 @@ impl Arm {
         ret
     }
 }
+
+impl Arm {
+    // A paired transfer must not hide a fault on its second half.
+    // Outside the boundary 64 bytes all eight words are on the same
+    // page. Private memory excludes competing observers. Use a pair
+    // only when the whole run also pays for its guard.
+    pub(super) fn stack_guard(
+        &mut self,
+        insns: &[crate::ir::Instruction],
+    ) -> Option<(usize, usize)> {
+        let pop = matches!(insns[0].stack, Some(Stack::Pop(_)));
+        let mut count = 0;
+        for [a, b] in insns.as_chunks::<2>().0.iter().take(4) {
+            match (a.stack, b.stack) {
+                (Some(Stack::Push(x)), Some(Stack::Push(y))) if !pop && x != 4 && y != 4 => {}
+                (Some(Stack::Pop(x)), Some(Stack::Pop(y))) if pop && x != 4 && y != 4 && x != y => {
+                }
+                _ => break,
+            }
+            count += 2;
+        }
+        if count < if pop { 8 } else { 6 } {
+            return None;
+        }
+        self.alu(super::And, 1, SP, Place::Immediate(0xfc0));
+        if pop {
+            self.alu(Xor, 1, 1, Place::Immediate(0xfc0));
+        }
+        Some((count, self.branch_zero(1, false)))
+    }
+
+    pub(super) fn stack_run(
+        &mut self,
+        insns: &[crate::ir::Instruction],
+        sites: &mut alloc::vec::Vec<crate::Site>,
+    ) {
+        let reg = |i: &crate::ir::Instruction| match i.stack {
+            Some(Stack::Push(r) | Stack::Pop(r)) => r,
+            _ => unreachable!(),
+        };
+        for [a, b] in insns.as_chunks::<2>().0 {
+            let first = self.reg(Place::State(reg(a))).unwrap();
+            let second = self.reg(Place::State(reg(b))).unwrap();
+            let site = crate::Site {
+                flags: crate::FlagSource::Inverted,
+                pc: a.pc,
+                offset: self.code.len(),
+            };
+            sites.push(site);
+            self.stack_pair(matches!(a.stack, Some(Stack::Pop(_))), SP, first, second);
+            // At the paired access only the first PC can fault.
+            sites.push(crate::Site {
+                pc: b.pc,
+                offset: self.code.len(),
+                ..site
+            });
+        }
+    }
+}

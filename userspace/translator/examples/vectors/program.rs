@@ -382,3 +382,67 @@ pub(super) fn promotions() {
     }
     fault::install().unwrap();
 }
+
+/// Pairing is valid within one private page. At the boundary the first
+/// pop can succeed before the second faults. The retry must not undo it.
+pub(super) fn stack_runs() {
+    if HOST != Arch::Arm {
+        return;
+    }
+    let mut rng = Random(SEED ^ 0x5a8);
+    let features = translate::Features {
+        private_memory: true,
+        ..host::features()
+    };
+    for n in 0..64 {
+        let mut c = super::integer::sample(Arch::X86, &mut rng);
+        c.before.r[4] = DATA as u64 + 128 + rng.next() % 128;
+        let mut registers = [0, 1, 2, 3, 0, 1, 2, 3];
+        registers.rotate_left(n % 4);
+        for &r in &registers {
+            c.bytes.push(0x50 + r);
+        }
+        if n % 2 == 1 {
+            // A direct edge starts the pops at another unit label.
+            c.bytes.extend([0xeb, 0]);
+        }
+        for &r in registers.iter().rev() {
+            c.bytes.push(0x58 + r);
+        }
+        let (mut expected, output) = (c.before.clone(), c.memory);
+        expected.pc = c.bytes.len() as u64;
+        assert_eq!(c.linked_with(features), (expected, output));
+    }
+    for _ in 0..64 {
+        let mut c = super::integer::sample(Arch::X86, &mut rng);
+        c.before.r[4] = DATA as u64;
+        let mut expected = c.before.clone();
+        for word in c.memory {
+            let r = (rng.next() & 3) as usize;
+            c.bytes.push(0x58 + r as u8);
+            expected.r[r] = word;
+        }
+        expected.pc = c.bytes.len() as u64;
+        expected.r[4] += 64;
+        assert_eq!(c.linked_with(features), (expected, c.memory));
+    }
+    for offset in [-8i64, 128] {
+        let mut c = super::integer::sample(Arch::X86, &mut rng);
+        c.before.r[4] = (GUARD as i64 + offset) as u64;
+        c.bytes
+            .extend([0x58, 0x59, 0x5a, 0x5b, 0x58, 0x59, 0x5a, 0x5b]);
+        let mut snapshot = State::default();
+        protect(&mut snapshot);
+        c.linked_with(features);
+        let sentinel = u64::from_le_bytes([SENTINEL; 8]);
+        completed(8, [sentinel; 2]);
+        let mut expected = c.before;
+        if offset < 0 {
+            expected.pc = 1;
+            expected.r[4] += 8;
+            expected.r[0] = sentinel;
+        }
+        assert_eq!(snapshot, expected);
+    }
+    fault::install().unwrap();
+}

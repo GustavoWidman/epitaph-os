@@ -80,7 +80,6 @@ impl Arm {
     pub(in crate::emit::arm) fn bounded_arithmetic(
         &mut self,
         insns: &[Instruction],
-        sites: &mut Vec<Site>,
     ) -> Option<(usize, usize)> {
         if !self.native_flags {
             return None;
@@ -104,9 +103,15 @@ impl Arm {
             first = false;
         }
         self.alu(And, 2, 2, Place::Immediate(0x700));
-        let fallback = self.branch_zero(2, false);
+        Some((count, self.branch_zero(2, true)))
+    }
+    pub(in crate::emit::arm) fn arithmetic_run(
+        &mut self,
+        insns: &[Instruction],
+        sites: &mut Vec<Site>,
+    ) {
         let reg = |slot| u32::from(ARM_VECTOR_BASE) + index(slot) as u32;
-        for i in &insns[..count] {
+        for i in insns {
             sites.push(Site {
                 pc: i.pc,
                 flags: FlagSource::Inverted,
@@ -119,6 +124,5 @@ impl Arm {
                 self.neon(i.vector.unwrap());
             }
         }
-        Some((count, fallback))
     }
 }

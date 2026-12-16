@@ -140,9 +140,12 @@ trait Machine {
     fn guarded_prefix(
         &mut self,
         _insns: &[Instruction],
-        _sites: &mut Vec<Site>,
+        _features: Features,
     ) -> Option<(usize, usize)> {
         None
+    }
+    fn fast_prefix(&mut self, _insns: &[Instruction], _sites: &mut Vec<Site>) {
+        unreachable!()
     }
     fn loop_body(&mut self, _node: &Node, _features: Features, _sites: &mut Vec<Site>) -> bool {
         false
@@ -395,11 +398,14 @@ fn graph<M: Machine>(
             continue;
         }
         let mut instructions = &node.instructions[..];
-        if let Some((count, fallback)) = m.guarded_prefix(instructions, &mut sites) {
+        if let Some((count, fast)) = m.guarded_prefix(instructions, features) {
+            // Both arms publish the same register and flag homes. A
+            // failed guard executes the unmodified instruction sequence.
+            body(&mut m, features, &instructions[..count], &mut sites, false);
             let done = m.jump(false);
             let start = m.code().len();
-            m.patch(fallback, start);
-            body(&mut m, features, &instructions[..count], &mut sites, false);
+            m.patch(fast, start);
+            m.fast_prefix(&instructions[..count], &mut sites);
             let end = m.code().len();
             m.patch(done, end);
             instructions = &instructions[count..];

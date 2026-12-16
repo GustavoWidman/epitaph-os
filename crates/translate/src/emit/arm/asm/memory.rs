@@ -3,6 +3,16 @@
 use super::{Arm, Ordered, DMB_ISH};
 
 impl Arm {
+    pub(in crate::emit::arm) fn stack_pair(&mut self, pop: bool, sp: u32, first: u32, second: u32) {
+        const STP_PRE_MINUS_16: u32 = 0xa9bf0000;
+        const LDP_POST_16: u32 = 0xa8c10000;
+        let word = if pop {
+            LDP_POST_16 | second << 10 | first
+        } else {
+            STP_PRE_MINUS_16 | first << 10 | second
+        };
+        self.word(word | sp << 5);
+    }
     pub(in crate::emit::arm) fn return_stack_limit(&mut self) {
         const SUB_X26_SP_4096: u32 = 0xd14007fa;
         self.word(SUB_X26_SP_4096);

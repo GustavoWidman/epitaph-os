@@ -206,9 +206,20 @@ impl Machine for Arm {
     fn guarded_prefix(
         &mut self,
         insns: &[crate::ir::Instruction],
-        sites: &mut Vec<crate::Site>,
+        features: crate::Features,
     ) -> Option<(usize, usize)> {
-        self.bounded_arithmetic(insns, sites)
+        if features.private_memory && self.native_flags && insns[0].stack.is_some() {
+            self.stack_guard(insns)
+        } else {
+            self.bounded_arithmetic(insns)
+        }
+    }
+    fn fast_prefix(&mut self, insns: &[crate::ir::Instruction], sites: &mut Vec<crate::Site>) {
+        if insns[0].stack.is_some() {
+            self.stack_run(insns, sites)
+        } else {
+            self.arithmetic_run(insns, sites)
+        }
     }
     fn numeric(&mut self, scalar: crate::simd::Scalar) -> Option<usize> {
         self.scalar_number(scalar)
