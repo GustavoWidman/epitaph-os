@@ -77,8 +77,8 @@ pub fn execve(
             .fetch_and(!persona::UNTRUSTED, Ordering::Relaxed);
         // Whoever came to share the filesystem context since the check
         // must not move the program's root or working directory.
-        let mut resources = thread.resources.lock();
-        resources.fs = resources.fs.as_ref().map(|fs| Arc::new(fs.fork()));
+        let own = Arc::new(thread.fs().fork());
+        drop(thread.change_resources(|resources| resources.fs.replace(own)));
     }
     if !readable {
         *process.program_ns.lock() = UserNs::INITIAL;
@@ -103,23 +103,14 @@ pub fn execve(
     }
     let mm = Mm::new(image.address_space);
     mm.activate();
-    let (old, files) = {
-        let mut resources = thread.resources.lock();
-        let old = resources.mm.replace(mm);
-        let files = resources
-            .files
-            .as_mut()
-            .expect("a running thread has files");
-        if Arc::strong_count(files) > 1 {
-            *files = Arc::new(files.fork());
-        }
-        (old, files.clone())
-    };
-    if let Some(old) = old {
+    if let Some(old) = thread.change_resources(|resources| resources.mm.replace(mm)) {
         process.leave_memory(&old);
     }
+    thread
+        .own_files(|files| Ok(files.fork()))
+        .expect("no descriptor ceiling");
     process.did_exec.store(true, Ordering::Relaxed);
-    files.close_on_exec();
+    thread.files().close_on_exec();
     // Not before what the old program kept to itself is gone.
     if readable {
         *process.program_ns.lock() = thread.cred().user_ns.clone();

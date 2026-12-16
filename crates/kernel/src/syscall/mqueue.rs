@@ -14,7 +14,7 @@ use crate::{
         Namespace,
     },
     netdev::netlink::NetlinkSocket,
-    process::{current, signal},
+    process::{current, file, signal},
     time::wall::Deadline,
     uaccess,
 };
@@ -127,10 +127,6 @@ fn deadline(address: u64) -> Result<Deadline> {
         0 => Ok(Deadline::Never),
         address => Ok(Deadline::Wall(read_duration(address)?)),
     }
-}
-
-fn file(fd: i32) -> Result<Arc<OpenFile>> {
-    current().thread().files().get(fd)
 }
 
 pub fn mq_timedsend(fd: i32, data: u64, len: u64, priority: u32, timeout: u64) -> Result {

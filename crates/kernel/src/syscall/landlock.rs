@@ -56,7 +56,7 @@ impl FileOps for Written {
 /// The ruleset `fd` stands for: `EBADFD` for another file, and `EBADF` for a
 /// descriptor that only names one.
 fn written(fd: i32) -> Result<Arc<Written>> {
-    let file = current().thread().files().get(fd)?;
+    let file = process::file(fd)?;
     if file.is_path_only() {
         return Err(Errno::EBADF);
     }
@@ -88,7 +88,7 @@ pub fn create_ruleset(attr: u64, size: u64, flags: u32) -> Result {
     })?;
     let file = Arc::new(Written(Mutex::new(ruleset)));
     let file = OpenFile::anonymous(file, OpenFlags::O_RDWR)?;
-    Ok(current().thread().files().insert(file, true)? as u64)
+    Ok(process::install(file, true)? as u64)
 }
 
 /// The structure of a program built for an older or newer kernel: what it
@@ -123,7 +123,7 @@ pub fn add_rule(fd: i32, kind: u32, attr: u64, flags: u32) -> Result {
             let attr: LandlockPathBeneathAttr = uaccess::read(attr)?;
             let rights = Fs(attr.allowed_access);
             ruleset.0.lock().check_fs(rights)?;
-            let file = current().thread().files().get(attr.parent_fd)?;
+            let file = process::file(attr.parent_fd)?;
             let path = file
                 .path()
                 .filter(|path| path.is_in_tree())

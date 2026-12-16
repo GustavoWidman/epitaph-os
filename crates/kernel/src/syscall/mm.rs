@@ -14,31 +14,32 @@ use crate::{
         user::{Backing, FileObject, Placement, Protection, Sharing, Traits, Vma, VmaName},
         VirtAddr, PAGE_SIZE,
     },
-    process::{current, may_lock_more},
+    process::{self, current, may_lock_more, with_mm, Mm},
     uring,
 };
 
 pub fn brk(address: u64) -> Result {
     let current = current();
-    let mm = current.thread().mm();
-    let (old, new, traits) = mm.with(|space| {
-        let old = space.brk().as_u64();
-        let traits = space.future_traits();
-        let more = address.saturating_sub(old);
-        let pages = more.div_ceil(PAGE_SIZE as u64);
-        if pages > 0 && !current.process().may_map(space, pages, true)
-            || traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), more)
-        {
-            return (old, old, traits);
+    with_mm(|mm| {
+        let (old, new, traits) = mm.with(|space| {
+            let old = space.brk().as_u64();
+            let traits = space.future_traits();
+            let more = address.saturating_sub(old);
+            let pages = more.div_ceil(PAGE_SIZE as u64);
+            if pages > 0 && !current.process().may_map(space, pages, true)
+                || traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), more)
+            {
+                return (old, old, traits);
+            }
+            let new = space.set_brk(VirtAddr::new(address)).as_u64();
+            (old, new, traits)
+        });
+        if new > old && comes_at_once(traits) {
+            let page = PAGE_SIZE as u64;
+            populate_new(mm, old.next_multiple_of(page)..new.next_multiple_of(page));
         }
-        let new = space.set_brk(VirtAddr::new(address)).as_u64();
-        (old, new, traits)
-    });
-    if new > old && comes_at_once(traits) {
-        let page = PAGE_SIZE as u64;
-        populate_new(&mm, old.next_multiple_of(page)..new.next_multiple_of(page));
-    }
-    Ok(new)
+        Ok(new)
+    })
 }
 
 /// Whether the pages of a mapping with `traits` are to be in memory before
@@ -117,7 +118,6 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     let protection = Protection::from_prot(ProtFlags(prot));
     let len = usize::try_from(len).map_err(|_| Errno::ENOMEM)?;
     let thread = current();
-    let mm = thread.thread().mm();
     if flags.contains(MapFlags::MAP_LOCKED) {
         may_lock()?;
         asked = asked | Traits::LOCKED;
@@ -128,7 +128,7 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     };
     let populate =
         flags.contains(MapFlags::MAP_POPULATE) && !flags.contains(MapFlags::MAP_NONBLOCK);
-    let map = |backing, name| {
+    let map_in = |mm: &Arc<Mm>, backing, name| {
         let (pages, traits) = mm.with(|space| {
             let traits = space.future_traits().changed(asked, refused);
             if traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), len as u64) {
@@ -158,15 +158,16 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
             Ok((pages, traits))
         })?;
         if populate || comes_at_once(traits) {
-            populate_new(&mm, pages.clone());
+            populate_new(mm, pages.clone());
         }
         Ok(pages.start)
     };
+    let map = |backing, name| with_mm(|mm| map_in(mm, backing, name));
     if flags.contains(MapFlags::MAP_ANONYMOUS) {
         return map(Backing::Anonymous, VmaName::Anonymous);
     }
 
-    let file = thread.thread().files().get(fd)?;
+    let file = process::file(fd)?;
     let access = file.access().ok_or(Errno::EBADF)?;
     if !access.readable()
         || (sharing == Sharing::Shared
@@ -212,8 +213,7 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
 }
 
 pub fn munmap(address: u64, len: u64) -> Result {
-    let mm = current().thread().mm();
-    mm.with(|space| space.unmap(VirtAddr::new(address), len as usize))?;
+    with_mm(|mm| mm.with(|space| space.unmap(VirtAddr::new(address), len as usize)))?;
     Ok(0)
 }
 

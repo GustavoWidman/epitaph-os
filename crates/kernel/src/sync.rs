@@ -3,7 +3,7 @@ use core::{
     cell::UnsafeCell,
     hint::spin_loop,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -141,6 +141,101 @@ impl<T> Drop for IrqSpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
+    }
+}
+
+/// What belongs to one thread. Nobody else changes it, so the thread reads
+/// it without a lock and without a word to whom it shares the things in it
+/// with, as every system call does. Others look at it with the lock held,
+/// which the thread takes to change it.
+pub struct Own<T> {
+    value: UnsafeCell<T>,
+    lock: IrqSpinLock<()>,
+    /// How many times the thread has the value borrowed, or [`CHANGING`].
+    /// Only the thread writes it, and an interrupt on the way leaves it as
+    /// it found it.
+    lent: AtomicU32,
+}
+
+const CHANGING: u32 = u32::MAX;
+
+// SAFETY: whoever changes the value holds the lock and is the only one with
+// a borrow without it, which `change` makes sure has ended.
+unsafe impl<T: Send + Sync> Sync for Own<T> {}
+
+impl<T> Own<T> {
+    pub const fn new(value: T) -> Self {
+        Own {
+            value: UnsafeCell::new(value),
+            lock: IrqSpinLock::new(()),
+            lent: AtomicU32::new(0),
+        }
+    }
+
+    /// Looks at it as anybody may.
+    #[inline]
+    pub fn peek(&self) -> Peek<'_, T> {
+        let lock = self.lock.lock();
+        // SAFETY: nobody changes the value without the lock.
+        let value = unsafe { &*self.value.get() };
+        Peek { value, _lock: lock }
+    }
+
+    /// Whether the thread it belongs to has it borrowed.
+    ///
+    /// # Safety
+    ///
+    /// The caller is the thread it belongs to.
+    #[inline]
+    pub unsafe fn is_lent(&self) -> bool {
+        self.lent.load(Ordering::Relaxed) != 0
+    }
+
+    /// Runs `f`, which may block, on the value.
+    ///
+    /// # Safety
+    ///
+    /// The caller is the thread it belongs to.
+    #[inline]
+    pub unsafe fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        let lent = self.lent.load(Ordering::Relaxed);
+        assert!(lent < CHANGING - 1, "borrowed while it changes");
+        self.lent.store(lent + 1, Ordering::Relaxed);
+        // SAFETY: only the caller changes the value, and not before the
+        // count is back at zero.
+        let result = f(unsafe { &*self.value.get() });
+        self.lent.store(lent, Ordering::Relaxed);
+        result
+    }
+
+    /// Has `f` change the value. Panics if the thread has it borrowed.
+    ///
+    /// # Safety
+    ///
+    /// The caller is the thread it belongs to.
+    pub unsafe fn change<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let _lock = self.lock.lock();
+        let lent = self.lent.swap(CHANGING, Ordering::Relaxed);
+        assert_eq!(lent, 0, "changed while it is borrowed");
+        // SAFETY: others look at the value with the lock, and the caller has
+        // no borrow of it.
+        let result = f(unsafe { &mut *self.value.get() });
+        self.lent.store(0, Ordering::Relaxed);
+        result
+    }
+}
+
+/// [`Own::peek`], until it is dropped.
+pub struct Peek<'a, T> {
+    value: &'a T,
+    _lock: IrqSpinLockGuard<'a, ()>,
+}
+
+impl<T> Deref for Peek<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value
     }
 }
 

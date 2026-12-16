@@ -5,14 +5,14 @@
 //! which holds the process's list of threads while it sets it.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use abi::Errno;
 use cred::{Capability, Cred, UserNs};
 use landlock::Domain;
 
-use super::{coredump::Dumpable, current, Process, Thread};
-use crate::sync::{IrqSpinLock, SpinLock};
+use super::{coredump::Dumpable, current, with_thread, Process, Thread};
+use crate::sync::{IrqSpinLock, Own, SpinLock};
 
 /// Where a thread or a process has its credentials.
 pub(super) struct Slot {
@@ -20,6 +20,16 @@ pub(super) struct Slot {
     /// Those it acts with are of a user namespace below the initial one,
     /// which nobody leaves again. Most are not, and need no lock to say so.
     nested: AtomicBool,
+    /// How many times those it acts with changed.
+    changes: AtomicU32,
+    /// Those the thread last saw that it acts with. Others may give it new
+    /// ones, so it compares `changes` before it goes by them.
+    seen: Own<Option<Seen>>,
+}
+
+struct Seen {
+    cred: Arc<Cred>,
+    changes: u32,
 }
 
 struct Held {
@@ -37,6 +47,40 @@ impl Slot {
                 acting: cred,
                 own: None,
             }),
+            changes: AtomicU32::new(0),
+            seen: Own::new(None),
+        }
+    }
+
+    /// Runs `f` on those it acts with, for which the thread takes no
+    /// reference unless they changed.
+    ///
+    /// # Safety
+    ///
+    /// The caller is the thread that the slot is of.
+    #[inline]
+    unsafe fn with<R>(&self, f: impl FnOnce(&Arc<Cred>) -> R) -> R {
+        let changes = self.changes.load(Ordering::Acquire);
+        let is_seen = |seen: &Option<Seen>| seen.as_ref().is_some_and(|it| it.changes == changes);
+        // SAFETY: the caller is the thread, as it is below.
+        if !unsafe { self.seen.with(is_seen) } {
+            // SAFETY: as above.
+            if unsafe { self.seen.is_lent() } {
+                return f(&self.get());
+            }
+            let held = self.held.lock();
+            let now = Seen {
+                cred: held.acting.clone(),
+                changes: self.changes.load(Ordering::Relaxed),
+            };
+            drop(held);
+            // SAFETY: as above.
+            drop(unsafe { self.seen.change(|seen| seen.replace(now)) });
+        }
+        // SAFETY: as above.
+        unsafe {
+            self.seen
+                .with(|seen| f(&seen.as_ref().expect("seen above").cred))
         }
     }
 
@@ -78,6 +122,7 @@ impl Slot {
     fn act(&self, held: &mut Held, with: Arc<Cred>) -> Arc<Cred> {
         self.nested
             .store(!with.user_ns.is_initial(), Ordering::Relaxed);
+        self.changes.fetch_add(1, Ordering::Release);
         core::mem::replace(&mut held.acting, with)
     }
 
@@ -95,21 +140,29 @@ pub fn cred() -> Arc<Cred> {
     current().thread().cred()
 }
 
+/// Runs `f` on the credentials the calling thread acts with, for which it
+/// takes no reference.
+#[inline]
+pub fn with_cred<R>(f: impl FnOnce(&Arc<Cred>) -> R) -> R {
+    // SAFETY: the slot is the calling thread's.
+    with_thread(|thread| unsafe { thread.cred.with(f) })
+}
+
 /// The user namespace the calling thread is in, whose names for ids it
 /// gives and is shown.
 #[inline]
 pub fn user_ns() -> UserNs {
-    current().thread().cred.user_ns()
+    with_thread(|thread| thread.cred.user_ns())
 }
 
 /// Whether the calling thread has `capability` over the whole system.
 pub fn capable(capability: Capability) -> bool {
-    cred().capable(capability)
+    with_cred(|cred| cred.capable(capability))
 }
 
 /// `EPERM` unless [`capable`] holds.
 pub fn require(capability: Capability) -> Result<(), Errno> {
-    cred().require(capability)
+    with_cred(|cred| cred.require(capability))
 }
 
 /// Changes the calling thread's credentials the way `change` does, or

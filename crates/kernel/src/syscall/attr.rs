@@ -1,7 +1,7 @@
 //! Names and metadata: links, renames, permissions, owners, times, sizes,
 //! and what a filesystem reports about itself.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 
 use abi::{
     AtFlags, Cachestat, CachestatRange, Errno, FallocFlags, Pod, Statfs, Timespec, WatchMask,
@@ -16,16 +16,12 @@ use super::{read_path, with_caller, Result};
 use crate::{
     fs::{nameless, vfs},
     mm::PAGE_SIZE,
-    process::{self, current},
+    process::{self, file},
     uaccess,
 };
 
 const UTIME_NOW: i64 = (1 << 30) - 1;
 const UTIME_OMIT: i64 = (1 << 30) - 2;
-
-fn file(fd: i32) -> Result<Arc<OpenFile>> {
-    current().thread().files().get(fd)
-}
 
 /// The location of the file open as `fd`, that of a pipe or a socket without
 /// a name too. `EOPNOTSUPP` for another file without one, whose attributes

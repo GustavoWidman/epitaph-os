@@ -18,9 +18,10 @@ fn cred() -> Arc<Cred> {
 /// The user and the group `ids` picks out of the calling thread's, as its
 /// user namespace names it.
 fn shown(ids: impl FnOnce(&Cred) -> (IdKind, u32)) -> Result {
-    let cred = cred();
-    let (kind, id) = ids(&cred);
-    Ok(cred.user_ns.shown(kind, id).into())
+    process::with_cred(|cred| {
+        let (kind, id) = ids(cred);
+        Ok(cred.user_ns.shown(kind, id).into())
+    })
 }
 
 pub fn getuid() -> Result {

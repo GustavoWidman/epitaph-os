@@ -444,12 +444,13 @@ fn end() {
 impl Thread {
     /// Makes the calling worker act as `identity` says.
     fn adopt(&self, identity: &Identity) {
-        *self.resources.lock() = Resources::new(
+        let resources = Resources::new(
             Some(identity.mm.clone()),
             identity.files.clone(),
             identity.fs.clone(),
             identity.namespaces.clone(),
         );
+        drop(self.change_resources(|own| core::mem::replace(own, resources)));
         self.act_as(identity.cred.clone());
         identity.mm.activate();
     }
@@ -457,8 +458,7 @@ impl Thread {
     /// Lets go of what [`Thread::adopt`] took.
     fn shed(&self) {
         user::deactivate();
-        let resources = core::mem::take(&mut *self.resources.lock());
-        drop(resources);
+        drop(self.change_resources(core::mem::take));
     }
 }
 

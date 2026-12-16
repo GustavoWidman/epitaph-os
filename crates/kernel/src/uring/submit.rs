@@ -188,7 +188,7 @@ pub(super) fn find(fd: i32, is_registered: bool) -> Result<(Arc<vfs::OpenFile>, 
             let slot = registered.get(fd as u32 as usize);
             slot.cloned().flatten().ok_or(Errno::EBADF)?
         }
-        false => current.thread().files().get(fd)?,
+        false => crate::process::file(fd)?,
     };
     let ring = RingFile::of(&file).ok_or(Errno::EOPNOTSUPP)?;
     Ok((file, ring))

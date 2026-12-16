@@ -8,7 +8,7 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use core::time::Duration;
 
 use abi::{Errno, Pod, Pollfd, Timespec, Timeval};
-use vfs::{OpenFile, PollEvents, PollHead, Watcher};
+use vfs::{FdTable, OpenFile, PollEvents, PollHead, Watcher};
 
 use super::{signal::check_set_size, time::deadline_after, time::read_duration, Result};
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
     process::{
         current, persona,
         signal::{self, Restart, UNBLOCKABLE},
-        work,
+        with_files, work,
     },
     sched, time,
     time::Instant,
@@ -80,7 +80,7 @@ fn wait(targets: &mut [Target], deadline: Option<Instant>) -> Result<u64> {
 pub fn poll(fds: u64, count: u64, timeout_ms: i32) -> Result {
     let deadline =
         (timeout_ms >= 0).then(|| deadline_after(Duration::from_millis(timeout_ms as u64)));
-    poll_fds(fds, count, deadline)
+    with_files(|files| poll_fds(files, fds, count, deadline))
 }
 
 /// `ppoll`: `poll` with a `timespec` timeout, under the signal mask at
@@ -90,7 +90,9 @@ pub fn ppoll(fds: u64, count: u64, timeout: u64, sigmask: u64, set_size: u64) ->
         0 => None,
         address => Some(deadline_after(read_duration(address)?)),
     };
-    let result = with_sigmask(sigmask, set_size, || poll_fds(fds, count, deadline));
+    let result = with_sigmask(sigmask, set_size, || {
+        with_files(|files| poll_fds(files, fds, count, deadline))
+    });
     write_left(timeout, deadline, timespec);
     result
 }
@@ -119,8 +121,7 @@ pub(crate) fn with_sigmask(sigmask: u64, set_size: u64, call: impl FnOnce() -> R
     result
 }
 
-fn poll_fds(address: u64, count: u64, deadline: Option<Instant>) -> Result {
-    let files = current().thread().files();
+fn poll_fds(files: &FdTable, address: u64, count: u64, deadline: Option<Instant>) -> Result {
     if count > u64::from(files.limit()) {
         return Err(Errno::EINVAL);
     }
@@ -207,7 +208,7 @@ pub fn select(nfds: i32, sets: [u64; 3], timeout: u64) -> Result {
             Some(deadline_after(duration))
         }
     };
-    let result = select_fds(nfds, sets, deadline);
+    let result = with_files(|files| select_fds(files, nfds, sets, deadline));
     write_left(timeout, deadline, |left| Timeval {
         tv_sec: left.as_secs() as i64,
         tv_usec: i64::from(left.subsec_micros()),
@@ -227,16 +228,17 @@ pub fn pselect6(nfds: i32, sets: [u64; 3], timeout: u64, sigmask: u64) -> Result
         0 => (0, 0),
         address => uaccess::read::<[u64; 2]>(address).map(|[mask, size]| (mask, size))?,
     };
-    let result = with_sigmask(mask, set_size, || select_fds(nfds, sets, deadline));
+    let result = with_sigmask(mask, set_size, || {
+        with_files(|files| select_fds(files, nfds, sets, deadline))
+    });
     write_left(timeout, deadline, timespec);
     result
 }
 
-fn select_fds(nfds: i32, sets: [u64; 3], deadline: Option<Instant>) -> Result {
+fn select_fds(files: &FdTable, nfds: i32, sets: [u64; 3], deadline: Option<Instant>) -> Result {
     if nfds < 0 {
         return Err(Errno::EINVAL);
     }
-    let files = current().thread().files();
     let nfds = nfds.min(files.limit() as i32);
     let words = (nfds as usize).div_ceil(64);
     let mut bits = [vec![0u64; words], vec![0u64; words], vec![0u64; words]];

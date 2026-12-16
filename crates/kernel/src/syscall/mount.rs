@@ -334,7 +334,7 @@ const AT_RECURSIVE: u32 = 0x8000;
 /// tree if no namespace does.
 fn install(path: Path, tree: Option<Arc<MountNs>>, cloexec: bool) -> Result {
     let file = OpenFile::naming(path, Arc::new(tree));
-    Ok(current().thread().files().insert(file, cloexec)? as u64)
+    Ok(process::install(file, cloexec)? as u64)
 }
 
 /// `open_tree`: a descriptor of the file `path` names, or with
@@ -457,7 +457,7 @@ impl FileOps for Setup {
 fn install_setup(phase: Phase, cloexec: bool) -> Result {
     let setup = Arc::new(Setup(SleepyMutex::new(SetupState::new(phase))));
     let file = OpenFile::anonymous(setup, OpenFlags::O_RDWR)?;
-    Ok(current().thread().files().insert(file, cloexec)? as u64)
+    Ok(process::install(file, cloexec)? as u64)
 }
 
 /// `fsopen`: a descriptor to set up a filesystem of the type `kind` with.
@@ -531,7 +531,7 @@ pub fn fsconfig(fd: i32, command: u32, key: u64, value: u64, aux: i32) -> Result
     if !well_formed {
         return Err(Errno::EINVAL);
     }
-    let file = current().thread().files().get(fd)?;
+    let file = process::file(fd)?;
     let setup = setup_of(&file)?;
     let read = |address| uaccess::read_c_string(address, 256);
     match command {
@@ -539,7 +539,7 @@ pub fn fsconfig(fd: i32, command: u32, key: u64, value: u64, aux: i32) -> Result
         FSCONFIG_SET_STRING => setup.take(&read(key)?, Value::Text(&read(value)?))?,
         FSCONFIG_SET_FD => {
             let key = read(key)?;
-            let file = current().thread().files().get(aux)?;
+            let file = process::file(aux)?;
             let path = file.path().cloned().ok_or(Errno::EINVAL)?;
             let name = path.name_from(&current().thread().fs().root());
             setup.take(&key, Value::File(path, name))?;
@@ -710,7 +710,7 @@ pub fn fsmount(fd: i32, flags: u32, attrs: u64) -> Result {
         return Err(Errno::EINVAL);
     }
     let flag = attributes(attrs)? | atime(attrs)?;
-    let file = current().thread().files().get(fd)?;
+    let file = process::file(fd)?;
     let setup = setup_of(&file)?;
     let mut state = setup.0.lock();
     let made = match &state.phase {
@@ -795,7 +795,7 @@ pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) ->
 /// is not the caller's to rule.
 fn owners(fd: u64, cred: &Cred) -> Result<UserNs> {
     let fd = i32::try_from(fd).map_err(|_| Errno::EINVAL)?;
-    let file = current().thread().files().get(fd)?;
+    let file = process::file(fd)?;
     let file = file.ops_as::<NsFile>().ok_or(Errno::EINVAL)?;
     let Namespace::User(owners) = file.namespace() else {
         return Err(Errno::EINVAL);

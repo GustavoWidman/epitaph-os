@@ -116,7 +116,7 @@ impl NsFile {
 /// `execve` closes.
 pub fn install(namespace: Namespace) -> Result<u64> {
     let file = OpenFile::of_kernel(file(namespace), &process::cred(), OpenFlags::O_RDONLY)?;
-    Ok(current().thread().files().insert(file, true)? as u64)
+    Ok(process::install(file, true)? as u64)
 }
 
 /// The thread or process that `from` calls `number`, by the number that
