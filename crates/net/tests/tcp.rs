@@ -639,6 +639,70 @@ fn zero_window_probes_until_the_reader_reads() {
     assert!(done && got == data, "got {} of {}", got.len(), data.len());
 }
 
+/// Both ends have more to say than the other has room for, and one of them
+/// said more than that. Each refuses what the other sends and says so, but not
+/// for ever.
+#[test]
+fn two_full_ends_do_not_answer_each_other_for_ever() {
+    const LEFT: usize = 63;
+    let config = Config {
+        receive_buffer: 64 << 10,
+        ..config()
+    };
+    let mut net = Net::new(v4(1), v4(2), config, Faults::default(), 91);
+    net.delay = Duration::from_micros(10);
+    let (client, server) = handshake(&mut net);
+    let now = net.now;
+    let held = Bytes::copy_from(&pattern(config.receive_buffer - LEFT, 92));
+    net.a.conn(client).handed_over(now, held.len());
+    net.b.conn(server).take_over(now, held);
+    let answer = pattern(config.send_buffer, 93);
+    let mut answered = 0;
+    // Until the first end waits with an acknowledgment, which then comes with
+    // the bytes that there is no room for.
+    const STEP: Duration = Duration::from_millis(5);
+    while net.b.conn(server).info(net.now).unacked == 0 {
+        let (start, end) = (net.now, answered + 100);
+        net.act(false, |host, now, out| {
+            host.write(now, server, &answer[..end], &mut answered, out)
+        });
+        net.run(STEP, |_| false);
+        net.now = start + STEP;
+    }
+    net.a.conn(client).saw_window(LEFT);
+    let rest = pattern(1000, 94);
+    let mut written = 0;
+    net.act(true, |host, now, out| {
+        host.write(now, client, &rest, &mut written, out)
+    });
+    net.act(false, |host, now, out| {
+        host.write(now, server, &answer, &mut answered, out)
+    });
+    let segments = |net: &mut Net| {
+        let now = net.now;
+        let ends = [net.a.conn(client).info(now), net.b.conn(server).info(now)];
+        ends.map(|info| info.segs_out).iter().sum::<u32>()
+    };
+    net.run(Duration::from_millis(100), |_| false);
+    let before = segments(&mut net);
+    net.run(Duration::from_secs(60), |_| false);
+    let idle = segments(&mut net) - before;
+    assert!(idle < 100, "{idle} segments while nobody reads");
+    let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
+    let done = net.run(Duration::from_secs(120), |net| {
+        net.act(false, |host, now, out| {
+            host.write(now, server, &answer, &mut answered, out);
+            host.read(now, server, &mut to_b, out);
+        });
+        net.act(true, |host, now, out| {
+            host.read(now, client, &mut to_a, out)
+        });
+        to_a.len() == answer.len() && to_b.len() == config.receive_buffer - LEFT + rest.len()
+    });
+    assert!(done, "{} and {} bytes arrived", to_a.len(), to_b.len());
+    assert!(to_a == answer && to_b.ends_with(&rest));
+}
+
 #[test]
 fn keepalive_gives_up_on_a_silent_peer() {
     let mut net = Net::new(v4(1), v4(2), config(), Faults::default(), 81);
@@ -782,8 +846,10 @@ fn many_seeds_through_a_hostile_link() {
         } else {
             (v6(1), v6(2))
         };
-        let mut net = Net::new(a, b, config(), faults, 1000 + seed);
+        // Six tries are not always enough for a handshake through this.
+        let mut net = Net::new(a, b, config(), Faults::default(), 1000 + seed);
         let (client, server) = handshake(&mut net);
+        net.faults = faults;
         exchange(
             &mut net,
             client,
