@@ -228,6 +228,11 @@ pub trait Device: Send + Sync {
     /// Sends `frame` on the calling CPU's queue, or drops it.
     fn transmit(&self, frame: Frame);
 
+    /// The receive and transmit queue pairs in use, as listed in sysfs.
+    fn queue_pairs(&self) -> usize {
+        1
+    }
+
     fn offloads(&self) -> Offloads;
 
     /// Receives every frame on the link, or every multicast frame, or only

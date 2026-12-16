@@ -775,6 +775,10 @@ impl Net {
 }
 
 impl Device for Net {
+    fn queue_pairs(&self) -> usize {
+        self.pairs().len()
+    }
+
     fn hardware(&self) -> Option<&Arc<device::Device>> {
         Some(&self.on)
     }

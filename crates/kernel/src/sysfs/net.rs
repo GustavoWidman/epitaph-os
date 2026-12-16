@@ -549,6 +549,23 @@ pub fn with_files<R>(link: &Link, then: impl FnOnce(&[&dyn Files]) -> R) -> R {
     then(&files)
 }
 
+/// Each queue in use has a directory of its own, in each direction.
+pub fn directories(link: &Link, at: &str) -> Vec<String> {
+    match at {
+        "" => Vec::from([String::from("queues")]),
+        "queues" => {
+            let count = link
+                .interface
+                .device()
+                .map_or(1, |device| device.queue_pairs());
+            (0..count)
+                .flat_map(|i| [format!("rx-{i}"), format!("tx-{i}")])
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The links in the directory `at` of `link`, each with the path from the
 /// root of what it leads to.
 pub fn links(link: &Link, at: &str) -> Vec<(String, String)> {

@@ -204,6 +204,34 @@ fn code<T>(result: std::io::Result<T>) -> i32 {
     result.err().and_then(|err| err.raw_os_error()).unwrap_or(0)
 }
 
+/// A multi-queue TUN device shows one directory in each direction for each
+/// attached file. A detached file still open on the device has none.
+fn queues() {
+    use cases::tunnel::{Tunnel, IFF_ATTACH_QUEUE, IFF_DETACH_QUEUE, IFF_MULTI_QUEUE, IFF_TUN};
+
+    let open = || Tunnel::new("queues0", IFF_TUN | IFF_MULTI_QUEUE);
+    let directory = path("class/net/queues0/queues");
+    let check = |wanted: &[&str]| {
+        let listed = names(&directory);
+        assert_eq!(listed, wanted);
+        for name in listed {
+            assert!(directory.join(name).is_dir());
+        }
+    };
+    let one = &["rx-0", "tx-0"];
+    let two = &["rx-0", "rx-1", "tx-0", "tx-1"];
+    let first = open();
+    check(one);
+    let second = open();
+    check(two);
+    must(second.queue(IFF_DETACH_QUEUE), "detach");
+    check(one);
+    must(second.queue(IFF_ATTACH_QUEUE), "attach");
+    check(two);
+    drop(first);
+    check(one);
+}
+
 fn changes() {
     let open = |file: &str, write: bool| {
         let mut options = OpenOptions::new();
@@ -256,6 +284,7 @@ fn main() {
         listed();
         processors();
         function();
+        queues();
         changes();
     });
 }
