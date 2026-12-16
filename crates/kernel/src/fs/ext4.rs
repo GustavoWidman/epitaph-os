@@ -303,6 +303,7 @@ fn ext4_time(time: Timespec) -> ext4::Time {
 }
 
 struct Shared {
+    /// The bytes of a block, at most a page.
     block_size: u64,
     fs: RwLock<Filesystem<Source>>,
     device: Arc<BlockDevice>,
@@ -1509,13 +1510,28 @@ struct Unsaved {
     /// On their way to the disk, in the writeback that holds the file's
     /// writeback lock. They stay in the cache until it has recorded them.
     writing: PageSet,
-    /// On filesystems with several blocks per page, only these blocks
-    /// of each page need writing. The others can stay holes.
-    dirty_blocks: PageSet,
-    writing_blocks: PageSet,
+    /// On a filesystem whose blocks are smaller than a page.
+    blocks: Option<Box<UnsavedBlocks>>,
+}
+
+/// The blocks of the pages of [`Unsaved`] that differ from the disk, as the
+/// others may be holes.
+#[derive(Default)]
+struct UnsavedBlocks {
+    dirty: PageSet,
+    writing: PageSet,
+    /// The file's blocks come and go; see [`Node::hold_stores`].
+    held: bool,
 }
 
 impl Unsaved {
+    fn new(block_size: u64) -> Unsaved {
+        Unsaved {
+            blocks: (block_size < PAGE).then(Box::default),
+            ..Unsaved::default()
+        }
+    }
+
     fn contains(&self, index: u64) -> bool {
         self.dirty.contains(index) || self.writing.contains(index)
     }
@@ -1547,7 +1563,8 @@ struct Node {
     unsaved: SpinLock<Unsaved>,
     /// A writeback lost data: the next `fsync` fails.
     failed: AtomicBool,
-    /// Logical blocks with space reserved for delayed allocation.
+    /// The file's dirty blocks that are holes, each with a block reserved:
+    /// writeback gives them blocks, in runs as long as they allow.
     delayed: SpinLock<PageSet>,
     /// Held across a writeback of the file, so `fsync` waits for one
     /// another caller started, and a truncate does not free blocks a
@@ -1648,7 +1665,7 @@ impl Node {
             mtime: SpinLock::new(None),
             read_until: AtomicI64::new(0),
             pages: Pages::of_file(),
-            unsaved: SpinLock::new(Unsaved::default()),
+            unsaved: SpinLock::new(Unsaved::new(shared.block_size)),
             failed: AtomicBool::new(false),
             delayed: SpinLock::new(PageSet::new()),
             writeback: Mutex::new(()),
@@ -1878,8 +1895,8 @@ impl Node {
         }
     }
 
-    /// The physical block at logical block `index` that a direct write has reached and that
-    /// the filesystem, which the caller has locked, still takes for
+    /// Where the file's block `index` is, if a direct write has reached it and
+    /// the filesystem, which the caller has locked, still takes it for
     /// unwritten.
     fn landed(&self, index: u64) -> Option<u64> {
         let landings = self.landings.lock();
@@ -1978,6 +1995,7 @@ impl Node {
         self.shared.block_size << 32
     }
 
+    /// The blocks of the file in page `index`.
     fn page_blocks(&self, index: u64) -> Range<u64> {
         let bs = self.shared.block_size;
         index * PAGE / bs..((index + 1) * PAGE / bs).min(self.size().div_ceil(bs))
@@ -2012,11 +2030,11 @@ impl Node {
     fn mark_dirty(&self, range: Range<u64>) {
         let per_page = PAGE / self.shared.block_size;
         let added = {
-            let mut pending = self.unsaved.lock();
-            if per_page > 1 {
-                pending.dirty_blocks.insert(range.clone());
+            let mut unsaved = self.unsaved.lock();
+            if let Some(blocks) = &mut unsaved.blocks {
+                blocks.dirty.insert(range.clone());
             }
-            pending
+            unsaved
                 .dirty
                 .insert(range.start / per_page..range.end.div_ceil(per_page))
         };
@@ -2035,21 +2053,21 @@ impl Node {
     fn forget_dirty(&self, range: Range<u64>) {
         let per_page = PAGE / self.shared.block_size;
         let gone = {
-            let mut pending = self.unsaved.lock();
+            let mut unsaved = self.unsaved.lock();
             let mut pages = range.start / per_page..range.end.div_ceil(per_page);
-            if per_page > 1 {
-                pending.dirty_blocks.remove(range.clone());
-                // Keep a partial page if another block in it is dirty.
-                if (pages.start * per_page..range.start).any(|i| pending.dirty_blocks.contains(i)) {
+            if let Some(blocks) = &mut unsaved.blocks {
+                blocks.dirty.remove(range.clone());
+                // A page at an edge stays dirty with another of its blocks.
+                let is_dirty = |mut others: Range<u64>| others.any(|at| blocks.dirty.contains(at));
+                let page_end = pages.end.saturating_mul(per_page);
+                if is_dirty(pages.start * per_page..range.start) {
                     pages.start += 1;
                 }
-                if (range.end..pages.end.saturating_mul(per_page))
-                    .any(|i| pending.dirty_blocks.contains(i))
-                {
+                if is_dirty(range.end..page_end) {
                     pages.end -= 1;
                 }
             }
-            pending.dirty.remove(pages)
+            unsaved.dirty.remove(pages)
         };
         DIRTY.fetch_sub(gone, Ordering::Relaxed);
         self.forget_delayed(range);
@@ -2082,7 +2100,9 @@ impl Node {
         let one = self.writeback.lock();
         let indexes = {
             let mut unsaved = self.unsaved.lock();
-            unsaved.writing_blocks = core::mem::take(&mut unsaved.dirty_blocks);
+            if let Some(blocks) = &mut unsaved.blocks {
+                blocks.writing = core::mem::take(&mut blocks.dirty);
+            }
             unsaved.writing = core::mem::take(&mut unsaved.dirty);
             unsaved.writing.clone()
         };
@@ -2094,14 +2114,12 @@ impl Node {
         DIRTY.fetch_sub(indexes.len(), Ordering::Relaxed);
         self.write_protect(&indexes);
         let bs = self.shared.block_size;
-        let ranges: Vec<Range<u64>> = if bs == PAGE {
-            indexes.runs(0..self.file_pages()).collect()
-        } else {
-            self.unsaved
-                .lock()
-                .writing_blocks
-                .runs(0..self.size().div_ceil(bs))
-                .collect()
+        // Runs of consecutive dirty blocks inside the file.
+        let ranges: Vec<Range<u64>> = {
+            let unsaved = self.unsaved.lock();
+            let blocks = unsaved.blocks.as_ref();
+            let blocks = blocks.map_or(&unsaved.writing, |blocks| &blocks.writing);
+            blocks.runs(0..self.size().div_ceil(bs)).collect()
         };
         let mut runs = Vec::new();
         for range in &ranges {
@@ -2167,12 +2185,17 @@ impl Node {
         {
             let mut unsaved = self.unsaved.lock();
             let taken = core::mem::take(&mut unsaved.writing);
-            let blocks = core::mem::take(&mut unsaved.writing_blocks);
-            if result == Err(Errno::ENOSPC) {
+            let full = result == Err(Errno::ENOSPC);
+            if full {
                 let before = unsaved.dirty.len();
                 unsaved.dirty.union(&taken);
-                unsaved.dirty_blocks.union(&blocks);
                 DIRTY.fetch_add(unsaved.dirty.len() - before, Ordering::Relaxed);
+            }
+            if let Some(blocks) = &mut unsaved.blocks {
+                let taken = core::mem::take(&mut blocks.writing);
+                if full {
+                    blocks.dirty.union(&taken);
+                }
             }
         }
         match result {
@@ -2505,8 +2528,9 @@ impl Node {
         })
     }
 
-    /// Reserves space for holes in the logical block range. Returns
-    /// the blocks newly reserved by this call.
+    /// Reserves a block for each hole of `range` that has none reserved yet,
+    /// or fails with `ENOSPC`; writeback gives them blocks. Returns the holes
+    /// it reserved for.
     fn delay(&self, range: Range<u64>) -> Result<PageSet, Errno> {
         self.shared.with_room(|fs| {
             let mut holes = PageSet::new();
@@ -2725,6 +2749,27 @@ impl Node {
         Ok(())
     }
 
+    /// Holds off stores through mappings to the pages that the file bytes
+    /// `start..end` begin and end in, whose blocks are about to come or go
+    /// while the pages stay. A store marks the blocks dirty that its page has
+    /// at the time, so the next one has to ask again. The caller holds `io`,
+    /// which that one waits for.
+    fn hold_stores(&self, bytes: Range<u64>) -> Option<Held<'_>> {
+        if self.shared.block_size == PAGE || bytes.is_empty() {
+            return None;
+        }
+        let mut edges = PageSet::new();
+        for at in [bytes.start, bytes.end] {
+            if !at.is_multiple_of(PAGE) {
+                edges.insert(at / PAGE..at / PAGE + 1);
+            }
+        }
+        // Before the mappings: a fault asks under the lock of its own.
+        self.unsaved.lock().blocks.as_mut()?.held = true;
+        self.write_protect(&edges);
+        Some(Held(self))
+    }
+
     /// Zeroes file bytes `start..end` in the cache: whole pages leave it,
     /// with their dirty marks, and the partial pages at the edges are
     /// zeroed where they overlap.
@@ -2776,6 +2821,7 @@ impl Node {
                 Err(err) => return Err(report(err)),
             }
         }
+        let _held = self.hold_stores(old..size);
         if size > old {
             self.zero_in_page(old, old.next_multiple_of(PAGE))?;
             self.write_back()?;
@@ -2802,6 +2848,17 @@ impl Node {
         self.size.store(size, Ordering::Release);
         *self.mtime.lock() = None;
         Ok(())
+    }
+}
+
+/// Lets stores through mappings go on; see [`Node::hold_stores`].
+struct Held<'a>(&'a Node);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Some(blocks) = &mut self.0.unsaved.lock().blocks {
+            blocks.held = false;
+        }
     }
 }
 
@@ -3063,11 +3120,10 @@ impl Inode for Node {
                 Some(_) => Some(run.clone()),
                 // Dirty pages count as data in holes and unwritten extents.
                 None => {
-                    let pending = self.unsaved.lock();
-                    if bs == PAGE {
-                        [&pending.dirty, &pending.writing]
-                    } else {
-                        [&pending.dirty_blocks, &pending.writing_blocks]
+                    let unsaved = self.unsaved.lock();
+                    match &unsaved.blocks {
+                        Some(blocks) => [&blocks.dirty, &blocks.writing],
+                        None => [&unsaved.dirty, &unsaved.writing],
                     }
                     .into_iter()
                     .filter_map(|set| set.runs(run.clone()).next())
@@ -3114,6 +3170,7 @@ impl Inode for Node {
             .ok_or(Errno::EFBIG)?;
         self.uninline()?;
         let old_size = self.size();
+        let _held = self.hold_stores(old_size..end);
         if offset > old_size {
             self.zero_in_page(old_size, offset.min(old_size.next_multiple_of(PAGE)))?;
         }
@@ -3333,6 +3390,7 @@ impl Inode for Node {
             return self.write_through_cache(at, buf);
         }
         let old_size = self.size();
+        let _held = self.hold_stores(old_size..end);
         if offset > old_size {
             // As in `truncate`, zeros go before the size covers them.
             self.zero_in_page(old_size, old_size.next_multiple_of(PAGE))?;
@@ -3473,12 +3531,11 @@ impl Inode for Node {
     }
 
     fn page_writable(&self, index: u64) -> bool {
-        let pending = self.unsaved.lock();
-        pending.dirty.contains(index)
-            && (self.shared.block_size == PAGE
-                || self
-                    .page_blocks(index)
-                    .all(|block| pending.dirty_blocks.contains(block)))
+        let unsaved = self.unsaved.lock();
+        let is_whole = |blocks: &UnsavedBlocks| {
+            !blocks.held && self.page_blocks(index).all(|at| blocks.dirty.contains(at))
+        };
+        unsaved.dirty.contains(index) && unsaved.blocks.as_deref().is_none_or(is_whole)
     }
 
     fn page_mkwrite(&self, index: u64) -> vfs::Result<()> {
@@ -3544,6 +3601,14 @@ impl Inode for Node {
                 FallocFlags::FALLOC_FL_PUNCH_HOLE if keep_size => Change::Punch,
                 _ => return Err(Errno::EOPNOTSUPP),
             };
+            let _grown = self.hold_stores(match keep_size {
+                true => 0..0,
+                false => old_size..end,
+            });
+            let _cut = self.hold_stores(match change {
+                Change::Fill => 0..0,
+                Change::Zero | Change::Punch => offset..end,
+            });
             if !keep_size && end > old_size {
                 // As in `truncate`, zeros go before the size covers them.
                 self.zero_in_page(old_size, old_size.next_multiple_of(PAGE))?;
