@@ -508,3 +508,72 @@ impl Reader<'_> {
         Some(())
     }
 }
+
+impl Reader<'_> {
+    /// Legacy MIN and MAX choose the second operand on ties and NaNs.
+    /// CMP uses three predicate bits and produces a full lane mask.
+    pub(super) fn float_selection(&mut self, op: u8) -> Option<()> {
+        let b = self.b;
+        let (bits, scalar) = match (self.word, self.repeat) {
+            (false, 0) => (32, false),
+            (true, 0) => (64, false),
+            (false, 0xf3) => (32, true),
+            (false, 0xf2) => (64, true),
+            _ => return None,
+        };
+        let (r, rm) = self.modrm(64)?;
+        let predicate = if op == 0xc2 { self.byte()? & 7 } else { 0 };
+        let base = self.addr(rm, true).map(|addr| {
+            if scalar {
+                addr
+            } else {
+                b.select(b.alu(Eq, b.low(addr, 4), Imm(0)), addr, Imm(0))
+            }
+        });
+        for half in 0..if scalar { 1 } else { 2 } {
+            let dst = VECTOR + r * 2 + half;
+            let src = match rm {
+                Operand::Register(reg) => Reg(VECTOR + reg * 2 + half),
+                _ => b.load(
+                    b.alu(Add, base?, Imm(u64::from(half) * 8)),
+                    if scalar { bits } else { 64 },
+                ),
+            };
+            let mut result = if scalar && bits == 32 {
+                b.alu(And, Reg(dst), Imm(0xffff_ffff_0000_0000))
+            } else {
+                Imm(0)
+            };
+            for shift in (0..if scalar { bits } else { 64 }).step_by(bits.into()) {
+                let offset = Imm(shift.into());
+                let lane = |v| b.low(b.alu(Shr, v, offset), bits);
+                let (x, y) = (lane(Reg(dst)), lane(src));
+                let value = if op == 0xc2 {
+                    let [less, equal, unordered] = b.float_order(bits, x, y);
+                    let matched = match predicate & 3 {
+                        0 => equal,
+                        1 => less,
+                        2 => b.alu(Or, less, equal),
+                        _ => unordered,
+                    };
+                    let bit = if predicate & 4 == 0 {
+                        matched
+                    } else {
+                        b.invert(matched)
+                    };
+                    b.low(b.alu(Sub, Imm(0), bit), bits)
+                } else {
+                    let choose = if op == 0x5d {
+                        b.float_order(bits, x, y)[0]
+                    } else {
+                        b.float_order(bits, y, x)[0]
+                    };
+                    b.select(choose, x, y)
+                };
+                result = b.alu(Or, result, b.alu(Shl, value, offset));
+            }
+            b.write(dst, result);
+        }
+        Some(())
+    }
+}

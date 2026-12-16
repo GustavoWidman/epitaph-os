@@ -203,7 +203,8 @@ impl Builder {
         self.alu(Or, lane(0), self.alu(Shl, lane(32), Imm(32)))
     }
 
-    pub(super) fn compare_float(&self, bits: u8, x: Value, y: Value) {
+    /// Return ordered less-than, ordered equality and unordered.
+    pub(super) fn float_order(&self, bits: u8, x: Value, y: Value) -> [Value; 3] {
         let key = |v| {
             let magnitude = self.low(v, bits - 1);
             let sign = Imm(1 << (bits - 1));
@@ -217,6 +218,11 @@ impl Builder {
         let (left, right) = (key(x), key(y));
         let less = self.alu(And, self.invert(unordered), self.alu(Less, left, right));
         let equal = self.alu(And, self.invert(unordered), self.alu(Eq, left, right));
+        [less, equal, unordered]
+    }
+
+    pub(super) fn compare_float(&self, bits: u8, x: Value, y: Value) {
+        let [less, equal, unordered] = self.float_order(bits, x, y);
         match self.guest {
             Arch::Arm => {
                 self.write(N, less);

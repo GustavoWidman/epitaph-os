@@ -580,6 +580,7 @@ impl Reader<'_> {
             0x10 | 0x11 if self.repeat != 0 => self.scalar(op)?,
             0x58 | 0x59 | 0x5c | 0x5e if self.repeat == 0 => self.vector(op)?,
             0x2a | 0x2c | 0x2e | 0x2f | 0x58 | 0x59 | 0x5c | 0x5e => self.scalar(op)?,
+            0x5d | 0x5f | 0xc2 => self.float_selection(op)?,
             0x50 if self.repeat == 0 => self.sign_mask(if self.word { 64 } else { 32 })?,
             0xd7 if self.word && self.repeat == 0 => self.sign_mask(8)?,
             0x63 | 0x67 | 0x6b | 0xf4..=0xf6 if self.word && self.repeat == 0 => {
