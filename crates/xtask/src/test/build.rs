@@ -161,7 +161,20 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
         );
         if user || nix || disk || store || hello || apps || debug || services || !systems.is_empty()
         {
-            let binaries = build_userspace(target)?;
+            let mut options = vec!["--locked", "-p", "runner"];
+            for (needed, package) in [
+                (user, "cases"),
+                (disk, "disk"),
+                (debug, "debug"),
+                (services, "services"),
+                (!systems.is_empty(), "nixos"),
+            ] {
+                if needed {
+                    options.extend(["-p", package]);
+                }
+            }
+            let binaries =
+                build_programs(target, &userspace_dir(), "the userspace tests", &options)?;
             let runner = binaries.join("runner");
             let programs = |names: &[&str]| -> Vec<(String, PathBuf)> {
                 let file = |name: &&str| (name.to_string(), binaries.join(name));
@@ -384,17 +397,6 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
 /// The store path of liburing's tests.
 fn liburing_tests(target: Target) -> Result<PathBuf, String> {
     nix_store::build(&format!("liburing-tests-{}", target.as_str()))
-}
-
-/// Builds the runner and the test programs, and returns the directory that
-/// holds them.
-fn build_userspace(target: Target) -> Result<PathBuf, String> {
-    build_programs(
-        target,
-        &userspace_dir(),
-        "the userspace tests",
-        &["--locked"],
-    )
 }
 
 /// Builds the service manager. Not with `--locked`: its lockfile names the
