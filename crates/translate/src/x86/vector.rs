@@ -38,6 +38,60 @@ impl Reader<'_> {
         Some(())
     }
 
+    pub(super) fn shift_lanes(&mut self, op: u8) -> Option<()> {
+        let b = self.b;
+        let (group, Operand::Register(n)) = self.modrm(64)? else {
+            return None;
+        };
+        let count = self.byte()?;
+        let base = VECTOR + 2 * n;
+        if op == 0x73 && matches!(group & 7, 3 | 7) {
+            let left = group & 4 != 0;
+            let k = u64::from(count % 8) * 8;
+            // Each half of a byte shift draws from at most two words.
+            for half in 0..2 {
+                let src = |index: i32| {
+                    if (0..2).contains(&index) {
+                        Reg(base + index as u8)
+                    } else {
+                        Imm(0)
+                    }
+                };
+                let step = if left { -1 } else { 1 };
+                let index = i32::from(half) + step * i32::from(count / 8);
+                let mut v = b.alu(if left { Shl } else { Shr }, src(index), Imm(k));
+                if k != 0 {
+                    let carry = b.alu(if left { Shr } else { Shl }, src(index + step), Imm(64 - k));
+                    v = b.alu(Or, v, carry)
+                }
+                b.write(base + half, v)
+            }
+            return Some(());
+        }
+        let how = match group & 7 {
+            2 => Shr,
+            4 if op != 0x73 => Sar,
+            6 => Shl,
+            _ => return None,
+        };
+        let width = 16 << (op - 0x71);
+        for half in 0..2 {
+            let mut value = Imm(0);
+            for bit in (0..64).step_by(width as usize) {
+                let part = b.alu(Shr, Reg(base + half), Imm(bit));
+                let shifted = if how == Sar {
+                    b.alu(Sar, b.signed(part, width), Imm(count.min(width - 1).into()))
+                } else if count >= width {
+                    Imm(0)
+                } else {
+                    b.alu(how, b.low(part, width), Imm(count.into()))
+                };
+                value = b.alu(Or, value, b.alu(Shl, b.low(shifted, width), Imm(bit)))
+            }
+            b.write(base + half, value)
+        }
+        Some(())
+    }
     pub(super) fn word_lane(&mut self, op: u8) -> Option<()> {
         let (r, rm) = self.modrm(64)?;
         let index = self.byte()? & 7;
@@ -280,6 +334,10 @@ impl Reader<'_> {
                 b.write(dst + 1, Imm(0))
             }
             0x10 => write(dst, source),
+            0x2c => {
+                let width = if self.rex & 8 != 0 { 64 } else { 32 };
+                b.write(r, b.truncate_float(bits, source, width, false))
+            }
             0x2e | 0x2f => b.compare_float(bits, value, source),
             _ => {
                 let op = match op {

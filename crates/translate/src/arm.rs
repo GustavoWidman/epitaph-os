@@ -740,6 +740,9 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
                 b.alu(Or, Reg(crate::FPSR), b.alu(Shl, borrow, Imm(27))),
             );
         }
+        _ if w & 0x7fbefc00 == 0x1e380000 => {
+            put(b, d, b.truncate_float(bits, a, i.bits(), i.bit(16)))
+        }
         _ if w & 0x7fbefc00 == 0x1e220000 => scalar(b.int_float(bits, reg(n), i.bits(), i.bit(16))),
         _ if w & 0xffa01fe0 == 0x1e201000 => scalar(Imm(float_immediate(i.field(13, 8), bits))),
         _ if w & 0xffa00c00 == 0x1e200400 => {
@@ -751,7 +754,7 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
             scalar(b.float(op, bits, a, c))
         }
         _ if w & 0xffbffc00 == 0x1e204000 => scalar(a),
-        _ if w & 0xffa0fc17 == 0x1e202000 => {
+        _ if w & 0xffa0fc07 == 0x1e202000 => {
             if i.bit(3) && m != 0 {
                 return None;
             }
@@ -776,6 +779,48 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
             let halves = b.interleave(bits, part(x), part(y));
             b.write(dst, halves[0]);
             b.write(dst + 1, if i.bit(30) { halves[1] } else { Imm(0) })
+        }
+        _ if matches!(w & 0x9f20fc00, 0x0e20a400 | 0x0e20ac00) || w & 0xbf20fc00 == 0x0e20bc00 => {
+            let width = 8 << i.field(22, 2);
+            let add = i.bit(12);
+            if width == 64 && (!add || !i.bit(30)) {
+                return None;
+            }
+            let count = if i.bit(30) { 128 / width } else { 64 / width };
+            let mut result = [Imm(0); 2];
+            for j in 0..count {
+                let base = if j < count / 2 { x } else { y };
+                let lane = |k: u8| {
+                    let bit = (2 * j % count + k) * width;
+                    b.low(
+                        b.alu(Shr, Reg(base + bit / 64), Imm(u64::from(bit % 64))),
+                        width,
+                    )
+                };
+                let (a, c) = (lane(0), lane(1));
+                let value = if add {
+                    b.low(b.alu(Add, a, c), width)
+                } else {
+                    let key = |v| {
+                        if i.bit(29) {
+                            v
+                        } else {
+                            b.alu(Xor, v, Imm(1 << (width - 1)))
+                        }
+                    };
+                    let less = b.alu(Less, key(a), key(c));
+                    if i.bit(11) {
+                        b.select(less, a, c)
+                    } else {
+                        b.select(less, c, a)
+                    }
+                };
+                let bit = j * width;
+                let part = &mut result[usize::from(bit / 64)];
+                *part = b.alu(Or, *part, b.alu(Shl, value, Imm(u64::from(bit % 64))))
+            }
+            b.write(dst, result[0]);
+            b.write(dst + 1, result[1])
         }
         _ if w & 0xbf3ffc00 == 0x0e200800 => {
             // REV64 reverses the lane order within each 64-bit half.

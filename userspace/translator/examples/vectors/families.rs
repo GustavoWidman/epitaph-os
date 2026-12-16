@@ -10,6 +10,8 @@ const SSE2: &[u8] = &[
     0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
 ];
 const SIMD: &[u32] = &[
+    0x0e20a400, 0x0e60a400, 0x0ea0a400, 0x2e20a400, 0x2e60a400, 0x2ea0a400, 0x0e20ac00, 0x0e60ac00,
+    0x0ea0ac00, 0x2e20ac00, 0x2e60ac00, 0x2ea0ac00, 0x0e20bc00, 0x0e60bc00, 0x0ea0bc00, 0x4ee0bc00,
     0x0e003800, 0x0e403800, 0x0e803800, 0x4ec03800, 0x0e007800, 0x0e407800, 0x0e807800, 0x4ec07800,
     0x0e203400, 0x0e603400, 0x0ea03400, 0x4ee03400, 0x2e203400, 0x2e603400, 0x2ea03400, 0x6ee03400,
     0x0e206400, 0x0e606400, 0x0ea06400, 0x2e206400, 0x2e606400, 0x2ea06400, 0x0e206c00, 0x0e606c00,
@@ -46,6 +48,7 @@ fn float(rng: &mut Random, wide: bool) -> u64 {
 }
 
 pub(super) fn check(count: usize) {
+    truncate();
     int_float();
     move_lanes();
     structures();
@@ -459,6 +462,69 @@ fn int_float() {
                 // The IR does not expose the inexact exception.
                 expected.0.fpsr &= 1 << 27;
                 assert_eq!(actual, expected, "{:02x?}", case.bytes)
+            }
+        }
+    }
+}
+
+fn truncate() {
+    let mut rng = Random(SEED ^ 0x2c);
+    for arch in [Arch::Arm, Arch::X86] {
+        for i in 0..192u32 {
+            let mut case = Case::generate(arch, &mut rng, 0);
+            let double = i & 1;
+            let long = (i >> 1) & 1;
+            let unsigned = (i >> 2) & 1;
+            let v = (rng.next() & 7) as u32;
+            let r = i % 3 + 1;
+            case.before.v[v as usize][0] = float(&mut rng, double != 0);
+            case.bytes.clear();
+            match arch {
+                Arch::X86 => {
+                    case.bytes.push(if double == 1 { 0xf2 } else { 0xf3 });
+                    if long == 1 {
+                        case.bytes.push(0x48)
+                    }
+                    case.bytes
+                        .extend([0x0f, 0x2c, 0xc0 | (r as u8) << 3 | v as u8]);
+                }
+                Arch::Arm => {
+                    let word = if i & 8 == 0 {
+                        0x1e380000 | long << 31 | double << 22 | unsigned << 16 | v << 5 | r
+                    } else {
+                        0x1e202010 | double << 22 | r << 16 | v << 5
+                    };
+                    case.bytes.extend(word.to_le_bytes())
+                }
+            }
+            let actual = case.execute(false);
+            if HOST == arch {
+                let mut expected = case.execute(true);
+                // The floating-point status comparison only covers QC.
+                expected.0.fpsr &= 1 << 27;
+                assert_eq!(actual, expected, "{:02x?}", case.bytes)
+            }
+        }
+    }
+    for (op, groups) in [
+        (0x71, &[2, 4, 6][..]),
+        (0x72, &[2, 4, 6][..]),
+        (0x73, &[2, 3, 6, 7][..]),
+    ] {
+        for group in groups {
+            for imm in [0, 1, 7, 8, 9, 15, 16, 31, 32, 63, 64, 255] {
+                let mut case = Case::generate(Arch::X86, &mut rng, 0);
+                case.bytes = vec![
+                    0x66,
+                    0x0f,
+                    op,
+                    0xc0 | group << 3 | (rng.next() as u8 & 7),
+                    imm,
+                ];
+                let actual = case.execute(false);
+                if HOST == Arch::X86 {
+                    assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes)
+                }
             }
         }
     }

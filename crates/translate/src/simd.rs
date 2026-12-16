@@ -57,6 +57,46 @@ impl Builder {
         self.select(high, double, rounded)
     }
 
+    /// Truncation has different out-of-range results on the two ISAs.
+    /// Work on the significand so the host's invalid conversion value
+    /// and exception mode cannot affect the result.
+    pub(super) fn truncate_float(&self, bits: u8, x: Value, width: u8, unsigned: bool) -> Value {
+        let (bias, fraction) = if bits == 64 { (1023, 52) } else { (127, 23) };
+        let sign = self.bit(x, bits - 1);
+        let exponent = self.alu(Shr, self.low(x, bits - 1), Imm(fraction));
+        let significand = self.alu(Or, self.low(x, fraction as u8), Imm(1 << fraction));
+        let pivot = Imm(bias + fraction);
+        let mag = self.select(
+            self.alu(Less, exponent, pivot),
+            self.alu(Shr, significand, self.alu(Sub, pivot, exponent)),
+            self.alu(Shl, significand, self.alu(Sub, exponent, pivot)),
+        );
+        let mag = self.select(self.alu(Less, exponent, Imm(bias)), Imm(0), mag);
+        let limit = Imm(bias + u64::from(width) - u64::from(!unsigned));
+        let fits = self.alu(Less, exponent, limit);
+        let result = if unsigned {
+            self.select(sign, Imm(0), self.select(fits, mag, Imm(mask(width))))
+        } else {
+            let min = 1 << (width - 1);
+            let overflow = if self.guest == Arch::X86 {
+                Imm(min)
+            } else {
+                self.select(sign, Imm(min), Imm(min - 1))
+            };
+            self.select(
+                fits,
+                self.select(sign, self.alu(Sub, Imm(0), mag), mag),
+                overflow,
+            )
+        };
+        let result = if self.guest == Arch::Arm {
+            self.select(self.nan(x, bits), Imm(0), result)
+        } else {
+            result
+        };
+        self.low(result, width)
+    }
+
     fn nan(&self, x: Value, bits: u8) -> Value {
         self.alu(Less, Imm(infinity(bits)), self.low(x, bits - 1))
     }
