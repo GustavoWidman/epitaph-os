@@ -225,20 +225,21 @@ impl Node {
                 }
             }
         })?;
-        let links = match &self.thing {
-            Thing::Machine => machine::links(at, &self.tree.net),
-            Thing::Device(device) => device::links(device, at),
-            Thing::Interface(index) => net::links(&self.link(*index)?, at),
+        let (links, directories) = match &self.thing {
+            Thing::Machine => (machine::links(at, &self.tree.net), machine::directories(at)),
+            Thing::Device(device) => (device::links(device, at), Vec::new()),
+            Thing::Interface(index) => {
+                let link = self.link(*index)?;
+                (net::links(&link, at), net::directories(&link, at))
+            }
         };
         for (name, to) in links.into_iter().filter(|(name, _)| is_wanted(name)) {
             add(&name, &self.thing, join(at, &name), Content::Link(to));
         }
-        if matches!(self.thing, Thing::Machine) {
-            let fixed = machine::directories(at).into_iter();
-            for name in fixed.filter(|name| is_wanted(name)) {
-                add(&name, &self.thing, join(at, &name), Content::Dir);
-            }
-        } else if !at.is_empty() {
+        for name in directories.iter().filter(|name| is_wanted(name)) {
+            add(name, &self.thing, join(at, name), Content::Dir);
+        }
+        if !matches!(self.thing, Thing::Machine) && !at.is_empty() {
             return Ok(entries);
         }
         // The devices that are below, and the directories on the way there.

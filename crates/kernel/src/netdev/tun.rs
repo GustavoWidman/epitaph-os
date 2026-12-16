@@ -165,6 +165,10 @@ impl Queue {
 }
 
 impl Device for Tun {
+    fn queue_pairs(&self) -> usize {
+        self.count_queues().0.max(1)
+    }
+
     fn transmit(&self, frame: Frame) {
         let queue = self.queues.get().and_then(|queues| {
             let at = self.steering.choose(&frame.packet, queues.enabled.len());
