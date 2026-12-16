@@ -998,7 +998,17 @@ fn stat() -> String {
 
 fn uptime() -> String {
     let (seconds, hundredths) = uptime_seconds();
-    format!("{seconds}.{hundredths:02} {seconds}.{hundredths:02}\n")
+    let idle: u64 = percpu::online()
+        .iter()
+        .filter_map(percpu::get)
+        .map(|cpu| sched::cpu_times(cpu).idle)
+        .sum();
+    let ticks = user_hz_ticks(idle);
+    format!(
+        "{seconds}.{hundredths:02} {}.{:02}\n",
+        ticks / 100,
+        ticks % 100
+    )
 }
 
 fn loadavg() -> String {
