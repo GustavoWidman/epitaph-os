@@ -209,6 +209,7 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             cred: cred.clone(),
             program_ns: parent.program_ns.lock().clone(),
             personality: parent.personality(),
+            is_native: parent.is_native(),
             rlimits: parent.rlimits.all(),
             signal_handlers: handlers,
         };

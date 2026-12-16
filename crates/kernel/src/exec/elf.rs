@@ -40,6 +40,8 @@ pub(super) enum Role {
 /// An ELF file mapped into an address space.
 pub(super) struct LoadedElf {
     pub personality: Personality,
+    /// It says that it makes calls of Epitaph's own, as this kernel has them.
+    pub is_native: bool,
     pub entry: VirtAddr,
     /// What it loaded at: the difference between its addresses in memory
     /// and in the file.
@@ -184,6 +186,7 @@ pub(super) fn load(
 
     Ok(LoadedElf {
         personality,
+        is_native: is_native(file, &headers),
         entry: VirtAddr::new(entry),
         bias,
         end: VirtAddr::new(high + bias),
@@ -299,6 +302,34 @@ fn read_exact(file: &dyn ExecFile, offset: u64, buf: &mut [u8]) -> Result<(), Er
     }
 }
 
+/// Whether `file` has the note of a program made for this kernel's calls.
+fn is_native(file: &dyn ExecFile, headers: &[ProgramHeader]) -> bool {
+    use abi::native::{Note, REVISION};
+    headers.iter().filter(|ph| ph.kind == PT_NOTE).any(|ph| {
+        let mut data = vec![0; ph.filesz.min(PAGE) as usize];
+        let len = file.read_at(ph.offset, &mut data).unwrap_or(0);
+        let mut notes = notes(&data[..len], ph.align);
+        notes.any(|(name, kind, desc)| {
+            name == Note::NAME && kind == Note::KIND && desc == REVISION.to_le_bytes()
+        })
+    })
+}
+
+/// The name, kind and contents of the notes in `data`, which are aligned to
+/// `align`.
+fn notes(mut data: &[u8], align: u64) -> impl Iterator<Item = (&[u8], u32, &[u8])> {
+    let align = if align == 8 { 8 } else { 4 };
+    core::iter::from_fn(move || {
+        let kind = data.get(..12).map(|head| u32_at(head, 8))?;
+        let name_end = 12 + u32_at(data, 0) as usize;
+        let start = name_end.next_multiple_of(align);
+        let end = start + u32_at(data, 4) as usize;
+        let note = (data.get(12..name_end)?, kind, data.get(start..end)?);
+        data = data.get(end.next_multiple_of(align)..).unwrap_or_default();
+        Some(note)
+    })
+}
+
 /// The GNU build ID of `file`, if it is an ELF file that has one. The file
 /// may never have been a program, so only so much of it is looked at.
 pub fn build_id(file: &dyn vfs::Inode) -> Option<Vec<u8>> {
@@ -321,28 +352,19 @@ pub fn build_id(file: &dyn vfs::Inode) -> Option<Vec<u8>> {
         if u32_at(ph, 0) != PT_NOTE {
             continue;
         }
-        let (offset, size) = if stride == PHDR_SIZE {
-            (u64_at(ph, 8), u64_at(ph, 32))
+        let (offset, size, align) = if stride == PHDR_SIZE {
+            (u64_at(ph, 8), u64_at(ph, 32), u64_at(ph, 48))
         } else {
-            (u64::from(u32_at(ph, 4)), u64::from(u32_at(ph, 16)))
+            (u64::from(u32_at(ph, 4)), u64::from(u32_at(ph, 16)), 4)
         };
         let mut data = vec![0; size.min(PAGE) as usize];
         offset.checked_add(data.len() as u64)?;
         let len = file.read_at(offset, &mut data).ok()?;
-        let mut notes = &data[..len];
-        while notes.len() >= 16 {
-            let name = u32_at(notes, 0) as usize;
-            let desc = u32_at(notes, 4) as usize;
-            if name == 4
-                && (1..=20).contains(&desc)
-                && u32_at(notes, 8) == NT_GNU_BUILD_ID
-                && notes[12..16] == *b"GNU\0"
-            {
-                return Some(notes.get(16..16 + desc)?.to_vec());
-            }
-            notes = notes
-                .get(12 + name.next_multiple_of(4) + desc.next_multiple_of(4)..)
-                .unwrap_or_default();
+        let id = notes(&data[..len], align).find(|(name, kind, desc)| {
+            *name == b"GNU\0" && *kind == NT_GNU_BUILD_ID && (1..=20).contains(&desc.len())
+        });
+        if let Some((_, _, id)) = id {
+            return Some(id.to_vec());
         }
     }
     None

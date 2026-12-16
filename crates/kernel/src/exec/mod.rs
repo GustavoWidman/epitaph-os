@@ -85,6 +85,8 @@ pub struct Image {
     pub entry: VirtAddr,
     pub stack_pointer: VirtAddr,
     pub personality: Personality,
+    /// It makes calls of Epitaph's own.
+    pub is_native: bool,
 }
 
 /// A `#!` script. The caller runs `interpreter` instead, with the arguments
@@ -148,6 +150,7 @@ pub fn load(
         entry,
         stack_pointer,
         personality: program.personality,
+        is_native: program.is_native,
     })))
 }
 
