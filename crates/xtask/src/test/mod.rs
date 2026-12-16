@@ -13,6 +13,7 @@ mod net;
 mod profile;
 mod protocol;
 mod report;
+mod touched;
 
 use std::collections::VecDeque;
 use std::fs;

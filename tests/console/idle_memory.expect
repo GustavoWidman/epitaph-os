@@ -1,0 +1,9 @@
+# What the machine uses with nothing but a shell, five seconds after it
+# started. The last line but one asks xtask for what the host sees of it.
+boot default
+timeout 30
+expect # $
+send sleep 5; while read -r n v u; do case $n in MemT*|MemF*|MemA*|Cached:|Slab:|AnonP*|KernelS*|PageT*|Percpu:) echo "bench idle_console_${n%:} $v KiB"; esac; done </proc/meminfo
+expect ^bench idle_console_MemTotal
+send printf '\\036EPM idle_console\\n'; sleep 2; echo "looked at $((6*7))"
+expect ^looked at 42$

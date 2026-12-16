@@ -59,6 +59,13 @@ pub fn shared_host() -> bool {
     std::path::Path::new("/etc/test-shared-host").exists()
 }
 
+/// Whether QEMU emulates the machine's CPUs, which then are many times
+/// slower. `xtask` says so on the kernel's command line.
+pub fn emulated() -> bool {
+    let line = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    line.split_whitespace().any(|option| option == "emulated")
+}
+
 /// The libc calls and constants the process, pipe and signal tests share. The
 /// constants have the same values on x86_64 and aarch64.
 pub mod sys {
