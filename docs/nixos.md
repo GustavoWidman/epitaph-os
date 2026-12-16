@@ -57,7 +57,16 @@ Best and median of three runs with release kernels, one machine at a time with 4
 | Linux | Epitaph's | 9.6 s, 9.7 s | 3.9 s, 4.2 s |
 | Linux | systemd | 16.0 s, 16.2 s | 7.6 s, 7.7 s |
 
-The time includes mounting the root in the initramfs and NixOS's activation, which are the same for all three.
+The same on the Mac's own CPUs, under Apple's hypervisor, aarch64, median of five runs:
+
+| Service manager | Epitaph | Linux 7.3.9 |
+| --- | --- | --- |
+| Epitaph's | 146 ms | 350 ms |
+| systemd | 234 ms | 491 ms |
+
+The time includes mounting the root in the initramfs and NixOS's activation, which are the same for both service managers.
+
+Two settings keep systemd from waiting for two more seconds. `SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST` in `nixos/configuration.nix` lets it handle the mounts of a boot without a pause. `systemd.tty.term.console=dumb`, which xtask puts on the command line of its boots, says that nobody answers on the serial console. Without it systemd asks the terminal for its type and size three times, for a third of a second each.
 
 ## The service manager
 
