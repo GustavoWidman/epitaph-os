@@ -22,8 +22,13 @@ impl<S: BlockSource> Filesystem<S> {
         self.read_inode(ino, true)
     }
 
+    /// Directory `ino`, to change its entries; `NotFound` once it was
+    /// removed, as someone may still hold it.
     fn directory(&self, ino: u32) -> Result<Inode, Error> {
-        let dir = self.read_inode(ino, false)?;
+        let dir = self.load(ino)?;
+        if dir.links == 0 {
+            return Err(Error::NotFound);
+        }
         if dir.file_type() != FileType::Directory {
             return Err(Error::NotDir);
         }

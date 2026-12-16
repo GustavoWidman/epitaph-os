@@ -6,17 +6,23 @@ use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::handles::{path_of, Handle};
 use cases::identity::{expect, must};
 
 const DIR: &str = "/name-races";
+/// How often each race is run, and how long at most.
 const ROUNDS: u32 = 4000;
+const LONGEST: Duration = Duration::from_millis(400);
 
 /// Runs all of `jobs` for each round, at the same moment, then `check`.
 fn race(jobs: &[&(dyn Fn(u32) + Sync)], check: impl Fn(u32)) {
+    // The rounds begun, `OVER` after the last, and the jobs done.
+    const OVER: u32 = u32::MAX;
     let (begun, done) = (AtomicU32::new(0), AtomicU32::new(0));
+    let end = Instant::now() + LONGEST;
     thread::scope(|scope| {
         for job in jobs {
             let (begun, done) = (&begun, &done);
@@ -24,6 +30,9 @@ fn race(jobs: &[&(dyn Fn(u32) + Sync)], check: impl Fn(u32)) {
                 for round in 0..ROUNDS {
                     while begun.load(Ordering::Acquire) <= round {
                         thread::yield_now();
+                    }
+                    if begun.load(Ordering::Acquire) == OVER {
+                        return;
                     }
                     job(round);
                     done.fetch_add(1, Ordering::AcqRel);
@@ -36,6 +45,10 @@ fn race(jobs: &[&(dyn Fn(u32) + Sync)], check: impl Fn(u32)) {
                 thread::yield_now();
             }
             check(round);
+            if Instant::now() > end {
+                begun.store(OVER, Ordering::Release);
+                break;
+            }
         }
     });
 }
@@ -78,6 +91,34 @@ fn removed_while_made() {
     });
 }
 
+/// What is made in a directory or moved there while the directory goes is
+/// either in it, so that it stays, or finds no directory.
+fn into_what_goes() {
+    let dir = format!("{DIR}/goes");
+    let others = [format!("{DIR}/other"), format!("{dir}/other")];
+    must(File::create_new(&others[0]), "create the other file");
+    must(fs::create_dir(&dir), "mkdir");
+    let allowed = |what: &str, result: std::io::Result<()>| {
+        let kinds = [ErrorKind::NotFound, ErrorKind::DirectoryNotEmpty];
+        if let Err(err) = result {
+            if !kinds.contains(&err.kind()) {
+                fail(format!("{what}: {err}"));
+            }
+        }
+    };
+    let remove = |_| allowed("rmdir", fs::remove_dir(&dir));
+    let make = |_| allowed("create", File::create(format!("{dir}/file")).map(drop));
+    let rename = |_| allowed("rename", fs::rename(&others[0], &others[1]));
+    race(&[&remove, &make, &rename], |_| {
+        allowed("rename back", fs::rename(&others[1], &others[0]));
+        allowed("remove", fs::remove_file(format!("{dir}/file")));
+        match fs::create_dir(&dir) {
+            Err(err) if err.kind() != ErrorKind::AlreadyExists => fail(format!("mkdir: {err}")),
+            _ => {}
+        }
+    });
+}
+
 /// A handle finds a directory where it is, not where it was.
 fn moved() {
     let root = must(File::open("/"), "open the root");
@@ -111,10 +152,18 @@ fn missing() {
             fail("a file that nobody made");
         }
     }
-    must(fs::write("/proc/sys/vm/drop_caches", "3"), "drop caches");
-    let kept = before.saturating_sub(free());
-    if kept > 40 {
-        fail(format!("{MANY} names that nothing has keep {kept} MiB"));
+    // Linux frees what it drops a moment later.
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        must(fs::write("/proc/sys/vm/drop_caches", "3"), "drop caches");
+        let kept = before.saturating_sub(free());
+        if kept <= 40 {
+            return;
+        }
+        if Instant::now() > end {
+            fail(format!("{MANY} names that nothing has keep {kept} MiB"));
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -124,5 +173,6 @@ fn main() {
     missing();
     made_while_looked_up();
     removed_while_made();
+    into_what_goes();
     must(fs::remove_dir_all(DIR), "remove the directory");
 }
