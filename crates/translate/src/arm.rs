@@ -765,20 +765,53 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
             b.write(dst, value);
             b.write(dst + 1, Imm(0))
         }
-        _ if w & 0xbf3ffc00 == 0x0e212800 => {
-            let width = 8 << i.field(22, 2);
-            if width == 64 {
+        _ if w & 0xbffffc00 == 0x2e205800 => {
+            b.write(dst, b.alu(Xor, Reg(x), Imm(u64::MAX)));
+            b.write(
+                dst + 1,
+                if i.bit(30) {
+                    b.alu(Xor, Reg(x + 1), Imm(u64::MAX))
+                } else {
+                    Imm(0)
+                },
+            )
+        }
+        _ if w & 0xbf3ffc00 == 0x0e212800
+            || w & 0x9f20dc00 == 0x0e204000
+            || (w & 0xbfc0f400 == 0x0f008400 && i.field(19, 4) != 0) =>
+        {
+            narrow(b, i, dst, x, y)?
+        }
+        _ if w & 0xbf3ffc00 == 0x2e213800
+            || (w & 0x9fc0fc00 == 0x0f00a400 && i.field(19, 4) != 0)
+            || w & 0x9f20dc00 == 0x0e201000 =>
+        {
+            widen(b, i, dst, x, y)?
+        }
+        _ if w & 0xbf80ec00 == 0x2f004400 && i.field(19, 4) != 0 => {
+            let imm = i.field(16, 7) as u8;
+            let width = 1u8 << (7 - imm.leading_zeros());
+            if width == 64 && !i.bit(30) {
                 return None;
             }
-            let mut result = Imm(0);
-            for shift in (0..64).step_by(width as usize) {
-                let source = Reg(x + (shift / 32) as u8);
-                let lane = b.low(b.alu(Shr, source, Imm(2 * shift % 64)), width);
-                result = b.alu(Or, result, b.alu(Shl, lane, Imm(shift)))
-            }
-            b.write(dst + u8::from(i.bit(30)), result);
-            if !i.bit(30) {
-                b.write(dst + 1, Imm(0))
+            let left = i.bit(12);
+            let count = if left { imm - width } else { width * 2 - imm };
+            let low = |n| if n == 0 { 0 } else { mask(n) };
+            let keep = if left {
+                low(count)
+            } else {
+                mask(width) ^ low(width - count)
+            };
+            let keep = Imm(keep * (u64::MAX / mask(width)));
+            for half in 0..2 {
+                let v = if half == 0 || i.bit(30) {
+                    let shifted =
+                        b.shift_lanes(if left { Shl } else { Shr }, width, Reg(x + half), count);
+                    b.alu(Or, shifted, b.alu(And, Reg(dst + half), keep))
+                } else {
+                    Imm(0)
+                };
+                b.write(dst + half, v)
             }
         }
         _ if w & 0xff20fc00 == 0x7e202c00 => {
@@ -1145,6 +1178,79 @@ fn structures(b: &Builder, i: &Word) -> Option<()> {
     if i.bit(23) {
         let delta = if m == SP { Imm(offset) } else { Reg(m) };
         b.write(n, b.alu(Add, Reg(n), delta))
+    }
+    Some(())
+}
+
+fn narrow(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> {
+    let imm = i.field(16, 7) as u8;
+    let shifted = i.bit(24);
+    let width = if shifted {
+        1u8 << (7 - imm.leading_zeros())
+    } else {
+        8 << i.field(22, 2)
+    };
+    if width == 64 {
+        return None;
+    }
+    let (shift, round) = if shifted {
+        (width * 2 - imm, i.bit(11))
+    } else if i.bit(14) {
+        (width, i.bit(29))
+    } else {
+        (0, false)
+    };
+    let mut result = Imm(0);
+    for bit in (0..64u8).step_by(width as usize) {
+        let lane = |base| b.alu(Shr, Reg(base + bit / 32), Imm(u64::from(2 * bit % 64)));
+        let mut v = lane(x);
+        if !shifted && i.bit(14) {
+            v = b.alu(if i.bit(13) { Sub } else { Add }, v, lane(y))
+        }
+        if round {
+            v = b.alu(Add, v, Imm(1 << (shift - 1)))
+        }
+        let low = b.low(b.alu(Shr, v, Imm(shift.into())), width);
+        result = b.alu(Or, result, b.alu(Shl, low, Imm(bit.into())))
+    }
+    b.write(dst + u8::from(i.bit(30)), result);
+    if !i.bit(30) {
+        b.write(dst + 1, Imm(0))
+    }
+    Some(())
+}
+
+fn widen(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> {
+    let imm = i.field(16, 7) as u8;
+    let width = if i.bit(24) {
+        1u8 << (7 - imm.leading_zeros())
+    } else {
+        8 << i.field(22, 2)
+    };
+    if width == 64 {
+        return None;
+    }
+    let combine = !i.bit(24) && !i.bit(11);
+    let source = Reg((if combine { y } else { x }) + u8::from(i.bit(30)));
+    let shift = if i.bit(24) { imm - width } else { width };
+    for half in 0..2 {
+        let mut word = Imm(0);
+        for bit in (0..64u8).step_by(usize::from(width * 2)) {
+            let part = b.alu(Shr, source, Imm(u64::from(32 * half + bit / 2)));
+            let value = if i.bit(29) {
+                b.low(part, width)
+            } else {
+                b.signed(part, width)
+            };
+            let v = if combine {
+                let a = b.alu(Shr, Reg(x + half), Imm(bit.into()));
+                b.alu(if i.bit(13) { Sub } else { Add }, a, value)
+            } else {
+                b.alu(Shl, value, Imm(shift.into()))
+            };
+            word = b.alu(Or, word, b.alu(Shl, b.low(v, width * 2), Imm(bit.into())))
+        }
+        b.write(dst + half, word)
     }
     Some(())
 }

@@ -53,6 +53,7 @@ pub(super) fn check(count: usize) {
     shuffle_narrow();
     permute();
     table_lookup();
+    lane_widths();
     int_float();
     move_lanes();
     structures();
@@ -650,6 +651,36 @@ fn table_lookup() {
         let actual = case.execute(false);
         if HOST == Arch::Arm {
             assert_eq!(actual, case.execute(true), "{word:08x}")
+        }
+    }
+}
+
+fn lane_widths() {
+    let mut rng = Random(SEED ^ 0x55);
+    for op in [
+        0x2e205800, 0x0e204000, 0x0e206000, 0x2e204000, 0x2e206000, 0x0f008400, 0x0f008c00,
+        0x2e213800, 0x0f00a400, 0x2f00a400, 0x0e201000, 0x2e201000, 0x0e203000, 0x2e203000,
+        0x2f004400, 0x2f005400,
+    ] {
+        for i in 0..18u32 {
+            let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+            let size = i % 3;
+            let width = 8 << size;
+            let mut word = op | (i & 1) << 30 | (rng.next() as u32 & 0xe7);
+            if op & 0x01000000 != 0 {
+                let count = if i < 6 { 0 } else { rng.next() as u32 % width };
+                word |= (width + count) << 16;
+            } else if op != 0x2e205800 {
+                word |= size << 22;
+                if op != 0x2e213800 {
+                    word |= (rng.next() as u32 & 7) << 16
+                }
+            }
+            case.bytes = word.to_le_bytes().to_vec();
+            let actual = case.execute(false);
+            if HOST == Arch::Arm {
+                assert_eq!(actual, case.execute(true), "{word:08x}")
+            }
         }
     }
 }
