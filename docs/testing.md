@@ -28,7 +28,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `FILTERS...` | all | Keep tests whose name contains the filter's `::` segments in a row: `mm`, `ktest::mm`, `mm::heap_churn` |
 | `--arch` | `all` | `x86_64`, `aarch64` or `all` |
 | `--kernel` | `both` | `epitaph`, `linux` or `both` |
-| `--cpus N` | all | Run only the boots whose machine has N CPUs |
+| `--cpus N` | all | Run only the boots whose machine has N CPUs, and give that many to a boot that runs only on request |
 | `--root` | both | `initramfs` or `disk`: run only the boots whose root filesystem is one. Every boot is in one half of the suite |
 | `--jobs N` | CPU count | QEMU instances at once |
 | `--accel` | `auto` | Which machines run on the host's own CPUs: `auto` takes those the host can run, `native` fails where it cannot, `emulated` takes none |
