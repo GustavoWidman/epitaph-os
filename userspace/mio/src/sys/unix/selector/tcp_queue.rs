@@ -49,7 +49,7 @@ impl Piece {
 #[derive(Default, Debug)]
 pub(crate) struct Inbox {
     owner: u32,
-    listener: bool,
+    pub(super) listener: bool,
     pub(super) handle: Option<u32>,
     pieces: Vec<Piece>,
     saved: VecDeque<u8>,

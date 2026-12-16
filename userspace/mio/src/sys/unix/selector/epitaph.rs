@@ -79,7 +79,6 @@ struct Table {
 
 #[derive(Debug)]
 struct Source {
-    fd: RawFd,
     inbox: Option<Shared>,
     attached: bool,
     writer: Option<u32>,
@@ -223,21 +222,13 @@ impl Native {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
 
-        // A connection in SYN_SENT is watchable before it can be served.
-        let served = inbox.as_ref().and_then(|_| {
-            // A refused connect can already have left SYN_SENT. Preserve
-            // the descriptor's error and hangup bits until take_error.
-            let mut sample = libc::pollfd {
-                fd,
-                events: 0,
-                revents: 0,
-            };
-            // SAFETY: sample is a writable array of one pollfd.
-            if unsafe { libc::poll(&mut sample, 1, 0) } != 0 {
-                return None;
-            }
-            self.queue.attach(fd).ok()
-        });
+        // Until the first mio read a stream may use raw recv exclusively.
+        // WATCH also covers SYN_SENT and failed connects without consuming
+        // the pending socket error.
+        let served = inbox
+            .as_ref()
+            .filter(|input| input.lock().unwrap().listener)
+            .and_then(|_| self.queue.attach(fd).ok());
         let handle = match served {
             Some(handle) => handle,
             None => self.queue.watch(fd).map_err(os)?,
@@ -254,7 +245,6 @@ impl Native {
         table.sources.insert(
             handle,
             Source {
-                fd,
                 token,
                 mask,
                 pending: 0,
@@ -277,6 +267,36 @@ impl Native {
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "net")]
+    fn start_reading(&self, fd: RawFd, input: &mut tcp_queue::Inbox) {
+        // Never wait for the table while holding the inbox. If another
+        // thread is dispatching, use the descriptor and retry next read.
+        let Ok(mut table) = self.table.try_lock() else {
+            return;
+        };
+        let Some(&watch) = table.handles.get(&fd) else {
+            return;
+        };
+        let Ok(served) = self.queue.attach(fd) else {
+            return;
+        };
+        let mut source = table.sources.remove(&watch).unwrap();
+        source.attached = true;
+        input.handle = Some(served);
+        if source.pending != 0 {
+            for h in &mut table.ready {
+                if *h == watch {
+                    *h = served;
+                }
+            }
+        }
+        table.handles.insert(fd, served);
+        table.sources.insert(served, source);
+        let _ = self.submit(close(watch));
+        // The replaced watch may have had a writable event in flight.
+        let _ = self.publish(&mut table, served, libc::EPOLLOUT as u32);
     }
 
     #[cfg(feature = "net")]
@@ -479,25 +499,6 @@ impl Table {
                         self.ready(stream, bits);
                     }
                     return;
-                }
-                let Some(source) = self.sources.get(&handle) else {
-                    return;
-                };
-                if let Some(inbox) = &source.inbox {
-                    if notice.value & (libc::EPOLLERR | libc::EPOLLHUP) as u32 == 0 {
-                        let mut input = inbox.lock().unwrap();
-                        if let Ok(served) = native.queue.attach(source.fd) {
-                            input.handle = Some(served);
-                            drop(input);
-                            let mut source = self.sources.remove(&handle).unwrap();
-                            source.attached = true;
-                            self.handles.insert(source.fd, served);
-                            self.sources.insert(served, source);
-                            self.ops.push(close(handle));
-                            self.ready(served, notice.value & libc::EPOLLOUT as u32);
-                            return;
-                        }
-                    }
                 }
                 self.ready(handle, notice.value);
             }
@@ -756,6 +757,16 @@ impl IoSourceState {
         let input = self.inbox.as_ref()?;
         // Only a previously stalled reader needs a credit turn.
         let mut input = input.lock().unwrap();
+        if input.handle.is_none() {
+            if let Some((weak, fd)) = &self.registered {
+                if let Some(owner) = weak.upgrade() {
+                    if let Err(error) = input.check_owner() {
+                        return Some(Err(error));
+                    }
+                    owner.start_reading(*fd, &mut input);
+                }
+            }
+        }
         let native = if input.owes_credit() {
             self.registered
                 .as_ref()
@@ -764,16 +775,20 @@ impl IoSourceState {
             None
         };
         let result = input.read(native.as_deref(), bufs, peek);
-        if matches!(&result, Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock) {
-            return Some(self.while_idle(|| {
-                use std::io::Read;
-                if peek {
-                    socket.peek(&mut bufs[0])
-                } else {
-                    socket.read_vectored(bufs)
-                }
-            }));
+        let mut direct = || {
+            use std::io::Read;
+            if peek {
+                socket.peek(&mut bufs[0])
+            } else {
+                socket.read_vectored(bufs)
+            }
+        };
+        match result {
+            // Keep the inbox locked until a descriptor read completes so
+            // a second reader cannot attach and take an earlier prefix.
+            None => Some(direct()),
+            Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => Some(self.while_idle(direct)),
+            other => other,
         }
-        result
     }
 }

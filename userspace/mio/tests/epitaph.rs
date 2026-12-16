@@ -43,6 +43,8 @@ fn unread_suffix_follows_socket() {
         .register(&mut server, Token(2), Interest::READABLE)
         .unwrap();
     readable(&mut first, 2);
+    let mut peek = [0; 3];
+    assert_eq!(server.peek(&mut peek).unwrap(), 3);
     if std::env::var_os("MIO_EPITAPH_TCP").is_some() {
         if let Ok(q) = epitaph::Queue::new(1 << 20) {
             assert_eq!(
@@ -51,8 +53,6 @@ fn unread_suffix_follows_socket() {
             );
         }
     }
-    let mut peek = [0; 3];
-    assert_eq!(server.peek(&mut peek).unwrap(), 3);
     assert_eq!(&peek, b"abc");
     assert_eq!(server.read(&mut []).unwrap(), 0);
     let mut a = [0; 1];
@@ -165,6 +165,10 @@ fn slow_readers_leave_room() {
         poll.registry()
             .register(&mut server, Token(i), Interest::READABLE)
             .unwrap();
+        assert_eq!(
+            server.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         slow.push(server);
         writers.push(std::thread::spawn(move || {
             client.write_all(&vec![42; 512 << 10]).unwrap();
@@ -230,6 +234,10 @@ fn idle_connections() {
         poll.registry()
             .register(&mut stream, Token(i), Interest::READABLE)
             .unwrap();
+        assert_eq!(
+            stream.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         pairs.push((client, stream));
     }
     pairs.last_mut().unwrap().0.write_all(b"x").unwrap();
@@ -287,6 +295,10 @@ fn deregister_while_polling() {
     client.set_nodelay(true).unwrap();
     let mut bytes = [0; 8192];
     for i in 0..32 {
+        assert_eq!(
+            server.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         client.write_all(&[i; 8192]).unwrap();
         registry.deregister(&mut server).unwrap();
         let mut left = &mut bytes[..];
