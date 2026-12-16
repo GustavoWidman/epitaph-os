@@ -174,9 +174,18 @@ fn platform(personality: Personality) -> &'static [u8] {
 
 #[cfg(target_arch = "x86_64")]
 mod hwcap {
-    /// `CPUID.1:EDX`, as Linux reports it.
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// `CPUID.1:EDX`, as Linux reports it. A hypervisor traps `CPUID`, so it
+    /// runs once.
     pub(super) fn hwcap() -> u64 {
-        core::arch::x86_64::__cpuid(1).edx.into()
+        static FEATURES: AtomicU32 = AtomicU32::new(0);
+        let mut features = FEATURES.load(Ordering::Relaxed);
+        if features == 0 {
+            features = core::arch::x86_64::__cpuid(1).edx;
+            FEATURES.store(features, Ordering::Relaxed);
+        }
+        features.into()
     }
 
     /// The `HWCAP2` bits name kernel-enabled features, `FSGSBASE` and
