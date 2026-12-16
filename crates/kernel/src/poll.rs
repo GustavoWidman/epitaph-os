@@ -8,7 +8,7 @@
 //! wait allocates nothing once its head has room for it.
 
 use alloc::{collections::VecDeque, sync::Arc};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
 
 use abi::Errno;
 use vfs::{PollEvents, PollHead, Watcher, Watchers};
@@ -36,13 +36,26 @@ pub const BY_RING: PollEvents = PollEvents(1 << 27);
 /// The watchers of one file.
 pub struct Head {
     watchers: IrqSpinLock<Watchers>,
+    /// How many there are. Changed with the lock held.
+    count: AtomicU32,
 }
 
 impl Head {
     pub const fn new() -> Head {
         Head {
             watchers: IrqSpinLock::new(Watchers::new()),
+            count: AtomicU32::new(0),
         }
+    }
+
+    /// Whether anybody watches. Who finds nobody after a change need not
+    /// announce it: whoever comes to watch looks for changes after that.
+    #[inline]
+    pub fn is_watched(&self) -> bool {
+        // Orders the change before the look, as the one in `watch` does for
+        // the other side.
+        fence(Ordering::SeqCst);
+        self.count.load(Ordering::Relaxed) != 0
     }
 
     /// `events` may have become ready: wakes the watchers that asked about
@@ -195,11 +208,18 @@ impl Default for Head {
 
 impl PollHead for Head {
     fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) {
-        self.watchers.lock().add(watcher, events | ALWAYS);
+        {
+            let mut watchers = self.watchers.lock();
+            watchers.add(watcher, events | ALWAYS);
+            self.count.store(watchers.len() as u32, Ordering::Relaxed);
+        }
+        fence(Ordering::SeqCst);
     }
 
     fn unwatch(&self, watcher: &Arc<dyn Watcher>) {
-        self.watchers.lock().remove(watcher);
+        let mut watchers = self.watchers.lock();
+        watchers.remove(watcher);
+        self.count.store(watchers.len() as u32, Ordering::Relaxed);
     }
 }
 
