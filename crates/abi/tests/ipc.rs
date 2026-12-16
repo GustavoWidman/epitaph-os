@@ -5,12 +5,13 @@ use common::CheckFile;
 
 /// A file with the headers of all three.
 fn check_file(personality: Personality) -> CheckFile {
-    let mut file = CheckFile::new(
-        personality,
-        &["linux/sem.h", "linux/msg.h", "linux/mqueue.h"],
-    );
-    file.header_without("linux/shm.h", "unistd.h");
-    file
+    let headers = [
+        "linux/sem.h",
+        "linux/msg.h",
+        "linux/mqueue.h",
+        "linux/shm.h",
+    ];
+    CheckFile::new(personality, &headers)
 }
 
 macro_rules! values {

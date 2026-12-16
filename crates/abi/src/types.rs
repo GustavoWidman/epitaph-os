@@ -99,8 +99,12 @@ pod! {
         pub handled_access_fs: u64,
         pub handled_access_net: u64,
         pub scoped: u64,
+        /// Accesses of each kind whose denial is not to be logged.
+        pub quiet_access_fs: u64,
+        pub quiet_access_net: u64,
+        pub quiet_scoped: u64,
     }
-    size = 24;
+    size = 48;
 }
 
 pod! {
@@ -224,9 +228,11 @@ pod! {
         pub exit_code: u32,
         pub coredump_mask: u32,
         pub coredump_signal: u32,
+        pub coredump_code: u32,
+        pub coredump_pad: u32,
         pub supported_mask: u64,
     }
-    size = 80;
+    size = 88;
 }
 
 pod! {

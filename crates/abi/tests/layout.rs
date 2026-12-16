@@ -306,7 +306,10 @@ fn shared_layouts(file: &mut CheckFile) {
         LandlockRulesetAttr {
             handled_access_fs,
             handled_access_net,
-            scoped
+            scoped,
+            quiet_access_fs,
+            quiet_access_net,
+            quiet_scoped
         }
     );
     layout!(
@@ -373,7 +376,8 @@ fn tracing_layouts(file: &mut CheckFile) {
             pad,
         }
     );
-    layout!(
+    // The header's goes on.
+    offsets!(
         file,
         "struct rseq",
         Rseq {
@@ -383,6 +387,7 @@ fn tracing_layouts(file: &mut CheckFile) {
             flags,
             node_id,
             mm_cid,
+            slice_ctrl,
         }
     );
     layout!(

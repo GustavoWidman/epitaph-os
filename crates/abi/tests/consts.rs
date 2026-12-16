@@ -128,7 +128,13 @@ fn errno_matches_both_headers() {
             .iter()
             .map(|errno| errno.name().to_owned())
             .collect();
-        ours.extend(["EWOULDBLOCK".to_owned(), "EDEADLOCK".to_owned()]);
+        const ALIASES: [(&str, Errno); 4] = [
+            ("EWOULDBLOCK", Errno::EWOULDBLOCK),
+            ("EDEADLOCK", Errno::EDEADLOCK),
+            ("EFSBADCRC", Errno::EFSBADCRC),
+            ("EFSCORRUPTED", Errno::EFSCORRUPTED),
+        ];
+        ours.extend(ALIASES.map(|(name, _)| name.to_owned()));
         assert_eq!(ours, names, "{personality:?}");
 
         let mut file = CheckFile::new(personality, &["asm/errno.h"]);
@@ -136,8 +142,9 @@ fn errno_matches_both_headers() {
             file.value(errno.name(), errno as i64);
             assert_eq!(Errno::from_raw(errno as u16), Some(errno));
         }
-        file.value("EWOULDBLOCK", Errno::EWOULDBLOCK as i64);
-        file.value("EDEADLOCK", Errno::EDEADLOCK as i64);
+        for (name, errno) in ALIASES {
+            file.value(name, errno as i64);
+        }
         file.check();
     }
 }

@@ -166,7 +166,7 @@ pub const fn rules(op: Op) -> Option<Rules> {
         Op::FUTEX_WAITV => Rules::new(OFF.and(OP_FLAGS).and(EXTRA).and(ADDR3)),
         Op::PIPE => Rules::new(OFF.and(ADDR3)),
         Op::URING_CMD => Rules::new(BUF_INDEX.and(LEN)).file(),
-        Op::RECV_ZC => return None,
+        Op::RECV_ZC | Op::NOP128 | Op::URING_CMD128 => return None,
     })
 }
 
@@ -221,7 +221,7 @@ mod tests {
                 .iter()
                 .filter(|(_, op)| rules(*op).is_none())
                 .count(),
-            1
+            3
         );
         let beyond = Sqe {
             opcode: Op::ALL.len() as u8,

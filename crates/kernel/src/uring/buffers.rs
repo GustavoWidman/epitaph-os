@@ -27,7 +27,9 @@ enum Source {
     Ring {
         area: Area,
         queue: Queue,
-        is_incremental: bool,
+        /// With how much left a buffer that was used in part is used again.
+        /// `None` if none is.
+        leftover: Option<u32>,
     },
 }
 
@@ -64,7 +66,7 @@ impl Group {
     pub fn ring(
         area: Area,
         queue: Queue,
-        is_incremental: bool,
+        leftover: Option<u32>,
         is_mapped: bool,
         room: Room,
     ) -> Group {
@@ -73,7 +75,7 @@ impl Group {
                 source: Source::Ring {
                     area,
                     queue,
-                    is_incremental,
+                    leftover,
                 },
                 ready: VecDeque::new(),
                 room,
@@ -139,15 +141,11 @@ impl Group {
         }
     }
 
-    fn is_incremental(&self) -> bool {
-        let state = self.state.lock();
-        matches!(
-            state.source,
-            Source::Ring {
-                is_incremental: true,
-                ..
-            }
-        )
+    fn leftover(&self) -> Option<u32> {
+        match self.state.lock().source {
+            Source::Ring { leftover, .. } => leftover,
+            Source::List => None,
+        }
     }
 }
 
@@ -212,14 +210,18 @@ impl Taken {
     pub fn used(mut self, used: u64) -> u32 {
         let first = self.first.take().expect("a request has one at least");
         let mut flags = completion_flags(first.id);
-        let is_incremental = self.group.is_incremental();
+        let leftover = self.group.leftover();
         let mut left = used;
         let mut unused = Vec::new();
         let rest = core::mem::take(&mut self.rest);
         for (at, buffer) in core::iter::once(first).chain(rest).enumerate() {
             let used = left.min(buffer.length.into()) as u32;
             left -= u64::from(used);
-            let is_over = used == buffer.length || !is_incremental && (used > 0 || at == 0);
+            let rest = buffer.length - used;
+            let is_over = match leftover {
+                None => used > 0 || at == 0,
+                Some(least) => rest == 0 || used > 0 && rest < least,
+            };
             if is_over {
                 continue;
             }
@@ -228,7 +230,7 @@ impl Taken {
             }
             unused.push(Provided {
                 address: buffer.address + u64::from(used),
-                length: buffer.length - used,
+                length: rest,
                 id: buffer.id,
             });
         }

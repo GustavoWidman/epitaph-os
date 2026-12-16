@@ -226,7 +226,8 @@ pod! {
         pub ring_entries: u32,
         pub bgid: u16,
         pub flags: u16,
-        pub resv: [u64; 3],
+        pub min_left: u32,
+        pub resv: [u32; 5],
     }
     size = 40;
 }
@@ -353,6 +354,7 @@ values! {
 
     SOCKET_URING_OP_GETSOCKOPT: u32 = 2;
     SOCKET_URING_OP_SETSOCKOPT: u32 = 3;
+    SOCKET_URING_OP_GETSOCKNAME: u32 = 5;
 
     IORING_NOP_INJECT_RESULT: u32 = 1 << 0;
     IORING_NOP_FILE: u32 = 1 << 1;
@@ -437,7 +439,7 @@ values! {
     IORING_REGISTER_CLOCK: u32 = 29;
     IORING_REGISTER_CLONE_BUFFERS: u32 = 30;
     IORING_REGISTER_SEND_MSG_RING: u32 = 31;
-    IORING_REGISTER_LAST: u32 = 36;
+    IORING_REGISTER_LAST: u32 = 38;
     IORING_REGISTER_USE_REGISTERED_RING: u32 = 1 << 31;
 
     IORING_RSRC_REGISTER_SPARSE: u32 = 1 << 0;
@@ -453,9 +455,6 @@ values! {
     IORING_RESTRICTION_SQE_FLAGS_ALLOWED: u16 = 2;
     IORING_RESTRICTION_SQE_FLAGS_REQUIRED: u16 = 3;
 }
-
-/// Of Linux 7.0, which is newer than the headers the rest is checked against.
-pub const SOCKET_URING_OP_GETSOCKNAME: u32 = 5;
 
 macro_rules! operations {
     ($($name:ident)*) => {
@@ -485,5 +484,5 @@ operations! {
     PROVIDE_BUFFERS REMOVE_BUFFERS TEE SHUTDOWN RENAMEAT UNLINKAT MKDIRAT SYMLINKAT LINKAT MSG_RING
     FSETXATTR SETXATTR FGETXATTR GETXATTR SOCKET URING_CMD SEND_ZC SENDMSG_ZC READ_MULTISHOT WAITID
     FUTEX_WAIT FUTEX_WAKE FUTEX_WAITV FIXED_FD_INSTALL FTRUNCATE BIND LISTEN RECV_ZC EPOLL_WAIT
-    READV_FIXED WRITEV_FIXED PIPE
+    READV_FIXED WRITEV_FIXED PIPE NOP128 URING_CMD128
 }

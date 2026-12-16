@@ -526,12 +526,15 @@ impl Ring {
             ring_entries,
             bgid,
             flags,
+            min_left,
             resv,
         } = uaccess::read(address)?;
         let is_mapped = flags & IOU_PBUF_RING_MMAP != 0;
-        if resv != [0; 3]
+        let leftover = (flags & IOU_PBUF_RING_INC != 0).then_some(min_left);
+        if resv != [0; 5]
             || flags & !(IOU_PBUF_RING_MMAP | IOU_PBUF_RING_INC) != 0
             || is_mapped && ring_addr != 0
+            || leftover.is_none() && min_left != 0
         {
             return Err(Errno::EINVAL);
         }
@@ -550,8 +553,7 @@ impl Ring {
             true => Area::new(pages)?,
             false => Area::of_user(ring_addr, pages)?,
         };
-        let is_incremental = flags & IOU_PBUF_RING_INC != 0;
-        let group = Group::ring(area, queue, is_incremental, is_mapped, room);
+        let group = Group::ring(area, queue, leftover, is_mapped, room);
         let old = self.groups.lock().insert(bgid, Arc::new(group));
         drop(old);
         Ok(0)
@@ -559,7 +561,7 @@ impl Ring {
 
     fn remove_buffer_ring(&self, address: u64) -> Result {
         let request: BufReg = uaccess::read(address)?;
-        if request.resv != [0; 3] || request.flags != 0 {
+        if request.resv != [0; 5] || request.flags != 0 {
             return Err(Errno::EINVAL);
         }
         let old = {

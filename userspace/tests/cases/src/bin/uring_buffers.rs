@@ -39,6 +39,11 @@ struct Buffers<'a> {
 
 impl Buffers<'_> {
     fn new(ring: &Ring, group: u16, flags: u16, size: usize) -> Buffers<'_> {
+        Self::leaving(ring, group, flags, size, 0)
+    }
+
+    /// Buffers of which a part is used only if it has `min_left` bytes.
+    fn leaving(ring: &Ring, group: u16, flags: u16, size: usize, min_left: u32) -> Buffers<'_> {
         let memory = Region::anonymous(1 + (size * 8).div_ceil(PAGE), MAP_PRIVATE);
         let is_mapped = flags & MMAP != 0;
         let about = BufferRing {
@@ -46,6 +51,7 @@ impl Buffers<'_> {
             ring_entries: 8,
             bgid: group,
             flags,
+            min_left,
             ..BufferRing::default()
         };
         let address = &raw const about as u64;
@@ -241,18 +247,41 @@ fn incremental() {
     expect((cqe.res, cqe.buffer()), (4, Some(1)), "the next buffer");
 }
 
+/// A buffer with less left than the ring asks for is not used again.
+fn leftovers() {
+    let ring = Ring::new(8);
+    let mut buffers = Buffers::leaving(&ring, 1, INCREMENTAL, SIZE, 100);
+    buffers.add(&[0, 1]);
+    let (mut near, far) = must(UnixStream::pair(), "socketpair");
+    let receive = Sqe::new(Op::RECV, 1).on(&far).ioprio(MULTISHOT).select(1);
+    ring.start(&[receive]);
+    for (part, id, is_last) in [
+        (100usize, 0u16, false),
+        (56, 0, false),
+        (1, 0, true),
+        (9, 1, false),
+    ] {
+        must(near.write_all(&vec![b'a'; part]), "write");
+        let cqe = ring.wait();
+        let more = cqe.flags & cqe::BUF_MORE != 0;
+        let got = (cqe.res as usize, cqe.buffer(), more);
+        expect(got, (part, Some(id), !is_last), "a part that leaves enough");
+    }
+    expect(buffers.head(), 1, "the head");
+}
+
 fn bundles() {
     let ring = Ring::new(8);
     let mut buffers = Buffers::new(&ring, 1, 0, 16);
     buffers.add(&[0, 1, 2, 3, 4]);
     let (mut near, far) = must(UnixStream::pair(), "socketpair");
-    must(near.write_all(&[b'a'; 40]), "write");
+    must(near.write_all(&[b'a'; 48]), "write");
     let receive = Sqe::new(Op::RECV, 1).on(&far).ioprio(BUNDLE).select(1);
     ring.start(&[receive]);
     let cqe = ring.wait();
-    expect((cqe.res, cqe.buffer()), (40, Some(0)), "over three buffers");
+    expect((cqe.res, cqe.buffer()), (48, Some(0)), "over three buffers");
     expect(buffers.head(), 3, "three are taken");
-    expect(&buffers.buffer(2)[..8], &[b'a'; 8], "the last part");
+    expect(buffers.buffer(2), &[b'a'; 16], "the last part");
 
     // And back: all buffers that are there in one send.
     let send = Sqe::new(Op::SEND, 2).on(&far).ioprio(BUNDLE).select(1);
@@ -308,10 +337,17 @@ fn mistakes() {
         ),
         (
             BufferRing {
-                resv: [1, 0, 0],
+                resv: [1, 0, 0, 0, 0],
                 ..good
             },
             "a reserved field",
+        ),
+        (
+            BufferRing {
+                min_left: 1,
+                ..good
+            },
+            "what has to be left of whole buffers",
         ),
     ] {
         expect(register(about), Err(EINVAL), what);
@@ -365,6 +401,7 @@ fn main() {
     takes_in_order();
     until_told();
     incremental();
+    leftovers();
     bundles();
     mistakes();
     vectors();
