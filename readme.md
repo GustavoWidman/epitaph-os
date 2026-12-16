@@ -76,8 +76,9 @@ behind that sit the pieces a linux program expects to find:
   the submitting call, sockets and disks call back when they are ready, and a thread is only
   used for what has to sleep. liburing's own tests and qemu's block layer run on it.
 - **tcp/ip** over loopback and virtio-net cards: tcp, udp, icmp and raw sockets for ipv4 and
-  ipv6, with arp, neighbor discovery, slaac and a routing table, and no lock shared by every
-  packet. python's `http.server` answers `urllib` over `127.0.0.1`, `::1` and `localhost`
+  ipv6, with arp, neighbor discovery and slaac, and no lock shared by every packet. it routes
+  between interfaces by tables and rules, bridges them, and gives programs tun and tap devices:
+  `ip`, `bridge` and `ss` set it up and look at it, and `wireguard-go` runs a tunnel through it. python's `http.server` answers `urllib` over `127.0.0.1`, `::1` and `localhost`
   unmodified, busybox `udhcpc` leases an address for `eth0` and `ip` shows it, and nixpkgs' `curl`
   fetches through it.
 - **a vdso**, so glibc and musl read the clock without entering the kernel.
@@ -224,9 +225,10 @@ add each kind of test.
 
 - **the network has only met qemu's.** qemu's user network offers one queue and no checksum or
   segmentation offload, so the driver's code for those has never seen a device. there is no
-  firewall and no duplicate address detection, the kernel won't forward a packet, so a container
-  reaches the machine and no further and podman wants `--network none` or `host`, and a datagram
-  larger than the mtu gets `EMSGSIZE` instead of fragments.
+  firewall, no nat and no duplicate address detection, so a container reaches what has a route
+  back to it and no further, and podman wants `--network none` or `host`. bridges don't speak
+  spanning tree, so a loop of them is a loop, and ipv6 datagrams larger than the mtu get
+  `EMSGSIZE` instead of fragments.
 - **ext4 writes need 4 KiB blocks.** a filesystem with smaller blocks mounts read-only, and
   quota, `meta_bg`, encryption, verity and casefold are refused. the journal runs in ordered mode
   only.
