@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use cases::aio::{Context, Iocb, FDSYNC, FSYNC, POLL, PREAD, PREADV, PWRITE, PWRITEV};
 
 use cases::identity::{expect, must};
+use cases::memory::{Region, MAP_PRIVATE, PAGE};
 use cases::raw::{call, Sys, EAGAIN, EBADF, EFAULT, EINPROGRESS, EINTR, EINVAL, EOPNOTSUPP};
 use cases::{ev, sys};
 
@@ -294,6 +295,54 @@ fn ring() {
     expect(context.destroy(), Ok(0), "io_destroy");
 }
 
+/// Rings that the program moves or unmaps.
+fn moved_rings() {
+    const MAYMOVE_FIXED: u64 = 3;
+    let source = must(File::open("/proc/self/exe"), "open a file");
+    let mut back = [0u8; 4];
+    let read = Iocb::new(PREAD, source.as_raw_fd(), 5).with(back.as_mut_ptr(), 4, 0);
+    let target = Region::anonymous(1, MAP_PRIVATE);
+    let target = target.at as u64;
+    let old = Context::new(8);
+    let size = PAGE as u64;
+    let args = [old.0, size, size, MAYMOVE_FIXED, target];
+    expect(call(Sys::mremap, args), Ok(target), "move a ring");
+    expect(old.submit(&mut [read]), Err(EINVAL), "its old address");
+    let new = Context(target);
+    expect(new.submit(&mut [read]), Ok(1), "its new one");
+    expect(new.results(1), vec![(5, 4)], "what it read");
+
+    // One ring takes the place of another that was unmapped, whose requests
+    // end with the program.
+    let in_use = || {
+        let text = must(std::fs::read_to_string("/proc/sys/fs/aio-nr"), "aio-nr");
+        must(text.trim().parse::<u32>(), "a number")
+    };
+    let (reader, _writer) = pipe();
+    let before = in_use();
+    // SAFETY: the child only makes calls and leaves.
+    let child = unsafe { sys::fork() };
+    if child == 0 {
+        for _ in 0..4 {
+            let context = Context::new(8);
+            expect(
+                context.submit(&mut [poll(&reader, POLLIN, 1)]),
+                Ok(1),
+                "poll",
+            );
+            must(call(Sys::munmap, [context.0, size]), "munmap");
+        }
+        expect(in_use() >= before + 32, true, "they are there");
+        std::process::exit(0);
+    }
+    expect(sys::wait(child), 0, "the child");
+    let start = Instant::now();
+    while in_use() != before && start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    expect(in_use(), before, "requests of contexts that are gone");
+}
+
 fn polls() {
     let context = Context::new(8);
     let (out, mut into) = pipe();
@@ -442,6 +491,7 @@ fn main() {
     transfers();
     refusals();
     ring();
+    moved_rings();
     polls();
     interruptions();
     ends();
