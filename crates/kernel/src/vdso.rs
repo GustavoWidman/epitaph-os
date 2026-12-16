@@ -222,8 +222,12 @@ impl Vdso {
 
 /// Maps the vDSO into the address space of a new image and returns where its
 /// image starts. With `clocks_apart` it is the one for time namespaces.
-pub fn map(space: &mut AddressSpace, clocks_apart: bool) -> Result<VirtAddr, Errno> {
-    get()?.map(space, clocks_apart, Placement::Anywhere)
+pub fn map(
+    space: &mut AddressSpace,
+    clocks_apart: bool,
+    placement: Placement,
+) -> Result<VirtAddr, Errno> {
+    get()?.map(space, clocks_apart, placement)
 }
 
 /// Puts the vDSO that [`map`] would in the place of the one in `space`, if

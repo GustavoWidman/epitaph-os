@@ -5,7 +5,7 @@ use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{Errno, Personality};
 
-use super::{ExecFile, HOST_PERSONALITY};
+use super::ExecFile;
 use crate::mm::{
     user::{AddressSpace, Backing, MemoryObject, Placement, Protection, Sharing, VmaName},
     VirtAddr, PAGE_SIZE, USER_END,
@@ -35,6 +35,9 @@ pub(super) enum Role {
     Program,
     /// The `PT_INTERP` interpreter: a PIE loads wherever there is room.
     Interpreter,
+    /// What runs a program of another architecture, in a part of the address
+    /// space of its own.
+    Translator,
 }
 
 /// An ELF file mapped into an address space.
@@ -64,21 +67,27 @@ struct ProgramHeader {
     align: u64,
 }
 
+/// The ABI of the program that starts with `head`, if it is one for a machine
+/// that there are programs of.
+pub(super) fn personality_of(head: &[u8]) -> Option<Personality> {
+    let head = head.first_chunk::<HEADER_SIZE>()?;
+    let is_elf64 = head.starts_with(b"\x7fELF\x02\x01\x01");
+    Personality::from_elf_machine(u16_at(head, 18)).filter(|_| is_elf64)
+}
+
 pub(super) fn load(
     space: &mut AddressSpace,
     file: &dyn ExecFile,
     path: &[u8],
+    personality: Personality,
     role: Role,
 ) -> Result<LoadedElf, Errno> {
     let mut header = [0u8; HEADER_SIZE];
     read_exact(file, 0, &mut header)?;
-    if header[..7] != *b"\x7fELF\x02\x01\x01" {
+    if personality_of(&header) != Some(personality) {
         return Err(Errno::ENOEXEC);
     }
     let kind = u16_at(&header, 16);
-    let personality = Personality::from_elf_machine(u16_at(&header, 18))
-        .filter(|&personality| personality == HOST_PERSONALITY)
-        .ok_or(Errno::ENOEXEC)?;
     let entry = u64_at(&header, 24);
     let phoff = u64_at(&header, 32);
     let phnum = usize::from(u16_at(&header, 56));
@@ -138,10 +147,14 @@ pub(super) fn load(
             let start = space.layout().program & !(align.max().unwrap_or(PAGE).max(PAGE) - 1);
             start.checked_sub(low).ok_or(Errno::ENOEXEC)?
         }
-        (ET_DYN, Role::Interpreter) => {
+        (ET_DYN, Role::Interpreter | Role::Translator) => {
             let span = (high - low) as usize;
+            let placement = match role {
+                Role::Translator => Placement::ForTranslator,
+                _ => Placement::Anywhere,
+            };
             let base = space.map(
-                Placement::Anywhere,
+                placement,
                 span,
                 Protection::NONE,
                 Sharing::Private,
@@ -153,7 +166,8 @@ pub(super) fn load(
         }
         _ => return Err(Errno::ENOEXEC),
     };
-    if high + bias > USER_END {
+    let is_apart = space.layout().is_of_translator(low + bias);
+    if high + bias > USER_END || is_apart != (role == Role::Translator) {
         return Err(Errno::ENOEXEC);
     }
     // The first instruction must be a user address: on x86_64 a

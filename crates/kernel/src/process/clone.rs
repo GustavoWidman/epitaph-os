@@ -297,9 +297,11 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     if args.has(CloneFlags::CLONE_NNP) {
         child.set_no_new_privs();
     }
-    // A thread in the same memory registers a structure of its own.
+    child.set_translated(thread.is_translated());
+    // A thread in the same memory registers structures of its own.
     if !args.has(CloneFlags::CLONE_VM) {
         child.rseq.inherit(&thread.rseq);
+        child.translation.inherit(&thread.translation);
     }
     *child.keyrings.lock() = match sibling {
         true => keys::for_thread(thread),

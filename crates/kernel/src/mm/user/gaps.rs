@@ -2,6 +2,8 @@
 
 use core::ops::Range;
 
+use abi::native::translation::START;
+
 use super::{AddressSpace, MMAP_MIN};
 
 /// Where `MAP_32BIT` finds room, the second GiB.
@@ -83,6 +85,20 @@ impl AddressSpace {
             top = vma.needs_from();
         }
         top.checked_sub(len).filter(|start| LOW.contains(start))
+    }
+
+    /// The start of `len` free bytes at the top of the highest range in the
+    /// translator's part that has them, if there is such a part.
+    pub(super) fn find_gap_above(&self, len: u64) -> Option<u64> {
+        let mut top = self.layout.translator.mmap_top;
+        for vma in self.vmas.range(START..top).rev().map(|(_, vma)| vma) {
+            if top.saturating_sub(vma.end.as_u64()) >= len {
+                break;
+            }
+            top = vma.needs_from();
+        }
+        top.checked_sub(len)
+            .filter(|&start| self.layout.is_of_translator(start))
     }
 
     /// Takes note that a mapping gave back addresses from `start` to `end`.

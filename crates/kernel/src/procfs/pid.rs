@@ -769,15 +769,7 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
     let memory = memory.unwrap_or_default();
     let blocked = thread.map_or(0, |thread| thread.with_signals(|signals| signals.mask));
     let handlers = process.signal_handlers();
-    let (mut ignored, mut caught) = (0u64, 0u64);
-    for number in 1..=64u32 {
-        let action = handlers.action(Signal(number));
-        match action.sa_handler {
-            crate::process::signal::SIG_DFL => {}
-            crate::process::signal::SIG_IGN => ignored |= 1 << (number - 1),
-            _ => caught |= 1 << (number - 1),
-        }
-    }
+    let (ignored, caught) = (handlers.ignored(), handlers.caught());
     let tracer = thread.map_or(0, |thread| thread.trace().tracer_pid(view));
     let (pending, shared) = thread.map_or((0, 0), Thread::pending_sets);
     let numbers = |pid: Pid| {

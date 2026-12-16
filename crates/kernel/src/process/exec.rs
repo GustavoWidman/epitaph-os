@@ -18,6 +18,7 @@ use crate::{
     fs, futex,
     mm::user::{layout::Layout, FileObject, MemoryObject},
     sched::{self, Task},
+    sync::SpinLock,
     syscall::mount::may_give_privileges,
     uring,
 };
@@ -97,6 +98,7 @@ pub fn execve(
     // What is under way for the old address space ends in it.
     uring::leave(true);
     work::settle();
+    thread.leave_translator();
     let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
     if robust_list != 0 {
         futex::leave_robust(&thread.mm(), thread.shown_tid() as u32, robust_list);
@@ -121,6 +123,7 @@ pub fn execve(
     let personality = image.personality as u8;
     process.personality.store(personality, Ordering::Relaxed);
     process.is_native.store(image.is_native, Ordering::Relaxed);
+    thread.set_translated(image.is_translated);
     {
         let mut handlers = process.signal_handlers.lock();
         if Arc::strong_count(&handlers) > 1 {
@@ -228,6 +231,28 @@ impl Named<'_> {
     }
 }
 
+/// What programs of the other architecture run under.
+static TRANSLATOR: SpinLock<Option<Arc<VfsFile>>> = SpinLock::new(None);
+
+/// Has them run under the program in `file` from their next `execve` on, or
+/// not at all. `ENOEXEC` if the file is no program of this CPU's.
+pub fn set_translator(file: Option<Arc<OpenFile>>) -> Result<(), Errno> {
+    let translator = match file {
+        Some(file) => {
+            let running = file.path().ok_or(Errno::EACCES)?.run()?;
+            let file = VfsFile { file, running };
+            if !exec::is_for_host(&file)? {
+                return Err(Errno::ENOEXEC);
+            }
+            Some(Arc::new(file))
+        }
+        None => None,
+    };
+    let old = core::mem::replace(&mut *TRANSLATOR.lock(), translator);
+    drop(old);
+    Ok(())
+}
+
 /// Loads the program `named` into a new address space, following `#!`
 /// interpreters, whose files then say what privileges the program has.
 fn load<'a>(
@@ -244,6 +269,7 @@ fn load<'a>(
         cred: &cred,
     };
     let namespaces = thread.namespaces();
+    let translator = TRANSLATOR.lock().clone();
     let readable = Cell::new(true);
     let open = |named: &Named| -> Result<VfsFile, Errno> {
         let file = named.open(&caller)?;
@@ -292,6 +318,7 @@ fn load<'a>(
             layout,
             stack_limit,
             clocks_apart: !namespaces.time_for_children.is_initial(),
+            translator: translator.as_deref().map(|file| file as &dyn ExecFile),
         };
         let mut open_interpreter = |name: &[u8]| -> Result<Box<dyn ExecFile>, Errno> {
             Ok(Box::new(open(&Named::path(name))?))

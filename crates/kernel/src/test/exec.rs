@@ -68,6 +68,7 @@ fn args<'a>(path: &'a [u8], argv: &'a [&'a [u8]]) -> ExecArgs<'a> {
         layout: Layout::fixed(STACK_LIMIT),
         stack_limit: STACK_LIMIT,
         clocks_apart: false,
+        translator: None,
     }
 }
 

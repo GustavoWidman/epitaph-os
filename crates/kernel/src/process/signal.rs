@@ -12,17 +12,21 @@
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
-use abi::{Errno, KernelSigaction, Pod, SigactionFlags, SigaltStack, Siginfo, Signal, Sysno};
+use abi::{
+    native::translation::INTERRUPTED, Errno, KernelSigaction, Pod, SigactionFlags, SigaltStack,
+    Siginfo, Signal, Sysno,
+};
 use cred::{Cred, OVERFLOW_ID};
 use landlock::Scope;
 use vfs::PollEvents;
 
 use super::{
-    coredump, current, exit, timers::Shot, trace, Current, Life, Notice, Pid, Process, Thread,
-    ThreadSignals, NSIG, SS_DISABLE,
+    coredump, current, exit, timers::Shot, trace, translation, Current, Life, Notice, Pid, Process,
+    Thread, ThreadSignals, NSIG, SS_DISABLE,
 };
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
+    exec::HOST_PERSONALITY,
     kprintln,
     mm::VirtAddr,
     sched::{self, Task, WaitQueue},
@@ -169,7 +173,7 @@ impl Pending {
 
     /// Queues `message`; a standard signal already pending absorbs it. That
     /// of a timer, which has only one, is queued whatever is there.
-    fn add(&mut self, message: Message) -> Result<(), Errno> {
+    pub(super) fn add(&mut self, message: Message) -> Result<(), Errno> {
         let signal = message.signal();
         if message.shot.is_none() {
             if signal.0 < FIRST_REALTIME && self.set & bit(signal) != 0 {
@@ -522,6 +526,46 @@ pub fn force(info: Siginfo) {
     let _ = generate(current.process(), Some(current.task()), info.into());
 }
 
+/// Raises the signal in `info` for what the instruction did that `frame` is
+/// at. A translator gets to see whose fault it is first, and a fault that it
+/// is not ready for ends the process. What is no fault, for want of memory or
+/// because a tracer asked for it, it does not hear of.
+pub fn fault(frame: &mut TrapFrame, info: Siginfo) {
+    let signal = signal_of(&info);
+    let told = {
+        let current = current();
+        let thread = current.thread();
+        let is_fault = match signal {
+            Signal::SIGKILL => false,
+            Signal::SIGTRAP => !thread.trace().is_attached(),
+            _ => true,
+        };
+        match thread.is_translated() && is_fault {
+            true => Some(translation::fault(frame, thread, info)),
+            false => None,
+        }
+    };
+    match told {
+        None => force(info),
+        Some(Ok(())) => {}
+        Some(Err(_)) => {
+            report_fault(frame, current().process(), signal, &info);
+            die(frame, info)
+        }
+    }
+}
+
+/// Raises the signal of `info` for a program that is translated, if it is one
+/// that comes of what a program does.
+pub fn force_for_program(info: Siginfo) -> Result<(), Errno> {
+    let signal = signal_of(&info);
+    if !valid(signal.0) || SYNCHRONOUS & bit(signal) == 0 {
+        return Err(Errno::EINVAL);
+    }
+    force(info);
+    Ok(())
+}
+
 /// Acts on a new signal and queues it. `thread` is the target thread of a
 /// thread-directed signal.
 fn generate(
@@ -855,11 +899,43 @@ pub(crate) fn is_killed(thread: &Thread) -> bool {
     thread.exit_requested.load(Ordering::Acquire) || is_ending(thread.process())
 }
 
-/// Whether a signal is pending that `thread` does not block.
+/// Whether a signal is pending that `thread`, which is the caller, does not
+/// block, and that its translator, if it has one, was not told of.
 fn deliverable(thread: &Thread) -> bool {
+    let set = unblocked(thread);
+    set != 0
+        && (!thread.translation.has_announced()
+            || set & !thread.process().signal_handlers().caught() != 0)
+}
+
+/// The pending signals that `thread` does not block.
+fn unblocked(thread: &Thread) -> u64 {
     let (mask, own) = thread.with_signals(|signals| (signals.mask, signals.pending.set()));
     let shared = thread.process().pending.lock().set();
-    (own | shared) & !mask != 0
+    (own | shared) & !mask
+}
+
+/// Whether the program of the calling `thread`, which a translator runs, has a
+/// signal to handle before it makes another call.
+pub fn is_due(thread: &Thread) -> bool {
+    let translation = &thread.translation;
+    if !translation.has_announced() {
+        return false;
+    }
+    let is_due = translation.has_passed() || unblocked(thread) != 0;
+    if !is_due {
+        // Another thread took it.
+        hear(thread);
+    }
+    is_due
+}
+
+/// Has the calling `thread` go by its signals with handlers again after its
+/// translator was told of some.
+pub fn hear(thread: &Thread) {
+    if thread.translation.forget_announced() {
+        thread.notify();
+    }
 }
 
 /// Has `thread`, which is the caller, block what `change` makes of its mask,
@@ -873,7 +949,7 @@ pub fn change_mask(thread: &Thread, change: impl FnOnce(&mut ThreadSignals)) -> 
         signals.mask &= !UNBLOCKABLE;
         (old, signals.mask)
     });
-    if new & !old != 0 && thread.is_notified() {
+    if new & !old != 0 && (thread.is_notified() || thread.translation.has_announced()) {
         retarget(thread.process(), new & !old);
     }
     if old & !new != 0 && deliverable(thread) {
@@ -978,7 +1054,20 @@ enum Outcome {
 fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome {
     let current = current();
     let thread = current.thread();
-    match next_handler(&current, frame, &mut restart) {
+    if thread.is_translated() {
+        if let Err(outcome) = tell_translator(&current, frame, &mut restart) {
+            return outcome;
+        }
+        if thread.translation.is_for_program() && restart.is_some() {
+            // It depends on the handler whether the call starts over.
+            thread.translation.set_restart(restart);
+            frame.set_return(-i64::from(INTERRUPTED) as u64);
+        } else {
+            finish_restart(frame, restart, None);
+        }
+        return Outcome::Continue;
+    }
+    match next_handler(&current, frame, &mut restart, Handlers::Run) {
         Err(outcome) => outcome,
         Ok(None) => {
             finish_restart(frame, restart, None);
@@ -999,6 +1088,31 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
             Outcome::Continue
         }
     }
+}
+
+/// Does what there is to do about the signals of the calling thread that have
+/// no handler, and tells its translator if others are left. Only that knows
+/// the registers that a handler starts with.
+fn tell_translator(
+    current: &Current,
+    frame: &mut TrapFrame,
+    restart: &mut Option<Restart>,
+) -> Result<(), Outcome> {
+    let thread = current.thread();
+    while let Some((info, _)) = next_handler(current, frame, restart, Handlers::Leave)? {
+        if !thread.translation.pass(info) {
+            let _ = thread.with_signals(|signals| signals.pending.add(info.into()));
+        }
+        thread.translation.announce();
+    }
+    if thread.translation.has_announced() {
+        return Ok(());
+    }
+    match deliverable(thread) {
+        true => thread.translation.announce(),
+        false => restore_mask(thread),
+    }
+    Ok(())
 }
 
 /// Stands still for as long as the calling thread's process or tracer wants
@@ -1041,33 +1155,64 @@ fn stand_by(
     }
 }
 
+/// What [`next_handler`] does about signals that have one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handlers {
+    /// Takes the first, whose handler runs.
+    Run,
+    /// Leaves them for the thread's translator. But a tracer sees each before
+    /// it can have a handler, so the first comes even so if the translator has
+    /// not been told of any.
+    Leave,
+}
+
 /// Takes signals of the calling thread until one has a handler, and does
 /// what there is to do about the others. `None` once none is left.
 fn next_handler(
     current: &Current,
     frame: &mut TrapFrame,
     restart: &mut Option<Restart>,
+    handlers: Handlers,
 ) -> Result<Option<(Siginfo, KernelSigaction)>, Outcome> {
     let thread = current.thread();
     let process = thread.process();
     loop {
         stand_by(current, frame, restart)?;
+        let passed = match handlers {
+            Handlers::Run => thread.translation.take_passed(),
+            Handlers::Leave => None,
+        };
+        let has_passed = passed.is_some();
+        let left = match handlers {
+            Handlers::Leave
+                if !thread.trace().is_attached() || thread.translation.has_announced() =>
+            {
+                process.signal_handlers().caught()
+            }
+            _ => 0,
+        };
         let mask = thread.with_signals(|signals| signals.mask);
+        let passed = passed.map(|info| Taken {
+            info,
+            for_all: false,
+            continues: 0,
+        });
         let Some(Taken {
             mut info,
             for_all,
             continues,
-        }) = take(thread, mask)
+        }) = passed.or_else(|| take(thread, mask | left))
         else {
             return Ok(None);
         };
+        // A tracer may have come with the signal.
         let traced = thread.trace().is_attached();
-        if traced && !trace::signal_stop(current.task(), frame, restart, &mut info) {
+        if traced && !has_passed && !trace::signal_stop(current.task(), frame, restart, &mut info) {
             continue;
         }
         let signal = signal_of(&info);
         let blocks = || thread.with_signals(|signals| signals.mask & bit(signal) != 0);
-        if traced && blocks() {
+        if (traced || has_passed) && blocks() {
             // The tracer chose one that the thread blocks, or had the thread
             // block this one. It waits until the thread lets it through.
             if for_all {
@@ -1129,8 +1274,7 @@ fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Opti
     }
     match restart {
         Restart::Sleep(deadline) => {
-            let personality = current().process().personality();
-            let number = personality
+            let number = HOST_PERSONALITY
                 .syscall_number(Sysno::restart_syscall)
                 .expect("every personality has restart_syscall");
             *current().thread().restart_deadline.lock() = Some(deadline);
@@ -1240,21 +1384,83 @@ fn run_handler(
     Ok(())
 }
 
+/// What becomes of a system call that a signal interrupted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallFate {
+    Fails,
+    Repeats,
+    /// `restart_syscall` takes its place.
+    Resumes,
+}
+
+/// Takes the next signal of the calling thread for its translator, which runs
+/// the handler for a program with the stack pointer `sp`, if there is one.
+/// Says what becomes of the program's call that stopped with `restart` too.
+pub fn take_for_translator(
+    frame: &mut TrapFrame,
+    sp: u64,
+    mut restart: Option<Restart>,
+) -> (Option<SignalDelivery>, Option<CallFate>) {
+    // As in `deliver`, what ends the thread comes after the last reference.
+    let outcome = {
+        let current = current();
+        let thread = current.thread();
+        next_handler(&current, frame, &mut restart, Handlers::Run).and_then(|handler| {
+            let flags = handler.map(|(_, action)| action.sa_flags);
+            let fate = restart.map(|restart| match (starts_over(restart, flags), restart) {
+                (false, _) => CallFate::Fails,
+                (true, Restart::Sleep(deadline)) => {
+                    *thread.restart_deadline.lock() = Some(deadline);
+                    CallFate::Resumes
+                }
+                (true, _) => CallFate::Repeats,
+            });
+            let Some((info, action)) = handler else {
+                restore_mask(thread);
+                return Ok((None, fate));
+            };
+            let status = super::ExitStatus::Killed {
+                signal: Signal::SIGSEGV,
+                core: false,
+            };
+            let delivery =
+                prepare_handler(thread, sp, info, action).ok_or(Outcome::ExitGroup(status))?;
+            begin_handler(thread, &delivery);
+            Ok((Some(delivery), fate))
+        })
+    };
+    match outcome {
+        Ok(taken) => taken,
+        Err(Outcome::ExitThread(status)) => exit::exit_thread(status),
+        Err(Outcome::ExitGroup(status)) => exit::exit_group(status),
+        Err(Outcome::Continue) => (None, None),
+    }
+}
+
 /// `rt_sigreturn`: restores the registers, mask and alternate stack the
 /// signal frame at the user stack pointer saved, and returns the restored
 /// return register. A frame that the CPU would not take raises `SIGSEGV`.
 pub fn sigreturn(frame: &mut TrapFrame) -> u64 {
+    let is_translated = current().thread().is_translated();
     let Ok(saved) = CurrentArch::pop_signal_frame(frame) else {
-        force(info(Signal::SIGSEGV, SI_KERNEL));
-        return 0;
+        fault(frame, info(Signal::SIGSEGV, SI_KERNEL));
+        // The translator looks at the fault with registers of its own.
+        return if is_translated {
+            frame.return_value()
+        } else {
+            0
+        };
     };
-    leave_handler(saved.mask, saved.altstack, frame.sp());
+    // A translator comes from a fault of its own, with none of this.
+    if !is_translated {
+        leave_handler(saved.mask, saved.altstack, frame.sp());
+    }
     frame.return_value()
 }
 
 /// Puts back the `mask` that a signal frame saved, and the alternate stack
 /// unless the calling thread, with the stack pointer `sp` now, is on it.
-fn leave_handler(mask: u64, altstack: SigaltStack, sp: u64) {
+pub fn leave_handler(mask: u64, altstack: SigaltStack, sp: u64) {
     change_mask(current().thread(), |signals| {
         signals.mask = mask;
         if !on_stack(&signals.altstack, sp) {

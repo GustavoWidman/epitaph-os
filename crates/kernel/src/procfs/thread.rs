@@ -58,7 +58,7 @@ pub(super) fn wait_channel(process: &Process, task: &Arc<Task>) -> String {
     process
         .frame_of_sleeping(task)
         .and_then(|frame| {
-            let personality = process.personality();
+            let personality = task.user()?.personality();
             let call = personality.decode_syscall(frame.syscall_number(), frame.syscall_args());
             Some(call.ok()?.sysno.name().to_string())
         })

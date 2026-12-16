@@ -46,10 +46,13 @@ use crate::{
 
 /// What a thread has to do at a system call besides the call, as bits of
 /// [`Thread::call_work`].
-pub(super) const LIMITED: u8 = 1;
+/// It has limits of `seccomp`.
+pub(crate) const LIMITED: u8 = 1;
 const CALLS: u8 = 1 << 1;
 const EMULATES: u8 = 1 << 2;
 const STEPS: u8 = 1 << 3;
+/// A translator makes the calls.
+pub(crate) const TRANSLATED: u8 = 1 << 4;
 
 /// How a thread runs until it next has a reason to stop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -296,6 +299,14 @@ impl Thread {
 
     pub(super) fn add_call_work(&self, bits: u8) {
         self.call_work.fetch_or(bits, Ordering::AcqRel);
+    }
+
+    /// Says whether a translator makes the thread's calls.
+    pub(super) fn set_translated(&self, is_translated: bool) {
+        self.call_work.fetch_and(!TRANSLATED, Ordering::AcqRel);
+        if is_translated {
+            self.add_call_work(TRANSLATED);
+        }
     }
 
     /// How the tracer has the thread run.

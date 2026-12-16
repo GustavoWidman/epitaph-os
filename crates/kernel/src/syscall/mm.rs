@@ -15,7 +15,7 @@ use crate::{
         user::{Backing, FileObject, Placement, Protection, Sharing, Traits, Vma, VmaName},
         VirtAddr, PAGE_SIZE,
     },
-    process::{self, current, may_lock_more, with_mm, Mm},
+    process::{self, current, may_lock_more, translation::within_reach, with_mm, Mm},
     uring,
 };
 
@@ -70,6 +70,14 @@ const KNOWN_FLAGS: MapFlags = MapFlags(
         | MapFlags::MAP_UNINITIALIZED.0,
 );
 
+/// Where memory goes that the caller names no place for.
+pub(super) fn anywhere() -> Placement {
+    match current().thread().is_translating() {
+        true => Placement::ForTranslator,
+        false => Placement::Anywhere,
+    }
+}
+
 /// Anonymous mappings, and mappings of a file's pages.
 pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64) -> Result {
     let flags = MapFlags(flags);
@@ -112,15 +120,17 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     let at = VirtAddr::new(address);
     let low = cfg!(target_arch = "x86_64") && flags.contains(MapFlags::MAP_32BIT);
     let placement = if flags.contains(MapFlags::MAP_FIXED_NOREPLACE) {
+        within_reach(address, len)?;
         Placement::FixedNoReplace(at)
     } else if flags.contains(MapFlags::MAP_FIXED) {
+        within_reach(address, len)?;
         Placement::Fixed(at)
     } else if low {
         Placement::Low(at)
-    } else if address != 0 {
+    } else if address != 0 && within_reach(address, len).is_ok() {
         Placement::Hint(at)
     } else {
-        Placement::Anywhere
+        anywhere()
     };
     let protection = Protection::from_prot(ProtFlags(prot));
     let len = usize::try_from(len).map_err(|_| Errno::ENOMEM)?;
@@ -319,9 +329,10 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_address: u64
         return Err(Errno::EINVAL);
     }
     let to = if flags & MREMAP_FIXED != 0 {
+        within_reach(new_address, new_len).map_err(|_| Errno::EINVAL)?;
         Some(Placement::Fixed(VirtAddr::new(new_address)))
     } else if flags & MREMAP_MAYMOVE != 0 {
-        Some(Placement::Anywhere)
+        Some(anywhere())
     } else {
         None
     };

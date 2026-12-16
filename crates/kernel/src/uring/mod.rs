@@ -45,7 +45,7 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use abi::{uring::*, Errno};
+use abi::{uring::*, Errno, Personality};
 use cred::Cred;
 use uring::{
     restrict::Restrictions,
@@ -181,6 +181,8 @@ pub struct Ring {
     counted: IrqSpinLock<Counted>,
     is_enabled: AtomicBool,
     is_restricted: AtomicBool,
+    /// What its requests go by: a translator's are not those of the program.
+    abi: Personality,
     personalities: IrqSpinLock<BTreeMap<u16, (Arc<Cred>, Room)>>,
     /// The thread that `IORING_SETUP_SINGLE_ISSUER` says is the only one to
     /// submit.

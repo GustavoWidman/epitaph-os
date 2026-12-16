@@ -7,7 +7,7 @@ use abi::{Errno, KernelSigaction, Personality, SigaltStack, Siginfo, Signal};
 
 use super::{time::deadline_after, time::read_duration, Result};
 use crate::{
-    arch::{TrapFrame, UserFrame},
+    arch::TrapFrame,
     process::{
         self, current,
         signal::{self, bit, Message, Restart, SIG_DFL, SIG_IGN, SI_TKILL, SI_USER, UNBLOCKABLE},
@@ -174,10 +174,9 @@ pub fn rt_sigreturn(frame: &mut TrapFrame) -> Result {
     Ok(signal::sigreturn(frame))
 }
 
-pub fn sigaltstack(personality: Personality, frame: &TrapFrame, new: u64, old: u64) -> Result {
+pub fn sigaltstack(personality: Personality, sp: u64, new: u64, old: u64) -> Result {
     let current = current();
     let thread = current.thread();
-    let sp = frame.sp();
     let stack = thread.with_signals(|signals| signals.altstack);
     if new != 0 {
         let requested: SigaltStack = uaccess::read(new)?;

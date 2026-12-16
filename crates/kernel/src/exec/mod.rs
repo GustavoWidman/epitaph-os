@@ -10,12 +10,12 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use abi::{Errno, Personality};
 
 use crate::mm::{
-    user::{layout::Layout, AddressSpace, MemoryObject},
+    user::{layout::Layout, AddressSpace, MemoryObject, Placement},
     VirtAddr,
 };
 
 pub use self::elf::build_id;
-use self::elf::Role;
+use self::{elf::Role, stack::Start};
 
 /// The personality of the binaries this CPU runs natively.
 #[cfg(target_arch = "x86_64")]
@@ -77,6 +77,8 @@ pub struct ExecArgs<'a> {
     pub stack_limit: u64,
     /// Its clocks are those of a time namespace, not the kernel's.
     pub clocks_apart: bool,
+    /// What runs the programs of the other architecture.
+    pub translator: Option<&'a dyn ExecFile>,
 }
 
 /// A program ready to enter user mode: activate `address_space`, then jump
@@ -89,6 +91,8 @@ pub struct Image {
     pub personality: Personality,
     /// It makes calls of Epitaph's own.
     pub is_native: bool,
+    /// What starts is the translator of the program.
+    pub is_translated: bool,
 }
 
 /// A `#!` script. The caller runs `interpreter` instead, with the arguments
@@ -108,8 +112,16 @@ pub enum Loaded {
 /// Opens the `PT_INTERP` interpreter a dynamic executable names.
 pub type OpenInterpreter<'a> = dyn FnMut(&[u8]) -> Result<Box<dyn ExecFile>, Errno> + 'a;
 
+/// Whether `file` is a program of this CPU's, as a translator has to be.
+pub fn is_for_host(file: &dyn ExecFile) -> Result<bool, Errno> {
+    let mut head = [0u8; 64];
+    let read = file.read_at(0, &mut head)?;
+    Ok(elf::personality_of(&head[..read]) == Some(HOST_PERSONALITY))
+}
+
 /// Loads `file` into a new address space. Fails with `ENOEXEC` for a file
-/// that is neither a script nor an ELF executable this CPU runs.
+/// that is neither a script nor an ELF executable that this CPU runs or that a
+/// translator runs on it.
 pub fn load(
     file: &dyn ExecFile,
     args: &ExecArgs<'_>,
@@ -121,17 +133,24 @@ pub fn load(
         return Ok(Loaded::Script(script));
     }
 
-    let mut address_space = AddressSpace::with_layout(args.layout)?;
-    let program = elf::load(&mut address_space, file, args.path, Role::Program)?;
+    let personality = elf::personality_of(&head[..read]).ok_or(Errno::ENOEXEC)?;
+    let translator = match personality == HOST_PERSONALITY {
+        true => None,
+        false => Some(args.translator.ok_or(Errno::ENOEXEC)?),
+    };
+    let layout = match translator {
+        Some(_) => args.layout.below_translator(),
+        None => args.layout,
+    };
+    let mut address_space = AddressSpace::with_layout(layout)?;
+    let mut load = |file: &dyn ExecFile, path: &[u8], role| {
+        elf::load(&mut address_space, file, path, personality, role)
+    };
+    let program = load(file, args.path, Role::Program)?;
     let interpreter = match &program.interpreter {
         Some(path) => {
-            let interpreter_file = open_interpreter(path)?;
-            let interpreter = elf::load(
-                &mut address_space,
-                interpreter_file.as_ref(),
-                path,
-                Role::Interpreter,
-            )?;
+            let file = open_interpreter(path)?;
+            let interpreter = load(file.as_ref(), path, Role::Interpreter)?;
             if interpreter.interpreter.is_some() {
                 return Err(Errno::ELIBBAD);
             }
@@ -139,21 +158,87 @@ pub fn load(
         }
         None => None,
     };
-    let heap = program.end.as_u64() + args.layout.before_heap;
+    let heap = program.end.as_u64() + layout.before_heap;
     address_space.init_brk(VirtAddr::new(heap));
 
-    crate::vdso::map(&mut address_space, args.clocks_apart)?;
-    let stack_pointer = stack::build(&mut address_space, &program, interpreter.as_ref(), args)?;
     let entry = interpreter
         .as_ref()
         .map_or(program.entry, |interpreter| interpreter.entry);
-    Ok(Loaded::Image(Box::new(Image {
+    let start = Start {
+        program: &program,
+        interpreter: interpreter.as_ref(),
+        top: layout.stack_top,
+        translates: None,
+    };
+    let image = match translator {
+        None => {
+            crate::vdso::map(&mut address_space, args.clocks_apart, Placement::Anywhere)?;
+            let stack_pointer = stack::build(&mut address_space, &start, args)?;
+            Image {
+                address_space,
+                entry,
+                stack_pointer,
+                personality,
+                is_native: program.is_native,
+                is_translated: false,
+            }
+        }
+        Some(file) => {
+            let stack_pointer = stack::build(&mut address_space, &start, args)?;
+            load_translator(address_space, file, args, entry, stack_pointer, personality)?
+        }
+    };
+    Ok(Loaded::Image(Box::new(image)))
+}
+
+/// Puts the translator in `file` above a program of another architecture that
+/// starts at `entry` with its stack at `stack_pointer`.
+fn load_translator(
+    mut address_space: AddressSpace,
+    file: &dyn ExecFile,
+    args: &ExecArgs<'_>,
+    entry: VirtAddr,
+    stack_pointer: VirtAddr,
+    personality: Personality,
+) -> Result<Image, Errno> {
+    const NAME: &[u8] = b"[translator]";
+    let translator = elf::load(
+        &mut address_space,
+        file,
+        NAME,
+        HOST_PERSONALITY,
+        Role::Translator,
+    )?;
+    if translator.interpreter.is_some() {
+        return Err(Errno::ENOEXEC);
+    }
+    // What `/proc` says of the process is of the program.
+    let shown = address_space.image_mut().clone();
+    let placement = Placement::ForTranslator;
+    crate::vdso::map(&mut address_space, args.clocks_apart, placement)?;
+    let start = Start {
+        program: &translator,
+        interpreter: None,
+        top: args.layout.translator.stack_top,
+        translates: Some((entry, stack_pointer)),
+    };
+    let args = ExecArgs {
+        path: NAME,
+        started_as: NAME,
+        argv: &[NAME],
+        envp: &[],
+        ..*args
+    };
+    let stack_pointer = stack::build(&mut address_space, &start, &args)?;
+    *address_space.image_mut() = shown;
+    Ok(Image {
         address_space,
-        entry,
+        entry: translator.entry,
         stack_pointer,
-        personality: program.personality,
-        is_native: program.is_native,
-    })))
+        personality,
+        is_native: translator.is_native,
+        is_translated: true,
+    })
 }
 
 /// `BINPRM_BUF_SIZE`: how much of a script's first line counts.

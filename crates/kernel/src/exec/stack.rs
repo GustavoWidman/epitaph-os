@@ -5,11 +5,15 @@
 
 use alloc::vec::Vec;
 
-use abi::{rseq::Rseq, AuxType, Errno, Personality};
+use abi::{
+    native::translation::{AT_PROGRAM_ENTRY, AT_PROGRAM_STACK},
+    rseq::Rseq,
+    AuxType, Errno, Personality,
+};
 
 use super::{
     elf::{LoadedElf, PHDR_SIZE},
-    ExecArgs,
+    ExecArgs, HOST_PERSONALITY,
 };
 use crate::{
     arch::{contract::user::User, CurrentArch},
@@ -26,18 +30,33 @@ const SPARE: u64 = 128 << 10;
 /// them.
 const OTHERS: u64 = PAGE_SIZE as u64;
 
+/// What a stack is for and where it goes.
+pub(super) struct Start<'a> {
+    pub program: &'a LoadedElf,
+    pub interpreter: Option<&'a LoadedElf>,
+    pub top: u64,
+    /// Where the program starts that `program` translates, and its stack
+    /// pointer.
+    pub translates: Option<(VirtAddr, VirtAddr)>,
+}
+
 /// Maps the stack and fills it, returning the initial stack pointer.
 pub(super) fn build(
     space: &mut AddressSpace,
-    program: &LoadedElf,
-    interpreter: Option<&LoadedElf>,
+    start: &Start<'_>,
     args: &ExecArgs<'_>,
 ) -> Result<VirtAddr, Errno> {
+    let &Start {
+        program,
+        interpreter,
+        top,
+        translates,
+    } = start;
     let mut protection = Protection::READ.union(Protection::WRITE);
     if program.executable_stack {
         protection = protection.union(Protection::EXEC);
     }
-    let (top, below_strings) = (args.layout.stack_top, args.layout.below_strings);
+    let below_strings = args.layout.below_strings;
     let strings = [args.started_as]
         .into_iter()
         .chain(args.argv.iter().copied());
@@ -74,10 +93,12 @@ pub(super) fn build(
     let random_bytes = stack.push(&random_bytes)?;
 
     let credentials = args.credentials;
-    #[cfg(target_arch = "aarch64")]
-    let [hwcap, hwcap2, hwcap3] = crate::arch::aarch64::features::hwcaps();
-    #[cfg(target_arch = "x86_64")]
-    let (hwcap, hwcap2) = (hwcap::hwcap(), hwcap::hwcap2());
+    // What a translated program has of this, its translator says.
+    let is_translated = program.personality != HOST_PERSONALITY;
+    let [hwcap, hwcap2, hwcap3] = match is_translated {
+        true => [0; 3],
+        false => CurrentArch::hwcaps(),
+    };
     let mut auxv = Vec::from([
         (AuxType::AT_HWCAP, hwcap),
         (AuxType::AT_PAGESZ, PAGE_SIZE as u64),
@@ -98,17 +119,28 @@ pub(super) fn build(
         (AuxType::AT_SECURE, credentials.secure.into()),
         (AuxType::AT_RANDOM, random_bytes),
         (AuxType::AT_HWCAP2, hwcap2),
-        #[cfg(target_arch = "aarch64")]
-        (AuxType::AT_HWCAP3, hwcap3),
         (AuxType::AT_EXECFN, execfn),
         (AuxType::AT_PLATFORM, platform),
-        (AuxType::AT_RSEQ_FEATURE_SIZE, Rseq::FEATURES as u64),
-        (AuxType::AT_RSEQ_ALIGN, Rseq::ALIGN as u64),
     ]);
-    if let Some(vdso) = stack.space.vdso() {
-        auxv.push((AuxType::AT_SYSINFO_EHDR, vdso.as_u64()));
+    if program.personality == Personality::LinuxAarch64 {
+        auxv.push((AuxType::AT_HWCAP3, hwcap3));
     }
-    auxv.push((AuxType::AT_MINSIGSTKSZ, CurrentArch::least_signal_stack()));
+    let least_signal_stack = if is_translated {
+        auxv.push((AuxType::AT_SYSINFO_EHDR, 0));
+        program.personality.min_sigstksz() as u64
+    } else {
+        auxv.push((AuxType::AT_RSEQ_FEATURE_SIZE, Rseq::FEATURES as u64));
+        auxv.push((AuxType::AT_RSEQ_ALIGN, Rseq::ALIGN as u64));
+        if let Some(vdso) = stack.space.vdso() {
+            auxv.push((AuxType::AT_SYSINFO_EHDR, vdso.as_u64()));
+        }
+        CurrentArch::least_signal_stack()
+    };
+    auxv.push((AuxType::AT_MINSIGSTKSZ, least_signal_stack));
+    if let Some((entry, stack_pointer)) = translates {
+        auxv.push((AuxType(AT_PROGRAM_ENTRY), entry.as_u64()));
+        auxv.push((AuxType(AT_PROGRAM_STACK), stack_pointer.as_u64()));
+    }
     auxv.push((AuxType::AT_NULL, 0));
 
     stack.space.image_mut().auxv = auxv
@@ -168,28 +200,5 @@ fn platform(personality: Personality) -> &'static [u8] {
     match personality {
         Personality::LinuxX86_64 => b"x86_64",
         Personality::LinuxAarch64 => b"aarch64",
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-mod hwcap {
-    use core::sync::atomic::{AtomicU32, Ordering};
-
-    /// `CPUID.1:EDX`, as Linux reports it. A hypervisor traps `CPUID`, so it
-    /// runs once.
-    pub(super) fn hwcap() -> u64 {
-        static FEATURES: AtomicU32 = AtomicU32::new(0);
-        let mut features = FEATURES.load(Ordering::Relaxed);
-        if features == 0 {
-            features = core::arch::x86_64::__cpuid(1).edx;
-            FEATURES.store(features, Ordering::Relaxed);
-        }
-        features.into()
-    }
-
-    /// The `HWCAP2` bits name kernel-enabled features, `FSGSBASE` and
-    /// `MWAIT` from ring 3, neither of which this kernel enables.
-    pub(super) fn hwcap2() -> u64 {
-        0
     }
 }

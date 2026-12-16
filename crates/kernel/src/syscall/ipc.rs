@@ -69,7 +69,7 @@ pub fn shmat(id: i32, address: u64, flags: u32) -> Result {
     }
     let at = VirtAddr::new(start);
     let placement = match (address, replace) {
-        (0, _) => Placement::Anywhere,
+        (0, _) => super::mm::anywhere(),
         (_, true) => Placement::Fixed(at),
         (_, false) => Placement::FixedNoReplace(at),
     };

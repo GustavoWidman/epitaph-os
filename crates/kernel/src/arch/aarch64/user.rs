@@ -255,6 +255,10 @@ impl user::User for Aarch64 {
         0
     }
 
+    fn hwcaps() -> [u64; 3] {
+        super::features::hwcaps()
+    }
+
     fn least_signal_stack() -> u64 {
         abi::Personality::LinuxAarch64.min_sigstksz() as u64
     }

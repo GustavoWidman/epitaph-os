@@ -30,6 +30,7 @@ pub mod signal;
 mod slack;
 pub mod timers;
 pub mod trace;
+pub mod translation;
 mod usage;
 mod wait;
 pub mod work;
@@ -58,7 +59,7 @@ pub use self::clone::{clone, forks, CloneArgs};
 pub use self::compare::Shared;
 use self::cputime::Account;
 pub use self::cred::{acting_as, capable, change_cred, confine, cred, require, user_ns, with_cred};
-pub use self::exec::{execve, shares_fs, Named};
+pub use self::exec::{execve, set_translator, shares_fs, Named};
 pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;
 use self::limits::Limits;
@@ -1135,6 +1136,24 @@ impl SignalHandlers {
         self.actions.lock().0[signal.0 as usize - 1]
     }
 
+    /// The signals that have a handler.
+    pub fn caught(&self) -> u64 {
+        self.whose(|handler| !matches!(handler, signal::SIG_DFL | signal::SIG_IGN))
+    }
+
+    /// The signals that are ignored, whatever comes of the default.
+    pub fn ignored(&self) -> u64 {
+        self.whose(|handler| handler == signal::SIG_IGN)
+    }
+
+    /// The signals whose handler `is` so.
+    fn whose(&self, is: impl Fn(u64) -> bool) -> u64 {
+        let actions = self.actions.lock();
+        (actions.0.iter().enumerate())
+            .filter(|(_, action)| is(action.sa_handler))
+            .fold(0, |set, (index, _)| set | 1 << index)
+    }
+
     pub fn set_action(&self, signal: Signal, action: KernelSigaction) {
         Arc::make_mut(&mut self.actions.lock()).0[signal.0 as usize - 1] = action;
     }
@@ -1295,6 +1314,7 @@ pub struct Thread {
     pub rings: uring::Attached,
     /// It has begun to end, and needs the process's workers no more.
     is_leaving: AtomicBool,
+    pub translation: translation::Translation,
     /// How to restart the system call a signal interrupts.
     restart: IrqSpinLock<Option<Restart>>,
     /// Whether `restart` says so, which is seldom and which every call asks.
@@ -1364,6 +1384,7 @@ impl Thread {
             keyrings: SpinLock::new(keys::Held::default()),
             seccomp: Seccomp::new(),
             call_work: AtomicU8::new(0),
+            translation: translation::Translation::default(),
             trace: Trace::new(),
             counted: IrqSpinLock::new(counted),
             over_nproc: AtomicBool::new(false),

@@ -70,8 +70,7 @@ impl Operation for EpollWait {
         let Some(epoll) = context.file().ops_as::<Epoll>() else {
             return Flow::Done(Outcome::error(Errno::EINVAL));
         };
-        let personality = current().process().personality();
-        match event::collect(&epoll, personality, self.address, self.most) {
+        match event::collect(&epoll, context.ring.abi, self.address, self.most) {
             Ok(0) => Flow::Ready(PollEvents::IN),
             result => Flow::Done(result.into()),
         }
