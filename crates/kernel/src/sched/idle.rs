@@ -50,8 +50,13 @@ impl Idle {
     /// whether it does: any other takes an interrupt.
     #[inline]
     pub(crate) fn tell(&self) -> bool {
+        self.watches() && self.state.fetch_or(TOLD, Ordering::AcqRel) & WATCHES != 0
+    }
+
+    /// Whether the CPU would hear of something to do at once.
+    #[inline]
+    pub(super) fn watches(&self) -> bool {
         self.state.load(Ordering::Relaxed) & WATCHES != 0
-            && self.state.fetch_or(TOLD, Ordering::AcqRel) & WATCHES != 0
     }
 
     fn patience(&self) -> Duration {

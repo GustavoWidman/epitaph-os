@@ -8,7 +8,7 @@ use alloc::boxed::Box;
 use core::{
     mem::offset_of,
     ptr::null_mut,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
 use ::cgroup::memory::Stock;
@@ -57,6 +57,9 @@ pub struct PerCpu {
     pub(crate) rank: AtomicU8,
     pub(crate) current: AtomicPtr<Task>,
     pub(crate) sched: IrqSpinLock<CpuSched>,
+    /// How many ordinary tasks wait in the queue of `sched`, for other CPUs
+    /// that look for work. It changes under that lock.
+    pub(crate) waiting: AtomicU32,
     pub(crate) idle: Idle,
     /// TLB shootdown requests from other CPUs, and the user root this CPU
     /// translates through.
@@ -134,6 +137,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         rank: AtomicU8::new(0),
         current: AtomicPtr::new(null_mut()),
         sched: IrqSpinLock::new(CpuSched::new(id)),
+        waiting: AtomicU32::new(0),
         idle: Idle::new(),
         tlb: tlb::CpuTlb::new(),
         caches: mm::CpuCaches::new(),
