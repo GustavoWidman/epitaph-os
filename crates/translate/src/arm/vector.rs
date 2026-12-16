@@ -171,6 +171,8 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             }));
             b.compare_float(bits, a, if i.bit(3) { Imm(0) } else { c })
         }
+        _ if w & 0xfffffc00 == 0x9eae0000 => put(b, d, Reg(x + 1)),
+        _ if w & 0xfffffc00 == 0x9eaf0000 => b.write(dst + 1, reg(n)),
         _ if w & 0x7fbffc00 == 0x1e260000 && i.bit(31) == i.bit(22) => put(b, d, a),
         _ if w & 0x7fbffc00 == 0x1e270000 && i.bit(31) == i.bit(22) => scalar(reg(n)),
         _ if matches!(w & 0x9f80fc00, 0x0f000400 | 0x0f005400) && i.field(19, 4) != 0

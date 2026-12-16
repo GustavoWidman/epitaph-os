@@ -4,6 +4,21 @@ use super::{float, Arch, Case, Random, HOST, SEED};
 
 pub(super) fn selection() {
     let mut rng = Random(SEED ^ 0x5d5f);
+    for n in 0..128u32 {
+        let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+        let r = 1 + rng.next() as u32 % 4;
+        let v = rng.next() as u32 & 7;
+        let op = if n & 1 == 0 {
+            0x9eae0000 | v << 5 | r
+        } else {
+            0x9eaf0000 | r << 5 | v
+        };
+        case.bytes = op.to_le_bytes().to_vec();
+        let actual = case.execute(false);
+        if HOST == Arch::Arm {
+            assert_eq!(actual, case.execute(true), "{op:08x}");
+        }
+    }
     for prefix in [0, 0x66, 0xf2, 0xf3] {
         let wide = matches!(prefix, 0x66 | 0xf2);
         for op in [0x5d, 0x5f, 0xc2] {
