@@ -499,10 +499,19 @@ impl Space {
             return true;
         }
         let now = context.host.now();
+        match self.insert(conn, now) {
+            Ok(()) => true,
+            Err(taken) => self.clash(context, taken),
+        }
+    }
+
+    /// Puts a connection in the table under both its tuples, unless another
+    /// one has either, which comes back.
+    fn insert(&self, conn: &Arc<Conn>, now: Instant) -> Result<(), Entry> {
         let hashes = [self.hash(&conn.original), self.hash(&conn.reply)];
         let (Some((first, a)), Some((second, b))) = (self.part(hashes[0]), self.part(hashes[1]))
         else {
-            return true;
+            return Ok(());
         };
         loop {
             // The part with the lower number comes first, so that two CPUs never
@@ -527,7 +536,7 @@ impl Space {
                     self.kill(&taken.conn, now);
                     continue;
                 }
-                return self.clash(context, taken);
+                return Err(taken);
             }
             conn.mark_status(status::CONFIRMED);
             for (reply, index) in [(false, first), (true, second)] {
@@ -544,9 +553,8 @@ impl Space {
             self.count.fetch_add(1, Relaxed);
             break;
         }
-        let conn = conn.clone();
-        self.tell(Event::New, &conn, now);
-        true
+        self.tell(Event::New, conn, now);
+        Ok(())
     }
 
     /// Two packets of one connection were both the first. Where nothing
@@ -568,26 +576,11 @@ impl Space {
 
     /// Adds a connection that a program describes.
     fn add(&self, conn: Arc<Conn>, now: Instant) -> bool {
-        for reply in [false, true] {
-            if self.find(conn.tuple(reply), now).is_some() {
-                return false;
-            }
+        let added = self.insert(&conn, now).is_ok();
+        if added {
+            self.statistics.insert.fetch_add(1, Relaxed);
         }
-        conn.mark_status(status::CONFIRMED);
-        for reply in [false, true] {
-            let hash = self.hash(conn.tuple(reply));
-            if let Some((_, part)) = self.part(hash) {
-                let entry = Entry {
-                    conn: conn.clone(),
-                    reply,
-                };
-                part.lock().insert(hash, entry);
-            }
-        }
-        self.count.fetch_add(1, Relaxed);
-        self.statistics.insert.fetch_add(1, Relaxed);
-        self.tell(Event::New, &conn, now);
-        true
+        added
     }
 }
 
@@ -648,4 +641,49 @@ pub(crate) fn is_error(kind: u8, v6: bool) -> bool {
 /// connection.
 fn is_link_message(kind: u8) -> bool {
     matches!(kind, 130..=136 | 143)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Barrier, thread};
+
+    use super::*;
+
+    #[test]
+    fn a_connection_is_added_once() {
+        let space = Space::default();
+        space.table.call_once(|| Table {
+            secret: Secret([1, 2]),
+            parts: (0..PARTS).map(|_| Lock::default()).collect(),
+        });
+        const THREADS: usize = 4;
+        const CONNECTIONS: u16 = 2000;
+        let barrier = Barrier::new(THREADS);
+        let now = Instant(1);
+        let add = || {
+            let mut added = 0;
+            for port in 0..CONNECTIONS {
+                let original = Tuple {
+                    src: 1,
+                    dst: 2,
+                    sport: port,
+                    dport: 80,
+                    protocol: protocol::UDP,
+                    v6: false,
+                };
+                let reply = original.invert().unwrap();
+                let conn = Arc::new(Conn::new(original, reply, 1, now, 0));
+                conn.keep(now, core::time::Duration::from_secs(9));
+                barrier.wait();
+                added += usize::from(space.add(conn, now));
+            }
+            added
+        };
+        let added: usize = thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS).map(|_| scope.spawn(add)).collect();
+            threads.into_iter().map(|one| one.join().unwrap()).sum()
+        });
+        assert_eq!(added, usize::from(CONNECTIONS));
+        assert_eq!(space.count(), usize::from(CONNECTIONS));
+    }
 }
