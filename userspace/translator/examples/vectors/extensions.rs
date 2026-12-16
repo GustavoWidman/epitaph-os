@@ -5,6 +5,7 @@ use super::{integer::sample, Arch, Random, SEED};
 
 pub(super) fn check() {
     super::mxcsr::check();
+    super::bmi::check();
     super::sha::check();
     loop_calls(&mut Random(SEED ^ 0x9400));
     super::program::shift_faults();

@@ -4,6 +4,8 @@
 
 #[path = "vectors/aes.rs"]
 mod aes;
+#[path = "vectors/bmi.rs"]
+mod bmi;
 #[path = "../src/cache.rs"]
 mod cache;
 #[path = "../src/dispatch.rs"]

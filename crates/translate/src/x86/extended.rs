@@ -261,6 +261,17 @@ impl Reader<'_> {
                 let (r, rm) = self.modrm(bits)?;
                 let x = self.get(rm, bits);
                 let zero = b.alu(Eq, x, Imm(0));
+                if self.repeat == 0xf3 && b.guest_bit_counts {
+                    let count = if op == 0xbc {
+                        b.select(zero, Imm(bits.into()), b.alu(Ctz, x, Imm(0)))
+                    } else {
+                        b.alu(Sub, b.alu(Clz, x, Imm(0)), Imm((64 - bits).into()))
+                    };
+                    b.write(C, zero);
+                    b.write(Z, b.alu(Eq, count, Imm(0)));
+                    self.put(Operand::Register(r), bits, count);
+                    return Some(());
+                }
                 let index = if op == 0xbc {
                     b.alu(Ctz, x, Imm(0))
                 } else {

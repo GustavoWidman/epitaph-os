@@ -39,6 +39,9 @@ pub enum Arch {
 /// Host properties the caller knows when it makes the code.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Features {
+    /// Decode the REP aliases of BSF and BSR as TZCNT and LZCNT.
+    /// The v2 guest keeps the baseline meanings.
+    pub guest_bit_counts: bool,
     /// No other observer can access guest memory for this unit's lifetime.
     /// Allows batching accesses within a page as well as ordinary ordering.
     pub private_memory: bool,
@@ -326,7 +329,7 @@ pub fn translate(
     pc: u64,
     bytes: &[u8],
 ) -> Result<Block, Illegal> {
-    let (mut instructions, exit) = decode_for(guest, host, pc, bytes)?;
+    let (mut instructions, exit) = decode_for(guest, host, features, pc, bytes)?;
     ir::prune(&mut instructions);
     Ok(emit::block(
         guest,
@@ -342,12 +345,13 @@ pub fn translate(
 
 #[cfg(test)]
 fn decode(guest: Arch, pc: u64, bytes: &[u8]) -> Result<(Vec<Instruction>, Exit), Illegal> {
-    decode_for(guest, Arch::Arm, pc, bytes)
+    decode_for(guest, Arch::Arm, Features::default(), pc, bytes)
 }
 
 fn decode_for(
     guest: Arch,
     host: Arch,
+    features: Features,
     mut pc: u64,
     mut bytes: &[u8],
 ) -> Result<(Vec<Instruction>, Exit), Illegal> {
@@ -355,6 +359,7 @@ fn decode_for(
     let mut steps = 0;
     for _ in 0..MAX_BLOCK {
         let mut b = Builder::new(guest);
+        b.guest_bit_counts = features.guest_bit_counts;
         b.native_sse = guest == Arch::X86 && host == Arch::X86;
         let decoded = match guest {
             Arch::Arm => arm::read(&b, pc, bytes),

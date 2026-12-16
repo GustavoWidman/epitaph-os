@@ -2,6 +2,7 @@
 //! RIP-relative addresses unevaluated until the immediate has been read.
 
 mod aes;
+mod bmi;
 mod convert;
 mod division;
 mod extended;
@@ -286,6 +287,7 @@ impl Reader<'_> {
         let bits = if op & 1 == 0 { 8 } else { width };
         match op {
             0x0f => self.escape()?,
+            0xc4 => self.vex()?,
             0xd8..=0xdf => self.x87(op)?,
             0x00..=0x3d if op & 7 < 6 => {
                 let (dest, y) = if op & 4 != 0 {
