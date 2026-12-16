@@ -244,7 +244,7 @@ add each kind of test.
 - **some of a unit file is only read.** under epitaph's own pid 1 services run in their sandbox,
   but what systemd does with bpf programs, such as `DeviceAllow` and `IPAddressDeny`, is named in
   `systemctl status` as not applied, and a service that wants a disk image for its root doesn't
-  start. there is no d-bus and no logind either. posix acls are refused rather than enforced.
+  start. there is no d-bus and no logind either.
 - **it has only met qemu.** the pl011, pl031 and gic addresses on aarch64 are the ones qemu's
   `virt` machine uses, and no real hardware has booted it.
 
