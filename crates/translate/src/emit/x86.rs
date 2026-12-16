@@ -3,17 +3,28 @@
 
 use super::{Machine, Op, Place};
 use crate::ir::{Alu::*, Atomic};
+use crate::{registers, Arch};
 use alloc::vec::Vec;
 
 #[derive(Default)]
-pub(super) struct X86(Vec<u8>, bool);
+pub(super) struct X86(Vec<u8>, Option<usize>);
 
 impl X86 {
     fn bytes(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes)
     }
     fn memory(&mut self, opcode: u8, reg: u8, place: Place) {
-        self.bytes(&[0x48, opcode]);
+        if let (Some(_), Place::State(slot)) = (self.1, place) {
+            if let Some(&(_, host)) = registers(Arch::X86).iter().find(|&&(g, _)| g == slot) {
+                self.bytes(&[0x48 | (host >> 3), opcode, 0xc0 | (reg << 3) | (host & 7)]);
+                return;
+            }
+        }
+        self.raw_memory(opcode, reg, place)
+    }
+    fn raw_memory(&mut self, opcode: u8, reg: u8, place: Place) {
+        self.bytes(&[0x48 | ((reg >> 3) << 2), opcode]);
+        let reg = reg & 7;
         let offset = match place {
             Place::State(r) => {
                 self.0.push(0x87 | (reg << 3));
@@ -29,7 +40,13 @@ impl X86 {
     }
 }
 impl Machine for X86 {
-    const REGS: &'static [u8] = &[8, 9, 10, 11];
+    fn temps(&self) -> &'static [u8] {
+        if self.1.is_some() {
+            &[10, 11]
+        } else {
+            &[8, 9, 10, 11]
+        }
+    }
     fn code(&mut self) -> &mut Vec<u8> {
         &mut self.0
     }
@@ -40,8 +57,20 @@ impl Machine for X86 {
         }
     }
     fn enter(&mut self) {
-        self.1 = true;
-        self.bytes(&[0x41, 0x57, 0x49, 0x89, 0xf7]); // PUSH R15; MOV R15,RSI
+        self.bytes(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+        self.bytes(&[0x49, 0x89, 0xf7]); // MOV R15,RSI
+        for &(slot, r) in registers(Arch::X86) {
+            self.raw_memory(0x8b, r, Place::State(slot))
+        }
+        let start = self.jump(false);
+        self.1 = Some(self.0.len());
+        for &(slot, r) in registers(Arch::X86) {
+            self.raw_memory(0x89, r, Place::State(slot))
+        }
+        self.bytes(&[
+            0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3,
+        ]);
+        self.patch(start, self.0.len());
     }
     fn indirect(&mut self) {
         self.memory(0x8b, 0, Place::State(crate::PC));
@@ -52,11 +81,13 @@ impl Machine for X86 {
         self.bytes(&[0x41, 0xff, 0x64, 0x0f, 8]); // JMP [R15+RCX+8]
     }
     fn leave(&mut self, token: usize) {
-        if self.1 {
-            self.bytes(&[0x41, 0x5f]);
+        if let Some(epilogue) = self.1 {
+            self.read(false, Place::Immediate(token as u64));
+            let at = self.jump(false);
+            self.patch(at, epilogue);
+        } else {
+            self.0.push(0xc3)
         }
-        self.read(false, Place::Immediate(token as u64));
-        self.0.push(0xc3)
     }
     fn jump(&mut self, conditional: bool) -> usize {
         if conditional {

@@ -40,28 +40,44 @@ live at block exit and at entry to an instruction with side effects, even
 when the next block immediately overwrites it. No host flag register has
 to survive a block boundary.
 
-The two emitters share a linear scan of temporary last uses. They reuse a
-register on its last read and spill to a 16-byte-aligned host stack frame
-when necessary. Guest registers live in the state across blocks in both
-directions. The state uses architectural register numbers, including
-x86 RSP at 4 and Arm SP at 31. The Arm decoder handles the zero register
-separately. Vector slots contain the low and high 64 bits in that order.
+## Register contract
 
-| Host | State | Scratch | Integer temporaries |
-| --- | --- | --- | --- |
-| aarch64 | X0 | X1–X5 | X6–X17 |
-| x86_64 | RDI | RAX, RCX, RDX, RSI | R8–R11 |
+A unit enters through the host C ABI with a pointer to `State` and a
+pointer to 4096 pairs of guest PC and host entry address. Its prologue
+saves the host callee-saved registers and loads the fixed mapping.
+Direct and indirect links enter after the prologue. A common epilogue
+writes the registers back and restores the host caller. The return
+value is zero for a lookup miss or a one-based trap or division token.
 
-The state holds C, Z, N, V, P, A and D separately. On subtraction C means
-borrow on x86 and no borrow on Arm. The Arm decoder uses only NZCV.
-The remaining state holds PC, FS base or TPIDR_EL0, an exclusive monitor
-and the pending divisor. The mapping of an operand to a state slot,
-host register, spill or immediate is confined to the emitter. Pinning
-guest registers across linked blocks will require an internal calling
-convention and location records in the PC map. In particular, the public
-C entry will have to save callee-saved registers before using them for
-the 16 x86 integer registers on Arm. Arm on x86 will still need memory
-homes for registers that do not fit.
+[The register table](../crates/translate/src/lib.rs) uses instruction
+encoding numbers. The same mapping applies inside a unit and at links.
+On Arm, X0 holds the state pointer, X29 the lookup table and SP the host
+stack. X18 stays free. V16 through V31 hold XMM0 through XMM15. The
+x86 Linux system call number is in X6. Arguments in order are X13, X12,
+X8, X16, X14 and X15.
+
+| Guest x86_64 | Host aarch64 |
+| --- | --- |
+| RAX, RCX, RDX, RBX | X6, X7, X8, X9 |
+| RSP, RBP, RSI, RDI | X10, X11, X12, X13 |
+| R8, R9, R10, R11 | X14, X15, X16, X17 |
+| R12, R13, R14, R15 | X19, X20, X21, X22 |
+
+On x86_64, RDI holds the state pointer, R15 the lookup table and RSP
+the host stack. The Arm Linux system call number X8 is in R12. The
+first four arguments are in RBX, RBP, R8 and R9. X4 and X5 are in
+`State.r[4]` and `State.r[5]`.
+
+| Guest aarch64 | Host x86_64 |
+| --- | --- |
+| X0, X1, X2, X3 | RBX, RBP, R8, R9 |
+| X8, X9, SP | R12, R13, R14 |
+
+Other registers have memory homes in `State`. Vector slots contain low
+and high halves in that order. C, Z, N, V, P, A and D are individual
+bits in separate words. C means borrow on x86 subtraction and no borrow
+on Arm subtraction. TLS, the exclusive monitor and pending divisor
+also live in the state. Guest SP is always distinct from host SP.
 
 ## Ordering and faults
 

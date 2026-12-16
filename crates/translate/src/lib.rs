@@ -202,3 +202,34 @@ fn decode(guest: Arch, mut pc: u64, mut bytes: &[u8]) -> Result<(Vec<Instruction
     last.writes.push((PC, Value::Imm(pc)));
     Ok((instructions, Exit::Direct(pc)))
 }
+
+/// Guest register number and host register number, in encoding order.
+/// The table applies on entry to every linked unit, including same-ISA
+/// translations. All other integer slots remain in State.
+pub const fn registers(host: Arch) -> &'static [(u8, u8)] {
+    match host {
+        Arch::Arm => &[
+            (0, 6),
+            (1, 7),
+            (2, 8),
+            (3, 9),
+            (4, 10),
+            (5, 11),
+            (6, 12),
+            (7, 13),
+            (8, 14),
+            (9, 15),
+            (10, 16),
+            (11, 17),
+            (12, 19),
+            (13, 20),
+            (14, 21),
+            (15, 22),
+        ],
+        Arch::X86 => &[(0, 3), (1, 5), (2, 8), (3, 9), (8, 12), (9, 13), (31, 14)],
+    }
+}
+
+/// First host SIMD register containing guest vector zero on Arm.
+/// The next fifteen registers hold vectors one through fifteen.
+pub const ARM_VECTOR_BASE: u8 = 16;

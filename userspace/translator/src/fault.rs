@@ -70,6 +70,10 @@ extern "C" fn report(signal: i32, _info: *const Siginfo, context: *const Ucontex
             (*active).guest_pc(host)
         };
         if let Some(pc) = guest {
+            // SAFETY: A site in generated text owns a live State at the
+            // ABI register. This synchronous handler has exclusive use
+            // of it until the interrupted instruction resumes or dies.
+            unsafe { restore(pc, &*context) };
             let mut message = *b"translator: memory or arithmetic fault at 0x0000000000000000\n";
             for (index, byte) in message.iter_mut().rev().skip(1).take(16).enumerate() {
                 *byte = b"0123456789abcdef"[((pc >> (4 * index)) & 15) as usize]
@@ -81,4 +85,54 @@ extern "C" fn report(signal: i32, _info: *const Siginfo, context: *const Ucontex
     }
     // The action reset on entry. Keep the original terminating signal.
     crate::memory::fault(signal)
+}
+
+/// Reconstruct the guest immediately before the faulting instruction.
+/// The state pointer must belong to a running translated unit.
+unsafe fn restore(pc: u64, context: &Ucontext) {
+    let host = &context.uc_mcontext;
+    #[cfg(target_arch = "x86_64")]
+    let (address, gprs) = (
+        host.rdi,
+        [
+            host.rax, host.rcx, host.rdx, host.rbx, host.rsp, host.rbp, host.rsi, host.rdi,
+            host.r8, host.r9, host.r10, host.r11, host.r12, host.r13, host.r14, host.r15,
+        ],
+    );
+    #[cfg(target_arch = "aarch64")]
+    let (address, gprs) = (host.regs[0], host.regs);
+    // SAFETY: The caller verified the interrupted PC belongs to a unit.
+    // Its state base is invariant across all guest instructions.
+    let state = unsafe { &mut *(address as *mut translate::State) };
+    state.pc = pc;
+    for &(guest, reg) in translate::registers(crate::HOST) {
+        state.r[guest as usize] = gprs[reg as usize];
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(bytes) = vectors(&host.__reserved.bytes) {
+        for (pair, src) in state.v[..16].iter_mut().zip(bytes.chunks_exact(16)) {
+            pair[0] = u64::from_le_bytes(src[..8].try_into().unwrap());
+            pair[1] = u64::from_le_bytes(src[8..].try_into().unwrap());
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn vectors(mut records: &[u8]) -> Option<&[u8]> {
+    use abi::aarch64::{FpsimdContext, FPSIMD_MAGIC};
+    while let Some(header) = records.first_chunk::<8>() {
+        let magic = u32::from_le_bytes(header[..4].try_into().ok()?);
+        let size = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
+        if size < 8 {
+            break;
+        }
+        let (record, rest) = records.split_at_checked(size)?;
+        if magic == FPSIMD_MAGIC {
+            let start = std::mem::offset_of!(FpsimdContext, vregs)
+                + usize::from(translate::ARM_VECTOR_BASE) * 16;
+            return record.get(start..start + 16 * 16);
+        }
+        records = rest;
+    }
+    None
 }

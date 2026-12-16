@@ -52,7 +52,7 @@ fn allocate(i: &Instruction, registers: &[u8]) -> (Vec<Place>, usize) {
 }
 
 trait Machine {
-    const REGS: &'static [u8];
+    fn temps(&self) -> &'static [u8];
     fn frame(&mut self, size: usize, enter: bool);
     fn read(&mut self, second: bool, from: Place);
     fn write(&mut self, to: Place);
@@ -94,7 +94,7 @@ fn body<M: Machine>(
     let maps: Vec<_> = insns
         .iter()
         .map(|i| {
-            let (map, bytes) = allocate(i, M::REGS);
+            let (map, bytes) = allocate(i, m.temps());
             size = size.max(bytes);
             map
         })

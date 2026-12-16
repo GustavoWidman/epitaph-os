@@ -737,3 +737,26 @@ fn arm_extract_and_signed_pair() {
     cpu.run(Arm, &0x68c10440u32.to_le_bytes()).unwrap();
     assert_eq!(&cpu.slots[..3], &[0xffff_ffff_8000_0000, 1, 40]);
 }
+
+#[test]
+fn register_contract_is_injective_and_reserves_the_runtime() {
+    for (host, reserved) in [
+        (
+            Arm,
+            &[0, 1, 2, 3, 4, 5, 18, 23, 24, 25, 26, 27, 28, 29, 30, 31][..],
+        ),
+        (X86, &[0, 1, 2, 4, 6, 7, 10, 11, 15][..]),
+    ] {
+        let mut guest = [false; 32];
+        let mut used = [false; 32];
+        for &(g, h) in registers(host) {
+            assert!(!core::mem::replace(&mut guest[g as usize], true));
+            assert!(!core::mem::replace(&mut used[h as usize], true));
+            assert!(!reserved.contains(&h))
+        }
+        if host == Arm {
+            assert!(guest[..16].iter().all(|x| *x));
+            assert_eq!(ARM_VECTOR_BASE, 16)
+        }
+    }
+}

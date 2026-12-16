@@ -3,10 +3,11 @@
 
 use super::{Machine, Op, Place};
 use crate::ir::{Alu::*, Atomic};
+use crate::{registers, Arch, ARM_VECTOR_BASE, VECTOR};
 use alloc::vec::Vec;
 
 #[derive(Default)]
-pub(super) struct Arm(Vec<u8>, bool);
+pub(super) struct Arm(Vec<u8>, Option<usize>);
 
 const RET: u32 = 0xd65f03c0;
 const DMB_ISH: u32 = 0xd5033bbf;
@@ -16,6 +17,49 @@ impl Arm {
         self.0.extend_from_slice(&w.to_le_bytes())
     }
     fn memory(&mut self, load: bool, r: u32, place: Place) {
+        if let (Some(_), Place::State(slot)) = (self.1, place) {
+            if let Some(&(_, host)) = registers(Arch::Arm).get(slot as usize) {
+                let (dst, src) = if load {
+                    (r, u32::from(host))
+                } else {
+                    (u32::from(host), r)
+                };
+                self.mov(dst, src);
+                return;
+            }
+            if (VECTOR..VECTOR + 32).contains(&slot) {
+                let lane = u32::from((slot - VECTOR) & 1) << 20;
+                let v = u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
+                self.word(
+                    lane | if load {
+                        0x4e083c00 | v << 5 | r
+                    } else {
+                        0x4e081c00 | r << 5 | v
+                    },
+                );
+                return;
+            }
+        }
+        self.raw_memory(load, r, place)
+    }
+    fn mov(&mut self, dst: u32, src: u32) {
+        if dst != src {
+            self.word(0xaa0003e0 | (src << 16) | dst)
+        }
+    }
+    fn homes(&mut self, load: bool) {
+        for &(slot, r) in registers(Arch::Arm) {
+            self.raw_memory(load, r.into(), Place::State(slot))
+        }
+        // X1 carries the exit token through the shared epilogue.
+        self.word(0x91000002 | (u32::from(VECTOR) * 8 << 10)); // ADD X2,X0,#v
+        for n in 0..16 {
+            self.word(
+                0x3d800040 | (u32::from(load) << 22) | (n << 10) | (u32::from(ARM_VECTOR_BASE) + n),
+            );
+        }
+    }
+    fn raw_memory(&mut self, load: bool, r: u32, place: Place) {
         let (base, index) = match place {
             Place::State(slot) => (0, u32::from(slot)),
             Place::Stack(n) => (31, (n / 8) as u32),
@@ -26,7 +70,13 @@ impl Arm {
 }
 
 impl Machine for Arm {
-    const REGS: &'static [u8] = &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+    fn temps(&self) -> &'static [u8] {
+        if self.1.is_some() {
+            &[23, 24, 25, 26, 27, 28]
+        } else {
+            &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        }
+    }
     fn code(&mut self) -> &mut Vec<u8> {
         &mut self.0
     }
@@ -38,9 +88,20 @@ impl Machine for Arm {
         }
     }
     fn enter(&mut self) {
-        self.1 = true;
-        self.word(0xa9bf7bfd); // STP X29,X30,[SP,#-16]!
-        self.word(0xaa0103fd); // MOV X29,X1
+        for r in (19..=29).step_by(2) {
+            self.word(0xa9bf03e0 | (r + 1) << 10 | r); // STP pre-index
+        }
+        self.mov(29, 1);
+        self.homes(true);
+        let start = self.jump(false);
+        self.1 = Some(self.0.len());
+        self.homes(false);
+        for r in (19u32..=29).rev().step_by(2) {
+            self.word(0xa8c103e0 | (r + 1) << 10 | r); // LDP post-index
+        }
+        self.mov(0, 1);
+        self.word(RET);
+        self.patch(start, self.0.len());
     }
     fn indirect(&mut self) {
         self.memory(true, 1, Place::State(crate::PC));
@@ -53,12 +114,13 @@ impl Machine for Arm {
         self.word(0xd61f0080); // BR X4
     }
     fn leave(&mut self, token: usize) {
-        if self.1 {
-            self.word(0xa8c17bfd);
-        } // LDP X29,X30,[SP],#16
-        self.read(false, Place::Immediate(token as u64));
-        self.word(0xaa0103e0); // MOV X0,X1
-        self.word(RET)
+        if let Some(epilogue) = self.1 {
+            self.read(false, Place::Immediate(token as u64));
+            let at = self.jump(false);
+            self.patch(at, epilogue);
+        } else {
+            self.word(RET)
+        }
     }
     fn jump(&mut self, conditional: bool) -> usize {
         let at = self.0.len();
