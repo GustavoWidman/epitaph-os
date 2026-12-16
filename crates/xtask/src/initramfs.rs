@@ -19,7 +19,7 @@ use crate::commands::scaled;
 use crate::nix_store::{registration, Store};
 use crate::platform::Target;
 use crate::tree::{add_store_path, link_target, read, read_dir, write_archive, Node, Tree};
-use crate::utils::{build_dir, required_env, workspace_root};
+use crate::utils::{build_dir, path_as_str, required_env, workspace_root};
 
 const SKELETON: [(&str, u32); 10] = [
     ("bin", 0o755),
@@ -140,7 +140,8 @@ pub(crate) fn test_root(
 }
 
 /// The files of a disk that boots into a shell with the commands of `store`
-/// in its path. When nix is one of them, `/nix/registration` has what it is
+/// in its path, where programs that nix did not build run too, as
+/// [`add_loader`] has it. When nix is one of them, `/nix/registration` has what it is
 /// to know of the store paths, and `/etc/nix/nix.conf` sets it up for a
 /// machine whose only user is root. `ssh_host_key` is at
 /// `/etc/ssh/ssh_host_ed25519_key`, which has `/init` start sshd.
@@ -159,6 +160,7 @@ pub(crate) fn packages_root(
     }
     extra.insert("usr/bin/env".to_string(), Node::symlink("/bin/env"));
     add_store(&mut extra, store)?;
+    add_loader(&mut extra, store)?;
     if extra.contains_key("nix/profile/bin/nix") {
         extra.insert("etc/nix".to_string(), Node::directory(0o755));
         extra.insert("etc/nix/nix.conf".to_string(), Node::file(0o644, NIX_CONF));
@@ -416,6 +418,64 @@ fn add_store(tree: &mut Tree, store: &Store) -> Result<(), String> {
     Ok(())
 }
 
+/// Where nix-ld looks for libraries, and for the loader of glibc as `ld.so`,
+/// when no variable of the environment says otherwise.
+const LIBRARIES: &str = "run/current-system/sw/share/nix-ld/lib";
+
+/// Has programs run that were built for other distributions, when nix-ld is
+/// one of the programs of `store`. It takes the place of the loader they name
+/// and hands them to the one of `store`, with the libraries of its programs.
+/// `/bin/sh` becomes its bash, since installers read from that program which
+/// C library the machine has.
+fn add_loader(tree: &mut Tree, store: &Store) -> Result<(), String> {
+    let nix_ld = |program: &&PathBuf| program.join("libexec/nix-ld").exists();
+    let Some(nix_ld) = store.programs.iter().find(nix_ld) else {
+        return Ok(());
+    };
+    let path = nix_ld.join("nix-support/ldpath");
+    let path = String::from_utf8_lossy(&read(&path)?)
+        .trim()
+        .trim_start_matches('/')
+        .to_string();
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    let loader = store
+        .closure
+        .iter()
+        .map(|path| path.join("lib").join(name))
+        .find(|loader| loader.exists())
+        .ok_or_else(|| format!("no package has the loader {name}"))?;
+
+    add_link(tree, &path, &nix_ld.join("libexec/nix-ld"))?;
+    add_link(tree, &format!("{LIBRARIES}/ld.so"), &loader)?;
+    for program in &store.programs {
+        let dir = program.join("lib");
+        if !dir.exists() {
+            continue;
+        }
+        for library in read_dir(&dir)? {
+            let link = format!("{LIBRARIES}/{library}");
+            if library.contains(".so") && !tree.contains_key(&link) {
+                add_link(tree, &link, &dir.join(&library))?;
+            }
+        }
+    }
+    if tree.contains_key("nix/profile/bin/bash") {
+        add_link(tree, "bin/sh", Path::new("/nix/profile/bin/bash"))?;
+    }
+    Ok(())
+}
+
+/// Adds a link to `target` at `path`, and the directories it is in.
+fn add_link(tree: &mut Tree, path: &str, target: &Path) -> Result<(), String> {
+    for (end, _) in path.match_indices('/') {
+        tree.entry(path[..end].to_string())
+            .or_insert(Node::directory(0o755));
+    }
+    let target = path_as_str(target)?;
+    tree.insert(path.to_string(), Node::symlink(target));
+    Ok(())
+}
+
 fn check_parents(tree: &Tree) -> Result<(), String> {
     for path in tree.keys() {
         if let Some((parent, _)) = path.rsplit_once('/') {
@@ -513,6 +573,64 @@ mod tests {
             .iter()
             .all(|entry| entry.uid == 0 && entry.gid == 0 && entry.mtime == 0));
         assert_eq!(build(target), archive, "two builds differ");
+    }
+
+    #[test]
+    fn programs_of_other_distributions_find_a_loader_and_libraries() {
+        let dir = std::env::temp_dir().join(format!("epitaph-loader-{}", std::process::id()));
+        let package = |name: &str, files: &[(&str, &str)]| {
+            for (file, text) in files {
+                let file = dir.join(name).join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, text).unwrap();
+            }
+            dir.join(name)
+        };
+        let nix_ld = package(
+            "nix-ld",
+            &[
+                ("libexec/nix-ld", ""),
+                ("nix-support/ldpath", "/lib64/ld-linux-x86-64.so.2\n"),
+            ],
+        );
+        let glibc = package("glibc", &[("lib/ld-linux-x86-64.so.2", "")]);
+        let ours = package("ours", &[("lib/libz.so.1", ""), ("lib/libz.a", "")]);
+        let base = package("base", &[("lib/libz.so.1", ""), ("lib/libssl.so", "")]);
+        let mut store = Store {
+            programs: vec![ours.clone(), nix_ld.clone(), base.clone()],
+            closure: vec![base.clone(), glibc.clone(), nix_ld.clone(), ours.clone()],
+        };
+        let mut tree = Tree::new();
+        tree.insert("bin/sh".to_string(), Node::symlink("busybox"));
+        tree.insert("nix/profile/bin/bash".to_string(), Node::symlink("bash"));
+        add_loader(&mut tree, &store).unwrap();
+        store.programs.remove(1);
+        let mut without = Tree::new();
+        add_loader(&mut without, &store).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        let links: Vec<(&str, PathBuf)> = tree
+            .iter()
+            .filter_map(|(path, node)| match node {
+                Node::Symlink { target } => Some((path.as_str(), PathBuf::from(target))),
+                _ => None,
+            })
+            .collect();
+        let library = |name: &str| format!("{LIBRARIES}/{name}");
+        assert_eq!(
+            links,
+            [
+                ("bin/sh", "/nix/profile/bin/bash".into()),
+                ("lib64/ld-linux-x86-64.so.2", nix_ld.join("libexec/nix-ld")),
+                ("nix/profile/bin/bash", "bash".into()),
+                (&library("ld.so"), glibc.join("lib/ld-linux-x86-64.so.2")),
+                (&library("libssl.so"), base.join("lib/libssl.so")),
+                (&library("libz.so.1"), ours.join("lib/libz.so.1")),
+            ]
+        );
+        assert!(matches!(tree.get("lib64"), Some(Node::Directory { .. })));
+        assert!(matches!(tree.get(LIBRARIES), Some(Node::Directory { .. })));
+        assert!(without.is_empty());
     }
 
     #[test]

@@ -39,8 +39,21 @@ pub(crate) fn fetch(name: &str) -> Result<Store, String> {
 }
 
 /// What an image with any packages has besides them: the shell its `/init`
-/// starts, and the certificates that HTTPS takes.
-const BASE_PACKAGES: [&str; 2] = ["bash", "cacert"];
+/// starts, the certificates that HTTPS takes, and, for programs that nix did
+/// not build, the loader that finds them their libraries and the libraries
+/// they ask for the most.
+const BASE_PACKAGES: [&str; 10] = [
+    "bash",
+    "cacert",
+    "nix-ld",
+    "stdenv.cc.cc.lib",
+    "bzip2.out",
+    "curl.out",
+    "openssl.out",
+    "xz.out",
+    "zlib.out",
+    "zstd.out",
+];
 
 /// Fetches `packages` of the workspace's nixpkgs for `target`, each named by
 /// its attribute, and [`BASE_PACKAGES`], with their closure.
