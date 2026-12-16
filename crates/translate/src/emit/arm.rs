@@ -68,8 +68,15 @@ impl Machine for Arm {
             _ => self.memory(false, 1, to),
         }
     }
-    fn apply(&mut self, op: Op, ordered: bool) {
+    fn apply(&mut self, op: Op, ordered: bool, frame: usize) {
         match op {
+            Op::SkipZero => {
+                // CBNZ X1 skips the PC write and the short epilogue.
+                let words = 3 + u32::from(frame != 0);
+                self.word(0xb5000001 | (words << 5));
+                self.memory(false, 2, Place::State(crate::PC));
+                self.frame(frame, false);
+            }
             Op::Compute(alu) => {
                 let word = match alu {
                     Add => 0x8b020021,

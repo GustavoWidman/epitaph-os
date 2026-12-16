@@ -53,6 +53,7 @@ pub(super) enum Op {
     Compute(Alu),
     Load(u8),
     Store(u8),
+    SkipZero,
 }
 
 #[derive(Debug)]
@@ -96,7 +97,7 @@ impl Builder {
             writes: self.writes.into_inner(),
         }
     }
-    fn step(&self, op: Op, a: Value, b: Value) -> Value {
+    pub(super) fn step(&self, op: Op, a: Value, b: Value) -> Value {
         let mut steps = self.steps.borrow_mut();
         let id = steps.len();
         steps.push(Step {
@@ -147,6 +148,13 @@ impl Builder {
             value
         };
         self.writes.borrow_mut().push((r, value));
+    }
+    /// Revise a pending flag when an instruction preserves it or makes
+    /// the update conditional. No guest write has taken effect yet.
+    pub(super) fn flag(&self, r: u8, update: impl FnOnce(Value) -> Value) {
+        let mut writes = self.writes.borrow_mut();
+        let (_, value) = writes.iter_mut().find(|(slot, _)| *slot == r).unwrap();
+        *value = update(*value);
     }
     pub(super) fn jump(&self, target: Value, exit: Exit) {
         self.write(PC, target);

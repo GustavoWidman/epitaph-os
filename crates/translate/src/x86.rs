@@ -13,6 +13,8 @@ const RCX: u8 = 1;
 const RDX: u8 = 2;
 const RSP: u8 = 4;
 const RBP: u8 = 5;
+const RSI: u8 = 6;
+const RDI: u8 = 7;
 const R11: u8 = 11;
 
 #[derive(Clone, Copy, Debug)]
@@ -274,6 +276,8 @@ impl Reader<'_> {
                 width,
                 b.alu(Sar, b.signed(Reg(RAX), width), Imm(63)),
             ),
+            0xa4..=0xa7 | 0xaa..=0xaf => self.string(op, bits),
+            0xc0 | 0xc1 | 0xd0..=0xd3 => self.shift(op, bits)?,
             0xa8 | 0xa9 => {
                 let y = Imm(self.signed(bits.min(32))? & mask(bits));
                 self.arithmetic(8, Register(RAX), y, bits)?
@@ -322,9 +326,14 @@ impl Reader<'_> {
                 }
             }
             0xfc | 0xfd => b.write(D, Imm((op & 1).into())),
-            0xff => {
-                let (g, rm) = self.modrm(width)?;
+            0xfe | 0xff => {
+                let (g, rm) = self.modrm(bits)?;
                 match g & 7 {
+                    0 | 1 => {
+                        self.arithmetic(if g & 1 == 0 { 0 } else { 5 }, rm, Imm(1), bits)?;
+                        b.flag(C, |_| Reg(C))
+                    }
+                    _ if op == 0xfe => return None,
                     2 | 4 => self.jump(self.get(rm, 64), g & 7 == 2),
                     6 if !self.word => self.push(self.get(rm, 64)),
                     _ => return None,
@@ -354,6 +363,9 @@ impl Reader<'_> {
                     return None;
                 }
             }
+            0x10 | 0x11 | 0x28 | 0x29 | 0x54..=0x57 | 0x6f | 0x7f | 0xdb | 0xdf | 0xeb | 0xef => {
+                self.vector(op)?
+            }
             0x40..=0x4f => {
                 let (r, rm) = self.modrm(bits)?;
                 let result = b.select(b.condition(op & 15), self.get(rm, bits), Reg(r));
@@ -375,6 +387,163 @@ impl Reader<'_> {
                 )
             }
             _ => return None,
+        }
+        Some(())
+    }
+}
+
+impl Reader<'_> {
+    /// One iteration is a block exit. The next fetch tests the count
+    /// before any memory access, including a zero count on entry.
+    fn string(&self, op: u8, bits: u8) {
+        let b = self.b;
+        let width = if self.short_addr { 32 } else { 64 };
+        let count = b.low(Reg(RCX), width);
+        if self.repeat != 0 {
+            b.step(crate::ir::Op::SkipZero, count, Imm(self.next()));
+        }
+        let size = u64::from(bits / 8);
+        let step = b.select(Reg(D), Imm(size.wrapping_neg()), Imm(size));
+        let index = |r| {
+            b.write(r, b.low(b.alu(Add, Reg(r), step), width));
+            b.low(Reg(r), width)
+        };
+        let kind = op & !1;
+        let source = if matches!(kind, 0xa4 | 0xa6 | 0xac) {
+            let mut addr = index(RSI);
+            if self.fs {
+                addr = b.alu(Add, addr, Reg(TLS))
+            }
+            b.load(addr, bits)
+        } else {
+            b.low(Reg(RAX), bits)
+        };
+        let mut again = Imm(1);
+        match kind {
+            0xac => self.put(Operand::Register(RAX), bits, source),
+            0xa4 | 0xaa => b.store(index(RDI), bits, source),
+            _ => {
+                let dest = b.load(index(RDI), bits);
+                let result = b.low(b.alu(Sub, source, dest), bits);
+                b.flags(Sub, source, dest, result, bits);
+                let equal = b.alu(Eq, result, Imm(0));
+                again = if self.repeat == 0xf3 {
+                    equal
+                } else {
+                    b.invert(equal)
+                };
+            }
+        }
+        if self.repeat != 0 {
+            let rest = b.low(b.alu(Sub, count, Imm(1)), width);
+            b.write(RCX, rest);
+            b.branch(
+                b.alu(And, again, b.invert(b.alu(Eq, rest, Imm(0)))),
+                self.pc,
+                self.next(),
+            )
+        }
+    }
+
+    fn shift(&mut self, op: u8, bits: u8) -> Option<()> {
+        let (group, rm) = self.modrm(bits)?;
+        let count = match op {
+            0xc0 | 0xc1 => Imm(self.byte()?.into()),
+            0xd0 | 0xd1 => Imm(1),
+            _ => Reg(RCX),
+        };
+        let b = self.b;
+        let count = b.low(count, if bits == 64 { 6 } else { 5 });
+        let zero = b.alu(Eq, count, Imm(0));
+        let x = self.get(rm, bits);
+        let sign = b.bit(x, bits - 1);
+        let remaining = b.alu(Sub, Imm(bits.into()), count);
+        let kind = group & 7;
+        let (result, carry, overflow) = match kind {
+            0 | 1 => {
+                let n = b.alu(And, count, Imm((bits - 1).into()));
+                let other = b.alu(Sub, Imm(bits.into()), n);
+                let (l, r) = if kind == 0 { (n, other) } else { (other, n) };
+                let v = b.low(b.alu(Or, b.alu(Shl, x, l), b.alu(Shr, x, r)), bits);
+                let msb = b.bit(v, bits - 1);
+                let carry = if kind == 0 { b.bit(v, 0) } else { msb };
+                let high = if kind == 0 { carry } else { b.bit(v, bits - 2) };
+                (v, carry, b.alu(Xor, msb, high))
+            }
+            4 | 6 => {
+                let v = b.low(b.alu(Shl, x, count), bits);
+                let c = b.low(b.alu(Shr, x, remaining), 1);
+                (v, c, b.alu(Xor, c, b.bit(v, bits - 1)))
+            }
+            5 | 7 => {
+                let signed = kind == 7;
+                let src = if signed { b.signed(x, bits) } else { x };
+                let v = b.low(b.alu(if signed { Sar } else { Shr }, src, count), bits);
+                let c = b.low(b.alu(Shr, src, b.alu(Sub, count, Imm(1))), 1);
+                (v, c, if signed { Imm(0) } else { sign })
+            }
+            _ => return None,
+        };
+        if kind >= 4 {
+            b.flags(And, x, Imm(0), result, bits);
+            for flag in [N, Z, A, P] {
+                b.flag(flag, |v| b.select(zero, Reg(flag), v))
+            }
+            b.flag(C, |_| b.select(zero, Reg(C), carry));
+            b.flag(V, |_| b.select(zero, Reg(V), overflow));
+        } else {
+            b.write(C, b.select(zero, Reg(C), carry));
+            b.write(V, b.select(zero, Reg(V), overflow))
+        }
+        self.put(rm, bits, result);
+        Some(())
+    }
+
+    fn vector(&mut self, op: u8) -> Option<()> {
+        let b = self.b;
+        let aligned = match op {
+            0x10 | 0x11 if self.repeat == 0 => false,
+            0x28 | 0x29 | 0x54..=0x57 if self.repeat == 0 => true,
+            0x6f | 0x7f if self.repeat == 0xf3 && !self.word => false,
+            0x6f | 0x7f | 0xdb | 0xdf | 0xeb | 0xef if self.word && self.repeat == 0 => true,
+            _ => return None,
+        };
+        let (r, rm) = self.modrm(64)?;
+        let base = crate::VECTOR + 2 * r;
+        let addr = self.addr(rm, true).map(|a| {
+            if aligned {
+                b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0))
+            } else {
+                a
+            }
+        });
+        for half in 0..2 {
+            let dest = base + half;
+            let operand = match (rm, addr) {
+                (Operand::Register(reg), _) => Operand::Register(crate::VECTOR + 2 * reg + half),
+                (_, Some(a)) => Operand::Memory(b.alu(Add, a, Imm(u64::from(half) * 8)), false),
+                _ => return None,
+            };
+            if matches!(op, 0x11 | 0x29 | 0x7f) {
+                match operand {
+                    Operand::Memory(a, _) => b.store(a, 64, Reg(dest)),
+                    Operand::Register(n) => b.write(n, Reg(dest)),
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+            let value = match operand {
+                Operand::Memory(a, _) => b.load(a, 64),
+                _ => self.get(operand, 64),
+            };
+            let v = match op {
+                0x54 | 0xdb => b.alu(And, Reg(dest), value),
+                0x55 | 0xdf => b.alu(And, b.alu(Xor, Reg(dest), Imm(u64::MAX)), value),
+                0x56 | 0xeb => b.alu(Or, Reg(dest), value),
+                0x57 | 0xef => b.alu(Xor, Reg(dest), value),
+                _ => value,
+            };
+            b.write(dest, v)
         }
         Some(())
     }

@@ -70,8 +70,15 @@ impl Machine for X86 {
             _ => self.memory(0x89, 0, to),
         }
     }
-    fn apply(&mut self, op: Op, _: bool) {
+    fn apply(&mut self, op: Op, _: bool, frame: usize) {
         match op {
+            Op::SkipZero => {
+                // TEST RAX,RAX; JNZ past the PC write and epilogue.
+                let skip = 8 + if frame == 0 { 0 } else { 7 };
+                self.bytes(&[0x48, 0x85, 0xc0, 0x75, skip]);
+                self.memory(0x89, 1, Place::State(crate::PC));
+                self.frame(frame, false);
+            }
             Op::Compute(alu) => self.bytes(match alu {
                 Add => &[0x48, 0x01, 0xc8],
                 Sub => &[0x48, 0x29, 0xc8],

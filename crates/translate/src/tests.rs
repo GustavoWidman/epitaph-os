@@ -32,6 +32,11 @@ impl Cpu {
             }
             let [x, y] = s.args.map(|v| get(v, &temps));
             temps[id] = match s.op {
+                Op::SkipZero if x == 0 => {
+                    self.slots[PC as usize] = y;
+                    return Some(());
+                }
+                Op::SkipZero => 0,
                 Op::Compute(op) => op.eval(x, y),
                 Op::Load(bits) | Op::Store(bits) => {
                     let len = usize::from(bits / 8);
@@ -237,4 +242,31 @@ fn memory_order_is_a_host_input() {
             .count();
         assert_eq!(count, if tso { 0 } else { 2 })
     }
+}
+
+#[test]
+fn repeat_checks_count_before_touching_memory() {
+    let mut cpu = Cpu::new();
+    cpu.slots[7] = u64::MAX;
+    cpu.run(X86, &[0xf3, 0x48, 0xab]).unwrap();
+    assert_eq!(cpu.slots[PC as usize], 3);
+    cpu.slots[1] = 2;
+    cpu.slots[7] = 24;
+    cpu.slots[0] = 1;
+    cpu.slots[D as usize] = 1;
+    for pc in [0, 3] {
+        cpu.run(X86, &[0xf3, 0x48, 0xab]).unwrap();
+        assert_eq!(cpu.slots[PC as usize], pc)
+    }
+    assert_eq!((cpu.memory[16], cpu.memory[24], cpu.slots[7]), (1, 1, 8))
+}
+
+#[test]
+fn shifts_preserve_flags_for_a_masked_zero_count() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = u64::MAX;
+    cpu.slots[C as usize..=A as usize].fill(1);
+    cpu.run(X86, &[0x48, 0xc1, 0xe8, 64]).unwrap();
+    assert_eq!(cpu.slots[0], u64::MAX);
+    assert_eq!(&cpu.slots[C as usize..=A as usize], &[1; 6])
 }

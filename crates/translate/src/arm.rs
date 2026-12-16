@@ -64,6 +64,39 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
     let next = pc.wrapping_add(4);
     match w {
         NOP => {}
+        // DCZID_EL0.DZP advertises that DC ZVA is unavailable.
+        _ if w & 0xffffffe0 == 0xd53b00e0 => put(b, d, Imm(1 << 4)),
+        _ if w & 0x3fe00410 == 0x3a400000 => {
+            let op = if i.bit(30) { Sub } else { Add };
+            let x = b.low(reg(n), bits);
+            let y = if i.bit(11) {
+                Imm(m.into())
+            } else {
+                b.low(reg(m), bits)
+            };
+            let cond = b.condition(i.field(12, 4) as u8);
+            b.flags(op, x, y, b.low(b.alu(op, x, y), bits), bits);
+            for (bit, slot) in [crate::V, crate::C, crate::Z, crate::N]
+                .into_iter()
+                .enumerate()
+            {
+                b.flag(slot, |v| {
+                    b.select(cond, v, Imm(u64::from(i.bit(bit as u32))))
+                })
+            }
+        }
+        _ if w & 0xbfe0fc00 == 0x0e000c00 => {
+            let size = i.field(16, 5).trailing_zeros();
+            if size > 3 || (size == 3 && !i.bit(30)) {
+                return None;
+            }
+            let width = 8 << size;
+            let lane = b.low(reg(n), width);
+            let value = b.alu(Mul, lane, Imm(u64::MAX / mask(width)));
+            let lo = crate::VECTOR + d * 2;
+            b.write(lo, value);
+            b.write(lo + 1, if i.bit(30) { value } else { Imm(0) })
+        }
         SVC => b.exit.set(Some(Exit::Trap)),
         _ if w & 0xffffffe0 == 0xd53bd040 => put(b, d, Reg(TLS)),
         _ if w & 0xffffffe0 == 0xd51bd040 => b.write(TLS, reg(d)),
