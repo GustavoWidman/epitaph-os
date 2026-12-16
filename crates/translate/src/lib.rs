@@ -12,7 +12,9 @@ mod arm;
 mod emit;
 mod ir;
 mod simd;
+mod unit;
 mod x86;
+pub use unit::{unit, Link, Unit};
 
 pub use x86::Division;
 

@@ -38,9 +38,28 @@ impl Machine for X86 {
             self.bytes(&[0x48, 0x81, if enter { 0xec } else { 0xc4 }]);
             self.bytes(&(size as u32).to_le_bytes());
         }
-        if !enter {
-            self.0.push(0xc3)
+    }
+    fn leave(&mut self, token: usize) {
+        self.read(false, Place::Immediate(token as u64));
+        self.0.push(0xc3)
+    }
+    fn jump(&mut self, conditional: bool) -> usize {
+        if conditional {
+            self.bytes(&[0x48, 0x85, 0xc0]);
         }
+        let at = self.0.len();
+        if conditional {
+            self.bytes(&[0x0f, 0x85]);
+        } else {
+            self.0.push(0xe9)
+        }
+        self.bytes(&[0; 4]);
+        at
+    }
+    fn patch(&mut self, at: usize, to: usize) {
+        let end = at + if self.0[at] == 0xe9 { 5 } else { 6 };
+        let distance = i32::try_from(to as i64 - end as i64).unwrap();
+        self.0[end - 4..end].copy_from_slice(&distance.to_le_bytes());
     }
     fn read(&mut self, second: bool, from: Place) {
         let reg = u8::from(second);
@@ -63,7 +82,7 @@ impl Machine for X86 {
             _ => self.memory(0x89, 0, to),
         }
     }
-    fn apply(&mut self, op: Op, _: crate::Features, frame: usize) {
+    fn apply(&mut self, op: Op, _: crate::Features) {
         match op {
             Op::Float(op, bits) => {
                 use crate::simd::Float::*;
@@ -81,19 +100,7 @@ impl Machine for X86 {
             }
             Op::Fence => self.bytes(&[0x0f, 0xae, 0xf0]),
             Op::Atomic(bits, kind) => self.atomic(kind, bits),
-            Op::SkipZero(status) => {
-                // TEST RAX,RAX; JNZ past the PC write and epilogue.
-                let skip =
-                    8 + if frame == 0 { 0 } else { 7 } + if status.is_some() { 19 } else { 0 };
-                self.bytes(&[0x48, 0x85, 0xc0, 0x75, skip]);
-                self.memory(0x89, 1, Place::State(crate::PC));
-                if let Some(r) = status {
-                    self.write(Place::State(crate::RESERVATION));
-                    self.read(false, Place::Immediate(1));
-                    self.write(Place::State(r))
-                }
-                self.frame(frame, false);
-            }
+            Op::SkipZero(_) => unreachable!(),
             Op::Compute(alu) => self.bytes(match alu {
                 Add => &[0x48, 0x01, 0xc8],
                 Sub => &[0x48, 0x29, 0xc8],

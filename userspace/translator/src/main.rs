@@ -12,7 +12,7 @@ use memory::{Arena, Text};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Error, Result};
 use std::time::{Duration, Instant};
-use translate::{translate, Arch, Exit};
+use translate::{unit, Arch, Exit};
 
 #[cfg(target_arch = "x86_64")]
 const HOST: Arch = Arch::X86;
@@ -38,6 +38,7 @@ fn main() -> Result<()> {
     };
     let features = host::features();
     let mut cache = HashMap::<u64, Text>::new();
+    let mut stops = vec![Exit::Indirect];
     let mut seen = BTreeSet::new();
     let profile = std::env::var_os("EPITAPH_TRANSLATE_PROFILE").is_some();
     let compile_only = std::env::var_os("EPITAPH_TRANSLATE_COMPILE_TIME").is_some();
@@ -49,7 +50,8 @@ fn main() -> Result<()> {
     loop {
         let pc = image.state.pc;
         if cache.len() >= MAX_BLOCKS {
-            cache.clear()
+            cache.clear();
+            stops.truncate(1)
         }
         let text = match cache.entry(pc) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -59,15 +61,17 @@ fn main() -> Result<()> {
                     eprintln!("translator: instruction fetch at {pc:#x}");
                     memory::fault(SIGSEGV)
                 };
-                let block = translate(guest, HOST, features, pc, bytes).unwrap_or_else(|_| {
-                    let n = bytes.len().min(if guest == Arch::Arm { 4 } else { 15 });
-                    eprintln!(
-                        "translator: illegal instruction at {pc:#x}: {:02x?}",
-                        &bytes[..n]
-                    );
-                    memory::fault(SIGILL)
-                });
-                let text = entry.insert(Text::new(block)?);
+                let block = unit(guest, HOST, features, pc, stops.len() - 1, |p| image.at(p))
+                    .unwrap_or_else(|_| {
+                        let n = bytes.len().min(if guest == Arch::Arm { 4 } else { 15 });
+                        eprintln!(
+                            "translator: illegal instruction at {pc:#x}: {:02x?}",
+                            &bytes[..n]
+                        );
+                        memory::fault(SIGILL)
+                    });
+                stops.extend_from_slice(&block.stops);
+                let text = entry.insert(Text::new(block.text)?);
                 if let Some(begin) = begin {
                     compilation += begin.elapsed();
                     misses += 1;
@@ -75,20 +79,18 @@ fn main() -> Result<()> {
                 text
             }
         };
-        if profile {
+        let begin = profile.then(Instant::now);
+        let token = text.enter(&mut image.state, &mut arena);
+        if let Some(begin) = begin {
             blocks += 1;
-            let begin = Instant::now();
-            text.enter(&mut image.state, &mut arena);
-            execution += begin.elapsed()
-        } else {
-            text.enter(&mut image.state, &mut arena);
+            execution += begin.elapsed();
         }
-        if let Exit::Divide(division) = text.block.exit {
+        if let Exit::Divide(division) = stops[token] {
             if division.complete(&mut image.state).is_none() {
                 eprintln!("translator: divide error at {:#x}", image.state.pc);
                 memory::fault(SIGFPE)
             }
-        } else if text.block.exit == Exit::Trap {
+        } else if stops[token] == Exit::Trap {
             if profile || compile_only {
                 let nr = image.state.r[if guest == Arch::Arm { 8 } else { 0 }];
                 if matches!(

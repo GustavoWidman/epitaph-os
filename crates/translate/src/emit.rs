@@ -6,7 +6,7 @@ mod arm;
 mod x86;
 
 use crate::ir::{Instruction, Op, Value};
-use crate::{Arch, Block, Exit, Features, Site};
+use crate::{unit::Node, Arch, Block, Exit, Features, Link, Site, Unit, PC};
 use alloc::{vec, vec::Vec};
 
 #[derive(Clone, Copy)]
@@ -56,7 +56,10 @@ trait Machine {
     fn frame(&mut self, size: usize, enter: bool);
     fn read(&mut self, second: bool, from: Place);
     fn write(&mut self, to: Place);
-    fn apply(&mut self, op: Op, features: Features, frame: usize);
+    fn apply(&mut self, op: Op, features: Features);
+    fn jump(&mut self, conditional: bool) -> usize;
+    fn patch(&mut self, at: usize, to: usize);
+    fn leave(&mut self, token: usize);
     fn code(&mut self) -> &mut Vec<u8>;
 }
 
@@ -68,6 +71,23 @@ pub(super) fn block(host: Arch, features: Features, insns: &[Instruction], exit:
 }
 
 fn emit<M: Machine>(mut m: M, features: Features, insns: &[Instruction], exit: Exit) -> Block {
+    let mut sites = Vec::with_capacity(insns.len());
+    body(&mut m, features, insns, &mut sites, false);
+    m.leave(0);
+    Block {
+        code: core::mem::take(m.code()),
+        sites,
+        exit,
+    }
+}
+
+fn body<M: Machine>(
+    m: &mut M,
+    features: Features,
+    insns: &[Instruction],
+    sites: &mut Vec<Site>,
+    branch: bool,
+) {
     let mut size = 0;
     let maps: Vec<_> = insns
         .iter()
@@ -79,7 +99,6 @@ fn emit<M: Machine>(mut m: M, features: Features, insns: &[Instruction], exit: E
         .collect();
     let size = size.next_multiple_of(16);
     m.frame(size, true);
-    let mut sites = Vec::with_capacity(insns.len());
     for (i, map) in insns.iter().zip(maps) {
         sites.push(Site {
             offset: m.code().len(),
@@ -95,20 +114,100 @@ fn emit<M: Machine>(mut m: M, features: Features, insns: &[Instruction], exit: E
             if !matches!(s.op, Op::Load(_)) {
                 m.read(true, place(s.args[1]));
             }
-            m.apply(s.op, features, size);
+            if let Op::SkipZero(status) = s.op {
+                let skip = m.jump(true);
+                m.read(false, place(s.args[1]));
+                m.write(Place::State(PC));
+                if let Some(r) = status {
+                    m.read(false, Place::Immediate(0));
+                    m.write(Place::State(crate::RESERVATION));
+                    m.read(false, Place::Immediate(1));
+                    m.write(Place::State(r));
+                }
+                m.frame(size, false);
+                m.leave(0);
+                let next = m.code().len();
+                m.patch(skip, next);
+                continue;
+            }
+            m.apply(s.op, features);
             if !matches!(s.op, Op::Store(_) | Op::SkipZero(_) | Op::Fence) {
                 m.write(map[t]);
             }
         }
         for &(r, v) in &i.writes {
             m.read(false, place(v));
-            m.write(Place::State(r));
+            if !branch || r != PC {
+                m.write(Place::State(r));
+            }
         }
     }
     m.frame(size, false);
-    Block {
-        code: core::mem::take(m.code()),
-        sites,
-        exit,
+}
+
+pub(super) fn unit(host: Arch, features: Features, base: usize, nodes: &[Node]) -> Unit {
+    match host {
+        Arch::Arm => graph(arm::Arm::default(), features, base, nodes),
+        Arch::X86 => graph(x86::X86::default(), features, base, nodes),
+    }
+}
+
+fn graph<M: Machine>(mut m: M, features: Features, base: usize, nodes: &[Node]) -> Unit {
+    let mut sites = Vec::new();
+    let mut labels = Vec::new();
+    let mut branches = Vec::new();
+    let mut links = Vec::new();
+    let mut stops = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        labels.push((node.pc, m.code().len()));
+        body(
+            &mut m,
+            features,
+            &node.instructions,
+            &mut sites,
+            node.targets.len() == 2,
+        );
+        if let Some(&first) = node.targets.first() {
+            if let Some(&taken) = node.targets.get(1) {
+                branches.push((m.jump(true), taken));
+            }
+            if nodes.get(index + 1).is_none_or(|n| n.pc != first) {
+                branches.push((m.jump(false), first));
+            }
+        } else {
+            let token = match node.exit {
+                Exit::Trap | Exit::Divide(_) => {
+                    stops.push(node.exit);
+                    base + stops.len()
+                }
+                _ => 0,
+            };
+            m.leave(token);
+        }
+    }
+    for (at, target) in branches {
+        if let Some(&(_, offset)) = labels.iter().find(|(pc, _)| *pc == target) {
+            m.patch(at, offset);
+        } else {
+            let offset = m.code().len();
+            m.patch(at, offset);
+            links.push(Link {
+                offset: m.jump(false),
+                target,
+            });
+            m.read(false, Place::Immediate(target));
+            m.write(Place::State(PC));
+            m.leave(0);
+        }
+    }
+    Unit {
+        text: Block {
+            code: core::mem::take(m.code()),
+            sites,
+            exit: nodes[0].exit,
+        },
+        entry: 0,
+        links,
+        stops,
     }
 }

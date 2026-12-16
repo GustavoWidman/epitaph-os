@@ -1,0 +1,177 @@
+//! A bounded graph of direct successors. A speculative fetch never
+//! faults the guest: an unreadable target remains a dispatcher exit.
+
+use crate::{decode, emit, ir, Arch, Block, Exit, Features, Illegal, Instruction, Value, PC};
+use alloc::{vec, vec::Vec};
+
+const MAX_NODES: usize = 16;
+const BUDGET: usize = 192;
+
+/// An external direct edge. The original bytes fall through to a stub
+/// which writes the destination PC and returns to the dispatcher.
+#[derive(Debug, Clone, Copy)]
+pub struct Link {
+    /// Offset of the host jump.
+    pub offset: usize,
+    /// Guest entry address to resolve.
+    pub target: u64,
+}
+
+/// Generated control flow, including every synchronous fault site.
+#[derive(Debug)]
+pub struct Unit {
+    /// Code and sites. The exit describes the entry basic block only.
+    pub text: Block,
+    /// Offset of the entry after the C ABI prologue.
+    pub entry: usize,
+    /// Direct edges that leave the unit.
+    pub links: Vec<Link>,
+    /// Trap and division exits in the order of their return tokens.
+    pub stops: Vec<Exit>,
+}
+
+pub(super) struct Node {
+    pub pc: u64,
+    pub instructions: Vec<Instruction>,
+    pub exit: Exit,
+    pub targets: Vec<u64>,
+}
+
+fn graph<'a>(
+    guest: Arch,
+    start: u64,
+    fetch: impl Fn(u64) -> Option<&'a [u8]>,
+) -> Result<Vec<Node>, Illegal> {
+    let mut nodes = Vec::new();
+    let mut queue = vec![start];
+    let mut count = 0;
+    let mut cursor = 0;
+    while cursor < queue.len() && nodes.len() < MAX_NODES && count < BUDGET {
+        let pc = queue[cursor];
+        cursor += 1;
+        let Some((mut instructions, exit)) = fetch(pc).and_then(|b| decode(guest, pc, b).ok())
+        else {
+            if pc == start {
+                return Err(Illegal { pc });
+            }
+            continue;
+        };
+        count += instructions.len();
+        let last = instructions.last_mut().unwrap();
+        let mut targets = Vec::new();
+        match exit {
+            Exit::Direct(target) => targets.push(target),
+            Exit::Branch(yes, no) => targets.extend([no, yes]),
+            Exit::Call(_) => {
+                if let Some(&(_, Value::Imm(target))) = last.writes.iter().find(|w| w.0 == PC) {
+                    targets.push(target);
+                }
+            }
+            _ => {}
+        }
+        if !targets.is_empty() {
+            // Keep the decision as a live result but avoid materializing
+            // either address along an internal edge.
+            last.writes.retain(|w| w.0 != PC);
+            if let Some(cond) = last.predicate {
+                last.writes.push((PC, cond));
+            }
+            if !matches!(exit, Exit::Call(_)) {
+                for &target in &targets {
+                    if !queue.contains(&target) {
+                        queue.push(target)
+                    }
+                }
+            }
+        }
+        nodes.push(Node {
+            pc,
+            instructions,
+            exit,
+            targets,
+        });
+    }
+    let mut inputs = vec![0; nodes.len()];
+    let mut outputs = vec![0; nodes.len()];
+    let pcs: Vec<_> = nodes.iter().map(|n| n.pc).collect();
+    loop {
+        let mut changed = false;
+        for (idx, node) in nodes.iter_mut().enumerate().rev() {
+            let mut live = if node.targets.is_empty() {
+                ir::ALL
+            } else {
+                1 << PC
+            };
+            for target in &node.targets {
+                live |= pcs
+                    .iter()
+                    .position(|p| p == target)
+                    .map_or(ir::ALL, |n| inputs[n]);
+            }
+            outputs[idx] = live;
+            let input = ir::liveness(&mut node.instructions, live, false);
+            changed |= inputs[idx] != input;
+            inputs[idx] = input;
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (node, live) in nodes.iter_mut().zip(outputs) {
+        ir::liveness(&mut node.instructions, live, true);
+    }
+    Ok(nodes)
+}
+
+/// Translate a graph rooted at `pc`. Fetch returns a slice beginning at
+/// the requested address, or None outside executable file contents.
+/// The function returns zero for a dispatch, or a one-based index into
+/// the caller's exit table, which must append `stops` at `base`.
+pub fn unit<'a>(
+    guest: Arch,
+    host: Arch,
+    mut features: Features,
+    pc: u64,
+    base: usize,
+    fetch: impl Fn(u64) -> Option<&'a [u8]>,
+) -> Result<Unit, Illegal> {
+    let nodes = graph(guest, pc, fetch)?;
+    features.tso |= guest == Arch::Arm;
+    Ok(emit::unit(host, features, base, &nodes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Arch::*, C, Z};
+
+    #[test]
+    fn branch_liveness_crosses_a_back_edge() {
+        // CMP EAX,EBX; JNE start; XOR ECX,ECX; SYSCALL
+        let bytes = [0x39, 0xd8, 0x75, 0xfc, 0x31, 0xc9, 0x0f, 0x05];
+        let nodes = graph(X86, 0, |p| bytes.get(p as usize..)).unwrap();
+        assert_eq!(nodes.len(), 2);
+        let cmp = &nodes[0].instructions[0];
+        assert_eq!(cmp.writes.len(), 1);
+        assert_eq!(cmp.writes[0].0, Z);
+        assert_eq!(nodes[0].targets, [4, 0]);
+    }
+
+    #[test]
+    fn a_faulting_successor_observes_all_flags() {
+        // CMP EAX,EBX; JNE start; MOV EAX,[RCX]; XOR ECX,ECX
+        let bytes = [0x39, 0xd8, 0x75, 0xfc, 0x8b, 0x01, 0x31, 0xc9];
+        let nodes = graph(X86, 0, |p| bytes.get(p as usize..)).unwrap();
+        assert!(nodes[0].instructions[0].writes.iter().any(|w| w.0 == C));
+        for host in [Arm, X86] {
+            let u = unit(X86, host, Features::default(), 0, 0, |p| {
+                bytes.get(p as usize..)
+            })
+            .unwrap();
+            let site = u.text.sites.iter().find(|s| s.pc == 4).unwrap();
+            assert_eq!(u.text.guest_pc(site.offset), Some(4));
+            assert_eq!(u.links.len(), 1);
+            assert_eq!(u.links[0].target, 8);
+        }
+    }
+}

@@ -92,6 +92,7 @@ pub(super) struct Step {
 #[derive(Debug)]
 pub(super) struct Instruction {
     pub(super) pc: u64,
+    pub(super) predicate: Option<Value>,
     pub(super) steps: Vec<Step>,
     pub(super) writes: Vec<(u8, Value)>,
 }
@@ -99,6 +100,7 @@ pub(super) struct Instruction {
 pub(super) struct Builder {
     pub(super) guest: Arch,
     pub(super) exit: Cell<Option<Exit>>,
+    predicate: Cell<Option<Value>>,
     steps: RefCell<Vec<Step>>,
     writes: RefCell<Vec<(u8, Value)>>,
 }
@@ -112,6 +114,7 @@ impl Builder {
         Self {
             guest,
             exit: Cell::new(None),
+            predicate: Cell::new(None),
             steps: RefCell::default(),
             writes: RefCell::default(),
         }
@@ -131,6 +134,7 @@ impl Builder {
         }
         Instruction {
             pc,
+            predicate: self.predicate.get(),
             steps: self.steps.into_inner(),
             writes: self.writes.into_inner(),
         }
@@ -205,6 +209,7 @@ impl Builder {
         self.exit.set(Some(exit));
     }
     pub(super) fn branch(&self, cond: Value, taken: u64, next: u64) {
+        self.predicate.set(Some(cond));
         self.jump(
             self.select(cond, Imm(taken), Imm(next)),
             Exit::Branch(taken, next),
@@ -308,20 +313,33 @@ impl Builder {
 /// A value needed on any exit stays live. So does every register on entry
 /// to an instruction that can fault, even one whose result nobody reads.
 pub(super) fn prune(block: &mut [Instruction]) {
-    let mut live = [true; SLOTS];
+    liveness(block, ALL, true);
+}
+
+pub(super) const ALL: u128 = (1 << SLOTS) - 1;
+
+/// Intermediate iterations only compute the input set. Discarding a
+/// write before a back edge reaches a fixed point would lose loop inputs.
+pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -> u128 {
     for i in block.iter_mut().rev() {
-        let mut needed = alloc::vec![false;i.steps.len()];
-        i.writes.retain(|&(r, _)| live[r as usize]);
+        let mut needed = alloc::vec![false; i.steps.len()];
+        let output = live;
+        let keep = |&(r, _): &(u8, Value)| output & (1 << r) != 0;
+        if prune {
+            i.writes.retain(keep);
+        }
         for &(r, _) in &i.writes {
-            live[r as usize] = false
+            live &= !(1 << r);
         }
         let mut mark = |v| match v {
-            Reg(r) => live[r as usize] = true,
+            Reg(r) => live |= 1 << r,
             Temp(t) => needed[t] = true,
             Imm(_) => {}
         };
-        for &(_, v) in &i.writes {
-            mark(v)
+        for &write in &i.writes {
+            if keep(&write) {
+                mark(write.1)
+            }
         }
         let mut fault = false;
         for n in (0..i.steps.len()).rev() {
@@ -332,7 +350,7 @@ pub(super) fn prune(block: &mut [Instruction]) {
             if step.live {
                 for arg in step.args {
                     match arg {
-                        Reg(r) => live[r as usize] = true,
+                        Reg(r) => live |= 1 << r,
                         Temp(t) => needed[t] = true,
                         Imm(_) => {}
                     }
@@ -340,7 +358,8 @@ pub(super) fn prune(block: &mut [Instruction]) {
             }
         }
         if fault {
-            live.fill(true)
+            live = ALL
         }
     }
+    live
 }

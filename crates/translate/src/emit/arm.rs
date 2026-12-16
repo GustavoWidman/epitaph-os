@@ -36,9 +36,27 @@ impl Machine for Arm {
             let base = if enter { 0xd10003ff } else { 0x910003ff };
             self.word(base | ((size as u32) << 10));
         }
-        if !enter {
-            self.word(RET)
-        }
+    }
+    fn leave(&mut self, token: usize) {
+        self.read(false, Place::Immediate(token as u64));
+        self.word(0xaa0103e0); // MOV X0,X1
+        self.word(RET)
+    }
+    fn jump(&mut self, conditional: bool) -> usize {
+        let at = self.0.len();
+        self.word(if conditional { 0xb5000021 } else { 0x14000001 });
+        at
+    }
+    fn patch(&mut self, at: usize, to: usize) {
+        let offset = (to as i64 - at as i64) / 4;
+        let insn = if self.0[at + 3] == 0xb5 {
+            assert!((-262144..262144).contains(&offset));
+            0xb5000001 | ((offset as u32 & 0x7ffff) << 5)
+        } else {
+            assert!((-33554432..33554432).contains(&offset));
+            0x14000000 | (offset as u32 & 0x3ffffff)
+        };
+        self.0[at..at + 4].copy_from_slice(&insn.to_le_bytes())
     }
     fn read(&mut self, second: bool, from: Place) {
         let reg = 1 + u32::from(second);
@@ -62,7 +80,7 @@ impl Machine for Arm {
             _ => self.memory(false, 1, to),
         }
     }
-    fn apply(&mut self, op: Op, features: crate::Features, frame: usize) {
+    fn apply(&mut self, op: Op, features: crate::Features) {
         match op {
             Op::Float(op, bits) => {
                 use crate::simd::Float::*;
@@ -84,18 +102,7 @@ impl Machine for Arm {
             }
             Op::Fence => self.word(DMB_ISH),
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
-            Op::SkipZero(status) => {
-                // CBNZ X1 skips the PC write and the short epilogue.
-                let words = 3 + u32::from(frame != 0) + 3 * u32::from(status.is_some());
-                self.word(0xb5000001 | (words << 5));
-                self.memory(false, 2, Place::State(crate::PC));
-                if let Some(r) = status {
-                    self.memory(false, 31, Place::State(crate::RESERVATION));
-                    self.read(false, Place::Immediate(1));
-                    self.write(Place::State(r))
-                }
-                self.frame(frame, false);
-            }
+            Op::SkipZero(_) => unreachable!(),
             Op::Compute(alu) => {
                 let word = match alu {
                     Add => 0x8b020021,

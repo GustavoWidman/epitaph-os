@@ -49,10 +49,11 @@ pub(crate) fn install() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn during(text: &Text, enter: impl FnOnce()) {
+pub(crate) fn during(text: &Text, enter: impl FnOnce() -> usize) -> usize {
     ACTIVE.store(ptr::from_ref(text).cast_mut(), Ordering::Release);
-    enter();
+    let token = enter();
     ACTIVE.store(ptr::null_mut(), Ordering::Release);
+    token
 }
 
 extern "C" fn report(signal: i32, _info: *const Siginfo, context: *const Ucontext) {

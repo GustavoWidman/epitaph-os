@@ -246,12 +246,12 @@ impl Text {
             .guest_pc(host.checked_sub(self.addr as u64)? as usize)
     }
 
-    pub(crate) fn enter(&self, state: &mut State, _arena: &mut Arena) {
+    pub(crate) fn enter(&self, state: &mut State, _arena: &mut Arena) -> usize {
         // SAFETY: Only translate's host emitter supplies code. It obeys
         // the C ABI and has balanced spills. As with native code, the
         // trusted guest must access only its own mappings.
         unsafe {
-            let run: extern "C" fn(*mut State) = std::mem::transmute(self.addr);
+            let run: extern "C" fn(*mut State) -> usize = std::mem::transmute(self.addr);
             crate::fault::during(self, || run(state))
         }
     }
