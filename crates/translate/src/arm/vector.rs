@@ -151,6 +151,12 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             if i.bit(3) && m != 0 {
                 return None;
             }
+            b.comparison.set(Some(crate::simd::Comparison {
+                guest: b.guest,
+                bits,
+                x,
+                y: (!i.bit(3)).then_some(y),
+            }));
             b.compare_float(bits, a, if i.bit(3) { Imm(0) } else { c })
         }
         _ if w & 0x7fbffc00 == 0x1e260000 && i.bit(31) == i.bit(22) => put(b, d, a),

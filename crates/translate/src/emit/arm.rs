@@ -389,10 +389,20 @@ impl Machine for Arm {
         self.scalar_number(scalar)
     }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
-        self.native_flags && (i.vector.is_some() || i.repeat.is_some() || i.shift.is_some())
+        self.native_flags
+            && (i.comparison.is_some()
+                || i.vector.is_some()
+                || i.repeat.is_some()
+                || i.shift.is_some())
     }
     fn instruction(&mut self, i: &crate::ir::Instruction, features: crate::Features) -> bool {
         if self.specialized(i) {
+            if let Some(c) = i.comparison {
+                if !i.writes.is_empty() {
+                    self.compare_scalar(c)
+                }
+                return true;
+            }
             if let Some(shift) = i.shift {
                 self.shift_register(shift, i);
                 return true;

@@ -47,3 +47,27 @@ impl X86 {
         Some(done)
     }
 }
+
+impl X86 {
+    /// Reverse the inputs so that above means Arm LT. BE then includes
+    /// unordered, and Z needs to exclude the unordered case explicitly.
+    pub(super) fn compare_scalar(&mut self, c: crate::simd::Comparison) {
+        if let Some(y) = c.y {
+            self.scalar_home(c.bits, 0x10, y);
+        } else {
+            self.bytes(&[0x66, 0x0f, 0xef, 0xc0]); // PXOR XMM0,XMM0
+        }
+        if c.bits == 64 {
+            self.0.push(0x66);
+        }
+        self.bytes(&[0x0f, 0x2e, 0x87]);
+        self.bytes(&(u32::from(c.x) * 8).to_le_bytes());
+        for (slot, cc) in [(crate::N, 7), (crate::C, 6), (crate::V, 10)] {
+            self.bytes(&[0x0f, 0x90 | cc, 0x87]);
+            self.bytes(&(u32::from(slot) * 8).to_le_bytes())
+        }
+        self.bytes(&[0x0f, 0x94, 0xc0, 0x0f, 0x9b, 0xc1]); // SETE AL, SETNP CL
+        self.bytes(&[0x20, 0xc8, 0x88, 0x87]); // AND AL,CL, MOV [RDI+Z],AL
+        self.bytes(&(u32::from(crate::Z) * 8).to_le_bytes());
+    }
+}

@@ -473,7 +473,17 @@ impl Reader<'_> {
                 let width = if self.rex & 8 != 0 { 64 } else { 32 };
                 b.write(r, b.truncate_float(bits, source, width, false))
             }
-            0x2e | 0x2f => b.compare_float(bits, value, source),
+            0x2e | 0x2f => {
+                if let Operand::Register(reg) = rm {
+                    b.comparison.set(Some(crate::simd::Comparison {
+                        guest: b.guest,
+                        bits,
+                        x: dst,
+                        y: Some(VECTOR + reg * 2),
+                    }));
+                }
+                b.compare_float(bits, value, source)
+            }
             _ => {
                 let op = match op {
                     0x58 => Float::Add,

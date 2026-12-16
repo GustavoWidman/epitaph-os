@@ -58,6 +58,7 @@ pub(super) fn check(count: usize) {
     reductions();
     compare_zero();
     int_float();
+    compare_float();
     move_lanes();
     packed_reductions();
     structures();
@@ -918,6 +919,50 @@ fn carry_rotates() {
                     }
                     assert_eq!(actual, expected, "{:02x?} count={count}", case.bytes);
                 }
+            }
+        }
+    }
+}
+
+fn compare_float() {
+    let mut rng = Random(SEED ^ 0xc0a);
+    for arch in [Arch::X86, Arch::Arm] {
+        for i in 0..512 {
+            let mut case = Case::generate(arch, &mut rng, 0);
+            case.auxiliary = true;
+            let wide = i & 1 != 0;
+            let x = (rng.next() & 7) as u8;
+            let y = (rng.next() & 7) as u8;
+            case.bytes = match arch {
+                Arch::X86 => {
+                    let mut bytes = Vec::new();
+                    if wide {
+                        bytes.push(0x66)
+                    }
+                    bytes.extend([0x0f, 0x2e | ((i >> 1) & 1) as u8, 0xc0 | x << 3 | y]);
+                    bytes
+                }
+                Arch::Arm => {
+                    let operand = if i & 4 != 0 { 8 } else { u32::from(y) << 16 };
+                    (0x1e202000
+                        | (u32::from(wide) << 22)
+                        | ((i & 2) << 3)
+                        | (u32::from(x) << 5)
+                        | operand)
+                        .to_le_bytes()
+                        .to_vec()
+                }
+            };
+            for v in &mut case.before.v[..8] {
+                v[0] = float(&mut rng, wide);
+            }
+            let actual = case.execute(false);
+            if arch == HOST {
+                let (mut expected, memory) = case.execute(true);
+                // The comparison produces NZCV or EFLAGS. Only QC is
+                // represented in the guest floating-point status here.
+                expected.fpsr &= 1 << 27;
+                assert_eq!(actual, (expected, memory), "{:02x?}", case.bytes);
             }
         }
     }

@@ -69,3 +69,31 @@ impl Arm {
         Some(done)
     }
 }
+
+impl Arm {
+    fn compare_fp(&mut self, bits: u8, x: u32, y: u32) {
+        self.word(0x1e202000 | (u32::from(bits == 64) << 22) | y << 16 | x << 5);
+    }
+
+    fn conditional_bit(&mut self, dst: u32, cond: u32) {
+        self.word(0x1a9f07e0 | (cond ^ 1) << 12 | dst);
+    }
+
+    /// GE includes equality but excludes unordered results. Unordered
+    /// sets both guest ZF and PF, and guest CF is inverted in NZCV.
+    pub(super) fn compare_scalar(&mut self, c: crate::simd::Comparison) {
+        const EQ: u32 = 0;
+        const VC: u32 = 7;
+        const GE: u32 = 10;
+        let reg = |slot| u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
+        self.compare_fp(c.bits, reg(c.x), reg(c.y.unwrap()));
+        self.conditional_bit(27, VC);
+        self.mov(28, 31);
+        self.conditional_bit(1, GE);
+        self.conditional_bit(2, EQ);
+        self.word(0x1a9f0442 | VC << 12); // CSINC W2,W2,WZR,VC
+        self.word(0x2a0177e1); // LSL W1 by 29
+        self.word(0x2a027821); // ORR W1,W1,W2,LSL #30
+        self.word(0xd51b4201); // MSR NZCV,X1
+    }
+}

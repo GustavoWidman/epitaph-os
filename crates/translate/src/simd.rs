@@ -18,6 +18,15 @@ pub(super) enum Float {
     Div,
 }
 
+/// Scalar comparisons with a register or an implicit positive zero.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Comparison {
+    pub guest: Arch,
+    pub bits: u8,
+    pub x: u8,
+    pub y: Option<u8>,
+}
+
 /// Registers for a scalar arithmetic operation. Arm clears the other
 /// lanes and legacy SSE preserves them. The ordinary expression handles
 /// NaN selection when the host and guest rules differ.
