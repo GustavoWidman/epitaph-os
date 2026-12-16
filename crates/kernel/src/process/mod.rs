@@ -994,8 +994,8 @@ impl SignalHandlers {
         self.actions.lock()[signal.0 as usize - 1] = action;
     }
 
-    /// What `execve` does: caught signals go back to their default action,
-    /// ignored ones stay ignored.
+    /// What `execve` and `CLONE_CLEAR_SIGHAND` do: caught signals go back to
+    /// their default action, ignored ones stay ignored.
     fn reset_caught(&self) {
         for action in self.actions.lock().iter_mut() {
             if action.sa_handler != signal::SIG_IGN {

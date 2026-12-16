@@ -70,6 +70,7 @@ pub mod sys {
     pub const SIGKILL: c_int = 9;
     pub const SIGUSR1: c_int = 10;
     pub const SIGSEGV: c_int = 11;
+    pub const SIGUSR2: c_int = 12;
     pub const SIGPIPE: c_int = 13;
     pub const SIGTERM: c_int = 15;
     pub const SIGCHLD: c_int = 17;
