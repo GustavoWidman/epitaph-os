@@ -210,10 +210,12 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
         interface.count(Count::Sent(interface.length_of(&frame)));
         device.transmit(frame);
     };
-    if frame.packet.checksum != Checksum::Missing {
+    let offloads = device.offloads();
+    let whole = offloads.checksum && cut(&frame, offloads).is_none();
+    if whole || frame.packet.checksum != Checksum::Missing {
         return send(frame);
     }
-    if finish(frame, device.offloads(), &mut send).is_err() {
+    if finish(frame, offloads, &mut send).is_err() {
         interface.count(Count::SendError);
     }
 }
@@ -233,12 +235,7 @@ pub fn finish(
         send(frame);
         Ok(())
     };
-    let able = |_: &u16| match frame.header.ethertype {
-        _ if gso::is_udp(&frame.packet) => offloads.uso,
-        ethertype::IPV6 => offloads.tso6,
-        _ => offloads.tso4,
-    };
-    let Some(mss) = frame.packet.gso.filter(|mss| !able(mss)) else {
+    let Some(mss) = cut(&frame, offloads) else {
         return finish(frame);
     };
     for packet in gso::segment(&frame.packet, usize::from(mss))? {
@@ -248,6 +245,18 @@ pub fn finish(
         })?;
     }
     Ok(())
+}
+
+/// The payload of each segment that a super-segment is cut into for a device
+/// with `offloads`, if it does not cut it itself.
+fn cut(frame: &Frame, offloads: Offloads) -> Option<u16> {
+    let mss = frame.packet.gso?;
+    let able = match frame.header.ethertype {
+        _ if gso::is_udp(&frame.packet) => offloads.uso,
+        ethertype::IPV6 => offloads.tso6,
+        _ => offloads.tso4,
+    };
+    (!able).then_some(mss)
 }
 
 fn send_arp(interface: &Interface, dst: Mac, message: &arp::Message) {
