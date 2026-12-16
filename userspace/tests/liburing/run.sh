@@ -1,8 +1,8 @@
 #!/bin/sh
 # liburing-tests <test>...: runs tests of liburing, four at a time and each in
-# a directory of its own, prints what those that fail said, and fails if any
-# does. One that fails, rather than hangs, runs once more when the others are
-# done, as many measure time.
+# a directory and a network of its own, as some take the same port, prints what
+# those that fail said, and fails if any does. One that fails, rather than
+# hangs, runs once more when the others are done, as many measure time.
 set -eu
 here=$(dirname "$(readlink -f "$0")")
 # A test that takes longer hangs, unless QEMU makes up the CPUs.
@@ -17,7 +17,8 @@ one() {
     cd "$dir"
     # Some run it, by a path from where they are.
     ln -s "$here/exec-target.t" .
-    timeout -s KILL "$limit" "$here/$2.t" > "$1/$2.log" 2>&1 < /dev/null || status=$?
+    timeout -s KILL "$limit" unshare --net sh -c 'ip link set lo up && exec "$0"' "$here/$2.t" \
+        > "$1/$2.log" 2>&1 < /dev/null || status=$?
     cd /
     rm -rf "$dir"
     case $status in
