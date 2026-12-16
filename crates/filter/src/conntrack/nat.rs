@@ -399,8 +399,7 @@ fn rewrite_error(context: &mut Context, quoted: &Tuple, target: &Tuple, end: End
     let Some(quote) = Quote::read(context, inner) else {
         return false;
     };
-    let ports = quote.upper + icmp::HEADER;
-    let len = ports.min(context.datagram.end);
+    let len = (quote.upper + translated_bytes(quoted)).min(context.datagram.end);
     let missing = context.datagram.packet.checksum == net::bytes::Checksum::Missing;
     let before: Vec<u8> = context.front_mut(len)[inner..len].to_vec();
     if !write_end(context, inner, Some(quote.upper), quoted, end.other()) {
@@ -419,6 +418,14 @@ fn rewrite_error(context: &mut Context, quoted: &Tuple, target: &Tuple, end: End
     write_end(context, 0, Some(upper), &target, end)
 }
 
+/// The ports and checksum, as far as the quote reaches.
+fn translated_bytes(tuple: &Tuple) -> usize {
+    match tuple.protocol {
+        protocol::TCP => 18,
+        _ => 8,
+    }
+}
+
 /// Writes one end of `target` to the IP header at `at`, and to the ports at
 /// `upper`.
 fn write_end(
@@ -433,16 +440,17 @@ fn write_end(
     let packet = &context.datagram.packet;
     // A packet inside another one has all its checksums.
     let missing = whole && packet.checksum == net::bytes::Checksum::Missing;
-    let size = packet.len();
+    let size = context.datagram.end;
     let len = match upper {
-        Some(upper) => (upper + icmp::HEADER).min(size),
+        Some(upper) => (upper + translated_bytes(target)).min(size),
         None => at + if v6 { 40 } else { 20 },
     };
     if len > size {
         return false;
     }
     let front = context.front_mut(len);
-    let front_len = front.len();
+    let front_len = front.len().min(size);
+    let front = &mut front[..front_len];
     let (field, width) = match (v6, end) {
         (false, End::Source) => (at + 12, 4),
         (false, End::Destination) => (at + 16, 4),

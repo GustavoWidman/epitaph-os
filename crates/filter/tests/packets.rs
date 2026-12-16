@@ -585,3 +585,36 @@ fn writing_an_odd_byte_keeps_the_checksum() {
     let packet = out(&world, udp(client(1000), server(53), b"?"));
     assert_eq!(common::checked(&packet)[1], 0x28);
 }
+
+#[test]
+fn an_error_keeps_both_checksums() {
+    for (src, dst, router, protocol, kind) in [
+        (client(0).0, server(0).0, ROUTER.into(), 1, 3),
+        (
+            ip("fd00::5"),
+            ip("2001:db8:9::9"),
+            common::ROUTER6.into(),
+            58,
+            2,
+        ),
+    ] {
+        let world = masquerading(family::INET);
+        let echo = if protocol == 1 { 8 } else { 128 };
+        let ports = [4, 0, 0, 53, 0, 8, 0, 0, 0, 0, 0, 0];
+        for original in [
+            tcp((src, 1000), (dst, 80), SYN, 100, 0),
+            udp((src, 1000), (dst, 53), b"?"),
+            packet(src, dst, 136, &ports, 6),
+            packet(src, dst, 33, &ports, 6),
+            packet(src, dst, protocol, &[echo, 0, 0, 0, 0, 7, 0, 1], 2),
+        ] {
+            let there = out(&world, original.clone());
+            assert_eq!(there.src, router);
+            let mut error = vec![kind, 0, 0, 0, 0, 0, 5, 0];
+            error.extend(there.packet.to_wire());
+            let answer = back(&world, packet(dst, router, protocol, &error, 2));
+            assert_eq!(answer.dst, src);
+            assert_eq!(&common::checked(&answer)[answer.upper + 8..], original);
+        }
+    }
+}
