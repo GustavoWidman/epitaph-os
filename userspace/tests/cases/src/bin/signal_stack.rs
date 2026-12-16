@@ -1,6 +1,6 @@
-//! An alternate signal stack that would reach past the last address:
-//! `sigaltstack` takes it, and the signal that should run on it ends the
-//! process.
+//! `sigaltstack` with one place for the new stack and the old one, and a
+//! stack that would reach past the last address: `sigaltstack` takes it, and
+//! the signal that should run on it ends the process.
 
 use std::ffi::c_int;
 
@@ -15,7 +15,25 @@ extern "C" fn handle(_: c_int) {
     unsafe { sys::_exit(1) }
 }
 
+/// `sigaltstack` with `stack` as the new one if `sets`, and as the place for
+/// the old one.
+fn swap(stack: &mut [u64; 3], sets: bool) {
+    let place = stack as *mut [u64; 3] as u64;
+    let new = if sets { place } else { 0 };
+    must(call(Sys::sigaltstack, [new, place]), "sigaltstack");
+}
+
 fn main() {
+    // The C library or Rust may have set one.
+    let mut before = [0; 3];
+    swap(&mut before, false);
+    let new = [1 << 20, 0, 1 << 16];
+    let mut stack = new;
+    swap(&mut stack, true);
+    expect(stack, before, "the stack before");
+    swap(&mut stack, false);
+    expect(stack, new, "the stack that was set");
+
     let pid = sys::spawn(|| {
         sys::set_handler(sys::SIGUSR1, handle as *const () as usize, SA_ONSTACK);
         // Its address, flags and size.
