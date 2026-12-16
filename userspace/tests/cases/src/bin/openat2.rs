@@ -6,10 +6,14 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::symlink;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use cases::fail;
 use cases::identity::{expect, must};
-use cases::raw::{at, call, text, Sys, CWD, E2BIG, EAGAIN, EINVAL, ELOOP, ENOENT, ENOTDIR, EXDEV};
+use cases::raw::{
+    at, call, text, Sys, CWD, E2BIG, EAGAIN, EBADF, EINVAL, ELOOP, ENOENT, ENOTDIR, EXDEV,
+};
 
 const NO_XDEV: u64 = 0x1;
 const NO_MAGICLINKS: u64 = 0x2;
@@ -21,6 +25,12 @@ const CACHED: u64 = 0x20;
 const O_CREAT: u64 = 0o100;
 const O_TRUNC: u64 = 0o1000;
 const O_PATH: u64 = 0o10000000;
+const TMPFILE: u64 = 0o20000000;
+const O_DIRECTORY: u64 = if cfg!(target_arch = "x86_64") {
+    0o200000
+} else {
+    0o40000
+};
 const O_NOFOLLOW: u64 = if cfg!(target_arch = "x86_64") {
     0o400000
 } else {
@@ -150,6 +160,10 @@ fn resolving(dir: &File) {
     );
     let made = open(fd, "up", [O_CREAT | 1, 0o600, BENEATH]);
     expect(made.err(), Some(EXDEV), "creating outside");
+    let unnamed = [O_DIRECTORY | TMPFILE | 2, 0o600, BENEATH];
+    expect(open(fd, "sub", unnamed).err(), None, "O_TMPFILE beneath");
+    let made = open(fd, "..", unnamed);
+    expect(made.err(), Some(EXDEV), "O_TMPFILE outside");
     let file = must(File::open(format!("{TREE}/file")), "open");
     let under_file = read(file.as_raw_fd() as u64, "/x", IN_ROOT);
     expect(under_file, Err(ENOTDIR), "a file as the root");
@@ -177,10 +191,42 @@ fn arguments() {
     refused([0, 0, BENEATH | IN_ROOT]);
     refused([O_PATH | O_CREAT, 0, 0]);
     refused([O_PATH | 2, 0, 0]);
+    refused([O_CREAT | O_DIRECTORY, 0o600, 0]);
+    refused([TMPFILE | 2, 0o600, 0]);
     for flags in [O_CREAT, O_TRUNC] {
         let got = opened(&[flags | 1, 0, CACHED], 24);
         expect(got, Some(EAGAIN), "RESOLVE_CACHED with a change");
     }
+
+    let nowhere = |path, resolve| open(u64::MAX, path, [0, 0, resolve]).err();
+    expect(nowhere(path, 0), None, "a full path needs no directory");
+    expect(nowhere("file", 0), Some(EBADF), "a relative one does");
+    expect(nowhere(path, IN_ROOT), Some(EBADF), "and so does a root");
+}
+
+/// A directory that is moved out of `dir` while `..` climbs through it leads
+/// nobody outside.
+fn racing(dir: &File) {
+    let (inside, outside) = (format!("{TREE}/dir/moves"), format!("{TREE}/moves"));
+    must(fs::create_dir_all(format!("{inside}/a/b")), "directories");
+    let over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !over.load(Ordering::Relaxed) {
+                must(fs::rename(&inside, &outside), "a move out");
+                must(fs::rename(&outside, &inside), "a move back");
+            }
+        });
+        for rule in [BENEATH, IN_ROOT].repeat(2000) {
+            let found = read(dir.as_raw_fd() as u64, "moves/a/b/../../../file", rule);
+            let known = [ENOENT, EAGAIN, EXDEV];
+            if !found.as_ref().is_err_and(|err| known.contains(err)) {
+                over.store(true, Ordering::Relaxed);
+                fail(format!("a walk during moves: {found:?}"));
+            }
+        }
+        over.store(true, Ordering::Relaxed);
+    });
 }
 
 fn main() {
@@ -198,5 +244,6 @@ fn main() {
     let dir = made.unwrap_or_else(|err| fail(err));
     resolving(&dir);
     arguments();
+    racing(&dir);
     let _ = fs::remove_dir_all(TREE);
 }
