@@ -220,6 +220,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "filter"
+version = "0.78.1"
+dependencies = [
+ "abi",
+ "net",
+ "spin",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
