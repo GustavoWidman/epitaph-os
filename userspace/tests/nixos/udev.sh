@@ -1,7 +1,13 @@
 # udev has gone through every device the kernel told it of, failed at none,
 # and has named the disk of the root and the network card.
-udevadm wait --settle --timeout=30 /dev/disk/by-label/epitaph-root \
-    || { echo "udev has not named the disk of the root"; exit 1; }
+read -r deadline_ms < /etc/test-deadline-ms
+udevadm wait --settle --timeout=$((deadline_ms / 1250)) /dev/disk/by-label/epitaph-root || {
+    udevadm settle --timeout=0 || echo "udev has events to go through"
+    udevadm info --query=all --name="$(findmnt -no SOURCE / || echo /dev/vda1)"
+    journalctl -u systemd-udevd -u systemd-udev-trigger --no-pager | tail -n 20
+    echo "udev has not named the disk of the root"
+    exit 1
+}
 journalctl -u systemd-udevd --no-pager | grep 'Failed to' && exit 1
 
 root=$(stat -c '%Hd:%Ld' /)
