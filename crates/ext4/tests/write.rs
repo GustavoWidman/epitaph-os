@@ -18,6 +18,21 @@ fn mount_and_unmount_leave_the_image_clean() {
 }
 
 #[test]
+fn inode_flags_survive_remount() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    let dir = rig.create(ROOT, b"dir", NodeKind::Directory).unwrap();
+    let now = rig.now();
+    rig.fs.set_flags(dir, 0xf4, now).unwrap();
+    let file = rig.create(dir, b"child", NodeKind::Regular).unwrap();
+    let mut rig = Rig::mount(rig.finish());
+    assert_eq!(rig.fs.inode(dir).unwrap().flags & 0xf4, 0xf4);
+    assert_eq!(rig.fs.inode(file).unwrap().flags & 0xf4, 0xc4);
+    rig.fs.set_flags(dir, 0, now).unwrap();
+    rig.fs.set_flags(file, 0, now).unwrap();
+    rig.finish();
+}
+
+#[test]
 fn creates_files_directories_and_links() {
     let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
     let file = rig.create(ROOT, b"hello.txt", NodeKind::Regular).unwrap();
