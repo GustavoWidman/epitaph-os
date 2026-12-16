@@ -158,15 +158,16 @@ impl user::TrapFrame for TrapFrame {
         self.rsp = sp;
     }
 
-    /// `syscall` is two bytes long.
+    /// `syscall` is two bytes long. A debugger may have set a `rip` with no
+    /// room before it.
     fn restart_syscall(&mut self) {
         self.rax = self.orig_rax;
-        self.rip -= 2;
+        self.rip = self.rip.wrapping_sub(2);
     }
 
     fn redirect_syscall(&mut self, number: u64) {
         self.rax = number;
-        self.rip -= 2;
+        self.rip = self.rip.wrapping_sub(2);
     }
 
     fn begin_call(&mut self) {
