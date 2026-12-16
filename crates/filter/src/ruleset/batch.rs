@@ -676,6 +676,11 @@ impl<'a> Batch<'a> {
                 let mut all = self.ruleset.tables.iter();
                 let found = all.find(|(_, t)| t.family == family && t.handle == handle);
                 match found {
+                    Some((_, table))
+                        if table.owner.is_some_and(|owner| owner != self.reply.port) =>
+                    {
+                        return blame(Errno::EPERM, attrs.get(a::table::HANDLE));
+                    }
                     Some((place, _)) => place,
                     None => return blame(Errno::ENOENT, attrs.get(a::table::HANDLE)),
                 }
