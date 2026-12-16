@@ -32,7 +32,7 @@ use crate::{
     namespace::{Net, NetNs},
     netdev::ioctl,
     poll::Head,
-    process::signal::Restart,
+    process::{signal::Restart, with_cred},
     sync::IrqSpinLock,
     uaccess,
 };
@@ -210,6 +210,16 @@ fn join(data: &mut Bytes, more: &[u8]) {
     *data = whole.freeze();
 }
 
+/// Whether the Landlock domain of the caller, if it has one, lets a socket
+/// without a port take any: `EACCES` if it does not.
+fn may_autobind() -> Result<(), Errno> {
+    let right = landlock::Net::LANDLOCK_ACCESS_NET_BIND_UDP;
+    with_cred(|cred| match &cred.domain {
+        Some(domain) if !domain.allows_port(right, 0) => Err(Errno::EACCES),
+        _ => Ok(()),
+    })
+}
+
 impl UdpSocket {
     pub fn new(family: Family, owner: Owner, net: NetNs) -> Arc<UdpSocket> {
         Arc::new_cyclic(|me| UdpSocket {
@@ -283,6 +293,9 @@ impl UdpSocket {
             }
             return Ok(());
         };
+        if state.local.is_none() {
+            may_autobind()?;
+        }
         let remote = destination(remote);
         let bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
         let flow = state.options.flow(ip::UDP, bound, remote);
@@ -374,6 +387,9 @@ impl UdpSocket {
     ) -> Result<usize, Errno> {
         let length = data.len();
         let mut state = self.state.lock();
+        if state.local.is_none() {
+            may_autobind()?;
+        }
         if let Some(error) = state.error.take() {
             return Err(error);
         }

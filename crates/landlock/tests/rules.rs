@@ -45,8 +45,11 @@ fn a_ruleset_handles_what_exists() {
     };
     assert_eq!(new(0, 0, 0), Some(Errno::ENOMSG));
     assert_eq!(new(0xffff, 3, 3), None);
-    assert_eq!(new(1 << 16, 0, 0), Some(Errno::EINVAL));
-    assert_eq!(new(1, 1 << 2, 0), Some(Errno::EINVAL));
+    assert_eq!(new(1 << 16, 0, 0), None);
+    assert_eq!(new(1 << 17, 0, 0), Some(Errno::EINVAL));
+    assert_eq!(new(1, 1 << 2, 0), None);
+    assert_eq!(new(1, 1 << 3, 0), None);
+    assert_eq!(new(1, 1 << 4, 0), Some(Errno::EINVAL));
     assert_eq!(new(1, 0, 1 << 2), Some(Errno::EINVAL));
 }
 

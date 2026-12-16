@@ -201,7 +201,7 @@ impl Path {
 
     /// `EACCES` if the domain of `cred` withholds any of `rights` on the
     /// file.
-    pub(crate) fn confine(&self, cred: &Cred, rights: Fs) -> Result<()> {
+    pub fn confine(&self, cred: &Cred, rights: Fs) -> Result<()> {
         match self.within(cred.domain.as_ref(), rights) == rights {
             true => Ok(()),
             false => Err(Errno::EACCES),

@@ -2,12 +2,11 @@
 //! itself.
 
 use alloc::sync::Arc;
-use core::mem::offset_of;
 
 use ::cgroup::memory::Kind;
 use abi::{
     Errno, LandlockCreate, LandlockNetPortAttr, LandlockPathBeneathAttr, LandlockRestrict,
-    LandlockRule, LandlockRulesetAttr, OpenFlags, Pod,
+    LandlockRule, LandlockRulesetAttr, OpenFlags,
 };
 use landlock::{Domain, Fs, Handled, Net, Ruleset, Scope};
 use vfs::{FileOps, OpenFile, PollEvents};
@@ -21,9 +20,8 @@ use crate::{
     uaccess,
 };
 
-/// The version of the interface: everything up to the threads of a process
-/// taking a ruleset on themselves at once.
-const VERSION: u64 = 8;
+/// Includes acquisition of no_new_privs on successful restriction.
+const VERSION: u64 = 11;
 
 /// What Linux calls its errata 1 to 3, none of which is the case here: TCP
 /// rules are for TCP alone, a process may signal itself, and a directory
@@ -34,7 +32,11 @@ const ERRATA: u64 = 0b111;
 const FIRST_SIZE: u64 = 8;
 
 /// What a descriptor of a ruleset stands for.
-struct Written(Mutex<Ruleset>);
+struct Written {
+    rules: Mutex<Ruleset>,
+    quiet_fs: bool,
+    quiet_net: bool,
+}
 
 impl FileOps for Written {
     fn read(&self, _file: &OpenFile, _buf: &mut [u8]) -> Result<usize> {
@@ -87,7 +89,11 @@ pub fn create_ruleset(attr: u64, size: u64, flags: u32) -> Result {
         let frame = PhysAddr::from_direct(page as u64);
         memory::charge(frame, Kind::Kernel);
     })?;
-    let file = Arc::new(Written(Mutex::new(ruleset)));
+    let file = Arc::new(Written {
+        rules: Mutex::new(ruleset),
+        quiet_fs: attr.quiet_access_fs != 0,
+        quiet_net: attr.quiet_access_net != 0,
+    });
     let file = OpenFile::anonymous(file, OpenFlags::O_RDWR)?;
     Ok(process::install(file, true)? as u64)
 }
@@ -104,40 +110,58 @@ fn read_attr(address: u64, size: u64) -> Result<LandlockRulesetAttr> {
     if size > PAGE_SIZE as u64 {
         return Err(Errno::E2BIG);
     }
-    let mut given = uaccess::read_vec(address, size as usize)?;
-    // The accesses not to be logged came with a later version.
-    let known = offset_of!(LandlockRulesetAttr, quiet_access_fs);
-    if given.iter().skip(known).any(|&byte| byte != 0) {
-        return Err(Errno::E2BIG);
+    let attr: LandlockRulesetAttr = uaccess::read_sized(address, size as usize)?;
+    if attr.quiet_access_fs & !attr.handled_access_fs != 0
+        || attr.quiet_access_net & !attr.handled_access_net != 0
+        || attr.quiet_scoped & !attr.scoped != 0
+    {
+        return Err(Errno::EINVAL);
     }
-    given.resize(size_of::<LandlockRulesetAttr>(), 0);
-    Ok(LandlockRulesetAttr::read_from(&given).expect("the bytes are all there"))
+    Ok(attr)
 }
 
 /// `landlock_add_rule`.
 pub fn add_rule(fd: i32, kind: u32, attr: u64, flags: u32) -> Result {
-    if flags != 0 {
+    const QUIET: u32 = 1;
+    if flags & !QUIET != 0 {
         return Err(Errno::EINVAL);
     }
+    let quiet = flags == QUIET;
     let ruleset = written(fd)?;
     match LandlockRule(kind) {
         LandlockRule::LANDLOCK_RULE_PATH_BENEATH => {
             let attr: LandlockPathBeneathAttr = uaccess::read(attr)?;
             let rights = Fs(attr.allowed_access);
-            ruleset.0.lock().check_fs(rights)?;
+            if quiet && !ruleset.quiet_fs {
+                return Err(Errno::EINVAL);
+            }
+            if !quiet || rights != Fs(0) {
+                ruleset.rules.lock().check_fs(rights)?;
+            }
             let file = process::file(attr.parent_fd)?;
             let path = file
                 .path()
                 .filter(|path| path.is_in_tree())
                 .ok_or(Errno::EBADFD)?;
+            // A rule with no grants affects audit records alone.
+            if rights == Fs(0) {
+                return Ok(0);
+            }
             let (object, pin) = path.object();
-            let mut ruleset = ruleset.0.lock();
+            let mut ruleset = ruleset.rules.lock();
             ruleset.allow_beneath(object, path.is_dir(), pin, rights)?;
         }
         LandlockRule::LANDLOCK_RULE_NET_PORT => {
             let attr: LandlockNetPortAttr = uaccess::read(attr)?;
             let rights = Net(attr.allowed_access);
-            ruleset.0.lock().allow_port(attr.port, rights)?;
+            if quiet && !ruleset.quiet_net {
+                return Err(Errno::EINVAL);
+            }
+            if quiet && rights == Net(0) {
+                u16::try_from(attr.port).map_err(|_| Errno::EINVAL)?;
+            } else {
+                ruleset.rules.lock().allow_port(attr.port, rights)?;
+            }
         }
         _ => return Err(Errno::EINVAL),
     }
@@ -152,29 +176,35 @@ pub fn add_rule(fd: i32, kind: u32, attr: u64, flags: u32) -> Result {
 ///
 /// The other flags say what an audit log gets, of which there is none.
 pub fn restrict_self(fd: i32, flags: u32) -> Result {
-    let current = current();
-    if !current.thread().no_new_privs()
-        && !process::cred().capable_here(::cred::Capability::SysAdmin)
-    {
-        return Err(Errno::EPERM);
-    }
+    let acquire = LandlockRestrict::LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS;
     let flags = LandlockRestrict(flags);
     let quiet = LandlockRestrict::LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF;
     let everywhere = LandlockRestrict::LANDLOCK_RESTRICT_SELF_TSYNC;
     let known = LandlockRestrict::LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF
         | LandlockRestrict::LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON
         | everywhere
+        | acquire
         | quiet;
     if !known.contains(flags) {
         return Err(Errno::EINVAL);
+    }
+    if !flags.contains(acquire)
+        && !current().thread().no_new_privs()
+        && !process::cred().capable_here(::cred::Capability::SysAdmin)
+    {
+        return Err(Errno::EPERM);
     }
     let ruleset = match fd == -1 && flags | everywhere == quiet | everywhere {
         true => None,
         false => Some(written(fd)?),
     };
-    process::confine(flags.contains(everywhere), |outer| match &ruleset {
-        Some(ruleset) => Domain::enter(outer, &ruleset.0.lock()).map(Some),
-        None => Ok(outer.cloned()),
-    })?;
+    process::confine(
+        flags.contains(everywhere),
+        flags.contains(acquire),
+        |outer| match &ruleset {
+            Some(ruleset) => Domain::enter(outer, &ruleset.rules.lock()).map(Some),
+            None => Ok(outer.cloned()),
+        },
+    )?;
     Ok(0)
 }

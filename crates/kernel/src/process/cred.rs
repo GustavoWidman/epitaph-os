@@ -192,6 +192,7 @@ pub fn change_cred<T>(change: impl FnOnce(&mut Cred) -> Result<T, Errno>) -> Res
 /// same one, whatever they had. Fails before any of them has it.
 pub fn confine(
     everywhere: bool,
+    acquire: bool,
     enter: impl Fn(Option<&Domain>) -> Result<Option<Domain>, Errno>,
 ) -> Result<(), Errno> {
     let current = current();
@@ -212,6 +213,9 @@ pub fn confine(
             replaced
                 .try_reserve(others.len() + 1)
                 .map_err(|_| Errno::ENOMEM)?;
+            if acquire {
+                thread.set_no_new_privs();
+            }
             let others = others.iter().filter_map(|task| task.user());
             for other in others.filter(|other| !core::ptr::eq(*other, thread)) {
                 // A domain stands on the promise that it meets no program
