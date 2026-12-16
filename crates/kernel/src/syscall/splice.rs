@@ -28,6 +28,7 @@ const SPLICE_F_MOVE: u32 = 1;
 const SPLICE_F_NONBLOCK: u32 = 2;
 const SPLICE_F_MORE: u32 = 4;
 const SPLICE_F_GIFT: u32 = 8;
+const SPLICE_FLAGS: u32 = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT;
 
 fn file(fd: i32) -> Result<Arc<OpenFile>> {
     current().thread().files().get(fd)
@@ -224,6 +225,9 @@ fn same_pipe(a: &OpenFile, b: &OpenFile) -> bool {
 }
 
 pub fn splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len: u64, flags: u32) -> Result {
+    if len == 0 {
+        return Ok(0);
+    }
     let (input, output) = (file(fd_in)?, file(fd_out)?);
     check_splice((&input, off_in != 0), (&output, off_out != 0), flags)?;
     let mut in_offset = Offset::read(off_in)?;
@@ -258,7 +262,7 @@ fn check_splice(
     (output, out_offset): (&OpenFile, bool),
     flags: u32,
 ) -> Result<()> {
-    if flags & !(SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT) != 0 {
+    if flags & !SPLICE_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
     readable(input)?;
@@ -330,11 +334,18 @@ fn write_back(input: Option<Offset>, output: Option<Offset>) -> Result<()> {
 /// `tee`: copies bytes from one pipe to another without taking them from
 /// the first.
 pub fn tee(fd_in: i32, fd_out: i32, len: u64, flags: u32) -> Result {
+    if len == 0 {
+        return if flags & !SPLICE_FLAGS == 0 {
+            Ok(0)
+        } else {
+            Err(Errno::EINVAL)
+        };
+    }
     tee_files(&*file(fd_in)?, &*file(fd_out)?, len, flags)
 }
 
 pub(crate) fn tee_files(input: &OpenFile, output: &OpenFile, len: u64, flags: u32) -> Result {
-    if flags & !(SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT) != 0 {
+    if flags & !SPLICE_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
     readable(input)?;
@@ -357,7 +368,7 @@ pub(crate) fn tee_files(input: &OpenFile, output: &OpenFile, len: u64, flags: u3
 /// copying them whatever the flags would let it do instead. It waits only for
 /// the first of them.
 pub fn vmsplice(fd: i32, iov: u64, count: u64, flags: u32) -> Result {
-    if flags & !(SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT) != 0 {
+    if flags & !SPLICE_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
     let file = file(fd)?;
