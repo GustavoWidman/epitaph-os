@@ -60,8 +60,10 @@ jobs:
           shell: ci-unit
       - name: Build the initramfs the vfs tests unpack
         run: cargo xtask initramfs x86_64
+      # The images that the tests of ext4 write over and over are in memory, as
+      # the disks of some machines take minutes for them.
       - name: Host tests
-        run: cargo test --workspace --exclude kernel --exclude loader --locked
+        run: TMPDIR=/dev/shm cargo test --workspace --exclude kernel --exclude loader --locked
       - uses: ./.github/actions/save
         with:
           cache: unit
