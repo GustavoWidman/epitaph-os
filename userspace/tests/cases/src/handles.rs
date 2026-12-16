@@ -35,12 +35,17 @@ impl Handle {
     /// The handle of the file at `path`, for which the kernel is first asked
     /// how long it is, and the id of its mount.
     pub fn of(path: &str, flags: u64) -> Result<(Handle, i32), i32> {
+        Handle::of_at(CWD, path, flags)
+    }
+
+    /// The same for a `path` that starts at the descriptor `dir`.
+    pub fn of_at(dir: u64, path: &str, flags: u64) -> Result<(Handle, i32), i32> {
         let path = text(path);
         let mut handle = Handle::with_room(0);
         let mut mount = 0i32;
         let mut ask = |handle: &mut Handle| {
             let args = [
-                CWD,
+                dir,
                 at(&path),
                 (&raw mut *handle) as u64,
                 (&raw mut mount) as u64,
@@ -61,7 +66,11 @@ impl Handle {
     }
 
     pub fn open_at(&self, on: u64) -> Result<File, i32> {
-        let args = [on, (&raw const *self) as u64, O_RDONLY];
+        self.open_with(on, O_RDONLY)
+    }
+
+    pub fn open_with(&self, on: u64, flags: u64) -> Result<File, i32> {
+        let args = [on, (&raw const *self) as u64, flags];
         let fd = call(Sys::open_by_handle_at, args)?;
         // SAFETY: a new descriptor.
         Ok(unsafe { File::from_raw_fd(fd as i32) })
