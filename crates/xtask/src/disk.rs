@@ -56,9 +56,11 @@ const BYTES_PER_INODE: u64 = 16 * 1024;
 const CLOSURE_ARCHIVE: &str = "closure.tar";
 const CLOSURE_PROGRAM: &str = "-coreutils-";
 const FEATURES: &str = "metadata_csum,64bit,extents,huge_file,dir_index,inline_data";
-/// What `debugfs` dumps of a file shorter than this that keeps its data in
-/// the inode: the whole `i_block`.
-const INLINE_DUMP: usize = 60;
+/// The bytes of an inode's `i_block`, which holds a file that is no longer.
+const INLINE_ROOM: usize = 60;
+/// The bytes of a whole inode, more than any file that Linux keeps in one:
+/// such a file goes on among the inode's extended attributes.
+const INODE_SIZE: usize = 256;
 /// The inode flag of a file that keeps its data in the inode.
 const INLINE_DATA: u32 = 0x1000_0000;
 /// The inode flag of a file whose block array holds extents, and the first
@@ -314,7 +316,7 @@ fn make_filesystem(
 /// What `debugfs` is to mend after `mke2fs` 1.47.3 filled a filesystem with
 /// `inline_data` from `tree`. It leaves out the blocks of zeros a file ends
 /// in without counting them in the file's size, and keeps a file of nothing
-/// else in the inode, where more than [`INLINE_DUMP`] bytes do not fit: such
+/// else in the inode, where more than [`INLINE_ROOM`] bytes do not fit: such
 /// a file becomes one hole.
 fn lost_tails(tree: &Tree) -> String {
     let block = BLOCK_SIZE as usize;
@@ -331,7 +333,7 @@ fn lost_tails(tree: &Tree) -> String {
             let _ = writeln!(commands, "set_inode_field \"/{path}\" {field} {value:#x}");
         };
         set("size", data.len() as u64);
-        if data.len() > INLINE_DUMP && is_zeros(data) {
+        if data.len() > INLINE_ROOM && is_zeros(data) {
             set("flags", u64::from(EXTENTS));
             for (at, word) in EMPTY_EXTENTS.into_iter().enumerate() {
                 set(&format!("block[{at}]"), word);
@@ -547,7 +549,7 @@ pub(crate) fn check_written(image: &Path, dir: &str, scratch: &Path) -> Result<(
         let text = fs::read_to_string(local(&manifest))
             .map_err(|err| format!("{manifest} did not reach the disk: {err}"))?;
         let mut listed = 0;
-        // A manifest its inode holds is dumped with its block array's NULs.
+        // A manifest its inode holds is dumped with zeros after it.
         for line in text.trim_end_matches('\0').lines() {
             let mut fields = line.splitn(3, ' ');
             let (Some(hash), Some(size), Some(path)) =
@@ -556,10 +558,10 @@ pub(crate) fn check_written(image: &Path, dir: &str, scratch: &Path) -> Result<(
                 return Err(format!("{manifest} has a bad line: {line}"));
             };
             let mut data = fs::read(local(path)).map_err(|err| format!("{path}: {err}"))?;
-            // debugfs dumps a file its inode holds as all 60 bytes of the
-            // inode's block array, whatever its size.
-            if let Ok(size) = size.parse::<usize>() {
-                if size < INLINE_DUMP && data.len() == INLINE_DUMP {
+            // debugfs dumps a file its inode holds with zeros up to the end
+            // of a block.
+            if let Ok(size @ ..INODE_SIZE) = size.parse::<usize>() {
+                if data.len() as u64 == BLOCK_SIZE && data[size..].iter().all(|&byte| byte == 0) {
                     data.truncate(size);
                 }
             }
@@ -1046,13 +1048,13 @@ mod tests {
                 .unwrap();
             let stat = stat(&fs, &format!("\"/{name}\"")).unwrap();
             assert_eq!(stat.size, data.len() as u64, "the size of /{name}");
-            // debugfs prints a file that its inode holds with the block
-            // array's zeros after it.
+            // debugfs prints a file that its inode holds with zeros after it.
             let mut got = got.stdout;
-            got.truncate(data.len().max(INLINE_DUMP));
-            let mut want = data.clone();
-            want.resize(got.len().max(data.len()), 0);
-            assert!(got == want, "/{name} differs");
+            if data.len() <= INLINE_ROOM {
+                assert!(got[data.len()..].iter().all(|&byte| byte == 0), "/{name}");
+                got.truncate(data.len());
+            }
+            assert!(got == *data, "/{name} differs");
             assert_eq!((stat.mode, stat.uid, stat.gid), (0o100640, 0, 0), "/{name}");
         }
         fs::remove_dir_all(&dir).unwrap();
