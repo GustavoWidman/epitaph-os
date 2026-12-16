@@ -408,31 +408,31 @@ fn choose_cpu(task: &Task, home: usize) -> usize {
     allowed.first_from(me).unwrap_or(me)
 }
 
-/// Puts a runnable task in `cpu`'s queue, and tells that CPU when its queue
-/// was empty: it may be halted, or running a task whose slice does not count
-/// while nothing waits. It also hears of a task that goes before the one it
-/// runs.
+/// Puts a runnable task in `cpu`'s queue, and tells that CPU if it has to
+/// know: it is idle, or is to switch to the task sooner than its timer comes.
 fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     let mut sched = cpu.sched.lock();
     task.set_cpu(cpu.id);
     task.set_state(State::Runnable);
     let was_empty = !sched.waits();
     let (rank, running) = (task.rank(), cpu.rank());
-    if running == Rank::NOTHING {
+    let tell = if running == Rank::NOTHING {
         // The next task that wakes up goes to another one.
         idle::claim(cpu);
-    }
-    let tell = if rank == Rank::ORDINARY && running == Rank::ORDINARY {
-        sched.meet_equal(cpu, task)
+        sched.add(task);
+        was_empty
+    } else if rank == Rank::ORDINARY && running == Rank::ORDINARY {
+        let ends = sched.slice_end.filter(|_| !was_empty);
+        let switches = sched.meet_equal(cpu, task);
+        switches || sched.slice_end != ends && sched.slice_end < Some(sched.armed)
     } else {
         sched.add(task);
-        let differs = ![Rank::NOTHING, rank].contains(&running);
-        differs && sched.meet(cpu, rank, running)
+        rank != running && sched.meet(cpu, rank, running) || was_empty
     };
     if ptr::eq(cpu, percpu::this()) {
         sched.arm();
         cpu.idle.tell();
-    } else if was_empty || tell {
+    } else if tell {
         drop(sched);
         smp::kick(cpu);
     }
@@ -441,8 +441,8 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
 impl CpuSched {
     /// Queues the ordinary `task` on `cpu`, whose state this is and which runs
     /// another one. If `task` is further behind, it goes first, though not
-    /// before the other has run for a while. Reports whether `cpu` has to
-    /// know.
+    /// before the other has run for a while. Reports whether it goes first at
+    /// once.
     fn meet_equal(&mut self, cpu: &PerCpu, task: Arc<Task>) -> bool {
         // SAFETY: the current task stays the CPU's until it switches, for
         // which it needs the lock of this.
@@ -458,11 +458,10 @@ impl CpuSched {
             cpu.ask_to_switch();
             return true;
         }
-        let sooner = self.slice_end.is_none_or(|end| due < end);
-        if sooner {
+        if self.slice_end.is_none_or(|end| due < end) {
             self.slice_end = Some(due);
         }
-        sooner
+        false
     }
 }
 
