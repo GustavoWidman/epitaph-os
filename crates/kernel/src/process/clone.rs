@@ -44,6 +44,7 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
     | CloneFlags::CLONE_UNTRACED.0
     | CloneFlags::CLONE_CHILD_SETTID.0
     | CloneFlags::CLONE_IO.0
+    | CloneFlags::CLONE_CLEAR_SIGHAND.0
     | CloneFlags::CLONE_INTO_CGROUP.0
     | namespace::KINDS;
 
@@ -91,7 +92,9 @@ impl CloneArgs {
         if self.has(CloneFlags::CLONE_NEWIPC) && self.has(CloneFlags::CLONE_SYSVSEM) {
             return Err(Errno::EINVAL);
         }
-        if self.has(CloneFlags::CLONE_SIGHAND) && !self.has(CloneFlags::CLONE_VM) {
+        if self.has(CloneFlags::CLONE_SIGHAND)
+            && (!self.has(CloneFlags::CLONE_VM) || self.has(CloneFlags::CLONE_CLEAR_SIGHAND))
+        {
             return Err(Errno::EINVAL);
         }
         if self.has(CloneFlags::CLONE_THREAD) && !self.has(CloneFlags::CLONE_SIGHAND) {
@@ -182,6 +185,9 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         } else {
             handlers.copy()
         };
+        if args.has(CloneFlags::CLONE_CLEAR_SIGHAND) {
+            handlers.reset_caught();
+        }
         let (family_parent, exit_signal) = if args.has(CloneFlags::CLONE_PARENT) {
             let grandparent = parent.parent().ok_or(Errno::EINVAL)?;
             (grandparent, parent.family.lock().exit_signal)
