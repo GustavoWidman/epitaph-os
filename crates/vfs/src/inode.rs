@@ -697,7 +697,8 @@ pub trait Inode: Any + Send + Sync {
         None
     }
 
-    /// The directory that this one is in, which is this one for a root.
+    /// The directory that this one is in, which is this one for a root. A
+    /// filesystem that knows may name one that any other object is in.
     fn above(&self) -> Result<Arc<dyn Inode>> {
         Err(Errno::ESTALE)
     }
@@ -817,8 +818,9 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
-    /// Whether [`FileSystem::by_handle`] finds files.
-    fn finds_by_handle(&self) -> bool {
+    /// Whether [`FileSystem::by_handle`] finds files, and the directories
+    /// that have them if handles are to be `connectable`.
+    fn finds_by_handle(&self, _connectable: bool) -> bool {
         false
     }
 

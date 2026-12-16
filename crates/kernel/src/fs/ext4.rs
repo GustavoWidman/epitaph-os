@@ -1111,7 +1111,7 @@ fn start(
 }
 
 impl FileSystem for Ext4Fs {
-    fn finds_by_handle(&self) -> bool {
+    fn finds_by_handle(&self, _connectable: bool) -> bool {
         true
     }
 
