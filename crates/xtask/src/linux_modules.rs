@@ -32,6 +32,57 @@ pub(crate) const DISK: [&str; 15] = [
     "tcp_diag",
     "udp_diag",
 ];
+/// What the user and disk boots load for nftables and the tracking of
+/// connections.
+pub(crate) const FILTER: [&str; 16] = [
+    "nf_conntrack_netlink",
+    "nf_log_syslog",
+    "nft_chain_nat",
+    "nft_connlimit",
+    "nft_ct",
+    "nft_fib_inet",
+    "nft_hash",
+    "nft_limit",
+    "nft_log",
+    "nft_masq",
+    "nft_nat",
+    "nft_numgen",
+    "nft_quota",
+    "nft_redir",
+    "nft_reject_inet",
+    "nft_socket",
+];
+/// What the disk boots load on top for the matches and targets of iptables.
+pub(crate) const XTABLES: [&str; 28] = [
+    "nft_compat",
+    "ipt_REJECT",
+    "ip6t_REJECT",
+    "ipt_rpfilter",
+    "ip6t_rpfilter",
+    "xt_CT",
+    "xt_LOG",
+    "xt_MASQUERADE",
+    "xt_NETMAP",
+    "xt_REDIRECT",
+    "xt_TCPMSS",
+    "xt_addrtype",
+    "xt_comment",
+    "xt_connmark",
+    "xt_conntrack",
+    "xt_iprange",
+    "xt_length",
+    "xt_limit",
+    "xt_mac",
+    "xt_mark",
+    "xt_multiport",
+    "xt_nat",
+    "xt_owner",
+    "xt_physdev",
+    "xt_pkttype",
+    "xt_state",
+    "xt_statistic",
+    "xt_tcpudp",
+];
 /// What the user boot loads: the packet sockets its tests open, the interfaces
 /// they make, the overlays they mount, and what lists sockets.
 pub(crate) const USER: [&str; 14] = [
@@ -70,7 +121,7 @@ pub(crate) fn modules(target: Target, wanted: &[&str]) -> Result<Vec<(String, Ve
         .iter()
         .enumerate()
         .map(|(index, file)| {
-            let name = format!("{index:02}-{}.ko", module_name(file));
+            let name = format!("{index:03}-{}.ko", module_name(file));
             Ok((name, decompress(&dir.join(file))?))
         })
         .collect()
