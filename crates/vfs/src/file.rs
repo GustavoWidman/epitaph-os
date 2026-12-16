@@ -837,12 +837,14 @@ impl OpenFile {
         })
     }
 
-    /// Tells the [`inotify`](crate::inotify) watches that a system call
-    /// read `bytes` bytes through the description, if it read any.
+    /// Records that a system call read `bytes` bytes through the description:
+    /// in the file's access time, if its mount keeps them, and with the
+    /// [`inotify`](crate::inotify) watches, if it read any.
     #[inline]
     pub fn accessed(&self, bytes: usize) {
         if let Some(path) = &self.path {
-            if !self.flags().contains(OpenFlags::O_NOATIME)
+            if path.inode().awaits_access()
+                && !self.flags().contains(OpenFlags::O_NOATIME)
                 && !path.mount_flags().contains(crate::MountFlags::NOATIME)
                 && !path.read_only()
             {
