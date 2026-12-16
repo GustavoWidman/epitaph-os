@@ -128,9 +128,14 @@ pub(in crate::process) fn inherit(parent: &Thread, child: &Arc<Task>) {
         return;
     };
     let mut family = thread_of(&tracer).process().family.lock();
-    // The tracer may have let go since, which it does under this lock.
+    // The tracer may have let go since, which it does under this lock. One
+    // that ends says so under it, and lets go later.
     let link = parent.trace().state.lock().link.clone();
-    let Some(link) = link.filter(|link| Arc::ptr_eq(&link.tracer, &tracer)) else {
+    let holds = |link: &Link| {
+        let retired = &thread_of(&tracer).trace().retired;
+        Arc::ptr_eq(&link.tracer, &tracer) && !retired.load(Ordering::Acquire)
+    };
+    let Some(link) = link.filter(holds) else {
         return;
     };
     let seized = link.seized;
