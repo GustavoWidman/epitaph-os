@@ -144,6 +144,7 @@ impl Space {
             .is_some_and(|(conn, _)| conn.original != own.original);
         if taken {
             self.statistics
+                .own()
                 .found
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }

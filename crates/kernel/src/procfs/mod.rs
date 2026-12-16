@@ -113,6 +113,7 @@ enum Dir {
     Namespaces(Pid),
     /// What the process sees of the network.
     Net(Pid),
+    NetStat(Pid),
     /// `/proc/sys/net/ipv4/conf` and the one of IPv6, and what is in it.
     Confs(conf::Family),
     Conf(conf::Family, Whose),
@@ -166,6 +167,7 @@ enum File {
     Pid(Pid, pid::File),
     /// The file at this place in [`system::NET`].
     Net(Pid, usize),
+    ConntrackStat(Pid),
     FdInfo(Pid, i32),
     /// The setting at this place among those of its family.
     Conf(conf::Family, Whose, usize),
@@ -326,9 +328,15 @@ impl Node {
                 | Dir::Fds(pid)
                 | Dir::FdInfos(pid)
                 | Dir::Namespaces(pid)
-                | Dir::Net(pid),
+                | Dir::Net(pid)
+                | Dir::NetStat(pid),
             )
-            | Node::File(File::Net(pid, _) | File::Pid(pid, _) | File::FdInfo(pid, _))
+            | Node::File(
+                File::Net(pid, _)
+                | File::ConntrackStat(pid)
+                | File::Pid(pid, _)
+                | File::FdInfo(pid, _),
+            )
             | Node::Link(Link::Pid(pid, _) | Link::Fd(pid, _) | Link::Namespace(pid, _)) => {
                 Some(pid)
             }
@@ -365,6 +373,8 @@ impl Node {
             Node::Dir(Dir::FdInfos(pid)) => pid_ino(pid, 3),
             Node::Dir(Dir::Namespaces(pid)) => pid_ino(pid, 4),
             Node::Dir(Dir::Net(pid)) => pid_ino(pid, 5),
+            Node::Dir(Dir::NetStat(pid)) => pid_ino(pid, 8),
+            Node::File(File::ConntrackStat(pid)) => pid_ino(pid, 9),
             Node::File(File::Net(pid, index)) => pid_ino(pid, 0xc0 + index as u64),
             Node::Link(Link::Namespace(pid, index)) => pid_ino(pid, 0x80 + index as u64),
             Node::Dir(Dir::Tasks(pid)) => pid_ino(pid, 6),
@@ -425,6 +435,9 @@ impl Node {
             }
             Node::File(File::NetSetting { text, .. }) => Ok(text(&Net::current()).into_bytes()),
             Node::File(File::Conf(family, whose, at)) => conf::read(family, whose, at),
+            Node::File(File::ConntrackStat(pid)) => {
+                Ok(pid::net(pid)?.netfilter.space.counters().into_bytes())
+            }
             Node::File(File::Net(pid, index)) => {
                 let (net, text) = (pid::net(pid)?, system::NET[index].1);
                 Ok(text(&net).into_bytes())
@@ -635,6 +648,13 @@ impl Inode for ProcInode {
                 .find(|(entry, _)| entry.as_bytes() == name)
                 .map(|(_, node)| node)
                 .ok_or(Errno::ENOENT)?,
+            Node::Dir(Dir::Net(pid)) if name == b"stat" => Node::Dir(Dir::NetStat(pid)),
+            Node::Dir(Dir::NetStat(pid)) => {
+                if name != b"nf_conntrack" {
+                    return Err(Errno::ENOENT);
+                }
+                Node::File(File::ConntrackStat(pid))
+            }
             Node::Dir(Dir::Net(pid)) => system::NET
                 .iter()
                 .position(|(entry, _)| entry.as_bytes() == name)
@@ -717,7 +737,14 @@ impl Inode for ProcInode {
                     entries.push((name.as_bytes().to_vec(), node));
                 }
             }
+            Node::Dir(Dir::NetStat(pid)) => {
+                entries.push((
+                    b"nf_conntrack".to_vec(),
+                    Node::File(File::ConntrackStat(pid)),
+                ));
+            }
             Node::Dir(Dir::Net(pid)) => {
+                entries.push((b"stat".to_vec(), Node::Dir(Dir::NetStat(pid))));
                 for (index, (name, _)) in system::NET.iter().enumerate() {
                     let node = Node::File(File::Net(pid, index));
                     entries.push((name.as_bytes().to_vec(), node));
