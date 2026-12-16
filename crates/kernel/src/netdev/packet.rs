@@ -27,6 +27,7 @@ use abi::{
 use cred::Capability;
 use net::{
     bytes::Checksum,
+    vnet,
     wire::ethernet::{self, ethertype, Header, Mac, Tag},
     Bytes, Packet, View,
 };
@@ -68,6 +69,9 @@ const PACKET_ADD_MEMBERSHIP: u32 = 1;
 const PACKET_DROP_MEMBERSHIP: u32 = 2;
 const PACKET_STATISTICS: u32 = 6;
 const PACKET_AUXDATA: u32 = 8;
+const PACKET_VERSION: u32 = 10;
+const PACKET_VNET_HDR: u32 = 15;
+const PACKET_VNET_HDR_SZ: u32 = 24;
 const PACKET_IGNORE_OUTGOING: u32 = 23;
 
 const PACKET_MR_MULTICAST: u16 = 0;
@@ -210,14 +214,26 @@ fn deliver(
         if keep == 0 {
             continue;
         }
-        socket.queue(|at| Frame {
-            at,
-            data: seen.view.copy(keep),
-            length: seen.view.len(),
-            from: address(protocol, Some(interface), direction as u8, header.src),
-            checksum: checksum_status(interface, packet, direction),
-            network_offset: offset as u16,
-            tag: header.tag,
+        socket.queue(|at, want_vnet| {
+            // Describing offload can change the partial checksum in the
+            // packet. Only the copy for this reader may change.
+            let (vnet, data) = if want_vnet {
+                let mut copy = packet.clone();
+                let header = vnet::Header::describe(offset, &mut copy).unwrap_or_default();
+                (header, View::new(&link_header[..offset], &copy).copy(keep))
+            } else {
+                (vnet::Header::default(), seen.view.copy(keep))
+            };
+            Frame {
+                at,
+                vnet,
+                data,
+                length: seen.view.len(),
+                from: address(protocol, Some(interface), direction as u8, header.src),
+                checksum: checksum_status(interface, packet, direction),
+                network_offset: offset as u16,
+                tag: header.tag,
+            }
         });
     }
 }
@@ -265,6 +281,7 @@ fn address(protocol: u16, interface: Option<&Interface>, kind: u8, mac: Mac) -> 
 struct Frame {
     /// When it came, if the socket was to tell so.
     at: Option<Duration>,
+    vnet: vnet::Header,
     data: Vec<u8>,
     /// The frame's length before the filter cut it.
     length: usize,
@@ -336,6 +353,8 @@ struct State {
     queued: u32,
     dropped: u32,
     auxdata: bool,
+    version: i32,
+    vnet: usize,
     settings: Settings,
     error: Option<Errno>,
 }
@@ -474,18 +493,18 @@ impl PacketSocket {
         }
     }
 
-    fn queue(&self, frame: impl FnOnce(Option<Duration>) -> Frame) {
-        let at = {
+    fn queue(&self, frame: impl FnOnce(Option<Duration>, bool) -> Frame) {
+        let (at, vnet) = {
             let mut state = self.state.lock();
             if state.bytes >= state.settings.receive_buffer {
                 state.dropped = state.dropped.saturating_add(1);
                 return;
             }
-            state.settings.stamps.now()
+            (state.settings.stamps.now(), state.vnet > 0)
         };
         // Copied outside the lock; CPUs that pass the check at once may
         // each queue a frame past the limit.
-        let frame = Arc::new(frame(at));
+        let frame = Arc::new(frame(at, vnet));
         {
             let mut state = self.state.lock();
             state.queued = state.queued.saturating_add(1);
@@ -731,7 +750,10 @@ impl LinkSocket for PacketSocket {
         // Of a whole header at least, or of something to put one before.
         let shortest = header_len.max(1);
         let longest = link.mtu + header_len;
-        if length > longest + VLAN_TAG {
+        let prefix = self.state.lock().vnet;
+        if (prefix == 0 && length > longest + VLAN_TAG)
+            || length > 65_535 + header_len + VLAN_TAG + prefix
+        {
             return Err(Errno::EMSGSIZE);
         }
         if let Some(error) = self.take_error() {
@@ -741,7 +763,18 @@ impl LinkSocket for PacketSocket {
             return Err(Errno::EINVAL);
         }
         let data = read()?;
-        if data.len() < shortest {
+        if data.len() < prefix + shortest {
+            return Err(Errno::EINVAL);
+        }
+        let vnet = if prefix == 0 {
+            None
+        } else {
+            Some(vnet::Header::parse(
+                data[..vnet::LEN].try_into().map_err(|_| Errno::EINVAL)?,
+            ))
+        };
+        let data = data.slice(prefix..data.len());
+        if vnet.is_some_and(|v| usize::from(v.hdr_len) > data.len()) {
             return Err(Errno::EINVAL);
         }
         let (header, header_len) = if header_len > 0 {
@@ -756,10 +789,22 @@ impl LinkSocket for PacketSocket {
             let dst = dst.unwrap_or(Mac::ZERO);
             (Header::new(dst, link.interface.mac, protocol), 0)
         };
-        if data.len() > longest && !(ethernet && header.tag.is_some()) {
+        let mut packet = Packet::from_wire(data.slice(header_len..data.len()));
+        if let Some(vnet) = vnet {
+            vnet.apply(header_len, &mut packet)
+                .map_err(|_| Errno::EINVAL)?;
+        }
+        if packet.gso.is_none()
+            && data.len()
+                > longest
+                    + if ethernet && header.tag.is_some() {
+                        VLAN_TAG
+                    } else {
+                        0
+                    }
+        {
             return Err(Errno::EMSGSIZE);
         }
-        let packet = Packet::from_wire(data.slice(header_len..data.len()));
         link_layer::send_frame(&config, link, header, packet, self);
         Ok(())
     }
@@ -782,13 +827,23 @@ impl LinkSocket for PacketSocket {
         let frame = socket::wait(&self.head, timeout, nonblocking, || {
             self.take(flags & MSG_PEEK != 0)
         })?;
-        let copied = sink(&frame.data[..frame.data.len().min(max)])?;
-        let (auxdata, stamps) = {
+        let (auxdata, stamps, prefix) = {
             let mut state = self.state.lock();
             if frame.at.is_none() {
                 state.last = Some(crate::time::realtime());
             }
-            (state.auxdata, state.settings.stamps)
+            (state.auxdata, state.settings.stamps, state.vnet)
+        };
+        let copied = if prefix == 0 {
+            sink(&frame.data[..frame.data.len().min(max)])?
+        } else {
+            if max < prefix {
+                return Err(Errno::EINVAL);
+            }
+            let mut data = frame.vnet.emit().to_vec();
+            data.resize(prefix, 0);
+            data.extend_from_slice(&frame.data[..frame.data.len().min(max - prefix)]);
+            sink(&data)?
         };
         let auxdata = auxdata.then(|| Control {
             level: SOL_PACKET,
@@ -798,7 +853,7 @@ impl LinkSocket for PacketSocket {
         Ok(Received {
             from: frame.from.to_vec(),
             copied,
-            length: frame.data.len(),
+            length: prefix + frame.data.len(),
             control: stamps
                 .told(frame.at)
                 .into_iter()
@@ -817,8 +872,19 @@ impl LinkSocket for PacketSocket {
                 let mut state = self.state.lock();
                 let dropped = core::mem::take(&mut state.dropped);
                 let seen = core::mem::take(&mut state.queued).saturating_add(dropped);
-                [seen.to_ne_bytes(), dropped.to_ne_bytes()].concat()
+                let mut data = [seen.to_ne_bytes(), dropped.to_ne_bytes()].concat();
+                if state.version == 2 {
+                    data.extend(0u32.to_ne_bytes());
+                }
+                data
             }
+            PACKET_VERSION => self.state.lock().version.to_ne_bytes().to_vec(),
+            PACKET_VNET_HDR => i32::from(self.state.lock().vnet != 0)
+                .to_ne_bytes()
+                .to_vec(),
+            PACKET_VNET_HDR_SZ => (self.state.lock().vnet as i32).to_ne_bytes().to_vec(),
+            18 => 0i32.to_ne_bytes().to_vec(), // No fanout group.
+            21 => return Err(Errno::EINVAL),   // No rollover statistics.
             PACKET_AUXDATA => i32::from(self.state.lock().auxdata).to_ne_bytes().to_vec(),
             PACKET_IGNORE_OUTGOING => {
                 let ignore = self.hook().is_some_and(|hook| hook.ignore_outgoing);
@@ -837,6 +903,27 @@ impl LinkSocket for PacketSocket {
         match name {
             PACKET_ADD_MEMBERSHIP => self.membership(value, true),
             PACKET_DROP_MEMBERSHIP => self.membership(value, false),
+            PACKET_VERSION => {
+                let version = socket::read_int(value)?;
+                if value.len() != 4 || !(0..=2).contains(&version) {
+                    return Err(Errno::EINVAL);
+                }
+                self.state.lock().version = version;
+                Ok(())
+            }
+            PACKET_VNET_HDR | PACKET_VNET_HDR_SZ => {
+                if !self.raw {
+                    return Err(Errno::EINVAL);
+                }
+                let size = socket::read_int(value)?;
+                self.state.lock().vnet = match (name, size) {
+                    (_, 0) => 0,
+                    (PACKET_VNET_HDR, _) => vnet::LEN,
+                    (_, 10 | 12) => size as usize,
+                    _ => return Err(Errno::EINVAL),
+                };
+                Ok(())
+            }
             PACKET_AUXDATA => {
                 let on = socket::read_int(value)? != 0;
                 self.state.lock().auxdata = on;

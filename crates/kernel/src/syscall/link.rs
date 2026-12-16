@@ -89,6 +89,18 @@ pub fn getpeername(socket: &Socket, address: u64, length: u64) -> Result {
 pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Result {
     if level != SocketOption::SOL_SOCKET.0 {
         let most = room.bytes()?;
+        // PACKET_HDRLEN takes a version in the result buffer.
+        if socket.domain() == AF_PACKET && level == 263 && name == 11 {
+            if most < 4 {
+                return Err(Errno::EINVAL);
+            }
+            let version: i32 = uaccess::read(room.address)?;
+            return room.fill(&int(match version {
+                0 | 1 => 32,
+                2 => 48,
+                _ => return Err(Errno::EINVAL),
+            }));
+        }
         let (bytes, reported) = socket.option(level, name, most)?;
         return room.write(&bytes[..bytes.len().min(most)], reported);
     }
