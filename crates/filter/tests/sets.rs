@@ -170,3 +170,34 @@ fn deleting_an_element_makes_room_in_the_same_batch() {
     change(&mut batch, 12, 4);
     assert_eq!(world.run(&batch.end())[0].error, Some(Errno::ENFILE));
 }
+
+#[test]
+fn dynset_uses_the_set_timeout_for_zero() {
+    use common::{datagram, expression, hook, load, udp, ACCEPT, INSIDE, OUTSIDE};
+    for operation in [0, 1] {
+        let mut world = World::new();
+        let mut batch = timed(flag::EVAL, 1);
+        let update = expression("dynset", |out| {
+            out.string(1, b"s");
+            out.be32(3, operation);
+            out.be32(4, 1);
+            out.be64(6, 0);
+        });
+        batch
+            .base("f", "filter", (hook::FORWARD, 0), ACCEPT)
+            .rule("f", &[load(1, &[1]), update]);
+        world.load(&batch.end());
+        let mut packet = datagram(udp(
+            ([10, 0, 0, 5].into(), 1000),
+            ([192, 0, 2, 1].into(), 53),
+            b"?",
+        ));
+        world.forward(&mut packet, &INSIDE, &OUTSIDE);
+        world.machine.wait(Duration::from_secs(3));
+        world.forward(&mut packet, &INSIDE, &OUTSIDE);
+        world.machine.wait(Duration::from_secs(3));
+        assert_eq!(contains(&world, 1), operation == 1);
+        world.machine.wait(Duration::from_secs(3));
+        assert!(!contains(&world, 1));
+    }
+}
