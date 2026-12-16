@@ -217,14 +217,22 @@ impl Write {
         let optional = context.datagram.protocol == protocol::UDP;
         let new = registers.value(self.reg, self.length);
         let front = context.front_mut(last.max(upper.map_or(0, |(at, _)| at + 2)));
-        let old = crate::data::Value::new(&front[at..end])?;
+        // Both checksums count words from an even offset.
+        let from = at & !1;
+        let to = end.next_multiple_of(2).min(front.len());
+        let mut before = [0; crate::data::MOST_DATA + 2];
+        let mut after = before;
+        let old = &mut before[..to - from];
+        old.copy_from_slice(&front[from..to]);
         front[at..end].copy_from_slice(new.as_slice());
+        let new = &mut after[..to - from];
+        new.copy_from_slice(&front[from..to]);
         if let Some(checksum) = checksum {
             let optional = optional && self.base == Base::Transport;
-            fix(front, checksum, old.as_slice(), new.as_slice(), optional);
+            fix(front, checksum, old, new, optional);
         }
         if let Some((checksum, optional)) = upper {
-            fix(front, checksum, old.as_slice(), new.as_slice(), optional);
+            fix(front, checksum, old, new, optional);
         }
         context.refresh();
         Some(())

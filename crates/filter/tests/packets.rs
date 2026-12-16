@@ -563,3 +563,25 @@ fn statistic_wraps_the_packet_count() {
     assert_eq!(fate(&world, 1), Outcome::Drop);
     assert_eq!(fate(&world, 1), Outcome::Accept);
 }
+
+#[test]
+fn writing_an_odd_byte_keeps_the_checksum() {
+    let mut world = World::new();
+    let tos = expression("payload", |out| {
+        out.be32(5, 1);
+        out.be32(2, 1);
+        out.be32(3, 1);
+        out.be32(4, 1);
+        out.be32(6, 1);
+        out.be32(7, 10);
+    });
+    world.load(
+        &Batch::new(family::IPV4)
+            .table()
+            .base("f", "filter", (hook::FORWARD, FILTER), ACCEPT)
+            .rule("f", &[load(1, &[0x28]), tos])
+            .end(),
+    );
+    let packet = out(&world, udp(client(1000), server(53), b"?"));
+    assert_eq!(common::checked(&packet)[1], 0x28);
+}
