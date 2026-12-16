@@ -142,10 +142,11 @@ pub trait BlockDevice: BlockSource {
         self.flush()
     }
 
-    /// Tells the device that blocks `start..start + len` hold nothing worth
-    /// keeping. Freed blocks are discarded after the transaction that freed
-    /// them commits; a device without discard ignores it.
-    fn discard(&self, _start: u64, _len: u64) {}
+    /// Tells the device that the blocks of `runs`, each a start and a
+    /// length, hold nothing worth keeping, and returns once it knows. Freed
+    /// blocks are discarded after the transaction that freed them is
+    /// durable; a device without discard ignores it.
+    fn discard(&self, _runs: &[(u64, u64)]) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

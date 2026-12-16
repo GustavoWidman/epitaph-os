@@ -102,6 +102,16 @@ impl BlockDevice for Mem {
         self.events.borrow_mut().push(Event::Flush);
         Ok(())
     }
+
+    /// Leaves junk in the blocks, as a disk may, so that one that is still
+    /// in use, or that a crash brings back, shows.
+    fn discard(&self, runs: &[(u64, u64)]) {
+        let block_size = 1024_u64 << self.image.borrow()[1024 + 0x18];
+        for &(start, len) in runs {
+            let junk = vec![0xDD; (len * block_size) as usize];
+            let _ = self.write(&[(start * block_size, &junk)]);
+        }
+    }
 }
 
 /// What a disk holds if the power goes after `upto` of `events`, applied

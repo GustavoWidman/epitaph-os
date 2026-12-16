@@ -245,14 +245,17 @@ impl BlockDevice {
         batch.submit().wait()
     }
 
-    /// Discards, or zeroes, `sectors` sectors from `sector`, in requests
-    /// as large as the disk takes. A disk that cannot zero a range on its
-    /// own is sent the zeros.
-    pub fn erase(&self, op: Op, sector: u64, sectors: u64) -> Result<(), Errno> {
+    /// Discards, or zeroes, the sectors of `runs`, each a start and a
+    /// length, in requests as large as the disk takes, and waits for all of
+    /// them together. A disk that cannot zero a range on its own is sent the
+    /// zeros.
+    pub fn erase(&self, op: Op, runs: impl IntoIterator<Item = (u64, u64)>) -> Result<(), Errno> {
         let most = match op {
             Op::Discard => self.disk.limits.max_discard_sectors,
             Op::WriteZeroes if !self.disk.features.write_zeroes => {
-                return self.write_zeros(sector, sectors)
+                return runs
+                    .into_iter()
+                    .try_for_each(|(sector, sectors)| self.write_zeros(sector, sectors))
             }
             Op::WriteZeroes => self.disk.limits.max_write_zeroes_sectors,
             _ => return Err(Errno::EINVAL),
@@ -261,12 +264,14 @@ impl BlockDevice {
         let block_sectors = u64::from(self.disk.sector_size) / SECTOR_SIZE;
         let most = most.min(1 << 31) / block_sectors * block_sectors;
         let mut batch = Batch::new(self);
-        let mut at = sector;
-        let end = sector.checked_add(sectors).ok_or(Errno::EINVAL)?;
-        while at < end {
-            let len = (end - at).min(most.max(block_sectors));
-            batch.push(op, at, len, None)?;
-            at += len;
+        for (sector, sectors) in runs {
+            let mut at = sector;
+            let end = sector.checked_add(sectors).ok_or(Errno::EINVAL)?;
+            while at < end {
+                let len = (end - at).min(most.max(block_sectors));
+                batch.push(op, at, len, None)?;
+                at += len;
+            }
         }
         batch.submit().wait()
     }
