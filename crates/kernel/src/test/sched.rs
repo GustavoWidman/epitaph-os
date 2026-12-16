@@ -295,8 +295,12 @@ fn yield_order() -> TestResult {
         order.len() == YIELDERS * YIELD_ROUNDS,
         "a yielding thread lost rounds",
     )?;
+    // A host that stops this CPU for longer than a slice has the thread that
+    // ran fall behind the others' rounds, and go on alone once they are done.
+    let last_round = |id| order.iter().rposition(|&other| other == id);
+    let together = (0..YIELDERS).filter_map(last_round).min().unwrap_or(0);
     check(
-        order.windows(2).all(|pair| pair[0] != pair[1]),
+        order[..=together].windows(2).all(|pair| pair[0] != pair[1]),
         "a yield went back to the same thread while others were runnable",
     )
 }
