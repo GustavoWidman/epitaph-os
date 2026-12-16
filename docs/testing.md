@@ -215,6 +215,8 @@ The tests run in order on the init thread of one boot. A failing test does not s
 
 ### A userspace test
 
+`user::file_queries` checks descriptor queries and tmpfs attributes. `user::mount_options` checks option errors and mount expiry, and `user::root_mounts` unmounts the root of a private namespace.
+
 Userspace tests run under any Linux-compatible kernel. They live in the `userspace/tests` workspace, and xtask builds them for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, linked statically by `rust-lld`.
 
 A shell script is `userspace/tests/scripts/<name>.sh`, run by busybox `sh`:
@@ -349,6 +351,8 @@ A shell script `userspace/tests/server/<name>.sh` is the test `server::<name>`. 
 With `--keep` the journal of the machine stays on `build/test-runs/<boot>/`, and comparing Epitaph's with Linux's shows what a service of either did without.
 
 ### A disk test
+
+`disk::small_blocks` formats a loop image with 1 KiB ext4 blocks, writes sparse and direct data, punches two blocks out of a page and checks the unmounted image with `e2fsck` before reading the data back. `disk::extent_queries` checks birth time, direct I/O alignment and FIEMAP on a sparse file. `disk::inode_flags` checks the inode ioctls and file attribute calls, and `disk::read_bytes` checks disk read accounting.
 
 A shell script `userspace/tests/disk/<name>.sh` or a Rust program `userspace/tests/disk/src/bin/<name>.rs` is the test `disk::<name>`, run in the `disk` boot from the ext4 root. A test whose outcome depends on the device the disk is on also belongs in `DEVICE_TESTS` of `crates/xtask/src/test/catalog.rs`, which the `scsi` and `nvme` boots run as `scsi::<name>` and `nvme::<name>`; such a test takes the disk's name from `/proc/mounts` and its logical block from `/etc/logical-block`. The programs share the content of `/fixtures/random` through the `disk` crate. A test reads what it checks from `/etc/fixtures` or names it as xtask writes it in `crates/xtask/src/disk.rs`. `disk::bench_read`, `disk::bench_faults`, `disk::bench_find`, `disk::bench_python` and `disk::random_reads` print `bench` lines like `nix::bench`, measured from a cold page cache, which they drop through `/proc/sys/vm/drop_caches`. `disk::bench_walks` times `stat` and `open` of a file eight directories down that the caches know, for the owner and for another user, and from up to four CPUs at once, as `user::call_bench` does on a tmpfs. `disk::bench_faults` touches the pages of a mapping in order, in clusters and at random, with and without advice, and prints beside each time how many pages the disk read for a touch. `disk::bench_read` then times warm reads of the same file with `cat`, `dd bs=1M` and busybox `cat` (which uses `sendfile`), and `disk::bench_tmpfs` times `dd bs=1M` of 100 MiB in `/tmp`: into a new file, over it, into four files at once and out of one.
 
