@@ -18,6 +18,7 @@ pub mod netlink;
 pub mod packet;
 pub mod pty;
 pub mod raw;
+pub mod running;
 pub mod sched;
 pub mod signals;
 pub mod supervise;

@@ -4,6 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::Range;
+use core::sync::atomic::{AtomicI32, Ordering};
 
 use abi::{FallocFlags, Seals, Timespec};
 
@@ -280,6 +281,44 @@ pub enum Arrival {
     Coming,
     /// Nobody reads it, or it cannot be told: a read that waits finds out.
     Unknown,
+}
+
+/// How many have a file open for writing or, below zero, how many run it: not
+/// both at a time.
+#[derive(Debug, Default)]
+pub struct FileUsage(AtomicI32);
+
+impl FileUsage {
+    /// `ETXTBSY` while the file runs.
+    pub(crate) fn write(&self) -> Result<()> {
+        self.add(1)
+    }
+
+    pub(crate) fn stop_writing(&self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+
+    /// `ETXTBSY` while somebody writes the file.
+    pub(crate) fn run(&self) -> Result<()> {
+        self.add(-1)
+    }
+
+    /// For one more that runs it already.
+    pub(crate) fn run_again(&self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn stop_running(&self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+
+    fn add(&self, one: i32) -> Result<()> {
+        let add = |count: i32| (count * one >= 0).then_some(count + one);
+        let added = self
+            .0
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, add);
+        added.map(drop).map_err(|_| Errno::ETXTBSY)
+    }
 }
 
 /// A filesystem object. The VFS checks permissions, resolves names, and
@@ -574,6 +613,12 @@ pub trait Inode: Any + Send + Sync {
         let mut cached = Cached::default();
         self.with_pages(range, &mut |_, _| cached.pages += 1)?;
         Ok(cached)
+    }
+
+    /// Who writes the file and who runs it. `None` for one that takes both
+    /// at once.
+    fn usage(&self) -> Option<&FileUsage> {
+        None
     }
 
     /// What [`FileSystem::by_handle`] finds the file by, if it can.

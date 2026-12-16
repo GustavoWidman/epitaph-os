@@ -3,7 +3,7 @@ use core::{cell::Cell, sync::atomic::Ordering};
 
 use abi::{ptrace::TraceEvent, AtFlags, Errno, Signal, AT_FDCWD};
 use cred::{Cred, Executed, FileCaps, UserNs, FILE_CAPS_XATTR};
-use vfs::{Access, Caller, OpenFile, Path, S_ISGID, S_ISUID};
+use vfs::{Access, Caller, OpenFile, Running, S_ISGID, S_ISUID};
 
 use super::{
     coredump::Dumpable,
@@ -193,7 +193,8 @@ impl Named<'_> {
     fn open(&self, caller: &Caller) -> Result<VfsFile, Errno> {
         let file = fs::vfs().open_program(caller, self.dirfd, self.path, self.flags)?;
         file.accessed(1);
-        Ok(VfsFile(file))
+        let running = file.path().ok_or(Errno::EACCES)?.run()?;
+        Ok(VfsFile { file, running })
     }
 
     /// Whether the caller may run the file, for `AT_EXECVE_CHECK`.
@@ -237,8 +238,7 @@ fn load(named: Named, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Prog
     let readable = Cell::new(true);
     let open = |named: &Named| -> Result<VfsFile, Errno> {
         let file = named.open(&caller)?;
-        let location = file.0.path().ok_or(Errno::EACCES)?;
-        readable.set(readable.get() && location.access(&cred, Access::READ).is_ok());
+        readable.set(readable.get() && file.running.access(&cred, Access::READ).is_ok());
         Ok(file)
     };
     // A descriptor that closes on exec is gone when an interpreter looks
@@ -248,7 +248,7 @@ fn load(named: Named, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Prog
     let mut path = named.shown();
     let mut file = open(&named)?;
     let name = match named.path {
-        b"" => file.0.path().map(Path::name).unwrap_or_default(),
+        b"" => file.running.name(),
         path => path.to_vec(),
     };
     let comm = name.rsplit(|&byte| byte == b'/').next().unwrap_or(&name);
@@ -298,7 +298,7 @@ fn load(named: Named, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Prog
                 file = open(&Named::path(&path))?;
             }
             Loaded::Image(mut image) => {
-                image.address_space.image_mut().exe = file.0.path().cloned();
+                image.address_space.image_mut().exe = Some(file.running);
                 return Ok(Program {
                     image: *image,
                     executed: executed?,
@@ -318,7 +318,7 @@ fn file_credentials(thread: &Thread, cred: &Cred, file: &VfsFile) -> Result<Exec
         no_new_privs: thread.no_new_privs(),
         ..cred::ExecFile::default()
     };
-    let location = file.0.path().ok_or(Errno::EACCES)?;
+    let location = &*file.running;
     let privileged = location.inode().privileged();
     let mounts = &thread.namespaces().mounts;
     if privileged && may_give_privileges(location, cred, mounts) {
@@ -388,22 +388,25 @@ fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) -> Result<(), E
     })
 }
 
-/// An open file `exec` reads its image from.
-struct VfsFile(Arc<OpenFile>);
+/// An open file `exec` reads its image from, which nobody writes meanwhile.
+struct VfsFile {
+    file: Arc<OpenFile>,
+    running: Running,
+}
 
 impl ExecFile for VfsFile {
     fn size(&self) -> u64 {
-        self.0.path().map_or(0, |path| path.metadata().size)
+        self.running.metadata().size
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         let offset = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
-        self.0.pread(buf, offset)
+        self.file.pread(buf, offset)
     }
 
     fn memory_object(&self) -> Option<Arc<dyn MemoryObject>> {
         // Program segments are private mappings; they never store to the file.
-        let object = FileObject::new(self.0.clone())?;
+        let object = FileObject::new(self.file.clone())?;
         Some(Arc::new(object))
     }
 }

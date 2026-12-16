@@ -50,16 +50,16 @@ pub use self::file::{
 };
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{
-    Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FsStats, Handle, Host, Inode,
-    Metadata, NewNode, NodeKind, RenameMode, SetAttr, TimeSet, WriteAt, S_ISGID, S_ISUID, S_ISVTX,
-    XATTR_CREATE, XATTR_REPLACE,
+    Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage, FsStats, Handle,
+    Host, Inode, Metadata, NewNode, NodeKind, RenameMode, SetAttr, TimeSet, WriteAt, S_ISGID,
+    S_ISUID, S_ISVTX, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::lock::{Lock, LockKind, Locks, Span, LAST_BYTE};
 pub use self::mount::MountFlags;
 pub use self::mount_ns::{MountNs, NewMount};
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::page_index::{PageMap, PageSet};
-pub use self::path::{FsContext, Path, PeerGroups};
+pub use self::path::{FsContext, Path, PeerGroups, Running};
 pub use self::propagation::Propagation;
 pub use self::vfs::{Caller, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 pub use self::xattr::Xattrs;

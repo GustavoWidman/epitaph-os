@@ -236,7 +236,7 @@ impl Sizes {
                 libraries: 0,
                 tables: space.table_pages(),
             };
-            let program = space.image().exe.as_ref();
+            let program = space.image().exe.as_deref();
             for vma in space.vmas() {
                 let pages = vma.pages();
                 let writable = vma.protection.contains(Protection::WRITE);

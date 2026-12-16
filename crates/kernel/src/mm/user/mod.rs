@@ -138,7 +138,7 @@ impl Missing {
 #[derive(Clone, Default)]
 pub struct Image {
     /// The program file, `/proc/<pid>/exe`.
-    pub exe: Option<vfs::Path>,
+    pub exe: Option<vfs::Running>,
     /// Where the argument strings lie, `/proc/<pid>/cmdline`.
     pub args: Range<u64>,
     /// Where the environment strings lie, `/proc/<pid>/environ`.

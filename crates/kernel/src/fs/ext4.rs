@@ -66,9 +66,9 @@ use cred::FILE_CAPS_XATTR;
 use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
-    Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FsStats, Handle, Inode,
-    Metadata, NewNode, Page, PageSet, PollEvents, RenameMode, SetAttr, TimeSet, Watcher, WriteAt,
-    PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage, FsStats, Handle,
+    Inode, Metadata, NewNode, Page, PageSet, PollEvents, RenameMode, SetAttr, TimeSet, Watcher,
+    WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -1514,6 +1514,7 @@ struct Node {
     /// and `fdatasync` commit only when the file needs it.
     changed: AtomicU64,
     data_changed: AtomicU64,
+    usage: FileUsage,
     reads: SpinLock<Reads>,
     faults: SpinLock<Faults>,
     marks: Marks,
@@ -1578,6 +1579,7 @@ impl Node {
             writeback: Mutex::new(()),
             changed: AtomicU64::new(sequence),
             data_changed: AtomicU64::new(sequence),
+            usage: FileUsage::default(),
             reads: SpinLock::new(Reads::default()),
             faults: SpinLock::new(Faults::default()),
             marks: Marks::default(),
@@ -2487,6 +2489,10 @@ enum Change {
 }
 
 impl Inode for Node {
+    fn usage(&self) -> Option<&FileUsage> {
+        Some(&self.usage)
+    }
+
     fn metadata(&self) -> Metadata {
         let mtime = *self.mtime.lock();
         // Blocks promised to pages count as the file's, as on Linux.

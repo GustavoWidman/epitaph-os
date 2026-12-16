@@ -370,7 +370,7 @@ pub(super) fn link_target(pid: Pid, link: Link) -> Result<vfs::Path> {
             Link::Root => thread.live_fs().map(|fs| fs.root()),
             Link::Exe => thread
                 .live_mm()
-                .and_then(|mm| mm.with(|space| space.image().exe.clone())),
+                .and_then(|mm| mm.with(|space| space.image().exe.as_deref().cloned())),
         }
         .ok_or(Errno::ENOENT)
     })

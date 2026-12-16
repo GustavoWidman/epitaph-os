@@ -135,28 +135,6 @@ impl Usage {
     }
 }
 
-/// A file open for writing, which keeps the mount it was opened through and
-/// the filesystem from becoming read-only.
-pub(crate) struct Writer(Arc<Mount>);
-
-impl Writer {
-    pub(crate) fn new(mount: &Arc<Mount>) -> Result<Writer> {
-        mount.fs.usage.add_writer()?;
-        mount
-            .usage
-            .add_writer()
-            .inspect_err(|_| mount.fs.usage.remove_writer())?;
-        Ok(Writer(mount.clone()))
-    }
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        self.0.usage.remove_writer();
-        self.0.fs.usage.remove_writer();
-    }
-}
-
 /// A filesystem for as long as any mount shows it.
 pub(crate) struct Mounted {
     fs: Arc<dyn FileSystem>,
@@ -370,6 +348,19 @@ impl Mount {
         let place = self.place.read();
         let at = place.at.as_ref();
         at.is_some_and(|at| Arc::ptr_eq(&at.dentry, dentry))
+    }
+
+    /// Counts a file that opens for writing through the mount, which keeps
+    /// it and the filesystem from becoming read-only. `EROFS` if either is.
+    pub(crate) fn add_writer(&self) -> Result<()> {
+        self.fs.usage.add_writer()?;
+        let added = self.usage.add_writer();
+        added.inspect_err(|_| self.fs.usage.remove_writer())
+    }
+
+    pub(crate) fn remove_writer(&self) {
+        self.usage.remove_writer();
+        self.fs.usage.remove_writer();
     }
 
     /// The location the mount shows first.

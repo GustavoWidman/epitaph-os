@@ -25,9 +25,9 @@ use spin::Mutex;
 
 use self::{options::Asked, pages::Pages, room::Room};
 use crate::{
-    Dev, DirEntry, Errno, FileSystem, FileType, FsStats, Host, Inode, Metadata, NewNode, NodeKind,
-    Page, RenameMode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE,
-    S_ISGID, S_ISUID,
+    Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats, Host, Inode, Metadata, NewNode,
+    NodeKind, Page, RenameMode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt, Xattrs, NAME_MAX,
+    PAGE_SIZE, S_ISGID, S_ISUID,
 };
 
 mod options;
@@ -296,6 +296,7 @@ struct Node {
     /// after the other. Taken before `state`.
     writer: SleepyMutex<()>,
     state: Mutex<State>,
+    usage: FileUsage,
 }
 
 struct State {
@@ -494,6 +495,7 @@ impl Node {
                 xattrs: Xattrs::new(),
                 body,
             }),
+            usage: FileUsage::default(),
         }))
     }
 
@@ -671,6 +673,10 @@ impl Drop for Node {
 }
 
 impl Inode for Node {
+    fn usage(&self) -> Option<&FileUsage> {
+        Some(&self.usage)
+    }
+
     fn metadata(&self) -> Metadata {
         let state = self.state.lock();
         let (size, blocks, rdev) = match &state.body {

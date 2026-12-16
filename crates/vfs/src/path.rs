@@ -1,5 +1,6 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Deref;
 
 use abi::{Stat, Statx, StatxTimestamp, Timespec, WatchMask};
 use cred::{Capability, Cred, UserNs};
@@ -8,11 +9,11 @@ use spin::Mutex;
 
 use crate::access::remove_file_caps;
 use crate::dentry::Dentry;
-use crate::mount::{Mount, Writer};
+use crate::mount::Mount;
 use crate::mount_ns::MountNs;
 use crate::propagation;
 use crate::{
-    Access, AccessMode, Errno, FileSystem, FileType, Inode, Metadata, MountFlags, Result, SetAttr,
+    Access, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags, Result, SetAttr,
     TimeSet, PAGE_SIZE, S_ISGID,
 };
 
@@ -106,14 +107,35 @@ impl Path {
         self.mount.fs.read_only()
     }
 
-    /// Counts the file as open for writing if `access` says so, until the
-    /// result is dropped. `EROFS` if it cannot be. What is written to a
-    /// device or a pipe does not go to the filesystem.
-    pub(crate) fn start_writing(&self, access: AccessMode) -> Result<Option<Writer>> {
-        match access.writable() && self.file_type() == FileType::Regular {
-            true => Writer::new(&self.mount).map(Some),
-            false => Ok(None),
+    /// Counts the file as open for writing, until [`Path::stop_writing`]:
+    /// `EROFS` where nothing is written, `ETXTBSY` while it runs.
+    pub(crate) fn start_writing(&self) -> Result<()> {
+        self.mount.add_writer()?;
+        let added = self.inode().usage().map_or(Ok(()), FileUsage::write);
+        added.inspect_err(|_| self.mount.remove_writer())
+    }
+
+    pub(crate) fn stop_writing(&self) {
+        if let Some(usage) = self.inode().usage() {
+            usage.stop_writing();
         }
+        self.mount.remove_writer();
+    }
+
+    /// Changes the file's data with `change`, as whoever has it open for
+    /// writing may.
+    pub(crate) fn while_writing(&self, change: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.start_writing()?;
+        let changed = change();
+        self.stop_writing();
+        changed
+    }
+
+    /// Runs the file as a program, which nobody writes until the result is
+    /// dropped. `ETXTBSY` while somebody does.
+    pub fn run(&self) -> Result<Running> {
+        self.inode().usage().map_or(Ok(()), FileUsage::run)?;
+        Ok(Running(self.clone()))
     }
 
     /// Lets the filesystem take changes again, or stops it: `EBUSY` with a
@@ -451,8 +473,10 @@ impl Path {
         }
         self.access(cred, Access::WRITE)?;
         self.confine(cred, Fs::LANDLOCK_ACCESS_FS_TRUNCATE)?;
-        self.shed_privileges(cred)?;
-        self.resize(size)
+        self.while_writing(|| {
+            self.shed_privileges(cred)?;
+            self.resize(size)
+        })
     }
 
     /// Sets the size of a regular file.
@@ -462,6 +486,34 @@ impl Path {
             size: Some(size),
             ..SetAttr::default()
         })
+    }
+}
+
+/// A program that runs, from the file at this location. Each copy keeps
+/// writers out by itself.
+pub struct Running(Path);
+
+impl Deref for Running {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Clone for Running {
+    fn clone(&self) -> Running {
+        if let Some(usage) = self.0.inode().usage() {
+            usage.run_again();
+        }
+        Running(self.0.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(usage) = self.0.inode().usage() {
+            usage.stop_running();
+        }
     }
 }
 
