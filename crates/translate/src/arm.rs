@@ -745,6 +745,31 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
                 b.write(dst + half, value)
             }
         }
+        _ if matches!(w & 0xffe0fc00, 0x5ee08400 | 0x7ee08400 | 0x7ee08c00) => {
+            let value = if i.bit(11) {
+                b.alu(Sub, Imm(0), b.alu(Eq, Reg(x), Reg(y)))
+            } else {
+                b.alu(if i.bit(29) { Sub } else { Add }, Reg(x), Reg(y))
+            };
+            b.write(dst, value);
+            b.write(dst + 1, Imm(0))
+        }
+        _ if w & 0xbf3ffc00 == 0x0e212800 => {
+            let width = 8 << i.field(22, 2);
+            if width == 64 {
+                return None;
+            }
+            let mut result = Imm(0);
+            for shift in (0..64).step_by(width as usize) {
+                let source = Reg(x + (shift / 32) as u8);
+                let lane = b.low(b.alu(Shr, source, Imm(2 * shift % 64)), width);
+                result = b.alu(Or, result, b.alu(Shl, lane, Imm(shift)))
+            }
+            b.write(dst + u8::from(i.bit(30)), result);
+            if !i.bit(30) {
+                b.write(dst + 1, Imm(0))
+            }
+        }
         _ if w & 0xff20fc00 == 0x7e202c00 => {
             let width = 8 << i.field(22, 2);
             let a = b.low(Reg(x), width);

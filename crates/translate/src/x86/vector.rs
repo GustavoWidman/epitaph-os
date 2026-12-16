@@ -8,7 +8,7 @@ use crate::{
 };
 
 impl Reader<'_> {
-    pub(super) fn shuffle_words(&mut self) -> Option<()> {
+    pub(super) fn shuffle_words(&mut self, mixed: bool) -> Option<()> {
         let b = self.b;
         let (r, rm) = self.modrm(64)?;
         let control = self.byte()?;
@@ -20,12 +20,22 @@ impl Reader<'_> {
                 [b.load(addr, 64), b.load(b.alu(Add, addr, Imm(8)), 64)]
             }
         };
-        let lane = |n| {
+        let base = VECTOR + 2 * r;
+        if mixed && self.word {
+            b.write(base, Reg(base + (control & 1)));
+            b.write(base + 1, input[usize::from((control >> 1) & 1)]);
+            return Some(());
+        }
+        let lane = |n: u8| {
             let select = (control >> (n * 2)) & 3u8;
             b.low(
                 b.alu(
                     Shr,
-                    input[usize::from(select / 2)],
+                    if mixed && n < 2 {
+                        Reg(base + select / 2)
+                    } else {
+                        input[usize::from(select / 2)]
+                    },
                     Imm(u64::from(select % 2) * 32),
                 ),
                 32,

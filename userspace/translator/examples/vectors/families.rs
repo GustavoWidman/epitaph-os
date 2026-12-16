@@ -10,14 +10,14 @@ const SSE2: &[u8] = &[
     0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
 ];
 const SIMD: &[u32] = &[
-    0x0e20a400, 0x0e60a400, 0x0ea0a400, 0x2e20a400, 0x2e60a400, 0x2ea0a400, 0x0e20ac00, 0x0e60ac00,
-    0x0ea0ac00, 0x2e20ac00, 0x2e60ac00, 0x2ea0ac00, 0x0e20bc00, 0x0e60bc00, 0x0ea0bc00, 0x4ee0bc00,
-    0x0e003800, 0x0e403800, 0x0e803800, 0x4ec03800, 0x0e007800, 0x0e407800, 0x0e807800, 0x4ec07800,
-    0x0e203400, 0x0e603400, 0x0ea03400, 0x4ee03400, 0x2e203400, 0x2e603400, 0x2ea03400, 0x6ee03400,
-    0x0e206400, 0x0e606400, 0x0ea06400, 0x2e206400, 0x2e606400, 0x2ea06400, 0x0e206c00, 0x0e606c00,
-    0x0ea06c00, 0x2e206c00, 0x2e606c00, 0x2ea06c00, 0x0e209c00, 0x0e609c00, 0x0ea09c00, 0x0e201c00,
-    0x0ea01c00, 0x2e201c00, 0x0e601c00, 0x0e208400, 0x2e208400, 0x2e208c00, 0x7e202c00, 0x7e602c00,
-    0x7ea02c00, 0x7ee02c00,
+    0x5ee08400, 0x7ee08400, 0x7ee08c00, 0x0e20a400, 0x0e60a400, 0x0ea0a400, 0x2e20a400, 0x2e60a400,
+    0x2ea0a400, 0x0e20ac00, 0x0e60ac00, 0x0ea0ac00, 0x2e20ac00, 0x2e60ac00, 0x2ea0ac00, 0x0e20bc00,
+    0x0e60bc00, 0x0ea0bc00, 0x4ee0bc00, 0x0e003800, 0x0e403800, 0x0e803800, 0x4ec03800, 0x0e007800,
+    0x0e407800, 0x0e807800, 0x4ec07800, 0x0e203400, 0x0e603400, 0x0ea03400, 0x4ee03400, 0x2e203400,
+    0x2e603400, 0x2ea03400, 0x6ee03400, 0x0e206400, 0x0e606400, 0x0ea06400, 0x2e206400, 0x2e606400,
+    0x2ea06400, 0x0e206c00, 0x0e606c00, 0x0ea06c00, 0x2e206c00, 0x2e606c00, 0x2ea06c00, 0x0e209c00,
+    0x0e609c00, 0x0ea09c00, 0x0e201c00, 0x0ea01c00, 0x2e201c00, 0x0e601c00, 0x0e208400, 0x2e208400,
+    0x2e208c00, 0x7e202c00, 0x7e602c00, 0x7ea02c00, 0x7ee02c00,
 ];
 
 fn float(rng: &mut Random, wide: bool) -> u64 {
@@ -50,6 +50,7 @@ fn float(rng: &mut Random, wide: bool) -> u64 {
 pub(super) fn check(count: usize) {
     truncate();
     shift_and_duplicate();
+    shuffle_narrow();
     int_float();
     move_lanes();
     structures();
@@ -569,6 +570,39 @@ fn shift_and_duplicate() {
             let actual = case.execute(false);
             if HOST == arch {
                 assert_eq!(actual, case.execute(true))
+            }
+        }
+    }
+}
+
+fn shuffle_narrow() {
+    let mut rng = Random(SEED ^ 0xc6);
+    for i in 0..96u32 {
+        for arch in [Arch::Arm, Arch::X86] {
+            let mut case = Case::generate(arch, &mut rng, 0);
+            let d = rng.next() as u32 & 7;
+            let n = rng.next() as u32 & 7;
+            case.bytes.clear();
+            match arch {
+                Arch::Arm => {
+                    let word = 0x0e212800 | (i % 3) << 22 | (i & 1) << 30 | n << 5 | d;
+                    case.bytes.extend(word.to_le_bytes())
+                }
+                Arch::X86 => {
+                    if i & 1 != 0 {
+                        case.bytes.push(0x66)
+                    }
+                    case.bytes.extend([
+                        0x0f,
+                        0xc6,
+                        0xc0 | (d as u8) << 3 | n as u8,
+                        rng.next() as u8,
+                    ])
+                }
+            }
+            let actual = case.execute(false);
+            if arch == HOST {
+                assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes)
             }
         }
     }
