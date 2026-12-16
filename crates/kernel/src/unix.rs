@@ -31,6 +31,7 @@ use alloc::{
 };
 use core::{
     fmt::Write,
+    ptr,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -396,6 +397,10 @@ struct State {
     queue: VecDeque<Message>,
     /// What the queue's messages cost.
     queued: usize,
+    /// Datagram sockets connected to this one, which it is not to, whose
+    /// poll found no room in the queue, by the numbers of their inodes. They
+    /// hear of the next message that is taken.
+    shut_out: BTreeMap<u64, Weak<Socket>>,
     settings: Settings,
     /// No more to read: `SHUT_RD`, or the peer's `SHUT_WR` or close.
     read_shut: bool,
@@ -418,6 +423,15 @@ impl State {
                 Ok((pending.len() <= *backlog).then_some(pending))
             }
             _ => Err(Errno::ECONNREFUSED),
+        }
+    }
+
+    /// Whether it is connected to a socket other than `sender`, so that a
+    /// datagram socket takes nothing from that.
+    fn is_for_another(&self, sender: &Socket) -> bool {
+        match &self.role {
+            Role::Connected(peer) => !ptr::eq(&**peer, sender),
+            _ => false,
         }
     }
 
@@ -670,6 +684,7 @@ impl Socket {
                 bound: None,
                 queue: VecDeque::new(),
                 queued: 0,
+                shut_out: BTreeMap::new(),
                 settings: Settings::default(),
                 read_shut: false,
                 write_shut: false,
@@ -794,12 +809,36 @@ impl Socket {
             {
                 return Err(Errno::EADDRINUSE);
             }
-            names.insert(key, self.me.clone());
+            names.insert(key.clone(), self.me.clone());
         }
-        let mut state = self.state.lock();
-        state.address = address;
-        state.bound = bound;
+        let is_first = {
+            let mut state = self.state.lock();
+            let is_first = matches!(state.address, Address::Unnamed);
+            if is_first {
+                state.address = address;
+                state.bound = bound;
+            }
+            is_first
+        };
+        if !is_first {
+            // Another thread has bound it meanwhile.
+            NAMES.lock().remove(&key);
+            return Err(Errno::EINVAL);
+        }
         Ok(())
+    }
+
+    /// Gives a socket without a name one if it is to be told who sends to
+    /// it: such a socket expects answers.
+    fn autobind(&self) {
+        let is_due = {
+            let state = self.state.lock();
+            matches!(state.address, Address::Unnamed) && state.settings.passes.sender()
+        };
+        if is_due {
+            // It fails only if another thread gives it a name.
+            let _ = self.bind(Address::Unnamed, |_| Err(Errno::EINVAL));
+        }
     }
 
     pub fn address(&self) -> Address {
@@ -840,9 +879,16 @@ impl Socket {
 
     /// `connect`: to the socket bound at `target`, found by `find`.
     pub fn connect(&self, target: Arc<Socket>, nonblocking: bool) -> Result<(), Errno> {
+        self.autobind();
         if !self.kind.connected() {
-            if target.state.lock().closed {
-                return Err(Errno::ECONNREFUSED);
+            {
+                let state = target.state.lock();
+                if state.closed {
+                    return Err(Errno::ECONNREFUSED);
+                }
+                if state.is_for_another(self) {
+                    return Err(Errno::EPERM);
+                }
             }
             self.may_reach(&target)?;
             self.send_to(Some(target), None);
@@ -917,17 +963,21 @@ impl Socket {
             state.queued = 0;
             (old, core::mem::take(&mut state.queue))
         };
+        let was_shut_out = old.state.lock().shut_out.remove(&self.inode.ino).is_some();
+        if was_shut_out {
+            self.head.notify(WRITABLE);
+        }
         if lost.is_empty() {
             return;
         }
         // Files in the messages close here, outside every lock.
         drop(lost);
         self.head.notify(WRITABLE);
+        self.let_in();
         let told = {
             let mut state = old.state.lock();
-            let mutual =
-                matches!(&state.role, Role::Connected(peer) if Arc::ptr_eq(peer, &self.this()));
-            let told = mutual && !state.closed;
+            let is_mutual = matches!(&state.role, Role::Connected(peer) if ptr::eq(&**peer, self));
+            let told = is_mutual && !state.closed;
             if told {
                 state.error = Some(Errno::ECONNRESET);
             }
@@ -992,6 +1042,9 @@ impl Socket {
         flags: Flags,
         nonblocking: bool,
     ) -> Result<usize, Errno> {
+        if self.kind != Kind::Stream {
+            self.autobind();
+        }
         let nonblocking = nonblocking || flags.dont_wait;
         let mut ancillary = ancillary;
         ancillary.in_flight = InFlight::charge(ancillary.rights.len())?;
@@ -1136,7 +1189,6 @@ impl Socket {
             });
         }
         let mut message = Some(message);
-        let me = self.this();
         let push = || -> Result<Option<()>, Errno> {
             let named = self.writer()?;
             let mut state = target.state.lock();
@@ -1150,10 +1202,8 @@ impl Socket {
             if state.read_shut {
                 return Err(Errno::EPIPE);
             }
-            if let Role::Connected(peer) = &state.role {
-                if !self.kind.connected() && !Arc::ptr_eq(peer, &me) {
-                    return Err(Errno::EPERM);
-                }
+            if !self.kind.connected() && state.is_for_another(self) {
+                return Err(Errno::EPERM);
             }
             state.admit(&message.as_ref().expect("a message is sent once").rights)?;
             if state.queued + charge > limit && !state.queue.is_empty() {
@@ -1254,9 +1304,18 @@ impl Socket {
     fn drained(&self) {
         if self.kind != Kind::Stream {
             self.head.notify(WRITABLE);
+            self.let_in();
         }
         if let Some(peer) = self.peer() {
             peer.head.notify(WRITABLE);
+        }
+    }
+
+    /// Tells the senders that wait for room here at their own end.
+    fn let_in(&self) {
+        let senders = core::mem::take(&mut self.state.lock().shut_out);
+        for sender in senders.values().filter_map(Weak::upgrade) {
+            sender.head.notify(WRITABLE);
         }
     }
 
@@ -1353,8 +1412,14 @@ impl Socket {
         let limit = state.settings.send_buffer;
         drop(state);
         let writable = peer.is_none_or(|peer| {
-            let peer = peer.state.lock();
-            peer.closed || peer.queued + MESSAGE_OVERHEAD <= limit
+            let mut peer = peer.state.lock();
+            let writable = peer.closed || peer.queued + MESSAGE_OVERHEAD <= limit;
+            // The peer tells the one it is connected to without being asked.
+            let is_mutual = matches!(&peer.role, Role::Connected(other) if ptr::eq(&**other, self));
+            if !writable && !is_mutual {
+                peer.shut_out.insert(self.inode.ino, self.me.clone());
+            }
+            writable
         });
         if writable {
             events = events | WRITABLE;
@@ -1387,7 +1452,7 @@ impl Socket {
             let mut names = NAMES.lock();
             if names
                 .get(&key)
-                .is_some_and(|socket| core::ptr::eq(socket.as_ptr(), self))
+                .is_some_and(|socket| ptr::eq(socket.as_ptr(), self))
             {
                 names.remove(&key);
             }
@@ -1400,7 +1465,10 @@ impl Socket {
             Role::Connected(peer) if self.kind.connected() => {
                 peer.disconnected(reset, self.address())
             }
-            Role::Connected(_) | Role::Unconnected | Role::Disconnected(_) => {}
+            Role::Connected(peer) => {
+                peer.state.lock().shut_out.remove(&self.inode.ino);
+            }
+            Role::Unconnected | Role::Disconnected(_) => {}
             Role::Listening { pending, .. } => {
                 for server in pending {
                     server.close(true);
@@ -1408,6 +1476,7 @@ impl Socket {
             }
         }
         self.head.notify(HANGUP);
+        self.let_in();
     }
 
     /// The peer closed: no more to read once the queue is empty, and
