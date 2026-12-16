@@ -124,9 +124,35 @@ impl TimerFd {
         timer::arm(deadline, me)
     }
 
-    /// The expiries since the last call, or `ECANCELED`.
+    /// Counts what has expired by now, and arms the timer for what is next.
+    fn advance(&self, state: &mut State) {
+        let Some(key) = state.armed else { return };
+        let now = time::now();
+        if now < key.deadline() {
+            return;
+        }
+        timer::cancel(key);
+        let late = now.saturating_duration_since(key.deadline());
+        let interval = state.interval.as_nanos() as u64;
+        match (late.as_nanos() as u64).checked_div(interval) {
+            None => {
+                state.armed = None;
+                state.expirations += 1;
+            }
+            Some(missed) => {
+                state.expirations += 1 + missed;
+                let passed = Duration::from_nanos((1 + missed) * interval);
+                state.wall = state.wall.map(|wall| wall.saturating_add(passed));
+                state.armed = Some(self.arm(key.deadline() + passed));
+            }
+        }
+    }
+
+    /// The expiries since the last call, or `ECANCELED`. The interrupt of the
+    /// last ones may be yet to come, on a virtual CPU that did not run.
     fn take(&self) -> Option<vfs::Result<u64>> {
         let mut state = self.state.lock();
+        self.advance(&mut state);
         let count = core::mem::take(&mut state.expirations);
         if core::mem::take(&mut state.canceled) {
             return Some(Err(Errno::ECANCELED));
@@ -165,20 +191,7 @@ impl Expiry for TimerFd {
             if state.armed != Some(key) {
                 return;
             }
-            let interval = state.interval.as_nanos() as u64;
-            let late = time::now().saturating_duration_since(key.deadline());
-            match (late.as_nanos() as u64).checked_div(interval) {
-                None => {
-                    state.armed = None;
-                    state.expirations += 1;
-                }
-                Some(missed) => {
-                    state.expirations += 1 + missed;
-                    let passed = Duration::from_nanos((1 + missed) * interval);
-                    state.wall = state.wall.map(|wall| wall.saturating_add(passed));
-                    state.armed = Some(self.arm(key.deadline() + passed));
-                }
-            }
+            self.advance(&mut state);
         }
         self.head.notify(READABLE);
     }
