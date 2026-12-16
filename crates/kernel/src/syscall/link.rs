@@ -161,7 +161,7 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
             set_priority(socket.net(), value, length)?;
         }
         name if Stamps::timestamping(name) => {
-            let request = Stamps::request(name, read_int(value, length)?)?;
+            let request = Stamps::request(name, read_int(value, length)?, false)?;
             socket.set_settings(&mut |settings| settings.stamps.configure(request));
         }
         name if Stamps::have(name) => {

@@ -842,7 +842,7 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
             socket.set(|settings| settings.peek_offset = offset);
         }
         SocketOption(name) if Stamps::timestamping(name) => {
-            let request = Stamps::request(name, int()?)?;
+            let request = Stamps::request(name, int()?, false)?;
             socket.set(|settings| settings.stamps.configure(request));
         }
         SocketOption(name) if Stamps::have(name) => {
