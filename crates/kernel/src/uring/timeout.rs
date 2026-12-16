@@ -217,6 +217,10 @@ impl Removal {
         let mut body = request.seize().ok_or(Errno::EALREADY)?;
         request.stop_timer();
         if let super::ops::Action::Timeout(timeout) = &mut body.action {
+            if timeout.repeats.is_some() && when.flags & IORING_TIMEOUT_ABS != 0 {
+                request.resume(body);
+                return Err(Errno::EINVAL);
+            }
             // How it ends stays as it was.
             let kept = timeout.when.flags & !(IORING_TIMEOUT_ABS | CLOCKS);
             timeout.when = When {
@@ -228,8 +232,6 @@ impl Removal {
                 ring.stop_counting(&request, until);
             }
             timeout.count = None;
-            // As on Linux, one that repeats does so for ever from here on.
-            timeout.repeats = timeout.repeats.map(|_| 0);
         }
         request.resume(body);
         Ok(0)

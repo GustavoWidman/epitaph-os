@@ -200,9 +200,9 @@ pub fn map(file: &OpenFile, offset: u64) -> Result<Option<Arc<KernelPages>>> {
             let id = (offset & !IORING_OFF_MMAP_MASK) >> IORING_OFF_PBUF_SHIFT;
             let group = ring.groups.lock().get(&(id as u16)).cloned();
             let group = group.filter(|group| group.is_mapped);
-            group.and_then(|group| group.pages()).ok_or(Errno::ENOMEM)?
+            group.and_then(|group| group.pages()).ok_or(Errno::EINVAL)?
         }
-        _ => return Err(Errno::ENOMEM),
+        _ => return Err(Errno::EINVAL),
     };
     Ok(Some(pages))
 }

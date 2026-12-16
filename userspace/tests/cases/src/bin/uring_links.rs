@@ -13,6 +13,7 @@ use cases::raw::{call, Sys, EINVAL, ENOENT};
 use cases::sys;
 use cases::uring::{brief, setup, sqe, Op, Ring, Sqe, Time};
 
+const EBADF: i32 = 9;
 const ETIME: i32 = 62;
 const ECANCELED: i32 = 125;
 const EALREADY: i32 = 114;
@@ -127,8 +128,8 @@ fn links() {
     expect(other.results(4), want, "a chain with a mistake");
 }
 
-/// Calls whose failure a chain does not mind.
-fn harmless_failures() {
+/// A chain ends with any call that fails.
+fn failures() {
     const CWD: i32 = -100;
     let ring = &Ring::new(8);
     let socket = must(UnixDatagram::unbound(), "socket");
@@ -137,6 +138,8 @@ fn harmless_failures() {
     for (sqe, error, what) in [
         (path(Op::UNLINKAT), ENOENT, "unlinkat"),
         (path(Op::MKDIRAT), ENOENT, "mkdirat"),
+        (path(Op::OPENAT), ENOENT, "openat"),
+        (Sqe::new(Op::CLOSE, 1).fd(999), EBADF, "close"),
         (not_aligned, EINVAL, "madvise"),
         (
             Sqe::new(Op::SHUTDOWN, 1).on(&socket).at(0, 9),
@@ -146,13 +149,8 @@ fn harmless_failures() {
     ] {
         for flags in [LINK, LINK | sqe::ASYNC] {
             ring.start(&[sqe.with(flags), Sqe::nop(2)]);
-            expect(order(ring, 2), vec![(1, -error), (2, 0)], what);
+            expect(order(ring, 2), vec![(1, -error), (2, -ECANCELED)], what);
         }
-    }
-    // Others do end it.
-    for sqe in [path(Op::OPENAT), Sqe::new(Op::CLOSE, 1).fd(999)] {
-        ring.start(&[sqe.with(LINK), Sqe::nop(2)]);
-        expect(order(ring, 2)[1], (2, -ECANCELED), "a failure that counts");
     }
 }
 
@@ -362,15 +360,21 @@ fn multishot_timeouts() {
     expect(last, -ECANCELED, "no more of them");
     while ring.peek().is_some() {}
 
-    // With another time it goes off for ever.
+    // With another time it goes off as often as it was to.
     let long = Time::millis(60_000);
     ring.start(&[timeout(1, &long, 2, MULTISHOT)]);
-    let update = remove.off(short.address()).op_flags(UPDATE);
-    ring.start(&[update]);
+    let update = remove.off(short.address());
+    ring.start(&[update.op_flags(UPDATE | ABS)]);
+    expect(
+        order(ring, 1),
+        vec![(2, -EINVAL)],
+        "a time of the clock for it",
+    );
+    ring.start(&[update.op_flags(UPDATE)]);
     expect(order(ring, 1), vec![(2, 0)], "another time for it");
-    for _ in 0..4 {
+    for has_more in [true, false] {
         let cqe = ring.wait();
-        expect((cqe.res, cqe.has_more()), (-ETIME, true), "one of many");
+        expect((cqe.res, cqe.has_more()), (-ETIME, has_more), "one of two");
     }
 }
 
@@ -507,7 +511,7 @@ fn cancelled_in_a_worker() {
 
 fn main() {
     links();
-    harmless_failures();
+    failures();
     long_chain();
     longest_chain();
     quiet();
