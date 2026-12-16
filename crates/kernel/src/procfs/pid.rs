@@ -472,8 +472,9 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
         }),
         File::Limits => Ok(thread::limits(&*process(pid)?).into_bytes()),
         File::Mem => Err(Errno::EIO),
-        File::Personality => traceable(pid, |process, _| {
-            let persona = process.controls.persona.load(Ordering::Relaxed);
+        File::Personality => traceable(pid, |_, task| {
+            let thread = task.user().ok_or(Errno::ENOENT)?;
+            let persona = thread.persona.load(Ordering::Relaxed);
             Ok(format!("{persona:08x}\n").into_bytes())
         }),
         File::Stack => {

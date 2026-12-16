@@ -97,6 +97,38 @@ fn personalities() {
     expect(personality(ASK), Ok(NO_RANDOMIZE), "what was set");
     isolated(|| expect(personality(ASK), Ok(NO_RANDOMIZE), "a child's"));
     expect(personality(0), Ok(NO_RANDOMIZE), "what it was");
+    let release = || {
+        let mut name = [[0u8; 65]; 6];
+        must(call(Sys::uname, [name.as_mut_ptr() as u64]), "uname");
+        String::from_utf8_lossy(&name[2])
+            .trim_end_matches(char::from(0))
+            .to_owned()
+    };
+    const STICKY_TIMEOUTS: u64 = 0x4000000;
+    expect(personality(STICKY_TIMEOUTS), Ok(0), "sticky timeouts");
+    let mut timeout = [0u64, 100_000];
+    let args = [0, 0, 0, 0, timeout.as_mut_ptr() as u64, 0];
+    expect(call(Sys::pselect6, args), Ok(0), "pselect");
+    assert_eq!(timeout, [0, 100_000]);
+    std::thread::spawn(move || {
+        expect(personality(0), Ok(STICKY_TIMEOUTS), "inherited by a thread");
+    })
+    .join()
+    .unwrap();
+    expect(
+        personality(0),
+        Ok(STICKY_TIMEOUTS),
+        "the caller keeps its own flags",
+    );
+    let normal = release();
+    let minor = normal.split('.').nth(1).unwrap().parse::<u32>().unwrap();
+    let suffix = normal.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    const UNAME26: u64 = 0x20000;
+    expect(personality(0x4580_0042), Ok(0), "other flags and domain");
+    expect(personality(UNAME26), Ok(0x4580_0042), "all bits survive");
+    assert_eq!(release(), format!("2.6.{}{suffix}", 60 + minor));
+    expect(personality(0), Ok(UNAME26), "clear flags");
+    assert_eq!(release(), normal);
     expect(personality(ASK), Ok(0), "what is left");
 }
 

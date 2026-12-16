@@ -495,16 +495,24 @@ pub struct Controls {
     pub subreaper: AtomicBool,
     /// Whether the process dumps core and what goes into it.
     pub core: coredump::Choice,
-    /// What `personality` sets besides the ABI, which is that of the
-    /// program.
-    pub persona: AtomicU32,
     /// Whom the process lets trace it, `PR_SET_PTRACER`.
     pub exception: IrqSpinLock<Option<Exception>>,
 }
 
-/// The bit of [`Controls::persona`] that has `execve` put every part of a
-/// program at the same addresses each time.
-pub const ADDR_NO_RANDOMIZE: u32 = 0x004_0000;
+/// The bits of [`Thread::persona`] that do something.
+pub mod persona {
+    /// `uname` tells a release that starts with 2.6.
+    pub const UNAME26: u32 = 0x0002_0000;
+    /// `execve` puts every part of a program at the same addresses each
+    /// time.
+    pub const ADDR_NO_RANDOMIZE: u32 = 0x0004_0000;
+    /// Calls that wait do not write back what is left of their timeout.
+    pub const STICKY_TIMEOUTS: u32 = 0x0400_0000;
+    /// What a program that gains privileges does not take over from who
+    /// started it: whatever moves its memory. The others are
+    /// `MMAP_PAGE_ZERO`, `ADDR_COMPAT_LAYOUT` and `READ_IMPLIES_EXEC`.
+    pub const UNTRUSTED: u32 = ADDR_NO_RANDOMIZE | 0x0010_0000 | 0x0020_0000 | 0x0040_0000;
+}
 
 impl Process {
     /// The process `identity` names, that nothing finds until
@@ -1157,6 +1165,8 @@ pub struct Thread {
     pub rseq: rseq::Registration,
     /// The `vfork` parent waits for this until the thread execs or exits.
     vfork: IrqSpinLock<Option<Arc<Completion>>>,
+    /// The compatibility flags and execution domain set by `personality`.
+    pub persona: AtomicU32,
     /// What `set_mempolicy` set, as `syscall::numa` packs it.
     pub policy: AtomicU64,
     pub timer_slack: TimerSlack,
@@ -1181,6 +1191,11 @@ pub struct Thread {
 unsafe impl Sync for Thread {}
 
 impl Thread {
+    /// Whether `personality` set `flag`, one of [`persona`].
+    pub fn has_persona(&self, flag: u32) -> bool {
+        self.persona.load(Ordering::Relaxed) & flag != 0
+    }
+
     fn new(
         tid: Pid,
         process: Arc<Process>,
@@ -1213,6 +1228,7 @@ impl Thread {
             restart: IrqSpinLock::new(None),
             restart_deadline: IrqSpinLock::new(None),
             clear_child_tid: AtomicU64::new(0),
+            persona: AtomicU32::new(0),
             robust_list: AtomicU64::new(0),
             rseq: rseq::Registration::default(),
             vfork: IrqSpinLock::new(None),

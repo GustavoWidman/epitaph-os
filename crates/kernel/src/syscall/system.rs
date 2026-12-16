@@ -1,5 +1,7 @@
 //! What the system is and has.
 
+use alloc::{format, string::String};
+
 use abi::{Errno, Personality, Pod, Sysinfo, Utsname};
 
 use ::cred::Capability;
@@ -11,7 +13,8 @@ use super::{
 use crate::{
     mm,
     namespace::{Clock, Name, UtsNs, NAME_MAX},
-    process, procfs, random, uaccess,
+    process::{self, persona},
+    procfs, random, uaccess,
 };
 
 const GRND_NONBLOCK: u32 = 1;
@@ -24,16 +27,29 @@ fn field(text: &[u8]) -> [u8; 65] {
     field
 }
 
+/// The release for a program that only knows versions that start with 2:
+/// 7.1 is 2.6.61.
+fn release_26() -> String {
+    let release = procfs::RELEASE;
+    let minor = release.split('.').nth(1).and_then(|it| it.parse().ok());
+    let suffix = release.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    format!("2.6.{}{suffix}", 60 + minor.unwrap_or(0u32))
+}
+
 pub fn uname(personality: Personality, buf: u64) -> Result {
     let machine: &[u8] = match personality {
         Personality::LinuxX86_64 => b"x86_64",
         Personality::LinuxAarch64 => b"aarch64",
     };
     let uts = UtsNs::current();
+    let release = match process::current().thread().has_persona(persona::UNAME26) {
+        true => field(release_26().as_bytes()),
+        false => field(procfs::RELEASE.as_bytes()),
+    };
     let name = Utsname {
         sysname: field(b"Linux"),
         nodename: field(&uts.host.get()),
-        release: field(procfs::RELEASE.as_bytes()),
+        release,
         version: field(procfs::VERSION.as_bytes()),
         machine: field(machine),
         domainname: field(&uts.domain.get()),

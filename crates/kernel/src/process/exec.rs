@@ -7,7 +7,7 @@ use vfs::{Access, Caller, OpenFile, Running, S_ISGID, S_ISUID};
 
 use super::{
     coredump::Dumpable,
-    current,
+    current, persona,
     signal::{self, SI_KERNEL, SI_USER},
     trace::{self, Seal},
     work, Current, Life, Mm, Pid, Process, Thread,
@@ -72,7 +72,9 @@ pub fn execve(
     }
     if gained || secure {
         process.controls.death_signal.store(0, Ordering::Relaxed);
-        process.controls.persona.store(0, Ordering::Relaxed);
+        thread
+            .persona
+            .fetch_and(!persona::UNTRUSTED, Ordering::Relaxed);
         // Whoever came to share the filesystem context since the check
         // must not move the program's root or working directory.
         let mut resources = thread.resources.lock();
@@ -179,10 +181,8 @@ struct Program<'a> {
 /// program.
 fn fixed_addresses() -> bool {
     sched::with_current(|task| {
-        let controls = task.user().map(|thread| &thread.process().controls);
-        controls.is_some_and(|controls| {
-            controls.persona.load(Ordering::Relaxed) & super::ADDR_NO_RANDOMIZE != 0
-        })
+        task.user()
+            .is_some_and(|thread| thread.has_persona(persona::ADDR_NO_RANDOMIZE))
     })
 }
 
