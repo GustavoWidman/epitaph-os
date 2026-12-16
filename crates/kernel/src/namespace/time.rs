@@ -16,7 +16,7 @@ use crate::{
     sched,
     sync::IrqSpinLock,
     time::{
-        self,
+        self, nanos,
         wall::{self, Deadline},
         Instant,
     },
@@ -163,10 +163,6 @@ fn parse(line: &[u8]) -> Result<(Clock, i64, i64), Errno> {
         return Err(Errno::EINVAL);
     }
     Ok((clock, seconds, nanos))
-}
-
-fn nanos(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl Clock {

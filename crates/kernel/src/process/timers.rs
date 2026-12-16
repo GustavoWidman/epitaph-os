@@ -43,7 +43,7 @@ use crate::{
         Task,
     },
     sync::IrqSpinLock,
-    time::{self, wall, Instant},
+    time::{self, nanos, wall, Instant},
 };
 
 /// Tells one signal of a timer from every other.
@@ -143,10 +143,6 @@ enum Armed {
 pub struct Setting {
     pub value: Duration,
     pub interval: Duration,
-}
-
-fn nanos(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl PosixTimer {
