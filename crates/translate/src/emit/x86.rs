@@ -29,7 +29,7 @@ impl X86 {
                 for s in i.steps.iter().filter(|s| s.live) {
                     if matches!(
                         s.op,
-                        Op::Atomic(..) | Op::ComparePair | Op::Compute(High | SignedHigh | Div)
+                        Op::Atomic(..) | Op::ComparePair(_) | Op::Compute(High | SignedHigh | Div)
                     ) {
                         return Self::default();
                     }
@@ -395,7 +395,7 @@ impl Machine for X86 {
                 self.bytes(&[0x66, rex, 0x0f, 0x7e, 0xc0])
             }
             Op::Fence => self.bytes(&[0x0f, 0xae, 0xf0]),
-            Op::ComparePair => self.compare_pair(),
+            Op::ComparePair(bits) => self.compare_pair(bits),
             Op::Atomic(bits, kind) => self.atomic(kind, bits),
             Op::SkipZero(_) => unreachable!(),
             Op::Compute(alu) => self.bytes(match alu {
@@ -473,13 +473,17 @@ impl X86 {
         let back = (self.0.len() + 2 - retry) as u8;
         self.bytes(&[0x75, back.wrapping_neg()])
     }
-    fn compare_pair(&mut self) {
+    fn compare_pair(&mut self, bits: u8) {
         self.mov(6, 0); // Keep the effective address in RSI.
         self.0.push(0x53);
         for r in [0, 1, 2, 3] {
             self.materialize(r, Place::State(r));
         }
-        self.bytes(&[0xf0, 0x48, 0x0f, 0xc7, 0x0e]); // LOCK CMPXCHG16B [RSI]
+        self.0.push(0xf0);
+        if bits == 64 {
+            self.0.push(0x48)
+        }
+        self.bytes(&[0x0f, 0xc7, 0x0e]);
         self.0.push(0x5b);
         self.memory(0x89, 0, Place::State(0));
         self.memory(0x89, 2, Place::State(2));

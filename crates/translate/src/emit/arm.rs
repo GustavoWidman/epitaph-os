@@ -608,7 +608,7 @@ impl Machine for Arm {
                 self.word(from)
             }
             Op::Fence => self.word(DMB_ISH),
-            Op::ComparePair => self.compare_pair(),
+            Op::ComparePair(bits) => self.compare_pair(bits),
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
             Op::SkipZero(_) => unreachable!(),
             Op::Compute(_) => unreachable!(),
@@ -619,25 +619,38 @@ impl Machine for Arm {
 }
 
 impl Arm {
-    fn compare_pair(&mut self) {
+    fn compare_pair(&mut self, bits: u8) {
         self.mov(3, 1);
         for r in 0..4 {
             self.memory(true, 6 + r, Place::State(r as u8));
         }
         self.word(DMB_ISH);
         let retry = self.code.len();
-        self.word(0xc87f8861); // LDAXP X1,X2,[X3]
-        self.word(0xca060024); // EOR X4,X1,X6
-        self.word(0xca080045); // EOR X5,X2,X8
+        let wide = u32::from(bits == 64);
+        let pair = wide << 30;
+        let word = wide << 31;
+        self.word(pair | 0x887f8861); // LDAXP
+        self.word(word | 0x4a060024); // EOR R4,R1,R6
+        self.word(word | 0x4a080045); // EOR R5,R2,R8
         self.word(0xaa050084); // ORR X4,X4,X5
-        self.word(0xb50000a4); // CBNZ X4,mismatch
-        self.word(0xc8249c69); // STLXP W4,X9,X7,[X3]
+        let mismatch = self.code.len();
+        self.word(0);
+        self.word(pair | 0x88249c69); // STLXP W4,R9,R7,[X3]
         self.retry_pair(retry);
+        if bits == 32 {
+            // A successful CMPXCHG8B preserves the upper halves of
+            // RAX and RDX. Only a mismatch writes EAX and EDX.
+            self.mov(1, 6);
+            self.mov(2, 8);
+        }
         self.word(0xd2800025); // MOV X5,#1
         self.word(0x14000004);
+        let skip = ((self.code.len() - mismatch) / 4) as u32;
+        self.code[mismatch..mismatch + 4]
+            .copy_from_slice(&(0xb5000004u32 | skip << 5).to_le_bytes());
         // A failed comparison still has a write cycle. A successful
         // store-exclusive also validates the pair read on Armv8.0.
-        self.word(0xc8248861); // STLXP W4,X1,X2,[X3]
+        self.word(pair | 0x88248861); // STLXP W4,R1,R2,[X3]
         self.retry_pair(retry);
         self.mov(5, 31);
         self.word(DMB_ISH);

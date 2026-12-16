@@ -42,20 +42,24 @@ impl Cpu {
                 }
                 Op::SkipZero(_) => 0,
                 Op::Fence => 0,
-                Op::ComparePair => {
-                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..16)?;
-                    let (lo, hi) = bytes.split_at_mut(8);
-                    let old = [
-                        u64::from_le_bytes(lo.try_into().ok()?),
-                        u64::from_le_bytes(hi.try_into().ok()?),
-                    ];
-                    let equal = old == [self.slots[0], self.slots[2]];
+                Op::ComparePair(bits) => {
+                    let len = usize::from(bits / 8);
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..2 * len)?;
+                    let read = |s: &[u8]| {
+                        let mut b = [0; 8];
+                        b[..len].copy_from_slice(s);
+                        u64::from_le_bytes(b)
+                    };
+                    let (lo, hi) = bytes.split_at_mut(len);
+                    let old = [read(lo), read(hi)];
+                    let equal = old == [0, 2].map(|r| self.slots[r] & ir::mask(bits));
                     if equal {
-                        lo.copy_from_slice(&self.slots[3].to_le_bytes());
-                        hi.copy_from_slice(&self.slots[1].to_le_bytes());
+                        lo.copy_from_slice(&self.slots[3].to_le_bytes()[..len]);
+                        hi.copy_from_slice(&self.slots[1].to_le_bytes()[..len]);
+                    } else {
+                        self.slots[0] = old[0];
+                        self.slots[2] = old[1];
                     }
-                    self.slots[0] = old[0];
-                    self.slots[2] = old[1];
                     self.slots[Z as usize] = u64::from(equal);
                     return Some(());
                 }

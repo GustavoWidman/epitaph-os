@@ -198,7 +198,7 @@ subtract and equality, selected permutations, scalar single and double
 arithmetic and comparisons. The host uses default rounding and the IR
 selects NaN results. There is no full FP control or exception state.
 Missing instructions include x87, many SSE2 and Advanced SIMD operations,
-paired Arm exclusives and CMPXCHG8B. The decoder tests sample the
+paired Arm exclusives and unaligned Arm-host CMPXCHG8B. The decoder tests sample the
 supported families. They cannot rule out every reserved encoding.
 
 ## Tests

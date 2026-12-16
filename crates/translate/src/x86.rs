@@ -792,14 +792,18 @@ impl Reader<'_> {
         let (r, rm) = self.modrm(bits)?;
         let addr = self.addr(rm, true)?;
         if op == 0xc7 {
-            if r & 7 != 1 || bits != 64 || self.repeat != 0 {
+            if r & 7 != 1 || self.repeat != 0 {
                 return None;
+            }
+            if bits != 64 {
+                b.step(crate::ir::Op::ComparePair(32), addr, Imm(0));
+                return Some(());
             }
             // The instruction requires 16-byte alignment even when the
             // host permits unaligned scalar memory operations.
             let aligned = b.alu(Eq, b.low(addr, 4), Imm(0));
             b.step(
-                crate::ir::Op::ComparePair,
+                crate::ir::Op::ComparePair(64),
                 b.select(aligned, addr, Imm(0)),
                 Imm(0),
             );

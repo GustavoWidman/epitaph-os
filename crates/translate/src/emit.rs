@@ -46,7 +46,7 @@ fn allocate(i: &Instruction, registers: &[u8]) -> (Vec<Place>, usize) {
         if !s.live
             || matches!(
                 s.op,
-                Op::Store(_) | Op::SkipZero(_) | Op::Fence | Op::ComparePair
+                Op::Store(_) | Op::SkipZero(_) | Op::Fence | Op::ComparePair(_)
             )
         {
             continue;
@@ -184,7 +184,7 @@ fn body<M: Machine>(
             m.apply(s.op, features);
             if !matches!(
                 s.op,
-                Op::Store(_) | Op::SkipZero(_) | Op::Fence | Op::ComparePair
+                Op::Store(_) | Op::SkipZero(_) | Op::Fence | Op::ComparePair(_)
             ) {
                 m.write(map[t]);
             }

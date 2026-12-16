@@ -135,37 +135,51 @@ pub(super) fn check(count: usize) {
 
 fn compare_pairs() {
     let mut rng = Random(SEED ^ 16);
-    for locked in [false, true] {
-        for mismatch in [None, Some(0), Some(2)] {
-            for offset in (0..super::MEMORY).step_by(2) {
-                let mut case = Case::generate(Arch::X86, &mut rng, 0);
-                case.bytes.clear();
-                case.auxiliary = true;
-                if locked {
-                    case.bytes.push(0xf0)
+    for wide in [false, true] {
+        for locked in [false, true] {
+            for mismatch in [None, Some(0), Some(2)] {
+                for offset in (0..super::MEMORY).step_by(if wide { 2 } else { 1 }) {
+                    let mut case = Case::generate(Arch::X86, &mut rng, 0);
+                    case.bytes.clear();
+                    case.auxiliary = true;
+                    if locked {
+                        case.bytes.push(0xf0)
+                    }
+                    if wide {
+                        case.bytes.push(0x48)
+                    }
+                    case.bytes.extend([0x0f, 0xc7, 0x4e, (offset * 8) as u8]);
+                    let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
+                    let low = case.memory[offset] & mask;
+                    let high = if wide {
+                        case.memory[offset + 1]
+                    } else {
+                        case.memory[offset] >> 32
+                    };
+                    case.before.r[0] = (case.before.r[0] & !mask) | low;
+                    case.before.r[2] = (case.before.r[2] & !mask) | high;
+                    if let Some(r) = mismatch {
+                        case.before.r[r] ^= 1 << (rng.next() % if wide { 64 } else { 32 });
+                    }
+                    let mut state = case.before.clone();
+                    let mut memory = case.memory;
+                    state.pc = case.bytes.len() as u64;
+                    state.flags[1] = u64::from(mismatch.is_none());
+                    if mismatch.is_some() {
+                        state.r[0] = low;
+                        state.r[2] = high;
+                    } else if wide {
+                        memory[offset] = state.r[3];
+                        memory[offset + 1] = state.r[1];
+                    } else {
+                        memory[offset] = (state.r[3] & mask) | (state.r[1] << 32);
+                    }
+                    let actual = case.execute(false);
+                    if HOST == Arch::X86 {
+                        assert_eq!(actual, case.execute(true))
+                    }
+                    assert_eq!(actual, (state, memory))
                 }
-                case.bytes
-                    .extend([0x48, 0x0f, 0xc7, 0x4e, (offset * 8) as u8]);
-                case.before.r[0] = case.memory[offset];
-                case.before.r[2] = case.memory[offset + 1];
-                if let Some(r) = mismatch {
-                    case.before.r[r] ^= 1 << (rng.next() % 64)
-                }
-                let mut state = case.before.clone();
-                let mut memory = case.memory;
-                state.pc = case.bytes.len() as u64;
-                state.flags[1] = u64::from(mismatch.is_none());
-                state.r[0] = memory[offset];
-                state.r[2] = memory[offset + 1];
-                if mismatch.is_none() {
-                    memory[offset] = state.r[3];
-                    memory[offset + 1] = state.r[1];
-                }
-                let actual = case.execute(false);
-                if HOST == Arch::X86 {
-                    assert_eq!(actual, case.execute(true))
-                }
-                assert_eq!(actual, (state, memory))
             }
         }
     }

@@ -72,9 +72,9 @@ pub(super) enum Atomic {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Op {
     Atomic(u8, Atomic),
-    /// Final operation of CMPXCHG16B. Commits RDX:RAX and ZF only
+    /// CMPXCHG8B or CMPXCHG16B, with the width of one half. Commits RDX:RAX and ZF only
     /// after a successful exclusive store, even on a mismatch.
-    ComparePair,
+    ComparePair(u8),
     Fence,
     Float(crate::simd::Float, u8),
     Compute(Alu),
