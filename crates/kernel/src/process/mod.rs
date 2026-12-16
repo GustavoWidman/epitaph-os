@@ -522,6 +522,8 @@ pub mod persona {
 impl Process {
     /// The process `identity` names, that nothing finds until
     /// [`Process::publish`].
+    // Apart, so that `clone` goes on without the process on its stack.
+    #[inline(never)]
     fn new(identity: Identity, birth: Birth) -> Arc<Process> {
         let Birth {
             parent,
