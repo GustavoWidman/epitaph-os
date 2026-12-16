@@ -136,9 +136,15 @@ impl Reader<'_> {
         (r & 7) | ((self.rex & 1) << 3)
     }
     fn modrm(&mut self, bits: u8) -> Option<(u8, Operand)> {
+        self.address_operand(bits, None)
+    }
+    fn address_operand(&mut self, bits: u8, vsib: Option<&mut (u8, u8)>) -> Option<(u8, Operand)> {
         let byte = self.byte()?;
         let mode = byte >> 6;
         let reg = ((byte >> 3) & 7) | ((self.rex & 4) << 1);
+        if vsib.is_some() && (mode == 3 || byte & 7 != 4) {
+            return None;
+        }
         if mode == 3 {
             return Some((reg, self.register(self.ext(byte), bits)));
         }
@@ -148,7 +154,9 @@ impl Reader<'_> {
         let mut addr = if absent { Imm(0) } else { Reg(self.ext(base)) };
         if sib {
             let index = ((base >> 3) & 7) | ((self.rex & 2) << 2);
-            if index != 4 {
+            if let Some(out) = vsib {
+                *out = (index, base >> 6);
+            } else if index != 4 {
                 let off = self.b.alu(Shl, Reg(index), Imm((base >> 6).into()));
                 addr = self.b.alu(Add, addr, off)
             }

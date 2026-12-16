@@ -247,6 +247,10 @@ fn body<M: Machine>(
             Value::Temp(t) => map[t],
         };
         for (t, s) in i.steps.iter().enumerate().filter(|(_, s)| s.live) {
+            if let Op::Commit(slot) = s.op {
+                m.copy(place(s.args[0]), Place::State(slot));
+                continue;
+            }
             if let Op::StoreQuad(high) = s.op {
                 m.store_quad(place(s.args[0]), [place(s.args[1]), place(high)], features);
                 continue;

@@ -81,3 +81,43 @@ pub(crate) fn half_faults() {
     }
     fault::install().unwrap();
 }
+
+pub(crate) fn gather_faults() {
+    let mut rng = Random(SEED ^ 0x90);
+    let fill = u64::from_le_bytes([SENTINEL; 8]);
+    for fault_at in 0..8 {
+        let mut c = crate::integer::sample(Arch::X86, &mut rng);
+        c.before.r[6] = DATA as u64;
+        // VPGATHERDD YMM0, [RSI+YMM3], YMM2
+        c.bytes.extend([0xc4, 0xe2, 0x6d, 0x90, 4, 0x1e]);
+        for i in 0..8 {
+            let lane = (i / 4) * 16;
+            let word = (i / 2) % 2;
+            let shift = 32 * (i % 2);
+            let index = if i == fault_at { PAGE } else { i * 4 };
+            c.before.v[lane + 2][word] = u64::MAX;
+            let indices = &mut c.before.v[lane + 3][word];
+            *indices = (*indices & !(0xffff_ffffu64 << shift)) | (index as u64) << shift;
+        }
+        let mut snapshot = State::default();
+        protect(&mut snapshot);
+        let (after, _) = c.linked_with(host::features());
+        completed(16, [fill; 2]);
+        let mut expected = c.before;
+        for i in 0..8 {
+            if i == fault_at {
+                assert_eq!(snapshot, expected);
+            }
+            let lane = (i / 4) * 16;
+            let word = (i / 2) % 2;
+            let mask = 0xffff_ffffu64 << (32 * (i % 2));
+            let data = if i == fault_at { fill } else { c.memory[i / 2] };
+            let out = &mut expected.v[lane][word];
+            *out = (*out & !mask) | (data & mask);
+            expected.v[lane + 2][word] &= !mask;
+        }
+        expected.pc = c.bytes.len() as u64;
+        assert_eq!(after, expected);
+    }
+    fault::install().unwrap();
+}

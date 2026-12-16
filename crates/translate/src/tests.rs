@@ -23,8 +23,8 @@ impl Cpu {
         let mut temps = vec![0; i.steps.len()];
         let mut vector = None;
         let mut mxcsr = None;
-        let get = |v, temps: &[u64]| match v {
-            Reg(r) => self.slots[r as usize],
+        let get = |v, temps: &[u64], slots: &[u64]| match v {
+            Reg(r) => slots[r as usize],
             Imm(c) => c,
             Temp(t) => temps[t],
         };
@@ -32,7 +32,7 @@ impl Cpu {
             if pruned && !s.live {
                 continue;
             }
-            let [x, y] = s.args.map(|v| get(v, &temps));
+            let [x, y] = s.args.map(|v| get(v, &temps, &self.slots));
             temps[id] = match s.op {
                 Op::SkipZero(status) if x == 0 => {
                     if let Some(r) = status {
@@ -43,8 +43,12 @@ impl Cpu {
                     return Some(());
                 }
                 Op::SkipZero(_) => 0,
+                Op::Commit(slot) => {
+                    self.slots[slot as usize] = x;
+                    0
+                }
                 Op::StoreQuad(high) => {
-                    let hi = get(high, &temps);
+                    let hi = get(high, &temps, &self.slots);
                     let bytes = self.memory.get_mut(x as usize..)?.get_mut(..16)?;
                     bytes[..8].copy_from_slice(&y.to_le_bytes());
                     bytes[8..].copy_from_slice(&hi.to_le_bytes());
@@ -214,7 +218,11 @@ impl Cpu {
                 }
             };
         }
-        let writes: Vec<_> = i.writes.iter().map(|&(r, v)| (r, get(v, &temps))).collect();
+        let writes: Vec<_> = i
+            .writes
+            .iter()
+            .map(|&(r, v)| (r, get(v, &temps, &self.slots)))
+            .collect();
         if let Some((slot, pair)) = vector {
             self.slots[slot..slot + 2].copy_from_slice(&pair);
         }

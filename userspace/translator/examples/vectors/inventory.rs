@@ -56,6 +56,19 @@ pub(super) fn check(record: bool, avx: bool) {
                 if name.starts_with("Ldmxcsr") || name.starts_with("VEX_Vldmxcsr") {
                     c.memory[0] = (c.memory[0] & 0xe07f) | 0x1f80;
                 }
+                if name.contains("gather") {
+                    // The VSIB form uses RSI + vector register 3.
+                    // Keep even an eight-byte element in the test page.
+                    for slot in [3, 19] {
+                        for word in &mut c.before.v[slot] {
+                            *word = if bytes[3] & 1 == 0 {
+                                *word & 0x30_0000_0030
+                            } else {
+                                *word & 0x38
+                            };
+                        }
+                    }
+                }
                 if estimate {
                     c.before.mxcsr.0 |= 0x8040;
                 }

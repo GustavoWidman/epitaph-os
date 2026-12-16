@@ -526,7 +526,7 @@ impl Machine for Arm {
             Op::Sse(op, bits) => self.sse_operation(op, bits),
             Op::ReadMxcsr => self.read_mxcsr(),
             Op::WriteMxcsr => self.write_mxcsr(),
-            Op::StoreQuad(_) => unreachable!(),
+            Op::StoreQuad(_) | Op::Commit(_) => unreachable!(),
             Op::MaskedLoad(bits) => {
                 let read = self.branch_zero(2, false);
                 self.mov(1, 31);

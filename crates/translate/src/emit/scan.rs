@@ -46,6 +46,7 @@ impl Scan {
                     Op::Store(..)
                         | Op::MaskedByte
                         | Op::StoreQuad(_)
+                        | Op::Commit(_)
                         | Op::SkipZero(_)
                         | Op::Fence
                         | Op::ComparePair(_)

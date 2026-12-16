@@ -157,7 +157,10 @@ fn avx_inventory() {
         for op in 0..=255 {
             for control in 0x68..=0x7f {
                 for wide in [0, 128] {
-                    let operands: &[u8] = if map == 1 && op == 0xae {
+                    let gather = map == 2 && matches!(op, 0x90..=0x93);
+                    let operands: &[u8] = if gather {
+                        &[4]
+                    } else if map == 1 && op == 0xae {
                         &[0x16, 0x1e]
                     } else if map == 1 && matches!(op, 0x71..=0x73) {
                         &[0xd1, 0xd9, 0xe1, 0xf1, 0xf9]
@@ -165,7 +168,14 @@ fn avx_inventory() {
                         &[0xc1, 6]
                     };
                     for &rm in operands {
-                        let bytes = [0xc4, 0xe0 | map, wide | control, op, rm, 0x35];
+                        let bytes = [
+                            0xc4,
+                            0xe0 | map,
+                            wide | control,
+                            op,
+                            rm,
+                            if gather { 0x1e } else { 0x35 },
+                        ];
                         let decoded = Decoder::new(64, &bytes, DecoderOptions::NONE).decode();
                         let code = decoded.code();
                         if code.encoding() != EncodingKind::VEX

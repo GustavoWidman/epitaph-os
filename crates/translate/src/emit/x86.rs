@@ -510,7 +510,7 @@ impl Machine for X86 {
             Op::Sse(op, bits) => self.sse_operation(op, bits),
             Op::ReadMxcsr => self.read_mxcsr(),
             Op::WriteMxcsr => self.write_mxcsr(),
-            Op::StoreQuad(_) => unreachable!(),
+            Op::StoreQuad(_) | Op::Commit(_) => unreachable!(),
             Op::MaskedLoad(bits) => {
                 const TEST_ECX: [u8; 2] = [0x85, 0xc9];
                 self.0.extend(TEST_ECX);
