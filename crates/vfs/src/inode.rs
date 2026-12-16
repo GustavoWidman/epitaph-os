@@ -419,6 +419,11 @@ pub trait Inode: Any + Send + Sync {
         Ok(())
     }
 
+    /// Whether a filesystem or a part of one may be mounted on it.
+    fn mountable(&self) -> bool {
+        true
+    }
+
     /// For a symbolic link that stands for a file itself rather than for a
     /// name, as those of `/proc/<pid>/fd` do: the file. A walk goes there
     /// whatever `readlink` says. `None` for a link that is a name.

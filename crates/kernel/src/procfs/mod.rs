@@ -717,6 +717,13 @@ impl Inode for ProcInode {
         Ok(())
     }
 
+    fn mountable(&self) -> bool {
+        !matches!(
+            self.node,
+            Node::Link(Link::Fd(..)) | Node::File(File::FdInfo(..))
+        )
+    }
+
     fn target(&self) -> Result<Option<Path>> {
         match self.live()? {
             Node::Link(Link::Pid(pid, link)) => pid::link_target(pid, link).map(Some),
