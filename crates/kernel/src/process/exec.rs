@@ -402,21 +402,23 @@ fn shares_fs_with(thread: &Thread, which: impl Fn(&Process) -> bool) -> bool {
 fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) -> Result<(), Errno> {
     let ends = |task: &Arc<Task>| {
         let thread = task.user().expect("a thread has a user side");
-        thread.exit_requested.load(Ordering::Acquire)
+        signal::is_to_end(thread)
     };
     // Under the lock, so that no two have each other end.
     let end_others = |threads: &[Arc<Task>]| {
         if ends(caller) {
             return Err(Errno::EAGAIN);
         }
-        for task in threads.iter().filter(|task| !Arc::ptr_eq(task, caller)) {
+        // The newest first, so that none runs on without the one that made it.
+        let others = threads.iter().rev();
+        for task in others.filter(|task| !Arc::ptr_eq(task, caller)) {
             if !ends(task) {
                 signal::end_thread(task);
             }
         }
         Ok(threads.len() == 1)
     };
-    // One that was asked to end may have started another before it did.
+    // One that was asked to end may have started another, which ends too.
     process.thread_exited.wait_until(|| {
         if matches!(process.life(), Life::Exiting(_)) {
             return Some(Err(Errno::EAGAIN));
