@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use cases::aio::{Context, Iocb, FSYNC};
 use cases::identity::{expect, must};
 use cases::net::{PollFd, POLLERR};
-use cases::raw::{self, call, Sys, EINTR};
+use cases::raw::{self, call, Sys, EEXIST, EINTR};
 use cases::sys;
-use cases::uring::{enter, setup, sqe, Op, Ring, Sqe, Time};
+use cases::uring::{enter, register, setup, sqe, Op, Ring, Sqe, Time};
 
 const ECANCELED: i32 = 125;
 
@@ -85,6 +85,30 @@ fn threads() {
         true,
         "a read of a thread that ended",
     );
+}
+
+/// But what comes of it is for that thread alone to ask for, if the ring
+/// defers its work: the results stay away.
+fn issuers() {
+    let ring = Ring::with(
+        8,
+        setup::SINGLE_ISSUER | setup::DEFER_TASKRUN | setup::R_DISABLED,
+    );
+    let (reader, mut writer) = pipe();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            must(ring.register(register::ENABLE_RINGS, 0, 0), "enable");
+            ring.start(&[endless(&reader, 0)]);
+        });
+    });
+    must(writer.write_all(b"left"), "write");
+    std::thread::sleep(Duration::from_millis(20));
+    expect(ring.ready(), 0, "a result");
+    let asked = ring.enter(0, 1, enter::GETEVENTS);
+    expect(asked, Err(EEXIST), "asking for it");
+    drop(ring);
+    drop(reader);
+    expect(is_abandoned(&writer), true, "the request is gone");
 }
 
 /// A process that ends takes its requests along.
@@ -274,6 +298,7 @@ fn main() {
     sys::set_handler(sys::SIGPIPE, sys::SIG_IGN, 0);
     closed();
     threads();
+    issuers();
     exits();
     behind_workers();
     execs();
