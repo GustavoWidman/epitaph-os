@@ -6,13 +6,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::{BitAnd, BitOr, Range};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 use abi::{Dirent64, OpenFlags, Pod, Stat, Statx, WatchMask};
 use buffer::{Buffer, Bytes};
 use landlock::Fs;
 use spin::{Mutex, Once};
 
+use crate::cpus::{self, Apart};
 use crate::inode::holder_of;
 use crate::inotify;
 use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS};
@@ -545,7 +546,22 @@ fn read_bounced(
     Ok(done)
 }
 
+// Opening and closing a file can happen on different CPUs. Only the sum
+// of the counters is a count of open descriptions.
+const SHARDS: usize = 64;
+static OPEN: [Apart<AtomicI64>; SHARDS] = [const { Apart(AtomicI64::new(0)) }; SHARDS];
+
+fn local_count() -> &'static AtomicI64 {
+    &OPEN[cpus::here().unwrap_or(0) % OPEN.len()]
+}
+
 impl OpenFile {
+    /// The number of live descriptions, sampled across CPUs for file-nr.
+    pub fn allocated() -> u64 {
+        let total: i64 = OPEN.iter().map(|count| count.load(Ordering::Relaxed)).sum();
+        total.max(0) as u64
+    }
+
     fn read_device(&self, ops: &dyn FileOps, offset: u64, buf: &mut [u8]) -> Result<usize> {
         if self.direct_alignment().is_none() {
             return ops.read_at(offset, buf);
@@ -653,6 +669,7 @@ impl OpenFile {
     }
 
     fn new(path: Option<Path>, io: Io, flags: OpenFlags) -> OpenFile {
+        local_count().fetch_add(1, Ordering::Relaxed);
         OpenFile {
             path,
             io,
@@ -1450,6 +1467,7 @@ impl OpenFile {
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
+        local_count().fetch_sub(1, Ordering::Relaxed);
         for hook in core::mem::take(&mut *self.release_hooks.lock()) {
             hook.released();
         }

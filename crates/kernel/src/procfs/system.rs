@@ -328,6 +328,8 @@ static SYS_NET_IPV6_ICMP: Table = Table {
     entries: &[("ratelimit", net_number!(icmp6_rate, (0..)))],
 };
 
+const FILE_MAX: u64 = i64::MAX as u64;
+
 static SYS_FS: Table = Table {
     id: 3,
     entries: &[
@@ -339,7 +341,11 @@ static SYS_FS: Table = Table {
             ),
         ),
         ("aio-nr", Entry::File(|| line(aio::requests().into()))),
-        ("file-max", Entry::File(|| line(u64::MAX >> 1))),
+        ("file-max", Entry::File(|| line(FILE_MAX))),
+        (
+            "file-nr",
+            Entry::File(|| format!("{}\t0\t{FILE_MAX}\n", vfs::OpenFile::allocated())),
+        ),
         ("inotify", Entry::Dir(&SYS_FS_INOTIFY)),
         ("mqueue", Entry::Dir(&SYS_FS_MQUEUE)),
         (
