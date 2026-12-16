@@ -2088,6 +2088,10 @@ impl FileOps for TcpSocket {
     }
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        if crate::stamp::is_ioctl(cmd) {
+            let last = None;
+            return crate::stamp::ioctl(cmd, arg, last);
+        }
         match Ioctl(cmd) {
             Ioctl::TIOCOUTQ | Ioctl::FIONREAD | Ioctl(0x894b) if self.listening() => {
                 Err(Errno::EINVAL)

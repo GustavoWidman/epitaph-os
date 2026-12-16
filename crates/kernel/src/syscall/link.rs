@@ -100,6 +100,7 @@ pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> R
         SO_RCVTIMEO => timeval(settings.receive_timeout),
         SO_SNDTIMEO => timeval(settings.send_timeout),
         SO_PRIORITY => int(0),
+        name if Stamps::timestamping(name) => settings.stamps.flags().to_vec(),
         name if Stamps::have(name) => int(settings.stamps.is_on(name).into()),
         name => match SocketOption(name) {
             SocketOption::SO_TYPE => int(socket.kind().into()),
@@ -146,6 +147,10 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
         }
         SO_PRIORITY => {
             set_priority(socket.net(), value, length)?;
+        }
+        name if Stamps::timestamping(name) => {
+            let request = Stamps::request(name, read_int(value, length)?)?;
+            socket.set_settings(&mut |settings| settings.stamps.configure(request));
         }
         name if Stamps::have(name) => {
             let on = read_int(value, length)? != 0;

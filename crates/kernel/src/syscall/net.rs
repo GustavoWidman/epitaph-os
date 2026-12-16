@@ -698,6 +698,7 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
         SocketOption::SO_PASSPIDFD => int(settings.passes.pidfd.into()),
         SocketOption::SO_PASSRIGHTS => int(settings.passes.rights.into()),
         SocketOption::SO_PEEK_OFF => settings.peek_offset.to_ne_bytes().to_vec(),
+        SocketOption(name) if Stamps::timestamping(name) => settings.stamps.flags().to_vec(),
         SocketOption(name) if Stamps::have(name) => int(settings.stamps.is_on(name).into()),
         SocketOption::SO_ACCEPTCONN => int(socket.listening().into()),
         SocketOption::SO_PEERPIDFD => {
@@ -798,6 +799,10 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
         SocketOption::SO_PEEK_OFF => {
             let offset = int()?;
             socket.set(|settings| settings.peek_offset = offset);
+        }
+        SocketOption(name) if Stamps::timestamping(name) => {
+            let request = Stamps::request(name, int()?)?;
+            socket.set(|settings| settings.stamps.configure(request));
         }
         SocketOption(name) if Stamps::have(name) => {
             let on = int()? != 0;
@@ -1101,7 +1106,7 @@ fn write_control(
         },
         cut: false,
     };
-    if let Some(stamp) = received.stamp {
+    for stamp in received.stamp.into_iter().chain(received.software) {
         control.put(stamp.kind as i32, &stamp.data);
     }
     if received.passes.cred {
