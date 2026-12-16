@@ -4,24 +4,39 @@
 //! otherwise leaves zeros in its range and everything around it alone. The
 //! room between the partition and the backup GPT is what it discards. A
 //! descriptor open for reading alone discards and zeroes nothing, and
-//! `BLKFLSBUF` takes a superuser.
+//! `BLKFLSBUF` takes a superuser. What the disk and its partition say of
+//! themselves is what sysfs says of them.
 
 use std::ffi::{c_int, c_ulong};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
-use cases::fail;
+use cases::{fail, namespaces::with_sys};
 use disk::device;
 use disk::written::{must, Rng};
 
+const BLKROGET: c_ulong = 0x125e;
+const BLKGETSIZE: c_ulong = 0x1260;
 const BLKFLSBUF: c_ulong = 0x1261;
+const BLKRAGET: c_ulong = 0x1263;
+const BLKFRAGET: c_ulong = 0x1265;
+const BLKSECTGET: c_ulong = 0x1267;
 const BLKSSZGET: c_ulong = 0x1268;
 const BLKDISCARD: c_ulong = 0x1277;
-const BLKZEROOUT: c_ulong = 0x127f;
+const BLKIOMIN: c_ulong = 0x1278;
+const BLKIOOPT: c_ulong = 0x1279;
+const BLKALIGNOFF: c_ulong = 0x127a;
 const BLKPBSZGET: c_ulong = 0x127b;
+const BLKDISCARDZEROES: c_ulong = 0x127c;
+const BLKROTATIONAL: c_ulong = 0x127e;
+const BLKZEROOUT: c_ulong = 0x127f;
+const BLKGETZONESZ: c_ulong = 0x8004_1284;
+const BLKGETNRZONES: c_ulong = 0x8004_1285;
+const BLKBSZGET: c_ulong = 0x8008_1270;
 const BLKGETSIZE64: c_ulong = 0x8008_1272;
+const BLKGETDISKSEQ: c_ulong = 0x8008_1280;
 const EBADF: i32 = 9;
 const EACCES: i32 = 13;
 const EINVAL: i32 = 22;
@@ -74,8 +89,71 @@ fn permissions(path: &str, range: [u64; 2]) {
     refused(flushed, EACCES, "BLKFLSBUF as a user");
 }
 
+/// Compares what the device's ioctls give with its files in sysfs, which
+/// has those about the disk as a whole in the disk's directory alone.
+fn described(number: (u64, u64), whole: (u64, u64)) {
+    let node = format!("/dev/{}", device::name(number));
+    let open = must(File::open(&node), &format!("opening {node}"));
+    let at = |(major, minor): (u64, u64)| format!("/sys/dev/block/{major}:{minor}");
+    let (own, disk) = (at(number), at(whole));
+    let said = |path: String| {
+        let text = must(fs::read_to_string(&path), &format!("reading {path}"));
+        let value = text.trim().parse::<u64>();
+        value.unwrap_or_else(|_| fail(format!("{path} holds {text:?}")))
+    };
+    let of_disk = |name: &str| said(format!("{disk}/{name}"));
+    let of_own = |name: &str| said(format!("{own}/{name}"));
+    let size = of_own("size") * 512;
+    let buffer = 4096.min(1 << size.trailing_zeros().min(63));
+    let ahead = of_disk("queue/read_ahead_kb") * 2;
+    let sectors = of_disk("queue/max_sectors_kb") * 2;
+    let is_rotational = of_disk("queue/rotational");
+    let bytes = |request, size| {
+        // Bytes past what the ioctl writes stay as they are.
+        let mut value = [0xaa; 8];
+        let what = format!("ioctl {request:#x} of {node}");
+        must(call(&open, request, &mut value), &what);
+        if value[size..].iter().any(|&byte| byte != 0xaa) {
+            fail(format!("{what} writes more than {size} bytes: {value:x?}"));
+        }
+        value[size..].fill(0);
+        u64::from_le_bytes(value)
+    };
+    for (request, size, want) in [
+        (BLKROGET, 4, of_own("ro")),
+        (BLKGETSIZE, 8, size / 512),
+        (BLKGETSIZE64, 8, size),
+        (BLKRAGET, 8, ahead),
+        (BLKFRAGET, 8, ahead),
+        (BLKSECTGET, 2, sectors.min(0xffff)),
+        (BLKSSZGET, 4, of_disk("queue/logical_block_size")),
+        (BLKPBSZGET, 4, of_disk("queue/physical_block_size")),
+        (BLKIOMIN, 4, of_disk("queue/minimum_io_size")),
+        (BLKIOOPT, 4, of_disk("queue/optimal_io_size")),
+        (BLKALIGNOFF, 4, of_own("alignment_offset")),
+        (BLKDISCARDZEROES, 4, 0),
+        (BLKROTATIONAL, 2, is_rotational),
+        (BLKGETZONESZ, 4, 0),
+        (BLKGETNRZONES, 4, of_disk("queue/nr_zones")),
+        (BLKBSZGET, 4, buffer),
+        (BLKGETDISKSEQ, 8, of_disk("diskseq")),
+    ] {
+        let got = bytes(request, size);
+        if got != want {
+            fail(format!(
+                "ioctl {request:#x} of {node} gives {got}, not {want}"
+            ));
+        }
+    }
+}
+
 fn main() {
-    let number = device::whole(device::of("/"));
+    let partition = device::of("/");
+    let number = device::whole(partition);
+    with_sys(|| {
+        described(partition, number);
+        described(number, number);
+    });
     let path = format!("/dev/{}", device::name(number));
     let disk = must(
         OpenOptions::new().read(true).write(true).open(&path),

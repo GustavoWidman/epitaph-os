@@ -8,7 +8,7 @@ use vfs::Result;
 
 use super::file::{says, File, Files, Read, Table};
 use crate::{
-    block::{BlockDevice, Disk, SECTOR_SIZE},
+    block::{cache::READAHEAD, BlockDevice, Disk, SECTOR_SIZE},
     mm::PAGE_SIZE,
 };
 
@@ -85,6 +85,9 @@ const QUEUE: &[File<Disk>] = &[
     File::fixed("optimal_io_size", "0\n"),
     File::text("physical_block_size", |disk| {
         line(disk.physical_sector_size.into())
+    }),
+    File::text("read_ahead_kb", |_| {
+        line(READAHEAD * PAGE_SIZE as u64 / 1024)
     }),
     File::text("rotational", |disk| line(disk.features.rotational.into())),
     File::fixed("rq_affinity", "1\n"),

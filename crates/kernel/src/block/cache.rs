@@ -19,7 +19,7 @@ use crate::mm::{self, PhysAddr, Row};
 
 const SHARDS: usize = 32;
 /// Pages read after a missing page, when they are missing too.
-const READAHEAD: u64 = 8;
+pub const READAHEAD: u64 = 8;
 const PAGE: u64 = PAGE_SIZE as u64;
 const SECTORS_PER_PAGE: u64 = PAGE / SECTOR_SIZE;
 /// Pages that the writes of one batch may take from the memory kept for the
