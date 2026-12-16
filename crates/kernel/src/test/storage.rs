@@ -29,6 +29,7 @@ pub(super) const TESTS: &[Test] = &[
     ("batch_merges", batch_merges),
     ("batch_by_the_page", batch_by_the_page),
     ("pages_outlive_reads", pages_outlive_reads),
+    ("immediate_read_error", immediate_read_error),
     ("device_short_of_memory", device_short_of_memory),
     ("ext4_htree_lookups", ext4_htree_lookups),
     ("ext4_extents_and_holes", ext4_extents_and_holes),
@@ -283,6 +284,27 @@ fn ram_device_with(
         stats: Default::default(),
     });
     (device, ram)
+}
+
+/// A driver can fail a read before submit returns, for example if the
+/// medium shrank while the cache was building its batch.
+fn immediate_read_error() -> TestResult {
+    /// Fails every request without queueing it.
+    struct Failed;
+    impl Driver for Failed {
+        fn submit(&self, requests: Vec<Request>) {
+            for request in requests {
+                request.done.complete(false);
+            }
+        }
+    }
+    let (device, _) = ram_device_with(vec![0; PAGE_SIZE], |disk| {
+        disk.driver = crate::block::Backend::Hardware(Arc::new(Failed));
+    });
+    check(
+        matches!(device.cache.page(&device, 0), Err(Errno::EIO)),
+        "a failed cache read did not report EIO",
+    )
 }
 
 /// Reads that continue each other on the disk merge into one request,

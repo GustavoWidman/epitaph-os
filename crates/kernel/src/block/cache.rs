@@ -63,15 +63,15 @@ impl Cache {
         }
         let mut ahead = device.disk.read_ahead();
         loop {
-            let (page, done) = match self.shard(index).get(index) {
+            let slot = match self.shard(index).get(index) {
+                Lookup::Absent => self.load(device, index, pages.min(index + 1 + ahead))?,
+                slot => slot,
+            };
+            let (page, done) = match slot {
                 Lookup::Ready(page) => return Ok(page),
                 Lookup::Loading(page, done) => (page, done),
-                Lookup::Absent => {
-                    // Either this reader starts the read, or another one
-                    // did meanwhile: the next look finds it loading.
-                    self.load(device, index, pages.min(index + 1 + ahead))?;
-                    continue;
-                }
+                // A different reader started the read before us.
+                Lookup::Absent => continue,
             };
             match self.shard(index).wait(index, page, &done) {
                 Err(Errno::EIO) if ahead != 0 => ahead = 0,
@@ -86,7 +86,10 @@ impl Cache {
     /// A filesystem reads its metadata here, also to delete the files of a
     /// program that ends for want of memory. The page at `index` therefore
     /// comes from what is kept for the kernel when nothing else is left.
-    fn load(&self, device: &BlockDevice, index: u64, end: u64) -> Result<(), Errno> {
+    fn load(&self, device: &BlockDevice, index: u64, end: u64) -> Result<Lookup, Errno> {
+        // Keep the completion for the initiating reader. A fresh lookup
+        // could already have discarded a slot whose read failed.
+        let mut first = None;
         let mut batch = Batch::new(device);
         let done = batch.completion();
         let mut row = Row::default();
@@ -122,9 +125,12 @@ impl Cache {
                 }
                 break;
             }
+            if next == index {
+                first = Some(page);
+            }
         }
         batch.submit();
-        Ok(())
+        Ok(first.map_or(Lookup::Absent, |page| Lookup::Loading(page, done)))
     }
 
     /// Copies device bytes from `offset` into `buf`.
