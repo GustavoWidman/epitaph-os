@@ -238,6 +238,10 @@ fn enqueue(
 /// Takes a waiter that stopped waiting out of its bucket, and reports
 /// whether it was still there, which means no wake took it.
 pub fn dequeue(ticket: &Arc<Ticket>) -> bool {
+    // A waiter that is out never gets back in.
+    if !ticket.is_queued() {
+        return false;
+    }
     loop {
         let bucket = ticket.bucket.load(Ordering::Acquire);
         let mut waiters = WAITERS[bucket].lock();
@@ -262,24 +266,46 @@ pub fn wake(key: Key, count: u32, bitset: u32) -> Result<u64, Errno> {
     if bitset == 0 {
         return Err(Errno::EINVAL);
     }
-    Ok(wake_locked(
-        &mut WAITERS[key.bucket()].lock(),
-        key,
-        count,
-        bitset,
-    ))
+    let taken = Taken::out_of(&mut WAITERS[key.bucket()].lock(), key, count, bitset);
+    Ok(taken.wake())
 }
 
-fn wake_locked(waiters: &mut Line<Waiter>, key: Key, count: u32, bitset: u32) -> u64 {
-    let is_meant = |waiter: &Waiter| waiter.key == key && waiter.bitset & bitset != 0;
-    let woken = waiters.extract(count, is_meant, |waiter| {
-        waiter.ticket.queued.store(false, Ordering::Release);
-        match &waiter.ticket.sleeper {
-            Sleeper::Task(task) => sched::wake(task),
-            Sleeper::Watcher(watcher) => watcher.clone().wake(PollEvents::IN),
+/// Waiters taken out of their bucket. They are woken once its lock is free,
+/// so that none runs only to wait for it.
+#[derive(Default)]
+struct Taken {
+    first: Option<Arc<Ticket>>,
+    /// Allocates nothing for the one waiter that most wakes are for.
+    others: Vec<Arc<Ticket>>,
+}
+
+impl Taken {
+    /// Takes the oldest `count` waiters on `key` whose bitset meets `bitset`.
+    fn out_of(waiters: &mut Line<Waiter>, key: Key, count: u32, bitset: u32) -> Taken {
+        let is_meant = |waiter: &Waiter| waiter.key == key && waiter.bitset & bitset != 0;
+        let mut taken = Taken::default();
+        waiters.extract(count, is_meant, |waiter| {
+            waiter.ticket.queued.store(false, Ordering::Release);
+            match taken.first {
+                None => taken.first = Some(waiter.ticket),
+                Some(_) => taken.others.push(waiter.ticket),
+            }
+        });
+        taken
+    }
+
+    /// Wakes them, and returns how many there are.
+    fn wake(self) -> u64 {
+        let mut woken = 0;
+        for ticket in self.first.iter().chain(&self.others) {
+            match &ticket.sleeper {
+                Sleeper::Task(task) => sched::wake(task),
+                Sleeper::Watcher(watcher) => watcher.clone().wake(PollEvents::IN),
+            }
+            woken += 1;
         }
-    });
-    u64::from(woken)
+        woken
+    }
 }
 
 /// `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE`: wakes up to `wake_count`
@@ -308,7 +334,7 @@ pub fn requeue(
             return Err(Errno::EAGAIN);
         }
     }
-    let woken = wake_locked(source, from, wake_count, MATCH_ANY);
+    let taken = Taken::out_of(source, from, wake_count, MATCH_ANY);
     let is_meant = |waiter: &Waiter| waiter.key == from;
     let moved = match target.as_mut() {
         None => {
@@ -324,7 +350,9 @@ pub fn requeue(
             ticket.place.store(target.push(waiter), Ordering::Relaxed);
         }),
     };
-    Ok(woken + u64::from(moved))
+    drop(high);
+    drop(low);
+    Ok(taken.wake() + u64::from(moved))
 }
 
 /// Wakes `count` waiters on the word at `address`, for a thread's

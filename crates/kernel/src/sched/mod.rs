@@ -39,8 +39,8 @@ use core::{
 pub use attempt::{attempt, may_wait, patiently};
 pub use cputime::{cpu_times, Sample, Split, TICK};
 pub use group::{set_place, Group, Place, Throttling};
-pub(crate) use idle::Idle;
 pub use idle::idle;
+pub(crate) use idle::Idle;
 pub use policy::{set_scheduling, ROUND};
 pub use task::{State, Switches, Task, TaskId};
 pub use wait::WaitQueue;
