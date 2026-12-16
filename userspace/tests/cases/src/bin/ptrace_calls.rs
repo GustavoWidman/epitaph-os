@@ -314,6 +314,47 @@ fn interrupted_and_moved() {
     expect_next(pid, Event::Exited(21), "the code moved to");
 }
 
+/// `-ERESTARTSYS`.
+const AGAIN: u64 = -512i64 as u64;
+
+/// A result that asks for a restart means nothing without a signal.
+fn again_without_a_signal() {
+    let pid = before_getppid(512);
+    to_call(pid);
+    let mut registers = Registers::of(pid);
+    registers.set_result(AGAIN);
+    registers.set(pid);
+    finish(pid, "a call that was over");
+}
+
+/// A call that restarts where no call can be: the program goes back from
+/// there all the same, around the end of the addresses if need be.
+fn again_from_anywhere() {
+    const HIGH: u64 = 0xffff_8000_0000_1000;
+    let size = if X86_64 { 2 } else { 4 };
+    for pc in [0, 4, HIGH, u64::MAX - 3] {
+        let pid = traced(O_TRACESYSGOOD, || loop {
+            let _ = call(Sys::getppid, []);
+        });
+        to_entry(pid, Sys::getppid);
+        to_call(pid);
+        let mut registers = Registers::of(pid);
+        registers.set_result(AGAIN);
+        registers.set_pc(pc);
+        registers.set(pid);
+        // Nobody minds this one, but it is a signal.
+        go_on(pid, SIGCONT);
+        expect_next(pid, Event::Signal(SIGCONT), "the signal");
+        go_on(pid, 0);
+        expect_next(pid, Event::Signal(sys::SIGSEGV), "code that is not there");
+        let want = pc.wrapping_sub(size);
+        expect(Registers::of(pid).pc(), want, "where the program is");
+        // It can be put back there.
+        Registers::of(pid).set(pid);
+        put_down(pid);
+    }
+}
+
 fn main() {
     both_sides();
     unmarked();
@@ -322,4 +363,6 @@ fn main() {
     interrupted();
     interrupted_sleep();
     interrupted_and_moved();
+    again_without_a_signal();
+    again_from_anywhere();
 }

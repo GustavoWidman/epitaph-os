@@ -283,7 +283,8 @@ pub(crate) fn enter_call(frame: &mut TrapFrame) -> bool {
 
 /// Has the calling thread, behind a system call, stop for a tracer that
 /// wants to see it or had the thread step over it. `restart` says how the
-/// call goes on if a signal interrupted it.
+/// call goes on if a signal interrupted it. The tracer may have a call that
+/// was over restart by its result, but only if a signal is there to take.
 pub(crate) fn leave_call(frame: &mut TrapFrame, restart: &mut Option<Restart>) {
     let mode = sched::with_current(|task| task.user().expect("a user task").mode());
     if mode.steps && (!mode.emulates || CurrentArch::STEPS_OVER_EMULATED) {
@@ -291,12 +292,14 @@ pub(crate) fn leave_call(frame: &mut TrapFrame, restart: &mut Option<Restart>) {
     } else if mode.calls {
         let current = current();
         let thread = current.thread();
+        let interrupted = restart.is_some();
         if let Some(code) = restart.take().and_then(|restart| code_of(thread, restart)) {
             frame.set_return(code.value());
         }
         call_stop(frame, CallSide::Exit);
         *restart = RestartCode::from_value(frame.return_value())
             .filter(|_| frame.syscall_number() as i32 >= 0)
+            .filter(|_| interrupted || signal::has_arrived())
             .map(|code| restart_of(thread, code));
     }
 }

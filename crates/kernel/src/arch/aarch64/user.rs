@@ -135,16 +135,17 @@ impl user::TrapFrame for TrapFrame {
         self.sp = sp;
     }
 
-    /// `svc` is four bytes long; the number stays in `x8`.
+    /// `svc` is four bytes long; the number stays in `x8`. A debugger may
+    /// have set a `pc` with no room before it.
     fn restart_syscall(&mut self) {
         self.x[0] = self.orig_x0;
-        self.pc -= 4;
+        self.pc = self.pc.wrapping_sub(4);
     }
 
     fn redirect_syscall(&mut self, number: u64) {
         self.x[0] = self.orig_x0;
         self.x[8] = number;
-        self.pc -= 4;
+        self.pc = self.pc.wrapping_sub(4);
     }
 
     /// `x0` keeps the first argument until the call is over.
@@ -173,7 +174,7 @@ impl user::TrapFrame for TrapFrame {
 
     fn hide_restart(&mut self, shown: Option<RestartCode>) -> Option<RestartCode> {
         if let Some(code) = shown {
-            self.pc += 4;
+            self.pc = self.pc.wrapping_add(4);
             self.x[0] = code.value();
         }
         shown
