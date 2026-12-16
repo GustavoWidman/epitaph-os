@@ -9,7 +9,7 @@ pub use division::Division;
 use crate::ir::{
     mask,
     Alu::*,
-    Atomic, Builder,
+    Atomic, Builder, Carry,
     Value::{self, *},
 };
 use crate::{Exit, A, C, D, N, P, TLS, V, Z};
@@ -229,21 +229,26 @@ impl Reader<'_> {
         } else {
             let result = self.b.low(self.b.alu(op, x, y), bits);
             self.b.flags(op, x, y, result, bits);
-            if bits >= 32 && (group >= 7 || matches!(dest, Operand::Register(_))) {
-                let dst = match dest {
-                    Operand::Register(r) if group < 7 => Some(r),
-                    _ => None,
-                };
-                self.b.arithmetic.set(Some(crate::ir::Arithmetic {
-                    op,
-                    args: [x, y],
-                    bits,
-                    dst,
-                    live: 0,
-                }));
-            }
             result
         };
+        if bits >= 32 && (group >= 7 || matches!(dest, Operand::Register(_))) {
+            let dst = match dest {
+                Operand::Register(r) if group < 7 => Some(r),
+                _ => None,
+            };
+            self.b.arithmetic.set(Some(crate::ir::Arithmetic {
+                op,
+                carry: if matches!(group, 2 | 3) {
+                    Carry::InputOutput
+                } else {
+                    Carry::Output
+                },
+                args: [x, y],
+                bits,
+                dst,
+                live: 0,
+            }));
+        }
         if group < 7 {
             self.put(dest, bits, result)
         }
@@ -425,7 +430,12 @@ impl Reader<'_> {
                 match g & 7 {
                     0 | 1 => {
                         self.arithmetic(if g & 1 == 0 { 0 } else { 5 }, rm, Imm(1), bits)?;
-                        b.flag(C, |_| Reg(C))
+                        let candidate = b.arithmetic.get();
+                        b.flag(C, |_| Reg(C));
+                        b.arithmetic.set(candidate.map(|a| crate::ir::Arithmetic {
+                            carry: Carry::Preserve,
+                            ..a
+                        }));
                     }
                     _ if op == 0xfe => return None,
                     2 | 4 => self.jump(self.get(rm, 64), g & 7 == 2),
@@ -442,6 +452,7 @@ impl Reader<'_> {
         if signed && bits >= 32 && destination.is_some() {
             b.arithmetic.set(Some(crate::ir::Arithmetic {
                 op: Mul,
+                carry: Carry::Output,
                 args: [x, y],
                 bits,
                 dst: destination,

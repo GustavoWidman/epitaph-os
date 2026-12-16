@@ -416,6 +416,7 @@ fn add_sub(b: &Builder, i: &Word) -> Option<()> {
     let result = b.low(b.alu(op, x, y), bits);
     if i.bit(29) {
         b.arithmetic.set(Some(crate::ir::Arithmetic {
+            carry: crate::ir::Carry::Output,
             op,
             args: [x, y],
             bits,
@@ -476,6 +477,7 @@ fn logical(b: &Builder, i: &Word) -> Option<()> {
     if i.field(29, 2) == 3 {
         let d = i.r(0);
         b.arithmetic.set(Some(crate::ir::Arithmetic {
+            carry: crate::ir::Carry::Output,
             op,
             args: [x, y],
             bits,

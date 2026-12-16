@@ -94,10 +94,18 @@ pub(super) struct Step {
     pub(super) live: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Carry {
+    Output,
+    InputOutput,
+    Preserve,
+}
+
 /// A full-width ALU result that can be committed with its flags in one
 /// host operation. Keep the ordinary IR for hosts without that operation.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Arithmetic {
+    pub carry: Carry,
     pub op: Alu,
     pub args: [Value; 2],
     pub bits: u8,

@@ -42,6 +42,7 @@ fn float(rng: &mut Random, wide: bool) -> u64 {
 pub(super) fn check(count: usize) {
     compare_pairs();
     products();
+    carry_chains();
     indexed_products();
     packed_arithmetic();
     let mut rng = Random(SEED ^ 1234);
@@ -285,6 +286,39 @@ fn packed_arithmetic() {
                     expected.0.fpsr &= 1 << 27;
                     assert_eq!(actual, expected, "{:02x?}", case.bytes)
                 }
+            }
+        }
+    }
+}
+
+fn carry_chains() {
+    let mut rng = Random(SEED ^ 0xca);
+    for op in [0x11, 0x19, 0xff] {
+        for i in 0..96 {
+            let mut case = Case::generate(Arch::X86, &mut rng, 0);
+            case.auxiliary = true;
+            case.bytes.clear();
+            let wide = i % 2 == 1;
+            let mut emit = |op, reg: u8, rm: u8| {
+                if wide {
+                    case.bytes.push(0x48)
+                }
+                case.bytes.extend([op, 0xc0 | reg << 3 | rm]);
+            };
+            if i % 3 == 0 {
+                emit(0x01, 1, 0)
+            }
+            let reg = if op == 0xff { (i / 2) % 2 } else { i % 3 };
+            emit(op, reg, (i / 3) % 3);
+            if i % 4 == 0 {
+                emit(0x19, 1, 2)
+            }
+            if i % 3 == 1 {
+                case.before.r[..3].copy_from_slice(&[u64::MAX, 1, 0x80000000]);
+            }
+            let actual = case.execute(false);
+            if HOST == Arch::X86 {
+                assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes)
             }
         }
     }

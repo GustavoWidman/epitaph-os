@@ -2,7 +2,7 @@
 //! Keep X18 free on platforms where it belongs to the system.
 
 use super::{Machine, Op, Place};
-use crate::ir::{Alu::*, Atomic};
+use crate::ir::{Alu::*, Atomic, Carry};
 use crate::{registers, Arch, FlagSource, ARM_VECTOR_BASE, VECTOR};
 use alloc::vec::Vec;
 
@@ -42,6 +42,17 @@ impl Arm {
         self.word(0xd53b4205); // MRS X5,NZCV
         self.word(0xd26300a5); // EOR X5,X5,#1<<29
         self.word(0xd51b4205); // MSR NZCV,X5
+    }
+
+    fn restore_carry(&mut self) {
+        if self.flagm {
+            self.word(0xba0e04a2); // RMIF X5,#28,#2
+        } else {
+            self.word(0xd35d74a5); // UBFX X5,X5,#29,#1
+            self.word(0xd53b4204); // MRS X4,NZCV
+            self.word(0xb36300a4); // BFI X4,X5,#29,#1
+            self.word(0xd51b4204); // MSR NZCV,X4
+        }
     }
 
     fn get_flag(&mut self, slot: u8, d: u32) {
@@ -441,7 +452,9 @@ impl Machine for Arm {
     ) -> FlagSource {
         use crate::ir::Value::Reg;
         let source = match op.op {
-            Add if op.live & (1 << crate::C) != 0 => FlagSource::Direct,
+            Add if op.carry != Carry::Preserve && op.live & (1 << crate::C) != 0 => {
+                FlagSource::Direct
+            }
             Mul if op.bits == 32 && op.live & ((1 << crate::C) | (1 << crate::V)) != 0 => {
                 FlagSource::Product
             }
@@ -463,10 +476,11 @@ impl Machine for Arm {
                 break;
             }
             if let Some(next) = i.arithmetic.filter(|a| a.live != 0) {
-                if !next
-                    .args
-                    .iter()
-                    .any(|v| matches!(v, Reg(crate::C..=crate::A)))
+                if next.carry == Carry::Output
+                    && !next
+                        .args
+                        .iter()
+                        .any(|v| matches!(v, Reg(crate::C..=crate::A)))
                 {
                     return source;
                 }
@@ -481,7 +495,11 @@ impl Machine for Arm {
         let wide = if op.bits == 64 { 1 << 31 } else { 0 };
         let aux = op.live & (1 << crate::A) != 0;
         let parity = op.live & (1 << crate::P) != 0;
-        let flags = op.live & (15 << crate::C) != 0;
+        let preserve = op.carry == Carry::Preserve && op.live & (1 << crate::C) != 0;
+        let flags = op.live & ((if preserve { 14 } else { 15 }) << crate::C) != 0;
+        if preserve && !flags && !aux && !parity && op.dst.is_none() {
+            return;
+        }
         let dst = op
             .dst
             .map(|r| self.reg(Place::State(r)).unwrap())
@@ -493,7 +511,11 @@ impl Machine for Arm {
                 31
             });
         let imm = match rhs {
-            Place::Immediate(k @ 0..=4095) if matches!(op.op, Add | Sub) && !aux => Some(k as u32),
+            Place::Immediate(k @ 0..=4095)
+                if matches!(op.op, Add | Sub) && !aux && op.carry != Carry::InputOutput =>
+            {
+                Some(k as u32)
+            }
             _ => None,
         };
         let b = if imm.is_some() {
@@ -506,13 +528,32 @@ impl Machine for Arm {
         }
         match op.op {
             Add | Sub => {
-                let form = match imm {
-                    Some(k) => 0x11000000 | k << 10,
-                    None => 0x0b000000 | b << 16,
+                let form = if op.carry == Carry::InputOutput {
+                    // SBC subtracts the complement of C. ADC needs the
+                    // positive polarity of the x86 carry on entry.
+                    if op.op == Add {
+                        self.invert_carry()
+                    }
+                    0x1a000000 | b << 16
+                } else {
+                    match imm {
+                        Some(k) => 0x11000000 | k << 10,
+                        None => 0x0b000000 | b << 16,
+                    }
                 };
+                if preserve && flags {
+                    self.word(0xd53b4205)
+                } // MRS X5,NZCV
                 let status = u32::from(flags || dst == 31) << 29;
                 self.word(wide | form | status | u32::from(op.op == Sub) << 30 | a << 5 | dst);
-                if op.op == Add && op.live & (1 << crate::C) != 0 && source != FlagSource::Direct {
+                if preserve {
+                    if flags {
+                        self.restore_carry()
+                    }
+                } else if op.op == Add
+                    && op.live & (1 << crate::C) != 0
+                    && source != FlagSource::Direct
+                {
                     self.invert_carry()
                 }
             }
