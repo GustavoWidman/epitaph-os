@@ -471,10 +471,12 @@ impl Port {
         }
     }
 
-    /// The counters summed over the CPUs.
+    /// The counters summed over the CPUs. What `lo` received is what it sent,
+    /// so it counts that once.
     pub fn stats(&self) -> Stats {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        self.counters
+        let mut stats = self
+            .counters
             .iter()
             .fold(Stats::default(), |stats, counters| Stats {
                 rx_packets: stats.rx_packets + load(&counters.rx_packets),
@@ -486,7 +488,12 @@ impl Port {
                 tx_bytes: stats.tx_bytes + load(&counters.tx_bytes),
                 tx_errors: stats.tx_errors + load(&counters.tx_errors),
                 tx_dropped: stats.tx_dropped + load(&counters.tx_dropped),
-            })
+            });
+        if self.kind == Kind::Loopback {
+            stats.tx_packets = stats.rx_packets;
+            stats.tx_bytes = stats.rx_bytes;
+        }
+        stats
     }
 }
 
