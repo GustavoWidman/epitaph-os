@@ -42,7 +42,7 @@ pub(super) fn check(record: bool, avx: bool) {
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
                 .collect();
-            let mask = name.starts_with("Maskmov");
+            let mask = name.starts_with("Maskmov") || name.starts_with("VEX_Vmaskmovdqu");
             let mmx = name.contains("_mm") || name == "Emms";
             let stack = name.starts_with('F');
             let fx = name.starts_with("Fx");
@@ -53,7 +53,7 @@ pub(super) fn check(record: bool, avx: bool) {
             let compare = avx && bytes.get(3) == Some(&0xc2);
             for n in 0..if compare { 32 } else { 4 } {
                 let mut c = sample(Arch::X86, &mut rng);
-                if name.starts_with("Ldmxcsr") {
+                if name.starts_with("Ldmxcsr") || name.starts_with("VEX_Vldmxcsr") {
                     c.memory[0] = (c.memory[0] & 0xe07f) | 0x1f80;
                 }
                 if estimate {

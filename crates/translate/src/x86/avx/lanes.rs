@@ -5,7 +5,7 @@ use super::*;
 
 impl Reader<'_> {
     // Read the exact source size, including all lanes that can fault.
-    fn vector_input(&self, rm: Operand, bits: u16) -> Option<[Value; 4]> {
+    pub(super) fn vector_input(&self, rm: Operand, bits: u16) -> Option<[Value; 4]> {
         let mut result = [Imm(0); 4];
         let addr = self.addr(rm, true);
         for i in 0..bits.div_ceil(64) {
@@ -133,7 +133,12 @@ impl Reader<'_> {
 }
 
 impl Builder {
-    fn lanes_to(&self, dst: u8, long: bool, mut f: impl FnMut(bool) -> Option<Pair>) -> Option<()> {
+    pub(super) fn lanes_to(
+        &self,
+        dst: u8,
+        long: bool,
+        mut f: impl FnMut(bool) -> Option<Pair>,
+    ) -> Option<()> {
         let low = f(false)?;
         let high = if long { f(true)? } else { [Imm(0); 2] };
         self.write_vector(dst, false, low);

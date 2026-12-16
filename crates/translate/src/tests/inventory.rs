@@ -157,7 +157,9 @@ fn avx_inventory() {
         for op in 0..=255 {
             for control in 0x68..=0x7f {
                 for wide in [0, 128] {
-                    let operands: &[u8] = if map == 1 && matches!(op, 0x71..=0x73) {
+                    let operands: &[u8] = if map == 1 && op == 0xae {
+                        &[0x16, 0x1e]
+                    } else if map == 1 && matches!(op, 0x71..=0x73) {
                         &[0xd1, 0xd9, 0xe1, 0xf1, 0xf9]
                     } else {
                         &[0xc1, 6]

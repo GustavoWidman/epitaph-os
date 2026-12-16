@@ -17,7 +17,7 @@ impl Reader<'_> {
         let control = if map == 0x3a { self.byte()? } else { 0 };
         match (map, op) {
             (0x3a, 0x08..=0x0b | 0x40 | 0x41) => return self.round_or_dot(op, dst, rm, control),
-            (0x3a, 0x14..=0x17 | 0x20..=0x22) => return self.element(op, dst, rm, control),
+            (0x3a, 0x14..=0x17 | 0x20..=0x22) => return self.element(op, dst, rm, control, x),
             (0x38, 0x20..=0x25 | 0x30..=0x35) => {
                 let (from, to) =
                     [(8, 16), (8, 32), (8, 64), (16, 32), (16, 64), (32, 64)][usize::from(op & 7)];
@@ -91,15 +91,7 @@ impl Reader<'_> {
             return Some(());
         }
         if op == 0x17 {
-            let empty = |invert| {
-                let common = |h: usize| b.alu(And, b.alu(Xor, x[h], Imm(invert)), y[h]);
-                b.alu(Eq, b.alu(Or, common(0), common(1)), Imm(0))
-            };
-            b.write(Z, empty(0));
-            b.write(C, empty(u64::MAX));
-            for flag in [A, N, V, P] {
-                b.write(flag, Imm(0));
-            }
+            b.vector_test(&x, &y, u64::MAX);
             return Some(());
         }
         if op == 0x41 {
@@ -180,15 +172,14 @@ impl Reader<'_> {
         Some(())
     }
 
-    fn element(&self, op: u8, dst: u8, rm: Operand, control: u8) -> Option<()> {
+    pub(super) fn element(&self, op: u8, dst: u8, rm: Operand, control: u8, x: Pair) -> Option<()> {
         let b = self.b;
         let bits = match op {
             0x14 | 0x20 => 8,
-            0x15 => 16,
+            0x15 | 0xc4 => 16,
             0x16 | 0x22 if self.rex & 8 != 0 => 64,
             _ => 32,
         };
-        let x = [Reg(dst), Reg(dst + 1)];
         let index = control & (128 / bits - 1);
         if op < 0x20 {
             let value = b.element_at(x, index, bits);
@@ -222,7 +213,8 @@ impl Reader<'_> {
                 );
             }
         } else {
-            let slot = dst + index * bits / 64;
+            let half = index * bits / 64;
+            let slot = dst + half;
             let at = index * bits % 64;
             let value = self.get(rm, bits);
             let result = if bits == 64 {
@@ -231,17 +223,37 @@ impl Reader<'_> {
                 let keep = Imm(!(crate::ir::mask(bits) << at));
                 b.alu(
                     Or,
-                    b.alu(And, Reg(slot), keep),
+                    b.alu(And, x[usize::from(half)], keep),
                     b.alu(Shl, value, Imm(at.into())),
                 )
             };
             b.write(slot, result);
+            let other = half ^ 1;
+            if x[usize::from(other)] != Reg(dst + other) {
+                b.write(dst + other, x[usize::from(other)]);
+            }
         }
         Some(())
     }
 }
 
 impl Builder {
+    pub(super) fn vector_test(&self, x: &[Value], y: &[Value], mask: u64) {
+        // PTEST inspects every bit. VTESTPS and VTESTPD use only the
+        // sign of each element, across both lanes for YMM operands.
+        for (flag, invert) in [(Z, 0), (C, u64::MAX)] {
+            let mut common = Imm(0);
+            for (&a, &b) in x.iter().zip(y) {
+                let bits = self.alu(And, self.alu(Xor, a, Imm(invert)), b);
+                common = self.alu(Or, common, bits);
+            }
+            self.write(flag, self.alu(Eq, self.alu(And, common, Imm(mask)), Imm(0)));
+        }
+        for flag in [A, N, V, P] {
+            self.write(flag, Imm(0));
+        }
+    }
+
     /// Space coefficients four bits apart. In one product there are
     /// at most 16 terms per coefficient, and 16 is only possible at
     /// bit 60 or above. Its carry falls outside the low word. XOR the

@@ -4,6 +4,8 @@
 //! to a fault on the upper half of a memory operand.
 
 mod lanes;
+mod moves;
+mod permute;
 use super::*;
 use crate::simd::{Packed, Vector};
 use crate::{
@@ -68,6 +70,46 @@ impl Reader<'_> {
             {
                 self.vex_move(&v)
             }
+            (1, 2 | 3, 0x10 | 0x11 | 0x2a) if !v.long => self.scalar_move(&v),
+            (1, 0 | 1, 0x12 | 0x13 | 0x16 | 0x17) if !v.long => self.half_move(&v),
+            (1, 3, 0x12) if v.input == 0 => self.duplicate(&v),
+            (1, 1, 0x6e | 0x7e | 0xd6) | (1, 2, 0x7e) if v.input == 0 && !v.long => {
+                self.integer_move(&v)
+            }
+            (1, 2 | 3, 0x2c | 0x2d) | (1, 0 | 1, 0x2e | 0x2f) if v.input == 0 && !v.long => {
+                self.word = v.prefix == 1;
+                self.repeat = [0, 0, 0xf3, 0xf2][v.prefix as usize];
+                self.scalar(v.op)
+            }
+            (1, 1, 0xc4) | (3, 1, 0x20..=0x22) if !v.long => {
+                let (dst, rm) = self.modrm(64)?;
+                let control = self.byte()?;
+                self.element(v.op, VECTOR + 2 * dst, rm, control, pair(v.input, false))?;
+                self.b.write_vector(dst, true, [Imm(0); 2]);
+                Some(())
+            }
+            (1, 1, 0xc5) if !v.long && v.input == 0 => self.word_lane(v.op),
+            (3, 1, 0x14..=0x17 | 0x60..=0x63) if !v.long && v.input == 0 => {
+                self.sse4(0x3a, v.op)?;
+                if matches!(v.op, 0x60 | 0x62) {
+                    self.b.write_vector(0, true, [Imm(0); 2]);
+                }
+                Some(())
+            }
+            (1, 3, 0xf0) if v.input == 0 => self.vex_move(&v),
+            (1, 0, 0xae) if v.input == 0 && !v.long => {
+                let (group, rm) = self.modrm(64)?;
+                self.mxcsr_transfer(group & 7, rm)
+            }
+            (1, 1, 0xf7) if v.input == 0 && !v.long => {
+                self.word = true;
+                self.mask_move()
+            }
+            (3, 1, 0x06 | 0x18 | 0x19 | 0x38 | 0x39 | 0x46) => self.exchange_halves(&v),
+            (3, 1, 0x00 | 0x01 | 0x04 | 0x05) | (2, 1, 0xc | 0xd | 0x16 | 0x36) => self.permute(&v),
+            (3, 1, 0x02 | 0x4a..=0x4c) => self.blend(&v),
+            (2, 1, 0x45..=0x47) => self.per_element_shift(&v),
+            (2, 1, 0xe | 0xf | 0x17) if v.input == 0 => self.vex_test(&v),
             (1, 1, 0x71..=0x73) => self.immediate_shift(&v),
             (1, 1, 0xd1..=0xd3 | 0xe1 | 0xe2 | 0xf1..=0xf3) => self.shared_shift(&v),
             (1, 0..=2, 0x5b) | (1, 1..=3, 0xe6) | (1, 0 | 1, 0x5a) if v.input == 0 => {
@@ -85,10 +127,10 @@ impl Reader<'_> {
     fn vex_move(&mut self, v: &Vex) -> Option<()> {
         let (r, rm) = self.modrm(64)?;
         let stream = matches!(v.op, 0x2a | 0x2b | 0xe7);
-        if stream && matches!(rm, Operand::Register(_)) {
+        if (stream || v.op == 0xf0) && matches!(rm, Operand::Register(_)) {
             return None;
         }
-        let load = matches!(v.op, 0x10 | 0x28 | 0x2a | 0x6f);
+        let load = matches!(v.op, 0x10 | 0x28 | 0x2a | 0x6f | 0xf0);
         let aligned = stream || matches!(v.op, 0x28 | 0x29) || v.prefix == 1 && v.op >= 0x6f;
         match rm {
             Operand::Register(n) => {
@@ -323,7 +365,12 @@ impl Builder {
         for step in &i.steps {
             if !matches!(
                 step.op,
-                Op::Compute(_) | Op::Sse(..) | Op::Float(..) | Op::SignedFloat(_)
+                Op::Compute(_)
+                    | Op::Sse(..)
+                    | Op::Float(..)
+                    | Op::SignedFloat(_)
+                    | Op::ReadMxcsr
+                    | Op::WriteMxcsr
             ) {
                 return None;
             }

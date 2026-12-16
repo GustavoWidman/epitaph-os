@@ -89,6 +89,24 @@ impl Reader<'_> {
         );
     }
 
+    pub(super) fn mxcsr_transfer(&self, group: u8, rm: Operand) -> Option<()> {
+        let Operand::Memory(..) = rm else {
+            return None;
+        };
+        match group {
+            2 => {
+                self.b
+                    .step(crate::ir::Op::WriteMxcsr, self.get(rm, 32), Imm(0));
+            }
+            3 => self.put(
+                rm,
+                32,
+                self.b.step(crate::ir::Op::ReadMxcsr, Imm(0), Imm(0)),
+            ),
+            _ => return None,
+        }
+        Some(())
+    }
     pub(super) fn escape(&mut self) -> Option<()> {
         let b = self.b;
         let op = self.byte()?;
@@ -141,12 +159,7 @@ impl Reader<'_> {
                 match (group & 7, rm) {
                     (5..=7, Operand::Register(_)) => b.fence(),
                     (0 | 1, Operand::Memory(..)) => self.fx_state(rm, group & 1 != 0)?,
-                    (2, Operand::Memory(..)) => {
-                        b.step(crate::ir::Op::WriteMxcsr, self.get(rm, 32), Imm(0));
-                    }
-                    (3, Operand::Memory(..)) => {
-                        self.put(rm, 32, b.step(crate::ir::Op::ReadMxcsr, Imm(0), Imm(0)));
-                    }
+                    (2 | 3, _) => self.mxcsr_transfer(group & 7, rm)?,
                     _ => return None,
                 }
             }
