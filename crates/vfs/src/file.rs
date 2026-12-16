@@ -89,6 +89,26 @@ pub trait FileOps: Send + Sync + Any {
         Err(Errno::ESPIPE)
     }
 
+    /// The logical block size for direct transfers, if this device takes them.
+    fn direct_alignment(&self) -> Option<u64> {
+        None
+    }
+
+    /// Starts a direct read of whole blocks, as for a regular file.
+    fn start_direct_read(&self, _offset: u64, _len: usize) -> Result<Box<dyn DirectIo>> {
+        Err(Errno::EINVAL)
+    }
+
+    /// Starts a direct write of the bytes supplied by `fill`.
+    fn start_direct_write(
+        &self,
+        _offset: u64,
+        _len: usize,
+        _fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Box<dyn DirectIo>> {
+        Err(Errno::EINVAL)
+    }
+
     /// `arg` is the raw argument, often a user pointer.
     fn ioctl(&self, _file: &OpenFile, _cmd: u32, _arg: u64) -> Result<u64> {
         Err(Errno::ENOTTY)
@@ -483,11 +503,15 @@ fn write_at(flags: OpenFlags, offset: u64) -> WriteAt {
 /// Reads up to `len` bytes at `offset` of a file with a size, through a
 /// buffer, and hands them to `sink` until either comes up short.
 fn read_bounced(
+    file: &OpenFile,
     ops: &dyn FileOps,
     offset: u64,
     len: usize,
     sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
 ) -> Result<usize> {
+    if file.direct_alignment().is_some() {
+        return ops.start_direct_read(offset, len)?.finish(sink);
+    }
     let mut buf = alloc::vec![0u8; len.min(crate::BOUNCE_MAX)];
     let mut done = 0;
     while done < len {
@@ -511,6 +535,34 @@ fn read_bounced(
 }
 
 impl OpenFile {
+    fn read_device(&self, ops: &dyn FileOps, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if self.direct_alignment().is_none() {
+            return ops.read_at(offset, buf);
+        }
+        ops.start_direct_read(offset, buf.len())?
+            .finish(&mut |bytes| {
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            })
+    }
+
+    fn write_device(
+        &self,
+        flags: OpenFlags,
+        ops: &dyn FileOps,
+        offset: u64,
+        buf: &[u8],
+    ) -> Result<usize> {
+        if !flags.contains(OpenFlags::O_DIRECT) || ops.direct_alignment().is_none() {
+            return ops.write_at(offset, buf);
+        }
+        ops.start_direct_write(offset, buf.len(), &mut |dst| {
+            dst.copy_from_slice(&buf[..dst.len()]);
+            Ok(())
+        })?
+        .finish(&mut |_| Ok(0))
+    }
+
     pub(crate) fn open_path(path: Path, flags: OpenFlags) -> OpenFile {
         OpenFile::new(Some(path), Io::Path, flags)
     }
@@ -866,7 +918,7 @@ impl OpenFile {
             }
             Io::Ops(_, ops) if ops.size().is_some() => {
                 let mut offset = self.offset.lock();
-                let read = ops.read_at(*offset, buf)?;
+                let read = self.read_device(&**ops, *offset, buf)?;
                 *offset += read as u64;
                 Ok(read)
             }
@@ -898,7 +950,7 @@ impl OpenFile {
             }
             Io::Ops(access, ops) if access.readable() => {
                 let mut offset = self.offset.lock();
-                let read = read_bounced(&**ops, *offset, len, sink)?;
+                let read = read_bounced(self, &**ops, *offset, len, sink)?;
                 *offset += read as u64;
                 Ok(read)
             }
@@ -914,7 +966,7 @@ impl OpenFile {
         sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
         if let Some(ops) = self.positional_ops(offset, |access| access.readable())? {
-            return read_bounced(&**ops, offset as u64, len, sink);
+            return read_bounced(self, &**ops, offset as u64, len, sink);
         }
         let inode = self.positional(offset, |access| access.readable())?;
         match self.direct(inode, offset as u64, len)? {
@@ -939,6 +991,9 @@ impl OpenFile {
         if self.direct_alignment().is_none() {
             return Ok(None);
         }
+        if let Some(ops) = self.positional_ops(offset, |access| access.readable())? {
+            return ops.start_direct_read(offset as u64, len).map(Some);
+        }
         let inode = self.positional(offset, |access| access.readable())?;
         self.direct(inode, offset as u64, len)?;
         inode.start_direct_read(offset as u64, len).map(Some)
@@ -956,6 +1011,9 @@ impl OpenFile {
     ) -> Result<Option<Box<dyn DirectIo>>> {
         if self.direct_alignment().is_none() {
             return Ok(None);
+        }
+        if let Some(ops) = self.positional_ops(offset, |access| access.writable())? {
+            return ops.start_direct_write(offset as u64, len, fill).map(Some);
         }
         let inode = self.positional(offset, |access| access.writable())?;
         self.direct(inode, offset as u64, len)?;
@@ -1011,7 +1069,7 @@ impl OpenFile {
             }
             Io::Ops(_, ops) if ops.size().is_some() => {
                 let offset = *self.offset.lock();
-                let written = ops.write_at(offset, buf)?;
+                let written = self.write_device(flags, &**ops, offset, buf)?;
                 *self.offset.lock() = offset + written as u64;
                 Ok(written)
             }
@@ -1032,7 +1090,7 @@ impl OpenFile {
     /// `pread64`: reads at `offset` without moving the file offset.
     pub fn pread(&self, buf: &mut [u8], offset: i64) -> Result<usize> {
         if let Some(ops) = self.positional_ops(offset, |access| access.readable())? {
-            return ops.read_at(offset as u64, buf);
+            return self.read_device(&**ops, offset as u64, buf);
         }
         let inode = self.positional(offset, |access| access.readable())?;
         inode.read_at(offset as u64, buf)
@@ -1099,7 +1157,7 @@ impl OpenFile {
     /// [`OpenFile::write_as`] does.
     pub fn pwrite_as(&self, flags: OpenFlags, buf: &[u8], offset: i64) -> Result<usize> {
         if let Some(ops) = self.positional_ops(offset, |access| access.writable())? {
-            return ops.write_at(offset as u64, buf);
+            return self.write_device(flags, &**ops, offset as u64, buf);
         }
         let inode = self.positional(offset, |access| access.writable())?;
         let at = write_at(flags, offset as u64);
@@ -1136,6 +1194,7 @@ impl OpenFile {
         }
         match (&self.io, &self.path) {
             (Io::Inode(_), Some(path)) => path.inode().direct_alignment(),
+            (Io::Ops(_, ops), _) => ops.direct_alignment(),
             _ => None,
         }
     }

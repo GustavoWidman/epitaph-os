@@ -1,13 +1,13 @@
 //! Block device files: `/dev/vda` and its partitions, read and written by
 //! position through the device's page cache.
 
-use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, vec::Vec};
 
 use abi::Errno;
 use cred::Capability;
-use vfs::{Dev, FileOps, OpenFile, PollEvents, PAGE_SIZE};
+use vfs::{Dev, DirectIo, FileOps, OpenFile, PollEvents, Watcher, PAGE_SIZE};
 
-use super::{cache::READAHEAD, BlockDevice, Op, SECTOR_SIZE};
+use super::{cache::READAHEAD, Batch, BlockDevice, Bounce, Completion, Op, Submitted, SECTOR_SIZE};
 use crate::{process, uaccess};
 
 const BLKRRPART: u32 = 0x125f;
@@ -144,7 +144,102 @@ impl BlockFile {
     }
 }
 
+/// A direct transfer keeps its DMA buffer until the last request ends,
+/// even if the process exits before collecting the result.
+struct Direct {
+    done: Arc<Completion>,
+    buffer: Submitted,
+    len: usize,
+    /// A write evicts any cached copies read while it was in flight.
+    written: Option<(Arc<BlockDevice>, core::ops::Range<u64>)>,
+}
+
+impl Drop for Direct {
+    fn drop(&mut self) {
+        let _ = self.done.wait();
+        if let Some((device, pages)) = &self.written {
+            device.cache.forget(pages.clone());
+        }
+        self.done.settle();
+    }
+}
+
+impl DirectIo for Direct {
+    fn watch(&self, watcher: Arc<dyn Watcher>) -> bool {
+        self.done.watch(watcher)
+    }
+    fn finish(
+        self: Box<Self>,
+        sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
+    ) -> vfs::Result<usize> {
+        self.done.wait()?;
+        if self.written.is_some() || self.len == 0 {
+            Ok(self.len)
+        } else {
+            self.buffer.read(self.len, sink)
+        }
+    }
+}
+
+impl BlockFile {
+    fn direct(
+        &self,
+        op: Op,
+        offset: u64,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> vfs::Result<()>,
+    ) -> vfs::Result<Box<dyn DirectIo>> {
+        let size = self.device.bytes();
+        if op == Op::Write {
+            if self.device.read_only() {
+                return Err(Errno::EPERM);
+            }
+            if offset >= size && len != 0 {
+                return Err(Errno::ENOSPC);
+            }
+        }
+        let len = len.min(size.saturating_sub(offset) as usize);
+        let block = u64::from(self.device.disk.logical());
+        if len != 0 && !(offset | len as u64).is_multiple_of(block) {
+            return Err(Errno::EINVAL);
+        }
+        let mut buffer = Bounce::new(len)?;
+        let written = if op == Op::Write && len != 0 {
+            fill(buffer.bytes_mut())?;
+            let pages = offset / PAGE_SIZE as u64..(offset + len as u64).div_ceil(PAGE_SIZE as u64);
+            self.device.cache.forget(pages.clone());
+            Some((self.device.clone(), pages))
+        } else {
+            None
+        };
+        let mut batch = Batch::new(&self.device);
+        buffer.push(&mut batch, op, offset / SECTOR_SIZE, 0, len)?;
+        let (done, buffer) = batch.submit_buffer(buffer);
+        Ok(Box::new(Direct {
+            done,
+            buffer,
+            len,
+            written,
+        }))
+    }
+}
+
 impl FileOps for BlockFile {
+    fn direct_alignment(&self) -> Option<u64> {
+        Some(self.device.disk.logical().into())
+    }
+    fn start_direct_read(&self, offset: u64, len: usize) -> vfs::Result<Box<dyn DirectIo>> {
+        self.direct(Op::Read, offset, len, &mut |_| Ok(()))
+    }
+    fn start_direct_write(
+        &self,
+        offset: u64,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> vfs::Result<()>,
+    ) -> vfs::Result<Box<dyn DirectIo>> {
+        self.direct(Op::Write, offset, len, fill)
+    }
+
     fn read(&self, _file: &OpenFile, _buf: &mut [u8]) -> vfs::Result<usize> {
         Err(Errno::ESPIPE)
     }
