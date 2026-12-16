@@ -2,6 +2,7 @@
 //! operation runs in generated code before committing status or a pop.
 //! Rounded stores are prepared whenever ST(0) or the control word changes.
 
+mod mmx;
 mod number;
 use super::{Operand, Reader};
 use crate::{
@@ -35,15 +36,17 @@ pub struct FloatingStack {
 
 impl Default for FloatingStack {
     fn default() -> Self {
-        Self {
+        let mut stack = Self {
             values: [Number::INDEFINITE.parts().0; 8],
             high: [Number::INDEFINITE.parts().1; 8],
             control: 0x037f,
             status: 0,
             empty: 0xff,
             reserved: 0,
-            stores: [0xffc00000, 0xfff8000000000000, 1 << 15, 1 << 31, 1 << 63],
-        }
+            stores: [0; 5],
+        };
+        stack.prepare();
+        stack
     }
 }
 
@@ -59,6 +62,7 @@ enum Binary {
 enum Input {
     Float(u8),
     Integer(u8),
+    Truncate(u8),
     Register(u8),
     Zero,
     One,
@@ -67,6 +71,8 @@ enum Input {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Initialize,
+    Empty,
+    Mmx(Option<u8>),
     Clear,
     Control,
     Load(Input),
@@ -135,6 +141,7 @@ impl FloatingStack {
             Input::Float(80) => (value.parts().0, 0),
             Input::Float(bits) => value.encode(bits, mode),
             Input::Integer(bits) => value.to_integer(bits, mode),
+            Input::Truncate(bits) => value.to_integer(bits, Rounding::Zero),
             _ => unreachable!(),
         }
     }
@@ -142,21 +149,37 @@ impl FloatingStack {
         let value = if self.empty & 1 == 0 {
             self.read(0)
         } else {
-            // FSTP m80 uses the two raw fields directly, including on a
-            // masked stack underflow. Keep the empty tag set.
-            (self.values[0], self.high[0]) = Number::INDEFINITE.parts();
             Number::INDEFINITE
         };
-        self.stores = STORE_FORMATS.map(|format| self.convert(value, format).0);
+        self.stores = [0; 5];
+        for (format, word, shift) in STORE_FORMATS {
+            let bits = format.width();
+            let raw = self.convert(value, format).0 & crate::ir::mask(bits);
+            self.stores[word as usize] |= raw << shift;
+        }
     }
 }
 
-const STORE_FORMATS: [Input; 5] = [
-    Input::Float(32),
-    Input::Float(64),
-    Input::Integer(16),
-    Input::Integer(32),
-    Input::Integer(64),
+impl Input {
+    fn width(self) -> u8 {
+        match self {
+            Self::Float(bits) | Self::Integer(bits) | Self::Truncate(bits) => bits,
+            _ => unreachable!(),
+        }
+    }
+}
+
+// Format, state word and bit position. FISTTP always truncates, even
+// when FIST and FISTP use the same operand with a different rounding mode.
+const STORE_FORMATS: [(Input, u8, u8); 8] = [
+    (Input::Float(32), 0, 0),
+    (Input::Float(64), 1, 0),
+    (Input::Integer(16), 2, 0),
+    (Input::Integer(32), 2, 32),
+    (Input::Integer(64), 3, 0),
+    (Input::Truncate(16), 2, 16),
+    (Input::Truncate(32), 0, 32),
+    (Input::Truncate(64), 4, 0),
 ];
 
 impl X87 {
@@ -167,6 +190,7 @@ impl X87 {
         let operand = state.divisor;
         let high = state.expected_high as u16;
         let input = |f: &mut FloatingStack, src| match src {
+            Input::Truncate(_) => unreachable!(),
             Input::One => Number::integer(1),
             Input::Zero => Number::default(),
             Input::Register(r) => f.read(r),
@@ -180,11 +204,26 @@ impl X87 {
                 value
             }
         };
-        if !matches!(self.0, Action::Control | Action::Clear) {
+        if !matches!(
+            self.0,
+            Action::Control | Action::Clear | Action::Mmx(_) | Action::Empty
+        ) {
             f.status &= !ROUNDED_UP;
         }
         match self.0 {
             Action::Initialize => *f = FloatingStack::default(),
+            Action::Empty => f.empty = 0xff,
+            Action::Mmx(dst) => {
+                let top = f.top() as usize;
+                f.values.rotate_right(top);
+                f.high.rotate_right(top);
+                f.status &= !TOP;
+                f.empty = 0;
+                if let Some(r) = dst {
+                    f.values[r as usize] = operand;
+                    f.high[r as usize] = u16::MAX;
+                }
+            }
             Action::Clear => f.status &= 0x7f00,
             Action::Control => f.control = (operand as u16 & 0x1f3f) | 0x40,
             Action::Load(src) => {
@@ -381,8 +420,14 @@ impl Reader<'_> {
                     Load(Float(80))
                 }
                 (0xdb, 7) => {
-                    b.store(addr, 64, Reg(crate::X87));
-                    b.store(b.alu(Add, addr, Imm(8)), 16, Reg(crate::X87 + 8));
+                    let empty = b.bit(Reg(CONTROL), 32);
+                    let (lo, hi) = Number::INDEFINITE.parts();
+                    b.store(addr, 64, b.select(empty, Imm(lo), Reg(crate::X87)));
+                    b.store(
+                        b.alu(Add, addr, Imm(8)),
+                        16,
+                        b.select(empty, Imm(hi.into()), Reg(crate::X87 + 8)),
+                    );
                     Save(Float(80), true)
                 }
                 (0xd8 | 0xda | 0xdc | 0xde, _) => {
@@ -408,23 +453,30 @@ impl Reader<'_> {
                         arithmetic(group, src, 0, false, false)?
                     }
                 }
-                (0xd9 | 0xdb | 0xdd | 0xdf, 0 | 2 | 3) | (0xdf, 5 | 7) => {
+                (0xd9 | 0xdb | 0xdd | 0xdf, 0 | 2 | 3)
+                | (0xdf, 5 | 7)
+                | (0xdb | 0xdd | 0xdf, 1) => {
                     let index = match (op, group) {
+                        (0xdf, 1) => 5,
+                        (0xdb, 1) => 6,
+                        (0xdd, 1) => 7,
                         (0xd9, _) => 0,
                         (0xdd, _) => 1,
                         (0xdb, _) => 3,
                         (0xdf, 5 | 7) => 4,
                         _ => 2,
                     };
-                    let format = STORE_FORMATS[index];
-                    let (Float(bits) | Integer(bits)) = format else {
-                        unreachable!()
-                    };
+                    let (format, word, shift) = STORE_FORMATS[index];
+                    let bits = format.width();
                     if group == 0 || group == 5 {
                         fetch(bits);
                         Load(format)
                     } else {
-                        b.store(addr, bits, Reg(STORES + index as u8));
+                        b.store(
+                            addr,
+                            bits,
+                            b.alu(Shr, Reg(STORES + word), Imm(shift.into())),
+                        );
                         Save(format, group & 1 != 0)
                     }
                 }

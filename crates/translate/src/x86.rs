@@ -561,6 +561,22 @@ impl Reader<'_> {
         let bits = self.bits();
         match op {
             0xa2 => self.cpuid(),
+            0x60..=0x6b
+            | 0x6e
+            | 0x6f
+            | 0x71..=0x77
+            | 0x7e
+            | 0x7f
+            | 0xd1..=0xd5
+            | 0xd8..=0xdf
+            | 0xe0..=0xe5
+            | 0xe8..=0xef
+            | 0xf1..=0xf6
+            | 0xf8..=0xfe
+                if self.repeat == 0 && !self.word =>
+            {
+                self.mmx(op)?
+            }
             0xb8 if self.repeat == 0xf3 => {
                 let (r, rm) = self.modrm(bits)?;
                 let x = self.get(rm, bits);

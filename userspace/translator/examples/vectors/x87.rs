@@ -68,6 +68,7 @@ fn compare(case: &Case, cache: &mut Cache) {
 pub(super) fn check() {
     let mut rng = Random(SEED ^ 0x87);
     let mut cache = Cache::reserved();
+    mmx(&mut rng, &mut cache);
     for i in 0..384 {
         let mut case = Case::generate(Arch::X86, &mut rng, 0);
         case.auxiliary = true;
@@ -164,6 +165,20 @@ pub(super) fn check() {
         }
     }
 
+    for op in [0xdf, 0xdb, 0xdd] {
+        for i in 0..96 {
+            let mut case = Case::generate(Arch::X86, &mut rng, 0);
+            case.auxiliary = true;
+            if i < 32 {
+                case.memory[0] = ((i as f64 - 16.) + 0.75).to_bits();
+            }
+            case.memory[2] = 0x037f | ((i % 4) << 10);
+            case.bytes = vec![
+                0xdb, 0xe3, 0xd9, 0x6e, 16, 0xdd, 0x06, op, 0x4e, 24, 0xdb, 0xe3,
+            ];
+            compare(&case, &mut cache);
+        }
+    }
     for i in 0..320 {
         let mut case = Case::generate(Arch::X86, &mut rng, 0);
         case.auxiliary = true;
@@ -197,5 +212,93 @@ pub(super) fn check() {
             case.bytes.extend([0xdf, 0xe0, 0xdb, 0x7e, 24, 0xdb, 0xe3]);
             compare(&case, &mut cache);
         }
+    }
+}
+
+fn mmx(rng: &mut Random, cache: &mut Cache) {
+    for op in [
+        0x60..=0x6b,
+        0x6e..=0x6f,
+        0x71..=0x76,
+        0x7e..=0x7f,
+        0xd1..=0xd5,
+        0xd8..=0xdf,
+        0xe0..=0xe5,
+        0xe8..=0xef,
+        0xf1..=0xf6,
+        0xf8..=0xfe,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for i in 0..24 {
+            let mut case = Case::generate(Arch::X86, rng, 0);
+            case.auxiliary = true;
+            let dst = rng.next() as u8 & 7;
+            let src = (dst + 1) & 7;
+            case.bytes = vec![
+                0xdb,
+                0xe3,
+                0x0f,
+                0x6f,
+                0x06 | dst << 3,
+                0x0f,
+                0x6f,
+                0x46 | src << 3,
+                8,
+            ];
+            if matches!(op,0xd1..=0xd3 | 0xe1 | 0xe2 | 0xf1..=0xf3) && i < 20 {
+                case.memory[1] %= 65;
+            }
+            if matches!(op, 0x6e | 0x7e) && i & 2 != 0 {
+                case.bytes.push(0x48);
+            }
+            case.bytes.extend([0x0f, op]);
+            if (0x71..=0x73).contains(&op) {
+                let group = if op == 0x73 {
+                    [2, 6][i % 2]
+                } else {
+                    [2, 4, 6][i % 3]
+                };
+                case.bytes
+                    .extend([0xc0 | group << 3 | dst, (rng.next() % 80) as u8]);
+            } else if i & 1 == 0 {
+                let rm = if matches!(op, 0x6e | 0x7e) {
+                    1
+                } else if i % 6 == 0 {
+                    dst
+                } else {
+                    src
+                };
+                case.bytes.push(0xc0 | dst << 3 | rm);
+            } else {
+                case.bytes.extend([0x46 | dst << 3, 8]);
+            }
+            // Snapshot both registers and return the x87 stack to the
+            // empty state expected by the calling convention.
+            case.bytes.extend([
+                0x0f,
+                0x7f,
+                0x46 | dst << 3,
+                24,
+                0x0f,
+                0x7f,
+                0x46 | src << 3,
+                32,
+                0x0f,
+                0x77,
+            ]);
+            compare(&case, cache);
+        }
+    }
+    for _ in 0..32 {
+        let mut case = Case::generate(Arch::X86, rng, 0);
+        case.auxiliary = true;
+        // FILD puts its significand in physical register seven.
+        // MOVQ sees that same register despite the nonzero x87 TOP.
+        case.bytes = vec![
+            0xdb, 0xe3, 0xdf, 0x2e, 0x0f, 0x7f, 0x7e, 8, 0x0f, 0x77, 0xdb, 0xe3,
+        ];
+        compare(&case, cache);
     }
 }
