@@ -72,6 +72,7 @@ pub(super) const SO_TXTIME: u32 = 61;
 
 const TCP_NODELAY: u32 = 1;
 const TCP_MAXSEG: u32 = 2;
+const TCP_INQ: u32 = 36;
 const TCP_CORK: u32 = 3;
 const TCP_KEEPIDLE: u32 = 4;
 const TCP_KEEPINTVL: u32 = 5;
@@ -97,6 +98,7 @@ const IP_HDRINCL: u32 = 3;
 pub(super) const IP_ORIGDSTADDR: u32 = 20;
 pub(super) const IPV6_ORIGDSTADDR: u32 = 74;
 const SO_RXQ_OVFL: u32 = 40;
+const SO_SELECT_ERR_QUEUE: u32 = 45;
 const SO_RCVMARK: u32 = 75;
 const SO_RCVPRIORITY: u32 = 82;
 const IP_UNICAST_IF: u32 = 50;
@@ -726,7 +728,9 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 options.txtime.unwrap_or(0).to_ne_bytes(),
             ]
             .concat(),
-            SO_RXQ_OVFL | SO_RCVMARK | SO_RCVPRIORITY if matches!(socket, Socket::Udp(_)) => {
+            SO_SELECT_ERR_QUEUE | SO_RXQ_OVFL | SO_RCVMARK | SO_RCVPRIORITY
+                if matches!(socket, Socket::Udp(_)) =>
+            {
                 int(options.tells.has(told_by(level, name)).into())
             }
             name if Stamps::timestamping(name) => options.stamps.flags().to_vec(),
@@ -776,6 +780,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
         (IPPROTO_TCP, Socket::Tcp(tcp)) => {
             let options = tcp.options();
             match name {
+                TCP_INQ => int(options.common.tells.has(Tells::TCP_INQ).into()),
                 TCP_NODELAY => int(options.nodelay.into()),
                 TCP_CORK => int(options.cork.into()),
                 TCP_KEEPIDLE => int(options.keep_idle.as_secs() as i64),
@@ -889,6 +894,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
 /// What the option `name` of `level` has a receive tell.
 fn told_by(level: u32, name: u32) -> Tells {
     match (level, name) {
+        (1, SO_SELECT_ERR_QUEUE) => Tells::SELECT_ERROR,
         (1, SO_RXQ_OVFL) => Tells::DROPS,
         (1, SO_RCVMARK) => Tells::MARK,
         (1, SO_RCVPRIORITY) => Tells::PRIORITY,
@@ -1012,7 +1018,16 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
         Socket::Udp(socket) => socket.change_filter(change),
         Socket::Raw(socket) => socket.change_filter(change),
     };
-    // Only the options of the protocols take an integer in fewer bytes.
+    // TCP and UDP integer options require an entire int. IPv4 also
+    // takes a byte for some of its options.
+    if length < 4
+        && matches!(
+            (level, &socket),
+            (IPPROTO_TCP, Socket::Tcp(_)) | (IPPROTO_UDP, Socket::Udp(_))
+        )
+    {
+        return Err(Errno::EINVAL);
+    }
     if level == SocketOption::SOL_SOCKET.0 && name != SO_BINDTODEVICE && length < 4 {
         return Err(Errno::EINVAL);
     }
@@ -1056,7 +1071,9 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 }
                 set_common(&socket, |options| options.txtime = Some(flags));
             }
-            SO_RXQ_OVFL | SO_RCVMARK | SO_RCVPRIORITY if matches!(socket, Socket::Udp(_)) => {
+            SO_SELECT_ERR_QUEUE | SO_RXQ_OVFL | SO_RCVMARK | SO_RCVPRIORITY
+                if matches!(socket, Socket::Udp(_)) =>
+            {
                 let on = flag()?;
                 set_common(&socket, |options| {
                     options.tells.set(told_by(level, name), on)
@@ -1188,6 +1205,14 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 Ok(Duration::from_secs(number as u64))
             };
             match name {
+                TCP_INQ => {
+                    if !(0..=1).contains(&number) {
+                        return Err(Errno::EINVAL);
+                    }
+                    tcp.set_options(|options| {
+                        options.common.tells.set(Tells::TCP_INQ, number != 0)
+                    });
+                }
                 TCP_NODELAY => tcp.set_options(|options| options.nodelay = number != 0),
                 TCP_CORK => tcp.set_options(|options| options.cork = number != 0),
                 TCP_KEEPIDLE => {
@@ -1776,9 +1801,18 @@ pub fn receive_message(
         }
     }
     header.msg_flags = out_flags;
-    let told = got.arrival.map_or(Vec::new(), |arrival| {
+    let mut told = got.arrival.map_or(Vec::new(), |arrival| {
         control::told(socket.net(), &common(socket), &arrival)
     });
+    if let Socket::Tcp(tcp) = socket {
+        if let Some(bytes) = tcp.inq() {
+            told.push(crate::netdev::socket::Control {
+                level: IPPROTO_TCP,
+                kind: TCP_INQ,
+                data: bytes.to_ne_bytes().to_vec(),
+            });
+        }
+    }
     control::write(header, &told)?;
     Ok(if flags.trunc { got.length } else { got.copied } as u64)
 }

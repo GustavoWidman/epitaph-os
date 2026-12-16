@@ -53,6 +53,14 @@ pub fn max_payload(dst: IpAddr) -> usize {
     }
 }
 
+fn error_events(options: &Common) -> PollEvents {
+    if options.tells.has(super::Tells::SELECT_ERROR) {
+        PollEvents::ERR | PollEvents::PRI
+    } else {
+        PollEvents::ERR
+    }
+}
+
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
 
@@ -634,8 +642,9 @@ impl UdpSocket {
                 },
             ],
         });
+        let events = error_events(&state.options);
         drop(state);
-        self.head.notify(PollEvents::ERR);
+        self.head.notify(events);
     }
 
     pub fn receive_errors(&self, six: bool) -> bool {
@@ -760,8 +769,11 @@ impl UdpSocket {
     /// An ICMP error about a datagram this socket sent: a connected
     /// socket reports it, as on Linux.
     fn error(&self, error: Errno) {
-        self.state.lock().error = Some(error);
-        self.head.notify(PollEvents::ERR);
+        let mut state = self.state.lock();
+        state.error = Some(error);
+        let events = error_events(&state.options);
+        drop(state);
+        self.head.notify(events);
     }
 
     pub fn shutdown(&self, how: u32) -> Result<(), Errno> {
@@ -833,7 +845,7 @@ impl UdpSocket {
             ready = ready | PollEvents::HUP;
         }
         if state.error.is_some() || !state.sent.is_empty() {
-            ready = ready | PollEvents::ERR;
+            ready = ready | error_events(&state.options);
         }
         ready | WRITABLE
     }
@@ -1029,8 +1041,9 @@ pub fn complaint(
         return;
     }
     state.error = Some(error);
+    let events = error_events(&state.options);
     drop(state);
-    socket.head.notify(PollEvents::ERR);
+    socket.head.notify(events);
 }
 
 pub fn failed(net: &Net, local: SocketAddr, remote: SocketAddr, error: Errno) {
