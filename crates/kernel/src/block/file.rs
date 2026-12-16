@@ -1,15 +1,16 @@
 //! Block device files: `/dev/vda` and its partitions, read and written by
 //! position through the device's page cache.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 
 use abi::Errno;
 use cred::Capability;
-use vfs::{FileOps, OpenFile, PollEvents, PAGE_SIZE};
+use vfs::{Dev, FileOps, OpenFile, PollEvents, PAGE_SIZE};
 
 use super::{cache::READAHEAD, BlockDevice, Op, SECTOR_SIZE};
 use crate::{process, uaccess};
 
+const BLKRRPART: u32 = 0x125f;
 const BLKROGET: u32 = 0x125e;
 const BLKGETSIZE: u32 = 0x1260;
 const BLKFLSBUF: u32 = 0x1261;
@@ -31,11 +32,65 @@ const BLKBSZGET: u32 = 0x8008_1270;
 const BLKGETSIZE64: u32 = 0x8008_1272;
 const BLKGETDISKSEQ: u32 = 0x8008_1280;
 
+/// Open descriptions and mounted filesystems on one disk. An exclusive
+/// open excludes other claims, but ordinary opens still succeed.
+#[derive(Default)]
+pub struct Users {
+    pub(super) count: usize,
+    pub(super) partitions: usize,
+    /// A claim on the disk excludes claims on any partition and vice versa.
+    whole_claimed: bool,
+    claims: BTreeSet<Dev>,
+}
+
+impl Users {
+    /// Whether another exclusive claim would conflict.
+    pub(super) fn claimed(&self, device: &BlockDevice) -> bool {
+        self.claims.contains(&device.dev)
+            || (device.is_whole() && !self.claims.is_empty())
+            || self.whole_claimed
+    }
+}
+
+/// One open block device, also used for a filesystem's exclusive claim.
 pub struct BlockFile {
     pub device: Arc<BlockDevice>,
+    pub(super) exclusive: bool,
+}
+
+impl Drop for BlockFile {
+    fn drop(&mut self) {
+        let mut users = self.device.disk.users.lock();
+        users.count -= 1;
+        users.partitions -= usize::from(!self.device.is_whole());
+        if self.exclusive {
+            users.whole_claimed = false;
+            users.claims.remove(&self.device.dev);
+        }
+    }
 }
 
 impl BlockFile {
+    /// Counts an open against removal and takes a claim for a mount or
+    /// an open with `O_EXCL`.
+    pub fn open(device: Arc<BlockDevice>, exclusive: bool) -> Result<Self, Errno> {
+        let mut users = device.disk.users.lock();
+        if device.removed.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(Errno::ENXIO);
+        }
+        if exclusive {
+            if users.claimed(&device) {
+                return Err(Errno::EBUSY);
+            }
+            users.claims.insert(device.dev);
+            users.whole_claimed = device.is_whole();
+        }
+        users.count += 1;
+        users.partitions += usize::from(!device.is_whole());
+        drop(users);
+        Ok(Self { device, exclusive })
+    }
+
     /// The unit Linux would cache the device in: the largest block, up to a
     /// page, that its length is a multiple of.
     fn buffer_size(&self) -> i32 {
@@ -138,6 +193,10 @@ impl FileOps for BlockFile {
             // after a discard.
             BLKIOOPT | BLKALIGNOFF | BLKDISCARDZEROES | BLKGETZONESZ | BLKGETNRZONES => {
                 uaccess::write(arg, &0u32)?;
+            }
+            BLKRRPART => {
+                process::require(Capability::SysAdmin)?;
+                device.rescan(&disk.users.lock())?;
             }
             BLKFLSBUF => {
                 if !process::capable(Capability::SysAdmin) {

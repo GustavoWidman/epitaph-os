@@ -291,6 +291,13 @@ pub fn add(on: Option<&Arc<Device>>, name: impl Into<String>, what: What) -> Arc
     device
 }
 
+/// Withdraws a device and sends its last event with the same path and
+/// numbers as its first one.
+pub fn remove(device: &Arc<Device>) {
+    DEVICES.lock().retain(|entry| !Arc::ptr_eq(entry, device));
+    device.tell(Action::Remove);
+}
+
 /// Every device, each after the one it is on.
 pub fn all() -> Vec<Arc<Device>> {
     DEVICES.lock().clone()

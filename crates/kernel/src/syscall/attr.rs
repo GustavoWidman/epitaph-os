@@ -243,9 +243,12 @@ pub(crate) fn sync_file(file: &OpenFile, datasync: bool) -> Result {
     }
     let location = file.path().ok_or(Errno::EINVAL)?;
     match location.file_type() {
-        FileType::Regular | FileType::Directory | FileType::BlockDevice => {
-            location.inode().fsync(datasync)?
-        }
+        FileType::BlockDevice => file
+            .ops_as::<crate::block::BlockFile>()
+            .ok_or(Errno::ENXIO)?
+            .device
+            .flush()?,
+        FileType::Regular | FileType::Directory => location.inode().fsync(datasync)?,
         _ => return Err(Errno::EINVAL),
     }
     Ok(0)
@@ -282,7 +285,7 @@ pub(crate) fn sync_range(file: &OpenFile, offset: i64, len: i64, flags: u32) -> 
     }
     let wait = SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER;
     if flags & wait == wait {
-        location.inode().fsync(true)?;
+        sync_file(file, true)?;
     }
     Ok(0)
 }

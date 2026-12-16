@@ -215,6 +215,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
         driver: blk,
         stats: Default::default(),
         sequence: 0,
+        users: Default::default(),
         wwid: None,
         namespace: None,
     };

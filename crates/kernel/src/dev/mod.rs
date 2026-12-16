@@ -165,9 +165,12 @@ impl SpecialFiles for Devices {
         })
     }
 
-    fn open_block_device(&self, rdev: Dev, _flags: OpenFlags) -> vfs::Result<Arc<dyn FileOps>> {
+    fn open_block_device(&self, rdev: Dev, flags: OpenFlags) -> vfs::Result<Arc<dyn FileOps>> {
         let device = crate::block::device(rdev).ok_or(Errno::ENXIO)?;
-        Ok(Arc::new(crate::block::BlockFile { device }))
+        Ok(Arc::new(crate::block::BlockFile::open(
+            device,
+            flags.contains(OpenFlags::O_EXCL),
+        )?))
     }
 
     fn permit_device(&self, kind: FileType, rdev: Dev, what: DeviceUse) -> vfs::Result<()> {

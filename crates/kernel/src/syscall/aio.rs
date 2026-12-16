@@ -413,10 +413,7 @@ impl Job for Handed {
                 Ok(None) => transfer.run(),
                 Err(err) => Err(err),
             },
-            Task::Sync { file, data } => file
-                .path()
-                .map_or(Ok(()), |path| path.inode().fsync(data))
-                .map(|()| 0),
+            Task::Sync { file, data } => super::attr::sync_file(&file, data),
         };
         reply.send(result);
     }
