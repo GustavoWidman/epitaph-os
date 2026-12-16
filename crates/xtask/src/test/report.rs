@@ -54,6 +54,8 @@ pub(crate) enum Outcome {
     Skip,
     XFail,
     XPass,
+    /// Failed on Linux, and passed in a second boot.
+    Flaky,
 }
 
 impl Outcome {
@@ -64,6 +66,7 @@ impl Outcome {
             Self::Skip => "skip",
             Self::XFail => "xfail",
             Self::XPass => "XPASS",
+            Self::Flaky => "flaky",
         }
     }
 
@@ -82,6 +85,21 @@ pub(crate) struct Entry {
     pub(crate) log: PathBuf,
     /// The end of the log, for a boot that went wrong.
     pub(crate) tail: Option<String>,
+}
+
+/// Marks the failures among `entries` whose tests pass in `second`, another
+/// boot of the same machine.
+pub(crate) fn forgive(entries: &mut [Entry], second: &[Entry]) {
+    let passes = |name: &str| {
+        second
+            .iter()
+            .any(|entry| entry.raw.name == name && entry.outcome == Outcome::Pass)
+    };
+    for entry in entries {
+        if entry.outcome == Outcome::Fail && passes(&entry.raw.name) {
+            entry.outcome = Outcome::Flaky;
+        }
+    }
 }
 
 /// `tests/expected-failures`: `<kernel> <arch or *> <test>` per line.
@@ -168,23 +186,30 @@ pub(crate) fn line(entry: &Entry) -> String {
 
 pub(crate) fn summary(entries: &[Entry], elapsed: Duration, boots: usize) -> String {
     let mut out = String::new();
-    let failures: Vec<&Entry> = entries.iter().filter(|e| e.outcome.failed()).collect();
-    if !failures.is_empty() {
-        out.push_str("\nfailures:\n");
-        for entry in &failures {
+    let mut list = |heading: &str, listed: fn(Outcome) -> bool| {
+        let listed: Vec<&Entry> = entries.iter().filter(|e| listed(e.outcome)).collect();
+        if !listed.is_empty() {
+            let _ = writeln!(out, "\n{heading}:");
+        }
+        for entry in listed {
             let _ = writeln!(out, "  {}", line(entry));
             let _ = writeln!(out, "      log: {}", relative(&entry.log));
             for tail in entry.tail.iter().flat_map(|tail| tail.lines()) {
                 let _ = writeln!(out, "      | {tail}");
             }
         }
-    }
+    };
+    list("passed on Linux the second time", |outcome| {
+        outcome == Outcome::Flaky
+    });
+    list("failures", Outcome::failed);
     out.push_str(&comparison(entries));
     let count = |outcome| entries.iter().filter(|e| e.outcome == outcome).count();
     let _ = write!(
         out,
-        "\n{} passed, {} failed, {} skipped, {} xfail, {} xpass; {boots} boots in {:.1} s",
+        "\n{} passed, {} flaky, {} failed, {} skipped, {} xfail, {} xpass; {boots} boots in {:.1} s",
         count(Outcome::Pass),
+        count(Outcome::Flaky),
         count(Outcome::Fail),
         count(Outcome::Skip),
         count(Outcome::XFail),
@@ -331,6 +356,27 @@ mod tests {
         assert!(outcome(Kernel::Epitaph, Status::Fail) == Outcome::XFail);
         assert!(outcome(Kernel::Epitaph, Status::Pass) == Outcome::XPass);
         assert!(outcome(Kernel::Linux, Status::Fail) == Outcome::Fail);
+    }
+
+    #[test]
+    fn a_failure_that_passes_the_second_time_is_flaky() {
+        let boot = |results: &[(&str, Outcome)]| -> Vec<Entry> {
+            let entry = |&(name, outcome): &(&str, Outcome)| Entry {
+                kernel: Kernel::Linux,
+                target: Target::X86_64,
+                cpus: 4,
+                raw: Raw::pass(name.into(), Duration::ZERO),
+                outcome,
+                log: PathBuf::new(),
+                tail: None,
+            };
+            results.iter().map(entry).collect()
+        };
+        let (pass, fail) = (Outcome::Pass, Outcome::Fail);
+        let mut first = boot(&[("a", pass), ("b", fail), ("c", fail), ("d", fail)]);
+        forgive(&mut first, &boot(&[("a", fail), ("b", pass), ("c", fail)]));
+        let outcomes: Vec<&str> = first.iter().map(|entry| entry.outcome.as_str()).collect();
+        assert_eq!(outcomes, ["pass", "flaky", "FAIL", "FAIL"]);
     }
 
     #[test]

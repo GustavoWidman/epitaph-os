@@ -99,6 +99,8 @@ Each boot reports `boot::<image>`: it passes when the boot ended the way it shou
 
 An Epitaph boot that fails because nothing moves any more, for the silence, the missing power-off or the timeout, is looked into before it is killed. xtask stops the machine through QEMU's gdbstub, reads the registers and the stack of each CPU, then lets it run, sends a break and `t` down the serial line, and collects the kernel's [list of its tasks](architecture.md#looking-into-a-hung-machine). The log ends with the report: the calls each CPU was in, innermost first, the calls each task sleeps in, and all registers. The summary adds a line for each CPU to the tail:
 
+Linux is the reference: it says whether a test is right. A test that fails there by chance, on a busy host or through a bug of Linux, would say nothing about Epitaph, so xtask runs what failed on Linux once more in a new boot, when up to three boots had failures, and calls `flaky` what passes then. The second log is `<boot>.again.log`. Epitaph never gets a second boot: what fails on it once in a hundred runs is a bug to find.
+
 One Linux boot in some hundreds on an emulated x86_64 loses a CPU's timer interrupt, after which everything that sleeps on that CPU sleeps for good, and Linux prints `Possible timer handling issue on cpu=`. xtask boots it once more, says so, and keeps the first log as `<boot>.lost-timer.log`.
 
 ```
@@ -120,7 +122,7 @@ FAIL   epitaph x86_64  smp1  ktest::sched::sleep                    212 ms  a 50
 xfail  epitaph x86_64  smp4  user::pipe_echo                          0 ms  could not run: Function not implemented (os error 38)
 ```
 
-Outcomes are `pass`, `FAIL`, `skip`, `xfail` and `XPASS`. The summary lists every failure with its reason and log. The `smpN` column is the CPU count of the boot. When both kernels ran, a table puts each test's outcomes side by side, a column per kernel and CPU count: `linux smp4`, `epitaph smp4`, `epitaph smp1`. xtask exits nonzero on any `FAIL` or `XPASS`.
+Outcomes are `pass`, `FAIL`, `flaky`, `skip`, `xfail` and `XPASS`. The summary lists every failure, and every test that passed on Linux only the second time, with its reason and log. The `smpN` column is the CPU count of the boot. When both kernels ran, a table puts each test's outcomes side by side, a column per kernel and CPU count: `linux smp4`, `epitaph smp4`, `epitaph smp1`. xtask exits nonzero on any `FAIL` or `XPASS`.
 
 The full console log of every boot is in `build/test-logs/<kernel>-<arch>-smp<N>-<boot>.log`, such as `epitaph-x86_64-smp1-boot-user.log`. `--json` writes an array of objects with `kernel`, `arch`, `cpus`, `name`, `outcome`, `duration_ms`, `reason` and `log`.
 
@@ -144,7 +146,7 @@ Every guest test reports through line records on the console. A record starts wi
 
 Fields are `key=value` and separated by one space. `reason` is always the last field and runs to the end of the line, so it may hold spaces. Parsers skip fields they do not know. Names hold letters, digits, `_`, `-`, `.` and `:`. A test's full name is its suite and its name: `ktest::mm::heap_churn`.
 
-A suite starts once and then ends or aborts once, and an abort counts for the boot's suite whichever one it names. A test that started and has no result when its suite aborts failed with the abort's reason.
+A suite starts once, at the latest with its first test, and then ends or aborts once, and an abort counts for the boot's suite whichever one it names. A test that started and has no result when its suite aborts failed with the abort's reason.
 
 ## Profiles
 

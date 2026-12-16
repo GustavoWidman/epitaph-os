@@ -501,6 +501,7 @@ pub(crate) enum BootKind {
 }
 
 /// One QEMU instance.
+#[derive(Clone)]
 pub(crate) struct Boot<'a> {
     pub(crate) kernel: Kernel,
     pub(crate) target: Target,
