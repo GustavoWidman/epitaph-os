@@ -19,6 +19,8 @@ use crate::sync::IrqSpinLock;
 
 /// The size of every task's kernel stack, in pages: 32 KiB.
 pub const TASK_STACK_PAGES: usize = 8;
+/// The size of the stack each CPU serves interrupts on.
+pub const INTERRUPT_STACK_PAGES: usize = 8;
 /// Freed task stacks kept mapped for reuse.
 const CACHED_STACKS: usize = 4;
 
@@ -61,6 +63,11 @@ impl KernelStack {
     /// The address just past the highest byte; the first push lands below.
     pub fn top(&self) -> usize {
         (self.bottom.as_u64() + (self.pages * PAGE_SIZE) as u64) as usize
+    }
+
+    /// Whether `address` lies on the stack.
+    pub fn holds(&self, address: usize) -> bool {
+        (self.bottom.as_u64() as usize..self.top()).contains(&address)
     }
 }
 

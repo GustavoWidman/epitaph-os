@@ -5,12 +5,16 @@
 //! An interface does not call the next one, which would call another, and the
 //! far end of it all an answer back. It queues the frame on its CPU, and who
 //! began to send empties the queue, a hop at a time. So the stack holds the
-//! work of one interface, however many stand on each other.
+//! work of one interface, however many stand on each other. That is the CPU's
+//! interrupt stack, where most frames come from: what a frame sets off at its
+//! socket, an answer among it, is more than a task deep in a system call has
+//! room for.
 
 use alloc::{collections::VecDeque, sync::Arc};
 
 use super::{above, ethernet, Count, Frame, Port};
 use crate::{
+    irq,
     percpu::{self, MAX_CPUS},
     sync::IrqSpinLock,
 };
@@ -32,7 +36,6 @@ struct Hop {
     way: Way,
 }
 
-#[derive(Default)]
 struct Backlog {
     hops: VecDeque<Hop>,
     /// Someone empties it, or is about to.
@@ -64,8 +67,7 @@ pub fn send(port: Arc<Port>, frame: Frame) {
     take(Hop { port, frame, way });
 }
 
-/// Runs `first`, which sends something, before the hops that come of it, so
-/// that these find its part of the stack free.
+/// Runs `first`, which sends something, before the hops that come of it.
 pub fn around(first: impl FnOnce()) {
     let backlog = &BACKLOG[percpu::this().id];
     let nested = core::mem::replace(&mut backlog.lock().emptied, true);
@@ -107,9 +109,9 @@ fn empty(backlog: &IrqSpinLock<Backlog>) {
         let Some(Hop { port, frame, way }) = next else {
             return;
         };
-        match way {
+        irq::with_room(|| match way {
             Way::In { ours } => ethernet::arrive(&port, frame, ours),
             Way::Out => above::send_by(&port, frame),
-        }
+        });
     }
 }
