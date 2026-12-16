@@ -14,6 +14,7 @@
 pub mod aarch64;
 pub mod aio;
 mod consts;
+pub mod coredump;
 pub mod futex;
 mod generated;
 pub mod ipc;

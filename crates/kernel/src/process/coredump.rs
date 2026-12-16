@@ -7,16 +7,18 @@
 //! process goes away before the file is complete. Only `SIGKILL` gets to the
 //! writing thread, and cuts the file short.
 
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use abi::{
+    coredump::{COREDUMP_KERNEL, COREDUMP_REJECT},
     ptrace::{ElfPrpsinfo, ElfPrstatusHead, NoteType},
     AtFlags, Errno, OpenFlags, Pod, Rlimit, Siginfo, Signal, Timeval, AT_FDCWD,
 };
 use coredump::{Core, Facts, File, Filter, Mapping, Memory, Pattern, Target};
 use vfs::{Caller, FdTable, FileType, FsContext, OpenFile};
 
+use self::server::Server;
 use super::{
     current, init,
     limits::{MIN_CORE, RLIMIT_CORE, RLIMIT_FSIZE},
@@ -37,6 +39,8 @@ use crate::{
     sync::IrqSpinLock,
     time,
 };
+
+mod server;
 
 /// How much of the memory goes into the file at once.
 const CHUNK: usize = 16 * PAGE_SIZE;
@@ -59,11 +63,23 @@ pub fn pattern() -> Vec<u8> {
 }
 
 /// Takes the first line of `text` for the pattern, as far as Linux has room
-/// for it.
-pub fn set_pattern(text: &[u8]) {
+/// for it. One that names a socket takes a caller who sees the first
+/// process's tree of files, where the socket is looked for.
+pub fn set_pattern(text: &[u8]) -> Result<(), Errno> {
     let line = text.split(|&byte| byte == b'\n' || byte == 0).next();
     let line = line.unwrap_or_default();
-    *PATTERN.lock() = Some(line[..line.len().min(Pattern::MAX - 1)].to_vec());
+    let line = &line[..line.len().min(Pattern::MAX - 1)];
+    let pattern = Pattern::new(line);
+    if pattern.is_server() {
+        let own = current().thread().namespaces();
+        let is_first =
+            surroundings().is_some_and(|(_, first)| Arc::ptr_eq(&own.mounts, &first.mounts));
+        if !is_first || !pattern.is_valid() {
+            return Err(Errno::EINVAL);
+        }
+    }
+    *PATTERN.lock() = Some(line.to_vec());
+    Ok(())
 }
 
 /// Who gets to see the memory of a process, as `PR_GET_DUMPABLE` numbers it.
@@ -103,7 +119,8 @@ pub fn set_guard(value: u32) -> Result<(), Errno> {
 /// What a process says about its core dumps.
 pub struct Choice {
     dumpable: AtomicU32,
-    /// Signal and si_code published together when a helper receives a pidfd.
+    /// The signal and `si_code` of a core dump whose process a program or a
+    /// server got a descriptor of.
     cause: AtomicU64,
     /// `/proc/<pid>/coredump_filter`.
     filter: AtomicU32,
@@ -123,6 +140,11 @@ impl Choice {
     pub fn cause(&self) -> Option<(u32, u32)> {
         let cause = self.cause.load(Ordering::Relaxed);
         (cause != 0).then_some((cause as u32, (cause >> 32) as u32))
+    }
+
+    fn set_cause(&self, info: &Siginfo) {
+        let cause = u64::from(info.si_signo as u32) | (u64::from(info.si_code as u32) << 32);
+        self.cause.store(cause, Ordering::Relaxed);
     }
 
     pub fn dumpable(&self) -> Dumpable {
@@ -235,6 +257,7 @@ enum Destination {
     /// not its user's to look into.
     File(Vec<u8>, bool),
     Program(Vec<Vec<u8>>, bool),
+    Server(Vec<u8>, bool),
 }
 
 /// Ends the process of the calling thread for the signal in `info`, which the
@@ -282,7 +305,7 @@ fn destination(thread: &Thread, info: &Siginfo) -> Option<Destination> {
     // leaving one of its own.
     let allowed = match pattern.is_program() {
         true => limit != 1,
-        false => limit >= MIN_CORE,
+        false => pattern.is_server() || limit >= MIN_CORE,
     };
     if dumpable == Dumpable::No || !allowed {
         return None;
@@ -325,6 +348,7 @@ fn destination(thread: &Thread, info: &Siginfo) -> Option<Destination> {
             Some(Destination::File(name, guarded))
         }
         Some(Target::Program(arguments, pidfd)) => Some(Destination::Program(arguments, pidfd)),
+        Some(Target::Server(path, says)) => Some(Destination::Server(path, says)),
         None => None,
     }
 }
@@ -412,6 +436,29 @@ fn open_and_write(
             PIPING.fetch_sub(1, Ordering::Relaxed);
             dumped
         }
+        Destination::Server(path, says) => {
+            process.controls.core.set_cause(info);
+            let server = match Server::connect(&path, says) {
+                Ok(Some(server)) if !server.wants(COREDUMP_REJECT) => server,
+                Ok(_) => return false,
+                Err(err) => {
+                    log!(
+                        Warning,
+                        "Epitaph core dump: no connection to {}: {err:?}",
+                        String::from_utf8_lossy(&path)
+                    );
+                    return false;
+                }
+            };
+            if server.wants(COREDUMP_KERNEL) {
+                let mut output = Output::new(process, &server.file, None);
+                if !write(&mut output, process, &threads, info) {
+                    return false;
+                }
+            }
+            server.finish();
+            true
+        }
     }
 }
 
@@ -475,8 +522,7 @@ fn start_program(
         let pidfd = crate::pidfd::PidFd::of_process(process.clone());
         let file = OpenFile::anonymous(Arc::new(pidfd), OpenFlags::O_RDWR).ok()?;
         files.insert_at(3, file, false).ok()?;
-        let cause = u64::from(info.si_signo as u32) | (u64::from(info.si_code as u32) << 32);
-        process.controls.core.cause.store(cause, Ordering::Relaxed);
+        process.controls.core.set_cause(info);
     }
     let limit = Rlimit {
         rlim_cur: 1,

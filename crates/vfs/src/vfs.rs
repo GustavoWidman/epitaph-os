@@ -4,7 +4,7 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use abi::resolve::RESOLVE_IN_ROOT;
+use abi::resolve::{RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS};
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
 use cred::{Capability, Cred};
 use landlock::Fs;
@@ -199,6 +199,18 @@ impl Vfs {
         let found = self.walk(caller).resolve(start, path, follow)?;
         count_walk(caller, &found);
         Ok(found)
+    }
+
+    /// Resolves `path`, on which no symlink is followed, from the root of
+    /// `caller`.
+    pub fn lookup_plain(&self, caller: &Caller, path: &[u8]) -> Result<Path> {
+        let start = self.start(caller, AT_FDCWD, path, false)?.path();
+        let rules = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+        let mut walk = self.walk(caller).within(&start, rules);
+        match walk.resolve(Start::At(start), path, false)? {
+            link if link.file_type() == FileType::Symlink => Err(Errno::ELOOP),
+            found => Ok(found),
+        }
     }
 
     /// Resolves the target of umount without counting a visit to the mount.
