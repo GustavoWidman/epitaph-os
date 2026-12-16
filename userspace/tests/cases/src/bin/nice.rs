@@ -90,6 +90,11 @@ fn main() {
     expect(get(PRIO_PROCESS, 0), Ok(0), "the value to start with");
     expect(shown("self"), (20, 0), "what /proc shows of it");
     expect(get(3, 0), Err(EINVAL), "another kind of target");
+    for pid in [-1, i32::MIN] {
+        expect(get(PRIO_PROCESS, pid), Err(ESRCH), "a negative pid");
+        expect(set(PRIO_PROCESS, pid, 1), Err(ESRCH), "a negative pid");
+        expect(get(3, pid), Err(EINVAL), "an unknown kind takes precedence");
+    }
     expect(get(PRIO_PROCESS, 1 << 22), Err(ESRCH), "no such thread");
     expect(set(PRIO_PGRP, 1 << 22, 0), Err(ESRCH), "no such group");
 
