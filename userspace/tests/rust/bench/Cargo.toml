@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "queue-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "net", "io-util", "sync", "time"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+libc = "0.2"
+
+[profile.release]
+strip = true
