@@ -8,15 +8,15 @@ use crate::VECTOR;
 impl Reader<'_> {
     pub(super) fn vector_address(&self, rm: Operand, aligned: bool) -> Option<Value> {
         let addr = self.addr(rm, true)?;
+        Some(if aligned { self.aligned(addr) } else { addr })
+    }
+
+    pub(super) fn aligned(&self, addr: Value) -> Value {
         // Misalignment must fault even when the operand and page zero
         // are mapped. Bits 52..55 lie outside the user address range on
         // both hosts and below the byte ignored by Arm TBI.
         let b = self.b;
-        Some(if aligned {
-            b.alu(Or, addr, b.alu(Shl, b.low(addr, 4), Imm(52)))
-        } else {
-            addr
-        })
+        b.alu(Or, addr, b.alu(Shl, b.low(addr, 4), Imm(52)))
     }
 
     pub(super) fn xmm_source(&self, rm: Operand, aligned: bool) -> Option<[Value; 2]> {

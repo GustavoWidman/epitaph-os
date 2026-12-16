@@ -191,16 +191,25 @@ impl Arm {
                 if !truncate {
                     self.word(FRINTX | precision);
                 }
-                // Arm saturates on invalid conversion, x86 returns the
-                // signed minimum. Isolate IOC from earlier sticky flags.
-                self.word(MRS_FPSR | 3);
-                self.word(MSR_FPSR | 31);
+                // Negative overflow already saturates to the signed minimum.
+                // FCMP clears C only for an ordered value below +2^(width-1).
+                // Use that test for positive overflow and either sign of NaN
+                // without draining or clearing the accumulated FP exceptions.
+                const LOWER: u8 = 3;
+                let limit = 1u64 << (width - 1);
+                let threshold = if bits == 64 {
+                    (limit as f64).to_bits()
+                } else {
+                    u64::from((limit as f32).to_bits())
+                };
+                self.constant(3, threshold);
+                self.move_to_float(bits, 1, 3);
                 self.word(FCVTZS | precision | (u32::from(width == 64) << 31) | 1);
-                self.word(MRS_FPSR | 4);
-                self.logical(Or, 32, 3, 3, 4);
-                self.word(MSR_FPSR | 3);
-                self.branch_bit_clear(4, 0, 2);
-                self.constant(1, 1 << (width - 1));
+                self.constant(3, limit);
+                self.read_nzcv(4);
+                self.compare_fp(bits, 0, 1);
+                self.conditional_select(width, 1, 1, 3, LOWER);
+                self.write_nzcv(4);
             }
         }
     }

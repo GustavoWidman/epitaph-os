@@ -20,6 +20,8 @@ mod fault;
 mod host;
 #[path = "vectors/integer.rs"]
 mod integer;
+#[path = "vectors/inventory.rs"]
+mod inventory;
 #[allow(
     dead_code,
     reason = "only the main binary needs ELF loading and syscall forwarding"
@@ -486,6 +488,7 @@ fn main() {
         Some("integer") => integer::check(),
         Some("packed-strings") => packed_strings::check(),
         Some("extensions") => extensions::check(),
+        Some("inventory") => inventory::check(args.get(1).is_some_and(|s| s == "record")),
         Some("ordering") => ordering::check(args[1].parse().unwrap()),
         Some("replay") => {
             let file = fs::read_to_string(&args[1]).unwrap();

@@ -1,0 +1,144 @@
+//! Each row pairs an independent decoder opcode with its register and
+//! memory forms and an x86 reference checksum.
+//! All explicit memory operands use RSI. MMX and x87 results are spilled
+//! before returning so they can use the same comparison as integer results.
+
+use super::{dispatch::Cache, integer::sample, x87, Arch, Random, DATA, HOST, SEED};
+
+#[cfg(target_arch = "x86_64")]
+fn available(name: &str) -> bool {
+    use std::arch::is_x86_feature_detected as has;
+    if name.starts_with("Sha") {
+        has!("sha")
+    } else if name.starts_with("Aes") {
+        has!("aes")
+    } else if name.starts_with("Pclmul") {
+        has!("pclmulqdq")
+    } else if name.starts_with("Movbe") {
+        has!("movbe")
+    } else {
+        true
+    }
+}
+
+pub(super) fn check(record: bool) {
+    assert!(!record || HOST == Arch::X86);
+    let mut rng = Random(SEED ^ 0x1234);
+    let mut cache = Cache::reserved();
+    let mut tested = 0;
+    for line in include_str!("../../../../tests/translate/v2.txt").lines() {
+        let (encoding, expected) = line.rsplit_once(' ').unwrap();
+        let (name, forms) = encoding.split_once(' ').unwrap();
+        let mut hash = 0xcbf29ce484222325u64;
+        for hex in forms.split_whitespace() {
+            let bytes: Vec<_> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            let mask = name.starts_with("Maskmov");
+            let mmx = name.contains("_mm") || name == "Emms";
+            let stack = name.starts_with('F');
+            let fx = name.starts_with("Fx");
+            let estimate = name.starts_with("Rcp") || name.starts_with("Rsqrt");
+            for n in 0..4 {
+                let mut c = sample(Arch::X86, &mut rng);
+                if name.starts_with("Ldmxcsr") {
+                    c.memory[0] = (c.memory[0] & 0xe07f) | 0x1f80;
+                }
+                if estimate {
+                    c.before.mxcsr.0 |= 0x8040;
+                }
+                if mask {
+                    c.before.r[7] = DATA as u64 + 32;
+                }
+                if name.starts_with("Cmpxchg") && n % 2 == 0 {
+                    c.before.r[0] = c.memory[0];
+                    c.before.r[2] = c.memory[1];
+                    if name.starts_with("Cmpxchg8") {
+                        c.before.r[2] = c.memory[0] >> 32;
+                    }
+                }
+                if mmx {
+                    c.bytes
+                        .extend([0xdb, 0xe3, 0x0f, 0x6f, 0x06, 0x0f, 0x6f, 0x4e, 8]);
+                } else if stack {
+                    // FNINIT and two FILD m64, with exact integer inputs.
+                    c.bytes.extend([0xdb, 0xe3, 0xdf, 0x6e, 8, 0xdf, 0x6e, 16]);
+                }
+                if fx {
+                    // Round-trip via a separate, aligned 512-byte save area.
+                    // Reserved bytes and the CPU instruction pointer vary.
+                    let prefix = if name.contains("64") {
+                        &[0x48][..]
+                    } else {
+                        &[]
+                    };
+                    c.bytes.extend(prefix);
+                    c.bytes
+                        .extend([0x0f, 0xae, 0x46, 64, 0xdb, 0xe3, 0x66, 0x0f, 0xef, 0xc0]);
+                    c.bytes.extend(prefix);
+                    c.bytes.extend([0x0f, 0xae, 0x4e, 64]);
+                } else {
+                    c.bytes.extend(&bytes);
+                }
+                if mmx {
+                    c.bytes
+                        .extend([0x0f, 0x7f, 0x46, 48, 0x0f, 0x7f, 0x4e, 56, 0x0f, 0x77]);
+                } else if stack {
+                    c.bytes.extend([0xdb, 0x7e, 32, 0xdb, 0xe3]); // FSTP m80, FNINIT
+                }
+                let (s, data) = if mmx || stack {
+                    x87::translated(&c, &mut cache)
+                } else {
+                    c.execute(false)
+                };
+                assert_eq!(s.pc, c.bytes.len() as u64);
+                #[cfg(target_arch = "x86_64")]
+                if available(name) {
+                    if mask {
+                        c.bytes.splice(..0, [0x57, 0x48, 0x8d, 0x7e, 32]);
+                        c.bytes.push(0x5f);
+                    }
+                    let (native, output) = c.execute(true);
+                    assert_eq!(s.r, native.r, "{line}");
+                    assert_eq!(s.flags, native.flags, "{line}");
+                    assert_eq!(s.v, native.v, "{line}");
+                    assert_eq!(s.mxcsr, native.mxcsr, "{line}");
+                    assert_eq!(data, output, "{line}");
+                    tested += 1;
+                }
+                // Estimates have implementation-dependent low bits. Their
+                // bounds and special values are checked in the MXCSR suite.
+                let mut vectors = s.v;
+                if estimate {
+                    vectors[0] = [0; 2];
+                }
+                for value in
+                    s.r.into_iter()
+                        .chain(s.flags)
+                        .chain(vectors.into_iter().flatten())
+                        .chain(data)
+                        .chain([s.mxcsr.0])
+                {
+                    hash = (hash ^ value).wrapping_mul(0x100000001b3);
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    tested += 1;
+                }
+            }
+        }
+        if record {
+            #[cfg(target_arch = "x86_64")]
+            assert!(available(name), "missing CPU feature for {name}");
+            println!("inventory {encoding} {hash:016x}");
+        } else {
+            assert_eq!(
+                hash,
+                u64::from_str_radix(expected, 16).unwrap(),
+                "{encoding}"
+            );
+        }
+    }
+    println!("{HOST:?} checked {tested} inventory cases");
+}

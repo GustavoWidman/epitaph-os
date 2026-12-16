@@ -519,3 +519,4 @@ fn long_string_blocks_stop_at_an_instruction_boundary() {
 }
 
 mod cases;
+mod inventory;

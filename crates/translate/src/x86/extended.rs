@@ -117,7 +117,7 @@ impl Reader<'_> {
             0xae if !self.word && self.repeat == 0 => {
                 let (group, rm) = self.modrm(64)?;
                 match (group & 7, rm) {
-                    (5..=7, Operand::Register(0 | 8)) => b.fence(),
+                    (5..=7, Operand::Register(_)) => b.fence(),
                     (0 | 1, Operand::Memory(..)) => self.fx_state(rm, group & 1 != 0)?,
                     (2, Operand::Memory(..)) => {
                         b.step(crate::ir::Op::WriteMxcsr, self.get(rm, 32), Imm(0));
@@ -337,12 +337,7 @@ impl Reader<'_> {
             }
             // The instruction requires 16-byte alignment even when the
             // host permits unaligned scalar memory operations.
-            let aligned = b.alu(Eq, b.low(addr, 4), Imm(0));
-            b.step(
-                crate::ir::Op::ComparePair(64),
-                b.select(aligned, addr, Imm(0)),
-                Imm(0),
-            );
+            b.step(crate::ir::Op::ComparePair(64), self.aligned(addr), Imm(0));
             return Some(());
         }
         let reg = self.register(r, bits);

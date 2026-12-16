@@ -80,6 +80,11 @@ enum Action {
     Load(Input),
     Save(Input, bool),
     Exchange(u8),
+    Conditional {
+        src: u8,
+        condition: u8,
+        invert: bool,
+    },
     Sign(bool),
     Remainder(bool),
     Integral,
@@ -229,6 +234,25 @@ impl X87 {
             }
             Action::Clear => f.status &= 0x7f00,
             Action::Control => f.control = (operand as u16 & 0x1f3f) | 0x40,
+            Action::Conditional {
+                src,
+                condition,
+                invert,
+            } => {
+                let [carry, zero, _, _, parity, ..] = state.flags;
+                let test = [carry, zero, carry | zero, parity][condition as usize];
+                // Both stack operands must exist even when the move is skipped.
+                let empty = f.empty & (1 | (1 << src)) != 0;
+                if empty || (test != 0) != invert {
+                    let value = if empty {
+                        f.status |= INVALID | STACK_FAULT;
+                        Number::INDEFINITE
+                    } else {
+                        f.read(src)
+                    };
+                    f.write(0, value);
+                }
+            }
             Action::Load(src) => {
                 let value = input(f, src);
                 f.push(value);
@@ -350,6 +374,11 @@ impl Reader<'_> {
             let r = reg & 7;
             let src = Register(r);
             match (op, group, r) {
+                (0xda | 0xdb, 0..=3, _) => Conditional {
+                    src: r,
+                    condition: group,
+                    invert: op == 0xdb,
+                },
                 (0xdb, 4, 3) => Initialize,
                 (0xdb, 4, 2) => Clear,
                 (0xd9, 0, _) => Load(src),

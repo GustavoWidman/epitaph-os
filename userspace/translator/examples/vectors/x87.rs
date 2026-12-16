@@ -6,7 +6,7 @@ use super::{
 };
 use std::ptr;
 
-fn translated(case: &Case, cache: &mut Cache) -> (State, [u64; MEMORY]) {
+pub(super) fn translated(case: &Case, cache: &mut Cache) -> (State, [u64; MEMORY]) {
     let mut state = case.before.clone();
     let mut data = case.memory;
     // SAFETY: The test process exclusively owns the page at DATA.
