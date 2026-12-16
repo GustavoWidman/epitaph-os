@@ -53,10 +53,23 @@ pub fn with_word(registers: &UserRegs, n: usize, value: u64) -> UserRegs {
     UserRegs::read_from(&bytes).expect("as many bytes")
 }
 
+/// The size of the `syscall` instruction.
+const SYSCALL_SIZE: u64 = 2;
+
+/// Whether `address` has copies of bit 47 in the bits above it.
+fn is_canonical(address: u64) -> bool {
+    (address as i64) << 16 >> 16 == address as i64
+}
+
 /// What a debugger that writes `new` over `old` gets, for a kernel whose
 /// programs use one code and one data selector: `EIO` for another selector,
 /// or a segment base past `limit`, where user addresses end. The flags only
 /// the kernel may set stay.
+///
+/// `rip` may be an address of the kernel's, where the program faults, as
+/// it does once it jumped there. `EIO` is for one that is not canonical, or
+/// that is not when the program goes back over a `syscall`: the CPU faults
+/// in the kernel if it returns to such an address.
 pub fn checked(old: &UserRegs, new: &UserRegs, limit: u64) -> Result<UserRegs, Errno> {
     let segments = |regs: &UserRegs| [regs.ds, regs.es, regs.fs, regs.gs].map(|one| one as u16);
     // No program has a GS base of its own.
@@ -65,7 +78,8 @@ pub fn checked(old: &UserRegs, new: &UserRegs, limit: u64) -> Result<UserRegs, E
         || segments(new) != segments(old)
         || new.fs_base >= limit
         || new.gs_base != 0
-        || new.rip >= limit
+        || !is_canonical(new.rip)
+        || !is_canonical(new.rip.wrapping_sub(SYSCALL_SIZE))
     {
         return Err(Errno::EIO);
     }
@@ -295,7 +309,12 @@ mod tests {
         assert_eq!(write(&|regs| regs.cs = 0x10), Err(Errno::EIO));
         assert_eq!(write(&|regs| regs.ss = 0), Err(Errno::EIO));
         assert_eq!(write(&|regs| regs.ds = 0x2b), Err(Errno::EIO));
-        assert_eq!(write(&|regs| regs.rip = LIMIT), Err(Errno::EIO));
+        for rip in [0, (1 << 47) - 1, 0xffff_8000_0000_0002, u64::MAX] {
+            assert_eq!(write(&|regs| regs.rip = rip).unwrap().rip, rip);
+        }
+        for rip in [1 << 47, 0xffff_7fff_ffff_ffff, 0xffff_8000_0000_0000] {
+            assert_eq!(write(&|regs| regs.rip = rip), Err(Errno::EIO));
+        }
         assert_eq!(write(&|regs| regs.fs_base = u64::MAX), Err(Errno::EIO));
         assert_eq!(write(&|regs| regs.fs_base = 64).unwrap().fs_base, 64);
     }
