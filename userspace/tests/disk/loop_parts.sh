@@ -1,6 +1,6 @@
 # Partition names, sizes and a rescan after changing the table.
 set -eu
-PATH=/nix/profile/bin:/bin
+PATH=/nix/profile/disk:/nix/profile/bin:/bin
 mountpoint -q /sys || /bin/mount -t sysfs none /sys
 image=/tmp/parts.img
 truncate -s 32M "$image"

@@ -1,6 +1,6 @@
 # An ext4 image on disk, in memory and on another loop mount.
 set -eu
-PATH=/nix/profile/bin:/bin
+PATH=/nix/profile/disk:/nix/profile/bin:/bin
 mountpoint -q /sys || /bin/mount -t sysfs none /sys
 mkdir /outer /inner
 format() {
