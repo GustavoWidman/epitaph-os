@@ -323,3 +323,92 @@ impl Arm {
         }
     }
 }
+
+impl Arm {
+    // Keep inverted carry at links. A subtraction already has the
+    // required polarity, so unsigned comparisons map directly to B.cond.
+    pub(super) fn invert_carry(&mut self) {
+        if self.flagm {
+            self.cfinv(); // CFINV
+            return;
+        }
+        self.read_nzcv(5); // MRS X5,NZCV
+        self.flip_carry_bit(5, 5); // EOR X5,X5,#1<<29
+        self.write_nzcv(5); // MSR NZCV,X5
+    }
+
+    pub(super) fn restore_carry(&mut self) {
+        if self.flagm {
+            self.rotate_carry_in(5); // RMIF X5,#28,#2
+        } else {
+            self.extract(5, 5, 29, 1); // UBFX X5,X5,#29,#1
+            self.read_nzcv(4); // MRS X4,NZCV
+            self.insert_bits(4, 5, 29, 1); // BFI X4,X5,#29,#1
+            self.write_nzcv(4); // MSR NZCV,X4
+        }
+    }
+
+    pub(super) fn get_flag(&mut self, slot: u8, d: u32) {
+        match slot {
+            crate::P => {
+                self.mov(d, 27);
+                for shift in [4, 2, 1] {
+                    self.eor_lsr(d, d, d, shift);
+                }
+                self.invert_low_bit(d, d);
+                self.and_low(d, d, 0);
+            }
+            crate::A => self.extract(d, 28, 4, 1), // UBFX Xd,X28,#4,#1
+            _ => {
+                let cc = match slot {
+                    crate::C => 3,
+                    crate::Z => 0,
+                    crate::N => 4,
+                    crate::V => 6,
+                    _ => unreachable!(),
+                };
+                self.conditional_bit(d, cc);
+            }
+        }
+    }
+
+    pub(super) fn set_flag(&mut self, slot: u8, r: u32) {
+        match slot {
+            crate::P => self.invert_low_bit(27, r), // Parity of !P as a single bit.
+            crate::A => self.ubfm(28, r, 60, 59),   // LSL X28,Xr,#4
+            _ => {
+                let bit = match slot {
+                    crate::C => 29,
+                    crate::Z => 30,
+                    crate::N => 31,
+                    crate::V => 28,
+                    _ => unreachable!(),
+                };
+                self.read_nzcv(5);
+                let source = if slot == crate::C {
+                    self.invert_low_bit(4, r);
+                    4
+                } else {
+                    r
+                };
+                self.insert_bits(5, source, bit, 1); // BFI X5,Xs,#bit,#1
+                self.write_nzcv(5);
+            }
+        }
+    }
+
+    pub(super) fn transfer_flags(&mut self, load: bool) {
+        if !self.native_flags {
+            return;
+        }
+        for slot in crate::C..=crate::A {
+            if load {
+                self.raw_memory(true, 3, Place::State(slot));
+                self.set_flag(slot, 3)
+            } else {
+                self.get_flag(slot, 3);
+                self.raw_memory(false, 3, Place::State(slot))
+            }
+        }
+    }
+}
