@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use epitaph::{Error, Queue};
+
 #[cfg(any(
     target_os = "linux",
     not(all(
@@ -44,6 +46,16 @@ fn main() {
     assert!(start.elapsed() >= delay);
     assert!(SystemTime::now() > SystemTime::UNIX_EPOCH);
     assert_eq!(std::fs::read("/tmp/message").unwrap(), b"hello");
+
+    // The target's note is enough for Epitaph's own calls. Linux has none.
+    const ENOSYS: Error = Error(38);
+    let version = std::fs::read_to_string("/proc/version").unwrap();
+    let queue = Queue::new(1 << 20);
+    if version.contains("epitaph") {
+        queue.expect("a queue");
+    } else {
+        assert_eq!(queue.unwrap_err(), ENOSYS);
+    }
 
     let child = Command::new(env::current_exe().unwrap())
         .env("CHILD", "panic")

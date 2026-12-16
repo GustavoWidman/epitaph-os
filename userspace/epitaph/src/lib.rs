@@ -27,7 +27,17 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-/// Makes the program one of Epitaph's.
+/// Makes the program one of Epitaph's. It already is one if it is built for
+/// `<arch>-unknown-epitaph`.
+#[cfg(target_os = "epitaph")]
+#[macro_export]
+macro_rules! native {
+    () => {};
+}
+
+/// Makes the program one of Epitaph's. It already is one if it is built for
+/// `<arch>-unknown-epitaph`.
+#[cfg(not(target_os = "epitaph"))]
 #[macro_export]
 macro_rules! native {
     () => {

@@ -10,6 +10,9 @@ publish = false
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "fs"] }
 
+[dependencies]
+epitaph = { path = "../../epitaph" }
+
 [profile.dev]
 debug = false
 incremental = false
