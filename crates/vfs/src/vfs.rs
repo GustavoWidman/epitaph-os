@@ -644,7 +644,11 @@ impl Vfs {
         kind: NodeKind,
         perm: u32,
     ) -> Result<Path> {
-        dir.confine(caller.cred, making(kind.file_type()))?;
+        let right = match kind {
+            NodeKind::CharDevice(Dev { major: 0, minor: 0 }) => Fs::LANDLOCK_ACCESS_FS_MAKE_REG,
+            _ => making(kind.file_type()),
+        };
+        dir.confine(caller.cred, right)?;
         dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
         match kind {
             // A whiteout stands for no device.

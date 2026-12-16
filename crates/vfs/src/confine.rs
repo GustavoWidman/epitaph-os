@@ -148,8 +148,17 @@ impl Move<'_> {
         let back = self
             .replaced
             .filter(|_| self.rename == Some(RenameMode::Exchange));
-        let mut takes = back.map_or(Fs(0), |back| making(back.file_type()));
-        let mut gives = making(self.file.file_type());
+        let create = |path: &Path| match path.file_type() {
+            FileType::CharDevice if path.metadata().rdev == crate::Dev::default() => {
+                Fs::LANDLOCK_ACCESS_FS_MAKE_REG
+            }
+            kind => making(kind),
+        };
+        let mut takes = back.map_or(Fs(0), create);
+        if matches!(self.rename, Some(RenameMode::Whiteout { .. })) {
+            takes |= Fs::LANDLOCK_ACCESS_FS_MAKE_REG;
+        }
+        let mut gives = create(self.file);
         if self.rename.is_some() {
             takes |= removing(self.file.is_dir());
             gives |= self
