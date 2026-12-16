@@ -60,6 +60,8 @@ pub struct Features {
     pub carryless: bool,
     /// Arm AES instructions or x86 AES-NI.
     pub aes: bool,
+    /// Arm SHA1 and SHA2 or x86 SHA extensions.
+    pub sha: bool,
 }
 
 /// Where control goes after a block. The state holds the chosen address,

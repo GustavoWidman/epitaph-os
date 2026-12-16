@@ -9,6 +9,7 @@ mod lanes;
 mod memory;
 mod packed_strings;
 mod repeat;
+mod sha;
 mod sse4;
 mod ssse3;
 mod vector;

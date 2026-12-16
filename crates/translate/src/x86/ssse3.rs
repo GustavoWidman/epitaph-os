@@ -9,6 +9,8 @@ impl Reader<'_> {
     pub(super) fn ssse3(&mut self, map: u8) -> Option<()> {
         let op = self.byte()?;
         match (map, op) {
+            (0x38, 0xc8..=0xcd) if !self.word => return self.sha(op),
+            (0x3a, 0xcc) if !self.word => return self.sha_rounds(),
             (0x38, 0xf0 | 0xf1) => return self.movbe(op == 0xf1),
             (0x38, 0..=0x0b | 0x1c..=0x1e) | (0x3a, 0x0f) => {}
             _ if self.word => return self.sse4(map, op),

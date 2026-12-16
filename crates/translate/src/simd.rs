@@ -103,6 +103,22 @@ pub(super) enum Packed {
     Zip(bool),
     Carryless(u8),
     Aes(Aes),
+    Sha(Sha),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Sha {
+    Next,
+    Message1,
+    Message2,
+    Rounds(u8),
+    Rounds256,
+    Schedule1,
+    Schedule2,
+}
+
+impl Sha {
+    pub const K: [u32; 4] = [0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6];
 }
 
 #[derive(Clone, Copy, Debug)]

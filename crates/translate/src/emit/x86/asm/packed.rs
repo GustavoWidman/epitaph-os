@@ -22,6 +22,31 @@ impl X86 {
         };
         self.movdqu(true, 0, left);
         let opcode = match v.op {
+            Sha(op) => {
+                use crate::simd::Sha::*;
+                // SHA256RNDS2 consumes XMM0 implicitly. Preserve the
+                // original state until all three inputs have been read.
+                self.movdqu(true, 2, right);
+                self.movdqu(true, 1, left);
+                if matches!(op, Rounds256) {
+                    self.movdqu(true, 0, crate::VECTOR);
+                }
+                if let Rounds(control) = op {
+                    self.bytes(&[0x0f, 0x3a, 0xcc, 0xca, control]);
+                } else {
+                    let opcode = match op {
+                        Next => 0xc8,
+                        Message1 => 0xc9,
+                        Message2 => 0xca,
+                        Rounds256 => 0xcb,
+                        Schedule1 => 0xcc,
+                        Schedule2 => 0xcd,
+                        Rounds(_) => unreachable!(),
+                    };
+                    self.bytes(&[0x0f, 0x38, opcode, 0xca]);
+                }
+                return self.movdqu(false, 1, v.dst);
+            }
             Aes(op) => {
                 use crate::simd::Aes::*;
                 self.movdqu(true, 1, right);

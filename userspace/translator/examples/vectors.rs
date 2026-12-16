@@ -34,6 +34,8 @@ mod ordering;
 mod packed_strings;
 #[path = "vectors/program.rs"]
 mod program;
+#[path = "vectors/sha.rs"]
+mod sha;
 #[path = "vectors/x87.rs"]
 mod x87;
 

@@ -188,6 +188,9 @@ pub fn unit<'a>(
             if i.vector.is_some_and(|v| match v.op {
                 crate::simd::Packed::Carryless(_) => !features.carryless,
                 crate::simd::Packed::Aes(_) => !features.aes,
+                crate::simd::Packed::Sha(kind) => {
+                    !features.sha || host == Arch::Arm && matches!(kind, crate::simd::Sha::Next)
+                }
                 _ => false,
             }) {
                 i.vector = None;

@@ -5,6 +5,7 @@ mod aes;
 mod integer;
 mod memory;
 mod mxcsr;
+mod sha;
 use super::*;
 use crate::ir::Carry;
 use crate::ir::ShiftKind::{self, *};
@@ -52,6 +53,7 @@ impl Arm {
         let size = (v.bits.ilog2() - 3) << 22;
         let unsigned = |signed: bool| u32::from(!signed) << 29;
         let opcode = match v.op {
+            Sha(op) => return self.sha(reg(v.dst), reg(v.y), op),
             Aes(op) => return self.aes(reg(v.dst), reg(v.y), op),
             Carryless(control) => {
                 const PMULL: u32 = 0x0ee0e000;
