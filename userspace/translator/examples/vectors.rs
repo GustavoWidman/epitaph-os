@@ -12,6 +12,8 @@ mod families;
 mod fault;
 #[path = "../src/host.rs"]
 mod host;
+#[path = "vectors/integer.rs"]
+mod integer;
 #[allow(
     dead_code,
     reason = "only the main binary needs ELF loading and syscall forwarding"
@@ -445,6 +447,7 @@ fn main() {
             let count = args.get(1).map_or(DEFAULT, |n| n.parse().unwrap());
             if mode == Some("check") {
                 families::check(count);
+                integer::check();
                 let other = if HOST == Arch::Arm {
                     Arch::X86
                 } else {
