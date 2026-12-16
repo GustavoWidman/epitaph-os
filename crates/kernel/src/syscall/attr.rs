@@ -45,6 +45,65 @@ fn lookup(caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Pa
     vfs().lookup(caller, dirfd, path, flags)
 }
 
+/// The extensible file_attr structure uses XFS flag numbers.
+pub fn file_attr(dirfd: i32, name: u64, buf: u64, size: u64, flags: u32, set: bool) -> Result {
+    use vfs::flags::{APPEND, COMMON, IMMUTABLE, NOATIME, NODUMP};
+    let flags = AtFlags(flags);
+    let allowed = AtFlags::AT_EMPTY_PATH | AtFlags::AT_SYMLINK_NOFOLLOW;
+    if flags.0 & !allowed.0 != 0 || size < 24 {
+        return Err(Errno::EINVAL);
+    }
+    if size > PAGE_SIZE as u64 {
+        return Err(Errno::E2BIG);
+    }
+    let input = if set {
+        let attr = uaccess::read_sized::<[u64; 3]>(buf, size as usize)?;
+        if attr[0] & !0x800f_ffff != 0 {
+            return Err(Errno::EINVAL);
+        }
+        Some(attr)
+    } else {
+        None
+    };
+    let path = if flags.contains(AtFlags::AT_EMPTY_PATH) && name == 0 {
+        Vec::new()
+    } else {
+        read_path(name)?.into()
+    };
+    let at = with_caller(|caller| lookup(caller, dirfd, &path, flags))?;
+    let old = at.inode().file_flags().ok_or(Errno::EOPNOTSUPP)?;
+    let pairs = [
+        (IMMUTABLE, 8u64),
+        (APPEND, 16),
+        (NODUMP, 128),
+        (NOATIME, 64),
+    ];
+    if let Some([xflags, extent, project]) = input {
+        if xflags & !0xd8 != 0 || extent as u32 != 0 || project != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let mut flags = old & !COMMON;
+        for (flag, xflag) in pairs {
+            if xflags & xflag != 0 {
+                flags |= flag;
+            }
+        }
+        at.set_file_flags(&process::cred(), flags)?;
+    } else {
+        let mut xflags = 0u64;
+        for (flag, xflag) in pairs {
+            if old & flag != 0 {
+                xflags |= xflag;
+            }
+        }
+        uaccess::write(buf, &[xflags, 0, 0])?;
+        if size > 24 {
+            uaccess::copy_to_user(buf + 24, &alloc::vec![0;size as usize-24])?;
+        }
+    }
+    Ok(0)
+}
+
 pub fn renameat2(old_dirfd: i32, old: u64, new_dirfd: i32, new: u64, flags: u32) -> Result {
     rename(
         (old_dirfd, &read_path(old)?),
@@ -313,6 +372,12 @@ pub(crate) fn allocate(file: &OpenFile, mode: u32, offset: i64, len: i64) -> Res
     }
     if location.read_only() {
         return Err(Errno::EROFS);
+    }
+    if location.has_flag(vfs::flags::IMMUTABLE)
+        || mode & !FallocFlags::FALLOC_FL_KEEP_SIZE != FallocFlags(0)
+            && location.has_flag(vfs::flags::APPEND)
+    {
+        return Err(Errno::EPERM);
     }
     if !mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE) {
         check_new_size(location, offset.saturating_add(len) as u64)?;
@@ -709,6 +774,9 @@ fn may_use_xattr(caller: &Caller, location: &Path, name: &[u8], access: Access) 
 fn may_change_xattr(location: &Path, name: &[u8], value: Option<&[u8]>) -> Result<()> {
     if location.read_only() {
         return Err(Errno::EROFS);
+    }
+    if location.has_flag(vfs::flags::PROTECTED) {
+        return Err(Errno::EPERM);
     }
     with_caller(|caller| {
         may_use_xattr(caller, location, name, Access::WRITE)?;
