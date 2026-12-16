@@ -64,6 +64,22 @@ fn id(path: &str) -> u64 {
     statx[18]
 }
 
+/// `statx` says that a file is the root of a mount, and that it knows when
+/// one is not.
+fn roots() {
+    const MOUNT_ROOT: u64 = 0x2000;
+    let told = |path: &str| {
+        let (name, mut statx) = (text(path), [0u64; 32]);
+        let buf = statx.as_mut_ptr() as u64;
+        must(call(Sys::statx, [CWD, at(&name), 0, 0, buf]), "statx");
+        let (attributes, known) = (statx[1], statx[7]);
+        expect(known & MOUNT_ROOT, MOUNT_ROOT, "what statx knows");
+        attributes & MOUNT_ROOT != 0
+    };
+    expect(told(HERE), true, "the root of a mount");
+    expect(told(&path("made")), false, "a directory in it");
+}
+
 fn request(id: u64, param: u64, ns: u64) -> [u64; 4] {
     [32, id, param, ns]
 }
@@ -329,6 +345,7 @@ fn main() {
         for name in ["made", "other"] {
             must(fs::create_dir(path(name)), "mkdir");
         }
+        roots();
         described();
         options();
         mapped();
