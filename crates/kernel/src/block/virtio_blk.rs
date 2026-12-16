@@ -212,7 +212,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
             max_discard_sectors: u64::from(config.max_discard_sectors),
             max_write_zeroes_sectors: u64::from(config.max_write_zeroes_sectors),
         },
-        driver: blk,
+        driver: crate::block::Backend::Hardware(blk),
         stats: Default::default(),
         sequence: 0,
         users: Default::default(),

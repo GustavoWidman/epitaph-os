@@ -307,11 +307,11 @@ fn add_namespace(
             max_discard_sectors: u64::from(u32::MAX) << block_shift,
             max_write_zeroes_sectors: 0,
         },
-        driver: Arc::new(Namespace {
+        driver: crate::block::Backend::Hardware(Arc::new(Namespace {
             controller: controller.clone(),
             id: name.id,
             block_shift,
-        }),
+        })),
         stats: Default::default(),
         sequence: 0,
         users: Default::default(),

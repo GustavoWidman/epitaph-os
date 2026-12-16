@@ -67,6 +67,13 @@ impl Drop for BlockFile {
             users.whole_claimed = false;
             users.claims.remove(&self.device.dev);
         }
+        if users.count == 0 {
+            if let Some(driver) = self.device.disk.loop_device() {
+                let backing = driver.last_close(&users);
+                drop(users);
+                drop(backing);
+            }
+        }
     }
 }
 
@@ -75,6 +82,13 @@ impl BlockFile {
     /// an open with `O_EXCL`.
     pub fn open(device: Arc<BlockDevice>, exclusive: bool) -> Result<Self, Errno> {
         let mut users = device.disk.users.lock();
+        if device
+            .disk
+            .loop_device()
+            .is_some_and(|driver| driver.rundown.load(core::sync::atomic::Ordering::Acquire))
+        {
+            return Err(Errno::ENXIO);
+        }
         if device.removed.load(core::sync::atomic::Ordering::Acquire) {
             return Err(Errno::ENXIO);
         }
@@ -94,7 +108,7 @@ impl BlockFile {
     /// The unit Linux would cache the device in: the largest block, up to a
     /// page, that its length is a multiple of.
     fn buffer_size(&self) -> i32 {
-        let mut size = u64::from(self.device.disk.sector_size);
+        let mut size = u64::from(self.device.disk.logical());
         while size < PAGE_SIZE as u64 && self.device.bytes().is_multiple_of(size * 2) {
             size *= 2;
         }
@@ -109,7 +123,7 @@ impl BlockFile {
             return Err(Errno::EBADF);
         }
         let [start, len]: [u64; 2] = uaccess::read(arg)?;
-        let block = u64::from(self.device.disk.sector_size);
+        let block = u64::from(self.device.disk.logical());
         if start % block != 0 || len % block != 0 {
             return Err(Errno::EINVAL);
         }
@@ -173,9 +187,9 @@ impl FileOps for BlockFile {
         let disk = &device.disk;
         match cmd {
             BLKGETSIZE64 => uaccess::write(arg, &device.bytes())?,
-            BLKGETSIZE => uaccess::write(arg, &device.sectors)?,
-            BLKSSZGET => uaccess::write(arg, &(disk.sector_size as i32))?,
-            BLKPBSZGET | BLKIOMIN => uaccess::write(arg, &disk.physical_sector_size)?,
+            BLKGETSIZE => uaccess::write(arg, &device.sectors())?,
+            BLKSSZGET => uaccess::write(arg, &(disk.logical() as i32))?,
+            BLKPBSZGET | BLKIOMIN => uaccess::write(arg, &disk.physical())?,
             BLKBSZGET => uaccess::write(arg, &self.buffer_size())?,
             BLKROGET => uaccess::write(arg, &i32::from(device.read_only()))?,
             BLKROTATIONAL => uaccess::write(arg, &u16::from(disk.features.rotational))?,
@@ -187,7 +201,7 @@ impl FileOps for BlockFile {
                 let ahead = READAHEAD * PAGE_SIZE as u64 / SECTOR_SIZE;
                 uaccess::write(arg, &ahead)?;
             }
-            BLKGETDISKSEQ => uaccess::write(arg, &disk.sequence)?,
+            BLKGETDISKSEQ => uaccess::write(arg, &disk.diskseq())?,
             // The kernel takes no disk to have a best request size, blocks
             // that start elsewhere than at 0, or zones, or to promise zeros
             // after a discard.
@@ -207,7 +221,12 @@ impl FileOps for BlockFile {
             }
             BLKDISCARD => self.erase(file, Op::Discard, arg)?,
             BLKZEROOUT => self.erase(file, Op::WriteZeroes, arg)?,
-            _ => return Err(Errno::ENOTTY),
+            _ => {
+                return disk
+                    .loop_device()
+                    .ok_or(Errno::ENOTTY)?
+                    .ioctl(self, file, cmd, arg)
+            }
         }
         Ok(0)
     }

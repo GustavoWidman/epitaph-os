@@ -73,9 +73,8 @@ use vfs::{
 
 use crate::{
     block::{
-        cache::page_address,
         pages::{Lookup, Pages},
-        Batch, BlockDevice, BlockFile, Completion, Op, Segment, SECTOR_SIZE,
+        Batch, BlockDevice, BlockFile, Bounce, Completion, Op, Submitted, SECTOR_SIZE,
     },
     cgroup::memory::{self, Account},
     log,
@@ -1048,13 +1047,13 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>
         );
         return Err(Errno::EINVAL);
     }
-    if stats.block_size < device.disk.sector_size {
+    if stats.block_size < device.disk.logical() {
         log!(
             Error,
             "Epitaph ext4: {} has {}-byte blocks on a disk of {}-byte ones",
             device.name,
             stats.block_size,
-            device.disk.sector_size
+            device.disk.logical()
         );
         return Err(Errno::EINVAL);
     }
@@ -1284,79 +1283,7 @@ impl FileSystem for Ext4Fs {
     }
 }
 
-/// Page-aligned kernel memory that direct I/O moves file data through,
-/// so every page of it is one frame the disk can reach.
-struct Bounce {
-    ptr: core::ptr::NonNull<u8>,
-    layout: core::alloc::Layout,
-}
-
 impl Bounce {
-    fn new(len: usize) -> Result<Self, Errno> {
-        let layout = core::alloc::Layout::from_size_align(len.max(1), PAGE_SIZE)
-            .map_err(|_| Errno::EINVAL)?;
-        // SAFETY: the layout has a non-zero size.
-        let ptr = unsafe { alloc::alloc::alloc(layout) };
-        let ptr = core::ptr::NonNull::new(ptr).ok_or(Errno::ENOMEM)?;
-        Ok(Self { ptr, layout })
-    }
-
-    /// Copies `bytes` in at `pos`, and returns how many they are.
-    fn put(&mut self, pos: usize, bytes: &[u8]) -> usize {
-        self.bytes_mut()[pos..pos + bytes.len()].copy_from_slice(bytes);
-        bytes.len()
-    }
-
-    /// Zeroes `len` bytes at `pos`.
-    fn zero(&mut self, pos: usize, len: usize) {
-        assert!(pos + len <= self.layout.size());
-        // SAFETY: as above.
-        unsafe { core::ptr::write_bytes(self.ptr.as_ptr().add(pos), 0, len) };
-    }
-
-    /// Its bytes, for the caller to fill.
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: the allocation holds `layout.size()` bytes, ours alone,
-        // and any byte is a valid value.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
-    }
-
-    /// Its bytes, all of which a read or `zero` filled.
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: as above.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size()) }
-    }
-
-    /// Adds `op` of `len` bytes at `pos` to `batch`, from `sector` on, in
-    /// pieces that each stay inside one page of the buffer.
-    fn push(
-        &mut self,
-        batch: &mut Batch<'_>,
-        op: Op,
-        mut sector: u64,
-        mut pos: usize,
-        len: usize,
-    ) -> Result<(), Errno> {
-        let end = pos + len;
-        while pos < end {
-            let piece = (pos / PAGE_SIZE + 1) * PAGE_SIZE;
-            let piece = piece.min(end) - pos;
-            // SAFETY: `pos` lies inside the allocation.
-            let virt = unsafe { self.ptr.as_ptr().add(pos) } as u64;
-            let segment = Segment {
-                phys: crate::mm::PhysAddr::from_direct(virt).as_u64(),
-                len: piece as u32,
-            };
-            match op {
-                Op::Read => batch.read(sector, segment)?,
-                _ => batch.write(sector, segment)?,
-            }
-            sector += piece as u64 / SECTOR_SIZE;
-            pos += piece;
-        }
-        Ok(())
-    }
-
     /// Adds the writes of the buffer, which starts at block `first` of a
     /// file, to the blocks of `runs`.
     fn push_runs(
@@ -1374,16 +1301,6 @@ impl Bounce {
     }
 }
 
-// SAFETY: the memory is the buffer's alone, whichever thread holds it.
-unsafe impl Send for Bounce {}
-
-impl Drop for Bounce {
-    fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout.
-        unsafe { alloc::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
-    }
-}
-
 /// The disk is done with a direct transfer of the file's.
 impl Watcher for Node {
     fn wake(self: Arc<Self>, _events: PollEvents) {
@@ -1394,7 +1311,7 @@ impl Watcher for Node {
 /// A direct transfer between a file's blocks and `bounce`.
 struct Direct {
     node: Arc<Node>,
-    bounce: Bounce,
+    bounce: Submitted,
     op: Op,
     /// The file's bytes it moves, which may end inside the last sector.
     len: usize,
@@ -1433,7 +1350,7 @@ impl DirectIo for Direct {
             moved?;
             return match self.len {
                 0 => Ok(0),
-                len => sink(&self.bounce.bytes()[..len]),
+                len => self.bounce.read(len, sink),
             };
         }
         self.node.shared.data_writes.fetch_add(1, Ordering::AcqRel);
@@ -2099,11 +2016,14 @@ impl Node {
                     result = Err(Errno::EIO);
                     continue;
                 };
-                let segment = Segment {
-                    phys: page_address(&page, 0),
-                    len: PAGE as u32,
-                };
-                if let Err(err) = batch.write((run.physical + at) * PAGE / SECTOR_SIZE, segment) {
+
+                if let Err(err) = batch.page(
+                    Op::Write,
+                    (run.physical + at) * PAGE / SECTOR_SIZE,
+                    &page,
+                    0,
+                    PAGE_SIZE,
+                ) {
                     result = Err(err);
                     continue;
                 }
@@ -2302,11 +2222,14 @@ impl Node {
                     zero();
                     continue;
                 };
-                let segment = Segment {
-                    phys: page_address(&page, at * block_size as usize),
-                    len: block_size as u32,
-                };
-                if let Err(err) = batch.read(physical * block_size / SECTOR_SIZE, segment) {
+
+                if let Err(err) = batch.page(
+                    Op::Read,
+                    physical * block_size / SECTOR_SIZE,
+                    &page,
+                    at * block_size as usize,
+                    block_size as usize,
+                ) {
                     log!(
                         Error,
                         "Epitaph ext4: inode {} maps block {physical} past the device",
@@ -2429,11 +2352,14 @@ impl Node {
             return Ok(());
         };
         let mut batch = Batch::new(&self.shared.device);
-        let segment = Segment {
-            phys: page_address(&page, 0),
-            len: PAGE as u32,
-        };
-        batch.write(physical * PAGE / SECTOR_SIZE, segment)?;
+
+        batch.page(
+            Op::Write,
+            physical * PAGE / SECTOR_SIZE,
+            &page,
+            0,
+            PAGE_SIZE,
+        )?;
         batch.submit().wait()
     }
 
@@ -2570,7 +2496,7 @@ impl Node {
     fn send_direct(&self, batch: Batch<'_>, bounce: Bounce, op: Op, len: usize) -> Box<Direct> {
         let node = self.me.upgrade().expect("a node in use has an owner");
         self.direct.fetch_add(1, Ordering::AcqRel);
-        let done = batch.submit();
+        let (done, bounce) = batch.submit_buffer(bounce);
         if !done.watch(node.clone()) {
             node.direct_over();
         }
@@ -2592,7 +2518,7 @@ impl Node {
         mut bounce: Bounce,
         offset: u64,
     ) -> Result<Option<Box<dyn DirectIo>>, Errno> {
-        let len = bounce.layout.size();
+        let len = bounce.capacity();
         let pages = offset / PAGE..(offset + len as u64) / PAGE;
         // The reservation makes sure the blocks do not come out of what
         // delayed pages were promised.
@@ -3029,7 +2955,7 @@ impl Inode for Node {
 
     fn direct_alignment(&self) -> Option<u64> {
         self.data().ok()?;
-        Some(u64::from(self.shared.device.disk.sector_size))
+        Some(u64::from(self.shared.device.disk.logical()))
     }
 
     /// Reads sectors straight from the file's blocks, after any change the
@@ -3040,7 +2966,7 @@ impl Inode for Node {
         let _io = self.steady()?;
         let mut want = (len as u64).min(self.size().saturating_sub(offset)) as usize;
         let device = &self.shared.device;
-        let mut bounce = Bounce::new(want.next_multiple_of(device.disk.sector_size as usize))?;
+        let mut bounce = Bounce::new(want.next_multiple_of(device.disk.logical() as usize))?;
         let mut batch = Batch::new(device);
         if self.raw().is_inline() {
             let mut at = 0;
@@ -3058,7 +2984,7 @@ impl Inode for Node {
             if sched::may_wait() {
                 self.write_back()?;
             }
-            self.each_run(offset, bounce.layout.size(), |pos, sector, len| {
+            self.each_run(offset, bounce.capacity(), |pos, sector, len| {
                 match sector {
                     Some(sector) => bounce.push(&mut batch, Op::Read, sector, pos, len)?,
                     None => bounce.zero(pos, len),
@@ -3181,7 +3107,8 @@ impl Inode for Node {
             drop(io);
             return self.write_through_cache(at, buf);
         };
-        let written = batch.submit().wait();
+        let (done, _buffer) = batch.submit_buffer(bounce);
+        let written = done.wait();
         self.shared.data_writes.fetch_add(1, Ordering::AcqRel);
         let time = now();
         let recorded = written.and_then(|()| self.record_growth(&landing, end, time));

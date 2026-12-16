@@ -1,8 +1,8 @@
 //! The machine's devices as programs see them: the place each has in `/sys`,
 //! what it is, the driver that has it and what udev hears of it. Those a
 //! driver finds and those that are always there are added while the kernel
-//! boots, and stay. The interfaces of a network, which come and go, are not
-//! among them: each knows the device it is on, if it is on one.
+//! boots. A loop disk or a partition can also come and go at runtime.
+//! Network interfaces keep a reference to their device separately.
 
 mod probe;
 
@@ -263,7 +263,7 @@ impl Device {
             add("MODALIAS", &modalias);
         }
         if let What::Block(device) = &self.what {
-            add("DISKSEQ", &device.disk.sequence);
+            add("DISKSEQ", &device.disk.diskseq());
             if let Some(partition) = &device.partition {
                 add("PARTN", &partition.number);
                 if !partition.label.is_empty() {
