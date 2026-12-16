@@ -89,3 +89,34 @@ impl Arm {
         self.barrier();
     }
 }
+
+impl Arm {
+    /// Validate both halves with a single exclusive transaction. An
+    /// interrupted transaction retries only while both values still match.
+    pub(super) fn store_exclusive_pair(&mut self, first: u8, second: u8) {
+        let top = self.code.len();
+        self.acquire_pair();
+        self.raw_memory(true, 4, Place::State(crate::EXPECTED));
+        self.raw_memory(true, 5, Place::State(crate::EXPECTED_HIGH));
+        self.logical(Xor, 64, 2, 2, 4);
+        self.logical(Xor, 64, 3, 3, 5);
+        self.logical(Or, 64, 2, 2, 3);
+        for (src, dst) in [(first, 4), (second, 5)] {
+            if src == 31 {
+                self.mov(dst, 31)
+            } else {
+                self.memory(true, dst, Place::State(src))
+            }
+        }
+        let mismatch = self.branch_zero(2, false);
+        self.release_pair();
+        let retry = self.branch_zero(2, false);
+        self.patch(retry, top);
+        self.mov(1, 2);
+        let done = self.jump(false);
+        self.bind(mismatch);
+        self.clear_exclusive();
+        self.mov_zero(1, 1);
+        self.bind(done);
+    }
+}

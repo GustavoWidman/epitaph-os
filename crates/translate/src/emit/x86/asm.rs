@@ -685,3 +685,9 @@ impl X86 {
         }
     }
 }
+
+impl X86 {
+    pub(super) fn not_equal_accumulator(&mut self) {
+        self.bytes(&[0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0]); // SETNE AL, MOVZX EAX,AL
+    }
+}

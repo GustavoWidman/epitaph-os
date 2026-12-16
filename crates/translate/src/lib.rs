@@ -88,6 +88,9 @@ pub enum FlagSource {
     Product,
     /// The x86 host is re-entering an Arm loop with CMP flags still live.
     ArmCompare,
+    /// A paired store is using RBX as a compare-exchange operand.
+    /// R10 holds its original guest value until the store completes.
+    SavedRbx,
 }
 
 impl FlagSource {
@@ -107,7 +110,7 @@ impl FlagSource {
         let [c, z, n, v] = [29, 30, 31, 28].map(|bit| (pstate >> bit) & 1u64);
         let (carry, overflow) = match self {
             Self::Inverted => (c ^ 1, v),
-            Self::ArmCompare => unreachable!(),
+            Self::ArmCompare | Self::SavedRbx => unreachable!(),
             Self::Direct => (c, v),
             Self::Product => {
                 let full = regs[4] as i64;
@@ -184,6 +187,8 @@ pub struct State {
     pub divisor: u64,
     /// Arm floating point status, including cumulative saturation.
     pub fpsr: u64,
+    /// High half of the value read by a 128-bit Arm exclusive load.
+    pub expected_high: u64,
 }
 
 const PC: u8 = 32;
@@ -200,8 +205,9 @@ const RESERVATION: u8 = VECTOR + 64;
 const EXPECTED: u8 = RESERVATION + 1;
 const DIVISOR: u8 = EXPECTED + 1;
 const FPSR: u8 = DIVISOR + 1;
+const EXPECTED_HIGH: u8 = FPSR + 1;
 const SLOTS: usize = size_of::<State>() / size_of::<u64>();
-const _: () = assert!(SLOTS == FPSR as usize + 1);
+const _: () = assert!(SLOTS == EXPECTED_HIGH as usize + 1);
 
 /// Exclusive upper limit for guest allocations. Generated accesses use
 /// the guest pointer directly and rely on the process page tables.

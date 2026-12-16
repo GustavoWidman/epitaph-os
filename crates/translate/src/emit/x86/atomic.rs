@@ -42,3 +42,25 @@ impl X86 {
         self.zero_extend_accumulator(bits);
     }
 }
+
+impl X86 {
+    /// CMPXCHG16B reads RDX:RAX and RCX:RBX. The fault map records
+    /// R10 as the temporary home of the guest value pinned to RBX.
+    pub(super) fn store_exclusive_pair(&mut self, first: u8, second: u8) {
+        self.mov(6, 0);
+        self.mov(10, 3);
+        for (src, dst) in [(second, 1), (first, 3)] {
+            let place = if src == 31 {
+                Place::Immediate(0)
+            } else {
+                Place::State(src)
+            };
+            self.materialize(dst, place);
+        }
+        self.raw_memory(LOAD, 0, Place::State(crate::EXPECTED));
+        self.raw_memory(LOAD, 2, Place::State(crate::EXPECTED_HIGH));
+        self.locked_pair(64);
+        self.mov(3, 10);
+        self.not_equal_accumulator();
+    }
+}

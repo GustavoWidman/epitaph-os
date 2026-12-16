@@ -91,6 +91,9 @@ pub(super) enum Op {
     /// CMPXCHG8B or CMPXCHG16B, with the width of one half. Commits RDX:RAX and ZF only
     /// after a successful exclusive store, even on a mismatch.
     ComparePair(u8),
+    /// The reservation holds the expected pair. Store these two
+    /// registers if it still matches and return zero on success.
+    StoreExclusivePair(u8, u8),
     /// A single full vector transfer. No later operation in this
     /// instruction can fault, so a successful load commits both lanes.
     Transfer {
@@ -248,7 +251,10 @@ impl Builder {
                 || self.steps.borrow().iter().any(|s| {
                     matches!(
                         s.op,
-                        Op::Store(..) | Op::Atomic(..) | Op::Transfer { load: false, .. }
+                        Op::Store(..)
+                            | Op::Atomic(..)
+                            | Op::StoreExclusivePair(..)
+                            | Op::Transfer { load: false, .. }
                     )
                 }))
         {

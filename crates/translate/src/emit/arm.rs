@@ -605,6 +605,7 @@ impl Machine for Arm {
             Op::Float(op, bits) => self.float_binary(op, bits),
             Op::Fence => self.barrier(),
             Op::ComparePair(bits) => self.compare_pair(bits),
+            Op::StoreExclusivePair(first, second) => self.store_exclusive_pair(first, second),
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
             Op::SkipZero(_) | Op::Transfer { .. } => unreachable!(),
             Op::Compute(_) => unreachable!(),

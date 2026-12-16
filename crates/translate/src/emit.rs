@@ -107,6 +107,9 @@ trait Machine {
     }
     fn jump(&mut self, conditional: bool) -> usize;
     fn patch(&mut self, at: usize, to: usize);
+    fn saves_rbx(&self) -> bool {
+        false
+    }
     fn enter(&mut self);
     fn loop_body(&mut self, _node: &Node, _features: Features, _sites: &mut Vec<Site>) -> bool {
         false
@@ -217,6 +220,10 @@ fn body<M: Machine>(
                 let next = m.code().len();
                 m.patch(skip, next);
                 continue;
+            }
+            if matches!(s.op, Op::StoreExclusivePair(..)) && m.saves_rbx() {
+                // No guest access precedes this store in the instruction.
+                sites.last_mut().unwrap().flags = FlagSource::SavedRbx;
             }
             m.apply(s.op, features);
             if !matches!(

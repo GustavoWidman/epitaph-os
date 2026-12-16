@@ -377,10 +377,11 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             put(b, d, value)
         }
         _ if w & 0xfffff0ff == 0xd503305f => b.write(crate::RESERVATION, Imm(0)),
+        _ if w & 0xbfa00000 == 0x88200000 => exclusive_pair(b, &i, next)?,
         _ if w & 0x3fa07c00 == 0x08007c00 => {
             let width = 8 << i.field(30, 2);
             let addr = Reg(n);
-            let tag = b.alu(Or, addr, Imm(u64::from(width) << 32));
+            let tag = reservation(b, addr, width, false);
             if i.bit(22) {
                 if m != SP {
                     return None;
@@ -441,6 +442,60 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         _ => simd(b, &i)?,
     }
     Some(4)
+}
+
+/// Address bits 0..46 and distinct size tags for single and paired
+/// reservations. A guest address can never overlap the size field.
+fn reservation(b: &Builder, addr: Value, width: u8, pair: bool) -> Value {
+    let tag = u64::from(width) | (u64::from(pair) << 8);
+    b.alu(Or, addr, Imm(tag << 48))
+}
+
+fn exclusive_pair(b: &Builder, i: &Word, next: u64) -> Option<()> {
+    let (first, second, base, status) = (i.r(0), i.r(10), i.r(5), i.r(16));
+    let bits = if i.bit(30) { 64 } else { 32 };
+    let addr = Reg(base);
+    let tag = reservation(b, addr, bits, true);
+    if i.bit(22) {
+        if status != SP || first == second {
+            return None;
+        }
+        let low = b.load(addr, 64);
+        b.write(crate::RESERVATION, tag);
+        b.write(crate::EXPECTED, low);
+        if bits == 32 {
+            put(b, first, b.low(low, 32));
+            put(b, second, b.alu(Shr, low, Imm(32)));
+        } else {
+            let high = b.load(b.alu(Add, addr, Imm(8)), 64);
+            b.write(crate::EXPECTED_HIGH, high);
+            put(b, first, low);
+            put(b, second, high);
+        }
+        if i.bit(15) {
+            b.fence()
+        }
+    } else {
+        if status == SP || [first, second, base].contains(&status) {
+            return None;
+        }
+        let held = b.alu(Eq, Reg(crate::RESERVATION), tag);
+        b.step(crate::ir::Op::SkipZero(Some(status)), held, Imm(next));
+        let failed = if bits == 32 {
+            let packed = b.alu(Or, b.low(reg(first), 32), b.alu(Shl, reg(second), Imm(32)));
+            let old = b.atomic(Atomic::Compare(crate::EXPECTED), 64, addr, packed);
+            b.invert(b.alu(Eq, old, Reg(crate::EXPECTED)))
+        } else {
+            b.step(
+                crate::ir::Op::StoreExclusivePair(first, second),
+                addr,
+                Imm(0),
+            )
+        };
+        put(b, status, failed);
+        b.jump(Imm(next), Exit::Direct(next));
+    }
+    Some(())
 }
 
 fn shifted(b: &Builder, x: Value, kind: u32, count: Value, bits: u8) -> Value {

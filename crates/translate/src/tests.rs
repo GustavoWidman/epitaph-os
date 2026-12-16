@@ -57,6 +57,22 @@ impl Cpu {
                     }
                     0
                 }
+                Op::StoreExclusivePair(first, second) => {
+                    let r = |n: u8| if n == 31 { 0 } else { self.slots[n as usize] };
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..16)?;
+                    let equal =
+                        [EXPECTED, EXPECTED_HIGH]
+                            .into_iter()
+                            .enumerate()
+                            .all(|(n, slot)| {
+                                bytes[n * 8..n * 8 + 8] == self.slots[slot as usize].to_le_bytes()
+                            });
+                    if equal {
+                        bytes[..8].copy_from_slice(&r(first).to_le_bytes());
+                        bytes[8..].copy_from_slice(&r(second).to_le_bytes());
+                    }
+                    u64::from(!equal)
+                }
                 Op::ComparePair(bits) => {
                     let len = usize::from(bits / 8);
                     let bytes = self.memory.get_mut(x as usize..)?.get_mut(..2 * len)?;

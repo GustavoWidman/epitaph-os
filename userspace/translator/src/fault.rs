@@ -153,6 +153,10 @@ unsafe fn restore(site: translate::Site, unit: &translate::Unit, context: &Ucont
     for &(guest, reg) in translate::registers(crate::HOST) {
         state.r[guest as usize] = gprs[reg as usize];
     }
+    #[cfg(target_arch = "x86_64")]
+    if site.flags == translate::FlagSource::SavedRbx {
+        state.r[3] = host.r10;
+    }
     #[cfg(target_arch = "aarch64")]
     if unit.native_flags {
         state.flags[..6].copy_from_slice(&site.flags.recover(host.pstate, &gprs));

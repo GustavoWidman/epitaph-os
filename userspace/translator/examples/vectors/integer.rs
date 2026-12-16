@@ -19,6 +19,7 @@ pub(super) fn check() {
     arm_memory(&mut rng);
     partial_registers(&mut rng);
     counts_and_checksums(&mut rng);
+    exclusive_pairs(&mut rng);
 }
 
 fn compare(case: &Case) {
@@ -698,5 +699,62 @@ fn counts_and_checksums(rng: &mut Random) {
                 }
             }
         }
+    }
+}
+
+/// Compare both exclusive widths, with and without acquire and release.
+/// X6 points to aligned data. The direct sequence may lose its monitor
+/// on an interrupt, so retry it from the original input on that path.
+fn exclusive_pairs(rng: &mut Random) {
+    for i in 0..256u32 {
+        let mut x = sample(Arch::Arm, rng);
+        let wide = i & 1 != 0;
+        let clear = i & 8 != 0;
+        let pair = 0x88200000 | u32::from(wide) << 30 | 6 << 5;
+        let first = 1 + rng.next() as u32 % 3;
+        let second = first % 3 + 1;
+        let a = 1 + rng.next() as u32 % 3;
+        let b = 1 + rng.next() as u32 % 3;
+        let offset = (rng.next() as usize % 4) * 2;
+        x.before.r[6] += (offset * 8) as u64;
+        x.bytes
+            .extend((pair | 0x5f0000 | (i & 2) << 14 | second << 10 | first).to_le_bytes());
+        if clear {
+            x.bytes.extend(0xd5033f5fu32.to_le_bytes());
+        }
+        x.bytes
+            .extend((pair | 4 << 16 | (i & 4) << 13 | b << 10 | a).to_le_bytes());
+        let (state, data) = x.execute(false);
+        let mut expected = x.before.clone();
+        expected.pc = x.bytes.len() as u64;
+        let low = x.memory[offset];
+        let high = x.memory[offset + 1];
+        expected.r[first as usize] = if wide { low } else { low & 0xffff_ffff };
+        expected.r[second as usize] = if wide { high } else { low >> 32 };
+        expected.r[4] = u64::from(clear);
+        let mut output = x.memory;
+        if !clear {
+            let (left, right) = (expected.r[a as usize], expected.r[b as usize]);
+            if wide {
+                output[offset..offset + 2].copy_from_slice(&[left, right]);
+            } else {
+                output[offset] = (left & 0xffff_ffff) | right << 32;
+            }
+        }
+        if HOST == Arch::Arm {
+            let mut direct = x.execute(true);
+            for _ in 0..8 {
+                if clear || direct.0.r[4] == 0 {
+                    break;
+                }
+                direct = x.execute(true);
+            }
+            assert_eq!(direct, (expected.clone(), output), "{:02x?}", x.bytes);
+        }
+        expected.exclusive[1] = low;
+        if wide {
+            expected.expected_high = high;
+        }
+        assert_eq!((state, data), (expected, output), "{:02x?}", x.bytes);
     }
 }

@@ -593,3 +593,14 @@ impl Arm {
         }
     }
 }
+
+impl Arm {
+    /// Load the current pair for a store-exclusive, retaining the monitor.
+    pub(super) fn acquire_pair(&mut self) {
+        self.word(0xc87f8c22); // LDAXP X2,X3,[X1]
+    }
+
+    pub(super) fn release_pair(&mut self) {
+        self.word(0xc8229424); // STLXP W2,X4,X5,[X1]
+    }
+}

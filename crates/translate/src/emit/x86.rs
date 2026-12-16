@@ -35,7 +35,10 @@ impl X86 {
                 for s in i.steps.iter().filter(|s| s.live) {
                     if matches!(
                         s.op,
-                        Op::Atomic(..) | Op::ComparePair(_) | Op::Compute(High | SignedHigh | Div)
+                        Op::Atomic(..)
+                            | Op::ComparePair(_)
+                            | Op::StoreExclusivePair(..)
+                            | Op::Compute(High | SignedHigh | Div)
                     ) {
                         return Self::default();
                     }
@@ -201,6 +204,9 @@ impl X86 {
     }
 }
 impl Machine for X86 {
+    fn saves_rbx(&self) -> bool {
+        self.1.is_some()
+    }
     fn loop_body(
         &mut self,
         node: &super::Node,
@@ -527,6 +533,7 @@ impl Machine for X86 {
             Op::Transfer { load, slot } => self.transfer_vector(slot, load),
             Op::Fence => self.mfence(),
             Op::ComparePair(bits) => self.compare_pair(bits),
+            Op::StoreExclusivePair(first, second) => self.store_exclusive_pair(first, second),
             Op::Atomic(bits, kind) => self.atomic(kind, bits),
             Op::SkipZero(_) => unreachable!(),
             Op::Compute(alu) => self.accumulator_alu(alu),
