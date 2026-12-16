@@ -546,7 +546,7 @@ impl XattrTarget {
                 let empty = flags.contains(AtFlags::AT_EMPTY_PATH);
                 let path = match path {
                     0 if empty => Vec::new(),
-                    _ => read_path(path)?,
+                    _ => read_path(path)?.into(),
                 };
                 if empty && path.is_empty() && dirfd >= 0 {
                     return XattrTarget::Fd(dirfd).resolve();

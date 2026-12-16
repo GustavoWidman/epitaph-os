@@ -42,7 +42,7 @@ fn read_name(address: u64) -> Result<alloc::vec::Vec<u8>> {
         b"" => Err(Errno::ENOENT),
         b"." | b".." => Err(Errno::EACCES),
         name if name.contains(&b'/') => Err(Errno::EACCES),
-        _ => Ok(name),
+        _ => Ok(name.into()),
     }
 }
 
