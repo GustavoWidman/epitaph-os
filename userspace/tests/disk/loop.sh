@@ -1,7 +1,9 @@
 # The loop control device and the two generations of the loop ABI.
 set -eu
 mountpoint -q /sys || mount -t sysfs none /sys
-exec /nix/profile/bin/python3 - <<'PY'
+mkdir /ram
+mount -t tmpfs none /ram
+/nix/profile/bin/python3 - <<'PY'
 import errno, os, socket, struct
 from fcntl import ioctl
 from pathlib import Path
@@ -78,6 +80,9 @@ empty = os.open("/dev/loop1", os.O_RDONLY)
 refused(errno.EINVAL, ioctl, disk, SET_FD, empty)
 os.close(empty)
 refused(errno.EBADF, ioctl, disk, CHANGE_FD, -1)
+# A type error precedes the busy check for a directory.
+directory = os.open("/", os.O_RDONLY)
+refused(errno.EINVAL, ioctl, disk, SET_FD, directory)
 image = os.open("/loop-image", os.O_CREAT | os.O_RDWR, 0o600)
 os.ftruncate(image, page * 10 + 9)
 for bad in [dict(flags=2), dict(crypt=1), dict(block=1000)]:
@@ -92,6 +97,8 @@ refused(errno.EBUSY, ioctl, disk, BLOCK_SIZE, page)
 os.close(exclusive)
 refused(errno.EBADF, ioctl, disk, SET_FD, -1)
 refused(errno.EBUSY, ioctl, disk, SET_FD, image)
+refused(errno.EINVAL, ioctl, disk, SET_FD, directory)
+os.close(directory)
 refused(errno.EINVAL, ioctl, disk, CHANGE_FD, image)
 assert size(disk) == 4*page
 assert struct.unpack("I", ioctl(disk, BLKSSZGET, bytes(4)))[0] == 1024
@@ -109,6 +116,8 @@ for index, cmd in enumerate([BLKDISCARD, BLKZEROOUT], 1):
     ioctl(disk, cmd, struct.pack("QQ", index * page, page))
 ioctl(disk, BLKFLSBUF)
 assert os.pread(disk, page*4, 0) == b"a"*page + bytes(2*page) + b"a"*page
+ioctl(disk, BLOCK_SIZE, 0)
+assert struct.unpack("I", ioctl(disk, BLKSSZGET, bytes(4)))[0] == 512
 ioctl(disk, BLOCK_SIZE, page)
 refused(errno.EINVAL, ioctl, disk, BLOCK_SIZE, 513)
 ioctl(disk, DIRECT_IO, 1)
@@ -134,11 +143,13 @@ disk = os.open(path, os.O_RDONLY)
 refused(errno.ENXIO, get, disk)
 ioctl(disk, SET_FD, image)
 assert get(disk)[8] == READ_ONLY
-replacement = os.open("/tmp/replacement", os.O_CREAT | os.O_RDWR, 0o600)
+replacement = os.open("/ram/replacement", os.O_CREAT | os.O_RDWR, 0o600)
 refused(errno.EINVAL, ioctl, disk, CHANGE_FD, replacement)
 os.ftruncate(replacement, 8*page)
 ioctl(disk, CHANGE_FD, replacement)
 assert get(disk)[1] == os.fstat(replacement).st_ino
+ioctl(disk, DIRECT_IO, 1)
+assert get(disk)[8] == READ_ONLY | DIRECT
 ioctl(disk, CLR_FD)
 refused(errno.ENXIO, get, disk)
 os.close(disk)
@@ -147,5 +158,7 @@ expect("remove")
 assert not sys.exists() and not os.path.exists(path)
 refused(errno.ENODEV, ioctl, ctl, REMOVE, number)
 os.unlink("/loop-image")
-os.unlink("/tmp/replacement")
+os.unlink("/ram/replacement")
 PY
+umount /ram
+rmdir /ram

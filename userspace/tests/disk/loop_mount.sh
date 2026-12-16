@@ -27,7 +27,9 @@ if [ "${1-}" = pressure ]; then
     rm /disk.img
     exit
 fi
-for image in /tmp/memory.img /disk.img; do
+mkdir /memory
+mount -t tmpfs none /memory
+for image in /memory/memory.img /disk.img; do
     format "$image" 80M
     mount -t ext4 -o loop "$image" /outer
     echo outside > /outer/marker
@@ -48,4 +50,5 @@ for image in /tmp/memory.img /disk.img; do
     umount /outer
     rm "$image"
 done
-rmdir /outer /inner
+umount /memory
+rmdir /outer /inner /memory
