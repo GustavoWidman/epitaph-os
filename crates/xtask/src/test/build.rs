@@ -269,6 +269,10 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     "rust-x86_64",
                     "atomic-x86_64",
                     "atomic-aarch64",
+                    "fault-aarch64",
+                    "fault-x86_64",
+                    "illegal-aarch64",
+                    "illegal-x86_64",
                 ] {
                     programs.push((name.to_string(), guests.join(name)));
                 }

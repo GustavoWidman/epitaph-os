@@ -445,3 +445,17 @@ fn locked_or_zero_is_still_a_memory_access() {
     cpu.slots[4] = 256;
     assert_eq!(cpu.run(X86, &bytes), Err(0))
 }
+
+#[test]
+fn fault_map_skips_eliminated_instructions() {
+    let block = translate(
+        X86,
+        Arm,
+        Features::default(),
+        0x8000,
+        &[0x90, 0x90, 0x8b, 0x01],
+    )
+    .unwrap();
+    assert_eq!(block.guest_pc(block.sites[0].offset), Some(0x8002));
+    assert_eq!(block.guest_pc(block.code.len()), None)
+}

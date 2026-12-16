@@ -3,6 +3,7 @@
 mod cache;
 mod calls;
 mod elf;
+mod fault;
 mod memory;
 
 use abi::Personality;
@@ -27,6 +28,7 @@ fn main() -> Result<()> {
         .ok_or_else(|| Error::other("usage: translator <program> <arguments>..."))?;
     let file = std::fs::read(path)?;
     let mut arena = Arena::new()?;
+    fault::install()?;
     let mut image = elf::Image::load(&file, &args, &mut arena)?;
     let guest = match image.abi {
         Personality::LinuxX86_64 => Arch::X86,

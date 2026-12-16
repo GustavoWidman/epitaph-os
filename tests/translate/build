@@ -15,8 +15,16 @@ for arch in aarch64 x86_64; do
     set --
     if [ "$arch" = aarch64 ]; then set -- -march=armv8-a+lse; fi
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 "$@" -c atomic.c -o "$out/atomic-$arch.o"
+    for fault in fault illegal; do
+        set --
+        if [ "$fault" = illegal ]; then set -- -DILLEGAL; fi
+        "$EPITAPH_CLANG" --target="$target" "$@" -c fault.S -o "$out/$fault-$arch.o"
+        "$link" -flavor gnu -static -Ttext=0x400000 "$out/$fault-$arch.o" -o "$out/$fault-$arch"
+    done
     names="c rust atomic"
     if [ -n "${EPITAPH_TRANSLATE_BENCH:-}" ]; then
+        set --
+        if [ "$arch" = aarch64 ]; then set -- -march=armv8-a+lse; fi
         "$EPITAPH_CLANG" --target="$target" -O2 -fno-vectorize -fno-slp-vectorize "$@" -c work.c -o "$out/work-$arch.o"
         names="$names work"
     fi

@@ -76,6 +76,19 @@ pub struct Block {
     pub exit: Exit,
 }
 
+impl Block {
+    /// Guest instruction containing a host byte offset. When dead writes
+    /// disappear, several instructions can begin at the same host byte.
+    /// Only the last of those owns code.
+    pub fn guest_pc(&self, offset: usize) -> Option<u64> {
+        if offset >= self.code.len() {
+            return None;
+        }
+        let after = self.sites.partition_point(|s| s.offset <= offset);
+        Some(self.sites.get(after.checked_sub(1)?)?.pc)
+    }
+}
+
 /// State shared with generated code. Registers follow instruction encoding
 /// order. SP on Arm is register 31, RSP on x86 is register 4.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

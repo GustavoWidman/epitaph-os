@@ -1,0 +1,83 @@
+//! Locate synchronous faults in the current block. Only the guest thread
+//! enters generated code. A handler runs on that same thread and makes
+//! no allocation, takes no lock and never resumes a faulting access.
+
+use crate::memory::Text;
+use abi::{SigactionFlags as Flags, Siginfo};
+use std::io::{Error, Result};
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+#[cfg(target_arch = "aarch64")]
+use abi::aarch64::Ucontext;
+#[cfg(target_arch = "x86_64")]
+use abi::x86_64::Ucontext;
+
+static ACTIVE: AtomicPtr<Text> = AtomicPtr::new(ptr::null_mut());
+const SIGBUS: i32 = 7;
+const SIGSEGV: i32 = 11;
+const SIGFPE: i32 = 8;
+
+// musl's public sigaction, whose mask is 1024 bits on both targets.
+#[repr(C)]
+struct Action {
+    handler: extern "C" fn(i32, *const Siginfo, *const Ucontext),
+    mask: [u64; 16],
+    flags: i32,
+    restorer: usize,
+}
+
+unsafe extern "C" {
+    fn sigaction(signal: i32, action: *const Action, old: *mut Action) -> i32;
+    fn write(fd: i32, bytes: *const std::ffi::c_void, len: usize) -> isize;
+}
+
+pub(crate) fn install() -> Result<()> {
+    let action = Action {
+        handler: report,
+        mask: [0; 16],
+        flags: (Flags::SA_SIGINFO | Flags::SA_NODEFER | Flags::SA_RESETHAND).0 as i32,
+        restorer: 0,
+    };
+    for signal in [SIGSEGV, SIGBUS, SIGFPE] {
+        // SAFETY: The handler has the three-argument signal ABI. musl
+        // copies the action and supplies its own signal restorer.
+        if unsafe { sigaction(signal, &action, ptr::null_mut()) } != 0 {
+            return Err(Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn during(text: &Text, enter: impl FnOnce()) {
+    ACTIVE.store(ptr::from_ref(text).cast_mut(), Ordering::Release);
+    enter();
+    ACTIVE.store(ptr::null_mut(), Ordering::Release);
+}
+
+extern "C" fn report(signal: i32, _info: *const Siginfo, context: *const Ucontext) {
+    let active = ACTIVE.load(Ordering::Acquire);
+    if !active.is_null() {
+        // SAFETY: SA_SIGINFO supplies an aligned host context. The only
+        // thread in the runtime is interrupted inside during(), which
+        // borrows the block, including the immutable sites, across entry.
+        let guest = unsafe {
+            #[cfg(target_arch = "x86_64")]
+            let host = (*context).uc_mcontext.rip;
+            #[cfg(target_arch = "aarch64")]
+            let host = (*context).uc_mcontext.pc;
+            (*active).guest_pc(host)
+        };
+        if let Some(pc) = guest {
+            let mut message = *b"translator: memory or arithmetic fault at 0x0000000000000000\n";
+            for (index, byte) in message.iter_mut().rev().skip(1).take(16).enumerate() {
+                *byte = b"0123456789abcdef"[((pc >> (4 * index)) & 15) as usize]
+            }
+            // SAFETY: write is async-signal-safe. The buffer lives on
+            // this handler's stack and is fully initialized.
+            unsafe { write(2, message.as_ptr().cast(), message.len()) };
+        }
+    }
+    // The action reset on entry. Keep the original terminating signal.
+    crate::memory::fault(signal)
+}

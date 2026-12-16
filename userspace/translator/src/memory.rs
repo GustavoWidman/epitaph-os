@@ -224,13 +224,18 @@ impl Text {
         protect(addr as u64, len as u64, READ | EXEC)?;
         Ok(text)
     }
+    pub(crate) fn guest_pc(&self, host: u64) -> Option<u64> {
+        self.block
+            .guest_pc(host.checked_sub(self.addr as u64)? as usize)
+    }
+
     pub(crate) fn enter(&self, state: &mut State, _arena: &mut Arena) {
         // SAFETY: Only translate's host emitter supplies code. It obeys
         // the C ABI, has balanced stack spills, bounds every guest access
         // to the reserved range and returns before any guest branch.
         unsafe {
             let run: extern "C" fn(*mut State) = std::mem::transmute(self.addr);
-            run(state)
+            crate::fault::during(self, || run(state))
         }
     }
 }
