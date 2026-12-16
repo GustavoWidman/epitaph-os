@@ -942,7 +942,11 @@ impl RawSocket {
     /// Whether the socket is one of `family` that chooses among the types of
     /// ICMP messages.
     pub fn filters(&self, family: Family) -> bool {
-        self.family == family && !self.ping
+        let icmp = match family {
+            Family::V4 => ip::ICMP,
+            Family::V6 => ip::ICMPV6,
+        };
+        self.family == family && self.protocol == icmp && !self.ping
     }
 
     pub fn icmp_filter(&self) -> [u32; 8] {
