@@ -283,9 +283,28 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
         return;
     }
     let mut quote = payload;
-    quote.truncate(128);
-    let Some(quoted) = Quoted::parse(&quote.to_vec()).filter(|q| net.is_local(q.src)) else {
+    // ICMP can return a prefix of the original UDP data as well as
+    // the headers. Bound the copy by the IPv6 minimum MTU.
+    quote.truncate(1280);
+    let bytes = quote.to_vec();
+    let Some(quoted) = Quoted::parse(&bytes).filter(|q| net.is_local(q.src)) else {
         return;
+    };
+    let unreachable = |quoted: &Quoted, error, hard, out: &mut Queue| {
+        if quoted.protocol == ip::UDP {
+            let local = SocketAddr::new(quoted.src, quoted.source_port());
+            let remote = SocketAddr::new(quoted.dst, quoted.destination_port());
+            let data = &bytes[quoted.payload_at..];
+            let report = super::udp::Complaint {
+                offender: datagram.src,
+                kind: header.kind,
+                code: header.code,
+                data,
+            };
+            super::udp::complaint(out.net, local, remote, error, hard, report);
+        } else {
+            unreachable(quoted, error, hard, out)
+        }
     };
     let size = u32::from_be_bytes(header.rest) as usize;
     if v6 {

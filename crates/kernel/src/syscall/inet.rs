@@ -809,7 +809,9 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 Socket::Raw(raw) => int(raw.hdrincl().into()),
                 _ => int(0),
             },
-            IP_RECVERR => int(0),
+            IP_RECVERR => {
+                int(matches!(&socket,Socket::Udp(udp) if udp.receive_errors(false)).into())
+            }
             IP_BIND_ADDRESS_NO_PORT => int(options.no_port.into()),
             IP_MULTICAST_TTL => int(options.multicast.hops.into()),
             IP_MULTICAST_IF => options.multicast_address.octets().to_vec(),
@@ -839,7 +841,9 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IPV6_FREEBIND => int(options.freebind.into()),
             IPV6_TRANSPARENT => int(options.transparent.into()),
             IPV6_MTU_DISCOVER => int(options.discover as i64),
-            IPV6_RECVERR => int(0),
+            IPV6_RECVERR => {
+                int(matches!(&socket,Socket::Udp(udp) if udp.receive_errors(true)).into())
+            }
             _ => return Err(Errno::ENOPROTOOPT),
         },
         (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.filters(Family::V6) => raw
@@ -1275,6 +1279,10 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 IP_ADD_MEMBERSHIP..=MCAST_MSFILTER => {
                     multicast::membership(&socket, false, name, value, length)?
                 }
+                IP_RECVERR => match &socket {
+                    Socket::Udp(udp) => udp.set_receive_errors(false, length != 0 && flag()?),
+                    _ => return Err(Errno::ENOPROTOOPT),
+                },
                 IP_BIND_ADDRESS_NO_PORT => {
                     let on = flag()?;
                     set_common(&socket, |options| options.no_port = on);
@@ -1349,6 +1357,11 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 multicast::membership(&socket, true, name, value, length)?
             }
 
+            IPV6_RECVERR => match &socket {
+                Socket::Udp(udp) if length >= 4 => udp.set_receive_errors(true, flag()?),
+                Socket::Udp(_) => return Err(Errno::EINVAL),
+                _ => return Err(Errno::ENOPROTOOPT),
+            },
             IPV6_MTU_DISCOVER => set_discover(&socket, value, length)?,
             IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {
                 let on = flag()?;
@@ -1653,7 +1666,11 @@ pub fn recvfrom(
             let copied = sent.data.len().min(length as usize);
             uaccess::copy_to_user(buf, &sent.data[..copied])?;
             if address != 0 {
-                super::net::put_address(address, address_length, &[])?;
+                if let Some(dst) = sent.destination {
+                    write_address(socket.family(), address, address_length, dst)?;
+                } else {
+                    super::net::put_address(address, address_length, &[])?;
+                }
             }
             return Ok(if raw_flags & MSG_TRUNC != 0 {
                 sent.data.len()
@@ -1693,7 +1710,16 @@ pub fn receive_message(
         if raw_flags & MSG_ERRQUEUE != 0 {
             let sent = udp.recv_error()?;
             let copied = Sink::new(vectors, false).put(&sent.data)?;
-            header.msg_namelen = 0;
+            if let Some(dst) = sent.destination.filter(|_| header.msg_name != 0) {
+                let (name, len) = encode(socket.family(), dst);
+                uaccess::copy_to_user(
+                    header.msg_name,
+                    &name[..len.min(header.msg_namelen as usize)],
+                )?;
+                header.msg_namelen = len as u32;
+            } else {
+                header.msg_namelen = 0;
+            }
             header.msg_flags = MSG_ERRQUEUE;
             if copied < sent.data.len() {
                 header.msg_flags |= MSG_TRUNC;

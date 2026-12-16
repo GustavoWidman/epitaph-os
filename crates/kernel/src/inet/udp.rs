@@ -175,10 +175,20 @@ struct Outgoing {
     data: Bytes,
 }
 
-/// A software transmit timestamp waiting on the error queue.
+/// What the host that returned an ICMP error said.
+pub struct Complaint<'a> {
+    pub offender: IpAddr,
+    pub kind: u8,
+    pub code: u8,
+    pub data: &'a [u8],
+}
+
+/// An extended error or software transmit timestamp waiting on the error queue.
 pub struct Sent {
     pub data: Vec<u8>,
-    pub control: [Control; 2],
+    pub control: Vec<Control>,
+    pub destination: Option<SocketAddr>,
+    error: Option<Errno>,
 }
 struct State {
     /// The bound address, in its own family: an IPv6 socket bound to an
@@ -207,6 +217,7 @@ struct State {
     sent: VecDeque<Sent>,
     sent_bytes: usize,
     next_id: u32,
+    receive_errors: [bool; 2],
 }
 
 pub struct UdpSocket {
@@ -267,6 +278,7 @@ impl UdpSocket {
                 sent: VecDeque::new(),
                 sent_bytes: 0,
                 next_id: 0,
+                receive_errors: [false; 2],
             }),
             head: Arc::new(Head::new()),
             inode: socket_inode(),
@@ -611,7 +623,9 @@ impl UdpSocket {
         state.sent_bytes += cost;
         state.sent.push_back(Sent {
             data,
-            control: [
+            destination: None,
+            error: None,
+            control: alloc::vec![
                 stamp,
                 Control {
                     level,
@@ -624,10 +638,32 @@ impl UdpSocket {
         self.head.notify(PollEvents::ERR);
     }
 
+    pub fn receive_errors(&self, six: bool) -> bool {
+        self.state.lock().receive_errors[usize::from(six)]
+    }
+
+    pub fn set_receive_errors(&self, six: bool, on: bool) {
+        let mut state = self.state.lock();
+        state.receive_errors[usize::from(six)] = on;
+        if !on {
+            state
+                .sent
+                .retain(|entry| entry.destination.is_none_or(|dst| dst.is_ipv6() != six));
+            state.sent_bytes = state
+                .sent
+                .iter()
+                .map(|entry| entry.data.len() + OVERHEAD)
+                .sum();
+        }
+    }
+
     pub fn recv_error(&self) -> Result<Sent, Errno> {
         let mut state = self.state.lock();
         let sent = state.sent.pop_front().ok_or(Errno::EAGAIN)?;
         state.sent_bytes -= sent.data.len() + OVERHEAD;
+        if sent.error.is_some() && state.error == sent.error {
+            state.error = state.sent.iter().find_map(|entry| entry.error);
+        }
         Ok(sent)
     }
 
@@ -936,6 +972,61 @@ pub fn input(datagram: &Datagram, index: u32, group: bool, out: &mut Queue) {
 
 /// An ICMP error says a datagram from `local` of `net` to `remote` did not
 /// get there.
+pub fn complaint(
+    net: &Net,
+    local: SocketAddr,
+    remote: SocketAddr,
+    error: Errno,
+    hard: bool,
+    report: Complaint,
+) {
+    let Some(socket) = net
+        .inet
+        .udp
+        .lookup(local.port(), local.ip(), remote, None, |_| true)
+    else {
+        return;
+    };
+    let mut state = socket.state.lock();
+    let six = remote.is_ipv6();
+    if state.receive_errors[usize::from(six)] {
+        let cost = report.data.len() + OVERHEAD;
+        if state.sent_bytes + state.inbox.bytes + cost <= limit(&state.options) {
+            let (level, kind, origin, size) = if six { (41, 25, 3, 28) } else { (0, 11, 2, 16) };
+            let mut extended = alloc::vec![0;16+size];
+            extended[..4].copy_from_slice(&(error as u32).to_ne_bytes());
+            extended[4..7].copy_from_slice(&[origin, report.kind, report.code]);
+            match report.offender {
+                IpAddr::V4(addr) if !six => {
+                    extended[16] = 2;
+                    extended[20..24].copy_from_slice(&addr.octets());
+                }
+                IpAddr::V6(addr) if six => {
+                    extended[16] = 10;
+                    extended[24..40].copy_from_slice(&addr.octets());
+                }
+                _ => return,
+            }
+            state.sent.push_back(Sent {
+                data: report.data.to_vec(),
+                destination: Some(remote),
+                error: Some(error),
+                control: alloc::vec![Control {
+                    level,
+                    kind,
+                    data: extended
+                }],
+            });
+            state.sent_bytes += cost;
+        }
+    } else if !hard || state.remote.is_none() {
+        return;
+    }
+    state.error = Some(error);
+    drop(state);
+    socket.head.notify(PollEvents::ERR);
+}
+
 pub fn failed(net: &Net, local: SocketAddr, remote: SocketAddr, error: Errno) {
     let connected = |entry: &Entry<UdpSocket>| entry.remote.is_some();
     let ports = &net.inet.udp;
