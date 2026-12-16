@@ -78,7 +78,7 @@ const UDP: [(&str, Option<Stat>); 9] = [
     ("RcvbufErrors", Some(Stat::UdpReceiveBufferErrors)),
     ("SndbufErrors", None),
     ("InCsumErrors", Some(Stat::UdpInChecksumErrors)),
-    ("IgnoredMulti", None),
+    ("IgnoredMulti", Some(Stat::UdpIgnoredMulti)),
     ("MemErrors", None),
 ];
 
@@ -91,6 +91,7 @@ pub fn snmp(net: &Net) -> String {
     let stats = &net.inet.stats;
     let get = |stat| stats.get(false, stat) as i64;
     let mut out = String::new();
+    let timeouts = net.inet.reassembler.lock().timeouts as i64;
     let forwards = net.config().conf4.all.get(V4::Forwarding) != 0;
     table(
         &mut out,
@@ -108,13 +109,14 @@ pub fn snmp(net: &Net) -> String {
             ("OutRequests", get(Stat::OutRequests)),
             ("OutDiscards", 0),
             ("OutNoRoutes", get(Stat::OutNoRoutes)),
-            ("ReasmTimeout", 0),
+            ("ReasmTimeout", timeouts),
             ("ReasmReqds", get(Stat::ReassemblyNeeded)),
             ("ReasmOKs", get(Stat::Reassembled)),
-            ("ReasmFails", get(Stat::ReassemblyFailed)),
+            ("ReasmFails", get(Stat::ReassemblyFailed) + timeouts),
             ("FragOKs", get(Stat::Fragmented)),
             ("FragFails", get(Stat::FragmentationFailed)),
             ("FragCreates", get(Stat::FragmentsMade)),
+            ("OutTransmits", get(Stat::OutTransmits)),
         ],
     );
     let mut rows: Vec<(String, i64)> = Vec::new();
@@ -177,7 +179,6 @@ pub fn snmp(net: &Net) -> String {
         "Udp",
         &UDP.map(|(name, stat)| (name, number(stats, false, stat))),
     );
-    table(&mut out, "UdpLite", &UDP.map(|(name, _)| (name, 0)));
     out
 }
 
@@ -194,6 +195,18 @@ pub fn snmp6(net: &Net) -> String {
     };
     for (name, stat) in [
         ("Ip6InReceives", Stat::InReceives),
+        ("Ip6InTruncatedPkts", Stat::InTruncatedPkts),
+        ("Ip6InMcastPkts", Stat::InMcastPkts),
+        ("Ip6OutMcastPkts", Stat::OutMcastPkts),
+        ("Ip6InMcastOctets", Stat::InMcastOctets),
+        ("Ip6OutMcastOctets", Stat::OutMcastOctets),
+        ("Ip6InBcastOctets", Stat::InBcastOctets),
+        ("Ip6OutBcastOctets", Stat::OutBcastOctets),
+        ("Ip6InNoECTPkts", Stat::InNoECTPkts),
+        ("Ip6InECT1Pkts", Stat::InECT1Pkts),
+        ("Ip6InECT0Pkts", Stat::InECT0Pkts),
+        ("Ip6InCEPkts", Stat::InCEPkts),
+        ("Ip6OutTransmits", Stat::OutTransmits),
         ("Ip6InHdrErrors", Stat::InHeaderErrors),
         ("Ip6InTooBigErrors", Stat::InTooBig),
         ("Ip6InNoRoutes", Stat::InNoRoutes),
@@ -265,11 +278,27 @@ pub fn netstat(net: &Net) -> String {
             ("DelayedACKs", get(Stat::DelayedAck)),
         ],
     );
+    let overlaps = net.inet.reassembler.lock().overlaps;
     table(
         &mut out,
         "IpExt",
         &[
             ("InNoRoutes", get(Stat::InNoRoutes)),
+            ("ReasmOverlaps", overlaps as i64),
+            ("InTruncatedPkts", get(Stat::InTruncatedPkts)),
+            ("InMcastPkts", get(Stat::InMcastPkts)),
+            ("OutMcastPkts", get(Stat::OutMcastPkts)),
+            ("InBcastPkts", get(Stat::InBcastPkts)),
+            ("OutBcastPkts", get(Stat::OutBcastPkts)),
+            ("InMcastOctets", get(Stat::InMcastOctets)),
+            ("OutMcastOctets", get(Stat::OutMcastOctets)),
+            ("InBcastOctets", get(Stat::InBcastOctets)),
+            ("OutBcastOctets", get(Stat::OutBcastOctets)),
+            ("InNoECTPkts", get(Stat::InNoECTPkts)),
+            ("InECT1Pkts", get(Stat::InECT1Pkts)),
+            ("InECT0Pkts", get(Stat::InECT0Pkts)),
+            ("InCEPkts", get(Stat::InCEPkts)),
+            ("InCsumErrors", get(Stat::InCsumErrors)),
             ("InOctets", get(Stat::InOctets)),
             ("OutOctets", get(Stat::OutOctets)),
         ],
@@ -335,7 +364,6 @@ pub fn sockstat(net: &Net) -> String {
         "sockets: used {}\n\
          TCP: inuse {} orphan {} tw {} alloc {tcp} mem 0\n\
          UDP: inuse {} mem 0\n\
-         UDPLITE: inuse 0\n\
          RAW: inuse {}\n\
          FRAG: inuse {pieces} memory {held}\n",
         all(&v4) + all(&v6),
@@ -351,7 +379,7 @@ pub fn sockstat(net: &Net) -> String {
 pub fn sockstat6(net: &Net) -> String {
     let used = Used::of(net, Family::V6);
     format!(
-        "TCP6: inuse {}\nUDP6: inuse {}\nUDPLITE6: inuse 0\nRAW6: inuse {}\nFRAG6: inuse 0 memory 0\n",
+        "TCP6: inuse {}\nUDP6: inuse {}\nRAW6: inuse {}\nFRAG6: inuse 0 memory 0\n",
         used.tcp, used.udp, used.raw,
     )
 }

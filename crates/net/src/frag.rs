@@ -127,6 +127,10 @@ struct Datagram {
 #[derive(Default)]
 pub struct Reassembler {
     datagrams: Vec<Datagram>,
+    /// Datagrams discarded when the timeout elapsed.
+    pub timeouts: u64,
+    /// Reassemblies abandoned because fragments partly overlap.
+    pub overlaps: u64,
     held: usize,
 }
 
@@ -134,6 +138,8 @@ impl Reassembler {
     pub const fn new() -> Reassembler {
         Reassembler {
             datagrams: Vec::new(),
+            timeouts: 0,
+            overlaps: 0,
             held: 0,
         }
     }
@@ -210,11 +216,18 @@ impl Reassembler {
             return Err(Malformed::BadField);
         }
         let datagram = &mut self.datagrams[index];
+        let overlap = datagram
+            .pieces
+            .iter()
+            .find(|(start, piece)| offset < start + piece.len() && *start < end);
+        if let Some((start, piece)) = overlap {
+            // A fragment entirely contained in one we have is a duplicate.
+            if offset < *start || end > *start + piece.len() {
+                self.overlaps += 1;
+            }
+        }
         let conflict = datagram.pieces.len() == MAX_FRAGMENTS
-            || datagram
-                .pieces
-                .iter()
-                .any(|(start, piece)| offset < start + piece.len() && *start < end)
+            || overlap.is_some()
             || match (header.more_fragments, datagram.total) {
                 (false, Some(total)) => total != end,
                 (false, None) => datagram.pieces.iter().any(|(s, p)| s + p.len() > end),
@@ -269,6 +282,7 @@ impl Reassembler {
     pub fn expire(&mut self, now: Instant) {
         while let Some(index) = self.datagrams.iter().position(|d| d.expires <= now) {
             self.remove(index);
+            self.timeouts += 1;
         }
     }
 
@@ -473,6 +487,7 @@ mod tests {
         assert!(reassembler.insert(Instant(0), &piece).unwrap().is_none());
         let piece = fragment(1, 992, &whole[992..2000], false);
         assert!(reassembler.insert(Instant(0), &piece).is_err());
+        assert_eq!(reassembler.overlaps, 1);
         assert_eq!(reassembler.in_progress(), 0);
         assert_eq!(reassembler.held(), 0);
     }
@@ -519,7 +534,9 @@ mod tests {
         assert!(refused);
         let piece = fragment(5, 0, &filler, true);
         reassembler.insert(Instant(0), &piece).unwrap();
+        let pending = reassembler.in_progress();
         reassembler.expire(Instant(0) + TIMEOUT);
+        assert_eq!(reassembler.timeouts, pending as u64);
         assert_eq!(reassembler.in_progress(), 0);
         assert_eq!(reassembler.held(), 0);
     }

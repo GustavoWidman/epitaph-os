@@ -240,7 +240,6 @@ pub fn forward(
     let stats = &out.net.inet.stats;
     let Datagram { dst, packet, .. } = datagram;
     stats.count(v6, Stat::OutForwarded);
-    stats.add(v6, Stat::OutOctets, packet.len());
     let _ = leave(config, &path, dst, packet, meta, out);
 }
 
