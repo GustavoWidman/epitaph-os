@@ -304,15 +304,18 @@ fn links() {
 }
 
 /// A namespace ends with its last process, whatever the connections closed
-/// in it wait for.
+/// in it wait for. A user namespace of its own, which may have one at a time,
+/// counts no other test's.
 fn ended() {
     const LIMIT: &str = "/proc/sys/user/max_net_namespaces";
-    let before = must(fs::read_to_string(LIMIT), LIMIT);
+    must(unshare(CLONE_NEWUSER), "unshare");
+    map_to_root(0, 0);
     must(fs::write(LIMIT, "1"), LIMIT);
     for _ in 0..3 {
         isolated(|| {
-            // Linux takes namespaces down in its own time.
-            let until = Instant::now() + Duration::from_secs(5);
+            // Linux takes namespaces down in its own time, those of other
+            // tests first.
+            let until = Instant::now() + Duration::from_secs(8);
             while let Err(error) = unshare(CLONE_NEWNET) {
                 expect(error, ENOSPC, "one past the limit");
                 expect(Instant::now() < until, true, "one ended in time");
@@ -326,7 +329,6 @@ fn ended() {
             drop(far);
         });
     }
-    must(fs::write(LIMIT, before.trim()), LIMIT);
 }
 
 fn main() {
@@ -342,5 +344,5 @@ fn main() {
     unix_names();
     capabilities();
     links();
-    ended();
+    isolated(ended);
 }
