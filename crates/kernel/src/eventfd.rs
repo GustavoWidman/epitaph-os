@@ -10,8 +10,6 @@ use crate::{poll::Head, process::signal::Restart, sync::IrqSpinLock};
 
 /// The largest value a program may write. Kernel signals can go one higher.
 const MAX: u64 = u64::MAX - 1;
-const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
-const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
 
 pub struct EventFd {
     count: IrqSpinLock<u64>,
@@ -48,7 +46,7 @@ impl EventFd {
             let mut count = self.count.lock();
             *count = count.saturating_add(1);
         }
-        self.head.echo(READABLE | by);
+        self.head.echo(PollEvents::IN | by);
     }
 
     fn add(&self, value: u64) -> bool {
@@ -69,11 +67,11 @@ impl FileOps for EventFd {
             None if file.nonblocking() => return Err(Errno::EAGAIN),
             None => self
                 .head
-                .wait(READABLE, None, Restart::Sys, || self.take())?
+                .wait(PollEvents::IN, None, Restart::Sys, || self.take())?
                 .expect("an untimed wait ends with a value"),
         };
         out.copy_from_slice(&value.to_ne_bytes());
-        self.head.notify(WRITABLE);
+        self.head.notify(PollEvents::OUT);
         Ok(8)
     }
 
@@ -86,12 +84,12 @@ impl FileOps for EventFd {
             if file.nonblocking() {
                 return Err(Errno::EAGAIN);
             }
-            self.head.wait(WRITABLE, None, Restart::Sys, || {
+            self.head.wait(PollEvents::OUT, None, Restart::Sys, || {
                 self.add(value).then_some(())
             })?;
         }
         if value > 0 {
-            self.head.notify(READABLE);
+            self.head.notify(PollEvents::IN);
         }
         Ok(8)
     }
@@ -100,13 +98,13 @@ impl FileOps for EventFd {
         let count = *self.count.lock();
         let mut events = PollEvents(0);
         if count > 0 {
-            events = events | READABLE;
+            events = events | PollEvents::IN;
         }
         if count == u64::MAX {
             events = events | PollEvents::ERR;
         }
         if count < MAX {
-            events = events | WRITABLE;
+            events = events | PollEvents::OUT;
         }
         events
     }
