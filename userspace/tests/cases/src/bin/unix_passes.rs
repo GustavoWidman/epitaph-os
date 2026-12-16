@@ -20,6 +20,11 @@ fn main() {
         late(kind);
         cut(kind);
         refused(kind);
+        let [a, _] = pair(kind);
+        let set = |value| set_int(&a, SOL_SOCKET, 85, value);
+        set(1).unwrap();
+        set(0).unwrap();
+        assert_eq!(set(2).unwrap_err().raw_os_error(), Some(cases::raw::EINVAL));
     }
     claimed();
     groups();

@@ -23,6 +23,9 @@ pub mod flags {
     pub const NAPI: u32 = 0x10;
     pub const NAPI_FRAGS: u32 = 0x20;
     pub const NO_CARRIER: u32 = 0x40;
+    /// A full ring stops a device with a queueing discipline. The
+    /// noqueue device records the option and keeps dropping excess frames.
+    pub const BACKPRESSURE: u32 = 0x80;
     pub const MULTI_QUEUE: u32 = 0x100;
     pub const ATTACH_QUEUE: u32 = 0x200;
     pub const DETACH_QUEUE: u32 = 0x400;
@@ -32,7 +35,8 @@ pub mod flags {
     pub const VNET_HDR: u32 = 0x4000;
     pub const EXCL: u32 = 0x8000;
     /// Those a device keeps as its program chose them.
-    pub const FEATURES: u32 = NO_PI | ONE_QUEUE | VNET_HDR | MULTI_QUEUE | NAPI | NAPI_FRAGS;
+    pub const FEATURES: u32 =
+        NO_PI | ONE_QUEUE | VNET_HDR | MULTI_QUEUE | NAPI | NAPI_FRAGS | BACKPRESSURE;
 }
 
 /// The `TUN_F_*` flags of `TUNSETOFFLOAD`: what a reader does itself.

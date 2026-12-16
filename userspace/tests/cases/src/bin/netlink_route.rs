@@ -34,6 +34,16 @@ fn main() {
     }
 
     links(&fd, lo);
+    let names = Request::new(RTM_GETLINK, NLM_F_DUMP, 11, &ifinfomsg(AF_UNSPEC as u8))
+        .attr(29, &256u32.to_ne_bytes());
+    let replies = dump(&fd, names, RTM_NEWLINK, 11);
+    let link = replies
+        .iter()
+        .find(|m| m.body[4..8] == lo.to_ne_bytes())
+        .unwrap();
+    assert_eq!(link.attr(16, IFLA_IFNAME).unwrap(), b"lo\0");
+    assert_eq!(link.attr(16, IFLA_MTU), None);
+    assert_eq!(link.attr(16, IFLA_ADDRESS), None);
     addresses(&fd, lo);
     ends(&fd);
     add_address(&fd, lo);

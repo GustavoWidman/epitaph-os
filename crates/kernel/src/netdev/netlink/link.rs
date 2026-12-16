@@ -150,6 +150,11 @@ fn destination(rights: &Rights, attributes: &Attributes) -> Result<Option<NetNs>
     Ok(Some(net))
 }
 
+/// RTEXT_FILTER_NAME_ONLY limits the reply to names and the link header.
+fn names_only(attributes: &Attributes) -> Result<bool> {
+    Ok(attributes.u32(ifla::EXT_MASK)?.unwrap_or(0) & (1 << 8) != 0)
+}
+
 pub(super) fn get(net: &Net, request: &Message, reply: Header) -> Result<Answer> {
     let (body, attributes) = parse::<LinkBody>(request)?;
     let config = net.config();
@@ -159,12 +164,22 @@ pub(super) fn get(net: &Net, request: &Message, reply: Header) -> Result<Answer>
         kind: kind::NEW_LINK,
         ..reply
     };
-    message(&mut writer, header, found, 0);
+    describe(&mut writer, header, found, 0, names_only(&attributes)?);
     Ok(Answer::Reply(writer.into_bytes()))
 }
 
 /// Writes the message `header` names about `link`.
 pub(super) fn message(writer: &mut Writer, header: Header, link: &Link, change: u32) -> bool {
+    describe(writer, header, link, change, false)
+}
+
+fn describe(
+    writer: &mut Writer,
+    header: Header,
+    link: &Link,
+    change: u32,
+    names_only: bool,
+) -> bool {
     let interface = &link.interface;
     let body = LinkBody {
         family: AF_UNSPEC as u8,
@@ -175,6 +190,9 @@ pub(super) fn message(writer: &mut Writer, header: Header, link: &Link, change: 
     };
     writer.message(header, &body, |out| {
         out.string(ifla::IFNAME, interface.name.as_bytes());
+        if names_only {
+            return;
+        }
         out.u32(ifla::TXQLEN, link.queue_len);
         out.u8(ifla::OPERSTATE, link.operational_state());
         out.u8(ifla::LINKMODE, 0);
@@ -255,8 +273,9 @@ pub(super) fn dump(net: &Net, strict: bool, request: &Message, mut header: Heade
         let what = link.interface.what().name().map(str::as_bytes);
         (master == 0 || link.master == master) && (of_kind.is_none() || what == of_kind)
     });
-    Ok(Dump::new(header, links, |writer, header, link| {
-        message(writer, with(header, kind::NEW_LINK), link, 0)
+    let names = names_only(&attributes)?;
+    Ok(Dump::new(header, links, move |writer, header, link| {
+        describe(writer, with(header, kind::NEW_LINK), link, 0, names)
     }))
 }
 
