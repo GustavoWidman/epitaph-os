@@ -399,8 +399,10 @@ struct After {
 
 impl TcpSocket {
     pub fn new(family: Family, owner: Owner, net: NetNs) -> Arc<TcpSocket> {
-        let mut options = Options::default();
-        options.common.owner = owner;
+        let options = Options {
+            common: Common::new(family, owner),
+            ..Options::default()
+        };
         let socket = TcpSocket::with(family, &net, options);
         socket.state.lock().hold = Some(net);
         socket

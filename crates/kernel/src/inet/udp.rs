@@ -269,10 +269,7 @@ impl UdpSocket {
                 local: None,
                 remote: None,
                 local_path: None,
-                options: Common {
-                    owner,
-                    ..Common::default()
-                },
+                options: Common::new(family, owner),
                 inbox: Inbox::default(),
                 error: None,
                 read_shut: false,

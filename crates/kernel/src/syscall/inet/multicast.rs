@@ -134,9 +134,6 @@ pub(super) fn membership(
     if len < size {
         return Err(Errno::EINVAL);
     }
-    if matches!(socket, Socket::Tcp(_)) {
-        return Err(Errno::EPROTO);
-    }
     let mut data = [0; 264];
     uaccess::copy_from_user(value, &mut data[..size])?;
     let mut address = Ipv4Addr::UNSPECIFIED;
@@ -162,6 +159,12 @@ pub(super) fn membership(
             (IpAddr::V4(v4(&data, 0)), index)
         }
     };
+    if name == IP_MSFILTER && !group.is_multicast() {
+        return Err(Errno::EINVAL);
+    }
+    if matches!(socket, Socket::Tcp(_)) {
+        return Err(Errno::EPROTO);
+    }
     let net = socket.net();
     let socket = id(socket)?;
     let groups = &net.inet.groups;
@@ -265,7 +268,9 @@ pub(super) fn get(socket: &Socket, six: bool, name: u32, room: OptionRoom) -> Re
             interface(socket.net(), 0, v4(&data, 4), group).ok_or(Errno::ENODEV)?,
         )
     } else {
-        (storage(&data[8..], six)?, word(&data, 0))
+        let group =
+            storage(&data[8..], six).map_err(|error| if six { error } else { Errno::EINVAL })?;
+        (group, word(&data, 0))
     };
     if !group.is_multicast() {
         return Err(Errno::EINVAL);

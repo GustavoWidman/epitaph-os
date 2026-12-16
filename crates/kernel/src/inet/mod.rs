@@ -335,6 +335,17 @@ impl Default for Common {
 }
 
 impl Common {
+    fn new(family: Family, owner: Owner) -> Self {
+        let mut options = Self {
+            owner,
+            ..Self::default()
+        };
+        // IPv6 initializes IPV6_MULTICAST_ALL only. A dual-stack socket
+        // must opt into other sockets' IPv4 memberships separately.
+        options.multicast.all = family == Family::V4;
+        options
+    }
+
     pub fn peek_start(&self, peek: bool) -> usize {
         if peek {
             self.peek_offset.max(0) as usize
