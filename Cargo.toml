@@ -4,6 +4,7 @@ members = [
   "crates/backtrace",
   "crates/boot",
   "crates/bpf",
+  "crates/buffer",
   "crates/cgroup",
   "crates/clock",
   "crates/coredump",
@@ -45,6 +46,7 @@ version = "0.97.0"
 abi = { path = "crates/abi" }
 backtrace = { path = "crates/backtrace" }
 bpf = { path = "crates/bpf" }
+buffer = { path = "crates/buffer" }
 cgroup = { path = "crates/cgroup" }
 clock = { path = "crates/clock" }
 coredump = { path = "crates/coredump" }
