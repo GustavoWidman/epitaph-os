@@ -358,7 +358,8 @@ fn netlink_sockets(net: &Net) -> Vec<Local> {
     let one = |socket: &alloc::sync::Arc<NetlinkSocket>| {
         let state = socket.state.lock();
         let protocol = socket.protocol as u8;
-        let (port, peer, groups) = (state.port, state.peer, state.groups);
+        let (port, groups) = (state.port, state.groups);
+        let (peer, group) = state.peer.unwrap_or_default();
         let settings = state.settings;
         let queued = state.bytes;
         Local {
@@ -367,7 +368,7 @@ fn netlink_sockets(net: &Net) -> Vec<Local> {
             state: 0,
             body: LocalBody::new(
                 [AF_NETLINK as u8, socket.kind as u8, protocol, 0],
-                &[port, peer.0, peer.1, number(socket.inode.ino)],
+                &[port, peer, group.unwrap_or(0), number(socket.inode.ino)],
                 socket.inode.ino,
             ),
             describe: alloc::boxed::Box::new(move |out, show| {
