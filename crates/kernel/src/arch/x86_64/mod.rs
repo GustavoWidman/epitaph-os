@@ -13,6 +13,7 @@ mod debug;
 mod exception;
 mod gdt;
 mod idt;
+mod kvm;
 mod paging;
 mod platform;
 mod random;

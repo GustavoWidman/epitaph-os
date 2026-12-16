@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::arch::x86_64::__cpuid;
 
-use super::{apic, clock, cpu, random, serial, smp, X86_64};
+use super::{apic, clock, cpu, kvm, random, serial, smp, X86_64};
 use crate::{
     acpi::{Fadt, Madt},
     arch::contract::platform::Platform,
@@ -14,12 +14,14 @@ impl Platform for X86_64 {
         apic::init(madt);
         clock::calibrate();
         apic::enable_timer();
+        kvm::share_acknowledgements();
         serial::serial().enable_receive_interrupt();
     }
 
     fn init_secondary_platform() {
         apic::init_local_apic();
         apic::enable_timer();
+        kvm::share_acknowledgements();
     }
 
     /// The x2APIC ID from CPUID leaf 0xb when the CPU has the leaf, else

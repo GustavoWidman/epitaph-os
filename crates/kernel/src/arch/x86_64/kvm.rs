@@ -1,0 +1,76 @@
+//! What KVM offers the machines it runs, to spare them exits to it.
+
+use core::{
+    arch::{asm, x86_64::__cpuid},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use super::cpu::{feature_ecx, write_msr};
+use crate::{
+    mm::{frame, PhysAddr, PAGE_SIZE},
+    percpu::{self, MAX_CPUS},
+};
+
+const CPUID_HYPERVISOR: u32 = 1 << 31;
+/// Where the leaves of a hypervisor may start, and how far apart those of
+/// several that a machine looks like are.
+const LEAVES: core::ops::Range<u32> = 0x4000_0000..0x4001_0000;
+const LEAVES_APART: usize = 0x100;
+const FEATURE_PV_EOI: u32 = 1 << 6;
+const MSR_PV_EOI: u32 = 0x4b56_4d04;
+const PV_EOI_ENABLE: u64 = 1 << 0;
+
+/// Each CPU's word is in a cache line of its own.
+const WORDS_APART: usize = PAGE_SIZE / MAX_CPUS;
+
+/// The page with a word for each CPU, or 0.
+static WORDS: AtomicUsize = AtomicUsize::new(0);
+
+/// What KVM offers, none of it if something else runs the machine.
+fn features() -> u32 {
+    if feature_ecx() & CPUID_HYPERVISOR == 0 {
+        return 0;
+    }
+    let is_kvm = |leaf: &u32| {
+        let name = __cpuid(*leaf);
+        [name.ebx, name.ecx, name.edx].map(u32::to_le_bytes) == [*b"KVMK", *b"VMKV", *b"M\0\0\0"]
+    };
+    let found = LEAVES.step_by(LEAVES_APART).find(is_kvm);
+    found.map_or(0, |leaf| __cpuid(leaf + 1).eax)
+}
+
+/// Shares a word of memory with KVM for this CPU, in which the CPU can
+/// acknowledge most interrupts. The boot CPU calls it first.
+pub(super) fn share_acknowledgements() {
+    if features() & FEATURE_PV_EOI == 0 {
+        return;
+    }
+    let page = match WORDS.load(Ordering::Relaxed) {
+        0 => match frame::alloc_zeroed_frames(0) {
+            Some(page) => page.to_virt().as_u64() as usize,
+            None => return,
+        },
+        page => page,
+    };
+    let word = percpu::this().id * WORDS_APART;
+    let address = PhysAddr::from_direct((page + word) as u64);
+    write_msr(MSR_PV_EOI, address.as_u64() | PV_EOI_ENABLE);
+    WORDS.store(page, Ordering::Relaxed);
+}
+
+/// Acknowledges the interrupt being served, if KVM said that it looks for
+/// that in the CPU's word.
+pub(super) fn acknowledge() -> bool {
+    let page = WORDS.load(Ordering::Relaxed);
+    if page == 0 {
+        return false;
+    }
+    let word = page + percpu::this().id * WORDS_APART;
+    let was_set: u8;
+    // SAFETY: the word is this CPU's. KVM changes it only while the CPU does
+    // not run, which is never amid an instruction.
+    unsafe {
+        asm!("btr dword ptr [{}], 0", "setc {}", in(reg) word, out(reg_byte) was_set, options(nostack))
+    };
+    was_set != 0
+}
