@@ -803,6 +803,13 @@ impl Live {
 
     /// Takes out what has timed out.
     pub fn sweep(&self, now: Instant) {
+        if let Some(old) = self
+            .catch_all
+            .lock()
+            .take_if(|element| element.is_expired(now))
+        {
+            self.let_go(&old);
+        }
         for part in &self.parts {
             part.lock().retain(|element| {
                 let stays = !element.is_expired(now);

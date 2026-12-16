@@ -108,3 +108,17 @@ fn expired_intervals_make_room_for_both_ends() {
         assert!(!contains(&world, 20));
     }
 }
+
+#[test]
+fn a_sweep_frees_the_catch_all() {
+    let mut world = World::new();
+    let mut batch = timed(0, 1);
+    elements(&mut batch, 12, flags::CREATE, |out| {
+        out.nested(1, |out| out.be32(3, element::CATCH_ALL));
+    });
+    world.load(&batch.end());
+    assert!(contains(&world, 1));
+    world.machine.wait(Duration::from_secs(6));
+    world.ruleset.sweep(world.machine.now());
+    assert!(current(&world).is_empty());
+}
