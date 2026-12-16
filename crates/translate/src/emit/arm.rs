@@ -665,6 +665,4 @@ pub(crate) fn addresses(i: &mut crate::ir::Instruction, features: crate::Feature
 }
 
 #[cfg(feature = "profile")]
-mod probes;
-#[cfg(feature = "profile")]
-pub(super) use probes::*;
+pub(super) use asm::{defer_exclusive_probes, flow, probe, relocate};
