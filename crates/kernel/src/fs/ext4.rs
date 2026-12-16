@@ -693,12 +693,14 @@ impl Shared {
     /// holds it, else puts it on the orphan list for the flusher to free
     /// once nothing does.
     fn unlinked(&self, fs: &mut Filesystem<Source>, ino: u32) -> Result<(), Errno> {
-        let in_use = {
-            let nodes = self.nodes.lock();
-            nodes.get(&ino).is_some_and(|node| {
+        let (in_use, unused) = {
+            let mut nodes = self.nodes.lock();
+            let in_use = nodes.get(&ino).is_some_and(|node| {
                 let holders = 1 + usize::from(self.dirty.lock().contains_key(&ino));
                 Arc::strong_count(node) > holders
-            })
+            });
+            // Under the same lock, so that nobody finds it any more.
+            (in_use, if in_use { None } else { nodes.remove(&ino) })
         };
         if in_use {
             // The next commit frees it if nothing holds it by then.
@@ -706,7 +708,7 @@ impl Shared {
             self.orphans.lock().insert(ino);
             return Ok(());
         }
-        if let Some(node) = self.nodes.lock().remove(&ino) {
+        if let Some(node) = unused {
             self.dirty.lock().remove(&ino);
             node.forget_dirty(0..u64::MAX);
         }
@@ -989,7 +991,7 @@ pub fn mount(
             return Err(Errno::EBUSY);
         }
         shared.mounts.fetch_add(1, Ordering::Relaxed);
-        let root = Node::get(&shared, ROOT_INO)?;
+        let root = Node::get(&shared, ROOT_INO).map_err(report)?;
         return Ok(Arc::new(Ext4Fs { shared, root }));
     }
     if !read_only && device.read_only() {
@@ -1088,7 +1090,7 @@ fn start(
         stop: AtomicBool::new(false),
         mounts: AtomicUsize::new(1),
     });
-    let root = Node::get(&shared, ROOT_INO)?;
+    let root = Node::get(&shared, ROOT_INO).map_err(report)?;
     if root.raw().file_type() != ext4::FileType::Directory {
         log!(Error, "Epitaph ext4: the root is not a directory");
         return Err(Errno::EUCLEAN);
@@ -1569,12 +1571,12 @@ struct Node {
 
 impl Node {
     /// Inode `ino`, the one already in use if there is one.
-    fn get(shared: &Arc<Shared>, ino: u32) -> Result<Arc<Node>, Errno> {
+    fn get(shared: &Arc<Shared>, ino: u32) -> Result<Arc<Node>, Error> {
         if let Some(node) = shared.nodes.lock().get(&ino) {
             return Ok(node.clone());
         }
         let fs = shared.fs.read();
-        let raw = fs.inode(ino).map_err(report)?;
+        let raw = fs.inode(ino)?;
         Ok(Node::insert(shared, &fs, raw))
     }
 
@@ -3270,29 +3272,43 @@ impl Inode for Node {
     }
 
     fn above(&self) -> vfs::Result<Arc<dyn Inode>> {
-        self.lookup(b"..")
+        self.dir()?;
+        // Never cached: a rename of this directory would have to change it.
+        let find = || {
+            let fs = self.shared.fs.read();
+            let entry = fs.lookup(&self.raw(), b"..").map_err(report)?;
+            Ok(entry.ok_or(Errno::ENOENT)?.ino)
+        };
+        loop {
+            let ino = find()?;
+            let node = Node::get(&self.shared, ino);
+            if find()? == ino {
+                return Ok(node.map_err(report)?);
+            }
+        }
     }
 
     fn lookup(&self, name: &[u8]) -> vfs::Result<Arc<dyn Inode>> {
         self.dir()?;
-        let cached = self.names.lock().get(name).copied();
-        let ino = match cached {
-            Some(ino) => ino,
-            None => {
-                let raw = self.raw();
-                let ino = self
-                    .shared
-                    .fs
-                    .read()
-                    .lookup(&raw, name)
-                    .map_err(report)?
-                    .map(|entry| entry.ino);
-                self.names.lock().insert(name.to_vec(), ino);
-                ino
+        loop {
+            let cached = self.names.lock().get(name).copied();
+            let ino = match cached {
+                Some(ino) => ino,
+                None => {
+                    // What is cached changes only with the directory.
+                    let fs = self.shared.fs.read();
+                    let entry = fs.lookup(&self.raw(), name).map_err(report)?;
+                    let ino = entry.map(|entry| entry.ino);
+                    self.names.lock().insert(name.to_vec(), ino);
+                    ino
+                }
+            };
+            let node = Node::get(&self.shared, ino.ok_or(Errno::ENOENT)?);
+            // Without the name the number may be free, or another file's.
+            if self.names.lock().get(name) == Some(&ino) {
+                return Ok(node.map_err(report)?);
             }
-        };
-        let ino = ino.ok_or(Errno::ENOENT)?;
-        Ok(Node::get(&self.shared, ino)?)
+        }
     }
 
     fn create(&self, name: &[u8], node: NewNode<'_>) -> vfs::Result<Arc<dyn Inode>> {
@@ -3318,9 +3334,9 @@ impl Inode for Node {
             let mut fs = self.shared.fs.write();
             let raw = fs.create(self.ino, name, new, now()).map_err(report)?;
             self.shared.refresh(&fs, self.ino);
+            self.names.lock().insert(name.to_vec(), Some(raw.ino));
             Node::insert(&self.shared, &fs, raw)
         };
-        self.names.lock().insert(name.to_vec(), Some(child.ino));
         self.shared.after_change();
         Ok(child)
     }
@@ -3361,8 +3377,8 @@ impl Inode for Node {
                 self.shared.orphans.lock().remove(&target.ino);
             }
             self.shared.refresh(&fs, self.ino);
+            self.names.lock().insert(name.to_vec(), Some(target.ino));
         }
-        self.names.lock().insert(name.to_vec(), Some(target.ino));
         self.shared.after_change();
         Ok(())
     }
