@@ -23,12 +23,6 @@ impl Arm {
         };
         self.word(0xf9000000 | (u32::from(load) << 22) | (index << 10) | (base << 5) | r)
     }
-    fn address(&mut self) {
-        // LSR X3,X1,#31; CMP X3,#0; CSEL X1,X1,XZR,EQ
-        self.word(0xd35ffc23);
-        self.word(0xf100007f);
-        self.word(0x9a9f0021);
-    }
 }
 
 impl Machine for Arm {
@@ -130,7 +124,6 @@ impl Machine for Arm {
                 self.word(word)
             }
             Op::Load(bits) | Op::Store(bits) => {
-                self.address();
                 let size = bits.trailing_zeros() - 3;
                 let load = matches!(op, Op::Load(_));
                 if features.rcpc && !features.tso {
@@ -163,7 +156,6 @@ impl Arm {
     /// The address is X1 and the new value X2. X3 receives the old
     /// value. Both paths include the full ordering of a locked operation.
     fn atomic(&mut self, kind: Atomic, bits: u8, lse: bool) {
-        self.address();
         let size = (bits.trailing_zeros() - 3) << 30;
         self.word(DMB_ISH);
         if lse {

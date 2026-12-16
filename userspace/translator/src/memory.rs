@@ -1,6 +1,6 @@
-//! The low part of the address space belongs to the guest. Reserve the
-//! whole range before installing a segment or executing a block. Only the
-//! runtime allocates executable pages, outside that reservation.
+//! Install guest pages at their architectural addresses. Reserve each
+//! range without replacement, including growth of the program break.
+//! The guest shares this address space and must be trusted.
 
 use abi::Sysno;
 use std::ffi::{c_int, c_long, c_void};
@@ -9,7 +9,8 @@ use std::ptr;
 use translate::{Block, State, LIMIT};
 
 pub(crate) const PAGE: u64 = 4096;
-pub(crate) const STACK_TOP: u64 = LIMIT - PAGE;
+// Leave room above the guest stack for the host loader, stack and vDSO.
+pub(crate) const STACK_TOP: u64 = LIMIT - (1 << 44);
 pub(crate) const STACK_SIZE: u64 = 8 << 20;
 pub(crate) const READ: i32 = 1;
 pub(crate) const WRITE: i32 = 2;
@@ -19,8 +20,6 @@ const FIXED: i32 = 0x10;
 const ANON: i32 = 0x20;
 const NOREPLACE: i32 = 0x100000;
 const LOW: u64 = 65536;
-const RESERVE: u64 = LIMIT - LOW;
-const HEAP_END: u64 = 512 << 20;
 const MAP_END: u64 = STACK_TOP - STACK_SIZE - PAGE;
 const FAILED: *mut c_void = usize::MAX as *mut c_void;
 
@@ -67,42 +66,54 @@ pub(crate) struct Arena {
     heap: u64,
     brk: u64,
     next: u64,
+    ranges: Vec<(u64, u64)>,
+}
+
+fn reserve(addr: u64, len: u64, prot: i32) -> Result<()> {
+    // SAFETY: NOREPLACE cannot overwrite the runtime. Older kernels may
+    // ignore the flag and return a different, still fresh, allocation.
+    let p = unsafe {
+        mmap(
+            addr as *mut c_void,
+            len as usize,
+            prot,
+            PRIVATE | ANON | NOREPLACE,
+            -1,
+            0,
+        )
+    };
+    if p == FAILED {
+        return Err(Error::last_os_error());
+    }
+    if p as u64 != addr {
+        release(p as u64, len);
+        return Err(Error::other("guest address unavailable"));
+    }
+    Ok(())
+}
+
+fn release(addr: u64, len: u64) {
+    // SAFETY: The caller owns this entire mapping. Generated code has
+    // returned and no runtime reference points into the guest pages.
+    unsafe { munmap(addr as *mut c_void, len as usize) };
 }
 
 impl Arena {
-    pub(crate) fn new() -> Result<Self> {
-        // SAFETY: NOREPLACE never discards an existing mapping. Check the
-        // result too, for kernels which treat the address as a hint.
-        let ptr = unsafe {
-            mmap(
-                LOW as *mut c_void,
-                RESERVE as usize,
-                0,
-                PRIVATE | ANON | NOREPLACE,
-                -1,
-                0,
-            )
-        };
-        if ptr == FAILED {
-            return Err(Error::last_os_error());
-        }
-        if ptr as u64 != LOW {
-            // SAFETY: This is the untouched reservation just allocated.
-            unsafe { munmap(ptr, RESERVE as usize) };
-            return Err(Error::other("low guest address range unavailable"));
-        }
-        Ok(Self {
+    pub(crate) fn new() -> Self {
+        Self {
             heap: LOW,
             brk: LOW,
-            next: HEAP_END,
-        })
+            next: MAP_END,
+            ranges: Vec::new(),
+        }
     }
     pub(crate) fn segment(&mut self, addr: u64, end: u64, data: &[u8], prot: i32) -> Result<()> {
         let start = addr & !(PAGE - 1);
-        if start < self.heap || end > HEAP_END || end < addr || end - addr < data.len() as u64 {
+        if start < self.heap || end > MAP_END || end < addr || end - addr < data.len() as u64 {
             return Err(Error::other("ELF segment outside image range"));
         }
-        protect(start, end - start, READ | WRITE)?;
+        reserve(start, end - start, READ | WRITE)?;
+        self.ranges.push((start, end - start));
         // SAFETY: The range check puts the whole copy in fresh RW pages
         // and the file bytes live outside the reservation.
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
@@ -113,7 +124,8 @@ impl Arena {
     }
     pub(crate) fn stack(&mut self, data: &[u8]) -> Result<()> {
         assert!(data.len() <= STACK_SIZE as usize);
-        protect(STACK_TOP - STACK_SIZE, STACK_SIZE, READ | WRITE)?;
+        reserve(STACK_TOP - STACK_SIZE, STACK_SIZE, READ | WRITE)?;
+        self.ranges.push((STACK_TOP - STACK_SIZE, STACK_SIZE));
         // SAFETY: The stack is writable and separate from the source.
         unsafe {
             ptr::copy_nonoverlapping(
@@ -127,13 +139,14 @@ impl Arena {
     pub(crate) fn mapping(&mut self, call: Sysno, args: [u64; 6]) -> i64 {
         let [addr, len, prot, flags, _, _] = args;
         if call == Sysno::brk {
-            if (self.heap..HEAP_END).contains(&addr) {
+            if (self.heap..self.next).contains(&addr) {
                 let old = self.brk.next_multiple_of(PAGE);
                 let new = addr.next_multiple_of(PAGE);
                 let ok = if new > old {
-                    protect(old, new - old, READ | WRITE).is_ok()
+                    reserve(old, new - old, READ | WRITE).is_ok()
                 } else if old > new {
-                    self.replace(new, old - new, 0) == 0
+                    release(new, old - new);
+                    true
                 } else {
                     true
                 };
@@ -150,20 +163,17 @@ impl Arena {
             if flags != (PRIVATE | ANON) as u64 || prot > 3 || size == 0 {
                 return -22;
             }
-            if size > MAP_END - self.next {
+            if size > self.next - self.brk.next_multiple_of(PAGE) {
                 return -12;
             }
-            let start = self.next;
-            if protect(start, size, prot as i32).is_err() {
+            let start = self.next - size;
+            if reserve(start, size, prot as i32).is_err() {
                 return -12;
             }
-            self.next += size;
+            self.next = start;
             return start as i64;
         }
-        if !addr.is_multiple_of(PAGE)
-            || addr < HEAP_END
-            || addr > self.next
-            || size > self.next - addr
+        if !addr.is_multiple_of(PAGE) || addr < self.next || addr > MAP_END || size > MAP_END - addr
         {
             return -22;
         }
@@ -196,8 +206,15 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        // SAFETY: No guest mappings outlive this owner.
-        unsafe { munmap(LOW as *mut c_void, RESERVE as usize) };
+        for &(addr, len) in &self.ranges {
+            release(addr, len)
+        }
+        if self.brk > self.heap {
+            release(self.heap, self.brk.next_multiple_of(PAGE) - self.heap)
+        }
+        if self.next < MAP_END {
+            release(self.next, MAP_END - self.next)
+        }
     }
 }
 
@@ -231,8 +248,8 @@ impl Text {
 
     pub(crate) fn enter(&self, state: &mut State, _arena: &mut Arena) {
         // SAFETY: Only translate's host emitter supplies code. It obeys
-        // the C ABI, has balanced stack spills, bounds every guest access
-        // to the reserved range and returns before any guest branch.
+        // the C ABI and has balanced spills. As with native code, the
+        // trusted guest must access only its own mappings.
         unsafe {
             let run: extern "C" fn(*mut State) = std::mem::transmute(self.addr);
             crate::fault::during(self, || run(state))

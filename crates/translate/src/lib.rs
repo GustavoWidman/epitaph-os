@@ -135,9 +135,9 @@ const DIVISOR: u8 = EXPECTED + 1;
 const SLOTS: usize = size_of::<State>() / size_of::<u64>();
 const _: () = assert!(SLOTS == DIVISOR as usize + 1);
 
-/// Guest memory lies below this address. The runtime keeps the first and
-/// last pages inaccessible, including for straddling accesses.
-pub const LIMIT: u64 = 1 << 31;
+/// Exclusive upper limit for guest allocations. Generated accesses use
+/// the guest pointer directly and rely on the process page tables.
+pub const LIMIT: u64 = 1 << 47;
 
 /// A failed decode at the entry point. The caller can present the bytes
 /// at this address or retry with more of the executable mapping.

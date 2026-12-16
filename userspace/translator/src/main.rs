@@ -29,7 +29,7 @@ fn main() -> Result<()> {
         .first()
         .ok_or_else(|| Error::other("usage: translator <program> <arguments>..."))?;
     let file = std::fs::read(path)?;
-    let mut arena = Arena::new()?;
+    let mut arena = Arena::new();
     fault::install()?;
     let mut image = elf::Image::load(&file, &args, &mut arena)?;
     let guest = match image.abi {

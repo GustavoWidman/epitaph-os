@@ -1,5 +1,5 @@
 //! System V AMD64. RDI points to state. RAX and RCX are the operands,
-//! RDX checks addresses and holds the upper half of wide products.
+//! RDX holds the upper half of wide products.
 
 use super::{Machine, Op, Place};
 use crate::ir::{Alu::*, Atomic};
@@ -26,13 +26,6 @@ impl X86 {
             _ => unreachable!(),
         };
         self.bytes(&(offset as u32).to_le_bytes());
-    }
-    fn address(&mut self) {
-        // A valid address fits in 31 bits. Redirect an invalid one to the
-        // guard page so the fault is at the guest access itself.
-        self.bytes(&[0x31, 0xd2, 0x48, 0x3d]);
-        self.bytes(&((crate::LIMIT - 1) as u32).to_le_bytes());
-        self.bytes(&[0x48, 0x0f, 0x47, 0xc2]);
     }
 }
 impl Machine for X86 {
@@ -127,26 +120,20 @@ impl Machine for X86 {
                 Eq => &[0x48, 0x39, 0xc8, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0],
                 Less => &[0x48, 0x39, 0xc8, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0],
             }),
-            Op::Load(bits) => {
-                self.address();
-                self.bytes(match bits {
-                    8 => &[0x0f, 0xb6, 0],
-                    16 => &[0x0f, 0xb7, 0],
-                    32 => &[0x8b, 0],
-                    64 => &[0x48, 0x8b, 0],
-                    _ => unreachable!(),
-                })
-            }
-            Op::Store(bits) => {
-                self.address();
-                self.bytes(match bits {
-                    8 => &[0x88, 8],
-                    16 => &[0x66, 0x89, 8],
-                    32 => &[0x89, 8],
-                    64 => &[0x48, 0x89, 8],
-                    _ => unreachable!(),
-                })
-            }
+            Op::Load(bits) => self.bytes(match bits {
+                8 => &[0x0f, 0xb6, 0],
+                16 => &[0x0f, 0xb7, 0],
+                32 => &[0x8b, 0],
+                64 => &[0x48, 0x8b, 0],
+                _ => unreachable!(),
+            }),
+            Op::Store(bits) => self.bytes(match bits {
+                8 => &[0x88, 8],
+                16 => &[0x66, 0x89, 8],
+                32 => &[0x89, 8],
+                64 => &[0x48, 0x89, 8],
+                _ => unreachable!(),
+            }),
         }
     }
 }
@@ -183,7 +170,6 @@ impl X86 {
         self.bytes(&[0x75, back.wrapping_neg()])
     }
     fn atomic(&mut self, kind: Atomic, bits: u8) {
-        self.address();
         if matches!(kind, Atomic::And | Atomic::Or | Atomic::Xor) {
             self.logic(kind, bits);
             return;
