@@ -189,3 +189,30 @@ fn back_edge_preserves_flags_and_counts_taken_and_untaken_paths() {
     assert_eq!(p.guest_counts().map(|(_, n)| n).sum::<u64>(), 16);
     assert_eq!(p.exits(), [0, 0]);
 }
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn repeated_stores_count_elements_and_empty_invocations() {
+    // Record the final RCX in RDX before SYSCALL replaces RCX with RIP.
+    let bytes = [0xf3, 0xaa, 0x48, 0x89, 0xca, 0x0f, 5];
+    let u = translate::unit(Arch::X86, HOST, Default::default(), 0, 0, |p| {
+        bytes.get(p as usize..)
+    })
+    .unwrap();
+    let mut report = Report::default();
+    let mut cache = crate::dispatch::Cache::default();
+    let i = cache.insert(0, report.install(0, u)).unwrap();
+    let mut buffer = [0u8; 9];
+    for count in [0, 1, 9] {
+        let mut s = translate::State::default();
+        s.r[0] = 42;
+        s.r[1] = count;
+        s.r[7] = buffer.as_mut_ptr() as u64;
+        assert_eq!(cache.enter(i, &mut s, &mut crate::Arena::new()), Exit::Trap);
+        assert_eq!(s.r[2], 0);
+        assert_eq!(s.r[1], bytes.len() as u64);
+    }
+    assert_eq!(buffer, [42; 9]);
+    let p = &report.units[0].1;
+    assert_eq!(p.guest_counts().map(|(_, n)| n).sum::<u64>(), 17);
+}

@@ -11,6 +11,7 @@ use core::cell::Cell;
 pub(crate) struct Layout {
     pub(super) nodes: Vec<(usize, usize)>,
     pub(super) misses: Vec<usize>,
+    pub(super) repeats: Vec<usize>,
 }
 
 /// A run of host instructions with one entry and no interior branches.
@@ -40,6 +41,7 @@ pub struct Profile {
     nodes: Vec<(usize, usize)>,
     direct: Vec<usize>,
     misses: Vec<usize>,
+    repeats: Vec<usize>,
 }
 
 impl Profile {
@@ -77,7 +79,16 @@ impl Profile {
                 } else {
                     offset
                 };
-                (index, self.at(at))
+                let mut hits = self.at(at);
+                if self.repeats.binary_search(&index).is_ok() {
+                    // CBZ skips the stride calculation and the loop for
+                    // an empty input. Charge one guest step in that case,
+                    // and one per completed iteration otherwise.
+                    let first = self.runs.partition_point(|r| r.offset <= at);
+                    hits -= self.runs[first].hits();
+                    hits += self.runs[first + 1].hits();
+                }
+                (index, hits)
             })
         })
     }
@@ -201,13 +212,18 @@ pub fn instrument(unit: &mut Unit, host: Arch, lengths: &[usize]) -> Profile {
             exit,
         },
     );
-    let Layout { nodes, misses } = core::mem::take(&mut unit.layout);
+    let Layout {
+        nodes,
+        misses,
+        repeats,
+    } = core::mem::take(&mut unit.layout);
     Profile {
         text,
         runs,
         entry,
         nodes,
         direct,
+        repeats,
         misses,
     }
 }

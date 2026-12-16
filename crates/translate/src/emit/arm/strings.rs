@@ -1,8 +1,8 @@
-//! One iteration per guest branch. A zero count takes the fall-through
+//! Hoist the signed stride out of the loop. A zero count takes the
 //! edge without touching memory. Both pointers and the count commit
 //! only after the last possible fault.
 
-use super::{Arm, Place};
+use super::{Arm, Machine, Place};
 use crate::{ir::Repeat, Features, D};
 
 const AX: u32 = 6;
@@ -25,6 +25,8 @@ impl Arm {
 
     pub(super) fn repeat(&mut self, op: Repeat, features: Features) {
         let empty = self.branch_zero(CX, true);
+        self.string_step(op.bits);
+        let top = self.code.len();
         let source = if op.copy {
             self.access(features, op.bits, true, SI, 1, 0);
             1
@@ -32,13 +34,13 @@ impl Arm {
             AX
         };
         self.access(features, op.bits, false, DI, source, 0);
-        self.string_step(op.bits);
         if op.copy {
             self.advance_index(SI);
         }
         self.advance_index(DI);
         self.word(0xd10004e7); // SUB X7,X7,#1
+        let back = self.branch_zero(CX, false);
+        self.patch(back, top);
         self.bind(empty);
-        self.mov(1, CX);
     }
 }

@@ -325,10 +325,14 @@ fn graph<M: Machine>(
             }
         } else if let Some(&first) = node.targets.first() {
             if let Some(&taken) = node.targets.get(1) {
-                branches.push((
-                    m.condition(node.instructions.last().unwrap().condition),
-                    taken,
-                ));
+                let last = node.instructions.last().unwrap();
+                if native_flags && last.repeat.is_some() {
+                    // The string loop tests RCX at its own back edge.
+                    #[cfg(feature = "profile")]
+                    layout.repeats.push(sites.len() - 1);
+                } else {
+                    branches.push((m.condition(last.condition), taken));
+                }
             }
             if nodes.get(index + 1).is_none_or(|n| n.pc != first) {
                 branches.push((m.jump(false), first));
