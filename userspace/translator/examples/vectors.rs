@@ -110,24 +110,14 @@ impl Case {
             2 + rng.next() % 7
         };
         for _ in 0..len {
-            let op = (rng.next() % 7) as usize;
+            let op = (rng.next() % 20) as usize;
             let dst = (rng.next() % 3) as u8;
             let src = (rng.next() % 3) as u8;
             let offset = (rng.next() % MEMORY as u64) as u8;
             match arch {
                 Arch::X86 => {
-                    // RAX, RCX, RDX and eight words addressed through RSI.
-                    let opcode = [0x01, 0x29, 0x21, 0x09, 0x31, 0x8b, 0x89][op];
-                    let (a, b) = if op == 5 { (dst, src) } else { (src, dst) };
-                    case.bytes
-                        .extend([if rng.next() & 1 == 0 { 0x48 } else { 0x40 }, opcode]);
-                    if op >= 5 {
-                        case.bytes.extend([0x46 | (a << 3), offset * 8])
-                    } else {
-                        case.bytes.push(0xc0 | (a << 3) | b);
-                        // AND, OR and XOR leave AF undefined (APM vol. 3).
-                        case.auxiliary = op < 2;
-                    }
+                    let width = [8, 16, 32, 64][(rng.next() & 3) as usize];
+                    case.x86(op, dst, src, offset, width);
                 }
                 Arch::Arm => {
                     // X1 to X3, X6 as the base. The arithmetic forms set NZCV.
@@ -139,22 +129,79 @@ impl Case {
                         0xca000000,
                         0xf9400000,
                         0xf9000000,
+                        0xba000000, // ADCS
+                        0xfa000000, // SBCS
+                        0x9ac02000, // variable shifts
+                        0x9ac02400,
+                        0x9ac02800,
+                        0x9ac02c00,
+                        0x9b007c00, // MUL
+                        0x9ac00800, // UDIV
+                        0x9ac00c00, // SDIV
+                        0x9a800000, // CSEL EQ
+                        0xda801400, // CSNEG NE
+                        0xdac01000, // CLZ
+                        0xdac00000, // RBIT
                     ][op];
                     let d = u32::from(dst) + 1;
                     let s = u32::from(src) + 1;
-                    if op >= 5 {
+                    if matches!(op, 5 | 6) {
                         word |= (u32::from(offset) << 10) | (6 << 5) | d
                     } else {
-                        word |= (s << 16) | (d << 5) | d
+                        word |= (d << 5) | d;
+                        if op < 18 {
+                            word |= s << 16
+                        }
                     }
                     if rng.next() & 1 != 0 {
-                        word &= if op < 5 { 0x7fffffff } else { 0xbfffffff }
+                        word &= if !matches!(op, 5 | 6) {
+                            0x7fffffff
+                        } else {
+                            0xbfffffff
+                        }
                     }
                     case.bytes.extend(word.to_le_bytes())
                 }
             }
         }
         case
+    }
+
+    // RAX, RCX, RDX and eight words addressed through RSI. Only
+    // single-bit shifts and rotates have a defined overflow flag.
+    fn x86(&mut self, op: usize, dst: u8, src: u8, offset: u8, width: u8) {
+        let byte = u8::from(width == 8);
+        match width {
+            64 => self.bytes.push(0x48),
+            16 => self.bytes.push(0x66),
+            _ => {}
+        }
+        let (opcode, reg) = match op {
+            0..=10 => (
+                [
+                    0x01, 0x29, 0x21, 0x09, 0x31, 0x8b, 0x89, 0x11, 0x19, 0x39, 0x85,
+                ][op],
+                src,
+            ),
+            11..=15 => (0xd1, [4, 5, 7, 0, 1][op - 11]),
+            16 | 17 => (0xff, (op - 16) as u8),
+            18 | 19 => (0xf7, (op - 16) as u8),
+            _ => unreachable!(),
+        };
+        self.bytes.push(opcode - byte);
+        if matches!(op, 5 | 6) {
+            let r = if op == 5 { dst } else { src };
+            self.bytes.extend([0x46 | (r << 3), offset * 8]);
+        } else {
+            self.bytes.push(0xc0 | (reg << 3) | dst);
+            // Logic, TEST and nonzero shifts leave AF undefined (AMD
+            // APM volume 3). Rotates and NOT preserve its prior status.
+            match op {
+                2..=4 | 10..=13 => self.auxiliary = false,
+                14 | 15 | 18 => {}
+                _ => self.auxiliary = true,
+            }
+        }
     }
 
     fn slots(&self) -> [usize; 3] {
@@ -296,7 +343,7 @@ fn main() {
             let count: usize = lines
                 .next()
                 .unwrap()
-                .strip_prefix("x86-1 ")
+                .strip_prefix("x86-2 ")
                 .unwrap()
                 .parse()
                 .unwrap();
@@ -316,7 +363,7 @@ fn main() {
             let count = args.get(1).map_or(DEFAULT, |n| n.parse().unwrap());
             if mode == Some("record") {
                 assert_eq!(HOST, Arch::X86);
-                println!("x86-1 {count}")
+                println!("x86-2 {count}")
             }
             for index in 0..count {
                 let case = Case::generate(HOST, &mut rng, index);

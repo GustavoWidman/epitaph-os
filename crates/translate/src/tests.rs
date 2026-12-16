@@ -634,3 +634,41 @@ fn arbitrary_input_is_bounded() {
         }
     }
 }
+
+#[test]
+fn x86_accepted_lengths() {
+    use iced_x86::{Decoder, DecoderOptions};
+    let mut seed = 0xfda6_2bc7;
+    for _ in 0..131072 {
+        let mut bytes = [0; 15];
+        for byte in &mut bytes {
+            *byte = random(&mut seed) as u8;
+        }
+        let b = Builder::new(X86);
+        if let Some(len) = x86::read(&b, 0, &bytes) {
+            let reference = Decoder::new(64, &bytes, DecoderOptions::NONE).decode();
+            assert!(!reference.is_invalid(), "{:02x?}", &bytes[..len]);
+            assert_eq!(len, reference.len(), "{:02x?}", bytes);
+        }
+    }
+}
+
+#[test]
+fn arm_accepted_encodings() {
+    use yaxpeax_arch::{Decoder, U8Reader};
+    use yaxpeax_arm::armv8::a64::InstDecoder;
+    let mut seed = 0x64ca_f90a;
+    for _ in 0..131072 {
+        let word = random(&mut seed) as u32;
+        let bytes = word.to_le_bytes();
+        let b = Builder::new(Arm);
+        if arm::read(&b, 0, &bytes).is_some() {
+            assert!(
+                InstDecoder::default()
+                    .decode(&mut U8Reader::new(&bytes))
+                    .is_ok(),
+                "{word:08x}"
+            );
+        }
+    }
+}
