@@ -254,3 +254,31 @@ fn a_batch_may_be_cut_anywhere() {
         assert!(outcome.ruleset.is_none(), "there is no end at {length}");
     }
 }
+
+#[test]
+fn only_the_owner_can_delete_a_table_by_handle() {
+    use filter::wire::{Asker, Put};
+    let mut world = World::new();
+    let mut batch = common::Batch::new(1);
+    batch.message(0, net::netlink::flags::CREATE, |out| {
+        out.string(1, b"t");
+        out.be32(2, ruleset::table_flag::OWNER);
+    });
+    world.load(&batch.end());
+    let other = Asker { port: 99, ..ASKER };
+    let mut batch = common::Batch::new(1);
+    batch.message(2, 0, |out| out.be64(4, 1));
+    let outcome = ruleset::run_batch(
+        &world.ruleset,
+        &batch.end(),
+        &other,
+        &world.machine,
+        LIMITS,
+        false,
+    );
+    assert_eq!(
+        outcome.acks.first().and_then(|ack| ack.error),
+        Some(abi::Errno::EPERM)
+    );
+    assert!(outcome.ruleset.is_none());
+}
