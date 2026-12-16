@@ -458,6 +458,9 @@ pub struct Process {
     serial: AtomicU64,
     /// What `prctl` sets.
     pub controls: Controls,
+    /// Whether it runs a program of its own rather than that of who made
+    /// it, who may then move it to another process group no more.
+    pub did_exec: AtomicBool,
     /// Whether it ends before others when memory runs out.
     pub oom: Preference,
     alarm: Alarm,
@@ -563,6 +566,7 @@ impl Process {
             ended: Head::new(),
             serial: AtomicU64::new(0),
             controls: Controls::default(),
+            did_exec: AtomicBool::new(false),
             oom: Preference::default(),
             alarm: Alarm::default(),
             timers: Timers::default(),
