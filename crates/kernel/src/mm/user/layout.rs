@@ -32,7 +32,7 @@ pub const STACK_GUARD: u64 = 256 * PAGE;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// The top of a stack that is at no random place.
-const STACK_TOP: u64 = USER_END - PAGE;
+const STACK_TOP: u64 = 0x7fff_ffff_f000;
 /// Where a position-independent program starts that is at none.
 pub const PROGRAM: u64 = (USER_END / 3 * 2) & !(PAGE - 1);
 
