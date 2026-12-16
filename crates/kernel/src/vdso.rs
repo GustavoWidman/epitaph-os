@@ -35,6 +35,7 @@ core::arch::global_asm!(
     include_str!("asm/vdso_elf.S"),
     include_str!("../../random/src/chacha/x86_64.S"),
     include_str!("asm/vdso_x86_64_text.S"),
+    include_str!("../../random/src/chacha/x86_64_end.S"),
 );
 #[cfg(all(not(test), target_arch = "aarch64"))]
 core::arch::global_asm!(
@@ -42,6 +43,7 @@ core::arch::global_asm!(
     include_str!("asm/vdso_elf.S"),
     include_str!("../../random/src/chacha/aarch64.S"),
     include_str!("asm/vdso_aarch64_text.S"),
+    include_str!("../../random/src/chacha/aarch64_end.S"),
     options(raw)
 );
 

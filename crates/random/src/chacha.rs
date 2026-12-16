@@ -75,6 +75,7 @@ unsafe extern "C" fn run(key: *const [u8; KEY], counter: u64, out: *mut [u8; PAS
         add sp, sp, #512
         ret
         "#,
+        include_str!("chacha/aarch64_end.S"),
         options(raw)
     )
 }
@@ -100,6 +101,7 @@ unsafe extern "C" fn run(key: *const [u8; KEY], counter: u64, out: *mut [u8; PAS
         add rsp, 256
         ret
         "#,
+        include_str!("chacha/x86_64_end.S"),
         options(raw)
     )
 }
