@@ -1,6 +1,6 @@
 //! Threads: spawn and join several, a counter behind a contended `Mutex`, a
-//! `Condvar` handoff between two threads, and thread-locals that each thread
-//! sees on its own.
+//! `Condvar` handoff between two threads, thread-locals that each thread
+//! sees on its own, and the memory of threads that ended.
 
 use std::cell::Cell;
 use std::sync::{Arc, Condvar, Mutex};
@@ -21,6 +21,7 @@ fn main() {
     contended_mutex();
     condvar_handoff();
     thread_locals();
+    ended_threads();
 }
 
 fn spawn_and_join() {
@@ -133,5 +134,30 @@ fn thread_locals() {
         fail(format!(
             "main thread's thread-local is {main} after the others ran"
         ));
+    }
+}
+
+/// Threads that end give back all the memory they took. Other memory comes
+/// and goes, so one batch that cost nothing will do.
+fn ended_threads() {
+    const BATCH: u64 = 2500;
+    let free = || {
+        let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_else(|err| fail(err));
+        let line = text.lines().find_map(|line| line.strip_prefix("MemFree:"));
+        let kib = line.and_then(|line| line.split_whitespace().next()?.parse::<u64>().ok());
+        kib.unwrap_or_else(|| fail("no MemFree")) * 1024
+    };
+    let costs = (0..5).map(|_| {
+        let before = free();
+        for _ in 0..BATCH {
+            if thread::spawn(|| ()).join().is_err() {
+                fail("a thread panicked");
+            }
+        }
+        before.saturating_sub(free()) / BATCH
+    });
+    match costs.min() {
+        Some(..100) => {}
+        least => fail(format!("a thread that ended keeps {least:?} bytes")),
     }
 }
