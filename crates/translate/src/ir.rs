@@ -120,6 +120,8 @@ pub(super) enum Carry {
 /// still use the ordinary operations and flag expressions.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Arithmetic {
+    /// AH through BH occupy bits 8 through 15 of their register.
+    pub high_byte: bool,
     pub carry: Carry,
     pub op: Alu,
     pub args: [Value; 2],
@@ -161,9 +163,10 @@ pub(super) enum ShiftKind {
     RotateRight,
 }
 
-/// A repeated transfer with full-width indices and no segment override.
+/// A string transfer with full-width indices and no segment override.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Repeat {
+    pub counted: bool,
     pub bits: u8,
     pub copy: bool,
 }

@@ -19,9 +19,10 @@ impl Reader<'_> {
             b.low(Reg(r), width)
         };
         let kind = op & !1;
-        if self.repeat != 0 && !self.short_addr && !self.fs && matches!(kind, 0xa4 | 0xaa) {
+        if !self.short_addr && !self.fs && matches!(kind, 0xa4 | 0xaa) {
             b.repeat.set(Some(crate::ir::Repeat {
                 bits,
+                counted: self.repeat != 0,
                 copy: kind == 0xa4,
             }));
         }

@@ -24,7 +24,7 @@ impl Arm {
     }
 
     pub(super) fn repeat(&mut self, op: Repeat, features: Features) {
-        let empty = self.branch_zero(CX, true);
+        let empty = op.counted.then(|| self.branch_zero(CX, true));
         self.string_step(op.bits);
         let top = self.code.len();
         let source = if op.copy {
@@ -38,9 +38,11 @@ impl Arm {
             self.advance_index(SI);
         }
         self.advance_index(DI);
-        self.word(0xd10004e7); // SUB X7,X7,#1
-        let back = self.branch_zero(CX, false);
-        self.patch(back, top);
-        self.bind(empty);
+        if let Some(empty) = empty {
+            self.word(0xd10004e7); // SUB X7,X7,#1
+            let back = self.branch_zero(CX, false);
+            self.patch(back, top);
+            self.bind(empty);
+        }
     }
 }

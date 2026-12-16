@@ -63,7 +63,12 @@ impl Arm {
             self.mov(27, 3);
         }
         if let Some(r) = op.dst {
-            self.insert_bits(self.reg(Place::State(r)).unwrap(), 3, 0, op.bits);
+            self.insert_bits(
+                self.reg(Place::State(r)).unwrap(),
+                3,
+                u8::from(op.high_byte) * 8,
+                op.bits,
+            );
         }
     }
 }

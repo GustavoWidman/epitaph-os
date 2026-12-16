@@ -230,16 +230,14 @@ impl Reader<'_> {
         };
         // Memory destinations retain the original store computation.
         // Recompute flags only after that store can no longer fault.
-        if group >= 7
-            || bits >= 32
-            || (!matches!(group, 2 | 3) && !matches!(dest, Operand::High(_)))
-        {
+        if bits >= 32 || !matches!(group, 2 | 3) {
             let dst = match dest {
-                Operand::Register(r) if group < 7 => Some(r),
+                Operand::Register(r) | Operand::High(r) if group < 7 => Some(r),
                 _ => None,
             };
             self.b.arithmetic.set(Some(crate::ir::Arithmetic {
                 op,
+                high_byte: matches!(dest, Operand::High(_)),
                 carry: if matches!(group, 2 | 3) {
                     Carry::InputOutput
                 } else {
@@ -454,6 +452,7 @@ impl Reader<'_> {
         if signed && bits >= 32 && destination.is_some() {
             b.arithmetic.set(Some(crate::ir::Arithmetic {
                 op: Mul,
+                high_byte: false,
                 carry: Carry::Output,
                 args: [x, y],
                 bits,

@@ -612,6 +612,18 @@ fn partial_registers(rng: &mut Random) {
             let mut x = sample(Arch::X86, rng);
             let d = rng.next() as u8 & if width == 16 { 3 } else { 7 };
             let src = rng.next() as u8 & if width == 16 { 3 } else { 7 };
+            if n < 96 {
+                let group = [0, 1, 4, 5, 6][n % 5];
+                if width == 16 {
+                    x.bytes.push(0x66);
+                }
+                x.bytes
+                    .extend([group * 8 + u8::from(width == 16), 0xc0 | src << 3 | d]);
+                x.auxiliary = matches!(group, 0 | 5);
+                compare(&x);
+                x.bytes.clear();
+                x.auxiliary = true;
+            }
             // ADC produces a new carry. A subsequent INC or DEC must
             // preserve it while committing just the addressed subregister.
             if n % 4 >= 2 {
