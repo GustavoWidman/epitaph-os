@@ -14,7 +14,7 @@ use super::{
     filter,
     inet::{
         buffer_size, int, read_int, read_timeval, set_priority, timeval, Sink, Source,
-        MIN_RECEIVE_BUFFER, MIN_SEND_BUFFER, SO_PRIORITY, SO_RCVTIMEO, SO_SNDTIMEO,
+        RECEIVE_BUFFER, SEND_BUFFER, SO_PRIORITY, SO_RCVTIMEO, SO_SNDTIMEO,
     },
     net::{Name, OptionRoom},
     Result,
@@ -156,12 +156,12 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
             }
             option @ (SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE) => {
                 let force = option == SocketOption::SO_SNDBUFFORCE;
-                let size = buffer_size(read_int(value, length)?, force, MIN_SEND_BUFFER);
+                let size = buffer_size(read_int(value, length)?, force, &SEND_BUFFER);
                 socket.set_settings(&mut |settings| settings.send_buffer = size);
             }
             option @ (SocketOption::SO_RCVBUF | SocketOption::SO_RCVBUFFORCE) => {
                 let force = option == SocketOption::SO_RCVBUFFORCE;
-                let size = buffer_size(read_int(value, length)?, force, MIN_RECEIVE_BUFFER);
+                let size = buffer_size(read_int(value, length)?, force, &RECEIVE_BUFFER);
                 socket.set_settings(&mut |settings| settings.receive_buffer = size);
             }
             SocketOption::SO_PASSCRED => {
