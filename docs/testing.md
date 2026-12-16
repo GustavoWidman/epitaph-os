@@ -182,6 +182,22 @@ The runner starts and stops the kernel's profile around each test through `/proc
 \x1eEPP end
 ```
 
+## Memory
+
+`console::idle_memory` and `nixos::idle_memory` print what a machine uses that does nothing: a shell and no more, and a NixOS system five seconds after it settled. They print fields of `/proc/meminfo` as `bench idle_<boot>_<field>`, and two numbers that the guest has no say in: `_memory`, what QEMU gave the machine, and `_touched`, how much of it holds anything but zeros. `user::memory_bench` makes many of each thing that a program can have, such as processes, pipes, sockets and mounts, and prints how many KiB one takes of `MemFree`, and as `<name>_left` how much is still missing once all of them are gone. All three run on both kernels:
+
+```
+cargo xtask test idle_memory memory_bench --kernel both --release
+```
+
+The guest asks for the look from outside with a line on the console, and xtask adds the answer to the boot's log:
+
+```
+\x1eEPM <name>
+```
+
+The machine stands still while QEMU writes its memory out for xtask to read. The firmware leaves some 60 MiB of what it wrote behind on `aarch64`, which counts as touched under Epitaph alone, as Linux boots without a firmware there.
+
 ## Adding tests
 
 ### A kernel test
