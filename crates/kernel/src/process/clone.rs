@@ -276,7 +276,7 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     }
 
     let task = sched::new_user_task("user", child, current.task().affinity(), move || {
-        enter_child(child_frame)
+        start_child(child_frame)
     })
     .map_err(|_| Errno::ENOMEM)?;
 
@@ -403,14 +403,20 @@ impl Drop for NewFd {
 
 /// The first code a new thread runs: its registers are the parent's at the
 /// `clone`, with 0 for the result.
-fn enter_child(frame: TrapFrame) {
-    let slot = sched::current().trap_frame();
+fn start_child(frame: TrapFrame) -> sched::Next {
     // SAFETY: the slot at the top of this task's own stack holds no frame
     // yet, and nothing else writes it.
-    let slot = unsafe {
-        *slot = frame;
-        &mut *slot
-    };
-    crate::trap::return_to_user(slot);
-    unsafe { CurrentArch::enter_user(slot) }
+    unsafe { *sched::current().trap_frame() = frame };
+    enter_user
+}
+
+/// Has the calling thread, which is new, run in user mode, with the registers
+/// in its trap frame.
+pub(super) fn enter_user() -> ! {
+    // SAFETY: the frame is in the stack of the task itself, and whoever
+    // filled it in is done.
+    let frame = unsafe { &mut *sched::current().trap_frame() };
+    crate::trap::return_to_user(frame);
+    // SAFETY: the frame is the task's own, and complete.
+    unsafe { CurrentArch::enter_user(frame) }
 }

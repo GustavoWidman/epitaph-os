@@ -10,8 +10,8 @@ use cred::{Cred, UserNs};
 use vfs::{Caller, FdTable, FsContext};
 
 use super::{
-    exit_thread, limits, pid, work, Birth, Completion, Counted, ExitStatus, Group, Process,
-    Resources, SignalHandlers, Thread, ThreadSignals, NO_ALTSTACK,
+    clone::enter_user, exit_thread, limits, pid, work, Birth, Completion, Counted, ExitStatus,
+    Group, Process, Resources, SignalHandlers, Thread, ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, User},
@@ -71,7 +71,7 @@ pub(crate) fn orphan(
     files: Arc<FdTable>,
     fs: Arc<FsContext>,
     namespaces: Arc<Namespaces>,
-    body: impl FnOnce() + Send + 'static,
+    body: impl FnOnce() -> sched::Next + Send + 'static,
 ) -> Result<(Arc<Process>, Arc<Task>), MapError> {
     let pid = number.get();
     let birth = Birth {
@@ -102,7 +102,7 @@ pub(crate) fn orphan(
     Ok((process, task))
 }
 
-fn run_init() {
+fn run_init() -> sched::Next {
     execute(vec![INIT_PATH.to_vec()], &INIT_ENV, |result| {
         if let Err(err) = result {
             log!(Emergency, "Epitaph init failed: cannot run /init: {err:?}");
@@ -146,19 +146,22 @@ pub(super) fn run_program(
 
 /// Has the calling task, which is new, run the program that `arguments`
 /// name, and tells `then` whether it does.
-fn execute(arguments: Vec<Vec<u8>>, env: &[&[u8]], then: impl FnOnce(Result<(), Errno>)) {
-    // The task's own reference would never drop: entering user mode does
-    // not return.
+fn execute(
+    arguments: Vec<Vec<u8>>,
+    env: &[&[u8]],
+    then: impl FnOnce(Result<(), Errno>),
+) -> sched::Next {
+    // SAFETY: the frame is in the stack of the task itself, which has not
+    // been to user mode.
     let frame = unsafe { &mut *sched::current().trap_frame() };
     let envp: Vec<Vec<u8>> = env.iter().map(|var| var.to_vec()).collect();
     let path = arguments[0].clone();
     let result = super::execve(super::Named::path(&path), arguments, envp, frame);
     drop(path);
-    let failed = result.is_err();
+    let runs = result.is_ok();
     then(result);
-    if failed {
-        exit_thread(ExitStatus::Exited(127));
+    match runs {
+        true => enter_user,
+        false => || exit_thread(ExitStatus::Exited(127)),
     }
-    crate::trap::return_to_user(frame);
-    unsafe { CurrentArch::enter_user(frame) }
 }
