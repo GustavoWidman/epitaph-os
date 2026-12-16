@@ -345,6 +345,8 @@ pub struct Settings {
     /// `SO_PEEK_OFF`: how far into the queue the next `MSG_PEEK` looks.
     /// Below 0 each looks at the front.
     pub peek_offset: i32,
+    /// SO_INQ asks for a count after each stream receive.
+    pub inq: bool,
     /// `SO_RCVLOWAT`: how many bytes a read of a stream waits for.
     pub low_water: i32,
     /// `SO_RCVTIMEO` and `SO_SNDTIMEO`: how long calls wait, if not forever.
@@ -382,6 +384,7 @@ impl Default for Settings {
             passes: Passes::default(),
             stamps: Stamps::default(),
             peek_offset: -1,
+            inq: false,
             low_water: 1,
             receive_timeout: None,
             send_timeout: None,
@@ -1740,6 +1743,11 @@ impl FileOps for Socket {
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         match Ioctl(cmd) {
+            Ioctl(0x8905) if self.kind != Kind::Stream => Err(Errno::EOPNOTSUPP),
+            Ioctl(0x8905) => {
+                uaccess::write(arg, &0i32)?;
+                Ok(0)
+            }
             Ioctl::TIOCOUTQ => {
                 uaccess::write(arg, &(self.outstanding().min(i32::MAX as usize) as i32))?;
                 Ok(0)

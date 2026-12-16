@@ -1122,7 +1122,8 @@ impl TcpSocket {
             let ready = || {
                 let state = self.look();
                 match &state.phase {
-                    Phase::Connected(connection) => (connection.readable() > 0
+                    Phase::Connected(connection) => (connection.readable()
+                        > state.options.common.peek_start(flags.peek)
                         || connection.fin_received()
                         || connection.state() == TcpState::Closed
                         || state.read_shut)
@@ -1160,12 +1161,13 @@ impl TcpSocket {
         let Phase::Connected(connection) = &mut state.phase else {
             return Err(Errno::ENOTCONN);
         };
-        if connection.readable() > 0 && length > 0 {
+        let offset = state.options.common.peek_start(peek);
+        if connection.readable() > offset && length > 0 {
             let mut count = 0;
             let mut taken = 0;
             while count < PIECES && taken < length {
                 let piece = if peek {
-                    connection.peek(taken, length - taken)
+                    connection.peek(offset + taken, length - taken)
                 } else {
                     connection.read(length - taken)
                 };
@@ -1176,6 +1178,7 @@ impl TcpSocket {
                 pieces[count] = piece;
                 count += 1;
             }
+            state.options.common.read_bytes(peek, taken);
             if !peek {
                 *waiting = state.tell_read();
                 if let Phase::Connected(connection) = &mut state.phase {
@@ -2086,6 +2089,19 @@ impl FileOps for TcpSocket {
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         match Ioctl(cmd) {
+            Ioctl::TIOCOUTQ | Ioctl::FIONREAD | Ioctl(0x894b) if self.listening() => {
+                Err(Errno::EINVAL)
+            }
+            Ioctl::TIOCOUTQ | Ioctl(0x894b) => {
+                let info = self.info();
+                let count = if cmd == 0x894b {
+                    info.notsent_bytes
+                } else {
+                    info.send_queue
+                };
+                uaccess::write(arg, &count)?;
+                Ok(0)
+            }
             Ioctl::FIONREAD => {
                 uaccess::write(arg, &(self.readable_bytes() as i32))?;
                 Ok(0)

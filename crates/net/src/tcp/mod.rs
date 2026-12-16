@@ -369,6 +369,7 @@ pub struct Info {
     pub bytes_retrans: u64,
     /// Bytes queued to send and not yet acknowledged.
     pub send_queue: u32,
+    pub notsent_bytes: u32,
     /// Bytes received and not yet read.
     pub receive_queue: u32,
 }

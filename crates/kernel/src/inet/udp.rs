@@ -82,12 +82,17 @@ impl Inbox {
         true
     }
 
-    pub fn take(&mut self, peek: bool) -> Option<Message> {
+    pub fn take(&mut self, peek: bool, mut offset: usize) -> Option<Message> {
         if peek {
-            return self.messages.front().map(|message| Message {
-                data: message.data.clone(),
-                ..*message
-            });
+            for message in &self.messages {
+                if offset == 0 || offset < message.data.len() {
+                    let mut data = message.data.clone();
+                    data.advance(offset);
+                    return Some(Message { data, ..*message });
+                }
+                offset -= message.data.len();
+            }
+            return None;
         }
         let message = self.messages.pop_front()?;
         self.bytes -= message.data.len() + OVERHEAD;
@@ -524,7 +529,13 @@ impl UdpSocket {
             if let Some(error) = state.error.take() {
                 return Some(Err(error));
             }
-            if let Some(message) = state.inbox.take(flags.peek) {
+            let offset = state.options.peek_start(flags.peek);
+            if let Some(message) = state.inbox.take(flags.peek, offset) {
+                let length = message.data.len();
+                state.options.read_bytes(
+                    flags.peek,
+                    if flags.peek { length.min(max) } else { length },
+                );
                 if !flags.peek {
                     let stats = &self.net.inet.stats;
                     stats.count(message.arrival.to.is_ipv6(), Stat::UdpIn);
@@ -854,6 +865,16 @@ impl FileOps for UdpSocket {
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         match Ioctl(cmd) {
+            Ioctl::TIOCOUTQ => {
+                let pending = self
+                    .state
+                    .lock()
+                    .pending
+                    .as_ref()
+                    .map_or(0, |packet| packet.data.len());
+                uaccess::write(arg, &(pending as i32))?;
+                Ok(0)
+            }
             Ioctl::FIONREAD => {
                 let next = self.state.lock().inbox.next_len();
                 uaccess::write(arg, &(next as i32))?;
