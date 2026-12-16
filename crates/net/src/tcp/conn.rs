@@ -371,6 +371,11 @@ impl Connection {
 
     // The program's side.
 
+    /// Payload charged to the socket, including data ahead of a gap.
+    pub fn buffered(&self) -> usize {
+        self.send.len() + self.receive.held()
+    }
+
     /// Bytes the send queue has room for.
     pub fn send_space(&self) -> usize {
         self.config.send_buffer.saturating_sub(self.queued())

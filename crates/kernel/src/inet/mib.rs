@@ -360,10 +360,22 @@ pub fn sockstat(net: &Net) -> String {
     let (pieces, held) = (reassembler.in_progress(), reassembler.held());
     drop(reassembler);
     let tcp = v4.tcp + v6.tcp;
+    // Both families share each protocol's memory budget. Charge what
+    // the queues hold, in pages, without touching a counter on enqueue.
+    let pages = |bytes: usize| bytes.div_ceil(crate::mm::PAGE_SIZE);
+    let tcp_mem = pages(
+        net.inet
+            .connections
+            .all()
+            .iter()
+            .map(|s| s.buffered())
+            .sum(),
+    );
+    let udp_mem = pages(net.inet.udp.sockets().iter().map(|s| s.buffered()).sum());
     format!(
         "sockets: used {}\n\
-         TCP: inuse {} orphan {} tw {} alloc {tcp} mem 0\n\
-         UDP: inuse {} mem 0\n\
+         TCP: inuse {} orphan {} tw {} alloc {tcp} mem {tcp_mem}\n\
+         UDP: inuse {} mem {udp_mem}\n\
          RAW: inuse {}\n\
          FRAG: inuse {pieces} memory {held}\n",
         all(&v4) + all(&v6),

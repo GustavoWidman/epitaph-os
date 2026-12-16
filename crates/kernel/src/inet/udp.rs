@@ -676,6 +676,11 @@ impl UdpSocket {
         }
     }
 
+    /// Bytes charged to the receive buffer, including datagram overhead.
+    pub(super) fn buffered(&self) -> usize {
+        self.state.lock().inbox.bytes
+    }
+
     /// A line of `/proc/net/udp`.
     pub fn proc_entry(&self) -> super::proc::SocketLine {
         let state = self.state.lock();

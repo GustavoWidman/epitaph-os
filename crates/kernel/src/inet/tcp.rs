@@ -1771,6 +1771,13 @@ impl TcpSocket {
         }
     }
 
+    pub(super) fn buffered(&self) -> usize {
+        match &self.look().phase {
+            Phase::Connected(connection) => connection.buffered(),
+            _ => 0,
+        }
+    }
+
     pub fn proc_entry(&self) -> super::proc::SocketLine {
         let state = self.look();
         let (local, remote, linux_state, send_queue, receive_queue) = match &state.phase {
