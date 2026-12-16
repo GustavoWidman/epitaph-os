@@ -268,9 +268,9 @@ const VERIFIED_SLOTS: usize = 1 << 15;
 /// this filesystem writes its blocks, each with its checksum, so a block
 /// that passed stays good until it is freed.
 ///
-/// A slot holds 0, or which of the blocks that share it passed, counted from
-/// 1. The few blocks of a huge filesystem whose count does not fit are
-/// checked each time.
+/// A slot holds which of the blocks that share it passed, the first being 1,
+/// or 0 for none. The few blocks of a huge filesystem whose count does not
+/// fit are checked each time.
 pub(crate) struct Verified(alloc::boxed::Box<[AtomicU32]>);
 
 impl Verified {
