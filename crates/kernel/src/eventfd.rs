@@ -93,9 +93,7 @@ impl FileOps for EventFd {
                 self.add(value).then_some(())
             })?;
         }
-        if value > 0 {
-            self.head.notify(PollEvents::IN);
-        }
+        self.head.notify(PollEvents::IN);
         Ok(8)
     }
 
