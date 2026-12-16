@@ -5,7 +5,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{fence, Ordering};
 
 use abi::{KernelSigaction, Pod, SigactionFlags, Siginfo, Signal};
 use vfs::PollEvents;
@@ -298,7 +298,14 @@ pub(super) fn tell_parent(process: &Arc<Process>) {
     };
     match parent {
         Some(parent) => tell(&parent, process, exit_signal, status),
-        None => release(process),
+        None => {
+            // Its parent may have reaped it since, and be gone itself. What
+            // that one did last is seen after this.
+            fence(Ordering::Acquire);
+            if !process.reaped() {
+                release(process);
+            }
+        }
     }
 }
 
