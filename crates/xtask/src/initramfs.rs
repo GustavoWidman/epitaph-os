@@ -82,6 +82,12 @@ fn add_service_manager(tree: &mut Tree, file: &Path) -> Result<(), String> {
     add_overlay(tree, &units, &format!("{UNITS}/"))
 }
 
+/// The name in /tests and the host file that provides it.
+pub(crate) enum TestFile {
+    File(String, PathBuf),
+    Applet(String, PathBuf),
+}
+
 /// The initramfs of the test suite `suite`: its `/init` is `runner`, each
 /// `(name, file)` of `tests` is at `/tests/<name>`, and `store`, if any, is
 /// under `/nix/store`. `/etc/test-deadline-ms` holds `deadline`, the time
@@ -96,7 +102,7 @@ pub(crate) fn build_test_initramfs(
     suite: &str,
     deadline: Duration,
     runner: &Path,
-    tests: &[(String, PathBuf)],
+    tests: &[TestFile],
     store: Option<&Store>,
     linux_modules: Option<&[(String, Vec<u8>)]>,
 ) -> Result<PathBuf, String> {
@@ -120,7 +126,7 @@ pub(crate) fn build_services_initramfs(
     programs: &[(String, PathBuf)],
     units: &[(String, PathBuf)],
     fstab: &Path,
-    tests: &[(String, PathBuf)],
+    tests: &[TestFile],
 ) -> Result<PathBuf, String> {
     const SUITE: &str = "services";
     const PROGRAMS: &str = "usr/lib/epitaph";
@@ -164,7 +170,7 @@ pub(crate) fn test_root(
     suite: &str,
     deadline: Duration,
     runner: &Path,
-    tests: &[(String, PathBuf)],
+    tests: &[TestFile],
     store: &Store,
 ) -> Result<Tree, String> {
     let extra = test_files(suite, deadline, runner, tests, Some(store))?;
@@ -267,7 +273,7 @@ fn test_files(
     suite: &str,
     deadline: Duration,
     runner: &Path,
-    tests: &[(String, PathBuf)],
+    tests: &[TestFile],
     store: Option<&Store>,
 ) -> Result<Tree, String> {
     let mut extra = Tree::new();
@@ -285,7 +291,7 @@ pub(crate) fn add_tests(
     tree: &mut Tree,
     suite: &str,
     deadline: Duration,
-    tests: &[(String, PathBuf)],
+    tests: &[TestFile],
 ) -> Result<(), String> {
     let deadline = scaled(deadline).as_millis();
     let mut settings = vec![
@@ -299,8 +305,20 @@ pub(crate) fn add_tests(
         tree.insert(format!("etc/{name}"), Node::file(0o644, text));
     }
     tree.insert("tests".to_string(), Node::directory(0o755));
-    for (name, file) in tests {
-        tree.insert(format!("tests/{name}"), Node::file(0o755, read(file)?));
+    for test in tests {
+        match test {
+            TestFile::File(name, file) => {
+                tree.insert(format!("tests/{name}"), Node::file(0o755, read(file)?));
+            }
+            TestFile::Applet(name, file) => {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    tree.entry("test-programs".into())
+                {
+                    entry.insert(Node::file(0o755, read(file)?));
+                }
+                tree.insert(format!("tests/{name}"), Node::symlink("/test-programs"));
+            }
+        }
     }
     Ok(())
 }
