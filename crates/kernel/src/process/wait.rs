@@ -208,14 +208,16 @@ fn scan_tracees(
         if !selector.matches_thread(thread) || options.own && !trace::is_traced_by(thread, caller) {
             continue;
         }
-        scanned = Scanned::Quiet;
         let event = match trace::report(task, !options.nowait) {
-            Some(Report::Stopped(code)) => Event::Trapped(code),
-            Some(Report::Ended(status)) if options.exited => Event::Exited(status),
-            _ => match take_continue(thread.process(), options) {
-                true => Event::Continued,
-                false => continue,
-            },
+            Some(Report::Stopped(code)) => Some(Event::Trapped(code)),
+            // Its end is all there is left to hear of it.
+            Some(Report::Ended(_)) if !options.exited => continue,
+            Some(Report::Ended(status)) => Some(Event::Exited(status)),
+            None => take_continue(thread.process(), options).then_some(Event::Continued),
+        };
+        scanned = Scanned::Quiet;
+        let Some(event) = event else {
+            continue;
         };
         let found = match event {
             Event::Exited(_) if !options.nowait => {
@@ -249,6 +251,9 @@ fn scan_children(
         {
             continue;
         }
+        if !options.exited && has_only_ended(child, thread.process()) {
+            continue;
+        }
         scanned = Scanned::Quiet;
         let Some(event) = news_of(child, thread.process(), options) else {
             continue;
@@ -260,6 +265,15 @@ fn scan_children(
         return Scanned::Event(Found::Child(child), event);
     }
     scanned
+}
+
+/// Whether its end is all that `child` has left to tell its parent,
+/// `process`. One with a tracer elsewhere tells that first.
+fn has_only_ended(child: &Process, process: &Arc<Process>) -> bool {
+    let state = child.state.lock();
+    let tracer = state.tracer.as_ref().and_then(|tracer| tracer.upgrade());
+    matches!(state.life, Life::Zombie(_))
+        && tracer.is_none_or(|tracer| Arc::ptr_eq(&tracer, process))
 }
 
 /// What `child` has to tell its parent, `process`, of what a wait asks for.
