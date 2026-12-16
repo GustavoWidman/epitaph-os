@@ -234,7 +234,8 @@ impl Table {
 struct ProcInode {
     node: Node,
     /// The process of a node under `/proc/<pid>`. The node shows nothing
-    /// once it is reaped, even if another process gets its pid.
+    /// once it is reaped, or the thread that the node is about has ended,
+    /// even if another process gets the number.
     process: Option<Weak<Process>>,
     view: Arc<View>,
 }
@@ -253,14 +254,19 @@ impl ProcInode {
         }
     }
 
-    /// The node, or `ESRCH` once the process it belongs to is gone.
+    /// The node, or `ESRCH` once the process or the thread it belongs to is
+    /// gone.
     fn live(&self) -> Result<Node> {
-        match &self.process {
-            Some(process) if process.upgrade().is_none_or(|process| process.reaped()) => {
-                Err(Errno::ESRCH)
-            }
-            _ => Ok(self.node),
-        }
+        let Some(process) = &self.process else {
+            return Ok(self.node);
+        };
+        let process = process.upgrade().filter(|process| !process.reaped());
+        let process = process.ok_or(Errno::ESRCH)?;
+        let there = self
+            .node
+            .pid()
+            .is_none_or(|pid| pid == process.pid() || process.thread(pid).is_some());
+        there.then_some(self.node).ok_or(Errno::ESRCH)
     }
 }
 
@@ -282,6 +288,28 @@ impl Node {
             Node::Dir(_) => FileType::Directory,
             Node::File(_) => FileType::Regular,
             Node::Link(_) => FileType::Symlink,
+        }
+    }
+
+    /// The process or thread that the node is about.
+    fn pid(self) -> Option<Pid> {
+        match self {
+            Node::Dir(
+                Dir::Pid(pid)
+                | Dir::Tasks(pid)
+                | Dir::Thread(pid)
+                | Dir::Fds(pid)
+                | Dir::FdInfos(pid)
+                | Dir::Namespaces(pid)
+                | Dir::Net(pid),
+            )
+            | Node::File(File::Net(pid, _) | File::Pid(pid, _) | File::FdInfo(pid, _))
+            | Node::Link(Link::Pid(pid, _) | Link::Fd(pid, _) | Link::Namespace(pid, _)) => {
+                Some(pid)
+            }
+            Node::Dir(Dir::Root | Dir::Table(_) | Dir::Confs(_) | Dir::Conf(..))
+            | Node::File(_)
+            | Node::Link(_) => None,
         }
     }
 
@@ -488,7 +516,12 @@ impl Inode for ProcInode {
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
         let mut process = self.process.clone();
-        let node = self.live().map_err(|_| Errno::ENOENT)?;
+        let node = self.live().map_err(|gone| match self.node {
+            // Whether the caller may enter comes first, for which there has
+            // to be a process.
+            Node::Dir(Dir::Pid(_)) => gone,
+            _ => Errno::ENOENT,
+        })?;
         self.check_entry()?;
         let node = match node {
             Node::Dir(Dir::Root) => match name {
