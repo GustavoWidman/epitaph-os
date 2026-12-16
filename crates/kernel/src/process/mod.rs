@@ -1002,37 +1002,60 @@ impl Mm {
 
 /// What each signal does, shared per `CLONE_SIGHAND`.
 pub struct SignalHandlers {
-    actions: IrqSpinLock<[KernelSigaction; NSIG]>,
+    /// Processes that came of each other by `fork` have one table until one
+    /// of them changes it, as few do.
+    actions: IrqSpinLock<Arc<Actions>>,
+}
+
+/// The action of each signal.
+#[derive(Clone)]
+struct Actions([KernelSigaction; NSIG]);
+
+impl Actions {
+    /// Those of a program that has changed none.
+    fn initial() -> Arc<Actions> {
+        static INITIAL: Once<Arc<Actions>> = Once::new();
+        INITIAL
+            .call_once(|| Arc::new(Actions([KernelSigaction::zeroed(); NSIG])))
+            .clone()
+    }
 }
 
 impl SignalHandlers {
     pub fn new() -> Arc<SignalHandlers> {
         Arc::new(SignalHandlers {
-            actions: IrqSpinLock::new([KernelSigaction::zeroed(); NSIG]),
+            actions: IrqSpinLock::new(Actions::initial()),
         })
     }
 
     /// An unshared copy, for `clone` without `CLONE_SIGHAND`.
     fn copy(&self) -> Arc<SignalHandlers> {
+        let actions = self.actions.lock().clone();
         Arc::new(SignalHandlers {
-            actions: IrqSpinLock::new(*self.actions.lock()),
+            actions: IrqSpinLock::new(actions),
         })
     }
 
     /// The action of `signal`.
     pub fn action(&self, signal: Signal) -> KernelSigaction {
-        self.actions.lock()[signal.0 as usize - 1]
+        self.actions.lock().0[signal.0 as usize - 1]
     }
 
     pub fn set_action(&self, signal: Signal, action: KernelSigaction) {
-        self.actions.lock()[signal.0 as usize - 1] = action;
+        Arc::make_mut(&mut self.actions.lock()).0[signal.0 as usize - 1] = action;
     }
 
     /// What `execve` and `CLONE_CLEAR_SIGHAND` do: caught signals go back to
     /// their default action, ignored ones stay ignored.
     fn reset_caught(&self) {
-        for action in self.actions.lock().iter_mut() {
-            if action.sa_handler != signal::SIG_IGN {
+        let is_ignored = |action: &KernelSigaction| action.sa_handler == signal::SIG_IGN;
+        let mut actions = self.actions.lock();
+        if !actions.0.iter().any(is_ignored) {
+            *actions = Actions::initial();
+            return;
+        }
+        for action in &mut Arc::make_mut(&mut actions).0 {
+            if !is_ignored(action) {
                 *action = KernelSigaction::zeroed();
             }
         }
