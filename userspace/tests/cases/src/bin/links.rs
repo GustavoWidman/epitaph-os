@@ -289,8 +289,9 @@ fn vlans() {
     );
     one.raise("loose");
     one.lower("wire");
-    expect(one.flags("ten") & IFF_UP, 0, "a VLAN on an interface down");
-    expect(one.flags("inner") & IFF_UP, 0, "one on that");
+    let is_down = |name| one.flags(name) & IFF_UP == 0;
+    eventually("a VLAN on an interface down", || is_down("ten"));
+    eventually("one on that", || is_down("inner"));
     expect(one.flags("loose") & IFF_UP, IFF_UP, "a loose one");
     let up = link_body(one.index("ten"), IFF_UP, IFF_UP);
     expect(

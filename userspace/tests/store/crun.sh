@@ -65,7 +65,7 @@ chmod 755 base/bin/inside base/bin/devices
 
 cat > hook.sh <<SH
 #!/bin/sh
-state=\$(/bin/cat)
+state=\$(/bin/cat | /bin/tr -d ' ')
 case \$state in *'"id":"box"'*) /bin/echo "\$1 \${state##*\"status\":}" | /bin/cut -d , -f 1 >> $dir/hooks ;; esac
 SH
 chmod 755 hook.sh
