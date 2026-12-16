@@ -504,7 +504,9 @@ fn generate(
 ) -> Result<Fate, Errno> {
     let (message, forced) = message.addressed_to(process);
     let signal = message.signal();
-    if UNBLOCKABLE & bit(signal) != 0 && process.spared() && (process.pid == 1 || !forced) {
+    // The system ends with process 1, which a tracer still gets to stop.
+    let passes = forced && (process.pid != 1 || signal == Signal::SIGSTOP);
+    if UNBLOCKABLE & bit(signal) != 0 && process.spared() && !passes {
         return Ok(Fate::Ignored);
     }
     let mut continued = false;
