@@ -549,7 +549,7 @@ impl Socket {
                 return Err(Errno::ECONNREFUSED);
             }
             self.may_reach(&target)?;
-            self.send_to(Some(target));
+            self.send_to(Some(target), None);
             return Ok(());
         }
         let client = Peer::caller();
@@ -597,14 +597,19 @@ impl Socket {
 
     /// `connect` of a datagram socket to no family: it has no peer then.
     pub fn disconnect(&self) {
-        self.send_to(None);
+        self.send_to(None, None);
     }
 
     /// Makes `peer` the default destination of a datagram socket. What came
     /// from the one before and was not read is lost, and that one hears so.
-    fn send_to(&self, peer: Option<Arc<Socket>>) {
+    fn send_to(&self, peer: Option<Arc<Socket>>, failed: Option<&Arc<Socket>>) {
         let (old, lost) = {
             let mut state = self.state.lock();
+            if let Some(failed) = failed {
+                if !matches!(&state.role, Role::Connected(old) if Arc::ptr_eq(old, failed)) {
+                    return;
+                }
+            }
             let same = match (&state.role, &peer) {
                 (Role::Connected(old), Some(peer)) => Arc::ptr_eq(old, peer),
                 _ => false,
@@ -719,7 +724,11 @@ impl Socket {
                     }
                     None => self.peer().ok_or(Errno::ENOTCONN)?,
                 };
-                self.send_message(&target, data, ancillary, nonblocking)
+                let result = self.send_message(&target, data, ancillary, nonblocking);
+                if result == Err(Errno::ECONNREFUSED) {
+                    self.send_to(None, Some(&target));
+                }
+                result
             }
         };
         if self.kind == Kind::Stream && result == Err(Errno::EPIPE) && !flags.no_signal {
