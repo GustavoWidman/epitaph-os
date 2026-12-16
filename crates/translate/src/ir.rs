@@ -77,6 +77,12 @@ pub(super) enum Op {
     /// CMPXCHG8B or CMPXCHG16B, with the width of one half. Commits RDX:RAX and ZF only
     /// after a successful exclusive store, even on a mismatch.
     ComparePair(u8),
+    /// A single full vector transfer. No later operation in this
+    /// instruction can fault, so a successful load commits both lanes.
+    Transfer {
+        load: bool,
+        slot: u8,
+    },
     Fence,
     Float(crate::simd::Float, u8),
     SignedFloat(u8),
@@ -174,7 +180,7 @@ pub(super) fn mask(bits: u8) -> u64 {
 impl Builder {
     pub(super) fn new(guest: Arch) -> Self {
         Self {
-            shift: Cell::new(None),
+    shift: Cell::new(None),
             repeat: Cell::new(None),
             vector: Cell::new(None),
             guest,
@@ -191,16 +197,17 @@ impl Builder {
         // This also catches a store that puts the same value back.
         if self.guest == Arch::Arm
             && (self.exit.get() == Some(Exit::Trap)
-                || self
-                    .steps
-                    .borrow()
-                    .iter()
-                    .any(|s| matches!(s.op, Op::Store(..) | Op::Atomic(..))))
+                || self.steps.borrow().iter().any(|s| {
+                    matches!(
+                        s.op,
+                        Op::Store(..) | Op::Atomic(..) | Op::Transfer { load: false, .. }
+                    )
+                }))
         {
             self.write(crate::RESERVATION, Imm(0));
         }
         Instruction {
-            shift: self.shift.get(),
+    shift: self.shift.get(),
             repeat: self.repeat.get(),
             vector: self.vector.get(),
             pc,
@@ -268,6 +275,9 @@ impl Builder {
     }
     pub(super) fn atomic(&self, op: Atomic, bits: u8, address: Value, source: Value) -> Value {
         self.step(Op::Atomic(bits, op), address, source)
+    }
+    pub(super) fn transfer(&self, addr: Value, slot: u8, load: bool) {
+        self.step(Op::Transfer { load, slot }, addr, Imm(0));
     }
     pub(super) fn load(&self, addr: Value, bits: u8) -> Value {
         self.step(Op::Load(bits, 0), addr, Imm(0))

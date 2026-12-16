@@ -10,6 +10,7 @@ pub(super) fn check() {
     strings(&mut rng);
     memory_flags(&mut rng);
     register_shifts(&mut rng);
+    vector_transfers(&mut rng);
     bit_strings(&mut rng);
     locked(&mut rng);
     extensions(&mut rng);
@@ -512,6 +513,49 @@ fn register_shifts(rng: &mut Random) {
                     }
                 }
             }
+        }
+    }
+}
+
+fn vector_transfers(rng: &mut Random) {
+    for n in 0..128 {
+        let off = (rng.next() % 49) as u8;
+        let reg = rng.next() as u8 & 7;
+        let load = n % 2 == 0;
+        for arch in [Arch::Arm, Arch::X86] {
+            let mut c = sample(arch, rng);
+            match arch {
+                Arch::X86 => {
+                    let (prefix, op, aligned) = match n / 2 % 4 {
+                        0 => (0xf3, 0x6f, false),
+                        1 => (0x66, 0x6f, true),
+                        2 => (0, 0x10, false),
+                        _ => (0, 0x28, true),
+                    };
+                    if prefix != 0 {
+                        c.bytes.push(prefix);
+                    }
+                    let op = if load {
+                        op
+                    } else if op == 0x6f {
+                        0x7f
+                    } else {
+                        op + 1
+                    };
+                    c.bytes.extend([
+                        0x0f,
+                        op,
+                        0x46 | reg << 3,
+                        if aligned { off & !15 } else { off },
+                    ]);
+                }
+                Arch::Arm => {
+                    let word =
+                        0x3c8000c0 | u32::from(load) << 22 | u32::from(off) << 12 | u32::from(reg);
+                    c.bytes.extend(word.to_le_bytes());
+                }
+            }
+            compare(&c);
         }
     }
 }

@@ -2,6 +2,7 @@
 //! RDX holds the upper half of wide products.
 
 mod division;
+mod vector;
 
 use super::{Machine, Op, Place};
 use crate::ir::{Alu, Alu::*, Arithmetic, Atomic, Instruction, Value};
@@ -825,6 +826,7 @@ impl Machine for X86 {
                 self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x0f, opcode, 0xc1]);
                 self.bytes(&[0x66, rex, 0x0f, 0x7e, 0xc0])
             }
+            Op::Transfer { load, slot } => self.transfer_vector(slot, load),
             Op::Fence => self.bytes(&[0x0f, 0xae, 0xf0]),
             Op::ComparePair(bits) => self.compare_pair(bits),
             Op::Atomic(bits, kind) => self.atomic(kind, bits),

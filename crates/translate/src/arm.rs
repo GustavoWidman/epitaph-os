@@ -683,7 +683,9 @@ fn single(b: &Builder, i: &Word) -> Option<()> {
         }
     };
     let bits = 8 << scale;
-    if !vector && op >= 2 {
+    if vector && bits == 128 {
+        b.transfer(addr, crate::VECTOR + r * 2, op & 1 != 0);
+    } else if !vector && op >= 2 {
         let v = b.signed(b.load(addr, bits), bits);
         put(b, r, if op == 3 { b.low(v, 32) } else { v })
     } else {

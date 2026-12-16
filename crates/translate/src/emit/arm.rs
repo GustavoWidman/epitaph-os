@@ -5,6 +5,7 @@ mod division;
 mod narrow;
 mod shifts;
 mod strings;
+mod vector;
 
 use super::{Machine, Op, Place};
 use crate::ir::{Alu::*, Atomic, Carry};
@@ -790,6 +791,11 @@ impl Machine for Arm {
     fn select(&mut self, op: Op, args: [Place; 2], out: Place, features: crate::Features) -> bool {
         let dst = self.reg(out).unwrap_or(1);
         match op {
+            Op::Transfer { load, slot } => {
+                let addr = self.operand(args[0], false);
+                self.transfer_vector(addr, slot, load, features.tso);
+                return true;
+            }
             Op::Compute(alu) => {
                 let a = self.operand(args[0], false);
                 self.alu(alu, dst, a, args[1]);
@@ -841,7 +847,7 @@ impl Machine for Arm {
             Op::Fence => self.word(DMB_ISH),
             Op::ComparePair(bits) => self.compare_pair(bits),
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
-            Op::SkipZero(_) => unreachable!(),
+            Op::SkipZero(_) | Op::Transfer { .. } => unreachable!(),
             Op::Compute(_) => unreachable!(),
             Op::Load(bits, offset) => self.access(features, bits, true, 1, 1, offset),
             Op::Store(bits, offset) => self.access(features, bits, false, 1, 2, offset),

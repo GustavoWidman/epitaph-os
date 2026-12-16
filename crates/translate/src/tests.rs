@@ -21,6 +21,7 @@ impl Cpu {
     }
     fn step(&mut self, i: &Instruction, pruned: bool) -> Option<()> {
         let mut temps = vec![0; i.steps.len()];
+        let mut vector = None;
         let get = |v, temps: &[u64]| match v {
             Reg(r) => self.slots[r as usize],
             Imm(c) => c,
@@ -42,6 +43,20 @@ impl Cpu {
                 }
                 Op::SkipZero(_) => 0,
                 Op::Fence => 0,
+                Op::Transfer { load, slot } => {
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..16)?;
+                    let low = usize::from(slot);
+                    if load {
+                        vector = Some((
+                            low,
+                            [0, 8].map(|n| u64::from_le_bytes(bytes[n..n + 8].try_into().unwrap())),
+                        ));
+                    } else {
+                        bytes[..8].copy_from_slice(&self.slots[low].to_le_bytes());
+                        bytes[8..].copy_from_slice(&self.slots[low + 1].to_le_bytes());
+                    }
+                    0
+                }
                 Op::ComparePair(bits) => {
                     let len = usize::from(bits / 8);
                     let bytes = self.memory.get_mut(x as usize..)?.get_mut(..2 * len)?;
@@ -131,6 +146,9 @@ impl Cpu {
             };
         }
         let writes: Vec<_> = i.writes.iter().map(|&(r, v)| (r, get(v, &temps))).collect();
+        if let Some((slot, pair)) = vector {
+            self.slots[slot..slot + 2].copy_from_slice(&pair);
+        }
         for (r, x) in writes {
             self.slots[r as usize] = x
         }
@@ -916,4 +934,26 @@ fn ordered_displacements_and_scaled_indices() {
         .collect();
     // yaxpeax prints the generic PSTATE spelling of CFINV.
     assert_eq!(instructions[2], "msr pstate.0x0, #0x0");
+}
+
+#[test]
+fn whole_vector_store_checks_the_complete_range_before_writing() {
+    for (guest, code, base) in [
+        (X86, [0xf3, 0x0f, 0x7f, 0x06], 6),
+        (Arm, 0x3d800020u32.to_le_bytes(), 1),
+    ] {
+        let mut cpu = Cpu::new();
+        cpu.slots[VECTOR as usize] = 0x102030405060708;
+        cpu.slots[VECTOR as usize + 1] = u64::MAX;
+        for offset in 241..256 {
+            cpu.slots[base] = offset;
+            let original = cpu.clone();
+            assert_eq!(cpu.run(guest, &code), Err(0));
+            assert_eq!(cpu, original);
+        }
+        cpu.slots[base] = 240;
+        assert_eq!(cpu.run(guest, &code), Ok(Exit::Direct(4)));
+        assert_eq!(&cpu.memory[240..248], &[8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(&cpu.memory[248..], &[255; 8]);
+    }
 }

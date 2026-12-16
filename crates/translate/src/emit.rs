@@ -48,7 +48,11 @@ fn allocate(i: &Instruction, registers: &[u8]) -> (Vec<Place>, usize) {
         if !s.live
             || matches!(
                 s.op,
-                Op::Store(..) | Op::SkipZero(_) | Op::Fence | Op::ComparePair(_)
+                Op::Store(..)
+                    | Op::SkipZero(_)
+                    | Op::Fence
+                    | Op::ComparePair(_)
+                    | Op::Transfer { .. }
             )
         {
             continue;
@@ -188,7 +192,7 @@ fn body<M: Machine>(
                 continue;
             }
             m.read(false, place(s.args[0]));
-            if !matches!(s.op, Op::Load(..)) {
+            if !matches!(s.op, Op::Load(..) | Op::Transfer { .. }) {
                 m.read(true, place(s.args[1]));
             }
             if let Op::SkipZero(status) = s.op {
@@ -211,7 +215,11 @@ fn body<M: Machine>(
             m.apply(s.op, features);
             if !matches!(
                 s.op,
-                Op::Store(..) | Op::SkipZero(_) | Op::Fence | Op::ComparePair(_)
+                Op::Store(..)
+                    | Op::SkipZero(_)
+                    | Op::Fence
+                    | Op::ComparePair(_)
+                    | Op::Transfer { .. }
             ) {
                 m.write(map[t]);
             }

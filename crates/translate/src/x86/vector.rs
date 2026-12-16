@@ -279,6 +279,12 @@ impl Reader<'_> {
                 a
             }
         });
+        if let Some(a) = addr {
+            if matches!(op, 0x10 | 0x11 | 0x28 | 0x29 | 0x6f | 0x7f) {
+                b.transfer(a, base, matches!(op, 0x10 | 0x28 | 0x6f));
+                return Some(());
+            }
+        }
         if matches!(op,0x60..=0x62|0x68..=0x6a|0x6c|0x6d) {
             let high = u8::from(matches!(op, 0x68..=0x6a | 0x6d));
             let bits = if op >= 0x6c { 64 } else { 8 << (op & 3) };
