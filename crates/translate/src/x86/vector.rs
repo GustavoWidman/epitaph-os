@@ -38,6 +38,31 @@ impl Reader<'_> {
         Some(())
     }
 
+    pub(super) fn word_lane(&mut self, op: u8) -> Option<()> {
+        let (r, rm) = self.modrm(64)?;
+        let index = self.byte()? & 7;
+        let half = index / 4;
+        let shift = u64::from(index % 4) * 16;
+        let b = self.b;
+        if op == 0xc5 {
+            let Operand::Register(n) = rm else {
+                return None;
+            };
+            b.write(
+                r,
+                b.low(b.alu(Shr, Reg(VECTOR + 2 * n + half), Imm(shift)), 16),
+            )
+        } else {
+            let slot = VECTOR + 2 * r + half;
+            let value = b.alu(Shl, self.get(rm, 16), Imm(shift));
+            b.write(
+                slot,
+                b.alu(Or, b.alu(And, Reg(slot), Imm(!(65535u64 << shift))), value),
+            )
+        }
+        Some(())
+    }
+
     pub(super) fn move_half(&mut self, op: u8) -> Option<()> {
         let (r, rm) = self.modrm(64)?;
         let high = (op >> 2) & 1;

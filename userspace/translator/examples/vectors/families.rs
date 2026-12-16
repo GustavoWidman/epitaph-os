@@ -47,6 +47,7 @@ fn float(rng: &mut Random, wide: bool) -> u64 {
 
 pub(super) fn check(count: usize) {
     move_lanes();
+    structures();
     compare_pairs();
     products();
     carry_chains();
@@ -374,6 +375,45 @@ fn move_lanes() {
             if arch == HOST {
                 assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes)
             }
+        }
+    }
+}
+
+fn structures() {
+    let mut rng = Random(SEED ^ 0x51);
+    for op in [0x0, 0x2, 0x4, 0x6, 0x7, 0x8, 0xa] {
+        for i in 0..32u32 {
+            let q = i & 1;
+            let size = (i >> 1) & 3;
+            if q == 0 && size == 3 && matches!(op, 0 | 4 | 8) {
+                continue;
+            }
+            let load = (i >> 3) & 1;
+            let post = if i & 16 != 0 { 0x009f0000 } else { 0 };
+            let d = (rng.next() as u32) % 5;
+            let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+            case.before.r[3] = super::DATA as u64;
+            let word = 0x0c000060 | q << 30 | size << 10 | op << 12 | post | load << 22 | d;
+            case.bytes = word.to_le_bytes().to_vec();
+            let actual = case.execute(false);
+            if HOST == Arch::Arm {
+                assert_eq!(actual, case.execute(true), "{word:08x}")
+            }
+        }
+    }
+    for i in 0..96u8 {
+        let mut case = Case::generate(Arch::X86, &mut rng, 0);
+        let v = rng.next() as u8 & 7;
+        let general = i % 3;
+        let rm = if i & 1 == 0 {
+            v << 3 | general
+        } else {
+            general << 3 | v
+        };
+        case.bytes = vec![0x66, 0x0f, 0xc4 | (i & 1), 0xc0 | rm, rng.next() as u8];
+        let actual = case.execute(false);
+        if HOST == Arch::X86 {
+            assert_eq!(actual, case.execute(true))
         }
     }
 }

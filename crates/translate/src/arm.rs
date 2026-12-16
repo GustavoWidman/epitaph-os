@@ -312,6 +312,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             let count = b.low(reg(m), if bits == 64 { 6 } else { 5 });
             put(b, d, shifted(b, reg(n), i.field(10, 2), count, bits))
         }
+        _ if w & 0xbf200000 == 0x0c000000 => structures(b, &i)?,
         _ if w & 0x3b000000 == 0x18000000 && !i.bit(26) => {
             let addr = Imm(pc.wrapping_add(i.offset(5, 19, 2)));
             let value = match i.field(30, 2) {
@@ -909,6 +910,60 @@ fn modified_immediate(b: &Builder, i: &Word, dst: u8) -> Option<()> {
             Imm(value)
         };
         b.write(dst + half, result)
+    }
+    Some(())
+}
+
+/// Multiple-structure transfers visit memory in lane order. LD1 and
+/// ST1 repeat a one-register structure, even for a register list.
+fn structures(b: &Builder, i: &Word) -> Option<()> {
+    let (repeats, fields) = match i.field(12, 4) {
+        0 => (1, 4),
+        2 => (4, 1),
+        4 => (1, 3),
+        6 => (3, 1),
+        7 => (1, 1),
+        8 => (1, 2),
+        10 => (2, 1),
+        _ => return None,
+    };
+    let (d, n, m) = (i.r(0), i.r(5), i.r(16));
+    let wide = i.bit(30);
+    let width = 8 << i.field(10, 2);
+    if (!i.bit(23) && m != 0) || (!wide && width == 64 && fields != 1) {
+        return None;
+    }
+    let bits = if fields == 1 { 64 } else { width };
+    let lanes = if wide { 128 / bits } else { 64 / bits };
+    let mut offset = 0u64;
+    for r in 0..repeats {
+        let mut values = [[Imm(0); 2]; 4];
+        let base = |f| crate::VECTOR + 2 * ((d + r + f) & 31);
+        for lane in 0..lanes {
+            let half = lane * bits / 64;
+            let shift = Imm(u64::from(lane * bits % 64));
+            for f in 0..fields {
+                let addr = b.alu(Add, Reg(n), Imm(offset));
+                if i.bit(22) {
+                    let v = &mut values[f as usize][half as usize];
+                    *v = b.alu(Or, *v, b.alu(Shl, b.load(addr, bits), shift));
+                } else {
+                    b.store(addr, bits, b.alu(Shr, Reg(base(f) + half), shift));
+                }
+                offset += u64::from(bits / 8);
+            }
+        }
+        if i.bit(22) {
+            for f in 0..fields {
+                let [lo, hi] = values[f as usize];
+                b.write(base(f), lo);
+                b.write(base(f) + 1, hi);
+            }
+        }
+    }
+    if i.bit(23) {
+        let delta = if m == SP { Imm(offset) } else { Reg(m) };
+        b.write(n, b.alu(Add, Reg(n), delta))
     }
     Some(())
 }
