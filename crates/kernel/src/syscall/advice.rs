@@ -89,7 +89,7 @@ pub(super) fn advise(mm: &Mm, address: u64, len: u64, advice: u32) -> Result<()>
         return Ok(());
     }
     match request {
-        Request::Advise(advice) => mm.with(|space| space.advise(range, advice))?,
+        Request::Advise(advice) => mm.advise(range, advice)?,
         Request::Populate(access) => {
             populate(mm, range, |space, page| space.handle_fault(page, access))?.map_err(
                 |fault| match fault {

@@ -2,17 +2,18 @@
 //! space, as far as it needs no sleep.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::ops::Range;
+use core::{borrow::Borrow, ops::Range};
 
 use abi::Errno;
 
 use super::{
     object::{guard_page, is_guard, shared_ref, zero_page},
-    page_floor, Access, AddressSpace, Backing, Fault, MemoryObject, Protection, Sharing, Traits,
-    Vma,
+    page_floor, take_out, Access, AddressSpace, Backing, Fault, MemoryObject, Outcome, Protection,
+    Sharing, Traits, Vma,
 };
 use crate::mm::{
     paging::{self, LeafTable, PageFlags},
+    tlb::{Batch, Scope},
     VirtAddr, PAGE_SIZE,
 };
 
@@ -38,6 +39,53 @@ pub enum Advice {
     Unguard,
 }
 
+impl Vma {
+    /// Whether the contents of some of its pages may go as `advice` says.
+    fn may_lose_contents(&self, advice: Advice) -> Result<(), Errno> {
+        // A seal keeps what nobody could write back.
+        let frozen = self.traits.contains(Traits::SEALED)
+            && self.sharing == Sharing::Private
+            && !self.protection.contains(Protection::WRITE);
+        if frozen {
+            return Err(Errno::EPERM);
+        }
+        let locked = self.traits.contains(Traits::LOCKED);
+        if locked && advice != (Advice::Discard { locked: true }) {
+            return Err(Errno::EINVAL);
+        }
+        match advice {
+            Advice::Free if !self.is_anonymous() => Err(Errno::EINVAL),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// [`AddressSpace::for_mappings`], for who has `space` alone or shares it.
+fn for_mappings<S: Borrow<AddressSpace>>(
+    mut space: S,
+    range: Range<u64>,
+    mut f: impl FnMut(&mut S, Range<u64>) -> Result<(), Errno>,
+) -> Result<(), Errno> {
+    let mut at = range.start;
+    let mut hole = false;
+    while at < range.end {
+        let Some(vma) = space.borrow().mapping_from(VirtAddr::new(at)) else {
+            return Err(Errno::ENOMEM);
+        };
+        let piece = vma.start.as_u64().max(at)..vma.end.as_u64().min(range.end);
+        hole |= piece.start > at;
+        if piece.is_empty() {
+            break;
+        }
+        at = piece.end;
+        f(&mut space, piece)?;
+    }
+    match hole {
+        true => Err(Errno::ENOMEM),
+        false => Ok(()),
+    }
+}
+
 impl AddressSpace {
     /// Takes `advice` for `range`. What lies between mappings is skipped,
     /// and then the result is `ENOMEM`.
@@ -49,17 +97,6 @@ impl AddressSpace {
     fn advise_one(&mut self, range: Range<u64>, advice: Advice) -> Result<(), Errno> {
         let vma = self.vma_at(VirtAddr::new(range.start)).expect("a mapping");
         let locked = vma.traits.contains(Traits::LOCKED);
-        // A seal keeps what nobody could write back.
-        let frozen = vma.traits.contains(Traits::SEALED)
-            && vma.sharing == Sharing::Private
-            && !vma.protection.contains(Protection::WRITE);
-        let takes = matches!(
-            advice,
-            Advice::Discard { .. } | Advice::Free | Advice::Guard
-        );
-        if frozen && takes {
-            return Err(Errno::EPERM);
-        }
         match advice {
             Advice::Keep { add, remove } => {
                 let private = vma.is_anonymous() && vma.sharing == Sharing::Private;
@@ -74,16 +111,49 @@ impl AddressSpace {
                 }
                 self.change_traits(range, add, remove);
             }
-            Advice::Discard { locked: true } => self.discard(range),
             Advice::Unguard => self.unguard(range),
-            _ if locked => return Err(Errno::EINVAL),
-            Advice::Discard { locked: false } => self.discard(range),
-            Advice::Free if !vma.is_anonymous() => return Err(Errno::EINVAL),
-            Advice::Free => self.discard(range),
+            Advice::Cold if locked => return Err(Errno::EINVAL),
             Advice::Cold => {}
-            Advice::Guard => return self.guard(range),
+            Advice::Discard { .. } | Advice::Free => {
+                vma.may_lose_contents(advice)?;
+                self.discard(range);
+            }
+            Advice::Guard => {
+                vma.may_lose_contents(advice)?;
+                return self.guard(range);
+            }
         }
         Ok(())
+    }
+
+    /// [`AddressSpace::advise`] at the same time as the faults of other
+    /// threads, for the advice that programs give all the time: to drop
+    /// contents. Notes what went in `outcome`. `None` for other advice, which
+    /// has to have the address space alone.
+    pub fn advise_beside(
+        &self,
+        range: Range<u64>,
+        advice: Advice,
+        outcome: &mut Outcome,
+    ) -> Option<Result<(), Errno>> {
+        if !matches!(advice, Advice::Discard { .. } | Advice::Free) {
+            return None;
+        }
+        Some(for_mappings(self, range, |space, piece| {
+            let (start, end) = (VirtAddr::new(piece.start), VirtAddr::new(piece.end));
+            let vma = space.vma_at(start).expect("a mapping");
+            vma.may_lose_contents(advice)?;
+            // A fault may bring a page to an address that another CPU still
+            // gets to the old one by. That ends before this returns, and the
+            // old one is nobody else's until then.
+            let mut batch = Batch::new(Scope::User(&space.root));
+            paging::leaves_beside(space.root.table(), start, end, |leaf| {
+                if !is_guard(leaf.frame()) {
+                    take_out(leaf, &mut batch, &mut outcome.gone);
+                }
+            });
+            Ok(())
+        }))
     }
 
     /// Calls `f` with the part of `range` that each mapping covers, in
@@ -94,24 +164,7 @@ impl AddressSpace {
         range: Range<u64>,
         mut f: impl FnMut(&mut Self, Range<u64>) -> Result<(), Errno>,
     ) -> Result<(), Errno> {
-        let mut at = range.start;
-        let mut hole = false;
-        while at < range.end {
-            let Some(vma) = self.mapping_from(VirtAddr::new(at)) else {
-                return Err(Errno::ENOMEM);
-            };
-            let piece = vma.start.as_u64().max(at)..vma.end.as_u64().min(range.end);
-            hole |= piece.start > at;
-            if piece.is_empty() {
-                break;
-            }
-            at = piece.end;
-            f(self, piece)?;
-        }
-        match hole {
-            true => Err(Errno::ENOMEM),
-            false => Ok(()),
-        }
+        for_mappings(self, range, |space, piece| f(space, piece))
     }
 
     /// The mapping at `addr`, or else the first one after it.

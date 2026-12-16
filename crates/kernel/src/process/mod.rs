@@ -87,7 +87,7 @@ use crate::{
     ipc::sem::Undo,
     mm::{
         tlb::{self, Root, Scope},
-        user::{self, Access, AddressSpace, Fault, Faulted, Missing, Outcome},
+        user::{self, Access, AddressSpace, Advice, Fault, Faulted, Missing, Outcome},
         VirtAddr, PAGE_SIZE,
     },
     namespace::{Identity, Namespaces, PidNs},
@@ -905,6 +905,8 @@ impl PollHead for Process {
 pub struct Mm {
     root: Arc<Root>,
     space: SplitLock<AddressSpace, Faulted>,
+    /// Faults brought many pages that [`Mm::alone`] has not counted.
+    has_grown: AtomicBool,
     /// The barriers its threads said they would ask for, as the commands of
     /// `membarrier` that say so.
     barriers: AtomicU32,
@@ -917,6 +919,7 @@ impl Mm {
         Arc::new(Mm {
             root: space.root().clone(),
             space: SplitLock::new(space),
+            has_grown: AtomicBool::new(false),
             barriers: AtomicU32::new(0),
             aio: aio::Contexts::new(),
         })
@@ -1032,7 +1035,9 @@ impl Mm {
         if let Some(space) = self.space.share() {
             let mut outcome = Outcome::default();
             let resolved = space.resolve(address, access, true, &mut outcome);
-            space.note().add(&outcome);
+            if space.note().add(&outcome) && !self.has_grown.load(Ordering::Relaxed) {
+                self.has_grown.store(true, Ordering::Relaxed);
+            }
             // What nothing maps may be for a stack to grow to.
             if resolved != Err(Fault::Unmapped) {
                 return (resolved.map(|_| ()), outcome.missing);
@@ -1041,6 +1046,25 @@ impl Mm {
         let mut space = self.alone();
         let resolved = space.handle_fault(address, access);
         (resolved, space.take_missing())
+    }
+
+    /// Takes `advice` for `range` as [`AddressSpace::advise`] does, with
+    /// others at the same time if it can.
+    pub fn advise(&self, range: Range<u64>, advice: Advice) -> Result<(), abi::Errno> {
+        // The most pages there ever were is known once those that came are
+        // counted, which has to be before some go.
+        let has_grown =
+            self.has_grown.load(Ordering::Relaxed) && self.has_grown.swap(false, Ordering::Relaxed);
+        let shared = (!has_grown).then(|| self.space.share()).flatten();
+        if let Some(space) = shared {
+            let mut outcome = Outcome::default();
+            let advised = space.advise_beside(range.clone(), advice, &mut outcome);
+            space.note().add(&outcome);
+            if let Some(result) = advised {
+                return result;
+            }
+        }
+        self.alone().advise(range, advice)
     }
 
     fn activate(&self) {

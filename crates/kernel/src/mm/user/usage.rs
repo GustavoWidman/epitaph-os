@@ -82,9 +82,11 @@ impl Faulted {
         [&self.anonymous, &self.file, &self.shared]
     }
 
-    /// Counts what a fault of the calling CPU did.
+    /// Counts what a fault of the calling CPU did. Whether it has so many
+    /// pages to count by now that the most there ever were may be higher than
+    /// [`Counts`] knows.
     #[inline]
-    pub fn add(&self, outcome: &Outcome) {
+    pub fn add(&self, outcome: &Outcome) -> bool {
         let (come, gone) = (outcome.come.each(), outcome.gone.each());
         for ((count, come), gone) in self.each().into_iter().zip(come).zip(gone) {
             if come != gone {
@@ -92,8 +94,14 @@ impl Faulted {
                 count.store(pages, Ordering::Relaxed);
             }
         }
+        let is_many = |count: &AtomicI64| count.load(Ordering::Relaxed) >= MANY;
+        outcome.come.total() > 0 && self.each().into_iter().any(is_many)
     }
 }
+
+/// How many pages the faults of a CPU may bring before they have to be
+/// counted ahead of those that go.
+const MANY: i64 = 256;
 
 /// The size of an address space, which everything that changes it keeps up
 /// to date, but for what is still in a [`Faulted`].

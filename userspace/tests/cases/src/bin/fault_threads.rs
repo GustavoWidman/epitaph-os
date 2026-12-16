@@ -45,6 +45,7 @@ fn main() {
         after_fork(round);
     }
     beside_changes();
+    beside_each_other();
 
     // The kernel may count for each CPU and be a little behind, but not by
     // what a page for each round would be.
@@ -195,6 +196,34 @@ fn beside_changes() {
                 if found != 0 && found != lap {
                     fail(format!("{found} where {lap} or nothing has to be"));
                 }
+            }
+        }
+    });
+    region.unmap(0..PAGES);
+}
+
+/// Threads that each drop pages of their own, which lie between those of the
+/// others, and pages that all of them store to.
+fn beside_each_other() {
+    const LAPS: u64 = 2000;
+    let region = Region::anonymous(PAGES, MAP_PRIVATE);
+    let threads = cpu::usable().len().min(THREADS);
+    together(|of| {
+        let own = |lap: u64| (lap as usize * (threads + 1) + of) % (PAGES / 8 * (threads + 1));
+        for lap in 1..=LAPS {
+            let (page, all) = (own(lap), threads + lap as usize % 4 * (threads + 1));
+            let mine = word(&region, page, of);
+            expect(mine.load(Ordering::SeqCst), 0, "a page that was dropped");
+            mine.store(lap, Ordering::SeqCst);
+            word(&region, all, of).store(lap, Ordering::SeqCst);
+            expect(mine.load(Ordering::SeqCst), lap, "what was stored there");
+            must(region.advise(page..page + 1, MADV_DONTNEED), "madvise");
+            let found = word(&region, all, of).load(Ordering::SeqCst);
+            if found != 0 && found != lap {
+                fail(format!("{found} where {lap} or nothing has to be"));
+            }
+            if lap % 16 == of as u64 {
+                must(region.advise(all..all + 1, MADV_DONTNEED), "madvise");
             }
         }
     });

@@ -357,7 +357,15 @@ impl Leaf<'_> {
 /// Calls `visit` for every present page in `start..end`, in address order,
 /// skipping missing tables.
 pub fn leaves(root: PhysAddr, start: VirtAddr, end: VirtAddr, mut visit: impl FnMut(Leaf)) {
-    walk(root, LEVELS, 0, &(start.as_u64()..end.as_u64()), &mut visit);
+    let range = start.as_u64()..end.as_u64();
+    walk(root, LEVELS, 0, &range, false, &mut visit);
+}
+
+/// [`leaves`] for who shares the address space with faults: holds each
+/// last-level table while it visits the pages there.
+pub fn leaves_beside(root: PhysAddr, start: VirtAddr, end: VirtAddr, mut visit: impl FnMut(Leaf)) {
+    let range = start.as_u64()..end.as_u64();
+    walk(root, LEVELS, 0, &range, true, &mut visit);
 }
 
 /// Visits the pages of `range` that the table in `table_frame`, whose first
@@ -367,8 +375,14 @@ fn walk(
     level: usize,
     base: u64,
     range: &Range<u64>,
+    holds: bool,
     visit: &mut impl FnMut(Leaf),
 ) {
+    let leaves = || LeafTable {
+        base,
+        frame: table_frame,
+    };
+    let _held = (holds && level == 1).then(|| leaves().hold());
     let span = span(level);
     let first = range.start.saturating_sub(base) / span;
     let end = range.end.saturating_sub(base).div_ceil(span);
@@ -391,6 +405,7 @@ fn walk(
                 level - 1,
                 low,
                 range,
+                holds,
                 visit,
             );
         }

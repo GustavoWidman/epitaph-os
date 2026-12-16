@@ -36,7 +36,7 @@ use self::{
 };
 use super::{
     frame,
-    paging::{self, LeafTable, PageFlags},
+    paging::{self, Leaf, LeafTable, PageFlags},
     tlb::{self, Batch, Root, Scope},
     PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
 };
@@ -850,11 +850,8 @@ impl AddressSpace {
         let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(&self.root));
         paging::leaves(self.root.table(), start, end, |leaf| {
-            let frame = leaf.frame();
-            if wanted(frame) {
-                batch.page(leaf.virt);
-                gone.count(frame);
-                batch.release(leaf.unmap());
+            if wanted(leaf.frame()) {
+                take_out(leaf, &mut batch, &mut gone);
             }
         });
         drop(batch);
@@ -883,6 +880,13 @@ impl Drop for AddressSpace {
         debug_assert_eq!(self.vmas().map(Vma::pages).sum::<u64>(), self.mapped());
         paging::free_user_root(self.root.table());
     }
+}
+
+/// Unmaps the page of `leaf`, whose frame goes with `batch`.
+fn take_out(leaf: Leaf, batch: &mut Batch, gone: &mut Resident) {
+    batch.page(leaf.virt);
+    gone.count(leaf.frame());
+    batch.release(leaf.unmap());
 }
 
 /// Leaves no user address mapped on this CPU.
