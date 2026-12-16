@@ -316,13 +316,22 @@ fn nan_order(rng: &mut Random) {
 /// the linked path with executing only the fragments before the exit.
 fn arithmetic_branches() {
     let mut rng = Random(SEED ^ 0x3428);
-    for n in 0..128 {
+    for n in 0..256 {
         let mut c = sample(Arch::X86, &mut rng);
         for pair in &mut c.before.v[..6] {
             let value = (rng.next() % 63 + 1) as f64;
             pair[0] = value.to_bits();
         }
-        if n % 4 == 0 {
+        if n % 2 == 1 {
+            for v in &mut c.before.v[..6] {
+                v[1] = 0;
+            }
+        }
+        if n % 8 == 1 {
+            c.before.v[0][0] = 0;
+            c.before.v[1][0] = 0;
+        }
+        if matches!(n % 8, 0 | 3 | 4) {
             // A later live-in outside the checked range forces a
             // fallback even when the first fragment qualifies.
             c.before.v[4][0] = 1;
@@ -330,13 +339,20 @@ fn arithmetic_branches() {
         let mut reference = sample(Arch::X86, &mut rng);
         reference.before = c.before.clone();
         reference.memory = c.memory;
+        let copies = n >= 128;
+        let length = if copies { 22 } else { 18 };
         for i in 0..3 {
+            if copies {
+                // The source upper lane survives the following scalar
+                // operation. Both operands can read the copied value.
+                c.bytes.extend([0x66, 0x0f, 0x28, 0xc1 + i]);
+            }
             // ADDSD, SUBSD, MULSD and UCOMISD, then JA to the join.
             c.bytes.extend([
                 0xf2,
                 0x0f,
                 0x58,
-                0xc2 + i,
+                if n >= 192 { 0xc0 } else { 0xc2 + i },
                 0xf2,
                 0x0f,
                 0x5c,
@@ -350,12 +366,13 @@ fn arithmetic_branches() {
                 0x2e,
                 0xc5,
                 0x77,
-                (2 - i) * 18,
+                (2 - i) * length,
             ]);
         }
         c.bytes.extend([0x39, 0xc9]);
-        for block in c.bytes[..54].as_chunks::<18>().0 {
-            reference.bytes = block[..16].to_vec();
+        let len = usize::from(length);
+        for block in c.bytes[..3 * len].chunks_exact(len) {
+            reference.bytes = block[..len - 2].to_vec();
             reference.before.pc = 0;
             reference.before = reference.execute(false).0;
             if reference.before.flags[..2] == [0, 0] {

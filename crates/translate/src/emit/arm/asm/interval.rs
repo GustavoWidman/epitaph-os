@@ -101,34 +101,41 @@ impl Arm {
         }
         let mut bounds = Bounds::default();
         let count = bounds.prefix(insns)?;
-        Some((count, self.range_guard(bounds.inputs, true)))
+        Some((count, self.range_guard(bounds.inputs, 0, true)))
     }
 
-    fn range_guard(&mut self, mut inputs: u16, fast: bool) -> usize {
+    fn range_guard(&mut self, mut inputs: u16, mut high: u16, fast: bool) -> usize {
         // Subtract 896 from each biased exponent. Bits 8..10 are
         // clear exactly in the accepted interval. The sign bit is
         // above that mask. No instruction here modifies NZCV.
         const ADD_LSR: u32 = 0x8b400000;
         self.constant(3, (-896i64) as u64);
-        let mut first = true;
+        self.mov(2, 31);
         while inputs != 0 {
             let r = u32::from(ARM_VECTOR_BASE) + inputs.trailing_zeros();
             inputs &= inputs - 1;
             self.float_to_integer_reg(64, 1, r);
-            let dst = if first { 2 } else { 1 };
-            self.word(ADD_LSR | 1 << 16 | 52 << 10 | 3 << 5 | dst);
-            if !first {
-                self.logical(Or, 64, 2, 2, 1);
-            }
-            first = false;
+            // Zero is an exact multiple of every quantum. Compare
+            // the whole lane so even the smallest subnormal fails.
+            let zero = self.branch_zero(1, true);
+            self.word(ADD_LSR | 1 << 16 | 52 << 10 | 3 << 5 | 1);
+            self.logical(Or, 64, 2, 2, 1);
+            self.bind(zero);
         }
         self.alu(And, 2, 2, Place::Immediate(0x700));
+        while high != 0 {
+            let r = u32::from(ARM_VECTOR_BASE) + high.trailing_zeros();
+            high &= high - 1;
+            self.vector_half(true, 1, r, 1);
+            self.logical(Or, 64, 2, 2, 1);
+        }
         self.branch_zero(2, fast)
     }
     pub(in crate::emit::arm) fn arithmetic_run(
         &mut self,
         insns: &[Instruction],
         sites: &mut Vec<Site>,
+        clear: bool,
     ) {
         // Scalar destinations clear the upper lane on Arm. Keep low
         // results in V0..V6 until the end of this fault-free run. Full
@@ -144,13 +151,22 @@ impl Arm {
         let reg = |low: &[Option<u32>; 16], slot| {
             low[index(slot)].unwrap_or(u32::from(ARM_VECTOR_BASE) + index(slot) as u32)
         };
-        for i in insns {
+        let mut copy = None;
+        for (pos, i) in insns.iter().enumerate() {
             sites.push(Site {
                 pc: i.pc,
                 flags: FlagSource::Inverted,
                 offset: self.code.len(),
             });
             if let Some(s) = i.scalar {
+                if clear {
+                    // A full copy immediately overwritten in its low
+                    // lane can supply both operands directly.
+                    let from = copy.take();
+                    let input = |r| reg(&low, if r == s.dst { from.unwrap_or(r) } else { r });
+                    self.scalar_result(reg(&low, s.dst), s.op, 64, input(s.x), input(s.y));
+                    continue;
+                }
                 let tmp = (0..7)
                     .find(|&r| !low.contains(&Some(r)))
                     .unwrap_or_else(|| {
@@ -163,8 +179,17 @@ impl Arm {
                 self.compare_lanes(64, c.signaling, reg(&low, c.x), reg(&low, c.y.unwrap()));
             } else {
                 let v = i.vector.unwrap();
-                self.neon(v);
-                low[index(v.dst)] = low[index(v.x)];
+                if clear
+                    && insns
+                        .get(pos + 1)
+                        .and_then(|next| next.scalar)
+                        .is_some_and(|s| s.dst == v.dst)
+                {
+                    copy = Some(v.x);
+                } else {
+                    self.neon(v);
+                    low[index(v.dst)] = low[index(v.x)];
+                }
             }
         }
         flush(self, &mut low);
@@ -230,10 +255,26 @@ impl Arm {
         if chain.len() < 2 {
             return;
         }
-        let fallback = self.range_guard(bounds.inputs, false);
+        // A64 scalar instructions clear bits 127:64. Walk copies
+        // backwards to find which incoming high halves would change
+        // if the results went straight to the guest registers.
+        let mut high = 0u16;
+        for &(block, n) in chain.iter().rev() {
+            for i in block.instructions[..n].iter().rev() {
+                if let Some(s) = i.scalar {
+                    high |= 1 << index(s.dst);
+                } else if let Some(v) = i.vector {
+                    let bit = 1 << index(v.dst);
+                    if high & bit != 0 {
+                        high = (high & !bit) | (1 << index(v.x));
+                    }
+                }
+            }
+        }
+        let fallback = self.range_guard(bounds.inputs, high, false);
         for &(block, n) in &chain {
             let (prefix, tail) = block.instructions.split_at(n);
-            self.arithmetic_run(prefix, sites);
+            self.arithmetic_run(prefix, sites, true);
             crate::emit::body(self, features, tail, sites, Some(block.exit));
             branches.push((
                 self.condition(tail.last().unwrap().condition),

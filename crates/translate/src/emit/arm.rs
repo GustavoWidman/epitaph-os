@@ -239,7 +239,7 @@ impl Machine for Arm {
     }
     fn fast_prefix(&mut self, insns: &[crate::ir::Instruction], sites: &mut Vec<crate::Site>) {
         if insns[0].scalar.is_some() || insns[0].vector.is_some() {
-            self.arithmetic_run(insns, sites)
+            self.arithmetic_run(insns, sites, false)
         } else {
             self.paired(insns, sites)
         }
