@@ -737,6 +737,10 @@ impl Inode for Entry {
         Identity(self.dev.minor.into(), self.node.ino())
     }
 
+    fn is_setting(&self) -> bool {
+        matches!(self.node, Node::File(..))
+    }
+
     /// The bits hold for root.
     fn withholds(&self, _access: Access) -> bool {
         matches!(self.node, Node::File(..)) && !self.access().0

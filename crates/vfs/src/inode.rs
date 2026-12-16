@@ -412,6 +412,12 @@ pub trait Inode: Any + Send + Sync {
         Ok(())
     }
 
+    /// Whether the file is a setting of the kernel and not stored, so that it
+    /// is written where the filesystem takes no changes.
+    fn is_setting(&self) -> bool {
+        false
+    }
+
     /// Asked of the calling thread when it opens the file to use it in the
     /// ways `access` says, after the permission checks, for a file that
     /// keeps more to itself than its permission bits say.

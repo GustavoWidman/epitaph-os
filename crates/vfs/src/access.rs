@@ -5,7 +5,9 @@ use core::ops::BitOr;
 use cred::{Capability, Cred, FILE_CAPS_XATTR};
 
 use crate::path::Path;
-use crate::{Errno, FileType, Inode, Metadata, Result, SetAttr, S_ISGID, S_ISUID, S_ISVTX};
+use crate::{
+    Errno, FileType, Inode, Metadata, MountFlags, Result, SetAttr, S_ISGID, S_ISUID, S_ISVTX,
+};
 
 /// The `MAY_*` permission bits, laid out as in a mode's permission class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +116,11 @@ impl Path {
             meta.file_type,
             FileType::Regular | FileType::Directory | FileType::Symlink
         );
-        if stored && access.contains(Access::WRITE) && self.read_only() {
+        let read_only = || match self.inode().is_setting() {
+            true => self.mount_flags().contains(MountFlags::RDONLY),
+            false => self.read_only(),
+        };
+        if stored && access.contains(Access::WRITE) && read_only() {
             return Err(Errno::EROFS);
         }
         if access.contains(Access::WRITE) && (meta.lacks_owner() || self.inode().withholds(access))
