@@ -18,6 +18,9 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: "0"
+  # Enough to name the functions and lines of a backtrace, and a third less to
+  # compile.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 defaults:
   run:
