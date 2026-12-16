@@ -233,6 +233,7 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 return None;
             }
             b.comparison.set(Some(crate::simd::Comparison {
+                branch_only: false,
                 guest: b.guest,
                 bits,
                 x,

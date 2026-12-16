@@ -138,8 +138,30 @@ fn graph<'a>(
     }
     for (node, live) in nodes.iter_mut().zip(outputs) {
         ir::liveness(&mut node.instructions, live, true);
+        if guest == Arch::X86 {
+            float_branch(&mut node.instructions, live);
+        }
     }
     Ok(nodes)
+}
+
+/// FCMP makes LT true for less or unordered, and GT true only for
+/// ordered greater. Select the corresponding signed branch condition
+/// if neither successor observes the x86 flags, even at a fault.
+fn float_branch(block: &mut [Instruction], live: u128) {
+    if (crate::C..=crate::A).any(|f| live & (1 << f) != 0) {
+        return;
+    }
+    let [.., cmp, jump] = block else { return };
+    let (Some(c), Some(code)) = (&mut cmp.comparison, jump.condition) else {
+        return;
+    };
+    jump.condition = Some(match code {
+        2 | 3 => 12 | (code & 1), // JB/JAE use LT/GE
+        6 | 7 => 14 | (code & 1), // JBE/JA use LE/GT
+        _ => return,
+    });
+    c.branch_only = true;
 }
 
 /// Translate a graph rooted at `pc`. Fetch returns a slice beginning at
@@ -286,6 +308,25 @@ mod tests {
             let [c, z, n, v] = [0, 1, 2, 3].map(|b| (mask >> b) & 1u64);
             let eflags = (c ^ 1) | (z << 6) | (n << 7) | (v << 11);
             assert_eq!(next.flags.arm_flags(eflags), Some([c, z, n, v]));
+        }
+    }
+
+    #[test]
+    fn float_branches_preserve_status_before_a_fault() {
+        for fault in [false, true] {
+            // UCOMISD XMM0,XMM1; JA next; [MOV EAX,[RSI]]; CMP EAX,EDX
+            let mut bytes = vec![0x66, 0x0f, 0x2e, 0xc1, 0x77, 0];
+            if fault {
+                bytes.extend([0x8b, 0x06]);
+            }
+            bytes.extend([0x39, 0xd0, 0x0f, 0x05]);
+            let code = unit(X86, Arm, Features::default(), 0, 0, |p| {
+                bytes.get(p as usize..)
+            })
+            .unwrap()
+            .text;
+            let at = |pc| code.sites.iter().find(|s| s.pc == pc).unwrap().offset;
+            assert_eq!(at(4) - at(0) == 4, !fault);
         }
     }
 

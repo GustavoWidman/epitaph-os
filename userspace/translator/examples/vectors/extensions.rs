@@ -5,6 +5,7 @@ use super::{integer::sample, Arch, Random, SEED};
 
 pub(super) fn check() {
     movbe(&mut Random(SEED ^ 0xf038));
+    float_branches(&mut Random(SEED ^ 0x2e2f));
     carryless(&mut Random(SEED ^ 0x443a));
 }
 
@@ -91,6 +92,57 @@ fn carryless(rng: &mut Random) {
                     assert_eq!(result, c.linked_with(features));
                     #[cfg(target_arch = "x86_64")]
                     assert_eq!(result, c.execute(true));
+                }
+            }
+        }
+    }
+}
+
+fn float_branches(rng: &mut Random) {
+    for wide in [false, true] {
+        for op in [0x2e, 0x2f] {
+            for code in [2, 3, 6, 7] {
+                for (x, y) in [
+                    (0., -0.),
+                    (-1., 0.),
+                    (1., 0.),
+                    (f64::NAN, 1.),
+                    (1., f64::NAN),
+                ] {
+                    let mut c = sample(Arch::X86, rng);
+                    let bits = |n: f64| {
+                        if wide {
+                            n.to_bits()
+                        } else {
+                            u64::from((n as f32).to_bits())
+                        }
+                    };
+                    c.before.v[0][0] = bits(x);
+                    c.before.v[1][0] = bits(y);
+                    if wide {
+                        c.bytes.push(0x66);
+                    }
+                    // Skip MOV EAX,1 on a taken branch. Both paths
+                    // then kill every comparison flag with CMP ECX,ECX.
+                    c.bytes
+                        .extend([0x0f, op, 0xc1, 0x70 | code, 5, 0xb8, 1, 0, 0, 0, 0x39, 0xc9]);
+                    let actual = c.linked();
+                    if super::HOST == Arch::X86 {
+                        assert_eq!(actual, c.execute(true));
+                    }
+                    let taken = match code {
+                        2 => x < y || x.is_nan() || y.is_nan(),
+                        3 => x >= y,
+                        6 => x <= y || x.is_nan() || y.is_nan(),
+                        _ => x > y,
+                    };
+                    let mut state = c.before.clone();
+                    state.pc = c.bytes.len() as u64;
+                    if !taken {
+                        state.r[0] = 1;
+                    }
+                    state.flags[..6].copy_from_slice(&[0, 1, 0, 0, 1, 0]);
+                    assert_eq!(actual, (state, c.memory));
                 }
             }
         }

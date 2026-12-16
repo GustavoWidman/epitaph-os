@@ -22,6 +22,8 @@ pub(super) enum Float {
 /// Scalar comparisons with a register or an implicit positive zero.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Comparison {
+    /// A following branch is the only reader of these flags.
+    pub branch_only: bool,
     pub guest: Arch,
     pub bits: u8,
     pub x: u8,

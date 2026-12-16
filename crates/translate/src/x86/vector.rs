@@ -481,6 +481,7 @@ impl Reader<'_> {
             0x2e | 0x2f => {
                 if let Operand::Register(reg) = rm {
                     b.comparison.set(Some(crate::simd::Comparison {
+                        branch_only: false,
                         guest: b.guest,
                         bits,
                         x: dst,

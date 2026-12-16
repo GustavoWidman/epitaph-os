@@ -64,6 +64,9 @@ impl Arm {
         const GE: u32 = 10;
         let reg = |slot| u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
         self.compare_fp(c.bits, reg(c.x), reg(c.y.unwrap()));
+        if c.branch_only {
+            return;
+        }
         self.conditional_bit(27, VC);
         self.mov(28, 31);
         self.conditional_bit(1, GE);
