@@ -1,118 +1,10 @@
 //! Packet memory: shared byte slices, payloads made of a few of them, and
 //! packets that carry their headers inline.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use core::ops::Range;
 
-/// A shared, immutable slice of a buffer. Cloning one takes a reference,
-/// not a copy. The buffer's owner may still append to it while nothing
-/// else refers to it, which is how a send queue grows its last buffer.
-#[derive(Clone, Default)]
-pub struct Bytes {
-    buffer: Option<Arc<Vec<u8>>>,
-    start: usize,
-    end: usize,
-}
-
-impl Bytes {
-    pub fn from_vec(data: Vec<u8>) -> Bytes {
-        let end = data.len();
-        if end == 0 {
-            return Bytes::default();
-        }
-        Bytes {
-            buffer: Some(Arc::new(data)),
-            start: 0,
-            end,
-        }
-    }
-
-    pub fn copy_from(data: &[u8]) -> Bytes {
-        Bytes::from_vec(data.to_vec())
-    }
-
-    pub fn len(&self) -> usize {
-        self.end - self.start
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.start == self.end
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        match &self.buffer {
-            Some(buffer) => &buffer[self.start..self.end],
-            None => &[],
-        }
-    }
-
-    /// The bytes at `range` of this slice, sharing the buffer.
-    pub fn slice(&self, range: Range<usize>) -> Bytes {
-        assert!(range.start <= range.end && range.end <= self.len());
-        if range.start == range.end {
-            return Bytes::default();
-        }
-        Bytes {
-            buffer: self.buffer.clone(),
-            start: self.start + range.start,
-            end: self.start + range.end,
-        }
-    }
-
-    /// Drops the first `count` bytes.
-    pub fn advance(&mut self, count: usize) {
-        assert!(count <= self.len());
-        self.start += count;
-        if self.start == self.end {
-            *self = Bytes::default();
-        }
-    }
-
-    /// Keeps the first `count` bytes.
-    pub fn truncate(&mut self, count: usize) {
-        if count < self.len() {
-            self.end = self.start + count;
-        }
-    }
-
-    /// The bytes to write to, when nothing else refers to their buffer.
-    fn unshared(&mut self) -> Option<&mut [u8]> {
-        let vec = Arc::get_mut(self.buffer.as_mut()?)?;
-        Some(&mut vec[self.start..self.end])
-    }
-
-    /// Appends `data` in place when this slice ends at its buffer's end,
-    /// nothing else refers to the buffer, and it has room without growing.
-    /// Returns how many bytes it took.
-    pub fn append(&mut self, data: &[u8]) -> usize {
-        let Some(buffer) = self.buffer.as_mut() else {
-            return 0;
-        };
-        let end = self.end;
-        let Some(vec) = Arc::get_mut(buffer) else {
-            return 0;
-        };
-        if vec.len() != end {
-            return 0;
-        }
-        let take = data.len().min(vec.capacity() - vec.len());
-        vec.extend_from_slice(&data[..take]);
-        self.end += take;
-        take
-    }
-}
-
-impl core::fmt::Debug for Bytes {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Bytes({})", self.len())
-    }
-}
-
-impl PartialEq for Bytes {
-    fn eq(&self, other: &Bytes) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
+pub use buffer::Bytes;
 
 /// The most slices one payload holds.
 pub const PIECES: usize = 4;
@@ -531,20 +423,6 @@ mod tests {
         assert_eq!(view.slice(5..100).load(0, 3), Some(0x05_0607));
         assert!(view.slice(8..9).is_empty());
         assert!(view.slice(Range { start: 5, end: 3 }).is_empty());
-    }
-
-    #[test]
-    fn append_only_to_an_unshared_tail() {
-        let mut vec = Vec::with_capacity(8);
-        vec.extend_from_slice(b"ab");
-        let mut bytes = Bytes::from_vec(vec);
-        assert_eq!(bytes.append(b"cd"), 2);
-        assert_eq!(bytes.as_slice(), b"abcd");
-        let shared = bytes.clone();
-        assert_eq!(bytes.append(b"ef"), 0);
-        drop(shared);
-        assert_eq!(bytes.append(b"efghij"), 4);
-        assert_eq!(bytes.as_slice(), b"abcdefgh");
     }
 
     #[test]
