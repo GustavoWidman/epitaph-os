@@ -275,6 +275,7 @@ impl UdpSocket {
 
     fn entry(&self, state: &State, addr: SocketAddr) -> Entry<UdpSocket> {
         Entry {
+            port_range: state.options.port_range,
             addr: addr.ip(),
             port: addr.port(),
             family: self.family,
@@ -328,7 +329,7 @@ impl UdpSocket {
         let remote = destination(remote);
         let bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
         let flow = state.options.flow(ip::UDP, bound, remote);
-        let source = super::path(&self.net, flow)?.source()?;
+        let source = state.options.path(&self.net, flow)?.source()?;
         if state.local.is_none_or(|addr| addr.port() == 0) {
             let any = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
             self.take_port(&mut state, any)?;
@@ -466,7 +467,7 @@ impl UdpSocket {
                 options.check_source(&self.net, bound.ip())?;
             }
             let flow = options.flow(ip::UDP, bound, dst);
-            let path = super::path(&self.net, flow)?;
+            let path = options.path(&self.net, flow)?;
             if path.broadcast && !options.broadcast {
                 return Err(Errno::EACCES);
             }

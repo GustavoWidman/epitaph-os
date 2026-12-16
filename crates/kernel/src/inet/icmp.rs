@@ -733,7 +733,9 @@ impl RawSocket {
                 return Err(Errno::EINVAL);
             }
             Some(remote) => {
-                let path = super::path(&self.net, self.flow(&state.options, bound, remote))?;
+                let path = state
+                    .options
+                    .path(&self.net, self.flow(&state.options, bound, remote))?;
                 if path.broadcast && !state.options.broadcast {
                     return Err(Errno::EACCES);
                 }
@@ -779,7 +781,7 @@ impl RawSocket {
                 let header =
                     net::wire::ipv6::Header::parse(data, data.len()).map_err(|_| Errno::EINVAL)?;
                 let flow = self.flow(&options, Some(header.src.into()), header.dst.into());
-                let path = super::path(&self.net, flow)?;
+                let path = options.path(&self.net, flow)?;
                 if data.len() > options.mtu(&path) {
                     return Err(Errno::EMSGSIZE);
                 }
@@ -794,7 +796,7 @@ impl RawSocket {
             return self.send_whole(data, options);
         }
         let flow = self.flow(&options, local, dst);
-        let path = super::path(&self.net, flow)?;
+        let path = options.path(&self.net, flow)?;
         if path.broadcast && !options.broadcast {
             return Err(Errno::EACCES);
         }
@@ -854,7 +856,7 @@ impl RawSocket {
         let src = Ipv4Addr::new(head[12], head[13], head[14], head[15]);
         let mut flow = self.flow(&options, Some(src.into()), dst.into());
         flow.protocol = head[9];
-        let path = super::path(&self.net, flow)?;
+        let path = options.path(&self.net, flow)?;
         if path.broadcast && !options.broadcast {
             return Err(Errno::EACCES);
         }

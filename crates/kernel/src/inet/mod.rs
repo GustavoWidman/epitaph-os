@@ -133,6 +133,10 @@ pub struct Common {
     pub oob_inline: bool,
     pub low_water: usize,
     pub no_port: bool,
+    pub port_range: u32,
+    pub unicast_if: u32,
+    pub unicast_if6: u32,
+    pub dont_route: bool,
     pub keepalive: bool,
     pub broadcast: bool,
     /// `SO_NO_CHECK`: UDP over IPv4 sends no checksums.
@@ -295,6 +299,10 @@ impl Default for Common {
             oob_inline: false,
             low_water: 1,
             no_port: false,
+            port_range: 0,
+            unicast_if: 0,
+            unicast_if6: 0,
+            dont_route: false,
             keepalive: false,
             broadcast: false,
             no_check: false,
@@ -388,6 +396,14 @@ impl Common {
         })
     }
 
+    pub fn path(&self, net: &Net, flow: Flow) -> Result<Path, Errno> {
+        let route = path(net, flow)?;
+        if self.dont_route && route.gateway {
+            return Err(Errno::ENETUNREACH);
+        }
+        Ok(route)
+    }
+
     /// What the route of a packet of `protocol` from `src`, or from whatever
     /// address the route has, to `dst` depends on.
     pub fn flow(&self, protocol: u8, src: SocketAddr, dst: SocketAddr) -> Flow {
@@ -405,6 +421,12 @@ impl Common {
             if dst.is_ipv4() && source.is_none() && !self.multicast_address.is_unspecified() {
                 source = Some(self.multicast_address.into());
             }
+        } else if oif == 0 {
+            oif = if dst.is_ipv6() {
+                self.unicast_if6
+            } else {
+                self.unicast_if
+            };
         }
         Flow {
             src: source,
@@ -515,6 +537,7 @@ pub fn kernel_instant(at: net::Instant) -> crate::time::Instant {
 /// Where packets to a destination go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Path {
+    gateway: bool,
     /// The largest packet that gets there, as far as is known.
     pub mtu: usize,
     /// The largest that the route and its link take, whatever routers said.
@@ -571,6 +594,7 @@ pub fn path(net: &Net, mut flow: Flow) -> Result<Path, Errno> {
         advmss => advmss,
     };
     Ok(Path {
+        gateway: path.gateway.is_some(),
         mtu,
         own_mtu: path.mtu,
         advmss,
@@ -578,6 +602,7 @@ pub fn path(net: &Net, mut flow: Flow) -> Result<Path, Errno> {
         broadcast: path.kind == RouteKind::Broadcast,
         device: match path.kind {
             RouteKind::Broadcast | RouteKind::Multicast => path.oif,
+            _ if flow.oif != 0 => flow.oif,
             _ => 0,
         },
         source: config.source_along(&path, flow.dst),

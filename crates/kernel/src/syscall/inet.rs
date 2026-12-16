@@ -94,6 +94,9 @@ pub(super) const UDP_GRO: u32 = 104;
 pub(super) const IP_TOS: u32 = 1;
 pub(super) const IP_TTL: u32 = 2;
 const IP_HDRINCL: u32 = 3;
+const IP_UNICAST_IF: u32 = 50;
+const IP_LOCAL_PORT_RANGE: u32 = 51;
+const IPV6_UNICAST_IF: u32 = 76;
 pub(super) const IP_PKTINFO: u32 = 8;
 const IP_MTU_DISCOVER: u32 = 10;
 const IP_RECVERR: u32 = 11;
@@ -750,7 +753,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                     Socket::Tcp(socket) => socket.listening().into(),
                     _ => 0,
                 }),
-                SocketOption::SO_DONTROUTE => int(0),
+                SocketOption::SO_DONTROUTE => int(options.dont_route.into()),
                 SocketOption::SO_OOBINLINE => int(options.oob_inline.into()),
                 SocketOption::SO_RCVLOWAT => int(options.low_water as i64),
                 SocketOption::SO_SNDLOWAT => int(1),
@@ -790,6 +793,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             _ => return Err(Errno::ENOPROTOOPT),
         },
         (IPPROTO_IP, _) => match name {
+            IP_UNICAST_IF => options.unicast_if.to_be_bytes().to_vec(),
+            IP_LOCAL_PORT_RANGE => options.port_range.to_ne_bytes().to_vec(),
             IP_TOS => int(options.tos.into()),
             IP_TTL => int(options.ttl.into()),
             IP_MTU => path_mtu(&socket)?,
@@ -818,6 +823,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 Socket::Raw(raw) if !raw.ping => int(raw.hdrincl().into()),
                 _ => return Err(Errno::ENOPROTOOPT),
             },
+            IPV6_UNICAST_IF => options.unicast_if6.to_be_bytes().to_vec(),
             IPV6_V6ONLY => int(options.v6only.into()),
             IPV6_UNICAST_HOPS => int(options.ttl.into()),
             IPV6_TCLASS => int(options.tos.into()),
@@ -853,7 +859,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
         _ => return Err(unknown_option(&socket, level, name)),
     };
     if level == IPPROTO_IP
-        && name != IP_MULTICAST_IF
+        && !matches!(name, IP_MULTICAST_IF | IP_LOCAL_PORT_RANGE | IP_UNICAST_IF)
         && bytes.len() == 4
         && bytes[1..] == [0; 3]
         && (1..4).contains(&room.bytes()?)
@@ -890,6 +896,30 @@ fn set_transparent(socket: &Socket, on: bool) -> Result<()> {
         may_mark(socket.net())?;
     }
     set_common(socket, |options| options.transparent = on);
+    Ok(())
+}
+
+fn unicast_if(socket: &Socket, value: u64, length: u32, six: bool) -> Result<()> {
+    if length != 4 {
+        return Err(Errno::EINVAL);
+    }
+    let index = read_int(value, length)? as u32;
+    let index = u32::from_be(index);
+    if index != 0 {
+        if socket.net().config().link(index).is_none() {
+            return Err(Errno::EADDRNOTAVAIL);
+        }
+        if common(socket).device != 0 {
+            return Err(Errno::EINVAL);
+        }
+    }
+    set_common(socket, |options| {
+        if six {
+            options.unicast_if6 = index
+        } else {
+            options.unicast_if = index
+        }
+    });
     Ok(())
 }
 
@@ -1099,6 +1129,10 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     let linger = (on != 0).then_some(seconds.max(0) as u32);
                     set_common(&socket, |options| options.linger = linger);
                 }
+                SocketOption::SO_DONTROUTE => {
+                    let on = flag()?;
+                    set_common(&socket, |options| options.dont_route = on);
+                }
                 SocketOption::SO_OOBINLINE => {
                     let on = flag()?;
                     set_common(&socket, |options| options.oob_inline = on);
@@ -1177,6 +1211,18 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
         (IPPROTO_IP, _) => {
             let number = || read_int(value, length);
             match name {
+                IP_LOCAL_PORT_RANGE => {
+                    if length != 4 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let range = number()? as u32;
+                    let (low, high) = (range as u16, (range >> 16) as u16);
+                    if high > 0 && low > high {
+                        return Err(Errno::EINVAL);
+                    }
+                    set_common(&socket, |options| options.port_range = range);
+                }
+                IP_UNICAST_IF => unicast_if(&socket, value, length, false)?,
                 IP_TOS => {
                     let tos = number()? as u8;
                     set_common(&socket, |options| options.tos = tos);
@@ -1247,6 +1293,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 Socket::Raw(raw) if !raw.ping => return Err(Errno::EINVAL),
                 _ => return Err(Errno::ENOPROTOOPT),
             },
+            IPV6_UNICAST_IF => unicast_if(&socket, value, length, true)?,
             IPV6_V6ONLY => {
                 let on = flag()?;
                 if local_address(&socket).port() != 0 {

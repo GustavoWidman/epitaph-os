@@ -105,6 +105,7 @@ impl Unprivileged {
 
 /// One socket's hold on a port.
 pub struct Entry<S> {
+    pub port_range: u32,
     /// The bound address: a wildcard, or an address of `lo`. An IPv6
     /// socket bound to an IPv4-mapped address holds the IPv4 address.
     pub addr: IpAddr,
@@ -210,7 +211,16 @@ impl<S> Ports<S> {
             shard.push(entry);
             return Ok(port);
         }
-        let (low, high) = range.get();
+        let (mut low, mut high) = range.get();
+        // IP_LOCAL_PORT_RANGE can narrow either end of the namespace range.
+        let first = entry.port_range as u16;
+        let last = (entry.port_range >> 16) as u16;
+        if (low..=high).contains(&first) {
+            low = first;
+        }
+        if (low..=high).contains(&last) {
+            high = last;
+        }
         let count = u64::from(high - low) + 1;
         let start = self.hint.fetch_add(1, Ordering::Relaxed)
             ^ flow_hash(
