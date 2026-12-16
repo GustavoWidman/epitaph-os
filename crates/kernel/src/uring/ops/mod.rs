@@ -265,6 +265,19 @@ fn never_fails(op: Op, outcome: &Outcome) -> bool {
     }
 }
 
+/// How a request goes on that got no memory to read `file` into. One that has
+/// waited or read before needs a provided buffer only once there is something
+/// to put there.
+fn without_memory(context: &Context, file: &OpenFile, err: Errno) -> Flow {
+    let has_begun = context.stage == Stage::Again || context.has_posted.get();
+    let readable = PollEvents::IN | PollEvents::RDNORM;
+    let ends = readable | PollEvents::HUP | PollEvents::ERR;
+    match err {
+        Errno::ENOBUFS if has_begun && !file.poll().intersects(ends) => Flow::Ready(readable),
+        _ => Flow::Done(Outcome::error(err)),
+    }
+}
+
 /// Where a call is made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum How {

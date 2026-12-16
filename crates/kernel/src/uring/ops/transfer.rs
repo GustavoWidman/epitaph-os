@@ -6,7 +6,7 @@ use abi::{rw::RWF_HIPRI, uring::*, Errno};
 use cred::Capability;
 use vfs::{OpenFile, PollEvents};
 
-use super::{Context, Flow, Memory, Outcome, Stage};
+use super::{without_memory, Context, Flow, Memory, Outcome, Stage};
 use crate::{
     process::{capable, workers::Class},
     syscall::{
@@ -240,7 +240,7 @@ impl Transfer {
     fn read_on(&mut self, context: &Context, file: &OpenFile, manner: Manner) -> Flow {
         for _ in 0..ROUNDS {
             if let Err(err) = self.memory.prepare(context.ring) {
-                return Flow::Done(Outcome::error(err));
+                return without_memory(context, file, err);
             }
             match self.move_some(file, manner) {
                 Ok(0) => {
