@@ -3,7 +3,7 @@
 
 use core::{
     ptr, slice,
-    sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering},
 };
 
 use epitaph_boot::{
@@ -20,7 +20,7 @@ use crate::{
 /// Largest block is `2^MAX_ORDER` frames (4 MiB).
 pub const MAX_ORDER: usize = 10;
 
-const NO_PFN: u32 = u32::MAX;
+pub(super) const NO_PFN: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -36,6 +36,8 @@ pub enum FrameState {
     Tail = 3,
 }
 
+const _: () = assert!(size_of::<PageInfo>() == 16);
+
 /// Per-frame metadata, indexed by physical frame number.
 ///
 /// `state`, `order` and the free-list links change only under the allocator
@@ -46,6 +48,8 @@ pub struct PageInfo {
     refcount: AtomicU32,
     state: AtomicU8,
     order: AtomicU8,
+    /// The first free object, while the block is a slab of the heap.
+    object: AtomicU16,
     /// The next free block. While the block is allocated, what
     /// `cgroup::memory` notes of it, or 0.
     next: AtomicU32,
@@ -58,6 +62,7 @@ impl PageInfo {
             refcount: AtomicU32::new(0),
             state: AtomicU8::new(FrameState::Reserved as u8),
             order: AtomicU8::new(0),
+            object: AtomicU16::new(0),
             next: AtomicU32::new(NO_PFN),
             prev: AtomicU32::new(NO_PFN),
         }
@@ -98,6 +103,33 @@ impl PageInfo {
     #[inline]
     pub fn set_note(&self, note: u32) {
         self.next.store(note, Ordering::Relaxed);
+    }
+
+    /// Where the first free object of a slab is, as `heap` counts. A slab's
+    /// fields change only under the heap's lock.
+    pub(super) fn free_object(&self) -> u16 {
+        self.object.load(Ordering::Relaxed)
+    }
+
+    /// The objects of a slab that are in use, which are its owners.
+    pub(super) fn objects(&self) -> u32 {
+        self.refcount.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_slab(&self, free_object: u16, objects: u32) {
+        self.object.store(free_object, Ordering::Relaxed);
+        self.refcount.store(objects, Ordering::Relaxed);
+    }
+
+    /// The slabs before and after a slab in the heap's list of them.
+    pub(super) fn neighbours(&self) -> (u32, u32) {
+        let (prev, next) = (&self.prev, &self.next);
+        (prev.load(Ordering::Relaxed), next.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn set_neighbours(&self, prev: u32, next: u32) {
+        self.prev.store(prev, Ordering::Relaxed);
+        self.next.store(next, Ordering::Relaxed);
     }
 
     fn set(&self, state: FrameState, order: usize) {

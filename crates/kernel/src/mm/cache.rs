@@ -22,10 +22,10 @@ use crate::{percpu, smp};
 
 /// Frames a CPU keeps.
 pub(super) const FRAMES: usize = 64;
-/// Objects a CPU keeps per size class.
+/// The most objects a CPU keeps of a size class; fewer of the larger ones.
 pub(super) const OBJECTS: usize = 32;
 /// Heap size classes, as `heap` defines them.
-pub(super) const CLASSES: usize = 7;
+pub(super) const CLASSES: usize = 26;
 
 /// Frames sitting in some CPU's cache, which count as free.
 pub(super) static CACHED_FRAMES: AtomicUsize = AtomicUsize::new(0);
@@ -45,9 +45,15 @@ unsafe impl Sync for CpuCaches {}
 
 impl CpuCaches {
     pub const fn new() -> Self {
+        let mut objects = [const { Stack::new(null_mut(), OBJECTS) }; CLASSES];
+        let mut class = 0;
+        while class < CLASSES {
+            objects[class].limit = heap::kept_objects(class);
+            class += 1;
+        }
         Self {
-            frames: UnsafeCell::new(Stack::new(0)),
-            objects: UnsafeCell::new([const { Stack::new(null_mut()) }; CLASSES]),
+            frames: UnsafeCell::new(Stack::new(0, FRAMES)),
+            objects: UnsafeCell::new(objects),
             drain: AtomicBool::new(false),
             busy: AtomicBool::new(false),
         }
@@ -63,13 +69,16 @@ impl Default for CpuCaches {
 pub(super) struct Stack<T: Copy, const N: usize> {
     items: [T; N],
     len: usize,
+    /// The most items it takes, up to `N`.
+    limit: usize,
 }
 
 impl<T: Copy, const N: usize> Stack<T, N> {
-    const fn new(empty: T) -> Self {
+    const fn new(empty: T, limit: usize) -> Self {
         Self {
             items: [empty; N],
             len: 0,
+            limit,
         }
     }
 
@@ -80,7 +89,7 @@ impl<T: Copy, const N: usize> Stack<T, N> {
 
     /// Pushes `item` unless the stack is full, and reports whether it did.
     pub(super) fn push(&mut self, item: T) -> bool {
-        if self.len == N {
+        if self.len == self.limit {
             return false;
         }
         self.items[self.len] = item;
@@ -90,7 +99,7 @@ impl<T: Copy, const N: usize> Stack<T, N> {
 
     /// Room for half the stack, which a refill fills.
     pub(super) fn refill_count(&self) -> usize {
-        N / 2 - self.len.min(N / 2)
+        (self.limit / 2).saturating_sub(self.len)
     }
 
     /// Takes every item.
@@ -101,7 +110,7 @@ impl<T: Copy, const N: usize> Stack<T, N> {
 
     /// Takes the oldest half, for the shared allocator.
     pub(super) fn drain_half(&mut self, mut give: impl FnMut(T)) {
-        let half = N / 2;
+        let half = self.limit / 2;
         for &item in &self.items[..half] {
             give(item);
         }

@@ -1,4 +1,11 @@
-use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
+use alloc::{
+    alloc::{alloc, dealloc, realloc},
+    boxed::Box,
+    collections::BTreeMap,
+    vec,
+    vec::Vec,
+};
+use core::alloc::Layout;
 
 use vfs::Page;
 
@@ -13,6 +20,7 @@ use crate::mm::{
 pub(super) const TESTS: &[Test] = &[
     ("memory_routines", memory_routines),
     ("heap_churn", heap_churn),
+    ("heap_objects", heap_objects),
     ("frame_blocks", frame_blocks),
     ("scattered_buffers", scattered_buffers),
     ("largest_buffers", largest_buffers),
@@ -90,6 +98,7 @@ fn returns_memory() -> TestResult {
     let baseline = mm::settled_stats().free_bytes;
 
     heap_churn()?;
+    heap_objects()?;
     frame_blocks()?;
     pages_in_rows()?;
     map_round_trip()?;
@@ -174,6 +183,43 @@ fn heap_churn() -> TestResult {
     }
     let largest = vec![7u8; PAGE_SIZE << frame::MAX_ORDER];
     check(largest[largest.len() - 1] == 7, "largest buffer changed")
+}
+
+/// Objects of every size the heap has slabs for lie where their alignment
+/// wants them and keep to themselves, and one that grows keeps its contents.
+fn heap_objects() -> TestResult {
+    const LARGEST: usize = 3 * PAGE_SIZE / 2;
+    for align in (0..=PAGE_SIZE.ilog2()).map(|bits| 1usize << bits) {
+        let sizes = (1..LARGEST).step_by(if align <= 16 { 13 } else { 190 });
+        let mut objects = Vec::new();
+        for (number, size) in sizes.flat_map(|size| [size; 3]).enumerate() {
+            let layout = Layout::from_size_align(size, align).map_err(|_| "no such layout")?;
+            // SAFETY: the size is not zero.
+            let at = unsafe { alloc(layout) };
+            check(!at.is_null(), "no memory for an object")?;
+            check(at.addr().is_multiple_of(align), "an object is misaligned")?;
+            // SAFETY: the object is the test's.
+            unsafe { at.write_bytes(number as u8, size) };
+            objects.push((at, layout));
+        }
+        for (number, (at, layout)) in objects.iter_mut().enumerate() {
+            let grown = layout.size() + 100;
+            // SAFETY: the object came from `alloc` with the layout, and
+            // `realloc` keeps its contents.
+            let same = unsafe {
+                *at = realloc(*at, *layout, grown);
+                check(!at.is_null(), "no memory for an object that grows")?;
+                (0..layout.size()).all(|byte| at.add(byte).read() == number as u8)
+            };
+            check(same, "an object changed")?;
+            *layout = Layout::from_size_align(grown, align).map_err(|_| "no such layout")?;
+        }
+        for (at, layout) in objects {
+            // SAFETY: as above.
+            unsafe { dealloc(at, layout) };
+        }
+    }
+    Ok(())
 }
 
 fn frame_blocks() -> TestResult {
