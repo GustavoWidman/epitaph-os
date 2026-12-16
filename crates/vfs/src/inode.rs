@@ -704,8 +704,10 @@ pub trait Inode: Any + Send + Sync {
     /// How much of `range` is in memory.
     fn cached(&self, range: Range<u64>) -> Result<Cached> {
         let mut cached = Cached::default();
-        self.with_pages(range, &mut |_, _| cached.pages += 1)?;
-        Ok(cached)
+        match self.with_pages(range, &mut |_, _| cached.pages += 1) {
+            Ok(()) | Err(Errno::ENODEV) => Ok(cached),
+            Err(error) => Err(error),
+        }
     }
 
     /// Who writes the file and who runs it. `None` for one that takes both
