@@ -33,6 +33,13 @@ host.stdenvNoCC.mkDerivation {
   pname = "liburing-tests-${arch}";
   inherit (target.liburing) version src;
   nativeBuildInputs = [ llvm.llvm ];
+  # A thread of the kernel that polls the queue may be done with all of it
+  # before the test, which looks at the ring in between, counts what is left.
+  postPatch = ''
+    substituteInPlace test/fdinfo.c \
+      --replace-fail 'if (!mixed && ret != BUFFERS)' 'if (!sqthread && !mixed && ret != BUFFERS)' \
+      --replace-fail 'else if (mixed && ret !=' 'else if (!sqthread && mixed && ret !='
+  '';
   # `configure` is not autoconf's.
   configurePhase = ''
     patchShebangs configure
