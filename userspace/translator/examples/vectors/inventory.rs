@@ -9,7 +9,7 @@ use super::{dispatch::Cache, integer::sample, x87, Arch, Random, DATA, HOST, SEE
 fn available(name: &str) -> bool {
     use std::arch::is_x86_feature_detected as has;
     if name.starts_with("VEX_") {
-        has!("avx2") && has!("aes") && has!("pclmulqdq")
+        has!("avx2") && has!("f16c") && has!("aes") && has!("pclmulqdq")
     } else if name.starts_with("Sha") {
         has!("sha")
     } else if name.starts_with("Aes") {
@@ -120,7 +120,12 @@ pub(super) fn check(record: bool, avx: bool) {
                     assert_eq!(s.r, native.r, "{line}");
                     assert_eq!(s.flags, native.flags, "{line}");
                     assert_eq!(s.v, native.v, "{line}");
-                    assert_eq!(s.mxcsr, native.mxcsr, "{line}");
+                    let expected = if name.starts_with("VEX_Vcvtph2ps") {
+                        half_status(&c, &bytes, s.mxcsr)
+                    } else {
+                        s.mxcsr
+                    };
+                    assert_eq!(expected, native.mxcsr, "{line}");
                     assert_eq!(data, output, "{line}");
                     tested += 1;
                 }
@@ -197,4 +202,28 @@ fn wrap_ymm(bytes: &mut Vec<u8>) {
         }
     }
     bytes.extend([0xc5, 0xf8, 0x77]);
+}
+
+/// Intel SDM volume 2, VCVTPH2PS, specifies no denormal exception.
+/// TCG reports one for subnormal half inputs. Check that behavior
+/// separately and keep the architectural value in the replay.
+#[cfg(target_arch = "x86_64")]
+fn half_status(c: &super::Case, bytes: &[u8], mut status: translate::Mxcsr) -> translate::Mxcsr {
+    let leaf = std::arch::x86_64::__cpuid(0x4000_0000);
+    let tcg = u32::from_le_bytes(*b"TCGT");
+    if leaf.ebx == tcg {
+        let words = if bytes[4] == 0xc1 {
+            &c.before.v[1][..]
+        } else {
+            &c.memory[..2]
+        };
+        let count = if bytes[2] & 4 != 0 { 2 } else { 1 };
+        if words[..count]
+            .iter()
+            .any(|word| (0..4).any(|n| matches!((word >> (n * 16)) & 0x7fff, 1..=1023)))
+        {
+            status.0 |= 2;
+        }
+    }
+    status
 }

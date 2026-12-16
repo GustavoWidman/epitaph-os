@@ -389,3 +389,62 @@ fn arithmetic_branches() {
         }
     }
 }
+
+pub(super) fn half_precision() {
+    let mut rng = Random(SEED ^ 0xf16c);
+    for daz in [false, true] {
+        for (half, single, status) in [
+            (0, 0, 0),
+            (0x8000, 0x80000000, 0),
+            (1, 0x33800000, 0),
+            (0x83ff, 0xb87fc000, 0),
+            (0x400, 0x38800000, 0),
+            (0x3c00, 0x3f800000, 0),
+            (0x7bff, 0x477fe000, 0),
+            (0x7c00, 0x7f800000, 0),
+            (0x7e21, 0x7fc42000, 0),
+            (0x7c01, 0x7fc02000, 1),
+        ] {
+            let mut c = sample(Arch::X86, &mut rng);
+            c.before.mxcsr.0 |= u64::from(daz) << 6;
+            c.before.v[1] = [half, 0];
+            c.bytes.extend([0xc4, 0xe2, 0x79, 0x13, 0xc1]);
+            let (after, _) = c.execute(false);
+            assert_eq!(after.v[0], [single, 0]);
+            assert_eq!(after.v[16], [0, 0]);
+            assert_eq!(after.mxcsr.0, c.before.mxcsr.0 | status);
+        }
+    }
+
+    for mode in 0..4 {
+        for control in [mode, 4] {
+            for (value, nearest, up, status) in [
+                (0x3f801000, 0x3c00, 0x3c01, 32),
+                (0x3f803000, 0x3c02, 0x3c02, 32),
+                (0x33000000, 0, 1, 48),
+                (0x33800000, 1, 1, 0),
+                (0x47800000, 0x7c00, 0x7c00, 40),
+            ] {
+                let mut c = sample(Arch::X86, &mut rng);
+                c.before.mxcsr.0 |= (u64::from(mode) << 13) | 0x8000;
+                c.before.v[0] = [value, 0];
+                c.bytes.extend([0xc4, 0xe3, 0x79, 0x1d, 0xc1, control]);
+                let (after, _) = c.execute(false);
+                let trunc = if value == 0x47800000 {
+                    0x7bff
+                } else if value == 0x3f803000 {
+                    0x3c01
+                } else {
+                    nearest
+                };
+                let result = match mode {
+                    0 => nearest,
+                    2 => up,
+                    _ => trunc,
+                };
+                assert_eq!(after.v[1], [result, 0], "{value:x} {mode}");
+                assert_eq!(after.mxcsr.0, c.before.mxcsr.0 | status);
+            }
+        }
+    }
+}

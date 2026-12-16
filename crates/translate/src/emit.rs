@@ -34,6 +34,7 @@ trait Machine {
         None
     }
     fn frame(&mut self, size: usize, enter: bool);
+    fn store_quad(&mut self, addr: Place, words: [Place; 2], features: Features);
     fn read(&mut self, second: bool, from: Place);
     fn write(&mut self, to: Place);
     fn apply(&mut self, op: Op, features: Features);
@@ -246,6 +247,10 @@ fn body<M: Machine>(
             Value::Temp(t) => map[t],
         };
         for (t, s) in i.steps.iter().enumerate().filter(|(_, s)| s.live) {
+            if let Op::StoreQuad(high) = s.op {
+                m.store_quad(place(s.args[0]), [place(s.args[1]), place(high)], features);
+                continue;
+            }
             if repeated == Some(t) || m.select(s.op, s.args.map(place), map[t], features) {
                 continue;
             }

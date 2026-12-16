@@ -3,6 +3,7 @@
 //! and a single commit. No temporary register assignment is visible
 //! to a fault on the upper half of a memory operand.
 
+mod half;
 mod lanes;
 mod moves;
 mod permute;
@@ -120,6 +121,13 @@ impl Reader<'_> {
             (2, 1, 0x18 | 0x19 | 0x1a | 0x5a | 0x58 | 0x59 | 0x78 | 0x79) if v.input == 0 => {
                 self.broadcast(&v)
             }
+            (2, 1, 0x13) | (3, 1, 0x1d) if v.input == 0 && self.rex & 8 == 0 => {
+                self.half_precision(&v)
+            }
+            (2, 1, 0x2c | 0x2d) if self.rex & 8 == 0 => {
+                self.masked_load(&v, if v.op == 0x2c { 32 } else { 64 })
+            }
+            (2, 1, 0x8c) => self.masked_load(&v, if self.rex & 8 == 0 { 32 } else { 64 }),
             _ => self.lane_operation(&v),
         }
     }

@@ -56,7 +56,7 @@ impl X86 {
                     ) {
                         return Self::default();
                     }
-                    for v in s.args {
+                    for v in s.inputs() {
                         read(v)
                     }
                 }
@@ -389,6 +389,18 @@ impl Machine for X86 {
     fn patch(&mut self, at: usize, to: usize) {
         self.assemble_patch(at, to)
     }
+    fn store_quad(&mut self, addr: Place, words: [Place; 2], _: crate::Features) {
+        const MOVQ_XMM0_RAX: [u8; 5] = [0x66, 0x48, 0x0f, 0x6e, 0xc0];
+        const MOVQ_XMM1_RAX: [u8; 5] = [0x66, 0x48, 0x0f, 0x6e, 0xc8];
+        const PUNPCKLQDQ: [u8; 4] = [0x66, 0x0f, 0x6c, 0xc1];
+        self.read(false, words[0]);
+        self.0.extend(MOVQ_XMM0_RAX);
+        self.read(false, words[1]);
+        self.0.extend(MOVQ_XMM1_RAX);
+        self.0.extend(PUNPCKLQDQ);
+        self.read(false, addr);
+        self.movdqu_indirect(false);
+    }
     fn read(&mut self, second: bool, from: Place) {
         self.materialize(u8::from(second), from)
     }
@@ -498,6 +510,18 @@ impl Machine for X86 {
             Op::Sse(op, bits) => self.sse_operation(op, bits),
             Op::ReadMxcsr => self.read_mxcsr(),
             Op::WriteMxcsr => self.write_mxcsr(),
+            Op::StoreQuad(_) => unreachable!(),
+            Op::MaskedLoad(bits) => {
+                const TEST_ECX: [u8; 2] = [0x85, 0xc9];
+                self.0.extend(TEST_ECX);
+                let read = self.jump_equal(false);
+                self.mov(0, 1);
+                let skip = self.jump(false);
+                self.bind_short(read);
+                self.indirect_access(true, bits);
+                let end = self.0.len();
+                self.patch(skip, end);
+            }
             Op::MaskedByte => {
                 const TEST_CH_ONE: [u8; 3] = [0xf6, 0xc5, 1];
                 self.0.extend(TEST_CH_ONE);

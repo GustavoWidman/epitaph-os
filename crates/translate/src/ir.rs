@@ -108,6 +108,12 @@ pub(super) enum Op {
     /// Store the low byte only if bit eight is set. A masked lane
     /// cannot be implemented by reading and rewriting the old byte.
     MaskedByte,
+    /// Read a selected element, otherwise return zero without
+    /// evaluating the address as a host memory operand.
+    MaskedLoad(u8),
+    /// Store two computed words with one 128-bit transfer. The
+    /// operands are the address, low word and this high word.
+    StoreQuad(Value),
     Fence,
     Sse(crate::simd::Sse, u8),
     ReadMxcsr,
@@ -138,6 +144,16 @@ pub(super) struct Step {
     pub(super) op: Op,
     pub(super) args: [Value; 2],
     pub(super) live: bool,
+}
+
+impl Step {
+    pub(super) fn inputs(&self) -> impl Iterator<Item = Value> {
+        let extra = match self.op {
+            Op::StoreQuad(high) => Some(high),
+            _ => None,
+        };
+        self.args.into_iter().chain(extra)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -548,7 +564,7 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
             step.live |=
                 effect || matches!(step.op, Op::Sse(..) | Op::Float(..) | Op::SignedFloat(_));
             if step.live {
-                for arg in step.args {
+                for arg in step.inputs() {
                     match arg {
                         Reg(r) => live |= 1 << r,
                         Temp(t) => defs[t].live = true,

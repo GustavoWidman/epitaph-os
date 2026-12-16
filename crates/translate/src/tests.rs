@@ -43,6 +43,21 @@ impl Cpu {
                     return Some(());
                 }
                 Op::SkipZero(_) => 0,
+                Op::StoreQuad(high) => {
+                    let hi = get(high, &temps);
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..16)?;
+                    bytes[..8].copy_from_slice(&y.to_le_bytes());
+                    bytes[8..].copy_from_slice(&hi.to_le_bytes());
+                    0
+                }
+                Op::MaskedLoad(bits) => {
+                    let mut data = [0; 8];
+                    if y != 0 {
+                        let n = usize::from(bits / 8);
+                        data[..n].copy_from_slice(self.memory.get(x as usize..)?.get(..n)?);
+                    }
+                    u64::from_le_bytes(data)
+                }
                 Op::MaskedByte => {
                     if y & 0x100 != 0 {
                         *self.memory.get_mut(x as usize)? = y as u8;
@@ -519,4 +534,5 @@ fn long_string_blocks_stop_at_an_instruction_boundary() {
 }
 
 mod cases;
+mod half;
 mod inventory;

@@ -1,0 +1,83 @@
+//! Faults before and during a multi-lane operation.
+use super::*;
+
+/// A fault in the high lane precedes even an invalid operation in
+/// the low one. Neither the destination nor MXCSR may have changed.
+pub(crate) fn upper_fault() {
+    let mut rng = Random(SEED ^ 0x256);
+    let fill = u64::from_le_bytes([SENTINEL; 8]);
+    for op in [0x10, 0x58] {
+        for r in 0..16 {
+            let mut c = crate::integer::sample(Arch::X86, &mut rng);
+            let mut snapshot = State::default();
+            c.before.r[6] = (GUARD - 16) as u64;
+            c.before.v[r] = [0x7ff0000000000001, rng.next()];
+            let v = if op == 0x10 { 0 } else { r as u8 };
+            c.bytes.extend([
+                0xc4,
+                if r < 8 { 0xe1 } else { 0x61 },
+                (!v & 15) << 3 | 5,
+                op,
+                6 | ((r as u8 & 7) << 3),
+            ]);
+            protect(&mut snapshot);
+            let (after, _) = c.linked_with(host::features());
+            completed(16, [fill; 2]);
+            assert_eq!(snapshot, c.before);
+            if op == 0x10 {
+                assert_eq!(after.v[r], [fill; 2]);
+                assert_eq!(after.v[r + 16], [fill; 2]);
+            } else {
+                assert_eq!(after.mxcsr.0 & 1, 1);
+            }
+        }
+    }
+    fault::install().unwrap();
+}
+
+pub(crate) fn masked_faults() {
+    let mut rng = Random(SEED ^ 0xc67);
+    let fill = u64::from_le_bytes([SENTINEL; 8]);
+    for (control, op) in [(0x75, 0x2c), (0x75, 0x2d), (0x75, 0x8c), (0xf5, 0x8c)] {
+        for enabled in [false, true] {
+            let mut c = crate::integer::sample(Arch::X86, &mut rng);
+            c.before.r[6] = (GUARD - 16) as u64;
+            c.before.v[1] = [u64::MAX; 2];
+            c.before.v[17] = [if enabled { u64::MAX } else { 0 }; 2];
+            // Either the high lane faults, or the next load is the
+            // first to touch the guard and sees a cleared high lane.
+            c.bytes
+                .extend([0xc4, 0xe2, control, op, 6, 0x0f, 0x10, 0x56, 16]);
+            let mut snapshot = State::default();
+            protect(&mut snapshot);
+            c.linked();
+            completed(16, [fill; 2]);
+            let mut expected = c.before;
+            if !enabled {
+                expected.pc = 5;
+                expected.v[0] = [fill; 2];
+                expected.v[16] = [0, 0];
+            }
+            assert_eq!(snapshot, expected);
+        }
+    }
+    fault::install().unwrap();
+}
+
+pub(crate) fn half_faults() {
+    let mut rng = Random(SEED ^ 0x1d);
+    for split in 1..16 {
+        let mut c = crate::integer::sample(Arch::X86, &mut rng);
+        c.before.r[6] = (GUARD - split) as u64;
+        c.before.v[0] = [0x3f800001_3f800001; 2];
+        c.before.v[16] = c.before.v[0];
+        c.bytes.extend([0xc4, 0xe3, 0x7d, 0x1d, 6, 0]);
+        let mut snapshot = State::default();
+        protect(&mut snapshot);
+        let (after, _) = c.linked_with(host::features());
+        completed(split, [0x3c003c00_3c003c00; 2]);
+        assert_eq!(snapshot, c.before);
+        assert_ne!(after.mxcsr.0 & 32, 0);
+    }
+    fault::install().unwrap();
+}

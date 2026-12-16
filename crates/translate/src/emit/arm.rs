@@ -442,6 +442,17 @@ impl Machine for Arm {
     fn patch(&mut self, at: usize, to: usize) {
         self.assemble_patch(at, to)
     }
+    fn store_quad(&mut self, addr: Place, words: [Place; 2], features: crate::Features) {
+        for (index, word) in words.into_iter().enumerate() {
+            self.read(false, word);
+            self.vector_half(false, 1, 0, index as u32);
+        }
+        self.read(false, addr);
+        if !features.tso {
+            self.barrier();
+        }
+        self.quad(false, 0, 1);
+    }
     fn read(&mut self, second: bool, from: Place) {
         let reg = 1 + u32::from(second);
         match from {
@@ -515,6 +526,15 @@ impl Machine for Arm {
             Op::Sse(op, bits) => self.sse_operation(op, bits),
             Op::ReadMxcsr => self.read_mxcsr(),
             Op::WriteMxcsr => self.write_mxcsr(),
+            Op::StoreQuad(_) => unreachable!(),
+            Op::MaskedLoad(bits) => {
+                let read = self.branch_zero(2, false);
+                self.mov(1, 31);
+                let skip = self.jump(false);
+                self.bind(read);
+                self.access(features, bits, true, 1, 1, 0);
+                self.bind(skip);
+            }
             Op::MaskedByte => {
                 self.extract(3, 2, 8, 1);
                 let skip = self.branch_zero(3, true);

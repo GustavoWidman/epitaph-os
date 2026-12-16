@@ -20,6 +20,27 @@ impl Reader<'_> {
         Some(result)
     }
 
+    pub(super) fn masked_load(&mut self, v: &Vex, width: u8) -> Option<()> {
+        let (dst, rm) = self.modrm(64)?;
+        let addr = self.addr(rm, true)?;
+        let b = self.b;
+        b.lanes_to(dst, v.long, |high| {
+            Some(core::array::from_fn(|j| {
+                let mask = pair(v.input, high)[j];
+                let offset = 8 * (2 * usize::from(high) + j);
+                let mut value = Imm(0);
+                for i in 0..64 / width {
+                    let at = width * i;
+                    let selected = b.bit(mask, at + width - 1);
+                    let ptr = b.alu(Add, addr, Imm(offset as u64 + u64::from(at / 8)));
+                    let lane = b.step(Op::MaskedLoad(width), ptr, selected);
+                    value = b.alu(Or, value, b.alu(Shl, lane, Imm(at.into())));
+                }
+                value
+            }))
+        })
+    }
+
     pub(super) fn immediate_shift(&mut self, v: &Vex) -> Option<()> {
         let (group, Operand::Register(src)) = self.modrm(64)? else {
             return None;

@@ -19,7 +19,7 @@ impl Scan {
         end.clear();
         end.resize(i.steps.len(), 0);
         for (index, s) in i.steps.iter().enumerate().filter(|(_, s)| s.live) {
-            for v in s.args {
+            for v in s.inputs() {
                 if let Value::Temp(t) = v {
                     end[t] = index;
                 }
@@ -45,6 +45,7 @@ impl Scan {
                     s.op,
                     Op::Store(..)
                         | Op::MaskedByte
+                        | Op::StoreQuad(_)
                         | Op::SkipZero(_)
                         | Op::Fence
                         | Op::ComparePair(_)
