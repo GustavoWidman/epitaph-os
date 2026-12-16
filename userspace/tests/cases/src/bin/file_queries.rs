@@ -13,6 +13,16 @@ fn magic(fd: u64, expected: u64) {
         "fstatfs",
     );
     expect(stat[0], expected, "filesystem magic");
+    let range = [0u64; 2];
+    let mut counts = [1u64; 5];
+    must(
+        call(
+            Sys::cachestat,
+            [fd, range.as_ptr() as u64, counts.as_mut_ptr() as u64, 0],
+        ),
+        "descriptor cache",
+    );
+    expect(counts, [0; 5], "no cached pages");
 }
 
 fn main() {
