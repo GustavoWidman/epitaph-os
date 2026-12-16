@@ -44,7 +44,11 @@ runs:
           userspace/init/target
           userspace/tests/target
         key: cargo-${{ inputs.cache }}-${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
-        restore-keys: cargo-${{ inputs.cache }}-${{ hashFiles('flake.nix', 'flake.lock') }}-
+        # A change to the images need not change the compiler. Cargo checks
+        # the compiler and the inputs of each crate when it sees the build.
+        restore-keys: |
+          cargo-${{ inputs.cache }}-${{ hashFiles('flake.nix', 'flake.lock') }}-
+          cargo-${{ inputs.cache }}-
     - name: Enter the dev shell
       shell: bash
       run: |
