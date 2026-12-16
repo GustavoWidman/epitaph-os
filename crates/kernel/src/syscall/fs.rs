@@ -368,7 +368,7 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
         FcntlCmd::F_SETPIPE_SZ => {
             let file = files.get(fd)?;
             let privileged = process::capable(Capability::SysResource);
-            crate::pipe::set_size(&file, arg, privileged).map(|size| size as u64)
+            crate::pipe::set_size(&file, arg as u32, privileged).map(|size| size as u64)
         }
         FcntlCmd::F_SETFL => {
             let file = files.get(fd)?;

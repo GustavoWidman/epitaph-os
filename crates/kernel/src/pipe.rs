@@ -401,11 +401,15 @@ pub fn size(file: &OpenFile) -> Result<usize, Errno> {
 
 /// `F_SETPIPE_SZ`: gives the pipe behind `file` room for at least `size`
 /// bytes, rounded up to a power-of-two number of pages, and returns the
-/// new capacity. `EBUSY` if the pipe holds more than that.
-pub fn set_size(file: &OpenFile, size: u64, privileged: bool) -> Result<usize, Errno> {
+/// new capacity. `EBUSY` if the pipe holds more than that, and `EINVAL` for
+/// a size that 32 bits cannot hold once it is rounded up.
+pub fn set_size(file: &OpenFile, size: u32, privileged: bool) -> Result<usize, Errno> {
     let end = end(file).ok_or(Errno::EBADF)?;
     let limit = if privileged { LARGEST_SIZE } else { MAX_SIZE };
-    let size = usize::try_from(size).map_err(|_| Errno::EINVAL)?;
+    if size > 1 << 31 {
+        return Err(Errno::EINVAL);
+    }
+    let size = size as usize;
     if size > LARGEST_SIZE {
         return Err(if privileged {
             Errno::EINVAL
