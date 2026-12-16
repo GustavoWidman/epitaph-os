@@ -49,6 +49,7 @@ numbers! {
     dup3 292 24
     epoll_create1 291 20
     epoll_ctl 233 21
+    eventfd2 290 19
     execve 59 221
     execveat 322 281
     exit 60 93

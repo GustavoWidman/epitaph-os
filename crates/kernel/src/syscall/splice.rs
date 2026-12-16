@@ -260,6 +260,13 @@ fn check_splice(
     if (in_pipe && in_offset) || (out_pipe && out_offset) {
         return Err(Errno::ESPIPE);
     }
+    // Anonymous event descriptors have no splice operation. Reject
+    // them before waiting for data or room in the other end.
+    let anonymous =
+        |file: &OpenFile| file.path().is_none() && FileType::from_mode(file.stat().mode).is_none();
+    if (!in_pipe && anonymous(input)) || (!out_pipe && anonymous(output)) {
+        return Err(Errno::EINVAL);
+    }
     if !out_pipe && output.flags().contains(OpenFlags::O_APPEND) {
         return Err(Errno::EINVAL);
     }
