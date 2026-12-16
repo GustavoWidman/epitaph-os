@@ -166,6 +166,7 @@ impl Debug for X86_64 {
             layout::PTRACE_GETFPREGS => Request::GetSet(NoteType::NT_PRFPREG),
             layout::PTRACE_SETFPREGS => Request::SetSet(NoteType::NT_PRFPREG),
             layout::PTRACE_ARCH_PRCTL => Request::ArchPrctl,
+            layout::PTRACE_OLDSETOPTIONS => Request::SetOptions,
             _ => return None,
         })
     }
