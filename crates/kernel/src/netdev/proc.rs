@@ -427,7 +427,12 @@ pub fn igmp(net: &Net) -> String {
         }
         let name = link.interface.name.as_str();
         let count = groups.len();
-        let _ = writeln!(out, "{}\t{name:<10}: {count:5}      V3", link.index());
+        let version = net.inet.groups.querier(link.index());
+        let _ = writeln!(
+            out,
+            "{}\t{name:<10}: {count:5}      V{version}",
+            link.index()
+        );
         for (group, users) in groups {
             let _ = writeln!(
                 out,

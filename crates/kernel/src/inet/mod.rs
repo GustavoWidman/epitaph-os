@@ -1387,6 +1387,10 @@ fn dispatch(datagram: &Datagram, index: u32, group: bool, out: &mut Queue) {
     out.net.inet.stats.count(v6, Stat::InDelivers);
     match datagram.protocol {
         ip::UDP => udp::input(datagram, index, group, out),
+        2 if !v6 => {
+            multicast::reports::input(out.net, index, datagram);
+            icmp::deliver_raw(out.net, datagram, 2, index);
+        }
         ip::ICMP | ip::ICMPV6 => icmp::input(datagram, index, out),
         protocol => {
             if !icmp::deliver_raw(out.net, datagram, protocol, index) {

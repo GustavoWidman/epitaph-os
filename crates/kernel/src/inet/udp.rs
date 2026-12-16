@@ -670,7 +670,7 @@ impl UdpSocket {
     }
 
     fn release(&self) {
-        self.net.inet.groups.close(self.inode.ino);
+        self.net.inet.groups.close(&self.net, self.inode.ino);
         let state = self.state.lock();
         if let Some(local) = state.local {
             self.net.inet.udp.remove(local.port(), self);

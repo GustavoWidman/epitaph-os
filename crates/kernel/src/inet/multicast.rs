@@ -1,6 +1,8 @@
 //! Group membership belongs to a socket even before it has a port. The
 //! interface sees the union of the traffic requested by those sockets.
 
+pub(super) mod reports;
+
 use abi::Errno;
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::{
@@ -31,7 +33,7 @@ impl Default for Options {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     pub include: bool,
     pub sources: Vec<IpAddr>,
@@ -58,7 +60,10 @@ type Members = BTreeMap<u64, Filter>;
 type Groups = BTreeMap<(u32, IpAddr), Members>;
 
 #[derive(Default)]
-pub struct Memberships(IrqSpinLock<Groups>);
+pub struct Memberships {
+    groups: IrqSpinLock<Groups>,
+    reports: IrqSpinLock<reports::Reports>,
+}
 
 pub fn limit(settings: &Settings, v6: bool) -> usize {
     let limit = if v6 {
@@ -96,8 +101,9 @@ impl Memberships {
         change: Change,
     ) -> Result<(), Errno> {
         let settings = &net.inet.settings;
-        let mut groups = self.0.lock();
+        let mut groups = self.groups.lock();
         let key = (index, group);
+        let before = reports::aggregate(groups.get(&key));
         let old = groups.get(&key).and_then(|members| members.get(&socket));
         let next = match change {
             Change::Join if old.is_some() => return Err(Errno::EADDRINUSE),
@@ -159,18 +165,45 @@ impl Memberships {
                 groups.remove(&key);
             }
         }
+        self.reports
+            .lock()
+            .change(net, key, before, reports::aggregate(groups.get(&key)));
+        drop(groups);
+        refresh(net, index);
         Ok(())
     }
 
-    pub fn close(&self, socket: u64) {
-        self.0.lock().retain(|_, members| {
-            members.remove(&socket);
+    pub fn close(&self, net: &Net, socket: u64) {
+        let mut changed = Vec::new();
+        self.groups.lock().retain(|&key, members| {
+            if members.contains_key(&socket) {
+                let before = reports::aggregate(Some(members));
+                members.remove(&socket);
+                self.reports
+                    .lock()
+                    .change(net, key, before, reports::aggregate(Some(members)));
+                changed.push(key.0);
+            }
             !members.is_empty()
         });
+        changed.sort_unstable();
+        changed.dedup();
+        for index in changed {
+            refresh(net, index);
+        }
+    }
+
+    pub fn querier(&self, index: u32) -> u8 {
+        use net::wire::multicast::Version;
+        match self.reports.lock().version(index, false) {
+            Version::Igmp1 => 1,
+            Version::Legacy => 2,
+            Version::Sources => 3,
+        }
     }
 
     pub fn filter(&self, socket: u64, index: u32, group: IpAddr) -> Option<(u32, Filter)> {
-        self.0.lock().iter().find_map(|(&(i, g), members)| {
+        self.groups.lock().iter().find_map(|(&(i, g), members)| {
             if group != g || index != 0 && i != index {
                 return None;
             }
@@ -179,7 +212,7 @@ impl Memberships {
     }
 
     pub fn snapshot(&self, index: u32) -> Vec<(IpAddr, Vec<Filter>)> {
-        self.0
+        self.groups
             .lock()
             .iter()
             .filter(|((i, _), _)| *i == index)
@@ -195,7 +228,7 @@ impl Memberships {
         source: IpAddr,
         all: bool,
     ) -> bool {
-        let groups = self.0.lock();
+        let groups = self.groups.lock();
         groups
             .get(&(index, group))
             .and_then(|members| members.get(&socket))
@@ -215,9 +248,15 @@ impl Memberships {
         };
         builtin
             || self
-                .0
+                .groups
                 .lock()
                 .get(&(index, group))
                 .is_some_and(|members| members.values().any(|filter| filter.accepts(source)))
+    }
+}
+
+fn refresh(net: &Net, index: u32) {
+    if let Some(link) = net.config().link(index) {
+        crate::netdev::config::set_receive_mode(&link.interface);
     }
 }
