@@ -33,6 +33,7 @@ pub(super) struct Comparison {
 /// NaN selection when the host and guest rules differ.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Scalar {
+    pub flags_live: bool,
     pub guest: Arch,
     pub op: Float,
     pub bits: u8,

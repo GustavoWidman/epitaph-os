@@ -35,6 +35,12 @@ impl Arm {
     fn word(&mut self, w: u32) {
         self.code.extend_from_slice(&w.to_le_bytes())
     }
+    pub(super) fn append_nan_path(&mut self, path: NanPath) {
+        self.bind(path.branch);
+        self.code.extend_from_slice(&path.code);
+        let back = self.jump(false);
+        self.patch(back, path.resume);
+    }
     pub(super) fn neon(&mut self, v: crate::simd::Vector) {
         use crate::simd::Packed::*;
         let reg = |slot: u8| u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);

@@ -82,8 +82,12 @@ trait Machine {
     fn write(&mut self, to: Place);
     fn apply(&mut self, op: Op, features: Features);
     fn specialized(&self, i: &Instruction) -> bool;
-    /// Return a forward branch that skips NaN handling for a number.
+    /// Return the branch separating a numeric result from the NaN path.
     fn numeric(&mut self, scalar: crate::simd::Scalar) -> Option<usize>;
+    fn finish_numeric(&mut self, branch: usize, _start: usize) {
+        let next = self.code().len();
+        self.patch(branch, next);
+    }
     fn instruction(&mut self, _i: &Instruction, _features: Features) -> bool {
         false
     }
@@ -187,7 +191,8 @@ fn body<M: Machine>(
         let number = i
             .scalar
             .filter(|_| !i.writes.is_empty())
-            .and_then(|s| m.numeric(s));
+            .and_then(|s| m.numeric(s))
+            .map(|jump| (jump, m.code().len()));
         // A sole result may land in its final register at the last
         // operation. Earlier operations still see the incoming value,
         // including on every fault path.
@@ -253,9 +258,8 @@ fn body<M: Machine>(
                 m.copy(place(v), Place::State(r));
             }
         }
-        if let Some(jump) = number {
-            let next = m.code().len();
-            m.patch(jump, next);
+        if let Some((jump, start)) = number {
+            m.finish_numeric(jump, start);
         }
     }
     m.frame(size, false);

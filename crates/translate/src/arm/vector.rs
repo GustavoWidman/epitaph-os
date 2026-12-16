@@ -188,6 +188,7 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ if w & 0xffa0cc00 == 0x1e200800 => {
             let op = [Float::Mul, Float::Div, Float::Add, Float::Sub][i.field(12, 2) as usize];
             b.scalar.set(Some(crate::simd::Scalar {
+                flags_live: true,
                 guest: b.guest,
                 op,
                 bits,
@@ -202,6 +203,7 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ if w & 0xffbffc00 == 0x1e214000 => scalar(b.alu(Xor, a, Imm(1 << (bits - 1)))),
         _ if w & 0xffbffc00 == 0x1e21c000 => {
             b.scalar.set(Some(crate::simd::Scalar {
+                flags_live: true,
                 guest: b.guest,
                 op: Float::Sqrt,
                 bits,

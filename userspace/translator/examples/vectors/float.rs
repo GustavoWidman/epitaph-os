@@ -3,6 +3,7 @@
 use super::{float, Arch, Case, Random, HOST, SEED};
 
 pub(super) fn selection() {
+    scalar_flags();
     let mut rng = Random(SEED ^ 0x5d5f);
     for (prefix, op) in [
         (0xf2, 0x70),
@@ -239,6 +240,34 @@ pub(super) fn selection() {
                 if HOST == Arch::X86 {
                     assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
                 }
+            }
+        }
+    }
+}
+
+/// A pair of arithmetic instructions may take either NaN branch. ADC
+/// consumes the incoming carry while ADD overwrites every status flag.
+fn scalar_flags() {
+    let mut rng = Random(SEED ^ 0xfc09);
+    for wide in [false, true] {
+        for n in 0..256 {
+            let mut case = Case::generate(Arch::X86, &mut rng, 0);
+            case.auxiliary = true;
+            let prefix = if wide { 0xf2 } else { 0xf3 };
+            case.bytes.clear();
+            for lane in &mut case.before.v[..3] {
+                lane[0] = float(&mut rng, wide);
+            }
+            for dst in 0..2 {
+                let op = [0x51, 0x58, 0x59, 0x5c, 0x5e][rng.next() as usize % 5];
+                let src = rng.next() as u8 % 3;
+                case.bytes.extend([prefix, 0x0f, op, 0xc0 | dst << 3 | src]);
+            }
+            case.bytes
+                .extend([0x48, if n & 1 == 0 { 0x11 } else { 0x01 }, 0xc8]);
+            let actual = case.execute(false);
+            if HOST == Arch::X86 {
+                assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
             }
         }
     }

@@ -20,9 +20,16 @@ pub(super) struct Arm {
     code: Vec<u8>,
     epilogue: Option<usize>,
     ordered: Vec<Ordered>,
+    nan_paths: Vec<NanPath>,
     stack: Option<crate::ir::Stack>,
     native_flags: bool,
     flagm: bool,
+}
+
+struct NanPath {
+    branch: usize,
+    resume: usize,
+    code: Vec<u8>,
 }
 
 struct Ordered {
@@ -187,6 +194,15 @@ impl Machine for Arm {
     fn numeric(&mut self, scalar: crate::simd::Scalar) -> Option<usize> {
         self.scalar_number(scalar)
     }
+    fn finish_numeric(&mut self, branch: usize, start: usize) {
+        // Only register sources use this path. Its expression has no
+        // guest memory accesses, external branches or PC-relative data.
+        self.nan_paths.push(NanPath {
+            branch,
+            resume: start,
+            code: self.code.split_off(start),
+        });
+    }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
         matches!(i.arm, Some(crate::ir::ArmForm::StorePair { .. }))
             || self.native_flags
@@ -319,6 +335,9 @@ impl Machine for Arm {
         self.patch(start, self.code.len());
     }
     fn fallbacks(&mut self, sites: &mut Vec<crate::Site>) -> Vec<(usize, [u8; 4])> {
+        for path in core::mem::take(&mut self.nan_paths) {
+            self.append_nan_path(path);
+        }
         let mut patches = Vec::new();
         for Ordered {
             offset,

@@ -533,6 +533,10 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
         let keep = |&(r, _): &(u8, Value)| output & (1 << r) != 0;
         if prune {
             i.writes.retain(keep);
+            if let Some(scalar) = &mut i.scalar {
+                const NZCV: u128 = (1 << N) | (1 << Z) | (1 << C) | (1 << V);
+                scalar.flags_live = output & NZCV != 0;
+            }
         }
         for &(r, _) in &i.writes {
             live &= !(1 << r);

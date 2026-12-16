@@ -500,6 +500,7 @@ impl Reader<'_> {
                 };
                 if let Operand::Register(reg) = rm {
                     b.scalar.set(Some(crate::simd::Scalar {
+                        flags_live: true,
                         guest: b.guest,
                         op,
                         bits,

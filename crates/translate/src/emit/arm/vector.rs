@@ -32,21 +32,26 @@ impl Arm {
 
 impl Arm {
     pub(super) fn scalar_number(&mut self, s: crate::simd::Scalar) -> Option<usize> {
-        use super::Machine;
         if !self.native_flags {
             return None;
         }
         let reg = |slot| u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
         self.scalar_fp(s.op, s.bits, reg(s.x), reg(s.y));
-        // FCMEQ on the result itself tests for NaN without modifying
-        // NZCV. Only commit lane zero on the ordered path.
-        self.ordered_mask(s.bits);
-        self.float_to_integer_reg(32, 1, 1); // FMOV W1,S1
-        let nan = self.branch_zero(1, true);
+        // A fault or a consumer of the incoming flags requires FCMEQ.
+        // Otherwise FCMP sets V for an unordered result directly.
+        let nan = if s.flags_live {
+            self.ordered_mask(s.bits);
+            self.float_to_integer_reg(32, 1, 1);
+            self.branch_zero(1, true)
+        } else {
+            const VS: u8 = 6;
+            self.compare_fp(s.bits, 0, 0);
+            let at = self.code.len();
+            self.conditional_branch(VS);
+            at
+        };
         self.insert_low_lane(reg(s.dst), 0, s.bits);
-        let done = self.jump(false);
-        self.bind(nan);
-        Some(done)
+        Some(nan)
     }
 }
 
