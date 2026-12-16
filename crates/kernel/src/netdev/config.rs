@@ -15,7 +15,7 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -1578,6 +1578,8 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
 #[derive(Default)]
 pub struct Current {
     published: Published<Config>,
+    /// The generation of that.
+    generation: AtomicU64,
     /// The timer of the next advertised address or route to end.
     armed: IrqSpinLock<Option<TimerKey>>,
 }
@@ -1596,6 +1598,7 @@ impl Net {
         };
         lo.conf4 = config.conf4.of_new();
         config.links.push(lo);
+        self.config.generation.store(1, Ordering::Release);
         self.config.published.lock().publish(config);
     }
 
@@ -1610,6 +1613,12 @@ impl Net {
     /// The configuration as this CPU sees it.
     pub fn config(&self) -> Arc<Config> {
         self.config.published.get().unwrap_or_default()
+    }
+
+    /// The generation of [`Net::config`].
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.config.generation.load(Ordering::Acquire)
     }
 
     /// Whether `address` is one of this machine's.
@@ -1692,7 +1701,9 @@ impl Net {
                 matches!(change, Link(_) | DelLink(_) | DelAddress(_))
             };
             let addresses = draft.changes.iter().any(addresses);
+            let generation = draft.config.generation;
             published.publish(draft.config);
+            self.config.generation.store(generation, Ordering::Release);
             if let Some(config) = published.current() {
                 announce(self, config, &draft.changes, origin);
             }

@@ -33,6 +33,10 @@ impl Filter {
         Ok(())
     }
 
+    pub fn is_set(&self) -> bool {
+        self.program.is_some()
+    }
+
     pub fn locked(&self) -> bool {
         self.locked
     }
