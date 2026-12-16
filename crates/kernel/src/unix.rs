@@ -1529,17 +1529,35 @@ pub fn find(
         }
         Address::Abstract(name) => (from.abstract_key(name), None),
     };
-    let found = NAMES.lock().get(&key).and_then(Weak::upgrade);
-    let found = found
-        .filter(|socket| !socket.state.lock().closed)
-        .ok_or(Errno::ECONNREFUSED)?;
-    if found.kind != from.kind {
-        return Err(Errno::EPROTOTYPE);
-    }
+    let found = named(from, &key)?;
     if let Some(path) = path {
         process::with_cred(|cred| path.resolve_unix(cred, found.domain.as_ref()))?;
     }
     Ok(found)
+}
+
+/// The socket whose name has `key`, of the kind that `from` is.
+fn named(from: &Socket, key: &Key) -> Result<Arc<Socket>, Errno> {
+    let found = NAMES.lock().get(key).and_then(Weak::upgrade);
+    let found = found
+        .filter(|socket| !socket.state.lock().closed)
+        .ok_or(Errno::ECONNREFUSED)?;
+    match found.kind == from.kind {
+        true => Ok(found),
+        false => Err(Errno::EPROTOTYPE),
+    }
+}
+
+/// A connection of the calling process to the server at `path`, which the
+/// kernel makes for it: nothing that confines the process counts.
+pub fn reach(path: &Path) -> Result<Arc<Socket>, Errno> {
+    if path.file_type() != vfs::FileType::Socket {
+        return Err(Errno::ECONNREFUSED);
+    }
+    let socket = Socket::new(Kind::Stream, NetNs::INITIAL);
+    let server = named(&socket, &inode_key(path))?;
+    socket.connect(server, true)?;
+    Ok(socket)
 }
 
 pub(crate) fn raise_sigpipe() {

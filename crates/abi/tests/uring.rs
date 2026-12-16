@@ -2,7 +2,9 @@
 
 mod common;
 
-use abi::{aio, resolve, rw, uring, Cachestat, CachestatRange, FileHandle, OpenHow, Personality};
+use abi::{
+    aio, coredump, resolve, rw, uring, Cachestat, CachestatRange, FileHandle, OpenHow, Personality,
+};
 use common::CheckFile;
 
 fn check(includes: &[&str], fill: impl Fn(&mut CheckFile)) {
@@ -31,6 +33,30 @@ fn values_match_the_headers() {
             file.value(&format!("IORING_OP_{name}"), *op as i64);
         }
         file.value("IORING_OP_LAST", uring::Op::ALL.len() as i64);
+    });
+}
+
+#[test]
+fn core_dump_sockets_match_the_headers() {
+    use coredump::{CoredumpAck, CoredumpReq};
+    check(&["linux/coredump.h"], |file| {
+        for (name, value) in coredump::ALL {
+            file.value(name, *value);
+        }
+        layout!(
+            file,
+            "struct coredump_req",
+            CoredumpReq {
+                size,
+                size_ack,
+                mask
+            }
+        );
+        layout!(
+            file,
+            "struct coredump_ack",
+            CoredumpAck { size, spare, mask }
+        );
     });
 }
 

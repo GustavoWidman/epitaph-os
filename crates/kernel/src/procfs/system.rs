@@ -477,14 +477,12 @@ static SYS_KERNEL: Table = Table {
     id: 4,
     entries: &[
         ("cap_last_cap", Entry::File(|| line(40))),
+        ("core_modes", Entry::File(|| text("file\npipe\nsocket"))),
         (
             "core_pattern",
             Entry::Control(
                 || text(&String::from_utf8_lossy(&coredump::pattern())),
-                |text| {
-                    coredump::set_pattern(text);
-                    Ok(())
-                },
+                coredump::set_pattern,
             ),
         ),
         (

@@ -35,8 +35,12 @@ pub struct Facts<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     File(Vec<u8>),
-    /// A program, which reads it from its standard input, and its arguments.
+    /// A program, which reads it from its standard input, its arguments, and
+    /// whether they name a descriptor of the process.
     Program(Vec<Vec<u8>>, bool),
+    /// The Unix socket of a server, and whether the server says first what it
+    /// wants.
+    Server(Vec<u8>, bool),
 }
 
 /// What `/proc/sys/kernel/core_pattern` holds.
@@ -47,6 +51,8 @@ impl<'a> Pattern<'a> {
     /// The longest one, with the byte that Linux ends it with.
     pub const MAX: usize = 128;
     pub const DEFAULT: &'static [u8] = b"core";
+    /// What the address of a Unix socket has room for, with a byte after it.
+    const SOCKET_MAX: usize = 108;
 
     pub fn new(text: &'a [u8]) -> Pattern<'a> {
         Pattern(text)
@@ -62,10 +68,39 @@ impl<'a> Pattern<'a> {
         self.command().is_some()
     }
 
+    /// The path of the socket that takes the core dumps, if one does, and
+    /// whether its server says first what it wants.
+    fn server(self) -> Option<(&'a [u8], bool)> {
+        let path = self.0.strip_prefix(b"@")?;
+        Some(match path.strip_prefix(b"@") {
+            Some(path) => (path, true),
+            None => (path, false),
+        })
+    }
+
+    pub fn is_server(self) -> bool {
+        self.server().is_some()
+    }
+
+    /// Whether it may be the pattern. The path of a socket is absolute, fits
+    /// its address and has no `..`.
+    pub fn is_valid(self) -> bool {
+        self.server().is_none_or(|(path, _)| {
+            path.starts_with(b"/")
+                && path.len() < Self::SOCKET_MAX
+                && path.split(|&byte| byte == b'/').all(|name| name != b"..")
+        })
+    }
+
     /// Puts in the facts. `uses_pid` is `core_uses_pid`, which adds the pid to
     /// the name of a file that does not have it. `None` for a pattern that
     /// names no program where it should.
     pub fn expand(self, facts: &Facts, uses_pid: bool) -> Option<Target> {
+        if let Some((path, says)) = self.server() {
+            // A space would separate what may follow the path one day.
+            let is_plain = self.is_valid() && !path.contains(&b' ');
+            return is_plain.then(|| Target::Server(path.to_vec(), says));
+        }
         let Some(command) = self.command() else {
             let mut name = vec![];
             let names_pid = expand(self.0, facts, &mut name, None);
@@ -247,5 +282,20 @@ mod tests {
         assert_eq!(expand("| /bin/dump", false), None);
         assert!(Pattern::new(b"|x").is_program());
         assert!(!Pattern::new(b"x|").is_program());
+    }
+
+    #[test]
+    fn sockets_have_plain_absolute_paths() {
+        let server = |path: &str, says| Some(Target::Server(path.as_bytes().to_vec(), says));
+        assert_eq!(expand("@/run/core", true), server("/run/core", false));
+        assert_eq!(expand("@@/run/%p..", true), server("/run/%p..", true));
+        assert_eq!(expand("@/run/a core", false), None);
+        let long = |len: usize| [b"@/".as_slice(), &vec![b'x'; len - 1]].concat();
+        assert!(Pattern::new(&long(107)).is_valid());
+        for bad in ["@", "@@", "@run", "@@@/run", "@/../x", "@/x/.."] {
+            assert!(!Pattern::new(bad.as_bytes()).is_valid(), "{bad}");
+        }
+        assert!(!Pattern::new(&long(108)).is_valid());
+        assert!(Pattern::new(b"../core").is_valid());
     }
 }
