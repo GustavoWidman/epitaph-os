@@ -1,0 +1,168 @@
+//! Decode one basic block, discard results no instruction can see and
+//! write a function of the host's C ABI taking a pointer to [State].
+//! Addresses in the function belong to the guest. Moving the code needs
+//! no fixups.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+mod arm;
+mod emit;
+mod ir;
+mod x86;
+
+#[cfg(test)]
+mod tests;
+
+use alloc::vec::Vec;
+use ir::{Builder, Instruction, Value};
+
+/// Instruction set of either end of a translation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    /// Long mode.
+    X86,
+    /// Little-endian A64.
+    Arm,
+}
+
+/// Host properties the caller knows when it makes the code.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Features {
+    /// Ordinary loads and stores already have x86 ordering on this Arm thread.
+    pub tso: bool,
+}
+
+/// Where control goes after a block. The state holds the chosen address,
+/// including the address just after a trap instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// Fall through or jump to a known address.
+    Direct(u64),
+    /// The taken and fall-through addresses, in that order.
+    Branch(u64, u64),
+    /// Jump through a register or memory.
+    Indirect,
+    /// A call and its return address.
+    Call(u64),
+    /// A return from a call.
+    Return,
+    /// Enter the supervisor.
+    Trap,
+}
+
+/// The first host byte of an instruction. At a memory access, all guest
+/// registers still have their values on entry to this instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Site {
+    /// Offset from the beginning of the code.
+    pub offset: usize,
+    /// Address in the guest.
+    pub pc: u64,
+}
+
+/// Host text and its two-way address map, in guest program order.
+#[derive(Debug)]
+pub struct Block {
+    /// Machine code with the signature `extern "C" fn(*mut State)`.
+    pub code: Vec<u8>,
+    /// Instructions in order, including those reduced to zero bytes.
+    pub sites: Vec<Site>,
+    /// The last transfer of control.
+    pub exit: Exit,
+}
+
+/// State shared with generated code. Registers follow instruction encoding
+/// order. SP on Arm is register 31, RSP on x86 is register 4.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct State {
+    /// General registers.
+    pub r: [u64; 32],
+    /// Address of the next instruction.
+    pub pc: u64,
+    /// Thread pointer (FS base or TPIDR_EL0).
+    pub tls: u64,
+    /// Carry (borrow on x86 subtraction), zero, sign, overflow, parity,
+    /// auxiliary carry and direction, one bit apiece.
+    pub flags: [u64; 7],
+    /// Low and high halves of each vector.
+    pub v: [[u64; 2]; 32],
+}
+
+const PC: u8 = 32;
+const TLS: u8 = PC + 1;
+const C: u8 = TLS + 1;
+const Z: u8 = C + 1;
+const N: u8 = Z + 1;
+const V: u8 = N + 1;
+const P: u8 = V + 1;
+const A: u8 = P + 1;
+const D: u8 = A + 1;
+const VECTOR: u8 = D + 1;
+const SLOTS: usize = size_of::<State>() / size_of::<u64>();
+const _: () = assert!(SLOTS == VECTOR as usize + 64);
+
+/// Guest memory lies below this address. The runtime keeps the first and
+/// last pages inaccessible, including for straddling accesses.
+pub const LIMIT: u64 = 1 << 31;
+
+/// A failed decode at the entry point. The caller can present the bytes
+/// at this address or retry with more of the executable mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Illegal {
+    /// Address of the offending instruction.
+    pub pc: u64,
+}
+
+const MAX_BLOCK: usize = 64;
+
+/// Translates up to a control transfer, end of input or the block limit.
+/// An unknown instruction after a valid prefix ends the block before it,
+/// so an earlier fault or trap always takes precedence.
+pub fn translate(
+    guest: Arch,
+    host: Arch,
+    features: Features,
+    pc: u64,
+    bytes: &[u8],
+) -> Result<Block, Illegal> {
+    let (mut instructions, exit) = decode(guest, pc, bytes)?;
+    ir::prune(&mut instructions);
+    Ok(emit::block(
+        host,
+        Features {
+            tso: features.tso || guest == Arch::Arm,
+        },
+        &instructions,
+        exit,
+    ))
+}
+
+fn decode(guest: Arch, mut pc: u64, mut bytes: &[u8]) -> Result<(Vec<Instruction>, Exit), Illegal> {
+    let mut instructions = Vec::new();
+    for _ in 0..MAX_BLOCK {
+        let b = Builder::new(guest);
+        let decoded = match guest {
+            Arch::Arm => arm::read(&b, pc, bytes),
+            Arch::X86 => x86::read(&b, pc, bytes),
+        };
+        let Some(len) = decoded else { break };
+        let next = pc.wrapping_add(len as u64);
+        let exit = b.exit.get();
+        if let Some(Exit::Trap) = exit {
+            b.write(PC, Value::Imm(next));
+        }
+        instructions.push(b.finish(pc));
+        if let Some(exit) = exit {
+            return Ok((instructions, exit));
+        }
+        bytes = &bytes[len..];
+        pc = next;
+    }
+    let last = instructions.last_mut().ok_or(Illegal { pc })?;
+    last.writes.push((PC, Value::Imm(pc)));
+    Ok((instructions, Exit::Direct(pc)))
+}

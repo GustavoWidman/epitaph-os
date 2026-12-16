@@ -1,0 +1,110 @@
+//! System V AMD64. RDI points to state. RAX and RCX are the operands,
+//! RDX checks addresses and holds the upper half of wide products.
+
+use super::{Machine, Op, Place};
+use crate::ir::Alu::*;
+use alloc::vec::Vec;
+
+#[derive(Default)]
+pub(super) struct X86(Vec<u8>);
+
+impl X86 {
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes)
+    }
+    fn memory(&mut self, opcode: u8, reg: u8, place: Place) {
+        self.bytes(&[0x48, opcode]);
+        let offset = match place {
+            Place::State(r) => {
+                self.0.push(0x87 | (reg << 3));
+                usize::from(r) * 8
+            }
+            Place::Stack(n) => {
+                self.bytes(&[0x84 | (reg << 3), 0x24]);
+                n
+            }
+            _ => unreachable!(),
+        };
+        self.bytes(&(offset as u32).to_le_bytes());
+    }
+    fn address(&mut self) {
+        // A valid address fits in 31 bits. Redirect an invalid one to the
+        // guard page so the fault is at the guest access itself.
+        self.bytes(&[0x31, 0xd2, 0x48, 0x3d]);
+        self.bytes(&((crate::LIMIT - 1) as u32).to_le_bytes());
+        self.bytes(&[0x48, 0x0f, 0x47, 0xc2]);
+    }
+}
+impl Machine for X86 {
+    const REGS: &'static [u8] = &[8, 9, 10, 11, 6];
+    fn code(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+    fn frame(&mut self, size: usize, enter: bool) {
+        if size != 0 {
+            self.bytes(&[0x48, 0x81, if enter { 0xec } else { 0xc4 }]);
+            self.bytes(&(size as u32).to_le_bytes());
+        }
+        if !enter {
+            self.0.push(0xc3)
+        }
+    }
+    fn read(&mut self, second: bool, from: Place) {
+        let reg = u8::from(second);
+        match from {
+            Place::Register(r) => self.bytes(&[0x48 | (r >> 3), 0x8b, 0xc0 | (reg << 3) | (r & 7)]),
+            Place::Immediate(x) if u32::try_from(x).is_ok() => {
+                self.0.push(0xb8 + reg);
+                self.bytes(&(x as u32).to_le_bytes())
+            }
+            Place::Immediate(x) => {
+                self.bytes(&[0x48, 0xb8 + reg]);
+                self.bytes(&x.to_le_bytes())
+            }
+            _ => self.memory(0x8b, reg, from),
+        }
+    }
+    fn write(&mut self, to: Place) {
+        match to {
+            Place::Register(r) => self.bytes(&[0x48 | (r >> 3), 0x89, 0xc0 | (r & 7)]),
+            _ => self.memory(0x89, 0, to),
+        }
+    }
+    fn apply(&mut self, op: Op, _: bool) {
+        match op {
+            Op::Compute(alu) => self.bytes(match alu {
+                Add => &[0x48, 0x01, 0xc8],
+                Sub => &[0x48, 0x29, 0xc8],
+                And => &[0x48, 0x21, 0xc8],
+                Or => &[0x48, 0x09, 0xc8],
+                Xor => &[0x48, 0x31, 0xc8],
+                Mul => &[0x48, 0x0f, 0xaf, 0xc1],
+                Shl => &[0x48, 0xd3, 0xe0],
+                Shr => &[0x48, 0xd3, 0xe8],
+                Sar => &[0x48, 0xd3, 0xf8],
+                Eq => &[0x48, 0x39, 0xc8, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0],
+                Less => &[0x48, 0x39, 0xc8, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0],
+            }),
+            Op::Load(bits) => {
+                self.address();
+                self.bytes(match bits {
+                    8 => &[0x0f, 0xb6, 0],
+                    16 => &[0x0f, 0xb7, 0],
+                    32 => &[0x8b, 0],
+                    64 => &[0x48, 0x8b, 0],
+                    _ => unreachable!(),
+                })
+            }
+            Op::Store(bits) => {
+                self.address();
+                self.bytes(match bits {
+                    8 => &[0x88, 8],
+                    16 => &[0x66, 0x89, 8],
+                    32 => &[0x89, 8],
+                    64 => &[0x48, 0x89, 8],
+                    _ => unreachable!(),
+                })
+            }
+        }
+    }
+}

@@ -26,6 +26,7 @@ members = [
   "crates/random",
   "crates/sched",
   "crates/scsi",
+  "crates/translate",
   "crates/tty",
   "crates/uevent",
   "crates/unit",

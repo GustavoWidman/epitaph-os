@@ -1,0 +1,240 @@
+//! A test interpreter, including the state a failed access leaves behind.
+//! Run the same cases with and without dead result elimination.
+
+use super::*;
+use alloc::vec;
+use ir::{Op, Value::*};
+use Arch::*;
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct Cpu {
+    slots: [u64; SLOTS],
+    memory: [u8; 256],
+}
+
+impl Cpu {
+    fn new() -> Self {
+        Self {
+            slots: [0; SLOTS],
+            memory: [0; 256],
+        }
+    }
+    fn step(&mut self, i: &Instruction, pruned: bool) -> Option<()> {
+        let mut temps = vec![0; i.steps.len()];
+        let get = |v, temps: &[u64]| match v {
+            Reg(r) => self.slots[r as usize],
+            Imm(c) => c,
+            Temp(t) => temps[t],
+        };
+        for (id, s) in i.steps.iter().enumerate() {
+            if pruned && !s.live {
+                continue;
+            }
+            let [x, y] = s.args.map(|v| get(v, &temps));
+            temps[id] = match s.op {
+                Op::Compute(op) => op.eval(x, y),
+                Op::Load(bits) | Op::Store(bits) => {
+                    let len = usize::from(bits / 8);
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..len)?;
+                    let mut data = [0u8; 8];
+                    if matches!(s.op, Op::Load(_)) {
+                        data[..len].copy_from_slice(bytes)
+                    } else {
+                        bytes.copy_from_slice(&y.to_le_bytes()[..len])
+                    }
+                    u64::from_le_bytes(data)
+                }
+            };
+        }
+        let writes: Vec<_> = i.writes.iter().map(|&(r, v)| (r, get(v, &temps))).collect();
+        for (r, x) in writes {
+            self.slots[r as usize] = x
+        }
+        Some(())
+    }
+    fn run(&mut self, arch: Arch, code: &[u8]) -> Result<Exit, u64> {
+        let (mut block, exit) = decode(arch, 0, code).map_err(|e| e.pc)?;
+        let mut reference = self.clone();
+        let execute = |cpu: &mut Cpu, list: &[Instruction], pruned: bool| {
+            for i in list {
+                cpu.step(i, pruned).ok_or(i.pc)?;
+            }
+            Ok(exit)
+        };
+        let expected = execute(&mut reference, &block, false);
+        ir::prune(&mut block);
+        let actual = execute(self, &block, true);
+        assert_eq!(actual, expected);
+        assert_eq!(self, &reference);
+        actual
+    }
+}
+
+fn random(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+#[test]
+fn arithmetic_flags() {
+    let mut seed = 0xa18d_6a78;
+    for _ in 0..2048 {
+        let (x, y) = (random(&mut seed), random(&mut seed));
+        for (sub, xop, arm) in [(false, 0x01, 0xab010000u32), (true, 0x29, 0xeb010000)] {
+            for arch in [Arm, X86] {
+                let mut cpu = Cpu::new();
+                cpu.slots[..2].copy_from_slice(&[x, y]);
+                let bytes = arm.to_le_bytes();
+                let x86 = [0x48, xop, 0xc8];
+                cpu.run(arch, if arch == Arm { &bytes } else { &x86 })
+                    .unwrap();
+                let (result, carry) = if sub {
+                    x.overflowing_sub(y)
+                } else {
+                    x.overflowing_add(y)
+                };
+                let overflow = if sub {
+                    (x as i64).overflowing_sub(y as i64).1
+                } else {
+                    (x as i64).overflowing_add(y as i64).1
+                };
+                assert_eq!(cpu.slots[0], result);
+                assert_eq!(
+                    cpu.slots[C as usize],
+                    u64::from(carry ^ (sub && arch == Arm))
+                );
+                assert_eq!(cpu.slots[Z as usize], u64::from(result == 0));
+                assert_eq!(cpu.slots[N as usize], result >> 63);
+                assert_eq!(cpu.slots[V as usize], u64::from(overflow));
+                if arch == X86 {
+                    assert_eq!(
+                        cpu.slots[P as usize],
+                        u64::from((result as u8).count_ones().is_multiple_of(2))
+                    );
+                    assert_eq!(cpu.slots[A as usize], ((result ^ x ^ y) >> 4) & 1)
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fault_precedes_overwrite() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = u64::MAX;
+    cpu.slots[1] = 256;
+    // ADD RAX,1; MOV EDX,[RCX]; XOR EAX,EAX
+    assert_eq!(
+        cpu.run(X86, &[0x48, 0x83, 0xc0, 1, 0x8b, 0x11, 0x31, 0xc0]),
+        Err(4)
+    );
+    assert_eq!(cpu.slots[C as usize], 1);
+    assert_eq!(cpu.slots[0], 0);
+}
+
+#[test]
+fn addressing_and_partial_registers() {
+    let mut cpu = Cpu::new();
+    // MOV dword [RIP+8],42; MOV AH,[RIP+2]
+    cpu.slots[0] = u64::MAX;
+    cpu.run(
+        X86,
+        &[0xc7, 5, 8, 0, 0, 0, 42, 0, 0, 0, 0x8a, 0x25, 2, 0, 0, 0],
+    )
+    .unwrap();
+    assert_eq!(cpu.memory[18], 42);
+    assert_eq!(cpu.slots[0], 0xffff_ffff_ffff_2aff);
+    // STP X29,X30,[SP,#-16]!; LDP X0,X1,[SP],#16
+    cpu.slots[29..32].copy_from_slice(&[15, 27, 208]);
+    cpu.run(Arm, &[0xfd, 0x7b, 0xbf, 0xa9, 0xe0, 7, 0xc1, 0xa8])
+        .unwrap();
+    assert_eq!(&cpu.slots[..2], &[15, 27]);
+    assert_eq!(cpu.slots[31], 208);
+}
+
+#[test]
+fn x86_lengths_and_registers() {
+    use iced_x86::{Decoder, DecoderOptions, Register};
+    let mut seed = 42;
+    for _ in 0..4096 {
+        let mut bytes = [0; 15];
+        for byte in &mut bytes {
+            *byte = random(&mut seed) as u8
+        }
+        bytes[0] = 0x48 | (bytes[0] & 7);
+        bytes[1] = 0x8b;
+        let reference = Decoder::new(64, &bytes, DecoderOptions::NONE).decode();
+        let b = Builder::new(X86);
+        assert_eq!(x86::read(&b, 0, &bytes), Some(reference.len()));
+        assert_eq!(
+            b.finish(0).writes[0].0,
+            reference.op0_register() as u8 - Register::RAX as u8
+        );
+    }
+}
+
+#[test]
+fn arm_arithmetic_opcodes() {
+    use yaxpeax_arch::{Decoder, U8Reader};
+    use yaxpeax_arm::armv8::a64::{InstDecoder, Opcode};
+    let mut seed = 88;
+    for _ in 0..4096 {
+        let word = 0x11000000 | (random(&mut seed) as u32 & 0xe07fffff);
+        let bytes = word.to_le_bytes();
+        let reference = InstDecoder::default()
+            .decode(&mut U8Reader::new(&bytes))
+            .unwrap();
+        let b = Builder::new(Arm);
+        assert_eq!(arm::read(&b, 0, &bytes), Some(4));
+        let i = b.finish(0);
+        let flags = i.writes.iter().any(|&(r, _)| r == C);
+        let sub = i
+            .steps
+            .iter()
+            .any(|s| matches!(s.op, Op::Compute(ir::Alu::Sub)));
+        // ADD/SUB of zero can fold away.
+        if word & 0x3ffc00 != 0 {
+            assert_eq!(sub, matches!(reference.opcode, Opcode::SUB | Opcode::SUBS))
+        }
+        assert_eq!(
+            flags,
+            matches!(reference.opcode, Opcode::ADDS | Opcode::SUBS)
+        );
+    }
+}
+
+#[test]
+fn every_pair_stops_before_illegal() {
+    for (arch, code, len) in [
+        (Arm, &[0x1f, 0x20, 3, 0xd5, 0, 0, 0, 0][..], 4),
+        (X86, &[0x90, 15, 11], 1),
+    ] {
+        for host in [Arm, X86] {
+            let block = translate(arch, host, Features::default(), 0, code).unwrap();
+            assert_eq!(block.exit, Exit::Direct(len));
+            assert_eq!(block.sites.len(), 1);
+            assert!(!block.code.is_empty());
+            assert!(
+                translate(arch, host, Features::default(), len, &code[len as usize..]).is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn memory_order_is_a_host_input() {
+    let code = [0x8b, 0, 0x89, 0x01];
+    for tso in [false, true] {
+        let block = translate(X86, Arm, Features { tso }, 0, &code).unwrap();
+        let count = block
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|w| **w == 0xd5033bbfu32.to_le_bytes())
+            .count();
+        assert_eq!(count, if tso { 0 } else { 2 })
+    }
+}

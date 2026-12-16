@@ -1,0 +1,263 @@
+//! Each instruction reads the state at its start, in program order.
+//! The writes take effect together after the last possible fault. A
+//! temporary has one definition and lives at most one instruction.
+
+use crate::{Arch, Exit, A, C, N, P, PC, SLOTS, V, Z};
+use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Value {
+    Imm(u64),
+    Reg(u8),
+    Temp(usize),
+}
+use Value::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Alu {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Mul,
+    Shl,
+    Shr,
+    Sar,
+    Eq,
+    Less,
+}
+use Alu::*;
+
+impl Alu {
+    pub(super) fn eval(self, a: u64, b: u64) -> u64 {
+        match self {
+            Add => a.wrapping_add(b),
+            Sub => a.wrapping_sub(b),
+            And => a & b,
+            Or => a | b,
+            Xor => a ^ b,
+            Mul => a.wrapping_mul(b),
+            Shl => a.wrapping_shl(b as u32),
+            Shr => a.wrapping_shr(b as u32),
+            Sar => (a as i64).wrapping_shr(b as u32) as u64,
+            Eq => u64::from(a == b),
+            Less => u64::from(a < b),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Op {
+    Compute(Alu),
+    Load(u8),
+    Store(u8),
+}
+
+#[derive(Debug)]
+pub(super) struct Step {
+    pub(super) op: Op,
+    pub(super) args: [Value; 2],
+    pub(super) live: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct Instruction {
+    pub(super) pc: u64,
+    pub(super) steps: Vec<Step>,
+    pub(super) writes: Vec<(u8, Value)>,
+}
+
+pub(super) struct Builder {
+    pub(super) guest: Arch,
+    pub(super) exit: Cell<Option<Exit>>,
+    steps: RefCell<Vec<Step>>,
+    writes: RefCell<Vec<(u8, Value)>>,
+}
+
+pub(super) fn mask(bits: u8) -> u64 {
+    u64::MAX >> (64 - bits)
+}
+
+impl Builder {
+    pub(super) fn new(guest: Arch) -> Self {
+        Self {
+            guest,
+            exit: Cell::new(None),
+            steps: RefCell::default(),
+            writes: RefCell::default(),
+        }
+    }
+    pub(super) fn finish(self, pc: u64) -> Instruction {
+        Instruction {
+            pc,
+            steps: self.steps.into_inner(),
+            writes: self.writes.into_inner(),
+        }
+    }
+    fn step(&self, op: Op, a: Value, b: Value) -> Value {
+        let mut steps = self.steps.borrow_mut();
+        let id = steps.len();
+        steps.push(Step {
+            op,
+            args: [a, b],
+            live: false,
+        });
+        Temp(id)
+    }
+    pub(super) fn alu(&self, op: Alu, a: Value, b: Value) -> Value {
+        match (a, b, op) {
+            (Imm(x), Imm(y), _) => Imm(op.eval(x, y)),
+            (_, Imm(0), Add | Sub | Or | Xor | Shl | Shr | Sar) | (_, Imm(u64::MAX), And) => a,
+            (_, Imm(0), And | Mul) => Imm(0),
+            _ if a == b && matches!(op, Sub | Xor) => Imm(0),
+            _ => self.step(Op::Compute(op), a, b),
+        }
+    }
+    pub(super) fn low(&self, a: Value, bits: u8) -> Value {
+        self.alu(And, a, Imm(mask(bits)))
+    }
+    pub(super) fn signed(&self, a: Value, bits: u8) -> Value {
+        let shift = Imm((64 - bits).into());
+        self.alu(Sar, self.alu(Shl, a, shift), shift)
+    }
+    pub(super) fn bit(&self, a: Value, n: u8) -> Value {
+        self.low(self.alu(Shr, a, Imm(n.into())), 1)
+    }
+    pub(super) fn invert(&self, a: Value) -> Value {
+        self.alu(Xor, a, Imm(1))
+    }
+    pub(super) fn select(&self, cond: Value, yes: Value, no: Value) -> Value {
+        let m = self.alu(Sub, Imm(0), cond);
+        self.alu(Xor, no, self.alu(And, m, self.alu(Xor, yes, no)))
+    }
+    pub(super) fn load(&self, addr: Value, bits: u8) -> Value {
+        self.step(Op::Load(bits), addr, Imm(0))
+    }
+    pub(super) fn store(&self, addr: Value, bits: u8, data: Value) {
+        self.step(Op::Store(bits), addr, data);
+    }
+    pub(super) fn write(&self, r: u8, value: Value) {
+        // Capture old registers before a parallel copy, e.g. LDP with
+        // writeback or XCHG. All computed values are already snapshots.
+        let value = if let Reg(_) = value {
+            self.step(Op::Compute(Add), value, Imm(0))
+        } else {
+            value
+        };
+        self.writes.borrow_mut().push((r, value));
+    }
+    pub(super) fn jump(&self, target: Value, exit: Exit) {
+        self.write(PC, target);
+        self.exit.set(Some(exit));
+    }
+    pub(super) fn branch(&self, cond: Value, taken: u64, next: u64) {
+        self.jump(
+            self.select(cond, Imm(taken), Imm(next)),
+            Exit::Branch(taken, next),
+        );
+    }
+    pub(super) fn condition(&self, code: u8) -> Value {
+        let sign = self.alu(Xor, Reg(N), Reg(V));
+        let base = match (self.guest, code >> 1) {
+            (Arch::Arm, 0) | (Arch::X86, 2) => Reg(Z),
+            (Arch::Arm, 1) | (Arch::X86, 1) => Reg(C),
+            (Arch::Arm, 2) | (Arch::X86, 4) => Reg(N),
+            (Arch::Arm, 3) | (Arch::X86, 0) => Reg(V),
+            (Arch::Arm, 4) => self.alu(And, Reg(C), self.invert(Reg(Z))),
+            (Arch::Arm, 5) => self.invert(sign),
+            (Arch::Arm, 6) => self.invert(self.alu(Or, Reg(Z), sign)),
+            (Arch::Arm, _) => return Imm(1),
+            (Arch::X86, 3) => self.alu(Or, Reg(C), Reg(Z)),
+            (Arch::X86, 5) => Reg(P),
+            (Arch::X86, 6) => sign,
+            (Arch::X86, _) => self.alu(Or, Reg(Z), sign),
+        };
+        if code & 1 != 0 {
+            self.invert(base)
+        } else {
+            base
+        }
+    }
+    pub(super) fn flags(&self, op: Alu, x: Value, y: Value, result: Value, bits: u8) {
+        self.write(Z, self.alu(Eq, result, Imm(0)));
+        self.write(N, self.bit(result, bits - 1));
+        let diff = self.alu(Xor, x, y);
+        let (carry, overflow) = match op {
+            Add | Sub => {
+                let (carry, signs) = if op == Add {
+                    (
+                        self.alu(Less, result, x),
+                        self.alu(Xor, diff, Imm(u64::MAX)),
+                    )
+                } else {
+                    let borrow = self.alu(Less, x, y);
+                    (
+                        if self.guest == Arch::Arm {
+                            self.invert(borrow)
+                        } else {
+                            borrow
+                        },
+                        diff,
+                    )
+                };
+                (
+                    carry,
+                    self.bit(self.alu(And, signs, self.alu(Xor, x, result)), bits - 1),
+                )
+            }
+            _ => (Imm(0), Imm(0)),
+        };
+        self.write(C, carry);
+        self.write(V, overflow);
+        if self.guest == Arch::X86 {
+            self.write(A, self.bit(self.alu(Xor, diff, result), 4));
+            let mut parity = result;
+            for distance in [4, 2, 1] {
+                parity = self.alu(Xor, parity, self.alu(Shr, parity, Imm(distance)));
+            }
+            self.write(P, self.invert(self.low(parity, 1)));
+        }
+    }
+}
+
+/// A value needed on any exit stays live. So does every register on entry
+/// to an instruction that can fault, even one whose result nobody reads.
+pub(super) fn prune(block: &mut [Instruction]) {
+    let mut live = [true; SLOTS];
+    for i in block.iter_mut().rev() {
+        let mut needed = alloc::vec![false;i.steps.len()];
+        i.writes.retain(|&(r, _)| live[r as usize]);
+        for &(r, _) in &i.writes {
+            live[r as usize] = false
+        }
+        let mut mark = |v| match v {
+            Reg(r) => live[r as usize] = true,
+            Temp(t) => needed[t] = true,
+            Imm(_) => {}
+        };
+        for &(_, v) in &i.writes {
+            mark(v)
+        }
+        let mut fault = false;
+        for n in (0..i.steps.len()).rev() {
+            let step = &mut i.steps[n];
+            let effect = !matches!(step.op, Op::Compute(_));
+            fault |= effect;
+            step.live = effect || needed[n];
+            if step.live {
+                for arg in step.args {
+                    match arg {
+                        Reg(r) => live[r as usize] = true,
+                        Temp(t) => needed[t] = true,
+                        Imm(_) => {}
+                    }
+                }
+            }
+        }
+        if fault {
+            live.fill(true)
+        }
+    }
+}

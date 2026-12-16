@@ -1,0 +1,109 @@
+//! AAPCS64. X0 is the state pointer. X1 and X2 are the operands.
+//! Keep X18 free on platforms where it belongs to the system.
+
+use super::{Machine, Op, Place};
+use crate::ir::Alu::*;
+use alloc::vec::Vec;
+
+#[derive(Default)]
+pub(super) struct Arm(Vec<u8>);
+
+const RET: u32 = 0xd65f03c0;
+const DMB_ISH: u32 = 0xd5033bbf;
+
+impl Arm {
+    fn word(&mut self, w: u32) {
+        self.0.extend_from_slice(&w.to_le_bytes())
+    }
+    fn memory(&mut self, load: bool, r: u32, place: Place) {
+        let (base, index) = match place {
+            Place::State(slot) => (0, u32::from(slot)),
+            Place::Stack(n) => (31, (n / 8) as u32),
+            _ => unreachable!(),
+        };
+        self.word(0xf9000000 | (u32::from(load) << 22) | (index << 10) | (base << 5) | r)
+    }
+    fn address(&mut self) {
+        // LSR X3,X1,#31; CMP X3,#0; CSEL X1,X1,XZR,EQ
+        self.word(0xd35ffc23);
+        self.word(0xf100007f);
+        self.word(0x9a9f0021);
+    }
+}
+
+impl Machine for Arm {
+    const REGS: &'static [u8] = &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+    fn code(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+    fn frame(&mut self, size: usize, enter: bool) {
+        if size != 0 {
+            assert!(size < 4096);
+            let base = if enter { 0xd10003ff } else { 0x910003ff };
+            self.word(base | ((size as u32) << 10));
+        }
+        if !enter {
+            self.word(RET)
+        }
+    }
+    fn read(&mut self, second: bool, from: Place) {
+        let reg = 1 + u32::from(second);
+        match from {
+            Place::Register(r) => self.word(0xaa0003e0 | (u32::from(r) << 16) | reg),
+            Place::Immediate(x) => {
+                for half in 0..4 {
+                    let val = ((x >> (16 * half)) & 0xffff) as u32;
+                    if half == 0 || val != 0 {
+                        let base = if half == 0 { 0xd2800000 } else { 0xf2800000 };
+                        self.word(base | (half << 21) | (val << 5) | reg);
+                    }
+                }
+            }
+            _ => self.memory(true, reg, from),
+        }
+    }
+    fn write(&mut self, to: Place) {
+        match to {
+            Place::Register(r) => self.word(0xaa0103e0 | u32::from(r)),
+            _ => self.memory(false, 1, to),
+        }
+    }
+    fn apply(&mut self, op: Op, ordered: bool) {
+        match op {
+            Op::Compute(alu) => {
+                let word = match alu {
+                    Add => 0x8b020021,
+                    Sub => 0xcb020021,
+                    And => 0x8a020021,
+                    Or => 0xaa020021,
+                    Xor => 0xca020021,
+                    Mul => 0x9b027c21,
+                    Shl => 0x9ac22021,
+                    Shr => 0x9ac22421,
+                    Sar => 0x9ac22821,
+                    Eq | Less => {
+                        self.word(0xeb02003f);
+                        if alu == Eq {
+                            0x9a9f17e1
+                        } else {
+                            0x9a9f27e1
+                        }
+                    }
+                };
+                self.word(word)
+            }
+            Op::Load(bits) | Op::Store(bits) => {
+                self.address();
+                let size = bits.trailing_zeros() - 3;
+                let load = matches!(op, Op::Load(_));
+                if ordered && !load {
+                    self.word(DMB_ISH)
+                }
+                self.word((size << 30) | if load { 0x39400021 } else { 0x39000022 });
+                if ordered && load {
+                    self.word(DMB_ISH)
+                }
+            }
+        }
+    }
+}
