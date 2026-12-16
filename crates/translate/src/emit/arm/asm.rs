@@ -6,6 +6,31 @@ use crate::ir::ShiftKind::{self, *};
 
 const DMB_ISH: u32 = 0xd5033bbf;
 
+/// N, immr and imms for a rotated run of ones replicated to fill a
+/// register. Every element has exactly two bit transitions.
+fn bitmask(value: u64, bits: u8) -> Option<u32> {
+    let x = if bits == 32 {
+        let low = value & u64::from(u32::MAX);
+        low | (low << 32)
+    } else {
+        value
+    };
+    let starts = x & !x.rotate_left(1);
+    let copies = starts.count_ones();
+    if !copies.is_power_of_two() {
+        return None;
+    }
+    let width = 64 / copies;
+    if x.rotate_right(width) != x {
+        return None;
+    }
+    let start = starts.trailing_zeros();
+    let ones = x.rotate_right(start).trailing_ones();
+    let immr = start.wrapping_neg() & (width - 1);
+    let imms = (0u32.wrapping_sub(2 * width) | (ones - 1)) & 63;
+    Some((u32::from(width == 64) << 22) | immr << 16 | imms << 10)
+}
+
 impl Arm {
     fn word(&mut self, w: u32) {
         self.code.extend_from_slice(&w.to_le_bytes())
@@ -97,7 +122,13 @@ impl Arm {
                     self.word(0xaa2003e0 | a << 16 | d); // MVN
                     return;
                 }
-                Xor if k == 1 => Some(0xd2400000),
+                And | Xor | Or => {
+                    if let Some(field) = bitmask(k, 64) {
+                        self.logical_mask(alu, 64, d, a, field);
+                        return;
+                    }
+                    None
+                }
                 Shl => Some(0xd3400000 | ((64 - shift) & 63) << 16 | (63 - shift) << 10),
                 Shr => Some(0xd340fc00 | shift << 16),
                 Sar => Some(0x9340fc00 | shift << 16),
@@ -342,12 +373,29 @@ pub(super) fn branch(bytes: i64) -> Option<u32> {
 
 impl Arm {
     pub(super) fn constant(&mut self, reg: u32, x: u64) {
-        for half in 0..4 {
-            let val = ((x >> (16 * half)) & 0xffff) as u32;
-            if half == 0 || val != 0 {
-                let base = if half == 0 { 0xd2800000 } else { 0xf2800000 };
-                self.word(base | (half << 21) | (val << 5) | reg);
+        if x > 0xffff {
+            if let Some(field) = bitmask(x, 64) {
+                self.logical_mask(Or, 64, reg, 31, field);
+                return;
             }
+        }
+        let inverted = x.leading_ones() >= 32;
+        let mut rest = if inverted { !x } else { x };
+        let mut base = if inverted { 0x92800000 } else { 0xd2800000 };
+        loop {
+            let half = (rest.trailing_zeros() / 16).min(3);
+            let val = ((rest >> (16 * half)) & 0xffff) as u32;
+            let literal = if inverted && base == 0xf2800000 {
+                !val & 0xffff
+            } else {
+                val
+            };
+            self.word(base | (half << 21) | (literal << 5) | reg);
+            rest &= !(0xffff << (16 * half));
+            if rest == 0 {
+                break;
+            }
+            base = 0xf2800000;
         }
     }
 
@@ -413,6 +461,25 @@ impl Arm {
                 | a << 5
                 | dst,
         );
+    }
+    pub(super) fn mask_field(value: u64, bits: u8) -> Option<u32> {
+        bitmask(value, bits)
+    }
+    pub(super) fn logical_mask(
+        &mut self,
+        op: crate::ir::Alu,
+        bits: u8,
+        d: u32,
+        a: u32,
+        field: u32,
+    ) {
+        let base = match op {
+            And => 0x12000000,
+            Or => 0x32000000,
+            Xor => 0x52000000,
+            _ => unreachable!(),
+        };
+        self.word(u32::from(bits == 64) << 31 | base | field | a << 5 | d);
     }
     pub(super) fn logical(&mut self, op: crate::ir::Alu, bits: u8, dst: u32, a: u32, b: u32) {
         let base = match op {
@@ -672,5 +739,35 @@ mod probes {
         a.store_double(2, 1); // STR X2,[X1]
         a.pop_pair(1, 2);
         code.extend(a.code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bitmask;
+
+    #[test]
+    fn all_logical_immediates() {
+        for width in [2u32, 4, 8, 16, 32, 64] {
+            for ones in 1..width {
+                let mut v = (1u64 << ones) - 1;
+                for _ in 1..64 / width {
+                    v = v.rotate_left(width) | ((1u64 << ones) - 1);
+                }
+                for r in 0..width {
+                    let x = v.rotate_right(r);
+                    let n = u32::from(width == 64);
+                    let s = (128 - 2 * width + ones - 1) & 63;
+                    let expected = Some(n << 22 | r << 16 | s << 10);
+                    assert_eq!(bitmask(x, 64), expected);
+                    if width <= 32 {
+                        assert_eq!(bitmask(x & 0xffff_ffff, 32), expected);
+                    }
+                }
+            }
+        }
+        for x in [0, u64::MAX, 5, 0x1234_1234_1234_1234] {
+            assert_eq!(bitmask(x, 64), None);
+        }
     }
 }

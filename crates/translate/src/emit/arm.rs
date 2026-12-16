@@ -434,19 +434,32 @@ impl Machine for Arm {
             });
         let imm = match rhs {
             Place::Immediate(k @ 0..=4095)
-                if matches!(op.op, Add | Sub) && !aux && op.carry != Carry::InputOutput =>
+                if matches!(op.op, Add | Sub) && op.carry != Carry::InputOutput =>
             {
                 Some(k as u32)
             }
             _ => None,
         };
-        let b = if imm.is_some() {
+        let mask = match rhs {
+            Place::Immediate(k) if matches!(op.op, And | Or | Xor) => Self::mask_field(k, op.bits),
+            _ => None,
+        };
+        let b = if imm.is_some() || mask.is_some() {
             0
         } else {
             self.operand(rhs, true)
         };
         if aux {
-            self.logical(Xor, 64, 28, a, b)
+            if let Place::Immediate(k) = rhs {
+                // Only bit four of the deferred auxiliary carry matters.
+                if k & 16 == 0 {
+                    self.mov(28, a)
+                } else {
+                    self.alu(Xor, 28, a, Place::Immediate(16))
+                }
+            } else {
+                self.logical(Xor, 64, 28, a, b)
+            }
         }
         match op.op {
             Add | Sub => {
@@ -500,7 +513,11 @@ impl Machine for Arm {
                 self.write_nzcv(5);
             }
             And | Or | Xor => {
-                self.logical(op.op, op.bits, dst, a, b);
+                if let Some(field) = mask {
+                    self.logical_mask(op.op, op.bits, dst, a, field);
+                } else {
+                    self.logical(op.op, op.bits, dst, a, b);
+                }
                 if flags {
                     self.compare_zero(op.bits, dst)
                 } // CMP result,#0
