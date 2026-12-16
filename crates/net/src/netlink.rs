@@ -749,19 +749,22 @@ impl Writer {
 
     /// Adds an acknowledgment of `request` to port `header.port` with
     /// `error`, zero for success. One of a failure quotes the whole request
-    /// unless `capped`. `why` says more to a person who reads it.
+    /// unless `capped`. `why` says more to a person who reads it, and
+    /// `offset` where in the request the attribute to blame starts.
     pub fn acknowledge(
         &mut self,
         port: u32,
         request: &Message,
         error: i32,
         why: Option<&str>,
+        offset: Option<u32>,
         capped: bool,
     ) {
         const MESSAGE: u16 = 1;
+        const OFFSET: u16 = 2;
         let quote = error != 0 && !capped;
         let mut flags = if quote { 0 } else { flags::CAPPED };
-        if why.is_some() {
+        if why.is_some() || offset.is_some() {
             flags |= flags::ACK_TLVS;
         }
         let header = Header {
@@ -777,6 +780,9 @@ impl Writer {
             bytes.resize(align(bytes.len()), 0);
             if let Some(why) = why {
                 AttributeWriter(bytes).string(MESSAGE, why.as_bytes());
+            }
+            if let Some(offset) = offset {
+                AttributeWriter(bytes).u32(OFFSET, offset);
             }
         });
     }
@@ -1012,7 +1018,7 @@ mod tests {
         let request = messages(&bytes).next().unwrap();
         let ack = |error, capped| {
             let mut writer = Writer::new(usize::MAX);
-            writer.acknowledge(42, &request, error, None, capped);
+            writer.acknowledge(42, &request, error, None, None, capped);
             writer.into_bytes()
         };
         for (error, capped, quoted) in [

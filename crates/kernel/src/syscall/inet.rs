@@ -28,7 +28,7 @@ use crate::{
         icmp::RawSocket,
         tcp::{self, Data, TcpSocket},
         udp::{self, UdpSocket},
-        Arrival, Asked, Common, Discover, Family, Socket, Tells,
+        Arrival, Asked, Common, Discover, Family, Owner, Socket, Tells,
     },
     namespace::Net,
     process::{capable, cred},
@@ -127,10 +127,6 @@ const ICMP_FILTER: u32 = 1;
 /// `SO_SNDBUF` give without the `FORCE` variants.
 const BUFFER_MAX: usize = 212_992;
 
-fn euid() -> u32 {
-    cred().euid
-}
-
 pub fn is_inet(domain: u32) -> bool {
     domain == AF_INET || domain == AF_INET6
 }
@@ -161,18 +157,22 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
         Family::V4 => IPPROTO_ICMP,
         Family::V6 => IPPROTO_ICMPV6,
     };
-    let uid = euid();
+    let cred = cred();
+    let owner = Owner {
+        uid: cred.euid,
+        gid: cred.egid,
+    };
     let net = Net::current();
     let ops: Arc<dyn vfs::FileOps> = match raw_type & SOCK_TYPE_MASK {
         SOCK_STREAM => match protocol {
-            0 | IPPROTO_TCP => TcpSocket::new(family, uid, net),
+            0 | IPPROTO_TCP => TcpSocket::new(family, owner, net),
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
         SOCK_DGRAM => match protocol {
-            0 | IPPROTO_UDP => UdpSocket::new(family, uid, net),
+            0 | IPPROTO_UDP => UdpSocket::new(family, owner, net),
             protocol if protocol == icmp => {
                 may_ping(&net)?;
-                RawSocket::new_ping(family, uid, net)
+                RawSocket::new_ping(family, owner, net)
             }
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
@@ -187,7 +187,7 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
                 }
                 Ok(protocol) => protocol,
             };
-            RawSocket::new(family, protocol, uid, net)
+            RawSocket::new(family, protocol, owner, net)
         }
         _ => return Err(Errno::ESOCKTNOSUPPORT),
     };

@@ -13,6 +13,7 @@ use core::{
     time::Duration,
 };
 
+use filter::context::{Hook, Meta};
 use net::{
     conf::{V4, V6},
     icmp::Error,
@@ -21,7 +22,13 @@ use net::{
     wire::{ethernet::Mac, ipv6, ndp},
 };
 
-use super::{count_output, icmp, leave, now, stats::Stat, Queue};
+use super::{
+    count_output, icmp, leave,
+    netfilter::{Crossing, Passage},
+    now,
+    stats::Stat,
+    Entrance, Queue,
+};
 use crate::{
     kprintln,
     namespace::Net,
@@ -162,9 +169,17 @@ pub fn unroutable(
     icmp::error(datagram, error, link.index(), out);
 }
 
-/// Sends `datagram`, which came over `link` for another machine, on along
-/// the route of `flow`.
-pub fn forward(config: &Config, link: &Link, mut datagram: Datagram, flow: &Flow, out: &mut Queue) {
+/// Sends `datagram`, which came through `entrance` for another machine, on
+/// along the route of `flow`.
+pub fn forward(
+    config: &Config,
+    entrance: &Entrance,
+    mut datagram: Datagram,
+    flow: &Flow,
+    meta: &mut Meta,
+    out: &mut Queue,
+) {
+    let link = entrance.link;
     let dropped = || link.interface.count(Count::ReceiveDropped);
     let v6 = datagram.dst.is_ipv6();
     let stats = &out.net.inet.stats;
@@ -205,12 +220,28 @@ pub fn forward(config: &Config, link: &Link, mut datagram: Datagram, flow: &Flow
     if path.oif == index {
         redirect(config, link, &datagram, flow, &path, out);
     }
-    // NF_INET_FORWARD: a packet from one interface to another.
     ip::decrement_ttl(&mut datagram);
+    let mut crossing = Crossing {
+        oif: config.link(path.oif),
+        ..Crossing::arriving(Hook::Forward, link, entrance.ethernet)
+    };
+    if out.is_filtered(Hook::Forward, v6)
+        && out.pass(config, crossing, &mut datagram, meta) == Passage::Stopped
+    {
+        return;
+    }
+    if out.is_filtered(Hook::Postrouting, v6) {
+        crossing.hook = Hook::Postrouting;
+        crossing.iif = None;
+        if out.pass(config, crossing, &mut datagram, meta) == Passage::Stopped {
+            return;
+        }
+    }
+    let stats = &out.net.inet.stats;
     let Datagram { dst, packet, .. } = datagram;
     stats.count(v6, Stat::OutForwarded);
     stats.add(v6, Stat::OutOctets, packet.len());
-    let _ = leave(config, &path, dst, packet, out);
+    let _ = leave(config, &path, dst, packet, meta, out);
 }
 
 /// Whether an IPv4 packet says which routers it is to pass, which none here

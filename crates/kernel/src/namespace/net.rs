@@ -19,7 +19,7 @@ use spin::Once;
 
 use super::Origin;
 use crate::{
-    inet,
+    inet::{self, netfilter::Netfilter},
     netdev::{self, config, neighbor, netlink, packet},
     process::{cred, current},
     sync::IrqSpinLock,
@@ -43,6 +43,7 @@ pub struct Stack {
     pub packets: packet::Hooks,
     pub netlink: netlink::Sockets,
     pub inet: inet::Tables,
+    pub netfilter: Netfilter,
     pub unix: unix::Sockets,
 }
 
@@ -57,6 +58,7 @@ impl Stack {
             packets: packet::Hooks::default(),
             netlink: netlink::Sockets::default(),
             inet: inet::Tables::default(),
+            netfilter: Netfilter::default(),
             unix: unix::Sockets::default(),
         }
     }

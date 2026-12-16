@@ -130,6 +130,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     );
     random::init(boot_info);
     smp::start_secondary_cpus(&madt);
+    inet::netfilter::init();
     netdev::init();
     random::start();
 

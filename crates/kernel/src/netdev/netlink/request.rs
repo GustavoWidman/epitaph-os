@@ -35,11 +35,17 @@ pub enum Answer {
 pub struct Refused {
     pub errno: Errno,
     pub why: Option<&'static str>,
+    /// Where in the request the attribute to blame starts.
+    pub offset: Option<u32>,
 }
 
 impl From<Errno> for Refused {
     fn from(errno: Errno) -> Refused {
-        Refused { errno, why: None }
+        Refused {
+            errno,
+            why: None,
+            offset: None,
+        }
     }
 }
 
@@ -60,6 +66,7 @@ pub(super) fn refuse<T>(errno: Errno, why: &'static str) -> Result<T> {
     Err(Refused {
         errno,
         why: Some(why),
+        offset: None,
     })
 }
 

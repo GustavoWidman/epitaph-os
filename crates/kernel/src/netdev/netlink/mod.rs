@@ -1,6 +1,7 @@
 //! Netlink sockets: of `NETLINK_ROUTE`, through which programs read and
 //! change links, addresses, routes, rules and neighbors and hear of changes,
-//! of `NETLINK_SOCK_DIAG`, which lists sockets, and of `NETLINK_GENERIC`.
+//! of `NETLINK_SOCK_DIAG`, which lists sockets, of `NETLINK_NETFILTER`, for
+//! the packet filter, and of `NETLINK_GENERIC`.
 //!
 //! A send runs the requests in it before it returns, under the locks of
 //! the configuration they read or change, and queues the answers on the
@@ -22,6 +23,7 @@ mod generic;
 mod info;
 mod link;
 mod neighbor;
+mod netfilter;
 mod request;
 mod route;
 mod rule;
@@ -58,6 +60,7 @@ use crate::{
     sync::IrqSpinLock,
 };
 pub use bridge::station_changed;
+pub use netfilter::filter_event;
 use request::{Answer, Asker, Dump, Refused};
 
 /// Whose privileges a request has: the caller's, and of one that names no
@@ -83,13 +86,16 @@ pub enum Protocol {
     Route = 0,
     /// `NETLINK_SOCK_DIAG`
     Diag = 4,
+    /// `NETLINK_NETFILTER`
+    Netfilter = 12,
     /// `NETLINK_GENERIC`
     Generic = 16,
 }
 
 impl Protocol {
     fn from_raw(protocol: u32) -> Option<Protocol> {
-        [Protocol::Route, Protocol::Diag, Protocol::Generic]
+        use Protocol::*;
+        [Route, Diag, Netfilter, Generic]
             .into_iter()
             .find(|&known| known as u32 == protocol)
     }
@@ -101,6 +107,7 @@ impl Protocol {
         let last = match self {
             Protocol::Route => group::MAX,
             Protocol::Diag => CLOSED,
+            Protocol::Netfilter => netfilter::LAST_GROUP,
             Protocol::Generic if group <= u64::BITS => {
                 return match group {
                     0 => Err(Errno::EINVAL),
@@ -270,25 +277,32 @@ pub(super) fn announce(net: &Net, config: &Config, changes: &[Change], origin: O
     for change in changes {
         let (data, group) = request::notification(config, change, origin);
         if !data.is_empty() {
-            broadcast(&sockets, data, group, echo.map(|echo| echo.port));
+            let port = echo.map(|echo| echo.port);
+            broadcast(&sockets, Protocol::Route, data, group, port);
         }
     }
 }
 
 /// Sends `data` to the sockets of `net` in `group`.
 fn tell(net: &Net, data: Vec<u8>, group: u32) {
-    broadcast(&net.netlink.lock(), data, group, None);
+    broadcast(&net.netlink.lock(), Protocol::Route, data, group, None);
 }
 
-/// Sends `data`, of `NETLINK_ROUTE`, to those of `sockets` in `group` and to
-/// the one with `port`.
-fn broadcast(sockets: &[Arc<NetlinkSocket>], data: Vec<u8>, group: u32, port: Option<u32>) {
+/// Sends `data` to those of `sockets` of `protocol` in `group` and to the one
+/// with `port`.
+fn broadcast(
+    sockets: &[Arc<NetlinkSocket>],
+    protocol: Protocol,
+    data: Vec<u8>,
+    group: u32,
+    port: Option<u32>,
+) {
     let message = Queued {
         data: Bytes::from_vec(data),
         group,
     };
-    let routes = |socket: &&Arc<NetlinkSocket>| socket.protocol == Protocol::Route;
-    for socket in sockets.iter().filter(routes) {
+    let talks = |socket: &&Arc<NetlinkSocket>| socket.protocol == protocol;
+    for socket in sockets.iter().filter(talks) {
         let (own, groups) = {
             let state = socket.state.lock();
             (state.port, state.groups)
@@ -344,8 +358,30 @@ impl NetlinkSocket {
 
     /// Takes the socket out of every group and frees its port.
     pub fn close(&self) {
-        let mut sockets = self.net.netlink.lock();
-        sockets.retain(|socket| !core::ptr::eq(&**socket, self));
+        {
+            let mut sockets = self.net.netlink.lock();
+            sockets.retain(|socket| !core::ptr::eq(&**socket, self));
+        }
+        if self.protocol == Protocol::Netfilter {
+            let port = self.state.lock().port;
+            netfilter::closed(&self.net, port);
+        }
+    }
+
+    /// Whether it may join groups: anybody hears of routes, and only who
+    /// administers the network of its filter.
+    fn may_listen(&self) -> Result<(), Errno> {
+        match self.protocol {
+            Protocol::Netfilter => self.net.require(Capability::NetAdmin),
+            _ => Ok(()),
+        }
+    }
+
+    /// The groups it is in changed.
+    fn listens(&self) {
+        if self.protocol == Protocol::Netfilter {
+            netfilter::groups_changed(&self.net);
+        }
     }
 
     /// Queues `data` from the kernel, whatever else waits to be read.
@@ -403,6 +439,13 @@ impl NetlinkSocket {
     /// Runs the requests in `data`, which came from `port` and may change
     /// things where it has `rights`, and queues what answers them.
     fn requests(&self, port: u32, rights: &Rights, data: &[u8]) {
+        match self.protocol {
+            Protocol::Netfilter => self.filter_requests(port, rights, data),
+            _ => self.requests_of(port, rights, data),
+        }
+    }
+
+    fn requests_of(&self, port: u32, rights: &Rights, data: &[u8]) {
         for message in messages(data) {
             let header = message.header;
             let request = header.flags & flags::REQUEST != 0 && header.kind >= kind::MIN;
@@ -411,22 +454,30 @@ impl NetlinkSocket {
             } else {
                 Ok(true)
             };
-            let (error, why) = match result {
+            match result {
                 // A dump ends with a message of its own.
-                Ok(false) => continue,
-                Ok(true) if header.flags & flags::ACK == 0 => continue,
-                Ok(true) => (0, None),
-                Err(refused) => (refused.errno as i32, refused.why),
-            };
-            let mut writer = Writer::new(usize::MAX);
-            let (capped, explained) = {
-                let state = self.state.lock();
-                (state.cap_ack, state.ext_ack)
-            };
-            let why = why.filter(|_| explained);
-            writer.acknowledge(port, &message, error, why, capped);
-            self.answer(writer.into_bytes());
+                Ok(false) => {}
+                Ok(true) if header.flags & flags::ACK == 0 => {}
+                result => self.acknowledge(port, &message, result.map(|_| ())),
+            }
         }
+    }
+
+    /// Queues the acknowledgment of `message`, or why it was refused.
+    fn acknowledge(&self, port: u32, message: &Message, result: Result<(), Refused>) {
+        let (error, why, offset) = match result {
+            Ok(()) => (0, None, None),
+            Err(refused) => (refused.errno as i32, refused.why, refused.offset),
+        };
+        let (capped, explained) = {
+            let state = self.state.lock();
+            (state.cap_ack, state.ext_ack)
+        };
+        let why = why.filter(|_| explained);
+        let offset = offset.filter(|_| explained);
+        let mut writer = Writer::new(usize::MAX);
+        writer.acknowledge(port, message, error, why, offset, capped);
+        self.answer(writer.into_bytes());
     }
 
     /// Runs one request; false when a dump answers it.
@@ -439,6 +490,7 @@ impl NetlinkSocket {
         let answer = match self.protocol {
             Protocol::Route => request::request(&self.net, &asker, message),
             Protocol::Diag => diag::request(&self.net, &asker, message),
+            Protocol::Netfilter => netfilter::request(&self.net, port, message),
             Protocol::Generic => generic::request(&asker, message),
         };
         match answer? {
@@ -512,11 +564,17 @@ impl LinkSocket for NetlinkSocket {
 
     fn bind(&self, address: &[u8]) -> Result<(), Errno> {
         let (port, groups) = parse_address(address)?;
+        if groups != 0 {
+            self.may_listen()?;
+        }
         self.bind_port(port)?;
-        let mut state = self.state.lock();
-        // The address names the first 32 groups only.
-        let low = u64::from(u32::MAX);
-        state.groups = state.groups & !low | u64::from(groups);
+        {
+            let mut state = self.state.lock();
+            // The address names the first 32 groups only.
+            let low = u64::from(u32::MAX);
+            state.groups = state.groups & !low | u64::from(groups);
+        }
+        self.listens();
         Ok(())
     }
 
@@ -669,17 +727,22 @@ impl LinkSocket for NetlinkSocket {
             return Err(Errno::ENOPROTOOPT);
         }
         let value = socket::read_int(value).unwrap_or(0);
-        let mut state = self.state.lock();
-        match name {
-            NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
-                let group = value as u32;
-                self.protocol.has_group(group)?;
-                if name == NETLINK_ADD_MEMBERSHIP {
-                    state.groups |= group_bit(group);
-                } else {
-                    state.groups &= !group_bit(group);
+        if matches!(name, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) {
+            let group = value as u32;
+            self.may_listen()?;
+            self.protocol.has_group(group)?;
+            {
+                let mut state = self.state.lock();
+                match name {
+                    NETLINK_ADD_MEMBERSHIP => state.groups |= group_bit(group),
+                    _ => state.groups &= !group_bit(group),
                 }
             }
+            self.listens();
+            return Ok(());
+        }
+        let mut state = self.state.lock();
+        match name {
             NETLINK_PKTINFO => state.pktinfo = value != 0,
             NETLINK_BROADCAST_ERROR => state.broadcast_error = value != 0,
             NETLINK_NO_ENOBUFS => {
