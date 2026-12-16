@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use cases::identity::{expect, must};
 use cases::raw::ENOMEM;
 use cases::sys;
-use cases::uring::{register, register_on, sqe, Op, Params, Resources, Ring, Sqe, Update, Vector};
+use cases::uring::{
+    register, register_on, setup, sqe, Op, Params, Resources, Ring, Sqe, Time, Update, Vector,
+};
 
 const EBUSY: i32 = 16;
 const EOVERFLOW: i32 = 75;
@@ -153,10 +155,34 @@ fn vectors() {
     repeat(&ring, read, 40_000);
 }
 
+/// `IORING_TIMEOUT_MULTISHOT`
+const REPEATS: u32 = 1 << 6;
+
+/// Makes and closes rings of some MiB each whose timeouts `leave` has run out
+/// but the thread has not looked at, as it must first ask for that.
+fn closed(leave: fn(&Ring)) {
+    for _ in 0..32 {
+        let ring = Ring::with(32768, setup::SINGLE_ISSUER | setup::DEFER_TASKRUN);
+        leave(&ring);
+    }
+}
+
+/// One that repeats, and is about to as its ring is closed.
+fn repeating() {
+    closed(|ring| {
+        let time = Time::millis(1);
+        ring.start(&[Sqe::new(Op::TIMEOUT, 1)
+            .at(time.address(), 1)
+            .op_flags(REPEATS)]);
+        std::thread::sleep(Duration::from_millis(3));
+    });
+}
+
 fn main() {
     alone("results", results);
     alone("messages", messages);
     alone("tags", tags);
     alone("drained", drained);
     alone("vectors", vectors);
+    alone("repeating timeouts", repeating);
 }

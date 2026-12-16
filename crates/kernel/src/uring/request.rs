@@ -557,7 +557,9 @@ impl Request {
         if self.waits_for(Waits::Worker) {
             return self.cancel_job();
         }
-        if self.waits_for(Waits::Timer) {
+        // One that repeats would go on for a ring that nobody has.
+        let is_closed = self.ring.is_closed.load(Ordering::Acquire);
+        if self.waits_for(Waits::Timer) && !is_closed {
             // One that has run out ends by itself.
             let body = self.seize().ok_or(Errno::EALREADY)?;
             self.state.fetch_or(CANCELLED, Ordering::AcqRel);
