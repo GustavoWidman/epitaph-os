@@ -183,6 +183,7 @@ numbers! {
     renameat2 316 276
     request_key 249 218
     rseq 334 293
+    rt_sigaction 13 134
     rt_sigpending 127 136
     rt_sigprocmask 14 135
     rt_sigqueueinfo 129 138

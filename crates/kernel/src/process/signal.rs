@@ -1100,9 +1100,13 @@ fn run_handler(
         }
     });
     if flags & SigactionFlags::SA_RESETHAND.0 != 0 {
-        process
-            .signal_handlers()
-            .set_action(signal, KernelSigaction::zeroed());
+        process.signal_handlers().set_action(
+            signal,
+            KernelSigaction {
+                sa_handler: SIG_DFL,
+                ..action
+            },
+        );
     }
     // More pending signals stack their frames on this one before the
     // handler runs, as on Linux.
