@@ -633,7 +633,7 @@ impl Draft {
         link.conf6 = self.config.conf6.of_new();
         let index = link.index();
         self.config.links.push(link);
-        self.config.links.sort_by_key(Link::index);
+        self.config.links.sort_unstable_by_key(Link::index);
         self.resolve_rules();
         self.changes
             .extend([Change::Appeared(index), Change::Link(index)]);
@@ -1632,18 +1632,46 @@ impl Net {
         origin: Option<Origin>,
         edit: impl FnOnce(&mut Draft) -> Result<T, E>,
     ) -> Result<T, E> {
-        let (result, effects, deadline, addresses) = {
+        let mut edit = Some(edit);
+        let mut result = Err(Errno::ENODEV.into());
+        let mut edit = |draft: &mut Draft| {
+            if let Some(edit) = edit.take() {
+                result = edit(draft);
+            }
+            result.is_ok()
+        };
+        for effect in self.publish(origin, &mut edit) {
+            match effect {
+                Effect::Announce(interface, addr) => super::ethernet::announce(&interface, addr),
+                Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
+                Effect::ForgetNeighbors(index) => super::neighbor::flush(self, index),
+                Effect::Follow(interface, up) => super::links::changed(interface, up),
+                Effect::ReceiveMode(interface) => set_receive_mode(&interface),
+            }
+        }
+        result
+    }
+
+    /// Publishes the configuration as `edit` leaves it, if that says it is
+    /// good, and returns what is left to do for it.
+    fn publish(
+        &self,
+        origin: Option<Origin>,
+        edit: &mut dyn FnMut(&mut Draft) -> bool,
+    ) -> Vec<Effect> {
+        let (effects, deadline, addresses) = {
             let mut published = self.config.published.lock();
-            let current = published.current().ok_or(Errno::ENODEV)?;
+            let Some(current) = published.current() else {
+                return Vec::new();
+            };
             let mut draft = Draft {
                 config: Config::clone(current),
                 changes: Vec::new(),
                 dirty: false,
                 effects: Vec::new(),
             };
-            let result = edit(&mut draft)?;
-            if draft.changes.is_empty() && !draft.dirty {
-                return Ok(result);
+            if !edit(&mut draft) || draft.changes.is_empty() && !draft.dirty {
+                return Vec::new();
             }
             draft.config.generation += 1;
             let deadline = draft.config.next_deadline();
@@ -1666,7 +1694,7 @@ impl Net {
             if let Some(config) = published.current() {
                 announce(self, config, &draft.changes, origin);
             }
-            (result, draft.effects, deadline, addresses)
+            (draft.effects, deadline, addresses)
         };
         if let Some(deadline) = deadline {
             self.arm_expiry(deadline);
@@ -1674,16 +1702,7 @@ impl Net {
         if addresses {
             inet::netfilter::addresses_changed(self);
         }
-        for effect in effects {
-            match effect {
-                Effect::Announce(interface, addr) => super::ethernet::announce(&interface, addr),
-                Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
-                Effect::ForgetNeighbors(index) => super::neighbor::flush(self, index),
-                Effect::Follow(interface, up) => super::links::changed(interface, up),
-                Effect::ReceiveMode(interface) => set_receive_mode(&interface),
-            }
-        }
-        Ok(result)
+        effects
     }
 
     /// Announces that something about link `index` changed which is not in
