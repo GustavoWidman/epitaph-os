@@ -105,7 +105,13 @@ fn metadata(abi: Personality, call: Sysno, mut args: [u64; 6]) -> i64 {
     copy_out(dest, &bytes[..n])
 }
 
-pub(crate) fn handle(abi: Personality, s: &mut State, arena: &mut Arena, seen: &mut BTreeSet<u32>) {
+pub(crate) fn handle(
+    abi: Personality,
+    s: &mut State,
+    arena: &mut Arena,
+    seen: &mut BTreeSet<u32>,
+    translations: &mut crate::ordering::Translations,
+) {
     let (nr, args) = match abi {
         Personality::LinuxX86_64 => (s.r[0] as u32, [7, 6, 2, 10, 8, 9].map(|n| s.r[n])),
         Personality::LinuxAarch64 => (s.r[8] as u32, [0, 1, 2, 3, 4, 5].map(|n| s.r[n])),
@@ -137,6 +143,7 @@ pub(crate) fn handle(abi: Personality, s: &mut State, arena: &mut Arena, seen: &
     };
     let [a, b, c, d, e, _] = args;
     let flags = |bits| u64::from(OpenFlags::decode(abi, bits as u32).encode(HOST));
+    translations.before_call(call, args);
     let result = match call {
         // FS is a guest register. Changing the host FS would lose the
         // runtime's thread pointer.

@@ -7,6 +7,7 @@ mod elf;
 mod fault;
 mod host;
 mod memory;
+mod ordering;
 #[cfg(feature = "profile")]
 mod profile;
 
@@ -39,10 +40,10 @@ fn main() -> Result<()> {
         Personality::LinuxX86_64 => Arch::X86,
         Personality::LinuxAarch64 => Arch::Arm,
     };
-    let features = host::features();
+    let ordered = std::env::var_os("EPITAPH_TRANSLATE_ORDERED").is_some();
     #[cfg(feature = "profile")]
     let mut report = profile::Report::default();
-    let mut cache = dispatch::Cache::reserved();
+    let mut translations = ordering::Translations::fresh(guest, HOST, ordered);
     let mut seen = BTreeSet::new();
     let profile = std::env::var_os("EPITAPH_TRANSLATE_PROFILE").is_some();
     let compile_only = std::env::var_os("EPITAPH_TRANSLATE_COMPILE_TIME").is_some();
@@ -53,6 +54,8 @@ fn main() -> Result<()> {
     let start = Instant::now();
     loop {
         let pc = image.state.pc;
+        let features = translations.features();
+        let cache = &mut translations.cache;
         if cache.len() >= MAX_BLOCKS {
             cache.flush()
         }
@@ -116,7 +119,13 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            calls::handle(image.abi, &mut image.state, &mut arena, &mut seen)
+            calls::handle(
+                image.abi,
+                &mut image.state,
+                &mut arena,
+                &mut seen,
+                &mut translations,
+            )
         }
     }
 }

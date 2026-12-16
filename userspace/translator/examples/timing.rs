@@ -20,6 +20,7 @@ const RUNS: usize = 5;
 const INPUT: &str = "/tmp/input";
 const OUT: &str = "/tmp/digest";
 const ERR: &str = "/tmp/diagnostics";
+const ORDERED: &str = "translator-ordered";
 const TRANSLATOR: &str = "/bin/translator";
 
 struct Work<'a> {
@@ -83,7 +84,7 @@ impl Work<'_> {
         let mut cmd = if tool == "native" {
             Command::new(format!("/bin/{binary}-{HOST}"))
         } else {
-            let mut cmd = Command::new(tool);
+            let mut cmd = Command::new(if tool == ORDERED { TRANSLATOR } else { tool });
             cmd.arg(format!("/bin/{binary}-{OTHER}"));
             cmd
         };
@@ -186,7 +187,10 @@ impl Work<'_> {
                     .stdin(Stdio::null());
             }
         }
-        if tool == TRANSLATOR {
+        if tool == ORDERED {
+            cmd.env("EPITAPH_TRANSLATE_ORDERED", "1");
+        }
+        if matches!(tool, TRANSLATOR | ORDERED) {
             cmd.env("EPITAPH_TRANSLATE_COMPILE_TIME", "1");
         }
         cmd.env("BOX64_NOBANNER", "1")
@@ -287,6 +291,9 @@ fn main() {
         names => names.strip_prefix("short ").unwrap_or(names),
     };
     let mut tools = vec!["native", TRANSLATOR];
+    if cfg!(target_arch = "aarch64") {
+        tools.push(ORDERED);
+    }
     for tool in [
         format!("/nix/profile/bin/qemu-{OTHER}"),
         "/nix/profile/bin/box64".into(),

@@ -39,7 +39,8 @@ pub enum Arch {
 /// Host properties the caller knows when it makes the code.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Features {
-    /// Ordinary loads and stores already have x86 ordering on this Arm thread.
+    /// Ordinary Arm accesses suffice for this unit. Requires hardware TSO
+    /// or a private address space for the lifetime of the generated code.
     pub tso: bool,
     /// Armv8.1 large system extensions for atomic read-modify-write.
     pub lse: bool,
