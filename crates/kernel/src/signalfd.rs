@@ -14,8 +14,6 @@ use crate::process::{
     signal::{self, Restart, SI_TIMER, UNBLOCKABLE},
 };
 
-const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
-
 pub struct SignalFd {
     /// The signals it reads, never `SIGKILL` or `SIGSTOP`.
     mask: AtomicU64,
@@ -30,7 +28,7 @@ impl SignalFd {
 
     pub fn set_mask(&self, mask: u64) {
         self.mask.store(mask & !UNBLOCKABLE, Ordering::Relaxed);
-        current().process().signal_head().notify(READABLE);
+        current().process().signal_head().notify(PollEvents::IN);
     }
 
     fn mask(&self) -> u64 {
@@ -94,7 +92,7 @@ impl FileOps for SignalFd {
                 .process()
                 .signal_head()
                 .clone()
-                .wait(READABLE, None, Restart::Sys, || self.take())?
+                .wait(PollEvents::IN, None, Restart::Sys, || self.take())?
                 .expect("an untimed wait ends with a value"),
         };
         buf[..SIZE].copy_from_slice(record(&first).as_bytes());
@@ -115,7 +113,7 @@ impl FileOps for SignalFd {
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
         if signal::pending_set() & self.mask() != 0 {
-            READABLE
+            PollEvents::IN
         } else {
             PollEvents(0)
         }

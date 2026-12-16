@@ -20,8 +20,6 @@ use crate::{
     time::{self, wall, Instant},
 };
 
-const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
-
 /// What a timer setting counts from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Base {
@@ -174,7 +172,7 @@ impl wall::Watcher for TimerFd {
             }
             state.canceled = true;
         }
-        self.head.notify(READABLE);
+        self.head.notify(PollEvents::IN);
     }
 }
 
@@ -193,7 +191,7 @@ impl Expiry for TimerFd {
             }
             self.advance(&mut state);
         }
-        self.head.notify(READABLE);
+        self.head.notify(PollEvents::IN);
     }
 }
 
@@ -205,7 +203,7 @@ impl FileOps for TimerFd {
             None if file.nonblocking() => return Err(Errno::EAGAIN),
             None => self
                 .head
-                .wait(READABLE, None, Restart::Sys, || self.take())?
+                .wait(PollEvents::IN, None, Restart::Sys, || self.take())?
                 .expect("an untimed wait ends with a value")?,
         };
         out.copy_from_slice(&count.to_ne_bytes());
@@ -219,7 +217,7 @@ impl FileOps for TimerFd {
     fn poll(&self, _file: &OpenFile) -> PollEvents {
         let state = self.state.lock();
         if state.expirations > 0 || state.canceled {
-            READABLE
+            PollEvents::IN
         } else {
             PollEvents(0)
         }
