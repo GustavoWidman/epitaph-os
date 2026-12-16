@@ -20,6 +20,7 @@ pub mod ipc;
 mod personality;
 mod pod;
 pub mod ptrace;
+pub mod rseq;
 pub mod sched;
 pub mod seccomp;
 mod syscall;

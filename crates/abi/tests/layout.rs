@@ -3,6 +3,7 @@ mod common;
 use abi::{
     aarch64,
     ptrace::{PeekSiginfoArgs, RseqConfiguration, SeccompMetadata, SyscallInfo},
+    rseq::{Rseq, RseqCs},
     seccomp::{SeccompCall, SeccompNotif, SeccompNotifAddfd, SeccompNotifResp, SeccompNotifSizes},
     x86_64, CloneArgs, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
     KernelSigaction, LandlockNetPortAttr, LandlockPathBeneathAttr, LandlockRulesetAttr,
@@ -12,7 +13,7 @@ use abi::{
 };
 use common::CheckFile;
 
-const INCLUDES: [&str; 25] = [
+const INCLUDES: [&str; 26] = [
     "linux/types.h",
     "asm/fcntl.h",
     "asm/statfs.h",
@@ -37,6 +38,7 @@ const INCLUDES: [&str; 25] = [
     "linux/un.h",
     "linux/landlock.h",
     "linux/ptrace.h",
+    "linux/rseq.h",
     "linux/seccomp.h",
 ];
 
@@ -369,6 +371,29 @@ fn tracing_layouts(file: &mut CheckFile) {
             signature,
             flags,
             pad,
+        }
+    );
+    layout!(
+        file,
+        "struct rseq",
+        Rseq {
+            cpu_id_start,
+            cpu_id,
+            rseq_cs,
+            flags,
+            node_id,
+            mm_cid,
+        }
+    );
+    layout!(
+        file,
+        "struct rseq_cs",
+        RseqCs {
+            version,
+            flags,
+            start_ip,
+            post_commit_offset,
+            abort_ip,
         }
     );
     layout!(
