@@ -558,8 +558,10 @@ impl Socket {
         let client = Peer::caller();
         // It is in the namespace of who connects, as on Linux.
         let server = Socket::new(self.kind, self.net.clone());
+        let pass_cred = target.pass_cred();
         {
             let mut state = server.state.lock();
+            state.pass_cred = pass_cred;
             state.role = Role::Connected(self.this());
             state.peer = Some(client.clone());
         }
