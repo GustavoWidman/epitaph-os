@@ -77,7 +77,7 @@ impl Node {
         let real = match dir.inode.create(name, node) {
             Ok(inode) => {
                 let real = dir.at(inode);
-                if is_dir && !self.body().lower.is_empty() {
+                if is_dir && !self.body().lower.is_empty() && !shared.config.lower_may_change() {
                     // Spares lookups below, which would find nothing.
                     opaque =
                         shared.marks && shared.set_mark(&real, Mark::Opaque, b"y", Ok(())).is_ok();

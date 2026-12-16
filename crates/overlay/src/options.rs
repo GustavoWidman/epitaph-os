@@ -82,6 +82,12 @@ impl Config {
         verity: Verity::Off,
     };
 
+    /// Whether the layers below may change while the overlay is not mounted,
+    /// as they may for one that keeps nothing about them.
+    pub fn lower_may_change(&self) -> bool {
+        self.redirect != Redirect::On && self.xino != Xino::On && !self.index && !self.metacopy
+    }
+
     pub fn follows_redirects(&self) -> bool {
         self.redirect != Redirect::NoFollow
     }
