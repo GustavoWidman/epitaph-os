@@ -472,11 +472,14 @@ pub fn copy_file_range(
     let mut in_offset = Offset::read(off_in)?;
     let mut out_offset = Offset::read(off_out)?;
     let mut len = (len as usize).min(MAX_COUNT);
-    let same = input
-        .path()
-        .zip(output.path())
-        .is_some_and(|(a, b)| core::ptr::addr_eq(Arc::as_ptr(a.inode()), Arc::as_ptr(b.inode())));
-    if same {
+    let (source, destination) = input.path().zip(output.path()).ok_or(Errno::EINVAL)?;
+    if !Arc::ptr_eq(source.filesystem(), destination.filesystem()) {
+        return Err(Errno::EXDEV);
+    }
+    if core::ptr::addr_eq(
+        Arc::as_ptr(source.inode()),
+        Arc::as_ptr(destination.inode()),
+    ) {
         let start = |offset: &Option<Offset>, file: &OpenFile| {
             offset.as_ref().map_or_else(
                 || file.seek(0, Whence::Cur).map(|at| at as i64),
