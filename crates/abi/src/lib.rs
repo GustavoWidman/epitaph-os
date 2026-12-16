@@ -45,5 +45,5 @@ pub use self::types::{
     InotifyEvent, Iovec, Itimerspec, KernelSigaction, LandlockNetPortAttr, LandlockPathBeneathAttr,
     LandlockRulesetAttr, Mmsghdr, MqAttr, Msghdr, OpenHow, Pollfd, Rlimit, Rusage, SigaltStack,
     Sigevent, Siginfo, SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo,
-    Termios, Termios2, Timespec, Timeval, Ucred, Utsname, Winsize,
+    Termio, Termios, Termios2, Timespec, Timeval, Ucred, Utsname, Winsize,
 };
