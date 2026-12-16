@@ -8,12 +8,12 @@ use spin::Mutex;
 
 use crate::access::remove_file_caps;
 use crate::dentry::Dentry;
-use crate::mount::Mount;
+use crate::mount::{Mount, Writer};
 use crate::mount_ns::MountNs;
 use crate::propagation;
 use crate::{
-    Access, Errno, FileSystem, FileType, Inode, Metadata, MountFlags, Result, SetAttr, TimeSet,
-    PAGE_SIZE, S_ISGID,
+    Access, AccessMode, Errno, FileSystem, FileType, Inode, Metadata, MountFlags, Result, SetAttr,
+    TimeSet, PAGE_SIZE, S_ISGID,
 };
 
 /// A location in the tree: a dentry as seen through a mount.
@@ -106,7 +106,18 @@ impl Path {
         self.mount.fs.read_only()
     }
 
-    /// Lets the filesystem take changes again, or stops it.
+    /// Counts the file as open for writing if `access` says so, until the
+    /// result is dropped. `EROFS` if it cannot be. What is written to a
+    /// device or a pipe does not go to the filesystem.
+    pub(crate) fn start_writing(&self, access: AccessMode) -> Result<Option<Writer>> {
+        match access.writable() && self.file_type() == FileType::Regular {
+            true => Writer::new(&self.mount).map(Some),
+            false => Ok(None),
+        }
+    }
+
+    /// Lets the filesystem take changes again, or stops it: `EBUSY` with a
+    /// file open for writing.
     pub fn remount_filesystem(&self, read_only: bool) -> Result<()> {
         self.mount.fs.remount(read_only)
     }

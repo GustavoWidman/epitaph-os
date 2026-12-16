@@ -208,6 +208,11 @@ fn attributes() {
         "back",
     );
     expect(writing("to/file"), None, "a write");
+    let written = must(fs::File::create(path("to/sub/file")), "a file");
+    let busy = setattr("to", AT_RECURSIVE, ATTR_RDONLY, 0, 0);
+    expect(busy, Err(EBUSY), "all of it with a file open for writing");
+    expect(writing("to/file"), None, "a write to the rest");
+    drop(written);
     let shared = mount_at(&path("to/sub")).and_then(|mount| mount.shared);
     expect(shared.is_some(), true, "a group of its own");
 

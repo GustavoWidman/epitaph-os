@@ -249,6 +249,7 @@ impl Vfs {
             return Err(Errno::EPERM);
         }
         let rights = target.confine_opening(caller.cred, access, false)?;
+        let writer = target.start_writing(access)?;
         let file = match meta.file_type {
             FileType::Regular => match target.inode().open(caller.cred)? {
                 Some(ops) => OpenFile::open_ops(Some(target), access, ops, flags),
@@ -271,7 +272,7 @@ impl Vfs {
             }
             FileType::Socket | FileType::Symlink => return Err(Errno::ENXIO),
         };
-        let file = file.with_rights(rights);
+        let file = file.with_rights(rights).with_writer(writer);
         file.opened();
         if truncate && !created && meta.file_type == FileType::Regular {
             if !file.has_rights(Fs::LANDLOCK_ACCESS_FS_TRUNCATE) {
