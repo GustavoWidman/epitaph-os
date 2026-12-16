@@ -208,7 +208,8 @@ impl Image {
     /// user tests take some 140 MiB.
     pub(crate) fn memory(self) -> String {
         match self {
-            Self::Nix
+            Self::Translate
+            | Self::Nix
             | Self::Disk
             | Self::Scsi
             | Self::Nvme
@@ -694,7 +695,14 @@ impl Suites {
     pub(crate) fn load() -> Result<Self, String> {
         let dir = userspace_dir();
         Ok(Self {
-            translate: suite(None, &workspace_root().join("tests/translate/suite"))?,
+            translate: {
+                let path = workspace_root().join("tests/translate");
+                let mut scripts = suite(None, &path.join("suite"))?;
+                if std::env::var_os("EPITAPH_TRANSLATE_BENCH").is_some() {
+                    scripts.push(UserTest::Script("bench".into(), path.join("bench.sh")));
+                }
+                scripts
+            },
             user: suite(Some(&dir.join("cases/src/bin")), &dir.join("scripts"))?,
             nix: suite(None, &dir.join("nix"))?,
             disk: suite(Some(&dir.join("disk/src/bin")), &dir.join("disk"))?,

@@ -244,7 +244,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     Command::new(workspace_root().join("tests/translate/build")).arg(&guests),
                     "build the guest programs",
                 )?;
-                let vectors = binary.with_file_name("examples").join("vectors");
+                let examples = binary.with_file_name("examples");
+                let vectors = examples.join("vectors");
                 let mut programs = vec![
                     ("translator".to_string(), binary),
                     ("vectors".to_string(), vectors),
@@ -271,12 +272,38 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 ] {
                     programs.push((name.to_string(), guests.join(name)));
                 }
+                let bench = std::env::var("EPITAPH_TRANSLATE_BENCH").ok();
+                if bench.is_some() {
+                    programs.push(("timing".into(), examples.join("timing")));
+                    for name in ["work-x86_64", "work-aarch64"] {
+                        programs.push((name.into(), guests.join(name)));
+                    }
+                }
+                let mut store = None;
+                if target == Target::Aarch64 && bench.as_deref() == Some("compare") {
+                    for package in ["qemu-user", "box64", "fex-headless"] {
+                        match nix_store::fetch_packages(target, &[package.to_owned()]) {
+                            Ok(other) => {
+                                let store = store.get_or_insert_with(|| nix_store::Store {
+                                    programs: Vec::new(),
+                                    closure: Vec::new(),
+                                });
+                                store.programs.extend(other.programs);
+                                store.closure.extend(other.closure);
+                                store.closure.sort();
+                                store.closure.dedup();
+                            }
+                            Err(e) => eprintln!("skipping {package}: {e}"),
+                        }
+                    }
+                }
                 crate::initramfs::build_translation_initramfs(
                     target,
                     Image::Translate.test_deadline(),
                     &runner,
                     &files(&suites.translate, &binaries),
                     &programs,
+                    store.as_ref(),
                 )?;
             }
             if user {

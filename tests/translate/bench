@@ -1,0 +1,10 @@
+#!/bin/sh
+# Invoke from the dev shell. "compare" also adds the nixpkgs emulators.
+set -eu
+cd "$(dirname "$0")/../.."
+export NIX_CONFIG="post-build-hook ="
+export EPITAPH_TRANSLATE_BENCH=${1:-local}
+export EPITAPH_TIMEOUT_SCALE=6
+cargo xtask test translate::bench --kernel linux --release --jobs 1
+tr -d '\r' <build/test-logs/linux-aarch64-smp4-boot-translate.log | grep '^timing '
+tr -d '\r' <build/test-logs/linux-x86_64-smp4-boot-translate.log | grep '^timing '

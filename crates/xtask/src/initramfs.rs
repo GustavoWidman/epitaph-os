@@ -118,9 +118,10 @@ pub(crate) fn build_translation_initramfs(
     runner: &Path,
     tests: &[(String, PathBuf)],
     programs: &[(String, PathBuf)],
+    store: Option<&Store>,
 ) -> Result<PathBuf, String> {
     const SUITE: &str = "translate";
-    let mut extra = test_files(SUITE, deadline, runner, tests, None)?;
+    let mut extra = test_files(SUITE, deadline, runner, tests, store)?;
     for (name, file) in programs {
         extra.insert(format!("bin/{name}"), Node::file(0o755, read(file)?));
     }
