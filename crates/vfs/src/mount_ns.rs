@@ -371,13 +371,13 @@ impl MountNs {
         }
         let copy = {
             let _tree = TREE.lock();
-            self.copied(from, recursive)?
+            self.copied(from, recursive, Copied::Alike)?
         };
         self.graft(copy, to)
     }
 
     /// A tree of its own with a copy of what `from` shows.
-    fn copied(&self, from: &Path, recursive: bool) -> Result<Tree> {
+    fn copied(&self, from: &Path, recursive: bool, how: Copied) -> Result<Tree> {
         if propagation::is_unbindable(&from.mount) {
             return Err(Errno::EINVAL);
         }
@@ -395,10 +395,10 @@ impl MountNs {
         let copy = match recursive {
             true => {
                 let skip = Unbindable::Skip;
-                propagation::copy_tree(&from.mount, &from.dentry, Copied::Alike, skip)
+                propagation::copy_tree(&from.mount, &from.dentry, how, skip)
             }
             false if has_locked_under(from) => return Err(Errno::EINVAL),
-            false => alloc::vec![from.mount.copy(&from.dentry, Copied::Alike)],
+            false => alloc::vec![from.mount.copy(&from.dentry, how)],
         };
         copy[0].lock(false);
         Ok(copy)
@@ -647,9 +647,19 @@ impl MountNs {
     /// `open_tree` with `OPEN_TREE_CLONE`: a copy of what `from` shows, as a
     /// tree that only the namespace returned holds.
     pub fn copy_apart(&self, from: &Path, recursive: bool) -> Result<(Path, Arc<MountNs>)> {
+        self.copy_with(from, recursive, Copied::Alike)
+    }
+
+    /// A clone for open_tree_attr that clears or replaces the inherited
+    /// ID map before the caller can observe the new tree.
+    pub fn copy_unmapped(&self, from: &Path, recursive: bool) -> Result<(Path, Arc<MountNs>)> {
+        self.copy_with(from, recursive, Copied::Unmapped)
+    }
+
+    fn copy_with(&self, from: &Path, recursive: bool, how: Copied) -> Result<(Path, Arc<MountNs>)> {
         let ns = self.apart();
         let _tree = TREE.lock();
-        let copy = self.copied(from, recursive)?;
+        let copy = self.copied(from, recursive, how)?;
         let root = copy[0].root_path();
         ns.settle(copy);
         Ok((root, ns))

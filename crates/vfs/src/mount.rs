@@ -305,7 +305,7 @@ impl Mount {
         copy.kept_flags
             .store(self.kept_flags.load(Ordering::Relaxed), Ordering::Relaxed);
         copy.lock(self.is_locked());
-        if let Some(owners) = self.owners() {
+        if let Some(owners) = self.owners().filter(|_| how != Copied::Unmapped) {
             copy.set_owners(owners);
         }
         crate::propagation::relate(self, &copy, how);
