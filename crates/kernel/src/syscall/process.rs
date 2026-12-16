@@ -12,7 +12,7 @@ use abi::{
 use super::{cred, pidfd, read_path, seccomp, signal::find_thread, with_caller, Result, ARG_MAX};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
-    mm::{PAGE_SIZE, USER_END},
+    mm::{user::MMAP_MIN, VirtAddr, PAGE_SIZE, USER_END},
     power,
     process::{
         self, alarm::Setting, coredump::Dumpable, cputime::CpuTimer, current, signal,
@@ -853,21 +853,31 @@ fn read_name(address: u64, name: &mut [u8]) -> Result<()> {
 }
 
 /// `PR_SET_MM` for where the argument and environment strings lie, which
-/// `/proc/<pid>/cmdline` and `environ` read.
+/// `/proc/<pid>/cmdline` and `environ` read. Neither may end before it
+/// starts.
 fn set_mm(which: u64, address: u64) -> Result {
     process::require(Capability::SysResource)?;
-    if address >= USER_END {
+    if !(MMAP_MIN..USER_END).contains(&address) {
         return Err(Errno::EINVAL);
     }
     current().thread().mm().with(|space| {
+        let is_past_all = space.mapping_from(VirtAddr::new(address)).is_none();
         let image = space.image_mut();
+        let (mut args, mut env) = (image.args.clone(), image.env.clone());
         match which {
-            PR_SET_MM_ARG_START => image.args.start = address,
-            PR_SET_MM_ARG_END => image.args.end = address,
-            PR_SET_MM_ENV_START => image.env.start = address,
-            PR_SET_MM_ENV_END => image.env.end = address,
+            PR_SET_MM_ARG_START => args.start = address,
+            PR_SET_MM_ARG_END => args.end = address,
+            PR_SET_MM_ENV_START => env.start = address,
+            PR_SET_MM_ENV_END => env.end = address,
             _ => return Err(Errno::EINVAL),
         }
+        if args.start > args.end || env.start > env.end {
+            return Err(Errno::EINVAL);
+        }
+        if is_past_all {
+            return Err(Errno::EFAULT);
+        }
+        (image.args, image.env) = (args, env);
         Ok(0)
     })
 }
