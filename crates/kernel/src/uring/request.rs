@@ -171,11 +171,13 @@ impl Ring {
         rest.shrink_to_fit();
         self.hold(1 + rest.len() as u32);
         let most = 16384 + 4 * self.layout.cq_entries as usize;
-        let is_full = self.pending.lock().len() >= most;
         let bytes = size_of::<Request>() as u64 + Entry::bytes(rest.len());
-        let room = Room::take(bytes).ok().filter(|_| !is_full);
-        let has_room = room.is_some();
-        let request = Request::new(self, entry.name, entry.cred, file.as_ref(), room);
+        let room = match self.pending.lock().len() < most {
+            true => Room::take(bytes),
+            false => Err(Errno::EAGAIN),
+        };
+        let refusal = room.as_ref().err().copied();
+        let request = Request::new(self, entry.name, entry.cred, file.as_ref(), room.ok());
         let guard = guard.map(|guard| self.guard(&request, guard));
         let Ok(action) = entry.action else {
             unreachable!("one that cannot be made has not to wait");
@@ -190,8 +192,8 @@ impl Ring {
             outcome: None,
             _room: entry.room,
         };
-        if !has_room {
-            return request.conclude(body, Outcome::error(Errno::EAGAIN));
+        if let Some(refusal) = refusal {
+            return request.conclude(body, Outcome::error(refusal));
         }
         request.go_on(body, Some(flow));
         // Whoever closed the ring meanwhile did not find it.
