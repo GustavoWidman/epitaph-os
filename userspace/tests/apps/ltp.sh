@@ -116,30 +116,20 @@ preadv203_64
 epoll_wait16
 # A write after filling the filesystem still returns ENOSPC.
 fallocate05 fallocate06
-# fstatfs on a pipe returns ENOSYS.
-fstatfs01 fstatfs01_64
-# getdents succeeds on a deleted directory.
-getdents02
-# FICLONE and FIEMAP return ENOTTY.
-ioctl_ficlone02 ioctl_fiemap01
+# No ext4 FIEMAP.
+ioctl_fiemap01
 # The ext4 mount with the requested options returns EINVAL.
 mmap16
 # No /proc/self/pagemap.
 msync04
-# No birth time, compression flag or direct I/O alignment on regular files.
-statx06 statx08 statx10
+# No access time updates or inode flag ioctls.
+statx06 statx08
 # No swap support.
 swapon03
-# /proc/self/maps gives cachestat ENODEV instead of EBADF.
-cachestat04
-# A directory source gives copy_file_range EBADF instead of EISDIR.
-copy_file_range02
 # The cache pressure sysctl is missing.
 fanotify10 fanotify23
 # fsconfig accepts an invalid option.
 fsconfig03
-# FIONREAD on a regular file returns ENOTTY.
-landlock06
 # Unmounting the root returns EBUSY until the timeout.
 listmount02
 # These ask for a writable ext4 mount with 1 KiB blocks.
