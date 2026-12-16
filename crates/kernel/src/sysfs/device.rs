@@ -195,13 +195,39 @@ const MEMORY: &[File<()>] = &[
     File::text("cpumap", |_| Ok(mask(percpu::online()))),
     File::fixed("distance", "10\n"),
     File::text("meminfo", |_| {
+        use crate::{
+            cgroup::memory,
+            fs::ext4,
+            mm::tally::{self, Use},
+        };
+        use ::cgroup::memory::Kind;
         let stats = mm::stats();
+        let size = mm::PAGE_SIZE as u64;
+        let slabs = tally::pages(Use::Slabs) * size;
+        let shared = memory::in_use(Kind::Shared);
+        let buffers: usize = crate::block::devices()
+            .iter()
+            .map(|disk| disk.cache.len())
+            .sum();
         let used = stats.total_bytes - stats.free_bytes;
         let mut out = String::new();
         for (name, bytes) in [
             ("MemTotal", stats.total_bytes),
             ("MemFree", stats.free_bytes),
             ("MemUsed", used),
+            ("Dirty", ext4::dirty_pages() as u64 * size),
+            ("Writeback", ext4::writeback_pages() as u64 * size),
+            (
+                "FilePages",
+                (memory::in_use(Kind::File) + shared + buffers as u64) * size,
+            ),
+            ("AnonPages", memory::in_use(Kind::Private) * size),
+            ("Shmem", shared * size),
+            ("Slab", slabs),
+            ("SReclaimable", 0),
+            ("SUnreclaim", slabs),
+            ("KernelStack", tally::pages(Use::Stacks) * size),
+            ("PageTables", tally::pages(Use::Tables) * size),
         ] {
             let name = format!("{name}:");
             let _ = writeln!(out, "Node 0 {name:<15}{:>8} kB", bytes / 1024);
