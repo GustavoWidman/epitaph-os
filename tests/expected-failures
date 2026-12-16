@@ -17,3 +17,5 @@ epitaph * user::unix_foreign_peer
 epitaph * user::unix_pass_pidfd
 # SO_PASSCRED does not autobind an unnamed sender.
 epitaph * user::unix_passcred_name
+# Unix sockets lack SO_PEEK_OFF.
+epitaph * user::unix_peek_offset
