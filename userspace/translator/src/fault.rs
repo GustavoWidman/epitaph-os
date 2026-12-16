@@ -123,6 +123,10 @@ unsafe fn restore(site: translate::Site, unit: &translate::Unit, context: &Ucont
             state.r[*r as usize] = gprs[10 + n];
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(flags) = site.flags.arm_flags(host.eflags) {
+        state.flags[..4].copy_from_slice(&flags);
+    }
     for &(guest, reg) in translate::registers(crate::HOST) {
         state.r[guest as usize] = gprs[reg as usize];
     }

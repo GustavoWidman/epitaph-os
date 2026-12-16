@@ -1,7 +1,8 @@
-//! Decode one basic block, discard results no instruction can see and
-//! write a function of the host's C ABI taking a pointer to [State].
-//! Addresses in the function belong to the guest. Moving the code needs
-//! no fixups.
+//! Translate x86_64 and Arm instructions into relocatable host code.
+//! [translate] produces an independent block with the C ABI. [unit]
+//! follows direct edges, keeps guest registers live between blocks and
+//! records where another unit can be linked. Both APIs use guest virtual
+//! addresses directly and return a map for synchronous fault recovery.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -68,8 +69,9 @@ pub enum Exit {
     Divide(Division),
 }
 
-/// Where to recover the x86 flags at a synchronous fault on Arm.
-/// A unit always leaves through a boundary with inverted carry.
+/// Where to recover guest flags at a synchronous fault.
+/// Arm hosts use inverted carry at links. On x86 hosts the normal
+/// source at a link is the flag homes in State.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlagSource {
     /// NZCV contains SF, ZF, inverted CF and OF.
@@ -78,14 +80,30 @@ pub enum FlagSource {
     Direct,
     /// X4 contains the full signed product of two 32-bit operands.
     Product,
+    /// The x86 host is re-entering an Arm loop with CMP flags still live.
+    ArmCompare,
 }
 
 impl FlagSource {
+    /// Recover C, Z, N and V from x86 RFLAGS after a deferred compare.
+    /// Otherwise State already holds those flags.
+    pub fn arm_flags(self, eflags: u64) -> Option<[u64; 4]> {
+        (self == Self::ArmCompare).then(|| {
+            [
+                (!eflags) & 1,
+                (eflags >> 6) & 1,
+                (eflags >> 7) & 1,
+                (eflags >> 11) & 1,
+            ]
+        })
+    }
+
     /// Recover CF, ZF, SF, OF, PF and AF from the Arm signal frame.
     pub fn recover(self, pstate: u64, regs: &[u64; 31]) -> [u64; 6] {
         let [c, z, n, v] = [29, 30, 31, 28].map(|bit| (pstate >> bit) & 1u64);
         let (carry, overflow) = match self {
             Self::Inverted => (c ^ 1, v),
+            Self::ArmCompare => unreachable!(),
             Self::Direct => (c, v),
             Self::Product => {
                 let full = regs[4] as i64;
@@ -102,7 +120,7 @@ impl FlagSource {
 /// registers still have their values on entry to this instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Site {
-    /// Recovery rule for an x86 guest running on Arm.
+    /// Recovery rule at a synchronous fault.
     pub flags: FlagSource,
     /// Offset from the beginning of the code.
     pub offset: usize,

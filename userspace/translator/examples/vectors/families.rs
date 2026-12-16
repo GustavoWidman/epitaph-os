@@ -65,6 +65,7 @@ pub(super) fn check(count: usize) {
     products();
     carry_chains();
     indexed_products();
+    load_loop();
     packed_arithmetic();
     let mut rng = Random(SEED ^ 1234);
     for arch in [Arch::X86, Arch::Arm] {
@@ -797,5 +798,27 @@ fn packed_reductions() {
                 assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
             }
         }
+    }
+}
+
+fn load_loop() {
+    let mut rng = Random(SEED ^ 0xb1);
+    for start in (0..64).step_by(4) {
+        let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+        case.before.r[1] = start;
+        // LDR W2,[X6,X1]; ADD X1,X1,#4; CMP X1,#64; B.NE start
+        case.bytes = [0xb86168c2u32, 0x91001021, 0xf101003f, 0x54ffffa1]
+            .map(u32::to_le_bytes)
+            .concat();
+        let actual = case.linked();
+        if HOST == Arch::Arm {
+            assert_eq!(actual, case.execute(true));
+        }
+        let mut state = case.before.clone();
+        state.pc = 16;
+        state.r[1] = 64;
+        state.r[2] = case.memory[7] >> 32;
+        state.flags[..4].copy_from_slice(&[1, 1, 0, 0]);
+        assert_eq!(actual, (state, case.memory));
     }
 }

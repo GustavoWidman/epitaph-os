@@ -219,6 +219,28 @@ mod tests {
     use crate::{Arch::*, C, Z};
 
     #[test]
+    fn loop_load_faults_distinguish_first_and_later_iterations() {
+        let bytes = [0xb86168c2u32, 0x91001021, 0xf101003f, 0x54ffffa1]
+            .map(u32::to_le_bytes)
+            .concat();
+        let text = unit(Arm, X86, Features::default(), 0, 0, |p| {
+            bytes.get(p as usize..)
+        })
+        .unwrap()
+        .text;
+        let mut loads = text.sites.iter().filter(|s| s.pc == 0);
+        let first = loads.next().unwrap();
+        let next = loads.next().unwrap();
+        assert!(first.offset < next.offset);
+        assert_eq!(first.flags.arm_flags(0), None);
+        for mask in 0..16 {
+            let [c, z, n, v] = [0, 1, 2, 3].map(|b| (mask >> b) & 1u64);
+            let eflags = (c ^ 1) | (z << 6) | (n << 7) | (v << 11);
+            assert_eq!(next.flags.arm_flags(eflags), Some([c, z, n, v]));
+        }
+    }
+
+    #[test]
     fn self_test_and_branch_use_two_instructions_when_flags_die() {
         // TEST EAX,EAX; JZ next; ADD EAX,1; SYSCALL
         let bytes = [0x85, 0xc0, 0x74, 0, 0x83, 0xc0, 1, 0x0f, 0x05];

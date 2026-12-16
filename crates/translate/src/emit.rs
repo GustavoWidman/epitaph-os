@@ -100,6 +100,9 @@ trait Machine {
     fn jump(&mut self, conditional: bool) -> usize;
     fn patch(&mut self, at: usize, to: usize);
     fn enter(&mut self);
+    fn loop_body(&mut self, _node: &Node, _features: Features, _sites: &mut Vec<Site>) -> bool {
+        false
+    }
     fn cache(&mut self, _load: bool) {}
     fn locals(&self) -> [Option<u8>; 2] {
         [None; 2]
@@ -260,6 +263,13 @@ fn graph<M: Machine>(
     let mut stops = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
         labels.push((node.pc, m.code().len()));
+        if node.targets.get(1) == Some(&node.pc) && m.loop_body(node, features, &mut sites) {
+            let next = node.targets[0];
+            if nodes.get(index + 1).is_none_or(|n| n.pc != next) {
+                branches.push((m.jump(false), next));
+            }
+            continue;
+        }
         body(
             &mut m,
             features,

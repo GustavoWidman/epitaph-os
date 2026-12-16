@@ -106,6 +106,52 @@ impl X86 {
         self.bytes(&[0x66, 0x0f, opcode, 0xc1]);
         self.movdqu(false, 0, v.dst);
     }
+    fn save_flags(&mut self, op: Arithmetic) {
+        // Each flag home holds a canonical zero or one, so SETcc only
+        // needs to update the low byte. The stores preserve RFLAGS.
+        for (slot, cc) in [
+            (crate::C, if op.op == Sub { 3 } else { 2 }),
+            (crate::Z, 4),
+            (crate::N, 8),
+            (crate::V, 0),
+        ] {
+            if op.live & (1 << slot) != 0 {
+                self.bytes(&[0x0f, 0x90 | cc, 0x87]);
+                self.bytes(&(u32::from(slot) * 8).to_le_bytes())
+            }
+        }
+    }
+
+    // A load on a loop back edge must leave RFLAGS intact even while
+    // forming its address. Restrict this path to MOV and indexed MOV.
+    fn loop_load(&mut self, i: &Instruction) -> bool {
+        let &[(dst, Value::Temp(t))] = i.writes.as_slice() else {
+            return false;
+        };
+        if dst >= 32
+            || i.steps
+                .iter()
+                .enumerate()
+                .any(|(n, s)| n != t && s.live && !matches!(s.op, Op::Compute(_)))
+        {
+            return false;
+        }
+        let Op::Load(bits, 0) = i.steps[t].op else {
+            return false;
+        };
+        let addr = i.steps[t].args[0];
+        if let Value::Reg(base @ 0..=31) = addr {
+            let b = self.input(base, 0);
+            let target = Place::State(dst);
+            self.load(bits, self.reg(target).unwrap_or(0), b, None, 0);
+            if self.reg(target).is_none() {
+                self.write(target)
+            }
+            true
+        } else {
+            self.indexed_load(i, dst, bits, addr)
+        }
+    }
     fn bytes(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes)
     }
@@ -369,6 +415,104 @@ impl X86 {
     }
 }
 impl Machine for X86 {
+    fn loop_body(
+        &mut self,
+        node: &super::Node,
+        features: crate::Features,
+        sites: &mut Vec<crate::Site>,
+    ) -> bool {
+        use crate::{FlagSource, Site};
+        let [body @ .., cmp, branch] = node.instructions.as_slice() else {
+            return false;
+        };
+        let (Some(cc), Some(op)) = (branch.condition, cmp.arithmetic) else {
+            return false;
+        };
+        let [Value::Reg(r @ 0..=31), Value::Imm(k)] = op.args else {
+            return false;
+        };
+        if op.op != Sub
+            || op.dst.is_some()
+            || op.live == 0
+            || (op.bits == 64 && i32::try_from(k as i64).is_err())
+        {
+            return false;
+        }
+        // Only faults may observe the previous comparison before the
+        // loop computes a new one. Reject partial writes and early exits.
+        if body.iter().any(|i| {
+            i.arithmetic.is_some()
+                || i.condition.is_some()
+                || i.writes
+                    .iter()
+                    .any(|&(s, _)| (crate::C..=crate::A).contains(&s))
+                || i.steps.iter().filter(|s| s.live).any(|s| {
+                    !matches!(s.op, Op::Compute(_) | Op::Load(..))
+                        || s.args
+                            .iter()
+                            .any(|v| matches!(v, Value::Reg(crate::C..=crate::A)))
+                })
+        }) {
+            return false;
+        }
+        let end = body
+            .iter()
+            .rposition(|i| {
+                i.steps
+                    .iter()
+                    .any(|s| s.live && matches!(s.op, Op::Load(..)))
+            })
+            .map_or(0, |n| n + 1);
+        let (loads, rest) = body.split_at(end);
+        let start = self.0.len();
+        let first = sites.len();
+        for i in loads {
+            sites.push(Site {
+                pc: i.pc,
+                offset: self.0.len(),
+                flags: FlagSource::Inverted,
+            });
+            if !self.loop_load(i) {
+                self.0.truncate(start);
+                sites.truncate(first);
+                return false;
+            }
+        }
+        // The first iteration has incoming flags in State. Give its loads
+        // distinct fault PCs from the same loads after the back edge.
+        let mut back = start;
+        if !loads.is_empty() {
+            let len = self.0.len() - start;
+            let skip = self.jump(false);
+            back = self.0.len();
+            self.0.extend_from_within(start..start + len);
+            for n in first..first + loads.len() {
+                let site = sites[n];
+                sites.push(Site {
+                    offset: back + (site.offset - start),
+                    flags: FlagSource::ArmCompare,
+                    ..site
+                });
+            }
+            self.patch(skip, self.0.len());
+        }
+        super::body(self, features, rest, sites, false);
+        sites.push(Site {
+            pc: cmp.pc,
+            offset: self.0.len(),
+            flags: FlagSource::Inverted,
+        });
+        assert!(self.immediate(7, Place::State(r), k, op.bits));
+        sites.push(Site {
+            pc: branch.pc,
+            offset: self.0.len(),
+            flags: FlagSource::ArmCompare,
+        });
+        let jump = self.condition(Some(cc));
+        self.patch(jump, back);
+        self.save_flags(op);
+        true
+    }
     fn cache(&mut self, load: bool) {
         for (n, r) in self.2.into_iter().enumerate() {
             if let Some(r) = r {
@@ -491,19 +635,7 @@ impl Machine for X86 {
                 self.write(Place::State(dst));
             }
         }
-        // Each flag home holds a canonical zero or one, so SETcc only
-        // needs to update the low byte. The stores preserve RFLAGS.
-        for (slot, cc) in [
-            (crate::C, if op.op == Sub { 3 } else { 2 }),
-            (crate::Z, 4),
-            (crate::N, 8),
-            (crate::V, 0),
-        ] {
-            if op.live & (1 << slot) != 0 {
-                self.bytes(&[0x0f, 0x90 | cc, 0x87]);
-                self.bytes(&(u32::from(slot) * 8).to_le_bytes())
-            }
-        }
+        self.save_flags(op)
     }
     fn condition(&mut self, code: Option<u8>) -> usize {
         let Some(cc) = code else {

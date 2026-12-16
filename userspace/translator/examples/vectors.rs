@@ -282,6 +282,28 @@ impl Case {
         code
     }
 
+    fn linked(&self) -> (State, [u64; MEMORY]) {
+        let unit = translate::unit(self.arch, HOST, host::features(), 0, 0, |pc| {
+            self.bytes.get(pc as usize..)
+        })
+        .unwrap();
+        let mut linked = self.before.clone();
+        let mut output = self.memory;
+        let code = Code::new(&unit.text.code);
+        static LOOKUP: [[u64; 2]; 4096] = [[0; 2]; 4096];
+        // SAFETY: The unit has the two-argument entry ABI. This
+        // sequence reaches only the test page and the empty table
+        // forces external transfers to return to this caller.
+        unsafe {
+            ptr::copy_nonoverlapping(output.as_ptr(), DATA as *mut u64, MEMORY);
+            let run: extern "C" fn(*mut State, *const [u64; 2]) -> usize =
+                std::mem::transmute(code.address);
+            assert_eq!(run(&mut linked, LOOKUP.as_ptr()), 0);
+            ptr::copy_nonoverlapping(DATA as *const u64, output.as_mut_ptr(), MEMORY);
+        }
+        (linked, output)
+    }
+
     fn execute(&self, direct: bool) -> (State, [u64; MEMORY]) {
         let mut state = self.before.clone();
         let len = self.bytes.len() as u64;
@@ -309,24 +331,7 @@ impl Case {
             ptr::copy_nonoverlapping(DATA as *const u64, data.as_mut_ptr(), MEMORY);
         }
         if !direct {
-            let unit = translate::unit(self.arch, HOST, host::features(), 0, 0, |pc| {
-                self.bytes.get(pc as usize..)
-            })
-            .unwrap();
-            let mut linked = self.before.clone();
-            let mut output = self.memory;
-            let code = Code::new(&unit.text.code);
-            static LOOKUP: [[u64; 2]; 4096] = [[0; 2]; 4096];
-            // SAFETY: The unit has the two-argument entry ABI. This
-            // sequence reaches only the test page and the empty table
-            // forces external transfers to return to this caller.
-            unsafe {
-                ptr::copy_nonoverlapping(output.as_ptr(), DATA as *mut u64, MEMORY);
-                let run: extern "C" fn(*mut State, *const [u64; 2]) -> usize =
-                    std::mem::transmute(code.address);
-                assert_eq!(run(&mut linked, LOOKUP.as_ptr()), 0);
-                ptr::copy_nonoverlapping(DATA as *const u64, output.as_mut_ptr(), MEMORY);
-            }
+            let (linked, output) = self.linked();
             assert_eq!(
                 (&linked, output),
                 (&state, data),
