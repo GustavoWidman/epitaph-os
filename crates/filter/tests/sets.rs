@@ -151,3 +151,22 @@ fn a_flush_skips_expired_and_deleted_elements() {
         assert!(current(&world).is_empty());
     }
 }
+
+#[test]
+fn deleting_an_element_makes_room_in_the_same_batch() {
+    let mut world = World::new();
+    let mut batch = timed(0, 1);
+    change(&mut batch, 12, 1);
+    world.load(&batch.end());
+    let mut batch = Batch::new(family::IPV4);
+    change(&mut batch, 14, 1);
+    change(&mut batch, 12, 2);
+    change(&mut batch, 14, 2);
+    change(&mut batch, 12, 3);
+    world.load(&batch.end());
+    assert_eq!(current(&world).len(), 1);
+    assert!(contains(&world, 3));
+    let mut batch = Batch::new(family::IPV4);
+    change(&mut batch, 12, 4);
+    assert_eq!(world.run(&batch.end())[0].error, Some(Errno::ENFILE));
+}
