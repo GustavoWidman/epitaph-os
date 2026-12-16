@@ -174,6 +174,29 @@ impl Datagram {
         }
     }
 
+    /// Checks the checksum of TCP, UDP, ICMP or ICMPv6 in a whole datagram,
+    /// and notes that it is right, so that nobody has to do so again.
+    pub fn verify(&mut self) -> bool {
+        let (field, pseudo) = match self.protocol {
+            protocol::TCP => (16, true),
+            protocol::UDP => (6, true),
+            protocol::ICMP => (2, false),
+            protocol::ICMPV6 => (2, true),
+            _ => return true,
+        };
+        let Some(sum) = self.upper_front().get(field..field + 2) else {
+            return false;
+        };
+        let none = self.protocol == protocol::UDP && self.dst.is_ipv4() && *sum == [0, 0];
+        if !none && self.check(pseudo).is_err() {
+            return false;
+        }
+        if self.packet.checksum == Checksum::Unchecked {
+            self.packet.checksum = Checksum::Valid;
+        }
+        true
+    }
+
     pub fn tcp(&self) -> Result<(tcp::Header, Payload)> {
         let header = tcp::Header::parse(self.upper_front(), self.upper_len())?;
         self.check(true)?;
