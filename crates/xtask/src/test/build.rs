@@ -274,6 +274,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     "lse-aarch64",
                     "float-x86_64",
                     "float-aarch64",
+                    "files-aarch64",
+                    "files-x86_64",
                     "fault-aarch64",
                     "divide-x86_64",
                     "fault-x86_64",
