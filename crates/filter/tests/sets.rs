@@ -203,6 +203,43 @@ fn dynset_uses_the_set_timeout_for_zero() {
 }
 
 #[test]
+fn an_update_moves_the_end_of_an_element() {
+    use common::{datagram, expression, hook, load, udp, ACCEPT, INSIDE, OUTSIDE};
+    let mut world = World::new();
+    let mut batch = Batch::new(family::IPV4);
+    set(&mut batch, flag::TIMEOUT | flag::EVAL, |_| {});
+    elements(&mut batch, 12, flags::CREATE, |out| {
+        out.nested(1, |out| key(out, 1));
+        out.nested(1, |out| {
+            key(out, 2);
+            out.be64(4, 1000);
+        });
+    });
+    batch.base("f", "filter", (hook::FORWARD, 0), ACCEPT);
+    for byte in [1, 2] {
+        let update = expression("dynset", |out| {
+            out.string(1, b"s");
+            out.be32(3, 1);
+            out.be32(4, 1);
+            out.be64(6, 3000);
+        });
+        batch.rule("f", &[load(1, &[byte]), update]);
+    }
+    world.load(&batch.end());
+    let mut packet = datagram(udp(
+        ([10, 0, 0, 5].into(), 1000),
+        ([192, 0, 2, 1].into(), 53),
+        b"?",
+    ));
+    world.forward(&mut packet, &INSIDE, &OUTSIDE);
+    world.machine.wait(Duration::from_secs(2));
+    assert!(contains(&world, 1) && contains(&world, 2));
+    world.machine.wait(Duration::from_secs(2));
+    // One that was added for good stays so.
+    assert!(contains(&world, 1) && !contains(&world, 2));
+}
+
+#[test]
 fn only_one_rule_can_bind_an_anonymous_object_map() {
     let mut world = World::new();
     let mut batch = Batch::new(family::IPV4);
