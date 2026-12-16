@@ -2,7 +2,7 @@
 //! bound.
 
 use alloc::{collections::BTreeMap, sync::Arc};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{Errno, Rlimit, Signal};
 use cred::{Capability, Cred};
@@ -40,6 +40,53 @@ pub(super) const MIN_CORE: u64 = 4096;
 /// The memory the kernel sets aside per thread when it works out how many
 /// may run.
 const MEMORY_PER_THREAD: u64 = 128 << 10;
+
+/// The limits of a process.
+pub(super) struct Limits {
+    /// What it may have, which many calls look at, of every thread at once
+    /// and without a lock.
+    soft: [AtomicU64; RLIMIT_COUNT],
+    /// How far it may raise that. Who changes either holds the lock.
+    hard: IrqSpinLock<[u64; RLIMIT_COUNT]>,
+}
+
+impl Limits {
+    pub fn new(limits: [Rlimit; RLIMIT_COUNT]) -> Limits {
+        Limits {
+            soft: limits.map(|limit| AtomicU64::new(limit.rlim_cur)),
+            hard: IrqSpinLock::new(limits.map(|limit| limit.rlim_max)),
+        }
+    }
+
+    #[inline]
+    fn soft(&self, resource: usize) -> u64 {
+        self.soft[resource].load(Ordering::Relaxed)
+    }
+
+    /// What `resource` has, with the `hard` ones locked.
+    fn of(&self, hard: &[u64; RLIMIT_COUNT], resource: usize) -> Rlimit {
+        Rlimit {
+            rlim_cur: self.soft(resource),
+            rlim_max: hard[resource],
+        }
+    }
+
+    pub fn all(&self) -> [Rlimit; RLIMIT_COUNT] {
+        let hard = self.hard.lock();
+        core::array::from_fn(|resource| self.of(&hard, resource))
+    }
+
+    /// Runs `change` on the limit of `resource`, which keeps what that
+    /// leaves there.
+    pub fn change<R>(&self, resource: usize, change: impl FnOnce(&mut Rlimit) -> R) -> R {
+        let mut hard = self.hard.lock();
+        let mut limit = self.of(&hard, resource);
+        let result = change(&mut limit);
+        self.soft[resource].store(limit.rlim_cur, Ordering::Relaxed);
+        hard[resource] = limit.rlim_max;
+        result
+    }
+}
 
 /// How many of something each real user has.
 pub struct Census(IrqSpinLock<BTreeMap<u32, u64>>);
@@ -116,7 +163,7 @@ pub(super) fn count_new_thread(process: &Process, cred: &Cred) -> Result<Counted
     if unlimited {
         return Ok(Counted::thread(cred.uid));
     }
-    let limit = process.rlimit(RLIMIT_NPROC).rlim_cur;
+    let limit = process.soft_limit(RLIMIT_NPROC);
     THREADS.count(cred.uid, limit).ok_or(Errno::EAGAIN)
 }
 
@@ -138,19 +185,21 @@ pub(super) fn default_limits() -> [Rlimit; RLIMIT_COUNT] {
 }
 
 impl Process {
-    #[inline]
     pub fn rlimit(&self, resource: usize) -> Rlimit {
-        self.rlimits.lock()[resource]
+        self.rlimits.of(&self.rlimits.hard.lock(), resource)
+    }
+
+    /// How much of `resource` the process may have.
+    #[inline]
+    pub fn soft_limit(&self, resource: usize) -> u64 {
+        self.rlimits.soft(resource)
     }
 
     /// Whether the process may map `more` pages besides those of `space`,
     /// its address space. `data` says whether they are private memory that
     /// it may change.
     pub fn may_map(&self, space: &AddressSpace, more: u64, data: bool) -> bool {
-        let (all_limit, data_limit) = {
-            let limits = self.rlimits.lock();
-            (limits[RLIMIT_AS].rlim_cur, limits[RLIMIT_DATA].rlim_cur)
-        };
+        let (all_limit, data_limit) = (self.soft_limit(RLIMIT_AS), self.soft_limit(RLIMIT_DATA));
         let fits = |pages: u64, limit: u64| pages + more <= limit / PAGE_SIZE as u64;
         // Only a limit is worth a look at every mapping.
         fits(space.mapped(), all_limit)
@@ -160,7 +209,7 @@ impl Process {
     /// Whether `more` pages of `space`, the process's address space, may
     /// become private memory that it may change.
     pub fn may_change(&self, space: &AddressSpace, more: u64) -> bool {
-        let limit = self.rlimit(RLIMIT_DATA).rlim_cur;
+        let limit = self.soft_limit(RLIMIT_DATA);
         limit == RLIM_INFINITY || space.data() + more <= limit / PAGE_SIZE as u64
     }
 
@@ -168,15 +217,12 @@ impl Process {
     /// the hard limit takes `CAP_SYS_RESOURCE`.
     pub fn set_rlimit(&self, resource: usize, limit: Rlimit) -> Result<Rlimit, Errno> {
         let may_raise = super::capable(Capability::SysResource);
-        let old = {
-            let mut limits = self.rlimits.lock();
-            let old = limits[resource];
+        let old = self.rlimits.change(resource, |old| {
             if limit.rlim_max > old.rlim_max && !may_raise {
                 return Err(Errno::EPERM);
             }
-            limits[resource] = limit;
-            old
-        };
+            Ok(core::mem::replace(old, limit))
+        })?;
         if resource == RLIMIT_CPU {
             self.watch_cpu_limit();
         }
@@ -193,8 +239,9 @@ impl Process {
     /// Takes back what of `RLIMIT_STACK` a program with privileges its caller
     /// does not have was not given.
     pub(super) fn cap_stack_limit(&self) {
-        let limit = &mut self.rlimits.lock()[RLIMIT_STACK].rlim_cur;
-        *limit = (*limit).min(layout::STACK_LIMIT);
+        self.rlimits.change(RLIMIT_STACK, |limit| {
+            limit.rlim_cur = limit.rlim_cur.min(layout::STACK_LIMIT);
+        });
     }
 }
 
@@ -202,7 +249,7 @@ impl Thread {
     /// Moves the thread to the count of its new real user. It may make
     /// that user go over `RLIMIT_NPROC`, which its next `execve` finds.
     pub(super) fn count_as(&self, uid: u32) {
-        let limit = self.process().rlimit(RLIMIT_NPROC).rlim_cur;
+        let limit = self.process().soft_limit(RLIMIT_NPROC);
         let over = uid != 0 && THREADS.of(uid) > limit;
         self.over_nproc.store(over, Ordering::Relaxed);
         let old = self.counted.lock().replace(Counted::thread(uid));
@@ -213,7 +260,7 @@ impl Thread {
     /// too many, and still has them.
     pub(super) fn check_exec_limit(&self) -> Result<(), Errno> {
         let over = self.over_nproc.swap(false, Ordering::Relaxed);
-        let limit = self.process().rlimit(RLIMIT_NPROC).rlim_cur;
+        let limit = self.process().soft_limit(RLIMIT_NPROC);
         if over && THREADS.of(self.cred().uid) > limit {
             return Err(Errno::EAGAIN);
         }
@@ -226,7 +273,7 @@ impl Thread {
 pub(crate) fn stack_limit(secure: bool) -> u64 {
     let limit = sched::with_current(|task| {
         let process = task.user().map(|thread| thread.process());
-        process.map(|process| process.rlimit(RLIMIT_STACK).rlim_cur)
+        process.map(|process| process.soft_limit(RLIMIT_STACK))
     });
     let limit = limit.unwrap_or(layout::STACK_LIMIT);
     match secure {
@@ -243,7 +290,7 @@ pub(crate) fn may_grow_stack(space: &AddressSpace, size: u64, more: u64, locked:
             return size <= layout::STACK_LIMIT;
         };
         let process = thread.process();
-        size <= process.rlimit(RLIMIT_STACK).rlim_cur
+        size <= process.soft_limit(RLIMIT_STACK)
             && process.may_map(space, more, false)
             && (!locked || may_lock_more(space.locked(), more * PAGE_SIZE as u64))
     })
@@ -253,14 +300,14 @@ pub(crate) fn may_grow_stack(space: &AddressSpace, size: u64, more: u64, locked:
 /// may have `more` there.
 pub fn may_lock_more(locked: u64, more: u64) -> bool {
     let page = PAGE_SIZE as u64;
-    let limit = current().process().rlimit(RLIMIT_MEMLOCK).rlim_cur;
+    let limit = current().process().soft_limit(RLIMIT_MEMLOCK);
     locked.saturating_add(more) / page <= limit / page || super::capable(Capability::IpcLock)
 }
 
 /// Whether the calling process has an `RLIMIT_FSIZE` at all.
 #[inline]
 pub fn limits_file_size() -> bool {
-    current().process().rlimit(RLIMIT_FSIZE).rlim_cur != RLIM_INFINITY
+    current().process().soft_limit(RLIMIT_FSIZE) != RLIM_INFINITY
 }
 
 /// How many of `count` bytes the calling process may write at `offset` of
@@ -268,7 +315,7 @@ pub fn limits_file_size() -> bool {
 pub fn file_size_room(offset: u64, count: u64) -> Result<u64, Errno> {
     let current = current();
     let process: &Arc<Process> = current.process();
-    let limit = process.rlimit(RLIMIT_FSIZE).rlim_cur;
+    let limit = process.soft_limit(RLIMIT_FSIZE);
     if limit == RLIM_INFINITY || count == 0 {
         return Ok(count);
     }

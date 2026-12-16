@@ -51,9 +51,7 @@ pub fn getpid() -> Result {
 }
 
 pub fn getppid() -> Result {
-    let current = current();
-    let process = current.process();
-    Ok(process.ppid(process.pid_ns()) as u64)
+    Ok(current().process().own_ppid() as u64)
 }
 
 pub fn gettid() -> Result {

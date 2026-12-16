@@ -267,7 +267,7 @@ pub(super) fn dump(task: &Arc<Task>, frame: &TrapFrame, info: &Siginfo) -> bool 
 fn destination(thread: &Thread, info: &Siginfo) -> Option<Destination> {
     let process = thread.process();
     let dumpable = process.controls.core.dumpable();
-    let limit = process.rlimit(RLIMIT_CORE).rlim_cur;
+    let limit = process.soft_limit(RLIMIT_CORE);
     let text = pattern();
     let pattern = Pattern::new(&text);
     // A limit of 1 is how the program that takes core dumps keeps from
@@ -373,7 +373,7 @@ fn open_and_write(
             let Some(file) = create(threads[0].thread(), &name, guarded) else {
                 return false;
             };
-            let limit = process.rlimit(RLIMIT_CORE).rlim_cur;
+            let limit = process.soft_limit(RLIMIT_CORE);
             let mut output = Output::new(process, &file, Some(limit));
             write(&mut output, process, &threads, info)
         }
@@ -514,7 +514,7 @@ impl Output<'_> {
     fn write(&mut self, mut bytes: &[u8]) -> bool {
         let len = bytes.len() as u64;
         if let Some(limit) = self.limit {
-            let end = self.process.rlimit(RLIMIT_FSIZE).rlim_cur;
+            let end = self.process.soft_limit(RLIMIT_FSIZE);
             if self.written + len > limit || self.offset + len > end {
                 return false;
             }

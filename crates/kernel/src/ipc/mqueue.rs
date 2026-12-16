@@ -116,7 +116,7 @@ impl Queues {
         attr: Option<&MqAttr>,
     ) -> Result<Arc<Queue>> {
         let room = self.room(attr)?;
-        let limit = current().process().rlimit(RLIMIT_MSGQUEUE).rlim_cur;
+        let limit = current().process().soft_limit(RLIMIT_MSGQUEUE);
         let counted = QUEUE_BYTES.add(cred.uid, room.cost(), limit);
         let mut names = self.names.lock();
         if names.contains_key(name) {

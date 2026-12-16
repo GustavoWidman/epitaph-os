@@ -118,7 +118,8 @@ pub fn execve(
     if dumpable {
         process.controls.core.set_dumpable(Dumpable::ToUser);
     }
-    *process.personality.lock() = image.personality;
+    let personality = image.personality as u8;
+    process.personality.store(personality, Ordering::Relaxed);
     {
         let mut handlers = process.signal_handlers.lock();
         if Arc::strong_count(&handlers) > 1 {

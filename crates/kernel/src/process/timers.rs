@@ -403,7 +403,7 @@ impl Process {
         clock_id: i32,
         notify: Notify,
     ) -> Result<i32, Errno> {
-        let limit = self.rlimit(RLIMIT_SIGPENDING).rlim_cur;
+        let limit = self.soft_limit(RLIMIT_SIGPENDING);
         let counted = TIMERS.count(self.cred().uid, limit).ok_or(Errno::EAGAIN)?;
         let mut table = self.timers.0.lock();
         let mut id = table.next;

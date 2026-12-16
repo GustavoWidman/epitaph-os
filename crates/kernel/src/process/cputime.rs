@@ -336,7 +336,7 @@ impl Process {
 
     /// Has the tick look at `RLIMIT_CPU`, which may be one now.
     pub(super) fn watch_cpu_limit(&self) {
-        if self.rlimit(RLIMIT_CPU).rlim_cur != RLIM_INFINITY {
+        if self.soft_limit(RLIMIT_CPU) != RLIM_INFINITY {
             let _state = self.account.state.lock();
             self.account.watched.store(true, Ordering::Relaxed);
         }
@@ -369,16 +369,17 @@ impl Process {
             let is_due = |watch: &mut Watch| watch.clock.charged(sample) >= watch.due;
             run_out.extend(state.watches.extract_if(.., is_due));
             left |= !state.watches.is_empty();
-            let limit = &mut self.rlimits.lock()[RLIMIT_CPU];
             let seconds = sample.ran / SECOND;
-            if seconds >= limit.rlim_max {
-                due[2] = Some(Signal::SIGKILL);
-            } else if seconds >= limit.rlim_cur {
+            due[2] = self.rlimits.change(RLIMIT_CPU, |limit| {
+                if seconds >= limit.rlim_max {
+                    return Some(Signal::SIGKILL);
+                }
                 // The next one comes a second later.
-                limit.rlim_cur += 1;
-                due[2] = Some(Signal::SIGXCPU);
-            }
-            if !left && limit.rlim_cur == RLIM_INFINITY {
+                let is_over = seconds >= limit.rlim_cur;
+                limit.rlim_cur += u64::from(is_over);
+                is_over.then_some(Signal::SIGXCPU)
+            });
+            if !left && self.soft_limit(RLIMIT_CPU) == RLIM_INFINITY {
                 self.account.watched.store(false, Ordering::Relaxed);
             }
         }

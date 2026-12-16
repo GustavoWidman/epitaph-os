@@ -369,7 +369,7 @@ fn adopt(process: &Process, orphans: Vec<Arc<Process>>) {
             let alone = ends_alone(&reaper, Some(Signal::SIGCHLD));
             for orphan in &orphans {
                 let mut family = orphan.family.lock();
-                family.parent = Arc::downgrade(&reaper);
+                orphan.set_parent(&mut family, &reaper);
                 family.exit_signal = Some(Signal::SIGCHLD);
                 *orphan.mother.lock() = Weak::new();
                 let mut state = orphan.state.lock();

@@ -61,6 +61,7 @@ pub use self::cred::{acting_as, capable, change_cred, confine, cred, require, us
 pub use self::exec::{execve, shares_fs, Named};
 pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;
+use self::limits::Limits;
 pub use self::limits::{
     file_size_room, limits_file_size, may_lock_more, Counted, QUEUE_BYTES, RLIMIT_COUNT,
     RLIMIT_CPU, RLIMIT_MEMLOCK, RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_NOFILE, RLIMIT_RTPRIO,
@@ -409,6 +410,8 @@ pub struct Process {
     /// namespace, but for a kill or stop from outside.
     spared: AtomicBool,
     family: IrqSpinLock<Family>,
+    /// What `getppid` says.
+    own_ppid: AtomicI32,
     /// The thread of the parent that forked the process. Nobody in
     /// particular once that has ended, or the process has another parent.
     mother: IrqSpinLock<Weak<Task>>,
@@ -418,8 +421,10 @@ pub struct Process {
     /// The user namespace its program was started in, which guards the
     /// program's memory once it may not be dumped.
     program_ns: IrqSpinLock<UserNs>,
-    personality: IrqSpinLock<Personality>,
-    rlimits: IrqSpinLock<[Rlimit; RLIMIT_COUNT]>,
+    /// Where its personality is in [`Personality::ALL`]. Every call of every
+    /// thread looks at it.
+    personality: AtomicU8,
+    rlimits: Limits,
     /// Shared with other processes only through `CLONE_SIGHAND` without
     /// `CLONE_THREAD`.
     signal_handlers: IrqSpinLock<Arc<SignalHandlers>>,
@@ -529,8 +534,10 @@ impl Process {
             rlimits,
             signal_handlers,
         } = birth;
+        let shown = |parent: Arc<Process>| parent.identity.shown(identity.ns());
         Arc::new(Process {
             pid: identity.pid(),
+            own_ppid: AtomicI32::new(parent.upgrade().map_or(0, shown)),
             holds_numbers: AtomicBool::new(false),
             spared: AtomicBool::new(identity.own() == pids::REAPER),
             identity,
@@ -545,8 +552,8 @@ impl Process {
             group: IrqSpinLock::new(group),
             cred: cred::Slot::new(cred),
             program_ns: IrqSpinLock::new(program_ns),
-            personality: IrqSpinLock::new(personality),
-            rlimits: IrqSpinLock::new(rlimits),
+            personality: AtomicU8::new(personality as u8),
+            rlimits: Limits::new(rlimits),
             signal_handlers: IrqSpinLock::new(signal_handlers),
             threads: IrqSpinLock::new(Vec::new()),
             membership: Membership::new(),
@@ -647,6 +654,19 @@ impl Process {
         self.family.lock().parent.upgrade()
     }
 
+    /// Puts the process in the care of `parent`, which knows of it.
+    fn set_parent(&self, family: &mut Family, parent: &Arc<Process>) {
+        family.parent = Arc::downgrade(parent);
+        let shown = parent.identity.shown(self.pid_ns());
+        self.own_ppid.store(shown, Ordering::Relaxed);
+    }
+
+    /// The number of the parent as the process itself sees it.
+    #[inline]
+    pub fn own_ppid(&self) -> Pid {
+        self.own_ppid.load(Ordering::Relaxed)
+    }
+
     /// The number of the parent in `ns`: 0 for init, and for a parent
     /// outside.
     pub fn ppid(&self, ns: &PidNs) -> Pid {
@@ -681,7 +701,7 @@ impl Process {
     /// The ABI the process's image speaks, which `execve` sets.
     #[inline]
     pub fn personality(&self) -> Personality {
-        *self.personality.lock()
+        Personality::ALL[usize::from(self.personality.load(Ordering::Relaxed))]
     }
 
     pub fn signal_handlers(&self) -> Arc<SignalHandlers> {
@@ -1156,6 +1176,8 @@ pub struct Thread {
     is_leaving: AtomicBool,
     /// How to restart the system call a signal interrupts.
     restart: IrqSpinLock<Option<Restart>>,
+    /// Whether `restart` says so, which is seldom and which every call asks.
+    may_restart: AtomicBool,
     /// Where `restart_syscall` resumes an interrupted sleep.
     restart_deadline: IrqSpinLock<Option<Instant>>,
     /// `set_tid_address`: where to clear the tid and wake a futex at exit.
@@ -1229,6 +1251,7 @@ impl Thread {
             rings: uring::Attached::new(),
             is_leaving: AtomicBool::new(false),
             restart: IrqSpinLock::new(None),
+            may_restart: AtomicBool::new(false),
             restart_deadline: IrqSpinLock::new(None),
             clear_child_tid: AtomicU64::new(0),
             persona: AtomicU32::new(0),
@@ -1455,16 +1478,22 @@ impl Thread {
 
     /// The call that said how to restart it is made again at once.
     fn forget_restart(&self) {
-        self.restart.lock().take();
+        self.take_restart();
     }
 
     /// Records how to restart the call a signal is interrupting.
     pub fn set_restart(&self, restart: Restart) {
         *self.restart.lock() = Some(restart);
+        self.may_restart.store(true, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn take_restart(&self) -> Option<Restart> {
+        // Only the thread itself says so and asks.
+        if !self.may_restart.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.may_restart.store(false, Ordering::Relaxed);
         self.restart.lock().take()
     }
 
@@ -1506,6 +1535,12 @@ impl Thread {
     }
 }
 
+/// Runs `f` on the calling thread.
+#[inline]
+pub fn with_thread<R>(f: impl FnOnce(&Thread) -> R) -> R {
+    with_current(|task| f(task.user().expect("a kernel thread has no user side")))
+}
+
 /// Runs `f` on what the calling thread shares with others, for which it
 /// takes no reference: the threads of a process would all write to the same
 /// count, on every call.
@@ -1513,12 +1548,6 @@ impl Thread {
 fn with_resources<R>(f: impl FnOnce(&Resources) -> R) -> R {
     // SAFETY: they are the calling thread's.
     with_thread(|thread| unsafe { thread.resources.with(f) })
-}
-
-/// Runs `f` on the calling thread.
-#[inline]
-pub fn with_thread<R>(f: impl FnOnce(&Thread) -> R) -> R {
-    with_current(|task| f(task.user().expect("a kernel thread has no user side")))
 }
 
 /// Runs `f` on the calling thread's descriptor table.
