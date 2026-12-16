@@ -763,14 +763,32 @@ fn packet_destination(packet: &Packet) -> Option<IpAddr> {
     }
 }
 
+#[inline]
+fn count_transmit(net: &Net, dst: IpAddr, broadcast: bool, len: usize) {
+    let stats = &net.inet.stats;
+    let v6 = dst.is_ipv6();
+    stats.count(v6, Stat::OutTransmits);
+    stats.add(v6, Stat::OutOctets, len);
+    if dst.is_multicast() || broadcast || matches!(dst, IpAddr::V4(addr) if addr.is_broadcast()) {
+        stats.group(v6, dst.is_multicast(), true, len);
+    }
+}
+
+/// Counts an interface's own packet, such as a neighbor solicitation.
+pub fn count_output(net: &Net, packet: &Packet) {
+    count_request(net, packet);
+    if let Some(dst) = packet_destination(packet) {
+        count_transmit(net, dst, false, packet.len());
+    }
+}
+
 /// Counts a packet this machine made.
 #[inline]
-pub fn count_output(net: &Net, packet: &Packet) {
+fn count_request(net: &Net, packet: &Packet) {
     let stats = &net.inet.stats;
     let front = packet.front();
     let v6 = front.first().is_some_and(|byte| byte >> 4 == 6);
     stats.count(v6, Stat::OutRequests);
-    stats.add(v6, Stat::OutOctets, packet.len());
     let (protocol, icmp) = if v6 { (6, ip::ICMPV6) } else { (9, ip::ICMP) };
     if front.get(protocol) == Some(&icmp) {
         let upper = match front[0] {
@@ -792,13 +810,14 @@ fn output(
     meta: &mut Meta,
     out: &mut Queue,
 ) -> bool {
-    count_output(out.net, &packet);
     let filtered = out.is_filtered_leaving();
     // What is said for this machine needs no route, but passes hooks by.
     if let Some(generation) = sender.local.filter(|_| !filtered) {
+        count_output(out.net, &packet);
         loopback(config, packet, generation == config.generation, meta, out);
         return true;
     }
+    count_request(out.net, &packet);
     let Some(dst) = packet_destination(&packet) else {
         return true;
     };
@@ -918,6 +937,12 @@ fn leave(
     out: &mut Queue,
 ) -> Option<Packet> {
     let link = config.link(path.oif)?;
+    count_transmit(
+        out.net,
+        dst,
+        path.kind == RouteKind::Broadcast,
+        packet.len(),
+    );
     if link.interface.kind == Kind::Loopback {
         loopback(config, packet, path.is_local(), meta, out);
         return None;
@@ -1033,10 +1058,31 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
     let v6 = first >> 4 == 6;
     stats.count(v6, Stat::InReceives);
     stats.add(v6, Stat::InOctets, packet.len());
-    let Ok(mut datagram) = ip::parse(packet) else {
-        stats.count(v6, Stat::InHeaderErrors);
-        return dropped();
+    let mut datagram = match ip::parse(packet) {
+        Ok(datagram) => datagram,
+        Err(error) => {
+            use net::wire::Malformed;
+            if error == Malformed::Checksum {
+                stats.count(v6, Stat::InCsumErrors);
+            }
+            stats.count(
+                v6,
+                if error == Malformed::Truncated {
+                    Stat::InTruncatedPkts
+                } else {
+                    Stat::InHeaderErrors
+                },
+            );
+            return dropped();
+        }
     };
+    let ecn = [
+        Stat::InNoECTPkts,
+        Stat::InECT1Pkts,
+        Stat::InECT0Pkts,
+        Stat::InCEPkts,
+    ];
+    stats.count(v6, ecn[usize::from(datagram.tos & 3)]);
     let mut kind = kind;
     if out.is_filtered(Hook::Prerouting, v6) {
         let dst = datagram.dst;
@@ -1079,6 +1125,9 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
         _ if host => return forward::forward(config, &entrance, datagram, &flow, meta, out),
         _ => return dropped(),
     }
+    if kind == RouteKind::Broadcast {
+        stats.group(v6, datagram.dst.is_multicast(), false, datagram.end);
+    }
     if index != LOOPBACK && !group && !forward::valid_source(config, link, &flow, None) {
         return forward::martian(config, link, &datagram);
     }
@@ -1097,7 +1146,7 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
             return;
         }
     }
-    dispatch(&datagram, index, out);
+    dispatch(&datagram, index, kind == RouteKind::Broadcast, out);
 }
 
 /// Takes a packet through the first hook. One whose connection matters has to
@@ -1145,7 +1194,7 @@ fn reassemble(fragment: Datagram, link: &Link, out: &mut Queue) -> Option<Datagr
     }
 }
 
-fn dispatch(datagram: &Datagram, index: u32, out: &mut Queue) {
+fn dispatch(datagram: &Datagram, index: u32, group: bool, out: &mut Queue) {
     let v6 = datagram.dst.is_ipv6();
     if matches!(datagram.protocol, ip::TCP | ip::UDP) && out.net.inet.raw.has_taps() {
         icmp::deliver_raw(out.net, datagram, datagram.protocol, index);
@@ -1155,7 +1204,7 @@ fn dispatch(datagram: &Datagram, index: u32, out: &mut Queue) {
     }
     out.net.inet.stats.count(v6, Stat::InDelivers);
     match datagram.protocol {
-        ip::UDP => udp::input(datagram, index, out),
+        ip::UDP => udp::input(datagram, index, group, out),
         ip::ICMP | ip::ICMPV6 => icmp::input(datagram, index, out),
         protocol => {
             if !icmp::deliver_raw(out.net, datagram, protocol, index) {

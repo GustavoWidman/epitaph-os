@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use net::Packet;
 
-use crate::percpu::{self, MAX_CPUS};
+use crate::percpu;
 
 /// A counter, which IPv4 and IPv6 each have. The ones of TCP are with those
 /// of IPv4 for both.
@@ -18,6 +18,23 @@ pub enum Stat {
     InReceives,
     InOctets,
     InHeaderErrors,
+    InCsumErrors,
+    UdpIgnoredMulti,
+    OutTransmits,
+    InTruncatedPkts,
+    InMcastPkts,
+    OutMcastPkts,
+    InBcastPkts,
+    OutBcastPkts,
+    InMcastOctets,
+    OutMcastOctets,
+    InBcastOctets,
+    OutBcastOctets,
+    InNoECTPkts,
+    InECT1Pkts,
+    InECT0Pkts,
+    InCEPkts,
+
     /// Packets that came for another machine to a host that is no router.
     InAddressErrors,
     InNoRoutes,
@@ -89,37 +106,30 @@ const STATS: usize = Stat::StraightOctets as usize + 1;
 #[repr(align(64))]
 struct Counters([[AtomicU64; STATS]; 2]);
 
-/// The ICMP types counted one by one: those of IPv4 and the errors of IPv6,
-/// and from `0x80` on the rest of IPv6.
-const ICMP_TYPES: usize = 64;
+/// Separate lines for each CPU, protocol version and direction.
+const ICMP_TYPES: usize = 256;
+type Types = [AtomicU64; ICMP_TYPES];
 
 pub struct Stats {
     cpus: Box<[Counters]>,
-    /// ICMP messages in and out by version and type, shared by the CPUs.
-    icmp: Box<[[[AtomicU64; ICMP_TYPES]; 2]]>,
+    icmp: Box<[Types]>,
 }
 
 impl Default for Stats {
     fn default() -> Stats {
-        let counters = || {
-            Counters(core::array::from_fn(|_| {
-                [const { AtomicU64::new(0) }; STATS]
-            }))
-        };
-        let types = || core::array::from_fn(|_| [const { AtomicU64::new(0) }; ICMP_TYPES]);
+        let count = percpu::all().count();
         Stats {
-            cpus: (0..MAX_CPUS).map(|_| counters()).collect(),
-            icmp: (0..2).map(|_| types()).collect(),
+            cpus: (0..count)
+                .map(|_| {
+                    Counters(core::array::from_fn(|_| {
+                        [const { AtomicU64::new(0) }; STATS]
+                    }))
+                })
+                .collect(),
+            icmp: (0..count * 4)
+                .map(|_| [const { AtomicU64::new(0) }; ICMP_TYPES])
+                .collect(),
         }
-    }
-}
-
-/// Where an ICMP type is among those counted.
-fn slot(kind: u8) -> Option<usize> {
-    match kind {
-        0..32 => Some(kind.into()),
-        0x80..0xa0 => Some(usize::from(kind) - 0x80 + 32),
-        _ => None,
     }
 }
 
@@ -149,31 +159,47 @@ impl Stats {
             Stat::InDelivers => sum(v6, Stat::TcpIn).wrapping_add(packets),
             Stat::TcpIn => sum(!v6, stat).wrapping_add(all()),
             Stat::TcpOut => all(),
-            Stat::InReceives | Stat::OutRequests => packets,
+            Stat::InReceives | Stat::OutRequests | Stat::OutTransmits | Stat::InNoECTPkts => {
+                packets
+            }
             Stat::InOctets | Stat::OutOctets => sum(v6, Stat::StraightOctets),
             _ => 0,
         };
         sum(v6, stat).wrapping_add(more)
     }
 
+    /// Traffic for groups is accounted separately from unicast.
+    #[inline]
+    pub fn group(&self, v6: bool, multicast: bool, sent: bool, len: usize) {
+        let (packets, octets) = match (multicast, sent) {
+            (true, false) => (Stat::InMcastPkts, Stat::InMcastOctets),
+            (true, true) => (Stat::OutMcastPkts, Stat::OutMcastOctets),
+            (false, false) => (Stat::InBcastPkts, Stat::InBcastOctets),
+            (false, true) => (Stat::OutBcastPkts, Stat::OutBcastOctets),
+        };
+        self.count(v6, packets);
+        self.add(v6, octets, len);
+    }
+
     /// Counts an ICMP message of type `kind` that arrived, or was sent.
     pub fn icmp(&self, v6: bool, out: bool, kind: u8) {
         self.count(v6, if out { Stat::IcmpOut } else { Stat::IcmpIn });
-        if let Some(slot) = slot(kind) {
-            self.icmp[usize::from(v6)][usize::from(out)][slot].fetch_add(1, Ordering::Relaxed);
-        }
+        let line = percpu::this().id * 4 + usize::from(v6) * 2 + usize::from(out);
+        self.icmp[line][usize::from(kind)].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn icmp_of(&self, v6: bool, out: bool, kind: u8) -> u64 {
-        slot(kind).map_or(0, |slot| {
-            self.icmp[usize::from(v6)][usize::from(out)][slot].load(Ordering::Relaxed)
-        })
+        let line = usize::from(v6) * 2 + usize::from(out);
+        self.icmp
+            .chunks_exact(4)
+            .map(|cpu| cpu[line][usize::from(kind)].load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Every ICMP type with a message that arrived, or was sent, and how
     /// many.
     pub fn icmp_types(&self, v6: bool, out: bool) -> impl Iterator<Item = (u8, u64)> + '_ {
-        (0..32u8).chain(0x80..0xa0).filter_map(move |kind| {
+        (0..=u8::MAX).filter_map(move |kind| {
             let count = self.icmp_of(v6, out, kind);
             (count != 0).then_some((kind, count))
         })

@@ -712,7 +712,7 @@ pub fn socket_for(
 }
 
 /// A datagram arriving for UDP.
-pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
+pub fn input(datagram: &Datagram, index: u32, group: bool, out: &mut Queue) {
     let (stats, v6) = (&out.net.inet.stats, datagram.dst.is_ipv6());
     let (header, data) = match datagram.udp() {
         Ok(parts) => parts,
@@ -749,6 +749,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
                 }
             }
         }
+        None if group => stats.count(v6, Stat::UdpIgnoredMulti),
         None => {
             stats.count(v6, Stat::UdpNoPorts);
             super::icmp::error(datagram, net::icmp::Error::Port, index, out);
