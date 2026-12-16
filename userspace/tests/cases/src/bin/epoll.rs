@@ -11,6 +11,7 @@ fn main() {
     one_shot();
     closed_descriptor();
     nested();
+    nested_too_deep();
     hangup();
     refused();
     wakeup_among_idle();
@@ -145,6 +146,38 @@ fn nested() {
         EINVAL,
         "adding an epoll to itself",
     );
+}
+
+/// Five epolls may be in one another, whichever goes in first.
+fn nested_too_deep() {
+    let chain: Vec<i32> = (0..6).map(|_| epoll()).collect();
+    let links: Vec<(i32, i32)> = chain.windows(2).map(|pair| (pair[0], pair[1])).collect();
+    let mut event = EpollEvent {
+        events: EPOLLIN,
+        data: 0,
+    };
+    let inward = links.clone();
+    let outward: Vec<(i32, i32)> = links.iter().rev().copied().collect();
+    let to_the_middle = [0, 1, 4, 3, 2].map(|link| links[link]).to_vec();
+    for order in [inward, outward, to_the_middle] {
+        let (last, first) = order.split_last().unwrap_or_else(|| fail("no links"));
+        for &(outer, inner) in first {
+            epoll_add(outer, inner, EPOLLIN, 0);
+        }
+        // SAFETY: `event` is a valid epoll_event.
+        must_fail(
+            unsafe { epoll_ctl(last.0, EPOLL_CTL_ADD, last.1, &mut event) } as isize,
+            ELOOP,
+            "a sixth epoll in one another",
+        );
+        for &(outer, inner) in first {
+            // SAFETY: as above.
+            must(
+                unsafe { epoll_ctl(outer, EPOLL_CTL_DEL, inner, &mut event) } as isize,
+                "EPOLL_CTL_DEL",
+            );
+        }
+    }
 }
 
 fn hangup() {

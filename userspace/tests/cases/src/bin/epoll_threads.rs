@@ -1,8 +1,10 @@
 //! One epoll in the hands of several threads: what is ready is so for all
 //! who look at once, a one-shot interest is reported once, one that was
-//! deleted never, and files end while somebody asks about them.
+//! deleted never, files end while somebody asks about them, and two epolls
+//! never end up in each other.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,6 +31,7 @@ fn main() {
     one_shot_once();
     gone_once_deleted();
     closed_meanwhile();
+    never_in_a_circle();
 }
 
 fn epoll() -> i32 {
@@ -214,4 +217,43 @@ fn closed_meanwhile() {
     }
     close(ep);
     close(outer);
+}
+
+fn never_in_a_circle() {
+    let both = [epoll(), epoll()];
+    let start = Barrier::new(2);
+    let rounds = 500;
+    let add = |which: usize| {
+        let (outer, inner) = (both[which], both[1 - which]);
+        let mut added = Vec::new();
+        for _ in 0..rounds {
+            start.wait();
+            let is_in = control(outer, EPOLL_CTL_ADD, inner, EPOLLIN) == 0;
+            start.wait();
+            if is_in {
+                must(
+                    control(outer, EPOLL_CTL_DEL, inner, 0) as isize,
+                    "EPOLL_CTL_DEL",
+                );
+            }
+            added.push(is_in);
+        }
+        added
+    };
+    let (one, other) = thread::scope(|scope| {
+        let other = scope.spawn(|| add(1));
+        let one = add(0);
+        (
+            one,
+            other.join().unwrap_or_else(|_| fail("a thread panicked")),
+        )
+    });
+    for (one, other) in one.into_iter().zip(other) {
+        if one == other {
+            fail(format!(
+                "of two epolls that go into each other: {one}, {other}"
+            ));
+        }
+    }
+    both.into_iter().for_each(close);
 }
