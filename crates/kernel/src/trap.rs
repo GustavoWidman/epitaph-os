@@ -15,7 +15,7 @@ use crate::{
     },
     percpu,
     process::{
-        self,
+        self, rseq,
         signal::{self, Restart, BUS_ADRERR, SEGV_ACCERR, SEGV_MAPERR},
         trace, work,
     },
@@ -78,6 +78,8 @@ pub(crate) fn return_to_user(frame: &mut TrapFrame) {
 /// returns with interrupts masked so nothing new can come up before the
 /// return. `from_call` says that the thread leaves a system call.
 fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>, mut from_call: bool) {
+    // A restartable section of code makes no system calls.
+    let from_code = !from_call;
     loop {
         CurrentArch::cpu().disable_interrupts();
         if percpu::this().need_resched.load(Ordering::Relaxed) {
@@ -87,7 +89,7 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>, mut from_ca
         }
         let notified = sched::with_current(|task| {
             let thread = task.user().expect("only a user task returns to user mode");
-            thread.take_notify()
+            thread.take_notify() || from_code && thread.rseq.was_switched()
         });
         if !notified && restart.is_none() {
             return;
@@ -104,6 +106,7 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>, mut from_ca
         // What cannot be settled waits until the group uses more.
         let _ = memory::settle();
         signal::deliver(frame, restart.take());
+        rseq::settle(frame, from_code);
         trace::tense(frame);
     }
 }

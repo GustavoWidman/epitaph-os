@@ -232,6 +232,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::set_tid_address => process::set_tid_address(a0),
         Sysno::set_robust_list => process::set_robust_list(a0, a1),
         Sysno::get_robust_list => process::get_robust_list(a0 as i32, a1, a2),
+        Sysno::rseq => process::rseq(a0, a1 as u32, a2 as u32, a3 as u32),
         Sysno::arch_prctl => process::arch_prctl(a0 as u32, a1),
         Sysno::exit => process::exit(a0 as i32),
         Sysno::exit_group => process::exit_group(a0 as i32),
@@ -415,8 +416,6 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::removexattr => attr::removexattr(path_xattr(a0, true), a1),
         Sysno::lremovexattr => attr::removexattr(path_xattr(a0, false), a1),
         Sysno::fremovexattr => attr::removexattr(XattrTarget::Fd(fd(a0)), a1),
-        // Restartable sequences are optional: glibc goes on without them.
-        Sysno::rseq => Err(Errno::ENOSYS),
         sysno => unimplemented(sysno),
     }
 }

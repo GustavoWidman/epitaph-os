@@ -24,6 +24,7 @@ pub(crate) mod init;
 mod limits;
 pub(crate) mod membership;
 pub mod pid;
+pub mod rseq;
 pub mod seccomp;
 pub mod signal;
 mod slack;
@@ -1135,6 +1136,7 @@ pub struct Thread {
     clear_child_tid: AtomicU64,
     /// `set_robust_list`: the head of the robust futex list.
     robust_list: AtomicU64,
+    pub rseq: rseq::Registration,
     /// The `vfork` parent waits for this until the thread execs or exits.
     vfork: IrqSpinLock<Option<Arc<Completion>>>,
     /// What `set_mempolicy` set, as `syscall::numa` packs it.
@@ -1193,6 +1195,7 @@ impl Thread {
             restart_deadline: IrqSpinLock::new(None),
             clear_child_tid: AtomicU64::new(0),
             robust_list: AtomicU64::new(0),
+            rseq: rseq::Registration::default(),
             vfork: IrqSpinLock::new(None),
             policy: AtomicU64::new(0),
             timer_slack: TimerSlack::new(),

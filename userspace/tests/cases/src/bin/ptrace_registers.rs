@@ -339,23 +339,35 @@ fn of_x86_64() {
     put_down(pid);
 }
 
-/// No thread here has a restartable sequence unless its C library asked for
-/// one, which musl does not.
+/// What a thread registered for restartable sequences. The child has what
+/// this thread registers, and musl registers nothing.
 fn restartable_sequences() {
-    let pid = traced(0, pause);
-    let mut sequence = [1u8; 24];
-    let place = sequence.as_mut_ptr() as u64;
+    const SIGNATURE: u64 = 0x5305_3053;
+    #[repr(align(32))]
+    struct Area(#[allow(dead_code)] [u32; 8]);
+    let area = Area([0; 8]);
+    let at = &raw const area as u64;
+    let configuration = || {
+        let pid = traced(0, pause);
+        let mut words = [1u64; 3];
+        let place = words.as_mut_ptr() as u64;
+        expect(
+            ptrace(GET_RSEQ_CONFIGURATION, pid, 24, place),
+            Ok(24),
+            "the size",
+        );
+        put_down(pid);
+        std::hint::black_box(words)
+    };
+    expect(configuration(), [0; 3], "no registration");
+    must(raw::call(raw::Sys::rseq, [at, 32, 0, SIGNATURE]), "rseq");
     expect(
-        ptrace(GET_RSEQ_CONFIGURATION, pid, 24, place),
-        Ok(24),
-        "the size",
+        configuration(),
+        [at, 32 | SIGNATURE << 32, 0],
+        "the registration",
     );
-    expect(
-        std::hint::black_box(sequence)[..12].to_vec(),
-        vec![0; 12],
-        "no sequence",
-    );
-    put_down(pid);
+    let end = [at, 32, 1, SIGNATURE];
+    must(raw::call(raw::Sys::rseq, end), "ending the registration");
 }
 
 fn main() {

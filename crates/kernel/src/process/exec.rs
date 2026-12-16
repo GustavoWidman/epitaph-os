@@ -126,6 +126,7 @@ pub fn execve(
     }
     thread.with_signals(|signals| signals.altstack = super::NO_ALTSTACK);
     thread.set_clear_child_tid(0);
+    thread.rseq.forget();
     thread.finish_vfork();
     thread.set_comm(&comm);
     let fresh = CurrentArch::new_user_context();

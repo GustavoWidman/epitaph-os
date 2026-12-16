@@ -116,6 +116,10 @@ impl user::TrapFrame for TrapFrame {
         self.rip
     }
 
+    fn set_pc(&mut self, pc: u64) {
+        self.rip = pc;
+    }
+
     fn sp(&self) -> u64 {
         self.rsp
     }
