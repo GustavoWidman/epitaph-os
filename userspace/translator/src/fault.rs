@@ -1,6 +1,6 @@
 //! Locate synchronous faults in the code cache. Only the guest thread
 //! enters generated code. A handler runs on that same thread and makes
-//! no allocation, takes no lock and never resumes a faulting access.
+//! no allocation, takes no lock and can retry an ordered access after patching it.
 
 use crate::dispatch::Cache;
 use abi::{SigactionFlags as Flags, Siginfo};
@@ -28,18 +28,22 @@ struct Action {
 }
 
 unsafe extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize;
     fn sigaction(signal: i32, action: *const Action, old: *mut Action) -> i32;
     fn write(fd: i32, bytes: *const std::ffi::c_void, len: usize) -> isize;
 }
 
 pub(crate) fn install() -> Result<()> {
-    let action = Action {
+    let mut action = Action {
         handler: report,
         mask: [0; 16],
-        flags: (Flags::SA_SIGINFO | Flags::SA_NODEFER | Flags::SA_RESETHAND).0 as i32,
+        flags: (Flags::SA_SIGINFO | Flags::SA_NODEFER).0 as i32,
         restorer: 0,
     };
-    for signal in [SIGSEGV, SIGBUS, SIGFPE] {
+    for signal in [SIGBUS, SIGSEGV, SIGFPE] {
+        if signal != SIGBUS {
+            action.flags |= Flags::SA_RESETHAND.0 as i32;
+        }
         // SAFETY: The handler has the three-argument signal ABI. musl
         // copies the action and supplies its own signal restorer.
         if unsafe { sigaction(signal, &action, ptr::null_mut()) } != 0 {
@@ -56,7 +60,7 @@ pub(crate) fn during(text: &Cache, enter: impl FnOnce() -> usize) -> usize {
     token
 }
 
-extern "C" fn report(signal: i32, _info: *const Siginfo, context: *const Ucontext) {
+extern "C" fn report(sig: i32, _info: *const Siginfo, context: *const Ucontext) {
     let active = ACTIVE.load(Ordering::Acquire);
     if !active.is_null() {
         // SAFETY: SA_SIGINFO supplies an aligned host context. The only
@@ -67,6 +71,10 @@ extern "C" fn report(signal: i32, _info: *const Siginfo, context: *const Ucontex
             let host = (*context).uc_mcontext.rip;
             #[cfg(target_arch = "aarch64")]
             let host = (*context).uc_mcontext.pc;
+            #[cfg(target_arch = "aarch64")]
+            if sig == SIGBUS && (*_info).si_code == 1 && (*active).align(host) {
+                return;
+            }
             (*active).guest_pc(host)
         };
         if let Some(pc) = guest {
@@ -83,8 +91,11 @@ extern "C" fn report(signal: i32, _info: *const Siginfo, context: *const Ucontex
             unsafe { write(2, message.as_ptr().cast(), message.len()) };
         }
     }
-    // The action reset on entry. Keep the original terminating signal.
-    crate::memory::fault(signal)
+    if sig == SIGBUS {
+        // SAFETY: SIG_DFL is zero. Only SIGBUS can be handled repeatedly.
+        unsafe { signal(SIGBUS, 0) };
+    }
+    crate::memory::fault(sig)
 }
 
 /// Reconstruct the guest immediately before the faulting instruction.

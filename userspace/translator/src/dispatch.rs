@@ -71,6 +71,11 @@ impl Cache {
         Ok(())
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn align(&self, host: u64) -> bool {
+        self.text.iter().any(|t| t.align(host))
+    }
+
     pub(crate) fn guest_pc(&self, host: u64) -> Option<u64> {
         self.text.iter().find_map(|t| t.guest_pc(host))
     }
@@ -136,5 +141,41 @@ mod tests {
         assert_eq!(cache.base(), 0);
         assert_eq!(cache.get(8), None);
         assert!(cache.lookup.iter().all(|slot| *slot == [0, 0]));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn patched_ordered_transfers_resume_with_the_right_pc() {
+        let mut cache = Cache::default();
+        let mut arena = Arena::new();
+        let bytes = [0x48, 0x89, 0x06, 0x48, 0x8b, 0x0e];
+        let u = unit(
+            Arch::X86,
+            HOST,
+            Features {
+                rcpc: true,
+                ..Features::default()
+            },
+            0,
+            0,
+            |p| bytes.get(p as usize..),
+        )
+        .unwrap();
+        let i = cache.insert(0, u).unwrap();
+        let text = &cache.text[i];
+        assert_eq!(text.unit.alignment.len(), 2);
+        for (&(offset, _), pc) in text.unit.alignment.iter().zip([0, 3]) {
+            let host = text.entry() + offset - text.unit.entry;
+            assert_eq!(cache.guest_pc(host as u64), Some(pc));
+            assert!(cache.align(host as u64));
+        }
+        let mut buffer = [0u8; 9];
+        let mut state = State::default();
+        state.r[0] = 0x123456789abcdef0;
+        state.r[6] = buffer.as_mut_ptr().wrapping_add(1) as u64;
+        assert_eq!(cache.enter(i, &mut state, &mut arena), Exit::Indirect);
+        assert_eq!(state.r[1], state.r[0]);
+        assert_eq!(buffer[1..], state.r[0].to_le_bytes());
+        assert_eq!(state.pc, 6)
     }
 }

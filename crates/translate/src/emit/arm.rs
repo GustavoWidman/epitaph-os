@@ -7,7 +7,13 @@ use crate::{registers, Arch, ARM_VECTOR_BASE, VECTOR};
 use alloc::vec::Vec;
 
 #[derive(Default)]
-pub(super) struct Arm(Vec<u8>, Option<usize>);
+pub(super) struct Arm(Vec<u8>, Option<usize>, Vec<Ordered>);
+
+struct Ordered {
+    offset: usize,
+    plain: u32,
+    load: bool,
+}
 
 const RET: u32 = 0xd65f03c0;
 const DMB_ISH: u32 = 0xd5033bbf;
@@ -102,6 +108,33 @@ impl Machine for Arm {
         self.mov(0, 1);
         self.word(RET);
         self.patch(start, self.0.len());
+    }
+    fn fallbacks(&mut self, sites: &mut Vec<crate::Site>) -> Vec<(usize, [u8; 4])> {
+        let mut patches = Vec::new();
+        for Ordered {
+            offset,
+            plain,
+            load,
+        } in core::mem::take(&mut self.2)
+        {
+            let pc = sites[sites.partition_point(|s| s.offset <= offset) - 1].pc;
+            let target = self.0.len();
+            sites.push(crate::Site { offset: target, pc });
+            if !load {
+                self.word(DMB_ISH)
+            }
+            self.word(plain);
+            if load {
+                self.word(DMB_ISH)
+            }
+            let back = self.jump(false);
+            self.patch(back, offset + 4);
+            patches.push((
+                offset,
+                branch(target as i64 - offset as i64).unwrap().to_le_bytes(),
+            ));
+        }
+        patches
     }
     fn indirect(&mut self) {
         self.memory(true, 1, Place::State(crate::PC));
@@ -214,13 +247,22 @@ impl Machine for Arm {
                 let size = bits.trailing_zeros() - 3;
                 let load = matches!(op, Op::Load(_));
                 if features.rcpc && !features.tso {
-                    // Ordered accesses may require natural alignment.
-                    // Keep the ordinary unaligned path behind a branch.
+                    let ordered = if load { 0x38bfc021 } else { 0x089ffc22 };
+                    // Only the runtime installs a signal handler. A standalone
+                    // C function must handle an odd address by itself.
+                    if self.1.is_some() && size != 0 {
+                        self.2.push(Ordered {
+                            offset: self.0.len(),
+                            load,
+                            plain: (size << 30) | if load { 0x39400021 } else { 0x39000022 },
+                        });
+                        self.word((size << 30) | ordered);
+                        return;
+                    }
                     if size != 0 {
                         self.word(0xf240003f | ((size - 1) << 10)); // TST X1, #(bytes-1)
                         self.word(0x54000061); // B.NE to the fallback
                     }
-                    let ordered = if load { 0x38bfc021 } else { 0x089ffc22 };
                     self.word((size << 30) | ordered); // LDAPR or STLR
                     if size == 0 {
                         return;
@@ -297,14 +339,14 @@ impl Arm {
     }
 }
 
-pub(super) fn direct(from: usize, to: Option<usize>) -> Option<Vec<u8>> {
-    let bytes = to.map_or(4, |addr| addr as i128 - from as i128);
+fn branch(bytes: i64) -> Option<u32> {
     if bytes % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&bytes) {
         return None;
     }
-    Some(
-        (0x14000000u32 | ((bytes / 4) as u32 & 0x3ffffff))
-            .to_le_bytes()
-            .to_vec(),
-    )
+    Some(0x14000000 | ((bytes / 4) as u32 & 0x3ffffff))
+}
+
+pub(super) fn direct(from: usize, to: Option<usize>) -> Option<Vec<u8>> {
+    let bytes = to.map_or(4, |addr| addr as i128 - from as i128);
+    Some(branch(i64::try_from(bytes).ok()?)?.to_le_bytes().to_vec())
 }

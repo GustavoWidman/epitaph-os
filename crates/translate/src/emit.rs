@@ -61,6 +61,9 @@ trait Machine {
     fn patch(&mut self, at: usize, to: usize);
     fn enter(&mut self);
     fn indirect(&mut self);
+    fn fallbacks(&mut self, _: &mut Vec<Site>) -> Vec<(usize, [u8; 4])> {
+        Vec::new()
+    }
     fn leave(&mut self, token: usize);
     fn code(&mut self) -> &mut Vec<u8>;
 }
@@ -207,7 +210,9 @@ fn graph<M: Machine>(mut m: M, features: Features, base: usize, nodes: &[Node]) 
             m.leave(0);
         }
     }
+    let alignment = m.fallbacks(&mut sites);
     Unit {
+        alignment,
         text: Block {
             code: core::mem::take(m.code()),
             sites,

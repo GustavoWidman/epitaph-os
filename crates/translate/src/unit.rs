@@ -26,6 +26,9 @@ pub struct Unit {
     pub entry: usize,
     /// Direct edges that leave the unit.
     pub links: Vec<Link>,
+    /// Ordered Arm access offsets and replacement branches. The target
+    /// performs the same transfer with ordinary alignment and barriers.
+    pub alignment: Vec<(usize, [u8; 4])>,
     /// Trap and division exits in the order of their return tokens.
     pub stops: Vec<Exit>,
 }

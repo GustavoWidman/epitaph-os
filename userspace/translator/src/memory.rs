@@ -265,6 +265,29 @@ impl Text {
         crate::cache::synchronize(from, jump.len());
         protect(self.addr as u64, self.len as u64, READ | EXEC)
     }
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn align(&self, host: u64) -> bool {
+        let offset = host.wrapping_sub(self.addr as u64) as usize;
+        if offset >= self.len {
+            return false;
+        }
+        let Ok(n) = self.unit.alignment.binary_search_by_key(&offset, |a| a.0) else {
+            return false;
+        };
+        let replacement = self.unit.alignment[n].1;
+        // SAFETY: A synchronous fault has stopped the sole executing
+        // thread at this aligned instruction. The handler runs outside
+        // the mapping. Do not allocate or report errors from the handler.
+        unsafe {
+            if mprotect(self.addr, self.len, READ | WRITE) != 0 {
+                return false;
+            }
+            (host as *mut u32).write(u32::from_le_bytes(replacement));
+            crate::cache::synchronize(host as usize, 4);
+            mprotect(self.addr, self.len, READ | EXEC) == 0
+        }
+    }
+
     pub(crate) fn guest_pc(&self, host: u64) -> Option<u64> {
         self.unit
             .text
