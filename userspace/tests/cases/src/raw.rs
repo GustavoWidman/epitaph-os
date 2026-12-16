@@ -177,6 +177,7 @@ numbers! {
     rt_sigpending 127 136
     rt_sigprocmask 14 135
     rt_sigqueueinfo 129 138
+    sigaltstack 131 132
     rt_sigsuspend 130 133
     rt_sigtimedwait 128 137
     rt_tgsigqueueinfo 297 240
