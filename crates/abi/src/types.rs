@@ -401,6 +401,59 @@ pod! {
 }
 
 pod! {
+    /// `struct taskstats` as its version 5 has it. Later versions added
+    /// fields behind these.
+    pub struct Taskstats {
+        pub version: u16,
+        pub _pad0: u16,
+        pub ac_exitcode: u32,
+        pub ac_flag: u8,
+        pub ac_nice: i8,
+        pub _pad1: [u8; 6],
+        pub cpu_count: u64,
+        pub cpu_delay_total: u64,
+        pub blkio_count: u64,
+        pub blkio_delay_total: u64,
+        pub swapin_count: u64,
+        pub swapin_delay_total: u64,
+        pub cpu_run_real_total: u64,
+        pub cpu_run_virtual_total: u64,
+        pub ac_comm: [u8; 32],
+        pub ac_sched: u8,
+        pub _pad2: [u8; 7],
+        pub ac_uid: u32,
+        pub ac_gid: u32,
+        pub ac_pid: u32,
+        pub ac_ppid: u32,
+        pub ac_btime: u32,
+        pub _pad3: u32,
+        pub ac_etime: u64,
+        pub ac_utime: u64,
+        pub ac_stime: u64,
+        pub ac_minflt: u64,
+        pub ac_majflt: u64,
+        pub coremem: u64,
+        pub virtmem: u64,
+        pub hiwater_rss: u64,
+        pub hiwater_vm: u64,
+        pub read_char: u64,
+        pub write_char: u64,
+        pub read_syscalls: u64,
+        pub write_syscalls: u64,
+        pub read_bytes: u64,
+        pub write_bytes: u64,
+        pub cancelled_write_bytes: u64,
+        pub nvcsw: u64,
+        pub nivcsw: u64,
+    }
+    size = 288;
+}
+
+impl Taskstats {
+    pub const VERSION: u16 = 5;
+}
+
+pod! {
     /// `struct pollfd`.
     pub struct Pollfd {
         pub fd: i32,
