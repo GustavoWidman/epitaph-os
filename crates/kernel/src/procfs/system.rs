@@ -902,6 +902,9 @@ fn meminfo() -> String {
     let shared = memory::in_use(Kind::Shared);
     let buffers: usize = block::devices().iter().map(|disk| disk.cache.len()).sum();
     let slabs = tally::pages(Use::Slabs);
+    // The fixed block of each online CPU occupies whole pages of the heap.
+    // Its interrupt stack has its own allocation under KernelStack.
+    let per_cpu = size_of::<percpu::PerCpu>().div_ceil(mm::PAGE_SIZE);
     let mut out = String::new();
     for (name, value) in [
         ("MemTotal", kib(stats.total_bytes)),
@@ -936,6 +939,10 @@ fn meminfo() -> String {
         ),
         ("VmallocUsed", pages(tally::pages(Use::Buffers))),
         ("VmallocChunk", 0),
+        ("Percpu", pages((per_cpu * percpu::all().count()) as u64)),
+        // There is no reserved contiguous memory area.
+        ("CmaTotal", 0),
+        ("CmaFree", 0),
         ("HardwareCorrupted", 0),
         ("AnonHugePages", 0),
         ("ShmemHugePages", 0),
