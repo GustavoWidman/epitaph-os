@@ -7,6 +7,8 @@
 //! is settled: [`REVISION`] changes with it, and a program runs as one for
 //! Linux under a kernel of another revision.
 
+pub mod translation;
+
 use crate::Pod;
 
 /// What the calls and the structures here are. A kernel has one revision of
