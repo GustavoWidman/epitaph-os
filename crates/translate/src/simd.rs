@@ -18,6 +18,19 @@ pub(super) enum Float {
     Div,
 }
 
+/// Registers for a scalar arithmetic operation. Arm clears the other
+/// lanes and legacy SSE preserves them. The ordinary expression handles
+/// NaN selection when the host and guest rules differ.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Scalar {
+    pub guest: Arch,
+    pub op: Float,
+    pub bits: u8,
+    pub dst: u8,
+    pub x: u8,
+    pub y: u8,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Lane {
     Greater(bool),

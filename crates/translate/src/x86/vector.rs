@@ -482,6 +482,16 @@ impl Reader<'_> {
                     0x5e => Float::Div,
                     _ => return None,
                 };
+                if let Operand::Register(reg) = rm {
+                    b.scalar.set(Some(crate::simd::Scalar {
+                        guest: b.guest,
+                        op,
+                        bits,
+                        dst,
+                        x: dst,
+                        y: VECTOR + reg * 2,
+                    }));
+                }
                 write(dst, b.float(op, bits, value, source))
             }
         }

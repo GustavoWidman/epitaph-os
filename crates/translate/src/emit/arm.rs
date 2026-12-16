@@ -384,6 +384,9 @@ impl Arm {
 }
 
 impl Machine for Arm {
+    fn numeric(&mut self, scalar: crate::simd::Scalar) -> Option<usize> {
+        self.scalar_number(scalar)
+    }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
         self.native_flags && (i.vector.is_some() || i.repeat.is_some() || i.shift.is_some())
     }

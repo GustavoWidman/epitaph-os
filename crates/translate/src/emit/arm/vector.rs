@@ -33,3 +33,39 @@ impl Arm {
         }
     }
 }
+
+impl Arm {
+    fn scalar_fp(&mut self, op: crate::simd::Float, bits: u8, x: u32, y: u32) {
+        use crate::simd::Float::*;
+        let operation = match op {
+            Mul => 0,
+            Div => 1,
+            Add => 2,
+            Sub => 3,
+        };
+        let precision = u32::from(bits == 64) << 22;
+        self.word(0x1e200800 | precision | y << 16 | operation << 12 | x << 5);
+    }
+
+    fn insert_low_lane(&mut self, dst: u32, src: u32, bits: u8) {
+        self.word(0x6e000400 | u32::from(bits / 8) << 16 | src << 5 | dst);
+    }
+
+    pub(super) fn scalar_number(&mut self, s: crate::simd::Scalar) -> Option<usize> {
+        use super::Machine;
+        if !self.native_flags {
+            return None;
+        }
+        let reg = |slot| u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
+        self.scalar_fp(s.op, s.bits, reg(s.x), reg(s.y));
+        // FCMEQ on the result itself tests for NaN without modifying
+        // NZCV. Only commit lane zero on the ordered path.
+        self.word(0x5e20e401 | (u32::from(s.bits == 64) << 22));
+        self.word(0x1e260021); // FMOV W1,S1
+        let nan = self.branch_zero(1, true);
+        self.insert_low_lane(reg(s.dst), 0, s.bits);
+        let done = self.jump(false);
+        self.bind(nan);
+        Some(done)
+    }
+}

@@ -693,6 +693,9 @@ impl Machine for X86 {
             self.write(to)
         }
     }
+    fn numeric(&mut self, scalar: crate::simd::Scalar) -> Option<usize> {
+        self.scalar_number(scalar)
+    }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
         self.1.is_some()
             && (i.vector.is_some()
