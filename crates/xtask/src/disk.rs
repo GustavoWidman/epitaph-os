@@ -182,7 +182,9 @@ pub(crate) fn build_packages_disk(
     store: &Store,
     ssh_host_key: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let image = build_dir(target).join("root.img");
+    let dir = build_dir(target);
+    fs::create_dir_all(&dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+    let image = dir.join("root.img");
     let tree = packages_root(target, store, ssh_host_key)?;
     write_disk(&image, &tree, &Size::of(&tree, PACKAGES_ROOM))?;
     Ok(image)
