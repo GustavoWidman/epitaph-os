@@ -1436,15 +1436,16 @@ impl<'a> Batch<'a> {
                 let Elements::Fixed(fixed) = &mut target.elements else {
                     return Err(Errno::EINVAL.into());
                 };
-                match Arc::make_mut(fixed).add(&shape, element.clone())? {
+                let fixed = Arc::make_mut(fixed);
+                match fixed.add(&shape, element.clone())? {
                     crate::set::Added::New => target.stale = true,
                     crate::set::Added::Same(old) => {
                         if flags & nlm::EXCL != 0 {
                             return Err(Errno::EEXIST.into());
                         }
-                        let timeout = element.timeout.load(Relaxed);
-                        if timeout != 0 {
-                            old.renew(self.host.now(), Some(timeout));
+                        if element.timeout.load(Relaxed) != 0 {
+                            fixed.renew(&old, &element);
+                            target.stale = true;
                         }
                         return Ok(());
                     }

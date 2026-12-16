@@ -426,6 +426,27 @@ impl Fixed {
         }
     }
 
+    /// Replace the times without resetting counters or changing a published element.
+    pub(crate) fn renew(&mut self, old: &Element, times: &Element) {
+        let renewed = Arc::new(Element {
+            key: old.key,
+            end: old.end,
+            flags: old.flags,
+            data: old.data,
+            object: old.object,
+            userdata: old.userdata.clone(),
+            expressions: old.expressions.clone(),
+            timeout: AtomicU64::new(times.timeout.load(Relaxed)),
+            expires: AtomicU64::new(times.expires.load(Relaxed)),
+        });
+        if old.is_catch_all() {
+            self.catch_all = Some(renewed);
+        } else {
+            self.tree.insert(Order::of(old), renewed);
+            self.near = None;
+        }
+    }
+
     /// The element with the key of `like`.
     pub fn find(&self, like: &Element) -> Option<Arc<Element>> {
         if like.is_catch_all() {

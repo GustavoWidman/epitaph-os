@@ -1,0 +1,83 @@
+//! Sets that change with packets, batches and time.
+
+mod common;
+
+use std::time::Duration;
+
+use abi::Errno;
+use common::{Batch, World};
+use filter::{
+    context::{family, Host},
+    data::Value,
+    set::{element, flag, Set},
+    wire::Put,
+};
+use net::netlink::{flags, AttributeWriter};
+
+fn set(batch: &mut Batch, bits: u32, more: impl FnOnce(&mut AttributeWriter)) {
+    batch.table().message(9, flags::CREATE, |out| {
+        out.string(1, b"t");
+        out.string(2, b"s");
+        out.be32(3, bits);
+        out.be32(5, 1);
+        out.be32(10, 1);
+        more(out);
+    });
+}
+
+fn timed(bits: u32, size: u32) -> Batch {
+    let mut batch = Batch::new(family::IPV4);
+    set(&mut batch, bits | flag::TIMEOUT, |out| {
+        out.nested(9, |out| out.be32(1, size));
+        out.be64(11, 5000);
+    });
+    batch
+}
+
+fn elements(batch: &mut Batch, kind: u16, flags: u16, fill: impl FnOnce(&mut AttributeWriter)) {
+    batch.message(kind, flags, |out| {
+        out.string(1, b"t");
+        out.string(2, b"s");
+        out.nested(3, fill);
+    });
+}
+
+fn key(out: &mut AttributeWriter, byte: u8) {
+    out.nested(1, |out| out.bytes(1, &[byte]));
+}
+
+fn current(world: &World) -> &Set {
+    world.ruleset.table(0).unwrap().set(0).unwrap()
+}
+
+fn contains(world: &World, byte: u8) -> bool {
+    let key = Value::new(&[byte]).unwrap();
+    current(world).get(&key, world.machine.now()).is_some()
+}
+
+#[test]
+fn a_failed_batch_cannot_renew_an_interval() {
+    let mut world = World::new();
+    let mut batch = timed(flag::INTERVAL, 1);
+    elements(&mut batch, 12, flags::CREATE, |out| {
+        out.nested(1, |out| key(out, 10))
+    });
+    world.load(&batch.end());
+    let renewal = || {
+        let mut batch = Batch::new(family::IPV4);
+        elements(&mut batch, 12, flags::CREATE, |out| {
+            out.nested(1, |out| {
+                key(out, 10);
+                out.be64(4, 1000);
+            });
+        });
+        batch
+    };
+    let failed = renewal().rule("missing", &[]).end();
+    assert_eq!(world.run(&failed)[0].error, Some(Errno::ENOENT));
+    world.machine.wait(Duration::from_secs(2));
+    assert!(contains(&world, 10));
+    world.load(&renewal().end());
+    world.machine.wait(Duration::from_secs(2));
+    assert!(!contains(&world, 10));
+}
