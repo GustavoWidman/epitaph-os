@@ -202,6 +202,10 @@ pub struct Media {
     block: AtomicU32,
     read_only: AtomicBool,
     sequence: AtomicU64,
+    /// Pages prefetched on a cache miss.
+    ahead: AtomicU64,
+    /// Nanoseconds the worker spent handling requests, across bindings.
+    busy: Arc<AtomicU64>,
 }
 
 impl Media {
@@ -211,6 +215,8 @@ impl Media {
             block: AtomicU32::new(SECTOR_SIZE as u32),
             read_only: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
+            ahead: AtomicU64::new(cache::READAHEAD),
+            busy: Arc::default(),
         }
     }
 
@@ -249,6 +255,18 @@ impl Disk {
         self.media().map_or(self.physical_sector_size, |m| {
             m.block.load(Ordering::Acquire)
         })
+    }
+
+    /// The read-ahead window, in pages.
+    pub fn read_ahead(&self) -> u64 {
+        self.media()
+            .map_or(cache::READAHEAD, |m| m.ahead.load(Ordering::Relaxed))
+    }
+
+    /// Milliseconds spent serving file requests.
+    pub fn busy_ms(&self) -> u64 {
+        self.media()
+            .map_or(0, |m| m.busy.load(Ordering::Relaxed) / 1_000_000)
     }
 
     /// Which medium is in the drive.

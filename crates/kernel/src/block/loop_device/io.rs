@@ -4,6 +4,7 @@
 
 use abi::{loop_device::LO_FLAGS_DIRECT_IO, Errno, FallocFlags};
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 use vfs::{Result, WriteAt};
 
 use super::{Backing, Loop, MAX_SECTORS};
@@ -39,18 +40,18 @@ pub(super) struct Queue {
 
 impl Queue {
     /// Starts the worker before publishing the binding.
-    pub(super) fn start() -> Result<Arc<Self>> {
+    pub(super) fn start(busy: Arc<AtomicU64>) -> Result<Arc<Self>> {
         let queue = Arc::new(Self {
             pending: IrqSpinLock::new(Pending::default()),
             ready: WaitQueue::new(),
             idle: WaitQueue::new(),
         });
         let worker = queue.clone();
-        sched::spawn("loop", move || worker.run()).map_err(|_| Errno::ENOMEM)?;
+        sched::spawn("loop", move || worker.run(&busy)).map_err(|_| Errno::ENOMEM)?;
         Ok(queue)
     }
 
-    fn run(&self) {
+    fn run(&self, busy: &AtomicU64) {
         let mut work = VecDeque::new();
         while self.ready.wait_until(|| {
             let mut pending = self.pending.lock();
@@ -63,7 +64,10 @@ impl Queue {
             core::mem::swap(&mut work, &mut pending.waiting);
             Some(true)
         }) {
+            let start = crate::time::now();
             Work::perform(work.make_contiguous());
+            let elapsed = crate::time::now().saturating_duration_since(start);
+            busy.fetch_add(crate::time::nanos(elapsed), Ordering::Relaxed);
             work.clear();
             let idle = {
                 let mut pending = self.pending.lock();

@@ -1017,7 +1017,7 @@ pub fn mount(
         return Ok(Arc::new(Ext4Fs { shared, root }));
     }
     if !read_only && device.read_only() {
-        return Err(Errno::EROFS);
+        return Err(Errno::EACCES);
     }
     // Opening and starting are their own functions so that neither frame
     // stays on the stack under the other: mounting runs on a task's small
