@@ -6,7 +6,7 @@ fn scatter(data: u64, mut mask: u64, deposit: bool) -> u64 {
     let mut out = 0;
     let mut packed = 1u64;
     while mask != 0 {
-        let sparse = mask & mask.wrapping_neg();
+        let sparse = mask.isolate_lowest_one();
         let (source, destination) = if deposit {
             (packed, sparse)
         } else {
@@ -143,7 +143,7 @@ pub(super) fn check() {
                         match group {
                             1 => x & x.wrapping_sub(1),
                             2 => x ^ x.wrapping_sub(1),
-                            _ => x & x.wrapping_neg(),
+                            _ => x.isolate_lowest_one(),
                         }
                     }
                     (0xf5, 0) => {
