@@ -95,6 +95,17 @@ pub(crate) struct Control {
     pub length: u64,
 }
 
+/// Socket messages have their own error for too many vectors.
+fn message_vectors(header: &Msghdr) -> Result<Vec<Iovec>> {
+    if header.msg_name != 0 && (header.msg_namelen as i32) < 0 {
+        return Err(Errno::EINVAL);
+    }
+    if header.msg_iovlen > u64::from(MAX_MESSAGES) {
+        return Err(Errno::EMSGSIZE);
+    }
+    iovecs(header.msg_iov, header.msg_iovlen)
+}
+
 /// A socket of any family, as the calls that take any find it.
 pub(crate) enum AnySocket {
     Inet(crate::inet::Socket),
@@ -281,7 +292,7 @@ impl AnySocket {
     }
 
     fn send_message(&self, file: &OpenFile, header: &Msghdr, raw_flags: u32) -> Result {
-        let vectors = iovecs(header.msg_iov, header.msg_iovlen)?;
+        let vectors = message_vectors(header)?;
         let to = Name::read_some(header.msg_name, header.msg_namelen)?;
         let control = Control {
             address: header.msg_control,
@@ -977,7 +988,7 @@ fn address_bytes(name: &Address, out: &mut [u8; SOCKADDR_UN]) -> usize {
 pub fn recvmsg(fd: i32, message: u64, raw_flags: u32) -> Result {
     let (file, socket) = socket_of(fd)?;
     let mut header: Msghdr = uaccess::read(message)?;
-    let vectors = iovecs(header.msg_iov, header.msg_iovlen)?;
+    let vectors = message_vectors(&header)?;
     let length = socket.receive_message(&file, &vectors, &mut header, raw_flags)?;
     uaccess::write(message, &header)?;
     Ok(length)
@@ -1000,7 +1011,7 @@ pub fn recvmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32, timeout: u64
     for index in 0..count.min(MAX_MESSAGES) {
         let at = messages + u64::from(index) * size_of::<Mmsghdr>() as u64;
         let result = uaccess::read::<Mmsghdr>(at).and_then(|mut entry| {
-            let vectors = iovecs(entry.msg_hdr.msg_iov, entry.msg_hdr.msg_iovlen)?;
+            let vectors = message_vectors(&entry.msg_hdr)?;
             let length = socket.receive_message(&file, &vectors, &mut entry.msg_hdr, raw_flags)?;
             entry.msg_len = length as u32;
             uaccess::write(at, &entry)?;
