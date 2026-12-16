@@ -105,6 +105,25 @@ impl FileOps for PidFd {
         Err(Errno::EINVAL)
     }
 
+    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        // PIDFD_GET_*_NAMESPACE follows the order of the links in /proc/pid/ns.
+        if !(0xff01..=0xff0a).contains(&cmd) {
+            return Err(Errno::ENOTTY);
+        }
+        let process = self.target.process()?;
+        if arg != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let task = self.target.task().ok_or(Errno::ESRCH)?;
+        let thread = task.user().ok_or(Errno::ESRCH)?;
+        let namespaces = thread.live_namespaces().ok_or(Errno::ESRCH)?;
+        process.check_inspect().map_err(|_| Errno::EACCES)?;
+        let namespace = namespaces
+            .link((cmd - 0xff01) as usize, process, &thread.cred())
+            .ok_or(Errno::EOPNOTSUPP)?;
+        crate::fs::nsfs::install(namespace)
+    }
+
     fn poll(&self, _file: &OpenFile) -> PollEvents {
         let gone = self.target.process().is_err();
         let ended = match &self.target {
