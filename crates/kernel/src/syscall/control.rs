@@ -116,7 +116,7 @@ fn index(data: &[u8]) -> Option<u32> {
 /// What a socket with `options` tells of a datagram.
 pub(super) fn told(net: &Net, options: &Common, arrival: &Arrival) -> Vec<Control> {
     let tells = options.tells;
-    let mut told = Vec::new();
+    let mut told = Vec::from_iter(options.stamps.told(arrival.at));
     if tells == Tells::default() && arrival.segment.is_none() {
         return told;
     }

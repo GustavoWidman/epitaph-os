@@ -31,6 +31,7 @@ use alloc::{
 use core::{
     fmt::Write,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 use abi::{Errno, Ioctl, Signal, Ucred};
@@ -41,13 +42,14 @@ use vfs::{FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 use crate::{
     fs::nameless::socket_inode,
     namespace::{Identity, Net, NetNs},
-    netdev::ioctl,
+    netdev::{ioctl, socket::Control},
     poll::Head,
     process::{
         self, current,
         signal::{self, Restart, SI_USER},
         Process,
     },
+    stamp::Stamps,
     sync::IrqSpinLock,
     uaccess,
 };
@@ -194,6 +196,8 @@ struct Message {
     _in_flight: InFlight,
     cred: Sender,
     from: Address,
+    /// When it came, if its socket was to tell so.
+    at: Option<Duration>,
 }
 
 impl Message {
@@ -249,6 +253,7 @@ struct State {
     send_buffer: usize,
     receive_buffer: usize,
     pass_cred: bool,
+    stamps: Stamps,
     /// No more to read: `SHUT_RD`, or the peer's `SHUT_WR` or close.
     read_shut: bool,
     /// No more to write: `SHUT_WR`, or the peer's `SHUT_RD` or close.
@@ -303,6 +308,8 @@ pub struct Received {
     /// The sender's credentials, when the socket passes them.
     pub cred: Option<Sender>,
     pub from: Address,
+    /// When the message came, when the socket tells so. A stream has none.
+    pub stamp: Option<Control>,
 }
 
 /// `send` and `recv` flags the sockets act on.
@@ -371,6 +378,7 @@ impl Socket {
                 send_buffer: DEFAULT_BUFFER,
                 receive_buffer: DEFAULT_BUFFER,
                 pass_cred: false,
+                stamps: Stamps::default(),
                 read_shut: false,
                 write_shut: false,
                 peer: None,
@@ -745,6 +753,7 @@ impl Socket {
             _in_flight: ancillary.in_flight,
             cred: ancillary.cred.unwrap_or_else(Sender::sending),
             from,
+            at: None,
         }
     }
 
@@ -846,9 +855,9 @@ impl Socket {
                 return Ok(None);
             }
             state.queued += charge;
-            state
-                .queue
-                .push_back(message.take().expect("a message is sent once"));
+            let mut message = message.take().expect("a message is sent once");
+            message.at = state.stamps.now();
+            state.queue.push_back(message);
             Ok(Some(()))
         };
         match push()? {
@@ -888,6 +897,7 @@ impl Socket {
                         rights: Vec::new(),
                         cred: None,
                         from: Address::Unnamed,
+                        stamp: None,
                     }));
                 }
                 return Ok(None);
@@ -994,6 +1004,14 @@ impl Socket {
 
     pub fn set_pass_cred(&self, on: bool) {
         self.state.lock().pass_cred = on;
+    }
+
+    pub fn stamps(&self) -> Stamps {
+        self.state.lock().stamps
+    }
+
+    pub fn set_stamps(&self, name: u32, on: bool) {
+        self.state.lock().stamps.set(name, on);
     }
 
     /// `SO_PEERCRED`: the peer's credentials when it connected, or the
@@ -1168,6 +1186,7 @@ fn take_stream(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
         rights,
         cred,
         from: Address::Unnamed,
+        stamp: None,
     }
 }
 
@@ -1181,6 +1200,7 @@ fn take_message(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
         message.cred.clone(),
         message.from.clone(),
     );
+    let stamp = state.stamps.told(message.at);
     let rights = if peek {
         Vec::new()
     } else {
@@ -1194,6 +1214,7 @@ fn take_message(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
         rights,
         cred: Some(cred),
         from,
+        stamp,
     }
 }
 

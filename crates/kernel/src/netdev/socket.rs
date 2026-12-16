@@ -13,6 +13,7 @@ use crate::{
     namespace::Net,
     poll::Head,
     process::signal::Restart,
+    stamp::Stamps,
 };
 
 /// What a queued message costs besides its bytes, about what Linux charges
@@ -33,6 +34,7 @@ pub struct Settings {
     pub send_timeout: Option<Duration>,
     /// `SO_PASSCRED`: messages come with their sender's credentials.
     pub pass_cred: bool,
+    pub stamps: Stamps,
 }
 
 impl Default for Settings {
@@ -43,6 +45,7 @@ impl Default for Settings {
             receive_timeout: None,
             send_timeout: None,
             pass_cred: false,
+            stamps: Stamps::default(),
         }
     }
 }

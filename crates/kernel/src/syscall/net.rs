@@ -25,6 +25,7 @@ use crate::{
     namespace::Net,
     pidfd::{self, PidFd},
     process::{self, current},
+    stamp::Stamps,
     uaccess,
     unix::{self, Address, Ancillary, Flags, Kind, Received, Sender, Socket},
     uring,
@@ -580,6 +581,7 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
         SocketOption::SO_SNDBUF => int(send),
         SocketOption::SO_RCVBUF => int(receive),
         SocketOption::SO_PASSCRED => int(socket.pass_cred().into()),
+        SocketOption(name) if Stamps::have(name) => int(socket.stamps().is_on(name).into()),
         SocketOption::SO_ACCEPTCONN => int(socket.listening().into()),
         SocketOption::SO_PEERPIDFD => {
             let process = socket.peer_process().ok_or(Errno::ENODATA)?;
@@ -640,6 +642,7 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
             socket.set_buffer(false, int()?.max(0) as usize);
         }
         SocketOption::SO_PASSCRED => socket.set_pass_cred(int()? != 0),
+        SocketOption(name) if Stamps::have(name) => socket.set_stamps(name, int()? != 0),
         SocketOption::SO_REUSEADDR
         | SocketOption::SO_KEEPALIVE
         | SocketOption::SO_BROADCAST
@@ -863,6 +866,13 @@ fn write_control(header: &Msghdr, received: Received, raw_flags: u32) -> Result<
         out.extend_from_slice(data);
         out.resize(cmsg_align(out.len()), 0);
     };
+    if let Some(stamp) = received.stamp {
+        if size_of::<Cmsghdr>() + stamp.data.len() <= room {
+            put(&mut out, stamp.kind as i32, &stamp.data);
+        } else {
+            cut = true;
+        }
+    }
     if let Some(cred) = received.cred {
         if out.len() + size_of::<Cmsghdr>() + size_of::<Ucred>() <= room {
             put(&mut out, SCM_CREDENTIALS, cred.shown().as_bytes());

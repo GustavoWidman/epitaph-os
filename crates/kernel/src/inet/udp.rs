@@ -457,6 +457,7 @@ impl UdpSocket {
                 .filter
                 .keep_datagram(&self.net, datagram, datagram.upper..end, index);
             message.data.truncate(keep.saturating_sub(udp::HEADER));
+            message.arrival.at = state.options.stamps.now();
             let wanted = keep != 0 && !state.read_shut;
             let queued = wanted && state.inbox.push(message, limit);
             if !queued {
