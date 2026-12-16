@@ -843,6 +843,34 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
             );
         }
         _ if w & 0x9ff80c00 == 0x0f000400 => modified_immediate(b, i, dst)?,
+        _ if w & 0xbfe08c00 == 0x0e000000 => {
+            let words = (i.field(13, 2) + 1) * 2;
+            for half in 0..2 {
+                let mut result = Imm(0);
+                if half == 0 || i.bit(30) {
+                    for bit in (0..64).step_by(8) {
+                        let index = b.low(b.alu(Shr, Reg(y + half), Imm(bit)), 8);
+                        let mut word = Reg(x);
+                        for part in 1..words {
+                            let slot = VECTOR + (2 * n + part as u8) % 64;
+                            let selected = b.alu(Eq, b.alu(Shr, index, Imm(3)), Imm(part.into()));
+                            word = b.select(selected, Reg(slot), word)
+                        }
+                        // The scalar shift masks its count to six bits.
+                        let byte = b.alu(Shr, word, b.alu(Shl, index, Imm(3)));
+                        let fallback = if i.bit(12) {
+                            b.alu(Shr, Reg(dst + half), Imm(bit))
+                        } else {
+                            Imm(0)
+                        };
+                        let valid = b.alu(Less, index, Imm(u64::from(words * 8)));
+                        let lane = b.low(b.select(valid, byte, fallback), 8);
+                        result = b.alu(Or, result, b.alu(Shl, lane, Imm(bit)))
+                    }
+                }
+                b.write(dst + half, result)
+            }
+        }
         _ if matches!(w & 0xbf20bc00, 0x0e001800 | 0x0e002800) => {
             let width = 8 << i.field(22, 2);
             if width == 64 && !i.bit(30) {
