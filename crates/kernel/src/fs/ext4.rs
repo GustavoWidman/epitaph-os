@@ -1175,9 +1175,17 @@ pub fn check_options(options: &[u8]) -> vfs::Result<()> {
             Some(("data_err", value)) => matches!(value, "ignore" | "abort"),
             Some(("jqfmt", value)) => matches!(value, "vfsold" | "vfsv0" | "vfsv1"),
             Some((key, value)) => {
-                let Ok(n) = value.parse::<u32>() else {
-                    return Err(Errno::EINVAL);
+                let value = value.strip_suffix('\n').unwrap_or(value);
+                let digits = value.strip_prefix('+').unwrap_or(value);
+                let (digits, base) = match digits.as_bytes() {
+                    [b'0', b'x' | b'X', ..] => (&digits[2..], 16),
+                    [b'0', ..] => (digits, 8),
+                    _ => (digits, 10),
                 };
+                if digits.starts_with('+') {
+                    return Err(Errno::EINVAL);
+                }
+                let n = u32::from_str_radix(digits, base).map_err(|_| Errno::EINVAL)?;
                 match key {
                     "commit" => n <= i32::MAX as u32 / 1000,
                     "inode_readahead_blks" => n == 0 || n.is_power_of_two() && n <= 1 << 30,
