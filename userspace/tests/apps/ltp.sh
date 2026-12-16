@@ -212,8 +212,6 @@ prot_hsymlinks
 remap_file_pages01 remap_file_pages02
 # request_key with a forbidden destination returns ENOKEY.
 request_key04
-# Using the nonleader TID returns ESRCH.
-rt_sigqueueinfo01
 # SCHED_DEADLINE returns EINVAL.
 sched_getattr01 sched_setattr01
 # UDP MSG_MORE sends immediately.
