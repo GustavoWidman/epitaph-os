@@ -66,9 +66,9 @@ use cred::FILE_CAPS_XATTR;
 use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
-    Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage, FsStats, Handle,
-    Inode, Metadata, NewNode, Page, PageSet, PollEvents, RenameMode, SetAttr, TimeSet, Watcher,
-    WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage,
+    FsStats, Handle, Inode, Metadata, NewNode, Page, PageSet, PollEvents, RenameMode, SetAttr,
+    TimeSet, Watcher, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -97,15 +97,23 @@ const COMMIT_INTERVAL: Duration = Duration::from_secs(5);
 /// inode to let go of it: the kernel holds one for a moment while it writes
 /// files back or reclaims memory, a program for as long as it likes.
 const ORPHAN_WAIT: Duration = Duration::from_secs(1);
-/// The most blocks adding a name or a small file takes: the new inode's,
-/// and the directory's as it grows or turns into an indexed one.
-const NAME_CHANGE_BLOCKS: u64 = 8;
+/// The most blocks adding a name or a small file takes: the new inode's, one
+/// for the access control lists it gets from the directory, and the
+/// directory's as it grows or turns into an indexed one.
+const NAME_CHANGE_BLOCKS: u64 = 9;
 /// The largest file a 4 KiB-block filesystem addresses: 2^32 blocks.
 const MAX_FILE: u64 = PAGE << 32;
 /// What [`Node`] knows about a file's capabilities.
 const FILE_CAPS_UNKNOWN: u8 = 0;
 const FILE_CAPS_NONE: u8 = 1;
 const FILE_CAPS_SOME: u8 = 2;
+/// What [`Node`] knows about a file's access control lists: nothing, that
+/// there is none, that there is only a default one, or that there is one of
+/// who may use it.
+const ACLS_UNKNOWN: u8 = 0;
+const ACLS_NONE: u8 = 1;
+const ACLS_DEFAULT: u8 = 2;
+const ACLS_ACCESS: u8 = 3;
 
 /// The inode of the root directory.
 const ROOT_INO: u32 = 2;
@@ -272,6 +280,20 @@ fn sequence_value(sequence: Option<u32>) -> u64 {
 
 fn sequence_of(value: u64) -> Option<u32> {
     u32::try_from(value).ok()
+}
+
+/// The attributes a new file with `acls` starts with.
+fn stored_acls(acls: &Acls) -> Vec<ext4::Xattr> {
+    let mut stored = Vec::new();
+    for kind in [AclKind::Default, AclKind::Access] {
+        if let Some(acl) = acls.get(kind) {
+            stored.push(ext4::Xattr {
+                name: kind.xattr().to_vec(),
+                value: acl.to_xattr(|_, id| Some(id)),
+            });
+        }
+    }
+    stored
 }
 
 fn ext4_time(time: Timespec) -> ext4::Time {
@@ -1110,8 +1132,28 @@ fn start(
     Ok(Arc::new(Ext4Fs { shared, root }))
 }
 
+/// Refuses `noacl` with `EINVAL`, as Linux has no such option: access lists
+/// are always followed. Any other option means nothing here.
+pub fn check_options(options: &[u8]) -> vfs::Result<()> {
+    match options
+        .split(|&byte| byte == b',')
+        .any(|one| one == b"noacl")
+    {
+        true => Err(Errno::EINVAL),
+        false => Ok(()),
+    }
+}
+
 impl FileSystem for Ext4Fs {
+    fn reconfigure(&self, options: &[u8], _cred: &vfs::Cred) -> vfs::Result<()> {
+        check_options(options)
+    }
+
     fn finds_by_handle(&self, _connectable: bool) -> bool {
+        true
+    }
+
+    fn keeps_acls(&self) -> bool {
         true
     }
 
@@ -1574,6 +1616,12 @@ struct Node {
     /// every write asks. Changes and answers both hold the filesystem's
     /// lock.
     file_caps: AtomicU8,
+    /// What is known of the access control lists, one of `ACLS_*`: every
+    /// walk through a directory asks. Changes and answers both hold the
+    /// filesystem's lock.
+    knows_acls: AtomicU8,
+    /// The lists, where `knows_acls` says that there are any.
+    acls: SpinLock<Acls>,
     me: Weak<Node>,
 }
 
@@ -1612,6 +1660,10 @@ impl Node {
             return node.clone();
         }
         let ino = raw.ino;
+        let knows_acls = match raw.may_have_xattrs() {
+            true => ACLS_UNKNOWN,
+            false => ACLS_NONE,
+        };
         let node = Arc::new_cyclic(|me| Node {
             shared: shared.clone(),
             ino,
@@ -1639,6 +1691,8 @@ impl Node {
             emptied: AtomicBool::new(false),
             linkable: AtomicBool::new(false),
             file_caps: AtomicU8::new(FILE_CAPS_UNKNOWN),
+            knows_acls: AtomicU8::new(knows_acls),
+            acls: SpinLock::new(Acls::default()),
             me: me.clone(),
         });
         nodes.insert(ino, node.clone());
@@ -1673,6 +1727,65 @@ impl Node {
         // First, as a change may free the block that the inode names.
         let fs = self.shared.fs.read();
         fs.xattrs(&self.raw()).map_err(report)
+    }
+
+    /// The access control lists of the file, for a caller that holds the
+    /// lock of the filesystem.
+    fn acls_in(&self, fs: &Filesystem<Source>) -> Result<Acls, Errno> {
+        match self.knows_acls.load(Ordering::Acquire) {
+            ACLS_NONE => return Ok(Acls::default()),
+            ACLS_UNKNOWN => {}
+            _ => return Ok(self.acls.lock().clone()),
+        }
+        let mut acls = Acls::default();
+        for xattr in fs.xattrs(&self.raw()).map_err(report)? {
+            let Some(kind) = AclKind::of_xattr(&xattr.name) else {
+                continue;
+            };
+            let acl = Acl::from_xattr(&xattr.value)?.map(Arc::new);
+            match kind {
+                AclKind::Access => acls.access = acl,
+                AclKind::Default => acls.default = acl,
+            }
+        }
+        self.keep_acls(acls.clone());
+        Ok(acls)
+    }
+
+    /// Keeps `acls`, which the file has, for a caller that holds the lock of
+    /// the filesystem.
+    fn keep_acls(&self, acls: Acls) {
+        let known = match (&acls.access, &acls.default) {
+            (Some(_), _) => ACLS_ACCESS,
+            (None, Some(_)) => ACLS_DEFAULT,
+            (None, None) => ACLS_NONE,
+        };
+        let old = core::mem::replace(&mut *self.acls.lock(), acls);
+        self.knows_acls.store(known, Ordering::Release);
+        drop(old);
+    }
+
+    /// Writes the list of `kind` in `acls` down, or removes the one that the
+    /// disk has if there is none.
+    fn store_acl(
+        &self,
+        fs: &mut Filesystem<Source>,
+        kind: AclKind,
+        acls: &Acls,
+        now: ext4::Time,
+    ) -> Result<(), Errno> {
+        let name = kind.xattr();
+        let stored = match acls.get(kind) {
+            Some(acl) => {
+                let value = acl.to_xattr(|_, id| Some(id));
+                fs.set_xattr(self.ino, name, &value, ext4::XattrSet::Any, now)
+            }
+            None => match fs.remove_xattr(self.ino, name, now) {
+                Err(Error::NotFound) => Ok(()),
+                removed => removed,
+            },
+        };
+        stored.map_err(report)
     }
 
     /// Holds off the changes to the file. `EAGAIN` for a caller that must
@@ -2690,7 +2803,10 @@ impl Inode for Node {
             nlink: u32::from(raw.links),
             uid: raw.uid,
             gid: raw.gid,
-            may_have_acl: false,
+            may_have_acl: matches!(
+                self.knows_acls.load(Ordering::Acquire),
+                ACLS_UNKNOWN | ACLS_ACCESS
+            ),
             rdev: Dev::new(raw.rdev.0, raw.rdev.1),
             size,
             blocks,
@@ -2727,6 +2843,14 @@ impl Inode for Node {
         };
         if attr.size.is_none() || change != ext4::Attr::default() {
             let mut fs = self.shared.fs.write();
+            if let Some(perm) = attr.perm {
+                let mut acls = self.acls_in(&fs)?;
+                if acls.access.is_some() {
+                    acls.set_perm(perm);
+                    self.store_acl(&mut fs, AclKind::Access, &acls, now)?;
+                    self.keep_acls(acls);
+                }
+            }
             let raw = fs.set_attr(self.ino, change, now).map_err(report)?;
             if change.mtime.is_some() {
                 *self.mtime.lock() = None;
@@ -3371,7 +3495,7 @@ impl Inode for Node {
             perm: node.perm as u16,
             uid: node.uid,
             gid: node.gid,
-            xattrs: &[],
+            xattrs: &stored_acls(&node.acls),
         };
         self.shared.room_for_names()?;
         let child = {
@@ -3379,7 +3503,9 @@ impl Inode for Node {
             let raw = fs.create(self.ino, name, new, now()).map_err(report)?;
             self.shared.refresh(&fs, self.ino);
             self.name(name, Some(raw.ino));
-            Node::insert(&self.shared, &fs, raw)
+            let child = Node::insert(&self.shared, &fs, raw);
+            child.keep_acls(node.acls);
+            child
         };
         self.shared.after_change();
         Ok(child)
@@ -3394,12 +3520,13 @@ impl Inode for Node {
             perm: node.perm as u16,
             uid: node.uid,
             gid: node.gid,
-            xattrs: &[],
+            xattrs: &stored_acls(&node.acls),
         };
         let file = {
             let mut fs = self.shared.fs.write();
             let raw = fs.create_unnamed(self.ino, new, now()).map_err(report)?;
             let file = Node::insert(&self.shared, &fs, raw);
+            file.keep_acls(node.acls);
             file.linkable.store(linkable, Ordering::Relaxed);
             self.shared.orphans.lock().insert(file.ino);
             file
@@ -3560,6 +3687,47 @@ impl Inode for Node {
             }
             known => known == FILE_CAPS_SOME,
         }
+    }
+
+    fn acl(&self, kind: AclKind) -> vfs::Result<Option<Arc<Acl>>> {
+        if self.knows_acls.load(Ordering::Acquire) == ACLS_NONE {
+            return Ok(None);
+        }
+        let fs = self.shared.fs.read();
+        Ok(self.acls_in(&fs)?.get(kind).cloned())
+    }
+
+    fn set_acl(
+        &self,
+        kind: AclKind,
+        acl: Option<Arc<Acl>>,
+        keeps_group_id: bool,
+    ) -> vfs::Result<()> {
+        self.shared.writable()?;
+        // As on Linux, the bit stays when a list goes away.
+        let drops_group_id = kind == AclKind::Access && acl.is_some() && !keeps_group_id;
+        {
+            let mut fs = self.shared.fs.write();
+            let now = now();
+            let mut acls = self.acls_in(&fs)?;
+            let old = self.raw().perm();
+            let mut perm = acls.set(kind, acl, old);
+            if drops_group_id {
+                perm &= !S_ISGID;
+            }
+            self.store_acl(&mut fs, kind, &acls, now)?;
+            self.keep_acls(acls);
+            if perm != old {
+                let change = ext4::Attr {
+                    perm: Some(perm as u16),
+                    ..ext4::Attr::default()
+                };
+                fs.set_attr(self.ino, change, now).map_err(report)?;
+            }
+            self.shared.refresh(&fs, self.ino);
+        }
+        self.shared.after_change();
+        Ok(())
     }
 
     fn getxattr(&self, name: &[u8]) -> vfs::Result<Vec<u8>> {

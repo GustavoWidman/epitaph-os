@@ -259,7 +259,7 @@ fn filesystem(
     let cred = process::cred();
     cred.require_in(&owner_of(kind, &cred), Capability::SysAdmin)?;
     match kind {
-        b"ext4" => {}
+        b"ext4" => fs::ext4::check_options(options)?,
         b"overlay" => return fs::overlay(Asked::parse(options, &layer)?, &cred),
         _ => return fs::filesystem(kind, options),
     }
