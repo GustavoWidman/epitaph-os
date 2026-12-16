@@ -1112,6 +1112,35 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ => {
             let logic = w & 0xbfe0fc00;
             let packed = w & 0xbf20fc00;
+            if i.bit(30) {
+                use crate::simd::Packed as P;
+                let bits = 8 << i.field(22, 2);
+                let op = match logic {
+                    0x0e201c00 => Some(P::And),
+                    0x0ea01c00 => Some(P::Or),
+                    0x2e201c00 => Some(P::Xor),
+                    0x0e601c00 => Some(P::Bic),
+                    0x2e206c00 | 0x0e606c00 => Some(P::Min),
+                    0x2e206400 | 0x0e606400 => Some(P::Max),
+                    _ => match packed {
+                        0x0e208400 => Some(P::Add),
+                        0x2e208400 => Some(P::Sub),
+                        0x2e208c00 if bits < 64 => Some(P::Equal),
+                        0x0e203400 if bits < 64 => Some(P::Greater),
+                        0x0e209c00 if bits == 16 => Some(P::Mul),
+                        _ => None,
+                    },
+                };
+                if let Some(op) = op {
+                    b.vector.set(Some(crate::simd::Vector {
+                        dst,
+                        x,
+                        y,
+                        op,
+                        bits,
+                    }));
+                }
+            }
             for half in 0..2 {
                 let (a, c) = (Reg(x + half), Reg(y + half));
                 let value = match logic {

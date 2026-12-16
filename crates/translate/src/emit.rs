@@ -75,6 +75,7 @@ trait Machine {
     fn read(&mut self, second: bool, from: Place);
     fn write(&mut self, to: Place);
     fn apply(&mut self, op: Op, features: Features);
+    fn whole_vector(&self, i: &Instruction) -> bool;
     fn instruction(&mut self, _i: &Instruction) -> bool {
         false
     }
@@ -142,6 +143,9 @@ fn body<M: Machine>(
     let maps: Vec<_> = insns
         .iter()
         .map(|i| {
+            if m.whole_vector(i) {
+                return Vec::new();
+            }
             let (map, bytes) = allocate(i, m.temps());
             size = size.max(bytes);
             map
@@ -151,14 +155,6 @@ fn body<M: Machine>(
     m.frame(size, true);
     let mut flags = FlagSource::Inverted;
     for (index, (i, mut map)) in insns.iter().zip(maps).enumerate() {
-        // A sole result may land in its final register at the last
-        // operation. Earlier operations still see the incoming value,
-        // including on every fault path.
-        if let [(r, Value::Temp(t))] = i.writes.as_slice() {
-            if *r != PC && !i.steps[t + 1..].iter().any(|s| s.live) {
-                map[*t] = Place::State(*r);
-            }
-        }
         sites.push(Site {
             flags,
             offset: m.code().len(),
@@ -166,6 +162,14 @@ fn body<M: Machine>(
         });
         if m.instruction(i) {
             continue;
+        }
+        // A sole result may land in its final register at the last
+        // operation. Earlier operations still see the incoming value,
+        // including on every fault path.
+        if let [(r, Value::Temp(t))] = i.writes.as_slice() {
+            if *r != PC && !i.steps[t + 1..].iter().any(|s| s.live) {
+                map[*t] = Place::State(*r);
+            }
         }
         let place = |v| match v {
             Value::Imm(x) => Place::Immediate(x),

@@ -187,6 +187,37 @@ mod tests {
     }
 
     #[test]
+    fn packed_registers_survive_links_and_aliases() {
+        // PADDUSB XMM15,XMM14 followed by PUNPCKHBW XMM15,XMM15.
+        let mut cache = Cache::default();
+        for (pc, bytes) in [
+            (0, [0x66, 0x45, 0x0f, 0xdc, 0xfe]),
+            (5, [0x66, 0x45, 0x0f, 0x68, 0xff]),
+        ] {
+            let u = unit(
+                Arch::X86,
+                HOST,
+                Features::default(),
+                pc,
+                cache.base(),
+                |p| (p == pc).then_some(&bytes[..]),
+            )
+            .unwrap();
+            cache.insert(pc, u).unwrap();
+        }
+        let mut state = State::default();
+        state.v[14] = [11, 0x8080808080808080];
+        state.v[15] = [22, 0x8877665544332211];
+        assert_eq!(
+            cache.enter(0, &mut state, &mut Arena::new()),
+            Exit::Indirect
+        );
+        assert_eq!(state.v[15], [0xc4c4b3b3a2a29191, 0xfffff7f7e6e6d5d5]);
+        assert_eq!(state.v[14], [11, 0x8080808080808080]);
+        assert_eq!(state.pc, 10);
+    }
+
+    #[test]
     fn branch_conditions_and_flag_homes_agree() {
         let mut arena = Arena::new();
         for cc in 0..16 {

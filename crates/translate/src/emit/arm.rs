@@ -117,6 +117,30 @@ impl Arm {
             }
         }
     }
+    fn neon(&mut self, v: crate::simd::Vector) {
+        use crate::simd::Packed::*;
+        let reg = |slot: u8| u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
+        let size = (v.bits.ilog2() - 3) << 22;
+        let unsigned = |signed: bool| u32::from(!signed) << 29;
+        let opcode = match v.op {
+            Copy | Or => 0x4ea01c00,
+            And => 0x4e201c00,
+            Xor => 0x6e201c00,
+            Bic => 0x4e601c00,
+            Add => 0x4e208400 | size,
+            Sub => 0x6e208400 | size,
+            Mul => 0x4e209c00 | size,
+            Equal => 0x6e208c00 | size,
+            Greater => 0x4e203400 | size,
+            Min => 0x4e206c00 | size | unsigned(v.bits == 16),
+            Max => 0x4e206400 | size | unsigned(v.bits == 16),
+            SaturatingAdd(signed) => 0x4e200c00 | size | unsigned(signed),
+            SaturatingSub(signed) => 0x4e202c00 | size | unsigned(signed),
+            Average => 0x6e201400 | size,
+            Zip(high) => 0x4e003800 | size | (u32::from(high) << 14),
+        };
+        self.word(opcode | reg(v.y) << 16 | reg(v.x) << 5 | reg(v.dst));
+    }
     fn word(&mut self, w: u32) {
         self.code.extend_from_slice(&w.to_le_bytes())
     }
@@ -354,6 +378,18 @@ impl Arm {
 }
 
 impl Machine for Arm {
+    fn whole_vector(&self, i: &crate::ir::Instruction) -> bool {
+        self.native_flags && i.vector.is_some()
+    }
+    fn instruction(&mut self, i: &crate::ir::Instruction) -> bool {
+        if self.whole_vector(i) {
+            if !i.writes.is_empty() {
+                self.neon(i.vector.unwrap())
+            }
+            return true;
+        }
+        false
+    }
     fn temps(&self) -> &'static [u8] {
         if self.native_flags {
             &[23, 24, 25]

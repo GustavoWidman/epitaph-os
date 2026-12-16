@@ -720,7 +720,7 @@ fn rotates() {
     for i in 0..128u32 {
         let mut case = Case::generate(Arch::Arm, &mut rng, 0);
         let wide = i & 1;
-        let count = i / 2 & (31 | wide << 5);
+        let count = (i / 2) & (31 | wide << 5);
         // EXTR W1,W2,W2,#n aliases an immediate rotate.
         let word = 0x13820041 | wide << 31 | wide << 22 | count << 10;
         case.bytes = word.to_le_bytes().to_vec();

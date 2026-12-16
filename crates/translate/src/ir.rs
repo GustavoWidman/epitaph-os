@@ -116,6 +116,7 @@ pub(super) struct Arithmetic {
 
 #[derive(Debug)]
 pub(super) struct Instruction {
+    pub vector: Option<crate::simd::Vector>,
     pub(super) arithmetic: Option<Arithmetic>,
     pub(super) condition: Option<u8>,
     pub(super) pc: u64,
@@ -125,6 +126,7 @@ pub(super) struct Instruction {
 }
 
 pub(super) struct Builder {
+    pub vector: Cell<Option<crate::simd::Vector>>,
     pub(super) guest: Arch,
     pub(super) exit: Cell<Option<Exit>>,
     predicate: Cell<Option<Value>>,
@@ -141,6 +143,7 @@ pub(super) fn mask(bits: u8) -> u64 {
 impl Builder {
     pub(super) fn new(guest: Arch) -> Self {
         Self {
+            vector: Cell::new(None),
             guest,
             exit: Cell::new(None),
             predicate: Cell::new(None),
@@ -164,6 +167,7 @@ impl Builder {
             self.write(crate::RESERVATION, Imm(0));
         }
         Instruction {
+            vector: self.vector.get(),
             pc,
             predicate: self.predicate.get(),
             arithmetic: self.arithmetic.get(),

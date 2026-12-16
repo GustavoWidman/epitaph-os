@@ -32,6 +32,38 @@ pub(super) enum Lane {
     SaturatingSub(bool),
 }
 
+/// Register-only operations that can use a whole host vector. Slots
+/// refer to the low halves. The ordinary steps keep both halves visible
+/// to liveness and provide a reference on hosts without a matching op.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Vector {
+    pub dst: u8,
+    pub x: u8,
+    pub y: u8,
+    pub op: Packed,
+    pub bits: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Packed {
+    Copy,
+    And,
+    Or,
+    Xor,
+    Bic,
+    Add,
+    Sub,
+    Mul,
+    Equal,
+    Greater,
+    Min,
+    Max,
+    SaturatingAdd(bool),
+    SaturatingSub(bool),
+    Average,
+    Zip(bool),
+}
+
 fn infinity(bits: u8) -> u64 {
     if bits == 64 {
         f64::INFINITY.to_bits()

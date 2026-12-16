@@ -64,6 +64,48 @@ impl X86 {
         }
         x
     }
+    fn movdqu(&mut self, load: bool, xmm: u8, slot: u8) {
+        self.bytes(&[
+            0xf3,
+            0x0f,
+            if load { 0x6f } else { 0x7f },
+            0x87 | (xmm << 3),
+        ]);
+        self.bytes(&(u32::from(slot) * 8).to_le_bytes());
+    }
+    fn sse2(&mut self, v: crate::simd::Vector) {
+        use crate::simd::Packed::*;
+        let size = v.bits.ilog2() as u8 - 3;
+        let (left, right) = if matches!(v.op, Bic) {
+            (v.y, v.x)
+        } else {
+            (v.x, v.y)
+        };
+        self.movdqu(true, 0, left);
+        let opcode = match v.op {
+            Copy => return self.movdqu(false, 0, v.dst),
+            Or => 0xeb,
+            And => 0xdb,
+            Xor => 0xef,
+            Bic => 0xdf,
+            Add if size == 3 => 0xd4,
+            Add => 0xfc + size,
+            Sub => 0xf8 + size,
+            Mul => 0xd5,
+            Equal => 0x74 + size,
+            Greater => 0x64 + size,
+            Min => 0xda + 16 * size,
+            Max => 0xde + 16 * size,
+            SaturatingAdd(signed) => 0xdc + 16 * u8::from(signed) + size,
+            SaturatingSub(signed) => 0xd8 + 16 * u8::from(signed) + size,
+            Average => 0xe0 + 3 * size,
+            Zip(high) if size == 3 => 0x6c + u8::from(high),
+            Zip(high) => 0x60 + 8 * u8::from(high) + size,
+        };
+        self.movdqu(true, 1, right);
+        self.bytes(&[0x66, 0x0f, opcode, 0xc1]);
+        self.movdqu(false, 0, v.dst);
+    }
     fn bytes(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes)
     }
@@ -512,7 +554,16 @@ impl Machine for X86 {
             self.write(to)
         }
     }
+    fn whole_vector(&self, i: &crate::ir::Instruction) -> bool {
+        self.1.is_some() && i.vector.is_some()
+    }
     fn instruction(&mut self, i: &Instruction) -> bool {
+        if self.whole_vector(i) {
+            if !i.writes.is_empty() {
+                self.sse2(i.vector.unwrap())
+            }
+            return true;
+        }
         let &[(dst, Value::Temp(t))] = i.writes.as_slice() else {
             return false;
         };

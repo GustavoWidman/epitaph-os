@@ -142,6 +142,61 @@ impl Reader<'_> {
         };
         let (r, rm) = self.modrm(64)?;
         let base = crate::VECTOR + 2 * r;
+        if let Operand::Register(n) = rm {
+            use crate::simd::Packed as P;
+            let src = VECTOR + 2 * n;
+            let (op, bits, d, x, y) = match op {
+                0x10 | 0x28 | 0x6f => (P::Copy, 8, base, src, src),
+                0x11 | 0x29 | 0x7f => (P::Copy, 8, src, base, base),
+                0x54 | 0xdb => (P::And, 8, base, base, src),
+                0x55 | 0xdf => (P::Bic, 8, base, src, base),
+                0x56 | 0xeb => (P::Or, 8, base, base, src),
+                0x57 | 0xef => (P::Xor, 8, base, base, src),
+                0x60..=0x62 | 0x68..=0x6a | 0x6c | 0x6d => (
+                    P::Zip(matches!(op, 0x68..=0x6a | 0x6d)),
+                    if op >= 0x6c { 64 } else { 8 << (op & 3) },
+                    base,
+                    base,
+                    src,
+                ),
+                0x64..=0x66 => (P::Greater, 8 << (op - 0x64), base, base, src),
+                0x74..=0x76 => (P::Equal, 8 << (op - 0x74), base, base, src),
+                0xd4 => (P::Add, 64, base, base, src),
+                0xd5 => (P::Mul, 16, base, base, src),
+                0xd8 | 0xd9 | 0xe8 | 0xe9 => (
+                    P::SaturatingSub(op & 0x20 != 0),
+                    8 << (op & 1),
+                    base,
+                    base,
+                    src,
+                ),
+                0xdc | 0xdd | 0xec | 0xed => (
+                    P::SaturatingAdd(op & 0x20 != 0),
+                    8 << (op & 1),
+                    base,
+                    base,
+                    src,
+                ),
+                0xda | 0xea => (P::Min, if op == 0xda { 8 } else { 16 }, base, base, src),
+                0xde | 0xee => (P::Max, if op == 0xde { 8 } else { 16 }, base, base, src),
+                0xe0 | 0xe3 => (P::Average, if op == 0xe0 { 8 } else { 16 }, base, base, src),
+                0xf8..=0xfb => (P::Sub, 8 << (op - 0xf8), base, base, src),
+                0xfc..=0xfe => (P::Add, 8 << (op - 0xfc), base, base, src),
+                _ => return self.vector_halves(op, r, rm, aligned),
+            };
+            b.vector.set(Some(crate::simd::Vector {
+                dst: d,
+                x,
+                y,
+                op,
+                bits,
+            }));
+        }
+        self.vector_halves(op, r, rm, aligned)
+    }
+    fn vector_halves(&mut self, op: u8, r: u8, rm: Operand, aligned: bool) -> Option<()> {
+        let b = self.b;
+        let base = VECTOR + 2 * r;
         let addr = self.addr(rm, true).map(|a| {
             if aligned {
                 b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0))
