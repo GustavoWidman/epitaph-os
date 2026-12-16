@@ -783,6 +783,7 @@ impl Socket {
             return Ok(0);
         }
         let limit = self.limit();
+        let from = self.address();
         let mut sent = 0;
         while sent < data.len() {
             // Takes as much of the rest as the peer's queue has room for.
@@ -801,7 +802,7 @@ impl Socket {
                 }
                 let part = &data[sent..sent + chunk];
                 let ancillary = core::mem::take(&mut ancillary);
-                let message = Self::message(part, ancillary, Address::Unnamed);
+                let message = Self::message(part, ancillary, from.clone());
                 state.queued += message.charge();
                 state.queue.push_back(message);
                 Ok(Some(chunk))
@@ -1126,7 +1127,9 @@ impl Socket {
         // Descriptors in flight close here, outside every lock.
         drop(queue);
         match role {
-            Role::Connected(peer) if self.kind.connected() => peer.disconnected(reset, self.address()),
+            Role::Connected(peer) if self.kind.connected() => {
+                peer.disconnected(reset, self.address())
+            }
             Role::Connected(_) | Role::Unconnected | Role::Disconnected(_) => {}
             Role::Listening { pending, .. } => {
                 for server in pending {
@@ -1163,6 +1166,12 @@ fn take_stream(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
     let mut rights = Vec::new();
     let mut cred: Option<Sender> = None;
     let mut index = 0;
+    let from = state
+        .queue
+        .front()
+        .expect("the queue is not empty")
+        .from
+        .clone();
     while copied < buf.len() {
         let Some(message) = state.queue.get_mut(index) else {
             break;
@@ -1202,7 +1211,7 @@ fn take_stream(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
         length: copied,
         rights,
         cred,
-        from: Address::Unnamed,
+        from,
         stamp: None,
     }
 }
