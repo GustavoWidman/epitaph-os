@@ -28,6 +28,7 @@ pub struct Ids<T> {
     entries: BTreeMap<u32, Entry<T>>,
     /// The place to try first for the next object.
     next: u32,
+    requested: Option<u32>,
     last: Option<u32>,
     sequence: u32,
 }
@@ -53,9 +54,18 @@ impl<T> Ids<T> {
             owner,
             entries: BTreeMap::new(),
             next: 0,
+            requested: None,
             last: None,
             sequence: 0,
         }
+    }
+
+    pub fn next_id(&self) -> i32 {
+        self.requested.map_or(-1, |id| id as i32)
+    }
+
+    pub fn request_id(&mut self, id: u32) {
+        self.requested = Some(id);
     }
 
     pub fn owner(&self) -> &UserNs {
@@ -109,6 +119,22 @@ impl<T> Ids<T> {
         let count = self.entries.len();
         if count >= limit.min(1 << INDEX_BITS) {
             return Err(Errno::ENOSPC);
+        }
+        // Restoring an object leaves the ordinary allocation cursor alone.
+        if let Some(id) = self.requested.take() {
+            let sequence = id >> INDEX_BITS;
+            let index = (id & INDEX_MASK..=INDEX_MASK)
+                .find(|idx| !self.entries.contains_key(idx))
+                .ok_or(Errno::ENOSPC)?;
+            self.entries.insert(
+                index,
+                Entry {
+                    sequence,
+                    perm,
+                    object,
+                },
+            );
+            return Ok(id_of(index, sequence));
         }
         let end = (count as u32 * 3 / 2).clamp(CYCLE, 1 << INDEX_BITS);
         let start = if self.next < end { self.next } else { 0 };

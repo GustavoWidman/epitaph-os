@@ -123,6 +123,7 @@ type WhichName = fn(&UtsNs) -> &Name;
 
 #[derive(Clone, Copy)]
 enum File {
+    NextId(crate::ipc::proc::Object, u64),
     System {
         text: fn() -> String,
         /// What a write does, for a file root may write.
@@ -190,6 +191,7 @@ struct Table {
 enum Entry {
     File(fn() -> String),
     /// A file that also takes writes, such as `/proc/sys/vm/drop_caches`.
+    NextId(crate::ipc::proc::Object),
     Control(fn() -> String, Control),
     /// A file that takes nothing but writes.
     Trigger(Control),
@@ -210,6 +212,9 @@ impl Table {
                 write: None,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
+            Entry::NextId(kind) => {
+                Node::File(File::NextId(kind, (self.id << 8) | (index as u64 + 1)))
+            }
             Entry::Control(text, write) => Node::File(File::System {
                 text,
                 write: Some(write),
@@ -337,6 +342,7 @@ impl Node {
             Node::Dir(Dir::Table(table)) => table.id << 8,
             Node::File(
                 File::System { ino, .. }
+                | File::NextId(_, ino)
                 | File::Trigger { ino, .. }
                 | File::Own { ino, .. }
                 | File::Limit { ino, .. }
@@ -367,7 +373,8 @@ impl Node {
         match self {
             Node::File(File::System { write, .. }) => write.is_some(),
             Node::File(
-                File::Trigger { .. }
+                File::NextId(..)
+                | File::Trigger { .. }
                 | File::Limit { .. }
                 | File::Name { .. }
                 | File::NetSetting { .. }
@@ -399,6 +406,7 @@ impl Node {
     /// The text of a file, with processes as `view` numbers them.
     fn text(self, view: &PidNs) -> Result<Vec<u8>> {
         match self {
+            Node::File(File::NextId(kind, _)) => Ok(kind.next_id().into_bytes()),
             Node::File(File::System { text, .. }) => Ok(text().into_bytes()),
             Node::File(File::Limit { kind, .. }) => {
                 let limit = process::user_ns().limit(kind);
@@ -429,6 +437,7 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Namespaces(_)) => (0o511, 2),
             Node::Dir(_) => (0o555, 2),
             Node::File(File::Pid(_, file)) => (pid::permissions(file), 1),
+            Node::File(File::NextId(..)) => (0o444, 1),
             Node::File(File::Own { .. }) => (0o400, 1),
             Node::File(File::Trigger { .. }) => (0o200, 1),
             _ if node.writable() => (0o644, 1),
@@ -484,6 +493,7 @@ impl Inode for ProcInode {
                 let caller = Arc::downgrade(current().process());
                 self.process.as_ref().is_some_and(|it| it.ptr_eq(&caller))
             }
+            Node::File(File::NextId(..)) => crate::ipc::proc::may_restore(),
             Node::File(File::Limit { .. }) => process::cred().capable_here(Capability::SysResource),
             Node::File(File::NetSetting { .. } | File::Conf(..)) => {
                 Net::current().allows(Capability::NetAdmin)
@@ -504,6 +514,7 @@ impl Inode for ProcInode {
             Node::File(File::System { .. } | File::Trigger { .. } | File::Name { .. }) => {
                 process::cred().euid != 0
             }
+            Node::File(File::NextId(..)) => !self.grants(access),
             Node::File(File::Limit { .. } | File::NetSetting { .. } | File::Conf(..)) => {
                 !self.grants(access)
             }
@@ -797,6 +808,12 @@ impl FileOps for Opened {
                 write: Some(write), ..
             })
             | Node::File(File::Trigger { write, .. }) => write(buf)?,
+            Node::File(File::NextId(kind, _)) => {
+                if !crate::ipc::proc::may_restore() {
+                    return Err(Errno::EPERM);
+                }
+                kind.request_id(system::number(buf)?);
+            }
             Node::File(File::Name { which, .. }) => which(&UtsNs::current()).set_line(buf)?,
             Node::File(File::NetSetting { write, .. }) => write(&Net::current(), buf)?,
             Node::File(File::Conf(family, whose, at)) => conf::write(family, whose, at, buf)?,

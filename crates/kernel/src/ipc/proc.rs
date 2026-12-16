@@ -91,6 +91,42 @@ pub fn msg() -> String {
     text
 }
 
+/// The three independent choices for restoring System V objects.
+#[derive(Clone, Copy)]
+pub enum Object {
+    Message,
+    Semaphore,
+    Segment,
+}
+
+impl Object {
+    pub fn next_id(self) -> String {
+        let ns = Namespace::current();
+        let id = match self {
+            Self::Message => ns.msg.next_id(),
+            Self::Semaphore => ns.sem.next_id(),
+            Self::Segment => ns.shm.next_id(),
+        };
+        format!("{id}\n")
+    }
+
+    pub fn request_id(self, id: u32) {
+        let ns = Namespace::current();
+        match self {
+            Self::Message => ns.msg.request_id(id),
+            Self::Semaphore => ns.sem.request_id(id),
+            Self::Segment => ns.shm.request_id(id),
+        }
+    }
+}
+
+pub fn may_restore() -> bool {
+    let ns = Namespace::current();
+    let cred = process::cred();
+    cred.capable_in(&ns.origin.owner, cred::Capability::CheckpointRestore)
+        || cred.capable_in(&ns.origin.owner, cred::Capability::SysAdmin)
+}
+
 fn show(limit: fn(&Namespace) -> &Limit) -> String {
     format!("{}\n", limit(&Namespace::current()).get())
 }

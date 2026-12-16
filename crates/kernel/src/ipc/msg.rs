@@ -93,6 +93,14 @@ impl Shared {
 }
 
 impl Queues {
+    pub(super) fn next_id(&self) -> i32 {
+        self.table.lock().next_id()
+    }
+
+    pub(super) fn request_id(&self, id: u32) {
+        self.table.lock().request_id(id);
+    }
+
     pub(super) const fn new(owner: UserNs) -> Queues {
         Queues {
             table: IrqSpinLock::new(Ids::new(owner)),
