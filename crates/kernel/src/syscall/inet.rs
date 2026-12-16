@@ -645,6 +645,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 SocketOption::SO_REUSEADDR => int(options.reuseaddr.into()),
                 SocketOption::SO_REUSEPORT => int(options.reuseport.into()),
                 SocketOption::SO_KEEPALIVE => int(options.keepalive.into()),
+                SocketOption::SO_NO_CHECK => int(options.no_check.into()),
                 SocketOption::SO_BROADCAST => int(options.broadcast.into()),
                 SocketOption::SO_ACCEPTCONN => int(match &socket {
                     Socket::Tcp(socket) => socket.listening().into(),
@@ -904,6 +905,10 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 SocketOption::SO_KEEPALIVE => {
                     let on = flag()?;
                     set_common(&socket, |options| options.keepalive = on);
+                }
+                SocketOption::SO_NO_CHECK => {
+                    let on = flag()?;
+                    set_common(&socket, |options| options.no_check = on);
                 }
                 SocketOption::SO_BROADCAST => {
                     let on = flag()?;

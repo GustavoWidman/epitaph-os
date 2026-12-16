@@ -220,8 +220,6 @@ keyctl25 keyctl26 keyctl27 keyctl28
 mremap07
 # PACKET_VERSION and PACKET_VNET_HDR return ENOPROTOOPT.
 sendto03 setsockopt02 setsockopt09
-# SO_NO_CHECK returns ENOPROTOOPT.
-setsockopt05
 # LTP reads a limit from the kernel configuration.
 shmget02
 SKIP

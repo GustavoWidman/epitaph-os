@@ -310,6 +310,7 @@ impl UdpSocket {
         let route;
         let sender;
         let segment;
+        let no_check;
         let (src_port, dst_port);
         {
             let mut state = self.state.lock();
@@ -353,6 +354,10 @@ impl UdpSocket {
             if segment.is_some_and(|size| length.div_ceil(size) > gso::MOST_DATAGRAMS) {
                 return Err(Errno::EINVAL);
             }
+            no_check = options.no_check && dst.is_ipv4();
+            if no_check && size != 0 {
+                return Err(Errno::EINVAL);
+            }
             let dont_fragment = options.forbids_cutting(&path, dst.ip(), largest)?;
             let source = path.source()?;
             if state.local.is_none() {
@@ -385,6 +390,11 @@ impl UdpSocket {
         }
         .emit(&mut header);
         let mut packet = ip::build(&route, ip::UDP, &header, 6, Payload::from_bytes(data));
+        if no_check {
+            // Zero is the final value on the wire, even on a device that
+            // would otherwise fill in a missing transport checksum.
+            packet.checksum = net::bytes::Checksum::Valid;
+        }
         packet.gso = segment.map(|size| size as u16);
         let mut out = Queue::new(&self.net);
         out.net.inet.stats.count(route.dst.is_ipv6(), Stat::UdpOut);

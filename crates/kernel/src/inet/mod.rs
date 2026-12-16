@@ -119,6 +119,7 @@ pub struct Common {
     pub ttl: u8,
     pub keepalive: bool,
     pub broadcast: bool,
+    pub no_check: bool,
     /// `SO_LINGER`: on, and its timeout in seconds.
     pub linger: Option<u32>,
     pub owner: Owner,
@@ -263,6 +264,7 @@ impl Default for Common {
             ttl: DEFAULT_TTL,
             keepalive: false,
             broadcast: false,
+            no_check: false,
             linger: None,
             owner: Owner::default(),
             device: 0,
