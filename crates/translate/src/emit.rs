@@ -59,6 +59,8 @@ trait Machine {
     fn apply(&mut self, op: Op, features: Features);
     fn jump(&mut self, conditional: bool) -> usize;
     fn patch(&mut self, at: usize, to: usize);
+    fn enter(&mut self);
+    fn indirect(&mut self);
     fn leave(&mut self, token: usize);
     fn code(&mut self) -> &mut Vec<u8>;
 }
@@ -154,6 +156,8 @@ pub(super) fn unit(host: Arch, features: Features, base: usize, nodes: &[Node]) 
 
 fn graph<M: Machine>(mut m: M, features: Features, base: usize, nodes: &[Node]) -> Unit {
     let mut sites = Vec::new();
+    m.enter();
+    let entry = m.code().len();
     let mut labels = Vec::new();
     let mut branches = Vec::new();
     let mut links = Vec::new();
@@ -180,7 +184,10 @@ fn graph<M: Machine>(mut m: M, features: Features, base: usize, nodes: &[Node]) 
                     stops.push(node.exit);
                     base + stops.len()
                 }
-                _ => 0,
+                _ => {
+                    m.indirect();
+                    0
+                }
             };
             m.leave(token);
         }
@@ -206,8 +213,20 @@ fn graph<M: Machine>(mut m: M, features: Features, base: usize, nodes: &[Node]) 
             sites,
             exit: nodes[0].exit,
         },
-        entry: 0,
+        entry,
         links,
         stops,
+    }
+}
+
+impl Link {
+    /// Encode a direct jump between executable addresses. None as a
+    /// destination restores the dispatcher stub. Out-of-range jumps
+    /// cannot be installed.
+    pub fn encoding(self, host: Arch, from: usize, to: Option<usize>) -> Option<Vec<u8>> {
+        match host {
+            Arch::Arm => arm::direct(from, to),
+            Arch::X86 => x86::direct(from, to),
+        }
     }
 }

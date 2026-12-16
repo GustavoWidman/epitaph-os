@@ -6,7 +6,7 @@ use abi::Sysno;
 use std::ffi::{c_int, c_long, c_void};
 use std::io::{Error, Result};
 use std::ptr;
-use translate::{Block, State, LIMIT};
+use translate::{State, Unit, LIMIT};
 
 pub(crate) const PAGE: u64 = 4096;
 // Leave room above the guest stack for the host loader, stack and vDSO.
@@ -17,7 +17,10 @@ pub(crate) const WRITE: i32 = 2;
 const EXEC: i32 = 4;
 const PRIVATE: i32 = 2;
 const FIXED: i32 = 0x10;
+#[cfg(not(target_os = "macos"))]
 const ANON: i32 = 0x20;
+#[cfg(target_os = "macos")]
+const ANON: i32 = 0x1000;
 const NOREPLACE: i32 = 0x100000;
 const LOW: u64 = 65536;
 const MAP_END: u64 = STACK_TOP - STACK_SIZE - PAGE;
@@ -218,41 +221,70 @@ impl Drop for Arena {
     }
 }
 
-/// One immutable published block. There is no writable alias.
+/// Published text has no writable alias. Only the dispatcher patches it.
 pub(crate) struct Text {
     addr: *mut c_void,
     len: usize,
-    pub(crate) block: Block,
+    pub(crate) unit: Unit,
 }
 impl Text {
-    pub(crate) fn new(block: Block) -> Result<Self> {
-        let len = block.code.len();
+    pub(crate) fn new(unit: Unit) -> Result<Self> {
+        let len = unit.text.code.len();
         // SAFETY: Anonymous, non-fixed allocation. The exclusive mapping
         // is writable for len bytes until mprotect below.
         let addr = unsafe { mmap(ptr::null_mut(), len, READ | WRITE, PRIVATE | ANON, -1, 0) };
         if addr == FAILED {
             return Err(Error::last_os_error());
         }
-        let text = Self { addr, len, block };
+        let text = Self { addr, len, unit };
         // SAFETY: Distinct allocations of the same length.
-        unsafe { ptr::copy_nonoverlapping(text.block.code.as_ptr(), addr.cast(), len) };
+        unsafe { ptr::copy_nonoverlapping(text.unit.text.code.as_ptr(), addr.cast(), len) };
         #[cfg(target_arch = "aarch64")]
         crate::cache::synchronize(addr as usize, len);
         protect(addr as u64, len as u64, READ | EXEC)?;
         Ok(text)
     }
+    pub(crate) fn entry(&self) -> usize {
+        self.addr as usize + self.unit.entry
+    }
+
+    /// The dispatcher is the only caller and the guest is stopped. A
+    /// distant target keeps the dispatcher stub instead of truncating
+    /// the branch displacement.
+    pub(crate) fn patch(&mut self, link: translate::Link, target: Option<usize>) -> Result<()> {
+        let from = self.addr as usize + link.offset;
+        let Some(jump) = link.encoding(crate::HOST, from, target) else {
+            return Ok(());
+        };
+        assert!(link.offset + jump.len() <= self.len);
+        protect(self.addr as u64, self.len as u64, READ | WRITE)?;
+        // SAFETY: The whole instruction is inside the now writable text
+        // mapping. Execution cannot resume until permissions are restored.
+        unsafe { ptr::copy_nonoverlapping(jump.as_ptr(), from as *mut u8, jump.len()) };
+        #[cfg(target_arch = "aarch64")]
+        crate::cache::synchronize(from, jump.len());
+        protect(self.addr as u64, self.len as u64, READ | EXEC)
+    }
     pub(crate) fn guest_pc(&self, host: u64) -> Option<u64> {
-        self.block
+        self.unit
+            .text
             .guest_pc(host.checked_sub(self.addr as u64)? as usize)
     }
 
-    pub(crate) fn enter(&self, state: &mut State, _arena: &mut Arena) -> usize {
+    pub(crate) fn enter(
+        &self,
+        state: &mut State,
+        _arena: &mut Arena,
+        lookup: &[[u64; 2]],
+    ) -> usize {
+        assert_eq!(lookup.len(), 4096);
         // SAFETY: Only translate's host emitter supplies code. It obeys
         // the C ABI and has balanced spills. As with native code, the
         // trusted guest must access only its own mappings.
         unsafe {
-            let run: extern "C" fn(*mut State) -> usize = std::mem::transmute(self.addr);
-            crate::fault::during(self, || run(state))
+            let run: extern "C" fn(*mut State, *const [u64; 2]) -> usize =
+                std::mem::transmute(self.addr);
+            run(state, lookup.as_ptr())
         }
     }
 }

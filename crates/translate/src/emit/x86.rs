@@ -6,7 +6,7 @@ use crate::ir::{Alu::*, Atomic};
 use alloc::vec::Vec;
 
 #[derive(Default)]
-pub(super) struct X86(Vec<u8>);
+pub(super) struct X86(Vec<u8>, bool);
 
 impl X86 {
     fn bytes(&mut self, bytes: &[u8]) {
@@ -39,7 +39,22 @@ impl Machine for X86 {
             self.bytes(&(size as u32).to_le_bytes());
         }
     }
+    fn enter(&mut self) {
+        self.1 = true;
+        self.bytes(&[0x41, 0x57, 0x49, 0x89, 0xf7]); // PUSH R15; MOV R15,RSI
+    }
+    fn indirect(&mut self) {
+        self.memory(0x8b, 0, Place::State(crate::PC));
+        self.bytes(&[0x48, 0x89, 0xc1, 0x48, 0xc1, 0xe1, 2]); // RCX = PC << 2
+        self.bytes(&[0x81, 0xe1, 0xf0, 0xff, 0, 0]); // 16-byte entries
+        self.bytes(&[0x49, 0x39, 0x04, 0x0f, 0x75, 13]); // CMP [R15+RCX],RAX; JNE miss
+        self.bytes(&[0x49, 0x83, 0x7c, 0x0f, 8, 0, 0x74, 5]); // empty slot
+        self.bytes(&[0x41, 0xff, 0x64, 0x0f, 8]); // JMP [R15+RCX+8]
+    }
     fn leave(&mut self, token: usize) {
+        if self.1 {
+            self.bytes(&[0x41, 0x5f]);
+        }
         self.read(false, Place::Immediate(token as u64));
         self.0.push(0xc3)
     }
@@ -210,4 +225,11 @@ impl X86 {
             _ => {}
         }
     }
+}
+
+pub(super) fn direct(from: usize, to: Option<usize>) -> Option<Vec<u8>> {
+    let disp = i32::try_from(to.map_or(0, |addr| addr as i128 - from as i128 - 5)).ok()?;
+    let mut code = Vec::from([0xe9]);
+    code.extend(disp.to_le_bytes());
+    Some(code)
 }

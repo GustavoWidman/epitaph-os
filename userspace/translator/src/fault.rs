@@ -1,8 +1,8 @@
-//! Locate synchronous faults in the current block. Only the guest thread
+//! Locate synchronous faults in the code cache. Only the guest thread
 //! enters generated code. A handler runs on that same thread and makes
 //! no allocation, takes no lock and never resumes a faulting access.
 
-use crate::memory::Text;
+use crate::dispatch::Cache;
 use abi::{SigactionFlags as Flags, Siginfo};
 use std::io::{Error, Result};
 use std::ptr;
@@ -13,7 +13,7 @@ use abi::aarch64::Ucontext;
 #[cfg(target_arch = "x86_64")]
 use abi::x86_64::Ucontext;
 
-static ACTIVE: AtomicPtr<Text> = AtomicPtr::new(ptr::null_mut());
+static ACTIVE: AtomicPtr<Cache> = AtomicPtr::new(ptr::null_mut());
 const SIGBUS: i32 = 7;
 const SIGSEGV: i32 = 11;
 const SIGFPE: i32 = 8;
@@ -49,7 +49,7 @@ pub(crate) fn install() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn during(text: &Text, enter: impl FnOnce() -> usize) -> usize {
+pub(crate) fn during(text: &Cache, enter: impl FnOnce() -> usize) -> usize {
     ACTIVE.store(ptr::from_ref(text).cast_mut(), Ordering::Release);
     let token = enter();
     ACTIVE.store(ptr::null_mut(), Ordering::Release);

@@ -1,0 +1,140 @@
+use crate::memory::{Arena, Text};
+use std::collections::HashMap;
+use std::io::Result;
+use translate::{Exit, Link, State, Unit};
+
+/// Keep generated addresses stable. Indices into text and stops are
+/// valid only in this cache generation.
+const SLOTS: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct Cache {
+    lookup: Vec<[u64; 2]>,
+    index: HashMap<u64, usize>,
+    text: Vec<Text>,
+    waiting: HashMap<u64, Vec<(usize, Link)>>,
+    stops: Vec<Exit>,
+}
+
+impl Cache {
+    pub(crate) fn len(&self) -> usize {
+        self.text.len()
+    }
+    pub(crate) fn get(&mut self, pc: u64) -> Option<usize> {
+        let index = *self.index.get(&pc)?;
+        self.lookup[(pc as usize >> 2) % SLOTS] = [pc, self.text[index].entry() as u64];
+        Some(index)
+    }
+
+    pub(crate) fn base(&self) -> usize {
+        self.stops.len()
+    }
+
+    pub(crate) fn flush(&mut self) {
+        // No entry is executing and every link dies with its source.
+        self.lookup.fill([0, 0]);
+        self.index.clear();
+        self.waiting.clear();
+        self.stops.clear();
+        self.text.clear();
+    }
+
+    pub(crate) fn insert(&mut self, pc: u64, unit: Unit) -> Result<usize> {
+        let index = self.text.len();
+        self.index.insert(pc, index);
+        self.stops.extend_from_slice(&unit.stops);
+        let text = Text::new(unit)?;
+        for &edge in &text.unit.links {
+            self.waiting
+                .entry(edge.target)
+                .or_default()
+                .push((index, edge));
+        }
+        self.text.push(text);
+        self.lookup.resize(SLOTS, [0, 0]);
+        self.get(pc);
+        self.resolve(pc)?;
+        for i in 0..self.text[index].unit.links.len() {
+            let target = self.text[index].unit.links[i].target;
+            if self.index.contains_key(&target) {
+                self.resolve(target)?;
+            }
+        }
+        Ok(index)
+    }
+
+    fn resolve(&mut self, pc: u64) -> Result<()> {
+        let addr = self.text[self.index[&pc]].entry();
+        for (source, link) in self.waiting.remove(&pc).unwrap_or_default() {
+            self.text[source].patch(link, Some(addr))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn guest_pc(&self, host: u64) -> Option<u64> {
+        self.text.iter().find_map(|t| t.guest_pc(host))
+    }
+
+    pub(crate) fn enter(&self, index: usize, state: &mut State, arena: &mut Arena) -> Exit {
+        let token =
+            crate::fault::during(self, || self.text[index].enter(state, arena, &self.lookup));
+        if token == 0 {
+            Exit::Indirect
+        } else {
+            self.stops[token - 1]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HOST;
+    use translate::{unit, Arch, Features};
+
+    #[test]
+    fn link_unlink_and_flush() {
+        let mut cache = Cache::default();
+        let mut arena = Arena::new();
+        let mut state = State::default();
+        // JMP +6 from 0 to 8, then SYSCALL.
+        let source = unit(Arch::X86, HOST, Features::default(), 0, 0, |p| {
+            (p == 0).then_some(&[0xeb, 6][..])
+        })
+        .unwrap();
+        let edge = source.links[0];
+        let i = cache.insert(0, source).unwrap();
+        assert_eq!(cache.enter(i, &mut state, &mut arena), Exit::Indirect);
+        assert_eq!(state.pc, 8);
+        let dest = unit(Arch::X86, HOST, Features::default(), 8, cache.base(), |p| {
+            (p == 8).then_some(&[0x0f, 0x05][..])
+        })
+        .unwrap();
+        cache.insert(8, dest).unwrap();
+        assert_eq!(cache.enter(i, &mut state, &mut arena), Exit::Trap);
+        assert_eq!(state.pc, 10);
+        cache.text[i].patch(edge, None).unwrap();
+        assert_eq!(cache.enter(i, &mut state, &mut arena), Exit::Indirect);
+        assert_eq!(state.pc, 8);
+        // JMP RAX, including a tag collision in the same lookup slot.
+        let indirect = unit(
+            Arch::X86,
+            HOST,
+            Features::default(),
+            16,
+            cache.base(),
+            |p| (p == 16).then_some(&[0xff, 0xe0][..]),
+        )
+        .unwrap();
+        let jump = cache.insert(16, indirect).unwrap();
+        state.r[0] = 8;
+        assert_eq!(cache.enter(jump, &mut state, &mut arena), Exit::Trap);
+        state.r[0] += (SLOTS * 4) as u64;
+        assert_eq!(cache.enter(jump, &mut state, &mut arena), Exit::Indirect);
+        assert_eq!(state.pc, state.r[0]);
+        cache.flush();
+        assert_eq!(cache.base(), 0);
+        assert_eq!(cache.get(8), None);
+        assert!(cache.lookup.iter().all(|slot| *slot == [0, 0]));
+    }
+}

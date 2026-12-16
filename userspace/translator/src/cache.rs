@@ -1,6 +1,15 @@
 //! Publish new A64 instructions to the executing core.
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) fn synchronize(addr: usize, len: usize) {
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
+    }
+    // SAFETY: The text owner has exclusive access to this range.
+    unsafe { sys_icache_invalidate(addr as *mut _, len) }
+}
+
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
 pub(crate) fn synchronize(addr: usize, len: usize) {
     use std::arch::asm;
     // SAFETY: Cache maintenance covers only the new mapping. CTR_EL0

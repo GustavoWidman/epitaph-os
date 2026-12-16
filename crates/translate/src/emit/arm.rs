@@ -6,7 +6,7 @@ use crate::ir::{Alu::*, Atomic};
 use alloc::vec::Vec;
 
 #[derive(Default)]
-pub(super) struct Arm(Vec<u8>);
+pub(super) struct Arm(Vec<u8>, bool);
 
 const RET: u32 = 0xd65f03c0;
 const DMB_ISH: u32 = 0xd5033bbf;
@@ -37,7 +37,25 @@ impl Machine for Arm {
             self.word(base | ((size as u32) << 10));
         }
     }
+    fn enter(&mut self) {
+        self.1 = true;
+        self.word(0xa9bf7bfd); // STP X29,X30,[SP,#-16]!
+        self.word(0xaa0103fd); // MOV X29,X1
+    }
+    fn indirect(&mut self) {
+        self.memory(true, 1, Place::State(crate::PC));
+        self.word(0xd3423422); // UBFX X2,X1,#2,#12
+        self.word(0x8b0213a2); // ADD X2,X29,X2,LSL #4
+        self.word(0xa9401043); // LDP X3,X4,[X2]
+        self.word(0xeb03003f); // CMP X1,X3
+        self.word(0x54000061); // B.NE miss
+        self.word(0xb4000044); // CBZ X4,miss
+        self.word(0xd61f0080); // BR X4
+    }
     fn leave(&mut self, token: usize) {
+        if self.1 {
+            self.word(0xa8c17bfd);
+        } // LDP X29,X30,[SP],#16
         self.read(false, Place::Immediate(token as u64));
         self.word(0xaa0103e0); // MOV X0,X1
         self.word(RET)
@@ -215,4 +233,16 @@ impl Arm {
         self.word(0xaa0303e1); // MOV X1,X3
         self.word(DMB_ISH);
     }
+}
+
+pub(super) fn direct(from: usize, to: Option<usize>) -> Option<Vec<u8>> {
+    let bytes = to.map_or(4, |addr| addr as i128 - from as i128);
+    if bytes % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&bytes) {
+        return None;
+    }
+    Some(
+        (0x14000000u32 | ((bytes / 4) as u32 & 0x3ffffff))
+            .to_le_bytes()
+            .to_vec(),
+    )
 }
