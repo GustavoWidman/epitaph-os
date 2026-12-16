@@ -27,6 +27,7 @@ members = [
   "crates/sched",
   "crates/scsi",
   "crates/tty",
+  "crates/uevent",
   "crates/unit",
   "crates/uring",
   "crates/vfs",
@@ -57,6 +58,7 @@ landlock = { path = "crates/landlock" }
 overlay = { path = "crates/overlay" }
 ptrace = { path = "crates/ptrace" }
 sched = { path = "crates/sched" }
+uevent = { path = "crates/uevent" }
 vfs = { path = "crates/vfs" }
 
 # Debug assertions and overflow checks stay on. Without optimization, the

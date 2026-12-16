@@ -388,6 +388,7 @@ dependencies = [
  "scsi",
  "spin",
  "tty",
+ "uevent",
  "uring",
  "vfs",
  "virtio",
@@ -752,6 +753,13 @@ dependencies = [
  "bitflags",
  "ptr_meta",
  "uguid",
+]
+
+[[package]]
+name = "uevent"
+version = "0.80.0"
+dependencies = [
+ "abi",
 ]
 
 [[package]]
