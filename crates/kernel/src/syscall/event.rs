@@ -64,9 +64,10 @@ pub fn epoll_create1(flags: u32) -> Result {
 }
 
 pub fn epoll_ctl(personality: Personality, epfd: i32, op: u32, fd: i32, event: u64) -> Result {
+    let control = read_control(personality, op, event)?;
     let (me, epoll) = epoll(epfd)?;
     let file = super::fs::opened(fd)?;
-    epoll.control(&me, fd, &file, read_control(personality, op, event)?)?;
+    epoll.control(&me, fd, &file, control)?;
     Ok(0)
 }
 
