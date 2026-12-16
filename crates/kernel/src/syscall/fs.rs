@@ -40,7 +40,7 @@ pub(crate) struct How {
     pub flags: OpenFlags,
     mode: u32,
     /// `RESOLVE_*`.
-    rules: u64,
+    rules: vfs::OpenChecks,
 }
 
 impl How {
@@ -49,20 +49,23 @@ impl How {
         How {
             flags: OpenFlags::decode(personality, flags),
             mode,
-            rules: 0,
+            rules: vfs::OpenChecks::default(),
         }
     }
 
     /// As `openat2` has it, which fails with `EINVAL` for that.
     pub fn strict(personality: Personality, how: OpenHow) -> Result<How> {
-        let flags = u32::try_from(how.flags).map_err(|_| Errno::EINVAL)?;
+        const OPENAT2_REGULAR: u64 = 1 << 32;
+        let regular = how.flags & OPENAT2_REGULAR != 0;
+        let flags = u32::try_from(how.flags & !OPENAT2_REGULAR).map_err(|_| Errno::EINVAL)?;
         let flags = OpenFlags::decode(personality, flags);
         let has = |flag| flags.contains(flag);
         let creates = has(OpenFlags::O_CREAT) || has(OpenFlags::__O_TMPFILE);
         let path_flags = OpenFlags::O_PATH
             | OpenFlags::O_DIRECTORY
             | OpenFlags::O_NOFOLLOW
-            | OpenFlags::O_CLOEXEC;
+            | OpenFlags::O_CLOEXEC
+            | OpenFlags::O_EMPTYPATH;
         let exclusive = RESOLVE_BENEATH | RESOLVE_IN_ROOT;
         let unknown = OpenFlags::ALL
             .iter()
@@ -72,6 +75,7 @@ impl How {
             .fold(how.resolve, |left, (_, rule)| left & !(*rule as u64));
         if unknown != OpenFlags::empty()
             || unknown_rules != 0
+            || regular && flags.intersects(OpenFlags::O_PATH | OpenFlags::O_DIRECTORY)
             || how.resolve & exclusive == exclusive
             || how.mode & !0o7777 != 0
             || how.mode != 0 && !creates
@@ -86,7 +90,10 @@ impl How {
         Ok(How {
             flags,
             mode: how.mode as u32,
-            rules: how.resolve,
+            rules: vfs::OpenChecks {
+                resolve: how.resolve,
+                regular,
+            },
         })
     }
 
@@ -112,7 +119,7 @@ impl How {
                 vfs().open_within(caller, dirfd, path, self.flags, self.mode, self.rules)
             })
         };
-        let file = match self.rules & RESOLVE_CACHED {
+        let file = match self.rules.resolve & RESOLVE_CACHED {
             0 => open(),
             _ => sched::attempt(open),
         }?;
@@ -307,6 +314,15 @@ pub fn chroot(path: u64) -> Result {
         let to = vfs().lookup(caller, AT_FDCWD, &path, AtFlags::empty())?;
         caller.fs.chroot(caller.cred, to)
     })?;
+    Ok(0)
+}
+
+pub fn fchroot(fd: i32, flags: u32) -> Result {
+    if flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let to = file(fd)?.path().cloned().ok_or(Errno::ENOTDIR)?;
+    with_caller(|caller| caller.fs.chroot(caller.cred, to))?;
     Ok(0)
 }
 

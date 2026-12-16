@@ -169,6 +169,57 @@ fn resolving(dir: &File) {
     expect(under_file, Err(ENOTDIR), "a file as the root");
 }
 
+fn descriptors(dir: &File) {
+    const EMPTY: u64 = 1 << 26;
+    const REGULAR: u64 = 1 << 32;
+    const EFTYPE: i32 = 134;
+    let d = dir.as_raw_fd() as u64;
+    let file = must(open(d, "sub/file", [O_PATH, 0, 0]), "path descriptor");
+    let fd = file.as_raw_fd() as u64;
+    let mut reopened = must(open(fd, "", [EMPTY | REGULAR, 0, 0]), "reopen file");
+    let mut data = String::new();
+    must(reopened.read_to_string(&mut data), "read reopened");
+    assert_eq!(data, "inside");
+    let plain = must(
+        call(Sys::openat, [fd, at(&text("")), EMPTY, 0]),
+        "openat empty",
+    );
+    // SAFETY: openat returned a fresh descriptor.
+    let mut plain = unsafe { File::from_raw_fd(plain as i32) };
+    data.clear();
+    must(plain.read_to_string(&mut data), "independent offset");
+    assert_eq!(data, "inside");
+    assert_eq!(open(fd, "", [0; 3]).err(), Some(ENOENT));
+    assert_eq!(open(u64::MAX, "", [EMPTY, 0, 0]).err(), Some(EBADF));
+    assert_eq!(
+        open(fd, "", [EMPTY | O_DIRECTORY, 0, 0]).err(),
+        Some(ENOTDIR)
+    );
+    assert!(open(fd, "", [EMPTY | O_PATH, 0, 0]).is_ok());
+    assert!(open(d, "near", [REGULAR, 0, 0]).is_ok());
+    for name in ["sub", "/dev/null"] {
+        assert_eq!(open(d, name, [REGULAR, 0, 0]).err(), Some(EFTYPE));
+    }
+    for extra in [O_PATH, O_DIRECTORY] {
+        assert_eq!(
+            open(d, "sub/file", [REGULAR | extra, 0, 0]).err(),
+            Some(EINVAL)
+        );
+    }
+    assert_eq!(call(Sys::fchroot, [fd, 0]), Err(ENOTDIR));
+    assert_eq!(call(Sys::fchroot, [u64::MAX, 1]), Err(EINVAL));
+    assert_eq!(call(Sys::fchroot, [u64::MAX, 0]), Err(EBADF));
+    cases::identity::isolated(|| {
+        cases::identity::become_user(1000, 1000, &[]);
+        assert_eq!(call(Sys::fchroot, [d, 0]), Err(cases::raw::EPERM));
+    });
+    cases::identity::isolated(|| {
+        let path = open(d, "sub", [O_PATH, 0, 0]).unwrap();
+        assert_eq!(call(Sys::fchroot, [path.as_raw_fd() as u64, 0]), Ok(0));
+        assert_eq!(fs::read_to_string("/file").unwrap(), "inside");
+    });
+}
+
 fn arguments() {
     let path = "/tmp/openat2/file";
     let long = [0u64, 0, 0, 0, 0];
@@ -242,6 +293,7 @@ fn main() {
         File::open(format!("{TREE}/dir"))
     })();
     let dir = made.unwrap_or_else(|err| fail(err));
+    descriptors(&dir);
     resolving(&dir);
     arguments();
     racing(&dir);

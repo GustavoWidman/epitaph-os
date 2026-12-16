@@ -28,6 +28,13 @@ pub const RENAME_EXCHANGE: u32 = 2;
 pub const RENAME_WHITEOUT: u32 = 4;
 const RENAME_WHITEOUT_NOREPLACE: u32 = RENAME_WHITEOUT | RENAME_NOREPLACE;
 
+/// Extra constraints requested through `openat2`.
+#[derive(Clone, Copy, Default)]
+pub struct OpenChecks {
+    pub resolve: u64,
+    pub regular: bool,
+}
+
 /// The parts of the calling task a name lookup needs.
 #[derive(Clone, Copy)]
 pub struct Caller<'a> {
@@ -207,7 +214,7 @@ impl Vfs {
         flags: OpenFlags,
         mode: u32,
     ) -> Result<Arc<OpenFile>> {
-        self.open_within(caller, dirfd, path, flags, mode, 0)
+        self.open_within(caller, dirfd, path, flags, mode, OpenChecks::default())
     }
 
     /// Opens as [`Vfs::open`] does, following `path` only where the
@@ -219,14 +226,16 @@ impl Vfs {
         path: &[u8],
         flags: OpenFlags,
         mode: u32,
-        rules: u64,
+        checks: OpenChecks,
     ) -> Result<Arc<OpenFile>> {
+        let rules = checks.resolve;
         let flags = if flags.contains(OpenFlags::O_PATH) {
             flags
                 & (OpenFlags::O_PATH
                     | OpenFlags::O_DIRECTORY
                     | OpenFlags::O_NOFOLLOW
-                    | OpenFlags::O_CLOEXEC)
+                    | OpenFlags::O_CLOEXEC
+                    | OpenFlags::O_EMPTYPATH)
         } else {
             flags
         };
@@ -236,7 +245,7 @@ impl Vfs {
         let start = match path.first() {
             // The directory is the root of such a path.
             Some(b'/') if rules & RESOLVE_IN_ROOT != 0 => self.start(caller, dirfd, b".", false)?,
-            _ => self.start(caller, dirfd, path, false)?,
+            _ => self.start(caller, dirfd, path, flags.contains(OpenFlags::O_EMPTYPATH))?,
         };
         let (mut walk, mut start) = (self.walk(caller), start);
         if rules != 0 {
@@ -247,13 +256,24 @@ impl Vfs {
         if flags.contains(OpenFlags::__O_TMPFILE) {
             return self.open_unnamed(caller, walk, start, path, flags, mode);
         }
-        let (target, created) = if flags.contains(OpenFlags::O_CREAT) {
+        let (target, created) = if path.is_empty() {
+            if flags.contains(OpenFlags::O_CREAT | OpenFlags::O_EXCL) {
+                return Err(Errno::EEXIST);
+            }
+            (start.path(), false)
+        } else if flags.contains(OpenFlags::O_CREAT) {
             self.open_create(caller, walk, start, path, flags, mode)?
         } else {
             let follow = !flags.contains(OpenFlags::O_NOFOLLOW);
             (walk.resolve(start, path, follow)?, false)
         };
         count_walk(caller, &target);
+        if checks.regular && target.file_type() != FileType::Regular {
+            if flags.contains(OpenFlags::O_CREAT) && target.is_dir() {
+                return Err(Errno::EISDIR);
+            }
+            return Err(Errno::EFTYPE);
+        }
         self.open_found(caller, target, created, flags)
     }
 
@@ -390,7 +410,11 @@ impl Vfs {
             return Err(Errno::EINVAL);
         }
         let follow = !flags.contains(OpenFlags::O_NOFOLLOW);
-        let dir = walk.resolve(start, path, follow)?;
+        let dir = if path.is_empty() {
+            start.path()
+        } else {
+            walk.resolve(start, path, follow)?
+        };
         if !dir.is_dir() {
             return Err(Errno::ENOTDIR);
         }
