@@ -5,6 +5,7 @@
 mod arm;
 #[cfg(feature = "profile")]
 pub mod profile;
+mod reuse;
 mod x86;
 pub(super) use arm::addresses;
 pub(super) use x86::arm_condition;
@@ -94,6 +95,9 @@ trait Machine {
         unreachable!()
     }
     fn temps(&self) -> &'static [u8];
+    fn address_temp(&self) -> Option<Place> {
+        None
+    }
     fn frame(&mut self, size: usize, enter: bool);
     fn read(&mut self, second: bool, from: Place);
     fn write(&mut self, to: Place);
@@ -232,6 +236,8 @@ fn body<M: Machine>(
     let size = size.next_multiple_of(16);
     m.frame(size, true);
     let mut flags = FlagSource::Inverted;
+    let mut address = reuse::Address::default();
+    let temp = m.address_temp();
     for (index, (i, range)) in insns.iter().zip(ranges).enumerate() {
         let map = &mut maps[range];
         sites.push(Site {
@@ -242,10 +248,12 @@ fn body<M: Machine>(
         if i.shift.is_some() {
             if let Some(source) = m.defer_shift(i, &insns[index + 1..]) {
                 flags = source;
+                address = reuse::Address::default();
                 continue;
             }
         }
         if m.instruction(i, features) {
+            address = reuse::Address::default();
             // A standalone block includes the fallthrough PC among
             // the final instruction's writes. Linked direct edges do not.
             if let Some(&(_, Value::Imm(target))) = i.writes.iter().find(|w| w.0 == PC) {
@@ -266,13 +274,14 @@ fn body<M: Machine>(
                 map[*t] = Place::State(*r);
             }
         }
+        let repeated = temp.and_then(|slot| address.repeated(i, map, slot));
         let place = |v| match v {
             Value::Imm(x) => Place::Immediate(x),
             Value::Reg(r) => Place::State(r),
             Value::Temp(t) => map[t],
         };
         for (t, s) in i.steps.iter().enumerate().filter(|(_, s)| s.live) {
-            if m.select(s.op, s.args.map(place), map[t], features) {
+            if repeated == Some(t) || m.select(s.op, s.args.map(place), map[t], features) {
                 continue;
             }
             m.read(false, place(s.args[0]));

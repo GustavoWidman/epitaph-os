@@ -10,6 +10,7 @@ pub(super) fn check() {
     super::program::shift_faults();
     super::program::promotions();
     super::program::stack_runs();
+    addresses(&mut Random(SEED ^ 0xc5e));
     streaming_stores(&mut Random(SEED ^ 0x2be7));
     byte_swaps(&mut Random(SEED ^ 0x5ac0));
     movbe(&mut Random(SEED ^ 0xf038));
@@ -273,5 +274,28 @@ fn streaming_stores(rng: &mut Random) {
                 assert_eq!(actual, c.execute(true));
             }
         }
+    }
+}
+
+fn addresses(rng: &mut Random) {
+    for _ in 0..128 {
+        let mut c = sample(Arch::X86, rng);
+        c.before.r[0] = rng.next() % 49;
+        for dst in 0..4 {
+            if dst == 2 {
+                c.bytes.extend([0xb8, (rng.next() % 49) as u8, 0, 0, 0]);
+            }
+            c.bytes.extend([0x0f, 0x10, 0x04 | dst << 3, 0x06]);
+        }
+        let expected = c.execute(false);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(expected, c.execute(true));
+        assert_eq!(
+            c.linked_with(translate::Features {
+                private_memory: true,
+                ..super::host::features()
+            }),
+            expected
+        );
     }
 }

@@ -318,6 +318,9 @@ impl Machine for Arm {
         self.iterations
     }
 
+    fn address_temp(&self) -> Option<Place> {
+        self.native_flags.then(|| Place::Register(self.temps()[0]))
+    }
     fn temps(&self) -> &'static [u8] {
         if self.native_flags {
             &[23, 24, 25]
