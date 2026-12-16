@@ -90,10 +90,16 @@ impl Work<'_> {
         unsafe extern "C" {
             fn alarm(seconds: u32) -> u32;
         }
+        // Nested emulation can make a full workload take longer
+        // than the normal per-child timeout. Keep the input fixed.
+        let seconds = option_env!("EPITAPH_TRANSLATE_BENCH_SECONDS")
+            .map(|s| s.parse::<u32>().expect("benchmark timeout in seconds"))
+            .unwrap_or(30);
+        assert!(seconds > 0);
         // SAFETY: alarm is async-signal-safe and survives exec.
         unsafe {
-            cmd.pre_exec(|| {
-                alarm(30);
+            cmd.pre_exec(move || {
+                alarm(seconds);
                 Ok(())
             });
         }
