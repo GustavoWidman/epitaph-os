@@ -612,7 +612,12 @@ pub fn execveat(
         flags,
     };
     let mut room = room_for_strings();
-    let argv = read_strings(argv, &mut room)?;
+    let mut argv = read_strings(argv, &mut room)?;
+    // A program starting at argv[1] must never walk into the environment.
+    if argv.is_empty() {
+        room = room.checked_sub(1 + size_of::<u64>()).ok_or(Errno::E2BIG)?;
+        argv.push(Vec::new());
+    }
     let envp = read_strings(envp, &mut room)?;
     match flags.contains(AtFlags::AT_EXECVE_CHECK) {
         true => with_caller(|caller| named.check(caller))?,
