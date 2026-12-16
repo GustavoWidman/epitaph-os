@@ -30,6 +30,7 @@ impl SignalFd {
 
     pub fn set_mask(&self, mask: u64) {
         self.mask.store(mask & !UNBLOCKABLE, Ordering::Relaxed);
+        current().process().signal_head().notify(READABLE);
     }
 
     fn mask(&self) -> u64 {
