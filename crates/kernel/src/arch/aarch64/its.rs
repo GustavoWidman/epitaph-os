@@ -197,6 +197,11 @@ pub(super) fn init_its(its_bases: &[u64]) {
     });
 }
 
+/// Whether there is an ITS that the kernel uses.
+pub(super) fn exists() -> bool {
+    ITS.is_completed()
+}
+
 /// LPIs for the device `device_id`, one per entry of `cpus`, each in the
 /// collection of that CPU: the messages that raise them and their slots.
 pub(super) fn allocate_msi(

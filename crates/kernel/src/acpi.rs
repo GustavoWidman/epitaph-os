@@ -26,9 +26,20 @@ pub struct Madt {
     /// The physical bases of the GIC interrupt translation services, which
     /// turn a device's message-signalled interrupts into LPIs.
     pub gic_its: Vec<u64>,
+    /// The GICv2m frames, which turn such interrupts into SPIs.
+    pub gic_msi_frames: Vec<MsiFrame>,
     /// The processors the firmware lists as usable, in table order: local
     /// APIC IDs on `x86_64`, MPIDR affinity values on `aarch64`.
     pub cpus: Vec<u64>,
+}
+
+/// A GICv2m frame.
+#[derive(Clone, Copy, Debug)]
+pub struct MsiFrame {
+    pub base: u64,
+    /// The first SPI of the frame and how many it has, where the firmware
+    /// overrides what its registers say.
+    pub spis: Option<(u16, u16)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -86,6 +97,10 @@ impl Madt {
                     madt.cpus.push(entry.u64(68) & MPIDR_AFFINITY)
                 }
                 0xc => madt.gic_distributor = Some(entry.u64(8)),
+                0xd => madt.gic_msi_frames.push(MsiFrame {
+                    base: entry.u64(8),
+                    spis: (entry.u32(16) & 1 != 0).then(|| (entry.u16(22), entry.u16(20))),
+                }),
                 0xe => madt
                     .gic_redistributors
                     .push((entry.u64(4), u64::from(entry.u32(12)))),

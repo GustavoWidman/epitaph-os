@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::arch::asm;
 
-use super::{gic, its, random, serial, smp, timer, Aarch64};
+use super::{gic, gicv2m, its, random, serial, smp, timer, Aarch64};
 use crate::{
     acpi::{Fadt, Madt, PsciConduit},
     arch::contract::platform::Platform,
@@ -39,7 +39,10 @@ impl Platform for Aarch64 {
     }
 
     fn allocate_msi(requester_id: u32, cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static str> {
-        its::allocate_msi(requester_id, cpus)
+        match its::exists() {
+            true => its::allocate_msi(requester_id, cpus),
+            false => gicv2m::allocate_msi(cpus),
+        }
     }
 
     fn io_barrier() {

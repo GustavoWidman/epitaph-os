@@ -10,6 +10,7 @@ mod cpu;
 mod debug;
 mod exception;
 mod gic;
+mod gicv2m;
 mod its;
 mod paging;
 mod platform;
