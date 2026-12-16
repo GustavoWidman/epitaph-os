@@ -42,11 +42,15 @@ let
       case "$arg" in
         *-unknown-epitaph)
           export RUST_TARGET_PATH=${sysroot} RUSTC_BOOTSTRAP=1
-          exec ${rust}/bin/rustc -Zunstable-options --sysroot ${sysroot} "$@"
+          exec ${pkgs.python3}/bin/python3 ${./cfg.py} rustc \
+            ${rust}/bin/rustc -Zunstable-options --sysroot ${sysroot} "$@"
           ;;
       esac
     done
     exec ${rust}/bin/rustc "$@"
+  '';
+  runner = pkgs.writeShellScript "build-script" ''
+    exec ${pkgs.python3}/bin/python3 ${./cfg.py} build "$@"
   '';
   cc = arch: pkgs.writeShellScript "clang-${arch}" ''
     # cc-rs supplies its own --target. Use the musl triple for Clang,
@@ -68,6 +72,9 @@ in pkgs.mkShell {
   shellHook = ''
     export PATH=${compiler}/bin:$PATH
     export RUSTC=${compiler}/bin/rustc RUSTC_WRAPPER=
+    # Cargo's host runner supplies the target environment for build scripts.
+    export RUSTC_BOOTSTRAP=1 CARGO_UNSTABLE_TARGET_APPLIES_TO_HOST=true
+    export CARGO_UNSTABLE_HOST_CONFIG=true CARGO_HOST_RUNNER=${runner}
     export CC_aarch64_unknown_epitaph=${cc "aarch64"}
     export CC_x86_64_unknown_epitaph=${cc "x86_64"}
     export AR_aarch64_unknown_epitaph=${llvm.llvm}/bin/llvm-ar
