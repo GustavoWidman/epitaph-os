@@ -28,6 +28,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{chown, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::namespaces::umount;
@@ -46,6 +47,9 @@ const O_SYNC: i32 = 0o4010000;
 const INLINE: usize = 256;
 /// How long it writes before it stops on its own.
 const WRITING: Duration = Duration::from_secs(8);
+/// How much the `mixed` workload writes in a millisecond at most. The disk has
+/// room for 1 GiB, which a fast machine fills in two seconds.
+const PACE: usize = 96 << 10;
 
 extern "C" {
     fn syncfs(fd: i32) -> i32;
@@ -147,7 +151,11 @@ fn mixed(rng: &mut Rng, console: &mut File, linux: bool) {
     let mut loose: Vec<Loose> = Vec::new();
     let start = Instant::now();
     let mut n = 0;
+    let mut written = 0;
     while start.elapsed() < WRITING {
+        while written / PACE > start.elapsed().as_millis() as usize {
+            thread::sleep(Duration::from_millis(1));
+        }
         n += 1;
         let dir = format!("{ROOT}/d{}", rng.below(DIRS));
         match rng.below(10) {
@@ -158,6 +166,7 @@ fn mixed(rng: &mut Rng, console: &mut File, linux: bool) {
                     _ => rng.below(300_000),
                 };
                 let data = rng.bytes(len);
+                written += len;
                 let path = format!("{dir}/f{n}");
                 match rng.below(4) {
                     0 => {
@@ -193,6 +202,7 @@ fn mixed(rng: &mut Rng, console: &mut File, linux: bool) {
                 let at = rng.below(file.data.len() + 1);
                 let len = 1 + rng.below(30_000);
                 let data = rng.bytes(len);
+                written += len;
                 let handle = must(OpenOptions::new().write(true).open(&file.path), "opening");
                 must(handle.write_all_at(&data, at as u64), "overwriting");
                 if file.data.len() < at + data.len() {
@@ -223,6 +233,7 @@ fn mixed(rng: &mut Rng, console: &mut File, linux: bool) {
                 for at in (0..4).map(|i| i * data.len()) {
                     must(handle.write_all_at(&data, at as u64), "appending");
                 }
+                written += 4 * data.len();
                 let mut all = Vec::with_capacity(4 * data.len());
                 for _ in 0..4 {
                     all.extend_from_slice(&data);
