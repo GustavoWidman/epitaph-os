@@ -69,6 +69,7 @@ pub(super) fn check() {
     let mut rng = Random(SEED ^ 0x87);
     let mut cache = Cache::reserved();
     mmx(&mut rng, &mut cache);
+    supplemental(&mut cache);
     for i in 0..384 {
         let mut case = Case::generate(Arch::X86, &mut rng, 0);
         case.auxiliary = true;
@@ -300,5 +301,75 @@ fn mmx(rng: &mut Random, cache: &mut Cache) {
             0xdb, 0xe3, 0xdf, 0x2e, 0x0f, 0x7f, 0x7e, 8, 0x0f, 0x77, 0xdb, 0xe3,
         ];
         compare(&case, cache);
+    }
+}
+
+/// The same byte permutation and pair operations run on both register files.
+/// Compare MMX results through memory and XMM results in the register frame.
+fn supplemental(cache: &mut Cache) {
+    let mut rng = Random(SEED ^ 0x380f);
+    for op in (0..=11).chain([0x0f, 0x1c, 0x1d, 0x1e]) {
+        for wide in [false, true] {
+            for n in 0..64 {
+                let mut case = Case::generate(Arch::X86, &mut rng, 0);
+                case.auxiliary = true;
+                let dst = rng.next() as u8 & 7;
+                let src = if n % 4 == 0 {
+                    dst
+                } else {
+                    rng.next() as u8 & 7
+                };
+                if n % 8 == 0 {
+                    case.memory[0] = 0x8000_8000_7fff_7fff;
+                    case.before.v[dst as usize] = [case.memory[0], 0x00ff_8001_0000_00ff];
+                }
+                case.bytes.clear();
+                if wide {
+                    case.bytes.push(0x66);
+                } else {
+                    case.bytes.extend([
+                        0xdb,
+                        0xe3,
+                        0x0f,
+                        0x6f,
+                        0x46 | src << 3,
+                        8,
+                        0x0f,
+                        0x6f,
+                        6 | dst << 3,
+                    ]);
+                }
+                case.bytes
+                    .extend([0x0f, if op == 0x0f { 0x3a } else { 0x38 }, op]);
+                if n % 3 == 1 {
+                    case.bytes.extend([0x46 | dst << 3, rng.next() as u8 & 48]);
+                } else {
+                    case.bytes.push(0xc0 | dst << 3 | src);
+                }
+                if op == 0x0f {
+                    case.bytes.push(if n < 33 { n } else { rng.next() as u8 });
+                }
+                if wide {
+                    let actual = case.execute(false);
+                    if HOST == Arch::X86 {
+                        assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
+                    }
+                } else {
+                    case.bytes.extend([
+                        0x0f,
+                        0x7f,
+                        0x46 | dst << 3,
+                        24,
+                        0x0f,
+                        0x7f,
+                        0x46 | src << 3,
+                        32,
+                        0x0f,
+                        0x77,
+                    ]);
+                    compare(&case, cache);
+                }
+            }
+        }
     }
 }

@@ -3,6 +3,7 @@
 
 mod division;
 mod repeat;
+mod ssse3;
 mod vector;
 mod x87;
 pub use x87::{FloatingStack, X87};
@@ -587,6 +588,7 @@ impl Reader<'_> {
                     b.write(flag, Imm(0));
                 }
             }
+            0x38 | 0x3a if self.repeat == 0 => self.ssse3(op)?,
             0x38 if self.repeat == 0xf2 => {
                 let width = match self.byte()? {
                     0xf0 => 8,

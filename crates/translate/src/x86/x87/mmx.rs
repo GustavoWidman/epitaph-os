@@ -7,7 +7,7 @@ use crate::ir::{Alu::*, Value, Value::*};
 use crate::x86::Operand;
 
 impl Reader<'_> {
-    fn physical(&self, n: u8) -> Value {
+    pub(in crate::x86) fn physical(&self, n: u8) -> Value {
         let b = self.b;
         let top = b.low(b.alu(Shr, Reg(CONTROL), Imm(27)), 3);
         let mut value = Reg(crate::X87 + n);
@@ -125,11 +125,16 @@ impl Reader<'_> {
                 })
             }
         };
+        self.finish_mmx(dest, value);
+        Some(())
+    }
+
+    pub(in crate::x86) fn finish_mmx(&self, dest: u8, value: Option<Value>) {
+        let b = self.b;
         if let Some(v) = value {
             b.write(crate::DIVISOR, v);
         }
         let action = Action::Mmx(value.map(|_| dest));
         b.jump(Imm(self.next()), crate::Exit::X87(X87(action)));
-        Some(())
     }
 }
