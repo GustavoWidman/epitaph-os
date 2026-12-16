@@ -61,6 +61,10 @@ pub struct Region {
     pub pages: usize,
 }
 
+// SAFETY: it only says where the mapping is. Threads that use the memory of
+// one at the same time do so with atomics, or in pages of their own.
+unsafe impl Sync for Region {}
+
 impl Region {
     /// `pages` pages of `fd`, or of new memory for -1.
     pub fn map(pages: usize, prot: c_int, flags: c_int, fd: c_int) -> Result<Region, i32> {
