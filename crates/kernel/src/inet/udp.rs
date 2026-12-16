@@ -154,6 +154,17 @@ fn limit(options: &Common) -> usize {
     options.receive_buffer.unwrap_or(DEFAULT_BUFFER)
 }
 
+/// A datagram that is being put together. Its first piece settles where it
+/// goes and how, whatever becomes of the socket before the last one.
+struct Outgoing {
+    src: SocketAddr,
+    dst: SocketAddr,
+    options: Common,
+    path: super::Path,
+    segment: u16,
+    data: Vec<u8>,
+}
+
 struct State {
     /// The bound address, in its own family: an IPv6 socket bound to an
     /// IPv4-mapped address holds the IPv4 one.
@@ -171,6 +182,10 @@ struct State {
     segment: u16,
     /// `UDP_GRO`: a receive may give several datagrams of one length.
     batches: bool,
+    /// `UDP_CORK`: sends add to one datagram until it is off.
+    cork: bool,
+    /// The datagram that the sends so far have left to be added to.
+    pending: Option<Outgoing>,
 }
 
 pub struct UdpSocket {
@@ -203,6 +218,8 @@ impl UdpSocket {
                 filter: Filter::default(),
                 segment: 0,
                 batches: false,
+                cork: false,
+                pending: None,
             }),
             head: Arc::new(Head::new()),
             inode: socket_inode(),
@@ -302,33 +319,64 @@ impl UdpSocket {
         self.state.lock().batches = batches;
     }
 
+    pub fn cork(&self) -> bool {
+        self.state.lock().cork
+    }
+
+    /// Turned off, it sends the datagram that waits for more. Nobody hears
+    /// if that fails.
+    pub fn set_cork(&self, on: bool) {
+        let mut state = self.state.lock();
+        state.cork = on;
+        if !on {
+            if let Some(outgoing) = state.pending.take() {
+                let no_check = state.options.no_check;
+                drop(state);
+                let _ = self.transmit(outgoing, no_check);
+            }
+        }
+    }
+
+    /// Whether a datagram waits for more, so that what the next send says
+    /// besides its data does not count.
+    pub fn pending(&self) -> bool {
+        self.state.lock().pending.is_some()
+    }
+
+    /// Drops the datagram that waits for more.
+    pub fn discard(&self) {
+        self.state.lock().pending = None;
+    }
+
     /// Sends `data` to `to`, or to the connected peer, as `asked`: as one
     /// datagram, or as several in one packet that is cut as late as it can
-    /// be.
-    pub fn send(&self, data: Bytes, to: Option<SocketAddr>, asked: &Asked) -> Result<usize, Errno> {
+    /// be. With `more` or under a cork it waits for the sends that follow,
+    /// and after such a send `data` goes with what is there already.
+    pub fn send(
+        &self,
+        data: Vec<u8>,
+        to: Option<SocketAddr>,
+        asked: &Asked,
+        more: bool,
+    ) -> Result<usize, Errno> {
         let length = data.len();
-        let route;
-        let sender;
-        let segment;
-        let no_check;
-        let (src_port, dst_port);
-        {
-            let mut state = self.state.lock();
-            if let Some(error) = state.error.take() {
-                return Err(error);
-            }
-            if state.write_shut {
-                return Err(Errno::EPIPE);
-            }
+        let mut state = self.state.lock();
+        if let Some(error) = state.error.take() {
+            return Err(error);
+        }
+        if state.write_shut {
+            return Err(Errno::EPIPE);
+        }
+        let outgoing = if let Some(mut first) = state.pending.take() {
+            first.data.extend_from_slice(&data);
+            first
+        } else {
             let dst = match to {
                 Some(to) => destination(to),
                 None => state.remote.ok_or(Errno::EDESTADDRREQ)?,
             };
             if dst.port() == 0 {
                 return Err(Errno::EINVAL);
-            }
-            if length > max_payload(dst.ip()) {
-                return Err(Errno::EMSGSIZE);
             }
             let options = asked.over(state.options);
             let mut bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
@@ -340,25 +388,9 @@ impl UdpSocket {
             }
             let flow = options.flow(ip::UDP, bound, dst);
             let path = super::path(&self.net, flow)?;
-            sender = options.sender(&path);
             if path.broadcast && !options.broadcast {
                 return Err(Errno::EACCES);
             }
-            let ip_header = if dst.is_ipv4() { 20 } else { 40 };
-            let size = usize::from(asked.segment.unwrap_or(state.segment));
-            segment = (size != 0 && length > size).then_some(size);
-            let largest = ip_header + udp::HEADER + segment.unwrap_or(length);
-            if size != 0 && largest > options.mtu(&path) {
-                return Err(Errno::EMSGSIZE);
-            }
-            if segment.is_some_and(|size| length.div_ceil(size) > gso::MOST_DATAGRAMS) {
-                return Err(Errno::EINVAL);
-            }
-            no_check = options.no_check && dst.is_ipv4();
-            if no_check && size != 0 {
-                return Err(Errno::EINVAL);
-            }
-            let dont_fragment = options.forbids_cutting(&path, dst.ip(), largest)?;
             let source = path.source()?;
             if state.local.is_none() {
                 let any = SocketAddr::new(self.family.any(), 0);
@@ -370,17 +402,64 @@ impl UdpSocket {
                 ip if !ip.is_unspecified() => return Err(Errno::ENETUNREACH),
                 _ => source,
             };
-            route = Route {
-                src,
-                dst: dst.ip(),
-                ttl: options.ttl,
-                tos: options.tos,
-                dont_fragment,
-                offload: true,
-            };
-            src_port = local.port();
-            dst_port = dst.port();
+            Outgoing {
+                src: SocketAddr::new(src, local.port()),
+                dst,
+                options,
+                path,
+                segment: asked.segment.unwrap_or(state.segment),
+                data,
+            }
+        };
+        if outgoing.data.len() > max_payload(outgoing.dst.ip()) {
+            return Err(Errno::EMSGSIZE);
         }
+        if more || state.cork {
+            state.pending = Some(outgoing);
+        } else {
+            let no_check = state.options.no_check;
+            drop(state);
+            self.transmit(outgoing, no_check)?;
+        }
+        Ok(length)
+    }
+
+    /// Sends a datagram that is whole, without a checksum if `no_check`.
+    fn transmit(&self, outgoing: Outgoing, no_check: bool) -> Result<(), Errno> {
+        let Outgoing {
+            src,
+            dst,
+            options,
+            path,
+            segment,
+            data,
+        } = outgoing;
+        let length = data.len();
+        let sender = options.sender(&path);
+        let ip_header = if dst.is_ipv4() { 20 } else { 40 };
+        let size = usize::from(segment);
+        let segment = (size != 0 && length > size).then_some(size);
+        let largest = ip_header + udp::HEADER + segment.unwrap_or(length);
+        if size != 0 && largest > options.mtu(&path) {
+            return Err(Errno::EMSGSIZE);
+        }
+        if segment.is_some_and(|size| length.div_ceil(size) > gso::MOST_DATAGRAMS) {
+            return Err(Errno::EINVAL);
+        }
+        let no_check = no_check && dst.is_ipv4();
+        if no_check && size != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let dont_fragment = options.forbids_cutting(&path, dst.ip(), largest)?;
+        let route = Route {
+            src: src.ip(),
+            dst: dst.ip(),
+            ttl: options.ttl,
+            tos: options.tos,
+            dont_fragment,
+            offload: true,
+        };
+        let (src_port, dst_port) = (src.port(), dst.port());
         let mut header = [0u8; udp::HEADER];
         udp::Header {
             src_port,
@@ -389,18 +468,22 @@ impl UdpSocket {
             checksum: 0,
         }
         .emit(&mut header);
-        let mut packet = ip::build(&route, ip::UDP, &header, 6, Payload::from_bytes(data));
+        let mut packet = ip::build(
+            &route,
+            ip::UDP,
+            &header,
+            6,
+            Payload::from_bytes(Bytes::from_vec(data)),
+        );
         if no_check {
-            // Zero is the final value on the wire, even on a device that
-            // would otherwise fill in a missing transport checksum.
+            // No device is to fill it in: 0 says that there is none.
             packet.checksum = net::bytes::Checksum::Valid;
         }
         packet.gso = segment.map(|size| size as u16);
         let mut out = Queue::new(&self.net);
         out.net.inet.stats.count(route.dst.is_ipv6(), Stat::UdpOut);
         out.send_from(packet, sender);
-        out.send()?;
-        Ok(length)
+        out.send()
     }
 
     /// Receives one datagram, handing up to `max` bytes of it to `sink`.
@@ -709,7 +792,7 @@ impl FileOps for UdpSocket {
     }
 
     fn write_owned(&self, _file: &OpenFile, buf: Vec<u8>) -> vfs::Result<usize> {
-        self.send(Bytes::from_vec(buf), None, &Asked::default())
+        self.send(buf, None, &Asked::default(), false)
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {

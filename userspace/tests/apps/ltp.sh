@@ -197,8 +197,6 @@ remap_file_pages01 remap_file_pages02
 request_key04
 # SCHED_DEADLINE returns EINVAL.
 sched_getattr01 sched_setattr01
-# UDP MSG_MORE sends immediately.
-send02
 # Setting immutable returns ENOTTY before setxattr.
 setxattr03
 # TCP SIOCATMARK returns ENOTTY.

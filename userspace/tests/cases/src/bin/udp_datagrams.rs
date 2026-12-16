@@ -17,11 +17,75 @@ use cases::sys::errno;
 const SIZES: [usize; 4] = [1, 100, 1472, 65507];
 const BATCH: usize = 8;
 
+fn cork(any: SocketAddr) {
+    const UDP_CORK: i32 = 1;
+    const UDP_SEGMENT: i32 = 103;
+    const UDP: i32 = 17;
+    const MSG_MORE: i32 = 0x8000;
+    let bind = || must(UdpSocket::bind(any), "bind");
+    let (sender, receiver, other) = (bind(), bind(), bind());
+    must(sender.connect(addr_of(&receiver)), "connect");
+    must(
+        receiver.set_read_timeout(Some(Duration::from_secs(1))),
+        "timeout",
+    );
+    let receive = || {
+        let mut bytes = [0; 32];
+        let n = must(receiver.recv(&mut bytes), "datagram");
+        bytes[..n].to_vec()
+    };
+    let empty = || assert_eq!(poll_one(&receiver, POLLIN, 0).unwrap(), 0);
+    must(send(&sender, b"one", MSG_MORE), "first piece");
+    empty();
+    must(
+        sender.send_to(b"two", addr_of(&other)),
+        "a different destination",
+    );
+    assert_eq!(receive(), b"onetwo");
+    assert_eq!(poll_one(&other, POLLIN, 0).unwrap(), 0);
+    must(set_int(&sender, UDP, UDP_CORK, 1), "cork");
+    must(set_int(&sender, UDP, UDP_SEGMENT, 3), "segment size");
+    must(sender.send(b"abcd"), "first piece");
+    must(set_int(&sender, UDP, UDP_SEGMENT, 0), "change segment size");
+    must(sender.send(b"ef"), "second piece");
+    empty();
+    must(set_int(&sender, UDP, UDP_CORK, 0), "uncork");
+    assert_eq!(receive(), b"abc");
+    assert_eq!(receive(), b"def");
+    // The first message supplies the control data for all the pieces.
+    must(set_int(&sender, UDP, UDP_CORK, 1), "cork again");
+    let piece = |size: &[u8], data: &[u8]| {
+        cases::networks::send_with(&sender, addr_of(&receiver), (UDP, UDP_SEGMENT), size, data)
+    };
+    must(piece(&2u16.to_ne_bytes(), b"abc"), "segment control");
+    must(piece(&[1], b"d"), "ignore later control");
+    must(set_int(&sender, UDP, UDP_CORK, 0), "uncork again");
+    assert_eq!(receive(), b"ab");
+    assert_eq!(receive(), b"cd");
+    must(send(&sender, &[1; 100], MSG_MORE), "start");
+    assert_eq!(
+        sender.send(&vec![2; 65500]).unwrap_err().raw_os_error(),
+        Some(90)
+    );
+    let most = match any.is_ipv4() {
+        true => 65_507,
+        false => 65_527,
+    };
+    let sent = sender.send(&vec![3; most + 1]);
+    assert_eq!(sent.unwrap_err().raw_os_error(), Some(90));
+    must(sender.send(b"new"), "send after an error");
+    assert_eq!(receive(), b"new");
+    must(send(&sender, b"lost", MSG_MORE), "start");
+    drop(sender);
+    empty();
+}
+
 fn main() {
     for any in [
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
     ] {
+        cork(any);
         let a = must(UdpSocket::bind(any), &format!("bind to {any}"));
         let b = must(UdpSocket::bind(any), &format!("bind to {any}"));
         // Room for the largest datagrams queued at once.
