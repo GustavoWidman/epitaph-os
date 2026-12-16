@@ -60,6 +60,7 @@ impl Scan {
                 || matches!(
                     s.op,
                     Op::Store(..)
+                        | Op::MaskedByte
                         | Op::SkipZero(_)
                         | Op::Fence
                         | Op::ComparePair(_)
@@ -287,6 +288,7 @@ fn body<M: Machine>(
             if !matches!(
                 s.op,
                 Op::Store(..)
+                    | Op::MaskedByte
                     | Op::SkipZero(_)
                     | Op::Fence
                     | Op::ComparePair(_)

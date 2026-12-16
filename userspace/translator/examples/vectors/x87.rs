@@ -70,6 +70,7 @@ pub(super) fn check() {
     let mut cache = Cache::reserved();
     mmx(&mut rng, &mut cache);
     conversions(&mut rng, &mut cache);
+    mmx_lanes(&mut rng, &mut cache);
     supplemental(&mut cache);
     for i in 0..384 {
         let mut case = Case::generate(Arch::X86, &mut rng, 0);
@@ -400,6 +401,78 @@ fn conversions(rng: &mut Random, cache: &mut Cache) {
                 assert_eq!(state.v, expected.v);
                 assert_eq!(state.mxcsr, expected.mxcsr);
                 assert_eq!(data, memory, "{:02x?}", c.bytes);
+            }
+        }
+    }
+}
+
+fn mmx_lanes(rng: &mut Random, cache: &mut Cache) {
+    for (prefix, op) in [
+        (0, 0x70),
+        (0, 0xc4),
+        (0, 0xc5),
+        (0, 0xd7),
+        (0xf2, 0xd6),
+        (0xf3, 0xd6),
+    ] {
+        for n in 0..32 {
+            let mut c = super::integer::sample(Arch::X86, rng);
+            c.bytes
+                .extend([0xdb, 0xe3, 0x0f, 0x6f, 0x06, 0x0f, 0x6f, 0x4e, 8]);
+            if prefix != 0 {
+                c.bytes.push(prefix);
+            }
+            let src = if n % 3 == 0 && matches!(op, 0x70 | 0xc4) {
+                6
+            } else {
+                0xc0 | (n & 1)
+            };
+            c.bytes.extend([0x0f, op, src]);
+            if matches!(op, 0x70 | 0xc4 | 0xc5) {
+                c.bytes.push(rng.next() as u8);
+            }
+            c.bytes.extend([0x0f, 0x7f, 0x46, 16, 0x0f, 0x77]);
+            let (state, data) = translated(&c, cache);
+            if HOST == Arch::X86 {
+                let (expected, memory) = c.execute(true);
+                assert_eq!(state.r, expected.r);
+                assert_eq!(state.v, expected.v);
+                assert_eq!(data, memory, "{:02x?}", c.bytes);
+            }
+        }
+    }
+    for wide in [false, true] {
+        for _ in 0..64 {
+            let mut c = super::integer::sample(Arch::X86, rng);
+            c.before.r[7] = DATA as u64 + 33;
+            c.bytes = if wide {
+                vec![0x66, 0x0f, 0xf7, 0xc1]
+            } else {
+                vec![
+                    0xdb, 0xe3, 0x0f, 0x6f, 0x06, 0x0f, 0x6f, 0x4e, 8, 0x0f, 0xf7, 0xc1, 0x0f, 0x77,
+                ]
+            };
+            let mut expected = c.memory.map(u64::to_le_bytes).concat();
+            let source = |i: usize| {
+                if wide {
+                    c.before.v[i].map(u64::to_le_bytes).concat()
+                } else {
+                    c.memory[i].to_le_bytes().to_vec()
+                }
+            };
+            for (i, (byte, mask)) in source(0).into_iter().zip(source(1)).enumerate() {
+                if mask & 128 != 0 {
+                    expected[33 + i] = byte;
+                }
+            }
+            let (_, data) = translated(&c, cache);
+            assert_eq!(data.map(u64::to_le_bytes).concat(), expected);
+            if HOST == Arch::X86 {
+                // RDI belongs to the native wrapper. Temporarily point
+                // it at the same unaligned destination using RSI.
+                c.bytes.splice(..0, [0x57, 0x48, 0x8d, 0x7e, 33]);
+                c.bytes.extend([0x0f, 0xae, 0xf8, 0x5f]);
+                assert_eq!(data, c.execute(true).1);
             }
         }
     }

@@ -105,6 +105,9 @@ pub(super) enum Op {
         load: bool,
         slot: u8,
     },
+    /// Store the low byte only if bit eight is set. A masked lane
+    /// cannot be implemented by reading and rewriting the old byte.
+    MaskedByte,
     Fence,
     Sse(crate::simd::Sse, u8),
     ReadMxcsr,

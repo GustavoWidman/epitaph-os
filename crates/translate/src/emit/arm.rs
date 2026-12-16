@@ -551,6 +551,12 @@ impl Machine for Arm {
             Op::Sse(op, bits) => self.sse_operation(op, bits),
             Op::ReadMxcsr => self.read_mxcsr(),
             Op::WriteMxcsr => self.write_mxcsr(),
+            Op::MaskedByte => {
+                self.extract(3, 2, 8, 1);
+                let skip = self.branch_zero(3, true);
+                self.access(features, 8, false, 1, 2, 0);
+                self.bind(skip);
+            }
             Op::Population => self.population(),
             Op::Crc { bits, castagnoli } => self.crc(bits, castagnoli, features.crc32),
             Op::SignedFloat(bits) => self.signed_float(bits),

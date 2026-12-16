@@ -48,3 +48,33 @@ impl Reader<'_> {
         Some(())
     }
 }
+
+impl Reader<'_> {
+    pub(super) fn mask_move(&mut self) -> Option<()> {
+        let (data, Operand::Register(mask)) = self.modrm(64)? else {
+            return None;
+        };
+        let start = self.addr(Operand::Memory(Reg(super::RDI), false), true)?;
+        let b = self.b;
+        for half in 0..if self.word { 2 } else { 1 } {
+            let source = |n| {
+                if self.word {
+                    Reg(VECTOR + 2 * n + half)
+                } else {
+                    self.physical(n & 7)
+                }
+            };
+            let (data, mask) = (source(data), source(mask));
+            for i in 0..8 {
+                let address = b.alu(Add, start, Imm(u64::from(half * 8 + i)));
+                let byte = b.low(b.alu(Shr, data, Imm(u64::from(i * 8))), 8);
+                let enable = b.alu(Shl, b.bit(mask, i * 8 + 7), Imm(8));
+                b.step(crate::ir::Op::MaskedByte, address, b.alu(Or, byte, enable));
+            }
+        }
+        if !self.word {
+            self.finish_mmx(0, None);
+        }
+        Some(())
+    }
+}

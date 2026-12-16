@@ -43,6 +43,12 @@ impl Cpu {
                     return Some(());
                 }
                 Op::SkipZero(_) => 0,
+                Op::MaskedByte => {
+                    if y & 0x100 != 0 {
+                        *self.memory.get_mut(x as usize)? = y as u8;
+                    }
+                    0
+                }
                 Op::Fence => 0,
                 Op::Sse(crate::simd::Sse::Compare(_), _) => 0,
                 Op::Sse(_, _) => unreachable!("conversion tests execute emitted code"),

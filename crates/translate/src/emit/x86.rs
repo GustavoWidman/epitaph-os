@@ -498,6 +498,13 @@ impl Machine for X86 {
             Op::Sse(op, bits) => self.sse_operation(op, bits),
             Op::ReadMxcsr => self.read_mxcsr(),
             Op::WriteMxcsr => self.write_mxcsr(),
+            Op::MaskedByte => {
+                const TEST_CH_ONE: [u8; 3] = [0xf6, 0xc5, 1];
+                self.0.extend(TEST_CH_ONE);
+                let skip = self.jump_equal(true);
+                self.indirect_access(false, 8);
+                self.bind_short(skip);
+            }
             Op::Population => self.population(features.popcnt),
             Op::Crc { bits, castagnoli } => self.crc(bits, castagnoli, features.crc32),
             Op::SignedFloat(bits) => self.signed_to_float(bits),

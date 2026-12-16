@@ -18,6 +18,64 @@ impl Reader<'_> {
         value
     }
 
+    pub(in crate::x86) fn mmx_lanes(&mut self, op: u8) -> Option<()> {
+        use crate::VECTOR;
+        let (r, rm) = self.modrm(64)?;
+        let b = self.b;
+        let dst = r & 7;
+        let mut result = None;
+        match op {
+            0x70 => {
+                let control = self.byte()?;
+                let source = match rm {
+                    Operand::Register(n) => self.physical(n & 7),
+                    _ => self.get(rm, 64),
+                };
+                let mut out = Imm(0);
+                for i in 0..4 {
+                    let index = (control >> (2 * i)) & 3;
+                    let lane = b.element_at([source, Imm(0)], index, 16);
+                    out = b.alu(Or, out, b.alu(Shl, lane, Imm(16 * i)));
+                }
+                result = Some(out);
+            }
+            0xc4 => {
+                let at = (self.byte()? & 3) * 16;
+                let mask = Imm(!(0xffff << at));
+                result = Some(b.alu(
+                    Or,
+                    b.alu(And, self.physical(dst), mask),
+                    b.alu(Shl, self.get(rm, 16), Imm(at.into())),
+                ));
+            }
+            _ => {
+                let Operand::Register(n) = rm else {
+                    return None;
+                };
+                let src = self.physical(n & 7);
+                match op {
+                    0xc5 => b.write(r, b.element_at([src, Imm(0)], self.byte()? & 3, 16)),
+                    0xd7 => {
+                        let mut mask = Imm(0);
+                        for i in 0..8 {
+                            mask =
+                                b.alu(Or, mask, b.alu(Shl, b.bit(src, 8 * i + 7), Imm(i.into())));
+                        }
+                        b.write(r, mask);
+                    }
+                    0xd6 if self.repeat == 0xf3 => {
+                        b.write(VECTOR + 2 * r, src);
+                        b.write(VECTOR + 2 * r + 1, Imm(0));
+                    }
+                    0xd6 if self.repeat == 0xf2 => result = Some(Reg(VECTOR + 2 * n)),
+                    _ => return None,
+                }
+            }
+        }
+        self.finish_mmx(dst, result);
+        Some(())
+    }
+
     pub(in crate::x86) fn mmx(&mut self, op: u8) -> Option<()> {
         let b = self.b;
         if op == 0x77 {

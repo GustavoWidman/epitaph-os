@@ -145,6 +145,9 @@ impl Reader<'_> {
                     return None;
                 }
             }
+            0x70 | 0xc4 | 0xc5 | 0xd7 if self.repeat == 0 && !self.word => self.mmx_lanes(op)?,
+            0xd6 if self.repeat != 0 && !self.word => self.mmx_lanes(op)?,
+            0xf7 if self.repeat == 0 => self.mask_move()?,
             0x2b | 0xc3 | 0xe7 if self.repeat == 0 => self.streaming_store(op)?,
             0x12 | 0x13 | 0x16 | 0x17 if self.repeat == 0 => self.move_half(op)?,
             0x12 | 0x16 | 0x7c | 0x7d | 0xd0 | 0xf0 => self.sse3(op)?,
