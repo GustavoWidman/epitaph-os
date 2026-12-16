@@ -26,8 +26,15 @@ if [ "${1-}" = --one ] && [ -n "${LTPROOT-}" ]; then
     esac
     detail=
     if [ "$status" != 0 ]; then
-        detail=$(awk '/TFAIL|TBROK|TCONF|TWARN/ && n++ < 6 {s=s " " $0}
-            NF {last=$0} END {print substr(s ? s : last,1,900)}' "$log" | tr -d '\r')
+        # A case can skip optional features before it reaches the failure.
+        detail=$(awk -v status="$status" '
+            /TFAIL|TBROK|TWARN/ && !error {error=last " " $0}
+            /TCONF/ && !skip {skip=$0}
+            NF && $0 != "Killed" {last=$0}
+            END {
+                if (status == 137 && !index(error,last)) error=error " " last
+                print substr(error ? error : (skip ? skip : last),1,900)
+            }' "$log" | tr -d '\r')
     fi
     printf 'ltp %s %s %s %s\n' "$name" "$result" "$status" "$detail" > /dev/console
     cd /
