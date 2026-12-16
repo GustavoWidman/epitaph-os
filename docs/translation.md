@@ -34,11 +34,14 @@ commit together after the last possible fault. This makes address
 writeback and overlapping sources and destinations explicit.
 
 The builder folds constants. A reverse walk discards overwritten results
-and their unused inputs. Each flag is a separate integer value. Dead
-flag calculations disappear along with other dead writes. Every flag is
-live at block exit and at entry to an instruction with side effects, even
-when the next block immediately overwrites it. No host flag register has
-to survive a block boundary.
+and their unused inputs. A [unit](../crates/translate/src/unit.rs)
+follows direct jumps and both successors of conditional branches. It
+stops adding blocks at 16 blocks or after reaching 192 instructions.
+A speculative decode failure leaves an external edge. It cannot report a
+fault until control reaches that address. The liveness pass iterates
+through back edges until the set of live inputs stops changing. All
+slots are live at exits to the runtime and on entry to any operation
+that may fault. An internal branch consumes its predicate directly.
 
 ## Register contract
 
@@ -73,6 +76,12 @@ first four arguments are in RBX, RBP, R8 and R9. X4 and X5 are in
 | X0, X1, X2, X3 | RBX, RBP, R8, R9 |
 | X8, X9, SP | R12, R13, R14 |
 
+For an x86 guest on Arm, NZCV contains SF, ZF, inverted CF and OF at
+unit boundaries and at faulting accesses. A subtraction sets this carry
+directly. An addition inverts it when carry is live. X27 holds the low
+byte whose even parity gives PF and bit 4 of X28 gives AF. These
+operands let a branch read ZF without calculating parity.
+
 Other registers have memory homes in `State`. Vector slots contain low
 and high halves in that order. C, Z, N, V, P, A and D are individual
 bits in separate words. C means borrow on x86 subtraction and no borrow
@@ -82,11 +91,13 @@ also live in the state. Guest SP is always distinct from host SP.
 ## Ordering and faults
 
 On a baseline Arm host, x86 loads have a trailing DMB ISH and stores a
-leading DMB ISH. With RCpc, naturally aligned accesses use LDAPR and
-STLR at the operand width. The generated code checks alignment for
-multi-byte accesses and keeps the ordinary access with a barrier as a
-fallback. The caller can omit this ordering with `Features::tso` when the
-kernel has already enabled x86 ordering on the thread. The program never
+leading DMB ISH. With RCpc, units use LDAPR and STLR at the operand
+width. A synchronous BUS_ADRALN at a recorded ordered instruction
+replaces it with a branch to an ordinary access and barrier, then
+retries. The fallback has its own PC record. The standalone block API
+has no signal handler and checks alignment before an ordered access.
+The caller can omit this ordering with `Features::tso` when the kernel
+has already enabled x86 ordering on the thread. The program never
 assumes that mode. Arm guest acquire, release and barrier instructions
 use explicit fences. Plain Arm memory operations require no extra fence
 on x86.
@@ -106,8 +117,8 @@ can leave the first store visible. There is no general guarantee of
 atomicity for unaligned or split accesses.
 
 At a synchronous fault the host instruction offset identifies the last
-site at or before it. The state still holds the incoming guest registers
-and flags. The site supplies the fault PC. A musl signal handler reports
+site at or before it. The signal frame supplies the pinned registers. Other values
+are still in the state. The site supplies the fault PC. A musl signal handler reports
 that address and re-raises the signal. Unknown instructions print the
 address and up to 15 bytes of x86 input or one Arm word and raise SIGILL.
 An x86 divide error raises SIGFPE. There is no recovery into a guest
@@ -115,28 +126,34 @@ handler or asynchronous state reconstruction between commit writes.
 
 ## Process and cache
 
-[The program](../userspace/translator/src/main.rs) reserves the low
-address range from 64 KiB to 2 GiB without replacing existing mappings.
-Generated accesses outside the range go to the unmapped zero page. The
-last page is a guard. Images and the program break fit below 512 MiB.
-An 8 MiB stack contains arguments, environment, random bytes and a small
-auxiliary vector. Anonymous private mappings grow up from 512 MiB and
-unmapped holes are not reused. The loader accepts ET_EXEC and
+[The program](../userspace/translator/src/main.rs) installs guest pages
+below 2^47 with MAP_FIXED_NOREPLACE. A guest pointer is a host pointer.
+There are no generated address checks. Conflicts with existing host
+mappings fail allocation. The executable and the host loader still
+share the low region on kernels without a separate runtime layout.
+The Arm Epitaph user limit is currently 2^47. The kernel would need to
+extend it for runtime placement above that address.
+
+An 8 MiB stack at the top of the first 112 TiB contains arguments,
+environment, random bytes and a small auxiliary vector. Private
+anonymous mappings grow down below it and the program break grows
+up from the image. Unmapped holes are not reused. The loader accepts ET_EXEC and
 self-relocating ET_DYN at a fixed 64 MiB bias with the program headers
 in a loadable segment. It rejects overlapping pages, writable executable
 segments and PT_INTERP. The decoder reads the original executable file
 bytes. Dynamic loading, executable mappings and self-modifying code
 are unsupported.
 
-The cache indexes blocks by guest PC. Each miss allocates writable
+The cache indexes units by guest entry PC. Each miss allocates writable
 pages, copies the emitted code, synchronizes the Arm instruction cache
-and changes the mapping to read/execute. At 8192 blocks the cache is
-cleared between calls. Every block returns to the dispatcher, including
-each iteration of a repeated string instruction. There is no direct
-linking, inline lookup, host return prediction or persistent file cache.
-The code embeds guest addresses and state offsets, with no absolute
-runtime pointers. A file cache will also need an image identity, guest
-bias, state layout version and host feature requirements.
+and changes the mapping to read/execute. Known external direct targets
+are patched with a relative jump while the guest is stopped. A target
+out of reach retains the dispatcher stub. Restoring the original jump
+unlinks an edge. Indirect transfers probe a 4096-entry table indexed
+by bits 2 through 13 of the PC and compare the full tag before jumping.
+The register contract is identical at each link. A fault may belong to
+any published unit. At 8192 units the dispatcher clears all links,
+addresses and exit tokens together.
 
 [The supervisor boundary](../userspace/translator/src/calls.rs) reads the
 guest argument registers and uses the two ABI number tables. It forwards

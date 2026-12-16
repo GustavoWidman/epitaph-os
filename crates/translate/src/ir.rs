@@ -89,8 +89,21 @@ pub(super) struct Step {
     pub(super) live: bool,
 }
 
+/// A full-width ALU result that can be committed with its flags in one
+/// host operation. Keep the ordinary IR for hosts without that operation.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Arithmetic {
+    pub op: Alu,
+    pub args: [Value; 2],
+    pub bits: u8,
+    pub dst: Option<u8>,
+    pub live: u128,
+}
+
 #[derive(Debug)]
 pub(super) struct Instruction {
+    pub(super) arithmetic: Option<Arithmetic>,
+    pub(super) condition: Option<u8>,
     pub(super) pc: u64,
     pub(super) predicate: Option<Value>,
     pub(super) steps: Vec<Step>,
@@ -101,6 +114,8 @@ pub(super) struct Builder {
     pub(super) guest: Arch,
     pub(super) exit: Cell<Option<Exit>>,
     predicate: Cell<Option<Value>>,
+    pub(super) arithmetic: Cell<Option<Arithmetic>>,
+    pub(super) branch_code: Cell<Option<u8>>,
     steps: RefCell<Vec<Step>>,
     writes: RefCell<Vec<(u8, Value)>>,
 }
@@ -115,6 +130,8 @@ impl Builder {
             guest,
             exit: Cell::new(None),
             predicate: Cell::new(None),
+            arithmetic: Cell::new(None),
+            branch_code: Cell::new(None),
             steps: RefCell::default(),
             writes: RefCell::default(),
         }
@@ -135,6 +152,8 @@ impl Builder {
         Instruction {
             pc,
             predicate: self.predicate.get(),
+            arithmetic: self.arithmetic.get(),
+            condition: self.branch_code.get(),
             steps: self.steps.into_inner(),
             writes: self.writes.into_inner(),
         }
@@ -200,6 +219,7 @@ impl Builder {
     /// Revise a pending flag when an instruction preserves it or makes
     /// the update conditional. No guest write has taken effect yet.
     pub(super) fn flag(&self, r: u8, update: impl FnOnce(Value) -> Value) {
+        self.arithmetic.set(None);
         let mut writes = self.writes.borrow_mut();
         let (_, value) = writes.iter_mut().find(|(slot, _)| *slot == r).unwrap();
         *value = update(*value);
@@ -341,6 +361,11 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
                 mark(write.1)
             }
         }
+        if let Some(arith) = i.arithmetic.filter(|a| a.live != 0) {
+            for v in arith.args {
+                mark(v)
+            }
+        }
         let mut fault = false;
         for n in (0..i.steps.len()).rev() {
             let step = &mut i.steps[n];
@@ -362,4 +387,31 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
         }
     }
     live
+}
+
+/// The output set is final before instruction selection. A native ALU
+/// keeps just its inputs and any faults that precede the commit.
+pub(super) fn native_flags(i: &mut Instruction) {
+    if let Some(mut op) = i.arithmetic {
+        op.live = i.writes.iter().fold(0, |live, (r, _)| live | (1u128 << r));
+        if op.live == 0 {
+            return;
+        }
+        op.dst = op.dst.filter(|d| op.live & (1 << d) != 0);
+        if op.bits == 32 {
+            for value in &mut op.args {
+                if let Temp(t) = *value {
+                    let step = &i.steps[t];
+                    if matches!(step.op, Op::Compute(And)) && step.args[1] == Imm(u32::MAX as u64) {
+                        *value = step.args[0];
+                    }
+                }
+            }
+        }
+        i.arithmetic = Some(op);
+    } else if i.condition.is_none() {
+        return;
+    }
+    i.writes.clear();
+    liveness(core::slice::from_mut(i), ALL, true);
 }

@@ -7,7 +7,12 @@ use crate::{registers, Arch, ARM_VECTOR_BASE, VECTOR};
 use alloc::vec::Vec;
 
 #[derive(Default)]
-pub(super) struct Arm(Vec<u8>, Option<usize>, Vec<Ordered>);
+pub(super) struct Arm {
+    code: Vec<u8>,
+    epilogue: Option<usize>,
+    ordered: Vec<Ordered>,
+    native_flags: bool,
+}
 
 struct Ordered {
     offset: usize,
@@ -19,11 +24,96 @@ const RET: u32 = 0xd65f03c0;
 const DMB_ISH: u32 = 0xd5033bbf;
 
 impl Arm {
+    pub(super) fn new(native_flags: bool) -> Self {
+        Self {
+            native_flags,
+            ..Self::default()
+        }
+    }
+    // Keep inverted carry at links. A subtraction already has the
+    // required polarity, so unsigned comparisons map directly to B.cond.
+    fn invert_carry(&mut self) {
+        self.word(0xd53b4205); // MRS X5,NZCV
+        self.word(0xd26300a5); // EOR X5,X5,#1<<29
+        self.word(0xd51b4205); // MSR NZCV,X5
+    }
+
+    fn get_flag(&mut self, slot: u8, d: u32) {
+        match slot {
+            crate::P => {
+                self.mov(d, 27);
+                for shift in [4, 2, 1] {
+                    self.word(0xca400000 | d << 16 | shift << 10 | d << 5 | d);
+                }
+                self.word(0xd2400000 | d << 5 | d);
+                self.word(0x92400000 | d << 5 | d);
+            }
+            crate::A => self.word(0xd3441380 | d), // UBFX Xd,X28,#4,#1
+            _ => {
+                let cc = match slot {
+                    crate::C => 3,
+                    crate::Z => 0,
+                    crate::N => 4,
+                    crate::V => 6,
+                    _ => unreachable!(),
+                };
+                self.word(0x9a9f07e0 | (cc ^ 1) << 12 | d);
+            }
+        }
+    }
+
+    fn set_flag(&mut self, slot: u8, r: u32) {
+        match slot {
+            crate::P => self.word(0xd240001b | r << 5), // Parity of !P as a single bit.
+            crate::A => self.word(0xd37cec1c | r << 5), // LSL X28,Xr,#4
+            _ => {
+                let bit = match slot {
+                    crate::C => 29,
+                    crate::Z => 30,
+                    crate::N => 31,
+                    crate::V => 28,
+                    _ => unreachable!(),
+                };
+                self.word(0xd53b4205);
+                let source = if slot == crate::C {
+                    self.word(0xd2400004 | r << 5);
+                    4
+                } else {
+                    r
+                };
+                self.word(0xb3400005 | (64 - bit) << 16 | source << 5); // BFI X5,Xs,#bit,#1
+                self.word(0xd51b4205);
+            }
+        }
+    }
+
+    fn transfer_flags(&mut self, load: bool) {
+        if !self.native_flags {
+            return;
+        }
+        for slot in crate::C..=crate::A {
+            if load {
+                self.raw_memory(true, 3, Place::State(slot));
+                self.set_flag(slot, 3)
+            } else {
+                self.get_flag(slot, 3);
+                self.raw_memory(false, 3, Place::State(slot))
+            }
+        }
+    }
     fn word(&mut self, w: u32) {
-        self.0.extend_from_slice(&w.to_le_bytes())
+        self.code.extend_from_slice(&w.to_le_bytes())
     }
     fn memory(&mut self, load: bool, r: u32, place: Place) {
-        if let (Some(_), Place::State(slot)) = (self.1, place) {
+        if let (Some(_), Place::State(slot)) = (self.epilogue, place) {
+            if self.native_flags && (crate::C..=crate::A).contains(&slot) {
+                if load {
+                    self.get_flag(slot, r)
+                } else {
+                    self.set_flag(slot, r)
+                }
+                return;
+            }
             if let Some(&(_, host)) = registers(Arch::Arm).get(slot as usize) {
                 let (dst, src) = if load {
                     (r, u32::from(host))
@@ -51,7 +141,7 @@ impl Arm {
     fn reg(&self, place: Place) -> Option<u32> {
         match place {
             Place::Register(r) => Some(r.into()),
-            Place::State(slot) if self.1.is_some() => registers(Arch::Arm)
+            Place::State(slot) if self.epilogue.is_some() => registers(Arch::Arm)
                 .get(slot as usize)
                 .map(|&(_, r)| r.into()),
             _ => None,
@@ -104,6 +194,9 @@ impl Arm {
             Clz => 0xdac01000,
             ReverseBytes => 0xdac00c00,
             Eq | Less => {
+                if self.native_flags {
+                    self.word(0xd53b4205)
+                }
                 if let Place::Immediate(k @ 0..=4095) = rhs {
                     self.word(0xf100001f | ((k as u32) << 10) | a << 5)
                 } else {
@@ -111,6 +204,9 @@ impl Arm {
                     self.word(0xeb00001f | b << 16 | a << 5)
                 }
                 self.word((if alu == Eq { 0x9a9f17e0 } else { 0x9a9f27e0 }) | d);
+                if self.native_flags {
+                    self.word(0xd51b4205)
+                }
                 return;
             }
             _ => {
@@ -142,9 +238,9 @@ impl Arm {
         let plain = operands | if load { 0x39400000 } else { 0x39000000 };
         if features.rcpc && !features.tso {
             let ordered = operands | if load { 0x38bfc000 } else { 0x089ffc00 };
-            if self.1.is_some() && size != 0 {
-                self.2.push(Ordered {
-                    offset: self.0.len(),
+            if self.epilogue.is_some() && size != 0 {
+                self.ordered.push(Ordered {
+                    offset: self.code.len(),
                     load,
                     plain,
                 });
@@ -199,14 +295,16 @@ impl Arm {
 
 impl Machine for Arm {
     fn temps(&self) -> &'static [u8] {
-        if self.1.is_some() {
+        if self.native_flags {
+            &[23, 24, 25, 26]
+        } else if self.epilogue.is_some() {
             &[23, 24, 25, 26, 27, 28]
         } else {
             &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         }
     }
     fn code(&mut self) -> &mut Vec<u8> {
-        &mut self.0
+        &mut self.code
     }
     fn frame(&mut self, size: usize, enter: bool) {
         if size != 0 {
@@ -221,15 +319,17 @@ impl Machine for Arm {
         }
         self.mov(29, 1);
         self.homes(true);
+        self.transfer_flags(true);
         let start = self.jump(false);
-        self.1 = Some(self.0.len());
+        self.epilogue = Some(self.code.len());
+        self.transfer_flags(false);
         self.homes(false);
         for r in (19u32..=29).rev().step_by(2) {
             self.word(0xa8c103e0 | (r + 1) << 10 | r); // LDP post-index
         }
         self.mov(0, 1);
         self.word(RET);
-        self.patch(start, self.0.len());
+        self.patch(start, self.code.len());
     }
     fn fallbacks(&mut self, sites: &mut Vec<crate::Site>) -> Vec<(usize, [u8; 4])> {
         let mut patches = Vec::new();
@@ -237,10 +337,10 @@ impl Machine for Arm {
             offset,
             plain,
             load,
-        } in core::mem::take(&mut self.2)
+        } in core::mem::take(&mut self.ordered)
         {
             let pc = sites[sites.partition_point(|s| s.offset <= offset) - 1].pc;
-            let target = self.0.len();
+            let target = self.code.len();
             sites.push(crate::Site { offset: target, pc });
             if !load {
                 self.word(DMB_ISH)
@@ -263,13 +363,13 @@ impl Machine for Arm {
         self.word(0xd3423422); // UBFX X2,X1,#2,#12
         self.word(0x8b0213a2); // ADD X2,X29,X2,LSL #4
         self.word(0xa9401043); // LDP X3,X4,[X2]
-        self.word(0xeb03003f); // CMP X1,X3
-        self.word(0x54000061); // B.NE miss
+        self.word(0xca030023); // EOR X3,X1,X3
+        self.word(0xb5000063); // CBNZ X3,miss
         self.word(0xb4000044); // CBZ X4,miss
         self.word(0xd61f0080); // BR X4
     }
     fn leave(&mut self, token: usize) {
-        if let Some(epilogue) = self.1 {
+        if let Some(epilogue) = self.epilogue {
             self.read(false, Place::Immediate(token as u64));
             let at = self.jump(false);
             self.patch(at, epilogue);
@@ -277,21 +377,102 @@ impl Machine for Arm {
             self.word(RET)
         }
     }
+    fn arithmetic(&mut self, op: crate::ir::Arithmetic, args: [Place; 2]) {
+        let [lhs, rhs] = args;
+        let a = self.operand(lhs, false);
+        let wide = if op.bits == 64 { 1 << 31 } else { 0 };
+        let aux = op.live & (1 << crate::A) != 0;
+        let parity = op.live & (1 << crate::P) != 0;
+        let flags = op.live & (15 << crate::C) != 0;
+        let dst = op
+            .dst
+            .map(|r| self.reg(Place::State(r)).unwrap())
+            .unwrap_or(if parity {
+                27
+            } else if aux || !matches!(op.op, Add | Sub) {
+                3
+            } else {
+                31
+            });
+        let imm = match rhs {
+            Place::Immediate(k @ 0..=4095) if matches!(op.op, Add | Sub) && !aux => Some(k as u32),
+            _ => None,
+        };
+        let b = if imm.is_some() {
+            0
+        } else {
+            self.operand(rhs, true)
+        };
+        if aux {
+            self.word(0xca00001c | b << 16 | a << 5)
+        }
+        match op.op {
+            Add | Sub => {
+                let form = match imm {
+                    Some(k) => 0x11000000 | k << 10,
+                    None => 0x0b000000 | b << 16,
+                };
+                let status = u32::from(flags || dst == 31) << 29;
+                self.word(wide | form | status | u32::from(op.op == Sub) << 30 | a << 5 | dst);
+                if op.op == Add && op.live & (1 << crate::C) != 0 {
+                    self.invert_carry()
+                }
+            }
+            And | Or | Xor => {
+                let base = match op.op {
+                    And => 0x0a000000,
+                    Or => 0x2a000000,
+                    _ => 0x4a000000,
+                };
+                self.word(wide | base | b << 16 | a << 5 | dst);
+                if flags {
+                    self.word(wide | 0x7100001f | dst << 5)
+                } // CMP result,#0
+            }
+            _ => unreachable!(),
+        }
+        if parity {
+            self.mov(27, dst)
+        }
+        if aux {
+            self.word(0xca00039c | dst << 16)
+        }
+    }
+    fn condition(&mut self, code: Option<u8>) -> usize {
+        let Some(code) = code.filter(|_| self.native_flags) else {
+            return self.jump(true);
+        };
+        let cc = match code >> 1 {
+            0 => 6,
+            1 => 3,
+            2 => 0,
+            3 => 9,
+            4 => 4,
+            6 => 11,
+            7 => 13,
+            _ => unreachable!(),
+        } ^ (code & 1);
+        let at = self.code.len();
+        self.word(0x54000000 | u32::from(cc));
+        at
+    }
     fn jump(&mut self, conditional: bool) -> usize {
-        let at = self.0.len();
+        let at = self.code.len();
         self.word(if conditional { 0xb5000021 } else { 0x14000001 });
         at
     }
     fn patch(&mut self, at: usize, to: usize) {
         let offset = (to as i64 - at as i64) / 4;
-        let insn = if self.0[at + 3] == 0xb5 {
+        let insn = if matches!(self.code[at + 3], 0xb5 | 0x54) {
             assert!((-262144..262144).contains(&offset));
-            0xb5000001 | ((offset as u32 & 0x7ffff) << 5)
+            (u32::from(self.code[at + 3]) << 24)
+                | u32::from(self.code[at] & 31)
+                | ((offset as u32 & 0x7ffff) << 5)
         } else {
             assert!((-33554432..33554432).contains(&offset));
             0x14000000 | (offset as u32 & 0x3ffffff)
         };
-        self.0[at..at + 4].copy_from_slice(&insn.to_le_bytes())
+        self.code[at..at + 4].copy_from_slice(&insn.to_le_bytes())
     }
     fn read(&mut self, second: bool, from: Place) {
         let reg = 1 + u32::from(second);
@@ -333,7 +514,7 @@ impl Machine for Arm {
                 let a = self.operand(args[0], false);
                 self.alu(alu, dst, a, args[1]);
             }
-            Op::Load(bits) | Op::Store(bits) if self.1.is_some() => {
+            Op::Load(bits) | Op::Store(bits) if self.epilogue.is_some() => {
                 let a = self.operand(args[0], false);
                 let load = matches!(op, Op::Load(_));
                 let r = if load {
@@ -425,8 +606,8 @@ impl Arm {
                 }
                 Atomic::Swap => (2, 2),
                 Atomic::Compare(_) => {
-                    self.word(0xeb05007f); // CMP X3,X5
-                    self.word(0x54000061); // B.NE to CLREX
+                    self.word(0xca050064); // EOR X4,X3,X5
+                    self.word(0xb5000064); // CBNZ X4,CLREX
                     (2, 4)
                 }
             };

@@ -76,8 +76,10 @@ impl Cache {
         self.text.iter().any(|t| t.align(host))
     }
 
-    pub(crate) fn guest_pc(&self, host: u64) -> Option<u64> {
-        self.text.iter().find_map(|t| t.guest_pc(host))
+    pub(crate) fn guest_pc(&self, host: u64) -> Option<(u64, bool)> {
+        self.text
+            .iter()
+            .find_map(|t| t.guest_pc(host).map(|pc| (pc, t.unit.native_flags)))
     }
 
     pub(crate) fn enter(&self, index: usize, state: &mut State, arena: &mut Arena) -> Exit {
@@ -166,7 +168,7 @@ mod tests {
         assert_eq!(text.unit.alignment.len(), 2);
         for (&(offset, _), pc) in text.unit.alignment.iter().zip([0, 3]) {
             let host = text.entry() + offset - text.unit.entry;
-            assert_eq!(cache.guest_pc(host as u64), Some(pc));
+            assert_eq!(cache.guest_pc(host as u64), Some((pc, true)));
             assert!(cache.align(host as u64));
         }
         let mut buffer = [0u8; 9];
@@ -177,5 +179,52 @@ mod tests {
         assert_eq!(state.r[1], state.r[0]);
         assert_eq!(buffer[1..], state.r[0].to_le_bytes());
         assert_eq!(state.pc, 6)
+    }
+
+    #[test]
+    fn branch_conditions_and_flag_homes_agree() {
+        let mut arena = Arena::new();
+        for cc in 0..16 {
+            // CMP RAX,RBX; Jcc +2. Both targets leave the unit.
+            let bytes = [0x48, 0x39, 0xd8, 0x70 | cc, 2];
+            let mut cache = Cache::default();
+            let u = unit(Arch::X86, HOST, Features::default(), 0, 0, |p| {
+                bytes.get(p as usize..)
+            })
+            .unwrap();
+            let index = cache.insert(0, u).unwrap();
+            for x in [0u64, 1, 16, 1 << 63, u64::MAX] {
+                for y in [0u64, 1, 255, (1 << 63) - 1, u64::MAX] {
+                    let mut s = State::default();
+                    s.r[0] = x;
+                    s.r[3] = y;
+                    let z = x.wrapping_sub(y);
+                    let overflow = (x as i64).overflowing_sub(y as i64).1;
+                    let parity = (z as u8).count_ones().is_multiple_of(2);
+                    let flags = [
+                        x < y,
+                        x == y,
+                        z >> 63 != 0,
+                        overflow,
+                        parity,
+                        x & 15 < y & 15,
+                    ];
+                    let predicates = [
+                        overflow,
+                        x < y,
+                        x == y,
+                        x <= y,
+                        z >> 63 != 0,
+                        parity,
+                        (x as i64) < (y as i64),
+                        (x as i64) <= (y as i64),
+                    ];
+                    let taken = predicates[cc as usize / 2] ^ (cc & 1 != 0);
+                    assert_eq!(cache.enter(index, &mut s, &mut arena), Exit::Indirect);
+                    assert_eq!(s.pc, if taken { 7 } else { 5 }, "cc {cc} {x} {y}");
+                    assert_eq!(s.flags[..6], flags.map(u64::from), "cc {cc} {x} {y}");
+                }
+            }
+        }
     }
 }

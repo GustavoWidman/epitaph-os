@@ -29,6 +29,9 @@ pub struct Unit {
     /// Ordered Arm access offsets and replacement branches. The target
     /// performs the same transfer with ordinary alignment and barriers.
     pub alignment: Vec<(usize, [u8; 4])>,
+    /// The Arm signal frame holds inverted x86 carry in PSTATE and
+    /// parity and auxiliary operands in X27 and X28.
+    pub native_flags: bool,
     /// Trap and division exits in the order of their return tokens.
     pub stops: Vec<Exit>,
 }
@@ -138,9 +141,15 @@ pub fn unit<'a>(
     base: usize,
     fetch: impl Fn(u64) -> Option<&'a [u8]>,
 ) -> Result<Unit, Illegal> {
-    let nodes = graph(guest, pc, fetch)?;
+    let mut nodes = graph(guest, pc, fetch)?;
+    let native = guest == Arch::X86 && host == Arch::Arm;
+    if native {
+        for i in nodes.iter_mut().flat_map(|n| &mut n.instructions) {
+            ir::native_flags(i);
+        }
+    }
     features.tso |= guest == Arch::Arm;
-    Ok(emit::unit(host, features, base, &nodes))
+    Ok(emit::unit(host, features, base, &nodes, native))
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 mod arm;
 mod x86;
 
-use crate::ir::{Instruction, Op, Value};
+use crate::ir::{Arithmetic, Instruction, Op, Value};
 use crate::{unit::Node, Arch, Block, Exit, Features, Link, Site, Unit, PC};
 use alloc::{vec, vec::Vec};
 
@@ -29,6 +29,13 @@ fn allocate(i: &Instruction, registers: &[u8]) -> (Vec<Place>, usize) {
     for &(_, v) in &i.writes {
         if let Value::Temp(t) = v {
             end[t] = i.steps.len()
+        }
+    }
+    if let Some(arith) = i.arithmetic.filter(|a| a.live != 0) {
+        for v in arith.args {
+            if let Value::Temp(t) = v {
+                end[t] = i.steps.len();
+            }
         }
     }
     let mut busy = vec![0; registers.len()];
@@ -65,6 +72,12 @@ trait Machine {
             self.read(false, from);
             self.write(to);
         }
+    }
+    fn arithmetic(&mut self, _op: Arithmetic, _args: [Place; 2]) {
+        unreachable!()
+    }
+    fn condition(&mut self, _code: Option<u8>) -> usize {
+        self.jump(true)
     }
     fn jump(&mut self, conditional: bool) -> usize;
     fn patch(&mut self, at: usize, to: usize);
@@ -160,6 +173,9 @@ fn body<M: Machine>(
                 m.write(map[t]);
             }
         }
+        if let Some(op) = i.arithmetic.filter(|a| a.live != 0) {
+            m.arithmetic(op, op.args.map(place))
+        }
         for &(r, v) in &i.writes {
             if branch && r == PC {
                 m.read(false, place(v));
@@ -171,14 +187,26 @@ fn body<M: Machine>(
     m.frame(size, false);
 }
 
-pub(super) fn unit(host: Arch, features: Features, base: usize, nodes: &[Node]) -> Unit {
+pub(super) fn unit(
+    host: Arch,
+    features: Features,
+    base: usize,
+    nodes: &[Node],
+    native: bool,
+) -> Unit {
     match host {
-        Arch::Arm => graph(arm::Arm::default(), features, base, nodes),
-        Arch::X86 => graph(x86::X86::default(), features, base, nodes),
+        Arch::Arm => graph(arm::Arm::new(native), features, base, nodes, native),
+        Arch::X86 => graph(x86::X86::default(), features, base, nodes, native),
     }
 }
 
-fn graph<M: Machine>(mut m: M, features: Features, base: usize, nodes: &[Node]) -> Unit {
+fn graph<M: Machine>(
+    mut m: M,
+    features: Features,
+    base: usize,
+    nodes: &[Node],
+    native_flags: bool,
+) -> Unit {
     let mut sites = Vec::new();
     m.enter();
     let entry = m.code().len();
@@ -197,7 +225,10 @@ fn graph<M: Machine>(mut m: M, features: Features, base: usize, nodes: &[Node]) 
         );
         if let Some(&first) = node.targets.first() {
             if let Some(&taken) = node.targets.get(1) {
-                branches.push((m.jump(true), taken));
+                branches.push((
+                    m.condition(node.instructions.last().unwrap().condition),
+                    taken,
+                ));
             }
             if nodes.get(index + 1).is_none_or(|n| n.pc != first) {
                 branches.push((m.jump(false), first));
@@ -234,6 +265,7 @@ fn graph<M: Machine>(mut m: M, features: Features, base: usize, nodes: &[Node]) 
     let alignment = m.fallbacks(&mut sites);
     Unit {
         alignment,
+        native_flags,
         text: Block {
             code: core::mem::take(m.code()),
             sites,

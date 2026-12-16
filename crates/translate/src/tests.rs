@@ -813,3 +813,37 @@ fn independent_decoders_accept_unit_text_and_link_patches() {
         }
     }
 }
+
+#[test]
+fn compare_branches_use_host_conditions() {
+    use yaxpeax_arch::{Decoder, U8Reader};
+    use yaxpeax_arm::armv8::a64::{InstDecoder, Opcode};
+    for condition in (0..16).filter(|n| n >> 1 != 5) {
+        let bytes = [
+            0x48,
+            0x39,
+            0xd8,
+            0x70 | condition,
+            0xfb,
+            0x31,
+            0xc9,
+            0x0f,
+            0x05,
+        ];
+        let u = unit(X86, Arm, Features::default(), 0, 0, |p| {
+            bytes.get(p as usize..)
+        })
+        .unwrap();
+        let start = u.text.sites[0].offset;
+        let branch = u.text.sites[1].offset;
+        assert_eq!(branch - start, 4);
+        let decode = |at: usize| {
+            InstDecoder::default()
+                .decode(&mut U8Reader::new(&u.text.code[at..]))
+                .unwrap()
+                .opcode
+        };
+        assert_eq!(decode(start), Opcode::SUBS);
+        assert!(matches!(decode(branch), Opcode::Bcc(_)));
+    }
+}

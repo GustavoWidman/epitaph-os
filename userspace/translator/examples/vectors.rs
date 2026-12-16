@@ -418,6 +418,15 @@ fn main() {
             let count = args.get(1).map_or(DEFAULT, |n| n.parse().unwrap());
             if mode == Some("check") {
                 families::check(count);
+                let other = if HOST == Arch::Arm {
+                    Arch::X86
+                } else {
+                    Arch::Arm
+                };
+                let mut cross = Random(SEED);
+                for index in 0..count {
+                    Case::generate(other, &mut cross, index).execute(false);
+                }
             }
             if mode == Some("record") {
                 assert_eq!(HOST, Arch::X86);

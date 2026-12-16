@@ -77,11 +77,11 @@ extern "C" fn report(sig: i32, _info: *const Siginfo, context: *const Ucontext) 
             }
             (*active).guest_pc(host)
         };
-        if let Some(pc) = guest {
+        if let Some((pc, native)) = guest {
             // SAFETY: A site in generated text owns a live State at the
             // ABI register. This synchronous handler has exclusive use
             // of it until the interrupted instruction resumes or dies.
-            unsafe { restore(pc, &*context) };
+            unsafe { restore(pc, native, &*context) };
             let mut message = *b"translator: memory or arithmetic fault at 0x0000000000000000\n";
             for (index, byte) in message.iter_mut().rev().skip(1).take(16).enumerate() {
                 *byte = b"0123456789abcdef"[((pc >> (4 * index)) & 15) as usize]
@@ -100,7 +100,7 @@ extern "C" fn report(sig: i32, _info: *const Siginfo, context: *const Ucontext) 
 
 /// Reconstruct the guest immediately before the faulting instruction.
 /// The state pointer must belong to a running translated unit.
-unsafe fn restore(pc: u64, context: &Ucontext) {
+unsafe fn restore(pc: u64, _native: bool, context: &Ucontext) {
     let host = &context.uc_mcontext;
     #[cfg(target_arch = "x86_64")]
     let (address, gprs) = (
@@ -118,6 +118,12 @@ unsafe fn restore(pc: u64, context: &Ucontext) {
     state.pc = pc;
     for &(guest, reg) in translate::registers(crate::HOST) {
         state.r[guest as usize] = gprs[reg as usize];
+    }
+    #[cfg(target_arch = "aarch64")]
+    if _native {
+        let [c, z, n, v] = [29, 30, 31, 28].map(|bit| (host.pstate >> bit) & 1u64);
+        let p = u64::from((gprs[27] as u8).count_ones().is_multiple_of(2));
+        state.flags[..6].copy_from_slice(&[c ^ 1, z, n, v, p, (gprs[28] >> 4) & 1]);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(bytes) = vectors(&host.__reserved.bytes) {

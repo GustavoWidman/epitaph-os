@@ -204,6 +204,9 @@ impl Reader<'_> {
     }
     fn branch(&mut self, op: u8, width: u8) -> Option<()> {
         let disp = self.signed(width)?;
+        if op & 14 != 10 {
+            self.b.branch_code.set(Some(op & 15));
+        }
         self.b.branch(
             self.b.condition(op & 15),
             self.next().wrapping_add(disp),
@@ -226,6 +229,19 @@ impl Reader<'_> {
         } else {
             let result = self.b.low(self.b.alu(op, x, y), bits);
             self.b.flags(op, x, y, result, bits);
+            if bits >= 32 && (group >= 7 || matches!(dest, Operand::Register(_))) {
+                let dst = match dest {
+                    Operand::Register(r) if group < 7 => Some(r),
+                    _ => None,
+                };
+                self.b.arithmetic.set(Some(crate::ir::Arithmetic {
+                    op,
+                    args: [x, y],
+                    bits,
+                    dst,
+                    live: 0,
+                }));
+            }
             result
         };
         if group < 7 {
