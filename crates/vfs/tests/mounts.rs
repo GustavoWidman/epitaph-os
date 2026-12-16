@@ -32,7 +32,7 @@ fn a_mount_covers_its_directory() {
         world.lookup("/").unwrap().mount_id()
     );
     assert_eq!(
-        world.lookup("/mnt/sub/file").unwrap().statx().stx_mnt_id,
+        world.lookup("/mnt/sub/file").unwrap().statx(0).stx_mnt_id,
         world.lookup("/mnt").unwrap().mount_id()
     );
 }

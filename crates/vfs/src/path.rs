@@ -62,7 +62,7 @@ const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 const STATX_ATTR_DAX: u64 = 0x20_0000;
 /// The attributes that a `statx` result says the file has or has not.
 pub(crate) const STATX_ATTRS_KNOWN: u64 =
-    STATX_ATTR_AUTOMOUNT | STATX_ATTR_MOUNT_ROOT | STATX_ATTR_DAX;
+    STATX_ATTR_AUTOMOUNT | STATX_ATTR_MOUNT_ROOT | STATX_ATTR_DAX | 0x10_0000;
 
 impl Path {
     pub fn inode(&self) -> &Arc<dyn Inode> {
@@ -378,7 +378,7 @@ impl Path {
     }
 
     /// The `statx` result, with every basic field and the mount id filled.
-    pub fn statx(&self) -> Statx {
+    pub fn statx(&self, mask: u32) -> Statx {
         let meta = self.metadata();
         let dev = self.dev();
         let mut statx = <Statx as abi::Pod>::zeroed();
@@ -403,6 +403,7 @@ impl Path {
         if self.is_mount_root() {
             statx.stx_attributes = STATX_ATTR_MOUNT_ROOT;
         }
+        self.inode().statx_fields(mask, &mut statx);
         statx
     }
 

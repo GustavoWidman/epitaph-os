@@ -332,6 +332,7 @@ impl FileSystem for Tmpfs {
 }
 
 struct Node {
+    birth: Timespec,
     this: Weak<Node>,
     ino: u64,
     file_type: FileType,
@@ -533,6 +534,7 @@ impl Node {
         }
         let now = fs.host.now();
         Ok(Arc::new_cyclic(|this| Node {
+            birth: now,
             this: this.clone(),
             ino: fs.next_ino.fetch_add(1, Ordering::Relaxed),
             file_type,
@@ -742,6 +744,15 @@ impl Inode for Node {
 
     fn known(&self) -> Option<&Known> {
         (self.file_type == FileType::Directory).then_some(&self.known)
+    }
+
+    fn statx_fields(&self, mask: u32, stat: &mut abi::Statx) {
+        stat.stx_attributes_mask |= 0x70;
+        if mask & 0x800 != 0 {
+            stat.stx_mask |= 0x800;
+            stat.stx_btime.tv_sec = self.birth.tv_sec;
+            stat.stx_btime.tv_nsec = self.birth.tv_nsec as u32;
+        }
     }
 
     fn metadata(&self) -> Metadata {

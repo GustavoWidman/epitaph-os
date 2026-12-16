@@ -54,7 +54,7 @@ impl<'a> Seat<'a> {
     /// The minor number of the filesystem at `path`, which says which one
     /// is mounted there.
     fn shows(&self, path: &str) -> u32 {
-        self.at(path).statx().stx_dev_minor
+        self.at(path).statx(0).stx_dev_minor
     }
 
     fn mount(&self, path: &str, minor: u32) -> Result<()> {
