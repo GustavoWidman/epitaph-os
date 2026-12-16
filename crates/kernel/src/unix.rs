@@ -881,8 +881,12 @@ impl Socket {
         let nonblocking = nonblocking || flags.dont_wait;
         let mut take = || -> Result<Option<Received>, Errno> {
             let mut state = self.state.lock();
-            if matches!(state.role, Role::Listening { .. }) {
-                return Err(Errno::EINVAL);
+            if matches!(state.role, Role::Unconnected | Role::Listening { .. }) {
+                match self.kind {
+                    Kind::Stream => return Err(Errno::EINVAL),
+                    Kind::SeqPacket => return Err(Errno::ENOTCONN),
+                    Kind::Datagram => {}
+                }
             }
             if state.queue.is_empty() {
                 if let Some(err) = state.error.take() {
