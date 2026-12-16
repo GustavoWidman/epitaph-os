@@ -4,6 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
 
 use cases::ev;
 use cases::identity::{become_user, expect, isolated, must};
@@ -14,6 +15,11 @@ use cases::raw::{
 use cases::sys;
 use cases::uring::{register, sqe, Op, Ring, Sqe, Vector, ALLOC};
 
+/// `POLLIN` and `POLLOUT`
+const IN: u32 = 0x1;
+const OUT: u32 = 0x4;
+/// Of `POLL_REMOVE`: it changes what a poll waits for.
+const UPDATE_EVENTS: u32 = 1 << 1;
 const RWF_APPEND: u32 = 0x10;
 const RWF_NOWAIT: u32 = 0x8;
 const EPIPE: i32 = 32;
@@ -470,6 +476,41 @@ fn personalities(ring: &Ring) {
         expect(ring.run(open) > 2, true, "as root");
         let slow = open.with(sqe::ASYNC);
         expect(ring.run(slow) > 2, true, "as root in a worker");
+
+        // One request has another go on, and with it what is linked to that
+        // one. Each acts with its own credentials all the same.
+        let (near, _far) = must(UnixStream::pair(), "socketpair");
+        let poll = Sqe::new(Op::POLL_ADD, 2).on(&near).op_flags(IN);
+        let change = Sqe {
+            len: UPDATE_EVENTS,
+            ..Sqe::new(Op::POLL_REMOVE, 3).at(2, 0).op_flags(OUT)
+        };
+        let as_root = |sqe| Sqe {
+            personality: root as u16,
+            ..sqe
+        };
+        let as_user = |sqe| Sqe {
+            personality: 0,
+            ..sqe
+        };
+        for (first, second, is_open) in [
+            (as_root(poll), as_root(open), true),
+            (as_root(poll), as_user(open), false),
+            (as_user(poll), as_root(open), true),
+            (as_user(poll), as_user(open), false),
+        ] {
+            ring.start(&[first.with(sqe::IO_LINK), second]);
+            ring.expect_none("nothing to read");
+            ring.start(&[as_root(change)]);
+            let changed = ring.wait();
+            expect((changed.user_data, changed.res), (3, 0), "the change");
+            let polled = ring.wait();
+            let want = (2, OUT as i32);
+            expect((polled.user_data, polled.res), want, "then the poll");
+            let opened = ring.wait().res;
+            expect(opened > 2, is_open, "with its own credentials");
+            expect(is_open || opened == -EACCES, true, "or not at all");
+        }
     });
     let count = root as u32;
     let forget = ring.register(register::UNREGISTER_PERSONALITY, 0, count);
