@@ -4,7 +4,11 @@
 
 use super::{Arm, Machine, Place};
 use crate::{
-    ir::{Alu::Or, Repeat, ShiftKind::Right},
+    ir::{
+        Alu::{Or, Xor},
+        Repeat,
+        ShiftKind::Right,
+    },
     Features, D,
 };
 
@@ -25,16 +29,34 @@ impl Arm {
         self.add_shifted(reg, reg, 3, 0); // ADD Xr,Xr,X3
     }
 
-    /// Both ends must be 16-byte aligned. A group then lies on one
-    /// page at each end, and an overlapping copy either uses identical
-    /// addresses or reads a whole group before the next group needs it.
+    /// Aligned groups never cross a page. Otherwise prove that the
+    /// entire source and destination each stay on one page, so a fault
+    /// cannot expose part of a group. A forward copy must not read a
+    /// byte it has yet to write within the same group.
     /// Keep RCX and RSI unchanged until the store commits RDI.
     fn copy_groups(&mut self, bits: u8) -> usize {
         let elements = 128 / bits;
+        let backward = self.branch_zero(2, false);
         self.logical(Or, 64, 3, SI, DI);
-        self.logical(Or, 64, 3, 3, 2); // Include DF in the alignment test.
         self.and_low(3, 3, 3);
-        let scalar = self.branch_zero(3, false);
+        let aligned = self.branch_zero(3, true);
+
+        // Bound the count before scaling so the end cannot wrap
+        // back into the original page on a very large transfer.
+        let shift = (bits / 8).ilog2() as u8;
+        self.shift_immediate(Right, 64, 3, CX, 12 - shift);
+        let large = self.branch_zero(3, false);
+        self.sub_shifted(3, DI, SI, 0);
+        self.extract(3, 3, 4, 8);
+        let overlap = self.branch_zero(3, true);
+        let crosses = [SI, DI].map(|ptr| {
+            self.add_shifted(3, ptr, CX, shift.into());
+            self.sub_immediate(3, 3, 1);
+            self.logical(Xor, 64, 3, 3, ptr);
+            self.shift_immediate(Right, 64, 3, 3, 12);
+            self.branch_zero(3, false)
+        });
+        self.bind(aligned);
         let count = |m: &mut Arm| m.shift_immediate(Right, 64, 3, CX, elements.ilog2() as u8);
         count(self);
         let short = self.branch_zero(3, true);
@@ -52,7 +74,9 @@ impl Arm {
         self.patch(more, top);
         let done = self.branch_zero(CX, true);
         self.bind(short);
-        self.bind(scalar);
+        for fallback in [backward, large, overlap, crosses[0], crosses[1]] {
+            self.bind(fallback);
+        }
         done
     }
 

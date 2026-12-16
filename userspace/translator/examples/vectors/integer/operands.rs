@@ -7,7 +7,17 @@ pub(super) fn strings(rng: &mut Random) {
     // Compare complete groups, tails, aliases and overlapping copies
     // with one-element-at-a-time execution in both directions.
     for size in [1usize, 2, 4, 8] {
-        for (source, dest) in [(0, 16), (16, 0), (0, 0), (1, 16), (0, 1)] {
+        for (source, dest) in [
+            (0, 16),
+            (16, 0),
+            (0, 0),
+            (1, 16),
+            (0, 1),
+            (1, 17),
+            (0, 23),
+            (19, 2),
+            (5, 20),
+        ] {
             for backwards in [false, true] {
                 for bytes in [16 - size, 16, 16 + size, 32, 32 + size] {
                     let mut c = sample(Arch::X86, &mut extra);

@@ -517,3 +517,39 @@ pub(super) fn upper_fault() {
     }
     fault::install().unwrap();
 }
+
+/// REP MOVSB has to commit all preceding bytes on either a source
+/// or a destination fault. A single unaligned vector access would
+/// instead leave the count and both pointers at the start of the group.
+pub(super) fn string_faults() {
+    if HOST != Arch::Arm {
+        return;
+    }
+    let mut rng = Random(SEED ^ 0x6e4);
+    let fill = u64::from_le_bytes([SENTINEL; 8]);
+    for split in 1..16 {
+        for reg in [6, 7] {
+            let mut c = super::integer::sample(Arch::X86, &mut rng);
+            c.before.r[1] = 16;
+            c.before.r[reg] = (GUARD - split) as u64;
+            c.before.r[13 - reg] = DATA as u64;
+            c.before.flags[6] = 0;
+            c.memory.fill(fill);
+            c.bytes.extend([0xf3, 0xa4]);
+            let mut snapshot = State::default();
+            protect(&mut snapshot);
+            let (after, _) = c.linked_with(translate::Features {
+                private_memory: true,
+                ..host::features()
+            });
+            completed(split, [fill; 2]);
+            let mut expected = c.before;
+            expected.r[1] -= split as u64;
+            expected.r[6] += split as u64;
+            expected.r[7] += split as u64;
+            assert_eq!(snapshot, expected);
+            assert_eq!(after.r[1], 0);
+        }
+    }
+    fault::install().unwrap();
+}

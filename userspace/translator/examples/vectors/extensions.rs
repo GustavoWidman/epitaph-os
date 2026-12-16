@@ -12,6 +12,7 @@ pub(super) fn check() {
     super::program::promotions();
     super::program::indirect_links();
     super::program::upper_fault();
+    super::program::string_faults();
     register_shuffles(&mut Random(SEED ^ 0xa16));
     wide_runs(&mut Random(SEED ^ 0x2f0));
     super::program::stack_runs();
