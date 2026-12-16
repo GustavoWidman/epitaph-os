@@ -1,0 +1,10 @@
+[package]
+name = "filter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abi.workspace = true
+net = { path = "../net" }
+spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex", "once"] }
