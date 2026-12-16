@@ -103,7 +103,7 @@ pub(crate) enum AnySocket {
 }
 
 fn socket_of(fd: i32) -> Result<(Arc<OpenFile>, AnySocket)> {
-    let file = current().thread().files().get(fd)?;
+    let file = super::fs::opened(fd)?;
     let socket = AnySocket::of(&file)?;
     Ok((file, socket))
 }

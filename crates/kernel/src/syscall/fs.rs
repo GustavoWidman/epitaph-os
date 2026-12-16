@@ -29,6 +29,15 @@ fn file(fd: i32) -> Result<Arc<OpenFile>> {
     current().thread().files().get(fd)
 }
 
+/// A description usable for operations that require more than a path.
+pub(super) fn opened(fd: i32) -> Result<Arc<OpenFile>> {
+    let file = file(fd)?;
+    if file.is_path_only() {
+        return Err(Errno::EBADF);
+    }
+    Ok(file)
+}
+
 /// How to open a file: the arguments of `openat` or `openat2`, checked.
 #[derive(Clone, Copy)]
 pub(crate) struct How {
