@@ -30,7 +30,7 @@ pub(super) fn check() {
             } else {
                 sha256(op, x, y, words(c.before.v[0]))
             };
-            for (slot, pair) in expected.v[dst].iter_mut().zip(result.chunks_exact(2)) {
+            for (slot, pair) in expected.v[dst].iter_mut().zip(result.as_chunks::<2>().0) {
                 *slot = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
             }
             expected.pc = c.bytes.len() as u64;
