@@ -121,25 +121,54 @@ pub(super) fn multicast(
             }
         }
     }
+    // Linux uses GET for each dump record and NEW for notifications.
     Ok(Dump::new(
         header,
         groups,
         |writer, header, &(index, group, users)| {
-            let body = AddressBody {
-                family: family_of(group),
-                prefix_len: width(group.is_ipv6()),
-                flags: 128,
-                scope: crate::netdev::config::scope_of(group),
+            group_message(
+                writer,
+                with(header, kind::GET_MULTICAST),
                 index,
-            };
-            writer.message(with(header, kind::NEW_MULTICAST), &body, |out| {
-                out.ip(ifa::MULTICAST, group);
-                out.u32(ifa::MC_USERS, users as u32);
-                out.u32(ifa::FLAGS, 128);
-                out.words(ifa::CACHEINFO, &[u32::MAX, u32::MAX, 0, 0]);
-            })
+                group,
+                users,
+            )
         },
     ))
+}
+
+fn group_message(
+    writer: &mut Writer,
+    header: Header,
+    index: u32,
+    group: IpAddr,
+    users: usize,
+) -> bool {
+    let body = AddressBody {
+        family: family_of(group),
+        prefix_len: width(group.is_ipv6()),
+        flags: 128,
+        scope: 0,
+        index,
+    };
+    writer.message(header, &body, |out| {
+        out.ip(ifa::MULTICAST, group);
+        out.u32(ifa::MC_USERS, users as u32);
+        out.words(ifa::CACHEINFO, &[u32::MAX, u32::MAX, 0, 0]);
+    })
+}
+
+pub fn group_changed(net: &Net, index: u32, group: IpAddr, joined: bool) {
+    let mut writer = Writer::new(256);
+    let kind = if joined {
+        kind::NEW_MULTICAST
+    } else {
+        kind::DEL_MULTICAST
+    };
+    let header = with(Header::default(), kind);
+    group_message(&mut writer, header, index, group, usize::from(joined));
+    let number = if group.is_ipv6() { 38 } else { 37 };
+    super::tell(net, writer.into_bytes(), number);
 }
 
 /// The lifetimes of an `IFA_CACHEINFO`: when the address is deprecated and

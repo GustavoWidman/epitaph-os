@@ -34,6 +34,7 @@ pub mod kind {
     pub const DEL_ADDRESS: u16 = 21;
     pub const GET_ADDRESS: u16 = 22;
     pub const NEW_MULTICAST: u16 = 56;
+    pub const DEL_MULTICAST: u16 = 57;
     pub const GET_MULTICAST: u16 = 58;
     pub const NEW_ROUTE: u16 = 24;
     pub const DEL_ROUTE: u16 = 25;

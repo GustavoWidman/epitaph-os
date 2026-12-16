@@ -68,6 +68,7 @@ use crate::{
     sync::IrqSpinLock,
     unix::Sender,
 };
+pub use address::group_changed;
 pub use bridge::station_changed;
 pub use netfilter::filter_event;
 use request::{Answer, Asker, Dump, Refused};

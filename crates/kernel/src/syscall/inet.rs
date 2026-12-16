@@ -834,6 +834,14 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
         _ if socket.family() == Family::V4 => return Err(Errno::EOPNOTSUPP),
         _ => return Err(unknown_option(&socket, level, name)),
     };
+    if level == IPPROTO_IP
+        && name != IP_MULTICAST_IF
+        && bytes.len() == 4
+        && bytes[1..] == [0; 3]
+        && (1..4).contains(&room.bytes()?)
+    {
+        return room.write(&bytes[..1], 1);
+    }
     room.fill(&bytes)
 }
 
