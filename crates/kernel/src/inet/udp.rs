@@ -679,8 +679,12 @@ impl FileOps for UdpSocket {
             .copied)
     }
 
-    fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
-        self.send(Bytes::copy_from(buf), None, &Asked::default())
+    fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        self.write_owned(file, buf.to_vec())
+    }
+
+    fn write_owned(&self, _file: &OpenFile, buf: Vec<u8>) -> vfs::Result<usize> {
+        self.send(Bytes::from_vec(buf), None, &Asked::default())
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {

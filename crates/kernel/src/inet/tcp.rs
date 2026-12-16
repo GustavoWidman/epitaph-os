@@ -650,6 +650,15 @@ impl TcpSocket {
         }
     }
 
+    /// `write`, which signals a program that nobody reads any more.
+    fn write_data(&self, file: &OpenFile, data: Data<'_>) -> Result<usize, Errno> {
+        let result = self.send(data, SendFlags::default(), file.nonblocking());
+        if result == Err(Errno::EPIPE) {
+            crate::unix::raise_sigpipe();
+        }
+        result
+    }
+
     /// Queues what fits of `source[sent..total]`; 0 when nothing fits yet.
     fn queue_some(
         &self,
@@ -1623,11 +1632,11 @@ impl FileOps for TcpSocket {
     }
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
-        let result = self.send(Data::Slice(buf), SendFlags::default(), file.nonblocking());
-        if result == Err(Errno::EPIPE) {
-            crate::unix::raise_sigpipe();
-        }
-        result
+        self.write_data(file, Data::Slice(buf))
+    }
+
+    fn write_owned(&self, file: &OpenFile, buf: Vec<u8>) -> vfs::Result<usize> {
+        self.write_data(file, Data::Owned(buf))
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
