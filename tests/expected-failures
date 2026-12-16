@@ -16,3 +16,10 @@ epitaph * user::pipe_slots
 epitaph * user::vmsplice_pages
 # Epitaph has no network busy polling on epoll files.
 epitaph * user::epoll_params
+# The Rust boot has only loopback and no route for the default multicast device.
+linux * rust::mio_multicast
+# TCP send with MSG_OOB returns EOPNOTSUPP.
+epitaph * rust::mio_priority_event_on_oob_data
+# Reading IP_MULTICAST_LOOP and IPV6_MULTICAST_LOOP returns true after disabling them.
+epitaph * rust::mio_set_get_multicast_loop_v4
+epitaph * rust::mio_set_get_multicast_loop_v6

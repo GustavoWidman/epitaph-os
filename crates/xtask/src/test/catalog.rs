@@ -412,6 +412,10 @@ impl Image {
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
     fn own_tests(self) -> Vec<String> {
         match self {
+            Self::Rust => MIO_CASES
+                .iter()
+                .map(|(_, case)| format!("rust::mio_{case}"))
+                .collect(),
             Self::Pressure => [PRESSURE_TEST, LOOP_TEST, OUT_OF_MEMORY_TEST]
                 .iter()
                 .map(|test| format!("pressure::{test}"))
@@ -423,6 +427,39 @@ impl Image {
             _ => Vec::new(),
         }
     }
+}
+
+/// Run these cases on their own so an expected failure cannot hide another
+/// failure in the same integration test executable.
+const MIO_CASES: [(&str, &str); 4] = [
+    ("mio_tcp_stream", "priority_event_on_oob_data"),
+    ("mio_udp_socket", "set_get_multicast_loop_v4"),
+    ("mio_udp_socket", "set_get_multicast_loop_v6"),
+    ("mio_udp_socket", "multicast"),
+];
+
+pub(crate) fn rust_commands(files: &[(String, PathBuf)]) -> String {
+    let mut run = String::new();
+    for (file, _) in files {
+        if let Some(name) = file.strip_suffix(".sh") {
+            run.push_str(&format!("{name} /bin/sh /tests/{file}\n"));
+            continue;
+        }
+        run.push_str(&format!("{file} /tests/{file}"));
+        if file.starts_with("mio_") {
+            run.push_str(" --exact");
+            for (binary, case) in MIO_CASES {
+                if file == binary {
+                    run.push_str(&format!(" --skip {case}"));
+                }
+            }
+        }
+        run.push('\n');
+    }
+    for (binary, case) in MIO_CASES {
+        run.push_str(&format!("mio_{case} /tests/{binary} --exact {case}\n"));
+    }
+    run
 }
 
 /// The host's check that the units of the services boot stop in order.
@@ -691,9 +728,14 @@ pub(crate) struct Suites {
 impl Suites {
     pub(crate) fn load() -> Result<Self, String> {
         let dir = userspace_dir();
+        let mut rust = suite(Some(&dir.join("rust/src/bin")), &dir.join("rust"))?;
+        rust.push(UserTest::Program("mio_mio".into()));
+        for (name, _) in files(&workspace_root().join("userspace/mio/tests"), "rs")? {
+            rust.push(UserTest::Program(format!("mio_{name}")));
+        }
         Ok(Self {
             user: suite(Some(&dir.join("cases/src/bin")), &dir.join("scripts"))?,
-            rust: suite(Some(&dir.join("rust/src/bin")), &dir.join("rust"))?,
+            rust,
             nix: suite(None, &dir.join("nix"))?,
             disk: suite(Some(&dir.join("disk/src/bin")), &dir.join("disk"))?,
             net: suite(None, &dir.join("net"))?,

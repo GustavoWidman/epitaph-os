@@ -101,6 +101,12 @@ pub(crate) fn build_test_initramfs(
     linux_modules: Option<&[(String, Vec<u8>)]>,
 ) -> Result<PathBuf, String> {
     let mut extra = test_files(suite, deadline, runner, tests, store)?;
+    if suite == "rust" {
+        extra.insert(
+            "etc/test-run".to_string(),
+            Node::file(0o644, crate::test::rust_commands(tests)),
+        );
+    }
     add_modules(&mut extra, linux_modules.unwrap_or_default());
     let archive = archive(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
     let name = match linux_modules {

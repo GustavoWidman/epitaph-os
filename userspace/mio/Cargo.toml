@@ -33,7 +33,7 @@ include = [
 autolib = false
 autobins = false
 autoexamples = false
-autotests = false
+autotests = true
 autobenches = false
 description = "Lightweight non-blocking I/O."
 homepage = "https://github.com/tokio-rs/mio"
@@ -157,3 +157,7 @@ check-cfg = [
 
 [target.'cfg(target_os = "epitaph")'.dependencies.epitaph]
 path = "../epitaph"
+
+[profile.test]
+debug = false
+incremental = false

@@ -25,6 +25,7 @@ use std::time::Instant;
 use clap::{Args, ValueEnum};
 
 pub(crate) use self::bench::{run as bench, Options as BenchOptions};
+pub(crate) use self::catalog::rust_commands;
 
 use self::catalog::{Boot, BootKind, Image, Kernel};
 use self::report::{Entry, ExpectedFailures, Outcome};

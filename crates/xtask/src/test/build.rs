@@ -442,6 +442,12 @@ fn rust_programs(target: Target) -> Result<PathBuf, String> {
         .arg(&output)
         .args(["--target", &triple]);
     run_command(&mut build, &format!("build the Rust tests for {triple}"))?;
+    let mut mio = Command::new("nix");
+    mio.current_dir(crate::utils::workspace_root())
+        .args(["develop", ".#epitaph", "-c", "python3"])
+        .arg(tests.join("rust/mio.py"))
+        .arg(&triple);
+    run_command(&mut mio, &format!("build the mio tests for {triple}"))?;
     Ok(output.join(triple).join("debug"))
 }
 
