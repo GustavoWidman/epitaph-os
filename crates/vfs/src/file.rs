@@ -1346,6 +1346,9 @@ impl OpenFile {
         if !meta.is_dir() {
             return Err(Errno::ENOTDIR);
         }
+        if path.is_unlinked() || meta.nlink == 0 {
+            return Err(Errno::ENOENT);
+        }
         // The offset is not held across the listing, which may sleep on a
         // disk.
         let position = *self.offset.lock();
