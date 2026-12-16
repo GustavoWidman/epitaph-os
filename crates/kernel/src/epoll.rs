@@ -257,20 +257,28 @@ impl Epoll {
             file: Arc::as_ptr(file) as usize,
         };
         let _changing = self.changing.lock();
-        match control {
-            Control::Add(event) => self.add(key, file, event),
+        let changed = match control {
+            Control::Add(event) => {
+                let head = file.poll_head().ok_or(Errno::EPERM)?;
+                return self.add(key, file, head, event);
+            }
             Control::Modify(event) => self.modify(key, file, event),
             Control::Delete => self.delete(key, file),
-        }
+        };
+        changed.map_err(|error| match file.poll_head() {
+            Some(_) => error,
+            // It cannot be watched at all.
+            None => Errno::EPERM,
+        })
     }
 
     fn add(
         self: &Arc<Self>,
         key: Key,
         file: &Arc<OpenFile>,
+        head: Arc<dyn PollHead>,
         event: EpollEvent,
     ) -> Result<(), Errno> {
-        let head = file.poll_head().ok_or(Errno::EPERM)?;
         let inner = file.ops_as::<Epoll>();
         if event.events & EpollFlags::EPOLLEXCLUSIVE.0 != 0
             && (inner.is_some() || event.events & !EXCLUSIVE_OK != 0)
