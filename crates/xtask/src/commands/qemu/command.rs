@@ -429,7 +429,9 @@ pub(crate) fn linux_command(
         path_as_str(initramfs)?,
         "-append",
         // A panic reboots at once, which `-no-reboot` turns into an exit.
-        &format!("console={console} panic=-1 quiet {options}"),
+        // Nothing less goes to the console, where it would land amid the
+        // lines of a test.
+        &format!("console={console} panic=-1 loglevel=3 {options}"),
     ]);
     command.args(disks);
     Ok(command)
