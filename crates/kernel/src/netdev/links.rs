@@ -1,7 +1,8 @@
 //! Interfaces that come, go, stand on others and move between network
 //! namespaces.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use core::mem;
 
 use abi::Errno;
 use net::wire::ethernet::Mac;
@@ -12,12 +13,31 @@ use super::{
     macvlan::mode,
     neighbor, veth, Device, Interface, Kind, Link, Place, Port, What, ETHERNET_MTU, MIN_MTU,
 };
-use crate::{namespace::Net, sync::IrqSpinLock};
+use crate::{
+    namespace::Net,
+    percpu::{self, MAX_CPUS},
+    sync::IrqSpinLock,
+};
 
 /// Held by who makes, moves, joins or deletes an interface, so that nobody
 /// comes upon one that is nowhere for the moment, and what stands where
 /// changes one step at a time. What follows a change takes it never.
 static MOVING: IrqSpinLock<()> = IrqSpinLock::new(());
+
+/// The interfaces whose change others are still to follow, with what
+/// [`changed`] was told of each.
+struct Followed {
+    changes: VecDeque<(Arc<Interface>, Option<bool>)>,
+    /// Someone empties it, or is about to.
+    emptied: bool,
+}
+
+static FOLLOWED: [IrqSpinLock<Followed>; MAX_CPUS] = [const {
+    IrqSpinLock::new(Followed {
+        changes: VecDeque::new(),
+        emptied: false,
+    })
+}; MAX_CPUS];
 
 /// What an interface is to be like.
 #[derive(Clone, Copy, Debug)]
@@ -253,7 +273,34 @@ fn release_from(port: &Port, bridge: &Port, number: u16) {
 
 /// Has those that depend on `interface` follow it, after it came up or
 /// went down as `turned` says, or has another address or MTU.
-pub(super) fn changed(interface: &Interface, turned: Option<bool>) {
+///
+/// What follows may have others follow it in turn. Those wait in the CPU's
+/// queue for the first caller, so that a pile of interfaces is gone through
+/// a step at a time and not by calls within calls.
+pub(super) fn changed(interface: Arc<Interface>, turned: Option<bool>) {
+    let queue = &FOLLOWED[percpu::this().id];
+    {
+        let mut queue = queue.lock();
+        queue.changes.push_back((interface, turned));
+        if mem::replace(&mut queue.emptied, true) {
+            return;
+        }
+    }
+    loop {
+        let next = {
+            let mut queue = queue.lock();
+            let next = queue.changes.pop_front();
+            queue.emptied = next.is_some();
+            next
+        };
+        let Some((interface, turned)) = next else {
+            return;
+        };
+        have_followed(&interface, turned);
+    }
+}
+
+fn have_followed(interface: &Interface, turned: Option<bool>) {
     if turned.is_some() {
         veth::changed(&interface.port);
     }

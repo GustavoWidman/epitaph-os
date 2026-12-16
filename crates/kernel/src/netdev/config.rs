@@ -1679,7 +1679,7 @@ impl Net {
                 Effect::Announce(interface, addr) => super::ethernet::announce(&interface, addr),
                 Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
                 Effect::ForgetNeighbors(index) => super::neighbor::flush(self, index),
-                Effect::Follow(interface, up) => super::links::changed(&interface, up),
+                Effect::Follow(interface, up) => super::links::changed(interface, up),
                 Effect::ReceiveMode(interface) => set_receive_mode(&interface),
             }
         }
