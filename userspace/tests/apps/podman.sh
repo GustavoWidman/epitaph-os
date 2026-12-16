@@ -1,6 +1,7 @@
 # podman as root and as an ordinary user, with the overlay storage driver and
 # with both crun and runc: images from an archive and from a Containerfile,
-# volumes, limits, user namespaces, exec and containers left to run.
+# volumes, limits, user namespaces, exec, containers left to run and the
+# network that root's containers have.
 . /libexec/apps/setup.sh
 
 is() { [ "$2" = "$3" ] || fail "$1: '$2', not '$3'"; }
@@ -19,6 +20,7 @@ cgroup_manager = "cgroupfs"
 events_logger = "file"
 [network]
 default_rootless_network_cmd = "none"
+firewall_driver = "nftables"
 CONF
 cat > /etc/containers/storage.conf <<'CONF'
 [storage]
@@ -32,7 +34,7 @@ chmod 755 $dir
 mkdir -p $dir/root/bin $dir/root/etc $dir/root/tmp
 chmod 1777 $dir/root/tmp
 cp /bin/busybox $dir/root/bin
-for name in cat grep hostname id ls mkdir mv readlink rm sh sleep stat touch; do
+for name in cat grep hostname httpd id ls mkdir mv readlink rm sh sleep stat touch wget; do
     ln -s busybox $dir/root/bin/$name
 done
 echo 'root:x:0:0:root:/:/bin/sh' > $dir/root/etc/passwd
@@ -112,6 +114,61 @@ is "the host's network" "$(podman run --rm --network host box \
 is "runc" "$(podman --runtime "$(command -v runc)" run --rm --network none -m 64m $mapped box \
     sh -c 'id -u; cat /sys/fs/cgroup/memory.max; touch /new && echo made' | tr '\n' ' ')" \
     "0 67108864 made "
+
+# The default network: netavark's bridge, and its rules for what is published,
+# what leaves and what a name server for containers hears. `beyond` is another
+# machine, which knows no way to the containers.
+get() { wget -T 5 -qO - "http://$1/who"; }
+serve='mkdir /www; hostname > /www/who; exec httpd -f -p 80 -h /www'
+asks() { podman run --rm --network "$1" box wget -T 5 -qO - "http://$2/who"; }
+is_up() { [ "$(get "$1")" = "$2" ]; }
+mkdir $dir/www
+echo machine > $dir/www/who
+ip link set lo up
+echo "nameserver 127.0.0.1" > /etc/resolv.conf
+unshare -n sleep 1000 &
+beyond=$!
+is_apart() { [ "$(readlink /proc/self/ns/net)" != "$(readlink /proc/$beyond/ns/net)" ]; }
+until_ is_apart
+in_beyond() { nsenter -t $beyond -n "$@"; }
+# The other end gets the first name that is free.
+ip link add out type veth
+ip link set veth0 netns $beyond
+ip address add 10.90.0.1/24 dev out
+ip link set out up
+in_beyond ip address add 10.90.0.2/24 dev veth0
+in_beyond ip link set veth0 up
+httpd -p 8000 -h $dir/www
+in_beyond httpd -p 8000 -h $dir/www
+
+podman run -d --name web --hostname web -p 8080:80 box sh -c "$serve" > /dev/null
+web=$(podman inspect -f '{{.NetworkSettings.IPAddress}}' web)
+until_ is_up $web web
+is "a container to the machine" "$(asks podman 10.88.0.1:8000)" machine
+is "a container to another" "$(asks podman $web)" web
+is "a container to beyond" "$(asks podman 10.90.0.2:8000)" machine
+is "a published port, from here" "$(get 127.0.0.1:8080)" web
+is "a published port, by an address" "$(get 10.90.0.1:8080)" web
+is "a published port, from a container" "$(asks podman 10.88.0.1:8080)" web
+is "a published port, from beyond" "$(in_beyond wget -T 5 -qO - http://10.90.0.1:8080/who)" web
+
+podman network create lan > /dev/null
+podman run -d --name named --hostname named --network lan box sh -c "$serve" > /dev/null
+until_ podman exec named cat /www/who
+is "a container by its name" "$(asks lan named)" named
+podman rm -f -t 0 web named > /dev/null
+podman network rm lan > /dev/null
+! get 127.0.0.1:8080 2> /dev/null || fail "the port outlived its container"
+
+# The same rules from iptables-nft.
+export NETAVARK_FW=iptables
+podman run -d --name web --hostname web -p 8080:80 box sh -c "$serve" > /dev/null
+until_ is_up 127.0.0.1:8080 web
+is "iptables, to beyond" "$(asks podman 10.90.0.2:8000)" machine
+is "iptables, from beyond" "$(in_beyond wget -T 5 -qO - http://10.90.0.1:8080/who)" web
+podman rm -f -t 0 web > /dev/null
+unset NETAVARK_FW
+kill $beyond
 
 # A user, whose ids come from newuidmap.
 echo 'user:100000:65536' | tee /etc/subuid > /etc/subgid
