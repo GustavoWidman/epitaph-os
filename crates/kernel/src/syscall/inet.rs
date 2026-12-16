@@ -11,7 +11,6 @@ use core::{
 use abi::{socket::*, Errno, Iovec, Msghdr, SocketOption, Timeval};
 use cred::Capability;
 use landlock::Net as Ports;
-use net::Bytes;
 use vfs::OpenFile;
 
 use super::{
@@ -79,6 +78,7 @@ const TCP_USER_TIMEOUT: u32 = 18;
 const TCP_FASTOPEN: u32 = 23;
 const TCP_NOTSENT_LOWAT: u32 = 25;
 
+const UDP_CORK: u32 = 1;
 pub(super) const UDP_SEGMENT: u32 = 103;
 pub(super) const UDP_GRO: u32 = 104;
 
@@ -682,6 +682,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             }
         }
         (IPPROTO_UDP, Socket::Udp(udp)) => match name {
+            UDP_CORK => int(udp.cork().into()),
             UDP_SEGMENT => int(udp.segment().into()),
             UDP_GRO => int(udp.takes_batches().into()),
             _ => return Err(Errno::ENOPROTOOPT),
@@ -979,6 +980,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
             }
         }
         (IPPROTO_UDP, Socket::Udp(udp)) => match name {
+            UDP_CORK => udp.set_cork(flag()?),
             UDP_SEGMENT => {
                 let segment = read_int(value, length)?;
                 udp.set_segment(u16::try_from(segment).map_err(|_| Errno::EINVAL)?);
@@ -1168,7 +1170,10 @@ pub fn send(
     let flags = flags(raw_flags)?;
     let nonblocking = file.nonblocking();
     let total = source.len();
+    let pending = matches!(socket, Socket::Udp(udp) if udp.pending());
+    let to = if pending { None } else { to };
     let asked = match socket {
+        _ if pending => Asked::default(),
         Socket::Tcp(_) => Asked::default(),
         _ => control::asked(socket.net(), socket.family(), asks)?,
     };
@@ -1203,12 +1208,11 @@ pub fn send(
             }
         }
         Socket::Udp(udp) => {
-            if total > udp::max_payload(to.map_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED), |to| to.ip()))
-            {
+            if total > u16::MAX as usize {
                 return Err(Errno::EMSGSIZE);
             }
-            let data = Bytes::from_vec(source.gather(0, total)?);
-            udp.send(data, to, &asked)
+            let data = source.gather(0, total).inspect_err(|_| udp.discard())?;
+            udp.send(data, to, &asked, flags.more)
         }
         Socket::Raw(raw) => {
             if total > CHUNK {

@@ -119,6 +119,7 @@ pub struct Common {
     pub ttl: u8,
     pub keepalive: bool,
     pub broadcast: bool,
+    /// `SO_NO_CHECK`: UDP over IPv4 sends no checksums.
     pub no_check: bool,
     /// `SO_LINGER`: on, and its timeout in seconds.
     pub linger: Option<u32>,
