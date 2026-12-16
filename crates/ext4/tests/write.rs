@@ -4,7 +4,7 @@
 
 mod rw;
 
-use ext4::{Error, NodeKind, Rename, XattrSet};
+use ext4::{Error, NewNode, NodeKind, Rename, Xattr, XattrSet};
 use rw::churn::churn;
 use rw::{ext4_image, Rig};
 
@@ -286,6 +286,100 @@ fn extended_attributes_in_the_inode_and_a_block() {
     let image = rig.finish();
     let stat = rw::debugfs(&image, "stat /a");
     assert!(stat.contains("File ACL: 0"), "{stat}");
+}
+
+/// The value of an access control list with an entry for each user from 0
+/// up to `users`.
+fn acl(users: u32) -> Vec<u8> {
+    const NO_ID: u32 = u32::MAX;
+    let named = (0..users).map(|user| (2, 7, user));
+    let entries = [(1, 6, NO_ID)].into_iter().chain(named).chain([
+        (4, 4, NO_ID),
+        (16, 6, NO_ID),
+        (32, 0, NO_ID),
+    ]);
+    let mut value = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in entries {
+        value.extend(u16::to_le_bytes(tag));
+        value.extend(u16::to_le_bytes(perm));
+        value.extend(u32::to_le_bytes(id));
+    }
+    value
+}
+
+#[test]
+fn new_inodes_have_their_attributes_from_the_start() {
+    let mut rig = Rig::mount(ext4_image(16 * MIB, &[]));
+    let lists = |users| {
+        ["system.posix_acl_access", "system.posix_acl_default"].map(|name| Xattr {
+            name: name.into(),
+            value: acl(users),
+        })
+    };
+    let make = |rig: &mut Rig, name: &[u8], kind, xattrs: &[Xattr]| {
+        let now = rig.now();
+        let node = NewNode {
+            xattrs,
+            ..Rig::new_node(kind)
+        };
+        rig.fs.create(ROOT, name, node, now)
+    };
+    // A short one is in the inode, and a long one in a block.
+    let (short, long) = (lists(2), lists(200));
+    let kinds = [
+        (&b"dir"[..], NodeKind::Directory, &short[..]),
+        (b"longdir", NodeKind::Directory, &long[..]),
+        (b"file", NodeKind::Regular, &short[..1]),
+        (b"longfile", NodeKind::Regular, &long[..1]),
+        (b"fifo", NodeKind::Fifo, &long[..1]),
+    ];
+    for (name, kind, xattrs) in kinds {
+        let inode = make(&mut rig, name, kind, xattrs).unwrap();
+        assert_eq!(
+            inode.blocks != 0,
+            kind == NodeKind::Directory || xattrs[0] == long[0]
+        );
+        assert_eq!(rig.fs.xattrs(&inode).unwrap(), xattrs);
+    }
+
+    // What has no room leaves nothing.
+    let (too_long, before) = (lists(2000), rig.fs.stats());
+    for (name, kind, xattrs) in [
+        (&b"none"[..], NodeKind::Directory, &too_long[..1]),
+        (b"none", NodeKind::Regular, &too_long[..1]),
+        // The first has a block, which the second does not fit.
+        (
+            b"none",
+            NodeKind::Directory,
+            &[long[0].clone(), too_long[1].clone()],
+        ),
+    ] {
+        let made = make(&mut rig, name, kind, xattrs);
+        assert!(matches!(made, Err(Error::NoSpace)), "{made:?}");
+    }
+    let now = rig.now();
+    let node = NewNode {
+        xattrs: &too_long[..1],
+        ..Rig::new_node(NodeKind::Regular)
+    };
+    let made = rig.fs.create_unnamed(ROOT, node, now);
+    assert!(matches!(made, Err(Error::NoSpace)), "{made:?}");
+    let after = rig.fs.stats();
+    assert_eq!(after.free_blocks, before.free_blocks);
+    assert_eq!(after.free_inodes, before.free_inodes);
+
+    let node = NewNode {
+        xattrs: &long[..1],
+        ..Rig::new_node(NodeKind::Regular)
+    };
+    let unnamed = rig.fs.create_unnamed(ROOT, node, now).unwrap();
+    assert_eq!(rig.fs.xattrs(&unnamed).unwrap(), long[..1]);
+    rig.fs.link(ROOT, b"linked", unnamed.ino, now).unwrap();
+    let image = rig.fs.unmount().map(|_| rig.dev.bytes()).unwrap();
+    rw::assert_clean(&image);
+    let listing = rw::debugfs(&image, "ea_list /dir");
+    let names = ["system.posix_acl_access", "system.posix_acl_default"];
+    assert!(names.iter().all(|name| listing.contains(name)), "{listing}");
 }
 
 #[test]

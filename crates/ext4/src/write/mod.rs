@@ -38,7 +38,8 @@ use alloc::vec::Vec;
 use crate::crc::crc32c;
 use crate::journal::Journal;
 use crate::superblock::{self, INCOMPAT_RECOVER};
-use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Options, Time};
+use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Options};
+use crate::{Time, Xattr};
 use bitmap::Runs;
 pub use commit::{Checkpoint, Commit};
 
@@ -55,13 +56,14 @@ pub enum NodeKind<'a> {
 }
 
 /// A node to create: its kind, permission bits (with setuid, setgid and
-/// sticky) and owner.
+/// sticky), owner and the extended attributes it starts with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NewNode<'a> {
     pub kind: NodeKind<'a>,
     pub perm: u16,
     pub uid: u32,
     pub gid: u32,
+    pub xattrs: &'a [Xattr],
 }
 
 /// A change of an inode's attributes. Every change also sets `ctime`.

@@ -387,6 +387,7 @@ impl Rig {
             perm: 0o644,
             uid: 1000,
             gid: 100,
+            xattrs: &[],
         }
     }
 

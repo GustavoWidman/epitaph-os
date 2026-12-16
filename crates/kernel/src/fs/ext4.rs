@@ -3370,6 +3370,7 @@ impl Inode for Node {
             perm: node.perm as u16,
             uid: node.uid,
             gid: node.gid,
+            xattrs: &[],
         };
         self.shared.room_for_names()?;
         let child = {
@@ -3387,11 +3388,16 @@ impl Inode for Node {
         self.dir()?;
         self.shared.writable()?;
         self.shared.room_for_names()?;
+        let new = ext4::NewNode {
+            kind: ext4::NodeKind::Regular,
+            perm: node.perm as u16,
+            uid: node.uid,
+            gid: node.gid,
+            xattrs: &[],
+        };
         let file = {
             let mut fs = self.shared.fs.write();
-            let raw = fs
-                .create_unnamed(self.ino, node.perm as u16, node.uid, node.gid, now())
-                .map_err(report)?;
+            let raw = fs.create_unnamed(self.ino, new, now()).map_err(report)?;
             let file = Node::insert(&self.shared, &fs, raw);
             file.linkable.store(linkable, Ordering::Relaxed);
             self.shared.orphans.lock().insert(file.ino);
