@@ -285,6 +285,10 @@ pub struct Illegal {
 }
 
 const MAX_BLOCK: usize = 64;
+// A single packed string comparison can expand to over a thousand
+// operations. Bound the distance to branch targets in a linked unit
+// even for a stream of such instructions.
+const MAX_BLOCK_STEPS: usize = 1024;
 
 /// Translates up to a control transfer, end of input or the block limit.
 /// An unknown instruction after a valid prefix ends the block before it,
@@ -311,6 +315,7 @@ pub fn translate(
 
 fn decode(guest: Arch, mut pc: u64, mut bytes: &[u8]) -> Result<(Vec<Instruction>, Exit), Illegal> {
     let mut instructions = Vec::new();
+    let mut steps = 0;
     for _ in 0..MAX_BLOCK {
         let b = Builder::new(guest);
         let decoded = match guest {
@@ -323,12 +328,17 @@ fn decode(guest: Arch, mut pc: u64, mut bytes: &[u8]) -> Result<(Vec<Instruction
         if let Some(Exit::Trap) = exit {
             b.write(PC, Value::Imm(next));
         }
-        instructions.push(b.finish(pc));
+        let instruction = b.finish(pc);
+        steps += instruction.steps.len();
+        instructions.push(instruction);
         if let Some(exit) = exit {
             return Ok((instructions, exit));
         }
         bytes = &bytes[len..];
         pc = next;
+        if steps >= MAX_BLOCK_STEPS {
+            break;
+        }
     }
     let last = instructions.last_mut().ok_or(Illegal { pc })?;
     last.writes.push((PC, Value::Imm(pc)));

@@ -41,15 +41,21 @@ impl Reader<'_> {
                 return Some(());
             }
             (0x38, 0x10 | 0x14 | 0x15 | 0x17 | 0x28..=0x2b | 0x37..=0x41)
-            | (0x3a, 0x0c..=0x0e | 0x42 | 0x44) => {}
+            | (0x3a, 0x0c..=0x0e | 0x42 | 0x44 | 0x60..=0x63) => {}
             _ => return None,
         }
+        let string = matches!(op, 0x60..=0x63);
         let y = match rm {
             Operand::Register(_) if op == 0x2a => return None,
             Operand::Register(n) => [Reg(VECTOR + n * 2), Reg(VECTOR + n * 2 + 1)],
             _ => {
                 let a = self.addr(rm, true)?;
-                let addr = b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0));
+                // PCMPxSTRx accepts an unaligned second string.
+                let addr = if string {
+                    a
+                } else {
+                    b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0))
+                };
                 if op == 0x2a {
                     b.transfer(addr, dst, true);
                     return Some(());
@@ -57,6 +63,10 @@ impl Reader<'_> {
                 [b.load(addr, 64), b.load(b.alu(Add, addr, Imm(8)), 64)]
             }
         };
+        if string {
+            self.compare_strings(x, y, op, control);
+            return Some(());
+        }
         if op == 0x44 {
             if let Operand::Register(n) = rm {
                 b.vector.set(Some(crate::simd::Vector {
@@ -249,7 +259,7 @@ impl Builder {
         result
     }
 
-    fn element_at(&self, pair: Pair, i: u8, bits: u8) -> Value {
+    pub(super) fn element_at(&self, pair: Pair, i: u8, bits: u8) -> Value {
         self.low(
             self.alu(
                 Shr,

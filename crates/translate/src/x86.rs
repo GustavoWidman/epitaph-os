@@ -4,6 +4,7 @@
 mod division;
 mod extended;
 mod lanes;
+mod packed_strings;
 mod repeat;
 mod sse4;
 mod ssse3;

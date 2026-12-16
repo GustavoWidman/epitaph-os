@@ -26,6 +26,8 @@ mod integer;
 mod memory;
 #[path = "vectors/ordering.rs"]
 mod ordering;
+#[path = "vectors/packed_strings.rs"]
+mod packed_strings;
 #[path = "vectors/program.rs"]
 mod program;
 #[path = "vectors/x87.rs"]
@@ -469,6 +471,7 @@ fn main() {
         Some("lanes") => families::lanes(),
         Some("families") => families::check(args[1].parse().unwrap()),
         Some("integer") => integer::check(),
+        Some("packed-strings") => packed_strings::check(),
         Some("extensions") => extensions::check(),
         Some("ordering") => ordering::check(args[1].parse().unwrap()),
         Some("replay") => {

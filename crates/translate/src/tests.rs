@@ -483,4 +483,19 @@ fn locked_add_and_compare() {
     assert!(decode(X86, 0, &[0xf0, 0x01, 0xd1]).is_err());
 }
 
+#[test]
+fn long_string_blocks_stop_at_an_instruction_boundary() {
+    let op = [0x66, 0x0f, 0x3a, 0x62, 0xca, 0x0c];
+    let bytes = op.repeat(MAX_BLOCK);
+    let (instructions, exit) = decode(X86, 0, &bytes).unwrap();
+    assert!(instructions.len() < MAX_BLOCK);
+    let next = (instructions.len() * op.len()) as u64;
+    assert_eq!(exit, Exit::Direct(next));
+    assert!(instructions
+        .last()
+        .unwrap()
+        .writes
+        .contains(&(PC, Imm(next))));
+}
+
 mod cases;
