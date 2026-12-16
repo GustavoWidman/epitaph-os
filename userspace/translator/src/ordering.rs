@@ -32,12 +32,21 @@ impl Translations {
         if !self.features.tso {
             return;
         }
+        // Placement flags such as MAP_FIXED cannot turn private
+        // anonymous pages into a shared or file-backed mapping.
+        let kind = MapFlags::MAP_TYPE | MapFlags::MAP_ANONYMOUS;
         let private = MapFlags::MAP_PRIVATE | MapFlags::MAP_ANONYMOUS;
         match call {
-            Some(Sysno::mmap) if args[3] != u64::from(private.0) => {}
+            Some(Sysno::mmap) if (args[3] as u32 & kind.0) != private.0 => {}
             Some(Sysno::clone | Sysno::clone3 | Sysno::vfork | Sysno::shmat) => {}
             _ => return,
         }
+        #[cfg(feature = "profile")]
+        eprintln!(
+            "profile ordered call={call:?} flags={:#x} units={}",
+            args[3],
+            self.cache.len()
+        );
         self.cache.flush();
         self.features.tso = false;
     }
@@ -63,6 +72,7 @@ mod tests {
             (Sysno::mmap, 1),
             (Sysno::mmap, 2),
             (Sysno::mmap, 0x21),
+            (Sysno::mmap, 0x23),
             (Sysno::clone, 0),
             (Sysno::clone3, 0),
             (Sysno::shmat, 0),
@@ -70,7 +80,9 @@ mod tests {
         ] {
             let mut t = Translations::fresh(Arch::X86, Arch::Arm, false);
             populate(&mut t);
-            t.before_call(Some(Sysno::mmap), [0, 4096, 3, 0x22, 0, 0]);
+            for private in [0x22, 0x32] {
+                t.before_call(Some(Sysno::mmap), [0, 4096, 3, private, 0, 0]);
+            }
             assert!(t.features().tso);
             assert_eq!(t.cache.get(1), Some(0));
             let args = [0, 4096, 1, flags, 0, 0];
