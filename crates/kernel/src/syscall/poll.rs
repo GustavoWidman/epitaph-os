@@ -90,7 +90,9 @@ pub fn ppoll(fds: u64, count: u64, timeout: u64, sigmask: u64, set_size: u64) ->
         0 => None,
         address => Some(deadline_after(read_duration(address)?)),
     };
-    with_sigmask(sigmask, set_size, || poll_fds(fds, count, deadline))
+    let result = with_sigmask(sigmask, set_size, || poll_fds(fds, count, deadline));
+    write_left(timeout, deadline, timespec);
+    result
 }
 
 /// Runs `call` under the signal mask at `sigmask`, if any. A signal that
@@ -167,8 +169,22 @@ const SELECT_SETS: [PollEvents; 3] = [
     PollEvents::PRI,
 ];
 
-fn update_timeout(result: Result) -> bool {
-    result != Err(Errno::EFAULT) && !current().thread().has_persona(persona::STICKY_TIMEOUTS)
+/// Writes what is left until `deadline` over the timeout at `address`, as
+/// Linux does and a call that starts again after a signal needs. A program
+/// may keep its timeout where it cannot write.
+fn write_left<T: Pod>(address: u64, deadline: Option<Instant>, timeout: fn(Duration) -> T) {
+    let Some(deadline) = deadline else { return };
+    if !current().thread().has_persona(persona::STICKY_TIMEOUTS) {
+        let left = deadline.saturating_duration_since(time::now());
+        let _ = uaccess::write(address, &timeout(left));
+    }
+}
+
+fn timespec(left: Duration) -> Timespec {
+    Timespec {
+        tv_sec: left.as_secs() as i64,
+        tv_nsec: i64::from(left.subsec_nanos()),
+    }
 }
 
 /// `select`, with its `timeval` timeout, which it updates to the time left.
@@ -185,14 +201,10 @@ pub fn select(nfds: i32, sets: [u64; 3], timeout: u64) -> Result {
         }
     };
     let result = select_fds(nfds, sets, deadline);
-    if let Some(deadline) = deadline.filter(|_| update_timeout(result)) {
-        let left = deadline.saturating_duration_since(time::now());
-        let timeval = Timeval {
-            tv_sec: left.as_secs() as i64,
-            tv_usec: i64::from(left.subsec_micros()),
-        };
-        uaccess::write(timeout, &timeval)?;
-    }
+    write_left(timeout, deadline, |left| Timeval {
+        tv_sec: left.as_secs() as i64,
+        tv_usec: i64::from(left.subsec_micros()),
+    });
     result
 }
 
@@ -209,14 +221,7 @@ pub fn pselect6(nfds: i32, sets: [u64; 3], timeout: u64, sigmask: u64) -> Result
         address => uaccess::read::<[u64; 2]>(address).map(|[mask, size]| (mask, size))?,
     };
     let result = with_sigmask(mask, set_size, || select_fds(nfds, sets, deadline));
-    if let Some(deadline) = deadline.filter(|_| update_timeout(result)) {
-        let left = deadline.saturating_duration_since(time::now());
-        let timespec = Timespec {
-            tv_sec: left.as_secs() as i64,
-            tv_nsec: i64::from(left.subsec_nanos()),
-        };
-        uaccess::write(timeout, &timespec)?;
-    }
+    write_left(timeout, deadline, timespec);
     result
 }
 

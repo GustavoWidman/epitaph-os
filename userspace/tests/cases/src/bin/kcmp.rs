@@ -105,11 +105,30 @@ fn personalities() {
             .to_owned()
     };
     const STICKY_TIMEOUTS: u64 = 0x4000000;
+    // Both wait out a timeout, and say what they leave of it.
+    let pselect = || {
+        let mut timeout = [0u64, 100_000];
+        let args = [0, 0, 0, 0, timeout.as_mut_ptr() as u64, 0];
+        expect(call(Sys::pselect6, args), Ok(0), "pselect");
+        timeout
+    };
+    let ppoll = || {
+        let mut timeout = [0u64, 100_000];
+        let args = [0, 0, timeout.as_mut_ptr() as u64, 0, 0];
+        expect(call(Sys::ppoll, args), Ok(0), "ppoll");
+        timeout
+    };
+    expect(
+        [pselect(), ppoll()],
+        [[0, 0]; 2],
+        "what is left of timeouts",
+    );
     expect(personality(STICKY_TIMEOUTS), Ok(0), "sticky timeouts");
-    let mut timeout = [0u64, 100_000];
-    let args = [0, 0, 0, 0, timeout.as_mut_ptr() as u64, 0];
-    expect(call(Sys::pselect6, args), Ok(0), "pselect");
-    assert_eq!(timeout, [0, 100_000]);
+    expect(
+        [pselect(), ppoll()],
+        [[0, 100_000]; 2],
+        "sticky timeouts left",
+    );
     std::thread::spawn(move || {
         expect(personality(0), Ok(STICKY_TIMEOUTS), "inherited by a thread");
     })
