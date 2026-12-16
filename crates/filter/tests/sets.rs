@@ -220,3 +220,36 @@ fn only_one_rule_can_bind_an_anonymous_object_map() {
         Some(Errno::EBUSY)
     );
 }
+
+#[test]
+fn connection_limits_in_sets_start_tracking() {
+    let limit = common::expression("connlimit", |out| out.be32(1, 1));
+    for bits in [0, flag::TIMEOUT] {
+        for template in [true, false] {
+            let mut world = World::new();
+            let mut batch = Batch::new(family::IPV4);
+            set(&mut batch, bits, |out| {
+                if template {
+                    out.bytes(17, &limit);
+                }
+            });
+            let lookup = common::expression("lookup", |out| {
+                out.string(1, b"s");
+                out.be32(2, 1);
+            });
+            batch.chain("c").rule("c", &[common::load(1, &[1]), lookup]);
+            world.load(&batch.end());
+            let mut batch = Batch::new(family::IPV4);
+            elements(&mut batch, 12, flags::CREATE, |out| {
+                out.nested(1, |out| {
+                    key(out, 1);
+                    if !template {
+                        out.bytes(7, &limit);
+                    }
+                });
+            });
+            world.load(&batch.end());
+            assert!(world.ruleset.hooks.tracks());
+        }
+    }
+}

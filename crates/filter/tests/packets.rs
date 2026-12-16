@@ -666,3 +666,27 @@ fn an_old_fin_still_belongs_to_the_connection() {
         0
     );
 }
+
+#[test]
+fn a_named_connection_limit_starts_tracking() {
+    let mut world = World::new();
+    let mut batch = Batch::new(family::IPV4);
+    batch
+        .table()
+        .message(18, net::netlink::flags::CREATE, |out| {
+            out.string(1, b"t");
+            out.string(2, b"limit");
+            out.be32(3, 5);
+            out.nested(4, |out| out.be32(1, 1));
+        });
+    let object = expression("objref", |out| {
+        out.be32(1, 5);
+        out.string(2, b"limit");
+    });
+    batch
+        .base("f", "filter", (hook::FORWARD, FILTER), DROP)
+        .rule("f", &[object, verdict(ACCEPT, None)]);
+    world.load(&batch.end());
+    assert_eq!(fate(&world, 1), Outcome::Accept);
+    assert_eq!(fate(&world, 2), Outcome::Drop);
+}

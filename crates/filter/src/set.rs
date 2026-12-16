@@ -22,7 +22,7 @@ use net::Instant;
 
 use crate::{
     data::{Data, Value},
-    expr::Expression,
+    expr::{need, Expression},
     lock::Lock,
     map::{Map, Secret},
     ruleset::{Blob, Name},
@@ -123,6 +123,12 @@ impl Element {
         self.expires.store(expires, Relaxed);
     }
 
+    fn tracks(&self) -> bool {
+        self.expressions
+            .iter()
+            .any(|one| one.needs() & need::TRACK != 0)
+    }
+
     /// Whether another element says the same about its key.
     fn is_like(&self, other: &Element) -> bool {
         self.data == other.data && self.object == other.object
@@ -194,6 +200,7 @@ pub struct Live {
     parts: [Lock<Map<Arc<Element>>>; PARTS],
     catch_all: Lock<Option<Arc<Element>>>,
     count: AtomicUsize,
+    tracking: AtomicUsize,
     /// What the elements of all such sets of a ruleset count for.
     cost: Arc<AtomicUsize>,
 }
@@ -246,6 +253,19 @@ impl Set {
     /// Whether elements come and go without a batch.
     pub fn is_live(flags: u32) -> bool {
         flags & flag::INTERVAL == 0 && flags & (flag::EVAL | flag::TIMEOUT) != 0
+    }
+
+    pub(crate) fn needs(&self) -> u32 {
+        let tracks = match &self.elements {
+            Elements::Fixed(fixed) => {
+                self.index.tracks || fixed.catch_all.as_ref().is_some_and(|one| one.tracks())
+            }
+            Elements::Live(live) => live.tracking.load(Relaxed) != 0,
+        };
+        let needs = if tracks { need::TRACK } else { 0 };
+        self.expressions
+            .iter()
+            .fold(needs, |all, one| all | one.needs())
     }
 
     /// The element that `key` finds at time `now`.
@@ -680,18 +700,25 @@ impl Live {
             parts: Default::default(),
             catch_all: Lock::default(),
             count: AtomicUsize::new(0),
+            tracking: AtomicUsize::new(0),
             cost,
         }
     }
 
     /// Counts an element that came in.
     fn hold(&self, element: &Element) {
+        if element.tracks() {
+            self.tracking.fetch_add(1, Relaxed);
+        }
         self.count.fetch_add(1, Relaxed);
         self.cost.fetch_add(element.cost(), Relaxed);
     }
 
     /// Counts an element no more.
     fn let_go(&self, element: &Element) {
+        if element.tracks() {
+            self.tracking.fetch_sub(1, Relaxed);
+        }
         self.count.fetch_sub(1, Relaxed);
         self.cost.fetch_sub(element.cost(), Relaxed);
     }
@@ -833,6 +860,7 @@ impl Drop for Live {
 /// The elements of a fixed set as packets find them.
 #[derive(Default)]
 pub struct Index {
+    tracks: bool,
     elements: Vec<Arc<Element>>,
     lookup: Lookup,
 }
@@ -921,7 +949,12 @@ impl Index {
                 Lookup::Long(secret, map)
             }
         };
-        Index { elements, lookup }
+        let tracks = elements.iter().any(|one| one.tracks());
+        Index {
+            tracks,
+            elements,
+            lookup,
+        }
     }
 
     #[inline]
