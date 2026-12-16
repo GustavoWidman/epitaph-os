@@ -9,11 +9,5 @@ linux aarch64 user::rseq
 # Linux opens a file below an overlay with O_TRUNC, and thus empties it, before
 # it asks Landlock whether the file in the overlay may be cut.
 linux * user::overlay_confined
-# An unconnected receiver does not wake the connected sender watching it.
-epitaph * user::unix_datagram_poll
-# A socket connected to another sender checks its peer only on send.
-epitaph * user::unix_foreign_peer
-# SO_PASSCRED does not autobind an unnamed sender.
-epitaph * user::unix_passcred_name
 # Unix streams reject MSG_OOB.
 epitaph * user::unix_urgent
