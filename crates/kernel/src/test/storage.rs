@@ -266,6 +266,7 @@ fn ram_device_with(
         driver: ram.clone(),
         stats: Default::default(),
         sequence: 0,
+        users: Default::default(),
         wwid: None,
         namespace: None,
     };
@@ -277,6 +278,7 @@ fn ram_device_with(
         start: 0,
         sectors,
         partition: None,
+        removed: Default::default(),
         cache: Cache::new(),
         stats: Default::default(),
     });

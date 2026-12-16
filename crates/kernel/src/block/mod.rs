@@ -31,7 +31,7 @@ use crate::{
     kprintln, log,
     mm::PAGE_SIZE,
     sched::WaitQueue,
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, Mutex},
 };
 
 pub use cache::Cache;
@@ -205,6 +205,8 @@ pub struct Disk {
     /// Tells the disk from every other that was there before, given by
     /// [`add_disk`].
     pub sequence: u64,
+    /// Opens of the disk and its partitions, also held over a rescan.
+    pub users: Mutex<file::Users>,
     /// A name that no other disk in the world has, if it says one.
     pub wwid: Option<String>,
     /// The number its controller has for it, if that has several disks by
@@ -246,6 +248,8 @@ pub struct BlockDevice {
     pub sectors: u64,
     /// What the table says of it, for a partition.
     pub partition: Option<Partition>,
+    /// An opener may have found this device just before its removal.
+    pub removed: AtomicBool,
     pub cache: Cache,
     /// The requests sent through this device; a whole disk's are the
     /// disk's.
@@ -686,6 +690,7 @@ pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
         start: 0,
         sectors: disk.sectors,
         partition: None,
+        removed: AtomicBool::new(false),
         cache: Cache::new(),
         stats: IoStats::new(),
     });
@@ -701,18 +706,78 @@ pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
         disk.features.write_zeroes,
     );
     let partitions = partitions(&whole, &numbers);
-    let add = |on: &Arc<Device>, device: Arc<BlockDevice>| {
-        DEVICES.lock().insert(device.dev, device.clone());
-        device::add(Some(on), device.name.clone(), What::Block(device))
-    };
-    let on = add(on, whole);
+    let on = publish(Some(on), whole);
     for partition in partitions {
-        add(&on, partition);
+        publish(Some(&on), partition);
+    }
+}
+
+/// Publishes the node before announcing it, so udev can open it at once.
+fn publish(on: Option<&Arc<Device>>, block: Arc<BlockDevice>) -> Arc<Device> {
+    DEVICES.lock().insert(block.dev, block.clone());
+    if let Err(err) = crate::fs::add_block(&block) {
+        log!(
+            Warning,
+            "Epitaph cannot create /dev/{}: {err:?}",
+            block.name
+        );
+    }
+    device::add(on, block.name.clone(), What::Block(block))
+}
+
+/// The caller holds the disk's opens while replacing its partitions.
+fn withdraw(entry: &Arc<Device>) {
+    if let What::Block(block) = &entry.what {
+        block.removed.store(true, Ordering::Release);
+        DEVICES.lock().remove(&block.dev);
+        crate::fs::remove_block(block);
+        device::remove(entry);
+    }
+}
+
+impl BlockDevice {
+    /// Drops the partition devices and reads the table from disk again.
+    /// An open partition keeps its number and extent until its last close.
+    fn rescan(&self, users: &file::Users) -> Result<(), Errno> {
+        if !self.is_whole() {
+            return Err(Errno::EINVAL);
+        }
+        if users.partitions != 0 {
+            return Err(Errno::EBUSY);
+        }
+        let entries = device::all();
+        let on = entries
+            .iter()
+            .find(
+                |entry| matches!(&entry.what, What::Block(block) if core::ptr::eq(self, &**block)),
+            )
+            .ok_or(Errno::ENODEV)?;
+        for entry in &entries {
+            if entry
+                .parent
+                .as_ref()
+                .is_some_and(|parent| Arc::ptr_eq(parent, on))
+            {
+                withdraw(entry);
+            }
+        }
+        self.cache.drop_unused();
+        let numbers = if self.dev.major == VIRTIO_MAJOR || SCSI_MAJORS.contains(&self.dev.major) {
+            Numbers::Range(self.dev)
+        } else {
+            Numbers::Extended
+        };
+        if self.bytes() != 0 {
+            for partition in partitions(self, &numbers) {
+                publish(Some(on), partition);
+            }
+        }
+        Ok(())
     }
 }
 
 /// The partitions of `whole`'s GPT, numbered as Linux numbers them.
-fn partitions(whole: &Arc<BlockDevice>, numbers: &Numbers) -> Vec<Arc<BlockDevice>> {
+fn partitions(whole: &BlockDevice, numbers: &Numbers) -> Vec<Arc<BlockDevice>> {
     let sector_size = whole.disk.sector_size as usize;
     let per_sector = sector_size as u64 / SECTOR_SIZE;
     let sectors = whole.sectors / per_sector;
@@ -753,6 +818,7 @@ fn partitions(whole: &Arc<BlockDevice>, numbers: &Numbers) -> Vec<Arc<BlockDevic
                         .collect(),
                     guid: partition.unique_guid,
                 }),
+                removed: AtomicBool::new(false),
                 cache: Cache::new(),
                 stats: IoStats::new(),
             })

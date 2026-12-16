@@ -154,16 +154,7 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
         )?;
     }
     for device in block::devices() {
-        root.create(
-            device.name.as_bytes(),
-            NewNode {
-                kind: NodeKind::BlockDevice(device.dev),
-                perm: 0o600,
-                uid: 0,
-                gid: 0,
-                acls: Acls::default(),
-            },
-        )?;
+        add_block(&device)?;
     }
     link_partitions(&root)?;
     let cred = Arc::new(Cred::root());
@@ -176,6 +167,32 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
     };
     let at = vfs.lookup(&caller, AT_FDCWD, b"/dev", AtFlags::empty())?;
     vfs.mounts().mount(&at, devfs, MountFlags::RELATIME)
+}
+
+/// Creates the node of a block device once devtmpfs is available.
+pub fn add_block(device: &block::BlockDevice) -> vfs::Result<()> {
+    if let Some(fs) = DEVFS.get() {
+        make(
+            &fs.root(),
+            &device.name,
+            NodeKind::BlockDevice(device.dev),
+            0o600,
+        )?;
+    }
+    Ok(())
+}
+
+/// Removes a device node if it still names this device.
+pub fn remove_block(device: &block::BlockDevice) {
+    let Some(fs) = DEVFS.get() else { return };
+    let root = fs.root();
+    let name = device.name.as_bytes();
+    if root
+        .lookup(name)
+        .is_ok_and(|inode| inode.metadata().rdev == device.dev)
+    {
+        let _ = root.unlink(name);
+    }
 }
 
 fn make(

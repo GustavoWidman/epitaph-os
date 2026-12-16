@@ -314,6 +314,7 @@ fn add_namespace(
         }),
         stats: Default::default(),
         sequence: 0,
+        users: Default::default(),
         wwid: Some(name.wwid),
         namespace: Some(name.id),
     };

@@ -75,7 +75,7 @@ use crate::{
     block::{
         cache::page_address,
         pages::{Lookup, Pages},
-        Batch, BlockDevice, Completion, Op, Segment, SECTOR_SIZE,
+        Batch, BlockDevice, BlockFile, Completion, Op, Segment, SECTOR_SIZE,
     },
     cgroup::memory::{self, Account},
     log,
@@ -306,6 +306,8 @@ fn ext4_time(time: Timespec) -> ext4::Time {
 struct Shared {
     fs: RwLock<Filesystem<Source>>,
     device: Arc<BlockDevice>,
+    /// Held through the last unmount, including the final checkpoint.
+    claim: Mutex<Option<BlockFile>>,
     /// Every inode read so far, with its pages, so a second lookup hands
     /// out the same one and a file read again comes from memory. Only
     /// `drop_caches`, reclaim and the freeing of unlinked inodes let them
@@ -1021,8 +1023,9 @@ pub fn mount(
     // Opening and starting are their own functions so that neither frame
     // stays on the stack under the other: mounting runs on a task's small
     // kernel stack, and replaying the journal and freeing orphans go deep.
-    let fs = open(&device, read_only)?;
-    start(fs, device, source, read_only)
+    let claim = BlockFile::open(device, true)?;
+    let fs = open(&claim.device, read_only)?;
+    start(fs, claim, source, read_only)
 }
 
 /// Opens the filesystem on `device` for [`mount`]: replays the journal
@@ -1088,13 +1091,14 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>
 #[inline(never)]
 fn start(
     fs: Filesystem<Source>,
-    device: Arc<BlockDevice>,
+    claim: BlockFile,
     source: String,
     read_only: bool,
 ) -> Result<Arc<Ext4Fs>, Errno> {
     let shared = Arc::new(Shared {
         fs: RwLock::new(fs),
-        device,
+        device: claim.device.clone(),
+        claim: Mutex::new(Some(claim)),
         nodes: SpinLock::new(BTreeMap::new()),
         source,
         read_only: AtomicBool::new(read_only),
@@ -1275,6 +1279,7 @@ impl FileSystem for Ext4Fs {
     fn unmounted(&self) {
         if self.shared.mounts.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.shared.shut_down();
+            self.shared.claim.lock().take();
         }
     }
 }
