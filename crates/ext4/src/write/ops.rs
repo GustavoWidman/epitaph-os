@@ -656,9 +656,11 @@ impl<S: BlockSource> Filesystem<S> {
     /// [`Filesystem::map_range`] and the inode it changed, written even
     /// when it failed partway: the tree on disk holds what it mapped.
     fn map_holes(&mut self, inode: &mut Inode, first: u64, count: u64) -> Result<Vec<Run>, Error> {
-        let before = inode.blocks;
+        let before = (inode.blocks, inode.block);
         let mapped = self.map_range(inode, first, count);
-        if inode.blocks != before {
+        // The count alone may stay: one that joins two extents can free a
+        // block of the tree.
+        if (inode.blocks, inode.block) != before {
             self.write_inode(inode)?;
         }
         mapped

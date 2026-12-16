@@ -414,6 +414,37 @@ fn fallocate_punch_and_unwritten_extents() {
     assert!(stat.contains("[u]"), "no unwritten extent left:\n{stat}");
 }
 
+/// A block that joins its neighbours leaves a tree that fits in the inode.
+/// The file gets a block and loses one of its tree, so its block count stays.
+#[test]
+fn a_filled_hole_gives_back_the_tree_block() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    let now = rig.now();
+    let ino = rig.create(ROOT, b"f", NodeKind::Regular).unwrap();
+    const BLOCK: u64 = 4096;
+    rig.fs.fallocate(ino, 0, 9 * BLOCK, false, now).unwrap();
+    for hole in [1, 3, 5, 7] {
+        rig.fs.punch(ino, hole * BLOCK, BLOCK, now).unwrap();
+    }
+    let content = vec![0; 9 * BLOCK as usize];
+    rig.model.nodes.insert(ino, rw::Node::File(content));
+    // The blocks of the holes are free to use from here on.
+    rig.commit();
+    let before = rig.fs.inode(ino).unwrap().blocks;
+    let runs = rig.fs.allocate_unwritten(ino, 1, 1).unwrap();
+    assert_eq!(rig.fs.inode(ino).unwrap().blocks, before);
+    assert_eq!(
+        rig.fs.allocate_unwritten(ino, 1, 1).unwrap()[0].physical,
+        runs[0].physical
+    );
+    rig.write(ino, BLOCK, &rw::pattern(1, BLOCK as usize))
+        .unwrap();
+    rig.check_live();
+    rig.truncate(ino, 0).unwrap();
+    rig.check_live();
+    rig.finish();
+}
+
 #[test]
 fn deep_extent_trees_grow_and_shrink() {
     let features = format!("none,{}", rw::EXT4);
