@@ -31,6 +31,9 @@ pub const INFO_SLAVE_DATA: u16 = 5;
 const RTM_DELLINK: u16 = 17;
 const VETH_PEER: u16 = 1;
 const RT_SCOPE_NOWHERE: u8 = 255;
+/// When a datagram that did not come is sent again. Linux routes to an
+/// address a little after the call that adds it.
+const RESEND: Duration = Duration::from_millis(100);
 pub const RTA_GATEWAY: u16 = 5;
 pub const RTA_PRIORITY: u16 = 6;
 
@@ -262,15 +265,23 @@ impl Machine {
         };
         let bind = || must(UdpSocket::bind(any), "a datagram socket");
         let (there, here) = (other.on(bind), self.on(bind));
-        must(there.set_read_timeout(Some(wait)), "a timeout");
         let port = must(there.local_addr(), "an address").port();
-        if here.send_to(b"here", (address, port)).is_err() {
-            return false;
-        }
+        let until = Instant::now() + wait;
         let mut bytes = [0; 16];
-        there
-            .recv(&mut bytes)
-            .is_ok_and(|length| &bytes[..length] == b"here")
+        loop {
+            if here.send_to(b"here", (address, port)).is_err() {
+                return false;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            let patience = left.clamp(Duration::from_millis(1), RESEND);
+            must(there.set_read_timeout(Some(patience)), "a timeout");
+            if let Ok(length) = there.recv(&mut bytes) {
+                return &bytes[..length] == b"here";
+            }
+            if left <= RESEND {
+                return false;
+            }
+        }
     }
 
     /// Sends `length` bytes over TCP from here to `address` of `other`, and

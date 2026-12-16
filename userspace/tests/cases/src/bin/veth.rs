@@ -187,7 +187,8 @@ fn pair() {
         expect(one.mac != two.mac, true, "their own addresses");
         expect(one.mac[0] & 3, 2, "a local address of one station");
 
-        // It carries frames once both ends are up.
+        // It carries frames once both ends are up. Linux finds out that it
+        // carries none a little after the call.
         raise(&fd, one.index);
         let up = || named(&fd, "one").flags & (IFF_UP | IFF_RUNNING) == IFF_UP;
         soon("one end up", up);
