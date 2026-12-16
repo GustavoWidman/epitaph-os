@@ -970,12 +970,14 @@ impl Socket {
     }
 
     /// Bytes waiting to be read, as `FIONREAD` reports them: the whole
-    /// stream, or the next message.
+    /// stream or sequenced queue, or the next datagram.
     pub fn readable_bytes(&self) -> usize {
         let state = self.state.lock();
         match self.kind {
-            Kind::Stream => state.queue.iter().map(|message| message.left().len()).sum(),
-            _ => state.queue.front().map_or(0, |message| message.data.len()),
+            Kind::Datagram => state.queue.front().map_or(0, |message| message.data.len()),
+            Kind::Stream | Kind::SeqPacket => {
+                state.queue.iter().map(|message| message.left().len()).sum()
+            }
         }
     }
 
@@ -1426,6 +1428,7 @@ impl FileOps for Socket {
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         match Ioctl(cmd) {
+            Ioctl::FIONREAD if self.listening() => return Err(Errno::EINVAL),
             Ioctl::FIONREAD => {
                 uaccess::write(arg, &(self.readable_bytes() as i32))?;
                 Ok(0)
