@@ -8,6 +8,7 @@ A NixOS configuration boots on Epitaph, and on Linux, under systemd or under Epi
 | --- | --- |
 | `nixos/configuration.nix` | The machine the `nixos` boot runs: an ext4 root, OpenSSH, nginx and the firewall. An ordinary module. |
 | `nixos/epitaph.nix` | Boots a configuration under Epitaph's service manager. Add it to any module list. |
+| `nixos/server.nix` | What the `server` boot adds under systemd: databases, monitoring, logs, a VPN and containers. |
 | `nixos/without-bus.nix` | Turns off logind, oomd and lingering users, which ask the service manager for things over D-Bus. `epitaph.nix` imports it. |
 | `nixos/tests.nix` | A user to log in as, and the service that runs the tests of `userspace/tests/nixos`. |
 | `nixos/host-builders.nix` | The packages of a Linux system, put together by the host that evaluates it. |
@@ -46,7 +47,7 @@ nix develop -c cargo xtask test nixos nixos-systemd --release  # with systemd be
 nix build .#nixos-aarch64                                   # the system alone
 ```
 
-`nixos::nginx` prints `bench nixos_nginx_listening`, the time from the start of the kernel until nginx takes connections, which the `listening` service of the configuration notes. The `nixos-systemd` boot runs the same configuration and tests under systemd, on both kernels, and runs only when a filter names it.
+`nixos::nginx` prints `bench nixos_nginx_listening`, the time from the start of the kernel until nginx takes connections, which the `listening` service of the configuration notes. The `nixos-systemd` boot runs the same configuration and tests under systemd, on both kernels, and runs only when a filter names it. So does the `server` boot, which adds `nixos/server.nix` to the same configuration; [testing.md](testing.md#a-server-test) says what it checks.
 
 Best and median of three runs with release kernels, one machine at a time with 4 CPUs under QEMU's emulator on an Apple M6:
 
