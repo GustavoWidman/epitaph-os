@@ -22,6 +22,7 @@ fn main() {
     abstract_names();
     shutdown_and_eof();
     refused();
+    both_ends();
 }
 
 fn path_server() {
@@ -143,4 +144,23 @@ fn refused() {
         }
         fail(format!("socket(AF_INET) gave {fd} errno {}", sys::errno()));
     }
+}
+
+/// Each end writes at the moment the other does, again and again.
+fn both_ends() {
+    let (mut a, mut b) = UnixStream::pair().unwrap_or_else(|err| fail(err));
+    let exchange = |end: &mut UnixStream| {
+        let mut byte = [0u8];
+        for at in 0..20_000u32 {
+            let went = end.write_all(&[at as u8]).and(end.read_exact(&mut byte));
+            went.unwrap_or_else(|err| fail(format!("exchange {at}: {err}")));
+            if byte[0] != at as u8 {
+                fail(format!("exchange {at} gave {}", byte[0]));
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| exchange(&mut a));
+        exchange(&mut b);
+    });
 }

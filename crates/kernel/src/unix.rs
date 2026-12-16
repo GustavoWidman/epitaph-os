@@ -736,14 +736,15 @@ impl Socket {
         }
     }
 
-    fn message(&self, data: &[u8], ancillary: Ancillary) -> Message {
+    /// Takes no lock, for a caller that holds the one of either socket.
+    fn message(data: &[u8], ancillary: Ancillary, from: Address) -> Message {
         Message {
             data: data.to_vec(),
             taken: 0,
             rights: ancillary.rights,
             _in_flight: ancillary.in_flight,
             cred: ancillary.cred.unwrap_or_else(Sender::sending),
-            from: self.address(),
+            from,
         }
     }
 
@@ -779,9 +780,9 @@ impl Socket {
                 if chunk == 0 {
                     return Ok(None);
                 }
-                let mut message =
-                    self.message(&data[sent..sent + chunk], core::mem::take(&mut ancillary));
-                message.from = Address::Unnamed;
+                let part = &data[sent..sent + chunk];
+                let ancillary = core::mem::take(&mut ancillary);
+                let message = Self::message(part, ancillary, Address::Unnamed);
                 state.queued += message.charge();
                 state.queue.push_back(message);
                 Ok(Some(chunk))
@@ -818,7 +819,7 @@ impl Socket {
         if data.len() + MESSAGE_OVERHEAD > limit {
             return Err(Errno::EMSGSIZE);
         }
-        let mut message = Some(self.message(data, ancillary));
+        let mut message = Some(Self::message(data, ancillary, self.address()));
         let me = self.this();
         let mut push = || -> Result<Option<()>, Errno> {
             if self.kind.connected() && self.state.lock().write_shut {
