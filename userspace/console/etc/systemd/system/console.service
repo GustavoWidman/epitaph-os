@@ -1,0 +1,21 @@
+# The machine powers off when the shell exits.
+[Unit]
+Description=The shell of the console
+Wants=nix-registration.service systemd-tmpfiles-setup.service
+After=nix-registration.service systemd-tmpfiles-setup.service
+SuccessAction=poweroff
+FailureAction=poweroff
+
+[Service]
+ExecStart=/libexec/console
+StandardInput=tty-force
+StandardOutput=tty
+TTYPath=/dev/console
+# An interactive shell ignores SIGTERM.
+KillSignal=SIGHUP
+# The machine does not wait long for what the shell left running.
+TimeoutStopSec=2
+# It outlives what it starts, however much of the machine that takes.
+OOMPolicy=continue
+TasksMax=infinity
+IgnoreSIGPIPE=no

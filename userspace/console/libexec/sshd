@@ -1,0 +1,9 @@
+#!/bin/sh
+# One connection to sshd, as standard input. Root logs in without a password:
+# only the host reaches the port.
+
+. /libexec/environment
+exec /nix/profile/bin/sshd -i -f /dev/null -h /etc/ssh/ssh_host_ed25519_key \
+    -o PermitRootLogin=yes -o PermitEmptyPasswords=yes \
+    -o Subsystem="sftp internal-sftp" \
+    -o SetEnv="PATH=$PATH LANG=$LANG \"PS1=$PS1\""

@@ -1,0 +1,11 @@
+[Unit]
+Description=A login over ssh
+
+[Service]
+ExecStart=-/libexec/sshd
+StandardInput=socket
+# What a session leaves running goes on.
+KillMode=process
+OOMPolicy=continue
+TasksMax=infinity
+IgnoreSIGPIPE=no
