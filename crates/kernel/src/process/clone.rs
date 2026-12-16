@@ -2,7 +2,7 @@
 //! `pthread_create` all arrive here.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{ptrace::TraceEvent, CloneFlags, Errno, OpenFlags, Signal};
 use cred::{Capability, Cred};
@@ -25,6 +25,13 @@ use crate::{
     terminal::job,
     uaccess, vdso,
 };
+
+static FORKS: AtomicU64 = AtomicU64::new(0);
+
+/// Successful clones since boot, including threads.
+pub fn forks() -> u64 {
+    FORKS.load(Ordering::Relaxed)
+}
 
 /// The flags `clone` acts on or accepts without effect.
 const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
@@ -297,6 +304,7 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     .map_err(|_| Errno::ENOMEM)?;
 
     // Nothing fails from here on, so nobody finds a child that never runs.
+    FORKS.fetch_add(1, Ordering::Relaxed);
     if let Some(pidfd) = pidfd {
         pidfd.keep();
     }
