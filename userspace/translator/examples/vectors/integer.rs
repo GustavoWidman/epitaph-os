@@ -17,6 +17,7 @@ pub(super) fn check() {
     extensions(&mut rng);
     arm_data(&mut rng);
     arm_memory(&mut rng);
+    partial_registers(&mut rng);
 }
 
 fn compare(case: &Case) {
@@ -601,6 +602,33 @@ fn shifted_operands(rng: &mut Random) {
                 c.bytes.extend(word.to_le_bytes());
                 compare(&c);
             }
+        }
+    }
+}
+
+fn partial_registers(rng: &mut Random) {
+    for width in [8, 16] {
+        for n in 0..256 {
+            let mut x = sample(Arch::X86, rng);
+            let d = rng.next() as u8 & if width == 16 { 3 } else { 7 };
+            let src = rng.next() as u8 & if width == 16 { 3 } else { 7 };
+            // ADC produces a new carry. A subsequent INC or DEC must
+            // preserve it while committing just the addressed subregister.
+            if n % 4 >= 2 {
+                x.bytes.extend([0x48, 0x11, 0xc9]);
+            }
+            if width == 16 {
+                x.bytes.push(0x66);
+            }
+            let word = u8::from(width == 16);
+            match n % 4 {
+                0 => x.bytes.extend([0x88 | word, 0xc0 | src << 3 | d]),
+                1 => x
+                    .bytes
+                    .extend([0x8a | word, 0x46 | d << 3, rng.next() as u8 % 60]),
+                _ => x.bytes.extend([0xfe | word, 0xc0 | (n as u8 & 1) << 3 | d]),
+            }
+            compare(&x);
         }
     }
 }

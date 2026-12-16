@@ -18,6 +18,11 @@ use Value::*;
 pub(super) enum Alu {
     Add,
     AddShift(u8),
+    /// Replace one byte or the low word while preserving every other bit.
+    Insert {
+        at: u8,
+        bits: u8,
+    },
     Sub,
     And,
     Or,
@@ -27,6 +32,7 @@ pub(super) enum Alu {
     SignedHigh,
     Div,
     Clz,
+    Ctz,
     ReverseBytes,
     Shl,
     Shr,
@@ -41,6 +47,7 @@ impl Alu {
         match self {
             Add => a.wrapping_add(b),
             AddShift(s) => a.wrapping_add(b << s),
+            Insert { at, bits } => (a & !(mask(bits) << at)) | ((b & mask(bits)) << at),
             Sub => a.wrapping_sub(b),
             And => a & b,
             Or => a | b,
@@ -50,6 +57,7 @@ impl Alu {
             SignedHigh => ((i128::from(a as i64) * i128::from(b as i64)) >> 64) as u64,
             Div => a.checked_div(b).unwrap_or(0),
             Clz => a.leading_zeros().into(),
+            Ctz => a.trailing_zeros().into(),
             ReverseBytes => a.swap_bytes(),
             Shl => a.wrapping_shl(b as u32),
             Shr => a.wrapping_shr(b as u32),

@@ -238,6 +238,20 @@ impl Arm {
             }
         }
         let base = match alu {
+            Insert { at, bits } => {
+                let b = self.operand(rhs, true);
+                // A dying right input can share the result register.
+                let target = if d == b && d != a { 3 } else { d };
+                self.mov(target, a);
+                self.insert_bits(target, b, at, bits);
+                self.mov(d, target);
+                return;
+            }
+            Ctz => {
+                self.word(0xdac00000 | a << 5 | d); // RBIT
+                self.word(0xdac01000 | d << 5 | d); // CLZ
+                return;
+            }
             Clz => 0xdac01000,
             ReverseBytes => 0xdac00c00,
             Eq | Less => {
@@ -545,7 +559,10 @@ impl Machine for Arm {
     ) -> FlagSource {
         use crate::ir::Value::Reg;
         let source = match op.op {
-            Add if op.carry != Carry::Preserve && op.live & (1 << crate::C) != 0 => {
+            Add if op.bits >= 32
+                && op.carry != Carry::Preserve
+                && op.live & (1 << crate::C) != 0 =>
+            {
                 FlagSource::Direct
             }
             Mul if op.bits == 32 && op.live & ((1 << crate::C) | (1 << crate::V)) != 0 => {
@@ -584,7 +601,7 @@ impl Machine for Arm {
     }
     fn arithmetic(&mut self, op: crate::ir::Arithmetic, args: [Place; 2], source: FlagSource) {
         if op.bits < 32 {
-            return self.narrow_compare(op, args);
+            return self.narrow_arithmetic(op, args);
         }
         let [lhs, rhs] = args;
         let a = self.operand(lhs, false);

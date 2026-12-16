@@ -15,7 +15,7 @@ impl Arm {
         self.word(base | (u32::from(bits - 1) << 10) | src << 5 | dst);
     }
 
-    fn insert_bits(&mut self, dst: u32, src: u32, at: u8, bits: u8) {
+    pub(super) fn insert_bits(&mut self, dst: u32, src: u32, at: u8, bits: u8) {
         let rotate = u32::from((64 - at) & 63);
         self.word(0xb3400000 | rotate << 16 | u32::from(bits - 1) << 10 | src << 5 | dst);
     }

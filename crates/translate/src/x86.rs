@@ -176,15 +176,11 @@ impl Reader<'_> {
     }
     fn put(&self, operand: Operand, bits: u8, v: Value) {
         let b = self.b;
-        let v = b.low(v, bits);
         match operand {
-            Operand::Register(r) if bits >= 32 => b.write(r, v),
-            Operand::Register(r) => b.write(r, b.alu(Or, b.alu(And, Reg(r), Imm(!mask(bits))), v)),
-            Operand::High(r) => b.write(
-                r,
-                b.alu(Or, b.alu(And, Reg(r), Imm(!0xff00)), b.alu(Shl, v, Imm(8))),
-            ),
-            Operand::Memory(..) => b.store(self.addr(operand, true).unwrap(), bits, v),
+            Operand::Register(r) if bits >= 32 => b.write(r, b.low(v, bits)),
+            Operand::Register(r) => b.write(r, b.alu(Insert { at: 0, bits }, Reg(r), v)),
+            Operand::High(r) => b.write(r, b.alu(Insert { at: 8, bits: 8 }, Reg(r), v)),
+            Operand::Memory(..) => b.store(self.addr(operand, true).unwrap(), bits, b.low(v, bits)),
         }
     }
     fn push(&self, value: Value) {
@@ -234,7 +230,10 @@ impl Reader<'_> {
         };
         // Memory destinations retain the original store computation.
         // Recompute flags only after that store can no longer fault.
-        if group >= 7 || bits >= 32 {
+        if group >= 7
+            || bits >= 32
+            || (!matches!(group, 2 | 3) && !matches!(dest, Operand::High(_)))
+        {
             let dst = match dest {
                 Operand::Register(r) if group < 7 => Some(r),
                 _ => None,
@@ -637,7 +636,7 @@ impl Reader<'_> {
                 let x = self.get(rm, bits);
                 let zero = b.alu(Eq, x, Imm(0));
                 let index = if op == 0xbc {
-                    b.alu(Clz, b.reverse_bits(x), Imm(0))
+                    b.alu(Ctz, x, Imm(0))
                 } else {
                     b.alu(Sub, Imm(63), b.alu(Clz, x, Imm(0)))
                 };

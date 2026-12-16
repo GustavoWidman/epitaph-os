@@ -851,6 +851,10 @@ impl Machine for X86 {
             Op::SkipZero(_) => unreachable!(),
             Op::Compute(alu) => self.bytes(match alu {
                 AddShift(_) => unreachable!(),
+                Insert { at: 0, bits: 8 } => &[0x88, 0xc8], // MOV AL,CL
+                Insert { at: 8, bits: 8 } => &[0x88, 0xcc], // MOV AH,CL
+                Insert { at: 0, bits: 16 } => &[0x66, 0x89, 0xc8], // MOV AX,CX
+                Insert { .. } => unreachable!(),
                 Add => &[0x48, 0x01, 0xc8],
                 Sub => &[0x48, 0x29, 0xc8],
                 And => &[0x48, 0x21, 0xc8],
@@ -869,6 +873,8 @@ impl Machine for X86 {
                     0x48, 0x0f, 0xbd, 0xc0, 0x75, 7, 0xb8, 64, 0, 0, 0, 0xeb, 4, 0x48, 0x83, 0xf0,
                     63,
                 ],
+                // BSF followed by a zero-input fixup.
+                Ctz => &[0x48, 0x0f, 0xbc, 0xc0, 0x75, 5, 0xb8, 64, 0, 0, 0],
                 ReverseBytes => &[0x48, 0x0f, 0xc8],
                 Shl => &[0x48, 0xd3, 0xe0],
                 Shr => &[0x48, 0xd3, 0xe8],
