@@ -121,6 +121,12 @@ const ROOT_INO: u32 = 2;
 
 /// File pages changed since the disk had them, across every mount.
 static DIRTY: AtomicUsize = AtomicUsize::new(0);
+static WRITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Pages taken off the dirty list until the writeback settles.
+pub fn writeback_pages() -> usize {
+    WRITING.load(Ordering::Relaxed)
+}
 
 /// How many pages of files changed since the disk had them.
 pub fn dirty_pages() -> usize {
@@ -2039,6 +2045,7 @@ impl Node {
                 .insert(range.start / per_page..range.end.div_ceil(per_page))
         };
         DIRTY.fetch_add(added, Ordering::Relaxed);
+        crate::process::count_disk_write(added as u64 * PAGE, false);
         self.listed();
     }
 
@@ -2070,6 +2077,7 @@ impl Node {
             unsaved.dirty.remove(pages)
         };
         DIRTY.fetch_sub(gone, Ordering::Relaxed);
+        crate::process::count_disk_write(gone as u64 * PAGE, true);
         self.forget_delayed(range);
     }
 
@@ -2112,6 +2120,7 @@ impl Node {
             return Ok(None);
         }
         DIRTY.fetch_sub(indexes.len(), Ordering::Relaxed);
+        WRITING.fetch_add(indexes.len(), Ordering::Relaxed);
         self.write_protect(&indexes);
         let bs = self.shared.block_size;
         // Runs of consecutive dirty blocks inside the file.
@@ -2185,6 +2194,7 @@ impl Node {
         {
             let mut unsaved = self.unsaved.lock();
             let taken = core::mem::take(&mut unsaved.writing);
+            WRITING.fetch_sub(taken.len(), Ordering::Relaxed);
             let full = result == Err(Errno::ENOSPC);
             if full {
                 let before = unsaved.dirty.len();
@@ -2649,6 +2659,9 @@ impl Node {
     fn send_direct(&self, batch: Batch<'_>, bounce: Bounce, op: Op, len: usize) -> Box<Direct> {
         let node = self.me.upgrade().expect("a node in use has an owner");
         self.direct.fetch_add(1, Ordering::AcqRel);
+        if op == Op::Write {
+            crate::process::count_disk_write(len as u64, false);
+        }
         let (done, bounce) = batch.submit_buffer(bounce);
         if !done.watch(node.clone()) {
             node.direct_over();
@@ -3415,6 +3428,7 @@ impl Inode for Node {
             drop(io);
             return self.write_through_cache(at, buf);
         };
+        crate::process::count_disk_write(buf.len() as u64, false);
         let (done, _buffer) = batch.submit_buffer(bounce);
         let written = done.wait();
         self.shared.data_writes.fetch_add(1, Ordering::AcqRel);

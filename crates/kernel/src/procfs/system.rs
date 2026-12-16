@@ -858,6 +858,7 @@ fn vmstat() -> String {
         ),
         ("nr_shmem", shared),
         ("nr_dirty", ext4::dirty_pages() as u64),
+        ("nr_writeback", ext4::writeback_pages() as u64),
         ("nr_slab_reclaimable", 0),
         ("nr_slab_unreclaimable", tally::pages(Use::Slabs)),
         (
@@ -914,6 +915,7 @@ fn meminfo() -> String {
         ("Zswap", 0),
         ("Zswapped", 0),
         ("Dirty", pages(ext4::dirty_pages() as u64)),
+        ("Writeback", pages(ext4::writeback_pages() as u64)),
         ("AnonPages", pages(memory::in_use(Kind::Private))),
         ("Shmem", pages(shared)),
         ("KReclaimable", 0),
