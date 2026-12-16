@@ -368,6 +368,16 @@ impl AnySocket {
                 }
                 _ => {}
             }
+            if SocketOption(name) == SocketOption::SO_REUSEPORT && !matches!(self, Self::Inet(_)) {
+                return if inet::read_int(value, length)? == 0 {
+                    Ok(0)
+                } else {
+                    Err(Errno::EOPNOTSUPP)
+                };
+            }
+            if SocketOption(name) == SocketOption::SO_LINGER && length < 8 {
+                return Err(Errno::EINVAL);
+            }
             if SocketOption(name) == SocketOption::SO_SNDLOWAT {
                 return Err(Errno::ENOPROTOOPT);
             }
@@ -865,16 +875,6 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
             let timeout = inet::read_timeval(value, length)?;
             socket.set(|settings| settings.send_timeout = timeout);
         }
-        SocketOption::SO_REUSEADDR
-        | SocketOption::SO_KEEPALIVE
-        | SocketOption::SO_BROADCAST
-        | SocketOption::SO_DONTROUTE
-        | SocketOption::SO_OOBINLINE
-        | SocketOption::SO_REUSEPORT
-        | SocketOption::SO_SNDLOWAT => {
-            int()?;
-        }
-        SocketOption::SO_LINGER if length >= 8 => {}
         _ => return Err(Errno::ENOPROTOOPT),
     }
     Ok(0)

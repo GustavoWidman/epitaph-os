@@ -35,6 +35,7 @@ pub struct Settings {
     pub send_timeout: Option<Duration>,
     /// `SO_PASSCRED`: messages come with their sender's credentials.
     pub pass_cred: bool,
+    pub priority: u32,
     pub stamps: Stamps,
 }
 
@@ -46,6 +47,7 @@ impl Default for Settings {
             receive_timeout: None,
             send_timeout: None,
             pass_cred: false,
+            priority: 0,
             stamps: Stamps::default(),
         }
     }
