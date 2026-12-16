@@ -15,3 +15,5 @@ epitaph * user::unix_datagram_poll
 epitaph * user::unix_foreign_peer
 # Unix sockets lack SO_PASSPIDFD.
 epitaph * user::unix_pass_pidfd
+# SO_PASSCRED does not autobind an unnamed sender.
+epitaph * user::unix_passcred_name
