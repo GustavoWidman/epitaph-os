@@ -57,6 +57,12 @@ static CURRENT: AtomicUsize = AtomicUsize::new(0);
 /// When the running test started, in `time::now()` nanoseconds.
 static CURRENT_SINCE: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the command line has the machine wait for the exceptions that
+/// xtask causes through the gdbstub, in place of running the tests.
+pub(crate) fn probes() -> bool {
+    cmdline::options().any(|option| option == "probe")
+}
+
 pub(crate) fn run() -> ! {
     block::watchdog::settle();
     let start = time::now().as_nanos();

@@ -26,11 +26,11 @@ pub type UserContext = <CurrentArch as User>::UserContext;
 pub type Registers = contract::debug::Registers<CurrentArch>;
 pub type Breakpoints = <CurrentArch as Debug>::Breakpoints;
 
-#[cfg(all(target_arch = "aarch64", feature = "probe"))]
+#[cfg(all(target_arch = "aarch64", feature = "ktest"))]
 pub(crate) fn run_probe() -> ! {
     aarch64::run_probe()
 }
-#[cfg(all(target_arch = "x86_64", feature = "probe"))]
+#[cfg(all(target_arch = "x86_64", feature = "ktest"))]
 pub(crate) fn run_probe() -> ! {
     x86_64::run_probe()
 }

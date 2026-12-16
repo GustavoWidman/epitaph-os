@@ -14,9 +14,10 @@ use super::output::{
 };
 use crate::elf::resolve_kernel_symbol;
 use crate::gdbstub::{GdbClient, GdbSocket};
+use crate::image::set_kernel_options;
 use crate::platform::{ExceptionKind, Target};
 
-/// Boots the `probe` kernel in `image`, patches a faulting instruction in
+/// Boots the `ktest` kernel in `image` to wait, patches a faulting instruction in
 /// through the gdbstub and waits for the kernel's exception report. Returns
 /// the outcome and the console output.
 pub(crate) fn run_exception_test(
@@ -31,6 +32,7 @@ pub(crate) fn run_exception_test(
     let result = (|| {
         let firmware_vars = prepare_firmware_vars(machine.target, work_dir)?;
         let runtime_image = prepare_runtime_image(work_dir, image)?;
+        set_kernel_options(machine.target, &runtime_image, "probe", work_dir)?;
         test_qemu_gdbstub_exception(case, kernel, &firmware_vars, &runtime_image, &mut output)
     })();
     // The QEMU helpers append the whole console to their errors; the log

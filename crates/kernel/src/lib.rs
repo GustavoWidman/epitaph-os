@@ -144,16 +144,14 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
 #[cfg(feature = "ktest")]
 fn finish_boot() {
+    if test::probes() {
+        arch::run_probe()
+    }
     device::probe();
     test::run()
 }
 
-#[cfg(all(not(feature = "ktest"), feature = "probe"))]
-fn finish_boot() {
-    arch::run_probe()
-}
-
-#[cfg(all(not(feature = "ktest"), not(feature = "probe")))]
+#[cfg(not(feature = "ktest"))]
 fn finish_boot() {
     device::probe();
     process::start_init()

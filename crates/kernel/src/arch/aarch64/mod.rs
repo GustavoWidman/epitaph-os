@@ -53,7 +53,7 @@ impl contract::HasExceptions for Aarch64 {
 
 impl contract::Arch for Aarch64 {}
 
-#[cfg(feature = "probe")]
+#[cfg(feature = "ktest")]
 pub(crate) fn run_probe() -> ! {
     exception::run_probe_loop()
 }
