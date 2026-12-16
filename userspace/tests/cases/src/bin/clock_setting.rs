@@ -11,6 +11,7 @@ use cases::raw::{
     call, Sys, EAGAIN, ECANCELED, EFAULT, EINVAL, ENOSYS, EOPNOTSUPP, EPERM, ETIMEDOUT,
 };
 use cases::signals::{self, SI_TIMER};
+use cases::supervise::{close, poll, PATIENCE, POLLIN};
 use cases::{fail, skip, sys};
 
 const REALTIME: u64 = 0;
@@ -344,6 +345,28 @@ fn waits() {
     step(-HOUR);
 }
 
+/// A periodic timer whose first tick is unread when the clock goes back to
+/// before it: the same tick comes again.
+fn unread() {
+    let timer = must(call(Sys::timerfd_create, [REALTIME, 0]), "timerfd");
+    let setting = [spec(HOUR), spec(read(REALTIME) + SECOND / 100)];
+    let args = [timer, ABSTIME, setting.as_ptr() as u64, 0];
+    must(call(Sys::timerfd_settime, args), "timerfd_settime");
+    let timer = timer as i32;
+    expect(poll(timer, POLLIN, PATIENCE), POLLIN, "the first tick");
+    step(-HOUR);
+    expect(read_timer(timer), Ok(0), "a tick that is yet to come");
+    near(HOUR, left(Sys::timerfd_gettime, timer), "the time to it");
+    step(HOUR);
+    expect(read_timer(timer), Ok(1), "the tick again");
+    near(
+        HOUR,
+        left(Sys::timerfd_gettime, timer),
+        "the time to the next",
+    );
+    close(timer);
+}
+
 /// What the monotonic clock and the counter behind it read at one time, to
 /// within 20 us.
 fn both_clocks() -> (i64, i64) {
@@ -432,6 +455,7 @@ fn main() {
     who_may();
     steps();
     waits();
+    unread();
     steering();
     let passed = Duration::from_nanos((read(MONOTONIC) - start.1) as u64);
     let end = start.0 + passed.as_nanos() as i64;
