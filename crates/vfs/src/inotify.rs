@@ -144,20 +144,20 @@ impl Event {
 }
 
 impl State {
-    /// Queues `event` unless it says what the last one there does. The
+    /// Reports whether `event` or an overflow record joined the queue. The
     /// first one too many is left out for one that says so, and those
     /// after it are left out alone.
-    fn push(&mut self, event: Event) {
+    fn push(&mut self, event: Event) -> bool {
         let event = if self.events.len() < self.limit {
             let same = |last: &Event| {
                 last.wd == event.wd && last.mask == event.mask && last.name == event.name
             };
             if self.events.back().is_some_and(same) {
-                return;
+                return false;
             }
             event
         } else if core::mem::replace(&mut self.overflowed, true) {
-            return;
+            return false;
         } else {
             Event {
                 wd: -1,
@@ -168,6 +168,7 @@ impl State {
         };
         self.bytes += event.len();
         self.events.push_back(event);
+        true
     }
 }
 
@@ -313,13 +314,15 @@ impl Registry {
 
 impl Mark {
     fn tell(&self, mask: WatchMask, cookie: u32, name: &[u8], after: &mut After) {
-        self.queue.state.lock().push(Event {
+        let queued = self.queue.state.lock().push(Event {
             wd: self.wd,
             mask,
             cookie,
             name: name.to_vec(),
         });
-        after.heard(&self.queue);
+        if queued {
+            after.heard(&self.queue);
+        }
     }
 }
 
