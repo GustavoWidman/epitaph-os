@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Mutex;
 
 use crate::dentry::Dentry;
+use crate::hold::Hold;
 use crate::mount::Mount;
 use crate::Path;
 
@@ -270,7 +271,7 @@ fn spread(
         all.push(Echo {
             tree: copy,
             at: Path {
-                mount,
+                mount: Hold::from(&mount),
                 dentry: dentry.clone(),
             },
         });
@@ -339,7 +340,7 @@ pub(crate) fn copy_tree(
             }
             let child_copy = child.copy(&child.root, how);
             child_copy.put(Path {
-                mount: below.clone(),
+                mount: Hold::from(&below),
                 dentry: at.dentry,
             });
             originals.push(child);

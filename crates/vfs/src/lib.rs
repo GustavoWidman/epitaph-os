@@ -21,9 +21,11 @@ mod access;
 mod acl;
 pub mod ahead;
 mod confine;
+mod cpus;
 mod dentry;
 mod fdtable;
 mod file;
+mod hold;
 mod idmap;
 mod initramfs;
 mod inode;
@@ -47,6 +49,7 @@ pub use cred::Cred;
 
 pub use self::access::Access;
 pub use self::acl::{Acl, AclEntries, AclKind, Acls};
+pub use self::cpus::init_cpus;
 pub use self::fdtable::{CloseHook, FdTable, Reserved, DEFAULT_NOFILE, NR_OPEN};
 pub use self::file::{
     same_watcher, AccessMode, AnonymousInode, DeviceUse, FileOps, OpenFile, OwnedInode, PollEvents,

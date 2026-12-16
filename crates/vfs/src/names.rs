@@ -190,17 +190,23 @@ impl Known {
         grants(self.id)
     }
 
+    /// Who may search the directory, if that was looked up when its slot of
+    /// [`GRANTS`] said `now`.
+    #[inline]
+    fn seen_at(&self, now: u64) -> Option<Search> {
+        let seen = self.seen.load(Ordering::Acquire);
+        let search = self.search.load(Ordering::Acquire);
+        let same = seen == now && self.seen.load(Ordering::Relaxed) == seen;
+        same.then(|| Search::from_word(search))
+    }
+
     /// Who may search the directory, whose inode is `inode`, and what its
     /// slot of [`GRANTS`] said when that was so.
     #[inline]
     fn search(&self, inode: &dyn Inode) -> (Search, u64) {
         let now = self.grants().load(Ordering::Acquire);
-        let seen = self.seen.load(Ordering::Acquire);
-        if seen == now {
-            let search = self.search.load(Ordering::Acquire);
-            if self.seen.load(Ordering::Relaxed) == seen {
-                return (Search::from_word(search), now);
-            }
+        if let Some(search) = self.seen_at(now) {
+            return (search, now);
         }
         // Who looked while it changes, and saw how it is now, is not told
         // how it was before.
@@ -231,6 +237,16 @@ pub(crate) fn may_search(inode: &dyn Inode, cred: &Cred, owners: bool) -> bool {
     inode
         .known()
         .is_some_and(|known| known.search(inode).0.lets(cred, owners))
+}
+
+/// [`may_search`] as far as it is known without a look at the inode, which
+/// may have to wait.
+#[inline]
+pub(crate) fn is_known_to_let(inode: &dyn Inode, cred: &Cred, owners: bool) -> bool {
+    inode.known().is_some_and(|known| {
+        let search = known.seen_at(known.grants().load(Ordering::Acquire));
+        search.is_some_and(|search| search.lets(cred, owners))
+    })
 }
 
 fn grants(id: u64) -> &'static AtomicU64 {

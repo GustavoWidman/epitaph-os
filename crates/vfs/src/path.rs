@@ -1,14 +1,18 @@
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Deref;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::{Stat, Statx, StatxTimestamp, Timespec, WatchMask};
 use cred::{Capability, Cred, UserNs};
 use landlock::Fs;
-use spin::Mutex;
+use spin::{Mutex, Once};
 
 use crate::access::remove_file_caps;
+use crate::cpus::{self, Apart, Heat};
 use crate::dentry::Dentry;
+use crate::hold::Hold;
 use crate::idmap::NOBODY;
 use crate::mount::Mount;
 use crate::mount_ns::MountNs;
@@ -21,7 +25,7 @@ use crate::{
 /// A location in the tree: a dentry as seen through a mount.
 #[derive(Clone)]
 pub struct Path {
-    pub(crate) mount: Arc<Mount>,
+    pub(crate) mount: Hold,
     pub(crate) dentry: Arc<Dentry>,
 }
 
@@ -596,50 +600,105 @@ fn statx_time(time: Timespec) -> StatxTimestamp {
 /// The root, working directory, and umask of the tasks that share them.
 /// The kernel holds one in an `Arc` and shares it per `CLONE_FS`.
 pub struct FsContext {
-    inner: Mutex<FsInner>,
+    places: Mutex<Places>,
+    /// What `places` has, for each CPU, once several threads use it a lot.
+    /// Whoever changes it holds the lock of `places` and changes them all.
+    copies: Once<Box<[Apart<Mutex<Places>>]>>,
+    is_shared: AtomicBool,
+    heat: Heat,
 }
 
 #[derive(Clone)]
-struct FsInner {
-    root: Path,
-    cwd: Path,
+pub(crate) struct Places {
+    pub root: Path,
+    pub cwd: Path,
     umask: u32,
 }
 
 impl FsContext {
     /// A context rooted at `root`, working in `root`, with umask `022`.
     pub fn new(root: Path) -> FsContext {
+        FsContext::with(Places {
+            cwd: root.clone(),
+            root,
+            umask: 0o022,
+        })
+    }
+
+    fn with(places: Places) -> FsContext {
         FsContext {
-            inner: Mutex::new(FsInner {
-                cwd: root.clone(),
-                root,
-                umask: 0o022,
-            }),
+            places: Mutex::new(places),
+            copies: Once::new(),
+            is_shared: AtomicBool::new(false),
+            heat: Heat::default(),
         }
     }
 
     /// An unshared copy, for `fork` without `CLONE_FS`.
     pub fn fork(&self) -> FsContext {
-        FsContext {
-            inner: Mutex::new(self.inner.lock().clone()),
+        FsContext::with(self.look(Places::clone))
+    }
+
+    /// Another thread has the context too from here on.
+    pub fn share(&self) {
+        self.is_shared.store(true, Ordering::Relaxed);
+    }
+
+    /// Counts a walk of one of those who have the context.
+    #[inline]
+    pub(crate) fn count_walk(&self) {
+        if self.is_shared.load(Ordering::Relaxed)
+            && !self.copies.is_completed()
+            && self.heat.rises()
+            && cpus::count() > 1
+        {
+            let places = self.places.lock();
+            let copy = |_| Apart(Mutex::new(places.clone()));
+            self.copies
+                .call_once(|| (0..cpus::count()).map(copy).collect());
         }
     }
 
+    /// Runs `f`, which must not block, on the places.
+    #[inline]
+    pub(crate) fn look<R>(&self, f: impl FnOnce(&Places) -> R) -> R {
+        let copies = self.copies.get().zip(cpus::here());
+        match copies.and_then(|(copies, here)| copies.get(here)) {
+            Some(copy) => f(&copy.lock()),
+            None => f(&self.places.lock()),
+        }
+    }
+
+    /// Runs `change` on the places, and makes every copy say the same.
+    fn change<R>(&self, change: impl FnOnce(&mut Places) -> R) -> R {
+        let mut places = self.places.lock();
+        // The last place in a mount may write to a disk as it goes, which
+        // has to wait until the locks are free.
+        let mut old = alloc::vec![places.clone()];
+        let result = change(&mut places);
+        for copy in self.copies.get().into_iter().flatten() {
+            old.push(core::mem::replace(&mut copy.lock(), places.clone()));
+        }
+        drop(places);
+        drop(old);
+        result
+    }
+
     pub fn root(&self) -> Path {
-        self.inner.lock().root.clone()
+        self.look(|places| places.root.clone())
     }
 
     pub fn cwd(&self) -> Path {
-        self.inner.lock().cwd.clone()
+        self.look(|places| places.cwd.clone())
     }
 
     pub fn umask(&self) -> u32 {
-        self.inner.lock().umask
+        self.look(|places| places.umask)
     }
 
     /// Sets the umask and returns the previous one.
     pub fn set_umask(&self, umask: u32) -> u32 {
-        core::mem::replace(&mut self.inner.lock().umask, umask & 0o777)
+        self.change(|places| core::mem::replace(&mut places.umask, umask & 0o777))
     }
 
     /// `chdir` and `fchdir` to a resolved location.
@@ -648,7 +707,7 @@ impl FsContext {
             return Err(Errno::ENOTDIR);
         }
         to.access(cred, Access::EXEC)?;
-        self.inner.lock().cwd = to;
+        self.change(|places| places.cwd = to);
         Ok(())
     }
 
@@ -659,46 +718,47 @@ impl FsContext {
         }
         to.access(cred, Access::EXEC)?;
         cred.require_here(Capability::SysChroot)?;
-        self.inner.lock().root = to;
+        self.change(|places| places.root = to);
         Ok(())
     }
 
     /// Moves the root and the working directory from `from` to `to` where
     /// they are there: what `pivot_root` does to every process.
     pub fn replace(&self, from: &Path, to: &Path) {
-        let mut inner = self.inner.lock();
-        let FsInner { root, cwd, .. } = &mut *inner;
-        for at in [root, cwd] {
-            if at.same(from) {
-                *at = to.clone();
+        self.change(|Places { root, cwd, .. }| {
+            for at in [root, cwd] {
+                if at.same(from) {
+                    *at = to.clone();
+                }
             }
-        }
+        });
     }
 
     /// Makes `to` the root and the working directory, for a process that
     /// enters another mount namespace.
     pub fn enter(&self, to: Path) {
-        let mut inner = self.inner.lock();
-        inner.cwd = to.clone();
-        inner.root = to;
+        self.change(|places| {
+            places.cwd = to.clone();
+            places.root = to;
+        });
     }
 
     /// Moves the root and the working directory from the mount `from` to
     /// its copy `to`.
     pub(crate) fn carry_over(&self, from: &Arc<Mount>, to: &Arc<Mount>) {
-        let mut inner = self.inner.lock();
-        let FsInner { root, cwd, .. } = &mut *inner;
-        for at in [root, cwd] {
-            if Arc::ptr_eq(&at.mount, from) {
-                at.mount = to.clone();
+        self.change(|Places { root, cwd, .. }| {
+            for at in [root, cwd] {
+                if at.mount.is_of(from) {
+                    at.mount = Hold::from(to);
+                }
             }
-        }
+        });
     }
 
     /// `getcwd`: `ENOENT` once the working directory was removed. One
     /// outside the root gets the `(unreachable)` prefix Linux gives it.
     pub fn getcwd(&self) -> Result<Vec<u8>> {
-        let FsInner { root, cwd, .. } = self.inner.lock().clone();
+        let Places { root, cwd, .. } = self.look(Places::clone);
         if cwd.is_unlinked() {
             return Err(Errno::ENOENT);
         }
