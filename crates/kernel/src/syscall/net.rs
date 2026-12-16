@@ -127,6 +127,16 @@ fn socket_of(fd: i32) -> Result<(Arc<OpenFile>, AnySocket)> {
     Ok((file, socket))
 }
 
+/// The time64 socket options have the same two 64-bit fields as the
+/// native ABI on both supported architectures.
+fn native_option(level: u32, name: u32) -> u32 {
+    match (level, name) {
+        (1, 66) => SocketOption::SO_RCVTIMEO.0,
+        (1, 67) => SocketOption::SO_SNDTIMEO.0,
+        _ => name,
+    }
+}
+
 impl AnySocket {
     /// The socket that `file` is.
     pub fn of(file: &Arc<OpenFile>) -> Result<AnySocket> {
@@ -299,9 +309,21 @@ impl AnySocket {
     }
 
     pub fn option(self, level: u32, name: u32, room: OptionRoom) -> Result {
+        let name = native_option(level, name);
         if level == SocketOption::SOL_SOCKET.0 {
             if !self.supports_credentials(name) {
                 return Err(Errno::EOPNOTSUPP);
+            }
+            match name {
+                14 | 56 | 73 => return room.fill(&0i32.to_ne_bytes()),
+                17 if !matches!(self, Self::Unix(_)) => {
+                    return room.fill(&[0i32, -1, -1].map(i32::to_ne_bytes).concat())
+                }
+                59 | 77 if !matches!(self, Self::Unix(_)) => return Err(Errno::ENODATA),
+                74 if !matches!(self, Self::Inet(crate::inet::Socket::Tcp(_))) => {
+                    return Err(Errno::EOPNOTSUPP)
+                }
+                _ => {}
             }
             let name = SocketOption(name);
             if let Some(cookie) = self.cookie(name) {
@@ -320,12 +342,31 @@ impl AnySocket {
     }
 
     pub fn set_option(self, level: u32, name: u32, value: u64, length: u32) -> Result {
+        let name = native_option(level, name);
         if level == SocketOption::SOL_SOCKET.0 {
             if length < 4 && name != 25 {
                 return Err(Errno::EINVAL);
             }
             if !self.supports_credentials(name) {
                 return Err(Errno::EOPNOTSUPP);
+            }
+            match name {
+                14 => {
+                    // SO_BSDCOMPAT is obsolete.
+                    inet::read_int(value, length)?;
+                    return Ok(0);
+                }
+                73 => {
+                    return Err(if inet::read_int(value, length)? < 0 {
+                        Errno::EINVAL
+                    } else {
+                        Errno::EOPNOTSUPP
+                    })
+                }
+                74 if !matches!(self, Self::Inet(crate::inet::Socket::Tcp(_))) => {
+                    return Err(Errno::EOPNOTSUPP)
+                }
+                _ => {}
             }
             if SocketOption(name) == SocketOption::SO_SNDLOWAT {
                 return Err(Errno::ENOPROTOOPT);

@@ -131,6 +131,8 @@ pub struct Common {
     /// SO_PEEK_OFF. Negative offsets select the front of the queue.
     pub peek_offset: i32,
     pub oob_inline: bool,
+    pub low_water: usize,
+    pub no_port: bool,
     pub keepalive: bool,
     pub broadcast: bool,
     /// `SO_NO_CHECK`: UDP over IPv4 sends no checksums.
@@ -291,6 +293,8 @@ impl Default for Common {
             multicast_address: Ipv4Addr::UNSPECIFIED,
             peek_offset: -1,
             oob_inline: false,
+            low_water: 1,
+            no_port: false,
             keepalive: false,
             broadcast: false,
             no_check: false,
