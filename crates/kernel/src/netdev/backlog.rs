@@ -10,13 +10,10 @@
 //! time, so any number of interfaces may stand on each other.
 
 use alloc::{collections::VecDeque, sync::Arc};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{above, ethernet, Count, Frame, Port};
-use crate::{
-    irq,
-    percpu::{self, MAX_CPUS},
-    sync::IrqSpinLock,
-};
+use crate::{irq, percpu, sync::IrqSpinLock};
 
 /// The most frames a CPU has on the way, Linux's `netdev_max_backlog`.
 const ON_THE_WAY: usize = 1000;
@@ -25,6 +22,7 @@ const ON_THE_WAY: usize = 1000;
 /// once: twice what the last hop and the socket after it take.
 const ROOM: usize = 20 << 10;
 
+#[derive(Clone, Copy)]
 enum Way {
     /// The interface receives the frame, which is for this machine, whatever
     /// its address, if `ours` says so.
@@ -39,83 +37,100 @@ struct Hop {
     way: Way,
 }
 
-struct Backlog {
-    hops: VecDeque<Hop>,
-    /// Someone empties it, or is about to.
-    emptied: bool,
+/// The frames on their way on one CPU, which alone touches them. The flags
+/// spare a frame that finds room the lock.
+pub struct Backlog {
+    hops: IrqSpinLock<VecDeque<Hop>>,
+    /// There are some in `hops`. It changes under the lock.
+    waiting: AtomicBool,
+    /// A hop is under way, and who began it empties `hops` after it. It is
+    /// cleared with interrupts masked, when none wait.
+    emptied: AtomicBool,
 }
 
-static BACKLOG: [IrqSpinLock<Backlog>; MAX_CPUS] = [const {
-    IrqSpinLock::new(Backlog {
-        hops: VecDeque::new(),
-        emptied: false,
-    })
-}; MAX_CPUS];
+impl Backlog {
+    pub const fn new() -> Backlog {
+        Backlog {
+            hops: IrqSpinLock::new(VecDeque::new()),
+            waiting: AtomicBool::new(false),
+            emptied: AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self, port: &Arc<Port>, frame: Frame, way: Way) {
+        let mut hops = self.hops.lock();
+        if hops.len() == ON_THE_WAY {
+            port.count(match way {
+                Way::In { .. } => Count::ReceiveDropped,
+                Way::Out => Count::SendDropped,
+            });
+            return;
+        }
+        let port = port.clone();
+        hops.push_back(Hop { port, frame, way });
+        self.waiting.store(true, Ordering::Relaxed);
+    }
+
+    fn pop(&self) -> Option<Hop> {
+        let mut hops = self.hops.lock();
+        let hop = hops.pop_front();
+        self.waiting.store(!hops.is_empty(), Ordering::Relaxed);
+        hop
+    }
+
+    /// Does one hop, for who set `emptied`, and says whether others wait.
+    /// `emptied` is clear again if none do.
+    fn step(&self, hop: impl FnOnce()) -> bool {
+        let mut waiting = false;
+        irq::with_room(|| {
+            hop();
+            waiting = self.waiting.load(Ordering::Relaxed);
+            self.emptied.store(waiting, Ordering::Relaxed);
+        });
+        waiting
+    }
+}
 
 /// Has `port` receive `frame`.
-pub fn receive(port: Arc<Port>, frame: Frame) {
+pub fn receive(port: &Arc<Port>, frame: Frame) {
     receive_as(port, frame, false);
 }
 
 /// [`receive`] for a frame that is known to be for this machine if `ours`
 /// says so, whatever address it has.
-pub fn receive_as(port: Arc<Port>, frame: Frame, ours: bool) {
-    let way = Way::In { ours };
-    take(Hop { port, frame, way });
+pub fn receive_as(port: &Arc<Port>, frame: Frame, ours: bool) {
+    take(port, frame, Way::In { ours });
 }
 
 /// Has `port` send `frame`, for an interface that stands on it.
-pub fn send(port: Arc<Port>, frame: Frame) {
-    let way = Way::Out;
-    take(Hop { port, frame, way });
+pub fn send(port: &Arc<Port>, frame: Frame) {
+    take(port, frame, Way::Out);
 }
 
-#[inline(never)]
-fn take(hop: Hop) {
-    let backlog = &BACKLOG[percpu::this().id];
-    let nested = {
-        let mut backlog = backlog.lock();
-        let waits = !backlog.hops.is_empty() || !irq::has_room(ROOM);
-        if backlog.emptied && waits {
-            if backlog.hops.len() == ON_THE_WAY {
-                hop.port.count(match hop.way {
-                    Way::In { .. } => Count::ReceiveDropped,
-                    Way::Out => Count::SendDropped,
-                });
-                return;
+fn take(port: &Arc<Port>, frame: Frame, way: Way) {
+    let backlog = &percpu::this().backlog;
+    if backlog.emptied.load(Ordering::Relaxed) {
+        if backlog.waiting.load(Ordering::Relaxed) || !irq::has_room(ROOM) {
+            backlog.push(port, frame, way);
+        } else {
+            go(port, frame, way);
+        }
+        return;
+    }
+    backlog.emptied.store(true, Ordering::Relaxed);
+    let mut waiting = backlog.step(|| go(port, frame, way));
+    while waiting {
+        waiting = backlog.step(|| {
+            if let Some(Hop { port, frame, way }) = backlog.pop() {
+                go(&port, frame, way);
             }
-            backlog.hops.push_back(hop);
-            return;
-        }
-        core::mem::replace(&mut backlog.emptied, true)
-    };
-    irq::with_room(|| hop.go());
-    if !nested {
-        empty(backlog);
+        });
     }
 }
 
-/// Does what is queued, and what comes of it, for the one that set `emptied`.
-fn empty(backlog: &IrqSpinLock<Backlog>) {
-    loop {
-        let next = {
-            let mut backlog = backlog.lock();
-            let next = backlog.hops.pop_front();
-            backlog.emptied = next.is_some();
-            next
-        };
-        let Some(hop) = next else {
-            return;
-        };
-        irq::with_room(|| hop.go());
-    }
-}
-
-impl Hop {
-    fn go(self) {
-        match self.way {
-            Way::In { ours } => ethernet::arrive(&self.port, self.frame, ours),
-            Way::Out => above::send_by(&self.port, self.frame),
-        }
+fn go(port: &Port, frame: Frame, way: Way) {
+    match way {
+        Way::In { ours } => ethernet::arrive(port, frame, ours),
+        Way::Out => above::send_by(port, frame),
     }
 }

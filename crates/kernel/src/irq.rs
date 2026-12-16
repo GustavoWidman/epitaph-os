@@ -75,11 +75,8 @@ pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) 
 pub(crate) fn has_room(bytes: usize) -> bool {
     let here = 0u8;
     let here = ptr::from_ref(&here).addr();
-    let enabled = CurrentArch::cpu().disable_interrupts();
     let stack = &percpu::this().interrupt_stack;
-    let has_room = !stack.holds(here) || stack.holds(here - bytes);
-    CurrentArch::cpu().restore_interrupts(enabled);
-    has_room
+    !stack.holds(here) || stack.holds(here - bytes)
 }
 
 /// Runs `work` on the CPU's interrupt stack too, with interrupts masked

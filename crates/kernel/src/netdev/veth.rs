@@ -22,7 +22,7 @@ struct Veth {
 impl Device for Veth {
     fn transmit(&self, frame: Frame) {
         if let Some(peer) = self.peer() {
-            backlog::receive(peer, frame);
+            backlog::receive(&peer, frame);
         }
     }
 
