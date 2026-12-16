@@ -1317,6 +1317,14 @@ fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> R
     })
 }
 
+fn receive_flags(socket: &Socket, raw: u32) -> Result<Flags> {
+    if matches!(socket, Socket::Tcp(_)) && raw & MSG_OOB != 0 {
+        // No urgent byte is pending.
+        return Err(Errno::EINVAL);
+    }
+    flags(raw)
+}
+
 pub fn recvfrom(
     file: &OpenFile,
     socket: &Socket,
@@ -1326,7 +1334,7 @@ pub fn recvfrom(
     address: u64,
     address_length: u64,
 ) -> Result {
-    let flags = flags(raw_flags)?;
+    let flags = receive_flags(socket, raw_flags)?;
     let stream = matches!(socket, Socket::Tcp(_));
     let vectors = &[Iovec {
         iov_base: buf,
@@ -1351,7 +1359,7 @@ pub fn receive_message(
     header: &mut Msghdr,
     raw_flags: u32,
 ) -> Result {
-    let flags = flags(raw_flags)?;
+    let flags = receive_flags(socket, raw_flags)?;
     let stream = matches!(socket, Socket::Tcp(_));
     let mut sink = Sink::new(vectors, stream && flags.trunc);
     let got = receive(file, socket, &mut sink, flags)?;
