@@ -136,7 +136,7 @@ fn poll_fds(address: u64, count: u64, deadline: Option<Instant>) -> Result {
         .filter(|fd| fd.fd >= 0)
         .map(|fd| Target {
             file: files.get(fd.fd).ok(),
-            events: PollEvents(u32::from(fd.events as u16)) | ALWAYS,
+            events: PollEvents(u32::from(fd.events as u16)) | ALWAYS | PollEvents::NVAL,
             revents: PollEvents(0),
         })
         .collect();
@@ -163,10 +163,17 @@ const SELECT_SETS: [PollEvents; 3] = [
             | PollEvents::RDNORM.0
             | PollEvents::RDBAND.0
             | PollEvents::HUP.0
-            | PollEvents::ERR.0,
+            | PollEvents::ERR.0
+            | PollEvents::NVAL.0,
     ),
-    PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0 | PollEvents::WRBAND.0 | PollEvents::ERR.0),
-    PollEvents::PRI,
+    PollEvents(
+        PollEvents::OUT.0
+            | PollEvents::WRNORM.0
+            | PollEvents::WRBAND.0
+            | PollEvents::ERR.0
+            | PollEvents::NVAL.0,
+    ),
+    PollEvents(PollEvents::PRI.0 | PollEvents::NVAL.0),
 ];
 
 /// Writes what is left until `deadline` over the timeout at `address`, as
