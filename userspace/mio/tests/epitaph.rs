@@ -318,3 +318,42 @@ fn deregister_while_polling() {
     wake.wake().unwrap();
     worker.join().unwrap();
 }
+
+#[test]
+fn accepted_stream_keeps_data_from_the_accept_batch() {
+    let mut poll = Poll::new().unwrap();
+    let registry = poll.registry();
+    let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    registry
+        .register(&mut listener, Token(0), Interest::READABLE)
+        .unwrap();
+    let mut client = net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.write_all(b"first").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+
+    // Let a turn see ready watches, then free their slots before taking
+    // events. A child reusing a slot can appear in the listener's batch.
+    let mut pairs = Vec::new();
+    for i in 2..98 {
+        let mut pair = mio::net::UnixStream::pair().unwrap();
+        registry
+            .register(&mut pair.0, Token(i), Interest::WRITABLE)
+            .unwrap();
+        pairs.push(pair);
+    }
+    let wake = Waker::new(registry, Token(1)).unwrap();
+    wake.wake().unwrap();
+    for (socket, _) in &mut pairs {
+        registry.deregister(socket).unwrap();
+    }
+    let mut events = Events::with_capacity(32);
+    poll.poll(&mut events, Some(Duration::from_secs(1)))
+        .unwrap();
+    if !events.iter().any(|e| e.token() == Token(0)) {
+        readable(&mut poll, 0);
+    }
+    let (mut socket, _) = listener.accept().unwrap();
+    let mut first = [0; 5];
+    socket.read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"first");
+}

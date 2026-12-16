@@ -19,6 +19,7 @@ use std::os::fd::FromRawFd;
 use std::sync::{Arc, Mutex};
 
 pub(super) type Shared = Arc<Mutex<Inbox>>;
+type Accepted = (TcpStream, SocketAddr, Option<Shared>);
 
 #[derive(Debug)]
 struct Piece {
@@ -58,7 +59,7 @@ pub(crate) struct Inbox {
     shut_read: bool,
     shut_write: bool,
     error: Option<i32>,
-    accepted: VecDeque<io::Result<(TcpStream, SocketAddr)>>,
+    accepted: VecDeque<io::Result<Accepted>>,
 }
 
 const READ: u32 = libc::EPOLLIN as u32;
@@ -67,7 +68,6 @@ const ERR: u32 = libc::EPOLLERR as u32;
 const WINDOW: usize = 512 << 10;
 
 impl Inbox {
-    #[cfg(feature = "net")]
     pub(super) fn new(listener: bool) -> Self {
         Self {
             owner: std::process::id(),
@@ -125,7 +125,13 @@ impl Inbox {
         bits | self.hangup()
     }
 
-    pub(super) fn receive(&mut self, queue: &Arc<Queue>, event: Event, ops: &mut Vec<Op>) -> u32 {
+    pub(super) fn receive(
+        &mut self,
+        queue: &Arc<Queue>,
+        event: Event,
+        rest: &mut [Event],
+        ops: &mut Vec<Op>,
+    ) -> u32 {
         match event.kind {
             DATA => {
                 let piece = Piece {
@@ -143,14 +149,25 @@ impl Inbox {
                 READ
             }
             ACCEPTED => {
-                // Nothing can take a child's data until the following turn.
-                // Give the socket its own fd and detach before that turn, so
-                // accept can move it to any Poll or hand out its descriptor.
+                // The same batch may contain DATA for the new handle.
+                // Keep its prefix with the new socket before publishing it
+                // to another thread, which may register it on any Poll.
                 let stream = queue.descriptor(event.value).map_err(os).and_then(|fd| {
                     // SAFETY: descriptor returns a fresh owned TCP descriptor.
                     let stream = unsafe { TcpStream::from_raw_fd(fd) };
                     let addr = stream.peer_addr()?;
-                    Ok((stream, addr))
+                    let mut child = None;
+                    for next in rest {
+                        if next.handle == event.value && matches!(next.kind, DATA | END | ERROR) {
+                            let input = child.get_or_insert_with(|| Inbox::new(false));
+                            input.receive(queue, std::mem::take(next), &mut [], ops);
+                        }
+                    }
+                    let inbox = child.map(|mut input| {
+                        input.detach(ops);
+                        Arc::new(Mutex::new(input))
+                    });
+                    Ok((stream, addr, inbox))
                 });
                 self.accepted.push_back(stream);
                 ops.push(Op {
@@ -214,7 +231,7 @@ impl Inbox {
         &mut self,
         socket: &TcpListener,
         state: &super::IoSourceState,
-    ) -> io::Result<(TcpStream, SocketAddr)> {
+    ) -> io::Result<Accepted> {
         self.check_owner()?;
         if let Some(result) = self.accepted.pop_front() {
             return result;
@@ -222,10 +239,11 @@ impl Inbox {
         if let Some(error) = self.error.take() {
             return Err(io::Error::from_raw_os_error(error));
         }
+        let accept = || crate::sys::tcp::accept(socket).map(|(stream, addr)| (stream, addr, None));
         if self.handle.is_none() {
-            return crate::sys::tcp::accept(socket);
+            return accept();
         }
-        state.while_idle(|| crate::sys::tcp::accept(socket))
+        state.while_idle(accept)
     }
 
     #[cfg(feature = "net")]

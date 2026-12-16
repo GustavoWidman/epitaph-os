@@ -426,7 +426,8 @@ impl Native {
             ops.clear();
             table.ops = ops;
             let n = result.as_ref().copied().unwrap_or(0);
-            for &notice in &notices[..n] {
+            for i in 0..n {
+                let notice = notices[i];
                 // WATCH needs no separate readiness queue when this batch
                 // fits. Each READY carries the full poll mask for its fd.
                 if !self.exclusive && notice.kind == READY && n <= events.capacity() {
@@ -440,7 +441,7 @@ impl Native {
                         }
                     }
                 } else {
-                    table.receive(self, notice);
+                    table.receive(self, notice, &mut notices[i + 1..n]);
                 }
             }
             if !table.retiring.is_empty() {
@@ -484,7 +485,7 @@ impl Table {
         }
     }
 
-    fn receive(&mut self, native: &Native, notice: Notice) {
+    fn receive(&mut self, native: &Native, notice: Notice, rest: &mut [Notice]) {
         let handle = notice.handle;
         match notice.kind {
             WOKEN => self.woken |= native.wake_requested.swap(false, Ordering::Acquire),
@@ -511,7 +512,7 @@ impl Table {
                 if let Some(inbox) = inbox {
                     let mut input = inbox.lock().unwrap();
                     let had_loans = input.has_loans();
-                    let bits = input.receive(&native.queue, notice, &mut self.ops);
+                    let bits = input.receive(&native.queue, notice, rest, &mut self.ops);
                     if !had_loans && input.has_loans() {
                         self.dirty.push(handle);
                     }

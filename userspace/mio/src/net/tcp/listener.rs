@@ -126,7 +126,11 @@ impl TcpListener {
                 .lock()
                 .unwrap()
                 .accept(&self.inner, &self.inner.state)
-                .map(|(stream, addr)| (TcpStream::from_std(stream), addr));
+                .map(|(stream, addr, inbox)| {
+                    let mut stream = TcpStream::from_std(stream);
+                    stream.inner.state.inbox = inbox;
+                    (stream, addr)
+                });
         }
         self.inner.do_io(|inner| {
             sys::tcp::accept(inner).map(|(stream, addr)| (TcpStream::from_std(stream), addr))

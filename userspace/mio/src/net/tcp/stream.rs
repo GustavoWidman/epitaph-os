@@ -50,7 +50,7 @@ use crate::{event, Interest, Registry, Token};
 /// # }
 /// ```
 pub struct TcpStream {
-    inner: IoSource<net::TcpStream>,
+    pub(super) inner: IoSource<net::TcpStream>,
 }
 
 impl TcpStream {
