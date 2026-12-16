@@ -64,6 +64,7 @@ numbers! {
     fchmodat 268 53
     fchown 93 55
     fchownat 260 54
+    fchroot 472 472
     fcntl 72 25
     fgetxattr 193 10
     file_getattr 468 468

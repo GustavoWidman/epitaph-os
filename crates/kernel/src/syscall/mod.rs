@@ -159,6 +159,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::getcwd => fs::getcwd(a0, a1),
         Sysno::chdir => fs::chdir(a0),
         Sysno::chroot => fs::chroot(a0),
+        Sysno::fchroot => fs::fchroot(a0 as i32, a1 as u32),
         Sysno::fchdir => fs::fchdir(fd(a0)),
         Sysno::faccessat => fs::faccessat(fd(a0), a1, a2 as u32, 0),
         Sysno::faccessat2 => fs::faccessat(fd(a0), a1, a2 as u32, a3 as u32),
