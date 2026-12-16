@@ -41,7 +41,6 @@ fn allocate(i: &Instruction, registers: &[u8]) -> (Vec<Place>, usize) {
         }
     }
     let mut busy = vec![0; registers.len()];
-    let mut spill = 0;
     let mut places = vec![Place::Immediate(0); i.steps.len()];
     for (t, s) in i.steps.iter().enumerate() {
         if !s.live
@@ -54,15 +53,20 @@ fn allocate(i: &Instruction, registers: &[u8]) -> (Vec<Place>, usize) {
         }
         // Inputs have moved to the operand registers before the output
         // needs a home, so a last use can make room for the result.
-        places[t] = if let Some(n) = busy.iter().position(|&until| until <= t) {
-            busy[n] = end[t];
-            Place::Register(registers[n])
-        } else {
-            spill += 8;
-            Place::Stack(spill - 8)
+        let n = busy
+            .iter()
+            .position(|&until| until <= t)
+            .unwrap_or_else(|| {
+                busy.push(0);
+                busy.len() - 1
+            });
+        busy[n] = end[t];
+        places[t] = match registers.get(n) {
+            Some(&r) => Place::Register(r),
+            None => Place::Stack((n - registers.len()) * 8),
         };
     }
-    (places, spill)
+    (places, (busy.len() - registers.len()) * 8)
 }
 
 trait Machine {
@@ -340,4 +344,23 @@ impl Link {
             Arch::X86 => x86::direct(from, to),
         }
     }
+}
+
+#[test]
+fn spill_frame_depends_on_simultaneous_lifetimes() {
+    use crate::ir::{Alu, Builder};
+    let builder = Builder::new(Arch::X86);
+    let mut sum = Value::Reg(0);
+    for _ in 0..1024 {
+        let input = builder.alu(Alu::Add, Value::Reg(1), Value::Reg(2));
+        sum = builder.alu(Alu::Xor, sum, input);
+    }
+    builder.write(0, sum);
+    let mut i = builder.finish(0);
+    for step in &mut i.steps {
+        step.live = true
+    }
+    assert_eq!(allocate(&i, &[]).1, 16);
+    assert_eq!(allocate(&i, &[1]).1, 8);
+    assert_eq!(allocate(&i, &[1, 2]).1, 0);
 }
