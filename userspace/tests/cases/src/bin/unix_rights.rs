@@ -1,3 +1,4 @@
+// standalone: Declares sendmsg with different Rust types from other tests.
 //! SCM_RIGHTS passes a pipe end to another process, which reads what this
 //! one writes; MSG_CMSG_CLOEXEC marks the received descriptor; SO_PEERCRED
 //! and SCM_CREDENTIALS name the peer.

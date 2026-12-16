@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! `execveat`: a program named by a directory's descriptor, by its own, and
 //! not at all, what it is told it was started as, and the scripts whose
 //! interpreter could not open them.

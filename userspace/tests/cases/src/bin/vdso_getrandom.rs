@@ -1,3 +1,4 @@
+// standalone: Imports the cipher by a relative path.
 //! The vDSO's `getrandom`, called the way glibc calls it: its state, that
 //! it makes no system call, that its streams differ between threads and
 //! after a fork, and what it leaves to the kernel.

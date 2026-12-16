@@ -1,3 +1,4 @@
+// standalone: Executes itself through /proc/self/exe.
 //! What a thing that does nothing costs in memory: a sleeping process, an
 //! open pipe, an empty file. Each is made hundreds of times, after a few that
 //! pay for what they share, and prints two lines to /dev/console: `bench

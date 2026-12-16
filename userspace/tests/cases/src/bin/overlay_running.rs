@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! A program that runs from an overlay takes no writes, and keeps its
 //! contents when an open that would have emptied it is refused.
 

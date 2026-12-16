@@ -1,3 +1,4 @@
+// standalone: Declares setrlimit with different Rust types from other tests.
 //! `mlock` and its kin: what they lock, what limits them, and what `/proc`
 //! says of it.
 

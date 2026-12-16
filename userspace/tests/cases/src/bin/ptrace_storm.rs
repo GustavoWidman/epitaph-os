@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! Tracers and tracees that do whatever comes to their mind, all at once:
 //! the kernel outlives them, every one of them ends by `SIGKILL`, and nothing
 //! of them stays behind.

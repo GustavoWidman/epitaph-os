@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! The capability sets: what a change of user ids does to them, what
 //! `capset` and `prctl` allow, and what `execve` leaves of them.
 

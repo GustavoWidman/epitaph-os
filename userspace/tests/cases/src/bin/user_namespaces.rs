@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! User namespaces: the maps of ids and who may write them, what ids show
 //! as on either side, and how far the capabilities in one reach.
 

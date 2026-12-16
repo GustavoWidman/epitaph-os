@@ -1,3 +1,4 @@
+// standalone: Carries an Epitaph ELF note.
 //! Connections that a queue serves: what arrives, in which order and from
 //! whom, what is sent and sent on, and how a connection ends. All of it once
 //! between sockets of one machine and once across a wire.

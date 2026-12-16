@@ -1,3 +1,4 @@
+// standalone: Carries an Epitaph ELF note.
 //! What a queue does not let a program do: keep the kernel busy or fill its
 //! memory, have more connections than descriptors, and see or change what is
 //! not for it.

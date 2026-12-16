@@ -1,3 +1,4 @@
+// standalone: Executes itself through /proc/self/exe.
 //! Threads of a process that run programs at the same moment, while others
 //! start more threads: one program runs, and everything else ends.
 

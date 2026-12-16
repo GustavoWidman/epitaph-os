@@ -1,3 +1,4 @@
+// standalone: Carries an Epitaph ELF note.
 //! What a queue does beside serving connections: it waits, wakes, watches
 //! files, refuses what makes no sense and gives memory back.
 

@@ -1,3 +1,4 @@
+// standalone: Executes itself through /proc/self/exe.
 //! The stack starts small and reaches down to whatever is touched below it,
 //! by the program or by a system call, as far as `RLIMIT_STACK` says at that
 //! moment and up to 1 MiB from the mapping below. `MAP_GROWSDOWN` makes other

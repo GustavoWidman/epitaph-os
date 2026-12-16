@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! What `execve` means for who may hold a thread: a program with privileges
 //! of its own keeps none under a tracer without them, whichever side asked
 //! for the tracing, and nobody gets to hold it or to see its memory by being

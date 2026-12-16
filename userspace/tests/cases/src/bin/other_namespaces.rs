@@ -1,3 +1,4 @@
+// standalone: Declares clock_gettime with different Rust types from other tests.
 //! UTS, IPC, cgroup and time namespaces, and how the files of
 //! `/proc/<pid>/ns` keep any of them.
 

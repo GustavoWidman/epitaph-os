@@ -1,3 +1,4 @@
+// standalone: Executes a copy of itself.
 //! Core dumps that go to a program, as `core_pattern` with a `|` asks for:
 //! what the program is, what it gets, and how the process waits for it.
 

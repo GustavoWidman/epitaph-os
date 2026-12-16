@@ -1,3 +1,4 @@
+// standalone: Executes itself through /proc/self/exe.
 //! What becomes of requests when their ring is closed, their thread or
 //! process ends, the program is replaced or forks, on every CPU at once.
 

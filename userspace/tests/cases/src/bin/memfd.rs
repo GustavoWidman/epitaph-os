@@ -1,3 +1,4 @@
+// standalone: Declares pread with different Rust types from other tests.
 //! memfd_create: a file in memory that reads and writes like any other,
 //! maps shared between processes, and takes seals.
 
