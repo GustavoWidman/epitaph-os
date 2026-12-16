@@ -53,7 +53,19 @@ const KERNEL: &[File<()>] = &[
     File::text("uevent_seqnum", |_| Ok(format!("{}\n", uevent::last()))),
 ];
 
+/// The hardware counter that drives the monotonic clock on this machine.
+#[cfg(target_arch = "aarch64")]
+const COUNTER: &str = "arch_sys_counter\n";
+#[cfg(target_arch = "x86_64")]
+const COUNTER: &str = "tsc\n";
+
+const CLOCKSOURCE: &[File<()>] = &[
+    File::fixed("available_clocksource", COUNTER),
+    File::fixed("current_clocksource", COUNTER),
+];
+
 const TABLES: &[Table<()>] = &[
+    table("devices/system/clocksource/clocksource0", CLOCKSOURCE),
     table("devices/system/cpu", PROCESSORS),
     table("devices/system/cpu/smt", THREADS),
     table("devices/system/node", NODES),

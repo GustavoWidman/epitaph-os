@@ -143,6 +143,17 @@ fn listed() {
     }
 }
 
+fn clocksource() {
+    let clock = path("devices/system/clocksource/clocksource0");
+    let current = read(&clock.join("current_clocksource"));
+    let available = read(&clock.join("available_clocksource"));
+    assert!(available
+        .split_whitespace()
+        .any(|name| name == current.trim()));
+    #[cfg(target_arch = "aarch64")]
+    expect(current.trim(), "arch_sys_counter", "the counter");
+}
+
 fn processors() {
     let cpus = path("devices/system/cpu");
     let online = read(&cpus.join("online"));
@@ -302,6 +313,7 @@ fn main() {
     with_sys(|| {
         devices();
         listed();
+        clocksource();
         processors();
         function();
         queues();
