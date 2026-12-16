@@ -96,7 +96,10 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: ${{ matrix.arch }}-${{ matrix.root }}
+      # Less than the job may take, so that the logs of a boot that hangs are
+      # kept.
       - name: Boot every test
+        timeout-minutes: 11
         env:
           EPITAPH_TIMEOUT_SCALE: ${{ matrix.scale }}
           EPITAPH_SHARED_HOST: "1"
