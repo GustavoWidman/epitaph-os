@@ -521,15 +521,14 @@ pub(crate) fn advise_file(file: &OpenFile, offset: i64, len: i64, advice: u32) -
 pub fn cachestat(fd: i32, range: u64, out: u64, flags: u32) -> Result {
     let file = file(fd)?;
     let range: CachestatRange = uaccess::read(range)?;
-    let location = match file.path() {
-        Some(location) if file.access().is_some() => location,
-        _ => return Err(Errno::EBADF),
-    };
-    let meta = location.metadata();
+    let access = file.access().ok_or(Errno::EBADF)?;
+    let anonymous = nameless::location(&file);
+    let location = file.path().or(anonymous.as_ref());
     let cred = process::cred();
-    let permitted = file.access().is_some_and(|access| access.writable())
-        || meta.owned_by(&cred)
-        || location.access(&cred, Access::WRITE).is_ok();
+    let permitted = access.writable()
+        || location.is_some_and(|path| {
+            path.metadata().owned_by(&cred) || path.access(&cred, Access::WRITE).is_ok()
+        });
     if !permitted {
         return Err(Errno::EPERM);
     }
@@ -541,8 +540,10 @@ pub fn cachestat(fd: i32, range: u64, out: u64, flags: u32) -> Result {
         0 => u64::MAX,
         len => range.off.saturating_add(len).div_ceil(page),
     };
-    let cached = match meta.file_type {
-        FileType::Regular => location.inode().cached(range.off / page..end)?,
+    let cached = match location {
+        Some(path) if path.file_type() == FileType::Regular => {
+            path.inode().cached(range.off / page..end)?
+        }
         _ => Cached::default(),
     };
     let stat = Cachestat {
