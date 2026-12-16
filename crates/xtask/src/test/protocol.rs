@@ -149,7 +149,10 @@ impl Suite {
                 }
                 self.end = Some(End::Aborted(reason));
             }
-            Record::TestStart(name) if self.started && self.end.is_none() => {
+            // A console that is hung up, as a getty does when it starts, can
+            // lose the record that the suite starts.
+            Record::TestStart(name) if self.end.is_none() => {
+                self.started = true;
                 self.running = Some(name);
             }
             Record::TestEnd {
@@ -244,6 +247,21 @@ mod tests {
             results[1].reason.as_deref(),
             Some("suite aborted: panic in b")
         );
+    }
+
+    #[test]
+    fn a_test_starts_a_suite_that_did_not_say_so() {
+        let mut suite = Suite::new("nixos");
+        for line in [
+            "\x1eEPT test a start",
+            "\x1eEPT test a pass ms=1",
+            "\x1eEPT suite nixos end pass=1 fail=0 skip=0 ms=3",
+        ] {
+            suite.apply(parse(line).unwrap().unwrap());
+        }
+        assert!(suite.errors.is_empty());
+        assert!(matches!(suite.end(), Some(End::Ended)));
+        assert_eq!(suite.finish("powered off").len(), 1);
     }
 
     #[test]
