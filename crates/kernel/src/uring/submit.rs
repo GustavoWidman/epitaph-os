@@ -756,7 +756,7 @@ impl Work for Next {
         if let Some((entry, rest)) = links {
             match by {
                 By::Owner => self.ring.issue(entry, rest, false),
-                By::Kernel => self.ring.fail(entry, rest),
+                By::Leaver | By::Kernel => self.ring.fail(entry, rest),
             }
         }
         self.ring.announce(true);

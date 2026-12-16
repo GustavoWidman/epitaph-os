@@ -533,7 +533,7 @@ impl Watcher for Poll {
 impl Work for Poll {
     fn run(self: Arc<Self>, by: By) {
         match by {
-            By::Owner => self.look(),
+            By::Owner | By::Leaver => self.look(),
             By::Kernel => {
                 let announced = PollEvents(self.announced.load(Ordering::Relaxed));
                 self.end(announced & self.events);
