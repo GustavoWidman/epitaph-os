@@ -628,3 +628,82 @@ impl Reader<'_> {
         Some(())
     }
 }
+
+impl Reader<'_> {
+    /// SSE3 horizontal and alternating arithmetic, lane duplication
+    /// and the unaligned integer load. MOVDDUP reads only eight bytes.
+    pub(super) fn sse3(&mut self, op: u8) -> Option<()> {
+        let double = match (op, self.word, self.repeat) {
+            (0x12 | 0xf0, false, 0xf2) => true,
+            (0x12 | 0x16, false, 0xf3) => false,
+            (0x7c | 0x7d | 0xd0, true, 0) => true,
+            (0x7c | 0x7d | 0xd0, false, 0xf2) => false,
+            _ => return None,
+        };
+        let b = self.b;
+        let (r, rm) = self.modrm(64)?;
+        let dst = VECTOR + 2 * r;
+        if op == 0xf0 {
+            b.transfer(self.addr(rm, true)?, dst, true);
+            return Some(());
+        }
+        let base = self.addr(rm, true).map(|addr| {
+            if double && op == 0x12 {
+                addr
+            } else {
+                b.select(b.alu(Eq, b.low(addr, 4), Imm(0)), addr, Imm(0))
+            }
+        });
+        let get = |half| match rm {
+            Operand::Register(n) => Some(Reg(VECTOR + 2 * n + half)),
+            _ => Some(b.load(b.alu(Add, base?, Imm(u64::from(half) * 8)), 64)),
+        };
+        let lo = get(0)?;
+        if double && op == 0x12 {
+            b.write(dst, lo);
+            b.write(dst + 1, lo);
+            return Some(());
+        }
+        let src = [lo, get(1)?];
+        let old = [Reg(dst), Reg(dst + 1)];
+        let split = |x| [b.low(x, 32), b.alu(Shr, x, Imm(32))];
+        let pair = |x, y| b.alu(Or, x, b.alu(Shl, y, Imm(32)));
+        for half in 0..2 {
+            let value = match op {
+                0x12 | 0x16 => {
+                    let lane = split(src[half])[usize::from(op == 0x16)];
+                    pair(lane, lane)
+                }
+                0xd0 if double => b.float(
+                    if half == 0 { Float::Sub } else { Float::Add },
+                    64,
+                    old[half],
+                    src[half],
+                ),
+                0xd0 => {
+                    let [a, b0] = split(old[half]);
+                    let [c, d] = split(src[half]);
+                    pair(
+                        b.float(Float::Sub, 32, a, c),
+                        b.float(Float::Add, 32, b0, d),
+                    )
+                }
+                _ => {
+                    let how = if op == 0x7c { Float::Add } else { Float::Sub };
+                    let [a, c] = if half == 0 { old } else { src };
+                    if double {
+                        b.float(how, 64, a, c)
+                    } else {
+                        let reduce = |x| {
+                            let [lo, hi] = split(x);
+                            b.float(how, 32, lo, hi)
+                        };
+                        pair(reduce(a), reduce(c))
+                    }
+                }
+            };
+            b.write(dst + half as u8, value);
+        }
+        Some(())
+    }
+}

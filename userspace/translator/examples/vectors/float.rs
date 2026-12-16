@@ -157,6 +157,49 @@ pub(super) fn selection() {
             }
         }
     }
+    for (prefix, op) in [
+        (0xf2, 0x12),
+        (0xf3, 0x12),
+        (0xf3, 0x16),
+        (0xf2, 0xf0),
+        (0xf2, 0x7c),
+        (0x66, 0x7c),
+        (0xf2, 0x7d),
+        (0x66, 0x7d),
+        (0xf2, 0xd0),
+        (0x66, 0xd0),
+    ] {
+        let wide = prefix == 0x66 || op == 0x12 && prefix == 0xf2;
+        for n in 0..96 {
+            let mut case = Case::generate(Arch::X86, &mut rng, 0);
+            let dst = (rng.next() as u8 & 7) << 3;
+            case.bytes = vec![prefix, 0x0f, op];
+            if n & 1 != 0 && op != 0xf0 {
+                case.bytes.push(0xc0 | dst | rng.next() as u8 & 7);
+            } else {
+                let offset = match op {
+                    0xf0 => rng.next() as u8 % 49,
+                    0x12 if wide => rng.next() as u8 % 57,
+                    _ => rng.next() as u8 & 48,
+                };
+                case.bytes.extend([0x46 | dst, offset]);
+            }
+            for word in case.before.v[..8]
+                .iter_mut()
+                .flatten()
+                .chain(&mut case.memory)
+            {
+                *word = float(&mut rng, wide);
+                if !wide {
+                    *word = (*word & 0xffff_ffff) | (float(&mut rng, false) << 32);
+                }
+            }
+            let actual = case.execute(false);
+            if HOST == Arch::X86 {
+                assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
+            }
+        }
+    }
     for prefix in [0, 0x66, 0xf2, 0xf3] {
         let wide = matches!(prefix, 0x66 | 0xf2);
         for op in [0x5d, 0x5f, 0xc2, 0x51] {
