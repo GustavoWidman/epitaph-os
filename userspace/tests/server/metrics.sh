@@ -21,6 +21,9 @@ failed=0
 is 'up{job="node"}' 1 || failed=1
 is 'node_uname_info{nodename="epitaph"} * 1' 1 || failed=1
 is 'node_memory_MemTotal_bytes > bool 2e9' 1 || failed=1
+is 'node_vmstat_pgfault > bool 0' 1 || failed=1
+is 'node_intr_total > bool 0' 1 || failed=1
+is 'sum(node_softnet_processed_total) > bool 0' 1 || failed=1
 is 'node_filesystem_size_bytes{mountpoint="/"} > bool 1e9' 1 || failed=1
 is 'node_disk_writes_completed_total{device="vda"} > bool 0' 1 || failed=1
 is 'node_network_up{device=~"en.*|eth0"}' 1 || failed=1
