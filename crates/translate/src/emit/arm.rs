@@ -499,10 +499,13 @@ impl Machine for Arm {
     fn arithmetic(&mut self, op: crate::ir::Arithmetic, args: [Place; 2], source: FlagSource) {
         self.integer_arithmetic(op, args, source);
     }
-    fn condition(&mut self, code: Option<u8>) -> usize {
+    fn finish_comparison(&mut self) {
         if let Some(c) = self.float_branch.take() {
             self.check_float_branch(c);
         }
+    }
+    fn condition(&mut self, code: Option<u8>) -> usize {
+        self.finish_comparison();
         let Some(code) = code.filter(|_| self.native_flags) else {
             return self.jump(true);
         };

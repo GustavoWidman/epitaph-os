@@ -157,6 +157,7 @@ trait Machine {
     ) -> Option<(usize, usize)> {
         None
     }
+    fn finish_comparison(&mut self) {}
     fn fast_prefix(&mut self, _insns: &[Instruction], _sites: &mut Vec<Site>) {
         unreachable!()
     }
@@ -439,6 +440,9 @@ fn graph<M: Machine>(
             // Both arms publish the same register and flag homes. A
             // failed guard executes the unmodified instruction sequence.
             body(&mut m, features, &instructions[..count], &mut sites, None);
+            // A pending comparison may need operand corrections on
+            // this arm alone. Both paths join with final host flags.
+            m.finish_comparison();
             let done = m.jump(false);
             let start = m.code().len();
             m.patch(fast, start);

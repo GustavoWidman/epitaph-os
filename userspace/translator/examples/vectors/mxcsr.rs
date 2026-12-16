@@ -188,6 +188,44 @@ fn estimates(rng: &mut Random) {
 }
 
 fn arithmetic_runs(rng: &mut Random) {
+    // More live results than scratch registers, with copies before
+    // and after arithmetic. The comparison can read a pending result.
+    for n in 0..64 {
+        let mut c = sample(Arch::X86, rng);
+        for pair in &mut c.before.v[..8] {
+            pair[0] = (pair[0] & !(2047 << 52)) | ((896 + (rng.next() & 255)) << 52);
+        }
+        for i in 0..16 {
+            let reg = if i < 8 { i } else { rng.next() as u8 & 7 };
+            let rm = 0xc0 | reg << 3 | (rng.next() as u8 & 7);
+            if i >= 8 && i % 3 == 0 {
+                c.bytes.extend([0x66, 0x0f, 0x28, rm]);
+            } else {
+                c.bytes
+                    .extend([0xf2, 0x0f, if i % 2 == 0 { 0x58 } else { 0x5c }, rm]);
+            }
+        }
+        let (reference, output) = c.execute(false);
+        let (x, y) = (
+            f64::from_bits(reference.v[0][0]),
+            f64::from_bits(reference.v[1][0]),
+        );
+        let mut expected = reference;
+        // Terminate both paths with CMP ECX,ECX to kill the flags.
+        c.bytes.extend([
+            0x66, 0x0f, 0x2e, 0xc1, 0x77, 5, 0xb8, 1, 0, 0, 0, 0x39, 0xc9,
+        ]);
+        let actual = c.linked();
+        if HOST == Arch::X86 {
+            assert_eq!(actual, c.execute(true));
+        }
+        if x <= y {
+            expected.r[0] = 1;
+        }
+        expected.flags[..6].copy_from_slice(&[0, 1, 0, 0, 1, 0]);
+        expected.pc = c.bytes.len() as u64;
+        assert_eq!(actual, (expected, output), "{n}");
+    }
     for n in 0..256 {
         let mut c = sample(Arch::X86, rng);
         c.before.mxcsr.0 |= (rng.next() & 0xe040) | (rng.next() & 63);

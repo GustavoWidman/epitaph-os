@@ -68,6 +68,13 @@ fn prefix(insns: &[Instruction]) -> Option<(usize, u16)> {
         } else if let Some(v) = i.vector.filter(|v| matches!(v.op, Packed::Copy)) {
             let bound = read(v.x);
             values[index(v.dst)] = Some(bound);
+        } else if let Some(c) = i.comparison.filter(|c| c.bits == 64 && c.branch_only) {
+            // A proved result can be zero but cannot be denormal. The
+            // same limits also cover a fresh operand of the final FCMP.
+            read(c.x);
+            read(c.y?);
+            count += 1;
+            break;
         } else {
             break;
         }
@@ -110,7 +117,20 @@ impl Arm {
         insns: &[Instruction],
         sites: &mut Vec<Site>,
     ) {
-        let reg = |slot| u32::from(ARM_VECTOR_BASE) + index(slot) as u32;
+        // Scalar destinations clear the upper lane on Arm. Keep low
+        // results in V0..V6 until the end of this fault-free run. Full
+        // copies still propagate the correct upper lane immediately.
+        let mut low = [None; 16];
+        let flush = |m: &mut Arm, low: &mut [Option<u32>; 16]| {
+            for (n, r) in low.iter_mut().enumerate() {
+                if let Some(src) = r.take() {
+                    m.insert_low_lane(u32::from(ARM_VECTOR_BASE) + n as u32, src, 64);
+                }
+            }
+        };
+        let reg = |low: &[Option<u32>; 16], slot| {
+            low[index(slot)].unwrap_or(u32::from(ARM_VECTOR_BASE) + index(slot) as u32)
+        };
         for i in insns {
             sites.push(Site {
                 pc: i.pc,
@@ -118,11 +138,22 @@ impl Arm {
                 offset: self.code.len(),
             });
             if let Some(s) = i.scalar {
-                self.scalar_fp(s.op, 64, reg(s.x), reg(s.y));
-                self.insert_low_lane(reg(s.dst), 0, 64);
+                let tmp = (0..7)
+                    .find(|&r| !low.contains(&Some(r)))
+                    .unwrap_or_else(|| {
+                        flush(self, &mut low);
+                        0
+                    });
+                self.scalar_result(tmp, s.op, 64, reg(&low, s.x), reg(&low, s.y));
+                low[index(s.dst)] = Some(tmp);
+            } else if let Some(c) = i.comparison {
+                self.compare_lanes(64, c.signaling, reg(&low, c.x), reg(&low, c.y.unwrap()));
             } else {
-                self.neon(i.vector.unwrap());
+                let v = i.vector.unwrap();
+                self.neon(v);
+                low[index(v.dst)] = low[index(v.x)];
             }
         }
+        flush(self, &mut low);
     }
 }

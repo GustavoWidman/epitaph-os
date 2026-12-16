@@ -185,6 +185,9 @@ impl Arm {
         self.word(0x3d800000 | (u32::from(load) << 22) | base << 5 | reg);
     }
     pub(super) fn scalar_fp(&mut self, op: crate::simd::Float, bits: u8, x: u32, y: u32) {
+        self.scalar_result(0, op, bits, x, y)
+    }
+    fn scalar_result(&mut self, dst: u32, op: crate::simd::Float, bits: u8, x: u32, y: u32) {
         use crate::simd::Float::*;
         let operation = match op {
             Mul => 0,
@@ -192,12 +195,12 @@ impl Arm {
             Add => 2,
             Sub => 3,
             Sqrt => {
-                self.word(0x1e21c000 | u32::from(bits == 64) << 22 | y << 5);
+                self.word(0x1e21c000 | u32::from(bits == 64) << 22 | y << 5 | dst);
                 return;
             }
         };
         let precision = u32::from(bits == 64) << 22;
-        self.word(0x1e200800 | precision | y << 16 | operation << 12 | x << 5);
+        self.word(0x1e200800 | precision | y << 16 | operation << 12 | x << 5 | dst);
     }
     pub(super) fn insert_low_lane(&mut self, dst: u32, src: u32, bits: u8) {
         self.word(0x6e000400 | u32::from(bits / 8) << 16 | src << 5 | dst);
