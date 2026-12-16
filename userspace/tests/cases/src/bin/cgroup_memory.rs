@@ -221,6 +221,16 @@ fn stays_where_it_was_used() {
 
 /// The largest process of a group ends at the limit, and nobody else.
 fn kills_inside() {
+    let killed_total = || {
+        fs::read_to_string("/proc/vmstat")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("oom_kill "))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let before = killed_total();
     let top = Group::new("kills", "+memory");
     top.set("cgroup.subtree_control", "+memory");
     let (tight, other) = (top.below("tight"), top.below("other"));
@@ -232,6 +242,7 @@ fn kills_inside() {
         0
     });
     killed(large, "past the limit");
+    assert!(killed_total() > before);
     expect(tight.number("memory.peak", ""), 16 * M, "the peak");
     expect(event(&tight, "max") > 0, true, "the limit was in the way");
     for (group, file, kills) in [

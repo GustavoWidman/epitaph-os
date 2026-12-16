@@ -24,6 +24,16 @@ fn check() {
     let path = format!("/sys/block/{}", device::name(disk));
     let stat = format!("{path}/stat");
     let pending = format!("{path}/inflight");
+    let input = || {
+        fs::read_to_string("/proc/vmstat")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("pgpgin "))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let kib = input();
     let before = fields(&stat);
     let start = device::counters(part);
     let mut seen = false;
@@ -38,6 +48,7 @@ fn check() {
         }
     });
     let after = fields(&stat);
+    assert!(input() > kib);
     assert!(seen, "no reads in flight");
     for i in [0, 2, 3, 9, 10] {
         assert!(after[i] > before[i], "field {i} in {before:?} -> {after:?}");
