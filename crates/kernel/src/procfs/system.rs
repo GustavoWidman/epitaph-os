@@ -12,6 +12,7 @@ use core::{
 use ::cgroup::memory::Kind;
 use abi::Timespec;
 use cred::{Capability, NsKind, OVERFLOW_ID};
+use filter::conntrack::settings::Setting;
 use vfs::inotify::LIMITS;
 
 use super::{conf, Entry, Table};
@@ -22,7 +23,7 @@ use crate::{
     cgroup::{self, memory},
     fatal,
     fs::{self, devpts, ext4},
-    inet,
+    inet::{self, netfilter},
     ipc::proc as ipc,
     locks,
     log::{self, kmsg, syslog, LEVELS},
@@ -109,7 +110,7 @@ static SYS_USER: Table = Table {
 type NetFile = (&'static str, fn(&Net) -> String);
 
 /// The files of `/proc/<pid>/net`.
-pub(super) static NET: [NetFile; 27] = [
+pub(super) static NET: [NetFile; 28] = [
     ("arp", netdev::proc::arp),
     ("dev", netdev::proc::dev),
     ("dev_mcast", netdev::proc::dev_mcast),
@@ -123,6 +124,7 @@ pub(super) static NET: [NetFile; 27] = [
     ("ipv6_route", netdev::proc::ipv6_route),
     ("netlink", netdev::netlink::proc),
     ("netstat", inet::mib::netstat),
+    ("nf_conntrack", netfilter::proc_connections),
     ("packet", netdev::packet::proc),
     ("raw", inet::proc::raw4),
     ("raw6", inet::proc::raw6),
@@ -139,11 +141,109 @@ pub(super) static NET: [NetFile; 27] = [
     ("unix", unix::proc_unix),
 ];
 
+/// The entry of a number that connection tracking goes by.
+macro_rules! connection_number {
+    ($setting:ident) => {
+        Entry::NetSetting(
+            |net| netfilter::proc_setting(net, Setting::$setting),
+            |net, text| netfilter::set_setting(net, Setting::$setting, conf::parse(text)?),
+        )
+    };
+}
+
 static SYS_NET: Table = Table {
     id: 8,
     entries: &[
         ("ipv4", Entry::Dir(&SYS_NET_IPV4)),
         ("ipv6", Entry::Dir(&SYS_NET_IPV6)),
+        ("netfilter", Entry::Dir(&SYS_NET_NETFILTER)),
+        ("nf_conntrack_max", connection_number!(Max)),
+    ],
+};
+
+static SYS_NET_NETFILTER: Table = Table {
+    id: 20,
+    entries: &[
+        ("nf_conntrack_acct", connection_number!(Accounting)),
+        (
+            "nf_conntrack_buckets",
+            Entry::NetSetting(netfilter::proc_buckets, netfilter::set_fixed),
+        ),
+        ("nf_conntrack_checksum", connection_number!(Checksum)),
+        (
+            "nf_conntrack_count",
+            Entry::NetSetting(netfilter::proc_count, netfilter::set_fixed),
+        ),
+        ("nf_conntrack_events", connection_number!(Events)),
+        ("nf_conntrack_generic_timeout", connection_number!(Generic)),
+        ("nf_conntrack_gre_timeout", connection_number!(Gre)),
+        (
+            "nf_conntrack_gre_timeout_stream",
+            connection_number!(GreStream),
+        ),
+        ("nf_conntrack_icmp_timeout", connection_number!(Icmp)),
+        ("nf_conntrack_icmpv6_timeout", connection_number!(Icmpv6)),
+        ("nf_conntrack_log_invalid", connection_number!(LogInvalid)),
+        ("nf_conntrack_max", connection_number!(Max)),
+        (
+            "nf_conntrack_tcp_be_liberal",
+            connection_number!(TcpLiberal),
+        ),
+        (
+            "nf_conntrack_tcp_ignore_invalid_rst",
+            connection_number!(TcpIgnoreInvalidReset),
+        ),
+        ("nf_conntrack_tcp_loose", connection_number!(TcpLoose)),
+        (
+            "nf_conntrack_tcp_max_retrans",
+            connection_number!(TcpRetransmissions),
+        ),
+        (
+            "nf_conntrack_tcp_timeout_close",
+            connection_number!(TcpClose),
+        ),
+        (
+            "nf_conntrack_tcp_timeout_close_wait",
+            connection_number!(TcpCloseWait),
+        ),
+        (
+            "nf_conntrack_tcp_timeout_established",
+            connection_number!(TcpEstablished),
+        ),
+        (
+            "nf_conntrack_tcp_timeout_fin_wait",
+            connection_number!(TcpFinWait),
+        ),
+        (
+            "nf_conntrack_tcp_timeout_last_ack",
+            connection_number!(TcpLastAck),
+        ),
+        (
+            "nf_conntrack_tcp_timeout_max_retrans",
+            connection_number!(TcpMaxRetransmissions),
+        ),
+        (
+            "nf_conntrack_tcp_timeout_syn_recv",
+            connection_number!(TcpSynReceived),
+        ),
+        (
+            "nf_conntrack_tcp_timeout_syn_sent",
+            connection_number!(TcpSynSent),
+        ),
+        (
+            "nf_conntrack_tcp_timeout_time_wait",
+            connection_number!(TcpTimeWait),
+        ),
+        (
+            "nf_conntrack_tcp_timeout_unacknowledged",
+            connection_number!(TcpUnacknowledged),
+        ),
+        ("nf_conntrack_timestamp", connection_number!(Timestamp)),
+        ("nf_conntrack_udp_timeout", connection_number!(Udp)),
+        (
+            "nf_conntrack_udp_timeout_stream",
+            connection_number!(UdpStream),
+        ),
     ],
 };
 
