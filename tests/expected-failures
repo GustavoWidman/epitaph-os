@@ -11,3 +11,5 @@ linux aarch64 user::rseq
 linux * user::overlay_confined
 # An unconnected receiver does not wake the connected sender watching it.
 epitaph * user::unix_datagram_poll
+# A socket connected to another sender checks its peer only on send.
+epitaph * user::unix_foreign_peer
