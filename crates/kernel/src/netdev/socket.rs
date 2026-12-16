@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use abi::Errno;
+use buffer::Bytes;
 use vfs::{FileOps, PollEvents};
 
 use crate::{
@@ -100,7 +101,7 @@ pub trait LinkSocket: FileOps {
     fn send(
         &self,
         length: usize,
-        read: &mut dyn FnMut() -> Result<Vec<u8>, Errno>,
+        read: &mut dyn FnMut() -> Result<Bytes, Errno>,
         to: Option<&[u8]>,
         flags: u32,
     ) -> Result<(), Errno>;

@@ -12,6 +12,7 @@ use alloc::{collections::VecDeque, format, string::String, sync::Arc, sync::Weak
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use abi::Errno;
+use buffer::Bytes;
 use cred::Capability;
 use net::{
     bytes::Checksum,
@@ -704,11 +705,11 @@ impl FileOps for TunFile {
     }
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> Result<usize, Errno> {
-        self.write_owned(file, buf.to_vec())
+        self.write_owned(file, Bytes::copy_from(buf))
     }
 
     /// One packet, which the interface receives before the call returns.
-    fn write_owned(&self, _file: &OpenFile, buf: Vec<u8>) -> Result<usize, Errno> {
+    fn write_owned(&self, _file: &OpenFile, buf: Bytes) -> Result<usize, Errno> {
         let len = buf.len();
         let (port, number) = self.queue.port().ok_or(Errno::EBADFD)?;
         let tun = tun_of(&port)?;

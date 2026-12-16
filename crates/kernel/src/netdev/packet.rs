@@ -697,7 +697,7 @@ impl LinkSocket for PacketSocket {
     fn send(
         &self,
         length: usize,
-        read: &mut dyn FnMut() -> Result<Vec<u8>, Errno>,
+        read: &mut dyn FnMut() -> Result<Bytes, Errno>,
         to: Option<&[u8]>,
         _flags: u32,
     ) -> Result<(), Errno> {
@@ -758,7 +758,6 @@ impl LinkSocket for PacketSocket {
         if data.len() > longest && !(ethernet && header.tag.is_some()) {
             return Err(Errno::EMSGSIZE);
         }
-        let data = Bytes::from_vec(data);
         let packet = Packet::from_wire(data.slice(header_len..data.len()));
         link_layer::send_frame(&config, link, header, packet, self);
         Ok(())
@@ -861,7 +860,7 @@ impl FileOps for PacketSocket {
     }
 
     fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
-        self.send(buf.len(), &mut || Ok(buf.to_vec()), None, 0)?;
+        self.send(buf.len(), &mut || Ok(Bytes::copy_from(buf)), None, 0)?;
         Ok(buf.len())
     }
 

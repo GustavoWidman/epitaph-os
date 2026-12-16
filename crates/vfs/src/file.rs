@@ -9,6 +9,7 @@ use core::ops::{BitAnd, BitOr, Range};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{Dirent64, OpenFlags, Pod, Stat, Statx, WatchMask};
+use buffer::Bytes;
 use landlock::Fs;
 use spin::{Mutex, Once};
 
@@ -33,7 +34,7 @@ pub trait FileOps: Send + Sync + Any {
     /// Writes like [`FileOps::write`] from a buffer the caller has no more
     /// use for, so a file that keeps what it is given, such as a TUN
     /// device, does so without a copy.
-    fn write_owned(&self, file: &OpenFile, buf: Vec<u8>) -> Result<usize> {
+    fn write_owned(&self, file: &OpenFile, buf: Bytes) -> Result<usize> {
         self.write(file, &buf)
     }
 
@@ -1088,7 +1089,7 @@ impl OpenFile {
     }
 
     /// Writes like [`OpenFile::write_as`], and gives `buf` away.
-    pub fn write_owned(&self, flags: OpenFlags, buf: Vec<u8>) -> Result<usize> {
+    pub fn write_owned(&self, flags: OpenFlags, buf: Bytes) -> Result<usize> {
         match &self.io {
             Io::Ops(access, ops) if access.writable() && ops.size().is_none() => {
                 ops.write_owned(self, buf)

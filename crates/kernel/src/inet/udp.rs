@@ -14,6 +14,7 @@ use alloc::{
 use core::net::{IpAddr, SocketAddr};
 
 use abi::{Errno, Ioctl};
+use buffer::Buffer;
 use net::{
     gso,
     ip::{self, Datagram, Route},
@@ -162,7 +163,7 @@ struct Outgoing {
     options: Common,
     path: super::Path,
     segment: u16,
-    data: Vec<u8>,
+    data: Bytes,
 }
 
 struct State {
@@ -195,6 +196,18 @@ pub struct UdpSocket {
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     inode: OwnedInode,
+}
+
+/// Puts `more` behind `data`, with room for as much again if it has to move.
+fn join(data: &mut Bytes, more: &[u8]) {
+    let taken = data.append(more);
+    if taken == more.len() {
+        return;
+    }
+    let mut whole = Buffer::new((data.len() + more.len()) * 2);
+    whole.extend(data);
+    whole.extend(&more[taken..]);
+    *data = whole.freeze();
 }
 
 impl UdpSocket {
@@ -354,7 +367,7 @@ impl UdpSocket {
     /// and after such a send `data` goes with what is there already.
     pub fn send(
         &self,
-        data: Vec<u8>,
+        data: Bytes,
         to: Option<SocketAddr>,
         asked: &Asked,
         more: bool,
@@ -368,7 +381,7 @@ impl UdpSocket {
             return Err(Errno::EPIPE);
         }
         let outgoing = if let Some(mut first) = state.pending.take() {
-            first.data.extend_from_slice(&data);
+            join(&mut first.data, &data);
             first
         } else {
             let dst = match to {
@@ -468,13 +481,7 @@ impl UdpSocket {
             checksum: 0,
         }
         .emit(&mut header);
-        let mut packet = ip::build(
-            &route,
-            ip::UDP,
-            &header,
-            6,
-            Payload::from_bytes(Bytes::from_vec(data)),
-        );
+        let mut packet = ip::build(&route, ip::UDP, &header, 6, Payload::from_bytes(data));
         if no_check {
             // No device is to fill it in: 0 says that there is none.
             packet.checksum = net::bytes::Checksum::Valid;
@@ -788,10 +795,10 @@ impl FileOps for UdpSocket {
     }
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
-        self.write_owned(file, buf.to_vec())
+        self.write_owned(file, Bytes::copy_from(buf))
     }
 
-    fn write_owned(&self, _file: &OpenFile, buf: Vec<u8>) -> vfs::Result<usize> {
+    fn write_owned(&self, _file: &OpenFile, buf: Bytes) -> vfs::Result<usize> {
         self.send(buf, None, &Asked::default(), false)
     }
 

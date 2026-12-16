@@ -718,7 +718,7 @@ impl LinkSocket for NetlinkSocket {
     fn send(
         &self,
         length: usize,
-        read: &mut dyn FnMut() -> Result<Vec<u8>, Errno>,
+        read: &mut dyn FnMut() -> Result<Bytes, Errno>,
         to: Option<&[u8]>,
         flags: u32,
     ) -> Result<(), Errno> {
@@ -915,7 +915,7 @@ impl FileOps for NetlinkSocket {
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
         let flags = if file.nonblocking() { MSG_DONTWAIT } else { 0 };
-        self.send(buf.len(), &mut || Ok(buf.to_vec()), None, flags)?;
+        self.send(buf.len(), &mut || Ok(Bytes::copy_from(buf)), None, flags)?;
         Ok(buf.len())
     }
 

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 abi.workspace = true
+buffer.workspace = true
 cpio = { path = "../cpio" }
 cred.workspace = true
 landlock.workspace = true

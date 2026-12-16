@@ -3,7 +3,6 @@
 //! packet's ethertype, and the virtio header of [`vnet`] what is left to do
 //! for it, which is how super-segments pass whole.
 
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::{
@@ -109,7 +108,7 @@ impl Front {
 impl Format {
     /// What a program wrote: the packet and the header of its frame, which
     /// is made up for a device without frames.
-    pub fn parse(self, written: Vec<u8>) -> Result<(Header, Packet)> {
+    pub fn parse(self, written: Bytes) -> Result<(Header, Packet)> {
         let mut at = 0;
         let mut proto = None;
         if self.info {
@@ -141,7 +140,7 @@ impl Format {
             Header::new(Mac::ZERO, Mac::ZERO, ethertype)
         };
         let link = if self.tap { header.len() } else { 0 };
-        let mut body = Bytes::from_vec(written);
+        let mut body = written;
         body.advance(at + link);
         let mut packet = Packet::from_wire(body);
         offload.apply(link, &mut packet)?;
@@ -248,6 +247,8 @@ fn mix(value: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::{
         bytes::Checksum,
@@ -281,6 +282,10 @@ mod tests {
         ip::build(&route, ip::TCP, &header, 16, payload)
     }
 
+    fn parse(format: Format, written: &[u8]) -> Result<(Header, Packet)> {
+        format.parse(Bytes::copy_from(written))
+    }
+
     fn read(format: Format, header: &Header, packet: &Packet, room: usize) -> Vec<u8> {
         let mut packet = packet.clone();
         let front = format.front(header, &mut packet, room).unwrap();
@@ -311,7 +316,7 @@ mod tests {
                     let link = if tap { sent.len() } else { 0 };
                     let front = if info { 4 } else { 0 } + header + link;
                     assert_eq!(wire.len(), front + packet.len());
-                    let (got, back) = format.parse(wire.clone()).unwrap();
+                    let (got, back) = parse(format, &wire).unwrap();
                     assert_eq!(got, sent);
                     assert!(back.to_wire() == wire[front..]);
                     let passed = header != 0;
@@ -331,7 +336,7 @@ mod tests {
         let cut = read(format, &header, &packet, 103);
         assert_eq!(cut[..2], 1u16.to_ne_bytes());
         // It decides what a packet is, whatever that looks like.
-        let (got, _) = format.parse(alloc::vec![0, 0, 8, 6, 0]).unwrap();
+        let (got, _) = parse(format, &[0, 0, 8, 6, 0]).unwrap();
         assert_eq!(got.ethertype, ethertype::ARP);
         assert!(format.front(&header, &mut packet.clone(), 3).is_err());
         let format = Format {
@@ -345,10 +350,10 @@ mod tests {
     #[test]
     fn what_is_too_short_is_refused() {
         let tap = Format { tap: true, ..BARE };
-        assert!(tap.parse(alloc::vec![0; 13]).is_err());
-        assert!(tap.parse(alloc::vec![0; 14]).is_ok());
-        assert!(BARE.parse(Vec::new()).is_err());
-        assert!(BARE.parse(alloc::vec![0x50; 40]).is_err());
+        assert!(parse(tap, &[0; 13]).is_err());
+        assert!(parse(tap, &[0; 14]).is_ok());
+        assert!(parse(BARE, &[]).is_err());
+        assert!(parse(BARE, &[0x50; 40]).is_err());
         for short in 0..14 {
             let both = Format {
                 tap: false,
@@ -356,7 +361,7 @@ mod tests {
                 header: 10,
             };
             let written = alloc::vec![0; short];
-            assert!(both.parse(written).is_err(), "{short}");
+            assert!(parse(both, &written).is_err(), "{short}");
         }
         // Headers that would be longer than the packet.
         let format = Format { header: 10, ..BARE };
@@ -366,9 +371,9 @@ mod tests {
         };
         let mut written = header.emit().to_vec();
         written.extend([0x45; 40]);
-        assert!(format.parse(written.clone()).is_err());
+        assert!(parse(format, &written).is_err());
         written.push(0);
-        assert!(format.parse(written).is_ok());
+        assert!(parse(format, &written).is_ok());
     }
 
     #[test]
