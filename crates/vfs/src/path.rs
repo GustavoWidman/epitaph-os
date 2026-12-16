@@ -53,6 +53,12 @@ fn join(components: &[Vec<u8>]) -> Vec<u8> {
 
 pub(crate) const STATX_BASIC_STATS: u32 = 0x7ff;
 const STATX_MNT_ID: u32 = 0x1000;
+const STATX_ATTR_AUTOMOUNT: u64 = 0x1000;
+const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
+const STATX_ATTR_DAX: u64 = 0x20_0000;
+/// The attributes that a `statx` result says the file has or has not.
+pub(crate) const STATX_ATTRS_KNOWN: u64 =
+    STATX_ATTR_AUTOMOUNT | STATX_ATTR_MOUNT_ROOT | STATX_ATTR_DAX;
 
 impl Path {
     pub fn inode(&self) -> &Arc<dyn Inode> {
@@ -389,6 +395,10 @@ impl Path {
         statx.stx_dev_major = dev.major;
         statx.stx_dev_minor = dev.minor;
         statx.stx_mnt_id = self.mount.id;
+        statx.stx_attributes_mask = STATX_ATTRS_KNOWN;
+        if self.is_mount_root() {
+            statx.stx_attributes = STATX_ATTR_MOUNT_ROOT;
+        }
         statx
     }
 

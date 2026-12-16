@@ -14,7 +14,7 @@ use spin::{Mutex, Once};
 
 use crate::inode::holder_of;
 use crate::inotify;
-use crate::path::{Path, STATX_BASIC_STATS};
+use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS};
 use crate::{
     Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Metadata, Result, SetAttr, SleepyMutex,
     TimeSet, WriteAt, PAGE_SIZE,
@@ -183,6 +183,7 @@ impl AnonymousInode {
         statx.stx_ino = self.ino;
         statx.stx_dev_major = self.dev.major;
         statx.stx_dev_minor = self.dev.minor;
+        statx.stx_attributes_mask = STATX_ATTRS_KNOWN;
         statx
     }
 }
