@@ -42,8 +42,9 @@ impl Builder {
         let invalid = Imm(sign | infinity(bits) | quiet);
         let exceptional = self.select(self.nan(y, bits), self.alu(Or, y, Imm(quiet)), invalid);
         let mut nan = self.select(self.nan(x, bits), self.alu(Or, x, Imm(quiet)), exceptional);
-        if self.guest == Arch::Arm {
-            // Arm gives a signaling NaN precedence over a quiet one.
+        {
+            // Arm prioritizes signaling NaNs. The x86 reference CPU
+            // prioritizes the quiet NaN when the pair has one of each.
             let signaling = |v| {
                 self.alu(
                     And,
@@ -51,11 +52,15 @@ impl Builder {
                     self.alu(Eq, self.alu(And, v, Imm(quiet)), Imm(0)),
                 )
             };
-            nan = self.select(
-                self.alu(And, signaling(y), self.invert(signaling(x))),
-                exceptional,
-                nan,
-            )
+            let prefer_y = match self.guest {
+                Arch::Arm => self.alu(And, signaling(y), self.invert(signaling(x))),
+                Arch::X86 => self.alu(
+                    And,
+                    signaling(x),
+                    self.alu(And, self.nan(y, bits), self.invert(signaling(y))),
+                ),
+            };
+            nan = self.select(prefer_y, exceptional, nan)
         }
         self.select(self.nan(raw, bits), nan, raw)
     }

@@ -556,7 +556,8 @@ impl Reader<'_> {
                 let (r, rm) = self.modrm(bits)?;
                 self.multiply(bits, Reg(r), self.get(rm, bits), true, Some(r))
             }
-            0xbc | 0xbd if self.repeat == 0 => {
+            // Without BMI1 or ABM, REP is an ignored prefix on BSF/BSR.
+            0xbc | 0xbd if matches!(self.repeat, 0 | 0xf3) => {
                 let (r, rm) = self.modrm(bits)?;
                 let x = self.get(rm, bits);
                 let zero = b.alu(Eq, x, Imm(0));

@@ -4,6 +4,8 @@
 
 #[path = "../src/cache.rs"]
 mod cache;
+#[path = "vectors/families.rs"]
+mod families;
 #[path = "../src/host.rs"]
 mod host;
 #[path = "vectors/ordering.rs"]
@@ -230,9 +232,18 @@ impl Case {
                 for n in [0, 1, 2, 6] {
                     code.extend([0x48, 0x8b, 0x47 | (n << 3), n * 8])
                 }
+                let vectors = |code: &mut Vec<u8>, op| {
+                    for n in 0..8 {
+                        code.extend([0xf3, 0x0f, op, 0x87 | (n << 3)]);
+                        let offset = std::mem::offset_of!(State, v) + 16 * n as usize;
+                        code.extend((offset as u32).to_le_bytes());
+                    }
+                };
+                vectors(&mut code, 0x6f);
                 code.extend([0xff, 0x77, 32, 0x9d]);
                 code.extend(&self.bytes);
                 code.extend([0x9c, 0x8f, 0x47, 32]);
+                vectors(&mut code, 0x7f);
                 for n in [0, 1, 2] {
                     code.extend([0x48, 0x89, 0x47 | (n << 3), n * 8])
                 }
@@ -242,9 +253,25 @@ impl Case {
                 for n in [1, 2, 3, 4, 6] {
                     code.extend((0xf9400000u32 | (n << 10) | n).to_le_bytes())
                 }
+                let vectors = |code: &mut Vec<u8>, load: bool| {
+                    let offset = std::mem::offset_of!(State, v) as u32;
+                    code.extend((0x91000005 | (offset << 10)).to_le_bytes()); // ADD X5,X0,#v
+                    for n in 0..8 {
+                        code.extend(
+                            (0x3d8000a0 | (u32::from(load) << 22) | (n << 10) | n).to_le_bytes(),
+                        );
+                    }
+                };
+                vectors(&mut code, true);
+                let status = (std::mem::offset_of!(State, fpsr) as u32 / 8) << 10;
+                code.extend((0xf9400005 | status).to_le_bytes());
+                code.extend(0xd51b4425u32.to_le_bytes()); // MSR FPSR,X5
                 code.extend(0xd51b4204u32.to_le_bytes());
                 code.extend(&self.bytes);
                 code.extend(0xd53b4204u32.to_le_bytes());
+                code.extend(0xd53b4425u32.to_le_bytes()); // MRS X5,FPSR
+                code.extend((0xf9000005 | status).to_le_bytes());
+                vectors(&mut code, false);
                 for n in [1, 2, 3, 4] {
                     code.extend((0xf9000000u32 | (n << 10) | n).to_le_bytes())
                 }
@@ -363,6 +390,9 @@ fn main() {
         }
         mode => {
             let count = args.get(1).map_or(DEFAULT, |n| n.parse().unwrap());
+            if mode == Some("check") {
+                families::check(count);
+            }
             if mode == Some("record") {
                 assert_eq!(HOST, Arch::X86);
                 println!("x86-2 {count}")

@@ -659,6 +659,18 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
     let a = b.low(Reg(x), bits);
     let c = b.low(Reg(y), bits);
     match w {
+        _ if w & 0xff20fc00 == 0x7e202c00 => {
+            let width = 8 << i.field(22, 2);
+            let a = b.low(Reg(x), width);
+            let c = b.low(Reg(y), width);
+            let borrow = b.alu(Less, a, c);
+            b.write(dst, b.select(borrow, Imm(0), b.alu(Sub, a, c)));
+            b.write(dst + 1, Imm(0));
+            b.write(
+                crate::FPSR,
+                b.alu(Or, Reg(crate::FPSR), b.alu(Shl, borrow, Imm(27))),
+            );
+        }
         _ if w & 0xffa01fe0 == 0x1e201000 => scalar(Imm(float_immediate(i.field(13, 8), bits))),
         _ if w & 0xffa00c00 == 0x1e200400 => {
             b.compare_float(bits, a, c);

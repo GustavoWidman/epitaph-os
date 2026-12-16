@@ -117,6 +117,8 @@ pub struct State {
     pub exclusive: [u64; 2],
     /// Operand captured before a [Division] exit.
     pub divisor: u64,
+    /// Arm floating point status, including cumulative saturation.
+    pub fpsr: u64,
 }
 
 const PC: u8 = 32;
@@ -132,8 +134,9 @@ const VECTOR: u8 = D + 1;
 const RESERVATION: u8 = VECTOR + 64;
 const EXPECTED: u8 = RESERVATION + 1;
 const DIVISOR: u8 = EXPECTED + 1;
+const FPSR: u8 = DIVISOR + 1;
 const SLOTS: usize = size_of::<State>() / size_of::<u64>();
-const _: () = assert!(SLOTS == DIVISOR as usize + 1);
+const _: () = assert!(SLOTS == FPSR as usize + 1);
 
 /// Exclusive upper limit for guest allocations. Generated accesses use
 /// the guest pointer directly and rely on the process page tables.
