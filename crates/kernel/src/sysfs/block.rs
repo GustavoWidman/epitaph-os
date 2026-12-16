@@ -67,6 +67,14 @@ const NAMED: &[File<Disk>] = &[
     }),
 ];
 
+const READ_AHEAD: File<Disk> = File::setting("read_ahead_kb",
+    |disk| line(disk.read_ahead() * (PAGE_SIZE as u64 / 1024)),
+    |disk, text| {
+        let kb = core::str::from_utf8(text).ok()
+            .and_then(|s| s.trim().parse::<u64>().ok()).ok_or(Errno::EINVAL)?;
+        disk.set_read_ahead(kb / (PAGE_SIZE as u64 / 1024))
+    });
+
 /// `queue`: how the disk takes requests.
 const QUEUE: &[File<Disk>] = &[
     File::fixed("add_random", "0\n"),
@@ -101,9 +109,7 @@ const QUEUE: &[File<Disk>] = &[
     File::fixed("nr_zones", "0\n"),
     File::fixed("optimal_io_size", "0\n"),
     File::text("physical_block_size", |disk| line(disk.physical().into())),
-    File::text("read_ahead_kb", |disk| {
-        line(disk.read_ahead() * (PAGE_SIZE as u64 / 1024))
-    }),
+    READ_AHEAD,
     File::text("rotational", |disk| line(disk.features.rotational.into())),
     File::fixed("rq_affinity", "1\n"),
     File {
@@ -205,8 +211,9 @@ pub fn with_files<R>(device: &BlockDevice, then: impl FnOnce(&[&dyn Files]) -> R
     let names = of_disk("", named);
     let queue = of_disk("queue", QUEUE);
     let slaves = of_disk("slaves", &[]);
+    let bdi = of_disk("bdi", &[READ_AHEAD]);
     match loop_files {
-        None => then(&[&own, &disk, &names, &queue, &holders, &slaves]),
-        Some(extra) => then(&[&own, &disk, &names, &queue, &holders, &slaves, &extra]),
+        None => then(&[&own, &disk, &names, &queue, &bdi, &holders, &slaves]),
+        Some(extra) => then(&[&own, &disk, &names, &queue, &bdi, &holders, &slaves, &extra]),
     }
 }

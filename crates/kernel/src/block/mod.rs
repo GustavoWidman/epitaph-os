@@ -266,6 +266,13 @@ impl Disk {
             .map_or(cache::READAHEAD, |m| m.ahead.load(Ordering::Relaxed))
     }
 
+    /// Changes the window shared by the disk queue and its backing device.
+    pub fn set_read_ahead(&self, pages: u64) -> Result<(), Errno> {
+        let media = self.media().ok_or(Errno::EOPNOTSUPP)?;
+        media.ahead.store(pages, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Milliseconds spent serving file requests.
     pub fn busy_ms(&self) -> u64 {
         self.media()
