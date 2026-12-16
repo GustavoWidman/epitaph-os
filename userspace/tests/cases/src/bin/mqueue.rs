@@ -513,6 +513,27 @@ fn permissions() {
 }
 
 fn limits() {
+    isolated(|| {
+        let limit = [0u64; 2];
+        must(
+            call(Sys::prlimit64, [0, 7, limit.as_ptr() as u64, 0]),
+            "no descriptors",
+        );
+        expect(open(RDWR | CREAT), Err(EMFILE), "no room for a descriptor");
+    });
+    expect(open(RDONLY), Err(ENOENT), "no queue left by a failed open");
+    with_limit("fs/mqueue/queues_max", "1", || {
+        let queue = create(1);
+        isolated(|| {
+            become_user(USER, GROUP, &[GROUP]);
+            expect(
+                open_with("another", RDWR | CREAT, 0o600, None),
+                Err(ENOSPC),
+                "a full namespace",
+            );
+        });
+        remove(queue);
+    });
     const RLIMIT_MSGQUEUE: u64 = 12;
     let bytes = |limit: u64| {
         let limit = [limit, limit];
