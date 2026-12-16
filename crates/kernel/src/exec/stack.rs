@@ -200,6 +200,8 @@ mod hwcap {
     const ATOMICS: u64 = 1 << 8;
     const FPHP: u64 = 1 << 9;
     const ASIMDHP: u64 = 1 << 10;
+    /// Programs may read the ID registers.
+    const CPUID: u64 = 1 << 11;
 
     /// The `HWCAP` bits the ID registers support, as Linux derives them.
     pub(super) fn hwcap() -> u64 {
@@ -214,7 +216,7 @@ mod hwcap {
             )
         };
         let field = |register: u64, shift: u32| (register >> shift) & 0xf;
-        let mut caps = 0;
+        let mut caps = CPUID;
         // FP and AdvSIMD read 0xf when absent and 1 when half precision is
         // there as well.
         match field(pfr0, 16) {

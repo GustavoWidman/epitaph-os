@@ -5,13 +5,19 @@ use ptrace::{CallSide, RestartCode};
 
 use super::Aarch64;
 use crate::{
-    arch::{contract::user, SignalDelivery, SignalReturn},
+    arch::{contract::user, Arch, Cpu, SignalDelivery, SignalReturn},
     mm::user::Access,
     process::signal,
     profile::Interrupted,
+    uaccess,
 };
 
+/// An instruction that the CPU does not know or may not run. Before Armv8.4
+/// that is also what a read of an ID register gives.
+const EC_UNKNOWN: u64 = 0;
 const EC_SVC64: u64 = 0x15;
+/// A system instruction, or a move from or to a system register.
+const EC_SYSTEM: u64 = 0x18;
 const EC_INSTRUCTION_ABORT_LOWER: u64 = 0x20;
 const EC_PC_ALIGNMENT: u64 = 0x22;
 const EC_DATA_ABORT_LOWER: u64 = 0x24;
@@ -305,6 +311,20 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
             frame.number = frame.x[8];
             crate::trap::syscall(frame)
         }
+        EC_SYSTEM if read_id(frame, RegisterRead::of_syndrome(esr)) => {
+            crate::trap::return_to_user(frame)
+        }
+        EC_UNKNOWN => {
+            Aarch64::cpu().enable_interrupts();
+            let instruction = uaccess::read(frame.pc).ok();
+            match read_id(frame, instruction.and_then(RegisterRead::of_instruction)) {
+                true => crate::trap::return_to_user(frame),
+                false => {
+                    let code = signal::ILL_ILLOPC;
+                    crate::trap::user_exception(frame, Signal::SIGILL, code, frame.pc)
+                }
+            }
+        }
         EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER if is_page_fault(esr) => {
             let access = if class == EC_INSTRUCTION_ABORT_LOWER {
                 Access::Execute
@@ -332,6 +352,102 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
         }
         _ => crate::trap::user_exception(frame, Signal::SIGILL, signal::ILL_ILLOPC, frame.pc),
     }
+}
+
+/// A move from a system register to a general one.
+struct RegisterRead {
+    /// Op0, Op1, CRn, CRm and Op2, which name the register.
+    from: (u32, u32, u32, u32, u32),
+    /// The general register, 31 for the one that is always zero.
+    to: usize,
+}
+
+impl RegisterRead {
+    /// What the syndrome of a trapped system instruction says, if that is
+    /// such a move.
+    fn of_syndrome(esr: u64) -> Option<RegisterRead> {
+        let field = |shift: u32, bits: u32| (esr >> shift) as u32 & ((1 << bits) - 1);
+        (field(0, 1) == 1).then(|| RegisterRead {
+            from: (
+                field(20, 2),
+                field(14, 3),
+                field(10, 4),
+                field(1, 4),
+                field(17, 3),
+            ),
+            to: field(5, 5) as usize,
+        })
+    }
+
+    fn of_instruction(instruction: u32) -> Option<RegisterRead> {
+        let field = |shift: u32, bits: u32| instruction >> shift & ((1 << bits) - 1);
+        (field(20, 12) == 0xd53).then(|| RegisterRead {
+            from: (
+                2 + field(19, 1),
+                field(16, 3),
+                field(12, 4),
+                field(8, 4),
+                field(5, 3),
+            ),
+            to: field(0, 5) as usize,
+        })
+    }
+}
+
+/// Reads an ID register for the program and takes it past the instruction,
+/// if `read` is of one. `HWCAP_CPUID` promises that, and glibc and Go's
+/// runtime rely on it.
+///
+/// It sees the features that need nothing from the kernel, and zero, for
+/// absent, in every other field and register.
+fn read_id(frame: &mut TrapFrame, read: Option<RegisterRead>) -> bool {
+    /// The fields of `ID_AA64PFR0_EL1` that show: FP, AdvSIMD and DIT; and
+    /// those that say that EL0 and EL1 run 64-bit code only.
+    const PFR0_SHOWN: u64 = 0xf << 16 | 0xf << 20 | 0xf << 48;
+    const PFR0_FIXED: u64 = 0x11;
+    /// Those of `ID_AA64ISAR1_EL1`: JSCVT, FCMA, LRCPC, FRINTTS, SB, BF16,
+    /// DGH and I8MM. Pointer authentication would need keys.
+    const ISAR1_SHOWN: u64 = 0xfff << 12 | 0xff << 32 | 0xfff << 44;
+
+    macro_rules! read {
+        ($name:literal) => {{
+            let value: u64;
+            // SAFETY: reading an ID register has no effect.
+            unsafe {
+                asm!(
+                    concat!("mrs {}, ", $name),
+                    out(reg) value,
+                    options(nomem, nostack, preserves_flags)
+                )
+            };
+            value
+        }};
+    }
+    let Some(RegisterRead {
+        from: (3, 0, 0, crm, op2),
+        to,
+    }) = read
+    else {
+        return false;
+    };
+    let value = match (crm, op2) {
+        (0, 0) => read!("midr_el1"),
+        // The number of a processor is the kernel's to know.
+        (0, 5) => 1 << 31,
+        (0, 6) => 0,
+        (4, 0) => read!("id_aa64pfr0_el1") & PFR0_SHOWN | PFR0_FIXED,
+        (6, 0) => read!("id_aa64isar0_el1"),
+        (6, 1) => read!("id_aa64isar1_el1") & ISAR1_SHOWN,
+        (2..=7, _) => 0,
+        _ => return false,
+    };
+    if let Some(register) = frame.x.get_mut(to) {
+        *register = value;
+    }
+    frame.pc += 4;
+    // A thread that steps has made its step.
+    frame.pstate &= !PSTATE_SS;
+    true
 }
 
 /// Translation, access flag and permission faults at any level; the rest
