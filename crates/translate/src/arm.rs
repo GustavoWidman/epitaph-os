@@ -990,6 +990,53 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
             b.write(dst, result[0]);
             b.write(dst + 1, result[1])
         }
+        _ if w & 0x9f3efc00 == 0x0e30a800 || w & 0xbf3ffc00 == 0x0e31b800 => {
+            let width = 8 << i.field(22, 2);
+            if width == 64 || (width == 32 && !i.bit(30)) {
+                return None;
+            }
+            let key = |v| {
+                if i.bit(29) {
+                    v
+                } else {
+                    b.alu(Xor, v, Imm(1 << (width - 1)))
+                }
+            };
+            let mut result = b.low(Reg(x), width);
+            let count = if i.bit(30) { 128 } else { 64 };
+            for bit in (width..count).step_by(width as usize) {
+                let v = b.low(
+                    b.alu(Shr, Reg(x + bit / 64), Imm(u64::from(bit % 64))),
+                    width,
+                );
+                result = if i.bit(12) {
+                    b.alu(Add, result, v)
+                } else {
+                    let less = b.alu(Less, key(v), key(result));
+                    if i.bit(16) {
+                        b.select(less, v, result)
+                    } else {
+                        b.select(less, result, v)
+                    }
+                }
+            }
+            b.write(dst, b.low(result, width));
+            b.write(dst + 1, Imm(0))
+        }
+        _ if w & 0xbf3ffc00 == 0x2e204800 => {
+            let width = 8 << i.field(22, 2);
+            if width == 64 {
+                return None;
+            }
+            for half in 0..2 {
+                let v = if half == 0 || i.bit(30) {
+                    b.lanes(Lane::LeadingZeros, width, Reg(x + half), Imm(0))
+                } else {
+                    Imm(0)
+                };
+                b.write(dst + half, v)
+            }
+        }
         _ if w & 0xbf3ffc00 == 0x0e200800 => {
             // REV64 reverses the lane order within each 64-bit half.
             let size = i.field(22, 2);
@@ -1043,6 +1090,34 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
                 let (a, c) = (Reg(x + half), Reg(y + half));
                 let value = match logic {
                     0x0e201c00 => b.alu(And, a, c),
+                    0x2e601c00 | 0x2ea01c00 | 0x2ee01c00 => {
+                        let old = Reg(dst + half);
+                        let (mask, yes, no) = match logic {
+                            0x2e601c00 => (old, a, c),
+                            0x2ea01c00 => (c, a, old),
+                            _ => (c, old, a),
+                        };
+                        b.alu(Xor, no, b.alu(And, mask, b.alu(Xor, yes, no)))
+                    }
+                    _ if matches!(packed & !0x20000000, 0x0e204400 | 0x0e203c00)
+                        || packed == 0x0e208c00 =>
+                    {
+                        let width = 8 << i.field(22, 2);
+                        if width == 64 && !i.bit(30) {
+                            return None;
+                        }
+                        if packed == 0x0e208c00 {
+                            b.lanes(Lane::Test, width, a, c)
+                        } else if i.bit(11) {
+                            b.alu(
+                                Xor,
+                                b.lanes(Lane::Greater(!i.bit(29)), width, c, a),
+                                Imm(u64::MAX),
+                            )
+                        } else {
+                            b.lanes(Lane::Shift(!i.bit(29)), width, a, c)
+                        }
+                    }
                     0x0ea01c00 => b.alu(Or, a, c),
                     0x2e201c00 => b.alu(Xor, a, c),
                     0x0e601c00 => b.alu(And, a, b.alu(Xor, c, Imm(u64::MAX))),

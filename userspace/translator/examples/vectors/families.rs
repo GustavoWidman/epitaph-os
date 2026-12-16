@@ -54,6 +54,7 @@ pub(super) fn check(count: usize) {
     permute();
     table_lookup();
     lane_widths();
+    reductions();
     int_float();
     move_lanes();
     structures();
@@ -675,6 +676,33 @@ fn lane_widths() {
                 if op != 0x2e213800 {
                     word |= (rng.next() as u32 & 7) << 16
                 }
+            }
+            case.bytes = word.to_le_bytes().to_vec();
+            let actual = case.execute(false);
+            if HOST == Arch::Arm {
+                assert_eq!(actual, case.execute(true), "{word:08x}")
+            }
+        }
+    }
+}
+
+fn reductions() {
+    let mut rng = Random(SEED ^ 0x65);
+    for op in [
+        0x0e30a800, 0x0e31a800, 0x2e30a800, 0x2e31a800, 0x0e31b800, 0x2e204800, 0x2e601c00,
+        0x2ea01c00, 0x2ee01c00, 0x0e203c00, 0x2e203c00, 0x0e204400, 0x2e204400, 0x0e208c00,
+    ] {
+        for i in 0..16u32 {
+            let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+            let mut word = op | (rng.next() as u32 & 0xe7);
+            if op & 0x100000 != 0 || op == 0x2e204800 {
+                let size = i % 3;
+                word |= size << 22 | u32::from(size == 2 || i & 4 != 0) << 30;
+            } else {
+                let size = if op & 0xfc00 == 0x1c00 { 0 } else { i % 4 };
+                word |= size << 22
+                    | u32::from(size == 3 || i & 4 != 0) << 30
+                    | (rng.next() as u32 & 7) << 16;
             }
             case.bytes = word.to_le_bytes().to_vec();
             let actual = case.execute(false);

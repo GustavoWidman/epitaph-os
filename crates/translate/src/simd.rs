@@ -21,6 +21,9 @@ pub(super) enum Float {
 #[derive(Clone, Copy)]
 pub(super) enum Lane {
     Greater(bool),
+    LeadingZeros,
+    Test,
+    Shift(bool),
     Min(bool),
     Max(bool),
     Average,
@@ -199,6 +202,26 @@ impl Builder {
                 self.alu(Less, key(b), key(a))
             };
             let lane = match op {
+                LeadingZeros => self.alu(Sub, self.alu(Clz, a, Imm(0)), Imm(u64::from(64 - bits))),
+                Test => self.alu(Sub, self.alu(Eq, self.alu(And, a, b), Imm(0)), Imm(1)),
+                Shift(signed) => {
+                    // Only the low byte of the shift operand participates.
+                    let n = self.low(b, 8);
+                    let limit = Imm(bits.into());
+                    let left = self.select(self.alu(Less, n, limit), self.alu(Shl, a, n), Imm(0));
+                    let distance = self.alu(Sub, Imm(256), n);
+                    let valid = self.alu(Less, distance, limit);
+                    let right = if signed {
+                        self.alu(
+                            Sar,
+                            self.signed(a, bits),
+                            self.select(valid, distance, Imm((bits - 1).into())),
+                        )
+                    } else {
+                        self.select(valid, self.alu(Shr, a, distance), Imm(0))
+                    };
+                    self.select(self.bit(n, 7), right, left)
+                }
                 Greater(signed) => self.alu(Sub, Imm(0), greater(signed)),
                 Min(signed) => self.select(greater(signed), b, a),
                 Max(signed) => self.select(greater(signed), a, b),
