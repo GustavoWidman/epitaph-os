@@ -10,10 +10,9 @@ name = "kernel"
 path = "src/main.rs"
 
 [features]
-# Runs the in-kernel behaviour tests that `cargo xtask test mm` checks.
+# Runs the tests in the kernel instead of `/init`. With `probe` on its command
+# line, the kernel waits for the exceptions that xtask causes instead.
 ktest = ["ext4/craft"]
-# Enables architecture exception probe entrypoints used by xtask exception tests.
-probe = []
 # Samples the CPUs while `/proc/profile` is told to, for
 # `cargo xtask test --profile`.
 profile = []

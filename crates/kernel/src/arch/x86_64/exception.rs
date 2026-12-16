@@ -1,6 +1,6 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_exception.asm"));
-#[cfg(all(not(test), feature = "probe"))]
+#[cfg(all(not(test), feature = "ktest"))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_gdbstub_exception_test.asm"));
 
 use abi::Signal;
@@ -63,7 +63,7 @@ unsafe extern "C" {
     fn exception_stub_double_fault();
     fn x86_64_trap_stubs();
     fn x86_64_debug_entry();
-    #[cfg(feature = "probe")]
+    #[cfg(feature = "ktest")]
     fn gdbstub_exception_test_loop() -> !;
 }
 
@@ -139,7 +139,7 @@ pub(super) fn use_interrupt_stacks() {
     idt[usize::from(DEBUG_VECTOR)].set_ist(gdt::DEBUG_IST);
 }
 
-#[cfg(feature = "probe")]
+#[cfg(feature = "ktest")]
 pub(crate) fn run_probe_loop() -> ! {
     unsafe { gdbstub_exception_test_loop() }
 }

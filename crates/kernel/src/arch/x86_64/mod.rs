@@ -56,7 +56,7 @@ impl contract::HasExceptions for X86_64 {
 
 impl contract::Arch for X86_64 {}
 
-#[cfg(feature = "probe")]
+#[cfg(feature = "ktest")]
 pub(crate) fn run_probe() -> ! {
     exception::run_probe_loop()
 }

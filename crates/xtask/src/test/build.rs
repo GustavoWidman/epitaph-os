@@ -24,7 +24,6 @@ use crate::utils::{build_dir, copy_file, run_command, workspace_root};
 enum KernelBuild {
     Default,
     Ktest,
-    Probe,
 }
 
 impl KernelBuild {
@@ -32,7 +31,6 @@ impl KernelBuild {
         match self {
             Self::Default => "default",
             Self::Ktest => "ktest",
-            Self::Probe => "probe",
         }
     }
 
@@ -40,7 +38,6 @@ impl KernelBuild {
         match self {
             Self::Default => &[],
             Self::Ktest => &["ktest"],
-            Self::Probe => &["probe"],
         }
     }
 }
@@ -76,7 +73,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
         )
         | BootKind::Crash(_) => (KernelBuild::Default, Initramfs::Disk),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
-        BootKind::Exception(_) => (KernelBuild::Probe, Initramfs::Default),
+        BootKind::Exception(_) => (KernelBuild::Ktest, Initramfs::Default),
     }
 }
 

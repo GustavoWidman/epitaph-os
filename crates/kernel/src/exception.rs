@@ -104,9 +104,10 @@ impl SerialExceptionSink {
                 stop.print();
             }
             #[cfg(feature = "ktest")]
-            crate::test::abort_on_exception(&write_report);
+            if !crate::test::probes() {
+                crate::test::abort_on_exception(&write_report);
+            }
         }
-        #[cfg(not(feature = "ktest"))]
         fatal::end()
     }
 }
