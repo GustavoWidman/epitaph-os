@@ -621,7 +621,11 @@ impl Reader<'_> {
             }
             0xc4 | 0xc5 if self.word && self.repeat == 0 => self.word_lane(op)?,
             0x71..=0x73 if self.word && self.repeat == 0 => self.shift_lanes(op)?,
-            0x70 if self.word && self.repeat == 0 => self.shuffle_words(false)?,
+            0x70 if self.word == (self.repeat == 0) => self.shuffle_words(false)?,
+            0x14 | 0x15 if self.repeat == 0 => self.vector(op)?,
+            0xd1..=0xd3 | 0xe1 | 0xe2 | 0xf1..=0xf3 if self.word && self.repeat == 0 => {
+                self.variable_shift(op)?
+            }
             0xc6 if self.repeat == 0 => self.shuffle_words(true)?,
             0x6e | 0x7e | 0xd6 => self.move_lane(op)?,
             0x10

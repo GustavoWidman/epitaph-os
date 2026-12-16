@@ -321,23 +321,34 @@ impl Builder {
     }
 
     pub(super) fn shift_lanes(&self, how: Alu, width: u8, x: Value, count: u8) -> Value {
+        self.shift_lanes_by(how, width, x, Imm(count.into()))
+    }
+
+    /// An SSE packed shift takes a full 64-bit count, saturating at
+    /// the lane width. Arithmetic shifts continue to copy the sign bit.
+    pub(super) fn shift_lanes_by(&self, how: Alu, width: u8, x: Value, count: Value) -> Value {
+        let valid = self.alu(Less, count, Imm(width.into()));
+        let n = if how == Sar {
+            self.select(valid, count, Imm((width - 1).into()))
+        } else {
+            count
+        };
         let mut value = Imm(0);
         for bit in (0..64).step_by(width as usize) {
             let part = self.alu(Shr, x, Imm(bit));
-            let shifted = if how == Sar {
-                self.alu(
-                    Sar,
-                    self.signed(part, width),
-                    Imm(count.min(width - 1).into()),
-                )
-            } else if count >= width {
-                Imm(0)
+            let source = if how == Sar {
+                self.signed(part, width)
             } else {
-                self.alu(how, self.low(part, width), Imm(count.into()))
+                self.low(part, width)
             };
+            let shifted = self.alu(how, source, n);
             value = self.alu(Or, value, self.alu(Shl, self.low(shifted, width), Imm(bit)))
         }
-        value
+        if how == Sar {
+            value
+        } else {
+            self.select(valid, value, Imm(0))
+        }
     }
 
     pub(super) fn interleave(&self, bits: u8, x: Value, y: Value) -> [Value; 2] {

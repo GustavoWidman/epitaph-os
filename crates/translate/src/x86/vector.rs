@@ -21,6 +21,21 @@ impl Reader<'_> {
             }
         };
         let base = VECTOR + 2 * r;
+        if self.repeat != 0 {
+            let high = u8::from(self.repeat == 0xf3);
+            let mut value = Imm(0);
+            for n in 0..4 {
+                let index = (control >> (2 * n)) & 3;
+                let lane = b.low(
+                    b.alu(Shr, input[high as usize], Imm(u64::from(index) * 16)),
+                    16,
+                );
+                value = b.alu(Or, value, b.alu(Shl, lane, Imm(16 * n)));
+            }
+            b.write(base + high, value);
+            b.write(base + 1 - high, input[usize::from(1 - high)]);
+            return Some(());
+        }
         if mixed && self.word {
             b.write(base, Reg(base + (control & 1)));
             b.write(base + 1, input[usize::from((control >> 1) & 1)]);
@@ -166,6 +181,30 @@ impl Reader<'_> {
         }
         Some(())
     }
+    pub(super) fn variable_shift(&mut self, op: u8) -> Option<()> {
+        let b = self.b;
+        let (r, rm) = self.modrm(64)?;
+        let count = match rm {
+            Operand::Register(n) => Reg(VECTOR + 2 * n),
+            _ => {
+                let a = self.addr(rm, true)?;
+                let addr = b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0));
+                let low = b.load(addr, 64);
+                b.load(b.alu(Add, addr, Imm(8)), 64);
+                low
+            }
+        };
+        let how = match op >> 4 {
+            0xd => Shr,
+            0xe => Sar,
+            _ => Shl,
+        };
+        let width = 8 << (op & 3);
+        for slot in [VECTOR + r * 2, VECTOR + r * 2 + 1] {
+            b.write(slot, b.shift_lanes_by(how, width, Reg(slot), count));
+        }
+        Some(())
+    }
     pub(super) fn word_lane(&mut self, op: u8) -> Option<()> {
         let (r, rm) = self.modrm(64)?;
         let index = self.byte()? & 7;
@@ -210,13 +249,23 @@ impl Reader<'_> {
         let b = self.b;
         let aligned = match op {
             0x10 | 0x11 if self.repeat == 0 => false,
-            0x28 | 0x29 | 0x51 | 0x54..=0x59 | 0x5c | 0x5e if self.repeat == 0 => true,
+            0x14 | 0x15 | 0x28 | 0x29 | 0x51 | 0x54..=0x59 | 0x5c | 0x5e if self.repeat == 0 => {
+                true
+            }
             0x6f | 0x7f if self.repeat == 0xf3 && !self.word => false,
             _ if self.word && self.repeat == 0 => true,
             _ => return None,
         };
         let (r, rm) = self.modrm(64)?;
         let base = crate::VECTOR + 2 * r;
+        // Floating and integer unpacking use identical lane permutations.
+        let op = match (op, self.word) {
+            (0x14, false) => 0x62,
+            (0x15, false) => 0x6a,
+            (0x14, true) => 0x6c,
+            (0x15, true) => 0x6d,
+            _ => op,
+        };
         if let Operand::Register(n) = rm {
             use crate::simd::Packed as P;
             let src = VECTOR + 2 * n;

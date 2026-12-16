@@ -4,6 +4,50 @@ use super::{float, Arch, Case, Random, HOST, SEED};
 
 pub(super) fn selection() {
     let mut rng = Random(SEED ^ 0x5d5f);
+    for (prefix, op) in [
+        (0xf2, 0x70),
+        (0xf3, 0x70),
+        (0, 0x14),
+        (0, 0x15),
+        (0x66, 0x14),
+        (0x66, 0x15),
+        (0x66, 0xd1),
+        (0x66, 0xd2),
+        (0x66, 0xd3),
+        (0x66, 0xe1),
+        (0x66, 0xe2),
+        (0x66, 0xf1),
+        (0x66, 0xf2),
+        (0x66, 0xf3),
+    ] {
+        for n in 0..96u64 {
+            let mut case = Case::generate(Arch::X86, &mut rng, 0);
+            let dst = (rng.next() as u8 & 7) << 3;
+            case.bytes.clear();
+            if prefix != 0 {
+                case.bytes.push(prefix);
+            }
+            case.bytes.extend([0x0f, op]);
+            let source = if n % 3 == 0 {
+                let offset = rng.next() as u8 & 48;
+                case.bytes.extend([0x46 | dst, offset]);
+                &mut case.memory[usize::from(offset / 8)]
+            } else {
+                let reg = rng.next() as u8 & 7;
+                case.bytes.push(0xc0 | dst | reg);
+                &mut case.before.v[reg as usize][0]
+            };
+            if op == 0x70 {
+                case.bytes.push(rng.next() as u8);
+            } else if op >= 0xd1 && n < 72 {
+                *source = n;
+            }
+            let actual = case.execute(false);
+            if HOST == Arch::X86 {
+                assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
+            }
+        }
+    }
     for form in [0x5e21d800u32, 0x0e21d800, 0x4e21d800] {
         for unsigned in [false, true] {
             for wide in [false, true] {
