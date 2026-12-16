@@ -162,6 +162,8 @@ impl Settings {
         tcp::Rules {
             liberal: self.is_on(Setting::TcpLiberal),
             loose: self.is_on(Setting::TcpLoose),
+            ignore_invalid_reset: self.is_on(Setting::TcpIgnoreInvalidReset),
+            retransmissions: self.get(Setting::TcpRetransmissions),
         }
     }
 }

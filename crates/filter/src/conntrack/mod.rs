@@ -380,6 +380,8 @@ impl Space {
                     let mut time = settings.of_state(state);
                     if retransmitted {
                         time = time.min(settings.timeout(Setting::TcpMaxRetransmissions));
+                    } else if header.flags.has(net::wire::tcp::Flags::RST) {
+                        time = settings.timeout(Setting::TcpClose);
                     } else if unacknowledged {
                         time = time.min(settings.timeout(Setting::TcpUnacknowledged));
                     }

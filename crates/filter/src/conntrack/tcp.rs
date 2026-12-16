@@ -130,9 +130,6 @@ pub enum Seen {
     Reopens,
 }
 
-/// Retransmissions after which a connection gets less time:
-/// `nf_conntrack_tcp_max_retrans`.
-const MOST_RETRANSMISSIONS: u8 = 3;
 /// The least window that a peer who forgot much is given.
 const LEAST_WINDOW: u32 = 66_000;
 
@@ -233,6 +230,8 @@ pub struct Rules {
     pub liberal: bool,
     /// Picks up connections in their middle.
     pub loose: bool,
+    pub ignore_invalid_reset: bool,
+    pub retransmissions: u32,
 }
 
 impl Tcp {
@@ -271,7 +270,7 @@ impl Tcp {
     pub fn take(&mut self, header: &Header, len: usize, reply: bool, rules: Rules) -> Seen {
         let kind = segment(header.flags);
         let old = self.state;
-        let state = match next(old, reply, kind) {
+        let mut state = match next(old, reply, kind) {
             Move::To(state) => state,
             Move::Invalid => return Seen::Invalid,
             Move::Ignore => {
@@ -283,7 +282,11 @@ impl Tcp {
             return Seen::Reopens;
         }
         if kind == Segment::Reset && self.stray_reset(header, reply) {
-            return Seen::Invalid;
+            if !rules.ignore_invalid_reset {
+                return Seen::Invalid;
+            }
+            // The peer may answer with a challenge ACK.
+            state = old;
         }
         if kind == Segment::Reset && old == State::SynSent && !header.flags.has(Flags::ACK) {
             return Seen::Invalid;
@@ -315,7 +318,7 @@ impl Tcp {
             changed: old != state,
             assured: state == State::Established
                 && matches!(old, State::SynReceived | State::Established),
-            retransmitted: self.retransmitted >= MOST_RETRANSMISSIONS,
+            retransmitted: u32::from(self.retransmitted) >= rules.retransmissions,
             unacknowledged: self
                 .ends
                 .iter()
@@ -327,8 +330,7 @@ impl Tcp {
     /// at: somebody else made it.
     fn stray_reset(&self, header: &Header, reply: bool) -> bool {
         let other = &self.ends[usize::from(!reply)];
-        other.acknowledged != 0
-            && other.flags & flag::LIBERAL == 0
+        other.flags & flag::MAX_ACK_SET != 0
             && self.state as u8 >= State::Established as u8
             && before(header.seq, other.acknowledged)
     }
@@ -513,6 +515,8 @@ mod tests {
     const RULES: Rules = Rules {
         liberal: false,
         loose: true,
+        ignore_invalid_reset: false,
+        retransmissions: 3,
     };
     const ACK: Flags = Flags::ACK;
 
@@ -673,6 +677,33 @@ mod tests {
             };
             assert_eq!(retransmitted, count >= 3, "{count}");
         }
+    }
+
+    #[test]
+    fn the_retransmission_limit_is_configurable() {
+        use crate::conntrack::settings::{Setting, Settings};
+        let settings = Settings::default();
+        settings.set(Setting::TcpRetransmissions, 1);
+        let mut tcp = open();
+        let packet = header(ACK, 101, 501, 512);
+        for expected in [false, true] {
+            let seen = tcp.take(&packet, 10, false, settings.rules());
+            assert!(matches!(seen, Seen::Good { retransmitted, .. } if retransmitted == expected));
+        }
+    }
+
+    #[test]
+    fn a_reset_below_the_last_ack_can_pass() {
+        use crate::conntrack::settings::{Setting, Settings};
+        let settings = Settings::default();
+        let mut tcp = open();
+        let reset = header(Flags::RST, 500, 0, 0);
+        assert_eq!(tcp.take(&reset, 0, true, settings.rules()), Seen::Invalid);
+        settings.set(Setting::TcpIgnoreInvalidReset, 1);
+        assert_eq!(
+            state(tcp.take(&reset, 0, true, settings.rules())),
+            State::Established
+        );
     }
 
     #[test]
