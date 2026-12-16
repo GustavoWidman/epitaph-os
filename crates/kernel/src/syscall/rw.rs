@@ -219,7 +219,12 @@ fn positional(fd: i32, offset: i64) -> Result<Arc<OpenFile>> {
     if offset < 0 {
         return Err(Errno::EINVAL);
     }
-    file(fd)
+    let file = file(fd)?;
+    // Said before what the descriptor may do is looked at.
+    if !file.is_path_only() && !file.has_offsets() {
+        return Err(Errno::ESPIPE);
+    }
+    Ok(file)
 }
 
 /// The file `fd` is and where `preadv2` or `pwritev2` at `offset` goes.
