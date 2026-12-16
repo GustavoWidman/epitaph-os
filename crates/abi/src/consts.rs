@@ -500,6 +500,8 @@ constants! {
     AT_BASE_PLATFORM = 24;
     AT_RANDOM = 25;
     AT_HWCAP2 = 26;
+    AT_RSEQ_FEATURE_SIZE = 27;
+    AT_RSEQ_ALIGN = 28;
     AT_EXECFN = 31;
     AT_SYSINFO_EHDR = 33;
     AT_MINSIGSTKSZ = 51;
