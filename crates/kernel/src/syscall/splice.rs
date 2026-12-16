@@ -163,10 +163,13 @@ fn copy_to(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> 
     let file = output.file;
     let offset = output.offset.as_ref().map(|offset| **offset);
     let len = write_room(file, offset, len as u64)? as usize;
-    let moved = writing(file, || copy(input, output, len, nonblocking))?;
-    input.file.accessed(moved);
-    file.modified(moved);
-    Ok(moved)
+    writing(file, || copy(input, output, len, nonblocking))
+}
+
+/// Tells both watches of a copy. Only splice reports the destination first.
+fn report_copy(input: &OpenFile, output: &OpenFile, moved: usize) {
+    input.accessed(moved);
+    output.modified(moved);
 }
 
 /// Copies from a file that is not a pipe: the output writes each piece
@@ -318,6 +321,8 @@ pub(crate) fn splice_files(
         len as usize,
         nonblocking,
     )?;
+    output.modified(moved);
+    input.accessed(moved);
     Ok(moved as u64)
 }
 
@@ -361,7 +366,9 @@ pub(crate) fn tee_files(input: &OpenFile, output: &OpenFile, len: u64, flags: u3
     if read == 0 {
         return Ok(0);
     }
-    Ok(output.write(&buf[..read])? as u64)
+    let moved = output.write(&buf[..read])?;
+    report_copy(input, output, moved);
+    Ok(moved as u64)
 }
 
 /// `vmsplice`: moves bytes between a pipe and the caller's memory, by
@@ -441,6 +448,7 @@ pub fn sendfile(out_fd: i32, in_fd: i32, offset: u64, count: u64) -> Result {
         count as usize,
         out_pipe && output.nonblocking(),
     )?;
+    report_copy(&input, &output, moved);
     write_back(in_offset, None)?;
     Ok(moved as u64)
 }
@@ -508,6 +516,7 @@ pub fn copy_file_range(
         len,
         false,
     )?;
+    report_copy(&input, &output, moved);
     write_back(in_offset, out_offset)?;
     Ok(moved as u64)
 }
