@@ -79,14 +79,21 @@ pub(super) unsafe fn start_cpu(
             entry: x86_64_ap_entry as *const () as u64,
         });
     }
-    table(directory).fill(0);
-    table(directory)[0] = HUGE | PRESENT_WRITABLE;
-    table(pdpt).fill(0);
-    table(pdpt)[0] = directory.as_u64() | PRESENT_WRITABLE;
-    let root = table(pml4);
-    root.fill(0);
-    root[0] = pdpt.as_u64() | PRESENT_WRITABLE;
-    root[KERNEL_FIRST_SLOT..].copy_from_slice(&table(kernel_root())[KERNEL_FIRST_SLOT..]);
+    let kernel = |slot: usize| table(kernel_root())[slot].load(Ordering::Relaxed);
+    for (frame, first) in [
+        (directory, HUGE),
+        (pdpt, directory.as_u64()),
+        (pml4, pdpt.as_u64()),
+    ] {
+        for (slot, entry) in table(frame).iter().enumerate() {
+            let value = match slot {
+                0 => first | PRESENT_WRITABLE,
+                KERNEL_FIRST_SLOT.. if frame == pml4 => kernel(slot),
+                _ => 0,
+            };
+            entry.store(value, Ordering::Relaxed);
+        }
+    }
     CR0.store(read_cr0(), Ordering::Relaxed);
     CR4.store(read_cr4(), Ordering::Relaxed);
 

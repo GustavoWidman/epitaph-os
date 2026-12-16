@@ -39,9 +39,18 @@ pub enum Fault {
     OutOfMemory,
     /// The backing object's page is not in memory, and reading it may
     /// sleep, which a fault under the address space's lock must not. The
-    /// address space keeps the page for [`AddressSpace::take_missing`]; the
+    /// [`Outcome`] says which one, or [`AddressSpace::take_missing`]; the
     /// caller loads it with the lock dropped and tries again.
     Missing,
+}
+
+/// What a fault brought and took, and what it could not do.
+#[derive(Default)]
+pub struct Outcome {
+    pub(super) come: Resident,
+    pub(super) gone: Resident,
+    /// For [`Fault::Missing`], or for after a fault that was resolved.
+    pub missing: Option<Missing>,
 }
 
 impl AddressSpace {
@@ -50,7 +59,7 @@ impl AddressSpace {
     /// copy-on-write page. A fault some earlier call already resolved
     /// succeeds without a change.
     pub fn handle_fault(&mut self, addr: VirtAddr, access: Access) -> Result<(), Fault> {
-        self.resolve(addr, access, true).map(|_| ())
+        self.resolve_alone(addr, access, true).map(|_| ())
     }
 
     /// The frame that backs `addr` if its mapping is shared, faulting it in;
@@ -60,7 +69,7 @@ impl AddressSpace {
         if vma.sharing != Sharing::Shared {
             return Ok(None);
         }
-        self.resolve(addr, Access::Read, true)
+        self.resolve_alone(addr, Access::Read, true)
             .map(Some)
             .map_err(|_| abi::Errno::EFAULT)
     }
@@ -95,84 +104,139 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Like `handle_fault`, and returns the frame now at `addr`. Without
-    /// `check_protection`, a write leaves a private page this address space
-    /// owns alone but keeps the mapping's protection, which is how `exec`
-    /// fills read-only segments.
-    pub(super) fn resolve(
+    /// [`AddressSpace::resolve`] for who has the address space alone: makes a
+    /// stack grow to `addr` if it has to, and counts what the fault did.
+    pub(super) fn resolve_alone(
         &mut self,
         addr: VirtAddr,
         access: Access,
         check_protection: bool,
     ) -> Result<PhysAddr, Fault> {
-        let vma = match self.vma_at(addr) {
-            Some(vma) => vma,
-            None => {
-                self.grow_stack(addr)?;
-                self.vma_at(addr).ok_or(Fault::Unmapped)?
-            }
-        };
+        let mut outcome = Outcome::default();
+        let mut resolved = self.resolve(addr, access, check_protection, &mut outcome);
+        if resolved == Err(Fault::Unmapped) && self.vma_at(addr).is_none() {
+            self.grow_stack(addr)?;
+            resolved = self.resolve(addr, access, check_protection, &mut outcome);
+        }
+        self.counts.take(outcome.gone);
+        self.counts.bring(outcome.come);
+        if outcome.missing.is_some() {
+            self.missing = outcome.missing;
+        }
+        resolved
+    }
+
+    /// Like `handle_fault`, and returns the frame now at `addr`. Without
+    /// `check_protection`, a write leaves a private page this address space
+    /// owns alone but keeps the mapping's protection, which is how `exec`
+    /// fills read-only segments.
+    ///
+    /// Other faults may run at the same time. Each makes ready what it maps
+    /// first and then holds the last-level table, where it finds the entry as
+    /// it saw it or looks again. So the frame may be gone by the time this
+    /// returns, unless the caller has the address space alone.
+    pub fn resolve(
+        &self,
+        addr: VirtAddr,
+        access: Access,
+        check_protection: bool,
+        outcome: &mut Outcome,
+    ) -> Result<PhysAddr, Fault> {
+        let vma = self.vma_at(addr).ok_or(Fault::Unmapped)?;
         if check_protection && !vma.protection.allows(access) {
             return Err(Fault::Forbidden);
         }
-        let page = VirtAddr::new(page_floor(addr.as_u64()));
-        let protection = vma.protection;
-        let may_write = protection.contains(Protection::WRITE);
-        let shared = vma.sharing == Sharing::Shared;
         let write = access == Access::Write;
-        if write && shared && !may_write {
+        if write && vma.sharing == Sharing::Shared && !vma.protection.contains(Protection::WRITE) {
             return Err(Fault::Forbidden);
         }
-        let table = self.root.table();
-
-        if let Some((frame, flags)) = paging::query(table, page) {
-            if is_guard(frame) {
-                return Err(Fault::Unmapped);
-            }
-            if !write || flags.contains(PageFlags::WRITE) {
-                if write {
-                    tlb::flush_grant(&self.root, page);
-                }
-                return Ok(frame);
-            }
-            if shared {
-                if let Backing::Object { object, first_page } = &vma.backing {
-                    let index =
-                        first_page + (page.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
-                    if object.tracks_writes() && !object.page_writable(index) {
-                        self.missing = Some(Missing {
-                            object: object.clone(),
-                            index,
-                            need: Need::Store,
-                        });
-                        return Err(Fault::Missing);
+        let page = VirtAddr::new(page_floor(addr.as_u64()));
+        loop {
+            let resolved = match paging::query(self.root.table(), page) {
+                Some((frame, _)) if is_guard(frame) => return Err(Fault::Unmapped),
+                Some((frame, flags)) if !write || flags.contains(PageFlags::WRITE) => {
+                    if write {
+                        tlb::flush_grant(&self.root, page);
                     }
+                    return Ok(frame);
                 }
-            }
-            if shared || frame::page_info(frame).refcount() == 1 {
-                let _ = paging::protect(table, page, page_flags(protection, may_write));
-                tlb::flush_grant(&self.root, page);
+                Some(mapped) => self.make_writable(vma, page, mapped, outcome)?,
+                None => self.bring(vma, page, write, outcome)?,
+            };
+            if let Some(frame) = resolved {
                 return Ok(frame);
             }
-            let copy = copy_frame(frame).ok_or(Fault::OutOfMemory)?;
-            let flags = page_flags(protection, may_write);
-            let _ = paging::remap(Scope::User(&self.root), page, copy, flags);
-            let (mut gone, mut come) = (Resident::default(), Resident::default());
-            gone.count(frame);
-            come.count(copy);
-            self.counts.take(gone);
-            self.counts.bring(come);
-            frame::put_frames(frame);
-            return Ok(copy);
         }
+    }
 
+    /// Has the page at `page`, which is mapped read-only as `mapped`, take
+    /// stores: as it is if it is this address space's alone or shared, or
+    /// else a copy of it. `None` if another fault changed the entry first.
+    fn make_writable(
+        &self,
+        vma: &Vma,
+        page: VirtAddr,
+        mapped: (PhysAddr, PageFlags),
+        outcome: &mut Outcome,
+    ) -> Result<Option<PhysAddr>, Fault> {
+        let shared = vma.sharing == Sharing::Shared;
+        if let (Backing::Object { object, first_page }, true) = (&vma.backing, shared) {
+            let index = first_page + (page.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
+            if object.tracks_writes() && !object.page_writable(index) {
+                return outcome.misses(object, index, Need::Store);
+            }
+        }
+        let table = self.root.table();
+        let flags = page_flags(vma.protection, vma.protection.contains(Protection::WRITE));
+        let (frame, _) = mapped;
+        let is_ours = || shared || frame::page_info(frame).refcount() == 1;
+        // Nobody writes to the frame for as long as it is mapped here like
+        // this, so a copy that is made before that is certain is good if it
+        // still is so then.
+        let copy = match is_ours() {
+            true => None,
+            false => Some(copy_frame(frame).ok_or(Fault::OutOfMemory)?),
+        };
+        let leaves = LeafTable::find(table, page).map(LeafTable::hold);
+        let still_maps = leaves.as_ref().map(|table| table.still_maps(page, mapped));
+        let (now, spare) = match (still_maps == Some(true), is_ours(), copy) {
+            (true, true, copy) => {
+                let _ = paging::protect(table, page, flags);
+                tlb::flush_grant(&self.root, page);
+                (Some(frame), copy)
+            }
+            (true, false, Some(copy)) => {
+                let _ = paging::remap(Scope::User(&self.root), page, copy, flags);
+                outcome.gone.count(frame);
+                outcome.come.count(copy);
+                (Some(copy), Some(frame))
+            }
+            (_, _, copy) => (None, copy),
+        };
+        drop(leaves);
+        if let Some(frame) = spare {
+            frame::put_frames(frame);
+        }
+        Ok(now)
+    }
+
+    /// Maps the page at `page`, where nothing is mapped, and perhaps others
+    /// near it. `None` if another fault was faster.
+    fn bring(
+        &self,
+        vma: &Vma,
+        page: VirtAddr,
+        write: bool,
+        outcome: &mut Outcome,
+    ) -> Result<Option<PhysAddr>, Fault> {
+        let table = self.root.table();
+        let protection = vma.protection;
+        let may_write = protection.contains(Protection::WRITE);
         let (frame, writable) = match &vma.backing {
             Backing::Anonymous if write => {
-                let mut come = Resident::default();
                 let flags = page_flags(protection, may_write);
-                if let Some(frame) = map_next_group(table, vma, page, flags, &mut come) {
-                    self.counts.bring(come);
-                    return Ok(frame);
+                if let Some(frame) = map_next_group(table, vma, page, flags, &mut outcome.come) {
+                    return Ok(Some(frame));
                 }
                 let frame = frame::alloc_zeroed_frame(Purpose::Program);
                 let frame = frame.ok_or(Fault::OutOfMemory)?;
@@ -182,16 +246,12 @@ impl AddressSpace {
             Backing::Anonymous => (shared_ref(zero_page()), false),
             Backing::Object { object, first_page } => {
                 let index = first_page + (page.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
+                let shared = vma.sharing == Sharing::Shared;
                 // A shared mapping must map the object's own page, never
                 // the zero page in its place.
                 let frame = match object.frame(index, shared) {
                     Err(Fault::Missing) => {
-                        self.missing = Some(Missing {
-                            object: object.clone(),
-                            index,
-                            need: Need::Read(vma.traits.nearby()),
-                        });
-                        return Err(Fault::Missing);
+                        return outcome.misses(object, index, Need::Read(vma.traits.nearby()));
                     }
                     other => other?,
                 };
@@ -201,12 +261,7 @@ impl AddressSpace {
                     let ready = !object.tracks_writes() || object.page_writable(index);
                     if write && may_write && !ready {
                         frame::put_frames(frame);
-                        self.missing = Some(Missing {
-                            object: object.clone(),
-                            index,
-                            need: Need::Store,
-                        });
-                        return Err(Fault::Missing);
+                        return outcome.misses(object, index, Need::Store);
                     }
                     (frame, may_write && ready)
                 } else if write {
@@ -218,29 +273,48 @@ impl AddressSpace {
                 }
             }
         };
-        if paging::map(table, page, frame, page_flags(protection, writable)).is_err() {
+        let Ok(leaves) = LeafTable::make(table, page) else {
             frame::put_frames(frame);
             return Err(Fault::OutOfMemory);
+        };
+        let mut leaves = leaves.hold();
+        if !leaves.map(page, frame, page_flags(protection, writable)) {
+            drop(leaves);
+            frame::put_frames(frame);
+            return Ok(None);
         }
-        let mut come = Resident::default();
-        come.count(frame);
+        outcome.come.count(frame);
         if let (Backing::Object { object, first_page }, false) = (&vma.backing, write) {
             if protection != Protection::NONE {
-                // The page is mapped, so its table is there.
-                if let Ok(leaves) = LeafTable::make(table, page) {
-                    let mapped = map_around(leaves, vma, object, *first_page, page, &mut come);
-                    if object.reads_on(&mapped) {
-                        self.missing = Some(Missing {
-                            object: object.clone(),
-                            index: mapped.start,
-                            need: Need::Next(mapped.end),
-                        });
-                    }
+                let come = &mut outcome.come;
+                let mapped = map_around(&mut leaves, vma, object, *first_page, page, come);
+                if object.reads_on(&mapped) {
+                    outcome.missing = Some(Missing {
+                        object: object.clone(),
+                        index: mapped.start,
+                        need: Need::Next(mapped.end),
+                    });
                 }
             }
         }
-        self.counts.bring(come);
-        Ok(frame)
+        Ok(Some(frame))
+    }
+}
+
+impl Outcome {
+    /// Notes what page `index` of `object` needs before the fault can go on.
+    fn misses<T>(
+        &mut self,
+        object: &Arc<dyn MemoryObject>,
+        index: u64,
+        need: Need,
+    ) -> Result<T, Fault> {
+        self.missing = Some(Missing {
+            object: object.clone(),
+            index,
+            need,
+        });
+        Err(Fault::Missing)
     }
 }
 
@@ -255,7 +329,7 @@ const FAULT_AROUND: u64 = 1 << GROUP_ORDER;
 /// `mapped` and returns the frame of `page`. A program that stops there, or
 /// uses one page of each group, has a group's memory more than it needs for
 /// each that it filled. `None` as well if its memory cgroup may not have the
-/// whole group.
+/// whole group, or if another fault in it was faster.
 fn map_next_group(
     table: PhysAddr,
     vma: &Vma,
@@ -274,19 +348,26 @@ fn map_next_group(
     {
         return None;
     }
-    let mut leaves = LeafTable::make(table, page).ok()?;
+    let leaves = LeafTable::make(table, page).ok()?;
     if !leaves.is_free(start..start + SPAN) {
         return None;
     }
     let row = frame::alloc_row(GROUP_ORDER, Purpose::Program)?;
-    let frames = (0..FAULT_AROUND).map(|at| (at, PhysAddr::from_pfn(row.pfn() + at as usize)));
+    let frames = || (0..FAULT_AROUND).map(|at| (at, PhysAddr::from_pfn(row.pfn() + at as usize)));
+    let give_back = || frames().for_each(|(_, frame)| frame::put_frames(frame));
     if !memory::charge_row(row, FAULT_AROUND as u32, Kind::Private) {
-        frames.for_each(|(_, frame)| frame::put_frames(frame));
+        give_back();
         return None;
     }
     // SAFETY: the frames are new, so nobody else has them.
     unsafe { ptr::write_bytes(row.to_virt().as_ptr::<u8>(), 0, SPAN as usize) };
-    for (at, frame) in frames {
+    let mut leaves = leaves.hold();
+    if !leaves.is_free(start..start + SPAN) {
+        drop(leaves);
+        give_back();
+        return None;
+    }
+    for (at, frame) in frames() {
         leaves.map(VirtAddr::new(start + at * PAGE_SIZE as u64), frame, flags);
         mapped.count(frame);
     }
@@ -298,7 +379,7 @@ fn map_next_group(
 /// covers the whole group. A private mapping gets them read-only, to copy on
 /// write. Counts them in `mapped`. Returns the indexes of the group.
 fn map_around(
-    mut table: LeafTable,
+    table: &mut LeafTable,
     vma: &Vma,
     object: &Arc<dyn MemoryObject>,
     first_page: u64,

@@ -120,15 +120,16 @@ impl Paging for X86_64 {
     fn init_kernel_address_space() {
         let root = kernel_root();
         let entries = table(root);
-        for entry in &mut entries[KERNEL_FIRST_SLOT..] {
-            if !Self::is_present(*entry) {
+        for entry in &entries[KERNEL_FIRST_SLOT..] {
+            if !Self::is_present(entry.load(Ordering::Relaxed)) {
                 let next = allocate_table().expect("no memory for kernel page tables");
-                *entry = Self::table_entry(next);
+                entry.store(Self::table_entry(next), Ordering::Relaxed);
             }
         }
         let mut identity = [0u64; KERNEL_FIRST_SLOT];
-        identity.copy_from_slice(&entries[..KERNEL_FIRST_SLOT]);
-        entries[..KERNEL_FIRST_SLOT].fill(0);
+        for (kept, entry) in identity.iter_mut().zip(entries) {
+            *kept = entry.swap(0, Ordering::Relaxed);
+        }
         unsafe { asm!("mov cr3, {}", in(reg) root.as_u64(), options(nostack, preserves_flags)) };
         // The firmware may have left global translations on, and with them the
         // identity map in the TLB: turning them off drops it.
@@ -171,8 +172,10 @@ impl Paging for X86_64 {
     }
 
     fn init_user_root(root: PhysAddr) {
-        table(root)[KERNEL_FIRST_SLOT..]
-            .copy_from_slice(&table(kernel_root())[KERNEL_FIRST_SLOT..]);
+        let kernel = &table(kernel_root())[KERNEL_FIRST_SLOT..];
+        for (entry, shared) in table(root)[KERNEL_FIRST_SLOT..].iter().zip(kernel) {
+            entry.store(shared.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 
     fn switch_user_root(root: Option<PhysAddr>, tag: u16, keep: bool) {
