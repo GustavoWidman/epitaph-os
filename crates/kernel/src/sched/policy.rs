@@ -18,7 +18,9 @@ use core::{
 use ::sched::{Policy, Queue, Rank, Relief, Scheduling};
 use abi::Errno;
 
-use super::{choose_cpu, enqueue, schedule, slice, with_current, CpuSched, State, Task, SLICES};
+use super::{
+    choose_cpu, enqueue, schedule, with_current, CpuSched, State, Task, SHORT_SLICE, SLICE,
+};
 use crate::{
     percpu::{self, CpuSet, PerCpu},
     smp,
@@ -173,8 +175,8 @@ impl CpuSched {
         let rank = task.rank();
         let end = match rank {
             Rank::NOTHING => return None,
-            Rank::IDLE => now + SLICES.0,
-            Rank::ORDINARY => now + slice(task.nice()),
+            Rank::IDLE => now + SHORT_SLICE,
+            Rank::ORDINARY => now + SLICE,
             _ if task.scheduling().policy == Policy::RoundRobin => {
                 let left = task.turn.load(Ordering::Relaxed).max(0);
                 now + Duration::from_nanos(left as u64)
@@ -315,7 +317,9 @@ pub fn set_scheduling(
     let old = task.scheduling();
     let new = change(old)?;
     let turns = |scheduling: Scheduling| scheduling.policy == Policy::RoundRobin;
-    if (new.rank(), turns(new)) == (old.rank(), turns(old)) {
+    let shares = |scheduling: Scheduling| cgroup::cpu::shares(scheduling.nice.into());
+    let weighs = new.rank() == Rank::ORDINARY && shares(new) != shares(old);
+    if (new.rank(), turns(new)) == (old.rank(), turns(old)) && !weighs {
         task.store_scheduling(new);
         return Ok(());
     }
@@ -337,6 +341,7 @@ pub fn set_scheduling(
         // Only ordinary tasks count as busy.
         task.busy.store(false, Ordering::Relaxed);
         task.store_scheduling(new);
+        task.standing.reweigh(shares(old), shares(new));
         task.begin_turn();
         if runs {
             let rank = new.rank();

@@ -1,4 +1,4 @@
-//! Kernel threads and the per-CPU round-robin scheduler.
+//! Kernel threads and the per-CPU scheduler.
 //!
 //! Kernel code is not preempted. The timer only sets `need_resched` when a
 //! time slice ends; a task switches when it blocks, yields or exits, and
@@ -56,26 +56,11 @@ use crate::{
     time::{self, Instant},
 };
 
-/// The time slice of a task that is neither nice nor the opposite.
-const TIME_SLICE: Duration = Duration::from_millis(10);
-/// The longest and the shortest time slice: no task keeps the others from
-/// running for long, nor spends its time on being switched to.
-const SLICES: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(100));
-
-/// The time slice of a task, a quarter longer for each step that it is less
-/// nice, so that tasks that compete for a CPU share it as they do on Linux
-/// wherever [`SLICES`] lets them.
-pub fn slice(nice: i32) -> Duration {
-    let mut nanos = TIME_SLICE.as_nanos() as u64;
-    for _ in 0..nice.unsigned_abs() {
-        nanos = match nice > 0 {
-            true => nanos * 4 / 5,
-            false => nanos * 5 / 4,
-        };
-    }
-    Duration::from_nanos(nanos).clamp(SLICES.0, SLICES.1)
-}
-
+/// How long an ordinary task runs before the CPU looks for the one that is
+/// furthest behind, which may be the same.
+pub const SLICE: Duration = Duration::from_millis(4);
+/// The slice of a task that gives way to all others.
+const SHORT_SLICE: Duration = Duration::from_millis(1);
 /// How many ticks a busy CPU lets pass before it looks for work to take from
 /// a busier one.
 const BALANCE_TICKS: u32 = 4;
@@ -119,7 +104,7 @@ impl CpuSched {
     pub(crate) const fn new(id: usize) -> Self {
         Self {
             id,
-            queue: RunQueue::new(),
+            queue: RunQueue::new(id as u32),
             realtime: policy::Realtime::new(),
             sleepers: BTreeMap::new(),
             timers: timer::Timers::new(),
@@ -298,11 +283,11 @@ pub fn exit() -> ! {
     unreachable!("a dead task was switched back in")
 }
 
-/// Lets every other runnable task on this CPU run once before this one
-/// continues.
+/// Lets the other runnable tasks on this CPU go first that had no more than a
+/// slice more than this one.
 pub fn yield_now() {
     match with_current(Task::rank).is_realtime() {
-        false => schedule(),
+        false => switch(true),
         true => policy::end_turn(),
     }
 }
@@ -310,8 +295,8 @@ pub fn yield_now() {
 /// Lets others run that the current task waits for, whatever their rank.
 pub fn relax() {
     match with_current(Task::rank).is_realtime() {
-        false => schedule(),
-        true => sleep(SLICES.0),
+        false => switch(true),
+        true => sleep(SHORT_SLICE),
     }
 }
 
@@ -407,10 +392,10 @@ fn choose_cpu(task: &Task, home: usize) -> usize {
     allowed.first_from(me).unwrap_or(me)
 }
 
-/// Puts a runnable task at the back of `cpu`'s queue, and tells that CPU
-/// when its queue was empty: it may be halted, or running a task whose
-/// slice does not count while nothing waits. It also hears of a task that
-/// goes before the one it runs.
+/// Puts a runnable task in `cpu`'s queue, and tells that CPU when its queue
+/// was empty: it may be halted, or running a task whose slice does not count
+/// while nothing waits. It also hears of a task that goes before the one it
+/// runs.
 fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     let mut sched = cpu.sched.lock();
     task.set_cpu(cpu.id);
@@ -617,12 +602,18 @@ pub fn set_affinity(task: &Task, cpus: CpuSet) {
     }
 }
 
-/// Switches to the next task in the queue, or the idle task. What happens
-/// to the current task follows its state: a running one goes to the back
-/// of the queue (and keeps the CPU if the queue is empty), a blocked one
-/// waits for `wake`, a dead one is reaped. A running task that may no
-/// longer run here goes to a CPU it may run on.
+/// Switches to the task that is furthest behind, or the idle task. What
+/// happens to the current task follows its state: a running one goes to the
+/// queue (and keeps the CPU if none is further behind), a blocked one waits
+/// for `wake`, a dead one is reaped. A running task that may no longer run
+/// here goes to a CPU it may run on.
 fn schedule() {
+    switch(false);
+}
+
+/// Does what [`schedule`] says. The current task `yields` if it would rather
+/// have others run.
+fn switch(yields: bool) {
     let interrupts = CurrentArch::cpu().disable_interrupts();
     let cpu = percpu::this();
     let mut sched = cpu.sched.lock();
@@ -653,6 +644,9 @@ fn schedule() {
     if prev_state == State::Running && !prev_idle {
         prev.set_state(State::Runnable);
         if stays {
+            if yields {
+                sched.give_turn(&prev);
+            }
             sched.requeue(prev.clone());
         } else {
             sched.leave(&prev, now);
@@ -687,7 +681,7 @@ fn schedule() {
     }
     let spreads = was.is_realtime() || !sched.realtime.is_empty();
     sched.slice_end = match rank == Rank::ORDINARY && !spreads {
-        true => Some(now + slice(next.nice())),
+        true => Some(now + SLICE),
         false => sched.unusual_slice(&next, now),
     };
     if !next_idle && sched.tick.is_none() {
@@ -705,7 +699,7 @@ fn schedule() {
     let next = Arc::into_raw(next);
     cpu.current.store(next.cast_mut(), Ordering::Relaxed);
     if goes_on {
-        // The weights of control groups made it its turn again.
+        // It is still the one furthest behind.
         drop(sched);
         drop(prev);
         CurrentArch::cpu().restore_interrupts(interrupts);
