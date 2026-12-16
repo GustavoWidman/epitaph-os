@@ -810,7 +810,9 @@ constants! {
     SO_PROTOCOL = 38;
     SO_DOMAIN = 39;
     SO_PEEK_OFF = 42;
+    SO_COOKIE = 57;
     SO_PEERGROUPS = 59;
+    SO_NETNS_COOKIE = 71;
     SO_PASSPIDFD = 76;
     SO_PEERPIDFD = 77;
     SO_PASSRIGHTS = 83;

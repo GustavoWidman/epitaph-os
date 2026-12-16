@@ -57,7 +57,7 @@ use net::{
     Packet,
 };
 use spin::Once;
-use vfs::OpenFile;
+use vfs::{FileOps, OpenFile, OwnedInode};
 
 use netfilter::{Crossing, Passage};
 
@@ -1132,6 +1132,14 @@ impl Socket {
             Socket::Tcp(socket) => &socket.net,
             Socket::Udp(socket) => &socket.net,
             Socket::Raw(socket) => &socket.net,
+        }
+    }
+
+    pub fn owned(&self) -> Option<&OwnedInode> {
+        match self {
+            Socket::Tcp(socket) => socket.owned(),
+            Socket::Udp(socket) => socket.owned(),
+            Socket::Raw(socket) => socket.owned(),
         }
     }
 

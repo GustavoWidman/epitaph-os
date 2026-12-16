@@ -11,7 +11,7 @@ use abi::{
     Ucred, AT_FDCWD,
 };
 use cred::{Capability, OVERFLOW_ID};
-use vfs::{Access, Dev, OpenFile};
+use vfs::{Access, Dev, FileOps, OpenFile, OwnedInode};
 
 use super::{
     event,
@@ -254,7 +254,43 @@ impl AnySocket {
         }
     }
 
+    fn net(&self) -> &Net {
+        match self {
+            AnySocket::Inet(socket) => socket.net(),
+            AnySocket::Link(socket) => socket.net(),
+            AnySocket::Unix(socket) => socket.net(),
+        }
+    }
+
+    fn owned(&self) -> Option<&OwnedInode> {
+        match self {
+            AnySocket::Inet(socket) => socket.owned(),
+            AnySocket::Link(socket) => socket.owned(),
+            AnySocket::Unix(socket) => socket.owned(),
+        }
+    }
+
+    /// What tells the socket, or the network it is in, from all others until
+    /// the machine stops: the numbers of their inodes.
+    fn cookie(&self, name: SocketOption) -> Option<u64> {
+        match name {
+            SocketOption::SO_COOKIE => self.owned().map(|inode| inode.ino),
+            SocketOption::SO_NETNS_COOKIE => Some(self.net().origin.inode.into()),
+            _ => None,
+        }
+    }
+
     pub fn option(self, level: u32, name: u32, room: OptionRoom) -> Result {
+        if level == SocketOption::SOL_SOCKET.0 {
+            let name = SocketOption(name);
+            if let Some(cookie) = self.cookie(name) {
+                let length = room.bytes()?;
+                if length < 8 || length > 8 && name == SocketOption::SO_NETNS_COOKIE {
+                    return Err(Errno::EINVAL);
+                }
+                return room.fill(&cookie.to_ne_bytes());
+            }
+        }
         match self {
             AnySocket::Inet(socket) => inet::getsockopt(socket, level, name, room),
             AnySocket::Link(socket) => link::getsockopt(&socket, level, name, room),
