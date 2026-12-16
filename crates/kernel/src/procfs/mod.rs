@@ -153,6 +153,8 @@ enum File {
 enum Link {
     /// `/proc/self`: the caller's pid directory.
     SelfDir,
+    /// `/proc/thread-self`: the calling thread's directory.
+    ThreadSelfDir,
     /// `/proc/mounts`: the caller's own table.
     Mounts,
     /// `/proc/net`: the caller's own.
@@ -282,6 +284,7 @@ impl Node {
             Node::Link(Link::SelfDir) => 2,
             Node::Link(Link::Mounts) => 3,
             Node::Link(Link::Net) => 4,
+            Node::Link(Link::ThreadSelfDir) => 5,
             Node::Dir(Dir::Table(table)) => table.id << 8,
             Node::File(
                 File::System { ino, .. }
@@ -466,6 +469,7 @@ impl Inode for ProcInode {
         let node = match node {
             Node::Dir(Dir::Root) => match name {
                 b"self" => Node::Link(Link::SelfDir),
+                b"thread-self" => Node::Link(Link::ThreadSelfDir),
                 b"mounts" if !self.view.only_processes() => Node::Link(Link::Mounts),
                 b"net" if !self.view.only_processes() => Node::Link(Link::Net),
                 _ => {
@@ -538,6 +542,8 @@ impl Inode for ProcInode {
         match self.live().map_err(|_| Errno::ENOENT)? {
             Node::Dir(Dir::Root) => {
                 entries.push((b"self".to_vec(), Node::Link(Link::SelfDir)));
+                let thread = Node::Link(Link::ThreadSelfDir);
+                entries.push((b"thread-self".to_vec(), thread));
                 if !self.view.only_processes() {
                     entries.push((b"mounts".to_vec(), Node::Link(Link::Mounts)));
                     entries.push((b"net".to_vec(), Node::Link(Link::Net)));
@@ -620,6 +626,14 @@ impl Inode for ProcInode {
                 match current().process().identity().shown(&self.view.namespace) {
                     0 => Err(Errno::ENOENT),
                     number => Ok(format!("{number}").into_bytes()),
+                }
+            }
+            Node::Link(Link::ThreadSelfDir) => {
+                let view = &self.view.namespace;
+                let thread = view.shown(current().thread().tid());
+                match current().process().identity().shown(view) {
+                    0 => Err(Errno::ENOENT),
+                    process => Ok(format!("{process}/task/{thread}").into_bytes()),
                 }
             }
             Node::Link(Link::Mounts) => Ok(b"self/mounts".to_vec()),
