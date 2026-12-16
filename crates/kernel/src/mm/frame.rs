@@ -9,6 +9,7 @@ use core::{
 use epitaph_boot::{
     memory_type_is_ram, memory_type_is_usable, EfiMemoryDescriptor,
     UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE, UEFI_MEMORY_TYPE_LOADER_CODE,
+    UEFI_MEMORY_TYPE_RUNTIME_SERVICES_CODE,
 };
 
 use super::{cache, InitError, MemoryStats, PhysAddr, PAGE_SIZE};
@@ -211,7 +212,9 @@ pub(super) fn init(
     for descriptor in usable.clone() {
         if matches!(
             descriptor.memory_type,
-            UEFI_MEMORY_TYPE_LOADER_CODE | UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE
+            UEFI_MEMORY_TYPE_LOADER_CODE
+                | UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE
+                | UEFI_MEMORY_TYPE_RUNTIME_SERVICES_CODE
         ) {
             clear_firmware_code(&descriptor);
         }

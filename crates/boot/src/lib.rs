@@ -93,7 +93,9 @@ pub const fn memory_type_is_ram(memory_type: u32) -> bool {
 }
 
 /// Whether the kernel may hand a range of this type to its page allocator
-/// once the loader has jumped to it.
+/// once the loader has jumped to it. That includes what the firmware's
+/// runtime services would run from: nothing calls them, as power, reset and
+/// the clock go through ACPI, PSCI and devices.
 pub const fn memory_type_is_usable(memory_type: u32) -> bool {
     matches!(
         memory_type,
@@ -102,5 +104,7 @@ pub const fn memory_type_is_usable(memory_type: u32) -> bool {
             | UEFI_MEMORY_TYPE_LOADER_DATA
             | UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE
             | UEFI_MEMORY_TYPE_BOOT_SERVICES_DATA
+            | UEFI_MEMORY_TYPE_RUNTIME_SERVICES_CODE
+            | UEFI_MEMORY_TYPE_RUNTIME_SERVICES_DATA
     )
 }
