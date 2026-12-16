@@ -122,3 +122,32 @@ fn a_sweep_frees_the_catch_all() {
     world.ruleset.sweep(world.machine.now());
     assert!(current(&world).is_empty());
 }
+
+fn change(batch: &mut Batch, kind: u16, byte: u8) {
+    elements(batch, kind, flags::CREATE, |out| {
+        out.nested(1, |out| key(out, byte))
+    });
+}
+
+#[test]
+fn a_flush_skips_expired_and_deleted_elements() {
+    for expired in [true, false] {
+        let mut world = World::new();
+        let mut batch = timed(0, 2);
+        change(&mut batch, 12, 1);
+        world.load(&batch.end());
+        let mut batch = Batch::new(family::IPV4);
+        if expired {
+            world.machine.wait(Duration::from_secs(6));
+        } else {
+            change(&mut batch, 14, 1);
+        }
+        change(&mut batch, 12, 2);
+        batch.message(14, 0, |out| {
+            out.string(1, b"t");
+            out.string(2, b"s");
+        });
+        world.load(&batch.end());
+        assert!(current(&world).is_empty());
+    }
+}

@@ -1502,7 +1502,17 @@ impl<'a> Batch<'a> {
         self.touched.insert(table);
         let Some(list) = attrs.nested(LIST) else {
             for element in set.list() {
-                self.remove_element(table, place, &element)?;
+                if let Elements::Live(_) = &set.elements {
+                    let key = (table, place, element.key, element.is_catch_all());
+                    if !self.staged.contains_key(&key) {
+                        self.stage(key, None);
+                        if !element.is_expired(self.now()) {
+                            self.tell_element(table, place, &element, kind::DEL_ELEMENT);
+                        }
+                    }
+                } else {
+                    self.remove_element(table, place, &element)?;
+                }
             }
             let staged: Vec<Arc<Element>> = staged_in(&self.staged, table, place)
                 .filter_map(|(_, element)| element.clone())
