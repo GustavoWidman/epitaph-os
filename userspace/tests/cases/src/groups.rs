@@ -175,15 +175,20 @@ pub fn usage(group: &Group) -> Duration {
 
 /// A child in `group` that computes until it is killed.
 pub fn hog(group: &Group, pinned: bool) -> sys::Pid {
-    spawn_in(group, move || {
+    // A pinned one starts on its CPU. Linux may go on counting the load of a
+    // group on a CPU that its tasks have left, and gives it less elsewhere.
+    let cpus = cpu::affinity().unwrap_or_else(|err| fail(format!("the CPUs: {err}")));
+    if pinned {
+        cpu::pin(0);
+    }
+    let hog = spawn_in(group, || {
         end_with_parent();
-        if pinned {
-            cpu::pin(0);
-        }
         loop {
             compute(Duration::from_millis(50));
         }
-    })
+    });
+    cpu::set_affinity(&cpus).unwrap_or_else(|err| fail(format!("the CPUs again: {err}")));
+    hog
 }
 
 /// What each group used within `time`.
