@@ -24,28 +24,23 @@ pub enum Direction {
 
 /// The memory of `process`, for a caller that could trace it.
 fn memory_to_change(process: &Arc<Process>) -> Result<Arc<Mm>> {
-    if !access::may_attach(process, &process.cred(), access::Ids::Real) {
-        return Err(Errno::EPERM);
-    }
-    memory_of(process)
+    access::within_program(process, || {
+        if !access::may_attach(process, &process.cred(), access::Ids::Real) {
+            return Err(Errno::EPERM);
+        }
+        process.memory().ok_or(Errno::ESRCH)
+    })
 }
 
 /// The memory of `process`, for a caller that may look at it.
 fn memory_to_see(process: &Process) -> Result<Arc<Mm>> {
     let own = process.pid() == current().process().pid();
-    if !own && !process.may_be_inspected(&process::cred()) {
-        return Err(Errno::EPERM);
-    }
-    memory_of(process)
-}
-
-fn memory_of(process: &Process) -> Result<Arc<Mm>> {
-    process
-        .with_threads(|threads| {
-            let mut users = threads.iter().filter_map(|task| task.user());
-            users.find_map(|thread| thread.live_mm())
-        })
-        .ok_or(Errno::ESRCH)
+    access::within_program(process, || {
+        if !own && !process.may_be_inspected(&process::cred()) {
+            return Err(Errno::EPERM);
+        }
+        process.memory().ok_or(Errno::ESRCH)
+    })
 }
 
 /// `process_vm_readv` and `process_vm_writev`: copies between the vectors

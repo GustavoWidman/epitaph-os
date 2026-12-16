@@ -86,6 +86,25 @@ pub fn may_attach(process: &Arc<Process>, target: &Cred, ids: Ids) -> bool {
         }
 }
 
+/// Runs `reach`, which checks whether the caller may look into `process` and
+/// takes something of it, until no `execve` falls in between: what was asked
+/// about one program says nothing about the next. `execve` sees to it that
+/// the process is never more open than the program whose memory it has.
+pub fn within_program<T>(
+    process: &Process,
+    mut reach: impl FnMut() -> Result<T, Errno>,
+) -> Result<T, Errno> {
+    loop {
+        let before = process.memory();
+        let reached = reach();
+        let after = process.memory();
+        // `before` is still there, so that no other memory has its address.
+        if before.as_ref().map(Arc::as_ptr) == after.as_ref().map(Arc::as_ptr) {
+            return reached;
+        }
+    }
+}
+
 /// Whether the caller, which acts as `own`, may have its parent, which acts
 /// as `parent`, hold it.
 pub(super) fn may_offer(own: &Cred, parent: &Cred) -> bool {

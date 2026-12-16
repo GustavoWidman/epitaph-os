@@ -767,6 +767,14 @@ impl Process {
         f(&self.threads.lock())
     }
 
+    /// The memory, as long as a thread has it.
+    pub fn memory(&self) -> Option<Arc<Mm>> {
+        self.with_threads(|threads| {
+            let mut users = threads.iter().filter_map(|task| task.user());
+            users.find_map(Thread::live_mm)
+        })
+    }
+
     /// What the process is called: its first thread, or that one's last name
     /// once it has ended.
     pub fn comm(&self) -> Vec<u8> {

@@ -67,9 +67,8 @@ pub fn execve(
         return Err(Errno::EPERM);
     }
     let dumpable = readable && !gained && old.euid == old.uid && old.egid == old.gid;
-    match dumpable {
-        true => process.controls.core.set_dumpable(Dumpable::ToUser),
-        false => process.controls.core.guard(),
+    if !dumpable {
+        process.controls.core.guard();
     }
     if gained || secure {
         process.controls.death_signal.store(0, Ordering::Relaxed);
@@ -79,11 +78,9 @@ pub fn execve(
         let mut resources = thread.resources.lock();
         resources.fs = resources.fs.as_ref().map(|fs| Arc::new(fs.fork()));
     }
-    *process.program_ns.lock() = if readable {
-        cred.user_ns.clone()
-    } else {
-        UserNs::INITIAL
-    };
+    if !readable {
+        *process.program_ns.lock() = UserNs::INITIAL;
+    }
     thread.set_cred(cred);
     thread.keyrings.lock().exec();
     drop(seal);
@@ -120,6 +117,13 @@ pub fn execve(
         process.leave_memory(&old);
     }
     files.close_on_exec();
+    // Not before what the old program kept to itself is gone.
+    if readable {
+        *process.program_ns.lock() = thread.cred().user_ns.clone();
+    }
+    if dumpable {
+        process.controls.core.set_dumpable(Dumpable::ToUser);
+    }
     *process.personality.lock() = image.personality;
     {
         let mut handlers = process.signal_handlers.lock();

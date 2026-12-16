@@ -136,14 +136,16 @@ pub fn pidfd_getfd(fd: i32, theirs: i32, flags: u32) -> Result {
     }
     let (_, target) = target(fd)?;
     let process = target.process()?;
-    if !access::may_attach(process, &process.cred(), access::Ids::Real) {
-        return Err(Errno::EPERM);
-    }
-    let files = target
-        .task()
-        .and_then(|task| task.user()?.live_files())
-        .ok_or(Errno::ESRCH)?;
-    let file = files.get(theirs)?;
+    let file = access::within_program(process, || {
+        if !access::may_attach(process, &process.cred(), access::Ids::Real) {
+            return Err(Errno::EPERM);
+        }
+        let files = target
+            .task()
+            .and_then(|task| task.user()?.live_files())
+            .ok_or(Errno::ESRCH)?;
+        files.get(theirs)
+    })?;
     Ok(current().thread().files().insert(file, true)? as u64)
 }
 

@@ -8,7 +8,7 @@ use abi::Errno;
 use super::{process::process_or_self, Result};
 use crate::{
     mm::{VirtAddr, PAGE_SIZE},
-    process::{current, Pid},
+    process::{current, trace::access, Pid},
     uaccess,
 };
 
@@ -174,13 +174,10 @@ pub fn move_pages(pid: Pid, count: u64, pages: u64, nodes: u64, status: u64, fla
         crate::process::require(cred::Capability::SysNice)?;
     }
     let process = process_or_self(pid)?;
-    process.check_inspect().map_err(|_| Errno::EPERM)?;
-    let mm = process
-        .with_threads(|threads| {
-            let mut users = threads.iter().filter_map(|task| task.user());
-            users.find_map(|thread| thread.live_mm())
-        })
-        .ok_or(Errno::EINVAL)?;
+    let mm = access::within_program(&process, || {
+        process.check_inspect().map_err(|_| Errno::EPERM)?;
+        process.memory().ok_or(Errno::EINVAL)
+    })?;
     for at in 0..count {
         let address: u64 = uaccess::read(pages + at * 8)?;
         if nodes != 0 && uaccess::read::<i32>(nodes + at * 4)? != 0 {

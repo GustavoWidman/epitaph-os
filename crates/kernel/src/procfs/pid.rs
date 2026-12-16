@@ -19,7 +19,7 @@ use crate::{
     fs::nameless,
     mm::{VirtAddr, PAGE_SIZE},
     namespace::{self, Namespace, NetNs, PidNs, TimeNs},
-    process::{self, capable, current, events_of, Events, Mm, Pid, Process, Thread},
+    process::{self, capable, current, events_of, trace::access, Events, Mm, Pid, Process, Thread},
     sched::Task,
     terminal::job,
     time::user_hz_ticks,
@@ -245,10 +245,12 @@ pub(super) fn net(pid: Pid) -> Result<NetNs> {
 /// [`with_thread`], for what a process shows only to who may look into
 /// it. The rest of the system asks again at every use, as the process may
 /// have become someone else's since.
-fn inspect<R>(pid: Pid, f: impl FnOnce(&Arc<Process>, &Thread) -> Result<R>) -> Result<R> {
+fn inspect<R>(pid: Pid, f: impl Fn(&Arc<Process>, &Thread) -> Result<R>) -> Result<R> {
     with_thread(pid, |process, thread| {
-        process.check_inspect()?;
-        f(process, thread)
+        access::within_program(process, || {
+            process.check_inspect()?;
+            f(process, thread)
+        })
     })
 }
 
@@ -292,9 +294,22 @@ pub(super) fn permissions(file: File) -> u32 {
     }
 }
 
-/// An opening of the memory of `pid`, which [`check_open`] allowed.
+/// An opening of the memory of `pid`.
 pub(super) fn open_memory(pid: Pid) -> Result<Memory> {
-    with_thread(pid, |_, thread| Ok(Memory::of(thread)))
+    with_thread(pid, |process, thread| {
+        access::within_program(process, || {
+            check_open(pid, File::Mem, Access::READ)?;
+            Ok(Memory::of(thread))
+        })
+    })
+}
+
+/// The memory of `pid`, for who may open `file`, which is about it.
+fn mm_for(pid: Pid, file: File) -> Result<Arc<Mm>> {
+    access::within_program(&*process(pid)?, || {
+        check_open(pid, file, Access::READ)?;
+        mm(pid)
+    })
 }
 
 fn mm(pid: Pid) -> Result<Arc<Mm>> {
@@ -425,10 +440,12 @@ pub(super) fn fdinfo(pid: Pid, fd: i32) -> Result<Vec<u8>> {
 }
 
 /// [`with_task`], for what only who could trace the thread may see.
-fn traceable<R>(pid: Pid, f: impl FnOnce(&Arc<Process>, &Arc<Task>) -> Result<R>) -> Result<R> {
+fn traceable<R>(pid: Pid, f: impl Fn(&Arc<Process>, &Arc<Task>) -> Result<R>) -> Result<R> {
     with_task(pid, |process, task| {
-        thread::check_trace(process, task.user().ok_or(Errno::ENOENT)?)?;
-        f(process, task)
+        access::within_program(process, || {
+            thread::check_trace(process, task.user().ok_or(Errno::ENOENT)?)?;
+            f(process, task)
+        })
     })
 }
 
@@ -437,8 +454,8 @@ fn traceable<R>(pid: Pid, f: impl FnOnce(&Arc<Process>, &Arc<Task>) -> Result<R>
 pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
     match file {
         File::Auxv => {
-            check_open(pid, file, Access::READ)?;
-            Ok(mm(pid)?.with(|space| space.image().auxv.clone()))
+            let mm = mm_for(pid, file)?;
+            Ok(mm.with(|space| space.image().auxv.clone()))
         }
         File::Children => with_task(pid, |process, task| {
             let children = process.children_of(task, view).into_iter();
@@ -448,8 +465,10 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
         }),
         File::Io => inspect(pid, |process, _| Ok(io(process.usage().events))),
         File::ThreadIo => with_task(pid, |process, task| {
-            process.check_inspect()?;
-            Ok(io(events_of(task)))
+            access::within_program(process, || {
+                process.check_inspect()?;
+                Ok(io(events_of(task)))
+            })
         }),
         File::Limits => Ok(thread::limits(&*process(pid)?).into_bytes()),
         File::Mem => Err(Errno::EIO),
@@ -474,8 +493,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
             Ok(mm.map_or_else(Vec::new, |mm| user_bytes(&mm, |image| image.args.clone())))
         }
         File::Environ => {
-            check_open(pid, file, Access::READ)?;
-            let mm = mm(pid)?;
+            let mm = mm_for(pid, file)?;
             Ok(user_bytes(&mm, |image| image.env.clone()))
         }
         File::Cgroup => {
@@ -495,8 +513,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
             Ok(format!("{:08x}\n", filter.0).into_bytes())
         }
         File::Maps | File::Smaps | File::SmapsRollup => {
-            check_open(pid, file, Access::READ)?;
-            let mm = mm(pid)?;
+            let mm = mm_for(pid, file)?;
             let text = match file {
                 File::Maps => memory::maps(&mm),
                 File::Smaps => memory::smaps(&mm),
