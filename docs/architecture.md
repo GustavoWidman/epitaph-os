@@ -104,6 +104,34 @@ Memory never runs out for the kernel because a program took all of it. The machi
 
 The kernel never uses floating point, and one routine of it uses SIMD registers: ChaCha20, whose assembly saves each vector register it touches on the stack and puts it back, so it may run anywhere, in an interrupt too, over whatever a user task left there. `x86_64` builds for `x86_64-unknown-none`, which is soft-float. `aarch64` builds for `aarch64-unknown-none-softfloat`. Because of that, a trap from user space saves only general registers. Each user task keeps a `UserContext` with its FPU and SIMD registers and its TLS pointer, and the scheduler saves and restores it on a context switch. On `aarch64` the registers are `q0` to `q31`, `FPSR` and `FPCR`. On `x86_64` they are those of the x87, SSE, AVX and AVX-512 that the CPU has, in an area whose layout the CPU tells (`arch/x86_64/fpu.rs`, `ptrace::xsave`). `XSAVEOPT` leaves out what did not change since the area was loaded. There is no AMX, whose registers take 8 KiB more for each thread. While a task runs, the CPU registers hold the truth, so a syscall that reads or sets TLS goes to the register, not to the trap frame.
 
+## What an AArch64 program can use
+
+Each CPU records its ID registers as it comes up. Before the first program runs, the kernel takes the lowest level of each usable field across the online CPUs. The signed FP and AdvSIMD levels put absence below even the base level. The table in `crates/abi/src/aarch64/hwcap.rs` selects the fields an EL0 `mrs` can see and gives each bit of the three ELF capability words its name in `/proc/cpuinfo`. MIDR identifies the CPU reading it. MPIDR hides affinity, and the hidden debug version and translation granules use Linux's fixed encodings.
+
+`user::cpu_features` sees these words with four CPUs. The Linux 7.3.9 guest boots with `arm64.nosme`.
+
+| CPU | Kernel | AT_HWCAP | AT_HWCAP2 | AT_HWCAP3 |
+| --- | --- | ---: | ---: | ---: |
+| Apple M6 under HVF | Linux | `0xefb3ffff` | `0x2000100104181` | 0 |
+| Apple M6 under HVF | Epitaph | `0x2fb3fffb` | `0x2000100104181` | 0 |
+| QEMU Neoverse N1 | Linux | `0x119fff` | 0 | 0 |
+| QEMU Neoverse N1 | Epitaph | `0x119ffb` | 0 | 0 |
+
+Linux sets up a timer event stream on both machines. Epitaph enables the virtual counter but leaves `CNTKCTL_EL1.EVNTEN` and the event rate alone, so it omits `evtstrm`. On the M6 it also omits `paca` and `pacg`. Pointer authentication needs fresh keys at exec, inheritance across fork, key switching and the `PR_PAC_*` controls. Linux shows some ZFR0 fields on this CPU even with SVE absent. Epitaph hides them because it saves neither the SVE vectors and predicates nor the SME matrix state.
+
+`CPACR_EL1.FPEN` already allows FP and SIMD. The trap and signal frames preserve DIT and SSBS. As on Linux, errata 3194386 and 2658417 can suppress SSBS and BF16 respectively. `SCTLR_EL1.UCI` permits the cache cleans for `dcpop` and `dcpodp`, and `nTWE` and `nTWI` permit the timed waits of WFxT. MOPS needs `SCTLR_EL1.MSCEn`, permission from `HCRX_EL2.MSCEn` where applicable, and restart on a copy or set exception after migration. LS64 needs `SCTLR_EL1.EnALS` and permission from `HCRX_EL2.EnALS` where applicable. Both stay hidden. MTE needs tagged memory and fault handling, BTI needs guarded pages, GCS needs a guarded stack, POE needs permission overlay state, and FP8 needs the floating-point mode register FPMR saved and restored.
+
+On the M6, five alternating boots of each Epitaph release build gave these median times for 64 MiB. The same static Rust program hashed zeros with `sha2` 0.11.3 and `crc32fast` 1.5.6, and a glibc process called `memcpy` on resident buffers. Each boot checked the digests and the copy and took the median of five hashes or eleven copies after warmup.
+
+| Operation | HWCAP `0xffb` only | All usable features |
+| --- | ---: | ---: |
+| SHA-256 | 19.029 ms | 19.482 ms |
+| CRC-32 | 1.253 ms | 1.234 ms |
+| SHA-512 | 61.320 ms | 33.816 ms |
+| glibc memcpy | 1.152 ms | 1.152 ms |
+
+The `sha3` bit lets `sha2` select its hardware SHA-512 routine, a 1.81× speedup. Both builds advertise SHA-256, CRC-32 and polynomial multiply. The timing ranges overlap for SHA-256, CRC-32 and the copy.
+
 ## CPUs, traps, and scheduling
 
 Per-CPU data lives behind `GS` on `x86_64` (with `swapgs` on entry from user space) and `TPIDR_EL1` on `aarch64`. User TLS uses `FS` and `TPIDR_EL0`. In the kernel, `GS_BASE` holds the per-CPU block and `KERNEL_GS_BASE` holds the user value. The block starts with its own address at offset 0, a slot for the user stack pointer at offset 8, and the running task's kernel stack top at offset 16, so the entry assembly reaches them with fixed offsets.
