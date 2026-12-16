@@ -28,7 +28,7 @@ use crate::{
     locks,
     log::{self, kmsg, syslog, LEVELS},
     mm::{self, user::layout},
-    namespace::{Clock, Net, UtsNs},
+    namespace::{Clock, Net},
     netdev, percpu,
     process::{self, coredump, pid::PID_MAX, trace::access},
     random::{self, NEEDED},
@@ -435,20 +435,8 @@ static SYS_KERNEL: Table = Table {
             "dmesg_restrict",
             Entry::Control(|| limit(&log::RESTRICTED), set_dmesg_restrict),
         ),
-        (
-            "domainname",
-            Entry::Control(
-                || UtsNs::current().domain.line(),
-                |text| UtsNs::current().domain.set_line(text),
-            ),
-        ),
-        (
-            "hostname",
-            Entry::Control(
-                || UtsNs::current().host.line(),
-                |text| UtsNs::current().host.set_line(text),
-            ),
-        ),
+        ("domainname", Entry::Name(|uts| &uts.domain)),
+        ("hostname", Entry::Name(|uts| &uts.host)),
         (
             "io_uring_disabled",
             Entry::Control(

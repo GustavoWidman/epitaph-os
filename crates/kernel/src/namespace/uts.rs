@@ -2,12 +2,13 @@
 //! `sethostname` and `setdomainname` change.
 
 use alloc::{string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Errno;
 use cred::{Cred, NsKind};
 
 use super::Origin;
-use crate::{process::current, sync::IrqSpinLock};
+use crate::{process::current, procfs, sync::IrqSpinLock};
 
 /// `__NEW_UTS_LEN`.
 pub const NAME_MAX: usize = 64;
@@ -39,24 +40,30 @@ impl UtsNs {
     pub fn copy(&self, cred: &Cred) -> Result<Arc<UtsNs>, Errno> {
         Ok(Arc::new(UtsNs {
             origin: Origin::new(NsKind::Uts, cred)?,
-            host: Name(IrqSpinLock::new(*self.host.0.lock())),
-            domain: Name(IrqSpinLock::new(*self.domain.0.lock())),
+            host: Name::new(&self.host.get()),
+            domain: Name::new(&self.domain.get()),
         }))
     }
 }
 
 /// One of the names, of at most [`NAME_MAX`] bytes.
-pub struct Name(IrqSpinLock<([u8; NAME_MAX], usize)>);
+pub struct Name {
+    text: IrqSpinLock<([u8; NAME_MAX], usize)>,
+    changes: AtomicU64,
+}
 
 impl Name {
     fn new(text: &[u8]) -> Name {
         let mut name = [0; NAME_MAX];
         name[..text.len()].copy_from_slice(text);
-        Name(IrqSpinLock::new((name, text.len())))
+        Name {
+            text: IrqSpinLock::new((name, text.len())),
+            changes: AtomicU64::new(0),
+        }
     }
 
     pub fn get(&self) -> Vec<u8> {
-        let (name, len) = *self.0.lock();
+        let (name, len) = *self.text.lock();
         name[..len].to_vec()
     }
 
@@ -66,8 +73,15 @@ impl Name {
         name.get_mut(..text.len())
             .ok_or(Errno::EINVAL)?
             .copy_from_slice(text);
-        *self.0.lock() = (name, text.len());
+        *self.text.lock() = (name, text.len());
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        procfs::names_changed();
         Ok(())
+    }
+
+    /// How often it was set.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
     }
 
     /// The name as its file in `/proc/sys/kernel` reads.

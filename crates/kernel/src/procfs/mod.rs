@@ -13,12 +13,13 @@ mod pid;
 mod system;
 mod thread;
 mod view;
+mod watch;
 
 use self::pid::Scope;
 use self::view::View;
 pub use self::{
-    mounts::changed as mounts_changed,
     system::{RELEASE, VERSION},
+    watch::{mounts_changed, names_changed},
 };
 
 use alloc::{
@@ -40,7 +41,7 @@ use vfs::{
 
 use crate::{
     fs::{nsfs, text::Text},
-    namespace::{Net, PidNs},
+    namespace::{Name, Net, PidNs, UtsNs},
     process::{self, current, Pid, Process},
 };
 
@@ -118,6 +119,7 @@ enum Dir {
 type Control = fn(&[u8]) -> Result<()>;
 type Open = fn() -> Result<Arc<dyn FileOps>>;
 type NetControl = fn(&Net, &[u8]) -> Result<()>;
+type WhichName = fn(&UtsNs) -> &Name;
 
 #[derive(Clone, Copy)]
 enum File {
@@ -140,6 +142,11 @@ enum File {
     /// namespace may have.
     Limit {
         kind: NsKind,
+        ino: u64,
+    },
+    /// A name that the caller's UTS namespace has.
+    Name {
+        which: WhichName,
         ino: u64,
     },
     /// A setting of the caller's network namespace.
@@ -187,6 +194,7 @@ enum Entry {
     /// A file that takes nothing but writes.
     Trigger(Control),
     Own(Open),
+    Name(WhichName),
     NetSetting(fn(&Net) -> String, NetControl),
     Limit(NsKind),
     Dir(&'static Table),
@@ -213,6 +221,10 @@ impl Table {
             }),
             Entry::Own(open) => Node::File(File::Own {
                 open,
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::Name(which) => Node::File(File::Name {
+                which,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::NetSetting(text, write) => Node::File(File::NetSetting {
@@ -328,6 +340,7 @@ impl Node {
                 | File::Trigger { ino, .. }
                 | File::Own { ino, .. }
                 | File::Limit { ino, .. }
+                | File::Name { ino, .. }
                 | File::NetSetting { ino, .. },
             ) => ino,
             Node::Dir(Dir::Confs(family)) => conf::ino(family, None, 0),
@@ -356,11 +369,30 @@ impl Node {
             Node::File(
                 File::Trigger { .. }
                 | File::Limit { .. }
+                | File::Name { .. }
                 | File::NetSetting { .. }
                 | File::Conf(..),
             ) => true,
             Node::File(File::Pid(_, file)) => pid::writable(file),
             _ => false,
+        }
+    }
+
+    fn shows_mounts(self) -> bool {
+        use pid::File::{Mountinfo, Mounts, Mountstats};
+        matches!(
+            self,
+            Node::File(File::Pid(_, Mounts | Mountinfo | Mountstats))
+        )
+    }
+
+    /// How often what the file shows has changed, if it is one whose changes
+    /// `poll` tells.
+    fn changes(self) -> u64 {
+        match self {
+            Node::File(File::Name { which, .. }) => which(&UtsNs::current()).changes(),
+            node if node.shows_mounts() => mounts::changes(),
+            _ => 0,
         }
     }
 
@@ -371,6 +403,9 @@ impl Node {
             Node::File(File::Limit { kind, .. }) => {
                 let limit = process::user_ns().limit(kind);
                 Ok(format!("{limit}\n").into_bytes())
+            }
+            Node::File(File::Name { which, .. }) => {
+                Ok(which(&UtsNs::current()).line().into_bytes())
             }
             Node::File(File::NetSetting { text, .. }) => Ok(text(&Net::current()).into_bytes()),
             Node::File(File::Conf(family, whose, at)) => conf::read(family, whose, at),
@@ -466,7 +501,9 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Table(_) | Dir::Confs(_) | Dir::Conf(..)) => {
                 !access.contains(Access::EXEC)
             }
-            Node::File(File::System { .. } | File::Trigger { .. }) => process::cred().euid != 0,
+            Node::File(File::System { .. } | File::Trigger { .. } | File::Name { .. }) => {
+                process::cred().euid != 0
+            }
             Node::File(File::Limit { .. } | File::NetSetting { .. } | File::Conf(..)) => {
                 !self.grants(access)
             }
@@ -495,7 +532,7 @@ impl Inode for ProcInode {
         Ok(Some(Arc::new(Opened {
             inode: self.clone(),
             text: Text::default(),
-            seen: AtomicU64::new(mounts::changes()),
+            seen: AtomicU64::new(self.node.changes()),
             opener: process::cred(),
         })))
     }
@@ -723,20 +760,9 @@ impl Inode for ProcInode {
 struct Opened {
     inode: ProcInode,
     text: Text,
-    /// How often the mounts had changed when `poll` last told of it.
+    /// How often what it shows had changed when `poll` last told of it.
     seen: AtomicU64,
     opener: Arc<Cred>,
-}
-
-impl Opened {
-    /// Whether the file is a table of mounts, whose changes `poll` tells.
-    fn shows_mounts(&self) -> bool {
-        use pid::File::{Mountinfo, Mounts, Mountstats};
-        matches!(
-            self.inode.node,
-            Node::File(File::Pid(_, Mounts | Mountinfo | Mountstats))
-        )
-    }
 }
 
 impl FileOps for Opened {
@@ -764,6 +790,7 @@ impl FileOps for Opened {
                 write: Some(write), ..
             })
             | Node::File(File::Trigger { write, .. }) => write(buf)?,
+            Node::File(File::Name { which, .. }) => which(&UtsNs::current()).set_line(buf)?,
             Node::File(File::NetSetting { write, .. }) => write(&Net::current(), buf)?,
             Node::File(File::Conf(family, whose, at)) => conf::write(family, whose, at, buf)?,
             Node::File(File::Limit { kind, .. }) => {
@@ -785,16 +812,23 @@ impl FileOps for Opened {
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
         let ready = PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM;
-        let changes = mounts::changes();
-        if self.shows_mounts() && self.seen.swap(changes, Ordering::Relaxed) != changes {
+        let changes = self.inode.node.changes();
+        if self.seen.swap(changes, Ordering::Relaxed) != changes {
             ready | PollEvents::PRI | PollEvents::ERR
         } else {
             ready
         }
     }
 
+    /// Of what is about a process only the tables of mounts can be polled.
     fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
-        self.shows_mounts().then(mounts::head)
+        let watchers = match self.inode.node {
+            node if node.shows_mounts() => &watch::MOUNTS,
+            Node::File(File::Pid(..) | File::FdInfo(..)) => return None,
+            Node::File(File::Name { .. }) => &watch::NAMES,
+            _ => &watch::OTHERS,
+        };
+        Some(watchers.head())
     }
 }
 
