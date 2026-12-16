@@ -1,3 +1,4 @@
+// standalone: Checks for reuse of an unmapped address in /proc/self/maps.
 //! Linux AIO: contexts and their rings, the events of reads, writes, syncs
 //! and polls, what the calls refuse, and what becomes of requests whose
 //! thread ends, whose program is replaced or whose context is destroyed.

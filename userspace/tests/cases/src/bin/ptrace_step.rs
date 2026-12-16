@@ -1,3 +1,4 @@
+// standalone: Compares the exact address of a signal handler across functions.
 //! A tracer that steps its tracee, over instructions, system calls and into
 //! a signal handler, and stops it at breakpoints in its code and at the
 //! hardware's breakpoints and watchpoints.
