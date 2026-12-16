@@ -45,6 +45,7 @@ numbers! {
     clone3 435 435
     close 3 57
     connect 42 203
+    dup3 292 24
     execve 59 221
     execveat 322 281
     exit 60 93
@@ -177,6 +178,7 @@ numbers! {
     rt_sigpending 127 136
     rt_sigprocmask 14 135
     rt_sigqueueinfo 129 138
+    rt_sigreturn 15 139
     sigaltstack 131 132
     rt_sigsuspend 130 133
     rt_sigtimedwait 128 137
