@@ -101,3 +101,26 @@ pub(crate) enum ArmForm {
         fallback: u8,
     },
 }
+
+/// SSE operations that have a shorter representation on NEON.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SseForm {
+    Shuffle {
+        dst: u8,
+        src: u8,
+        kind: Shuffle,
+    },
+    AddMemory {
+        dst: u8,
+        base: u8,
+        offset: u64,
+        bits: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Shuffle {
+    Bytes,
+    Align(u8),
+    Words { mixed: bool, control: u8 },
+}

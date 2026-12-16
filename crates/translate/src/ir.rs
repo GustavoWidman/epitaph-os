@@ -168,6 +168,7 @@ pub(crate) use forms::*;
 pub(super) struct Instruction {
     pub arm: Option<ArmForm>,
     pub stack: Option<Stack>,
+    pub sse: Option<SseForm>,
     pub selection: Option<Selection>,
     pub shifted: Option<Shifted>,
     pub shift: Option<Shift>,
@@ -188,6 +189,7 @@ pub(super) struct Instruction {
 pub(super) struct Builder {
     pub arm: Cell<Option<ArmForm>>,
     pub stack: Cell<Option<Stack>>,
+    pub sse: Cell<Option<SseForm>>,
     pub selection: Cell<Option<Selection>>,
     pub shifted: Cell<Option<Shifted>>,
     pub shift: Cell<Option<Shift>>,
@@ -216,6 +218,7 @@ impl Builder {
         Self {
             arm: Cell::new(None),
             stack: Cell::new(None),
+            sse: Cell::new(None),
             selection: Cell::new(None),
             shifted: Cell::new(None),
             shift: Cell::new(None),
@@ -255,6 +258,7 @@ impl Builder {
         Instruction {
             arm: self.arm.get(),
             stack: self.stack.get(),
+            sse: self.sse.get(),
             selection: self.selection.get(),
             shifted: self.shifted.get(),
             shift: self.shift.get(),
@@ -332,6 +336,19 @@ impl Builder {
     }
     pub(super) fn transfer(&self, addr: Value, slot: u8, load: bool) {
         self.step(Op::Transfer { load, slot }, addr, Imm(0));
+    }
+    pub(super) fn base_offset(&self, addr: Value) -> Option<(u8, u64)> {
+        match addr {
+            Reg(r @ 0..=15) => Some((r, 0)),
+            Temp(t) => {
+                let steps = self.steps.borrow();
+                match (steps[t].op, steps[t].args) {
+                    (Op::Compute(Add), [Reg(r @ 0..=15), Imm(d)]) => Some((r, d)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
     pub(super) fn load(&self, addr: Value, bits: u8) -> Value {
         self.step(Op::Load(bits, 0), addr, Imm(0))

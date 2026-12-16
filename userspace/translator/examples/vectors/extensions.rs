@@ -12,6 +12,7 @@ pub(super) fn check() {
     super::program::promotions();
     super::program::indirect_links();
     super::program::upper_fault();
+    register_shuffles(&mut Random(SEED ^ 0xa16));
     wide_runs(&mut Random(SEED ^ 0x2f0));
     super::program::stack_runs();
     addresses(&mut Random(SEED ^ 0xc5e));
@@ -390,5 +391,34 @@ fn wide_runs(rng: &mut Random) {
         }
         expected.pc = c.bytes.len() as u64;
         assert_eq!(c.execute(false), (expected, c.memory));
+    }
+}
+
+fn register_shuffles(rng: &mut Random) {
+    for control in 0..=255 {
+        for encoding in [
+            &[0x66, 0x0f, 0x70][..],   // PSHUFD
+            &[0x0f, 0xc6],             // SHUFPS
+            &[0x66, 0x0f, 0x3a, 0x0f], // PALIGNR
+            &[0x66, 0x0f, 0x38, 0],    // PSHUFB
+        ] {
+            let mut c = sample(Arch::X86, rng);
+            let dst = rng.next() as u8 & 7;
+            let src = if control % 2 == 0 {
+                dst
+            } else {
+                rng.next() as u8 & 7
+            };
+            c.bytes.extend(encoding);
+            c.bytes.push(0xc0 | dst << 3 | src);
+            if encoding.last() != Some(&0) {
+                c.bytes.push(control);
+            }
+            let actual = c.execute(false);
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(actual, c.execute(true), "{:02x?}", c.bytes);
+            #[cfg(target_arch = "aarch64")]
+            assert_eq!(actual.0.pc, c.bytes.len() as u64);
+        }
     }
 }

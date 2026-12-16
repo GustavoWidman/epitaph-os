@@ -244,7 +244,8 @@ impl Machine for Arm {
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
         matches!(i.arm, Some(crate::ir::ArmForm::StorePair { .. }))
             || self.native_flags
-                && (i.wide.is_some()
+                && (i.sse.is_some()
+                    || i.wide.is_some()
                     || i.stack.is_some()
                     || i.selection.is_some()
                     || i.comparison.is_some()
@@ -291,6 +292,10 @@ impl Machine for Arm {
                 if i.writes.iter().any(|&(slot, _)| slot == crate::RESERVATION) {
                     self.memory(false, 31, Place::State(crate::RESERVATION));
                 }
+                return true;
+            }
+            if let Some(form) = i.sse {
+                self.sse_form(form, features);
                 return true;
             }
             if let Some(stack) = i.stack {

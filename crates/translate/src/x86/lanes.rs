@@ -9,6 +9,16 @@ impl Reader<'_> {
         let b = self.b;
         let (r, rm) = self.modrm(64)?;
         let control = self.byte()?;
+        if let Operand::Register(src) = rm {
+            if self.repeat == 0 && !(mixed && self.word) {
+                use crate::ir::{Shuffle, SseForm};
+                b.sse.set(Some(SseForm::Shuffle {
+                    dst: r,
+                    src,
+                    kind: Shuffle::Words { mixed, control },
+                }));
+            }
+        }
         let input = self.xmm_source(rm, true)?;
         let base = VECTOR + 2 * r;
         if self.repeat != 0 {

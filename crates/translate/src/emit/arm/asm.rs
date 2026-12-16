@@ -7,6 +7,7 @@ mod interval;
 mod memory;
 mod mxcsr;
 mod sha;
+mod shuffle;
 use super::*;
 use crate::ir::Carry;
 use crate::ir::ShiftKind::{self, *};

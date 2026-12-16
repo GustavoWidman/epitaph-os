@@ -28,6 +28,15 @@ impl Reader<'_> {
             let result = b.supplemental(op, &[x], &[y], count, 0);
             self.finish_mmx(dst & 7, Some(result));
         } else {
+            if let (0 | 0x0f, Operand::Register(src)) = (op, source) {
+                use crate::ir::{Shuffle, SseForm};
+                let kind = if op == 0 {
+                    Shuffle::Bytes
+                } else {
+                    Shuffle::Align(count)
+                };
+                b.sse.set(Some(SseForm::Shuffle { dst, src, kind }));
+            }
             let pair = |r| [Reg(VECTOR + 2 * r), Reg(VECTOR + 2 * r + 1)];
             let x = pair(dst);
             let y = self.xmm_source(source, true)?;

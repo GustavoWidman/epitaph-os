@@ -36,6 +36,16 @@ impl Reader<'_> {
         };
         let (r, rm) = self.modrm(64)?;
         let base = crate::VECTOR + 2 * r;
+        if matches!(op, 0xd4 | 0xfc..=0xfe) {
+            if let Some((base, offset)) = self.addr(rm, true).and_then(|a| b.base_offset(a)) {
+                b.sse.set(Some(crate::ir::SseForm::AddMemory {
+                    dst: r,
+                    base,
+                    offset,
+                    bits: if op == 0xd4 { 64 } else { 8 << (op - 0xfc) },
+                }));
+            }
+        }
         // Floating and integer unpacking use identical lane permutations.
         let op = match (op, self.word) {
             (0x14, false) => 0x62,
