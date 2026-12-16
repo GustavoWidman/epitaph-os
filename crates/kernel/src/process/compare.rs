@@ -10,6 +10,7 @@ pub enum Shared {
     Memory,
     Files,
     Fs,
+    Io,
     SignalHandlers,
     /// The list of semaphore operations to take back.
     Undo,
@@ -24,6 +25,7 @@ impl Thread {
     pub fn identity(&self, shared: Shared) -> usize {
         let resources = self.resources.lock();
         match shared {
+            Shared::Io => address(self.io_context.get()),
             Shared::Memory => address(resources.mm.as_ref()),
             Shared::Files => address(resources.files.as_ref()),
             Shared::Fs => address(resources.fs.as_ref()),

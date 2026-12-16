@@ -16,6 +16,7 @@ const KCMP_VM: u32 = 1;
 const KCMP_FILES: u32 = 2;
 const KCMP_FS: u32 = 3;
 const KCMP_SIGHAND: u32 = 4;
+const KCMP_IO: u32 = 5;
 const KCMP_SYSVSEM: u32 = 6;
 
 /// Compares what two threads have: 0 if it is the same, 1 or 2 for an order
@@ -36,6 +37,7 @@ pub fn kcmp(first: Pid, second: Pid, kind: u32, fd1: u64, fd2: u64) -> Result {
             KCMP_FILES => Shared::Files,
             KCMP_FS => Shared::Fs,
             KCMP_SIGHAND => Shared::SignalHandlers,
+            KCMP_IO => Shared::Io,
             KCMP_SYSVSEM => Shared::Undo,
             _ => return Err(Errno::EINVAL),
         };

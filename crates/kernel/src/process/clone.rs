@@ -244,6 +244,14 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         ThreadSignals::new(mask, if shares_stack { altstack } else { NO_ALTSTACK }),
         context,
     );
+    if let Some(context) = thread.io_context.get() {
+        let priority = context.load(Ordering::Relaxed);
+        if args.has(CloneFlags::CLONE_IO) {
+            child.io_context.call_once(|| context.clone());
+        } else if priority != 0 {
+            child.io_context.call_once(|| Arc::new(priority.into()));
+        }
+    }
     let persona = thread.persona.load(Ordering::Relaxed);
     child.persona.store(persona, Ordering::Relaxed);
     child.set_comm(&thread.comm());

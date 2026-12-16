@@ -1,7 +1,7 @@
 //! Scheduling policy and CPU placement.
 
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::time::Duration;
+use core::{sync::atomic::Ordering, time::Duration};
 
 use ::sched::{ioprio::Priority, may_set_nice, Policy, Request, Rights, Scheduling};
 use abi::{sched::*, Errno, Pod, Timespec};
@@ -274,12 +274,19 @@ pub fn sched_get_priority_min(policy: u32) -> Result {
 /// `ioprio_set` gave it; of more, the first of those that apply.
 pub fn ioprio_get(which: u32, who: i32) -> Result {
     let found = io_threads(which, who)?;
+    let priority = |task: &Task| {
+        task.user()
+            .and_then(|thread| thread.io_context.get())
+            .map_or(Priority::NONE, |context| {
+                Priority::from_bits(context.load(Ordering::Relaxed))
+            })
+    };
     let best = match which {
-        IOPRIO_WHO_PROCESS => found[0].io_priority(),
+        IOPRIO_WHO_PROCESS => priority(&found[0]),
         _ => {
             let all = found
                 .iter()
-                .map(|task| task.io_priority().of(task.scheduling()));
+                .map(|task| priority(task).of(task.scheduling()));
             all.reduce(Priority::best).ok_or(Errno::ESRCH)?
         }
     };
@@ -293,11 +300,15 @@ pub fn ioprio_set(which: u32, who: i32, priority: u32) -> Result {
         return Err(Errno::EPERM);
     }
     for task in io_threads(which, who)? {
-        let uid = task.user().ok_or(Errno::ESRCH)?.own_cred().uid;
+        let thread = task.user().ok_or(Errno::ESRCH)?;
+        let uid = thread.own_cred().uid;
         if ![cred.uid, cred.euid].contains(&uid) && !cred.capable(Capability::SysNice) {
             return Err(Errno::EPERM);
         }
-        task.set_io_priority(priority);
+        thread
+            .io_context
+            .call_once(Default::default)
+            .store(priority.to_bits(), Ordering::Relaxed);
     }
     Ok(0)
 }
