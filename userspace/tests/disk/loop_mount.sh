@@ -13,7 +13,15 @@ check() {
 if [ "${1-}" = pressure ]; then
     format /disk.img 96M
     mount -t ext4 -o loop /disk.img /outer
+    (
+        for i in 1 2 3 4; do
+            dd if=/dev/zero of=/writer bs=1M count=32 conv=fsync
+        done
+    ) &
+    writer=$!
     /libexec/pressure 48 24 /outer/pressure
+    wait "$writer"
+    rm /writer
     umount /outer
     check /disk.img
     rm /disk.img

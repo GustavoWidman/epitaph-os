@@ -2,7 +2,7 @@
 set -eu
 mountpoint -q /sys || mount -t sysfs none /sys
 exec /nix/profile/bin/python3 - <<'PY'
-import errno, os, struct
+import errno, os, socket, struct
 from fcntl import ioctl
 from pathlib import Path
 
@@ -48,7 +48,20 @@ number = 27
 name = f"loop{number}"
 path = "/dev/" + name
 sys = Path("/sys/block") / name
+NETLINK_KOBJECT_UEVENT = 15
+events = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_KOBJECT_UEVENT)
+events.bind((0, 1))
+events.settimeout(2)
+def expect(action):
+    while True:
+        event = events.recv(8192).decode().split("\0")
+        if f"DEVNAME={name}" in event and f"ACTION={action}" in event:
+            assert "SUBSYSTEM=block" in event and "DEVTYPE=disk" in event, event
+            assert "MAJOR=7" in event and f"MINOR={number}" in event, event
+            return
+
 assert ioctl(ctl, ADD, number) == number
+expect("add")
 refused(errno.EEXIST, ioctl, ctl, ADD, number)
 assert os.stat(path).st_rdev == os.makedev(7, number)
 assert (sys / "dev").read_text() == f"7:{number}\n"
@@ -61,6 +74,9 @@ refused(errno.EINVAL, ioctl, disk, GET_STATUS64, 0)
 refused(errno.ENXIO, get, disk)
 refused(errno.EFAULT, ioctl, disk, SET_STATUS64, 0)
 refused(errno.EBADF, ioctl, disk, SET_FD, disk)
+empty = os.open("/dev/loop1", os.O_RDONLY)
+refused(errno.EINVAL, ioctl, disk, SET_FD, empty)
+os.close(empty)
 refused(errno.EBADF, ioctl, disk, CHANGE_FD, -1)
 image = os.open("/loop-image", os.O_CREAT | os.O_RDWR, 0o600)
 os.ftruncate(image, page * 10 + 9)
@@ -71,6 +87,7 @@ exclusive = os.open(path, os.O_RDWR | os.O_EXCL)
 refused(errno.EBUSY, os.open, path, os.O_RDWR | os.O_EXCL)
 refused(errno.EBUSY, ioctl, disk, SET_FD, image)
 ioctl(exclusive, CONFIGURE, config(image, 1024, offset=page, limit=page*4+7))
+expect("change")
 refused(errno.EBUSY, ioctl, disk, BLOCK_SIZE, page)
 os.close(exclusive)
 refused(errno.EBADF, ioctl, disk, SET_FD, -1)
@@ -126,6 +143,7 @@ ioctl(disk, CLR_FD)
 refused(errno.ENXIO, get, disk)
 os.close(disk)
 ioctl(ctl, REMOVE, number)
+expect("remove")
 assert not sys.exists() and not os.path.exists(path)
 refused(errno.ENODEV, ioctl, ctl, REMOVE, number)
 os.unlink("/loop-image")

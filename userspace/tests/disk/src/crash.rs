@@ -539,7 +539,7 @@ fn walk(dir: &str, console: &mut File) {
     }
 }
 
-fn check(console: &mut File) {
+fn check(console: &mut File, on_loop: bool) {
     if fs::metadata(format!("{ROOT}/low")).is_ok() {
         check_copies();
     }
@@ -553,20 +553,16 @@ fn check(console: &mut File) {
         File::open(&path).and_then(|file| file.sync_all()),
         "fsync after the crash",
     );
+    if on_loop {
+        run("umount", &[ROOT]);
+        run("e2fsck", &["-fn", "/crash.img"]);
+    }
     say(console, "crash: checked");
 }
 
 /// Both boots mount the same file. Only the first makes a filesystem in
 /// it. No sync of the outer filesystem follows the inner file's fsync.
 fn loop_mount() {
-    let run = |tool: &str, args: &[&str]| {
-        let result = std::process::Command::new(format!("/nix/profile/bin/{tool}"))
-            .args(args)
-            .status();
-        if !must(result, tool).success() {
-            cases::fail(format!("{tool} failed"));
-        }
-    };
     let image = "/crash.img";
     if !std::path::Path::new(image).exists() {
         must(fs::create_dir(ROOT), "creating the mount point");
@@ -575,6 +571,15 @@ fn loop_mount() {
         sync_dir("/");
     }
     run("mount", &["-t", "ext4", "-o", "loop", image, ROOT]);
+}
+
+fn run(tool: &str, args: &[&str]) {
+    let result = std::process::Command::new(format!("/nix/profile/bin/{tool}"))
+        .args(args)
+        .status();
+    if !must(result, tool).success() {
+        cases::fail(format!("{tool} failed"));
+    }
 }
 
 /// Writes a page at a time, each to a file whose name is durable already.
@@ -606,7 +611,7 @@ fn main() {
         loop_mount();
     }
     if fs::metadata(format!("{ROOT}/started")).is_ok() {
-        check(&mut console);
+        check(&mut console, workload == "loop");
     } else {
         write(
             &mut Rng(0x6372_6173_6800 + seed),
