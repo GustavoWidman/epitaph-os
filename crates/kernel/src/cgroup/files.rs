@@ -98,7 +98,7 @@ pub fn filesystem(
     })
 }
 
-fn parse(text: &[u8]) -> Result<u32> {
+pub(crate) fn parse(text: &[u8]) -> Result<u32> {
     let mut options = 0;
     for option in text.split(|&byte| byte == b',') {
         if option.is_empty() {

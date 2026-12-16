@@ -107,6 +107,11 @@ impl Tmpfs {
         Tmpfs::with("tmpfs", dev, host, owned_by_root(root_perm), [0; 2])
     }
 
+    /// Checks an option before fsconfig adds it to a mount.
+    pub fn check_options(text: &[u8], cred: &Cred, host: &dyn Host) -> Result<()> {
+        Asked::parse(text, cred, host).map(drop)
+    }
+
     /// A tmpfs as `mount` makes it for `cred` with `options`.
     pub fn mounted(
         dev: Dev,

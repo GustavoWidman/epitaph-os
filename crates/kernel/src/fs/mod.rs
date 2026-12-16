@@ -270,6 +270,21 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
     })
 }
 
+/// Checks a single option as fsconfig receives it.
+pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
+    match kind {
+        b"ext4" => ext4::check_options(text),
+        b"tmpfs" | b"devtmpfs" => Tmpfs::check_options(text, &process::cred(), &Kernel),
+        b"proc" => procfs::check_options(text),
+        b"devpts" => devpts::DevPts::check_options(text),
+        b"cgroup2" => cgroup::files::parse(text).map(drop),
+        b"ramfs" if text.starts_with(b"mode=") => {
+            Tmpfs::check_options(text, &process::cred(), &Kernel)
+        }
+        _ => Err(abi::Errno::EINVAL),
+    }
+}
+
 /// A new overlay for `mount`, with the layers and options of `asked`.
 pub fn overlay(asked: Asked, cred: &Arc<Cred>) -> vfs::Result<Arc<dyn FileSystem>> {
     Ok(Overlay::new(asked, cred, &Kernel, &mut next_dev)?)

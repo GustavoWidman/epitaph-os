@@ -74,6 +74,10 @@ impl Options {
     }
 }
 
+pub fn check_options(text: &[u8]) -> Result<()> {
+    DEFAULT.with(text, &process::cred()).map(drop)
+}
+
 pub struct View {
     pub namespace: PidNs,
     pub dev: Dev,

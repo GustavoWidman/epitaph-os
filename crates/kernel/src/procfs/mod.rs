@@ -21,6 +21,7 @@ use self::pid::Scope;
 use self::view::View;
 pub use self::{
     system::{RELEASE, VERSION},
+    view::check_options,
     watch::{mounts_changed, names_changed},
 };
 
