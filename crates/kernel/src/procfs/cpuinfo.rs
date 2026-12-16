@@ -133,32 +133,27 @@ fn flags() -> String {
 
 #[cfg(target_arch = "aarch64")]
 pub(super) fn show() -> String {
-    use core::arch::asm;
+    use crate::arch::aarch64::features;
+    use abi::aarch64::hwcap::FEATURES;
 
-    const FEATURES: [&str; 11] = [
-        "fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp",
-        "asimdhp",
-    ];
-    let midr: u64;
-    // SAFETY: MIDR_EL1 is readable at EL1 and has no side effects.
-    unsafe { asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack, preserves_flags)) };
-    let hwcap = crate::exec::hwcap();
-    let mut features = String::new();
-    for (bit, name) in FEATURES.iter().enumerate() {
-        if hwcap & (1 << bit) != 0 {
-            if !features.is_empty() {
-                features.push(' ');
+    let words = features::hwcaps();
+    let mut names = String::new();
+    for feature in FEATURES {
+        if words[feature.word - 1] & (1 << feature.bit) != 0 {
+            if !names.is_empty() {
+                names.push(' ');
             }
-            features.push_str(name);
+            names.push_str(feature.name);
         }
     }
     let mut out = String::new();
     for id in percpu::online().iter() {
+        let midr = features::midr(id);
         let _ = write!(
             out,
             "processor\t: {id}\n\
              BogoMIPS\t: 125.00\n\
-             Features\t: {features}\n\
+             Features\t: {names}\n\
              CPU implementer\t: {:#04x}\n\
              CPU architecture: 8\n\
              CPU variant\t: {:#x}\n\

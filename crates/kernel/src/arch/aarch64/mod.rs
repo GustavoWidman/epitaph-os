@@ -9,6 +9,7 @@ mod context;
 mod cpu;
 mod debug;
 mod exception;
+pub(crate) mod features;
 mod gic;
 mod gicv2m;
 mod its;

@@ -296,6 +296,7 @@ pub(super) fn init_cpu() {
     }
     super::uaccess::init_cpu();
     super::debug::init_cpu();
+    super::features::init_cpu();
 }
 
 #[unsafe(no_mangle)]
@@ -406,32 +407,7 @@ impl RegisterRead {
 /// Reads an ID register for the program and takes it past the instruction,
 /// if `read` is of one. `HWCAP_CPUID` promises that, and glibc and Go's
 /// runtime rely on it.
-///
-/// It sees the features that need nothing from the kernel, and zero, for
-/// absent, in every other field and register.
 fn read_id(frame: &mut TrapFrame, read: Option<RegisterRead>) -> bool {
-    /// The fields of `ID_AA64PFR0_EL1` that show: FP, AdvSIMD and DIT; and
-    /// those that say that EL0 and EL1 run 64-bit code only.
-    const PFR0_SHOWN: u64 = 0xf << 16 | 0xf << 20 | 0xf << 48;
-    const PFR0_FIXED: u64 = 0x11;
-    /// Those of `ID_AA64ISAR1_EL1`: JSCVT, FCMA, LRCPC, FRINTTS, SB, BF16,
-    /// DGH and I8MM. Pointer authentication would need keys.
-    const ISAR1_SHOWN: u64 = 0xfff << 12 | 0xff << 32 | 0xfff << 44;
-
-    macro_rules! read {
-        ($name:literal) => {{
-            let value: u64;
-            // SAFETY: reading an ID register has no effect.
-            unsafe {
-                asm!(
-                    concat!("mrs {}, ", $name),
-                    out(reg) value,
-                    options(nomem, nostack, preserves_flags)
-                )
-            };
-            value
-        }};
-    }
     let Some(RegisterRead {
         from: (3, 0, 0, crm, op2),
         to,
@@ -439,16 +415,8 @@ fn read_id(frame: &mut TrapFrame, read: Option<RegisterRead>) -> bool {
     else {
         return false;
     };
-    let value = match (crm, op2) {
-        (0, 0) => read!("midr_el1"),
-        // The number of a processor is the kernel's to know.
-        (0, 5) => 1 << 31,
-        (0, 6) => 0,
-        (4, 0) => read!("id_aa64pfr0_el1") & PFR0_SHOWN | PFR0_FIXED,
-        (6, 0) => read!("id_aa64isar0_el1"),
-        (6, 1) => read!("id_aa64isar1_el1") & ISAR1_SHOWN,
-        (2..=7, _) => 0,
-        _ => return false,
+    let Some(value) = super::features::read_id(crm, op2) else {
+        return false;
     };
     if let Some(register) = frame.x.get_mut(to) {
         *register = value;
