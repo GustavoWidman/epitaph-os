@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 abi = { path = "../../crates/abi" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("epitaph"))'] }
