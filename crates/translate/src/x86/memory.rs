@@ -2,7 +2,7 @@
 //! addresses only after consuming any trailing control byte.
 
 use super::{Operand, Reader};
-use crate::ir::{Alu::*, Value, Value::*};
+use crate::ir::{Alu::*, Builder, Op, Value, Value::*};
 use crate::VECTOR;
 
 impl Reader<'_> {
@@ -64,26 +64,66 @@ impl Reader<'_> {
             return None;
         };
         let start = self.addr(Operand::Memory(Reg(super::RDI), false), true)?;
-        let b = self.b;
-        for half in 0..if self.word { 2 } else { 1 } {
-            let source = |n| {
-                if self.word {
-                    Reg(VECTOR + 2 * n + half)
-                } else {
-                    self.physical(n & 7)
-                }
-            };
-            let (data, mask) = (source(data), source(mask));
-            for i in 0..8 {
-                let address = b.alu(Add, start, Imm(u64::from(half * 8 + i)));
-                let byte = b.low(b.alu(Shr, data, Imm(u64::from(i * 8))), 8);
-                let enable = b.alu(Shl, b.bit(mask, i * 8 + 7), Imm(8));
-                b.step(crate::ir::Op::MaskedByte, address, b.alu(Or, byte, enable));
+        let source = |n, half| {
+            if self.word {
+                Reg(VECTOR + 2 * n + half)
+            } else {
+                self.physical(n & 7)
             }
-        }
+        };
+        self.b
+            .masked_store(start, 8, if self.word { 2 } else { 1 }, |i| {
+                (source(data, i), source(mask, i))
+            });
         if !self.word {
             self.finish_mmx(0, None);
         }
         Some(())
+    }
+}
+
+impl Builder {
+    // An atomic byte addition checks write access without overwriting
+    // a concurrent update. The process keeps mappings stable during
+    // an instruction. At most two pages are involved, even for YMM.
+    pub(super) fn probe_split(&self, first: Value, last: Value) {
+        let pages = self.alu(Shr, self.alu(Xor, first, last), Imm(12));
+        let same = self.alu(Eq, pages, Imm(0));
+        for address in [first, last] {
+            self.step(Op::ProbeWrite, address, same);
+        }
+    }
+
+    pub(super) fn masked_store(
+        &self,
+        start: Value,
+        bits: u8,
+        words: u8,
+        source: impl Fn(u8) -> (Value, Value),
+    ) {
+        let mut elements = alloc::vec::Vec::new();
+        let mut first = Imm(0);
+        let mut last = Imm(0);
+        for i in 0..words {
+            let (data, mask) = source(i);
+            for shift in (0..64).step_by(usize::from(bits)) {
+                let addr = self.alu(Add, start, Imm(u64::from(i * 8 + shift / 8)));
+                let value = self.alu(Shr, data, Imm(shift.into()));
+                let active = self.bit(mask, shift + bits - 1);
+                let end = self.alu(Add, addr, Imm(u64::from(bits / 8 - 1)));
+                last = self.select(active, end, last);
+                elements.push((addr, value, active));
+            }
+        }
+        // With an empty mask both endpoints remain zero, so the
+        // same-page check skips both probes.
+        for &(addr, _, active) in elements.iter().rev() {
+            first = self.select(active, addr, first);
+        }
+        self.probe_split(first, last);
+        for (addr, value, active) in elements {
+            let disabled = self.alu(Xor, active, Imm(1));
+            self.step(Op::MaskedStore { bits, disabled }, addr, value);
+        }
     }
 }

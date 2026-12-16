@@ -16,6 +16,7 @@ pub(super) fn check() {
     super::program::vector::masked_faults();
     super::program::vector::half_faults();
     super::program::vector::gather_faults();
+    super::program::vector::store_faults();
     super::mxcsr::half_precision();
     super::program::string_faults();
     register_shuffles(&mut Random(SEED ^ 0xa16));

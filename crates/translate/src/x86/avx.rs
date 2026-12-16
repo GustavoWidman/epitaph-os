@@ -125,10 +125,10 @@ impl Reader<'_> {
             (2, 1, 0x13) | (3, 1, 0x1d) if v.input == 0 && self.rex & 8 == 0 => {
                 self.half_precision(&v)
             }
-            (2, 1, 0x2c | 0x2d) if self.rex & 8 == 0 => {
-                self.masked_load(&v, if v.op == 0x2c { 32 } else { 64 })
+            (2, 1, 0x2c..=0x2f) if self.rex & 8 == 0 => {
+                self.masked_move(&v, if v.op & 1 == 0 { 32 } else { 64 })
             }
-            (2, 1, 0x8c) => self.masked_load(&v, if self.rex & 8 == 0 { 32 } else { 64 }),
+            (2, 1, 0x8c | 0x8e) => self.masked_move(&v, if self.rex & 8 == 0 { 32 } else { 64 }),
             (2, 1, 0x90..=0x93) => self.gather(&v),
             _ => self.lane_operation(&v),
         }
@@ -182,15 +182,13 @@ impl Reader<'_> {
                         let value = self.b.load_lane(addr, high);
                         self.b.write_vector(r, high, value);
                     }
-                } else if aligned {
-                    // A 32-byte aligned transfer cannot straddle pages.
+                } else {
+                    if !aligned {
+                        self.b.probe_split(addr, self.b.alu(Add, addr, Imm(31)));
+                    }
                     self.b.transfer(addr, VECTOR + 2 * r, false);
                     self.b
                         .transfer(self.b.alu(Add, addr, Imm(16)), UPPER + 2 * r, false);
-                } else {
-                    // Two stores would expose a partial result if the
-                    // upper page were protected.
-                    return None;
                 }
             }
         }

@@ -105,9 +105,13 @@ pub(super) enum Op {
         load: bool,
         slot: u8,
     },
-    /// Store the low byte only if bit eight is set. A masked lane
-    /// cannot be implemented by reading and rewriting the old byte.
-    MaskedByte,
+    /// A masked-off element must not touch its address.
+    MaskedStore {
+        bits: u8,
+        disabled: Value,
+    },
+    /// Atomically add zero to one byte when a store spans pages.
+    ProbeWrite,
     /// Read a selected element, otherwise return zero without
     /// evaluating the address as a host memory operand.
     MaskedLoad(u8),
@@ -151,7 +155,7 @@ pub(super) struct Step {
 impl Step {
     pub(super) fn inputs(&self) -> impl Iterator<Item = Value> {
         let extra = match self.op {
-            Op::StoreQuad(high) => Some(high),
+            Op::StoreQuad(high) | Op::MaskedStore { disabled: high, .. } => Some(high),
             _ => None,
         };
         self.args.into_iter().chain(extra)

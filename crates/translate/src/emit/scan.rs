@@ -44,7 +44,8 @@ impl Scan {
                 || matches!(
                     s.op,
                     Op::Store(..)
-                        | Op::MaskedByte
+                        | Op::MaskedStore { .. }
+                        | Op::ProbeWrite
                         | Op::StoreQuad(_)
                         | Op::Commit(_)
                         | Op::SkipZero(_)

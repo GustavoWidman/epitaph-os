@@ -13,6 +13,7 @@ use std::{
 
 const GUARD: usize = DATA + PAGE;
 const VECTOR_BYTES: usize = 16;
+const PROTECTED_BYTES: usize = 32;
 const SENTINEL: u8 = 0x55;
 const SEGMENTS: usize = 16;
 static SNAPSHOT: AtomicPtr<State> = AtomicPtr::new(ptr::null_mut());
@@ -31,7 +32,7 @@ extern "C" fn resume(_: i32, _: *const abi::Siginfo, frame: *const fault::Uconte
             let state = (*frame).uc_mcontext.rdi;
             ptr::copy_nonoverlapping(state as *const State, out, 1);
         }
-        for byte in GUARD - VECTOR_BYTES..GUARD {
+        for byte in GUARD - PROTECTED_BYTES..GUARD {
             if (byte as *const u8).read_volatile() != SENTINEL {
                 PARTIAL.store(true, Ordering::Release);
             }
@@ -50,15 +51,15 @@ fn protect(out: *mut State) {
     // running any case. No guest is active during the protection change.
     unsafe {
         ptr::write_bytes(
-            (GUARD - VECTOR_BYTES) as *mut u8,
+            (GUARD - PROTECTED_BYTES) as *mut u8,
             SENTINEL,
-            2 * VECTOR_BYTES,
+            2 * PROTECTED_BYTES,
         );
         assert_eq!(memory::mprotect(GUARD as *mut _, PAGE, 0), 0);
     }
 }
 
-fn completed(split: usize, value: [u64; 2]) {
+fn completed<const N: usize>(split: usize, value: [u64; N]) {
     SNAPSHOT.store(ptr::null_mut(), Ordering::Release);
     assert!(FAULTED.load(Ordering::Acquire));
     assert!(
@@ -66,7 +67,7 @@ fn completed(split: usize, value: [u64; 2]) {
         "partial store at split {split}"
     );
     // SAFETY: The retry completed and both private pages are readable.
-    let actual = unsafe { ((GUARD - split) as *const [u64; 2]).read_unaligned() };
+    let actual = unsafe { ((GUARD - split) as *const [u64; N]).read_unaligned() };
     assert_eq!(actual, value);
 }
 

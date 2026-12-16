@@ -121,3 +121,36 @@ pub(crate) fn gather_faults() {
     }
     fault::install().unwrap();
 }
+
+pub(crate) fn store_faults() {
+    let mut rng = Random(SEED ^ 0x8e);
+    for split in 1..32 {
+        for (map, control, op) in [(0xe1, 0x7c, 0x11), (0xe2, 0x75, 0x2e), (0xe2, 0xf5, 0x8e)] {
+            let mut c = crate::integer::sample(Arch::X86, &mut rng);
+            c.before.r[6] = (GUARD - split) as u64;
+            c.before.v[1] = [u64::MAX; 2];
+            c.before.v[17] = [u64::MAX; 2];
+            c.bytes.extend([0xc4, map, control, op, 6]);
+            let mut snapshot = State::default();
+            protect(&mut snapshot);
+            c.linked_with(host::features());
+            let [a, b] = c.before.v[0];
+            let [c0, d] = c.before.v[16];
+            completed(split, [a, b, c0, d]);
+            assert_eq!(snapshot, c.before);
+        }
+    }
+    // The entire address range is inaccessible. A zero mask must
+    // suppress even the permission probes before the following load.
+    let mut c = crate::integer::sample(Arch::X86, &mut rng);
+    c.before.r[6] = GUARD as u64;
+    c.before.v[1] = [0; 2];
+    c.before.v[17] = [0; 2];
+    c.bytes.extend([0xc4, 0xe2, 0x75, 0x8e, 6, 0x8b, 6]);
+    let mut snapshot = State::default();
+    protect(&mut snapshot);
+    c.linked();
+    completed(0, [u64::from_le_bytes([SENTINEL; 8]); 4]);
+    assert_eq!(snapshot.pc, 5);
+    fault::install().unwrap();
+}

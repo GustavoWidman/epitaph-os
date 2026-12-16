@@ -62,9 +62,19 @@ impl Cpu {
                     }
                     u64::from_le_bytes(data)
                 }
-                Op::MaskedByte => {
-                    if y & 0x100 != 0 {
-                        *self.memory.get_mut(x as usize)? = y as u8;
+                Op::MaskedStore { bits, disabled } => {
+                    if get(disabled, &temps, &self.slots) == 0 {
+                        let n = usize::from(bits / 8);
+                        self.memory
+                            .get_mut(x as usize..)?
+                            .get_mut(..n)?
+                            .copy_from_slice(&y.to_le_bytes()[..n]);
+                    }
+                    0
+                }
+                Op::ProbeWrite => {
+                    if y == 0 {
+                        self.memory.get_mut(x as usize)?;
                     }
                     0
                 }

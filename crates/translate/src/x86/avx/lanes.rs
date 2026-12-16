@@ -20,10 +20,17 @@ impl Reader<'_> {
         Some(result)
     }
 
-    pub(super) fn masked_load(&mut self, v: &Vex, width: u8) -> Option<()> {
+    pub(super) fn masked_move(&mut self, v: &Vex, width: u8) -> Option<()> {
         let (dst, rm) = self.modrm(64)?;
         let addr = self.addr(rm, true)?;
         let b = self.b;
+        if v.op & 2 != 0 {
+            b.masked_store(addr, width, if v.long { 4 } else { 2 }, |i| {
+                let word = |r| pair(r, i >= 2)[usize::from(i % 2)];
+                (word(dst), word(v.input))
+            });
+            return Some(());
+        }
         b.lanes_to(dst, v.long, |high| {
             Some(core::array::from_fn(|j| {
                 let mask = pair(v.input, high)[j];

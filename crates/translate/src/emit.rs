@@ -247,6 +247,25 @@ fn body<M: Machine>(
             Value::Temp(t) => map[t],
         };
         for (t, s) in i.steps.iter().enumerate().filter(|(_, s)| s.live) {
+            if matches!(s.op, Op::MaskedStore { .. } | Op::ProbeWrite) {
+                let (skip, op, data) = match s.op {
+                    Op::MaskedStore { bits, disabled } => (disabled, Op::Store(bits, 0), s.args[1]),
+                    Op::ProbeWrite => (
+                        s.args[1],
+                        Op::Atomic(8, crate::ir::Atomic::Add),
+                        Value::Imm(0),
+                    ),
+                    _ => unreachable!(),
+                };
+                m.read(false, place(skip));
+                let end = m.jump(true);
+                m.read(false, place(s.args[0]));
+                m.read(true, place(data));
+                m.apply(op, features);
+                let next = m.code().len();
+                m.patch(end, next);
+                continue;
+            }
             if let Op::Commit(slot) = s.op {
                 m.copy(place(s.args[0]), Place::State(slot));
                 continue;
@@ -287,7 +306,6 @@ fn body<M: Machine>(
             if !matches!(
                 s.op,
                 Op::Store(..)
-                    | Op::MaskedByte
                     | Op::SkipZero(_)
                     | Op::Fence
                     | Op::ComparePair(_)

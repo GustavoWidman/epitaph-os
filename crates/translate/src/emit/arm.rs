@@ -535,12 +535,7 @@ impl Machine for Arm {
                 self.access(features, bits, true, 1, 1, 0);
                 self.bind(skip);
             }
-            Op::MaskedByte => {
-                self.extract(3, 2, 8, 1);
-                let skip = self.branch_zero(3, true);
-                self.access(features, 8, false, 1, 2, 0);
-                self.bind(skip);
-            }
+            Op::MaskedStore { .. } | Op::ProbeWrite => unreachable!(),
             Op::Population => self.population(),
             Op::Crc { bits, castagnoli } => self.crc(bits, castagnoli, features.crc32),
             Op::SignedFloat(bits) => self.signed_float(bits),
