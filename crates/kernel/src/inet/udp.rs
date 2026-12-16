@@ -288,6 +288,10 @@ impl UdpSocket {
         if state.local.is_some() {
             return Err(Errno::EINVAL);
         }
+        if state.options.no_port && addr.port() == 0 {
+            state.local = Some(addr);
+            return Ok(());
+        }
         self.take_port(&mut state, addr)
     }
 
@@ -302,15 +306,15 @@ impl UdpSocket {
             }
             return Ok(());
         };
-        if state.local.is_none() {
+        if state.local.is_none_or(|addr| addr.port() == 0) {
             may_autobind()?;
         }
         let remote = destination(remote);
         let bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
         let flow = state.options.flow(ip::UDP, bound, remote);
         let source = super::path(&self.net, flow)?.source()?;
-        if state.local.is_none() {
-            let any = SocketAddr::new(self.family.any(), 0);
+        if state.local.is_none_or(|addr| addr.port() == 0) {
+            let any = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
             self.take_port(&mut state, any)?;
         }
         let local = state.local.expect("bound");
@@ -329,7 +333,7 @@ impl UdpSocket {
     pub fn bind_device(&self, device: u32) -> Result<(), Errno> {
         let mut state = self.state.lock();
         state.options.device = device;
-        let Some(local) = state.local else {
+        let Some(local) = state.local.filter(|local| local.port() != 0) else {
             return Ok(());
         };
         let ports = &self.net.inet.udp;
@@ -396,7 +400,7 @@ impl UdpSocket {
     ) -> Result<usize, Errno> {
         let length = data.len();
         let mut state = self.state.lock();
-        if state.local.is_none() {
+        if state.local.is_none_or(|addr| addr.port() == 0) {
             may_autobind()?;
         }
         if let Some(error) = state.error.take() {
@@ -430,8 +434,8 @@ impl UdpSocket {
                 return Err(Errno::EACCES);
             }
             let source = path.source()?;
-            if state.local.is_none() {
-                let any = SocketAddr::new(self.family.any(), 0);
+            if state.local.is_none_or(|addr| addr.port() == 0) {
+                let any = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
                 self.take_port(&mut state, any)?;
             }
             let local = state.local.expect("bound");

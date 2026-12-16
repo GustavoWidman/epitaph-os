@@ -393,6 +393,10 @@ impl Connection {
         self.snd_end.since(self.snd_una)
     }
 
+    pub fn unsent(&self) -> usize {
+        self.snd_end.since(self.snd_nxt)
+    }
+
     /// Whether `poll` reports the socket writable: the queue at most two
     /// thirds full, as Linux's `sk_stream_is_writeable` has it.
     pub fn writable(&self) -> bool {

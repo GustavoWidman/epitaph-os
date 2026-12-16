@@ -65,6 +65,7 @@ pub(super) const SO_PRIORITY: u32 = 12;
 pub(super) const SO_RCVTIMEO: u32 = SocketOption::SO_RCVTIMEO.0;
 pub(super) const SO_SNDTIMEO: u32 = SocketOption::SO_SNDTIMEO.0;
 const SO_BINDTODEVICE: u32 = 25;
+const SO_BINDTOIFINDEX: u32 = 62;
 pub(super) const SO_MARK: u32 = 36;
 const SO_MAX_PACING_RATE: u32 = 47;
 pub(super) const SO_TXTIME: u32 = 61;
@@ -722,6 +723,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             name if Stamps::timestamping(name) => options.stamps.flags().to_vec(),
             name if Stamps::have(name) => int(options.stamps.is_on(name).into()),
             SO_BINDTODEVICE => bound_device(&socket),
+            SO_BINDTOIFINDEX => int(options.device.into()),
             SO_MARK => int(options.mark as i32 as i64),
             name => match SocketOption(name) {
                 SocketOption::SO_TYPE => int(kind(&socket).into()),
@@ -752,7 +754,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 }),
                 SocketOption::SO_DONTROUTE => int(0),
                 SocketOption::SO_OOBINLINE => int(options.oob_inline.into()),
-                SocketOption::SO_RCVLOWAT | SocketOption::SO_SNDLOWAT => int(1),
+                SocketOption::SO_RCVLOWAT => int(options.low_water as i64),
+                SocketOption::SO_SNDLOWAT => int(1),
                 SocketOption::SO_LINGER => {
                     let mut linger = int(options.linger.is_some().into());
                     linger.extend(int(options.linger.unwrap_or(0).into()));
@@ -775,7 +778,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 TCP_QUICKACK => int(options.quickack.into()),
                 TCP_MAXSEG => int(tcp.info().snd_mss.max(536).into()),
                 TCP_LINGER2 => int(60),
-                TCP_WINDOW_CLAMP | TCP_FASTOPEN | TCP_NOTSENT_LOWAT => int(0),
+                TCP_WINDOW_CLAMP | TCP_FASTOPEN => int(0),
+                TCP_NOTSENT_LOWAT => int(options.notsent_lowat.into()),
                 TCP_INFO => tcp.info().to_linux(),
                 TCP_CONGESTION => b"reno\0\0\0\0\0\0\0\0\0\0\0\0".to_vec(),
                 _ => return Err(Errno::ENOPROTOOPT),
@@ -797,7 +801,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IP_FREEBIND => int(options.freebind.into()),
             IP_TRANSPARENT => int(options.transparent.into()),
             IP_MTU_DISCOVER => int(options.discover as i64),
-            IP_RECVERR | IP_HDRINCL | IP_BIND_ADDRESS_NO_PORT => int(0),
+            IP_RECVERR | IP_HDRINCL => int(0),
+            IP_BIND_ADDRESS_NO_PORT => int(options.no_port.into()),
             IP_MULTICAST_TTL => int(options.multicast.hops.into()),
             IP_MULTICAST_IF => options.multicast_address.octets().to_vec(),
             IP_MULTICAST_LOOP => int(options.multicast.looping.into()),
@@ -999,19 +1004,23 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 let on = flag()?;
                 set_common(&socket, |options| options.stamps.set(name, on));
             }
-            SO_BINDTODEVICE => {
-                let mut name = [0u8; 16];
-                let take = (length as usize).min(name.len());
-                uaccess::copy_from_user(value, &mut name[..take])?;
-                let end = name.iter().position(|&byte| byte == 0).unwrap_or(take);
-                let device = match &name[..end] {
-                    b"" => 0,
-                    name => socket
-                        .net()
-                        .config()
-                        .link_named(name)
-                        .ok_or(Errno::ENODEV)?
-                        .index(),
+            SO_BINDTODEVICE | SO_BINDTOIFINDEX => {
+                let device = if name == SO_BINDTOIFINDEX {
+                    u32::try_from(read_int(value, length)?).map_err(|_| Errno::EINVAL)?
+                } else {
+                    let mut name = [0u8; 16];
+                    let take = (length as usize).min(name.len());
+                    uaccess::copy_from_user(value, &mut name[..take])?;
+                    let end = name.iter().position(|&byte| byte == 0).unwrap_or(take);
+                    match &name[..end] {
+                        b"" => 0,
+                        name => socket
+                            .net()
+                            .config()
+                            .link_named(name)
+                            .ok_or(Errno::ENODEV)?
+                            .index(),
+                    }
                 };
                 let bound = common(&socket).device;
                 if bound != 0 && bound != device && !socket.net().allows(Capability::NetRaw) {
@@ -1083,10 +1092,15 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     let on = flag()?;
                     set_common(&socket, |options| options.oob_inline = on);
                 }
-                SocketOption::SO_DONTROUTE
-                | SocketOption::SO_RCVLOWAT
-                | SocketOption::SO_SNDLOWAT => {
-                    read_int(value, length)?;
+                SocketOption::SO_RCVLOWAT => {
+                    let number = read_int(value, length)?;
+                    let size = if number < 0 { i32::MAX } else { number.max(1) } as usize;
+                    let size = if matches!(socket, Socket::Tcp(_)) {
+                        size.min(buffers(&socket).1 / 2)
+                    } else {
+                        size
+                    };
+                    set_common(&socket, |options| options.low_water = size);
                 }
                 _ => return Err(Errno::ENOPROTOOPT),
             },
@@ -1134,7 +1148,9 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     }
                     tcp.set_options(|options| options.max_segment = number as u32);
                 }
-                TCP_LINGER2 | TCP_WINDOW_CLAMP | TCP_FASTOPEN | TCP_NOTSENT_LOWAT => {}
+                TCP_NOTSENT_LOWAT => {
+                    tcp.set_options(|options| options.notsent_lowat = number as u32)
+                }
                 _ => return Err(Errno::ENOPROTOOPT),
             }
         }
@@ -1201,7 +1217,11 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 IP_ADD_MEMBERSHIP..=MCAST_MSFILTER => {
                     multicast::membership(&socket, false, name, value, length)?
                 }
-                IP_RECVERR | IP_HDRINCL | IP_BIND_ADDRESS_NO_PORT => {}
+                IP_BIND_ADDRESS_NO_PORT => {
+                    let on = flag()?;
+                    set_common(&socket, |options| options.no_port = on);
+                }
+                IP_HDRINCL if !matches!(socket, Socket::Raw(_)) => return Err(Errno::ENOPROTOOPT),
                 _ => return Err(Errno::ENOPROTOOPT),
             }
         }
@@ -1259,7 +1279,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
             IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP | MCAST_JOIN_GROUP..=MCAST_MSFILTER => {
                 multicast::membership(&socket, true, name, value, length)?
             }
-            IPV6_RECVERR => {}
+
             IPV6_MTU_DISCOVER => set_discover(&socket, value, length)?,
             IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {
                 let on = flag()?;

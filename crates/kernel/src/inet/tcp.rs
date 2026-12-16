@@ -144,6 +144,7 @@ pub struct Options {
     pub max_segment: u32,
     pub user_timeout: u32,
     pub quickack: bool,
+    pub notsent_lowat: u32,
 }
 
 impl Default for Options {
@@ -161,6 +162,7 @@ impl Default for Options {
             max_segment: 0,
             user_timeout: 0,
             quickack: true,
+            notsent_lowat: 0,
         }
     }
 }
@@ -489,7 +491,9 @@ impl TcpSocket {
     /// Whether `poll` reports the socket writable.
     fn is_writable(&self, state: &State, connection: &Connection) -> bool {
         let Some(pair) = state.pair.as_ref().filter(|_| self.goes_straight(state)) else {
-            return connection.writable();
+            let limit = state.options.notsent_lowat;
+            return connection.writable()
+                && (limit == 0 || connection.unsent().saturating_mul(2) < limit as usize);
         };
         let below = writable_below(pair, connection);
         let is_ready = || pair.unread(connection.written_to()) < below;
@@ -508,6 +512,11 @@ impl TcpSocket {
             Some(pair) if self.goes_straight(state) => {
                 let room = connection.config.send_buffer + pair.room();
                 room.saturating_sub(pair.unread(connection.written_to()))
+            }
+            _ if state.options.notsent_lowat != 0
+                && connection.unsent() >= state.options.notsent_lowat as usize =>
+            {
+                0
             }
             _ => connection.send_space(),
         }
@@ -558,6 +567,10 @@ impl TcpSocket {
         if state.local.is_some() || !matches!(state.phase, Phase::Idle) {
             return Err(Errno::EINVAL);
         }
+        if state.options.common.no_port && addr.port() == 0 {
+            state.local = Some(addr);
+            return Ok(());
+        }
         self.take_port(&mut state, addr)
     }
 
@@ -582,7 +595,8 @@ impl TcpSocket {
             Phase::Idle => {}
         }
         if !state.bound {
-            self.take_port(&mut state, SocketAddr::new(self.family.any(), 0))?;
+            let local = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
+            self.take_port(&mut state, local)?;
         }
         let local = state.local.expect("bound");
         let ports = &self.net.inet.tcp;
@@ -648,8 +662,8 @@ impl TcpSocket {
             }
             _ => path.source()?,
         };
-        let automatic = state.local.is_none();
-        let port = match state.local {
+        let automatic = !state.bound;
+        let port = match state.local.filter(|_| state.bound) {
             Some(local) => local.port(),
             None => {
                 // A port other connections hold is shared unless one of
@@ -1028,6 +1042,11 @@ impl TcpSocket {
             _ if !connection.can_send() => return Err(Errno::EPIPE),
             _ => {}
         }
+        if state.options.notsent_lowat != 0
+            && connection.unsent() >= state.options.notsent_lowat as usize
+        {
+            return Ok(0);
+        }
         let take = connection.send_space().min(source.len());
         if take > 0 || source.len() == 0 {
             self.queue(
@@ -1109,7 +1128,7 @@ impl TcpSocket {
         loop {
             let mut out = Queue::new(&self.net);
             let mut pieces: [Bytes; PIECES] = Default::default();
-            let (taken, waiting) = {
+            let (taken, waiting, low_water) = {
                 let mut state = self.look();
                 if copied > 0
                     && (state.has_only_failed()
@@ -1127,7 +1146,7 @@ impl TcpSocket {
                     &mut waiting,
                     &mut out,
                 );
-                (taken, waiting)
+                (taken, waiting, state.options.common.low_water)
             };
             out.flush();
             if let Some(head) = waiting.as_ref().and_then(|pair| pair.other_head()) {
@@ -1153,7 +1172,7 @@ impl TcpSocket {
                 }
                 Ok(Take::End) => return Ok(copied),
                 Ok(Take::Empty) if length == 0 => return Ok(0),
-                Ok(Take::Empty) if copied > 0 && !flags.wait_all => return Ok(copied),
+                Ok(Take::Empty) if copied >= low_water && !flags.wait_all => return Ok(copied),
                 Ok(Take::Empty) => {}
                 Err(err) => return if copied > 0 { Ok(copied) } else { Err(err) },
             }
@@ -1361,7 +1380,7 @@ impl TcpSocket {
     pub fn bind_device(&self, device: u32) -> Result<(), Errno> {
         let mut state = self.state.lock();
         state.options.common.device = device;
-        let Some(local) = state.local else {
+        let Some(local) = state.local.filter(|_| state.bound) else {
             return Ok(());
         };
         let ports = &self.net.inet.tcp;
@@ -1489,7 +1508,10 @@ impl TcpSocket {
                     let skip = usize::from(
                         !state.options.common.oob_inline && connection.urgent_offset() == Some(0),
                     );
-                    if connection.readable() > skip || connection.fin_received() || read_shut {
+                    if connection.readable().saturating_sub(skip) >= state.options.common.low_water
+                        || connection.fin_received()
+                        || read_shut
+                    {
                         ready = ready | READABLE;
                     }
                     if connection.fin_received() || read_shut {
