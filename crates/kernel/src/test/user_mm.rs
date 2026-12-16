@@ -410,7 +410,7 @@ fn layouts() -> TestResult {
                 let layout = Layout::new(limit);
                 let room = layout.stack_top - layout.mmap_top;
                 let fits = room >= limit.min(USER_END / 4 * 3)
-                    && layout.stack_top < USER_END
+                    && layout.stack_top <= USER_END
                     && layout.mmap_top > 8 * TIB
                     && layout.program + layout.before_heap < USER_END - 8 * TIB;
                 result = result.and(check(fits, "a layout leaves too little room"));

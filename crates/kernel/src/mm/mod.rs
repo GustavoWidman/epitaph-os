@@ -18,6 +18,12 @@ use epitaph_boot::{BootInfo, EfiMemoryDescriptor};
 
 pub const PAGE_SIZE: usize = 4096;
 
+/// Where the addresses of programs end. The last page of the lower half stays
+/// free on `x86_64`: a `syscall` at its end would return to an address that is
+/// not canonical, for which the CPU faults in the kernel.
+#[cfg(target_arch = "x86_64")]
+pub const USER_END: u64 = 0x0000_7fff_ffff_f000;
+#[cfg(target_arch = "aarch64")]
 pub const USER_END: u64 = 0x0000_8000_0000_0000;
 pub const PHYS_OFFSET: u64 = epitaph_boot::PHYS_OFFSET;
 pub const KERNEL_DYNAMIC_START: u64 = 0xffff_c000_0000_0000;

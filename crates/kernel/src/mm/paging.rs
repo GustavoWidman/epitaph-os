@@ -27,7 +27,7 @@ use crate::{
 const ENTRIES_PER_TABLE: usize = 512;
 const LEVELS: usize = 4;
 /// Root slots below `USER_END`; the rest belong to the kernel.
-const USER_ROOT_SLOTS: usize = (USER_END >> 39) as usize;
+const USER_ROOT_SLOTS: usize = USER_END.div_ceil(1 << 39) as usize;
 
 /// Access rights of a mapping. Every mapping is readable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
