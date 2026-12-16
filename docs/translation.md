@@ -66,7 +66,8 @@ and reserves one spill frame for the block.
 
 Arm keeps x86 carry inverted so that subtraction feeds unsigned branches
 directly. The fault site describes any pending flag calculation, including
-parity and auxiliary carry. The reverse backend can fuse a comparison
+parity and auxiliary carry. A fault can recover a signed multiply's
+overflow from the product or a zero idiom's flags from constants. The reverse backend can fuse a comparison
 with its immediate branch consumer. Other Arm flag values live in State.
 
 An x86 guest sees x86-64-v2, AES, PCLMULQDQ, MOVBE and SHA in CPUID.
@@ -86,7 +87,10 @@ and fault recovery. The supported mode masks floating-point traps.
 For a run of scalar double additions, subtractions and multiplications,
 the Arm emitter checks the input exponents once. It bounds both
 magnitude and spacing of intermediate results to exclude overflow and
-subnormals even on cancellation. Other inputs use per-operation checks.
+subnormals even on cancellation. Across a conditional branch it can
+extend the proof along the fallthrough and commit the results before
+each side exit. Direct scalar writes also require the displaced upper
+lanes to be zero. Other inputs use per-operation checks.
 SSE arithmetic on an x86 host retains the CPU's NaN choice. On Arm it
 follows the first-NaN rule in Intel SDM volume 1, table 4-8.
 
@@ -298,7 +302,7 @@ measurements. Means are geometric. The eight-workload set ends at VM.
 
 | Work | Count | Automatic | Ordered | box64 | FEX |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| sqlite | 1536 | 2.390× | 4.167× | 1.56× | 1.75× |
+| sqlite | 1536 | 2.292× | 4.138× | 1.56× | 1.75× |
 | zstd | 1280 | 1.643× | 2.752× | 1.21× | 3.20× |
 | sha256sum | 2688 | 0.402× | 0.493× | 0.75× | 0.37× |
 | bzip2 | 128 | 1.336× | 1.688× | 1.24× | 1.54× |
@@ -306,21 +310,21 @@ measurements. Means are geometric. The eight-workload set ends at VM.
 | gzip | 130 | 1.029× | 1.266× | 1.29× | 1.29× |
 | links | 3328 | 0.993× | 1.258× | 1.29× | 1.31× |
 | vm | 1664 | 1.398× | 1.498× | 1.71× | 1.44× |
-| mandelbrot | 49152 | 2.555× | 2.545× | 2.08× | 1.13× |
+| mandelbrot | 49152 | 1.217× | 1.214× | 2.08× | 1.13× |
 | strings | 2304 | 1.412× | 2.222× | 1.57× | 1.16× |
 | lua | 32768 | 4.324× | 3.606× | 4.64× | 3.40× |
 | json | 5120 | 2.310× | 3.528× | 2.03× | 2.20× |
 | aes-ctr | 2560 | 0.106× | 0.172× | 0.11× | 0.10× |
 | sha256 | 3712 | 0.657× | 0.662× | 0.96× | 0.51× |
-| Mean of 8 | | 1.113× | 1.603× | 1.16× | 1.39× |
-| Mean of 14 | | 1.135× | 1.522× | 1.19× | 1.15× |
+| Mean of 8 | | 1.107× | 1.602× | 1.16× | 1.39× |
+| Mean of 14 | | 1.073× | 1.443× | 1.19× | 1.15× |
 
 Individual boots varied substantially. Dense ranged from 0.76× to
 1.72× and Lua from 2.88× to 4.42×. The native Arm Lua 5.5.1 reference
 was cross-compiled with Zig at -O2, which also limits comparability.
 The x86 guest used the packaged static build.
 
-On Arm, SQLite used 2.428 host instructions per guest instruction,
+On Arm, SQLite used 2.342 host instructions per guest instruction,
 Lua 2.497 and VM 2.848. A register jump took seven instructions and
 an indexed memory jump eight. In the reverse direction VM used 3.504
 x86 instructions per Arm instruction. Its indirect call took 19 and
