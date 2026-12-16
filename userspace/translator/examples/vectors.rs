@@ -4,6 +4,8 @@
 
 #[path = "../src/cache.rs"]
 mod cache;
+#[path = "vectors/ordering.rs"]
+mod ordering;
 
 use std::{env, fs, ptr};
 use translate::{translate, Arch, Exit, Features, State};
@@ -26,6 +28,42 @@ unsafe extern "C" {
     fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
     fn munmap(addr: usize, len: usize) -> i32;
     fn mprotect(addr: usize, len: usize, prot: i32) -> i32;
+}
+
+/// A test function mapped writable while being built, then executable.
+struct Code {
+    address: usize,
+    size: usize,
+}
+impl Code {
+    fn new(bytes: &[u8]) -> Self {
+        let size = bytes.len();
+        // SAFETY: The copy fits in a fresh private mapping. It has no
+        // other users until after the protection change.
+        unsafe {
+            let address = mmap(0, size, 3, 0x22, -1, 0);
+            assert_ne!(address, usize::MAX);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, size);
+            #[cfg(target_arch = "aarch64")]
+            cache::synchronize(address, size);
+            assert_eq!(mprotect(address, size, 5), 0);
+            Self { address, size }
+        }
+    }
+    /// The bytes must implement the C ABI and may access only the test
+    /// page and the supplied State.
+    unsafe fn run(&self, state: &mut State) {
+        // SAFETY: The caller supplies a valid test function. The code
+        // stays mapped until the borrow ends.
+        let run: extern "C" fn(*mut State) = unsafe { std::mem::transmute(self.address) };
+        run(state)
+    }
+}
+impl Drop for Code {
+    fn drop(&mut self) {
+        // SAFETY: Code owns this mapping and all calls have returned.
+        assert_eq!(unsafe { munmap(self.address, self.size) }, 0)
+    }
 }
 
 struct Random(u64);
@@ -184,23 +222,14 @@ impl Case {
             block.code
         };
         let mut data = self.memory;
-        let size = code.len();
-        // SAFETY: Generated inputs contain only the register operations
-        // above and accesses wholly in the reserved page. Both wrappers
+        let code = Code::new(&code);
+        // SAFETY: Inputs only address the reserved page. Both wrappers
         // preserve the ABI, including the stack and direction flag. No
         // bytes read from a recording ever become code or an address.
         unsafe {
-            let address = mmap(0, size, 3, 0x22, -1, 0);
-            assert_ne!(address, usize::MAX);
-            ptr::copy_nonoverlapping(code.as_ptr(), address as *mut u8, size);
-            #[cfg(target_arch = "aarch64")]
-            cache::synchronize(address, size);
-            assert_eq!(mprotect(address, size, 5), 0);
             ptr::copy_nonoverlapping(data.as_ptr(), DATA as *mut u64, MEMORY);
-            let run: extern "C" fn(*mut State) = std::mem::transmute(address);
-            run(&mut state);
+            code.run(&mut state);
             ptr::copy_nonoverlapping(DATA as *const u64, data.as_mut_ptr(), MEMORY);
-            assert_eq!(munmap(address, size), 0)
         }
         if direct {
             for (slot, i) in self.flags().iter().enumerate() {
@@ -260,6 +289,7 @@ fn main() {
     // MAP_FIXED_NOREPLACE refuses a collision. Check the address as well.
     assert_eq!(unsafe { mmap(DATA, PAGE, 3, 0x100022, -1, 0) }, DATA);
     match args.first().map(String::as_str) {
+        Some("ordering") => ordering::check(args[1].parse().unwrap()),
         Some("replay") => {
             let file = fs::read_to_string(&args[1]).unwrap();
             let mut lines = file.lines().filter(|s| !s.starts_with('#'));
