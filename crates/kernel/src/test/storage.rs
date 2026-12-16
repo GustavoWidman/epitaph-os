@@ -346,6 +346,15 @@ fn batch_merges() -> TestResult {
                 ],
             "the reads did not merge as the limits allow",
         )?;
+        let stats = device.stats().line();
+        check(
+            stats.split_whitespace().take(3).eq(["3", "3", "6"]),
+            "wrong count of completed reads, merges or sectors",
+        )?;
+        check(
+            device.stats().inflight() == [0, 0],
+            "a completed request is still in flight",
+        )?;
         let byte = |offset: u64| unsafe {
             PhysAddr::new(buffer.as_u64() + offset)
                 .to_virt()
