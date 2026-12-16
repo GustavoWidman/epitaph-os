@@ -223,6 +223,7 @@ numbers! {
     setresuid 117 147
     setreuid 113 145
     setsid 112 157
+    setsockopt 54 208
     settimeofday 164 170
     setuid 105 146
     setxattr 188 5

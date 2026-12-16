@@ -584,6 +584,19 @@ fn buffers(socket: &Socket) -> (usize, usize) {
     )
 }
 
+/// The error for an option that `socket` does not have: a raw socket of
+/// another protocol than ICMP has no filter for its messages.
+fn unknown_option(socket: &Socket, level: u32, name: u32) -> Errno {
+    let filter = match socket.family() {
+        Family::V4 => level == SOL_RAW && name == ICMP_FILTER,
+        Family::V6 => level == IPPROTO_ICMPV6,
+    };
+    match socket {
+        Socket::Raw(raw) if filter && !raw.ping && !raw.filters(raw.family) => Errno::EOPNOTSUPP,
+        _ => Errno::ENOPROTOOPT,
+    }
+}
+
 pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Result {
     let filter = || match &socket {
         Socket::Tcp(socket) => socket.filter(),
@@ -707,10 +720,13 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
         (SOL_RAW, Socket::Raw(raw)) if name == ICMP_FILTER && raw.filters(Family::V4) => {
             raw.icmp_filter()[0].to_ne_bytes().to_vec()
         }
-        (IPPROTO_TCP, _) | (IPPROTO_IPV6, _) | (IPPROTO_ICMPV6, _) | (SOL_RAW, _) => {
-            return Err(Errno::ENOPROTOOPT)
+        (SOL_RAW, Socket::Raw(raw)) if !raw.ping => {
+            return Err(unknown_option(&socket, level, name));
         }
-        _ => return Err(Errno::EOPNOTSUPP),
+        // Reading from an IPv4 socket is all that tells an unknown level from
+        // an unknown option.
+        _ if socket.family() == Family::V4 => return Err(Errno::EOPNOTSUPP),
+        _ => return Err(unknown_option(&socket, level, name)),
     };
     room.fill(&bytes)
 }
@@ -1053,10 +1069,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
             filter[0] = uaccess::read(value)?;
             raw.set_icmp_filter(filter);
         }
-        (IPPROTO_TCP, _) | (IPPROTO_IPV6, _) | (IPPROTO_ICMPV6, _) | (SOL_RAW, _) => {
-            return Err(Errno::ENOPROTOOPT)
-        }
-        _ => return Err(Errno::EOPNOTSUPP),
+        _ => return Err(unknown_option(&socket, level, name)),
     }
     Ok(0)
 }
