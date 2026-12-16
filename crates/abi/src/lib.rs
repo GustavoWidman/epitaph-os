@@ -18,6 +18,7 @@ pub mod futex;
 mod generated;
 pub mod ipc;
 pub mod loop_device;
+pub mod native;
 mod personality;
 mod pod;
 pub mod ptrace;
