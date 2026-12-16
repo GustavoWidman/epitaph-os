@@ -646,15 +646,14 @@ impl Work for Request {
     fn run(self: Arc<Self>, by: By) {
         let mut body = self.take_body();
         if let Some(outcome) = body.outcome.take() {
-            return self.end(body, outcome, by == By::Owner);
+            return self.end(body, outcome, by != By::Kernel);
         }
-        if by == By::Kernel && !self.waits_for(Waits::Timer) {
+        match (&body.direct, by) {
+            (Some(_), _) => self.finish_disk(body),
+            (None, By::Owner) => self.go_on(body, None),
+            (None, _) if self.waits_for(Waits::Timer) => self.go_on(body, None),
             // Without its thread nothing more can be done for it.
-            return self.end(body, Outcome::error(Errno::ECANCELED), false);
-        }
-        match body.direct {
-            Some(_) => self.finish_disk(body),
-            None => self.go_on(body, None),
+            (None, _) => self.end(body, Outcome::error(Errno::ECANCELED), by == By::Leaver),
         }
     }
 }

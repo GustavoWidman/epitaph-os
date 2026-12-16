@@ -33,6 +33,9 @@ use crate::{
 pub enum By {
     /// The thread it was left for.
     Owner,
+    /// The same as it ends: it says what is over, and begins nothing, as
+    /// others could keep it busy for good.
+    Leaver,
     /// A kernel thread, as the owner has ended.
     Kernel,
 }
@@ -141,6 +144,10 @@ pub fn is_left() -> bool {
 /// Does the work left for the calling thread; reports whether there was
 /// any. The caller holds no lock.
 pub fn run() -> bool {
+    run_by(By::Owner)
+}
+
+fn run_by(by: By) -> bool {
     let current = current();
     let queue = &current.thread().work;
     if !queue.has_any() {
@@ -148,7 +155,7 @@ pub fn run() -> bool {
     }
     let work = queue.take();
     let some = !work.is_empty();
-    work.into_iter().for_each(|work| work.run(By::Owner));
+    work.into_iter().for_each(|work| work.run(by));
     some
 }
 
@@ -225,9 +232,13 @@ pub fn attend<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> T {
 /// Waits for the transfers under way that need the calling thread, and does
 /// the work they leave.
 pub(super) fn settle() {
+    settle_by(By::Owner);
+}
+
+fn settle_by(by: By) {
     let current = current();
     let queue = &current.thread().work;
-    while run() || queue.expected.load(Ordering::Acquire) > 0 {
+    while run_by(by) || queue.expected.load(Ordering::Acquire) > 0 {
         let ready =
             || (queue.has_any() || queue.expected.load(Ordering::Acquire) == 0).then_some(());
         poll::block(None, None, ready).expect("nothing interrupts it");
@@ -238,7 +249,7 @@ pub(super) fn settle() {
 /// the kernel's to do.
 pub(super) fn finish() {
     loop {
-        settle();
+        settle_by(By::Leaver);
         if current().thread().work.close() {
             return;
         }
