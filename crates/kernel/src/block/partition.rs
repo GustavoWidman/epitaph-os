@@ -6,7 +6,7 @@ use core::sync::atomic::AtomicBool;
 
 use abi::Errno;
 
-use super::{file, publish, withdraw, BlockDevice, Cache, IoStats, Numbers, SECTOR_SIZE};
+use super::{file, publish, withdraw, BlockDevice, Cache, Numbers, SECTOR_SIZE};
 use crate::{
     device::{self, What},
     kprintln, log,
@@ -176,7 +176,7 @@ fn partition(
         partition: Some(entry),
         removed: AtomicBool::new(false),
         cache: Cache::new(),
-        stats: IoStats::new(),
+        stats: Arc::default(),
     })
 }
 

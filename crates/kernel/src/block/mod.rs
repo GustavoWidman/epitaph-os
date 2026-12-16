@@ -20,6 +20,8 @@ pub mod loop_device;
 pub mod nvme;
 pub mod pages;
 mod partition;
+mod stats;
+pub use stats::IoStats;
 pub mod virtio_blk;
 pub mod virtio_scsi;
 pub mod watchdog;
@@ -95,7 +97,7 @@ pub struct Request {
     /// Whether a write is on stable storage when it completes. Only set
     /// for a disk with [`Features::fua`].
     pub fua: bool,
-    pub done: Arc<Completion>,
+    done: stats::Ticket,
 }
 
 /// What a disk's driver does.
@@ -140,47 +142,6 @@ pub struct Features {
     pub rotational: bool,
 }
 
-/// The requests a disk or partition was sent, as `/proc/diskstats`
-/// counts them: reads and writes with their sectors, discards with
-/// theirs, and flushes. A write of zeroes counts as a write.
-#[derive(Default)]
-pub struct IoStats {
-    pub reads: AtomicU64,
-    pub read_sectors: AtomicU64,
-    pub writes: AtomicU64,
-    pub write_sectors: AtomicU64,
-    pub discards: AtomicU64,
-    pub discard_sectors: AtomicU64,
-    pub flushes: AtomicU64,
-}
-
-impl IoStats {
-    pub const fn new() -> Self {
-        Self {
-            reads: AtomicU64::new(0),
-            read_sectors: AtomicU64::new(0),
-            writes: AtomicU64::new(0),
-            write_sectors: AtomicU64::new(0),
-            discards: AtomicU64::new(0),
-            discard_sectors: AtomicU64::new(0),
-            flushes: AtomicU64::new(0),
-        }
-    }
-
-    fn count(&self, op: Op, sectors: u64) {
-        let (requests, covered) = match op {
-            Op::Read => (&self.reads, Some(&self.read_sectors)),
-            Op::Write | Op::WriteZeroes => (&self.writes, Some(&self.write_sectors)),
-            Op::Discard => (&self.discards, Some(&self.discard_sectors)),
-            Op::Flush => (&self.flushes, None),
-        };
-        requests.fetch_add(1, Ordering::Relaxed);
-        if let Some(covered) = covered {
-            covered.fetch_add(sectors, Ordering::Relaxed);
-        }
-    }
-}
-
 /// What a disk is, which gives it its name and its numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -207,8 +168,6 @@ pub struct Media {
     sequence: AtomicU64,
     /// Pages prefetched on a cache miss.
     ahead: AtomicU64,
-    /// Nanoseconds the worker spent handling requests, across bindings.
-    busy: Arc<AtomicU64>,
 }
 
 impl Media {
@@ -219,7 +178,6 @@ impl Media {
             read_only: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
             ahead: AtomicU64::new(cache::READAHEAD),
-            busy: Arc::default(),
         }
     }
 
@@ -273,12 +231,6 @@ impl Disk {
         Ok(())
     }
 
-    /// Milliseconds spent serving file requests.
-    pub fn busy_ms(&self) -> u64 {
-        self.media()
-            .map_or(0, |m| m.busy.load(Ordering::Relaxed) / 1_000_000)
-    }
-
     /// Which medium is in the drive.
     pub fn diskseq(&self) -> u64 {
         self.media()
@@ -300,7 +252,7 @@ pub struct Disk {
     pub limits: Limits,
     pub driver: Backend,
     /// Every request sent to the disk, through any of its devices.
-    pub stats: IoStats,
+    pub stats: Arc<IoStats>,
     /// Tells the disk from every other that was there before, given by
     /// [`add_disk`].
     pub sequence: u64,
@@ -329,7 +281,7 @@ pub struct BlockDevice {
     pub cache: Cache,
     /// The requests sent through this device; a whole disk's are the
     /// disk's.
-    pub stats: IoStats,
+    pub stats: Arc<IoStats>,
 }
 
 impl BlockDevice {
@@ -650,6 +602,7 @@ impl<'a> Batch<'a> {
         if let (Some(last), Some(segment)) = (self.requests.last_mut(), segment) {
             if merges(last, op, sector, sectors, segment, &disk.limits) {
                 last.sectors += sectors;
+                last.done.merges += 1;
                 match last.segments.last_mut() {
                     Some(tail)
                         if tail.phys + u64::from(tail.len) == segment.phys
@@ -669,7 +622,7 @@ impl<'a> Batch<'a> {
             sectors,
             segments: segment.into_iter().collect(),
             fua: self.fua && op == Op::Write,
-            done: self.done.clone(),
+            done: stats::Ticket::new(self.done.clone(), self.device, op),
         });
         Ok(())
     }
@@ -703,17 +656,13 @@ impl<'a> Batch<'a> {
     }
 
     fn send(mut self, buffer: Option<Arc<Mutex<Bounce>>>) -> Arc<Completion> {
-        let requests = core::mem::take(&mut self.requests);
-        let whole = self.device.is_whole();
+        let mut requests = core::mem::take(&mut self.requests);
         let mut read = 0;
-        for request in &requests {
+        for request in &mut requests {
             if request.op == Op::Read {
                 read += request.sectors;
             }
-            self.device.disk.stats.count(request.op, request.sectors);
-            if !whole {
-                self.device.stats.count(request.op, request.sectors);
-            }
+            request.done.submit(request.sectors);
         }
         if read != 0 {
             crate::process::count_disk_read(read * SECTOR_SIZE);
@@ -882,7 +831,7 @@ fn whole_disk(disk: Disk, dev: Dev) -> Arc<BlockDevice> {
         partition: None,
         removed: AtomicBool::new(false),
         cache: Cache::new(),
-        stats: IoStats::new(),
+        stats: Arc::default(),
     })
 }
 

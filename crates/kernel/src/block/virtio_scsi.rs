@@ -125,7 +125,7 @@ enum Data {
 enum Owner {
     Request {
         op: Op,
-        done: Arc<Completion>,
+        done: super::stats::Ticket,
         /// Whether the disk lost a write that had ended well since its
         /// last flush.
         lost_write: Arc<AtomicBool>,
@@ -748,8 +748,10 @@ impl Command {
 
 impl Owner {
     fn fail(self) {
-        let (Owner::Request { done, .. } | Owner::Probe { done, .. }) = self;
-        done.complete(false);
+        match self {
+            Owner::Request { done, .. } => done.complete(false),
+            Owner::Probe { done, .. } => done.complete(false),
+        }
     }
 }
 
