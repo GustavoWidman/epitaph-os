@@ -82,7 +82,7 @@ use crate::{
     mm::Row,
     process,
     sched::{self, WaitQueue},
-    sync::{Mutex, MutexGuard, ReadGuard, RwLock, SpinLock, WriteGuard},
+    sync::{Mutex, MutexGuard, ReadGuard, RwLock, SpinLock, SpinLockGuard, WriteGuard},
     time,
 };
 
@@ -727,7 +727,8 @@ impl Shared {
     }
 
     /// Drops up to `want` clean pages no one holds or maps, of files
-    /// first, then of the device. Takes no lock it would wait for and
+    /// first, then of the device, then the names that directories were
+    /// asked for. Takes no lock it would wait for and
     /// allocates nothing; see [`reclaim`].
     fn reclaim(&self, want: usize) -> usize {
         let Some(nodes) = self.nodes.try_lock() else {
@@ -744,8 +745,14 @@ impl Shared {
                     .is_none_or(|unsaved| unsaved.contains(index))
             });
         }
-        drop(nodes);
-        dropped + self.device.cache.reclaim(want.saturating_sub(dropped))
+        dropped += self.device.cache.reclaim(want.saturating_sub(dropped));
+        for node in nodes.values() {
+            if dropped >= want {
+                break;
+            }
+            dropped += node.names.try_lock().map_or(0, |names| forget(names));
+        }
+        dropped
     }
 
     /// The files that may have pages charged to `account` or below it, or
@@ -1185,7 +1192,8 @@ impl FileSystem for Ext4Fs {
         };
         let dropped = unused.iter().map(|node| node.pages.len()).sum::<usize>();
         drop(unused);
-        dropped + used.iter().map(|node| node.drop_clean()).sum::<usize>()
+        let of_used = |node: &Arc<Node>| node.drop_clean() + forget(node.names.lock());
+        dropped + used.iter().map(of_used).sum::<usize>()
     }
 
     fn sync(&self) -> vfs::Result<()> {
@@ -1542,7 +1550,7 @@ struct Node {
     runs: AtomicBool,
     /// The names this directory was asked for: the inode each names, or
     /// `None` for a name it does not have.
-    names: SpinLock<BTreeMap<Vec<u8>, Option<u32>>>,
+    names: SpinLock<Names>,
     /// Serializes the changes to the file's data and size, and holds them
     /// off while a direct transfer finds its blocks.
     io: RwLock<()>,
@@ -1567,6 +1575,20 @@ struct Node {
     /// lock.
     file_caps: AtomicU8,
     me: Weak<Node>,
+}
+
+/// What a directory was asked for; see [`Node::names`].
+type Names = BTreeMap<Vec<u8>, Option<u32>>;
+
+/// The most names a directory keeps, so that a program that asks for ever
+/// more of them does not fill memory.
+const MAX_NAMES: usize = 1 << 16;
+
+/// Forgets `names`, and returns about how many pages that frees.
+fn forget(mut names: SpinLockGuard<'_, Names>) -> usize {
+    let gone = core::mem::take(&mut *names);
+    drop(names);
+    (gone.len() * size_of::<(Vec<u8>, Option<u32>)>()).div_ceil(PAGE_SIZE)
 }
 
 impl Node {
@@ -1621,6 +1643,19 @@ impl Node {
         });
         nodes.insert(ino, node.clone());
         node
+    }
+
+    /// Keeps what `name` stands for, for a caller that holds the lock of the
+    /// filesystem.
+    fn name(&self, name: &[u8], ino: Option<u32>) {
+        let mut names = self.names.lock();
+        let gone = match names.len() >= MAX_NAMES {
+            true => core::mem::take(&mut *names),
+            false => Names::new(),
+        };
+        names.insert(name.to_vec(), ino);
+        drop(names);
+        drop(gone);
     }
 
     /// Whether nothing but the filesystem's list, which is locked, holds the
@@ -3299,7 +3334,7 @@ impl Inode for Node {
                     let fs = self.shared.fs.read();
                     let entry = fs.lookup(&self.raw(), name).map_err(report)?;
                     let ino = entry.map(|entry| entry.ino);
-                    self.names.lock().insert(name.to_vec(), ino);
+                    self.name(name, ino);
                     ino
                 }
             };
@@ -3334,7 +3369,7 @@ impl Inode for Node {
             let mut fs = self.shared.fs.write();
             let raw = fs.create(self.ino, name, new, now()).map_err(report)?;
             self.shared.refresh(&fs, self.ino);
-            self.names.lock().insert(name.to_vec(), Some(raw.ino));
+            self.name(name, Some(raw.ino));
             Node::insert(&self.shared, &fs, raw)
         };
         self.shared.after_change();
@@ -3377,7 +3412,7 @@ impl Inode for Node {
                 self.shared.orphans.lock().remove(&target.ino);
             }
             self.shared.refresh(&fs, self.ino);
-            self.names.lock().insert(name.to_vec(), Some(target.ino));
+            self.name(name, Some(target.ino));
         }
         self.shared.after_change();
         Ok(())
@@ -3391,7 +3426,7 @@ impl Inode for Node {
             let child = fs.unlink(self.ino, name, now()).map_err(report)?;
             self.shared.refresh(&fs, self.ino);
             self.shared.refresh(&fs, child.ino);
-            self.names.lock().insert(name.to_vec(), None);
+            self.name(name, None);
             if child.links == 0 {
                 self.shared.unlinked(&mut fs, child.ino)?;
             }
@@ -3408,7 +3443,7 @@ impl Inode for Node {
             let child = fs.rmdir(self.ino, name, now()).map_err(report)?;
             self.shared.refresh(&fs, self.ino);
             self.shared.refresh(&fs, child.ino);
-            self.names.lock().insert(name.to_vec(), None);
+            self.name(name, None);
             self.shared.unlinked(&mut fs, child.ino)?;
         }
         self.shared.after_change();
@@ -3461,8 +3496,8 @@ impl Inode for Node {
             if other != Some(moved) {
                 let left = fs.lookup(&self.raw(), old_name).map_err(report)?;
                 let left = left.map(|entry| entry.ino);
-                self.names.lock().insert(old_name.to_vec(), left);
-                target.names.lock().insert(new_name.to_vec(), Some(moved));
+                self.name(old_name, left);
+                target.name(new_name, Some(moved));
             }
             if let Some(victim) = replaced.filter(|victim| victim.links == 0) {
                 self.shared.unlinked(&mut fs, victim.ino)?;
