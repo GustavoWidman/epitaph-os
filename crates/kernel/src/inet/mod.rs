@@ -67,6 +67,7 @@ use crate::{
     netdev::{self, config, Config, Count, Direction, Kind, Link, LOOPBACK},
     percpu::{self, MAX_CPUS},
     random,
+    stamp::Stamps,
     sync::IrqSpinLock,
 };
 
@@ -132,6 +133,7 @@ pub struct Common {
     pub transparent: bool,
     /// What a receive tells of each datagram through control messages.
     pub tells: Tells,
+    pub stamps: Stamps,
     pub discover: Discover,
 }
 
@@ -206,6 +208,8 @@ pub struct Arrival {
     pub tos: u8,
     /// The length of each datagram, if it is several that came as one.
     pub segment: Option<u16>,
+    /// When it came to the socket, if that was to tell so.
+    pub at: Option<Duration>,
 }
 
 impl Arrival {
@@ -216,6 +220,7 @@ impl Arrival {
             ttl: datagram.ttl,
             tos: datagram.tos,
             segment: None,
+            at: None,
         }
     }
 }
@@ -265,6 +270,7 @@ impl Default for Common {
             freebind: false,
             transparent: false,
             tells: Tells::default(),
+            stamps: Stamps::default(),
             discover: Discover::default(),
         }
     }

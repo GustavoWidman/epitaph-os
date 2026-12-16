@@ -23,6 +23,7 @@ use crate::{
         socket::{LinkSocket, Received},
     },
     process::capable,
+    stamp::Stamps,
     uaccess,
 };
 
@@ -112,6 +113,7 @@ pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> R
         SO_RCVTIMEO => timeval(settings.receive_timeout),
         SO_SNDTIMEO => timeval(settings.send_timeout),
         SO_PRIORITY => int(0),
+        name if Stamps::have(name) => int(settings.stamps.is_on(name).into()),
         name => match SocketOption(name) {
             SocketOption::SO_TYPE => int(socket.kind().into()),
             SocketOption::SO_DOMAIN => int(socket.domain().into()),
@@ -155,6 +157,10 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
             socket.set_settings(&mut |settings| settings.send_timeout = timeout);
         }
         SO_PRIORITY => set_priority(socket.net(), value, length)?,
+        name if Stamps::have(name) => {
+            let on = read_int(value, length)? != 0;
+            socket.set_settings(&mut |settings| settings.stamps.set(name, on));
+        }
         name => match SocketOption(name) {
             SocketOption::SO_SNDBUFFORCE | SocketOption::SO_RCVBUFFORCE
                 if !capable(Capability::NetAdmin) =>

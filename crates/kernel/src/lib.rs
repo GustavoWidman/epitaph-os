@@ -48,6 +48,7 @@ pub mod sched;
 pub mod sigio;
 pub mod signalfd;
 pub mod smp;
+mod stamp;
 pub mod sync;
 mod syscall;
 pub mod sysfs;

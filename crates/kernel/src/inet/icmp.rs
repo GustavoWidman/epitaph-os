@@ -682,6 +682,7 @@ impl RawSocket {
                 data: data.clone(),
             };
             message.data.truncate(keep);
+            message.arrival.at = state.options.stamps.now();
             state.inbox.push(message, limit)
         };
         if queued {

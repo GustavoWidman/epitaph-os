@@ -17,6 +17,7 @@ use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::Write,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use abi::{
@@ -209,7 +210,8 @@ fn deliver(
         if keep == 0 {
             continue;
         }
-        socket.queue(|| Frame {
+        socket.queue(|at| Frame {
+            at,
             data: seen.view.copy(keep),
             length: seen.view.len(),
             from: address(protocol, Some(interface), direction as u8, header.src),
@@ -261,6 +263,8 @@ fn address(protocol: u16, interface: Option<&Interface>, kind: u8, mac: Mac) -> 
 
 /// A frame waiting to be read.
 struct Frame {
+    /// When it came, if the socket was to tell so.
+    at: Option<Duration>,
     data: Vec<u8>,
     /// The frame's length before the filter cut it.
     length: usize,
@@ -469,17 +473,18 @@ impl PacketSocket {
         }
     }
 
-    fn queue(&self, frame: impl FnOnce() -> Frame) {
-        {
+    fn queue(&self, frame: impl FnOnce(Option<Duration>) -> Frame) {
+        let at = {
             let mut state = self.state.lock();
             if state.bytes >= state.settings.receive_buffer {
                 state.dropped = state.dropped.saturating_add(1);
                 return;
             }
-        }
+            state.settings.stamps.now()
+        };
         // Copied outside the lock; CPUs that pass the check at once may
         // each queue a frame past the limit.
-        let frame = Arc::new(frame());
+        let frame = Arc::new(frame(at));
         {
             let mut state = self.state.lock();
             state.queued = state.queued.saturating_add(1);
@@ -778,7 +783,11 @@ impl LinkSocket for PacketSocket {
             self.take(flags & MSG_PEEK != 0)
         })?;
         let copied = sink(&frame.data[..frame.data.len().min(max)])?;
-        let auxdata = self.state.lock().auxdata.then(|| Control {
+        let (auxdata, stamps) = {
+            let state = self.state.lock();
+            (state.auxdata, state.settings.stamps)
+        };
+        let auxdata = auxdata.then(|| Control {
             level: SOL_PACKET,
             kind: PACKET_AUXDATA,
             data: frame.auxdata(),
@@ -787,7 +796,7 @@ impl LinkSocket for PacketSocket {
             from: frame.from.to_vec(),
             copied,
             length: frame.data.len(),
-            control: auxdata.into_iter().collect(),
+            control: stamps.told(frame.at).into_iter().chain(auxdata).collect(),
         })
     }
 

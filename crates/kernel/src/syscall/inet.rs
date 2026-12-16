@@ -33,6 +33,7 @@ use crate::{
     },
     namespace::Net,
     process::{capable, cred},
+    stamp::Stamps,
     uaccess,
 };
 
@@ -55,13 +56,11 @@ const SOL_RAW: u32 = 255;
 const MSG_MORE: u32 = 0x8000;
 
 /// `SO_RCVTIMEO` and `SO_SNDTIMEO` with the `timeval` of 64-bit
-/// programs; `SO_PRIORITY`, `SO_BINDTODEVICE` and `SO_TIMESTAMP` are
-/// accepted.
+/// programs; `SO_PRIORITY` is accepted.
 const SO_PRIORITY: u32 = 12;
 const SO_RCVTIMEO: u32 = 20;
 const SO_SNDTIMEO: u32 = 21;
 const SO_BINDTODEVICE: u32 = 25;
-const SO_TIMESTAMP: u32 = 29;
 pub(super) const SO_MARK: u32 = 36;
 
 const TCP_NODELAY: u32 = 1;
@@ -618,7 +617,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
         (level, _) if level == SocketOption::SOL_SOCKET.0 => match name {
             SO_RCVTIMEO => timeval(options.receive_timeout),
             SO_SNDTIMEO => timeval(options.send_timeout),
-            SO_PRIORITY | SO_TIMESTAMP => int(0),
+            SO_PRIORITY => int(0),
+            name if Stamps::have(name) => int(options.stamps.is_on(name).into()),
             SO_BINDTODEVICE => bound_device(&socket),
             SO_MARK => int(options.mark as i32 as i64),
             name => match SocketOption(name) {
@@ -830,8 +830,9 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 set_common(&socket, |options| options.send_timeout = timeout);
             }
             SO_PRIORITY => set_priority(socket.net(), value, length)?,
-            SO_TIMESTAMP => {
-                read_int(value, length)?;
+            name if Stamps::have(name) => {
+                let on = flag()?;
+                set_common(&socket, |options| options.stamps.set(name, on));
             }
             SO_BINDTODEVICE => {
                 let mut name = [0u8; 16];
