@@ -22,6 +22,10 @@ fn map(address: u64) -> Result<u64, i32> {
 #[cfg(target_arch = "x86_64")]
 fn call_at_the_end() {
     const ENOMEM: i32 = 12;
+    if map(LAST + PAGE).is_ok() {
+        // The CPU has five levels of page tables and the kernel uses them.
+        return;
+    }
     expect(map(LAST), Err(ENOMEM), "the last page");
     let pid = sys::spawn(|| {
         // The stack may be there already.
