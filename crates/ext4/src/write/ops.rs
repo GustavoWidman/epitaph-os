@@ -640,8 +640,8 @@ impl<S: BlockSource> Filesystem<S> {
     /// Records that the data of logical blocks `first..first + count` of
     /// regular file `ino` reached the disk: marks the unwritten blocks
     /// among them written, raises the size on disk to `size` if it is
-    /// less, and sets the modification and change times to `mtime` if
-    /// given.
+    /// less, and sets the modification time to `mtime` if given. The change
+    /// time becomes that too, unless something changed since.
     pub fn written(
         &mut self,
         ino: u32,
@@ -661,7 +661,7 @@ impl<S: BlockSource> Filesystem<S> {
         if let Some(now) = mtime {
             self.stamp(now)?;
             inode.mtime = now;
-            inode.ctime = now;
+            inode.ctime = inode.ctime.max(now);
         }
         self.write_inode(&inode)?;
         Ok(inode)

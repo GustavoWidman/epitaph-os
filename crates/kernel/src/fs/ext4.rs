@@ -2695,7 +2695,7 @@ impl Inode for Node {
             blocks,
             atime: timespec(raw.atime),
             mtime: timespec(mtime.unwrap_or(raw.mtime)),
-            ctime: timespec(mtime.unwrap_or(raw.ctime)),
+            ctime: timespec(mtime.map_or(raw.ctime, |written| written.max(raw.ctime))),
         }
     }
 
