@@ -789,7 +789,7 @@ pub fn has_arrived() -> bool {
 
 /// Whether `thread`, which is the caller, is on its way out, which is all
 /// that interrupts some waits.
-pub(super) fn is_killed(thread: &Thread) -> bool {
+pub(crate) fn is_killed(thread: &Thread) -> bool {
     thread.exit_requested.load(Ordering::Acquire) || is_ending(thread.process())
 }
 
