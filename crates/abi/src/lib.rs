@@ -17,6 +17,7 @@ mod consts;
 pub mod futex;
 mod generated;
 pub mod ipc;
+pub mod loop_device;
 mod personality;
 mod pod;
 pub mod ptrace;
