@@ -17,13 +17,18 @@ use super::{
 };
 use crate::sync::IrqSpinLock;
 
-/// The size of every task's kernel stack, in pages: 32 KiB.
-pub const TASK_STACK_PAGES: usize = 8;
+/// The size of every task's kernel stack, in pages: 20 KiB. The deepest that
+/// the tests bring one is 15 KiB, where `io_uring` starts requests on ext4;
+/// nearly all stay below 10 KiB. An interrupt adds the registers it saves and
+/// no more.
+pub const TASK_STACK_PAGES: usize = 5;
 /// The size of the stacks of which there are few: the one each CPU serves
 /// interrupts on, and that of the thread that finishes the boot.
 pub const LARGE_STACK_PAGES: usize = 8;
 /// Freed task stacks kept mapped for reuse.
 const CACHED_STACKS: usize = 4;
+
+const _: () = assert!(TASK_STACK_PAGES < LARGE_STACK_PAGES);
 
 static CACHE: IrqSpinLock<Vec<VirtAddr>> = IrqSpinLock::new(Vec::new());
 
