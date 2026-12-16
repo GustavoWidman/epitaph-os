@@ -8,6 +8,7 @@ mod atomic;
 mod division;
 mod flags;
 mod narrow;
+mod pairs;
 mod shifts;
 mod stack;
 mod strings;
@@ -208,17 +209,15 @@ impl Machine for Arm {
         insns: &[crate::ir::Instruction],
         features: crate::Features,
     ) -> Option<(usize, usize)> {
-        if features.private_memory && self.native_flags && insns[0].stack.is_some() {
-            self.stack_guard(insns)
-        } else {
-            self.bounded_arithmetic(insns)
-        }
+        self.bounded_arithmetic(insns).or_else(|| {
+            (features.private_memory && self.native_flags).then(|| self.pair_guard(insns))?
+        })
     }
     fn fast_prefix(&mut self, insns: &[crate::ir::Instruction], sites: &mut Vec<crate::Site>) {
-        if insns[0].stack.is_some() {
-            self.stack_run(insns, sites)
-        } else {
+        if insns[0].scalar.is_some() || insns[0].vector.is_some() {
             self.arithmetic_run(insns, sites)
+        } else {
+            self.paired(insns, sites)
         }
     }
     fn numeric(&mut self, scalar: crate::simd::Scalar) -> Option<usize> {

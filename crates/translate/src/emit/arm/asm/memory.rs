@@ -3,6 +3,22 @@
 use super::{Arm, Ordered, DMB_ISH};
 
 impl Arm {
+    pub(in crate::emit::arm) fn word_pair(
+        &mut self,
+        load: bool,
+        base: u32,
+        x: u32,
+        y: u32,
+        offset: i16,
+    ) {
+        const STP: u32 = 0xa9000000;
+        const LOAD: u32 = 1 << 22;
+        debug_assert!((0..=504).contains(&offset) && offset % 8 == 0);
+        self.word(
+            STP | (u32::from(load) * LOAD) | (offset as u32 / 8) << 15 | y << 10 | base << 5 | x,
+        );
+    }
+
     pub(in crate::emit::arm) fn stack_pair(&mut self, pop: bool, sp: u32, first: u32, second: u32) {
         const STP_PRE_MINUS_16: u32 = 0xa9bf0000;
         const LDP_POST_16: u32 = 0xa8c10000;

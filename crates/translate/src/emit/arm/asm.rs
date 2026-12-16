@@ -471,9 +471,6 @@ impl Arm {
         const BLR: u32 = 0xd63f0000;
         self.word(if link { BLR } else { BR } | r << 5);
     }
-    pub(super) fn load_pair(&mut self, x: u32, y: u32, base: u32) {
-        self.word(0xa9400000 | y << 10 | base << 5 | x);
-    }
     pub(super) fn load_double(&mut self, d: u32, base: u32) {
         self.word(0xf9400000 | base << 5 | d);
     }
