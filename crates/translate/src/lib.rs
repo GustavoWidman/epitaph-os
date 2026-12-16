@@ -88,14 +88,12 @@ impl FlagSource {
     /// Recover C, Z, N and V from x86 RFLAGS after a deferred compare.
     /// Otherwise State already holds those flags.
     pub fn arm_flags(self, eflags: u64) -> Option<[u64; 4]> {
-        (self == Self::ArmCompare).then(|| {
-            [
-                (!eflags) & 1,
-                (eflags >> 6) & 1,
-                (eflags >> 7) & 1,
-                (eflags >> 11) & 1,
-            ]
-        })
+        (self == Self::ArmCompare).then_some([
+            (!eflags) & 1,
+            (eflags >> 6) & 1,
+            (eflags >> 7) & 1,
+            (eflags >> 11) & 1,
+        ])
     }
 
     /// Recover CF, ZF, SF, OF, PF and AF from the Arm signal frame.
