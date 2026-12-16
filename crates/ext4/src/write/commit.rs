@@ -31,7 +31,7 @@ pub struct Commit {
     /// The transaction's sequence, `None` without a journal.
     sequence: Option<u32>,
     writes: Ordered,
-    /// The blocks it freed, start and length, which stay out of the
+    /// The ranges it freed, byte offset and length, which stay out of the
     /// allocator until it is finished.
     freed: Vec<(u64, u64)>,
 }
@@ -205,7 +205,10 @@ impl<S: BlockDevice> Filesystem<S> {
                 .collect();
             state.committed = blocks;
             let freed = core::mem::take(&mut state.freed);
-            let runs = freed.iter().collect();
+            let runs = freed
+                .iter()
+                .map(|(start, len)| (start * bs, len * bs))
+                .collect();
             state.in_flight = Some(InFlight::Commit {
                 sequence: None,
                 freed,
@@ -235,7 +238,10 @@ impl<S: BlockDevice> Filesystem<S> {
         let logged = journal.log(&blocks, &revokes, now)?;
         state.committed.extend(blocks);
         let freed = core::mem::take(&mut state.freed);
-        let runs = freed.iter().collect();
+        let runs = freed
+            .iter()
+            .map(|(start, len)| (start * bs, len * bs))
+            .collect();
         state.in_flight = Some(InFlight::Commit {
             sequence: Some(logged.sequence),
             freed,
