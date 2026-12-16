@@ -9,8 +9,7 @@ impl Reader<'_> {
             Operand::Register(r) => Reg(r),
             _ => self.get(from, bits),
         };
-        let full = self.b.alu(ReverseBytes, input, Imm(0));
-        let value = self.b.alu(Shr, full, Imm((64 - bits).into()));
+        let value = self.b.alu(ReverseBytes(bits), input, Imm(0));
         self.put(to, bits, value)
     }
 

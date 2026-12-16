@@ -5,6 +5,7 @@ use super::{integer::sample, Arch, Random, SEED};
 
 pub(super) fn check() {
     super::program::shift_faults();
+    byte_swaps(&mut Random(SEED ^ 0x5ac0));
     movbe(&mut Random(SEED ^ 0xf038));
     float_branches(&mut Random(SEED ^ 0x2e2f));
     carryless(&mut Random(SEED ^ 0x443a));
@@ -144,6 +145,42 @@ fn float_branches(rng: &mut Random) {
                     }
                     state.flags[..6].copy_from_slice(&[0, 1, 0, 0, 1, 0]);
                     assert_eq!(actual, (state, c.memory));
+                }
+            }
+        }
+    }
+}
+
+fn byte_swaps(rng: &mut Random) {
+    for arch in [Arch::X86, Arch::Arm] {
+        for wide in [false, true] {
+            for _ in 0..32 {
+                let mut c = sample(arch, rng);
+                let src = 1 + rng.next() as usize % 3;
+                let dst = if arch == Arch::X86 {
+                    if wide {
+                        c.bytes.push(0x48);
+                    }
+                    c.bytes.extend([0x0f, 0xc8 | src as u8]);
+                    src
+                } else {
+                    let dst = 1 + rng.next() as usize % 3;
+                    let rev = if wide { 0xdac00c00 } else { 0x5ac00800 };
+                    c.bytes
+                        .extend((rev | (src as u32) << 5 | dst as u32).to_le_bytes());
+                    dst
+                };
+                let mut state = c.before.clone();
+                state.pc = c.bytes.len() as u64;
+                state.r[dst] = if wide {
+                    state.r[src].swap_bytes()
+                } else {
+                    u64::from((state.r[src] as u32).swap_bytes())
+                };
+                let actual = c.execute(false);
+                assert_eq!(actual, (state, c.memory));
+                if super::HOST == arch {
+                    assert_eq!(actual, c.execute(true));
                 }
             }
         }

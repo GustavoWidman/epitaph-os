@@ -78,7 +78,20 @@ impl Arm {
                 return;
             }
             Clz => 0xdac01000,
-            ReverseBytes => 0xdac00c00,
+            ReverseBytes(bits) => {
+                const REV_W: u32 = 0x5ac00800;
+                const REV_X: u32 = 0xdac00c00;
+                match bits {
+                    64 => REV_X,
+                    32 => REV_W,
+                    16 => {
+                        self.word(REV_W | a << 5 | d);
+                        self.extract(d, d, 16, 16);
+                        return;
+                    }
+                    _ => unreachable!(),
+                }
+            }
             Eq | Less => {
                 if self.native_flags {
                     self.word(0xd53b4205)

@@ -332,7 +332,12 @@ impl X86 {
             ],
             // BSF followed by a zero-input fixup.
             Ctz => &[0x48, 0x0f, 0xbc, 0xc0, 0x75, 5, 0xb8, 64, 0, 0, 0],
-            ReverseBytes => &[0x48, 0x0f, 0xc8],
+            ReverseBytes(bits) => match bits {
+                64 => &[0x48, 0x0f, 0xc8],           // BSWAP RAX
+                32 => &[0x0f, 0xc8],                 // BSWAP EAX
+                16 => &[0x0f, 0xc8, 0xc1, 0xe8, 16], // BSWAP EAX; SHR EAX,16
+                _ => unreachable!(),
+            },
             Shl => &[0x48, 0xd3, 0xe0],
             Shr => &[0x48, 0xd3, 0xe8],
             Sar => &[0x48, 0xd3, 0xf8],

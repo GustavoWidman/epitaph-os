@@ -34,7 +34,7 @@ pub(super) enum Alu {
     Div,
     Clz,
     Ctz,
-    ReverseBytes,
+    ReverseBytes(u8),
     Shl,
     Shr,
     Sar,
@@ -63,7 +63,7 @@ impl Alu {
             Div => a.checked_div(b).unwrap_or(0),
             Clz => a.leading_zeros().into(),
             Ctz => a.trailing_zeros().into(),
-            ReverseBytes => a.swap_bytes(),
+            ReverseBytes(bits) => a.swap_bytes() >> (64 - bits),
             Shl => a.wrapping_shl(b as u32),
             Shr => a.wrapping_shr(b as u32),
             Sar => (a as i64).wrapping_shr(b as u32) as u64,
@@ -282,6 +282,7 @@ impl Builder {
             match step.op {
                 Op::Load(width, _) | Op::Atomic(width, _) if width <= bits => return a,
                 Op::Compute(And) if matches!(step.args[1],Imm(k) if k<=mask(bits)) => return a,
+                Op::Compute(ReverseBytes(width)) if width <= bits => return a,
                 Op::Compute(Eq | Less) => return a,
                 _ => {}
             }
@@ -402,7 +403,7 @@ impl Builder {
             let r = self.alu(And, self.alu(Shr, x, Imm(distance)), Imm(mask));
             x = self.alu(Or, l, r)
         }
-        self.alu(ReverseBytes, x, Imm(0))
+        self.alu(ReverseBytes(64), x, Imm(0))
     }
 
     pub(super) fn flags(&self, op: Alu, x: Value, y: Value, result: Value, bits: u8) {

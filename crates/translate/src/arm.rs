@@ -377,14 +377,14 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             || w & 0xfffffc00 == 0xdac00c00 =>
         {
             let value = if i.field(10, 2) == 0 {
-                b.reverse_bits(reg(n))
+                b.alu(Shr, b.reverse_bits(reg(n)), Imm((64 - bits).into()))
             } else {
-                b.alu(ReverseBytes, reg(n), Imm(0))
-            };
-            let value = if bits == 64 && i.field(10, 2) == 2 {
-                shifted(b, value, 3, Imm(32), 64)
-            } else {
-                b.alu(Shr, value, Imm((64 - bits).into()))
+                let swapped = b.alu(ReverseBytes(bits), reg(n), Imm(0));
+                if bits == 64 && i.field(10, 2) == 2 {
+                    shifted(b, swapped, 3, Imm(32), 64)
+                } else {
+                    swapped
+                }
             };
             put(b, d, value)
         }
