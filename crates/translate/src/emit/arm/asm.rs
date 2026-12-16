@@ -539,6 +539,7 @@ impl Arm {
     pub(super) fn load_pair(&mut self, x: u32, y: u32, base: u32) {
         self.word(0xa9400000 | y << 10 | base << 5 | x);
     }
+    #[cfg(feature = "profile")]
     pub(super) fn load_double(&mut self, d: u32, base: u32) {
         self.word(0xf9400000 | base << 5 | d);
     }

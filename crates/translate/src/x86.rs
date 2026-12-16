@@ -188,14 +188,20 @@ impl Reader<'_> {
         }
     }
     fn push(&self, value: Value) {
+        if let Reg(r) = value {
+            self.b.stack.set(Some(crate::ir::Stack::Push(r)));
+        }
         let sp = self.b.alu(Sub, Reg(RSP), Imm(8));
         self.b.store(sp, 64, value);
         self.b.write(RSP, sp)
     }
     fn jump(&self, target: Value, call: bool) {
         let exit = if call {
-            if matches!(target, Imm(_)) {
-                self.b.stack.set(Some(crate::ir::Stack::Call(self.next())));
+            if !matches!(target, Temp(_)) {
+                self.b.stack.set(Some(crate::ir::Stack::Call {
+                    next: self.next(),
+                    target: if let Reg(r) = target { Some(r) } else { None },
+                }));
             }
             self.push(Imm(self.next()));
             Exit::Call(self.next())
@@ -284,6 +290,7 @@ impl Reader<'_> {
             0x50..=0x57 if !self.word => self.push(Reg(self.ext(op))),
             0x58..=0x5f if !self.word => {
                 let r = self.ext(op);
+                b.stack.set(Some(crate::ir::Stack::Pop(r)));
                 b.write(r, b.load(Reg(RSP), 64));
                 if r != RSP {
                     b.write(RSP, b.alu(Add, Reg(RSP), Imm(8)))

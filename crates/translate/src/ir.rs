@@ -191,11 +191,13 @@ pub(super) struct Repeat {
     pub copy: bool,
 }
 
-/// A direct x86 call pushes its continuation. A return reads the
-/// destination before advancing the stack by the encoded byte count.
+/// Full-width stack transfers. An indirect call samples its register
+/// target before pushing the continuation, even for CALL RSP.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Stack {
-    Call(u64),
+    Push(u8),
+    Pop(u8),
+    Call { next: u64, target: Option<u8> },
     Return(u32),
 }
 

@@ -70,7 +70,7 @@ fn completed(split: usize, value: [u64; 2]) {
     assert_eq!(actual, value);
 }
 
-fn x86(c: &mut Case, rng: &mut Random, split: usize) -> usize {
+fn x86(c: &mut Case, rng: &mut Random, split: usize, stack: bool) -> usize {
     c.before.r[4] = (DATA + PAGE / 2) as u64;
     for _ in 0..SEGMENTS {
         for _ in 0..12 {
@@ -82,6 +82,13 @@ fn x86(c: &mut Case, rng: &mut Random, split: usize) -> usize {
                 (rng.next() % MEMORY as u64) as u8,
                 width,
             );
+        }
+        if stack {
+            // Balance the native wrapper's stack on both branch paths.
+            // The two destinations can alias either source or each other.
+            let mut reg = || (rng.next() & 3) as u8;
+            c.bytes
+                .extend([0x50 | reg(), 0x50 | reg(), 0x58 | reg(), 0x58 | reg()]);
         }
         // ADD; MOV across a fault boundary; Jcc skips INC; CALL a
         // carry consumer. Both INC and the call must preserve CF.
@@ -155,13 +162,31 @@ fn arm(c: &mut Case, rng: &mut Random, split: usize) -> usize {
 }
 
 fn linked(c: &Case, split: usize) -> (State, [u64; MEMORY], State) {
+    let mut features = host::features();
+    let result = run_units(c, split, features);
+    if c.arch == Arch::X86 && HOST == Arch::Arm {
+        features.tso = true;
+        assert_eq!(
+            result,
+            run_units(c, split, features),
+            "private split {split}"
+        );
+    }
+    result
+}
+
+fn run_units(
+    c: &Case,
+    split: usize,
+    features: translate::Features,
+) -> (State, [u64; MEMORY], State) {
     let mut cache = Cache::reserved();
     let mut pending = vec![0];
     while let Some(pc) = pending.pop() {
         if pc == c.bytes.len() as u64 || cache.get(pc).is_some() {
             continue;
         }
-        let u = translate::unit(c.arch, HOST, host::features(), pc, cache.base(), |at| {
+        let u = translate::unit(c.arch, HOST, features, pc, cache.base(), |at| {
             c.bytes.get(at as usize..)
         })
         .unwrap();
@@ -187,13 +212,22 @@ fn linked(c: &Case, split: usize) -> (State, [u64; MEMORY], State) {
 }
 
 pub(super) fn check() {
+    programs(false);
+    programs(true);
+    fault::install().unwrap();
+}
+
+fn programs(stack: bool) {
     let mut rng = Random(SEED ^ 0xdab5);
     for split in 1..VECTOR_BYTES {
         for arch in [Arch::X86, Arch::Arm] {
+            if stack && arch == Arch::Arm {
+                continue;
+            }
             let mut c = Case::generate(arch, &mut rng, 0);
             c.bytes.clear();
             let pc = match arch {
-                Arch::X86 => x86(&mut c, &mut rng, split),
+                Arch::X86 => x86(&mut c, &mut rng, split, stack),
                 Arch::Arm => arm(&mut c, &mut rng, split),
             };
             c.auxiliary = true;
@@ -229,5 +263,4 @@ pub(super) fn check() {
             }
         }
     }
-    fault::install().unwrap();
 }

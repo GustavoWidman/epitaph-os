@@ -3,6 +3,16 @@
 use super::{Arm, Ordered, DMB_ISH};
 
 impl Arm {
+    pub(in crate::emit::arm) fn store_pre(&mut self, data: u32, base: u32, offset: i16) {
+        const STR_PRE: u32 = 0xf8000c00;
+        self.word(STR_PRE | ((offset as u32 & 511) << 12) | base << 5 | data);
+    }
+
+    pub(in crate::emit::arm) fn load_post(&mut self, data: u32, base: u32, offset: u32) {
+        const LDR_POST: u32 = 0xf8400400;
+        self.word(LDR_POST | offset << 12 | base << 5 | data);
+    }
+
     pub(in crate::emit::arm) fn indexed_load(
         &mut self,
         bits: u8,

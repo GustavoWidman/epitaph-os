@@ -8,6 +8,7 @@ mod atomic;
 mod division;
 mod narrow;
 mod shifts;
+mod stack;
 mod strings;
 mod vector;
 
@@ -23,7 +24,7 @@ pub(super) struct Arm {
     epilogue: Option<usize>,
     ordered: Vec<Ordered>,
     nan_paths: Vec<NanPath>,
-    stack: Option<crate::ir::Stack>,
+    stack: Option<stack::Prepared>,
     native_flags: bool,
     flagm: bool,
 }
@@ -256,27 +257,7 @@ impl Machine for Arm {
                 return true;
             }
             if let Some(stack) = i.stack {
-                const SP: u32 = 10;
-                match stack {
-                    crate::ir::Stack::Call(pc) => {
-                        // X2 supplies both the architectural stack store
-                        // and the host prediction record. Commit RSP last.
-                        self.constant(2, pc);
-                        if features.tso || features.rcpc2 {
-                            self.access(features, 64, false, SP, 2, -8);
-                            self.sub_immediate(SP, SP, 8);
-                        } else {
-                            self.sub_immediate(3, SP, 8);
-                            self.access(features, 64, false, 3, 2, 0);
-                            self.mov(SP, 3);
-                        }
-                    }
-                    crate::ir::Stack::Return(delta) => {
-                        self.access(features, 64, true, SP, 1, 0);
-                        self.add_immediate(SP, SP, delta);
-                    }
-                }
-                self.stack = Some(stack);
+                self.stack_transfer(stack, features);
                 return true;
             }
             if let Some(c) = i.comparison {
@@ -382,37 +363,42 @@ impl Machine for Arm {
         self.branch_bit_clear(3, 12, 3); // TBZ X3,#12,room
         self.mov_sp(31, 26);
         self.mov(30, 31);
-        if !matches!(self.stack.take(), Some(crate::ir::Stack::Call(_))) {
+        if !matches!(self.stack, Some(stack::Prepared::Call(_))) {
             self.read(true, Place::Immediate(next));
+        }
+        if matches!(self.stack, Some(stack::Prepared::Call(false))) {
+            self.stack = None;
         }
         self.push_pair(2, 30);
         self.branch_link()
     }
     fn matched_return(&mut self) {
-        let ready = matches!(self.stack.take(), Some(crate::ir::Stack::Return(_)));
-        let empty = self.branch_zero(30, true);
+        let ready = matches!(self.stack.take(), Some(stack::Prepared::Return));
         if !ready {
             self.memory(true, 1, Place::State(crate::PC));
         }
-        self.load_double(2, 31); // LDR X2,[SP]
-        self.logical(Xor, 64, 3, 1, 2); // EOR X3,X1,X2
-        let miss = self.branch_zero(3, false);
+        let empty = self.branch_zero(30, true);
+        // A mismatch discards the entire prediction stack, so the
+        // comparison and restoration can share the same pair load.
         self.mov(3, 30);
         self.pop_pair(2, 30);
+        self.logical(Xor, 64, 2, 1, 2);
+        let miss = self.branch_zero(2, false);
         self.ret(3);
         self.bind(miss);
         self.mov_sp(31, 26);
         self.mov(30, 31);
         self.bind(empty);
-        if ready {
-            self.memory(false, 1, Place::State(crate::PC));
-        }
+        self.stack = Some(stack::Prepared::Return);
     }
     fn divide(&mut self, div: crate::Division) -> Vec<usize> {
         self.integer_division(div)
     }
     fn indirect(&mut self) {
-        self.memory(true, 1, Place::State(crate::PC));
+        let pending = self.stack.take().is_some();
+        if !pending {
+            self.memory(true, 1, Place::State(crate::PC));
+        }
         self.extract(2, 1, 2, 12); // UBFX X2,X1,#2,#12
         self.add_shifted(2, 29, 2, 4); // ADD X2,X29,X2,LSL #4
         self.load_pair(3, 4, 2); // LDP X3,X4,[X2]
@@ -422,6 +408,9 @@ impl Machine for Arm {
         self.branch_register(4); // BR X4
         self.bind(empty);
         self.bind(miss);
+        if pending {
+            self.memory(false, 1, Place::State(crate::PC));
+        }
     }
     fn leave(&mut self, token: usize) {
         if let Some(epilogue) = self.epilogue {

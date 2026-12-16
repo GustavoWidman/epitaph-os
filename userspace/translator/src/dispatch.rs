@@ -369,6 +369,41 @@ mod tests {
     }
 
     #[test]
+    fn stack_aliases_and_indirect_calls_sample_old_rsp() {
+        for tso in [false, true] {
+            for target in [0, 4] {
+                let mut cache = Cache::default();
+                let mut stack = [0u64; 4];
+                let sp = stack.as_mut_ptr().wrapping_add(stack.len()) as u64;
+                let mut state = State::default();
+                state.r[0] = 0x1234;
+                state.r[4] = sp;
+                // PUSH RSP, POP RSP, CALL RAX or CALL RSP. With no
+                // prediction target in the table the PC must reach State.
+                let bytes = [0x54, 0x5c, 0xff, 0xd0 | target];
+                let u = unit(
+                    Arch::X86,
+                    HOST,
+                    Features {
+                        tso,
+                        ..Features::default()
+                    },
+                    0,
+                    0,
+                    |p| bytes.get(p as usize..),
+                )
+                .unwrap();
+                let i = cache.insert(0, u).unwrap();
+                let exit = cache.enter(i, &mut state, &mut Arena::new());
+                assert_eq!(exit, Exit::Indirect);
+                assert_eq!(state.pc, if target == 4 { sp } else { 0x1234 });
+                assert_eq!(state.r[4], sp - 8);
+                assert_eq!(stack[3], 4);
+            }
+        }
+    }
+
+    #[test]
     fn deep_recursion_can_drop_predictions() {
         // DEC EAX; JZ ret; CALL start; RET. Guest stack depth can
         // exceed the bounded host prediction stack.
