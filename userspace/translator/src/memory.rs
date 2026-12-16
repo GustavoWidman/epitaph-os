@@ -27,7 +27,7 @@ const MAP_END: u64 = STACK_TOP - STACK_SIZE - PAGE;
 const FAILED: *mut c_void = usize::MAX as *mut c_void;
 
 unsafe extern "C" {
-    fn mmap(
+    pub(crate) fn mmap(
         addr: *mut c_void,
         len: usize,
         prot: c_int,
@@ -35,8 +35,8 @@ unsafe extern "C" {
         fd: c_int,
         off: i64,
     ) -> *mut c_void;
-    fn munmap(addr: *mut c_void, len: usize) -> c_int;
-    fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+    pub(crate) fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    pub(crate) fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn getrandom(dst: *mut u8, len: usize, flags: u32) -> isize;
     fn syscall(number: c_long, ...) -> c_long;
     fn raise(signal: c_int) -> c_int;

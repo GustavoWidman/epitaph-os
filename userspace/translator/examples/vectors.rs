@@ -4,10 +4,20 @@
 
 #[path = "../src/cache.rs"]
 mod cache;
+#[path = "../src/dispatch.rs"]
+mod dispatch;
 #[path = "vectors/families.rs"]
 mod families;
+#[path = "../src/fault.rs"]
+mod fault;
 #[path = "../src/host.rs"]
 mod host;
+#[allow(
+    dead_code,
+    reason = "only the main binary needs ELF loading and syscall forwarding"
+)]
+#[path = "../src/memory.rs"]
+mod memory;
 #[path = "vectors/ordering.rs"]
 mod ordering;
 
@@ -28,11 +38,7 @@ const NZCV: [u32; 4] = [29, 30, 31, 28];
 const BASE: usize = 6;
 const MEMORY: usize = 8;
 
-unsafe extern "C" {
-    fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
-    fn munmap(addr: usize, len: usize) -> i32;
-    fn mprotect(addr: usize, len: usize, prot: i32) -> i32;
-}
+use memory::{mmap, mprotect, munmap};
 
 /// A test function mapped writable while being built, then executable.
 struct Code {
@@ -45,12 +51,12 @@ impl Code {
         // SAFETY: The copy fits in a fresh private mapping. It has no
         // other users until after the protection change.
         unsafe {
-            let address = mmap(0, size, 3, 0x22, -1, 0);
+            let address = mmap(ptr::null_mut(), size, 3, 0x22, -1, 0) as usize;
             assert_ne!(address, usize::MAX);
             ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, size);
             #[cfg(target_arch = "aarch64")]
             cache::synchronize(address, size);
-            assert_eq!(mprotect(address, size, 5), 0);
+            assert_eq!(mprotect(address as *mut _, size, 5), 0);
             Self { address, size }
         }
     }
@@ -66,7 +72,7 @@ impl Code {
 impl Drop for Code {
     fn drop(&mut self) {
         // SAFETY: Code owns this mapping and all calls have returned.
-        assert_eq!(unsafe { munmap(self.address, self.size) }, 0)
+        assert_eq!(unsafe { munmap(self.address as *mut _, self.size) }, 0)
     }
 }
 
@@ -283,24 +289,26 @@ impl Case {
     }
 
     fn linked(&self) -> (State, [u64; MEMORY]) {
-        let unit = translate::unit(self.arch, HOST, host::features(), 0, 0, |pc| {
+        let mut cache = dispatch::Cache::default();
+        let unit = translate::unit(self.arch, HOST, host::features(), 0, cache.base(), |pc| {
             self.bytes.get(pc as usize..)
         })
         .unwrap();
         let mut linked = self.before.clone();
         let mut output = self.memory;
-        let code = Code::new(&unit.text.code);
-        static LOOKUP: [[u64; 2]; 4096] = [[0; 2]; 4096];
-        // SAFETY: The unit has the two-argument entry ABI. This
-        // sequence reaches only the test page and the empty table
-        // forces external transfers to return to this caller.
-        unsafe {
-            ptr::copy_nonoverlapping(output.as_ptr(), DATA as *mut u64, MEMORY);
-            let run: extern "C" fn(*mut State, *const [u64; 2]) -> usize =
-                std::mem::transmute(code.address);
-            assert_eq!(run(&mut linked, LOOKUP.as_ptr()), 0);
-            ptr::copy_nonoverlapping(DATA as *const u64, output.as_mut_ptr(), MEMORY);
-        }
+        let index = cache.insert(0, unit).unwrap();
+        assert_eq!(cache.len(), 1);
+        // SAFETY: DATA is the private test page. No Rust references to
+        // it survive entry and only the test thread uses this page.
+        unsafe { ptr::copy_nonoverlapping(output.as_ptr(), DATA as *mut u64, MEMORY) };
+        assert_eq!(
+            cache.enter(index, &mut linked, &mut memory::Arena::new()),
+            Exit::Indirect
+        );
+        // SAFETY: The unit has returned and the page remains readable.
+        unsafe { ptr::copy_nonoverlapping(DATA as *const u64, output.as_mut_ptr(), MEMORY) };
+        cache.flush();
+        assert_eq!(cache.get(0), None);
         (linked, output)
     }
 
@@ -395,7 +403,16 @@ fn main() {
     let mut rng = Random(SEED);
     // SAFETY: This is an anonymous page reserved for the whole process.
     // MAP_FIXED_NOREPLACE refuses a collision. Check the address as well.
-    assert_eq!(unsafe { mmap(DATA, PAGE, 3, 0x100022, -1, 0) }, DATA);
+    assert_eq!(
+        unsafe { mmap(DATA as *mut _, PAGE, 3, 0x100022, -1, 0) as usize },
+        DATA
+    );
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("ordering" | "record")
+    ) {
+        fault::install().unwrap();
+    }
     match args.first().map(String::as_str) {
         Some("ordering") => ordering::check(args[1].parse().unwrap()),
         Some("replay") => {
