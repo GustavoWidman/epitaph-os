@@ -276,10 +276,6 @@ impl FileSystem for Overlay {
         true
     }
 
-    fn keeps_dentries(&self) -> bool {
-        true
-    }
-
     fn drop_caches(&self) -> usize {
         forget(|node| Arc::ptr_eq(&node.shared, &self.shared));
         0

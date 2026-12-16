@@ -26,8 +26,8 @@ use spin::Mutex;
 use self::{options::Asked, pages::Pages, room::Room};
 use crate::{
     Acl, AclKind, Acls, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats, Handle,
-    Host, Inode, Metadata, NewNode, NodeKind, Page, RenameMode, Result, SetAttr, SleepyMutex,
-    TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID, S_ISUID, WHITEOUT_DEV,
+    Host, Inode, Known, Metadata, NewNode, NodeKind, Page, RenameMode, Result, SetAttr,
+    SleepyMutex, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID, S_ISUID, WHITEOUT_DEV,
 };
 
 mod options;
@@ -343,6 +343,7 @@ struct Node {
     usage: FileUsage,
     /// Whether it is in [`Shared::handed_out`].
     handed_out: AtomicBool,
+    known: Known,
 }
 
 struct State {
@@ -553,6 +554,7 @@ impl Node {
             }),
             usage: FileUsage::default(),
             handed_out: AtomicBool::new(false),
+            known: Known::default(),
         }))
     }
 
@@ -738,6 +740,10 @@ impl Inode for Node {
         Some(&self.usage)
     }
 
+    fn known(&self) -> Option<&Known> {
+        (self.file_type == FileType::Directory).then_some(&self.known)
+    }
+
     fn metadata(&self) -> Metadata {
         let state = self.state.lock();
         let (size, blocks, rdev) = match &state.body {
@@ -788,6 +794,8 @@ impl Inode for Node {
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        let rights = self.known().filter(|_| attr.changes_rights());
+        let _rights = rights.map(Known::changing_rights);
         let _writer = attr.size.map(|_| self.writer.lock());
         let now = self.now();
         let mut state = self.state.lock();
@@ -1048,6 +1056,7 @@ impl Inode for Node {
     }
 
     fn create(&self, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        let _changing = self.known.changing(name);
         let _namespace = self.fs.namespace.lock();
         let parent = self.metadata();
         if !parent.is_dir() {
@@ -1107,6 +1116,7 @@ impl Inode for Node {
     }
 
     fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> Result<()> {
+        let _changing = self.known.changing(name);
         let _namespace = self.fs.namespace.lock();
         let node = self.downcast(inode)?;
         if node.file_type == FileType::Directory {
@@ -1135,6 +1145,7 @@ impl Inode for Node {
     }
 
     fn unlink(&self, name: &[u8]) -> Result<()> {
+        let _changing = self.known.changing(name);
         let _namespace = self.fs.namespace.lock();
         let node = self.child(name)?;
         if node.file_type == FileType::Directory {
@@ -1149,6 +1160,7 @@ impl Inode for Node {
     }
 
     fn rmdir(&self, name: &[u8]) -> Result<()> {
+        let _changing = self.known.changing(name);
         let _namespace = self.fs.namespace.lock();
         let node = self.child(name)?;
         if node.file_type != FileType::Directory {
@@ -1171,8 +1183,12 @@ impl Inode for Node {
         new_name: &[u8],
         mode: RenameMode,
     ) -> Result<()> {
-        let _namespace = self.fs.namespace.lock();
         let new_dir = self.downcast(new_dir)?;
+        let _changing = [
+            self.known.changing(old_name),
+            new_dir.known.changing(new_name),
+        ];
+        let _namespace = self.fs.namespace.lock();
         if new_dir.file_type != FileType::Directory {
             return Err(Errno::ENOTDIR);
         }
@@ -1302,6 +1318,7 @@ impl Inode for Node {
     }
 
     fn set_acl(&self, kind: AclKind, acl: Option<Arc<Acl>>, keeps_group_id: bool) -> Result<()> {
+        let _rights = self.known().map(Known::changing_rights);
         let now = self.now();
         let mut state = self.state.lock();
         let perm = state.perm;

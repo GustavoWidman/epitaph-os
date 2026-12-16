@@ -21,6 +21,7 @@ use crate::confine::Ruled;
 use crate::dentry::Dentry;
 use crate::inotify;
 use crate::mount_ns::{MountNs, NewMount};
+use crate::names;
 use crate::propagation::{Copied, Sharing};
 use crate::{FileSystem, Path, Result};
 
@@ -138,6 +139,7 @@ impl Usage {
 /// A filesystem for as long as any mount shows it.
 pub(crate) struct Mounted {
     fs: Arc<dyn FileSystem>,
+    root: Arc<Dentry>,
     /// The user namespace it was mounted from, which says whose its files
     /// may be.
     pub(crate) owner: UserNs,
@@ -151,14 +153,18 @@ pub(crate) struct Mounted {
 }
 
 impl Mounted {
-    pub(crate) fn new(fs: Arc<dyn FileSystem>, with: NewMount) -> Arc<Mounted> {
-        Arc::new(Mounted {
+    /// `fs` as it is mounted, and the dentry of its root.
+    pub(crate) fn new(fs: Arc<dyn FileSystem>, with: NewMount) -> (Arc<Mounted>, Arc<Dentry>) {
+        let root = Dentry::root(fs.root());
+        let mounted = Mounted {
             fs,
+            root: root.clone(),
             owner: with.owner,
             source: with.source,
             usage: Usage::new(read_only_flag(with.read_only)),
             ruled: Arc::default(),
-        })
+        };
+        (Arc::new(mounted), root)
     }
 
     pub(crate) fn source(&self) -> Vec<u8> {
@@ -205,6 +211,8 @@ impl Deref for Mounted {
 impl Drop for Mounted {
     fn drop(&mut self) {
         self.ruled.unmounted();
+        // The dentries in the table would hold its inodes on.
+        names::forget_below(&self.root);
         // A filesystem that the kernel keeps for itself is still there.
         if Arc::strong_count(&self.fs) == 1 {
             inotify::unmounted(&self.fs);

@@ -413,6 +413,30 @@ fn walks_and_changes_of_names_go_by_the_list() {
     assert_eq!(remove(), Ok(()));
 }
 
+/// The mode says that everyone may go through the directory, and the list
+/// that one user may not.
+#[test]
+fn a_list_keeps_one_user_out_of_an_open_directory() {
+    let world = World::new();
+    world.mkdir("/outer").unwrap();
+    world.mkdir("/outer/dir").unwrap();
+    world.write_file("/outer/dir/file", b"data");
+    let outer = world.lookup("/outer").unwrap();
+    let acl = list(0o755, &[(USER, 0, 5)], 7);
+    outer.set_acl(&world.cred, Who, &acl).unwrap();
+    assert_eq!(mode(&outer) & 0o111, 0o111);
+    for _ in 0..2 {
+        for (uid, wanted) in [(6, Ok(())), (5, Err(Errno::EACCES))] {
+            let (cred, flags) = (member(uid, &[]), AtFlags::empty());
+            let caller = world.as_user(&cred);
+            let found = world
+                .vfs
+                .lookup(&caller, AT_FDCWD, b"/outer/dir/file", flags);
+            assert_eq!(found.map(drop), wanted, "user {uid}");
+        }
+    }
+}
+
 /// A user namespace whose ids from 0 to 999 are those from `first` on
 /// outside.
 fn namespace(first: u32) -> UserNs {

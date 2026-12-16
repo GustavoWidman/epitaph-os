@@ -61,6 +61,11 @@ fn relax() {
     }
 }
 
+/// The table of names takes one part in this many of memory, and no more
+/// than 8 MiB, which is room for 60000 names.
+const NAMES_SHARE: usize = 1024;
+const MOST_NAMES: usize = 8 << 20;
+
 struct Kernel;
 
 impl Host for Kernel {
@@ -108,6 +113,8 @@ pub fn init() -> &'static Vfs {
         // SAFETY: the archive was only read by the unpacking above.
         unsafe { initrd::release() };
         vfs::set_relax(relax);
+        let names = mm::stats().total_bytes as usize / NAMES_SHARE;
+        vfs::init_names(names.min(MOST_NAMES));
         crate::mm::frame::set_reclaim(ext4::reclaim);
         let vfs = Vfs::new(root, Arc::new(dev::Devices));
         if let Err(err) = mount_devfs(&vfs, host) {
