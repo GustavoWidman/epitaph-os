@@ -42,10 +42,10 @@ pub use self::personality::{i386_number, Personality, EM_AARCH64, EM_X86_64};
 pub use self::pod::Pod;
 pub use self::syscall::{syscall_return, Syscall};
 pub use self::types::{
-    Cachestat, CachestatRange, CloneArgs, Cmsghdr, Dirent64, EpollEvent, FileHandle, Flock,
-    InotifyEvent, Iovec, Itimerspec, KernelSigaction, LandlockNetPortAttr, LandlockPathBeneathAttr,
-    LandlockRulesetAttr, Mmsghdr, MqAttr, Msghdr, OpenHow, PidfdInfo, Pollfd, ProcmapQuery, Rlimit,
-    Rusage, SigaltStack, Sigevent, Siginfo, SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx,
-    StatxTimestamp, Sysinfo, Termio, Termios, Termios2, Timespec, Timeval, Ucred, Utsname, Winsize,
-    XattrArgs,
+    BlkpgArg, BlkpgPartition, Cachestat, CachestatRange, CloneArgs, Cmsghdr, Dirent64, EpollEvent,
+    FileHandle, Flock, InotifyEvent, Iovec, Itimerspec, KernelSigaction, LandlockNetPortAttr,
+    LandlockPathBeneathAttr, LandlockRulesetAttr, Mmsghdr, MqAttr, Msghdr, OpenHow, PidfdInfo,
+    Pollfd, ProcmapQuery, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo, SignalfdSiginfo,
+    SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termio, Termios, Termios2, Timespec,
+    Timeval, Ucred, Utsname, Winsize, XattrArgs,
 };
