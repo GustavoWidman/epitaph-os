@@ -243,8 +243,15 @@ pub fn fsync(fd: i32, datasync: bool) -> Result {
 }
 
 pub(crate) fn sync_file(file: &OpenFile, datasync: bool) -> Result {
-    if let Some(location) = file.path() {
-        location.inode().fsync(datasync)?;
+    if file.is_path_only() {
+        return Err(Errno::EBADF);
+    }
+    let location = file.path().ok_or(Errno::EINVAL)?;
+    match location.file_type() {
+        FileType::Regular | FileType::Directory | FileType::BlockDevice => {
+            location.inode().fsync(datasync)?
+        }
+        _ => return Err(Errno::EINVAL),
     }
     Ok(0)
 }
