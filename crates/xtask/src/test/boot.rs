@@ -187,7 +187,11 @@ impl Session {
             });
             disks = drive_args(boot.disk, &drives)?;
         }
-        let card = host.as_ref().map(Host::card);
+        let card = match image {
+            // For udev to name.
+            Image::Nixos | Image::NixosSystemd => Some(Card::default()),
+            _ => host.as_ref().map(Host::card),
+        };
         let mut session = Self::spawn(
             boot.kernel,
             boot,
