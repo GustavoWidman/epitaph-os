@@ -526,9 +526,8 @@ pub fn cachestat(fd: i32, range: u64, out: u64, flags: u32) -> Result {
     let location = file.path().or(anonymous.as_ref());
     let cred = process::cred();
     let permitted = access.writable()
-        || location.is_some_and(|path| {
-            path.metadata().owned_by(&cred) || path.access(&cred, Access::WRITE).is_ok()
-        });
+        || cred.owns(file.stat().uid)
+        || location.is_some_and(|path| path.access(&cred, Access::WRITE).is_ok());
     if !permitted {
         return Err(Errno::EPERM);
     }

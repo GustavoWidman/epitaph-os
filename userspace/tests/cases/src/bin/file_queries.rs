@@ -32,6 +32,7 @@ fn main() {
     magic(must(call(Sys::socket, [1, 1, 0]), "socket"), 0x534f434b);
     magic(must(call(Sys::epoll_create1, [0]), "epoll"), 0x09041934);
     magic(must(call(Sys::eventfd2, [0, 0]), "eventfd"), 0x09041934);
+    magic(must(call(Sys::inotify_init1, [0]), "inotify"), 0x09041934);
     magic(
         must(
             call(Sys::memfd_create, [c"test".as_ptr() as u64, 0]),
