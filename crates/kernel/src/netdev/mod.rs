@@ -40,7 +40,12 @@ pub mod veth;
 pub mod virtio_net;
 pub mod vlan;
 
-use alloc::{boxed::Box, string::String, sync::Arc};
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    sync::Arc,
+};
 use core::{
     fmt,
     ops::Deref,
@@ -355,6 +360,32 @@ impl Deref for Interface {
     #[inline]
     fn deref(&self) -> &Port {
         &self.port
+    }
+}
+
+impl Interface {
+    /// Its directory in sysfs, as [`device::Device::path`] is.
+    pub fn path(&self) -> String {
+        self.path_as(&self.name)
+    }
+
+    /// What the directory is while the interface is called `name`.
+    pub fn path_as(&self, name: &Name) -> String {
+        let on = self.device().and_then(|device| device.hardware());
+        let class = device::Subsystem::Class("net");
+        device::place(on.map(|on| &**on), Some(class), &name.to_string())
+    }
+
+    /// What an event about it says besides what happened, a line for each
+    /// key, which its `uevent` file shows too.
+    pub fn keys(&self) -> String {
+        let kind = match self.what() {
+            What::Bridge(_) => "DEVTYPE=bridge\n",
+            What::Vlan(_) => "DEVTYPE=vlan\n",
+            _ => "",
+        };
+        let (name, index) = (&self.name, self.index);
+        format!("{kind}INTERFACE={name}\nIFINDEX={index}\n")
     }
 }
 
