@@ -2,6 +2,7 @@
 //! itself.
 
 use alloc::sync::Arc;
+use core::mem::offset_of;
 
 use ::cgroup::memory::Kind;
 use abi::{
@@ -104,11 +105,12 @@ fn read_attr(address: u64, size: u64) -> Result<LandlockRulesetAttr> {
         return Err(Errno::E2BIG);
     }
     let mut given = uaccess::read_vec(address, size as usize)?;
-    let known = size_of::<LandlockRulesetAttr>();
+    // The accesses not to be logged came with a later version.
+    let known = offset_of!(LandlockRulesetAttr, quiet_access_fs);
     if given.iter().skip(known).any(|&byte| byte != 0) {
         return Err(Errno::E2BIG);
     }
-    given.resize(known, 0);
+    given.resize(size_of::<LandlockRulesetAttr>(), 0);
     Ok(LandlockRulesetAttr::read_from(&given).expect("the bytes are all there"))
 }
 

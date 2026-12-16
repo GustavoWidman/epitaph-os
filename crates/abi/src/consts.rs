@@ -118,6 +118,7 @@ constants! {
     O_PATH = 0o10000000;
     __O_TMPFILE = 0o20000000;
     O_TMPFILE = 0o20000000 | 0o200000;
+    O_EMPTYPATH = 0o400000000;
 }
 bitflags!(OpenFlags);
 

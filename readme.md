@@ -36,7 +36,7 @@ serial console and powers the machine off when that exits.
 
 a program's system calls go through a personality: the `abi` crate decodes the raw call number
 and arguments for `x86_64` or `aarch64` linux into one canonical call, and the kernel implements
-each call once. the tables come from the linux 6.18.7 uapi headers through `cargo xtask gen-abi`.
+each call once. the tables come from the linux 7.3 uapi headers through `cargo xtask gen-abi`.
 structures that differ between architectures (`stat`, signal frames, `sigaction`) are encoded
 back per personality.
 

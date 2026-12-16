@@ -116,6 +116,9 @@ impl Target {
             info.mask |= SUPPORTED;
             info.supported_mask = PID | CREDS | CGROUP | EXIT | SUPPORTED;
         }
+        if size < size_of::<PidfdInfo>() {
+            info.mask &= !SUPPORTED;
+        }
         let bytes = info.as_bytes();
         if size > bytes.len() {
             uaccess::copy_to_user(

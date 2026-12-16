@@ -44,8 +44,12 @@ fn information() {
     assert_eq!(info[2], child as u64 * 0x1_0000_0001);
     assert_eq!(info[3], u64::from(std::process::id()));
     assert_eq!(&info[4..8], &[0; 4]);
-    assert_eq!(info[9] & 47, 47);
-    assert_eq!(info[10], 0);
+    assert_eq!(info[8..10], [0; 2]);
+    assert_eq!(info[10] & 47, 47);
+    info[0] = SUPPORTED;
+    info[10] = 42;
+    expect(ask(80u64, ptr), Ok(0), "without the supported mask");
+    assert_eq!((info[0], info[10]), (7, 42));
     close(hold);
     expect(poll(fd, POLLIN, PATIENCE), POLLIN, "zombie");
     info[0] = EXIT;

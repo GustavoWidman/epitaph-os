@@ -62,15 +62,6 @@ impl CheckFile {
         }
     }
 
-    /// Adds a header without the lines that include another one, which is
-    /// not among the kernel's.
-    pub fn header_without(&mut self, path: &str, include: &str) {
-        let text = read_header(self.personality, path);
-        let line = format!("#include <{include}>");
-        assert!(text.contains(&line), "{path} does not include {include}");
-        self.source += &text.replace(&line, "");
-    }
-
     pub fn value(&mut self, name: &str, value: i64) {
         let _ = writeln!(
             self.source,
@@ -132,12 +123,21 @@ impl CheckFile {
     }
 }
 
+/// Adds a per-field offset check of a Rust type against a C type that may be
+/// longer. Fields keep their C names.
+#[macro_export]
+macro_rules! offsets {
+    ($file:expr, $c_type:literal, $ty:ty { $($field:ident),* $(,)? }) => {
+        $($file.offset($c_type, stringify!($field), ::core::mem::offset_of!($ty, $field));)*
+    };
+}
+
 /// Adds a size, alignment, and per-field offset check of a Rust type against
 /// the C type of the same layout. Fields keep their C names.
 #[macro_export]
 macro_rules! layout {
     ($file:expr, $c_type:literal, $ty:ty { $($field:ident),* $(,)? }) => {
         $file.size($c_type, ::core::mem::size_of::<$ty>(), ::core::mem::align_of::<$ty>());
-        $($file.offset($c_type, stringify!($field), ::core::mem::offset_of!($ty, $field));)*
+        $crate::offsets!($file, $c_type, $ty { $($field),* });
     };
 }

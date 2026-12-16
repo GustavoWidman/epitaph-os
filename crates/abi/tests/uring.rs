@@ -218,6 +218,7 @@ fn ring_layouts_match_the_headers() {
                 ring_entries,
                 bgid,
                 flags,
+                min_left,
                 resv
             }
         );
