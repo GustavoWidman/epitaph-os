@@ -18,7 +18,7 @@ use landlock::Scope;
 use vfs::PollEvents;
 
 use super::{
-    coredump, current, exit, timers::Shot, trace, Life, Notice, Pid, Process, Thread,
+    coredump, current, exit, timers::Shot, trace, Current, Life, Notice, Pid, Process, Thread,
     ThreadSignals, NSIG, SS_DISABLE,
 };
 use crate::{
@@ -933,16 +933,47 @@ enum Outcome {
 fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome {
     let current = current();
     let thread = current.thread();
+    match next_handler(&current, frame, &mut restart) {
+        Err(outcome) => outcome,
+        Ok(None) => {
+            finish_restart(frame, restart, None);
+            restore_mask(thread);
+            Outcome::Continue
+        }
+        Ok(Some((info, action))) => {
+            finish_restart(frame, restart, Some(action.sa_flags));
+            if run_handler(frame, thread, info, action).is_err() {
+                let info = self::info(Signal::SIGSEGV, SI_KERNEL);
+                let core = coredump::dump(current.task(), frame, &info);
+                return Outcome::ExitGroup(super::ExitStatus::Killed {
+                    signal: Signal::SIGSEGV,
+                    core,
+                });
+            }
+            trace::enter_handler(current.task(), frame);
+            Outcome::Continue
+        }
+    }
+}
+
+/// Stands still for as long as the calling thread's process or tracer wants
+/// it to.
+fn stand_by(
+    current: &Current,
+    frame: &mut TrapFrame,
+    restart: &mut Option<Restart>,
+) -> Result<(), Outcome> {
+    let thread = current.thread();
     let process = thread.process();
     loop {
         if thread.exit_requested.load(Ordering::Acquire) {
-            return Outcome::ExitThread(super::ExitStatus::Exited(0));
+            return Err(Outcome::ExitThread(super::ExitStatus::Exited(0)));
         }
         let life = process.life();
         if let Life::Exiting(status) = life {
-            return Outcome::ExitThread(status);
+            return Err(Outcome::ExitThread(status));
         }
-        if trace::trap(current.task(), frame, &mut restart) {
+        if trace::trap(current.task(), frame, restart) {
             continue;
         }
         if matches!(life, Life::Stopped(_)) && process.detains(thread) {
@@ -953,14 +984,29 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
             // Signals wait for the thaw, but for one that ends the process
             // and takes no time to.
             if let Some(signal) = deadly(thread) {
-                return Outcome::ExitGroup(super::ExitStatus::Killed {
+                return Err(Outcome::ExitGroup(super::ExitStatus::Killed {
                     signal,
                     core: false,
-                });
+                }));
             }
             wait_while_frozen(thread);
             continue;
         }
+        return Ok(());
+    }
+}
+
+/// Takes signals of the calling thread until one has a handler, and does
+/// what there is to do about the others. `None` once none is left.
+fn next_handler(
+    current: &Current,
+    frame: &mut TrapFrame,
+    restart: &mut Option<Restart>,
+) -> Result<Option<(Siginfo, KernelSigaction)>, Outcome> {
+    let thread = current.thread();
+    let process = thread.process();
+    loop {
+        stand_by(current, frame, restart)?;
         let mask = thread.with_signals(|signals| signals.mask);
         let Some(Taken {
             mut info,
@@ -968,10 +1014,10 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
             continues,
         }) = take(thread, mask)
         else {
-            break;
+            return Ok(None);
         };
         let traced = thread.trace().is_attached();
-        if traced && !trace::signal_stop(current.task(), frame, &mut restart, &mut info) {
+        if traced && !trace::signal_stop(current.task(), frame, restart, &mut info) {
             continue;
         }
         let signal = signal_of(&info);
@@ -999,26 +1045,12 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
                 }
                 trace::show_restart(thread, frame, restart.take());
                 let core = core && coredump::dump(current.task(), frame, &info);
-                return Outcome::ExitGroup(super::ExitStatus::Killed { signal, core });
+                let status = super::ExitStatus::Killed { signal, core };
+                return Err(Outcome::ExitGroup(status));
             }
-            Action::Handler(action) => {
-                finish_restart(frame, restart.take(), Some(action.sa_flags));
-                if run_handler(frame, thread, process, info, action).is_err() {
-                    let info = self::info(Signal::SIGSEGV, SI_KERNEL);
-                    let core = coredump::dump(current.task(), frame, &info);
-                    return Outcome::ExitGroup(super::ExitStatus::Killed {
-                        signal: Signal::SIGSEGV,
-                        core,
-                    });
-                }
-                trace::enter_handler(current.task(), frame);
-                return Outcome::Continue;
-            }
+            Action::Handler(action) => return Ok(Some((info, action))),
         }
     }
-    finish_restart(frame, restart.take(), None);
-    restore_mask(thread);
-    Outcome::Continue
 }
 
 /// Ends the process of the calling thread, which came to the kernel with
@@ -1029,19 +1061,24 @@ pub(crate) fn die(frame: &TrapFrame, info: Siginfo) -> ! {
     exit::exit_group(super::ExitStatus::Killed { signal, core })
 }
 
+/// Whether an interrupted system call is made again, as `restart` says, given
+/// the flags of the handler about to run, if any.
+fn starts_over(restart: Restart, handler: Option<u64>) -> bool {
+    match (restart, handler) {
+        (Restart::Never, _) => false,
+        (_, None) | (Restart::Always, _) => true,
+        (Restart::Sys, Some(flags)) => flags & SigactionFlags::SA_RESTART.0 != 0,
+        (Restart::NoHandler | Restart::Sleep(_), Some(_)) => false,
+    }
+}
+
 /// Restarts the interrupted system call or has it fail with `EINTR`, given
 /// the flags of the handler about to run, if any.
 fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Option<u64>) {
     let Some(restart) = restart else {
         return;
     };
-    let restarts = match (restart, handler) {
-        (Restart::Never, _) => false,
-        (_, None) | (Restart::Always, _) => true,
-        (Restart::Sys, Some(flags)) => flags & SigactionFlags::SA_RESTART.0 != 0,
-        (Restart::NoHandler | Restart::Sleep(_), Some(_)) => false,
-    };
-    if !restarts {
+    if !starts_over(restart, handler) {
         frame.set_return(abi::syscall_return(Err(Errno::EINTR)));
         return;
     }
@@ -1059,36 +1096,30 @@ fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Opti
     }
 }
 
-/// Builds the signal frame for `action` and enters the handler with the
-/// handler's mask, or kills the process with `SIGSEGV` when the frame
-/// does not fit.
-fn run_handler(
-    frame: &mut TrapFrame,
+/// Where the handler of `action` runs in `thread`, whose program has the
+/// stack pointer `sp`, and what it returns to. It may start with the mask that
+/// a call put aside. `None` if its stack is in no place for one.
+fn prepare_handler(
     thread: &Thread,
-    process: &Arc<Process>,
+    sp: u64,
     info: Siginfo,
     action: KernelSigaction,
-) -> Result<(), ()> {
-    // The handler returns to where the section starts over.
-    thread.rseq.leave_section(frame);
-    let signal = signal_of(&info);
-    let flags = action.sa_flags;
-    let sp = frame.sp();
+) -> Option<SignalDelivery> {
     let (mask, altstack) = thread.with_signals(|signals| {
         (
             signals.saved_mask.take().unwrap_or(signals.mask),
             signals.altstack,
         )
     });
-    let use_altstack = flags & SigactionFlags::SA_ONSTACK.0 != 0
+    let use_altstack = action.sa_flags & SigactionFlags::SA_ONSTACK.0 != 0
         && altstack.ss_flags & SS_DISABLE == 0
         && !on_stack(&altstack, sp);
     let stack_top = match use_altstack {
         // One that ends past the last address has no room for anything.
-        true => Some(altstack.ss_sp.checked_add(altstack.ss_size).ok_or(())?),
+        true => Some(altstack.ss_sp.checked_add(altstack.ss_size)?),
         false => None,
     };
-    let delivery = SignalDelivery {
+    Some(SignalDelivery {
         info,
         action,
         mask,
@@ -1101,15 +1132,19 @@ fn run_handler(
             .mm()
             .with(|space| space.sigreturn())
             .map(VirtAddr::as_u64),
-    };
-    if CurrentArch::push_signal_frame(frame, &delivery).is_err() {
-        kprintln!(
-            "Epitaph process killed pid={} signal=SIGSEGV ip={:#x}: no room for a signal frame",
-            process.pid(),
-            frame.pc()
-        );
-        return Err(());
-    }
+    })
+}
+
+/// Blocks what `thread` blocks while it runs the handler of `delivery`.
+fn begin_handler(thread: &Thread, delivery: &SignalDelivery) {
+    let SignalDelivery {
+        info,
+        action,
+        altstack,
+        ..
+    } = delivery;
+    let signal = signal_of(info);
+    let flags = action.sa_flags;
     thread.with_signals(|signals| {
         // The mask of a call that let the signal through still holds.
         let mut blocked = signals.mask | action.sa_mask;
@@ -1117,22 +1152,45 @@ fn run_handler(
             blocked |= bit(signal);
         }
         signals.mask = blocked & !UNBLOCKABLE;
-        if use_altstack && altstack.ss_flags & SS_AUTODISARM != 0 {
+        if delivery.stack_top.is_some() && altstack.ss_flags & SS_AUTODISARM != 0 {
             signals.altstack = super::NO_ALTSTACK;
         }
     });
     if flags & SigactionFlags::SA_RESETHAND.0 != 0 {
-        process.signal_handlers().set_action(
+        thread.process().signal_handlers().set_action(
             signal,
             KernelSigaction {
                 sa_handler: SIG_DFL,
-                ..action
+                ..*action
             },
         );
     }
     // More pending signals stack their frames on this one before the
     // handler runs, as on Linux.
     mask_changed(thread);
+}
+
+/// Builds the signal frame for `action` and enters the handler with the
+/// handler's mask. Fails if the frame does not fit, which ends the process
+/// with `SIGSEGV`.
+fn run_handler(
+    frame: &mut TrapFrame,
+    thread: &Thread,
+    info: Siginfo,
+    action: KernelSigaction,
+) -> Result<(), ()> {
+    // The handler returns to where the section starts over.
+    thread.rseq.leave_section(frame);
+    let delivery = prepare_handler(thread, frame.sp(), info, action).ok_or(())?;
+    if CurrentArch::push_signal_frame(frame, &delivery).is_err() {
+        kprintln!(
+            "Epitaph process killed pid={} signal=SIGSEGV ip={:#x}: no room for a signal frame",
+            thread.process().pid(),
+            frame.pc()
+        );
+        return Err(());
+    }
+    begin_handler(thread, &delivery);
     Ok(())
 }
 
@@ -1144,17 +1202,22 @@ pub fn sigreturn(frame: &mut TrapFrame) -> u64 {
         force(info(Signal::SIGSEGV, SI_KERNEL));
         return 0;
     };
+    leave_handler(saved.mask, saved.altstack, frame.sp());
+    frame.return_value()
+}
+
+/// Puts back the `mask` that a signal frame saved, and the alternate stack
+/// unless the calling thread, with the stack pointer `sp` now, is on it.
+fn leave_handler(mask: u64, altstack: SigaltStack, sp: u64) {
     let current = current();
     let thread = current.thread();
-    let sp = frame.sp();
     thread.with_signals(|signals| {
-        signals.mask = saved.mask & !UNBLOCKABLE;
+        signals.mask = mask & !UNBLOCKABLE;
         if !on_stack(&signals.altstack, sp) {
-            signals.altstack = valid_altstack(saved.altstack).unwrap_or(signals.altstack);
+            signals.altstack = valid_altstack(altstack).unwrap_or(signals.altstack);
         }
     });
     mask_changed(thread);
-    frame.return_value()
 }
 
 /// The setting `sigaltstack` stores for `stack`, or `None` if it would
