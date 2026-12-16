@@ -65,6 +65,7 @@ pub(super) static ROOT: Table = Table {
             "key-users",
             Entry::File(|| keys::ALL.users(&process::user_ns())),
         ),
+        ("interrupts", Entry::File(crate::irq::count::interrupts)),
         ("keys", Entry::File(keys::table)),
         ("kmsg", Entry::Own(|| Ok(Arc::new(syslog::File::open()?)))),
         ("loadavg", Entry::File(loadavg)),
@@ -73,6 +74,7 @@ pub(super) static ROOT: Table = Table {
         ("partitions", Entry::File(partitions)),
         #[cfg(feature = "profile")]
         ("profile", Entry::Control(String::new, profile::control)),
+        ("softirqs", Entry::File(crate::irq::count::softirqs)),
         ("stat", Entry::File(stat)),
         ("sys", Entry::Dir(&SYS)),
         ("sysrq-trigger", Entry::Trigger(sysrq::trigger)),
@@ -119,7 +121,7 @@ static SYS_USER: Table = Table {
 type NetFile = (&'static str, fn(&Net) -> String);
 
 /// The files of `/proc/<pid>/net`.
-pub(super) static NET: [NetFile; 28] = [
+pub(super) static NET: [NetFile; 29] = [
     ("arp", netdev::proc::arp),
     ("dev", netdev::proc::dev),
     ("dev_mcast", netdev::proc::dev_mcast),
@@ -141,6 +143,7 @@ pub(super) static NET: [NetFile; 28] = [
     ("rt_cache", netdev::proc::rt_cache),
     ("snmp", inet::mib::snmp),
     ("snmp6", inet::mib::snmp6),
+    ("softnet_stat", netdev::proc::softnet),
     ("sockstat", inet::mib::sockstat),
     ("sockstat6", inet::mib::sockstat6),
     ("tcp", inet::proc::tcp4),
@@ -903,15 +906,16 @@ fn stat() -> String {
     for (id, [user, system, idle]) in times {
         let _ = writeln!(out, "cpu{id} {user} 0 {system} {idle} 0 0 0 0 0 0");
     }
+    crate::irq::count::stat(&mut out, false);
     let _ = write!(
         out,
-        "intr 0\n\
-         ctxt 0\n\
+        "ctxt 0\n\
          btime {boot}\n\
          processes {processes}\n\
          procs_running 1\n\
          procs_blocked 0\n"
     );
+    crate::irq::count::stat(&mut out, true);
     out
 }
 

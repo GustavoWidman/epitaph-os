@@ -54,6 +54,7 @@ pub fn kick(cpu: &PerCpu) {
 
 /// The reschedule IPI's handler.
 pub(crate) fn on_kick() {
+    crate::irq::count::kick();
     sched::on_kick();
 }
 

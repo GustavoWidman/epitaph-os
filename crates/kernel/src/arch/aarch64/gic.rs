@@ -271,6 +271,7 @@ pub(super) fn handle_irq(user: bool) {
     match intid {
         VIRTUAL_TIMER_INTID => {
             timer::disarm();
+            crate::irq::count::timer();
             crate::sched::on_timer_interrupt(user);
         }
         UART_INTID => crate::console::on_input_interrupt(),

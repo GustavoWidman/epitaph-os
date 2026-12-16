@@ -494,6 +494,7 @@ impl Net {
     /// only once every frame taken has been handed on, so one cannot hand
     /// on a newer frame first.
     fn poll(&self, pair: &Pair, budget: usize, poller: bool) -> bool {
+        crate::irq::count::receive();
         let mut frames = Vec::with_capacity(budget);
         let mut left = budget;
         while left > 0 {
@@ -530,6 +531,7 @@ impl Net {
                 }
             }
         }
+        crate::percpu::this().backlog.squeezed();
         true
     }
 

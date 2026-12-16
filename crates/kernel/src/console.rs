@@ -123,5 +123,6 @@ pub fn read(buffer: &mut [u8]) -> usize {
 
 /// The receive interrupt.
 pub(crate) fn on_input_interrupt() {
+    crate::irq::count::console();
     crate::terminal::console::receive();
 }

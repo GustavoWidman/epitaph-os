@@ -518,6 +518,7 @@ impl Port {
         };
         match count {
             Count::Received(bytes) => {
+                percpu::this().backlog.processed(1);
                 add(&counters.rx_packets, 1);
                 add(&counters.rx_bytes, bytes);
             }

@@ -252,6 +252,7 @@ pub(super) fn handle_irq(vector: u8, user: bool) {
         return;
     }
     if vector == TIMER_VECTOR {
+        crate::irq::count::timer();
         crate::sched::on_timer_interrupt(user);
     } else if vector == KICK_VECTOR {
         // Acknowledged first: the handler may kick back.
