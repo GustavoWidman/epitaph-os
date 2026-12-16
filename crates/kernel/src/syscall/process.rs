@@ -31,8 +31,6 @@ const ROBUST_LIST_HEAD_SIZE: u64 = size_of::<RobustListHead>() as u64;
 /// The most that the arguments and the environment of `execve` may take,
 /// whatever the limit of the stack.
 const MOST_STRINGS: u64 = 6 << 20;
-/// The highest `RLIMIT_NOFILE` the descriptor table accepts, `nr_open`.
-const NR_OPEN: u64 = 1 << 20;
 
 /// Asks what is set.
 const ASK: u32 = u32::MAX;
@@ -699,7 +697,9 @@ pub fn prlimit64(pid: Pid, resource: u32, new: u64, old: u64) -> Result {
             if limit.rlim_cur > limit.rlim_max {
                 return Err(Errno::EINVAL);
             }
-            if resource == RLIMIT_NOFILE && limit.rlim_max > NR_OPEN {
+            if resource == RLIMIT_NOFILE
+                && limit.rlim_max > u64::from(vfs::NR_OPEN.load(Ordering::Relaxed))
+            {
                 return Err(Errno::EPERM);
             }
             Some(limit)

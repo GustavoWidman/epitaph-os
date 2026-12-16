@@ -158,7 +158,7 @@ pub fn close_range(first: u32, last: u32, flags: u32) -> Result {
     }
     let current = current();
     if flags & CLOSE_RANGE_UNSHARE != 0 {
-        current.thread().unshare_files();
+        current.thread().unshare_files()?;
     }
     current
         .thread()
