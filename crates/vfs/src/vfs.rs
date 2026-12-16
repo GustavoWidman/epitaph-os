@@ -302,6 +302,11 @@ impl Vfs {
                 wanted = wanted | Access::WRITE;
             }
             target.access(caller.cred, wanted)?;
+            if (truncate || access.writable() && !flags.contains(OpenFlags::O_APPEND))
+                && target.has_flag(crate::flags::APPEND)
+            {
+                return Err(Errno::EPERM);
+            }
             self.permit_device(&meta, wanted)?;
             target.inode().check_open(wanted)?;
         }
@@ -747,6 +752,9 @@ impl Vfs {
         if !Arc::ptr_eq(&old.mount, &dir.mount) {
             return Err(Errno::EXDEV);
         }
+        if old.has_flag(crate::flags::PROTECTED) {
+            return Err(Errno::EPERM);
+        }
         // What fails here fails again below, in the order errors have.
         if !old.is_dir()
             && dir
@@ -845,7 +853,10 @@ impl Vfs {
             return Err(Errno::EOVERFLOW);
         }
         dir.access(cred, Access::WRITE | Access::EXEC)?;
-        if dir.metadata().spares(cred, &child.metadata()) {
+        if dir.has_flag(crate::flags::APPEND)
+            || child.has_flag(crate::flags::PROTECTED)
+            || dir.metadata().spares(cred, &child.metadata())
+        {
             return Err(Errno::EPERM);
         }
         Ok(())

@@ -353,6 +353,7 @@ struct Node {
 }
 
 struct State {
+    flags: u32,
     perm: u32,
     nlink: u32,
     /// A name may be given to it though it has none, as to a new file of
@@ -546,6 +547,7 @@ impl Node {
             fs: fs.clone(),
             writer: SleepyMutex::new(()),
             state: Mutex::new(State {
+                flags: 0,
                 perm,
                 nlink: 1,
                 linkable: false,
@@ -648,6 +650,9 @@ impl Node {
     /// The `relatime` rule: update `atime` only when it is not newer than
     /// `mtime` or `ctime`, or is a day old.
     fn touch_atime(state: &mut State, now: Timespec) {
+        if state.flags & (crate::flags::NOATIME | crate::flags::IMMUTABLE) != 0 {
+            return;
+        }
         let stale = |time: Timespec| {
             (state.atime.tv_sec, state.atime.tv_nsec) <= (time.tv_sec, time.tv_nsec)
         };
@@ -751,8 +756,25 @@ impl Inode for Node {
         (self.file_type == FileType::Directory).then_some(&self.known)
     }
 
+    fn file_flags(&self) -> Option<u32> {
+        matches!(self.file_type, FileType::Regular | FileType::Directory)
+            .then(|| self.state.lock().flags)
+    }
+
+    fn set_file_flags(&self, flags: u32) -> Result<()> {
+        if flags & !crate::flags::COMMON != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let now = self.fs.host.now();
+        let mut state = self.state.lock();
+        state.flags = flags;
+        state.ctime = now;
+        Ok(())
+    }
+
     fn statx_fields(&self, mask: u32, stat: &mut abi::Statx) {
         stat.stx_attributes_mask |= 0x70;
+        stat.stx_attributes |= u64::from(self.state.lock().flags & 0x70);
         if mask & 0x800 != 0 {
             stat.stx_mask |= 0x800;
             stat.stx_btime.tv_sec = self.birth.tv_sec;
@@ -1100,8 +1122,10 @@ impl Inode for Node {
         };
         let child = Node::new(&self.fs, kind.file_type(), body, perm & 0o7777, uid, gid)?;
         let subdir = i32::from(child.file_type == FileType::Directory);
+        let inherited = self.state.lock().flags & (crate::flags::NODUMP | crate::flags::NOATIME);
         let created = {
             let mut state = child.state.lock();
+            state.flags = inherited;
             state.nlink += subdir as u32;
             state.above = self.this.clone();
             state.acls = acls;
