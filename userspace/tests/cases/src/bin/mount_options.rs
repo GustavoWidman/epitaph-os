@@ -20,10 +20,16 @@ fn main() {
         ("data", "garbage"),
         ("errors", "fail"),
         ("commit", "abc"),
+        ("commit", "08"),
+        ("commit", "2147483647"),
+        ("journal_ioprio", "8"),
+        ("mb_optimize_scan", "2"),
         ("inode_readahead_blks", "3"),
     ] {
         expect(set(fd, key, Some(value)), Err(EINVAL), key);
     }
+    must(set(fd, "inode_readahead_blks", Some("0x10")), "hex blocks");
+    must(set(fd, "inode_readahead_blks", Some("010")), "octal blocks");
     close(fd);
     let dir = "/tmp/mount-options";
     must(fs::create_dir(dir), "mkdir");
