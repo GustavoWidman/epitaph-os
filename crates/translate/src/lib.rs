@@ -193,6 +193,8 @@ pub struct State {
     pub expected_high: u64,
     /// x86 extended-precision stack and status.
     pub x87: FloatingStack,
+    /// Arm floating-point control register.
+    pub fpcr: u64,
 }
 
 const PC: u8 = 32;
@@ -211,8 +213,9 @@ const DIVISOR: u8 = EXPECTED + 1;
 const FPSR: u8 = DIVISOR + 1;
 const EXPECTED_HIGH: u8 = FPSR + 1;
 const X87: u8 = EXPECTED_HIGH + 1;
+const FPCR: u8 = X87 + 16;
 const SLOTS: usize = size_of::<State>() / size_of::<u64>();
-const _: () = assert!(SLOTS == X87 as usize + 16 && SLOTS < 128);
+const _: () = assert!(SLOTS == FPCR as usize + 1 && SLOTS < 128);
 
 /// Exclusive upper limit for guest allocations. Generated accesses use
 /// the guest pointer directly and rely on the process page tables.

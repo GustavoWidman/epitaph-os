@@ -4,6 +4,23 @@ use super::{float, Arch, Case, Random, HOST, SEED};
 
 pub(super) fn selection() {
     let mut rng = Random(SEED ^ 0x5d5f);
+    for (reg, mask) in [(0xd51b4400u32, 0x07c0_0000), (0xd51b4420, 0xf800_009f)] {
+        for _ in 0..64 {
+            let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+            case.before.r[1] &= mask;
+            // Write a random control or status word, read it back, and
+            // restore the default before the test function returns.
+            case.bytes = [reg | 1, reg | (1 << 21) | 2, reg | 31]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let actual = case.execute(false);
+            assert_eq!(actual.0.r[2], case.before.r[1] & 0x0fff_ffff);
+            if HOST == Arch::Arm {
+                assert_eq!(actual, case.execute(true), "{reg:08x}");
+            }
+        }
+    }
     for n in 0..128u32 {
         let mut case = Case::generate(Arch::Arm, &mut rng, 0);
         let r = 1 + rng.next() as u32 % 4;

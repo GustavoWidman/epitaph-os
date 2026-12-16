@@ -165,6 +165,22 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 put(b, d, packed)
             }
         }
+        _ if w & 0xffdfffc0 == 0xd51b4400 => {
+            // AArch64-only execution with exception traps disabled.
+            // The AArch32 NZCV, vector length and stride fields are RES0.
+            const CONTROL: u64 = 0x07c0_0000;
+            const STATUS: u64 = 0x0800_009f;
+            let (slot, mask) = if i.bit(5) {
+                (crate::FPSR, STATUS)
+            } else {
+                (crate::FPCR, CONTROL)
+            };
+            if i.bit(21) {
+                put(b, d, Reg(slot))
+            } else {
+                b.write(slot, b.alu(And, reg(d), Imm(mask)))
+            }
+        }
         _ if w & 0xffffffe0 == 0xd53bd040 => put(b, d, Reg(TLS)),
         _ if w & 0xffffffe0 == 0xd51bd040 => b.write(TLS, reg(d)),
         _ if w & 0x7c000000 == 0x14000000 => {
