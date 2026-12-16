@@ -1654,6 +1654,8 @@ impl Net {
 
     /// Publishes the configuration as `edit` leaves it, if that says it is
     /// good, and returns what is left to do for it.
+    // Apart, so that the stack does not hold it while others follow.
+    #[inline(never)]
     fn publish(
         &self,
         origin: Option<Origin>,

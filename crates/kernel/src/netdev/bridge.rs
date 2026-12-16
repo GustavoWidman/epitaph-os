@@ -417,16 +417,20 @@ impl Bridge {
         &self,
         change: impl FnOnce(&mut Layout) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
-        let result = {
-            let mut published = self.layout.lock();
-            let mut next = published
-                .current()
-                .map_or_else(Layout::new, |layout| Layout::clone(layout));
-            let result = change(&mut next)?;
-            published.publish(next);
-            result
-        };
+        let result = self.lay_out(change)?;
         self.refresh();
+        Ok(result)
+    }
+
+    // Apart, so that the stack holds no layout while the bridge follows.
+    #[inline(never)]
+    fn lay_out<T>(&self, change: impl FnOnce(&mut Layout) -> Result<T, Errno>) -> Result<T, Errno> {
+        let mut published = self.layout.lock();
+        let mut next = published
+            .current()
+            .map_or_else(Layout::new, |layout| Layout::clone(layout));
+        let result = change(&mut next)?;
+        published.publish(next);
         Ok(result)
     }
 
@@ -476,17 +480,49 @@ impl Bridge {
         let Some(own) = self.own() else {
             return;
         };
-        let Some(link) = own.link() else {
+        let Some(interface) = own.interface() else {
             return;
         };
+        let Some((changed, closed, new)) = self.follow_ports(&own) else {
+            return;
+        };
+        if !closed.is_empty() {
+            self.sweep(|_, _, station| {
+                station.origin == Origin::Learned && closed.contains(&station.port)
+            });
+        }
+        for port in changed {
+            port.announce();
+        }
+        if new {
+            above::follow(&own, None);
+        }
+        // The layout is read again under the configuration's lock: of two
+        // that follow the ports at once, the last sees what both are to.
+        let _ = interface.net.change(|draft| {
+            let layout = self.layout();
+            if let (false, Some(mac)) = (self.chosen_mac.load(Ordering::Relaxed), layout.mac) {
+                draft.follow_mac(interface.index, mac)?;
+            }
+            if !self.chosen_mtu.load(Ordering::Relaxed) {
+                draft.take_mtu(interface.index, layout.mtu)?;
+            }
+            Ok::<_, Errno>(())
+        });
+    }
+
+    /// Brings the layout in line for [`Bridge::refresh`]: the ports whose
+    /// state changed, the numbers of those that are closed, and whether the
+    /// interface `own` found its carrier or lost it.
+    // Apart, so that the stack holds no layout while others follow.
+    #[inline(never)]
+    fn follow_ports(&self, own: &Port) -> Option<(Vec<Arc<Port>>, Vec<u16>, bool)> {
+        let link = own.link()?;
         let mut changed = Vec::new();
         let mut closed = Vec::new();
         let new = {
             let mut published = self.layout.lock();
-            let Some(current) = published.current() else {
-                return;
-            };
-            let mut next = Layout::clone(current);
+            let mut next = Layout::clone(published.current()?);
             for (port, member) in next.switch.ports.iter_mut().zip(&mut next.members) {
                 let held = member.port.link();
                 let there = held.as_ref().is_some_and(Link::is_up) && member.port.carrier();
@@ -524,29 +560,7 @@ impl Bridge {
             published.publish(next);
             own.change_carrier(carrier)
         };
-        if !closed.is_empty() {
-            self.sweep(|_, _, station| {
-                station.origin == Origin::Learned && closed.contains(&station.port)
-            });
-        }
-        for port in changed {
-            port.announce();
-        }
-        if new {
-            above::follow(&own, None);
-        }
-        // The layout is read again under the configuration's lock: of two
-        // that follow the ports at once, the last sees what both are to.
-        let _ = link.interface.net.change(|draft| {
-            let layout = self.layout();
-            if let (false, Some(mac)) = (self.chosen_mac.load(Ordering::Relaxed), layout.mac) {
-                draft.follow_mac(link.index(), mac)?;
-            }
-            if !self.chosen_mtu.load(Ordering::Relaxed) {
-                draft.take_mtu(link.index(), layout.mtu)?;
-            }
-            Ok::<_, Errno>(())
-        });
+        Some((changed, closed, new))
     }
 
     /// Makes the addresses of the bridge and of its ports, and no others,
