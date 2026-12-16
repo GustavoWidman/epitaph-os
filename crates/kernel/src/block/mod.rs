@@ -129,6 +129,9 @@ pub struct Features {
     pub fua: bool,
     pub discard: bool,
     pub write_zeroes: bool,
+    /// Whether it may have parts that move, as a disk that does not say is
+    /// taken to.
+    pub rotational: bool,
 }
 
 /// The requests a disk or partition was sent, as `/proc/diskstats`
@@ -204,6 +207,9 @@ pub struct Disk {
     pub sequence: u64,
     /// A name that no other disk in the world has, if it says one.
     pub wwid: Option<String>,
+    /// The number its controller has for it, if that has several disks by
+    /// number.
+    pub namespace: Option<u32>,
 }
 
 /// What the GPT of a disk says of a partition besides where it is.

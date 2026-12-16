@@ -31,6 +31,7 @@ const BARS_OF_BRIDGE: usize = 2;
 const SECONDARY_BUS: u16 = 0x19;
 const CAPABILITIES: u16 = 0x34;
 const SUBSYSTEM: u16 = 0x2c;
+const INTERRUPT_LINE: u16 = 0x3c;
 const COMMAND_IO: u16 = 1 << 0;
 const COMMAND_MEMORY: u16 = 1 << 1;
 const COMMAND_BUS_MASTER: u16 = 1 << 2;
@@ -151,6 +152,10 @@ impl Function {
         );
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.read16(COMMAND) & COMMAND_MEMORY != 0
+    }
+
     /// Keeps the device from reaching memory.
     pub fn disable_bus_master(&self) {
         self.write16(COMMAND, self.read16(COMMAND) & !COMMAND_BUS_MASTER);
@@ -164,6 +169,11 @@ impl Function {
 
     pub fn revision(&self) -> u8 {
         self.read8(CLASS)
+    }
+
+    /// The line of its legacy interrupt, as the firmware set it.
+    pub fn interrupt_line(&self) -> u8 {
+        self.read8(INTERRUPT_LINE)
     }
 
     /// The vendor and device number of the card the function is on.

@@ -1,105 +1,52 @@
-//! The interfaces of a network namespace in `/sys`: `/sys/class/net` has a
-//! link for each, to the directory with its settings and counts, and, for a
-//! bridge and its ports, theirs. Every lookup and every read takes them as
-//! they are then.
+//! What an interface has in its directory: its settings and counts, and, for
+//! a bridge and its ports, theirs.
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 
-use ::cgroup::number;
-use abi::{Errno, Timespec};
+use ::uevent::Request;
+use abi::Errno;
 use cred::Capability;
 use net::{
-    bridge::Origin,
-    netlink::{ifla_br, ifla_brport},
+    bridge::{Flags, Origin},
+    netlink::ifla_br,
     wire::ethernet::Mac,
 };
-use vfs::{
-    inotify::Identity, Access, Dev, DirEntry, FileType, Inode, Metadata, NewNode, Result, SetAttr,
-    WriteAt,
-};
+use vfs::Result;
 
+use super::{
+    device::POWER,
+    file::{count, File, Files, Read, Table, PAGE},
+};
 use crate::{
     inet,
-    namespace::Net,
     netdev::{
         above::bridge_of,
         bridge::{Bridge, Layout, Setting, GROUP_ADDRESS, PORT_SETTINGS, SETTINGS, SWITCHES},
-        config::Link,
-        Interface, Kind, What,
+        config::{Draft, Link},
+        netlink::uevent,
+        Kind, What,
     },
     process::cred,
 };
 
-/// A file or directory. Interfaces go by their index, files by their place
-/// in the list of the directory they are in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Node {
-    /// `/sys/class/net`.
-    Class,
-    /// `/sys/devices/virtual/net`, or that of cards.
-    Devices {
-        cards: bool,
-    },
-    /// The link to an interface in `/sys/class/net`.
-    Interface(u32),
-    /// A directory of an interface.
-    Dir(u32, Dir),
-    File(u32, Dir, usize),
-    /// `master` of a port, `brport/bridge`, or `brif/<port>` of a bridge.
-    Master(u32),
-    OfPort(u32),
-    Member(u32, u32),
-    /// `subsystem`.
-    Subsystem(u32),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Dir {
-    Own,
-    Statistics,
-    Bridge,
-    Members,
-    Port,
-}
-
-type Read = fn(&Link) -> Result<String>;
-type Write = fn(&Net, &Link, &[u8]) -> Result<()>;
-
-/// A file of an interface.
-struct File {
-    name: &'static str,
-    read: Read,
-    write: Option<Write>,
-}
-
-const fn file(name: &'static str, read: Read) -> File {
-    File {
-        name,
-        read,
-        write: None,
-    }
-}
-
-const fn setting(name: &'static str, read: Read, write: Write) -> File {
-    File {
-        name,
-        read,
-        write: Some(write),
-    }
-}
-
-fn count(text: &[u8]) -> Result<u32> {
-    let value = number::integer(number::trimmed(text)?)?;
-    u32::try_from(value).map_err(|_| Errno::ERANGE)
+/// Changes the configuration that `link` is in, as who administers it may.
+fn change(link: &Link, make: impl FnOnce(&mut Draft) -> Result<()>) -> Result<()> {
+    let net = &link.interface.net;
+    net.require(Capability::NetAdmin)?;
+    net.change(make)
 }
 
 /// What there is of every interface.
-const OWN: &[File] = &[
-    file("addr_assign_type", |link| {
+const OWN: &[File<Link>] = &[
+    File::text("addr_assign_type", |link| {
         let chosen = !matches!(link.interface.what(), What::Card);
         Ok(format!("{}\n", if chosen { 3 } else { 0 }))
     }),
-    file("addr_len", |link| {
+    File::text("addr_len", |link| {
         let len = if link.interface.kind == Kind::Bare {
             0
         } else {
@@ -107,39 +54,39 @@ const OWN: &[File] = &[
         };
         Ok(format!("{len}\n"))
     }),
-    file("address", |link| {
+    File::text("address", |link| {
         Ok(match link.interface.kind {
             Kind::Bare => "\n".into(),
             _ => format!("{}\n", link.interface.mac),
         })
     }),
-    file("broadcast", |link| {
+    File::text("broadcast", |link| {
         Ok(match link.interface.kind {
             Kind::Bare => "\n".into(),
             Kind::Loopback => format!("{}\n", Mac::ZERO),
             Kind::Ethernet => format!("{}\n", Mac::BROADCAST),
         })
     }),
-    file("carrier", |link| match link.is_up() {
+    File::text("carrier", |link| match link.is_up() {
         true => Ok(format!("{}\n", u8::from(link.interface.carrier()))),
         false => Err(Errno::EINVAL),
     }),
-    file("dev_id", |_| Ok("0x0\n".into())),
-    file("dev_port", |_| Ok("0\n".into())),
-    file("dormant", |link| match link.is_up() {
+    File::fixed("dev_id", "0x0\n"),
+    File::fixed("dev_port", "0\n"),
+    File::text("dormant", |link| match link.is_up() {
         true => Ok("0\n".into()),
         false => Err(Errno::EINVAL),
     }),
-    file("duplex", |link| pace(link).map(|(_, duplex)| duplex.into())),
-    setting(
+    File::text("duplex", |link| pace(link).map(|(_, duplex)| duplex.into())),
+    File::setting(
         "flags",
         |link| Ok(format!("{:#x}\n", link.all_flags() & 0xffff)),
-        |net, link, text| {
+        |link, text| {
             let flags = count(text)?;
-            net.change(|draft| draft.set_flags(link.index(), flags))
+            change(link, |draft| draft.set_flags(link.index(), flags))
         },
     ),
-    setting(
+    File::setting(
         "ifalias",
         |link| {
             let alias = String::from_utf8_lossy(&link.alias);
@@ -148,49 +95,42 @@ const OWN: &[File] = &[
                 false => format!("{alias}\n"),
             })
         },
-        |net, link, text| {
+        |link, text| {
             let alias = text.strip_suffix(b"\n").unwrap_or(text);
-            net.change(|draft| draft.set_alias(link.index(), alias))
+            change(link, |draft| draft.set_alias(link.index(), alias))
         },
     ),
-    file("group", |link| match link.interface.what() {
-        What::Tun(tun) => Ok(match tun.group() {
-            Some(group) => format!("{}\n", cred().user_ns.shown_gid(group)),
-            None => "-1\n".into(),
-        }),
-        _ => Err(Errno::EINVAL),
-    }),
-    file("ifindex", |link| Ok(format!("{}\n", link.index()))),
-    file("iflink", |link| {
+    File::text("ifindex", |link| Ok(format!("{}\n", link.index()))),
+    File::text("iflink", |link| {
         let other = link.interface.counterpart();
         let index = other.map_or(link.index(), |other| other.index);
         Ok(format!("{index}\n"))
     }),
-    file("link_mode", |_| Ok("0\n".into())),
-    setting(
+    File::fixed("link_mode", "0\n"),
+    File::setting(
         "mtu",
         |link| Ok(format!("{}\n", link.mtu)),
-        |net, link, text| {
+        |link, text| {
             let mtu = count(text)? as usize;
-            net.change(|draft| draft.set_mtu(link.index(), mtu))
+            change(link, |draft| draft.set_mtu(link.index(), mtu))
         },
     ),
-    file("name_assign_type", |link| {
+    File::text("name_assign_type", |link| {
         match link.interface.what() {
             // Numbered as the kernel found them.
             What::Card => Err(Errno::EINVAL),
             _ => Ok("3\n".into()),
         }
     }),
-    setting(
+    File::setting(
         "netdev_group",
         |link| Ok(format!("{}\n", link.group)),
-        |net, link, text| {
+        |link, text| {
             let group = count(text)?;
-            net.change(|draft| draft.set_group(link.index(), group))
+            change(link, |draft| draft.set_group(link.index(), group))
         },
     ),
-    file("operstate", |link| {
+    File::text("operstate", |link| {
         let state = match link.operational_state() {
             0 => "unknown",
             2 => "down",
@@ -198,41 +138,48 @@ const OWN: &[File] = &[
         };
         Ok(format!("{state}\n"))
     }),
-    file("owner", |link| match link.interface.what() {
+    File::fixed("proto_down", "0\n"),
+    File::text("speed", |link| pace(link).map(|(speed, _)| speed.into())),
+    File::setting(
+        "tx_queue_len",
+        |link| Ok(format!("{}\n", link.queue_len)),
+        |link, text| {
+            let len = count(text)?;
+            change(link, |draft| draft.set_queue_len(link.index(), len))
+        },
+    ),
+    File::text("type", |link| {
+        Ok(format!("{}\n", link.interface.kind.hardware_type()))
+    }),
+    File::setting(
+        "uevent",
+        |link| Ok(link.interface.keys()),
+        |link, text| {
+            let request = Request::parse(text)?;
+            uevent::announce_link(&link.interface, request.action, &request.keys)
+        },
+    ),
+];
+
+/// What there is of a TUN device beside.
+const OF_TUN: &[File<Link>] = &[
+    File::text("group", |link| match link.interface.what() {
+        What::Tun(tun) => Ok(match tun.group() {
+            Some(group) => format!("{}\n", cred().user_ns.shown_gid(group)),
+            None => "-1\n".into(),
+        }),
+        _ => Err(Errno::EINVAL),
+    }),
+    File::text("owner", |link| match link.interface.what() {
         What::Tun(tun) => Ok(match tun.owner() {
             Some(owner) => format!("{}\n", cred().user_ns.shown_uid(owner)),
             None => "-1\n".into(),
         }),
         _ => Err(Errno::EINVAL),
     }),
-    file("proto_down", |_| Ok("0\n".into())),
-    file("speed", |link| pace(link).map(|(speed, _)| speed.into())),
-    setting(
-        "tx_queue_len",
-        |link| Ok(format!("{}\n", link.queue_len)),
-        |net, link, text| {
-            let len = count(text)?;
-            net.change(|draft| draft.set_queue_len(link.index(), len))
-        },
-    ),
-    file("tun_flags", |link| match link.interface.what() {
+    File::text("tun_flags", |link| match link.interface.what() {
         What::Tun(tun) => Ok(format!("{:#x}\n", tun.flags())),
         _ => Err(Errno::EINVAL),
-    }),
-    file("type", |link| {
-        Ok(format!("{}\n", link.interface.kind.hardware_type()))
-    }),
-    file("uevent", |link| {
-        let kind = match link.interface.what() {
-            What::Bridge(_) => "DEVTYPE=bridge\n",
-            What::Vlan(_) => "DEVTYPE=vlan\n",
-            _ => "",
-        };
-        let name = &link.interface.name;
-        Ok(format!(
-            "{kind}INTERFACE={name}\nIFINDEX={}\n",
-            link.index()
-        ))
     }),
 ];
 
@@ -250,7 +197,28 @@ fn pace(link: &Link) -> Result<(&'static str, &'static str)> {
     }
 }
 
-/// The counts, of which the ones nothing here counts are zero.
+/// `statistics`, of which the counts nothing here counts are zero.
+struct Statistics<'a>(&'a Link);
+
+impl Files for Statistics<'_> {
+    fn directory(&self) -> &str {
+        "statistics"
+    }
+
+    fn list(&self, emit: &mut dyn FnMut(&str, u32, u64)) {
+        STATISTICS.iter().for_each(|name| emit(name, 0o444, PAGE));
+    }
+
+    fn read(&self, name: &str) -> Option<Result<Vec<u8>>> {
+        let known = STATISTICS.contains(&name);
+        known.then(|| Ok(format!("{}\n", statistic(self.0, name)).into_bytes()))
+    }
+
+    fn write(&self, _name: &str, _text: &[u8]) -> Option<Result<()>> {
+        None
+    }
+}
+
 const STATISTICS: [&str; 24] = [
     "collisions",
     "multicast",
@@ -294,42 +262,6 @@ fn statistic(link: &Link, name: &str) -> u64 {
     }
 }
 
-/// What there is of a bridge beside its [`SETTINGS`].
-const OF_BRIDGE: [&str; 11] = [
-    "bridge_id",
-    "flush",
-    "gc_timer",
-    "group_addr",
-    "hello_timer",
-    "root_id",
-    "root_path_cost",
-    "root_port",
-    "tcn_timer",
-    "topology_change",
-    "topology_change_detected",
-];
-
-/// What there is of a port beside its [`SWITCHES`] and [`PORT_SETTINGS`].
-const OF_PORT: [&str; 14] = [
-    "change_ack",
-    "config_pending",
-    "designated_bridge",
-    "designated_cost",
-    "designated_port",
-    "designated_root",
-    "flush",
-    "forward_delay_timer",
-    "hold_timer",
-    "message_age_timer",
-    "port_id",
-    "port_no",
-    "state",
-    "uevent",
-];
-
-/// `brforward`, after the files of every interface.
-const FORWARDS: &str = "brforward";
-
 /// The identifier of a bridge as text.
 fn id_text(id: [u8; 8]) -> String {
     let [a, b, rest @ ..] = id;
@@ -346,45 +278,222 @@ fn setting_text(setting: &Setting, value: u64) -> String {
     }
 }
 
-fn bridge_text(bridge: &Bridge, at: usize) -> Result<String> {
-    let layout = bridge.layout();
-    if let Some(setting) = SETTINGS.get(at) {
-        return Ok(setting_text(setting, layout.get(setting.kind)));
-    }
-    Ok(
-        match *OF_BRIDGE.get(at - SETTINGS.len()).ok_or(Errno::ENOENT)? {
-            "bridge_id" | "root_id" => id_text(layout.id()),
-            "group_addr" => format!("{GROUP_ADDRESS}\n"),
-            "flush" => return Err(Errno::EACCES),
-            _ => "0\n".into(),
-        },
-    )
+/// The bridge that `link` is.
+fn bridge(link: &Link) -> Result<&Bridge> {
+    bridge_of(&link.interface).ok_or(Errno::ENODEV)
 }
 
-fn port_text(layout: &Layout, interface: &Interface, at: usize) -> Result<String> {
-    let place = layout.find(interface).ok_or(Errno::ENODEV)?;
-    let (port, member) = (&layout.switch.ports[place], &layout.members[place]);
-    if let Some((flag, ..)) = SWITCHES.get(at) {
-        return Ok(format!("{}\n", u8::from(port.flags.has(*flag))));
+/// `bridge`: how it forwards and what it found out.
+const OF_BRIDGE: &[File<Link>] = &[
+    File::text("bridge_id", |link| Ok(id_text(bridge(link)?.layout().id()))),
+    File {
+        name: "flush",
+        read: Read::Never,
+        write: Some(|link, _| {
+            let bridge = bridge(link)?;
+            bridge.sweep(|_, _, station| !station.stays());
+            Ok(())
+        }),
+    },
+    File::fixed("gc_timer", "0\n"),
+    File::text("group_addr", |_| Ok(format!("{GROUP_ADDRESS}\n"))),
+    File::fixed("hello_timer", "0\n"),
+    File::text("root_id", |link| Ok(id_text(bridge(link)?.layout().id()))),
+    File::fixed("root_path_cost", "0\n"),
+    File::fixed("root_port", "0\n"),
+    File::fixed("tcn_timer", "0\n"),
+    File::fixed("topology_change", "0\n"),
+    File::fixed("topology_change_detected", "0\n"),
+];
+
+/// The [`SETTINGS`] of a bridge, in `bridge` too.
+struct BridgeSettings<'a>(&'a Link);
+
+impl Files for BridgeSettings<'_> {
+    fn directory(&self) -> &str {
+        "bridge"
     }
-    let at = at - SWITCHES.len();
-    if let Some(setting) = PORT_SETTINGS.get(at) {
-        return Ok(setting_text(setting, member.get(setting.kind)));
+
+    fn list(&self, emit: &mut dyn FnMut(&str, u32, u64)) {
+        for setting in SETTINGS.iter().filter(|setting| !setting.name.is_empty()) {
+            emit(setting.name, 0o644, PAGE);
+        }
     }
-    let id = member.id(port.number);
-    Ok(
-        match *OF_PORT.get(at - PORT_SETTINGS.len()).ok_or(Errno::ENOENT)? {
-            "designated_bridge" | "designated_root" => id_text(layout.id()),
-            "designated_port" => format!("{id}\n"),
-            "port_id" => format!("{id:#x}\n"),
-            "port_no" => format!("{:#x}\n", port.number),
-            "state" => format!("{}\n", port.state as u8),
-            "flush" => return Err(Errno::EACCES),
-            "uevent" => String::new(),
-            _ => "0\n".into(),
-        },
-    )
+
+    fn read(&self, name: &str) -> Option<Result<Vec<u8>>> {
+        let setting = SETTINGS.iter().find(|setting| setting.name == name)?;
+        Some(bridge(self.0).map(|bridge| {
+            let value = bridge.layout().get(setting.kind);
+            setting_text(setting, value).into_bytes()
+        }))
+    }
+
+    fn write(&self, name: &str, text: &[u8]) -> Option<Result<()>> {
+        let setting = SETTINGS.iter().find(|setting| setting.name == name)?;
+        let write = || {
+            let value = u64::from(count(text)?);
+            bridge(self.0)?.change(|layout| {
+                let pvid = setting.kind == ifla_br::VLAN_DEFAULT_PVID;
+                if pvid && layout.switch.vlan_filtering {
+                    return Err(Errno::EPERM);
+                }
+                layout.set(setting.kind, value)
+            })?;
+            self.0.interface.announce();
+            Ok(())
+        };
+        Some(write())
+    }
 }
+
+/// Calls `then` with how the bridge is laid out that `link` is a port of,
+/// and the port's place in that.
+fn with_port<R>(link: &Link, then: impl FnOnce(&Layout, usize) -> R) -> Result<R> {
+    let (bridge, _) = link.interface.bridge().ok_or(Errno::ENODEV)?;
+    let layout = bridge_of(&bridge).ok_or(Errno::ENODEV)?.layout();
+    let place = layout.find(&link.interface).ok_or(Errno::ENODEV)?;
+    Ok(then(&layout, place))
+}
+
+/// Changes something of the port `link` in the layout of its bridge.
+fn change_port(link: &Link, make: impl FnOnce(&mut Layout, usize) -> Result<()>) -> Result<()> {
+    let (bridge, _) = link.interface.bridge().ok_or(Errno::ENODEV)?;
+    let bridge = bridge_of(&bridge).ok_or(Errno::ENODEV)?;
+    bridge.change(|layout| {
+        let place = layout.find(&link.interface).ok_or(Errno::ENODEV)?;
+        make(layout, place)
+    })?;
+    link.interface.announce();
+    Ok(())
+}
+
+/// `brport`: how the bridge treats the port and what it found out there.
+const OF_PORT: &[File<Link>] = &[
+    File::fixed("change_ack", "0\n"),
+    File::fixed("config_pending", "0\n"),
+    File::text("designated_bridge", |link| {
+        with_port(link, |layout, _| id_text(layout.id()))
+    }),
+    File::fixed("designated_cost", "0\n"),
+    File::text("designated_port", |link| {
+        with_port(link, |layout, at| {
+            let number = layout.switch.ports[at].number;
+            format!("{}\n", layout.members[at].id(number))
+        })
+    }),
+    File::text("designated_root", |link| {
+        with_port(link, |layout, _| id_text(layout.id()))
+    }),
+    File {
+        name: "flush",
+        read: Read::Never,
+        write: Some(|link, _| {
+            let (bridge, number) = link.interface.bridge().ok_or(Errno::ENODEV)?;
+            let bridge = bridge_of(&bridge).ok_or(Errno::ENODEV)?;
+            bridge.sweep(|_, _, station| station.port == number && !station.stays());
+            Ok(())
+        }),
+    },
+    File::fixed("forward_delay_timer", "0\n"),
+    File::fixed("hold_timer", "0\n"),
+    File::fixed("message_age_timer", "0\n"),
+    File::text("port_id", |link| {
+        with_port(link, |layout, at| {
+            let number = layout.switch.ports[at].number;
+            format!("{:#x}\n", layout.members[at].id(number))
+        })
+    }),
+    File::text("port_no", |link| {
+        with_port(link, |layout, at| {
+            format!("{:#x}\n", layout.switch.ports[at].number)
+        })
+    }),
+    File::setting(
+        "state",
+        |link| {
+            with_port(link, |layout, at| {
+                format!("{}\n", layout.switch.ports[at].state as u8)
+            })
+        },
+        |link, text| {
+            let state = u8::try_from(count(text)?).map_err(|_| Errno::EINVAL)?;
+            change_port(link, |layout, at| layout.set_state(at, state))
+        },
+    ),
+    File::fixed("uevent", ""),
+];
+
+/// The [`SWITCHES`] and [`PORT_SETTINGS`] of a port, in `brport` too.
+struct PortSettings<'a>(&'a Link);
+
+/// A file of [`PortSettings`].
+enum OfPort {
+    Switch(Flags, u16),
+    Setting(&'static Setting),
+}
+
+impl OfPort {
+    fn find(name: &str) -> Option<OfPort> {
+        let mut switches = SWITCHES.iter();
+        let switch = switches.find(|switch| switch.2 == name);
+        let mut settings = PORT_SETTINGS.iter();
+        switch
+            .map(|&(flag, kind, _)| OfPort::Switch(flag, kind))
+            .or_else(|| {
+                settings
+                    .find(|setting| setting.name == name)
+                    .map(OfPort::Setting)
+            })
+    }
+}
+
+impl Files for PortSettings<'_> {
+    fn directory(&self) -> &str {
+        "brport"
+    }
+
+    fn list(&self, emit: &mut dyn FnMut(&str, u32, u64)) {
+        let switches = SWITCHES.iter().map(|switch| switch.2);
+        let settings = PORT_SETTINGS.iter().map(|setting| setting.name);
+        for name in switches.chain(settings).filter(|name| !name.is_empty()) {
+            emit(name, 0o644, PAGE);
+        }
+    }
+
+    fn read(&self, name: &str) -> Option<Result<Vec<u8>>> {
+        let file = OfPort::find(name)?;
+        let text = with_port(self.0, |layout, at| match file {
+            OfPort::Switch(flag, _) => {
+                let on = layout.switch.ports[at].flags.has(flag);
+                format!("{}\n", u8::from(on))
+            }
+            OfPort::Setting(setting) => setting_text(setting, layout.members[at].get(setting.kind)),
+        });
+        Some(text.map(String::into_bytes))
+    }
+
+    fn write(&self, name: &str, text: &[u8]) -> Option<Result<()>> {
+        let kind = match OfPort::find(name)? {
+            OfPort::Switch(_, kind) => kind,
+            OfPort::Setting(setting) => setting.kind,
+        };
+        let write = || {
+            let value = u64::from(count(text)?);
+            change_port(self.0, |layout, at| layout.set_port(at, kind, value))
+        };
+        Some(write())
+    }
+}
+
+/// The stations of a bridge, in its own directory.
+const FORWARDS: &[File<Link>] = &[File {
+    name: "brforward",
+    read: Read::Bytes(
+        |link| bridge(link).map(forwards).unwrap_or_default(),
+        |_| PAGE,
+    ),
+    write: None,
+}];
 
 /// `struct __fdb_entry` of each station without a VLAN of its own, which
 /// `brctl showmacs` reads.
@@ -408,428 +517,70 @@ fn forwards(bridge: &Bridge) -> Vec<u8> {
     out
 }
 
-/// Those of [`OWN`] that only a TUN device has.
-const OF_TUN: [&str; 3] = ["group", "owner", "tun_flags"];
-
-/// The files of a directory, each with its place there.
-fn files(dir: Dir, interface: &Interface) -> Vec<(&'static str, usize)> {
-    let (first, second, third): (Vec<&str>, Vec<&str>, &[&str]) = match dir {
-        Dir::Own => {
-            let own = OWN.iter().map(|file| file.name).collect();
-            let more: &[&str] = match interface.what() {
-                What::Bridge(_) => &[FORWARDS],
-                _ => &[],
-            };
-            (own, Vec::new(), more)
-        }
-        Dir::Statistics => (Vec::new(), Vec::new(), &STATISTICS),
-        Dir::Bridge => {
-            let settings = SETTINGS.iter().map(|setting| setting.name);
-            (settings.collect(), Vec::new(), &OF_BRIDGE)
-        }
-        Dir::Port => {
-            let switches = SWITCHES.iter().map(|switch| switch.2);
-            let settings = PORT_SETTINGS.iter().map(|setting| setting.name);
-            (switches.collect(), settings.collect(), &OF_PORT)
-        }
-        Dir::Members => return Vec::new(),
+/// Calls `then` with the files about `link`.
+pub fn with_files<R>(link: &Link, then: impl FnOnce(&[&dyn Files]) -> R) -> R {
+    let of = |directory, files| Table {
+        directory,
+        files,
+        of: link,
     };
-    let names = first.into_iter().chain(second).chain(third.iter().copied());
-    names
-        .enumerate()
-        .filter(|(_, name)| !name.is_empty())
-        .filter(|(_, name)| {
-            dir != Dir::Own || !OF_TUN.contains(name) || matches!(interface.what(), What::Tun(_))
-        })
-        .map(|(at, name)| (name, at))
-        .collect()
+    let own = of("", OWN);
+    let power = Table {
+        directory: "power",
+        files: POWER,
+        of: &(),
+    };
+    let counts = Statistics(link);
+    let tun = matches!(link.interface.what(), What::Tun(_));
+    let mut files: Vec<&dyn Files> = Vec::from([&own as &dyn Files, &power, &counts]);
+    let of_tun = of("", OF_TUN);
+    if tun {
+        files.push(&of_tun);
+    }
+    let (of_bridge, settings) = (of("bridge", OF_BRIDGE), BridgeSettings(link));
+    let (stations, ports) = (of("", FORWARDS), of("brif", &[]));
+    if bridge(link).is_ok() {
+        files.extend([&of_bridge as &dyn Files, &settings, &stations, &ports]);
+    }
+    let (of_port, port_settings) = (of("brport", OF_PORT), PortSettings(link));
+    if link.interface.bridge().is_some() {
+        files.extend([&of_port as &dyn Files, &port_settings]);
+    }
+    then(&files)
 }
 
-fn name_of(dir: Dir) -> &'static str {
-    match dir {
-        Dir::Own => "",
-        Dir::Statistics => "statistics",
-        Dir::Bridge => "bridge",
-        Dir::Members => "brif",
-        Dir::Port => "brport",
-    }
-}
-
-fn is_card(link: &Link) -> bool {
-    matches!(link.interface.what(), What::Card) && link.interface.kind != Kind::Loopback
-}
-
-pub(super) struct Entry {
-    net: Net,
-    dev: Dev,
-    node: Node,
-}
-
-impl Entry {
-    pub fn class(net: &Net, dev: Dev) -> Arc<Entry> {
-        Entry::new(net.clone(), dev, Node::Class)
-    }
-
-    pub fn devices(net: &Net, dev: Dev, cards: bool) -> Arc<Entry> {
-        Entry::new(net.clone(), dev, Node::Devices { cards })
-    }
-
-    fn new(net: Net, dev: Dev, node: Node) -> Arc<Entry> {
-        Arc::new(Entry { net, dev, node })
-    }
-
-    fn link(&self, index: u32) -> Result<Link> {
-        let config = self.net.config();
-        config.link(index).cloned().ok_or(Errno::ENODEV)
-    }
-
-    /// The name of interface `index`.
-    fn name(&self, index: u32) -> Result<Vec<u8>> {
-        Ok(self.link(index)?.interface.name.as_bytes().to_vec())
-    }
-
-    /// Writes the text of the file.
-    fn text(&self) -> Result<Vec<u8>> {
-        let Node::File(index, dir, at) = self.node else {
-            return Err(Errno::EISDIR);
-        };
-        let link = self.link(index)?;
-        let interface = &link.interface;
-        let text = match dir {
-            Dir::Own => match OWN.get(at) {
-                Some(file) => (file.read)(&link)?,
-                None => return Ok(forwards(bridge_of(interface).ok_or(Errno::ENODEV)?)),
-            },
-            Dir::Statistics => format!("{}\n", statistic(&link, STATISTICS[at])),
-            Dir::Bridge => bridge_text(bridge_of(interface).ok_or(Errno::ENODEV)?, at)?,
-            Dir::Port => {
-                let (bridge, _) = interface.bridge().ok_or(Errno::ENODEV)?;
-                let layout = bridge_of(&bridge).ok_or(Errno::ENODEV)?.layout();
-                port_text(&layout, interface, at)?
+/// The links in the directory `at` of `link`, each with the path from the
+/// root of what it leads to.
+pub fn links(link: &Link, at: &str) -> Vec<(String, String)> {
+    let interface = &link.interface;
+    let master = || {
+        let config = interface.net.config();
+        config.link(link.master).map(|link| link.interface.path())
+    };
+    let mut links = Vec::new();
+    let mut add = |name: &str, path: String| links.push((name.to_string(), path));
+    match at {
+        "" => {
+            add("subsystem", "class/net".to_string());
+            if let Some(on) = interface.device().and_then(|device| device.hardware()) {
+                add("device", on.path.clone());
             }
-            Dir::Members => return Err(Errno::EISDIR),
-        };
-        Ok(text.into_bytes())
-    }
-
-    /// Whether the file takes writes, and whether it can be read.
-    fn access(&self) -> (bool, bool) {
-        let Node::File(_, dir, at) = self.node else {
-            return (false, true);
-        };
-        match dir {
-            Dir::Own => (OWN.get(at).is_some_and(|file| file.write.is_some()), true),
-            Dir::Bridge => match at.checked_sub(SETTINGS.len()) {
-                None => (true, true),
-                Some(at) => (OF_BRIDGE[at] == "flush", OF_BRIDGE[at] != "flush"),
-            },
-            Dir::Port => match at.checked_sub(SWITCHES.len() + PORT_SETTINGS.len()) {
-                None => (true, true),
-                Some(at) => (
-                    matches!(OF_PORT[at], "flush" | "state"),
-                    OF_PORT[at] != "flush",
-                ),
-            },
-            _ => (false, true),
-        }
-    }
-
-    fn write(&self, text: &[u8]) -> Result<()> {
-        let Node::File(index, dir, at) = self.node else {
-            return Err(Errno::EINVAL);
-        };
-        self.net.require(Capability::NetAdmin)?;
-        let link = self.link(index)?;
-        match dir {
-            Dir::Own => {
-                let write = OWN.get(at).and_then(|file| file.write);
-                write.ok_or(Errno::EINVAL)?(&self.net, &link, text)
-            }
-            Dir::Bridge => {
-                let bridge = bridge_of(&link.interface).ok_or(Errno::ENODEV)?;
-                let value = u64::from(count(text)?);
-                let Some(setting) = SETTINGS.get(at) else {
-                    bridge.sweep(|_, _, station| !station.stays());
-                    return Ok(());
-                };
-                bridge.change(|layout| {
-                    let pvid = setting.kind == ifla_br::VLAN_DEFAULT_PVID;
-                    if pvid && layout.switch.vlan_filtering {
-                        return Err(Errno::EPERM);
-                    }
-                    layout.set(setting.kind, value)
-                })?;
-                link.interface.announce();
-                Ok(())
-            }
-            Dir::Port => {
-                let (bridge, number) = link.interface.bridge().ok_or(Errno::ENODEV)?;
-                let bridge = bridge_of(&bridge).ok_or(Errno::ENODEV)?;
-                let value = count(text)?;
-                let kind = match at.checked_sub(SWITCHES.len()) {
-                    None => SWITCHES[at].1,
-                    Some(at) => match PORT_SETTINGS.get(at) {
-                        Some(setting) => setting.kind,
-                        None if OF_PORT[at - PORT_SETTINGS.len()] == "state" => ifla_brport::STATE,
-                        None => {
-                            bridge.sweep(|_, _, s| s.port == number && !s.stays());
-                            return Ok(());
-                        }
-                    },
-                };
-                bridge.change(|layout| {
-                    let at = layout.find(&link.interface).ok_or(Errno::ENODEV)?;
-                    match kind {
-                        ifla_brport::STATE => {
-                            let state = u8::try_from(value).map_err(|_| Errno::EINVAL)?;
-                            layout.set_state(at, state)
-                        }
-                        kind => layout.set_port(at, kind, value.into()),
-                    }
-                })?;
-                link.interface.announce();
-                Ok(())
-            }
-            _ => Err(Errno::EINVAL),
-        }
-    }
-
-    /// What a directory has in it.
-    fn entries(&self) -> Result<Vec<(Vec<u8>, Node)>> {
-        let named = |name: &str, node| (name.as_bytes().to_vec(), node);
-        let config = self.net.config();
-        Ok(match self.node {
-            Node::Class | Node::Devices { .. } => config
-                .links
-                .iter()
-                .filter(|link| match self.node {
-                    Node::Devices { cards } => is_card(link) == cards,
-                    _ => true,
-                })
-                .map(|link| {
-                    let node = match self.node {
-                        Node::Class => Node::Interface(link.index()),
-                        _ => Node::Dir(link.index(), Dir::Own),
-                    };
-                    (link.interface.name.as_bytes().to_vec(), node)
-                })
-                .collect(),
-            Node::Dir(index, Dir::Members) => {
-                let link = self.link(index)?;
-                let bridge = bridge_of(&link.interface).ok_or(Errno::ENODEV)?;
-                let members = bridge.members().into_iter();
-                members
-                    .filter_map(|port| port.interface())
-                    .map(|port| {
-                        let node = Node::Member(index, port.index);
-                        (port.name.as_bytes().to_vec(), node)
-                    })
-                    .collect()
-            }
-            Node::Dir(index, dir) => {
-                let link = self.link(index)?;
-                let files = files(dir, &link.interface).into_iter();
-                let mut entries: Vec<(Vec<u8>, Node)> = files
-                    .map(|(name, at)| named(name, Node::File(index, dir, at)))
-                    .collect();
-                let mut more = |name, node| entries.push(named(name, node));
-                let port = link.interface.bridge().is_some();
-                match dir {
-                    Dir::Own => {
-                        let mut inner = |dir| more(name_of(dir), Node::Dir(index, dir));
-                        inner(Dir::Statistics);
-                        if bridge_of(&link.interface).is_some() {
-                            inner(Dir::Bridge);
-                            inner(Dir::Members);
-                        }
-                        if port {
-                            inner(Dir::Port);
-                            more("master", Node::Master(index));
-                        }
-                        more("subsystem", Node::Subsystem(index));
-                    }
-                    Dir::Port => more("bridge", Node::OfPort(index)),
-                    _ => {}
-                }
-                entries
-            }
-            _ => return Err(Errno::ENOTDIR),
-        })
-    }
-
-    /// Whether the directory is there still.
-    fn is_there(&self) -> bool {
-        let Node::Dir(index, dir) = self.node else {
-            return true;
-        };
-        let Ok(link) = self.link(index) else {
-            return false;
-        };
-        match dir {
-            Dir::Own | Dir::Statistics => true,
-            Dir::Bridge | Dir::Members => bridge_of(&link.interface).is_some(),
-            Dir::Port => link.interface.bridge().is_some(),
-        }
-    }
-}
-
-impl Node {
-    fn file_type(self) -> FileType {
-        match self {
-            Node::Class | Node::Devices { .. } | Node::Dir(..) => FileType::Directory,
-            Node::File(..) => FileType::Regular,
-            _ => FileType::Symlink,
-        }
-    }
-
-    fn ino(self) -> u64 {
-        let of = |index: u32, kind: u64, at: usize| {
-            1 << 60 | u64::from(index) << 16 | kind << 10 | at as u64
-        };
-        match self {
-            Node::Class => 1 << 61,
-            Node::Devices { cards } => (1 << 61) | (1 + u64::from(cards)),
-            Node::Interface(index) => of(index, 0, 0),
-            Node::Master(index) => of(index, 0, 1),
-            Node::OfPort(index) => of(index, 0, 2),
-            Node::Subsystem(index) => of(index, 0, 3),
-            Node::Dir(index, dir) => of(index, 1 + dir as u64, 0),
-            Node::File(index, dir, at) => of(index, 1 + dir as u64, at + 1),
-            Node::Member(bridge, port) => 1 << 62 | u64::from(bridge) << 30 | u64::from(port),
-        }
-    }
-}
-
-impl Inode for Entry {
-    fn metadata(&self) -> Metadata {
-        let (perm, size) = match self.node.file_type() {
-            FileType::Directory => (0o755, 0),
-            FileType::Symlink => (0o777, 0),
-            _ => match self.access() {
-                (true, true) => (0o644, 4096),
-                (true, false) => (0o200, 4096),
-                (false, _) => (0o444, 4096),
-            },
-        };
-        let nlink = match self.node.file_type() {
-            FileType::Directory => 2,
-            _ => 1,
-        };
-        let owner = &self.net.origin.owner;
-        let start = Timespec::default();
-        Metadata {
-            ino: self.node.ino(),
-            file_type: self.node.file_type(),
-            perm,
-            nlink,
-            uid: owner.global_uid(0).unwrap_or(0),
-            gid: owner.global_gid(0).unwrap_or(0),
-            rdev: Dev::default(),
-            size,
-            blocks: 0,
-            atime: start,
-            mtime: start,
-            ctime: start,
-        }
-    }
-
-    fn identity(&self) -> Identity {
-        Identity(self.dev.minor.into(), self.node.ino())
-    }
-
-    fn is_setting(&self) -> bool {
-        matches!(self.node, Node::File(..))
-    }
-
-    /// The bits hold for root.
-    fn withholds(&self, _access: Access) -> bool {
-        matches!(self.node, Node::File(..)) && !self.access().0
-    }
-
-    /// Only the truncation of opening a file for writing, which changes
-    /// nothing.
-    fn setattr(&self, attr: &SetAttr) -> Result<()> {
-        let truncation = SetAttr {
-            size: attr.size,
-            mtime: attr.mtime,
-            ..SetAttr::default()
-        };
-        match self.access().0 && *attr == truncation {
-            true => Ok(()),
-            false => Err(Errno::EPERM),
-        }
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        Ok(super::copy_at(&self.text()?, offset, buf))
-    }
-
-    fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
-        self.write(buf)?;
-        let start = match at {
-            WriteAt::Offset(offset) => offset,
-            WriteAt::End => 0,
-        };
-        Ok((buf.len(), start + buf.len() as u64))
-    }
-
-    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
-        let entries = match self.node {
-            Node::Class | Node::Devices { .. } | Node::Dir(..) if !self.is_there() => {
-                return Err(Errno::ENOENT)
-            }
-            _ => self.entries()?,
-        };
-        let (_, node) = entries
-            .into_iter()
-            .find(|(entry, _)| entry == name)
-            .ok_or(Errno::ENOENT)?;
-        Ok(Entry::new(self.net.clone(), self.dev, node))
-    }
-
-    fn create(&self, _name: &[u8], _new: NewNode<'_>) -> Result<Arc<dyn Inode>> {
-        Err(Errno::EPERM)
-    }
-
-    fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
-        let entries = self.entries()?;
-        for (index, (name, node)) in entries.iter().enumerate().skip(cookie as usize) {
-            let more = emit(DirEntry {
-                ino: node.ino(),
-                file_type: node.file_type(),
-                name,
-                next: index as u64 + 1,
-            });
-            if !more {
-                break;
+            if let Some(master) = master() {
+                add("master", master);
             }
         }
-        Ok(())
-    }
-
-    fn readlink(&self) -> Result<Vec<u8>> {
-        let to = |path: &[u8], index: u32| -> Result<Vec<u8>> {
-            Ok([path, &self.name(index)?].concat())
-        };
-        match self.node {
-            Node::Interface(index) => {
-                let kind: &[u8] = match is_card(&self.link(index)?) {
-                    true => b"../../devices/platform/net/",
-                    false => b"../../devices/virtual/net/",
-                };
-                to(kind, index)
+        "brport" => {
+            if let Some(master) = master() {
+                add("bridge", master);
             }
-            Node::Subsystem(_) => Ok(b"../../../../class/net".to_vec()),
-            Node::Master(index) => to(b"../../../virtual/net/", self.link(index)?.master),
-            Node::OfPort(index) => to(b"../../../../virtual/net/", self.link(index)?.master),
-            Node::Member(_, port) => {
-                let kind: &[u8] = match is_card(&self.link(port)?) {
-                    true => b"../../../../platform/net/",
-                    false => b"../../../../virtual/net/",
-                };
-                Ok([&to(kind, port)?[..], b"/brport"].concat())
-            }
-            _ => Err(Errno::EINVAL),
         }
+        "brif" => {
+            let members = bridge(link).map(Bridge::members).unwrap_or_default();
+            for port in members.iter().filter_map(|port| port.interface()) {
+                add(port.name.to_string().as_str(), port.path() + "/brport");
+            }
+        }
+        _ => {}
     }
+    links
 }

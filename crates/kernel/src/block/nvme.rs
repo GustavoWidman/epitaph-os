@@ -297,6 +297,7 @@ fn add_namespace(
             fua: limits.write_cache,
             discard: limits.deallocate,
             write_zeroes: false,
+            rotational: false,
         },
         limits: Limits {
             max_segments: LIST_ENTRIES,
@@ -314,6 +315,7 @@ fn add_namespace(
         stats: Default::default(),
         sequence: 0,
         wwid: Some(name.wwid),
+        namespace: Some(name.id),
     };
     let kind = Kind::Nvme {
         controller: controller.index,
