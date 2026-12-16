@@ -16,7 +16,7 @@ use super::{
     rw::{from_vectors, iovecs, to_vectors, total, write_room, writing, MAX_COUNT},
     Result,
 };
-use crate::{cgroup::memory, pipe, process::current, uaccess};
+use crate::{cgroup::memory, pipe, process::file, uaccess};
 
 /// The kernel buffer one call copies through.
 const CHUNK: usize = 64 * 1024;
@@ -29,10 +29,6 @@ const SPLICE_F_NONBLOCK: u32 = 2;
 const SPLICE_F_MORE: u32 = 4;
 const SPLICE_F_GIFT: u32 = 8;
 const SPLICE_FLAGS: u32 = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT;
-
-fn file(fd: i32) -> Result<Arc<OpenFile>> {
-    current().thread().files().get(fd)
-}
 
 /// An offset a call takes by pointer: read before, written back after.
 struct Offset {

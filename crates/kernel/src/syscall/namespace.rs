@@ -77,7 +77,7 @@ fn become_member(new: Arc<Cred>) -> Result<()> {
 /// for or of any; or into those of `kinds` of the process that the pidfd
 /// `fd` names.
 pub fn setns(fd: i32, kinds: u64) -> Result {
-    let file = current().thread().files().get(fd)?;
+    let file = process::file(fd)?;
     let entered: Vec<Namespace> = if let Some(file) = file.ops_as::<NsFile>() {
         let namespace = file.namespace().clone();
         if kinds != 0 && kinds != namespace.flag() {

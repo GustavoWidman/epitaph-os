@@ -12,7 +12,7 @@ use super::{
 use crate::{
     pidfd::{self, PidFd, Target},
     process::{
-        self, current,
+        self, current, file,
         signal::{self, Message, SI_TKILL, SI_USER},
         trace::access,
         Pid, Process,
@@ -25,10 +25,6 @@ const PIDFD_THREAD: u32 = OpenFlags::O_EXCL.0;
 const PIDFD_SIGNAL_THREAD: u32 = 1;
 const PIDFD_SIGNAL_THREAD_GROUP: u32 = 2;
 const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 4;
-
-fn file(fd: i32) -> Result<Arc<OpenFile>> {
-    current().thread().files().get(fd)
-}
 
 /// What the descriptor `fd` names; `EBADF` if it is no pidfd.
 fn target(fd: i32) -> Result<(Arc<OpenFile>, Target)> {
@@ -146,7 +142,7 @@ pub fn pidfd_getfd(fd: i32, theirs: i32, flags: u32) -> Result {
             .ok_or(Errno::ESRCH)?;
         files.get(theirs)
     })?;
-    Ok(current().thread().files().insert(file, true)? as u64)
+    Ok(process::install(file, true)? as u64)
 }
 
 /// The process that the pidfd `fd` names.

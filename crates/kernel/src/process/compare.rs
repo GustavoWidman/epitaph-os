@@ -23,7 +23,7 @@ fn address<T>(object: Option<&Arc<T>>) -> usize {
 impl Thread {
     /// The address of the thread's `shared`, 0 for none.
     pub fn identity(&self, shared: Shared) -> usize {
-        let resources = self.resources.lock();
+        let resources = self.resources.peek();
         match shared {
             Shared::Io => address(self.io_context.get()),
             Shared::Memory => address(resources.mm.as_ref()),

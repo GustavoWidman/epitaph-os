@@ -10,7 +10,7 @@ use vfs::{AnonymousInode, Dev, FileOps, OpenFile, PollEvents, PollHead};
 
 use crate::{
     namespace::PidNs,
-    process::{current, Life, Pid, Process, ThreadEnd},
+    process::{self, current, Life, Pid, Process, ThreadEnd},
     sched::Task,
     uaccess,
 };
@@ -178,7 +178,7 @@ impl PidFd {
 /// descriptor, which `execve` closes.
 pub fn install(pidfd: PidFd, flags: OpenFlags) -> Result<i32, Errno> {
     let file = OpenFile::anonymous(Arc::new(pidfd), flags | OpenFlags::O_RDWR)?;
-    current().thread().files().insert(file, true)
+    process::install(file, true)
 }
 
 impl FileOps for PidFd {

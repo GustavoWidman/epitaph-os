@@ -25,7 +25,7 @@ use crate::{
     mm::PAGE_SIZE,
     percpu::CpuSet,
     poll::BY_RING,
-    process::{cred, current},
+    process::{self, cred, current},
     sched, uaccess,
 };
 
@@ -319,7 +319,7 @@ impl Ring {
                 -1 if tag != 0 => return Err(Errno::EINVAL),
                 -1 => None,
                 fd => {
-                    let file = current().thread().files().get(fd)?;
+                    let file = process::file(fd)?;
                     Some(self.registered(file, tag)?)
                 }
             })
@@ -386,7 +386,7 @@ impl Ring {
             let node = match fd {
                 -1 => None,
                 fd => {
-                    let file = current().thread().files().get(fd)?;
+                    let file = process::file(fd)?;
                     Some(self.registered(file, tag)?)
                 }
             };
@@ -418,7 +418,7 @@ impl Ring {
         as_many(count, |at| {
             let address = data.wrapping_add(u64::from(at) * 4);
             let fd: i32 = uaccess::read(address)?;
-            let file = current().thread().files().get(fd)?;
+            let file = process::file(fd)?;
             let node = self.registered(file, 0)?;
             let slot = self.files.lock().add(node)?;
             uaccess::write(address, &slot).inspect_err(|_| {
@@ -429,7 +429,7 @@ impl Ring {
 
     fn set_announcer(&self, address: u64, only_late: bool) -> Result {
         let fd: i32 = uaccess::read(address)?;
-        let file = current().thread().files().get(fd)?;
+        let file = process::file(fd)?;
         let eventfd = file.ops_as::<EventFd>().ok_or(Errno::EINVAL)?;
         {
             let mut announcer = self.announcer.lock();
@@ -761,7 +761,7 @@ fn register_rings(address: u64, count: u32) -> Result {
         if request.resv != 0 {
             return Err(Errno::EINVAL);
         }
-        let file = current().thread().files().get(request.data as i32)?;
+        let file = process::file(request.data as i32)?;
         RingFile::of(&file).ok_or(Errno::EOPNOTSUPP)?;
         let wanted = Some(request.offset).filter(|&at| at != u32::MAX);
         let offset = register_ring(file, wanted)?;
@@ -806,7 +806,7 @@ fn send_message(address: u64, count: u32) -> Result {
         return Err(Errno::EINVAL);
     }
     let message = Message::read(&sqe)?;
-    let file = current().thread().files().get(sqe.fd)?;
+    let file = process::file(sqe.fd)?;
     let target = RingFile::of(&file).ok_or(Errno::EBADFD)?;
     message.send(None, &target)
 }

@@ -55,7 +55,10 @@ use self::{attr::XattrTarget, remote::Direction};
 use crate::{
     arch::{TrapFrame, UserFrame},
     log,
-    process::{count_read, count_write, current, trace, Restart},
+    process::{
+        count_read, count_write, current, trace, with_cred, with_files, with_fs, with_thread,
+        Restart, Thread,
+    },
     profile::{self, Work},
     uaccess, uring,
 };
@@ -69,13 +72,8 @@ const ARG_MAX: usize = 32 * 4096;
 /// signal interrupted returns how it restarts, which signal delivery acts
 /// on.
 pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
-    let (personality, work) = {
-        let current = current();
-        (
-            current.process().personality(),
-            current.thread().call_work(),
-        )
-    };
+    let (personality, work) =
+        with_thread(|thread| (thread.process().personality(), thread.call_work()));
     if work != 0 && !enter_slowly(personality, frame) {
         // A signal may have come while a supervisor was asked.
         return current().thread().take_restart();
@@ -87,7 +85,7 @@ pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
             profile::measure(work, || handle(personality, frame, call))
         });
     frame.set_return(syscall_return(result));
-    let restart = current().thread().take_restart();
+    let restart = with_thread(Thread::take_restart);
     restart.filter(|_| result == Err(Errno::EINTR))
 }
 
@@ -460,14 +458,7 @@ fn unimplemented(sysno: Sysno) -> Result {
 /// Runs `f` with the calling thread's filesystem context, descriptor table
 /// and credentials.
 fn with_caller<R>(f: impl FnOnce(&Caller) -> R) -> R {
-    let current = current();
-    let thread = current.thread();
-    let (fs, files, cred) = (thread.fs(), thread.files(), crate::process::cred());
-    f(&Caller {
-        fs: &fs,
-        files: &files,
-        cred: &cred,
-    })
+    with_fs(|fs| with_files(|files| with_cred(|cred| f(&Caller { fs, files, cred }))))
 }
 
 /// A path that a call names. A short one, as most are, takes no allocation.

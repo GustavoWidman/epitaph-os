@@ -11,7 +11,7 @@ use super::{
 use crate::{
     futex::{self, Key, Wanted, MATCH_ANY},
     namespace::Clock,
-    process::{current, work},
+    process::{with_mm, work},
     time::wall::Deadline,
     uaccess,
 };
@@ -35,8 +35,7 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
     if realtime && !matches!(command, FUTEX_WAIT | FUTEX_WAIT_BITSET) {
         return Err(Errno::ENOSYS);
     }
-    let mm = current().thread().mm();
-    let key = futex::key(&mm, address, private)?;
+    let key = with_mm(|mm| futex::key(mm, address, private))?;
     match command {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let bitset = if command == FUTEX_WAIT {
@@ -60,7 +59,7 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
             if (val as i32) < 0 || (requeue_count as i32) < 0 {
                 return Err(Errno::EINVAL);
             }
-            let to = futex::key(&mm, address2, private)?;
+            let to = with_mm(|mm| futex::key(mm, address2, private))?;
             let expected = (command == FUTEX_CMP_REQUEUE).then_some(val3);
             futex::requeue(address, key, to, val, requeue_count, expected)
         }
@@ -86,7 +85,7 @@ const CLOCK_MONOTONIC: i32 = 1;
 fn key(address: u64, flags: u32) -> Result<Key> {
     check_flags(flags)?;
     let private = flags & FUTEX2_PRIVATE != 0;
-    futex::key(&current().thread().mm(), address, private)
+    with_mm(|mm| futex::key(mm, address, private))
 }
 
 fn check_flags(flags: u32) -> Result<()> {

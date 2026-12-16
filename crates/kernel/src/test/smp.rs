@@ -25,7 +25,7 @@ use crate::{
     percpu::{self, CpuSet},
     profile::Interrupted,
     sched, smp,
-    sync::{IrqSpinLock, SpinLock},
+    sync::{IrqSpinLock, Own, SpinLock},
     time,
 };
 
@@ -43,6 +43,7 @@ pub(super) const TESTS: &[Test] = &[
     ("locked_counter", locked_counter),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
+    ("own_value", own_value),
     ("work_stealing", work_stealing),
     ("interrupt_stack", interrupt_stack),
 ];
@@ -284,6 +285,37 @@ fn work_stealing() -> TestResult {
         stolen && ran_on.load(Ordering::Acquire) != me,
         "a queued task stayed on a busy CPU while others were idle",
     )
+}
+
+/// What a thread changes of its own is whole for those who look at it from
+/// other CPUs, and the thread itself sees what it made of it.
+fn own_value() -> TestResult {
+    const CHANGES: u64 = 20_000;
+    static VALUE: Own<[u64; 8]> = Own::new([0; 8]);
+    let join = Join::new();
+    let others = percpu::online().len().max(2) - 1;
+    for _ in 0..others {
+        join.spawn(|| loop {
+            let seen = *VALUE.peek();
+            check(seen == [seen[0]; 8], "half a change was seen")?;
+            if seen[0] == CHANGES {
+                return Ok(());
+            }
+            sched::yield_now();
+        })?;
+    }
+    join.spawn(|| {
+        for change in 1..=CHANGES {
+            // SAFETY: only this thread changes or borrows the value.
+            let seen = unsafe {
+                VALUE.change(|value| value.fill(change));
+                VALUE.with(|value| value[0] + VALUE.with(|value| value[7]))
+            };
+            check(seen == 2 * change, "the thread missed its own change")?;
+        }
+        Ok(())
+    })?;
+    join.wait(others + 1)
 }
 
 /// An interrupt is served on the CPU's interrupt stack, with nearly all of

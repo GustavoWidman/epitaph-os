@@ -458,7 +458,7 @@ pub(crate) fn open_socket(domain: u32, raw_type: u32, protocol: u32) -> Result<A
 pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
     let file = open_socket(domain, raw_type, protocol)?;
     let cloexec = raw_type & SOCK_CLOEXEC != 0;
-    Ok(current().thread().files().insert(file, cloexec)? as u64)
+    Ok(process::install(file, cloexec)? as u64)
 }
 
 pub fn socketpair(domain: u32, raw_type: u32, protocol: u32, fds: u64) -> Result {
@@ -555,7 +555,7 @@ pub fn accept4(fd: i32, address: u64, length: u64, flags: u32) -> Result {
     let (file, socket) = socket_of(fd)?;
     let child = socket.accept(&file, address, length, flags)?;
     let cloexec = flags & SOCK_CLOEXEC != 0;
-    Ok(current().thread().files().insert(child, cloexec)? as u64)
+    Ok(process::install(child, cloexec)? as u64)
 }
 
 pub fn getsockname(fd: i32, address: u64, length: u64) -> Result {

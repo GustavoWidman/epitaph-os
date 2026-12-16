@@ -30,7 +30,7 @@ use crate::{
         links::{self, Wanted},
         veth, Interface, Kind, What, ETHERNET_MTU, MIN_MTU, NAME_SIZE,
     },
-    process::{self, current, Pid},
+    process::{self, Pid},
 };
 
 /// The largest super-segment a link takes, and the most segments in one.
@@ -135,7 +135,7 @@ fn destination(rights: &Rights, attributes: &Attributes) -> Result<Option<NetNs>
         });
         net.ok_or(Errno::ESRCH)?
     } else if let Some(fd) = attributes.u32(ifla::NET_NS_FD)? {
-        let file = current().thread().files().get(fd as i32)?;
+        let file = process::file(fd as i32)?;
         let file = file.ops_as::<NsFile>().ok_or(Errno::EINVAL)?;
         match file.namespace() {
             Namespace::Net(net) => net.clone(),

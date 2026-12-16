@@ -23,7 +23,7 @@ use crate::{
     fs::vfs,
     inotify::Inotify,
     namespace::Clock,
-    process::{self, current, signal::Restart, work},
+    process::{self, signal::Restart, work},
     signalfd::SignalFd,
     time::Instant,
     timerfd::{Setting, TimerFd},
@@ -47,7 +47,7 @@ pub(super) fn open(ops: Arc<dyn FileOps>, nonblocking: bool) -> Result<Arc<OpenF
 /// descriptor.
 pub(super) fn install(ops: Arc<dyn FileOps>, nonblocking: bool, cloexec: bool) -> Result {
     let file = open(ops, nonblocking)?;
-    Ok(current().thread().files().insert(file, cloexec)? as u64)
+    Ok(process::install(file, cloexec)? as u64)
 }
 
 fn epoll(fd: i32) -> Result<(Arc<OpenFile>, Arc<Epoll>)> {
@@ -244,7 +244,7 @@ pub fn timerfd_create(clock: i32, flags: u32) -> Result {
 }
 
 fn timerfd(fd: i32) -> Result<Arc<TimerFd>> {
-    let file = current().thread().files().get(fd)?;
+    let file = process::file(fd)?;
     file.ops_as::<TimerFd>().ok_or(Errno::EINVAL)
 }
 
@@ -290,7 +290,7 @@ pub fn signalfd4(fd: i32, mask: u64, set_size: u64, flags: u32) -> Result {
     if fd == -1 {
         return install(SignalFd::new(set), nonblocking, cloexec);
     }
-    let file = current().thread().files().get(fd)?;
+    let file = process::file(fd)?;
     file.ops_as::<SignalFd>()
         .ok_or(Errno::EINVAL)?
         .set_mask(set);
@@ -305,7 +305,7 @@ pub fn inotify_init1(flags: u32) -> Result {
         flags |= OpenFlags::O_NONBLOCK;
     }
     let file = OpenFile::anonymous(Inotify::new(process::cred().euid)?, flags)?;
-    Ok(current().thread().files().insert(file, cloexec)? as u64)
+    Ok(process::install(file, cloexec)? as u64)
 }
 
 /// `inotify_add_watch`: whoever may read a file may watch it.
@@ -317,7 +317,7 @@ pub fn inotify_add_watch(fd: i32, path: u64, mask: u32) -> Result {
     if mask == WatchMask::empty() || mask.0 & !known.0 != 0 {
         return Err(Errno::EINVAL);
     }
-    let file = current().thread().files().get(fd)?;
+    let file = process::file(fd)?;
     if mask.contains(WatchMask::IN_MASK_ADD | WatchMask::IN_MASK_CREATE) {
         return Err(Errno::EINVAL);
     }
@@ -338,7 +338,7 @@ pub fn inotify_add_watch(fd: i32, path: u64, mask: u32) -> Result {
 }
 
 pub fn inotify_rm_watch(fd: i32, wd: i32) -> Result {
-    let file = current().thread().files().get(fd)?;
+    let file = process::file(fd)?;
     let inotify = file.ops_as::<Inotify>().ok_or(Errno::EINVAL)?;
     inotify.unwatch(wd)?;
     Ok(0)

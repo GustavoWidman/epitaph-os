@@ -9,14 +9,14 @@ use abi::{
 };
 use cred::Capability;
 use landlock::Fs;
-use vfs::{Access, FileType, OpenFile, Whence};
+use vfs::{Access, FdTable, FileType, OpenFile, Whence};
 
 use super::{mount_ids, read_path, with_caller, Result};
 use crate::{
     fs::vfs,
     locks,
     mm::PAGE_SIZE,
-    process::{self, current},
+    process::{self, current, file, with_files},
     sched,
     sigio::{self, Owner},
     uaccess,
@@ -24,10 +24,6 @@ use crate::{
 
 /// The most bytes of a directory one call lists.
 const LIST_MAX: usize = 1 << 20;
-
-fn file(fd: i32) -> Result<Arc<OpenFile>> {
-    current().thread().files().get(fd)
-}
 
 /// A description usable for operations that require more than a path.
 pub(super) fn opened(fd: i32) -> Result<Arc<OpenFile>> {
@@ -145,7 +141,7 @@ pub fn openat2(personality: Personality, dirfd: i32, path: u64, how: u64, size: 
 }
 
 pub fn close(fd: i32) -> Result {
-    current().thread().files().close(fd)?;
+    with_files(|files| files.close(fd))?;
     Ok(0)
 }
 
@@ -333,7 +329,10 @@ pub fn faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> Result {
 }
 
 pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
-    let files = current().thread().files();
+    with_files(|files| control(files, personality, fd, cmd, arg))
+}
+
+fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
     match FcntlCmd(cmd) {
         FcntlCmd::F_DUPFD => files.dup_min(fd, arg as i32, false).map(|fd| fd as u64),
         FcntlCmd::F_DUPFD_CLOEXEC => files.dup_min(fd, arg as i32, true).map(|fd| fd as u64),
@@ -395,7 +394,7 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
         | FcntlCmd::F_OFD_SETLK
         | FcntlCmd::F_OFD_SETLKW) => {
             let flock: Flock = uaccess::read(arg)?;
-            if let Some(answer) = locks::fcntl(&files, fd, command, &flock)? {
+            if let Some(answer) = locks::fcntl(files, fd, command, &flock)? {
                 uaccess::write(arg, &answer)?;
             }
             Ok(0)
@@ -519,36 +518,27 @@ pub fn memfd_create(name: u64, flags: u32) -> Result {
     let path = crate::fs::memfd(&name, perm, &cred, sealable, seals)?;
     let file = OpenFile::regular(path, OpenFlags::O_RDWR | OpenFlags::O_LARGEFILE)?;
     let cloexec = flags.contains(MemfdFlags::MFD_CLOEXEC);
-    Ok(current().thread().files().insert(file, cloexec)? as u64)
+    Ok(process::install(file, cloexec)? as u64)
 }
 
 pub fn dup(fd: i32) -> Result {
-    current().thread().files().dup(fd).map(|fd| fd as u64)
+    Ok(with_files(|files| files.dup(fd))? as u64)
 }
 
 pub fn dup2(old: i32, new: i32) -> Result {
-    current()
-        .thread()
-        .files()
-        .dup2(old, new)
-        .map(|fd| fd as u64)
+    Ok(with_files(|files| files.dup2(old, new))? as u64)
 }
 
 pub fn dup3(personality: Personality, old: i32, new: i32, flags: u32) -> Result {
     let flags = OpenFlags::decode(personality, flags);
-    current()
-        .thread()
-        .files()
-        .dup3(old, new, flags)
-        .map(|fd| fd as u64)
+    Ok(with_files(|files| files.dup3(old, new, flags))? as u64)
 }
 
 pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
-    let files = current().thread().files();
-    let file = files.get(fd)?;
+    let file = file(fd)?;
     match Ioctl(cmd) {
-        Ioctl::FIOCLEX => files.set_cloexec(fd, true).map(|()| 0),
-        Ioctl::FIONCLEX => files.set_cloexec(fd, false).map(|()| 0),
+        Ioctl::FIOCLEX => with_files(|files| files.set_cloexec(fd, true)).map(|()| 0),
+        Ioctl::FIONCLEX => with_files(|files| files.set_cloexec(fd, false)).map(|()| 0),
         Ioctl::FIONBIO => {
             let on: i32 = uaccess::read(arg)?;
             let mut flags = file.flags();

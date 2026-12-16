@@ -54,7 +54,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         let process = thread.process().clone();
         coredump::park(current.task());
         trace::exit_event(current.task(), status);
-        let mm = thread.resources.lock().mm.clone();
+        let mm = thread.resources.peek().mm.clone();
         let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
         if let (Some(mm), true) = (&mm, robust_list != 0) {
             futex::leave_robust(mm, thread.shown_tid() as u32, robust_list);
@@ -73,15 +73,14 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         }
         thread.seccomp.end();
         thread.finish_vfork();
-        let released = {
-            let mut resources = thread.resources.lock();
+        let released = thread.change_resources(|resources| {
             (
                 resources.mm.take(),
                 resources.files.take(),
                 resources.fs.take(),
                 resources.namespaces.take(),
             )
-        };
+        });
         user::deactivate();
         if let Some(mm) = &mm {
             process.leave_memory(mm);

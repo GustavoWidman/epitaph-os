@@ -14,7 +14,7 @@ use crate::{
         user::{Access, AddressSpace, Advice, Backing, Fault, MemoryObject, Sharing, Traits, Vma},
         VirtAddr, PAGE_SIZE, USER_END,
     },
-    process::{self, capable, cred, current, may_lock_more, Mm, RLIMIT_MEMLOCK},
+    process::{self, capable, cred, current, may_lock_more, with_mm, Mm, RLIMIT_MEMLOCK},
     uaccess,
 };
 
@@ -67,7 +67,7 @@ impl Request {
 }
 
 pub fn madvise(address: u64, len: u64, advice: u32) -> Result {
-    advise(&current().thread().mm(), address, len, advice).map(|()| 0)
+    with_mm(|mm| advise(mm, address, len, advice)).map(|()| 0)
 }
 
 /// Whether `advice` changes nothing that a program can tell by reading its

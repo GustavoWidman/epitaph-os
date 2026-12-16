@@ -23,7 +23,7 @@ use crate::{
     mm::{user::KernelPages, PAGE_SIZE},
     percpu::{self, CpuSet, MAX_CPUS},
     poll::Head,
-    process::{capable, cred, current},
+    process::{self, capable, cred, current},
     sched,
     sync::IrqSpinLock,
     uaccess,
@@ -66,7 +66,7 @@ pub fn io_uring_setup(entries: u32, address: u64) -> Result {
     if layout.flags & IORING_SETUP_REGISTERED_FD_ONLY != 0 {
         return register_ring(file, None).map(u64::from);
     }
-    Ok(current().thread().files().insert(file, true)? as u64)
+    Ok(process::install(file, true)? as u64)
 }
 
 impl Ring {
@@ -160,7 +160,7 @@ fn poller_for(params: &Params) -> Result<Option<(Arc<Poller>, bool)>> {
     let other = match has(IORING_SETUP_ATTACH_WQ) {
         false => None,
         true => {
-            let file = current().thread().files().get(params.wq_fd as i32);
+            let file = process::file(params.wq_fd as i32);
             let file = file.map_err(|_| Errno::ENXIO)?;
             Some(RingFile::of(&file).ok_or(Errno::EINVAL)?)
         }

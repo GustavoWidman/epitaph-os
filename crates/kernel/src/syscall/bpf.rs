@@ -13,7 +13,7 @@ use vfs::{FileOps, OpenFile, PollEvents};
 use super::Result;
 use crate::{
     cgroup::{self, Filter},
-    process::{self, current},
+    process,
     sync::SpinLock,
     time, uaccess,
 };
@@ -258,12 +258,12 @@ fn tell(attributes: &Attributes, text: &str) -> Result<()> {
 /// A new descriptor of `filter`, which `execve` closes.
 fn descriptor(filter: Arc<Filter>) -> Result {
     let file = OpenFile::anonymous(Arc::new(ProgramFile(filter)), OpenFlags::O_RDWR)?;
-    let fd = current().thread().files().insert(file, true)?;
+    let fd = process::install(file, true)?;
     Ok(fd as u64)
 }
 
 fn file(fd: u32) -> Result<Arc<OpenFile>> {
-    current().thread().files().get(fd as i32)
+    process::file(fd as i32)
 }
 
 /// The program that `fd` is of; `EINVAL` if it is something else.

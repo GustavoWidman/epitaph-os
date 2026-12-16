@@ -51,13 +51,13 @@ use core::{
 use ::cred::{Cred, UserNs};
 use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
 use spin::Once;
-use vfs::{FdTable, FsContext, PollEvents, PollHead, Watcher};
+use vfs::{FdTable, FsContext, OpenFile, PollEvents, PollHead, Watcher};
 
 use self::alarm::Alarm;
 pub use self::clone::{clone, CloneArgs};
 pub use self::compare::Shared;
 use self::cputime::Account;
-pub use self::cred::{acting_as, capable, change_cred, confine, cred, require, user_ns};
+pub use self::cred::{acting_as, capable, change_cred, confine, cred, require, user_ns, with_cred};
 pub use self::exec::{execve, shares_fs, Named};
 pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;
@@ -90,8 +90,8 @@ use crate::{
     namespace::{Identity, Namespaces, PidNs},
     poll::Head,
     profile::{self, Work},
-    sched::{self, Split, Task, WaitQueue},
-    sync::{IrqSpinLock, SpinLock},
+    sched::{self, with_current, Split, Task, WaitQueue},
+    sync::{IrqSpinLock, Own, SpinLock},
     terminal::job::Controlling,
     time::Instant,
     uring,
@@ -220,7 +220,7 @@ pub fn for_each_mm(mut f: impl FnMut(&Arc<Mm>)) {
     for_each(|process| {
         process.with_threads(|threads| {
             for thread in threads.iter().filter_map(|task| task.user()) {
-                if let Some(mm) = thread.resources.lock().mm.clone() {
+                if let Some(mm) = thread.resources.peek().mm.clone() {
                     if !spaces.iter().any(|known| Arc::ptr_eq(known, &mm)) {
                         spaces.push(mm);
                     }
@@ -1134,7 +1134,7 @@ pub struct Thread {
     counted: IrqSpinLock<Option<Counted>>,
     /// The thread took the user it changed to over `RLIMIT_NPROC`.
     over_nproc: AtomicBool,
-    resources: IrqSpinLock<Resources>,
+    resources: Own<Resources>,
     signals: IrqSpinLock<ThreadSignals>,
     /// Set when the thread may have something to do on its way back to
     /// user mode: a signal to take, a stop, or an exit.
@@ -1219,7 +1219,7 @@ impl Thread {
             trace: Trace::new(),
             counted: IrqSpinLock::new(counted),
             over_nproc: AtomicBool::new(false),
-            resources: IrqSpinLock::new(resources),
+            resources: Own::new(resources),
             signals: IrqSpinLock::new(signals),
             notify: AtomicBool::new(false),
             owes_memory: AtomicBool::new(false),
@@ -1312,6 +1312,15 @@ impl Thread {
         }
     }
 
+    /// Has `change` replace what the thread shares with others, as only the
+    /// thread itself does.
+    fn change_resources<R>(&self, change: impl FnOnce(&mut Resources) -> R) -> R {
+        let is_own = with_current(|task| task.user().is_some_and(|own| core::ptr::eq(own, self)));
+        assert!(is_own, "another thread's resources");
+        // SAFETY: the calling thread is the one they belong to.
+        unsafe { self.resources.change(change) }
+    }
+
     /// The calling thread's address space.
     pub fn mm(&self) -> Arc<Mm> {
         self.live_mm().expect("thread has exited")
@@ -1326,19 +1335,19 @@ impl Thread {
     /// The address space of any thread; `None` once it lets go of it on
     /// its way out.
     pub fn live_mm(&self) -> Option<Arc<Mm>> {
-        self.resources.lock().mm.clone()
+        self.resources.peek().mm.clone()
     }
 
     pub fn live_files(&self) -> Option<Arc<FdTable>> {
-        self.resources.lock().files.clone()
+        self.resources.peek().files.clone()
     }
 
     pub fn live_fs(&self) -> Option<Arc<FsContext>> {
-        self.resources.lock().fs.clone()
+        self.resources.peek().fs.clone()
     }
 
     pub fn live_namespaces(&self) -> Option<Arc<Namespaces>> {
-        self.resources.lock().namespaces.clone()
+        self.resources.peek().namespaces.clone()
     }
 
     pub fn namespaces(&self) -> Arc<Namespaces> {
@@ -1348,11 +1357,10 @@ impl Thread {
     /// Gives the thread another filesystem context and other namespaces, or
     /// those it has.
     pub fn set_places(&self, fs: Arc<FsContext>, namespaces: Arc<Namespaces>) {
-        let old = {
-            let mut resources = self.resources.lock();
+        let old = self.change_resources(|resources| {
             let fs = resources.fs.replace(fs);
             (fs, resources.namespaces.replace(namespaces))
-        };
+        });
         // The last of a mount namespace may write to a disk.
         drop(old);
     }
@@ -1360,30 +1368,40 @@ impl Thread {
     /// Gives the thread a descriptor table of its own, a copy of the one it
     /// shares.
     pub fn unshare_files(&self) -> Result<(), abi::Errno> {
-        let mut resources = self.resources.lock();
-        if let Some(files) = &resources.files {
-            if Arc::strong_count(files) > 1 {
-                resources.files = Some(Arc::new(files.try_fork()?));
-            }
+        self.own_files(FdTable::try_fork)
+    }
+
+    /// Gives the thread a descriptor table of its own, which `copy` makes of
+    /// the one it has if it shares that.
+    fn own_files(
+        &self,
+        copy: impl FnOnce(&FdTable) -> Result<FdTable, abi::Errno>,
+    ) -> Result<(), abi::Errno> {
+        let files = self.files();
+        // One is of the thread, and one is here.
+        if Arc::strong_count(&files) > 2 {
+            let own = Arc::new(copy(&files)?);
+            drop(self.change_resources(|resources| resources.files.replace(own)));
         }
         Ok(())
     }
 
     /// What takes back the thread's semaphore operations at its end.
     pub fn semaphore_undo(&self) -> Arc<Undo> {
-        let mut resources = self.resources.lock();
-        let Resources {
-            undo, namespaces, ..
-        } = &mut *resources;
-        let namespaces = namespaces.as_ref().expect("thread has exited");
-        undo.get_or_insert_with(|| Undo::new(namespaces.ipc.clone()))
-            .clone()
+        self.change_resources(|resources| {
+            let Resources {
+                undo, namespaces, ..
+            } = resources;
+            let namespaces = namespaces.as_ref().expect("thread has exited");
+            undo.get_or_insert_with(|| Undo::new(namespaces.ipc.clone()))
+                .clone()
+        })
     }
 
     /// The thread no longer shares what takes back its semaphore
     /// operations, which happens if nobody else does either.
     pub fn leave_semaphores(&self) {
-        let undo = self.resources.lock().undo.take();
+        let undo = self.change_resources(|resources| resources.undo.take());
         if let Some(undo) = undo {
             Undo::leave(undo, self.process.pid());
         }
@@ -1396,7 +1414,7 @@ impl Thread {
 
     /// Whether the thread has `fs` for its filesystem context.
     fn uses_fs(&self, fs: &Arc<FsContext>) -> bool {
-        let resources = self.resources.lock();
+        let resources = self.resources.peek();
         resources
             .fs
             .as_ref()
@@ -1481,11 +1499,55 @@ impl Thread {
     /// it has exited.
     #[inline]
     pub(crate) fn activate_address_space(&self) {
-        match &self.resources.lock().mm {
+        match &self.resources.peek().mm {
             Some(mm) => mm.activate(),
             None => user::deactivate(),
         }
     }
+}
+
+/// Runs `f` on what the calling thread shares with others, for which it
+/// takes no reference: the threads of a process would all write to the same
+/// count, on every call.
+#[inline]
+fn with_resources<R>(f: impl FnOnce(&Resources) -> R) -> R {
+    // SAFETY: they are the calling thread's.
+    with_thread(|thread| unsafe { thread.resources.with(f) })
+}
+
+/// Runs `f` on the calling thread.
+#[inline]
+pub fn with_thread<R>(f: impl FnOnce(&Thread) -> R) -> R {
+    with_current(|task| f(task.user().expect("a kernel thread has no user side")))
+}
+
+/// Runs `f` on the calling thread's descriptor table.
+#[inline]
+pub fn with_files<R>(f: impl FnOnce(&FdTable) -> R) -> R {
+    with_resources(|own| f(own.files.as_ref().expect("thread has exited")))
+}
+
+/// The file open as `fd` in the calling thread's descriptor table.
+#[inline]
+pub fn file(fd: i32) -> Result<Arc<OpenFile>, abi::Errno> {
+    with_files(|files| files.get(fd))
+}
+
+/// Opens `file` at the lowest free descriptor of the calling thread's table.
+pub fn install(file: Arc<OpenFile>, close_on_exec: bool) -> Result<i32, abi::Errno> {
+    with_files(|files| files.insert(file, close_on_exec))
+}
+
+/// Runs `f` on the calling thread's filesystem context.
+#[inline]
+pub fn with_fs<R>(f: impl FnOnce(&FsContext) -> R) -> R {
+    with_resources(|own| f(own.fs.as_ref().expect("thread has exited")))
+}
+
+/// Runs `f` on the calling thread's address space.
+#[inline]
+pub fn with_mm<R>(f: impl FnOnce(&Arc<Mm>) -> R) -> R {
+    with_resources(|own| f(own.mm.as_ref().expect("thread has exited")))
 }
 
 /// `SS_DISABLE`: no alternate signal stack.

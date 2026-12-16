@@ -15,8 +15,7 @@ use crate::{
         devpts::{DevPts, Number},
         vfs,
     },
-    process::{self, current},
-    uaccess,
+    process, uaccess,
 };
 
 pub const PTMX: Dev = Dev::new(5, 2);
@@ -127,7 +126,7 @@ impl MasterFile {
         }
         let peer = vfs().open_device(node, &process::cred(), flags)?;
         let close_on_exec = flags.contains(OpenFlags::O_CLOEXEC);
-        let fd = current().thread().files().insert(peer, close_on_exec)?;
+        let fd = process::install(peer, close_on_exec)?;
         Ok(fd as u64)
     }
 }

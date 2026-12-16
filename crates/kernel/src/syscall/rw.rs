@@ -11,7 +11,7 @@ use vfs::{FileType, OpenFile};
 use super::Result;
 use crate::{
     cgroup::memory,
-    process::{self, current, signal},
+    process::{self, current, file, signal},
     sched, uaccess,
 };
 
@@ -22,10 +22,6 @@ const IO_CHUNK: usize = 1 << 20;
 pub(crate) const MAX_COUNT: usize = 0x7fff_f000;
 /// `UIO_MAXIOV`.
 const IOV_MAX: u64 = 1024;
-
-fn file(fd: i32) -> Result<Arc<OpenFile>> {
-    current().thread().files().get(fd)
-}
 
 /// How one read or write goes, where `RWF_*` flags say otherwise than the
 /// file's own.

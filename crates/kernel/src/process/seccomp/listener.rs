@@ -436,7 +436,7 @@ impl Listener {
     /// Opens the listener of `notifier` in the calling process.
     pub fn install(notifier: Arc<Notifier>) -> Result<i32, Errno> {
         let file = OpenFile::anonymous(Arc::new(Listener(notifier)), OpenFlags::O_RDWR)?;
-        current().thread().files().insert(file, true)
+        process::install(file, true)
     }
 }
 
