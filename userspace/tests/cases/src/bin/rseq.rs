@@ -394,9 +394,12 @@ fn who_keeps_it(area: &Area) {
 }
 
 fn main() {
+    // The kernel writes to it until it is unregistered, which has to be
+    // before its place on the stack serves something else.
     let area = Area::default();
     if std::env::args().len() > 1 {
         must(area.register(), "the rseq of a program");
+        must(area.unregister(), "ending it in a program");
         return;
     }
     refusals(&area);
@@ -410,4 +413,5 @@ fn main() {
     names_the_cpu(&area);
     needs_the_signature(&area);
     who_keeps_it(&area);
+    must(area.unregister(), "ending the registration at last");
 }
