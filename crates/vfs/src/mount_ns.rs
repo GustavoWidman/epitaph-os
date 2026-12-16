@@ -513,8 +513,6 @@ impl MountNs {
         }
         drop(gone);
         drop(at);
-        // Kept dentries would hold the filesystem's inodes on.
-        crate::dentry::forget_kept();
         Ok(())
     }
 
@@ -803,8 +801,9 @@ fn may_own(mount: &Mount, owners: &UserNs, cred: &Cred, apart: bool) -> Result<(
 }
 
 fn new_mount(fs: Arc<dyn FileSystem>, with: NewMount) -> Arc<Mount> {
-    let (root, flags) = (Dentry::root(fs.root()), with.flags);
-    Mount::new(Mounted::new(fs, with), root, flags, false)
+    let flags = with.flags;
+    let (fs, root) = Mounted::new(fs, with);
+    Mount::new(fs, root, flags, false)
 }
 
 /// `mount` alone, or with all that sit on it.

@@ -527,6 +527,34 @@ fn the_mounter_has_to_have_access_too() {
     assert!(getxattr(&world, "/u/other", "user.overlay.origin").is_ok());
 }
 
+/// The way through a directory too, for its owner as well.
+#[test]
+fn the_mounter_has_to_get_through_directories_too() {
+    let mut world = world();
+    for dir in ["/a", "/b", "/u", "/w", "/m"] {
+        at(&world, dir)
+            .chown(&world.cred, Some(5), Some(5))
+            .unwrap();
+    }
+    for (name, mode) in [("private", 0o700), ("open", 0o711)] {
+        let path = format!("/b/{name}");
+        mkdirs(&world, &[&path, &format!("{path}/dir")]);
+        world.write_file(&format!("{path}/dir/file"), b"x");
+        at(&world, &path)
+            .chown(&world.cred, Some(7), Some(7))
+            .unwrap();
+        at(&world, &path).chmod(&world.cred, mode).unwrap();
+    }
+    world.cred = std::sync::Arc::new(Cred::user(5, 5));
+    mount(&world, "/m", &format!("{LAYERS},userxattr")).unwrap();
+    world.cred = std::sync::Arc::new(Cred::user(7, 7));
+    for _ in 0..2 {
+        assert_eq!(world.read_file("/b/private/dir/file").unwrap(), b"x");
+        assert_eq!(world.read_file("/m/open/dir/file").unwrap(), b"x");
+        assert_eq!(world.read_file("/m/private/dir/file"), Err(Errno::EACCES));
+    }
+}
+
 #[test]
 fn attributes_of_an_overlay_show_by_another_name_in_one_within() {
     let world = world();

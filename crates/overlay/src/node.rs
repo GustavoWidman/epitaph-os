@@ -12,8 +12,8 @@ use abi::FallocFlags;
 use spin::{Mutex, RwLock};
 use vfs::{
     ahead::Nearby, Access, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry, DirectIo, Errno,
-    FileType, FileUsage, Inode, Metadata, NewNode, Page, RenameMode, Result, SetAttr, SleepyMutex,
-    Watcher, WriteAt, S_ISGID,
+    FileType, FileUsage, Inode, Known, Metadata, NewNode, Page, RenameMode, Result, SetAttr,
+    SleepyMutex, Watcher, WriteAt, S_ISGID,
 };
 
 use crate::{
@@ -161,6 +161,7 @@ pub struct Node {
     body: RwLock<Arc<Body>>,
     place: Mutex<Option<Place>>,
     names: Mutex<Names>,
+    known: Known,
     pub listing: Mutex<Option<Arc<Listing>>>,
     usage: FileUsage,
 }
@@ -177,6 +178,7 @@ impl Node {
             body: RwLock::new(Arc::new(body)),
             place: Mutex::new(None),
             names: Mutex::new(Names::default()),
+            known: Known::default(),
             listing: Mutex::new(None),
             usage: FileUsage::default(),
         })
@@ -471,6 +473,10 @@ impl Place {
 }
 
 impl Inode for Node {
+    fn known(&self) -> Option<&Known> {
+        (self.file_type == FileType::Directory).then_some(&self.known)
+    }
+
     fn metadata(&self) -> Metadata {
         let body = self.body();
         let mut meta = body.top().metadata();
@@ -514,6 +520,8 @@ impl Inode for Node {
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        let rights = self.known().filter(|_| attr.changes_rights());
+        let _rights = rights.map(Known::changing_rights);
         let upper = self.raise(match attr.size {
             None => Want::Attributes,
             Some(0) => Want::Nothing,
@@ -704,6 +712,7 @@ impl Inode for Node {
     }
 
     fn create(&self, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        let _changing = self.known.changing(name);
         Ok(self.create_child(name, node)?)
     }
 
@@ -712,14 +721,17 @@ impl Inode for Node {
     }
 
     fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> Result<()> {
+        let _changing = self.known.changing(name);
         self.link_child(name, &self.same_overlay(inode)?)
     }
 
     fn unlink(&self, name: &[u8]) -> Result<()> {
+        let _changing = self.known.changing(name);
         self.remove_child(name, false)
     }
 
     fn rmdir(&self, name: &[u8]) -> Result<()> {
+        let _changing = self.known.changing(name);
         self.remove_child(name, true)
     }
 
@@ -730,7 +742,12 @@ impl Inode for Node {
         new_name: &[u8],
         mode: RenameMode,
     ) -> Result<()> {
-        self.move_child(old_name, &self.same_overlay(new_dir)?, new_name, mode)
+        let new_dir = self.same_overlay(new_dir)?;
+        let _changing = [
+            self.known.changing(old_name),
+            new_dir.known.changing(new_name),
+        ];
+        self.move_child(old_name, &new_dir, new_name, mode)
     }
 
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
@@ -746,6 +763,7 @@ impl Inode for Node {
     }
 
     fn set_acl(&self, kind: AclKind, acl: Option<Arc<Acl>>, keeps_group_id: bool) -> Result<()> {
+        let _rights = self.known().map(Known::changing_rights);
         // Not every filesystem does it where a list goes away.
         let perm = self.metadata().perm;
         if kind == AclKind::Access && !keeps_group_id && perm & S_ISGID != 0 {

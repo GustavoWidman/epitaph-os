@@ -10,6 +10,7 @@ use abi::{FallocFlags, Seals, Timespec};
 
 use crate::ahead::Nearby;
 use crate::inotify::Identity;
+use crate::names::Known;
 use crate::{Access, Acl, AclKind, Acls, Cred, Errno, FileOps, Page, Path, Result, Watcher};
 
 pub const S_ISUID: u32 = 0o4000;
@@ -190,6 +191,13 @@ pub struct SetAttr {
     pub size: Option<u64>,
     pub atime: Option<TimeSet>,
     pub mtime: Option<TimeSet>,
+}
+
+impl SetAttr {
+    /// Whether it changes who may use the file.
+    pub fn changes_rights(&self) -> bool {
+        self.perm.is_some() || self.uid.is_some() || self.gid.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,6 +390,14 @@ pub trait Inode: Any + Send + Sync {
     /// file, whose pages a mapping maps; `None` for a file that holds its
     /// own.
     fn backing(&self) -> Option<Arc<dyn Inode>> {
+        None
+    }
+
+    /// What the table of names knows the directory by, if walks may go by
+    /// what they found in it before: every change to its entries, owner,
+    /// mode and access list is told there. Nothing else decides who may
+    /// search it but [`Inode::lends`], which may be asked once for all.
+    fn known(&self) -> Option<&Known> {
         None
     }
 
@@ -892,13 +908,6 @@ pub trait FileSystem: Send + Sync {
 
     /// Whether files may have access control lists.
     fn keeps_acls(&self) -> bool {
-        false
-    }
-
-    /// Whether the dentries that walks look up stay alive between walks,
-    /// which pays for a filesystem whose inodes outlive their dentries
-    /// anyway, as a disk filesystem's cached inodes do.
-    fn keeps_dentries(&self) -> bool {
         false
     }
 

@@ -14,16 +14,12 @@
 //! where it belongs. A lookup during which that count changed, and that has a
 //! dentry to make, asks again while it keeps the entries from changing.
 //!
-//! The dentries looked up last, on filesystems that ask for it, stay alive
-//! in a ring of [`KEPT`], so walking the same names again finds them instead
-//! of making them anew. A dentry leaves the ring when it is detached, when
-//! `drop_caches` or an unmount empties the ring, when newer ones push it
-//! out, or with [`forget_removed`], which a filesystem calls to free a file
-//! that another mount's dentry was detached from.
+//! The [table of names](crate::names) keeps the dentries that were looked
+//! up last alive, so walking the same names again finds them instead of
+//! making them anew.
 //!
 //! Lock order: a directory's `children` lock is never held while a dentry is
-//! dropped, because the drop takes its parent's `children` lock, and
-//! neither is the ring's lock.
+//! dropped, because the drop takes its parent's `children` lock.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -35,6 +31,7 @@ use spin::Mutex;
 
 use crate::inode::{same_inode, same_object};
 use crate::inotify;
+use crate::names;
 use crate::{FileType, Inode, Result, SleepyMutex};
 
 pub(crate) struct Dentry {
@@ -42,6 +39,8 @@ pub(crate) struct Dentry {
     /// The inode's type, which never changes: a walk asks for it at every
     /// component.
     file_type: FileType,
+    /// What the table of names knows a directory by, or 0.
+    number: u64,
     link: Mutex<Link>,
     children: Mutex<BTreeMap<Vec<u8>, Weak<Dentry>>>,
     /// Held by who changes entries of the directory, from before the
@@ -59,91 +58,6 @@ pub(crate) struct Dentry {
     /// of its filesystem; changed under the table's lock, so a lookup that
     /// reads 0 needs no look at the table.
     mounted: AtomicUsize,
-    /// The ring's count when it last took this dentry, 0 if never.
-    kept_at: AtomicU64,
-}
-
-/// How many dentries the ring keeps.
-const KEPT: usize = 16384;
-
-/// The dentries looked up last, each in the slot of the count that took it,
-/// modulo [`KEPT`].
-static RING: Mutex<[Option<Arc<Dentry>>; KEPT]> = Mutex::new([const { None }; KEPT]);
-/// How many dentries the ring took so far.
-static TAKEN: AtomicU64 = AtomicU64::new(0);
-
-/// Keeps `dentry`, just looked up, in the ring, unless it went in recently
-/// enough to be there still.
-pub(crate) fn keep(dentry: &Arc<Dentry>) {
-    let at = dentry.kept_at.load(Ordering::Relaxed);
-    if at != 0 && TAKEN.load(Ordering::Relaxed).saturating_sub(at) < KEPT as u64 / 2 {
-        return;
-    }
-    // Another task may have removed the file since the lookup found it: the
-    // ring would keep its blocks from being freed.
-    if dentry.inode.metadata().nlink == 0 {
-        return;
-    }
-    let out = {
-        let mut ring = RING.lock();
-        if dentry.is_unlinked() {
-            return;
-        }
-        let before = leave(&mut ring, dentry);
-        let count = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
-        dentry.kept_at.store(count, Ordering::Relaxed);
-        let pushed = ring[count as usize % KEPT].replace(dentry.clone());
-        if let Some(pushed) = &pushed {
-            pushed.kept_at.store(0, Ordering::Relaxed);
-        }
-        (before, pushed)
-    };
-    drop(out);
-}
-
-/// Lets go of every dentry the ring keeps.
-pub(crate) fn forget_kept() {
-    let out: Vec<Arc<Dentry>> = {
-        let mut ring = RING.lock();
-        let out: Vec<Arc<Dentry>> = ring.iter_mut().filter_map(Option::take).collect();
-        for dentry in &out {
-            dentry.kept_at.store(0, Ordering::Relaxed);
-        }
-        out
-    };
-    drop(out);
-}
-
-/// Lets go of every dentry the ring keeps of a file without a name.
-pub fn forget_removed() {
-    let out: Vec<Arc<Dentry>> = {
-        let mut ring = RING.lock();
-        let removed = ring
-            .iter_mut()
-            .filter_map(|slot| slot.take_if(|dentry| dentry.inode.metadata().nlink == 0));
-        let out: Vec<Arc<Dentry>> = removed.collect();
-        for dentry in &out {
-            dentry.kept_at.store(0, Ordering::Relaxed);
-        }
-        out
-    };
-    drop(out);
-}
-
-/// Takes `dentry`, marked unlinked, out of the ring. The ring's lock makes
-/// a [`keep`] that comes later see the mark.
-fn unkeep(dentry: &Arc<Dentry>) {
-    let out = leave(&mut RING.lock(), dentry);
-    drop(out);
-}
-
-/// Takes `dentry` out of the slot it is in, for the caller to drop once it
-/// let go of the ring.
-fn leave(ring: &mut [Option<Arc<Dentry>>; KEPT], dentry: &Arc<Dentry>) -> Option<Arc<Dentry>> {
-    match dentry.kept_at.swap(0, Ordering::Relaxed) {
-        0 => None,
-        at => ring[at as usize % KEPT].take(),
-    }
 }
 
 /// The entries of a directory stay as they are but for what the holder does.
@@ -178,8 +92,13 @@ impl Dentry {
         inode: Arc<dyn Inode>,
         entry: bool,
     ) -> Arc<Dentry> {
+        let file_type = inode.metadata().file_type;
         Arc::new(Dentry {
-            file_type: inode.metadata().file_type,
+            file_type,
+            number: match file_type {
+                FileType::Directory => names::number(),
+                _ => 0,
+            },
             inode,
             link: Mutex::new(Link { name, parent }),
             children: Mutex::new(BTreeMap::new()),
@@ -188,7 +107,6 @@ impl Dentry {
             unlinked: AtomicBool::new(false),
             entry,
             mounted: AtomicUsize::new(0),
-            kept_at: AtomicU64::new(0),
         })
     }
 
@@ -224,12 +142,28 @@ impl Dentry {
         self.file_type
     }
 
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
+
     pub(crate) fn parent(&self) -> Option<Arc<Dentry>> {
         self.link.lock().parent.clone()
     }
 
     pub(crate) fn name(&self) -> Vec<u8> {
         self.link.lock().name.clone()
+    }
+
+    /// The directory it is in, and its name there.
+    pub(crate) fn place(&self) -> Option<(Arc<Dentry>, Vec<u8>)> {
+        let link = self.link.lock();
+        Some((link.parent.clone()?, link.name.clone()))
+    }
+
+    /// The dentries in it that are alive.
+    pub(crate) fn children(&self) -> Vec<Arc<Dentry>> {
+        let children = self.children.lock();
+        children.values().filter_map(Weak::upgrade).collect()
     }
 
     /// Whether a mount of the table may sit on this dentry.
@@ -243,6 +177,7 @@ impl Dentry {
             true => self.mounted.fetch_add(1, Ordering::AcqRel),
             false => self.mounted.fetch_sub(1, Ordering::AcqRel),
         };
+        names::forget(self);
     }
 
     pub(crate) fn is_unlinked(&self) -> bool {
@@ -298,7 +233,11 @@ impl Dentry {
                 }
             }
         };
-        drop(stale);
+        if let Some(stale) = stale {
+            // The entry changed through another mount of the filesystem, so
+            // no walk comes to what is below the old dentry any more.
+            names::forget_below(&stale);
+        }
         Some(dentry)
     }
 
@@ -350,7 +289,6 @@ impl Dentry {
     /// Marks `child` as no longer in the tree after its entry was removed.
     pub(crate) fn detach(&self, child: &Arc<Dentry>) {
         child.unlinked.store(true, Ordering::Relaxed);
-        unkeep(child);
         let name = child.name();
         let mut children = self.children.lock();
         if children

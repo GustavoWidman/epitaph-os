@@ -2,11 +2,13 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 
 use abi::resolve::*;
 
 use crate::mount::cover;
-use crate::path::Path;
+use crate::names::{self, Rest};
+use crate::path::{FsContext, Path};
 use crate::{Access, Cred, Errno, FileType, MountFlags, Result, MAX_SYMLINKS, NAME_MAX, PATH_MAX};
 
 /// The last component of a path, which each call treats its own way.
@@ -40,20 +42,29 @@ pub(crate) struct Parent {
     pub(crate) trailing_slash: bool,
 }
 
+/// Where a walk along a path ends.
+enum End {
+    At(Path),
+    Before(Parent),
+}
+
 /// One resolution: its process root, its credentials, the `RESOLVE_*` rules
 /// it keeps to, and the symlinks it has followed so far.
 pub(crate) struct Walk<'a> {
     cred: &'a Cred,
-    root: Path,
+    fs: &'a FsContext,
+    /// The process root, from when it is first needed.
+    root: OnceCell<Path>,
     rules: u64,
     links: u32,
 }
 
 impl<'a> Walk<'a> {
-    pub(crate) fn new(cred: &'a Cred, root: Path) -> Walk<'a> {
+    pub(crate) fn new(cred: &'a Cred, fs: &'a FsContext) -> Walk<'a> {
         Walk {
             cred,
-            root,
+            fs,
+            root: OnceCell::new(),
             rules: 0,
             links: 0,
         }
@@ -64,9 +75,13 @@ impl<'a> Walk<'a> {
     pub(crate) fn within(mut self, start: &Path, rules: u64) -> Walk<'a> {
         self.rules = rules;
         if self.is_scoped() {
-            self.root = start.clone();
+            self.root = OnceCell::from(start.clone());
         }
         self
+    }
+
+    fn root(&self) -> &Path {
+        self.root.get_or_init(|| self.fs.root())
     }
 
     fn is_scoped(&self) -> bool {
@@ -83,26 +98,38 @@ impl<'a> Walk<'a> {
     }
 
     /// Where a path that starts with `/` starts, when it is the target of a
-    /// link in `from` or what the caller asked for.
-    fn jump_to_root(&self, from: &Path) -> Result<Path> {
+    /// link in `from`, or what the caller asked for, with the root in `from`.
+    fn jump_to_root(&self, from: Path) -> Result<Path> {
         if self.rules & RESOLVE_BENEATH != 0 {
             return Err(Errno::EXDEV);
         }
         match self.links {
-            0 => Ok(self.root.clone()),
-            _ => self.cross(from, self.root.clone()),
+            0 => Ok(from),
+            _ => self.cross(&from, self.root().clone()),
         }
     }
 
     /// Resolves `path` from `start`, following a final symlink when `follow`
     /// is set or the path ends in `/`.
     pub(crate) fn resolve(&mut self, start: Path, path: &[u8], follow: bool) -> Result<Path> {
-        let parent = self.parent(start, path)?;
-        self.finish(parent, follow)
+        match self.go(start, path, false)? {
+            End::At(path) => Ok(path),
+            End::Before(parent) => self.finish(parent, follow),
+        }
     }
 
     /// Resolves every component of `path` but the last.
     pub(crate) fn parent(&mut self, start: Path, path: &[u8]) -> Result<Parent> {
+        match self.go(start, path, true)? {
+            End::Before(parent) => Ok(parent),
+            End::At(_) => unreachable!("the last component is left"),
+        }
+    }
+
+    /// Goes along `path` from `start` to its last component, or to the file
+    /// it names if the table of names knows that and `parent` does not ask
+    /// for what it is in.
+    fn go(&mut self, start: Path, path: &[u8], parent: bool) -> Result<End> {
         if path.len() >= PATH_MAX {
             return Err(Errno::ENAMETOOLONG);
         }
@@ -110,34 +137,60 @@ impl<'a> Walk<'a> {
             return Err(Errno::ENOENT);
         }
         let mut dir = if path[0] == b'/' {
-            self.jump_to_root(&start)?
+            self.jump_to_root(start)?
         } else {
             start
         };
         let trailing_slash = path.ends_with(b"/");
-        let mut components = path.split(|&byte| byte == b'/').filter(|c| !c.is_empty());
-        let Some(mut component) = components.next() else {
-            return Ok(Parent {
-                dir,
-                last: Last::Root,
-                trailing_slash,
-            });
+        let mut rest = Rest::new(path);
+        let last = loop {
+            rest = self.run(&mut dir, rest, parent)?;
+            let Some((name, after)) = rest.split() else {
+                if parent {
+                    break Last::Root;
+                }
+                return Ok(End::At(dir));
+            };
+            if after.is_empty() {
+                break match name {
+                    b"." => Last::Dot,
+                    b".." => Last::DotDot,
+                    name if name.len() > NAME_MAX => return Err(Errno::ENAMETOOLONG),
+                    name => Last::Name(name.to_vec()),
+                };
+            }
+            (dir, rest) = (self.enter(&dir, name)?, after);
         };
-        for next in components {
-            dir = self.enter(&dir, component)?;
-            component = next;
-        }
-        let last = match component {
-            b"." => Last::Dot,
-            b".." => Last::DotDot,
-            name if name.len() > NAME_MAX => return Err(Errno::ENAMETOOLONG),
-            name => Last::Name(name.to_vec()),
-        };
-        Ok(Parent {
+        Ok(End::Before(Parent {
             dir,
             last,
             trailing_slash,
-        })
+        }))
+    }
+
+    /// Takes `dir` as far along `rest` as the table of names knows the way,
+    /// which stays on the mount and passes no symlink, so no rule forbids
+    /// it. Returns what is left to go.
+    fn run<'p>(&self, dir: &mut Path, rest: Rest<'p>, parent: bool) -> Result<Rest<'p>> {
+        // What says no says it again on the slow way.
+        if dir.inode().known().is_none() || self.search(dir).is_err() {
+            return Ok(rest);
+        }
+        let owners = dir.mount.owners().is_some();
+        let (reached, rest) = names::run(&dir.dentry, rest, self.cred, owners, parent)?;
+        if let Some(dentry) = reached {
+            dir.dentry = dentry;
+        }
+        Ok(rest)
+    }
+
+    /// `EACCES` unless `dir` may be searched.
+    fn search(&self, dir: &Path) -> Result<()> {
+        let owners = dir.mount.owners().is_some();
+        match names::may_search(&**dir.inode(), self.cred, owners) {
+            true => Ok(()),
+            false => dir.access(self.cred, Access::EXEC),
+        }
     }
 
     /// Steps to the last component of `parent`, following symlinks as
@@ -215,15 +268,12 @@ impl<'a> Walk<'a> {
         if !dir.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        dir.access(self.cred, Access::EXEC)?;
+        self.search(dir)?;
         match component {
             b"." => Ok(dir.clone()),
             b".." => self.up(dir),
             name => {
-                let dentry = dir.dentry.lookup(name)?;
-                if dir.mount.fs.keeps_dentries() {
-                    crate::dentry::keep(&dentry);
-                }
+                let dentry = names::lookup(&dir.dentry, name, || dir.dentry.lookup(name))?;
                 let child = cover(Path {
                     mount: dir.mount.clone(),
                     dentry,
@@ -234,7 +284,7 @@ impl<'a> Walk<'a> {
     }
 
     fn up(&self, from: &Path) -> Result<Path> {
-        if self.rules & RESOLVE_BENEATH != 0 && from.same(&self.root) {
+        if self.rules & RESOLVE_BENEATH != 0 && from.same(self.root()) {
             return Err(Errno::EXDEV);
         }
         let above = self.above(from);
@@ -249,7 +299,7 @@ impl<'a> Walk<'a> {
     fn is_within_root(&self, path: &Path) -> bool {
         let mut at = path.clone();
         loop {
-            if at.same(&self.root) {
+            if at.same(self.root()) {
                 return true;
             }
             let above = self.above(&at);
@@ -264,7 +314,7 @@ impl<'a> Walk<'a> {
     fn above(&self, from: &Path) -> Path {
         let mut at = from.clone();
         loop {
-            if at.same(&self.root) {
+            if at.same(self.root()) {
                 return at;
             }
             if at.is_mount_root() {

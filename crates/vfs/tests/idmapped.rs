@@ -4,7 +4,7 @@ mod common;
 
 use std::sync::Arc;
 
-use abi::AT_FDCWD;
+use abi::{AtFlags, AT_FDCWD};
 use common::*;
 use cred::{IdKind, UserNs};
 use vfs::{Access, Cred, Errno, Path, Result, S_ISGID};
@@ -94,6 +94,32 @@ fn new_files_belong_to_the_user_the_filesystem_knows() {
     dir.chmod(&world.cred, 0o777 | S_ISGID).unwrap();
     assert_eq!(make(&user(10_042), "/mnt/group"), Ok(()));
     assert_eq!(owner(&world.lookup("/files/group").unwrap()), (42, 0));
+}
+
+#[test]
+fn only_the_owner_that_the_mount_shows_gets_in() {
+    let world = world();
+    world.mkdir("/files/own").unwrap();
+    world.mkdir("/files/own/dir").unwrap();
+    world.write_file("/files/own/dir/file", b"data");
+    let own = world.lookup("/files/own").unwrap();
+    own.chown(&world.cred, Some(5), Some(5)).unwrap();
+    own.chmod(&world.cred, 0o700).unwrap();
+    let look = |uid: u32, path: &str| {
+        let cred = user(uid);
+        let caller = world.as_user(&cred);
+        let found = world
+            .vfs
+            .lookup(&caller, AT_FDCWD, path.as_bytes(), AtFlags::empty());
+        found.map(drop)
+    };
+    let (there, here) = ("/files/own/dir/file", "/mnt/own/dir/file");
+    for _ in 0..2 {
+        assert_eq!(look(5, there), Ok(()));
+        assert_eq!(look(10_005, there), Err(Errno::EACCES));
+        assert_eq!(look(5, here), Err(Errno::EACCES));
+        assert_eq!(look(10_005, here), Ok(()));
+    }
 }
 
 #[test]

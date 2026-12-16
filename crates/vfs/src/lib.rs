@@ -32,6 +32,7 @@ mod line;
 mod lock;
 mod mount;
 mod mount_ns;
+mod names;
 mod page;
 mod page_index;
 mod path;
@@ -46,7 +47,6 @@ pub use cred::Cred;
 
 pub use self::access::Access;
 pub use self::acl::{Acl, AclEntries, AclKind, Acls};
-pub use self::dentry::forget_removed;
 pub use self::fdtable::{CloseHook, FdTable, DEFAULT_NOFILE, NR_OPEN};
 pub use self::file::{
     same_watcher, AccessMode, AnonymousInode, DeviceUse, FileOps, OpenFile, OwnedInode, PollEvents,
@@ -62,6 +62,7 @@ pub use self::line::{Line, Watchers};
 pub use self::lock::{Lock, LockKind, Locks, Span, LAST_BYTE};
 pub use self::mount::MountFlags;
 pub use self::mount_ns::{MountNs, NewMount};
+pub use self::names::{init as init_names, Known};
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::page_index::{PageMap, PageSet};
 pub use self::path::{FsContext, Path, PeerGroups, Running};

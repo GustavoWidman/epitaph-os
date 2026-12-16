@@ -67,8 +67,8 @@ use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage,
-    FsStats, Handle, Inode, Metadata, NewNode, Page, PageSet, PollEvents, RenameMode, SetAttr,
-    TimeSet, Watcher, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    FsStats, Handle, Inode, Known, Metadata, NewNode, Page, PageSet, PollEvents, RenameMode,
+    SetAttr, TimeSet, Watcher, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -659,14 +659,6 @@ impl Shared {
 
     /// Frees the orphans that nothing holds any more.
     fn reap(&self) {
-        self.reap_unheld();
-        if !self.orphans.lock().is_empty() {
-            vfs::forget_removed();
-            self.reap_unheld();
-        }
-    }
-
-    fn reap_unheld(&self) {
         let doomed: Vec<Arc<Node>> = {
             let mut orphans = self.orphans.lock();
             if orphans.is_empty() {
@@ -1280,10 +1272,6 @@ impl FileSystem for Ext4Fs {
         true
     }
 
-    fn keeps_dentries(&self) -> bool {
-        true
-    }
-
     fn unmounted(&self) {
         if self.shared.mounts.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.shared.shut_down();
@@ -1593,6 +1581,7 @@ struct Node {
     /// The names this directory was asked for: the inode each names, or
     /// `None` for a name it does not have.
     names: SpinLock<Names>,
+    known: Known,
     /// Serializes the changes to the file's data and size, and holds them
     /// off while a direct transfer finds its blocks.
     io: RwLock<()>,
@@ -1683,6 +1672,7 @@ impl Node {
             marks: Marks::default(),
             runs: AtomicBool::new(false),
             names: SpinLock::new(BTreeMap::new()),
+            known: Known::default(),
             io: RwLock::new(()),
             direct: AtomicUsize::new(0),
             direct_done: WaitQueue::new(),
@@ -2782,6 +2772,10 @@ impl Inode for Node {
         Some(&self.usage)
     }
 
+    fn known(&self) -> Option<&Known> {
+        self.dir().is_ok().then_some(&self.known)
+    }
+
     fn metadata(&self) -> Metadata {
         let mtime = *self.mtime.lock();
         // Blocks promised to pages count as the file's, as on Linux.
@@ -2818,6 +2812,8 @@ impl Inode for Node {
 
     fn setattr(&self, attr: &SetAttr) -> vfs::Result<()> {
         self.shared.writable()?;
+        let rights = self.known().filter(|_| attr.changes_rights());
+        let _rights = rights.map(Known::changing_rights);
         let now = now();
         if let Some(size) = attr.size {
             self.data()?;
@@ -3481,6 +3477,7 @@ impl Inode for Node {
     fn create(&self, name: &[u8], node: NewNode<'_>) -> vfs::Result<Arc<dyn Inode>> {
         self.dir()?;
         self.shared.writable()?;
+        let _changing = self.known.changing(name);
         let kind = match node.kind {
             vfs::NodeKind::Regular => ext4::NodeKind::Regular,
             vfs::NodeKind::Directory => ext4::NodeKind::Directory,
@@ -3538,6 +3535,7 @@ impl Inode for Node {
     fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> vfs::Result<()> {
         self.dir()?;
         self.shared.writable()?;
+        let _changing = self.known.changing(name);
         let target = self.of(inode)?;
         self.shared.room_for_names()?;
         {
@@ -3562,6 +3560,7 @@ impl Inode for Node {
     fn unlink(&self, name: &[u8]) -> vfs::Result<()> {
         self.dir()?;
         self.shared.writable()?;
+        let _changing = self.known.changing(name);
         {
             let mut fs = self.shared.fs.write();
             let child = fs.unlink(self.ino, name, now()).map_err(report)?;
@@ -3579,6 +3578,7 @@ impl Inode for Node {
     fn rmdir(&self, name: &[u8]) -> vfs::Result<()> {
         self.dir()?;
         self.shared.writable()?;
+        let _changing = self.known.changing(name);
         {
             let mut fs = self.shared.fs.write();
             let child = fs.rmdir(self.ino, name, now()).map_err(report)?;
@@ -3602,6 +3602,10 @@ impl Inode for Node {
         self.shared.writable()?;
         let target = self.of(new_dir)?;
         target.dir()?;
+        let _changing = [
+            self.known.changing(old_name),
+            target.known.changing(new_name),
+        ];
         let how = match mode {
             RenameMode::Replace => ext4::Rename::Replace,
             RenameMode::NoReplace => ext4::Rename::NoReplace,
@@ -3704,6 +3708,7 @@ impl Inode for Node {
         keeps_group_id: bool,
     ) -> vfs::Result<()> {
         self.shared.writable()?;
+        let _rights = self.known().map(Known::changing_rights);
         // As on Linux, the bit stays when a list goes away.
         let drops_group_id = kind == AclKind::Access && acl.is_some() && !keeps_group_id;
         {

@@ -10,7 +10,6 @@ use cred::{Capability, Cred};
 use landlock::Fs;
 
 use crate::confine::{making, removing, Move};
-use crate::dentry::Dentry;
 use crate::file::{AccessMode, DeviceUse, OpenFile, SpecialFiles};
 use crate::inode::same_inode;
 use crate::inotify;
@@ -114,15 +113,15 @@ impl Vfs {
     /// Lets go of the dentries kept for walks, for `drop_caches` and for a
     /// machine short of memory: the inodes they hold may go then.
     pub fn forget_dentries(&self) {
-        crate::dentry::forget_kept();
+        crate::names::forget_all();
     }
 
     /// The root of `fs` mounted nowhere in the tree, for files the kernel
     /// makes without a name, such as those of `memfd_create`.
     pub fn detached(&self, fs: Arc<dyn FileSystem>) -> Path {
-        let root = Dentry::root(fs.root());
         let flags = MountFlags::NOSUID | MountFlags::NODEV;
-        Mount::new(Mounted::new(fs, NewMount::default()), root, flags, true).root_path()
+        let (fs, root) = Mounted::new(fs, NewMount::default());
+        Mount::new(fs, root, flags, true).root_path()
     }
 
     /// A root of every mount of every namespace.
@@ -160,7 +159,7 @@ impl Vfs {
     }
 
     fn walk<'a>(&'a self, caller: &Caller<'a>) -> Walk<'a> {
-        Walk::new(caller.cred, caller.fs.root())
+        Walk::new(caller.cred, caller.fs)
     }
 
     fn parent(&self, caller: &Caller, dirfd: i32, path: &[u8]) -> Result<Parent> {

@@ -146,6 +146,8 @@ pub const CREAT: OpenFlags = OpenFlags::O_CREAT;
 
 impl World {
     pub fn new() -> World {
+        // Small, so that names push each other out.
+        vfs::init_names(1 << 16);
         let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000)));
         let special = Arc::new(Special::default());
         let root = Tmpfs::new(Dev::new(0, 1), clock.clone(), 0o755);
