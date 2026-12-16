@@ -114,7 +114,9 @@ pub fn trace_me() -> Result<(), Errno> {
         tracer: tracer.clone(),
         seized: false,
         options: TraceOptions::empty(),
-        privileged: cred.capable_in(&own.user_ns, Capability::SysPtrace),
+        // The caller asks for this, so that its parent has no say in what a
+        // program of the caller's gets.
+        privileged: own.capable_here(Capability::SysPtrace),
     };
     join(&mut family, task, link)
 }
