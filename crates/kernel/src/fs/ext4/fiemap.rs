@@ -1,6 +1,6 @@
 //! Logical and physical byte ranges reported by FS_IOC_FIEMAP.
 
-use super::{report, Node, PAGE};
+use super::{report, Node};
 use crate::uaccess;
 use abi::Errno;
 use vfs::{Inode, Result};
@@ -52,19 +52,11 @@ impl Node {
                     flags: if unwritten { UNWRITTEN } else { 0 },
                 }));
             }
-            let first = block * bs;
-            let last = next * bs;
-            if let Some(pages) = self
-                .delayed
-                .lock()
-                .runs(first / PAGE..last.div_ceil(PAGE))
-                .next()
-            {
-                let logical = first.max(pages.start * PAGE);
+            if let Some(run) = self.delayed.lock().runs(block..next).next() {
                 return Ok(Some(Extent {
-                    logical,
+                    logical: run.start * bs,
                     physical: 0,
-                    length: last.min(pages.end * PAGE) - logical,
+                    length: (run.end - run.start) * bs,
                     flags: DELAYED,
                 }));
             }
@@ -84,7 +76,7 @@ pub fn fiemap(inode: &dyn Inode, arg: u64) -> Result<()> {
     if capacity > u32::MAX / 56 || length == 0 {
         return Err(Errno::EINVAL);
     }
-    if start >= super::MAX_FILE {
+    if start >= node.max_file() {
         return Err(Errno::EFBIG);
     }
     let flags = options as u32;
