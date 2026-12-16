@@ -5,6 +5,10 @@
 
 extern crate alloc;
 
+mod block;
+
+pub use block::{Block, Home, Share, Tail};
+
 use alloc::{
     alloc::{alloc, dealloc, handle_alloc_error},
     vec::Vec,
@@ -23,6 +27,8 @@ use core::{
 /// would not be a whole number of pages, which the kernel's allocator rounds
 /// them to.
 const LARGEST_WHOLE: usize = 3072;
+/// In a header's capacity: the header and the bytes go back to their [`Home`].
+const OF_BLOCK: u32 = 1 << 31;
 /// More shares than there is memory for. One more ends the machine before the
 /// count starts again at zero.
 const MOST_SHARES: u32 = u32::MAX / 2;
@@ -30,6 +36,7 @@ const MOST_SHARES: u32 = u32::MAX / 2;
 /// What is at the start of a buffer.
 struct Header {
     shares: AtomicU32,
+    /// With [`OF_BLOCK`] for the header of a [`Block`].
     capacity: u32,
     /// The first byte, which is behind this or in an allocation of its own.
     data: NonNull<u8>,
@@ -49,7 +56,12 @@ pub struct Bytes {
 }
 
 /// Bytes that are being put together. Nobody shares them.
-pub struct Buffer(Bytes);
+pub struct Buffer {
+    /// Others may have shares of the rest of the buffer, not of what is
+    /// between the start of these and `limit`.
+    bytes: Bytes,
+    limit: u32,
+}
 
 // SAFETY: the bytes do not change while they are shared, and the count of the
 // shares is atomic.
@@ -64,6 +76,9 @@ impl Header {
     /// is no memory for it.
     fn new(capacity: usize) -> Option<NonNull<Header>> {
         let size = u32::try_from(capacity).ok()?;
+        if size & OF_BLOCK != 0 {
+            return None;
+        }
         let whole = Self::whole(capacity);
         // SAFETY: the size of a header is not zero.
         let header = NonNull::new(unsafe { alloc(whole.unwrap_or(Layout::new::<Header>())) })?;
@@ -114,6 +129,11 @@ impl Header {
     unsafe fn free(header: NonNull<Header>) {
         // SAFETY: the caller's promise.
         let Header { capacity, data, .. } = unsafe { header.read() };
+        if capacity & OF_BLOCK != 0 {
+            // SAFETY: only the header of a block says this, and the caller
+            // had the last share of it.
+            return unsafe { Block::go_home(header) };
+        }
         let capacity = capacity as usize;
         // SAFETY: bytes behind the header came with it, in the layout that
         // `whole` has for their number, and others did not, in that of
@@ -141,6 +161,7 @@ impl Bytes {
         let mut data = ManuallyDrop::new(data);
         let end = data.len() as u32;
         let capacity = u32::try_from(data.capacity()).expect("a buffer of 4 GiB");
+        assert!(capacity & OF_BLOCK == 0, "a buffer of 2 GiB");
         let first = NonNull::new(data.as_mut_ptr()).expect("a vector has an address");
         let layout = Layout::new::<Header>();
         // SAFETY: the size of a header is not zero.
@@ -238,7 +259,7 @@ impl Bytes {
     fn room(&self) -> usize {
         // SAFETY: a share keeps the buffer.
         let capacity = |buffer: NonNull<Header>| unsafe { buffer.as_ref().capacity };
-        (self.buffer.map_or(0, capacity) - self.end) as usize
+        ((self.buffer.map_or(0, capacity) & !OF_BLOCK) - self.end) as usize
     }
 
     /// Appends as many bytes of `data` in place as the buffer has room for, if
@@ -331,36 +352,38 @@ impl Buffer {
 
     /// [`Buffer::new`], or `None` if there is no memory for it.
     pub fn try_new(capacity: usize) -> Option<Buffer> {
-        Some(Buffer(Bytes {
+        let bytes = Bytes {
             buffer: match capacity {
                 0 => None,
                 _ => Some(Header::new(capacity)?),
             },
             start: 0,
             end: 0,
-        }))
+        };
+        let limit = capacity as u32;
+        Some(Buffer { bytes, limit })
     }
 
     /// How many more bytes fit.
     #[inline]
     pub fn room(&self) -> usize {
-        self.0.room()
+        (self.limit - self.bytes.end) as usize
     }
 
     /// Appends `data`, which must fit.
     pub fn extend(&mut self, data: &[u8]) {
         assert!(data.len() <= self.room(), "a buffer without room");
         // SAFETY: nobody shares it, and there is room.
-        unsafe { self.0.put(data) }
+        unsafe { self.bytes.put(data) }
     }
 
     /// Where the next byte goes. The [`Buffer::room`] bytes from there on are
     /// the caller's to write, who then says so with [`Buffer::wrote`].
     #[inline]
     pub fn end(&mut self) -> *mut u8 {
-        match self.0.buffer {
+        match self.bytes.buffer {
             // SAFETY: `end` is at most the capacity.
-            Some(buffer) => unsafe { buffer.as_ref().data.add(self.0.end as usize) }.as_ptr(),
+            Some(buffer) => unsafe { buffer.as_ref().data.add(self.bytes.end as usize) }.as_ptr(),
             None => NonNull::dangling().as_ptr(),
         }
     }
@@ -373,15 +396,15 @@ impl Buffer {
     #[inline]
     pub unsafe fn wrote(&mut self, count: usize) {
         debug_assert!(count <= self.room());
-        self.0.end += count as u32;
+        self.bytes.end += count as u32;
     }
 
     /// The bytes, for others to share.
     #[inline]
     pub fn freeze(self) -> Bytes {
-        match self.0.is_empty() {
+        match self.bytes.is_empty() {
             true => Bytes::default(),
-            false => self.0,
+            false => self.bytes,
         }
     }
 }
@@ -391,13 +414,21 @@ impl Deref for Buffer {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        self.0.as_slice()
+        self.bytes.as_slice()
     }
 }
 
 impl DerefMut for Buffer {
     fn deref_mut(&mut self) -> &mut [u8] {
-        self.0.unshared().unwrap_or_default()
+        let Some(buffer) = self.bytes.buffer else {
+            return &mut [];
+        };
+        // SAFETY: the bytes before `end` are initialized, and nobody else has
+        // a share of them.
+        unsafe {
+            let data = buffer.as_ref().data.add(self.bytes.start as usize);
+            slice::from_raw_parts_mut(data.as_ptr(), self.bytes.len())
+        }
     }
 }
 
