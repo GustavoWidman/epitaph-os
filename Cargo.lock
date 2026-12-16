@@ -207,6 +207,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "epitaph"
+version = "0.98.1"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "epitaph-boot"
 version = "0.98.1"
 
