@@ -411,7 +411,7 @@ impl Loop {
         backing.check_direct(size);
         let _ = backing.flush();
         let flags = backing.info.lo_flags;
-        let queue = io::Queue::start()?;
+        let queue = io::Queue::start(self.media.busy.clone())?;
         let sectors = backing.sectors();
         let mut state = self.state.lock();
         self.media

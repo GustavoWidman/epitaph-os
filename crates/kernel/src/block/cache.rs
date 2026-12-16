@@ -61,7 +61,7 @@ impl Cache {
         if index >= pages {
             return Err(Errno::EIO);
         }
-        let mut ahead = READAHEAD;
+        let mut ahead = device.disk.read_ahead();
         loop {
             let (page, done) = match self.shard(index).get(index) {
                 Lookup::Ready(page) => return Ok(page),

@@ -11,7 +11,7 @@ use vfs::Result;
 
 use super::file::{says, File, Files, Read, Table};
 use crate::{
-    block::{cache::READAHEAD, BlockDevice, Disk, SECTOR_SIZE},
+    block::{BlockDevice, Disk, SECTOR_SIZE},
     mm::PAGE_SIZE,
 };
 
@@ -84,6 +84,7 @@ const QUEUE: &[File<Disk>] = &[
     File::fixed("io_poll", "0\n"),
     File::fixed("io_poll_delay", "-1\n"),
     File::fixed("iostats", "1\n"),
+    File::text("dma_alignment", |_| line(SECTOR_SIZE - 1)),
     File::text("logical_block_size", |disk| line(disk.logical().into())),
     File::text("max_discard_segments", |disk| {
         line(disk.features.discard.into())
@@ -100,8 +101,8 @@ const QUEUE: &[File<Disk>] = &[
     File::fixed("nr_zones", "0\n"),
     File::fixed("optimal_io_size", "0\n"),
     File::text("physical_block_size", |disk| line(disk.physical().into())),
-    File::text("read_ahead_kb", |_| {
-        line(READAHEAD * PAGE_SIZE as u64 / 1024)
+    File::text("read_ahead_kb", |disk| {
+        line(disk.read_ahead() * (PAGE_SIZE as u64 / 1024))
     }),
     File::text("rotational", |disk| line(disk.features.rotational.into())),
     File::fixed("rq_affinity", "1\n"),
@@ -160,9 +161,14 @@ fn requests(device: &BlockDevice) -> String {
     let [writes, write_sectors] = [&stats.writes, &stats.write_sectors].map(count);
     let [discards, discarded] = [&stats.discards, &stats.discard_sectors].map(count);
     let flushes = count(&stats.flushes);
+    let busy = if device.partition.is_none() {
+        device.disk.busy_ms()
+    } else {
+        0
+    };
     format!(
         "{reads:8} {0:8} {read_sectors:8} {0:8} {writes:8} {0:8} {write_sectors:8} {0:8} \
-         {0:8} {0:8} {0:8} {discards:8} {0:8} {discarded:8} {0:8} {flushes:8} {0:8}\n",
+         {0:8} {busy:8} {0:8} {discards:8} {0:8} {discarded:8} {0:8} {flushes:8} {0:8}\n",
         0
     )
 }

@@ -7,9 +7,15 @@ use abi::Errno;
 use cred::Capability;
 use vfs::{Dev, DirectIo, FileOps, OpenFile, PollEvents, Watcher, PAGE_SIZE};
 
-use super::{cache::READAHEAD, Batch, BlockDevice, Bounce, Completion, Op, Submitted, SECTOR_SIZE};
+use super::{Batch, BlockDevice, Bounce, Completion, Op, Submitted, SECTOR_SIZE};
 use crate::{process, uaccess};
 
+const BLKROSET: u32 = 0x125d;
+const BLKRASET: u32 = 0x1262;
+const BLKFRASET: u32 = 0x1264;
+/// No protection information or other metadata accompanies a sector.
+const FS_IOC_GETLBMD_CAP: u32 = 0xc010_1502;
+const METADATA_CAP_BYTES: usize = 16;
 const BLKRRPART: u32 = 0x125f;
 const BLKROGET: u32 = 0x125e;
 const BLKGETSIZE: u32 = 0x1260;
@@ -226,7 +232,7 @@ impl BlockFile {
 
 impl FileOps for BlockFile {
     fn direct_alignment(&self) -> Option<u64> {
-        Some(self.device.disk.logical().into())
+        Some(SECTOR_SIZE)
     }
     fn start_direct_read(&self, offset: u64, len: usize) -> vfs::Result<Box<dyn DirectIo>> {
         self.direct(Op::Read, offset, len, &mut |_| Ok(()))
@@ -293,7 +299,7 @@ impl FileOps for BlockFile {
                 uaccess::write(arg, &(most as u16))?;
             }
             BLKRAGET | BLKFRAGET => {
-                let ahead = READAHEAD * PAGE_SIZE as u64 / SECTOR_SIZE;
+                let ahead = disk.read_ahead() * (PAGE_SIZE as u64 / SECTOR_SIZE);
                 uaccess::write(arg, &ahead)?;
             }
             BLKGETDISKSEQ => uaccess::write(arg, &disk.diskseq())?,
@@ -302,6 +308,28 @@ impl FileOps for BlockFile {
             // after a discard.
             BLKIOOPT | BLKALIGNOFF | BLKDISCARDZEROES | BLKGETZONESZ | BLKGETNRZONES => {
                 uaccess::write(arg, &0u32)?;
+            }
+            FS_IOC_GETLBMD_CAP => uaccess::write(arg, &[0u8; METADATA_CAP_BYTES])?,
+            BLKRASET | BLKFRASET => {
+                process::require(Capability::SysAdmin)?;
+                let media = disk.media().ok_or(Errno::EOPNOTSUPP)?;
+                media.ahead.store(
+                    arg / (PAGE_SIZE as u64 / SECTOR_SIZE),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            BLKROSET => {
+                process::require(Capability::SysAdmin)?;
+                let ro: i32 = uaccess::read(arg)?;
+                let media = disk.media().ok_or(Errno::EOPNOTSUPP)?;
+                let _users = disk.users.lock();
+                let locked = disk
+                    .loop_device()
+                    .and_then(|driver| driver.info().ok())
+                    .is_some_and(|info| info.lo_flags & abi::loop_device::LO_FLAGS_READ_ONLY != 0);
+                media
+                    .read_only
+                    .store(ro != 0 || locked, core::sync::atomic::Ordering::Release);
             }
             BLKRRPART => {
                 process::require(Capability::SysAdmin)?;
