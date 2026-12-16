@@ -30,7 +30,7 @@ use alloc::{
 };
 use core::{
     fmt::Write,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -186,9 +186,23 @@ fn inode_key(path: &Path) -> Key {
     Key::Inode(Arc::as_ptr(path.inode()) as *const () as usize)
 }
 
+/// The sender can have datagrams queued at several destinations. Keep
+/// its byte count with each message without retaining the socket.
+struct Charge {
+    total: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// One message in a receive queue.
 struct Message {
     data: Vec<u8>,
+    charge: Charge,
     /// How much of `data` a stream reader has taken.
     taken: usize,
     rights: Vec<Arc<OpenFile>>,
@@ -201,10 +215,6 @@ struct Message {
 }
 
 impl Message {
-    fn charge(&self) -> usize {
-        self.data.len() + MESSAGE_OVERHEAD
-    }
-
     fn left(&self) -> &[u8] {
         &self.data[self.taken..]
     }
@@ -284,6 +294,7 @@ pub struct Socket {
     /// The Landlock domain of the thread that made it.
     domain: Option<Domain>,
     state: IrqSpinLock<State>,
+    outstanding: Arc<AtomicUsize>,
     head: Arc<Head>,
     inode: OwnedInode,
 }
@@ -369,6 +380,7 @@ impl Socket {
             kind,
             net,
             domain: process::cred().domain.clone(),
+            outstanding: Arc::new(AtomicUsize::new(0)),
             state: IrqSpinLock::new(State {
                 role: Role::Unconnected,
                 address: Address::Unnamed,
@@ -757,8 +769,14 @@ impl Socket {
     }
 
     /// Takes no lock, for a caller that holds the one of either socket.
-    fn message(data: &[u8], ancillary: Ancillary, from: Address) -> Message {
+    fn message(&self, data: &[u8], ancillary: Ancillary, from: Address) -> Message {
+        let bytes = data.len() + MESSAGE_OVERHEAD;
+        self.outstanding.fetch_add(bytes, Ordering::Relaxed);
         Message {
+            charge: Charge {
+                total: self.outstanding.clone(),
+                bytes,
+            },
             data: data.to_vec(),
             taken: 0,
             rights: ancillary.rights,
@@ -804,8 +822,8 @@ impl Socket {
                 }
                 let part = &data[sent..sent + chunk];
                 let ancillary = core::mem::take(&mut ancillary);
-                let message = Self::message(part, ancillary, from.clone());
-                state.queued += message.charge();
+                let message = self.message(part, ancillary, from.clone());
+                state.queued += message.charge.bytes;
                 state.queue.push_back(message);
                 Ok(Some(chunk))
             };
@@ -841,7 +859,7 @@ impl Socket {
         if data.len() > limit.saturating_sub(32) {
             return Err(Errno::EMSGSIZE);
         }
-        let mut message = Some(Self::message(data, ancillary, self.address()));
+        let mut message = Some(self.message(data, ancillary, self.address()));
         let me = self.this();
         let mut push = || -> Result<Option<()>, Errno> {
             if self.kind.connected() && self.state.lock().write_shut {
@@ -1202,7 +1220,7 @@ fn take_stream(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
                 .queue
                 .pop_front()
                 .expect("the message is at the front");
-            state.queued -= message.charge();
+            state.queued -= message.charge.bytes;
         }
         if carried {
             break;
@@ -1233,7 +1251,7 @@ fn take_message(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
         message.rights.clone()
     } else {
         let message = state.queue.pop_front().expect("the queue is not empty");
-        state.queued -= message.charge();
+        state.queued -= message.charge.bytes;
         message.rights
     };
     Received {
@@ -1449,7 +1467,12 @@ impl FileOps for Socket {
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         match Ioctl(cmd) {
-            Ioctl::FIONREAD if self.listening() => return Err(Errno::EINVAL),
+            Ioctl::TIOCOUTQ => {
+                let bytes = self.outstanding.load(Ordering::Relaxed);
+                uaccess::write(arg, &(bytes.min(i32::MAX as usize) as i32))?;
+                Ok(0)
+            }
+            Ioctl::FIONREAD if self.listening() => Err(Errno::EINVAL),
             Ioctl::FIONREAD => {
                 uaccess::write(arg, &(self.readable_bytes() as i32))?;
                 Ok(0)
