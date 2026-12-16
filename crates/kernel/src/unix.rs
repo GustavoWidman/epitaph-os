@@ -1063,10 +1063,10 @@ impl Socket {
             }
             Role::Connected(peer) => Some(peer.clone()),
             Role::Disconnected => {
-                return events | PollEvents::HUP | READABLE;
+                return events | PollEvents::HUP | READABLE | WRITABLE;
             }
             Role::Unconnected if self.kind.connected() => {
-                return events | PollEvents::HUP;
+                return events | PollEvents::HUP | WRITABLE;
             }
             Role::Unconnected => None,
         };
@@ -1074,13 +1074,12 @@ impl Socket {
             events = events | READABLE;
         }
         let limit = state.send_buffer;
-        let write_shut = state.write_shut;
         drop(state);
         let writable = peer.is_none_or(|peer| {
             let peer = peer.state.lock();
             peer.closed || peer.queued + MESSAGE_OVERHEAD <= limit
         });
-        if writable && !write_shut {
+        if writable {
             events = events | WRITABLE;
         }
         events
