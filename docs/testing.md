@@ -201,6 +201,8 @@ The tests run in order on the init thread of one boot. A failing test does not s
 
 Userspace tests run under any Linux-compatible kernel. They live in the `userspace/tests` workspace, and xtask builds them for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, linked statically by `rust-lld`. xtask builds the runner and only the packages the selected images use. A disk boot needs the `cases` library through the `disk` package, but only the `user` boot needs all the programs in `cases/src/bin`.
 
+On hosts with at least four CPUs, xtask gives one Cargo job to the service manager and the rest to the test programs. Each build prints its output as it finishes. With fewer CPUs or an explicit `CARGO_BUILD_JOBS`, the builds run in turn.
+
 A shell script is `userspace/tests/scripts/<name>.sh`, run by busybox `sh`:
 
 ```sh
