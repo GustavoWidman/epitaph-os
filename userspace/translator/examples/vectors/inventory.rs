@@ -8,7 +8,9 @@ use super::{dispatch::Cache, integer::sample, x87, Arch, Random, DATA, HOST, SEE
 #[cfg(target_arch = "x86_64")]
 fn available(name: &str) -> bool {
     use std::arch::is_x86_feature_detected as has;
-    if name.starts_with("Sha") {
+    if name.starts_with("VEX_") {
+        has!("avx2") && has!("aes") && has!("pclmulqdq")
+    } else if name.starts_with("Sha") {
         has!("sha")
     } else if name.starts_with("Aes") {
         has!("aes")
@@ -21,12 +23,17 @@ fn available(name: &str) -> bool {
     }
 }
 
-pub(super) fn check(record: bool) {
+pub(super) fn check(record: bool, avx: bool) {
     assert!(!record || HOST == Arch::X86);
     let mut rng = Random(SEED ^ 0x1234);
     let mut cache = Cache::reserved();
     let mut tested = 0;
-    for line in include_str!("../../../../tests/translate/v2.txt").lines() {
+    let table = if avx {
+        include_str!("../../../../tests/translate/avx.txt")
+    } else {
+        include_str!("../../../../tests/translate/v2.txt")
+    };
+    for line in table.lines() {
         let (encoding, expected) = line.rsplit_once(' ').unwrap();
         let (name, forms) = encoding.split_once(' ').unwrap();
         let mut hash = 0xcbf29ce484222325u64;
@@ -39,7 +46,10 @@ pub(super) fn check(record: bool) {
             let mmx = name.contains("_mm") || name == "Emms";
             let stack = name.starts_with('F');
             let fx = name.starts_with("Fx");
-            let estimate = name.starts_with("Rcp") || name.starts_with("Rsqrt");
+            let estimate = name.starts_with("Rcp")
+                || name.starts_with("Rsqrt")
+                || name.starts_with("VEX_Vrcp")
+                || name.starts_with("VEX_Vrsqrt");
             for n in 0..4 {
                 let mut c = sample(Arch::X86, &mut rng);
                 if name.starts_with("Ldmxcsr") {
@@ -99,6 +109,9 @@ pub(super) fn check(record: bool) {
                         c.bytes.splice(..0, [0x57, 0x48, 0x8d, 0x7e, 32]);
                         c.bytes.push(0x5f);
                     }
+                    if avx {
+                        wrap_ymm(&mut c.bytes);
+                    }
                     let (native, output) = c.execute(true);
                     assert_eq!(s.r, native.r, "{line}");
                     assert_eq!(s.flags, native.flags, "{line}");
@@ -112,6 +125,9 @@ pub(super) fn check(record: bool) {
                 let mut vectors = s.v;
                 if estimate {
                     vectors[0] = [0; 2];
+                    if avx {
+                        vectors[16] = [0; 2];
+                    }
                 }
                 for value in
                     s.r.into_iter()
@@ -141,4 +157,40 @@ pub(super) fn check(record: bool) {
         }
     }
     println!("{HOST:?} checked {tested} inventory cases");
+}
+
+/// The native wrapper loads XMM0..7 and leaves RDI pointing at State.
+/// Supply the other low registers and all upper lanes with VINSERTF128.
+/// VEXTRACTF128 stores them before VZEROUPPER returns to the Rust ABI.
+#[cfg(target_arch = "x86_64")]
+fn wrap_ymm(bytes: &mut Vec<u8>) {
+    let instruction = std::mem::take(bytes);
+    for load in [true, false] {
+        if !load {
+            bytes.extend(&instruction);
+        }
+        for n in 0..16u8 {
+            let offset = std::mem::offset_of!(translate::State, v) as u32 + 16 * u32::from(n);
+            let operand = 0x87 | (n & 7) << 3;
+            let prefix = 0xe3 ^ ((n & 8) << 4);
+            let low = [0xf3, 0x44, 0x0f, if load { 0x6f } else { 0x7f }, operand];
+            if load && n >= 8 {
+                bytes.extend(low);
+                bytes.extend(offset.to_le_bytes());
+            }
+            let (control, op) = if load {
+                (((!n & 15) << 3) | 5, 0x18)
+            } else {
+                (0x7d, 0x19)
+            };
+            bytes.extend([0xc4, prefix, control, op, operand]);
+            bytes.extend((offset + 256).to_le_bytes());
+            bytes.push(1);
+            if !load && n >= 8 {
+                bytes.extend(low);
+                bytes.extend(offset.to_le_bytes());
+            }
+        }
+    }
+    bytes.extend([0xc5, 0xf8, 0x77]);
 }

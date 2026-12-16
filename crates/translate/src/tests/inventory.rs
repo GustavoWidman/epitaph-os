@@ -138,3 +138,65 @@ fn inventory() {
     }
     assert_eq!(expected, inventory);
 }
+
+/// Check every implemented VEX form against its own CPU recording.
+/// Keep the unimplemented opcodes visible until all v3 tables close.
+#[test]
+fn avx_inventory() {
+    use iced_x86::EncodingKind;
+    let mut forms = BTreeMap::new();
+    for map in 1..=3 {
+        for op in 0..=255 {
+            for control in 0x68..=0x7f {
+                for wide in [0, 128] {
+                    for rm in [0xc1, 6] {
+                        let bytes = [0xc4, 0xe0 | map, wide | control, op, rm, 0x35];
+                        let decoded = Decoder::new(64, &bytes, DecoderOptions::NONE).decode();
+                        let code = decoded.code();
+                        if code.encoding() != EncodingKind::VEX
+                            || !code.cpuid_features().iter().any(|f| {
+                                matches!(
+                                    f,
+                                    Feature::AVX | Feature::AVX2 | Feature::F16C | Feature::FMA
+                                )
+                            })
+                        {
+                            continue;
+                        }
+                        let bytes = &bytes[..decoded.len()];
+                        if translate(X86, Arm, Features::default(), 0, bytes).is_err() {
+                            continue;
+                        }
+                        translate(X86, X86, Features::default(), 0, bytes).unwrap();
+                        let memory = decoded.memory_base() != iced_x86::Register::None;
+                        forms
+                            .entry((code, memory))
+                            .or_insert_with(|| bytes.to_vec());
+                    }
+                }
+            }
+        }
+    }
+    let mut text = String::new();
+    let mut previous = None;
+    for ((code, _), bytes) in forms {
+        if previous != Some(code) {
+            if previous.is_some() {
+                text.push('\n');
+            }
+            write!(text, "{code:?}").unwrap();
+            previous = Some(code);
+        }
+        text.push(' ');
+        for b in &bytes {
+            write!(text, "{b:02x}").unwrap();
+        }
+    }
+    text.push('\n');
+    let expected = include_str!("../../../../tests/translate/avx.txt")
+        .lines()
+        .map(|line| line.rsplit_once(' ').unwrap().0)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(text.trim_end(), expected);
+}

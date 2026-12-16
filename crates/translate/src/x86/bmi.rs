@@ -5,21 +5,9 @@
 use super::*;
 
 impl Reader<'_> {
-    pub(super) fn vex(&mut self) -> Option<()> {
-        if self.rex != 0 || self.word || self.repeat != 0 {
-            return None;
-        }
-        let map = self.byte()?;
-        let control = self.byte()?;
-        if control & 4 != 0 {
-            return None;
-        }
-        self.rex = 0x40 | ((!map >> 5) & 7) | ((control >> 4) & 8);
-        let v = (!control >> 3) & 15;
-        let op = self.byte()?;
+    pub(super) fn bmi(&mut self, form: (u8, u8, u8), v: u8) -> Option<()> {
         let bits = self.bits();
         let (r, operand) = self.modrm(bits)?;
-        let form = (map & 31, control & 3, op);
         let rotation = if form == (3, 3, 0xf0) {
             self.byte()? & (bits - 1)
         } else {

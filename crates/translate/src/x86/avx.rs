@@ -1,0 +1,271 @@
+//! Decode VEX separately from the operations it selects. A lane-local
+//! operation reuses the SSE expression twice, with independent inputs
+//! and a single commit. No temporary register assignment is visible
+//! to a fault on the upper half of a memory operand.
+
+use super::*;
+use crate::{
+    ir::{Instruction, Op},
+    VECTOR,
+};
+use alloc::vec::Vec;
+
+const UPPER: u8 = VECTOR + 32;
+type Pair = [Value; 2];
+
+fn pair(r: u8, high: bool) -> Pair {
+    let base = if high { UPPER } else { VECTOR } + 2 * r;
+    [Reg(base), Reg(base + 1)]
+}
+
+struct Vex {
+    map: u8,
+    prefix: u8,
+    op: u8,
+    input: u8,
+    long: bool,
+}
+
+impl Reader<'_> {
+    pub(super) fn vex(&mut self, lead: u8) -> Option<()> {
+        if self.rex != 0 || self.word || self.repeat != 0 {
+            return None;
+        }
+        let first = self.byte()?;
+        let (map, control) = if lead == 0xc4 {
+            let second = self.byte()?;
+            self.rex = 0x40 | (!first >> 5) | ((second >> 4) & 8);
+            (first & 31, second)
+        } else {
+            self.rex = 0x40 | ((!first >> 5) & 4);
+            (1, first)
+        };
+        let v = Vex {
+            map,
+            prefix: control & 3,
+            op: self.byte()?,
+            input: (!control >> 3) & 15,
+            long: control & 4 != 0,
+        };
+        match (map, v.prefix, v.op) {
+            (2, _, 0xf2..=0xf3 | 0xf5..=0xf7) | (3, 3, 0xf0) if !v.long => {
+                self.bmi((map, v.prefix, v.op), v.input)
+            }
+            (1, 0, 0x77) if v.input == 0 => {
+                let start = if v.long { VECTOR } else { UPPER };
+                for slot in start..UPPER + 32 {
+                    self.b.write(slot, Imm(0));
+                }
+                Some(())
+            }
+            (1, 0 | 1, 0x10 | 0x11 | 0x28 | 0x29) | (1, 1 | 2, 0x6f | 0x7f) if v.input == 0 => {
+                self.vex_move(&v)
+            }
+            _ => self.lane_operation(&v),
+        }
+    }
+
+    fn vex_move(&mut self, v: &Vex) -> Option<()> {
+        let (r, rm) = self.modrm(64)?;
+        let load = matches!(v.op, 0x10 | 0x28 | 0x6f);
+        let aligned = matches!(v.op, 0x28 | 0x29) || v.prefix == 1 && v.op >= 0x6f;
+        match rm {
+            Operand::Register(n) => {
+                let (to, from) = if load { (r, n) } else { (n, r) };
+                self.b.write_vector(to, false, pair(from, false));
+                self.b.write_vector(
+                    to,
+                    true,
+                    if v.long {
+                        pair(from, true)
+                    } else {
+                        [Imm(0); 2]
+                    },
+                );
+            }
+            _ => {
+                let mut addr = self.addr(rm, true)?;
+                if aligned {
+                    addr = self.aligned_to(addr, if v.long { 5 } else { 4 });
+                }
+                if !v.long {
+                    self.b.transfer(addr, VECTOR + 2 * r, load);
+                    if load {
+                        self.b.write_vector(r, true, [Imm(0); 2]);
+                    }
+                } else if load {
+                    for high in [false, true] {
+                        let value = self.b.load_lane(addr, high);
+                        self.b.write_vector(r, high, value);
+                    }
+                } else {
+                    // Two stores would expose a partial result if the
+                    // upper page were protected.
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn lane_operation(&mut self, v: &Vex) -> Option<()> {
+        let (map, p, op) = (v.map, v.prefix, v.op);
+        let scalar = match (map, p, op) {
+            (1, 2 | 3, 0x51 | 0x58 | 0x59 | 0x5a | 0x5c..=0x5f) => {
+                if p == 2 {
+                    32
+                } else {
+                    64
+                }
+            }
+            (1, 2, 0x52 | 0x53) => 32,
+            (3, 1, 0x0a | 0x0b) => {
+                if op == 0x0a {
+                    32
+                } else {
+                    64
+                }
+            }
+            (1, 0 | 1, 0x14 | 0x15 | 0x51 | 0x54..=0x59 | 0x5c..=0x5f | 0xc6)
+            | (1, 0, 0x52 | 0x53)
+            | (1, 2, 0x12 | 0x16)
+            | (1, 1 | 3, 0x7c | 0x7d | 0xd0)
+            | (1, 1..=3, 0x70)
+            | (
+                1,
+                1,
+                0x60..=0x6d
+                | 0x74..=0x76
+                | 0xd4
+                | 0xd5
+                | 0xd8..=0xdf
+                | 0xe0
+                | 0xe3..=0xe5
+                | 0xe8..=0xef
+                | 0xf4..=0xf6
+                | 0xf8..=0xfe,
+            )
+            | (2, 1, 0..=0x0b | 0x1c..=0x1e | 0x28 | 0x29 | 0x2b | 0x37..=0x40)
+            | (3, 1, 8 | 9 | 0x0c..=0x0f | 0x40 | 0x42) => 0,
+            (2, 1, 0x41 | 0xdb..=0xdf) | (3, 1, 0x41 | 0x44 | 0xdf) if !v.long => 0,
+            _ => return None,
+        };
+        let unary = scalar == 0
+            && matches!(
+                (map, op),
+                (1, 0x12 | 0x16 | 0x51..=0x53 | 0x70)
+                    | (2, 0x1c..=0x1e | 0x41 | 0xdb)
+                    | (3, 8 | 9 | 0xdf)
+            );
+        if scalar != 0 && v.long || unary && v.input != 0 {
+            return None;
+        }
+        let (dst, rm) = self.modrm(64)?;
+        let immediate = if map == 3 || map == 1 && matches!(op, 0xc6 | 0x70) {
+            self.byte()?
+        } else {
+            0
+        };
+        let addr = self.addr(rm, true);
+        // Fetch the entire source before any arithmetic can affect
+        // sticky status. Scalar sources use their exact operand width.
+        let mut source = [[Imm(0); 2]; 2];
+        for high in [false, true].into_iter().take(1 + usize::from(v.long)) {
+            source[usize::from(high)] = match rm {
+                Operand::Register(n) => pair(n, high),
+                _ if scalar != 0 => [self.b.load(addr?, scalar), Imm(0)],
+                _ => self.b.load_lane(addr?, high),
+            };
+        }
+        let lane = v.expression(self.b, immediate)?;
+        for high in [false, true] {
+            let value = if high && !v.long {
+                [Imm(0); 2]
+            } else {
+                let control = match (map, p, op) {
+                    (1, 1, 0xc6) | (3, 1, 0x0d) => immediate >> 2,
+                    (3, 1, 0x0c) => immediate >> 4,
+                    (3, 1, 0x42) => immediate >> 3,
+                    _ => immediate,
+                };
+                let upper;
+                let expression = if high && control != immediate {
+                    upper = v.expression(self.b, control)?;
+                    &upper
+                } else {
+                    &lane
+                };
+                self.b
+                    .apply_lane(expression, pair(v.input, high), source[usize::from(high)])?
+            };
+            self.b.write_vector(dst, high, value);
+        }
+        Some(())
+    }
+}
+
+impl Vex {
+    fn expression(&self, parent: &Builder, control: u8) -> Option<Instruction> {
+        // XMM0 and XMM1 are formal parameters, independent even if the
+        // actual operands alias. This is the register spelling of the
+        // equivalent legacy instruction, including its immediate.
+        let bytes = [
+            if self.map == 2 { 0x38 } else { 0x3a },
+            self.op,
+            0xc1,
+            control,
+        ];
+        let mut lane = Builder::new(crate::Arch::X86);
+        lane.native_sse = parent.native_sse;
+        let mut reader = Reader {
+            b: &lane,
+            pc: 0,
+            pos: usize::from(self.map == 1),
+            bytes: &bytes,
+            rex: 0,
+            word: self.prefix == 1,
+            repeat: [0, 0, 0xf3, 0xf2][self.prefix as usize],
+            fs: false,
+            short_addr: false,
+            lock: false,
+        };
+        reader.escape()?;
+        Some(lane.finish(0))
+    }
+}
+
+impl Builder {
+    fn write_vector(&self, r: u8, high: bool, value: Pair) {
+        let base = if high { UPPER } else { VECTOR } + 2 * r;
+        self.write(base, value[0]);
+        self.write(base + 1, value[1]);
+    }
+    fn load_lane(&self, addr: Value, high: bool) -> Pair {
+        [0, 8].map(|d| self.load(self.alu(Add, addr, Imm(d + 16 * u64::from(high))), 64))
+    }
+    fn apply_lane(&self, i: &Instruction, x: Pair, y: Pair) -> Option<Pair> {
+        let mut temps = Vec::with_capacity(i.steps.len());
+        let map = |value, temps: &[Value]| match value {
+            Imm(_) => Some(value),
+            Temp(t) => temps.get(t).copied(),
+            Reg(r) => [x[0], x[1], y[0], y[1]]
+                .get(usize::from(r.checked_sub(VECTOR)?))
+                .copied(),
+        };
+        for step in &i.steps {
+            if !matches!(
+                step.op,
+                Op::Compute(_) | Op::Sse(..) | Op::Float(..) | Op::SignedFloat(_)
+            ) {
+                return None;
+            }
+            let [a, b] = step.args;
+            temps.push(self.step(step.op, map(a, &temps)?, map(b, &temps)?));
+        }
+        let mut result = x;
+        for &(slot, value) in &i.writes {
+            *result.get_mut(usize::from(slot.checked_sub(VECTOR)?))? = map(value, &temps)?;
+        }
+        Some(result)
+    }
+}

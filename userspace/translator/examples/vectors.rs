@@ -490,7 +490,9 @@ fn main() {
         Some("integer") => integer::check(),
         Some("packed-strings") => packed_strings::check(),
         Some("extensions") => extensions::check(),
-        Some("inventory") => inventory::check(args.get(1).is_some_and(|s| s == "record")),
+        Some(kind @ ("inventory" | "avx")) => {
+            inventory::check(args.get(1).is_some_and(|s| s == "record"), kind == "avx")
+        }
         Some("ordering") => ordering::check(args[1].parse().unwrap()),
         Some("replay") => {
             let file = fs::read_to_string(&args[1]).unwrap();

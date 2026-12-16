@@ -483,3 +483,37 @@ pub(super) fn indirect_links() {
         }
     }
 }
+
+/// A fault in the high lane precedes even an invalid operation in
+/// the low one. Neither the destination nor MXCSR may have changed.
+pub(super) fn upper_fault() {
+    let mut rng = Random(SEED ^ 0x256);
+    let fill = u64::from_le_bytes([SENTINEL; 8]);
+    for op in [0x10, 0x58] {
+        for r in 0..16 {
+            let mut c = super::integer::sample(Arch::X86, &mut rng);
+            let mut snapshot = State::default();
+            c.before.r[6] = (GUARD - 16) as u64;
+            c.before.v[r] = [0x7ff0000000000001, rng.next()];
+            let v = if op == 0x10 { 0 } else { r as u8 };
+            c.bytes.extend([
+                0xc4,
+                if r < 8 { 0xe1 } else { 0x61 },
+                (!v & 15) << 3 | 5,
+                op,
+                6 | ((r as u8 & 7) << 3),
+            ]);
+            protect(&mut snapshot);
+            let (after, _) = c.linked_with(host::features());
+            completed(16, [fill; 2]);
+            assert_eq!(snapshot, c.before);
+            if op == 0x10 {
+                assert_eq!(after.v[r], [fill; 2]);
+                assert_eq!(after.v[r + 16], [fill; 2]);
+            } else {
+                assert_eq!(after.mxcsr.0 & 1, 1);
+            }
+        }
+    }
+    fault::install().unwrap();
+}
