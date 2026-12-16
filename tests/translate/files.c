@@ -8,6 +8,8 @@ extern int fstat(int, void *);
 extern int stat(const char *, void *);
 extern long write(int, const void *, unsigned long);
 extern int pipe(int *);
+struct pollfd { int fd; short events, revents; };
+extern int poll(struct pollfd *, unsigned long, int);
 extern void *mmap(void *, unsigned long, int, int, int, long);
 extern int mprotect(void *, unsigned long, int);
 extern int munmap(void *, unsigned long);
@@ -43,6 +45,8 @@ int main(void) {
     if (pread(fd, &header, 4, 0) != 4 || header != 0x464c457f || close(fd)) return 3;
     int p[2];
     if (pipe(p) || write(p[1], &header, 4) != 4 || close(p[1])) return 4;
+    struct pollfd check = {p[0], 1, 0};
+    if (poll(&check, 1, 0) != 1 || !(check.revents & 1)) return 8;
     unsigned copy;
     if (read(p[0], &copy, 4) != 4 || copy != header || close(p[0])) return 5;
     return write(1, "files\n", 6) != 6;

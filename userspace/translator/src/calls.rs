@@ -149,6 +149,21 @@ pub(crate) fn handle(abi: Personality, s: &mut State, arena: &mut Arena, seen: &
             args[2] = flags(c);
             host(openat, args)
         }
+        Some(poll) if inside(a, b.saturating_mul(8)) => {
+            // ppoll accepts a null timespec for an infinite timeout.
+            // Keep its mutable timeout separate from guest memory.
+            let millis = i64::from(c as i32);
+            let mut timeout = Timespec {
+                tv_sec: millis / 1000,
+                tv_nsec: (millis % 1000) * 1_000_000,
+            };
+            let ptr = if millis < 0 {
+                0
+            } else {
+                std::ptr::from_mut(&mut timeout) as u64
+            };
+            host(ppoll, [a, b, ptr, 0, 8, 0])
+        }
         Some(pipe2) if inside(a, 8) => {
             args[1] = flags(b);
             host(pipe2, args)
