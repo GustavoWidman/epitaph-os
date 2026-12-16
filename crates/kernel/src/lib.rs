@@ -16,6 +16,7 @@ pub mod cgroup;
 pub mod cmdline;
 pub mod console;
 pub mod dev;
+pub mod device;
 pub mod epoll;
 pub mod eventfd;
 pub mod exception;
@@ -143,7 +144,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
 #[cfg(feature = "ktest")]
 fn finish_boot() {
-    probe_devices();
+    device::probe();
     test::run()
 }
 
@@ -154,30 +155,8 @@ fn finish_boot() {
 
 #[cfg(all(not(feature = "ktest"), not(feature = "probe")))]
 fn finish_boot() {
-    probe_devices();
+    device::probe();
     process::start_init()
-}
-
-/// Brings up the PCI devices the kernel has drivers for. Runs on the init
-/// thread, which may sleep while a driver reads a disk.
-#[cfg(any(feature = "ktest", not(feature = "probe")))]
-fn probe_devices() {
-    for function in pci::functions() {
-        if random::virtio_rng::matches(&function) {
-            random::virtio_rng::probe(function);
-        } else if block::virtio_blk::matches(&function) {
-            block::virtio_blk::probe(function);
-        } else if block::virtio_scsi::matches(&function) {
-            block::virtio_scsi::probe(function);
-        } else if block::nvme::matches(&function) {
-            block::nvme::probe(function);
-        }
-    }
-    for function in pci::functions() {
-        if netdev::virtio_net::matches(&function) {
-            netdev::virtio_net::probe(function);
-        }
-    }
 }
 
 pub fn panic(info: &PanicInfo<'_>) -> ! {

@@ -12,14 +12,14 @@
 //! flight once more. A controller that does not come back fails every
 //! request from then on.
 
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
 use core::{
     ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
 
-use nvme::{Capabilities, Command, Identify, Pair};
+use nvme::{Capabilities, Command, Identify, Names, Pair};
 use spin::Once;
 
 use super::{
@@ -28,6 +28,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, Platform},
+    device::{self, Device, What},
     irq::{self, Handler},
     kprintln, log,
     mm::{frame, PhysAddr},
@@ -39,8 +40,9 @@ use crate::{
     virtio_pci::bus_address,
 };
 
-/// Mass storage, non-volatile memory, with the NVMe interface.
-const CLASS: u32 = 0x01_0802;
+/// The PCI class of the controllers: mass storage, non-volatile memory, with
+/// the NVMe interface.
+pub const CLASS: u32 = 0x01_0802;
 
 const CAP: usize = 0x00;
 const CC: usize = 0x14;
@@ -76,19 +78,6 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 static CONTROLLERS: AtomicU32 = AtomicU32::new(0);
-
-/// Whether `function` is an NVMe controller.
-pub fn matches(function: &Function) -> bool {
-    function.class() == CLASS
-}
-
-/// Brings up the controller `function` and adds its namespaces as disks.
-pub fn probe(function: Function) {
-    let address = function.address;
-    if let Err(err) = setup(function) {
-        log!(Error, "Epitaph nvme {address}: {err}");
-    }
-}
 
 /// Pages a command's memory lies in. A list of [`LIST_ENTRIES`] aligned to
 /// its size lies in one page itself, as the controller asks.
@@ -153,7 +142,8 @@ struct Namespace {
     block_shift: u32,
 }
 
-fn setup(function: Function) -> Result<(), &'static str> {
+/// Brings up the controller `function` and adds its namespaces as disks.
+pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static str> {
     function.enable();
     let registers = function.map_bar(0, 0, DOORBELLS)?;
     // SAFETY: the capability register lies in the mapped registers.
@@ -204,8 +194,11 @@ fn setup(function: Function) -> Result<(), &'static str> {
     controller.command(&mut admin, |page| {
         Command::identify(Identify::Controller, page)
     })?;
-    let identity = nvme::controller(admin.page());
-    let shutdown = Duration::from_millis(u64::from(identity.shutdown_ms));
+    let limits = nvme::controller(admin.page());
+    let name = format!("nvme{}", controller.index);
+    let identity = nvme::Identity::read(admin.page());
+    let on = device::add(Some(device), name, What::Nvme(identity.clone()));
+    let shutdown = Duration::from_millis(u64::from(limits.shutdown_ms));
     controller
         .shutdown
         .call_once(|| shutdown.max(SHUTDOWN_TIMEOUT));
@@ -237,8 +230,20 @@ fn setup(function: Function) -> Result<(), &'static str> {
                 Command::identify(Identify::Namespace(id), page)
             })?;
             ordinal += 1;
+            let mut names = Names::read(admin.page());
             match nvme::namespace(admin.page()) {
-                Ok(found) => add_namespace(&controller, &identity, ordinal, id, &found),
+                Ok(found) => {
+                    // An old controller does not know the command.
+                    let listed = controller.command(&mut admin, |page| {
+                        Command::identify(Identify::NamesOf(id), page)
+                    });
+                    if listed.is_ok() {
+                        names.add(admin.page());
+                    }
+                    let wwid = names.best(&identity, id);
+                    let name = NamespaceName { ordinal, id, wwid };
+                    add_namespace(&on, &controller, &limits, name, &found);
+                }
                 Err(why) => log!(
                     Warning,
                     "Epitaph nvme{} ignores namespace {id}: {why}",
@@ -259,19 +264,28 @@ fn entries(capabilities: Capabilities) -> u16 {
         .clamp(2, u32::from(Pair::MAX_ENTRIES)) as u16
 }
 
-fn add_namespace(
-    controller: &Arc<Controller>,
-    identity: &nvme::Controller,
+/// What a namespace goes by: its place among those of its controller, its
+/// number there, and a name that no other namespace has.
+struct NamespaceName {
     ordinal: u32,
     id: u32,
+    wwid: String,
+}
+
+/// Adds the namespace `found`, of the controller that is the device `on`.
+fn add_namespace(
+    on: &Arc<Device>,
+    controller: &Arc<Controller>,
+    limits: &nvme::Controller,
+    name: NamespaceName,
     found: &nvme::Namespace,
 ) {
     let block_shift = found.block_shift - SECTOR_SIZE.trailing_zeros();
     let block = 1u32 << found.block_shift;
     // A power cut must not tear what the disk calls its physical block.
-    let atomic = found.atomic_blocks.unwrap_or(identity.atomic_blocks);
+    let atomic = found.atomic_blocks.unwrap_or(limits.atomic_blocks);
     let physical_blocks = found.preferred_write.min(atomic);
-    let transfer = identity.max_transfer.unwrap_or(u64::MAX) / SECTOR_SIZE;
+    let transfer = limits.max_transfer.unwrap_or(u64::MAX) / SECTOR_SIZE;
     let disk = Disk {
         name: Default::default(),
         sectors: found.blocks << block_shift,
@@ -279,9 +293,9 @@ fn add_namespace(
         physical_sector_size: block.saturating_mul(physical_blocks),
         features: Features {
             read_only: found.write_protected,
-            flush: identity.write_cache,
-            fua: identity.write_cache,
-            discard: identity.deallocate,
+            flush: limits.write_cache,
+            fua: limits.write_cache,
+            discard: limits.deallocate,
             write_zeroes: false,
         },
         limits: Limits {
@@ -294,16 +308,18 @@ fn add_namespace(
         },
         driver: Arc::new(Namespace {
             controller: controller.clone(),
-            id,
+            id: name.id,
             block_shift,
         }),
         stats: Default::default(),
+        sequence: 0,
+        wwid: Some(name.wwid),
     };
     let kind = Kind::Nvme {
         controller: controller.index,
-        namespace: ordinal,
+        namespace: name.ordinal,
     };
-    super::add_disk(kind, disk);
+    super::add_disk(on, kind, disk);
 }
 
 /// A queue pair of `entries` entries, and the bus addresses of its halves.

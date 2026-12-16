@@ -1,0 +1,277 @@
+//! The machine's devices as programs see them: the place each has in `/sys`,
+//! what it is, the driver that has it and what udev hears of it. Those a
+//! driver finds and those that are always there are added while the kernel
+//! boots, and stay. The interfaces of a network, which come and go, are not
+//! among them: each knows the device it is on, if it is on one.
+
+mod probe;
+
+use alloc::{
+    borrow::ToOwned,
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
+use core::fmt::Write;
+
+use spin::Once;
+use vfs::Dev;
+
+use crate::{
+    block::BlockDevice,
+    dev,
+    pci::Function,
+    percpu,
+    sync::IrqSpinLock,
+    terminal::console::{NAMES, SERIAL},
+};
+
+pub use probe::probe;
+
+/// Every device, each after the one it is on.
+static DEVICES: IrqSpinLock<Vec<Arc<Device>>> = IrqSpinLock::new(Vec::new());
+
+/// A device, or a part of one that programs use as a whole.
+pub struct Device {
+    /// The one it is on.
+    pub parent: Option<Arc<Device>>,
+    pub name: String,
+    pub what: What,
+    /// Its directory, from the root of sysfs, without a slash before it.
+    pub path: String,
+    driver: Once<&'static str>,
+}
+
+/// What a device is.
+pub enum What {
+    /// The root of a PCI segment.
+    PciRoot,
+    Pci(Function),
+    /// A virtio device of this type.
+    Virtio(u32),
+    /// One that the firmware tells of, or that is always there.
+    Platform {
+        modalias: &'static str,
+    },
+    ScsiHost,
+    ScsiTarget,
+    ScsiUnit(scsi::Identity),
+    Nvme(nvme::Identity),
+    /// A disk or a partition of one.
+    Block(Arc<BlockDevice>),
+    /// What a node in `/dev` opens that is no disk.
+    Node(&'static dev::Node),
+    Processor(usize),
+    Memory,
+}
+
+/// What a device is found under besides its place: those that are reached
+/// alike, or those that serve programs alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Subsystem {
+    Bus(&'static str),
+    Class(&'static str),
+}
+
+impl Subsystem {
+    pub const BUSES: [&'static str; 6] = ["cpu", "node", "pci", "platform", "scsi", "virtio"];
+    pub const CLASSES: [&'static str; 6] = ["block", "mem", "misc", "net", "nvme", "tty"];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Subsystem::Bus(name) | Subsystem::Class(name) => name,
+        }
+    }
+
+    /// Its directory, as [`Device::path`] is.
+    pub fn path(self) -> String {
+        match self {
+            Subsystem::Bus(name) => format!("bus/{name}"),
+            Subsystem::Class(name) => format!("class/{name}"),
+        }
+    }
+}
+
+impl What {
+    fn subsystem(&self) -> Option<Subsystem> {
+        use Subsystem::{Bus, Class};
+        Some(match self {
+            What::PciRoot => return None,
+            What::Pci(_) => Bus("pci"),
+            What::Virtio(_) => Bus("virtio"),
+            What::Platform { .. } => Bus("platform"),
+            What::ScsiHost | What::ScsiTarget | What::ScsiUnit(_) => Bus("scsi"),
+            What::Nvme(_) => Class("nvme"),
+            What::Block(_) => Class("block"),
+            What::Node(node) => Class(node.class),
+            What::Processor(_) => Bus("cpu"),
+            What::Memory => Bus("node"),
+        })
+    }
+}
+
+/// Where a device called `name` goes: under the one it is on, with a
+/// directory for its class in between unless that one has a class itself.
+pub fn place(on: Option<&Device>, subsystem: Option<Subsystem>, name: &str) -> String {
+    use Subsystem::{Bus, Class};
+    match (on, subsystem) {
+        (Some(on), Some(Class(class))) if !matches!(on.subsystem(), Some(Class(_))) => {
+            format!("{}/{class}/{name}", on.path)
+        }
+        (Some(on), _) => format!("{}/{name}", on.path),
+        (None, Some(Class(class))) => format!("devices/virtual/{class}/{name}"),
+        (None, Some(Bus(bus @ ("cpu" | "node")))) => format!("devices/system/{bus}/{name}"),
+        (None, Some(Bus(bus @ "platform"))) => format!("devices/{bus}/{name}"),
+        (None, _) => format!("devices/{name}"),
+    }
+}
+
+impl Device {
+    pub fn subsystem(&self) -> Option<Subsystem> {
+        self.what.subsystem()
+    }
+
+    pub fn driver(&self) -> Option<&'static str> {
+        self.driver.get().copied()
+    }
+
+    /// `driver` has the device from here on.
+    pub fn bind(&self, driver: &'static str) {
+        self.driver.call_once(|| driver);
+    }
+
+    /// The kind of device among those of its subsystem.
+    fn kind(&self) -> Option<&'static str> {
+        Some(match &self.what {
+            What::ScsiHost => "scsi_host",
+            What::ScsiTarget => "scsi_target",
+            What::ScsiUnit(_) => "scsi_device",
+            What::Block(device) => match device.partition {
+                Some(_) => "partition",
+                None => "disk",
+            },
+            _ => return None,
+        })
+    }
+
+    /// The number of its node, the name of that in `/dev` and, if it is not
+    /// for root alone, its permissions.
+    pub fn node(&self) -> Option<(Dev, &str, Option<u32>)> {
+        match &self.what {
+            What::Block(device) => Some((device.dev, &device.name, None)),
+            What::Node(node) => {
+                let name = str::from_utf8(node.name).ok()?;
+                let for_all = node.perm != 0o600;
+                Some((node.dev, name, for_all.then_some(node.perm)))
+            }
+            _ => None,
+        }
+    }
+
+    /// What tells a program which module has a driver for the device.
+    pub fn modalias(&self) -> Option<String> {
+        Some(match &self.what {
+            What::Pci(function) => {
+                let (vendor, device) = function.subsystem();
+                let class = function.class();
+                format!(
+                    "pci:v{:08X}d{:08X}sv{vendor:08X}sd{device:08X}bc{:02X}sc{:02X}i{:02X}",
+                    function.vendor,
+                    function.device,
+                    class >> 16,
+                    class >> 8 & 0xff,
+                    class & 0xff,
+                )
+            }
+            What::Virtio(id) => format!("virtio:d{id:08X}v{:08X}", crate::virtio_pci::VENDOR),
+            What::Platform { modalias } => (*modalias).to_owned(),
+            What::ScsiUnit(_) => "scsi:t-0x00".to_owned(),
+            _ => return None,
+        })
+    }
+
+    /// What an event about it says besides what happened, a line for each
+    /// key, which its `uevent` file shows too.
+    pub fn keys(&self) -> String {
+        let mut out = String::new();
+        let mut add = |key: &str, value: &dyn core::fmt::Display| {
+            let _ = writeln!(out, "{key}={value}");
+        };
+        if let Some((dev, name, perm)) = self.node() {
+            add("MAJOR", &dev.major);
+            add("MINOR", &dev.minor);
+            add("DEVNAME", &name);
+            if let Some(perm) = perm {
+                add("DEVMODE", &format_args!("{perm:#05o}"));
+            }
+        }
+        if let Some(kind) = self.kind() {
+            add("DEVTYPE", &kind);
+        }
+        if let Some(driver) = self.driver() {
+            add("DRIVER", &driver);
+        }
+        if let What::Pci(function) = &self.what {
+            let (vendor, device) = function.subsystem();
+            add("PCI_CLASS", &format_args!("{:04X}", function.class()));
+            add(
+                "PCI_ID",
+                &format_args!("{:04X}:{:04X}", function.vendor, function.device),
+            );
+            add("PCI_SUBSYS_ID", &format_args!("{vendor:04X}:{device:04X}"));
+            add("PCI_SLOT_NAME", &self.name);
+        }
+        if let Some(modalias) = self.modalias() {
+            add("MODALIAS", &modalias);
+        }
+        if let What::Block(device) = &self.what {
+            add("DISKSEQ", &device.disk.sequence);
+            if let Some(partition) = &device.partition {
+                add("PARTN", &partition.number);
+                if !partition.label.is_empty() {
+                    add("PARTNAME", &partition.label);
+                }
+                add("PARTUUID", &partition.uuid());
+            }
+        }
+        out
+    }
+}
+
+/// Adds the device `name` on the device `on`, or on none.
+pub fn add(on: Option<&Arc<Device>>, name: impl Into<String>, what: What) -> Arc<Device> {
+    let name = name.into();
+    let device = Arc::new(Device {
+        parent: on.cloned(),
+        path: place(on.map(|on| &**on), what.subsystem(), &name),
+        name,
+        what,
+        driver: Once::new(),
+    });
+    DEVICES.lock().push(device.clone());
+    device
+}
+
+/// Every device, each after the one it is on.
+pub fn all() -> Vec<Arc<Device>> {
+    DEVICES.lock().clone()
+}
+
+/// Adds what there is in every machine: its processors and memory, the
+/// serial port and what `/dev` has of no hardware.
+fn add_fixed() {
+    for cpu in percpu::online().iter() {
+        add(None, format!("cpu{cpu}"), What::Processor(cpu)).bind("processor");
+    }
+    add(None, "node0", What::Memory);
+    let modalias = NAMES.modalias;
+    let port = add(None, NAMES.port, What::Platform { modalias });
+    port.bind(NAMES.driver);
+    for node in &dev::NODES {
+        let on = (node.dev == SERIAL).then_some(&port);
+        let name = node.name.rsplit(|&byte| byte == b'/').next();
+        let name = String::from_utf8_lossy(name.unwrap_or(node.name));
+        add(on, name.to_string(), What::Node(node));
+    }
+}

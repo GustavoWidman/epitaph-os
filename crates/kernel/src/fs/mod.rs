@@ -9,7 +9,7 @@ pub mod nameless;
 pub mod nsfs;
 pub mod text;
 
-use alloc::{format, string::String, sync::Arc};
+use alloc::{format, sync::Arc};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use ::cgroup::memory::Kind;
@@ -122,7 +122,7 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
         .call_once(|| Tmpfs::named("devtmpfs", DEVFS_DEV, host, 0o755))
         .clone();
     let root = devfs.root();
-    for node in dev::NODES {
+    for node in &dev::NODES {
         let parts = node.name.iter().position(|&byte| byte == b'/');
         let (dir, name) = match parts.map(|at| node.name.split_at(at)) {
             Some((dir, name)) => {
@@ -186,14 +186,14 @@ fn link_partitions(devfs: &Arc<dyn Inode>) -> vfs::Result<()> {
     let disk = make(devfs, "disk", NodeKind::Directory, 0o755)?;
     let by_guid = make(&disk, "by-partuuid", NodeKind::Directory, 0o755)?;
     for device in block::devices() {
-        let Some(guid) = device.partition_guid else {
+        let Some(partition) = &device.partition else {
             continue;
         };
         let target = format!("../../{}", device.name);
         let target = target.as_bytes();
         match make(
             &by_guid,
-            &guid_name(&guid),
+            &partition.uuid(),
             NodeKind::Symlink { target },
             0o777,
         ) {
@@ -202,20 +202,6 @@ fn link_partitions(devfs: &Arc<dyn Inode>) -> vfs::Result<()> {
         }
     }
     Ok(())
-}
-
-/// A GUID in its text form, whose first three fields GPT holds low byte
-/// first.
-fn guid_name(guid: &[u8; 16]) -> String {
-    const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
-    let mut name = String::new();
-    for (at, &from) in ORDER.iter().enumerate() {
-        if matches!(at, 4 | 6 | 8 | 10) {
-            name.push('-');
-        }
-        name += &format!("{:02x}", guid[from]);
-    }
-    name
 }
 
 /// The device number of a filesystem without a disk.

@@ -57,6 +57,7 @@ pub use config::{Address, Change, Config, Link};
 pub use links::{add_ethernet, end};
 
 use crate::{
+    device,
     namespace::Net,
     percpu::{self, MAX_CPUS},
     sync::Published,
@@ -233,6 +234,11 @@ pub trait Device: Send + Sync {
 
     fn what(&self) -> What<'_> {
         What::Card
+    }
+
+    /// The device of the machine that it is, if it is one.
+    fn hardware(&self) -> Option<&Arc<device::Device>> {
+        None
     }
 }
 

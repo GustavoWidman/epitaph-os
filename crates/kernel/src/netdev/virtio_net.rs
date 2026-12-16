@@ -44,6 +44,7 @@ use virtio::{fill_indirect, Descriptor, Segment};
 
 use super::{Count, Device, Frame, Offloads, Port, ETHERNET_MTU, MIN_MTU};
 use crate::{
+    device,
     irq::{self, Handler},
     kprintln, log, mm,
     pci::Function,
@@ -54,9 +55,6 @@ use crate::{
     time,
     virtio_pci::{self, bus_address, Queue, Transport, NO_VECTOR},
 };
-
-const DEVICE_LEGACY: u16 = 0x1000;
-const DEVICE_MODERN: u16 = 0x1041;
 
 const F_CSUM: u64 = 1 << 0;
 const F_GUEST_CSUM: u64 = 1 << 1;
@@ -124,12 +122,6 @@ const TX_SEGMENTS: usize = 2 + net::bytes::PIECES;
 /// A VLAN tag's bytes, which a received frame may carry past the MTU.
 const VLAN_TAG: usize = 4;
 
-/// Whether `function` is a virtio network card.
-pub fn matches(function: &Function) -> bool {
-    function.vendor == virtio_pci::VENDOR
-        && matches!(function.device, DEVICE_LEGACY | DEVICE_MODERN)
-}
-
 /// A frame a receive buffer started, waiting for the rest of its buffers.
 struct Merge {
     frame: Vec<u8>,
@@ -186,6 +178,8 @@ struct Command {
 }
 
 struct Net {
+    /// What programs know the card by.
+    on: Arc<device::Device>,
     transport: Transport,
     features: u64,
     offloads: Offloads,
@@ -201,15 +195,7 @@ struct Net {
 }
 
 /// Brings up the virtio network card `function` and adds its interface.
-/// A card the driver cannot use is logged and left alone.
-pub fn probe(function: Function) {
-    let address = function.address;
-    if let Err(err) = setup(function) {
-        log!(Error, "Epitaph virtio-net {address}: {err}");
-    }
-}
-
-fn setup(function: Function) -> Result<(), &'static str> {
+pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'static str> {
     let transport = Transport::new(function)?;
     let wanted = virtio_pci::F_VERSION_1
         | virtio_pci::F_INDIRECT_DESC
@@ -270,6 +256,7 @@ fn setup(function: Function) -> Result<(), &'static str> {
         .max(1);
     let checksum = has(F_CSUM);
     let net = Arc::new(Net {
+        on: on.clone(),
         offloads: Offloads {
             checksum,
             tso4: checksum && has(F_HOST_TSO4),
@@ -767,6 +754,10 @@ impl Net {
 }
 
 impl Device for Net {
+    fn hardware(&self) -> Option<&Arc<device::Device>> {
+        Some(&self.on)
+    }
+
     fn transmit(&self, frame: Frame) {
         let pairs = self.pairs();
         if pairs.is_empty() {

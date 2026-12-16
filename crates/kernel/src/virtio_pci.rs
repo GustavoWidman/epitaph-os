@@ -3,7 +3,7 @@
 //! capabilities point into BARs, feature negotiation, and split queues
 //! whose areas live in frames the kernel allocates.
 
-use core::ptr::NonNull;
+use core::{ops::RangeInclusive, ptr::NonNull};
 
 use virtio::{Layout, SplitQueue};
 
@@ -15,6 +15,28 @@ use crate::{
 };
 
 pub const VENDOR: u16 = 0x1af4;
+/// The device numbers of those that also speak the older interface, whose
+/// type is their subsystem's number.
+const TRANSITIONAL: RangeInclusive<u16> = 0x1000..=0x103f;
+/// The others, whose type counts from the first.
+const MODERN: RangeInclusive<u16> = 0x1040..=0x107f;
+
+/// The types of virtio devices that the kernel has drivers for.
+pub const NETWORK: u32 = 1;
+pub const BLOCK: u32 = 2;
+pub const ENTROPY: u32 = 4;
+pub const SCSI: u32 = 8;
+
+/// What type of virtio device `function` is, if it is one.
+pub fn type_of(function: &Function) -> Option<u32> {
+    let device = function.device;
+    match function.vendor == VENDOR {
+        true if TRANSITIONAL.contains(&device) => Some(function.subsystem().1.into()),
+        true if MODERN.contains(&device) => Some((device - MODERN.start()).into()),
+        _ => None,
+    }
+}
+
 /// Feature bits every device has the same meaning for.
 pub const F_INDIRECT_DESC: u64 = 1 << 28;
 pub const F_EVENT_IDX: u64 = 1 << 29;

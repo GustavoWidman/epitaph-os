@@ -8,8 +8,8 @@
 //! command that never ends by resetting the device, which stops every
 //! command at once, and sending them again.
 
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::{boxed::Box, collections::VecDeque, format, string::String, sync::Arc, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use scsi::{Addressing, Cdb, Outcome, Unmap};
 use spin::Once;
@@ -21,6 +21,7 @@ use super::{
     SECTOR_SIZE,
 };
 use crate::{
+    device::{self, Device, What},
     irq::{self, Handler},
     log,
     mm::PAGE_SIZE,
@@ -29,9 +30,6 @@ use crate::{
     sync::IrqSpinLock,
     virtio_pci::{self, bus_address, Queue, Transport},
 };
-
-const DEVICE_LEGACY: u16 = 0x1004;
-const DEVICE_MODERN: u16 = 0x1048;
 
 const FEATURES: u64 =
     virtio_pci::F_VERSION_1 | virtio_pci::F_INDIRECT_DESC | virtio_pci::F_EVENT_IDX;
@@ -72,19 +70,8 @@ const INQUIRY_LEN: u16 = 36;
 /// The bytes asked for of every other answer.
 const ANSWER_LEN: usize = PAGE_SIZE;
 
-/// Whether `function` is a virtio SCSI host.
-pub fn matches(function: &Function) -> bool {
-    function.vendor == virtio_pci::VENDOR
-        && matches!(function.device, DEVICE_LEGACY | DEVICE_MODERN)
-}
-
-/// Brings up the virtio SCSI host `function` and adds its disks.
-pub fn probe(function: Function) {
-    let address = function.address;
-    if let Err(err) = setup(function) {
-        log!(Error, "Epitaph virtio-scsi {address}: {err}");
-    }
-}
+/// How many hosts there are.
+static HOSTS: AtomicU32 = AtomicU32::new(0);
 
 /// How a command names its logical unit.
 type Address = [u8; 8];
@@ -216,7 +203,8 @@ struct Config {
     max_lun: u32,
 }
 
-fn setup(function: Function) -> Result<(), &'static str> {
+/// Brings up the virtio SCSI host `function` and adds its disks.
+pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static str> {
     let transport = Transport::new(function)?;
     let features = transport.negotiate(FEATURES)?;
     if features & virtio_pci::F_INDIRECT_DESC == 0 {
@@ -273,7 +261,9 @@ fn setup(function: Function) -> Result<(), &'static str> {
     host.queues.call_once(|| queues);
     host.transport.driver_ok();
     watchdog::watch(host.clone());
-    host.scan(&config);
+    let number = HOSTS.fetch_add(1, Ordering::Relaxed);
+    let on = device::add(Some(device), format!("host{number}"), What::ScsiHost);
+    host.scan(&on, number, &config);
     Ok(())
 }
 
@@ -350,9 +340,10 @@ impl Host {
         Probe::send(self, unit, cdb, len).wait()
     }
 
-    /// Adds the disks of every target there is. Any unit of a target that
-    /// exists answers an inquiry, so all targets are asked at once first.
-    fn scan(self: &Arc<Self>, config: &Config) {
+    /// Adds the disks of every target there is of this host, which is host
+    /// `number` of the machine. Any unit of a target that exists answers an
+    /// inquiry, so all targets are asked at once first.
+    fn scan(self: &Arc<Self>, on: &Arc<Device>, number: u32, config: &Config) {
         let last = config.max_target.min(u16::from(u8::MAX)) as u8;
         let asked: Vec<(u8, Probe)> = (0..=last)
             .map(|target| {
@@ -369,11 +360,14 @@ impl Host {
             .filter_map(|(target, probe)| probe.wait().is_ok().then_some(target))
             .collect();
         for target in present {
+            let place = format!("{number}:0:{target}");
+            let on = device::add(Some(on), format!("target{place}"), What::ScsiTarget);
             for lun in self.luns(target) {
                 if u32::from(lun) > config.max_lun {
                     continue;
                 }
-                if let Err(why) = self.add_unit(address(target, lun), config) {
+                let name = format!("{place}:{lun}");
+                if let Err(why) = self.add_unit(&on, name, address(target, lun), config) {
                     log!(Warning, "Epitaph scsi target {target} unit {lun}: {why}");
                 }
             }
@@ -395,12 +389,18 @@ impl Host {
         scsi::luns(&listed)
     }
 
-    /// Adds the unit `unit` if it is a disk.
-    fn add_unit(self: &Arc<Self>, unit: Address, config: &Config) -> Result<(), &'static str> {
+    /// Adds the unit `unit` of the target `on` as `name` if it is a disk.
+    fn add_unit(
+        self: &Arc<Self>,
+        on: &Arc<Device>,
+        name: String,
+        unit: Address,
+        config: &Config,
+    ) -> Result<(), &'static str> {
         let inquiry = self.run(unit, scsi::inquiry(INQUIRY_LEN), usize::from(INQUIRY_LEN));
-        if !inquiry.is_ok_and(|data| scsi::is_disk(&data)) {
+        let Some(inquiry) = inquiry.ok().filter(|data| scsi::is_disk(data)) else {
             return Ok(());
-        }
+        };
         // Also takes the attention the unit has to tell of after a reset.
         self.run(unit, scsi::test_unit_ready(), 0)
             .map_err(|_| "the disk is not ready")?;
@@ -490,8 +490,13 @@ impl Host {
                 lost_write: Arc::default(),
             }),
             stats: Default::default(),
+            sequence: 0,
+            wwid: None,
         };
-        super::add_disk(Kind::Scsi, disk);
+        let what = What::ScsiUnit(scsi::identity(&inquiry));
+        let device = device::add(Some(on), name, what);
+        device.bind("sd");
+        super::add_disk(&device, Kind::Scsi, disk);
         Ok(())
     }
 

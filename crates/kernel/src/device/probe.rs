@@ -1,0 +1,112 @@
+//! Finds the devices on the PCI buses and gives each to its driver.
+
+use alloc::{collections::BTreeMap, format, string::ToString, sync::Arc, vec::Vec};
+
+use super::{add, Device, What};
+use crate::{
+    block::{nvme, virtio_blk, virtio_scsi},
+    log,
+    netdev::virtio_net,
+    pci::{self, Function},
+    random::virtio_rng,
+    virtio_pci,
+};
+
+struct Driver {
+    name: &'static str,
+    takes: Takes,
+    /// Brings up the function, which is what the device is or is on.
+    probe: fn(&Arc<Device>, Function) -> Result<(), &'static str>,
+}
+
+/// The devices that a driver is for.
+enum Takes {
+    /// Virtio devices of a type.
+    Virtio(u32),
+    /// PCI functions of a class.
+    Class(u32),
+}
+
+impl Takes {
+    fn has(&self, device: &Device) -> bool {
+        match (self, &device.what) {
+            (Takes::Virtio(wanted), What::Virtio(id)) => id == wanted,
+            (Takes::Class(wanted), What::Pci(function)) => function.class() == *wanted,
+            _ => false,
+        }
+    }
+}
+
+/// Each with the devices it takes, in the order the drivers start: the one
+/// that brings random numbers is first, and the disks come before the cards.
+const DRIVERS: [Driver; 5] = [
+    Driver {
+        name: "virtio_rng",
+        takes: Takes::Virtio(virtio_pci::ENTROPY),
+        probe: virtio_rng::probe,
+    },
+    Driver {
+        name: "virtio_blk",
+        takes: Takes::Virtio(virtio_pci::BLOCK),
+        probe: virtio_blk::probe,
+    },
+    Driver {
+        name: "virtio_scsi",
+        takes: Takes::Virtio(virtio_pci::SCSI),
+        probe: virtio_scsi::probe,
+    },
+    Driver {
+        name: "nvme",
+        takes: Takes::Class(nvme::CLASS),
+        probe: nvme::probe,
+    },
+    Driver {
+        name: "virtio_net",
+        takes: Takes::Virtio(virtio_pci::NETWORK),
+        probe: virtio_net::probe,
+    },
+];
+
+/// Finds every device and brings up those the kernel has drivers for. A
+/// driver may sleep while it reads a disk. One that cannot use its device
+/// leaves it without a driver.
+pub fn probe() {
+    super::add_fixed();
+    let mut found: Vec<(Arc<Device>, Function)> = Vec::new();
+    let mut roots = BTreeMap::new();
+    let mut bridges = BTreeMap::new();
+    let mut virtio = 0..;
+    for function in pci::functions() {
+        let address = function.address;
+        let bridge = function.bridge.and_then(|bridge| bridges.get(&bridge));
+        let root = roots.entry(address.segment).or_insert_with(|| {
+            let name = format!("pci{:04x}:{:02x}", address.segment, address.bus);
+            add(None, name, What::PciRoot)
+        });
+        let on = bridge.unwrap_or(root).clone();
+        let device = add(Some(&on), address.to_string(), What::Pci(function.clone()));
+        bridges.insert(address, device.clone());
+        let device = match virtio_pci::type_of(&function) {
+            Some(id) => {
+                device.bind("virtio-pci");
+                let number = virtio.next().unwrap_or(u32::MAX);
+                add(Some(&device), format!("virtio{number}"), What::Virtio(id))
+            }
+            None => device,
+        };
+        found.push((device, function));
+    }
+    for driver in &DRIVERS {
+        for (device, function) in &found {
+            if !driver.takes.has(device) {
+                continue;
+            }
+            match (driver.probe)(device, function.clone()) {
+                Ok(()) => device.bind(driver.name),
+                Err(why) => {
+                    log!(Error, "Epitaph {} {}: {why}", driver.name, function.address);
+                }
+            }
+        }
+    }
+}
