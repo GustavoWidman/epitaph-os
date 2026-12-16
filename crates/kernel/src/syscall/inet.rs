@@ -1342,8 +1342,10 @@ pub fn recvfrom(
     }];
     let mut sink = Sink::new(vectors, stream && flags.trunc);
     let got = receive(file, socket, &mut sink, flags)?;
-    if !stream && address != 0 {
-        if let Some(from) = got.from {
+    if address != 0 {
+        if stream {
+            super::net::put_address(address, address_length, &[])?;
+        } else if let Some(from) = got.from {
             write_address(socket.family(), address, address_length, from)?;
         }
     }
