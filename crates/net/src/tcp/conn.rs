@@ -1000,10 +1000,11 @@ impl Connection {
     /// range, a super-segment at most, or one segment when nothing past it
     /// was SACKed.
     fn retransmit_hole(&mut self, now: Instant, from: Seq, out: &mut impl Output) {
-        let limit = self.mss.max(self.config.segment_limit);
+        let size = self.segment_size();
+        let limit = size.max(self.config.segment_limit);
         let (start, end, most) = match self.scoreboard.next_hole(from) {
             Some((start, end)) => (start, end, limit),
-            None if from == self.snd_una => (from, self.snd_max, self.mss),
+            None if from == self.snd_una => (from, self.snd_max, size),
             None => return,
         };
         if start >= self.snd_max {
@@ -1013,7 +1014,7 @@ impl Connection {
         let data_end = end.min(self.snd_end);
         let length = data_end.since(start).min(most);
         let mut payload = self.send.payload(start.since(self.snd_una), length);
-        payload.truncate(whole_segments(payload.len(), self.mss));
+        payload.truncate(whole_segments(payload.len(), size));
         let length = payload.len();
         let fin = fin_at.is_some_and(|fin| start + length == fin && fin < end);
         if length == 0 && !fin {
@@ -1174,6 +1175,27 @@ impl Connection {
         }
     }
 
+    /// What arrived past a gap, as the next segment tells the peer.
+    fn sack_blocks(&self) -> ([(Seq, Seq); tcp::MAX_SACK], usize) {
+        let mut blocks = [(Seq(0), Seq(0)); tcp::MAX_SACK];
+        if !self.sack || !self.receive.has_gap() {
+            return (blocks, 0);
+        }
+        let room = if self.timestamps { 3 } else { tcp::MAX_SACK };
+        let count = self.receive.sack_blocks(&mut blocks[..room]);
+        (blocks, count)
+    }
+
+    /// The data of a full segment: the MSS, less the room its SACK blocks
+    /// take.
+    fn segment_size(&self) -> usize {
+        let options = Options {
+            sack_count: self.sack_blocks().1,
+            ..Options::default()
+        };
+        self.mss.saturating_sub(options.len()).max(1)
+    }
+
     /// Sends one segment and does its bookkeeping.
     fn transmit(
         &mut self,
@@ -1208,18 +1230,15 @@ impl Connection {
             if self.timestamps {
                 header.options.timestamp = Some((self.ts_value(now), self.ts_recent));
             }
-            if self.sack && self.receive.has_gap() {
-                let mut blocks = [(Seq(0), Seq(0)); tcp::MAX_SACK];
-                let room = if self.timestamps { 3 } else { tcp::MAX_SACK };
-                let count = self.receive.sack_blocks(&mut blocks[..room]);
-                for (slot, (left, right)) in header.options.sack.iter_mut().zip(&blocks[..count]) {
-                    *slot = (left.0, right.0);
-                }
-                header.options.sack_count = count;
+            let (blocks, count) = self.sack_blocks();
+            for (slot, (left, right)) in header.options.sack.iter_mut().zip(&blocks[..count]) {
+                *slot = (left.0, right.0);
             }
+            header.options.sack_count = count;
         }
         let length = payload.len();
-        let segments = length.div_ceil(self.mss).max(1) as u32;
+        let size = self.segment_size();
+        let segments = length.div_ceil(size).max(1) as u32;
         let end = seq + length + usize::from(syn) + usize::from(flags.has(Flags::FIN));
         if length > 0 {
             self.stats.data_segs_out += segments;
@@ -1259,8 +1278,8 @@ impl Connection {
         }
         self.stats.segs_out += segments;
         let mut packet = build(&self.route(), &header, payload);
-        if length > self.mss {
-            packet.gso = Some(self.mss as u16);
+        if length > size {
+            packet.gso = Some(size as u16);
         }
         out.send(packet);
     }
@@ -1349,6 +1368,7 @@ impl Connection {
         if !can_send_data {
             return;
         }
+        let size = self.segment_size();
         loop {
             if self.snd_nxt < self.snd_max {
                 if let Some((_, end)) = self.scoreboard.covering(self.snd_nxt) {
@@ -1361,7 +1381,7 @@ impl Connection {
             let unsent = self.snd_end.since(self.snd_nxt);
             let window = self.snd_wnd.min(self.cwnd);
             let room = (self.snd_una + window).since(self.snd_nxt);
-            let limit = self.mss.max(self.config.segment_limit);
+            let limit = size.max(self.config.segment_limit);
             let mut length = limit.min(unsent).min(room);
             if self.snd_nxt < self.snd_max {
                 if let Some((hole_start, hole_end)) = self.scoreboard.next_hole(self.snd_nxt) {
@@ -1374,7 +1394,7 @@ impl Connection {
             if length == 0 && !fin {
                 break;
             }
-            if length > 0 && length < self.mss && !fin && !force && self.snd_nxt >= self.snd_max {
+            if length > 0 && length < size && !fin && !force && self.snd_nxt >= self.snd_max {
                 let window_limited = length < unsent;
                 let outstanding = self.snd_max > self.snd_una;
                 if self.config.cork || self.hold {
@@ -1395,7 +1415,7 @@ impl Connection {
             let mut payload = self.send.payload(self.snd_nxt.since(self.snd_una), length);
             // A super-segment carries whole segments: a partial one goes
             // alone, through the checks above.
-            payload.truncate(whole_segments(payload.len(), self.mss));
+            payload.truncate(whole_segments(payload.len(), size));
             let length = payload.len();
             let fin = fin && self.snd_nxt + length == self.snd_end;
             if length == 0 && !fin {
@@ -1411,7 +1431,7 @@ impl Connection {
             let seq = self.snd_nxt;
             self.transmit(now, seq, flags, payload, out);
             self.snd_nxt = seq + length + usize::from(fin);
-            if length >= self.mss.min(unsent) || fin {
+            if length >= size.min(unsent) || fin {
                 self.cork_at = None;
             }
             if fin {

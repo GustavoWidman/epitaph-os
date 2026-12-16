@@ -291,6 +291,33 @@ fn intact_streams_through_a_bad_link() {
     }
 }
 
+/// Full segments that also say what arrived past a gap fit the MTU, and one
+/// of `lo` fits IPv4's length field: streams that lose packets both ways at
+/// once go on.
+#[test]
+fn losses_both_ways_at_loopback_sizes() {
+    let config = Config {
+        mtu: 65536,
+        ..Config::default()
+    };
+    let faults = Faults {
+        loss: 0.1,
+        ..Faults::default()
+    };
+    for seed in 60..70 {
+        let mut net = Net::new(v4(1), v4(2), config, faults, seed);
+        let (client, server) = handshake(&mut net);
+        exchange(
+            &mut net,
+            client,
+            server,
+            pattern(8 << 20, seed),
+            pattern(8 << 20, seed + 100),
+            Duration::from_secs(600),
+        );
+    }
+}
+
 #[test]
 fn retransmission_timeout_backs_off_then_gives_up() {
     let mut net = Net::new(v4(1), v4(2), config(), Faults::default(), 21);
@@ -796,8 +823,9 @@ fn super_segments_through_a_lossy_link() {
         );
         assert!(net.super_segments.len() > 100);
         for &(length, segment) in &net.super_segments {
-            assert_eq!(segment, mss);
-            assert!(length > mss && length <= 64 << 10 && length % mss == 0);
+            // Up to three SACK blocks take room from the data.
+            assert!([0, 12, 20, 28].contains(&(mss - segment)), "{segment}");
+            assert!(length > segment && length <= 64 << 10 && length % segment == 0);
         }
         assert!(net.dropped > 0);
         let largest = net.trace.iter().map(|&(_, _, len, _, _)| len).max();

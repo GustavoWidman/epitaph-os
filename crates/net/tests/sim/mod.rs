@@ -346,6 +346,11 @@ impl Net {
         for mut packet in segments {
             gso::finish_checksum(&mut packet).expect("a TCP segment");
             let bytes = packet.to_wire();
+            let mtu = self.host(from_a).config.mtu;
+            let longest = packet.gso.map_or(bytes.len(), |mss| {
+                bytes.len() - packet.payload.len() + usize::from(mss)
+            });
+            assert!(longest <= mtu, "{longest} bytes for an MTU of {mtu}");
             let seen = seen(&bytes);
             self.trace
                 .push((from_a, seen.seq, seen.len, seen.flags, self.now));
