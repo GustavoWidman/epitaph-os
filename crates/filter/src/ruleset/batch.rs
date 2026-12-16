@@ -158,9 +158,8 @@ pub struct Batch<'a> {
     /// The chain and handle of a rule.
     rule_ids: BTreeMap<(u32, u32), (u32, u64)>,
     staged: Staged,
-    /// How many elements it puts in each live set, and what all of them
-    /// count for.
-    coming: BTreeMap<(u32, u32), usize>,
+    /// Additions and displaced live elements, each key counted once.
+    changes: BTreeMap<(u32, u32), (usize, usize)>,
     coming_cost: usize,
     /// Tables whose rules may lead packets another way.
     touched: BTreeSet<u32>,
@@ -409,7 +408,7 @@ impl<'a> Batch<'a> {
             set_ids: BTreeMap::new(),
             rule_ids: BTreeMap::new(),
             staged: Staged::new(),
-            coming: BTreeMap::new(),
+            changes: BTreeMap::new(),
             coming_cost: 0,
             touched: BTreeSet::new(),
             events: Vec::new(),
@@ -1322,9 +1321,11 @@ impl<'a> Batch<'a> {
             .map(|(key, _)| *key)
             .collect();
         for key in staged {
-            self.stage(key, None);
-            self.staged.remove(&key);
+            if let Some(Some(old)) = self.staged.remove(&key) {
+                self.coming_cost -= old.cost();
+            }
         }
+        self.changes.remove(&(table, place));
         self.set_ids
             .retain(|&(of, _), &mut set| (of, set) != (table, place));
         self.touched.insert(table);
@@ -1332,15 +1333,24 @@ impl<'a> Batch<'a> {
 
     /// Keeps what becomes of an element of a live set once the batch is
     /// whole.
-    fn stage(&mut self, key: (u32, u32, Value, bool), element: Option<Arc<Element>>) {
-        let count = self.coming.entry((key.0, key.1)).or_default();
+    fn stage(
+        &mut self,
+        key: (u32, u32, Value, bool),
+        element: Option<Arc<Element>>,
+        replaces: bool,
+    ) {
+        let (count, displaced) = self.changes.entry((key.0, key.1)).or_default();
         if let Some(element) = &element {
             *count += 1;
             self.coming_cost += element.cost();
         }
-        if let Some(Some(old)) = self.staged.insert(key, element) {
-            *count -= 1;
-            self.coming_cost -= old.cost();
+        match self.staged.insert(key, element) {
+            Some(Some(old)) => {
+                *count -= 1;
+                self.coming_cost -= old.cost();
+            }
+            None if replaces => *displaced += 1,
+            _ => {}
         }
     }
 
@@ -1417,20 +1427,24 @@ impl<'a> Batch<'a> {
                     }
                     // Only its time is another one.
                     if old.timeout.load(Relaxed) != element.timeout.load(Relaxed) {
-                        self.stage(key, Some(element.clone()));
+                        self.stage(key, Some(element.clone()), true);
                         self.tell_element(table, place, &element, kind::NEW_ELEMENT);
                     }
                     return Ok(());
                 }
-                let coming = self.coming.get(&(table, place)).copied().unwrap_or(0);
-                if set.size != 0 && live.len() + coming >= set.size as usize {
+                let (coming, displaced) = self
+                    .changes
+                    .get(&(table, place))
+                    .copied()
+                    .unwrap_or_default();
+                if set.size != 0 && live.len() + coming >= set.size as usize + displaced {
                     return Err(full());
                 }
                 let cost = self.ruleset.live.load(Relaxed) + self.coming_cost + element.cost();
                 if cost > self.limits.memory {
                     return Err(Errno::ENOMEM.into());
                 }
-                self.stage(key, Some(element.clone()));
+                self.stage(key, Some(element.clone()), false);
             }
             Elements::Fixed(fixed) => {
                 // The ends of intervals have a place of their own.
@@ -1505,7 +1519,7 @@ impl<'a> Batch<'a> {
                 if let Elements::Live(_) = &set.elements {
                     let key = (table, place, element.key, element.is_catch_all());
                     if !self.staged.contains_key(&key) {
-                        self.stage(key, None);
+                        self.stage(key, None, true);
                         if !element.is_expired(self.now()) {
                             self.tell_element(table, place, &element, kind::DEL_ELEMENT);
                         }
@@ -1545,7 +1559,7 @@ impl<'a> Batch<'a> {
                 None => live.find(like, self.host.now()),
             };
             let old = old.ok_or(Errno::ENOENT)?;
-            self.stage(key, None);
+            self.stage(key, None, true);
             self.tell_element(table, place, &old, kind::DEL_ELEMENT);
             return Ok(());
         }
