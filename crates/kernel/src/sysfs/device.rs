@@ -244,7 +244,10 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
         What::ScsiUnit(identity) => with(&of("", SCSI, identity), &none),
         What::Nvme(identity) => with(&of("", NVME, identity), &own(ADDRESSED)),
         What::Node(node) if node.name == b"console" => with(&own(CONSOLE), &none),
-        What::Processor(cpu) => with(&of("topology", TOPOLOGY, cpu), &none),
+        What::Processor(cpu) => {
+            const ONLINE: &[File<()>] = &[File::fixed("online", "1\n")];
+            with(&of("topology", TOPOLOGY, cpu), &of("", ONLINE, &()))
+        }
         What::Memory => with(&of("", MEMORY, &()), &none),
         _ => with(&none, &none),
     }

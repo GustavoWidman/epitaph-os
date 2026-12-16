@@ -147,6 +147,15 @@ fn processors() {
     let cpus = path("devices/system/cpu");
     let online = read(&cpus.join("online"));
     expect(read(&cpus.join("present")), online, "the processors");
+    for cpu in names(&cpus).into_iter().filter(|name| {
+        name.strip_prefix("cpu")
+            .is_some_and(|id| id.parse::<usize>().is_ok())
+    }) {
+        // Some architectures cannot take the boot processor offline.
+        if cpu != "cpu0" || cfg!(target_arch = "aarch64") {
+            expect(read(&cpus.join(&cpu).join("online")), "1\n".into(), &cpu);
+        }
+    }
     let first = cpus.join("cpu0");
     for (file, wanted) in [("core_id", "0\n"), ("thread_siblings_list", "0\n")] {
         let file = first.join("topology").join(file);
