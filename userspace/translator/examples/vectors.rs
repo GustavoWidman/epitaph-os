@@ -229,7 +229,8 @@ impl Case {
         let mut code = Vec::new();
         match self.arch {
             Arch::X86 => {
-                for n in [0, 1, 2, 6] {
+                code.push(0x53); // Preserve the host RBX.
+                for n in [0, 1, 2, 3, 6] {
                     code.extend([0x48, 0x8b, 0x47 | (n << 3), n * 8])
                 }
                 let vectors = |code: &mut Vec<u8>, op| {
@@ -244,10 +245,10 @@ impl Case {
                 code.extend(&self.bytes);
                 code.extend([0x9c, 0x8f, 0x47, 32]);
                 vectors(&mut code, 0x7f);
-                for n in [0, 1, 2] {
+                for n in [0, 1, 2, 3] {
                     code.extend([0x48, 0x89, 0x47 | (n << 3), n * 8])
                 }
-                code.push(0xc3)
+                code.extend([0x5b, 0xc3])
             }
             Arch::Arm => {
                 for n in [1, 2, 3, 4, 6] {

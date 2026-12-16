@@ -66,14 +66,14 @@ X8, X16, X14 and X15.
 | R8, R9, R10, R11 | X14, X15, X16, X17 |
 | R12, R13, R14, R15 | X19, X20, X21, X22 |
 
-On x86_64, RDI holds the state pointer, R15 the lookup table and RSP
+On x86_64, RDI holds the state pointer, R15 the base of the host return records (with the lookup pointer at offset zero) and RSP
 the host stack. The Arm Linux system call number X8 is in R12. The
-first four arguments are in RBX, RBP, R8 and R9. X4 and X5 are in
+first four arguments are in R9, RBP, R8 and RBX. X4 and X5 are in
 `State.r[4]` and `State.r[5]`.
 
 | Guest aarch64 | Host x86_64 |
 | --- | --- |
-| X0, X1, X2, X3 | RBX, RBP, R8, R9 |
+| X0, X1, X2, X3 | R9, RBP, R8, RBX |
 | X8, X9, SP | R12, R13, R14 |
 
 For an x86 guest on Arm, NZCV contains SF, ZF, inverted CF and OF at
@@ -185,7 +185,7 @@ divide, bit operations and scalar loads and stores. x86 includes partial
 register writes, SIB, RIP and FS addressing, repeated strings, exchanges
 and a subset of LOCK. Arm includes indexing and writeback, pairs,
 conditional selects and compares, single-register exclusives and a
-subset of LSE. CPUID advertises a synthetic vendor, CMOV, long mode and
+subset of LSE. CPUID advertises a synthetic vendor, CMOV, CMPXCHG16B, long mode and
 SYSCALL. Advertising all of baseline x86_64 would include extensions
 that are incomplete.
 
@@ -194,7 +194,7 @@ subtract and equality, selected permutations, scalar single and double
 arithmetic and comparisons. The host uses default rounding and the IR
 selects NaN results. There is no full FP control or exception state.
 Missing instructions include x87, many SSE2 and Advanced SIMD operations,
-paired exclusives and 128-bit atomics. The decoder tests sample the
+paired Arm exclusives and CMPXCHG8B. The decoder tests sample the
 supported families. They cannot rule out every reserved encoding.
 
 ## Tests

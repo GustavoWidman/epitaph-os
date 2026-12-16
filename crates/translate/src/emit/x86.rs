@@ -317,6 +317,7 @@ impl Machine for X86 {
                 self.bytes(&[0x66, rex, 0x0f, 0x7e, 0xc0])
             }
             Op::Fence => self.bytes(&[0x0f, 0xae, 0xf0]),
+            Op::ComparePair => self.compare_pair(),
             Op::Atomic(bits, kind) => self.atomic(kind, bits),
             Op::SkipZero(_) => unreachable!(),
             Op::Compute(alu) => self.bytes(match alu {
@@ -393,6 +394,19 @@ impl X86 {
         self.bytes(&[0x0f, 0xb0 | u8::from(bits != 8), 0x32]);
         let back = (self.0.len() + 2 - retry) as u8;
         self.bytes(&[0x75, back.wrapping_neg()])
+    }
+    fn compare_pair(&mut self) {
+        self.mov(6, 0); // Keep the effective address in RSI.
+        self.0.push(0x53);
+        for r in [0, 1, 2, 3] {
+            self.materialize(r, Place::State(r));
+        }
+        self.bytes(&[0xf0, 0x48, 0x0f, 0xc7, 0x0e]); // LOCK CMPXCHG16B [RSI]
+        self.0.push(0x5b);
+        self.memory(0x89, 0, Place::State(0));
+        self.memory(0x89, 2, Place::State(2));
+        self.bytes(&[0x0f, 0x94, 0x87]);
+        self.bytes(&(u32::from(crate::Z) * 8).to_le_bytes())
     }
     fn atomic(&mut self, kind: Atomic, bits: u8) {
         if matches!(kind, Atomic::And | Atomic::Or | Atomic::Xor) {

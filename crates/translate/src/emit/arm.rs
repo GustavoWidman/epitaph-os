@@ -584,6 +584,7 @@ impl Machine for Arm {
                 self.word(from)
             }
             Op::Fence => self.word(DMB_ISH),
+            Op::ComparePair => self.compare_pair(),
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
             Op::SkipZero(_) => unreachable!(),
             Op::Compute(_) => unreachable!(),
@@ -594,6 +595,37 @@ impl Machine for Arm {
 }
 
 impl Arm {
+    fn compare_pair(&mut self) {
+        self.mov(3, 1);
+        for r in 0..4 {
+            self.memory(true, 6 + r, Place::State(r as u8));
+        }
+        self.word(DMB_ISH);
+        let retry = self.code.len();
+        self.word(0xc87f8861); // LDAXP X1,X2,[X3]
+        self.word(0xca060024); // EOR X4,X1,X6
+        self.word(0xca080045); // EOR X5,X2,X8
+        self.word(0xaa050084); // ORR X4,X4,X5
+        self.word(0xb50000a4); // CBNZ X4,mismatch
+        self.word(0xc8249c69); // STLXP W4,X9,X7,[X3]
+        self.retry_pair(retry);
+        self.word(0xd2800025); // MOV X5,#1
+        self.word(0x14000004);
+        // A failed comparison still has a write cycle. A successful
+        // store-exclusive also validates the pair read on Armv8.0.
+        self.word(0xc8248861); // STLXP W4,X1,X2,[X3]
+        self.retry_pair(retry);
+        self.mov(5, 31);
+        self.word(DMB_ISH);
+        self.memory(false, 1, Place::State(0));
+        self.memory(false, 2, Place::State(2));
+        self.mov(3, 5);
+        self.memory(false, 3, Place::State(crate::Z));
+    }
+    fn retry_pair(&mut self, retry: usize) {
+        let back = (self.code.len() - retry) / 4;
+        self.word(0x35000004 | ((0x80000 - back as u32) << 5))
+    }
     /// The address is X1 and the new value X2. X3 receives the old
     /// value. Both paths include the full ordering of a locked operation.
     fn atomic(&mut self, kind: Atomic, bits: u8, lse: bool) {

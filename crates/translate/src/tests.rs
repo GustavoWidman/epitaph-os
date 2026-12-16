@@ -42,6 +42,23 @@ impl Cpu {
                 }
                 Op::SkipZero(_) => 0,
                 Op::Fence => 0,
+                Op::ComparePair => {
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..16)?;
+                    let (lo, hi) = bytes.split_at_mut(8);
+                    let old = [
+                        u64::from_le_bytes(lo.try_into().ok()?),
+                        u64::from_le_bytes(hi.try_into().ok()?),
+                    ];
+                    let equal = old == [self.slots[0], self.slots[2]];
+                    if equal {
+                        lo.copy_from_slice(&self.slots[3].to_le_bytes());
+                        hi.copy_from_slice(&self.slots[1].to_le_bytes());
+                    }
+                    self.slots[0] = old[0];
+                    self.slots[2] = old[1];
+                    self.slots[Z as usize] = u64::from(equal);
+                    return Some(());
+                }
                 Op::Atomic(bits, kind) => {
                     let len = usize::from(bits / 8);
                     let bytes = self.memory.get_mut(x as usize..)?.get_mut(..len)?;

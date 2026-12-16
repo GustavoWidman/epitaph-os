@@ -492,6 +492,7 @@ impl Reader<'_> {
         let extended = b.alu(Eq, leaf, Imm(0x8000_0000));
         let features = b.alu(Eq, leaf, Imm(0x8000_0001));
         let vendor = |name| Imm(u32::from_le_bytes(name).into());
+        const CX16: u64 = 1 << 13;
         const CMOV: u64 = 1 << 15;
         const LONG_MODE: u64 = 1 << 29;
         const SYSCALL: u64 = 1 << 11;
@@ -513,7 +514,14 @@ impl Reader<'_> {
                 ),
             ),
         );
-        b.write(RCX, b.select(basic, vendor(*b"S   "), Imm(0)));
+        b.write(
+            RCX,
+            b.select(
+                basic,
+                vendor(*b"S   "),
+                b.select(version, Imm(CX16), Imm(0)),
+            ),
+        );
     }
 
     fn escape(&mut self) -> Option<()> {
@@ -528,7 +536,7 @@ impl Reader<'_> {
             {
                 b.fence()
             }
-            0xb0 | 0xb1 | 0xc0 | 0xc1 => self.exchange(op)?,
+            0xb0 | 0xb1 | 0xc0 | 0xc1 | 0xc7 => self.exchange(op)?,
             0x05 => {
                 b.write(R11, self.packed_flags());
                 b.write(RCX, Imm(self.next()));
@@ -774,6 +782,20 @@ impl Reader<'_> {
         let bits = if op & 1 != 0 { self.bits() } else { 8 };
         let (r, rm) = self.modrm(bits)?;
         let addr = self.addr(rm, true)?;
+        if op == 0xc7 {
+            if r & 7 != 1 || bits != 64 || self.repeat != 0 {
+                return None;
+            }
+            // The instruction requires 16-byte alignment even when the
+            // host permits unaligned scalar memory operations.
+            let aligned = b.alu(Eq, b.low(addr, 4), Imm(0));
+            b.step(
+                crate::ir::Op::ComparePair,
+                b.select(aligned, addr, Imm(0)),
+                Imm(0),
+            );
+            return Some(());
+        }
         let reg = self.register(r, bits);
         let value = self.get(reg, bits);
         match op {

@@ -43,7 +43,12 @@ fn allocate(i: &Instruction, registers: &[u8]) -> (Vec<Place>, usize) {
     let mut spill = 0;
     let mut places = vec![Place::Immediate(0); i.steps.len()];
     for (t, s) in i.steps.iter().enumerate() {
-        if !s.live || matches!(s.op, Op::Store(_) | Op::SkipZero(_) | Op::Fence) {
+        if !s.live
+            || matches!(
+                s.op,
+                Op::Store(_) | Op::SkipZero(_) | Op::Fence | Op::ComparePair
+            )
+        {
             continue;
         }
         // Inputs have moved to the operand registers before the output
@@ -172,7 +177,10 @@ fn body<M: Machine>(
                 continue;
             }
             m.apply(s.op, features);
-            if !matches!(s.op, Op::Store(_) | Op::SkipZero(_) | Op::Fence) {
+            if !matches!(
+                s.op,
+                Op::Store(_) | Op::SkipZero(_) | Op::Fence | Op::ComparePair
+            ) {
                 m.write(map[t]);
             }
         }
