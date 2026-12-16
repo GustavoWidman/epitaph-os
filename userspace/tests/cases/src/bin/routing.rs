@@ -46,6 +46,8 @@ const FRA_IIFNAME: u16 = 3;
 const FRA_GOTO: u16 = 4;
 const FRA_PRIORITY: u16 = 6;
 const FRA_FWMARK: u16 = 10;
+const FRA_FLOW: u16 = 11;
+const FRA_SUPPRESS_IFGROUP: u16 = 13;
 const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
 const FRA_TABLE: u16 = 15;
 const FRA_FWMASK: u16 = 16;
@@ -348,6 +350,15 @@ fn actions() {
     expect(add(TO_TABLE, &target), 0, "a target");
     leads(here, to, &[], "left");
     expect(add(TO_TABLE, &target), -EEXIST, "the same rule again");
+    // Neither realms nor a group, said outright, as netlink libraries do.
+    let nothing = [
+        (FRA_PRIORITY, &pref(65)[..]),
+        (FRA_TABLE, &table),
+        (FRA_FLOW, &pref(0)),
+        (FRA_SUPPRESS_IFGROUP, &pref(u32::MAX)),
+    ];
+    expect(add(TO_TABLE, &nothing), 0, "a rule without realms");
+    delete(65);
     let back = [(FRA_PRIORITY, &pref(90)[..]), (FRA_GOTO, &pref(80))];
     expect(add(GOTO, &back), -EINVAL, "a way back");
     delete(70);
