@@ -308,12 +308,12 @@ struct Member {
 }
 
 impl Member {
-    /// What the link is asked for. A card here receives every multicast
-    /// frame, so a group asks for nothing.
+    /// What the link is asked for while this membership is held.
     fn membership(&self) -> Option<Membership> {
         match self.kind {
             PACKET_MR_PROMISC => Some(Membership::Promiscuous),
             PACKET_MR_ALLMULTI => Some(Membership::AllMulticast),
+            PACKET_MR_MULTICAST => Some(Membership::Multicast(self.mac)),
             PACKET_MR_UNICAST => Some(Membership::Unicast),
             _ => None,
         }

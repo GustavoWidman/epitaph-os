@@ -193,6 +193,11 @@ impl Memberships {
         }
     }
 
+    pub fn forget(&self, index: u32) {
+        self.groups.lock().retain(|(i, _), _| *i != index);
+        self.reports.lock().forget(index);
+    }
+
     pub fn querier(&self, index: u32) -> u8 {
         use net::wire::multicast::Version;
         match self.reports.lock().version(index, false) {

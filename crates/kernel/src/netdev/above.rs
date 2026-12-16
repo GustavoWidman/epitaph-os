@@ -69,6 +69,14 @@ impl Port {
         self.topped
             .store(next.all().next().is_some(), Ordering::Relaxed);
         above.publish(next);
+        drop(above);
+        // Upper interfaces can belong to other network namespaces.
+        // A physical port must see their groups too.
+        if matches!(self.what(), What::Card) {
+            if let Some(interface) = self.interface() {
+                super::config::set_receive_mode(&interface);
+            }
+        }
     }
 
     /// The ports this one stands on.
