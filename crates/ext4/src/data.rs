@@ -73,8 +73,31 @@ impl<S: BlockSource> Filesystem<S> {
         if inode.has_extents() {
             self.map_extents(inode, block, end)
         } else {
-            self.map_indirect(inode, block, end).map(|mapping| (mapping, false))
+            self.map_indirect(inode, block, end)
+                .map(|mapping| (mapping, false))
         }
+    }
+
+    /// The byte range holding inline data or extended attributes and
+    /// whether it lies in the inode table.
+    pub fn resident_extent(
+        &self,
+        inode: &Inode,
+        xattrs: bool,
+    ) -> Result<Option<(u64, u64, bool)>, Error> {
+        let bs = u64::from(self.sb.block_size);
+        let (offset, length) = if !xattrs {
+            (crate::inode::BLOCK_AT as u64, inode.size)
+        } else if !inode.ibody.is_empty() {
+            let length = self.ibody_len(inode) as u64;
+            (u64::from(self.sb.inode_size) - length, length)
+        } else if inode.file_acl != 0 {
+            return Ok(Some((self.data_block(inode.file_acl, 1)? * bs, bs, false)));
+        } else {
+            return Ok(None);
+        };
+        let (block, within) = self.inode_location(inode.ino)?;
+        Ok(Some((block * bs + within as u64 + offset, length, true)))
     }
 
     /// Reads `buf.len()` bytes of `inode` from byte `offset`, or fewer at the
@@ -329,10 +352,13 @@ impl<S: BlockSource> Filesystem<S> {
             let physical = self.data_block((le16(e, 6) as u64) << 32 | le32(e, 8) as u64, len)?;
             if found.is_none() && next == high {
                 if (start..start + len).contains(&block) {
-                    found = Some((Mapping {
-                        physical: Some(physical + (block - start)),
-                        len: start + len - block,
-                    }, unwritten));
+                    found = Some((
+                        Mapping {
+                            physical: Some(physical + (block - start)),
+                            len: start + len - block,
+                        },
+                        unwritten,
+                    ));
                 } else if start > block {
                     next = start;
                 }

@@ -562,7 +562,11 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
             super::splice::check_copy(&input, &file)?;
             Err(Errno::EOPNOTSUPP)
         }
-        Ioctl::FS_IOC_FIEMAP => Err(Errno::EOPNOTSUPP),
+        Ioctl::FS_IOC_FIEMAP => {
+            let path = file.path().ok_or(Errno::EOPNOTSUPP)?;
+            crate::fs::ext4::fiemap(&**path.inode(), arg)?;
+            Ok(0)
+        }
         Ioctl::FIONREAD
             if file
                 .path()
