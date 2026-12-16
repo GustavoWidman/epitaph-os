@@ -318,6 +318,9 @@ impl Machine for Arm {
     fn environment(&mut self, enter: bool) {
         if self.sse {
             self.sse_environment(enter);
+            if enter {
+                self.clear_round_key();
+            }
         }
     }
     fn enter(&mut self) {

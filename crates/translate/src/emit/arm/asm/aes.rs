@@ -1,6 +1,5 @@
-//! Arm adds the key before substitution. An initially zero V0 lets
-//! AESE or AESD take the input as its key, leaving the x86 round key
-//! untouched until after the column transform, even for aliases.
+//! Arm adds the key before substitution. Using zero for that key
+//! leaves the x86 round key for the final XOR.
 
 use super::Arm;
 use crate::simd::Aes;
@@ -12,17 +11,30 @@ const AESIMC: u32 = 0x4e287800;
 const EOR: u32 = 0x6e201c00;
 const TBL: u32 = 0x4e000000;
 
+// V7 is caller-saved and reserved across guest links.
+const ZERO: u32 = 7;
+
 impl Arm {
+    pub(in crate::emit::arm) fn clear_round_key(&mut self) {
+        self.word(EOR | ZERO << 16 | ZERO << 5 | ZERO);
+    }
+
     pub(super) fn aes(&mut self, dst: u32, src: u32, op: Aes) {
         match op {
             Aes::InverseMix => self.word(AESIMC | src << 5 | dst),
             Aes::Round { decrypt, last } => {
-                self.word(EOR);
-                self.word((if decrypt { AESD } else { AESE }) | dst << 5);
+                // A destructive AESE must preserve an aliased round key.
+                let key = if dst == src {
+                    self.word(EOR | ZERO << 16 | src << 5);
+                    0
+                } else {
+                    src
+                };
+                self.word((if decrypt { AESD } else { AESE }) | ZERO << 5 | dst);
                 if !last {
-                    self.word(if decrypt { AESIMC } else { AESMC });
+                    self.word((if decrypt { AESIMC } else { AESMC }) | dst << 5 | dst);
                 }
-                self.word(EOR | src << 16 | dst);
+                self.word(EOR | key << 16 | dst << 5 | dst);
             }
             Aes::Keygen(rc) => {
                 self.word(EOR);
