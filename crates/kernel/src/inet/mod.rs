@@ -609,13 +609,17 @@ impl<'a> Queue<'a> {
     pub fn new(net: &'a Net) -> Queue<'a> {
         Queue {
             net,
-            packets: core::mem::take(&mut *SPARE[percpu::this().id].lock()),
+            packets: VecDeque::new(),
             answers: Vec::new(),
             rules: None,
         }
     }
 
+    #[inline]
     pub fn send_from(&mut self, packet: Packet, sender: Sender) {
+        if self.packets.capacity() == 0 {
+            self.packets = core::mem::take(&mut *SPARE[percpu::this().id].lock());
+        }
         self.packets.push_back((packet, sender));
     }
 
@@ -629,8 +633,11 @@ impl<'a> Queue<'a> {
 
     /// Delivers every packet along its route, and every packet that
     /// delivering them sends, in order.
+    #[inline]
     pub fn flush(self) {
-        let _ = self.send();
+        if !self.packets.is_empty() || !self.answers.is_empty() {
+            let _ = self.send();
+        }
     }
 
     /// [`Queue::flush`], which fails with `EPERM` when a rule keeps one of
