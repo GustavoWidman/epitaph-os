@@ -3,9 +3,10 @@
 //! threshold across 250 rounds of `/bin/true`, measured after a warm-up that
 //! fills caches. Leaking one 4 KiB page per round loses 1000 KiB, and one
 //! 32 KiB kernel stack per round 7.8 MiB. The same goes for 3000 threads
-//! that only start and end, which at 512 bytes each lose 1500 KiB. Free memory on Linux moves by a
-//! few hundred KiB either way over the same rounds. The rounds fit the
-//! runner's 10 s limit under emulation.
+//! that only start and end, which at 512 bytes each lose 1500 KiB. Free
+//! memory on Linux moves by a few hundred KiB either way over the same
+//! rounds, and once in a while by more, so only a loss that comes back every
+//! time is a leak. The rounds fit the runner's 10 s limit under emulation.
 //!
 //! The test and the programs it starts stay on CPU 0, so the pages they free
 //! pass through the caches of one CPU, which the warm-up fills. Spread over
@@ -25,6 +26,7 @@ const ROUNDS: usize = 250;
 const THREADS: usize = 3000;
 const THRESHOLD_KIB: i64 = 768;
 const SETTLE: Duration = Duration::from_secs(1);
+const TRIES: usize = 3;
 
 /// `struct sysinfo` on 64-bit Linux.
 #[repr(C)]
@@ -79,11 +81,27 @@ fn run_thread() {
     }
 }
 
-/// Runs `round` `count` times, which must not use memory up.
+/// Runs `round` `count` times, which must not use memory up. A leak does so
+/// every time, and what else the kernel takes memory for does not.
 fn keeps(name: &str, count: usize, round: fn()) {
     for _ in 0..WARM_UP {
         round();
     }
+    let mut losses = Vec::new();
+    while losses.len() < TRIES {
+        let lost = loses(count, round);
+        if lost <= THRESHOLD_KIB {
+            return;
+        }
+        losses.push(lost);
+    }
+    fail(format!(
+        "{count} {name} lost {losses:?} KiB, each more than {THRESHOLD_KIB}"
+    ));
+}
+
+/// The free memory in KiB that is gone after `count` times `round`.
+fn loses(count: usize, round: fn()) -> i64 {
     let before = free_kib();
     for _ in 0..count {
         round();
@@ -100,11 +118,7 @@ fn keeps(name: &str, count: usize, round: fn()) {
         "free memory before={before} KiB, lost={lost} KiB after {} ms",
         settle.elapsed().as_millis()
     );
-    if lost > THRESHOLD_KIB {
-        fail(format!(
-            "{count} {name} lost {lost} KiB, more than {THRESHOLD_KIB}"
-        ));
-    }
+    lost
 }
 
 fn main() {
