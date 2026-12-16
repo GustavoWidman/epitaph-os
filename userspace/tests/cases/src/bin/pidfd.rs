@@ -474,6 +474,12 @@ fn descriptors() {
     let child = sleeper();
     close(write);
     let pidfd = open(child);
+    let mut stats = [0u64; 15];
+    must(
+        call(Sys::fstatfs, [pidfd as u64, stats.as_mut_ptr() as u64]),
+        "fstatfs",
+    );
+    expect(stats[0], 0x5049_4446, "the type of its filesystem");
     let take = |fd: i32, flags: u64| call(Sys::pidfd_getfd, [pidfd as u64, fd as u64, flags]);
     expect(take(999, 0), Err(EBADF), "a descriptor that is not open");
     expect(take(0, 1), Err(EINVAL), "flags");

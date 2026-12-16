@@ -16,6 +16,7 @@ use super::{read_path, with_caller, Result};
 use crate::{
     fs::{nameless, vfs},
     mm::PAGE_SIZE,
+    pidfd::PidFd,
     process::{self, file},
     uaccess,
 };
@@ -397,6 +398,7 @@ pub(crate) fn allocate(file: &OpenFile, mode: u32, offset: i64, len: i64) -> Res
 }
 
 const ANON_INODE_FS_MAGIC: i64 = 0x0904_1934;
+const PID_FS_MAGIC: i64 = 0x5049_4446;
 const SYSFS_MAGIC: i64 = 0x6265_6572;
 const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
@@ -464,7 +466,10 @@ pub fn fstatfs(fd: i32, buf: u64) -> Result {
     let stats = match location {
         Some(path) => statfs_of(&path),
         None => Statfs {
-            f_type: ANON_INODE_FS_MAGIC,
+            f_type: match file.ops_as::<PidFd>() {
+                Some(_) => PID_FS_MAGIC,
+                None => ANON_INODE_FS_MAGIC,
+            },
             f_bsize: PAGE_SIZE as i64,
             f_frsize: PAGE_SIZE as i64,
             f_namelen: vfs::NAME_MAX as i64,
