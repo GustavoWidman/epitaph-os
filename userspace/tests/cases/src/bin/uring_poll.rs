@@ -3,7 +3,9 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use cases::ev;
@@ -17,6 +19,7 @@ const ECANCELED: i32 = 125;
 const IN: u32 = 0x1;
 const OUT: u32 = 0x4;
 const HUP: u32 = 0x10;
+const RDHUP: u32 = 0x2000;
 /// `EPOLLET` and `EPOLLEXCLUSIVE`
 const EDGE: u32 = 1 << 31;
 
@@ -77,6 +80,10 @@ fn polls(flags: u32) {
     ring.expect_none("a pipe to read is never writable");
     drop(writer);
     expect(ring.wait().res, HUP as i32, "unasked, the end");
+    let (near, far) = must(UnixStream::pair(), "socketpair");
+    must(far.shutdown(Shutdown::Write), "shutdown");
+    let half = Sqe::new(Op::POLL_ADD, 1).on(&near).op_flags(IN);
+    expect(ring.run(half), (IN | RDHUP) as i32, "half of the end");
     expect(
         ring.run(Sqe::new(Op::POLL_ADD, 1).fd(999)),
         -EBADF,
@@ -115,6 +122,16 @@ fn multishot(flags: u32) {
     ring.start(&[remove]);
     ring.results(2);
     must(f.read_exact(&mut [0; 8]), "read an eventfd");
+
+    // The end of a pipe is an event like any other.
+    let (reader, writer) = pipe();
+    drop(writer);
+    ring.start(&[multi(1, &reader, IN)]);
+    let cqe = ring.wait();
+    expect((cqe.res, cqe.has_more()), (HUP as i32, true), "the end");
+    ring.start(&[remove]);
+    let seen = ring.results(2);
+    expect(seen, vec![(1, -ECANCELED), (9, 0)], "it went on");
 
     let level = Sqe {
         len: MULTI | LEVEL,
