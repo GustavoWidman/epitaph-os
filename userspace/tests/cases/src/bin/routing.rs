@@ -207,6 +207,15 @@ fn rules() {
     let udp = [17u8];
     let tcp = [6u8];
     type Attributes<'a> = Vec<(u16, &'a [u8])>;
+    /// What a rule chooses by, the lengths of its prefixes, its selector,
+    /// and a request it takes and one it does not.
+    type Case<'a> = (
+        &'a str,
+        (u8, u8),
+        Attributes<'a>,
+        Attributes<'a>,
+        Attributes<'a>,
+    );
     for v6 in [false, true] {
         let (to, source, net) = match v6 {
             false => ("10.9.0.1", "10.1.0.1", 8),
@@ -216,7 +225,7 @@ fn rules() {
         let to_net = octets(to.parse().unwrap()).1;
         let source = octets(source.parse().unwrap()).1;
         let none = || vec![];
-        let cases: Vec<(&str, (u8, u8), Attributes, Attributes, Attributes)> = vec![
+        let cases: Vec<Case> = vec![
             (
                 "a mark",
                 (0, 0),
