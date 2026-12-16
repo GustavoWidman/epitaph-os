@@ -1092,7 +1092,8 @@ impl Source<'_> {
         match self {
             Source::Buffer(address, _) => uaccess::read_vec(address + offset as u64, length),
             Source::Vectors(vectors) => {
-                let mut data = Vec::with_capacity(length);
+                let mut data = Vec::new();
+                data.try_reserve_exact(length).map_err(|_| Errno::ENOMEM)?;
                 let mut skip = offset;
                 for vector in *vectors {
                     if data.len() == length {
