@@ -25,26 +25,44 @@ impl Reader<'_> {
     }
 
     fn cpuid(&self) {
-        // Describe the guest independently of the host. Partial support
-        // for SSE2 does not suffice to advertise the whole extension.
+        // Guest capabilities are independent of host acceleration.
+        // Capture ECX before writing the vendor string or leaf-one flags.
         let b = self.b;
         let leaf = b.low(Reg(RAX), 32);
         let basic = b.alu(Eq, leaf, Imm(0));
         let version = b.alu(Eq, leaf, Imm(1));
+        let structured = b.alu(
+            And,
+            b.alu(Eq, leaf, Imm(7)),
+            b.alu(Eq, b.low(Reg(RCX), 32), Imm(0)),
+        );
         let extended = b.alu(Eq, leaf, Imm(0x8000_0000));
         let features = b.alu(Eq, leaf, Imm(0x8000_0001));
         let vendor = |name| Imm(u32::from_le_bytes(name).into());
-        const CX16: u64 = 1 << 13;
-        const POPCNT: u64 = 1 << 23;
-        const CMOV: u64 = 1 << 15;
+        // EDX. FPU, CX8, CMOV, MMX, FXSR, SSE and SSE2.
+        const BASE: u64 = 1 | 1 << 8 | 1 << 15 | 1 << 23 | 1 << 24 | 1 << 25 | 1 << 26;
+        // ECX. SSE3, SSSE3, CX16, SSE4.1, SSE4.2 and POPCNT.
+        const V2: u64 = 1 | 1 << 9 | 1 << 13 | 1 << 19 | 1 << 20 | 1 << 23;
+        const PCLMUL: u64 = 1 << 1;
+        const MOVBE: u64 = 1 << 22;
+        const AES: u64 = 1 << 25;
+        const SHA: u64 = 1 << 29;
+        const LAHF: u64 = 1;
         const LONG_MODE: u64 = 1 << 29;
         const SYSCALL: u64 = 1 << 11;
         b.fence();
         b.write(
             RAX,
-            b.select(basic, Imm(1), b.select(extended, Imm(0x8000_0001), Imm(0))),
+            b.select(basic, Imm(7), b.select(extended, Imm(0x8000_0001), Imm(0))),
         );
-        b.write(RBX, b.select(basic, vendor(*b"Epit"), Imm(0)));
+        b.write(
+            RBX,
+            b.select(
+                basic,
+                vendor(*b"Epit"),
+                b.select(structured, Imm(SHA), Imm(0)),
+            ),
+        );
         b.write(
             RDX,
             b.select(
@@ -52,7 +70,7 @@ impl Reader<'_> {
                 vendor(*b"aphO"),
                 b.select(
                     version,
-                    Imm(CMOV),
+                    Imm(BASE),
                     b.select(features, Imm(LONG_MODE | SYSCALL), Imm(0)),
                 ),
             ),
@@ -62,7 +80,11 @@ impl Reader<'_> {
             b.select(
                 basic,
                 vendor(*b"S   "),
-                b.select(version, Imm(CX16 | POPCNT), Imm(0)),
+                b.select(
+                    version,
+                    Imm(V2 | PCLMUL | MOVBE | AES),
+                    b.select(features, Imm(LAHF), Imm(0)),
+                ),
             ),
         );
     }

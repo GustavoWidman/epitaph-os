@@ -195,11 +195,21 @@ fn cpuid_uses_the_guest_leaf_and_preserves_flags() {
     cpu.slots[C as usize] = 1;
     cpu.slots[0] = 1 << 32;
     cpu.run(X86, &[0x0f, 0xa2]).unwrap();
-    assert_eq!(cpu.slots[0], 1);
+    assert_eq!(cpu.slots[0], 7);
     assert_eq!(cpu.slots[3], u32::from_le_bytes(*b"Epit") as u64);
-    cpu.run(X86, &[0x0f, 0xa2]).unwrap();
-    assert_eq!(cpu.slots[2], 1 << 15);
-    assert_eq!(cpu.slots[1], (1 << 13) | (1 << 23));
+    for (leaf, subleaf, registers) in [
+        (1, 0, [0, 0x02d8_2203, 0x0780_8101, 0]),
+        (7, 1 << 32, [0, 0, 0, 1 << 29]),
+        (7, 1, [0; 4]),
+        (0x8000_0000, 0, [0x8000_0001, 0, 0, 0]),
+        (0x8000_0001, 0, [0, 1, 0x2000_0800, 0]),
+        (8, 0, [0; 4]),
+    ] {
+        cpu.slots[0] = leaf;
+        cpu.slots[1] = subleaf;
+        cpu.run(X86, &[0x0f, 0xa2]).unwrap();
+        assert_eq!(cpu.slots[..4], registers);
+    }
     assert_eq!(cpu.slots[C as usize], 1);
 }
 
