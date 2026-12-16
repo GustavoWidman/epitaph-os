@@ -36,7 +36,7 @@ use vfs::{FileOps, OpenFile, PollEvents, PollHead, Watcher};
 
 use crate::{
     poll::{Head, BY_RING},
-    sync::{IrqSpinLock, Mutex},
+    sync::{IrqSpinLock, IrqSpinLockGuard, Mutex},
 };
 
 /// Flags that change how an interest reports rather than what it waits for.
@@ -69,12 +69,48 @@ struct Key {
 /// until they do.
 static NESTING: Mutex<()> = Mutex::new(());
 
+/// Where the files' heads leave the interests they call, for whoever next
+/// looks at the epoll. So the CPUs that announce events keep away from what
+/// those work on that wait for them.
+#[repr(align(128))]
+struct Gate {
+    /// Each interest is here at most once, and the list keeps room for all of
+    /// them.
+    called: IrqSpinLock<Vec<Arc<Interest>>>,
+    /// How many there are. Changed with the lock held.
+    count: AtomicU32,
+    /// The epoll's head.
+    head: Arc<Head>,
+}
+
+impl Gate {
+    /// Takes `interest` in and announces it to who waits for the epoll.
+    fn call(&self, interest: &Arc<Interest>, events: PollEvents) {
+        {
+            let mut called = self.called.lock();
+            called.push(interest.clone());
+            self.count.store(called.len() as u32, Ordering::Release);
+        }
+        if self.head.is_watched() {
+            self.head.notify(READY | events & BY_RING);
+        }
+    }
+
+    /// Swaps the interests that were called for `empty`.
+    fn swap(&self, empty: &mut Vec<Arc<Interest>>) {
+        let mut called = self.called.lock();
+        core::mem::swap(&mut *called, empty);
+        self.count.store(0, Ordering::Relaxed);
+    }
+}
+
 pub struct Epoll {
     /// Held by `epoll_ctl` from the first of its steps to the last.
     changing: Mutex<()>,
     /// The epolls that this one went into; some may no longer have it.
     outer: IrqSpinLock<Vec<Weak<Epoll>>>,
     state: IrqSpinLock<State>,
+    gate: Arc<Gate>,
     /// `epoll_wait` callers, `poll` on the epoll and outer epolls watch it.
     head: Arc<Head>,
 }
@@ -84,6 +120,8 @@ struct State {
     /// Each interest is here at most once, and the list keeps room for all
     /// of them, so a wakeup never allocates.
     ready: VecDeque<Arc<Interest>>,
+    /// Empty, with room for all of them, to swap for those in the gate.
+    spare: Vec<Arc<Interest>>,
     /// Goes on with everything that happens to the ready list.
     clock: u64,
 }
@@ -91,6 +129,7 @@ struct State {
 struct Interest {
     me: Weak<Interest>,
     epoll: Weak<Epoll>,
+    gate: Arc<Gate>,
     file: Weak<OpenFile>,
     key: Key,
     head: Arc<dyn PollHead>,
@@ -102,6 +141,9 @@ struct Interest {
     /// Whether it is on the ready list; changed under the state lock, as
     /// are the two below.
     queued: AtomicBool,
+    /// Whether it is in the gate. What takes it out looks at its file after
+    /// clearing this, and so sees what was announced while it was set.
+    is_called: AtomicBool,
     /// When it last came to the end of the ready list.
     placed: AtomicU64,
     /// When something last happened that may have made it ready.
@@ -171,6 +213,20 @@ impl Interest {
 }
 
 impl State {
+    /// Takes in the interests that were called since the last time.
+    fn settle(&mut self, gate: &Gate) {
+        if gate.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut called = core::mem::take(&mut self.spare);
+        gate.swap(&mut called);
+        for interest in called.drain(..) {
+            interest.is_called.swap(false, Ordering::AcqRel);
+            interest.stir(self);
+        }
+        self.spare = called;
+    }
+
     /// Takes `interest` off the ready list if it is there.
     fn take_off(&mut self, interest: &Arc<Interest>) {
         if !interest.queued.swap(false, Ordering::Relaxed) {
@@ -192,17 +248,10 @@ impl State {
 
 impl Watcher for Interest {
     fn wake(self: Arc<Self>, events: PollEvents) {
-        let Some(epoll) = self.epoll.upgrade() else {
+        if !self.wanted().intersects(events) || self.is_called.swap(true, Ordering::AcqRel) {
             return;
-        };
-        {
-            let mut state = epoll.state.lock();
-            if !self.wanted().intersects(events) {
-                return;
-            }
-            self.stir(&mut state);
         }
-        epoll.head.notify(READY | events & BY_RING);
+        self.gate.call(&self, events);
     }
 
     fn released(self: Arc<Self>) {
@@ -224,15 +273,23 @@ pub enum Control {
 
 impl Epoll {
     pub fn new() -> Arc<Epoll> {
+        let head = Arc::new(Head::new());
+        let gate = Arc::new(Gate {
+            called: IrqSpinLock::new(Vec::new()),
+            count: AtomicU32::new(0),
+            head: head.clone(),
+        });
         Arc::new(Epoll {
             changing: Mutex::new(()),
             outer: IrqSpinLock::new(Vec::new()),
             state: IrqSpinLock::new(State {
                 interest: BTreeMap::new(),
                 ready: VecDeque::new(),
+                spare: Vec::new(),
                 clock: 0,
             }),
-            head: Arc::new(Head::new()),
+            gate,
+            head,
         })
     }
 
@@ -293,12 +350,14 @@ impl Epoll {
         let interest = Arc::new_cyclic(|me| Interest {
             me: me.clone(),
             epoll: Arc::downgrade(self),
+            gate: self.gate.clone(),
             file: Arc::downgrade(file),
             key,
             head: head.clone(),
             events: AtomicU32::new(events),
             data: AtomicU64::new(event.data),
             queued: AtomicBool::new(false),
+            is_called: AtomicBool::new(false),
             placed: AtomicU64::new(0),
             stirred: AtomicU64::new(0),
         });
@@ -308,8 +367,13 @@ impl Epoll {
                 return Err(Errno::EEXIST);
             }
             state.interest.insert(key, interest.clone());
-            let room = state.interest.len() - state.ready.len();
+            let count = state.interest.len();
+            let room = count - state.ready.len();
             state.ready.reserve(room);
+            state.spare.reserve(count);
+            let mut called = self.gate.called.lock();
+            let room = count - called.len();
+            called.reserve(room);
         }
         if let Some(inner) = inner {
             inner.outer.lock().push(Arc::downgrade(self));
@@ -363,13 +427,20 @@ impl Epoll {
         if !file.poll().intersects(interest.wanted()) {
             return;
         }
-        interest.stir(&mut self.state.lock());
+        interest.stir(&mut self.settled());
         self.head.notify(READY);
+    }
+
+    /// The lists, once those that were called before are on the ready list.
+    fn settled(&self) -> IrqSpinLockGuard<'_, State> {
+        let mut state = self.state.lock();
+        state.settle(&self.gate);
+        state
     }
 
     /// Takes an interest that no head calls any more out of both lists.
     fn forget(&self, interest: &Arc<Interest>) {
-        let mut state = self.state.lock();
+        let mut state = self.settled();
         if state
             .interest
             .get(&interest.key)
@@ -421,6 +492,7 @@ impl Epoll {
         max: usize,
         mut emit: impl FnMut(EpollEvent) -> Result<(), Errno>,
     ) -> Result<usize, Errno> {
+        drop(self.settled());
         let mut count = 0;
         let mut last = u64::MAX;
         while count < max {
@@ -497,7 +569,7 @@ impl Epoll {
     /// Nobody took the event of `look`, which the caller claimed.
     fn refused(&self, look: &Look) {
         {
-            let mut state = self.state.lock();
+            let mut state = self.settled();
             let interest = &look.interest;
             if interest.events.load(Ordering::Relaxed) == look.events & PRIVATE {
                 interest.events.store(look.events, Ordering::Relaxed);
@@ -519,6 +591,7 @@ impl Epoll {
     /// Whether some interest on the ready list is ready now. Interests
     /// found not ready leave the list.
     fn any_ready(&self) -> bool {
+        drop(self.settled());
         loop {
             let look = {
                 let state = self.state.lock();
@@ -600,6 +673,9 @@ impl FileOps for Epoll {
                 file.forget_release(&watcher);
             }
         }
+        // No head calls any of them any more. The last ones called hold on to
+        // the gate, and it to them.
+        self.gate.swap(&mut Vec::new());
     }
 
     /// Lists registrations without holding the ready list lock while

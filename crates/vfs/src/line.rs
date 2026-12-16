@@ -181,6 +181,14 @@ impl Watchers {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Those that asked about one of `events`, in the order they came.
     pub fn of(&self, events: PollEvents) -> impl Iterator<Item = &Arc<dyn Watcher>> {
         let entries = self.entries.iter().map(|(_, entry)| entry);
