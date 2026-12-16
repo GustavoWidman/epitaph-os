@@ -140,6 +140,7 @@ fn waits(flags: u32) {
     expect(std::hint::black_box(&buf), b"12345678", "both halves");
     let now = recv(1, &server, &mut buf).op_flags(MSG_DONTWAIT);
     expect(ring.run(now), -11, "not to wait");
+    expect(ring.run(now.ioprio(POLL_FIRST)), -11, "nor to poll");
     let later = recv(1, &server, &mut buf).ioprio(POLL_FIRST);
     ring.start(&[later]);
     must(client.write_all(b"x"), "write");
