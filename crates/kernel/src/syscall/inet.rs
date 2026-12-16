@@ -9,6 +9,7 @@ use core::{
 };
 
 use abi::{socket::*, Errno, Iovec, Msghdr, SocketOption, Timeval};
+use buffer::{Buffer, Bytes};
 use cred::Capability;
 use landlock::Net as Ports;
 use vfs::OpenFile;
@@ -18,6 +19,7 @@ use super::{
     event::open,
     filter,
     net::{Name, OptionRoom},
+    rw::Cursor,
     Result,
 };
 use crate::{
@@ -1153,28 +1155,16 @@ impl Source<'_> {
     }
 
     /// Gathers `length` bytes from `offset` on.
-    pub(super) fn gather(&self, offset: usize, length: usize) -> Result<Vec<u8>> {
-        match self {
-            Source::Buffer(address, _) => uaccess::read_vec(address + offset as u64, length),
-            Source::Vectors(vectors) => {
-                let mut data = Vec::new();
-                data.try_reserve_exact(length).map_err(|_| Errno::ENOMEM)?;
-                let mut skip = offset;
-                for vector in *vectors {
-                    if data.len() == length {
-                        break;
-                    }
-                    let size = vector.iov_len as usize;
-                    if skip >= size {
-                        skip -= size;
-                        continue;
-                    }
-                    let take = (size - skip).min(length - data.len());
-                    data.extend(uaccess::read_vec(vector.iov_base + skip as u64, take)?);
-                    skip = 0;
-                }
-                Ok(data)
-            }
+    pub(super) fn gather(&self, offset: usize, length: usize) -> Result<Bytes> {
+        let mut cursor = match self {
+            Source::Buffer(address, length) => Cursor::one(*address, *length as u64),
+            Source::Vectors(vectors) => Cursor::new(vectors),
+        };
+        cursor.skip(offset);
+        let mut data = Buffer::try_new(length).ok_or(Errno::ENOMEM)?;
+        match cursor.append(&mut data, length) == length {
+            true => Ok(data.freeze()),
+            false => Err(Errno::EFAULT),
         }
     }
 }

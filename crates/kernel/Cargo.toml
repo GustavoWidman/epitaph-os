@@ -21,6 +21,7 @@ profile = []
 abi.workspace = true
 backtrace.workspace = true
 bpf.workspace = true
+buffer.workspace = true
 cgroup.workspace = true
 clock.workspace = true
 coredump.workspace = true

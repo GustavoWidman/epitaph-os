@@ -317,7 +317,7 @@ pub struct TcpSocket {
 /// What a send copies from.
 pub enum Data<'a> {
     Slice(&'a [u8]),
-    Owned(Vec<u8>),
+    Owned(Bytes),
 }
 
 impl Data<'_> {
@@ -740,7 +740,7 @@ impl TcpSocket {
     ) -> Result<usize, Errno> {
         let total = data.len();
         let source = match data {
-            Data::Owned(vec) => Source::Shared(Bytes::from_vec(vec)),
+            Data::Owned(bytes) => Source::Shared(bytes),
             Data::Slice(slice) => Source::Copied(slice),
         };
         let nonblocking = nonblocking || flags.dont_wait;
@@ -1941,7 +1941,7 @@ impl FileOps for TcpSocket {
         self.write_data(file, Data::Slice(buf))
     }
 
-    fn write_owned(&self, file: &OpenFile, buf: Vec<u8>) -> vfs::Result<usize> {
+    fn write_owned(&self, file: &OpenFile, buf: Bytes) -> vfs::Result<usize> {
         self.write_data(file, Data::Owned(buf))
     }
 

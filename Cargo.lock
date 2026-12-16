@@ -369,6 +369,7 @@ dependencies = [
  "abi",
  "backtrace",
  "bpf",
+ "buffer",
  "cgroup",
  "clock",
  "coredump",
@@ -824,6 +825,7 @@ name = "vfs"
 version = "0.97.0"
 dependencies = [
  "abi",
+ "buffer",
  "cpio",
  "cred",
  "landlock",

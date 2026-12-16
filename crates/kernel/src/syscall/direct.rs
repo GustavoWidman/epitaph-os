@@ -68,13 +68,16 @@ impl Direct {
             }
             memory::check()?;
             rw::shed_privileges(file)?;
-            let mut source = rw::from_vectors(vectors);
-            file.start_direct_write(manner.flags, offset, len, &mut |whole| match source(whole)
-                == whole.len()
-            {
-                true => Ok(()),
-                false => Err(Errno::EFAULT),
-            })
+            let mut source = rw::Cursor::new(vectors);
+            file.start_direct_write(
+                manner.flags,
+                offset,
+                len,
+                &mut |whole| match source.take(whole) == whole.len() {
+                    true => Ok(()),
+                    false => Err(Errno::EFAULT),
+                },
+            )
         })
     }
 

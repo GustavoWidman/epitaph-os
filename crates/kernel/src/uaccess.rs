@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use core::{ffi::CStr, slice};
 
 use abi::{Errno, Pod};
+use buffer::Buffer;
 
 #[cfg(feature = "ktest")]
 use crate::mm::user::AddressSpace;
@@ -116,11 +117,25 @@ fn copy_from_user_with(
     dst: &mut [u8],
     resolve: &mut dyn FnMut(VirtAddr) -> bool,
 ) -> usize {
-    let len = dst.len();
+    // SAFETY: a slice can be written to.
+    unsafe { copy_from_user_to(src, dst.as_mut_ptr(), dst.len(), resolve) }
+}
+
+/// [`copy_from_user_with`] for the `len` bytes at `dst`, which need not hold
+/// anything yet.
+///
+/// # Safety
+///
+/// They are the caller's to write to.
+unsafe fn copy_from_user_to(
+    src: u64,
+    dst: *mut u8,
+    len: usize,
+    resolve: &mut dyn FnMut(VirtAddr) -> bool,
+) -> usize {
     if len == 0 || !user_range(src, len) {
         return 0;
     }
-    let dst = dst.as_mut_ptr();
     run(len, resolve, |done, bytewise| {
         let (to, from, left) = unsafe { (dst.add(done), (src as *const u8).add(done), len - done) };
         unsafe { raw_copy_from(to, from, left, bytewise) }
@@ -166,6 +181,21 @@ pub fn copy_from_user_partial(src: u64, dst: &mut [u8]) -> usize {
     )
 }
 
+/// Appends up to `len` bytes of user memory at `src` to `buffer`, which has
+/// room for them, and returns how many it copied before the first it could
+/// not read.
+pub fn append_from_user(buffer: &mut Buffer, src: u64, len: usize) -> usize {
+    assert!(len <= buffer.room(), "a buffer without room");
+    let mut resolve = resolve_current(Access::Read, Resolve::Sleeping);
+    // SAFETY: the room behind the buffer's bytes is there to be written, and
+    // `copied` bytes of it are.
+    unsafe {
+        let copied = copy_from_user_to(src, buffer.end(), len, &mut resolve);
+        buffer.wrote(copied);
+        copied
+    }
+}
+
 pub fn copy_from_user(src: u64, dst: &mut [u8]) -> Result<(), Errno> {
     copy_from_current(src, dst, Resolve::Sleeping)
 }
@@ -206,6 +236,14 @@ pub fn read_vec(src: u64, len: usize) -> Result<Vec<u8>, Errno> {
 
 pub fn read<T: Pod>(src: u64) -> Result<T, Errno> {
     read_with(src, Resolve::Sleeping)
+}
+
+/// Fills `values` from user memory at `src`.
+pub fn read_all<T: Pod>(src: u64, values: &mut [T]) -> Result<(), Errno> {
+    let size = size_of_val(values);
+    // SAFETY: a `Pod` value may hold any bytes.
+    let bytes = unsafe { slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u8>(), size) };
+    copy_from_user(src, bytes)
 }
 
 /// Reads a structure that may grow: the caller passes the `size` it knows,

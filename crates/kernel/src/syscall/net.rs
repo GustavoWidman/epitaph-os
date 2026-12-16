@@ -17,7 +17,7 @@ use super::{
     event,
     inet::{self, Source, MIN_RECEIVE_BUFFER, MIN_SEND_BUFFER},
     link,
-    rw::iovecs,
+    rw::CallVectors,
     with_caller, Result,
 };
 use crate::{
@@ -104,14 +104,14 @@ pub(crate) struct Control {
 }
 
 /// Socket messages have their own error for too many vectors.
-fn message_vectors(header: &Msghdr) -> Result<Vec<Iovec>> {
+fn message_vectors(header: &Msghdr) -> Result<CallVectors> {
     if header.msg_name != 0 && (header.msg_namelen as i32) < 0 {
         return Err(Errno::EINVAL);
     }
     if header.msg_iovlen > u64::from(MAX_MESSAGES) {
         return Err(Errno::EMSGSIZE);
     }
-    iovecs(header.msg_iov, header.msg_iovlen)
+    CallVectors::read(header.msg_iov, header.msg_iovlen)
 }
 
 /// A socket of any family, as the calls that take any find it.

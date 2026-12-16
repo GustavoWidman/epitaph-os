@@ -5,7 +5,8 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::ops::Deref;
 
-use abi::{rw::*, Errno, Iovec, OpenFlags, Pod};
+use abi::{rw::*, Errno, Iovec, OpenFlags};
+use buffer::Buffer;
 use vfs::{FileType, OpenFile};
 
 use super::Result;
@@ -22,6 +23,12 @@ const IO_CHUNK: usize = 1 << 20;
 pub(crate) const MAX_COUNT: usize = 0x7fff_f000;
 /// `UIO_MAXIOV`.
 const IOV_MAX: u64 = 1024;
+/// How many vectors a call takes without an allocation.
+const FEW: usize = 8;
+const NOTHING: Iovec = Iovec {
+    iov_base: 0,
+    iov_len: 0,
+};
 
 /// How one read or write goes, where `RWF_*` flags say otherwise than the
 /// file's own.
@@ -185,18 +192,18 @@ pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
 
 pub fn readv(fd: i32, iov: u64, count: u64) -> Result {
     let file = file(fd)?;
-    read_vectors(&file, None, &iovecs(iov, count)?)
+    read_vectors(&file, None, &CallVectors::read(iov, count)?)
 }
 
 pub fn preadv(fd: i32, iov: u64, count: u64, offset: i64) -> Result {
     let file = positional(fd, offset)?;
-    read_vectors(&file, Some(offset), &iovecs(iov, count)?)
+    read_vectors(&file, Some(offset), &CallVectors::read(iov, count)?)
 }
 
 /// `preadv2`: an offset of -1 is the file's own position.
 pub fn preadv2(fd: i32, iov: u64, count: u64, offset: i64, flags: u32) -> Result {
     let (file, offset) = either(fd, offset)?;
-    let vectors = iovecs(iov, count)?;
+    let vectors = CallVectors::read(iov, count)?;
     let manner = flagged(&file, flags, &vectors)?;
     manner.run(|| read_vectors(&file, offset, &vectors))
 }
@@ -281,8 +288,8 @@ fn discards(file: &OpenFile) -> bool {
         && file.ops_as::<crate::dev::mem::Null>().is_some()
 }
 
-/// Writes `count` bytes, which `source` copies from user memory one after
-/// the other, to `file` as `manner` says, at `offset` or at the file's own
+/// Writes the next `count` bytes of `source` to `file` as `manner` says, at
+/// `offset` or at the file's own
 /// position, one chunk at a time, unless the file takes less. An error after
 /// some bytes went out reports those bytes. `gathered` is whether a file
 /// that takes a buffer gets a chunk only if every byte of it could be read.
@@ -291,12 +298,12 @@ fn write_from(
     offset: Option<i64>,
     manner: Manner,
     count: u64,
-    source: &mut dyn FnMut(&mut [u8]) -> usize,
+    mut source: Cursor<'_>,
 ) -> Result {
     let count = write_room(file, offset, count)?.min(MAX_COUNT as u64) as usize;
     let flags = manner.flags;
     let mut piece = |done: usize, len: usize| -> Result<usize> {
-        let fill = &mut |_: usize, dst: &mut [u8]| Ok(source(dst));
+        let fill = &mut |_: usize, dst: &mut [u8]| Ok(source.take(dst));
         let at = match offset {
             None => None,
             Some(offset) => Some(offset.checked_add(done as i64).ok_or(Errno::EINVAL)?),
@@ -308,12 +315,12 @@ fn write_from(
         if let Some(written) = straight {
             return written;
         }
-        let mut chunk = vec![0u8; len];
-        if source(&mut chunk) < len {
+        let mut chunk = Buffer::try_new(len).ok_or(Errno::ENOMEM)?;
+        if source.append(&mut chunk, len) < len {
             return Err(Errno::EFAULT);
         }
         match at {
-            None => file.write_owned(flags, chunk),
+            None => file.write_owned(flags, chunk.freeze()),
             Some(at) => file.pwrite_as(flags, &chunk, at),
         }
     };
@@ -364,12 +371,7 @@ pub(crate) fn write_buffer(
         file.modified(count as usize);
         return Ok(count);
     }
-    let mut at = buf;
-    write_from(file, offset, manner, count, &mut |dst| {
-        let copied = uaccess::copy_from_user_partial(at, dst);
-        at += copied as u64;
-        copied
-    })
+    write_from(file, offset, manner, count, Cursor::one(buf, count))
 }
 
 /// [`write_buffer`] from `vectors`. A file that takes a buffer gets them as
@@ -390,7 +392,7 @@ pub(crate) fn write_vectors(
         file.modified(count as usize);
         return Ok(count);
     }
-    write_from(file, offset, manner, count, &mut from_vectors(vectors))
+    write_from(file, offset, manner, count, Cursor::new(vectors))
 }
 
 pub fn write(fd: i32, buf: u64, count: u64) -> Result {
@@ -405,18 +407,28 @@ pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
 
 pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
     let file = file(fd)?;
-    write_vectors(&file, None, Manner::of(&file), &iovecs(iov, count)?)
+    write_vectors(
+        &file,
+        None,
+        Manner::of(&file),
+        &CallVectors::read(iov, count)?,
+    )
 }
 
 pub fn pwritev(fd: i32, iov: u64, count: u64, offset: i64) -> Result {
     let file = positional(fd, offset)?;
-    write_vectors(&file, Some(offset), Manner::of(&file), &iovecs(iov, count)?)
+    write_vectors(
+        &file,
+        Some(offset),
+        Manner::of(&file),
+        &CallVectors::read(iov, count)?,
+    )
 }
 
 /// `pwritev2`, as [`preadv2`].
 pub fn pwritev2(fd: i32, iov: u64, count: u64, offset: i64, flags: u32) -> Result {
     let (file, offset) = either(fd, offset)?;
-    let vectors = iovecs(iov, count)?;
+    let vectors = CallVectors::read(iov, count)?;
     let manner = flagged(&file, flags, &vectors)?;
     manner.run(|| write_vectors(&file, offset, manner, &vectors))
 }
@@ -491,19 +503,52 @@ pub(crate) fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
     if count > IOV_MAX {
         return Err(Errno::EINVAL);
     }
-    let mut bytes = vec![0u8; count as usize * size_of::<Iovec>()];
-    uaccess::copy_from_user(iov, &mut bytes)?;
+    let mut vectors = vec![NOTHING; count as usize];
+    read_vectors_at(iov, &mut vectors)?;
+    Ok(vectors)
+}
+
+/// Those of one call, which are on its stack if they are few.
+pub(crate) enum CallVectors {
+    Few([Iovec; FEW], usize),
+    Many(Vec<Iovec>),
+}
+
+impl CallVectors {
+    /// Those that [`iovecs`] finds at `iov`.
+    pub fn read(iov: u64, count: u64) -> Result<CallVectors> {
+        if count > FEW as u64 {
+            return iovecs(iov, count).map(CallVectors::Many);
+        }
+        let mut vectors = [NOTHING; FEW];
+        let count = count as usize;
+        read_vectors_at(iov, &mut vectors[..count])?;
+        Ok(CallVectors::Few(vectors, count))
+    }
+}
+
+impl Deref for CallVectors {
+    type Target = [Iovec];
+
+    fn deref(&self) -> &[Iovec] {
+        match self {
+            CallVectors::Few(vectors, count) => &vectors[..*count],
+            CallVectors::Many(vectors) => vectors,
+        }
+    }
+}
+
+fn read_vectors_at(iov: u64, vectors: &mut [Iovec]) -> Result<()> {
+    uaccess::read_all(iov, vectors)?;
     let mut left = MAX_COUNT as u64;
-    Iovec::all_from(&bytes)
-        .map(|mut vector| {
-            if i64::try_from(vector.iov_len).is_err() {
-                return Err(Errno::EINVAL);
-            }
-            vector.iov_len = vector.iov_len.min(left);
-            left -= vector.iov_len;
-            Ok(vector)
-        })
-        .collect()
+    for vector in vectors {
+        if i64::try_from(vector.iov_len).is_err() {
+            return Err(Errno::EINVAL);
+        }
+        vector.iov_len = vector.iov_len.min(left);
+        left -= vector.iov_len;
+    }
+    Ok(())
 }
 
 pub(crate) fn total(vectors: &[Iovec]) -> u64 {
@@ -513,20 +558,48 @@ pub(crate) fn total(vectors: &[Iovec]) -> u64 {
 /// Steps through vectors as if they were one buffer: `copy` moves up to a
 /// length of bytes at an address, those from an index on, and returns how
 /// many it moved, fewer at the first it could not.
-struct Cursor<'a> {
+pub(crate) struct Cursor<'a> {
     vectors: core::slice::Iter<'a, Iovec>,
     now: Iovec,
 }
 
 impl Cursor<'_> {
-    fn new(vectors: &[Iovec]) -> Cursor<'_> {
+    pub fn new(vectors: &[Iovec]) -> Cursor<'_> {
         Cursor {
             vectors: vectors.iter(),
+            ..Cursor::one(0, 0)
+        }
+    }
+
+    /// Through the `len` bytes at `base`.
+    pub fn one(base: u64, len: u64) -> Cursor<'static> {
+        Cursor {
+            vectors: [].iter(),
             now: Iovec {
-                iov_base: 0,
-                iov_len: 0,
+                iov_base: base,
+                iov_len: len,
             },
         }
+    }
+
+    /// Leaves out the next `count` bytes.
+    pub fn skip(&mut self, count: usize) {
+        self.step(count, |_, _, len| len);
+    }
+
+    /// Copies the next bytes to `dst`, and returns how many it could.
+    pub fn take(&mut self, dst: &mut [u8]) -> usize {
+        self.step(dst.len(), |from, to, len| {
+            uaccess::copy_from_user_partial(from, &mut dst[to..to + len])
+        })
+    }
+
+    /// Appends the next `len` bytes to `buffer`, which has room for them, and
+    /// returns how many it could.
+    pub fn append(&mut self, buffer: &mut Buffer, len: usize) -> usize {
+        self.step(len, |from, _, len| {
+            uaccess::append_from_user(buffer, from, len)
+        })
     }
 
     fn step(&mut self, len: usize, mut copy: impl FnMut(u64, usize, usize) -> usize) -> usize {
@@ -541,7 +614,7 @@ impl Cursor<'_> {
             }
             let take = (self.now.iov_len as usize).min(len - done);
             let copied = copy(self.now.iov_base, done, take);
-            self.now.iov_base += copied as u64;
+            self.now.iov_base = self.now.iov_base.wrapping_add(copied as u64);
             self.now.iov_len -= copied as u64;
             done += copied;
             if copied < take {
@@ -563,16 +636,5 @@ pub(crate) fn to_vectors(vectors: &[Iovec]) -> impl FnMut(&[u8]) -> vfs::Result<
             0 if !bytes.is_empty() => Err(Errno::EFAULT),
             done => Ok(done),
         }
-    }
-}
-
-/// Copies the next bytes of `vectors` out of user memory, and returns how
-/// many it could.
-pub(crate) fn from_vectors(vectors: &[Iovec]) -> impl FnMut(&mut [u8]) -> usize + '_ {
-    let mut cursor = Cursor::new(vectors);
-    move |dst| {
-        cursor.step(dst.len(), |from, to, len| {
-            uaccess::copy_from_user_partial(from, &mut dst[to..to + len])
-        })
     }
 }

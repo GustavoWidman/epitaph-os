@@ -13,7 +13,7 @@ use abi::{Errno, OpenFlags};
 use vfs::{FileType, OpenFile, Whence};
 
 use super::{
-    rw::{from_vectors, iovecs, to_vectors, total, write_room, writing, MAX_COUNT},
+    rw::{iovecs, to_vectors, total, write_room, writing, Cursor, MAX_COUNT},
     Result,
 };
 use crate::{cgroup::memory, pipe, process::file, uaccess};
@@ -387,13 +387,13 @@ pub fn vmsplice(fd: i32, iov: u64, count: u64, flags: u32) -> Result {
     let nonblocking = flags & SPLICE_F_NONBLOCK != 0;
     let mut buf = vec![0u8; len.min(CHUNK)];
     let mut done = 0;
-    let mut source = from_vectors(&vectors);
+    let mut source = Cursor::new(&vectors);
     let mut sink = to_vectors(&vectors);
     let mut step = |left: usize, nonblocking: bool| -> Result<usize> {
         let want = left.min(buf.len());
         if access.writable() {
             let want = want.min(pipe::room(&file, nonblocking)?);
-            return match source(&mut buf[..want]) {
+            return match source.take(&mut buf[..want]) {
                 0 => Err(Errno::EFAULT),
                 read => file.write(&buf[..read]),
             };
