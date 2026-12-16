@@ -60,6 +60,8 @@ behind that sit the pieces a linux program expects to find:
   of copying them. blocks are picked only when a flusher or an `fsync` writes the data back, and
   `O_DIRECT` skips the cache. an overlay has no page cache of its own: it maps the pages of the
   layer a file is in, and what it writes down about its layers is what linux writes down.
+- **loop devices** turn files into disks for `losetup` and `mount -o loop`, including files on tmpfs
+  and on another loop mount.
 - **nixos**: a configuration with openssh and nginx boots off an ext4 disk under epitaph's own pid 1,
   which reads the unit files nixos generated for systemd and gives each service the sandbox it asks
   for. the same pid 1 boots the same disk on linux, and systemd itself boots it on epitaph.
