@@ -2,7 +2,11 @@
 . /libexec/apps/setup.sh
 
 mountpoint -q /sys || mount -t sysfs none /sys
-mkdir -p /dev/shm
+mkdir -p /dev/shm /ltp
+# An LTP device image can fill /tmp. Give it a directory on disk and
+# default to the block size ext4 can write, unless the test sets its own.
+printf '%s\n' '#!/bin/sh' 'exec /nix/profile/bin/mkfs.ext4 -b 4096 "$@"' > /ltp/mkfs.ext4
+chmod +x /ltp/mkfs.ext4
 set -f
 if [ -f /etc/test-ltp ]; then
     set -- $(cat /etc/test-ltp)
@@ -31,8 +35,6 @@ setresuid05_16 setreuid01_16 setreuid02_16 setreuid03_16 setreuid04_16
 setreuid05_16 setreuid06_16 setreuid07_16 setuid01_16 setuid03_16 setuid04_16
 # CAD commands rejected in a PID namespace.
 reboot01
-# Could not attach the loop device.
-fanotify15 fspick02 lstat03_64 utime02
 # Exceeded four seconds on Linux.
 clock_nanosleep02 clock_settime03 clock_settime04 epoll_pwait03 epoll_wait02
 fcntl36 fcntl36_64 futex_wait05 getcwd04 gettimeofday02 kill02 kill11 mount03
@@ -48,7 +50,7 @@ fsconfig01 fsmount01 fsmount02 fsopen01 mount01 move_mount01 move_mount02
 # Missing TTY line discipline.
 pty03 pty04 pty05
 # Missing filesystem tools.
-fanotify22 ioctl09 statx05 statx07 statx09
+statx07
 # Missing kernel module.
 delete_module01 delete_module03 finit_module01 finit_module02 init_module01
 init_module02 keyctl05 keyctl23 keyctl29
@@ -58,7 +60,7 @@ io_uring04 recvmsg03 sendto02 setsockopt08 setsockopt10
 msgctl05 semctl08 shmctl06
 # Needs another filesystem than tmpfs.
 fcntl24 fcntl24_64 fcntl25 fcntl25_64 fcntl26 fcntl26_64 fcntl32 fcntl32_64
-fcntl33 fcntl33_64 ioctl_loop05
+fcntl33 fcntl33_64
 # Needs more space or memory.
 mallinfo2_01 sendfile09 sendfile09_64
 # No ACL headers.
@@ -74,13 +76,6 @@ ioctl_sg01
 quotactl02 quotactl03 quotactl05 quotactl07
 # No daemon group.
 chmod07 fchmod02
-# No ext2 mount.
-cachestat04 copy_file_range02 execveat03 fanotify03 fanotify05 fanotify06
-fanotify09 fanotify10 fanotify17 fanotify18 fanotify19 fanotify23 fsconfig02
-fsopen02 inotify03 inotify07 inotify08 ioctl04 ioctl05 ioctl06 ioctl_getlbmd01
-linkat02 listmount01 listmount02 lstat03 mknodat02 mount02 mount04 prctl06
-readahead02 renameat01 stat04 stat04_64 statmount01 statmount07 statx11 umount01
-umount02 umount03 umount2_01 umount2_02 utimensat01
 # No key notifications.
 wqueue01 wqueue02 wqueue03 wqueue04 wqueue05 wqueue06 wqueue07 wqueue08 wqueue09
 # No libaio.
@@ -92,9 +87,6 @@ prctl07
 perf_event_open02
 # No protection keys.
 pkey01
-# No room for the loop image.
-fallocate06 rename07 rename10 rename11 rename12 statfs01 statfs01_64 swapoff01
-swapoff02 swapon01 swapon02 sync01 sync_file_range02 syncfs01
 # No securityfs LSM list.
 lsm_get_self_attr01 lsm_get_self_attr02 lsm_get_self_attr03 lsm_list_modules02
 lsm_set_self_attr01
@@ -105,35 +97,67 @@ ptrace09 ptrace10 sbrk03 set_thread_area01 set_thread_area02 sgetmask01 signal06
 socketcall01 socketcall02 socketcall03 ssetmask01 switch01 sysctl01 sysctl03
 sysctl04 sysfs01 sysfs02 sysfs03 sysfs04 sysfs05 ustat01 ustat02
 # No supported filesystem or mount option.
-file_attr02 file_attr03 getxattr03 getxattr04 ioctl08 ioctl_ficlone01
-ioctl_ficlone03 ioctl_ficlonerange01 ioctl_ficlonerange02 ioctl_fiemap01 mmap16
-openat04 statx06 statx10
+file_attr02 file_attr03 getxattr04 ioctl08 ioctl_ficlone01 ioctl_ficlone03
+ioctl_ficlonerange01 ioctl_ficlonerange02 openat04
 # No swap.
 madvise06 madvise09 process_madvise01
 # Time namespace offset out of range, which depends on the uptime.
 clock_gettime03 sysinfo03 timerfd04
 # Unprivileged BPF disabled.
 bpf_prog05 bpf_prog06 bpf_prog07
-# VFAT needs the cp437 module.
-cachestat01 chdir01 close_range01 copy_file_range01 fallocate01 fallocate04
-fallocate05 fanotify01 fanotify13 fanotify14 fanotify16 fanotify21 fanotify24
-fdatasync03 fgetxattr01 fremovexattr01 fremovexattr02 fsetxattr01 fspick01
-fstatfs01 fstatfs01_64 fsync01 fsync04 getdents02 getxattr02 ioctl_ficlone02
-landlock04 lremovexattr01 mkdir09 mount_setattr01 msync04 open_tree01
-open_tree02 preadv03 preadv03_64 preadv203_64 pwritev03 pwritev03_64 readdir01
-readdir21 rename01 rename03 rename04 rename05 rename06 rename08 setxattr01
-statmount02 statmount04 statmount05 statmount06 statmount09 statvfs01 statx08
-statx12 swapon03
+# No readdir syscall on aarch64.
+readdir21
+# Exceeds four seconds on Linux.
+preadv203_64
 
 # Epitaph on aarch64.
 # Several EPOLLEXCLUSIVE waiters wake on the first edge, then the case times
 # out.
 epoll_wait16
-# No loop device for the filesystem image.
-chmod09 creat09 fanotify20 fchmodat2_01 file_attr01 file_attr05 fsconfig03
-getdents01 ioctl_loop01 ioctl_loop02 ioctl_loop03 ioctl_loop04 ioctl_loop06
-ioctl_loop07 landlock05 landlock06 mount05 mount06 mount07 open12 open14
-openat02 rename15 statx04 swapon04 unlink09 utime01 utime03 utime04 utime05
+# A write after filling the filesystem still returns ENOSPC.
+fallocate05 fallocate06
+# fstatfs on a pipe returns ENOSYS.
+fstatfs01 fstatfs01_64
+# getdents succeeds on a deleted directory.
+getdents02
+# FICLONE and FIEMAP return ENOTTY.
+ioctl_ficlone02 ioctl_fiemap01
+# The ext4 mount with the requested options returns EINVAL.
+mmap16
+# No /proc/self/pagemap.
+msync04
+# No birth time, compression flag or direct I/O alignment on regular files.
+statx06 statx08 statx10
+# No swap support.
+swapon03
+# /proc/self/maps gives cachestat ENODEV instead of EBADF.
+cachestat04
+# A directory source gives copy_file_range EBADF instead of EISDIR.
+copy_file_range02
+# The cache pressure sysctl is missing.
+fanotify10 fanotify23
+# fsconfig accepts an invalid option.
+fsconfig03
+# FIONREAD on a regular file returns ENOTTY.
+landlock06
+# Unmounting the root returns EBUSY until the timeout.
+listmount02
+# These ask for a writable ext4 mount with 1 KiB blocks.
+lstat03 lstat03_64 stat04 stat04_64
+# A missing source gives mount ENOENT instead of EINVAL.
+mount02
+# Exceeds four seconds reading the file.
+readahead02
+# Epitaph refuses the ext4 features these enable.
+statx05 statx09
+# Inode flags are unavailable.
+statx04 unlink09
+# Swap file setup needs FIEMAP.
+swapoff01 swapoff02 swapon01 swapon02
+# swapon returns ENOSYS.
+swapon04
+# MNT_EXPIRE still gives EAGAIN on retry.
+umount2_02
 # MCAST_JOIN_GROUP returns ENOPROTOOPT.
 accept02
 # Adding a key beyond the byte quota succeeds.
@@ -149,13 +173,14 @@ connect02
 # delete_module returns ENOSYS.
 delete_module02
 # LTP reports fanotify unavailable.
-fanotify02 fanotify04 fanotify07 fanotify08 fanotify11 fanotify12 fanotify25
+fanotify01 fanotify02 fanotify03 fanotify04 fanotify05 fanotify06 fanotify07
+fanotify08 fanotify09 fanotify11 fanotify12 fanotify13 fanotify14 fanotify15
+fanotify16 fanotify17 fanotify18 fanotify19 fanotify20 fanotify21 fanotify22
+fanotify24 fanotify25
 # F_SETLEASE returns EINVAL.
 fcntl23 fcntl23_64 fcntl27 fcntl27_64
-# Opening loop block device 7,3 returns ENXIO.
-fgetxattr02
 # file_setattr is unavailable, ENOSYS.
-file_attr04
+file_attr01 file_attr04 file_attr05
 # Shared futex wake and requeue accept inaccessible addresses.
 futex_cmp_requeue03 futex_wake05
 # Failed key lookup leaves an empty keyring.

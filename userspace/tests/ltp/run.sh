@@ -7,6 +7,39 @@ if [ "${1-}" = --one ] && [ -n "${LTPROOT-}" ]; then
     set -- $2
     name=$1
     shift
+    # A free loop number is a hint. Serialize device users before the
+    # timeout starts so two tests cannot pick the same number.
+    case $name in
+    cachestat01|cachestat04|chdir01|chmod09|close_range01|copy_file_range01|\
+    copy_file_range02|creat09|execveat03|fallocate01|fallocate04|fallocate05|\
+    fallocate06|fanotify01|fanotify03|fanotify05|fanotify06|fanotify09|fanotify10|\
+    fanotify13|fanotify14|fanotify15|fanotify16|fanotify17|fanotify18|fanotify19|\
+    fanotify20|fanotify21|fanotify22|fanotify23|fanotify24|fchmodat2_01|\
+    fdatasync03|fgetxattr01|fgetxattr02|file_attr01|file_attr02|file_attr03|\
+    file_attr05|fremovexattr01|fremovexattr02|fsconfig02|fsconfig03|fsetxattr01|\
+    fsopen02|fspick01|fspick02|fstatfs01|fstatfs01_64|fsync01|fsync04|getdents01|\
+    getdents02|getxattr02|getxattr03|getxattr04|inotify03|inotify07|inotify08|\
+    ioctl04|ioctl05|ioctl06|ioctl08|ioctl09|ioctl_ficlone01|ioctl_ficlone02|\
+    ioctl_ficlone03|ioctl_ficlonerange01|ioctl_ficlonerange02|ioctl_fiemap01|\
+    ioctl_getlbmd01|ioctl_loop01|ioctl_loop02|ioctl_loop03|ioctl_loop04|\
+    ioctl_loop05|ioctl_loop06|ioctl_loop07|landlock04|landlock05|landlock06|\
+    linkat02|listmount01|listmount02|lremovexattr01|lstat03|lstat03_64|mkdir09|\
+    mknodat02|mmap16|mount02|mount04|mount05|mount06|mount07|mount_setattr01|\
+    msync04|open12|open14|open_tree01|open_tree02|openat02|openat04|prctl06|\
+    preadv03|preadv03_64|preadv203_64|pwritev03|pwritev03_64|readahead02|\
+    readdir01|readdir21|rename01|rename03|rename04|rename05|rename06|rename07|\
+    rename08|rename10|rename11|rename12|rename15|renameat01|setxattr01|stat04|\
+    stat04_64|statfs01|statfs01_64|statmount01|statmount02|statmount04|\
+    statmount05|statmount06|statmount07|statmount09|statvfs01|statx04|statx05|\
+    statx06|statx07|statx08|statx09|statx10|statx11|statx12|swapoff01|swapoff02|\
+    swapon01|swapon02|swapon03|swapon04|sync01|sync_file_range02|syncfs01|\
+    umount01|umount02|umount03|umount2_01|umount2_02|unlink09|utime01|utime02|\
+    utime03|utime04|utime05|utimensat01)
+        exec 9>/ltp/lock
+        flock 9
+        export TMPDIR=/ltp LTP_DEV_FS_TYPE=ext4 LTP_SINGLE_FS_TYPE=ext4 PATH=/ltp:$PATH
+        ;;
+    esac
     dir=$(mktemp -d)
     chmod 1777 "$dir"
     cd "$dir"
