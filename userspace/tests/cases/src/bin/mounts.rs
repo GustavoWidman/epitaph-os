@@ -9,8 +9,9 @@ use std::os::unix::fs::MetadataExt;
 
 use cases::fail;
 use cases::identity::expect;
+use cases::memory::{Region, MAP_SHARED, PAGE, PROT_RW};
 use cases::net::poll_one;
-use cases::raw::{at, call, text, Sys, EBUSY, EINVAL, EPERM, EROFS};
+use cases::raw::{at, call, text, Sys, CWD, EBUSY, EINVAL, EPERM, EROFS};
 
 const MS_RDONLY: u64 = 1;
 const MS_NOEXEC: u64 = 8;
@@ -221,6 +222,67 @@ fn twice() {
     unmount(&place);
 }
 
+/// What a file open for writing was opened through does not become read-only,
+/// and neither does the filesystem.
+fn written() {
+    let (one, other) = (path("shown"), path("other"));
+    let file = format!("{one}/file");
+    must(mount("tmpfs", &one, "tmpfs", 0), "a tmpfs");
+    must(fs::create_dir(&other), "mkdir");
+    bind(&one, &other, 0);
+    let alone = |target: &str, flags| mount("", target, "", MS_BIND | MS_REMOUNT | flags).err();
+    let whole = |flags| mount("", &other, "", MS_REMOUNT | flags).err();
+    let refuses = |by: &str| {
+        expect(alone(&one, MS_RDONLY), Some(EBUSY), by);
+        expect(whole(MS_RDONLY), Some(EBUSY), by);
+        expect(alone(&other, MS_RDONLY), None, "the other mount");
+        expect(alone(&other, 0), None, "the other mount again");
+        expect(writes("shown/more"), Ok(()), "a write meanwhile");
+    };
+
+    let open = must(fs::File::create(&file), "a file");
+    let again = must(open.try_clone(), "a copy of the descriptor");
+    refuses("a file open for writing");
+    drop(open);
+    refuses("the copy of its descriptor");
+    must(again.set_len(PAGE as u64), "truncate");
+    drop(again);
+
+    let both = must(
+        fs::OpenOptions::new().read(true).write(true).open(&file),
+        "open",
+    );
+    let mapping = Region::map(1, PROT_RW, MAP_SHARED, both.as_raw_fd());
+    let mapping = must(mapping, "mmap");
+    drop(both);
+    refuses("a mapping of a file that is closed");
+    drop(mapping);
+
+    // None of these changes a file of the filesystem.
+    let fifo = text(&format!("{one}/fifo"));
+    must(call(Sys::mknodat, [CWD, at(&fifo), 0o10600, 0]), "a FIFO");
+    let pipe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("{one}/fifo"));
+    let opened = [pipe, fs::File::open(&file), fs::File::open(&one)];
+    let opened = opened.map(|file| must(file, "open"));
+    expect(alone(&one, MS_RDONLY), None, "a read-only mount");
+    expect(alone(&one, 0), None, "a mount to write through");
+    expect(whole(MS_RDONLY), None, "a read-only filesystem");
+    for place in [&file, &format!("{other}/file")] {
+        let refused = fs::OpenOptions::new().write(true).open(place);
+        let refused = refused.err().and_then(|err| err.raw_os_error());
+        expect(refused, Some(EROFS), "opening it to write");
+    }
+    expect(whole(MS_RDONLY), None, "a read-only filesystem once more");
+    expect(whole(0), None, "a filesystem to write to");
+    drop(opened);
+    unmount(&other);
+    unmount(&one);
+    must(fs::remove_dir(&other), "rmdir");
+}
+
 /// What covers a file or directory of a proc stays there for whoever comes
 /// by, though proc makes its files anew for each of them.
 fn over_proc() {
@@ -271,6 +333,7 @@ fn main() {
     owned();
     twice();
     over_proc();
+    written();
     unmount(HERE);
     let _ = fs::remove_dir(HERE);
 }

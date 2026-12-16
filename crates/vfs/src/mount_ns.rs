@@ -513,7 +513,8 @@ impl MountNs {
     /// Changes what the mount whose root is `at`, and with `recursive` those
     /// on it, do not let their files do: `change` gives the flags for those
     /// there are. Changes none if one may not have what it would get, which
-    /// is `EPERM`.
+    /// is `EPERM`, or would become read-only with a file open for writing
+    /// through it, which is `EBUSY`.
     pub fn set_flags(
         &self,
         at: &Path,
@@ -532,8 +533,16 @@ impl MountNs {
         if !mounts.iter().all(|it| it.may_set_flags(change(it.flags()))) {
             return Err(Errno::EPERM);
         }
-        for mount in mounts {
-            mount.set_flags(change(mount.flags()));
+        let mut changed = Vec::with_capacity(mounts.len());
+        for mount in &mounts {
+            let before = mount.flags();
+            if let Err(err) = mount.set_flags(change(before)) {
+                for (mount, before) in changed {
+                    let _ = Mount::set_flags(mount, before);
+                }
+                return Err(err);
+            }
+            changed.push((mount, before));
         }
         self.changed();
         Ok(())

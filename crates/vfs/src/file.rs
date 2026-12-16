@@ -13,6 +13,7 @@ use landlock::Fs;
 use spin::{Mutex, Once};
 
 use crate::inotify;
+use crate::mount::Writer;
 use crate::path::{Path, STATX_BASIC_STATS};
 use crate::{
     Cred, Dev, DirectIo, Errno, FileType, Inode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt,
@@ -352,6 +353,8 @@ pub struct OpenFile {
     /// What the Landlock domain of the thread that opened the file left it,
     /// of what is asked at each use.
     rights: Fs,
+    /// Keeps the filesystem from becoming read-only.
+    writer: Option<Writer>,
 }
 
 /// Where a write with `flags` goes: to the end with `O_APPEND`, otherwise to
@@ -418,7 +421,9 @@ impl OpenFile {
             return Err(Errno::EINVAL);
         }
         let access = AccessMode::from_flags(flags)?;
-        Ok(Arc::new(OpenFile::open_inode(path, access, flags)))
+        let writer = path.start_writing(access)?;
+        let file = OpenFile::open_inode(path, access, flags);
+        Ok(Arc::new(file.with_writer(writer)))
     }
 
     /// A description of a file the kernel found or made itself, which reads
@@ -427,9 +432,10 @@ impl OpenFile {
     pub fn of_kernel(path: Path, cred: &Cred, flags: OpenFlags) -> Result<Arc<OpenFile>> {
         let access = AccessMode::from_flags(flags)?;
         let rights = path.confine_opening(cred, access, false)?;
+        let writer = path.start_writing(access)?;
         let ops = path.inode().open(cred)?.ok_or(Errno::EINVAL)?;
         let file = OpenFile::open_ops(Some(path), access, ops, flags);
-        Ok(Arc::new(file.with_rights(rights)))
+        Ok(Arc::new(file.with_rights(rights).with_writer(writer)))
     }
 
     /// A description of `path` that only names it, and that keeps `with`
@@ -461,12 +467,18 @@ impl OpenFile {
             release_hooks: Mutex::new(Vec::new()),
             unlock: Once::new(),
             rights: !Fs(0),
+            writer: None,
         }
     }
 
     /// The description with no more than `rights`.
     pub(crate) fn with_rights(mut self, rights: Fs) -> OpenFile {
         self.rights = rights;
+        self
+    }
+
+    pub(crate) fn with_writer(mut self, writer: Option<Writer>) -> OpenFile {
+        self.writer = writer;
         self
     }
 

@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::ops::{BitAnd, BitOr, Deref, Not};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use abi::Errno;
 use cred::UserNs;
 use spin::{Mutex, RwLock};
 
@@ -81,6 +82,81 @@ impl Not for MountFlags {
     }
 }
 
+/// The flags of a mount or a filesystem, and above them in the same word how
+/// many files are open for writing through it: no file opens for writing
+/// while it becomes read-only.
+struct Usage(AtomicU64);
+
+impl Usage {
+    const WRITER: u64 = 1 << 32;
+
+    fn new(flags: MountFlags) -> Usage {
+        Usage(AtomicU64::new(flags.0.into()))
+    }
+
+    fn flags(&self) -> MountFlags {
+        MountFlags(self.0.load(Ordering::Relaxed) as u32)
+    }
+
+    /// `EBUSY` if it would become read-only with a file open for writing.
+    fn set_flags(&self, flags: MountFlags) -> Result<()> {
+        let change = |usage: u64| {
+            let turns = flags.contains(MountFlags::RDONLY)
+                && !MountFlags(usage as u32).contains(MountFlags::RDONLY);
+            let writers = usage & !u64::from(u32::MAX);
+            (!turns || writers == 0).then_some(writers | u64::from(flags.0))
+        };
+        match self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, change)
+        {
+            Ok(_) => Ok(()),
+            Err(_) => Err(Errno::EBUSY),
+        }
+    }
+
+    /// Counts a file that opens for writing. `EROFS` where nothing is written.
+    fn add_writer(&self) -> Result<()> {
+        let add = |usage: u64| {
+            let read_only = MountFlags(usage as u32).contains(MountFlags::RDONLY);
+            (!read_only).then_some(usage + Usage::WRITER)
+        };
+        match self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, add)
+        {
+            Ok(_) => Ok(()),
+            Err(_) => Err(Errno::EROFS),
+        }
+    }
+
+    fn remove_writer(&self) {
+        self.0.fetch_sub(Usage::WRITER, Ordering::Release);
+    }
+}
+
+/// A file open for writing, which keeps the mount it was opened through and
+/// the filesystem from becoming read-only.
+pub(crate) struct Writer(Arc<Mount>);
+
+impl Writer {
+    pub(crate) fn new(mount: &Arc<Mount>) -> Result<Writer> {
+        mount.fs.usage.add_writer()?;
+        mount
+            .usage
+            .add_writer()
+            .inspect_err(|_| mount.fs.usage.remove_writer())?;
+        Ok(Writer(mount.clone()))
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.0.usage.remove_writer();
+        self.0.fs.usage.remove_writer();
+    }
+}
+
 /// A filesystem for as long as any mount shows it.
 pub(crate) struct Mounted {
     fs: Arc<dyn FileSystem>,
@@ -89,8 +165,9 @@ pub(crate) struct Mounted {
     pub(crate) owner: UserNs,
     /// What it was said to be mounted from, if anything was.
     source: Option<Vec<u8>>,
-    /// Whether nothing changes through any mount of it.
-    read_only: AtomicBool,
+    /// The files open for writing through any mount of it, and
+    /// [`MountFlags::RDONLY`] if nothing changes through any.
+    usage: Usage,
     /// What Landlock has rules for.
     pub(crate) ruled: Arc<Ruled>,
 }
@@ -101,7 +178,7 @@ impl Mounted {
             fs,
             owner: with.owner,
             source: with.source,
-            read_only: AtomicBool::new(with.read_only),
+            usage: Usage::new(read_only_flag(with.read_only)),
             ruled: Arc::default(),
         })
     }
@@ -115,14 +192,28 @@ impl Mounted {
     }
 
     pub(crate) fn read_only(&self) -> bool {
-        self.read_only.load(Ordering::Relaxed) || self.fs.read_only()
+        self.usage.flags().contains(MountFlags::RDONLY) || self.fs.read_only()
     }
 
-    /// Takes changes again, or stops taking them.
+    /// Takes changes again, or stops taking them, which is `EBUSY` with a
+    /// file open for writing.
     pub(crate) fn remount(&self, read_only: bool) -> Result<()> {
-        self.fs.remount(read_only)?;
-        self.read_only.store(read_only, Ordering::Relaxed);
-        Ok(())
+        if !read_only {
+            self.fs.remount(false)?;
+            return self.usage.set_flags(MountFlags::default());
+        }
+        let before = self.usage.flags();
+        self.usage.set_flags(MountFlags::RDONLY)?;
+        self.fs.remount(true).inspect_err(|_| {
+            let _ = self.usage.set_flags(before);
+        })
+    }
+}
+
+fn read_only_flag(read_only: bool) -> MountFlags {
+    match read_only {
+        true => MountFlags::RDONLY,
+        false => MountFlags::default(),
     }
 }
 
@@ -160,8 +251,9 @@ pub(crate) struct Mount {
     /// Held by the kernel outside every tree, such as the filesystem behind
     /// `memfd_create`: its names print from its own root.
     pub(crate) internal: bool,
-    /// The mount's [`MountFlags`]. `MS_REMOUNT` changes them.
-    flags: AtomicU32,
+    /// The mount's [`MountFlags`], which `MS_REMOUNT` changes, and the files
+    /// open for writing through it.
+    usage: Usage,
     /// Those of them that stay, because a more privileged namespace set
     /// them.
     kept_flags: AtomicU32,
@@ -203,7 +295,7 @@ impl Mount {
             fs,
             root,
             internal,
-            flags: AtomicU32::new(flags.0),
+            usage: Usage::new(flags),
             kept_flags: AtomicU32::new(0),
             locked: AtomicBool::new(false),
             place: RwLock::default(),
@@ -225,11 +317,13 @@ impl Mount {
     }
 
     pub(crate) fn flags(&self) -> MountFlags {
-        MountFlags(self.flags.load(Ordering::Relaxed))
+        self.usage.flags()
     }
 
-    pub(crate) fn set_flags(&self, flags: MountFlags) {
-        self.flags.store(flags.0, Ordering::Relaxed);
+    /// `EBUSY` if the mount would become read-only with a file open for
+    /// writing through it.
+    pub(crate) fn set_flags(&self, flags: MountFlags) -> Result<()> {
+        self.usage.set_flags(flags)
     }
 
     /// Whether the flags may become `flags`: those that a more privileged
