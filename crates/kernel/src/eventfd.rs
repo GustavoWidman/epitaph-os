@@ -75,12 +75,7 @@ impl FileOps for EventFd {
     }
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
-        let bytes: [u8; 8] = buf
-            .get(..8)
-            .ok_or(Errno::EINVAL)?
-            .try_into()
-            .expect("8 bytes");
-        let value = u64::from_ne_bytes(bytes);
+        let value = u64::from_ne_bytes(buf.try_into().map_err(|_| Errno::EINVAL)?);
         if value == u64::MAX {
             return Err(Errno::EINVAL);
         }
