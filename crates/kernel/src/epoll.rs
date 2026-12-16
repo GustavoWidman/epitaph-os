@@ -23,10 +23,12 @@
 
 use alloc::{
     collections::{BTreeMap, VecDeque},
+    string::String,
     sync::{Arc, Weak},
     vec,
     vec::Vec,
 };
+use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use abi::{EpollEvent, EpollFlags, Errno};
@@ -590,6 +592,38 @@ impl FileOps for Epoll {
                 file.forget_release(&watcher);
             }
         }
+    }
+
+    /// Lists registrations without holding the ready list lock while
+    /// inspecting a file, whose last reference may go away here.
+    fn fdinfo(&self) -> String {
+        let interests: Vec<_> = {
+            let state = self.state.lock();
+            state
+                .interest
+                .values()
+                .map(|interest| Look::begin(interest.clone(), &state))
+                .collect()
+        };
+        let mut text = String::new();
+        for look in interests {
+            let Some(file) = look.interest.file.upgrade() else {
+                continue;
+            };
+            let stat = file.stat();
+            let dev = vfs::Dev::decode(stat.dev);
+            let device = u64::from(dev.major) << 20 | u64::from(dev.minor);
+            let _ = writeln!(
+                text,
+                "tfd: {:8} events: {:8x} data: {:16x}  pos:{} ino:{:x} sdev:{device:x}",
+                look.interest.key.fd,
+                look.events,
+                look.data,
+                file.position(),
+                stat.ino
+            );
+        }
+        text
     }
 
     fn name(&self) -> Vec<u8> {
