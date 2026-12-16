@@ -236,6 +236,9 @@ impl BlockFile {
         };
         let mut batch = Batch::new(&self.device);
         buffer.push(&mut batch, op, offset / SECTOR_SIZE, 0, len)?;
+        if op == Op::Write {
+            crate::process::count_disk_write(len as u64, false);
+        }
         let (done, buffer) = batch.submit_buffer(buffer);
         Ok(Box::new(Direct {
             done,
@@ -296,6 +299,7 @@ impl FileOps for BlockFile {
         }
         let len = buf.len().min((size - offset.min(size)) as usize);
         self.device.cache.write(&self.device, offset, &buf[..len])?;
+        crate::process::count_disk_write(len as u64, false);
         Ok(len)
     }
 

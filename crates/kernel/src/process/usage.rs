@@ -41,6 +41,8 @@ impl Events {
         self.switches.voluntary += other.switches.voluntary;
         self.switches.involuntary += other.switches.involuntary;
         self.io.disk_read += other.io.disk_read;
+        self.io.disk_written += other.io.disk_written;
+        self.io.cancelled += other.io.cancelled;
         self.io.read += other.io.read;
         self.io.written += other.io.written;
         self.io.reads += other.io.reads;
@@ -53,6 +55,10 @@ impl Events {
 pub struct Io {
     /// Bytes requested from block devices, including reads ahead.
     pub disk_read: u64,
+    /// Pages dirtied for the first time and bytes sent by direct writes.
+    pub disk_written: u64,
+    /// Dirty bytes discarded by truncation or hole punching.
+    pub cancelled: u64,
     /// The bytes that calls read, from whatever file.
     pub read: u64,
     pub written: u64,
@@ -64,6 +70,8 @@ pub struct Io {
 /// [`Io`] of a thread, which nobody else counts.
 pub(super) struct IoCounter {
     disk_read: AtomicU64,
+    disk_written: AtomicU64,
+    cancelled: AtomicU64,
     read: AtomicU64,
     written: AtomicU64,
     reads: AtomicU64,
@@ -74,6 +82,8 @@ impl IoCounter {
     pub const fn new() -> IoCounter {
         IoCounter {
             disk_read: AtomicU64::new(0),
+            disk_written: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
             read: AtomicU64::new(0),
             written: AtomicU64::new(0),
             reads: AtomicU64::new(0),
@@ -84,6 +94,8 @@ impl IoCounter {
     fn get(&self) -> Io {
         Io {
             disk_read: self.disk_read.load(Ordering::Relaxed),
+            disk_written: self.disk_written.load(Ordering::Relaxed),
+            cancelled: self.cancelled.load(Ordering::Relaxed),
             read: self.read.load(Ordering::Relaxed),
             written: self.written.load(Ordering::Relaxed),
             reads: self.reads.load(Ordering::Relaxed),
@@ -99,6 +111,23 @@ pub fn count_disk_read(bytes: u64) {
             thread.io.disk_read.fetch_add(bytes, Ordering::Relaxed);
         }
     });
+}
+
+/// Charge the writer when it creates the work, before a flusher takes it.
+pub fn count_disk_write(bytes: u64, cancelled: bool) {
+    if bytes != 0 {
+        sched::with_current(|task| {
+            if let Some(thread) = task.user() {
+                let io = &thread.io;
+                let counter = if cancelled {
+                    &io.cancelled
+                } else {
+                    &io.disk_written
+                };
+                counter.fetch_add(bytes, Ordering::Relaxed);
+            }
+        });
+    }
 }
 
 /// Counts a call of the calling thread and the bytes it moved.
