@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use cases::ev;
 use cases::identity::{expect, isolated, must};
 use cases::memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_RW};
-use cases::raw::{call, Sys, EBADF, EEXIST, EFAULT, EINVAL, ENOMEM, ENXIO, EOPNOTSUPP, EPERM};
+use cases::raw::{call, Sys, EBADF, EEXIST, EFAULT, EINVAL, ENXIO, EOPNOTSUPP, EPERM};
 use cases::uring::{
     enter, map, register, set_up, setup, sq, sqe, Arg, Op, Params, Ring, Sqe, Time,
 };
@@ -110,7 +110,7 @@ fn mappings() {
     let ring = Ring::new(8);
     let fd = ring.as_raw_fd();
     let same = must(map(fd, OFF_CQ_RING, PAGE), "map the completion queue");
-    expect(map(fd, 0x2000_0000, PAGE), Err(ENOMEM), "another offset");
+    expect(map(fd, 0x2000_0000, PAGE), Err(EINVAL), "another offset");
 
     // The mapping outlives the descriptor.
     let other = Region::map(1, PROT_RW, MAP_SHARED, fd);
@@ -131,7 +131,7 @@ fn given_memory() {
     params.cq_off.user_addr = at(0);
     params.sq_off.user_addr = at(2);
     let fd = must(set_up(16, &mut params), "a ring in given memory");
-    expect(map(fd.as_raw_fd(), 0, PAGE), Err(ENOMEM), "map it");
+    expect(map(fd.as_raw_fd(), 0, PAGE), Err(EINVAL), "map it");
     let ring = Ring::at(fd, params, at(0), at(2));
     for round in 0..100 {
         expect(ring.run(Sqe::nop(round)), 0, "a nop");
