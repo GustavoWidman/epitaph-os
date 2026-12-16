@@ -120,6 +120,7 @@ pub fn execve(
     }
     let personality = image.personality as u8;
     process.personality.store(personality, Ordering::Relaxed);
+    process.is_native.store(image.is_native, Ordering::Relaxed);
     {
         let mut handlers = process.signal_handlers.lock();
         if Arc::strong_count(&handlers) > 1 {

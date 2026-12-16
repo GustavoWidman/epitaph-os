@@ -85,6 +85,7 @@ pub(crate) fn orphan(
         cred: Arc::new(Cred::root()),
         program_ns: UserNs::INITIAL,
         personality: exec::HOST_PERSONALITY,
+        is_native: false,
         rlimits: limits::default_limits(),
         signal_handlers: SignalHandlers::new(),
     };

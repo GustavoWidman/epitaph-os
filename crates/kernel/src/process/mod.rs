@@ -424,6 +424,8 @@ pub struct Process {
     /// Where its personality is in [`Personality::ALL`]. Every call of every
     /// thread looks at it.
     personality: AtomicU8,
+    /// Whether its image makes calls of Epitaph's own too.
+    is_native: AtomicBool,
     rlimits: Limits,
     /// Shared with other processes only through `CLONE_SIGHAND` without
     /// `CLONE_THREAD`.
@@ -487,6 +489,7 @@ struct Birth {
     cred: Arc<Cred>,
     program_ns: UserNs,
     personality: Personality,
+    is_native: bool,
     rlimits: [Rlimit; RLIMIT_COUNT],
     signal_handlers: Arc<SignalHandlers>,
 }
@@ -533,6 +536,7 @@ impl Process {
             cred,
             program_ns,
             personality,
+            is_native,
             rlimits,
             signal_handlers,
         } = birth;
@@ -555,6 +559,7 @@ impl Process {
             cred: cred::Slot::new(cred),
             program_ns: IrqSpinLock::new(program_ns),
             personality: AtomicU8::new(personality as u8),
+            is_native: AtomicBool::new(is_native),
             rlimits: Limits::new(rlimits),
             signal_handlers: IrqSpinLock::new(signal_handlers),
             threads: IrqSpinLock::new(Vec::new()),
@@ -704,6 +709,11 @@ impl Process {
     #[inline]
     pub fn personality(&self) -> Personality {
         Personality::ALL[usize::from(self.personality.load(Ordering::Relaxed))]
+    }
+
+    /// Whether the process's image may make the calls of [`abi::native`].
+    pub fn is_native(&self) -> bool {
+        self.is_native.load(Ordering::Relaxed)
     }
 
     pub fn signal_handlers(&self) -> Arc<SignalHandlers> {
