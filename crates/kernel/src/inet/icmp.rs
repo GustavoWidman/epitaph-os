@@ -608,10 +608,9 @@ impl RawSocket {
                 bound: false,
                 remote: None,
                 options: Common {
-                    owner,
                     // As Linux makes ICMP's datagram sockets.
                     reuseaddr: ping,
-                    ..Common::default()
+                    ..Common::new(family, owner)
                 },
                 inbox: Inbox::default(),
                 hdrincl: protocol == RAW_PROTOCOL,

@@ -810,6 +810,9 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             UDP_GRO => int(udp.takes_batches().into()),
             _ => return Err(Errno::ENOPROTOOPT),
         },
+        (IPPROTO_IP, Socket::Raw(raw)) if raw.family == Family::V6 && !raw.ping => {
+            return Err(Errno::ENOPROTOOPT)
+        }
         (IPPROTO_IP, _) => match name {
             IP_UNICAST_IF => options.unicast_if.to_be_bytes().to_vec(),
             IP_LOCAL_PORT_RANGE => options.port_range.to_ne_bytes().to_vec(),
@@ -1262,6 +1265,9 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
             UDP_GRO => udp.take_batches(flag()?),
             _ => return Err(Errno::ENOPROTOOPT),
         },
+        (IPPROTO_IP, Socket::Raw(raw)) if raw.family == Family::V6 && !raw.ping => {
+            return Err(Errno::ENOPROTOOPT)
+        }
         (IPPROTO_IP, _) => {
             let number = || read_int(value, length);
             match name {

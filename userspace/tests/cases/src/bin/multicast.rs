@@ -103,6 +103,10 @@ fn link() {
         let local = a.on(|| UdpSocket::bind((any, PORT)).unwrap());
         let remote = b.on(|| UdpSocket::bind((any, PORT)).unwrap());
         let (level, looping) = if six {
+            assert_eq!(get_int(&sender, 0, 49).unwrap(), 0);
+            assert_eq!(get_int(&sender, 41, 29).unwrap(), 1);
+            set_int(&sender, 0, 49, 1).unwrap();
+            assert_eq!(get_int(&sender, 0, 49).unwrap(), 1);
             for (s, index) in [(&local, i), (&remote, j)] {
                 s.join_multicast_v6(&v6, index as u32).unwrap();
             }
