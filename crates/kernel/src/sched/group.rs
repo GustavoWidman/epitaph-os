@@ -296,6 +296,22 @@ impl CpuSched {
         });
     }
 
+    /// Queues the ordinary `task`, which wakes up here, next to `current`,
+    /// another one, which this CPU runs and which was just charged. Reports
+    /// whether `task` is to go first.
+    pub(super) fn add_next_to(&mut self, current: &Task, task: Arc<Task>) -> bool {
+        // A copy, so as not to hold the places of two tasks.
+        let others = current.in_place(|place| weighed(place).cloned());
+        task.clone().in_place(|place| {
+            let group = weighed(place);
+            self.queue.join(group, &task);
+            let running = (others.as_ref(), current);
+            let goes_first = self.queue.goes_before((group, &task), running);
+            self.queue.push(group, task);
+            goes_first
+        })
+    }
+
     /// Counts `task`, which this CPU runs, after it left as something else.
     pub(super) fn join(&mut self, task: &Task) {
         if !task.rank().is_realtime() {

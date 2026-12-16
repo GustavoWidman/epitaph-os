@@ -428,6 +428,28 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         }
     }
 
+    /// Whether `task` of `group`, which comes to this CPU, is to run before
+    /// `other` of `others`, which it runs: it had no more of what it is due,
+    /// or its group where the two are in different ones.
+    pub fn goes_before(
+        &self,
+        (group, task): (Option<&Arc<G>>, &T),
+        (others, other): (Option<&Arc<G>>, &T),
+    ) -> bool {
+        let find = |group: Option<&Arc<G>>| group.and_then(|group| self.places.get(&group.id()));
+        let mut own = (find(group).copied(), task.standing().position());
+        let mut theirs = (find(others).copied(), other.standing().position());
+        while own.0 != theirs.0 {
+            let deeper = match self.node(own.0).depth >= self.node(theirs.0).depth {
+                true => &mut own,
+                false => &mut theirs,
+            };
+            let node = self.node(deeper.0);
+            *deeper = (node.above, node.position);
+        }
+        !behind(theirs.1, own.1)
+    }
+
     /// Lets others go before `task` of `group`, which runs here: those of its
     /// group as if it had run for `nanos`, and whoever else is next.
     pub fn give_turn(&mut self, group: Option<&Arc<G>>, task: &T, nanos: u64) {

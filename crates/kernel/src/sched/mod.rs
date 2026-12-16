@@ -1,8 +1,9 @@
 //! Kernel threads and the per-CPU scheduler.
 //!
-//! Kernel code is not preempted. The timer only sets `need_resched` when a
-//! time slice ends; a task switches when it blocks, yields or exits, and
-//! later on its way back to user space.
+//! Kernel code is not preempted. The timer sets `need_resched` when a time
+//! slice ends, and so does a wakeup of a task that is to run before the one
+//! the CPU runs; a task switches when it blocks, yields or exits, and on its
+//! way back to user space.
 //!
 //! Each CPU has its own run queue under its own lock, and pops only its
 //! own. A woken task goes back to the CPU it ran on last unless that CPU is
@@ -41,7 +42,10 @@ pub use policy::{set_scheduling, ROUND};
 pub use task::{State, Switches, Task, TaskId};
 pub use wait::WaitQueue;
 
-use ::{cgroup::cpu::RunQueue, sched::Rank};
+use ::{
+    cgroup::cpu::RunQueue,
+    sched::{Policy, Rank},
+};
 
 use crate::{
     arch::{Arch, Context, Cpu, CurrentArch, Platform, User},
@@ -61,6 +65,11 @@ use crate::{
 pub const SLICE: Duration = Duration::from_millis(4);
 /// The slice of a task that gives way to all others.
 const SHORT_SLICE: Duration = Duration::from_millis(1);
+/// How long an ordinary task runs at the least before another that wakes up
+/// takes its CPU, so that those who wake each other do not spend their time
+/// on switches.
+const GUARD: Duration = Duration::from_micros(500);
+
 /// How many ticks a busy CPU lets pass before it looks for work to take from
 /// a busier one.
 const BALANCE_TICKS: u32 = 4;
@@ -76,6 +85,8 @@ pub(crate) struct CpuSched {
     realtime: policy::Realtime,
     sleepers: BTreeMap<(Instant, TaskId), Arc<Task>>,
     timers: timer::Timers,
+    /// When this CPU switched to the current task from another.
+    began: Instant,
     /// When the current task's slice ends. It matters only while another
     /// task is waiting in the queue.
     slice_end: Option<Instant>,
@@ -108,6 +119,7 @@ impl CpuSched {
             realtime: policy::Realtime::new(),
             sleepers: BTreeMap::new(),
             timers: timer::Timers::new(),
+            began: Instant::from_nanos(0),
             slice_end: None,
             idle: None,
             previous: None,
@@ -401,16 +413,47 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     task.set_cpu(cpu.id);
     task.set_state(State::Runnable);
     let was_empty = !sched.waits();
-    let rank = task.rank();
-    sched.add(task);
-    let running = cpu.rank();
-    let differs = ![Rank::NOTHING, rank].contains(&running);
-    let tell = differs && sched.meet(cpu, rank, running);
+    let (rank, running) = (task.rank(), cpu.rank());
+    let tell = if rank == Rank::ORDINARY && running == Rank::ORDINARY {
+        sched.meet_equal(cpu, task)
+    } else {
+        sched.add(task);
+        let differs = ![Rank::NOTHING, rank].contains(&running);
+        differs && sched.meet(cpu, rank, running)
+    };
     if ptr::eq(cpu, percpu::this()) {
         sched.arm();
     } else if was_empty || tell {
         drop(sched);
         smp::kick(cpu);
+    }
+}
+
+impl CpuSched {
+    /// Queues the ordinary `task` on `cpu`, whose state this is and which runs
+    /// another one. If `task` is further behind, it goes first, though not
+    /// before the other has run for a while. Reports whether `cpu` has to
+    /// know.
+    fn meet_equal(&mut self, cpu: &PerCpu, task: Arc<Task>) -> bool {
+        // SAFETY: the current task stays the CPU's until it switches, for
+        // which it needs the lock of this.
+        let current = unsafe { &*cpu.current.load(Ordering::Relaxed) };
+        let waits = task.scheduling().policy == Policy::Batch;
+        let now = time::now();
+        self.charge(current, now);
+        if !self.add_next_to(current, task) || waits {
+            return false;
+        }
+        let due = self.began + GUARD;
+        if due <= now {
+            cpu.ask_to_switch();
+            return true;
+        }
+        let sooner = self.slice_end.is_none_or(|end| due < end);
+        if sooner {
+            self.slice_end = Some(due);
+        }
+        sooner
     }
 }
 
@@ -705,6 +748,7 @@ fn switch(yields: bool) {
         CurrentArch::cpu().restore_interrupts(interrupts);
         return;
     }
+    sched.began = now;
     prev.count_switch(prev_state != State::Running);
     sched.previous = Some(prev.clone());
     drop(sched);
