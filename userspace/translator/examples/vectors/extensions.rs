@@ -4,6 +4,7 @@
 use super::{integer::sample, Arch, Random, SEED};
 
 pub(super) fn check() {
+    super::program::shift_faults();
     movbe(&mut Random(SEED ^ 0xf038));
     float_branches(&mut Random(SEED ^ 0x2e2f));
     carryless(&mut Random(SEED ^ 0x443a));

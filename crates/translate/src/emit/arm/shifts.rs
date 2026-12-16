@@ -4,7 +4,7 @@
 
 use super::{Arm, Place};
 use crate::ir::{Instruction, Shift, ShiftKind::*};
-use crate::{A, C, N, P, V, Z};
+use crate::{FlagSource, ShiftRecovery, A, C, N, P, V, Z};
 
 const CX: u32 = 7;
 const RESULT: u32 = 3;
@@ -69,6 +69,40 @@ impl Arm {
         self.write_nzcv(5); // MSR NZCV,X5
     }
 
+    // Keep the old operand instead of computing six flags that can
+    // only be observed if a subsequent memory access faults.
+    pub(super) fn lazy_shift(
+        &mut self,
+        i: &Instruction,
+        rest: &[Instruction],
+    ) -> Option<FlagSource> {
+        let shift = i.shift?;
+        if !self.native_flags
+            || matches!(shift.kind, RotateLeft | RotateRight)
+            || shift.count == Some(0)
+            || (shift.count.is_none() && shift.reg == 1)
+            || !i.writes.iter().any(|w| (C..=A).contains(&w.0))
+        {
+            return None;
+        }
+        let recipe = FlagSource::Shift(ShiftRecovery(shift));
+        if self.until_overwrite(recipe, rest) != recipe {
+            return None;
+        }
+        let src = self.reg(Place::State(shift.reg)).unwrap();
+        self.mov(4, src);
+        self.shift_result(shift, src, src);
+        Some(recipe)
+    }
+
+    fn shift_result(&mut self, shift: Shift, dst: u32, src: u32) {
+        if let Some(n) = shift.count {
+            self.shift_immediate(shift.kind, shift.bits, dst, src, n);
+        } else {
+            self.shift_variable(shift.kind, shift.bits, dst, src, CX);
+        }
+    }
+
     pub(super) fn shift_register(&mut self, shift: Shift, i: &Instruction) {
         let live = |r| i.writes.iter().any(|w| w.0 == r);
         if i.writes.is_empty() {
@@ -77,11 +111,7 @@ impl Arm {
         let src = self.reg(Place::State(shift.reg)).unwrap();
         let flags = (C..=A).any(live) && shift.count != Some(0);
         let dst = if flags { RESULT } else { src };
-        if let Some(n) = shift.count {
-            self.shift_immediate(shift.kind, shift.bits, dst, src, n);
-        } else {
-            self.shift_variable(shift.kind, shift.bits, dst, src, CX);
-        }
+        self.shift_result(shift, dst, src);
         if !flags {
             return;
         }

@@ -264,3 +264,45 @@ fn programs(stack: bool) {
         }
     }
 }
+
+pub(super) fn shift_faults() {
+    if HOST != Arch::Arm {
+        return;
+    }
+    let mut rng = Random(SEED ^ 0x45c1);
+    for wide in [false, true] {
+        for group in [4, 5, 7] {
+            for variable in [false, true] {
+                for count in [0, 1, 4, 31, 32, 63, 64, 255] {
+                    let mut c = super::integer::sample(Arch::X86, &mut rng);
+                    c.before.r[1] = (rng.next() & !255) | u64::from(count);
+                    if wide {
+                        c.bytes.push(0x48);
+                    }
+                    c.bytes
+                        .extend([if variable { 0xd3 } else { 0xc1 }, 0xc0 | (group << 3)]);
+                    if !variable {
+                        c.bytes.push(count);
+                    }
+                    // The shift alone must publish flags on exit. In
+                    // the longer block only a fault can observe them.
+                    let (expected, _) = c.execute(false);
+                    // MOV EBX,[RSI+4096]; CMP EAX,EDX
+                    c.bytes.extend([0x8b, 0x9e, 0, 0x10, 0, 0, 0x39, 0xd0]);
+                    for private_memory in [false, true] {
+                        let mut snapshot = State::default();
+                        protect(&mut snapshot);
+                        c.linked_with(translate::Features {
+                            private_memory,
+                            ..host::features()
+                        });
+                        let sentinel = u64::from_le_bytes([SENTINEL; 8]);
+                        completed(8, [sentinel; 2]);
+                        assert_eq!(snapshot, expected, "{:02x?}", c.bytes);
+                    }
+                }
+            }
+        }
+    }
+    fault::install().unwrap();
+}

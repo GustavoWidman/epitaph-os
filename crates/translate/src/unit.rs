@@ -376,6 +376,25 @@ mod tests {
     }
 
     #[test]
+    fn shift_recovery_requires_the_original_count() {
+        for change_count in [false, true] {
+            // SHR EAX,CL; MOV ECX or EBX,EDX; MOV EBX,[RSI]; CMP EAX,EDX
+            let dst = if change_count { 0xd1 } else { 0xd3 };
+            let bytes = [0xd3, 0xe8, 0x89, dst, 0x8b, 0x1e, 0x39, 0xd0, 0x0f, 0x05];
+            let code = unit(X86, Arm, Features::default(), 0, 0, |p| {
+                bytes.get(p as usize..)
+            })
+            .unwrap()
+            .text;
+            let load = code.sites.iter().find(|s| s.pc == 4).unwrap();
+            assert_eq!(
+                matches!(load.flags, crate::FlagSource::Shift(_)),
+                !change_count
+            );
+        }
+    }
+
+    #[test]
     fn deferred_flags_cover_faults_and_alignment_stubs() {
         use crate::FlagSource::*;
         // IMUL EAX,ECX; MOV EBX,[RSI]; ADD EAX,EDX; MOV EBX,[RSI];

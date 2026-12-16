@@ -82,6 +82,47 @@ pub enum Exit {
     X87(X87),
 }
 
+/// The instruction that produced the last result. X4 retains its
+/// input and a variable count remains available in the pinned RCX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShiftRecovery(crate::ir::Shift);
+
+impl ShiftRecovery {
+    fn flags(self, regs: &[u64; 31]) -> Option<[u64; 6]> {
+        use crate::ir::ShiftKind::*;
+        let shift = self.0;
+        let bits = shift.bits;
+        let count = shift.count.unwrap_or(regs[7] as u8) & (bits - 1);
+        if count == 0 {
+            return None;
+        }
+        let value = regs[4] & ir::mask(bits);
+        let sign = |v: u64| v >> (bits - 1);
+        let last = (value >> (count - 1)) & 1;
+        let (result, carry, overflow) = match shift.kind {
+            Left => {
+                let result = (value << count) & ir::mask(bits);
+                let carry = (value >> (bits - count)) & 1;
+                (result, carry, carry ^ sign(result))
+            }
+            Right => (value >> count, last, sign(value)),
+            SignedRight => {
+                let signed = ((value << (64 - bits)) as i64) >> (64 - bits);
+                ((signed >> count) as u64 & ir::mask(bits), last, 0)
+            }
+            RotateLeft | RotateRight => unreachable!(),
+        };
+        Some([
+            carry,
+            u64::from(result == 0),
+            sign(result),
+            overflow,
+            u64::from((result as u8).count_ones().is_multiple_of(2)),
+            ((value ^ result) >> 4) & 1,
+        ])
+    }
+}
+
 /// Where to recover guest flags at a synchronous fault.
 /// Arm hosts use inverted carry at links. On x86 hosts the normal
 /// source at a link is the flag homes in State.
@@ -93,6 +134,8 @@ pub enum FlagSource {
     Direct,
     /// X4 contains the full signed product of two 32-bit operands.
     Product,
+    /// A shift defers its status until a synchronous fault.
+    Shift(ShiftRecovery),
     /// The x86 host is re-entering an Arm loop with CMP flags still live.
     ArmCompare,
     /// A paired store is using RBX as a compare-exchange operand.
@@ -116,6 +159,13 @@ impl FlagSource {
     pub fn recover(self, pstate: u64, regs: &[u64; 31]) -> [u64; 6] {
         let [c, z, n, v] = [29, 30, 31, 28].map(|bit| (pstate >> bit) & 1u64);
         let (carry, overflow) = match self {
+            Self::Shift(s) => {
+                if let Some(flags) = s.flags(regs) {
+                    return flags;
+                }
+                // A masked count of zero preserves the incoming flags.
+                (c ^ 1, v)
+            }
             Self::Inverted => (c ^ 1, v),
             Self::ArmCompare | Self::SavedRbx => unreachable!(),
             Self::Direct => (c, v),

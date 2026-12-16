@@ -119,6 +119,9 @@ trait Machine {
     fn arithmetic(&mut self, _op: Arithmetic, _args: [Place; 2], _flags: FlagSource) {
         unreachable!()
     }
+    fn defer_shift(&mut self, _i: &Instruction, _rest: &[Instruction]) -> Option<FlagSource> {
+        None
+    }
     fn fault_flags(&self, _op: Arithmetic, _rest: &[Instruction]) -> FlagSource {
         FlagSource::Inverted
     }
@@ -204,6 +207,12 @@ fn body<M: Machine>(
             offset: m.code().len(),
             pc: i.pc,
         });
+        if i.shift.is_some() {
+            if let Some(source) = m.defer_shift(i, &insns[index + 1..]) {
+                flags = source;
+                continue;
+            }
+        }
         if m.instruction(i, features) {
             // A standalone block includes the fallthrough PC among
             // the final instruction's writes. Linked direct edges do not.

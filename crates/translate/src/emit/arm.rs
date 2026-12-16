@@ -436,6 +436,13 @@ impl Machine for Arm {
             self.ret(30)
         }
     }
+    fn defer_shift(
+        &mut self,
+        i: &crate::ir::Instruction,
+        rest: &[crate::ir::Instruction],
+    ) -> Option<FlagSource> {
+        self.lazy_shift(i, rest)
+    }
     fn fault_flags(
         &self,
         op: crate::ir::Arithmetic,

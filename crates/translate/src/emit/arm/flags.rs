@@ -45,7 +45,6 @@ impl Arm {
         op: crate::ir::Arithmetic,
         rest: &[crate::ir::Instruction],
     ) -> FlagSource {
-        use crate::ir::Value::Reg;
         let source = match op.op {
             Add if op.bits >= 32
                 && op.carry != Carry::Preserve
@@ -58,10 +57,31 @@ impl Arm {
             }
             _ => return FlagSource::Inverted,
         };
+        self.until_overwrite(source, rest)
+    }
+    pub(super) fn until_overwrite(
+        &self,
+        source: FlagSource,
+        rest: &[crate::ir::Instruction],
+    ) -> FlagSource {
+        use crate::ir::Value::Reg;
         // The next full flag writer must be reachable without observing
         // flags, using X4 as scratch, or taking an early exit. Loads and
         // stores are safe because their signal sites retain this recipe.
         for i in rest {
+            if let FlagSource::Shift(recipe) = source {
+                // A masked count of zero also needs the old NZCV.
+                // Restrict the window to plain moves and addressing.
+                if (recipe.0.count.is_none() && i.writes.iter().any(|w| w.0 == 1))
+                    || self.specialized(i)
+                    || i.scalar.is_some()
+                    || i.steps.iter().filter(|s| s.live).any(|s| {
+                        matches!(s.op, Op::Compute(op) if !matches!(op, Add | AddShift(_) | Sub | And | Shl | Shr))
+                    })
+                {
+                    break;
+                }
+            }
             if i.condition.is_some()
                 || i.steps.iter().filter(|s| s.live).any(|s| {
                     !matches!(
