@@ -382,8 +382,7 @@ fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u6
         FcntlCmd::F_SETFL => {
             let file = files.get(fd)?;
             let flags = OpenFlags::decode(personality, arg as u32);
-            if !flags.contains(OpenFlags::O_APPEND)
-                && file.access().is_some_and(|access| access.writable())
+            if flags.contains(OpenFlags::O_APPEND) != file.flags().contains(OpenFlags::O_APPEND)
                 && file
                     .path()
                     .is_some_and(|path| path.has_flag(vfs::flags::APPEND))
