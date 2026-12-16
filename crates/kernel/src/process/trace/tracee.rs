@@ -278,7 +278,7 @@ pub(crate) fn enter_call(frame: &mut TrapFrame) -> bool {
         frame.resume_call();
     }
     let current = current();
-    !mode.emulates && !matches!(current.process().life(), Life::Exiting(_))
+    !mode.emulates && !signal::is_killed(current.thread())
 }
 
 /// Has the calling thread, behind a system call, stop for a tracer that

@@ -20,7 +20,7 @@ use crate::{
     process::{
         self, current,
         seccomp::{self, Action, Answer, Filter, Listener, Mode, Notifier, Refusal},
-        signal, trace, ExitStatus, Life,
+        signal, trace, ExitStatus,
     },
     uaccess,
 };
@@ -167,7 +167,7 @@ fn judge(personality: Personality, frame: &mut TrapFrame, mode: Mode, asks: bool
                 return false;
             }
             frame.resume_call();
-            let ends = matches!(current().process().life(), Life::Exiting(_));
+            let ends = signal::is_killed(current().thread());
             // It may have made another call of it, or none.
             return !ends
                 && frame.syscall_number() as i32 >= 0
