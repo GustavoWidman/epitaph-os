@@ -272,6 +272,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             if apps {
                 let mut paths = nix_store::fetch(target.apps_env())?;
                 paths.add(liburing_tests(target)?)?;
+                paths.add(nix_store::build(&format!("ltp-tests-{}", target.as_str()))?)?;
                 build_store_disk(
                     target,
                     Image::Apps.as_str(),

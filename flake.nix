@@ -88,6 +88,7 @@
           qemu-utils
           runc
           shadow
+          util-linux
           valkey
         ]);
         # What the debug image's disk holds, likewise: the debuggers, and
@@ -100,6 +101,10 @@
             nixpkgs.legacyPackages.${system}.hello.drvPath;
         # liburing's tests, which the store and apps images' disks also hold.
         liburingTests = target: import ./userspace/tests/liburing {
+          host = pkgs;
+          target = nixpkgs.legacyPackages.${target};
+        };
+        ltpTests = target: import ./userspace/tests/ltp {
           host = pkgs;
           target = nixpkgs.legacyPackages.${target};
         };
@@ -163,6 +168,8 @@
           nixos-aarch64 = tested system "aarch64" [ ./nixos/epitaph.nix ];
           nixos-x86_64-systemd = tested system "x86_64" [ ./nixos/without-bus.nix ];
           nixos-aarch64-systemd = tested system "aarch64" [ ./nixos/without-bus.nix ];
+          ltp-tests-x86_64 = ltpTests "x86_64-linux";
+          ltp-tests-aarch64 = ltpTests "aarch64-linux";
           liburing-tests-x86_64 = liburingTests "x86_64-linux";
           liburing-tests-aarch64 = liburingTests "aarch64-linux";
         };
