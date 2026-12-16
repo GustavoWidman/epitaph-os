@@ -90,6 +90,48 @@ fn made() {
     let refused = set(wrong, "mode", Some("rather")).and_then(|_| command(wrong, CREATE));
     expect(refused, Err(EINVAL), "a wrong option");
     close(wrong);
+    let bare = must(fsopen("overlay"), "fsopen");
+    expect(command(bare, CREATE), Err(EINVAL), "without its layers");
+    expect(set(bare, "ro", None), Err(EBUSY), "an option after it");
+    expect(fsmount(bare, 0), Err(EINVAL), "a mount of nothing");
+    close(bare);
+}
+
+/// What made a filesystem changes it once it is mounted, until a change
+/// fails.
+fn changed() {
+    let setup = must(fsopen("tmpfs"), "fsopen");
+    must(set(setup, "size", Some("1m")), "a size");
+    must(command(setup, CREATE), "create");
+    expect(command(setup, RECONFIGURE), Err(EBUSY), "a change too soon");
+    let mount = must(fsmount(setup, 0), "fsmount");
+    must(attach(mount, "made"), "attach");
+    close(mount);
+    expect(command(setup, CREATE), Err(EBUSY), "a second one");
+
+    let large = || fs::write(path("made/file"), vec![1; 3 << 19]).is_ok();
+    expect(large(), false, "a file too large");
+    must(set(setup, "size", Some("2m")), "a size");
+    must(command(setup, RECONFIGURE), "more room");
+    expect(large(), true, "a file that fits");
+    must(set(setup, "ro", None), "ro");
+    must(command(setup, RECONFIGURE), "read-only");
+    expect(writing("made/file"), Some(EROFS), "a write after that");
+    expect(&*options("made"), "rw,relatime", "the mount");
+    must(set(setup, "rw", None), "rw");
+    must(command(setup, RECONFIGURE), "writable");
+
+    let written = must(fs::File::create(path("made/file")), "a file");
+    must(set(setup, "ro", None), "ro");
+    expect(
+        command(setup, RECONFIGURE),
+        Err(EBUSY),
+        "while it is written",
+    );
+    drop(written);
+    expect(set(setup, "ro", None), Err(EBUSY), "after a failure");
+    must(umount(&path("made"), 0), "umount");
+    close(setup);
 }
 
 /// `fspick` changes the filesystem, not the mount.
@@ -102,7 +144,14 @@ fn picked() {
     close(setup);
     expect(writing("made/file"), Some(EROFS), "a write");
     expect(&*options("made"), "rw,relatime", "the mount");
-    must(umount(&path("made"), 0), "umount");
+    let setup = must(call(Sys::fspick, [CWD, at(&name), 0]), "fspick");
+    expect(fsmount(setup, 0), Err(EBUSY), "a mount of it");
+    must(umount(&path("made"), 0), "umount of what is picked");
+    must(
+        command(setup, RECONFIGURE),
+        "a change with nobody to see it",
+    );
+    close(setup);
     let inside = text(&path("made"));
     let root = call(Sys::fspick, [CWD, at(&inside), 0]);
     expect(root, Err(EINVAL), "a directory that is no mount");
@@ -288,6 +337,7 @@ fn main() {
             must(fs::create_dir(path(name)), name);
         }
         made();
+        changed();
         picked();
         copied();
         attributes();
