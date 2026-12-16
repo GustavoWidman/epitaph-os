@@ -3,7 +3,7 @@
 sleep 5
 while read -r name value unit; do
     case $name in
-    MemT*|MemF*|MemA*|Cached:|Slab:|AnonP*|KernelS*|PageT*|Percpu:)
+    MemT*|MemF*|MemA*|Buffers:|Cached:|Slab:|AnonP*|KernelS*|PageT*|VmallocU*|Percpu:)
         echo "bench idle_nixos_${name%:} $value KiB" > /dev/console ;;
     esac
 done < /proc/meminfo

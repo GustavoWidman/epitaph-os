@@ -16,6 +16,7 @@ use core::{
 
 use super::{
     frame,
+    tally::{self, Use},
     tlb::{self, Scope},
     PhysAddr, VirtAddr, KERNEL_DYNAMIC_END, KERNEL_DYNAMIC_START, PAGE_SIZE, USER_END,
 };
@@ -111,7 +112,7 @@ pub fn map(
     for _ in 0..frame::RECLAIM_TRIES {
         let mapped = {
             let _kernel = KERNEL_TABLES.lock();
-            LeafTable::make_from(root, virt, frame::alloc_zeroed_frame_once).and_then(place)
+            LeafTable::make_from(root, virt, allocate_table_once).and_then(place)
         };
         if mapped != Err(MapError::OutOfMemory) || !frame::reclaim_for(0) {
             return mapped;
@@ -402,7 +403,7 @@ pub fn free_user_root(root: PhysAddr) {
             free_tables(CurrentArch::entry_address(entry), LEVELS - 1);
         }
     }
-    frame::free_frames(root, 0);
+    free_table(root);
 }
 
 fn free_tables(table_frame: PhysAddr, level: usize) {
@@ -413,7 +414,7 @@ fn free_tables(table_frame: PhysAddr, level: usize) {
             }
         }
     }
-    frame::free_frames(table_frame, 0);
+    free_table(table_frame);
 }
 
 pub fn translate(root: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {
@@ -472,7 +473,17 @@ pub fn map_mmio(phys: PhysAddr, len: usize) -> Result<VirtAddr, MapError> {
 
 /// A zeroed frame for a page table.
 pub fn allocate_table() -> Option<PhysAddr> {
-    frame::alloc_zeroed_frames(0)
+    frame::alloc_zeroed_frames(0).inspect(|_| tally::add(Use::Tables, 1))
+}
+
+/// [`allocate_table`] without reclaiming.
+fn allocate_table_once() -> Option<PhysAddr> {
+    frame::alloc_zeroed_frame_once().inspect(|_| tally::add(Use::Tables, 1))
+}
+
+fn free_table(table: PhysAddr) {
+    tally::add(Use::Tables, -1);
+    frame::free_frames(table, 0);
 }
 
 /// Releases a loader-built table and every table below it. `level` is 4

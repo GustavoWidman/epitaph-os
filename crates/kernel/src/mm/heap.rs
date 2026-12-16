@@ -22,7 +22,9 @@ use core::{
 use super::{
     cache,
     frame::{self, FrameState, Purpose, MAX_ORDER, NO_PFN},
-    scattered, PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
+    scattered,
+    tally::{self, Use},
+    PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
 };
 use crate::sync::IrqSpinLock;
 
@@ -165,13 +167,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
                     unsafe { HEAP.lock().free(class, ptr) }
                 }
             }
-            None => {
-                if scattered::contains(ptr as u64) {
-                    scattered::free(VirtAddr::new(ptr as u64), pages_of(layout));
-                } else {
-                    frame::put_frames(direct_map_phys(ptr));
-                }
-            }
+            None => free_large(ptr as u64, layout),
         }
     }
 
@@ -244,6 +240,7 @@ impl Heap {
             }
             let order = info.order();
             info.set_note(0);
+            tally::add(Use::Slabs, -(1 << order));
             frame::free_frames(PhysAddr::from_pfn(slab), order);
         } else if next.is_null() {
             cache.push(slab);
@@ -270,6 +267,7 @@ fn new_slab(class: usize) -> Option<usize> {
         next = object;
     }
     frame::page_info(slab).set_slab(0, 0);
+    tally::add(Use::Slabs, 1 << order);
     Some(slab.pfn())
 }
 
@@ -351,21 +349,44 @@ fn pages_of(layout: Layout) -> usize {
 /// frames serve as well.
 fn alloc_large(layout: Layout) -> Option<VirtAddr> {
     let pages = pages_of(layout);
+    if is_contents(layout) {
+        return frame::alloc_frame(Purpose::Contents).map(PhysAddr::to_virt);
+    }
     if pages == 1 {
-        // Only a `vfs::Page` asks to be aligned to one.
-        let purpose = match layout.align() {
-            PAGE_SIZE => Purpose::Contents,
-            _ => Purpose::Kernel,
-        };
-        return frame::alloc_frame(purpose).map(PhysAddr::to_virt);
+        let page = frame::alloc_frame(Purpose::Kernel)?;
+        tally::add(Use::Buffers, 1);
+        return Some(page.to_virt());
     }
     let order = pages.next_power_of_two().trailing_zeros() as usize;
     let block = (order <= MAX_ORDER).then(|| frame::alloc_frames_once(order));
-    match block.flatten() {
-        Some(block) => Some(block.to_virt()),
-        None if pages <= scattered::MAX_PAGES => scattered::alloc(pages),
-        None => None,
+    let (buffer, taken) = match block.flatten() {
+        Some(block) => (block.to_virt(), 1 << order),
+        None if pages <= scattered::MAX_PAGES => (scattered::alloc(pages)?, pages),
+        None => return None,
+    };
+    tally::add(Use::Buffers, taken as i64);
+    Some(buffer)
+}
+
+/// Frees what [`alloc_large`] gave for `layout`.
+fn free_large(start: u64, layout: Layout) {
+    if scattered::contains(start) {
+        let pages = pages_of(layout);
+        tally::add(Use::Buffers, -(pages as i64));
+        return scattered::free(VirtAddr::new(start), pages);
     }
+    let block = PhysAddr::from_direct(start);
+    if !is_contents(layout) {
+        let pages = 1i64 << frame::page_info(block).order();
+        tally::add(Use::Buffers, -pages);
+    }
+    frame::put_frames(block);
+}
+
+/// Whether `layout` is that of a `vfs::Page`, which alone asks to be aligned
+/// to a page. Whoever uses it counts it.
+fn is_contents(layout: Layout) -> bool {
+    layout.size() == PAGE_SIZE && layout.align() == PAGE_SIZE
 }
 
 fn direct_map_phys(ptr: *mut u8) -> PhysAddr {

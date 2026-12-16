@@ -27,7 +27,11 @@ use crate::{
     ipc::proc as ipc,
     locks,
     log::{self, kmsg, syslog, LEVELS},
-    mm::{self, user::layout},
+    mm::{
+        self,
+        tally::{self, Use},
+        user::layout,
+    },
     namespace::{Clock, Net},
     netdev, percpu,
     process::{self, coredump, pid::PID_MAX, trace::access},
@@ -778,12 +782,14 @@ fn meminfo() -> String {
     let kib = |bytes: u64| bytes / 1024;
     let pages = |pages: u64| pages * (mm::PAGE_SIZE as u64 / 1024);
     let shared = memory::in_use(Kind::Shared);
+    let buffers: usize = block::devices().iter().map(|disk| disk.cache.len()).sum();
+    let slabs = tally::pages(Use::Slabs);
     let mut out = String::new();
     for (name, value) in [
         ("MemTotal", kib(stats.total_bytes)),
         ("MemFree", kib(stats.free_bytes)),
         ("MemAvailable", pages(memory::available())),
-        ("Buffers", 0),
+        ("Buffers", pages(buffers as u64)),
         ("Cached", pages(memory::in_use(Kind::File) + shared)),
         ("SwapCached", 0),
         ("Active", 0),
@@ -793,8 +799,14 @@ fn meminfo() -> String {
         ("Dirty", pages(ext4::dirty_pages() as u64)),
         ("AnonPages", pages(memory::in_use(Kind::Private))),
         ("Shmem", pages(shared)),
+        ("Slab", pages(slabs)),
+        ("SReclaimable", 0),
+        ("SUnreclaim", pages(slabs)),
+        ("KernelStack", pages(tally::pages(Use::Stacks))),
+        ("PageTables", pages(tally::pages(Use::Tables))),
         ("CommitLimit", kib(stats.total_bytes)),
         ("Committed_AS", kib(stats.total_bytes - stats.free_bytes)),
+        ("VmallocUsed", pages(tally::pages(Use::Buffers))),
         ("HugePages_Total", 0),
         ("Hugepagesize", 2048),
     ] {

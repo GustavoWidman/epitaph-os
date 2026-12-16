@@ -8,6 +8,7 @@ pub mod paging;
 mod row;
 mod scattered;
 pub mod stack;
+pub mod tally;
 pub mod tlb;
 pub mod user;
 
