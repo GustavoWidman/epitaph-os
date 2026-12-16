@@ -317,9 +317,29 @@ pub fn chroot(path: u64) -> Result {
     Ok(0)
 }
 
+const FD_FAILFS_ROOT: i32 = -10004;
+
 pub fn fchroot(fd: i32, flags: u32) -> Result {
     if flags != 0 {
         return Err(Errno::EINVAL);
+    }
+    if fd == FD_FAILFS_ROOT {
+        let task = current();
+        let thread = task.thread();
+        let fs = thread.fs();
+        if !thread.cred().capable_here(Capability::SysChroot) {
+            if !thread.no_new_privs() {
+                return Err(Errno::EPERM);
+            }
+            if process::shares_fs(thread) {
+                return Err(Errno::EINVAL);
+            }
+            if !fs.root().same(&thread.namespaces().mounts.root()) {
+                return Err(Errno::EPERM);
+            }
+        }
+        fs.use_failfs(vfs(), true);
+        return Ok(0);
     }
     let to = file(fd)?.path().cloned().ok_or(Errno::ENOTDIR)?;
     with_caller(|caller| caller.fs.chroot(caller.cred, to))?;
@@ -327,6 +347,10 @@ pub fn fchroot(fd: i32, flags: u32) -> Result {
 }
 
 pub fn fchdir(fd: i32) -> Result {
+    if fd == FD_FAILFS_ROOT {
+        current().thread().fs().use_failfs(vfs(), false);
+        return Ok(0);
+    }
     let to = file(fd)?.path().cloned().ok_or(Errno::ENOTDIR)?;
     with_caller(|caller| caller.fs.chdir(caller.cred, to))?;
     Ok(0)

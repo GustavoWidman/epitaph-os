@@ -702,6 +702,20 @@ impl FsContext {
         result
     }
 
+    /// Sets the root or working directory to the singleton directory that
+    /// refuses every walk, including a walk of the directory itself.
+    pub fn use_failfs(&self, vfs: &crate::Vfs, root: bool) {
+        static PLACE: Once<Path> = Once::new();
+        let path = PLACE.call_once(|| vfs.detached(Arc::new(FailFs))).clone();
+        self.change(|places| {
+            if root {
+                places.root = path;
+            } else {
+                places.cwd = path;
+            }
+        });
+    }
+
     pub fn root(&self) -> Path {
         self.look(|places| places.root.clone())
     }
@@ -784,5 +798,40 @@ impl FsContext {
             (name, true) => name,
             (name, false) => [b"(unreachable)", name.as_slice()].concat(),
         })
+    }
+}
+
+struct FailFs;
+
+impl FileSystem for FailFs {
+    fn root(&self) -> Arc<dyn Inode> {
+        Arc::new(FailFs)
+    }
+
+    fn dev(&self) -> Dev {
+        Dev::default()
+    }
+
+    fn name(&self) -> &'static str {
+        "failfs"
+    }
+}
+
+impl Inode for FailFs {
+    fn metadata(&self) -> Metadata {
+        Metadata::kept_by_kernel(1, FileType::Directory, 0)
+    }
+
+    fn setattr(&self, _attr: &SetAttr) -> Result<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+}
+
+impl Path {
+    pub(crate) fn check_lookup(&self) -> Result<()> {
+        if self.mount.internal && self.filesystem_name() == "failfs" {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Ok(())
     }
 }

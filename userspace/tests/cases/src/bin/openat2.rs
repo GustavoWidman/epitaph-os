@@ -174,6 +174,21 @@ fn descriptors(dir: &File) {
     const REGULAR: u64 = 1 << 32;
     const EFTYPE: i32 = 134;
     let d = dir.as_raw_fd() as u64;
+    cases::identity::isolated(|| {
+        const FAIL: u64 = (-10004i64) as u64;
+        cases::identity::become_user(1000, 1000, &[]);
+        assert_eq!(call(Sys::fchroot, [FAIL, 0]), Err(cases::raw::EPERM));
+        call(Sys::prctl, [38, 1, 0, 0, 0]).unwrap();
+        call(Sys::fchroot, [FAIL, 0]).unwrap();
+        call(Sys::fchdir, [FAIL]).unwrap();
+        for name in ["/", "/tmp", ".", "..", "file"] {
+            assert_eq!(
+                open(CWD, name, [O_PATH, 0, 0]).err(),
+                Some(cases::raw::EOPNOTSUPP)
+            );
+        }
+        assert!(open(d, "sub/file", [0; 3]).is_ok());
+    });
     let file = must(open(d, "sub/file", [O_PATH, 0, 0]), "path descriptor");
     let fd = file.as_raw_fd() as u64;
     let mut reopened = must(open(fd, "", [EMPTY | REGULAR, 0, 0]), "reopen file");
