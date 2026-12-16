@@ -37,6 +37,19 @@ fn check(path: &str, ext4: bool) {
             "set flags",
         );
         expect(get(), flags, "flags");
+        let touch = call(Sys::utimensat, [fd, 0, 0, 0]);
+        if flag == 0x20 {
+            expect(touch, Ok(0), "touch append-only");
+            expect(call(Sys::fcntl, [fd, 4, 0]), Ok(0), "preserve status");
+            expect(call(Sys::fcntl, [fd, 4, 1024]), Err(EPERM), "toggle append");
+        } else {
+            expect(touch, Err(EPERM), "touch immutable");
+            expect(
+                call(Sys::copy_file_range, [fd, 0, fd, 0, 1, 0]),
+                Err(EPERM),
+                "immutable copy destination",
+            );
+        }
         expect(
             fs::remove_file(path).unwrap_err().raw_os_error(),
             Some(EPERM),

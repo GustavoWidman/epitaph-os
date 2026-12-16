@@ -494,6 +494,9 @@ pub fn copy_file_range(
     if !Arc::ptr_eq(source.filesystem(), destination.filesystem()) {
         return Err(Errno::EXDEV);
     }
+    if destination.has_flag(vfs::flags::IMMUTABLE) {
+        return Err(Errno::EPERM);
+    }
     if core::ptr::addr_eq(
         Arc::as_ptr(source.inode()),
         Arc::as_ptr(destination.inode()),
