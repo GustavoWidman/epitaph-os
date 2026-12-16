@@ -196,6 +196,17 @@ pod! {
 }
 
 pod! {
+    /// The older terminal settings passed to `TCGETA`.
+    pub struct Termio {
+        pub flags: [u16; 4],
+        pub line: u8,
+        pub cc: [u8; 8],
+        pub pad: u8,
+    }
+    size = 18;
+}
+
+pod! {
     /// `struct termios`, the kernel layout `TCGETS` uses.
     pub struct Termios {
         pub c_iflag: u32,

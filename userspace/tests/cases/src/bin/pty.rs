@@ -330,7 +330,43 @@ fn instances() {
     pty::close(outer);
 }
 
+fn termio() {
+    const TCGETA: u64 = 0x5405;
+    const TCSETA: u64 = 0x5406;
+    const TCSETAW: u64 = 0x5407;
+    const TCSETAF: u64 = 0x5408;
+    let (master, slave) = pair();
+    let mut full = termios(slave);
+    full.lflag |= 1 << 16;
+    full.cc[12] = 42;
+    must(set_termios(slave, full), "TCSETS");
+    let mut old = [0u8; 20];
+    for fd in [master, slave] {
+        old.fill(0xff);
+        must(control(fd, TCGETA, old.as_mut_ptr() as u64), "TCGETA");
+        assert_eq!(&old[6..8], &(full.lflag as u16).to_ne_bytes());
+        assert_eq!(&old[9..17], &full.cc[..8]);
+        assert_eq!(&old[18..], &[0xff; 2]);
+        for request in [TCSETA, TCSETAW, TCSETAF] {
+            old[6] ^= ECHO as u8;
+            old[9] ^= 1;
+            full.lflag ^= ECHO;
+            full.cc[0] ^= 1;
+            must(control(fd, request, old.as_ptr() as u64), "setting termio");
+            expect(
+                termios(slave),
+                full,
+                "only the low flags and first eight keys",
+            );
+        }
+        expect(control(fd, TCGETA, 0), Err(EFAULT), "a bad termio pointer");
+    }
+    pty::close(master);
+    pty::close(slave);
+}
+
 fn main() {
+    termio();
     names();
     data();
     readiness();

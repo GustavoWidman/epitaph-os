@@ -15,7 +15,8 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use abi::{
-    Errno, Flow, FlushQueue, Ioctl, LocalFlags, OpenFlags, Signal, Termios, Termios2, Winsize,
+    Errno, Flow, FlushQueue, Ioctl, LocalFlags, OpenFlags, Signal, Termio, Termios, Termios2,
+    Winsize,
 };
 use cred::Capability;
 use tty::{Read, Tty};
@@ -354,6 +355,9 @@ impl FileOps for TerminalFile {
         }
         match Ioctl(cmd) {
             Ioctl::TCSETS
+            | Ioctl::TCSETA
+            | Ioctl::TCSETAW
+            | Ioctl::TCSETAF
             | Ioctl::TCSETSW
             | Ioctl::TCSETSF
             | Ioctl::TCSETS2
@@ -418,6 +422,35 @@ impl Terminal {
     /// The calls that mean the same on a terminal and on its master.
     fn ioctl(self: &Arc<Self>, file: &OpenFile, cmd: u32, arg: u64) -> Result<u64, Errno> {
         match Ioctl(cmd) {
+            Ioctl::TCGETA => {
+                let t = self.state.lock().tty.termios();
+                let mut old = Termio {
+                    flags: [t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag].map(|flag| flag as u16),
+                    line: t.c_line,
+                    cc: [0; 8],
+                    pad: 0,
+                };
+                old.cc.copy_from_slice(&t.c_cc[..8]);
+                uaccess::write(arg, &old)?;
+            }
+            Ioctl::TCSETA | Ioctl::TCSETAW | Ioctl::TCSETAF => {
+                let old: Termio = uaccess::read(arg)?;
+                self.set_termios(Ioctl(cmd) == Ioctl::TCSETAF, |tty| {
+                    let mut t = tty.termios();
+                    let flags = [
+                        &mut t.c_iflag,
+                        &mut t.c_oflag,
+                        &mut t.c_cflag,
+                        &mut t.c_lflag,
+                    ];
+                    for (flag, low) in flags.into_iter().zip(old.flags) {
+                        *flag = (*flag & 0xffff_0000) | u32::from(low);
+                    }
+                    t.c_line = old.line;
+                    t.c_cc[..8].copy_from_slice(&old.cc);
+                    tty.set_termios(t);
+                })?;
+            }
             Ioctl::TCGETS => {
                 let termios = self.state.lock().tty.termios();
                 uaccess::write(arg, &termios)?;
