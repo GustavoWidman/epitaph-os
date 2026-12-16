@@ -192,6 +192,47 @@ impl X86 {
         self.write(Place::State(dst));
         true
     }
+    /// Group one with a sign-extended immediate, on a register or its
+    /// state home. A 32-bit memory destination cannot zero the high half.
+    fn immediate(&mut self, group: u8, dst: Place, k: u64, bits: u8) -> bool {
+        let k = if bits == 32 {
+            k as i32
+        } else {
+            let Ok(v) = i32::try_from(k as i64) else {
+                return false;
+            };
+            v
+        };
+        let short = i8::try_from(k).is_ok();
+        let opcode = if short { 0x83 } else { 0x81 };
+        if let Some(r) = self.reg(dst) {
+            if bits == 64 || r >= 8 {
+                self.0.push(0x40 | u8::from(bits == 64) << 3 | r >> 3)
+            }
+            self.bytes(&[opcode, 0xc0 | group << 3 | (r & 7)]);
+        } else if let Place::State(r) = dst {
+            if bits == 64 {
+                self.0.push(0x48)
+            } else if group != 7 {
+                return false;
+            }
+            let offset = u32::from(r) * 8;
+            if offset < 128 {
+                self.bytes(&[opcode, 0x47 | group << 3, offset as u8])
+            } else {
+                self.bytes(&[opcode, 0x87 | group << 3]);
+                self.bytes(&offset.to_le_bytes());
+            }
+        } else {
+            return false;
+        }
+        if short {
+            self.0.push(k as u8)
+        } else {
+            self.bytes(&k.to_le_bytes())
+        }
+        true
+    }
     fn binary(&mut self, opcode: u8, dst: u8, src: u8) {
         self.bytes(&[
             0x48 | dst >> 3 | (src >> 3) << 2,
@@ -338,21 +379,24 @@ impl Machine for X86 {
         }
     }
     fn arithmetic(&mut self, op: Arithmetic, [a, b]: [Place; 2], _: crate::FlagSource) {
-        self.materialize(0, a);
-        self.materialize(1, b);
-        if op.bits == 64 {
-            self.0.push(0x48)
-        }
-        let opcode = match op.op {
-            Add => 0x01,
-            Sub if op.dst.is_none() => 0x39,
-            Sub => 0x29,
-            And => 0x21,
-            _ => unreachable!(),
-        };
-        self.bytes(&[opcode, 0xc8]);
-        if let Some(dst) = op.dst {
-            self.write(Place::State(dst));
+        let compare = matches!((op.op,op.dst,b),(Sub,None,Place::Immediate(k)) if self.immediate(7,a,k,op.bits));
+        if !compare {
+            self.materialize(0, a);
+            self.materialize(1, b);
+            if op.bits == 64 {
+                self.0.push(0x48)
+            }
+            let opcode = match op.op {
+                Add => 0x01,
+                Sub if op.dst.is_none() => 0x39,
+                Sub => 0x29,
+                And => 0x21,
+                _ => unreachable!(),
+            };
+            self.bytes(&[opcode, 0xc8]);
+            if let Some(dst) = op.dst {
+                self.write(Place::State(dst));
+            }
         }
         // Each flag home holds a canonical zero or one, so SETcc only
         // needs to update the low byte. The stores preserve RFLAGS.
@@ -429,6 +473,14 @@ impl Machine for X86 {
                 .any(|(id, s)| s.live && id != t && !matches!(s.op, Op::Compute(_)))
         {
             return false;
+        }
+        if let (Op::Compute(how @ (Add | Sub)), [Value::Reg(r), Value::Imm(k)]) =
+            (i.steps[t].op, i.steps[t].args)
+        {
+            if r == dst && self.immediate(if how == Add { 0 } else { 5 }, Place::State(dst), k, 64)
+            {
+                return true;
+            }
         }
         match i.steps[t].op {
             Op::Load(bits, 0) => self.indexed_load(i, dst, bits, i.steps[t].args[0]),

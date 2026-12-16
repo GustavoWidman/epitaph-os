@@ -148,6 +148,9 @@ pub fn unit<'a>(
     let native = guest == Arch::X86 && host == Arch::Arm;
     features.tso |= guest == Arch::Arm;
     for node in &mut nodes {
+        if guest == Arch::Arm && host == Arch::X86 {
+            schedule_compare(&mut node.instructions);
+        }
         let mut previous = None;
         for i in &mut node.instructions {
             if guest == host {
@@ -171,10 +174,68 @@ pub fn unit<'a>(
     Ok(emit::unit(host, features, base, &nodes, native))
 }
 
+/// Put an independent comparison next to its branch so x86 can
+/// consume RFLAGS even when the guest scheduled other ALU work between
+/// them. Never move it across a fault or a use of the guest flags.
+fn schedule_compare(block: &mut [Instruction]) {
+    use ir::{Alu, Op};
+    let Some((branch, body)) = block.split_last_mut() else {
+        return;
+    };
+    if branch.condition.is_none() {
+        return;
+    }
+    let Some(at) = body.iter().rposition(|i| i.arithmetic.is_some()) else {
+        return;
+    };
+    let cmp = body[at].arithmetic.unwrap();
+    if at + 1 == body.len()
+        || cmp.op != Alu::Sub
+        || cmp.dst.is_some()
+        || cmp.args.iter().any(|arg| matches!(arg, Value::Temp(_)))
+    {
+        return;
+    }
+    for i in &body[at + 1..] {
+        if i.writes.iter().any(|&(r, v)| {
+            r >= 32
+                || cmp.args.contains(&Value::Reg(r))
+                || matches!(v, Value::Reg(crate::C..=crate::V))
+        }) || i.steps.iter().filter(|s| s.live).any(|s| {
+            !matches!(s.op, Op::Compute(_))
+                || s.args
+                    .iter()
+                    .any(|v| matches!(v, Value::Reg(crate::C..=crate::V)))
+        }) {
+            return;
+        }
+    }
+    body[at..].rotate_left(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Arch::*, C, Z};
+
+    #[test]
+    fn compare_scheduling_respects_sources_and_faults() {
+        for (middle, moves) in [
+            (0x910005efu32, true),
+            (0x910005ce, false),
+            (0xf94001ef, false),
+            (0x9a810000, false),
+        ] {
+            // CMP X14,#384; independent ADD, dependent ADD, LDR or CSEL; B.NE
+            let bytes = [0xf10601df, middle, 0x54ffffc1]
+                .map(u32::to_le_bytes)
+                .concat();
+            let mut nodes = graph(Arm, 0, |pc| bytes.get(pc as usize..)).unwrap();
+            let insns = &mut nodes[0].instructions;
+            schedule_compare(insns);
+            assert_eq!(insns[1].pc == 0, moves, "{middle:08x}");
+        }
+    }
 
     #[test]
     fn branch_liveness_crosses_a_back_edge() {
