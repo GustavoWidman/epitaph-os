@@ -1,7 +1,7 @@
 //! What a target answers, well formed and hostile.
 
 use scsi::{
-    block_limits, caching, capacity_10, capacity_16, is_disk, luns, luns_len, outcome,
+    block_limits, caching, capacity_10, capacity_16, identity, is_disk, luns, luns_len, outcome,
     provisioning, sense, vpd_has, Addressing, BlockLimits, Caching, Capacity, Outcome, Sense,
     Unmap, VPD_BLOCK_LIMITS, VPD_PROVISIONING,
 };
@@ -149,6 +149,24 @@ fn product_data_pages_are_cut_to_what_arrived() {
 }
 
 #[test]
+fn inquiry_data_names_the_unit() {
+    let mut data = vec![0; 8];
+    data.extend(b"QEMU    QEMU HARDDISK   2.5+");
+    let found = identity(&data);
+    assert_eq!(
+        [&*found.vendor, &*found.model, &*found.revision],
+        ["QEMU    ", "QEMU HARDDISK   ", "2.5+"]
+    );
+    data[10] = b'\n';
+    data.truncate(20);
+    let cut = identity(&data);
+    assert_eq!(
+        [&*cut.vendor, &*cut.model, &*cut.revision],
+        ["QE U    ", "", ""]
+    );
+}
+
+#[test]
 fn the_caching_page_is_found_behind_descriptors_and_other_pages() {
     let mut data = vec![0, 0, 0, 0x10, 0, 0, 0, 8];
     data.extend([0xaa; 8]);
@@ -225,7 +243,8 @@ fn no_answer_panics_at_any_length() {
         let listed = luns(&data);
         assert!(listed.len() <= data.len() / 8);
         assert!(listed.iter().all(|&lun| lun < 1 << 14));
-        let _ = (luns_len(&data), is_disk(&data), capacity_10(&data));
+        let _ = (luns_len(&data), is_disk(&data), identity(&data));
+        let _ = capacity_10(&data);
         let _ = (capacity_16(&data), block_limits(&data), caching(&data));
         let _ = (provisioning(&data), vpd_has(&data, 0xb0), sense(&data));
         let _ = outcome(CHECK_CONDITION, &data);
