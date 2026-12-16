@@ -30,6 +30,7 @@ pub(crate) fn lint() -> Result<(), String> {
     for (what, dir) in [
         ("the workspace", &root),
         ("the userspace tests", &tests),
+        ("the Rust target tests", &tests.join("rust")),
         ("the service manager", &init),
     ] {
         lints.run(
