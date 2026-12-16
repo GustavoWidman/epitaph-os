@@ -719,6 +719,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 options.txtime.unwrap_or(0).to_ne_bytes(),
             ]
             .concat(),
+            name if Stamps::timestamping(name) => options.stamps.flags().to_vec(),
             name if Stamps::have(name) => int(options.stamps.is_on(name).into()),
             SO_BINDTODEVICE => bound_device(&socket),
             SO_MARK => int(options.mark as i32 as i64),
@@ -988,6 +989,10 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     return Err(Errno::EINVAL);
                 }
                 set_common(&socket, |options| options.txtime = Some(flags));
+            }
+            name if Stamps::timestamping(name) => {
+                let request = Stamps::request(name, read_int(value, length)?)?;
+                set_common(&socket, |options| options.stamps.configure(request));
             }
             name if Stamps::have(name) => {
                 let on = flag()?;

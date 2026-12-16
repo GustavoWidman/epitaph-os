@@ -122,6 +122,7 @@ fn index(data: &[u8]) -> Option<u32> {
 pub(super) fn told(net: &Net, options: &Common, arrival: &Arrival) -> Vec<Control> {
     let tells = options.tells;
     let mut told = Vec::from_iter(options.stamps.told(arrival.at));
+    told.extend(options.stamps.software(arrival.at));
     if tells == Tells::default() && arrival.segment.is_none() {
         return told;
     }

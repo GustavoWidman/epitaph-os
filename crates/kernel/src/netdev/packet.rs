@@ -330,6 +330,7 @@ impl Member {
 #[derive(Default)]
 struct State {
     frames: VecDeque<Arc<Frame>>,
+    last: Option<Duration>,
     bytes: usize,
     /// `PACKET_STATISTICS`: the frames queued and dropped since last read.
     queued: u32,
@@ -783,7 +784,10 @@ impl LinkSocket for PacketSocket {
         })?;
         let copied = sink(&frame.data[..frame.data.len().min(max)])?;
         let (auxdata, stamps) = {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
+            if frame.at.is_none() {
+                state.last = Some(crate::time::realtime());
+            }
             (state.auxdata, state.settings.stamps)
         };
         let auxdata = auxdata.then(|| Control {
@@ -795,7 +799,12 @@ impl LinkSocket for PacketSocket {
             from: frame.from.to_vec(),
             copied,
             length: frame.data.len(),
-            control: stamps.told(frame.at).into_iter().chain(auxdata).collect(),
+            control: stamps
+                .told(frame.at)
+                .into_iter()
+                .chain(stamps.software(frame.at))
+                .chain(auxdata)
+                .collect(),
         })
     }
 
@@ -877,6 +886,10 @@ impl FileOps for PacketSocket {
     }
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        if crate::stamp::is_ioctl(cmd) {
+            let last = self.state.lock().last;
+            return crate::stamp::ioctl(cmd, arg, last);
+        }
         let value = match Ioctl(cmd) {
             Ioctl::FIONREAD => {
                 let state = self.state.lock();

@@ -67,6 +67,7 @@ pub struct Message {
 #[derive(Default)]
 pub struct Inbox {
     messages: VecDeque<Message>,
+    pub last: Option<core::time::Duration>,
     bytes: usize,
 }
 
@@ -95,6 +96,9 @@ impl Inbox {
             return None;
         }
         let message = self.messages.pop_front()?;
+        if message.arrival.at.is_none() {
+            self.last = Some(crate::time::realtime());
+        }
         self.bytes -= message.data.len() + OVERHEAD;
         Some(message)
     }
@@ -864,6 +868,10 @@ impl FileOps for UdpSocket {
     }
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        if crate::stamp::is_ioctl(cmd) {
+            let last = self.state.lock().inbox.last;
+            return crate::stamp::ioctl(cmd, arg, last);
+        }
         match Ioctl(cmd) {
             Ioctl::TIOCOUTQ => {
                 let pending = self

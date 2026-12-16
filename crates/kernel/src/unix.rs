@@ -599,6 +599,7 @@ pub struct Received {
     from: Address,
     /// When the message came, when the socket tells so. A stream has none.
     pub stamp: Option<Control>,
+    pub software: Option<Control>,
     /// Who sent the messages of a stream that are used up. The last of a
     /// process may go with them, which is not for under the queue's lock.
     spent: Vec<Sender>,
@@ -623,6 +624,7 @@ impl Received {
         self.length = data.len();
         self.passes = settings.passes;
         self.stamp = settings.stamps.told(message.at);
+        self.software = settings.stamps.software(message.at);
     }
 
     /// Whether the bytes of `message` may follow what it has of a stream.

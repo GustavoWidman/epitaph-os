@@ -1021,6 +1021,10 @@ impl FileOps for RawSocket {
     }
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        if crate::stamp::is_ioctl(cmd) {
+            let last = self.state.lock().inbox.last;
+            return crate::stamp::ioctl(cmd, arg, last);
+        }
         match Ioctl(cmd) {
             Ioctl::TIOCOUTQ if !self.ping => {
                 uaccess::write(arg, &0i32)?;
