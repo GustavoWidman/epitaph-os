@@ -25,6 +25,7 @@ pub const FLAGS: u32 = IORING_SETUP_IOPOLL
     | IORING_SETUP_COOP_TASKRUN
     | IORING_SETUP_TASKRUN_FLAG
     | IORING_SETUP_SQE128
+    | IORING_SETUP_SQE_MIXED
     | IORING_SETUP_CQE32
     | IORING_SETUP_SINGLE_ISSUER
     | IORING_SETUP_DEFER_TASKRUN
@@ -76,6 +77,9 @@ impl Layout {
             0 => 2 * sq_entries,
             _ => sized(params.cq_entries, MAX_CQ_ENTRIES)?,
         };
+        if flags & IORING_SETUP_SQE_MIXED != 0 && sq_entries < 2 {
+            return Err(Errno::EOVERFLOW);
+        }
         if cq_entries < sq_entries {
             return Err(Errno::EINVAL);
         }
@@ -195,6 +199,7 @@ fn check_flags(params: &Params) -> Result<(), Errno> {
     let cooperates = has(IORING_SETUP_COOP_TASKRUN) || has(IORING_SETUP_DEFER_TASKRUN);
     let wrong = params.resv != [0; 3]
         || flags & !FLAGS != 0
+        || has(IORING_SETUP_SQE128) && has(IORING_SETUP_SQE_MIXED)
         || has(IORING_SETUP_SQPOLL) && (cooperates || has(IORING_SETUP_TASKRUN_FLAG))
         || has(IORING_SETUP_TASKRUN_FLAG) && !cooperates
         || has(IORING_SETUP_DEFER_TASKRUN) && !has(IORING_SETUP_SINGLE_ISSUER)

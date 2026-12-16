@@ -6,6 +6,38 @@ use crate::{
     Timespec,
 };
 
+pub const IORING_SETUP_SQE_MIXED: u32 = 1 << 19;
+pub const IORING_TIMEOUT_IMMEDIATE_ARG: u32 = 1 << 7;
+pub const IORING_REGISTER_QUERY: u32 = 35;
+
+pod! {
+    /// One link in a chain of io_uring queries.
+    pub struct QueryHeader {
+        pub next_entry: u64,
+        pub query_data: u64,
+        pub query_op: u32,
+        pub size: u32,
+        pub result: i32,
+        pub reserved: [u32; 3],
+    }
+    size = 40;
+}
+
+pod! {
+    /// The opcode counts and flag masks of this implementation.
+    pub struct QueryOpcodes {
+        pub requests: u32,
+        pub registrations: u32,
+        pub features: u64,
+        pub setup: u64,
+        pub enter: u64,
+        pub sqe: u64,
+        pub queries: u32,
+        pub pad: u32,
+    }
+    size = 48;
+}
+
 pod! {
     /// `struct io_uring_sqe`, a submission queue entry, with each union
     /// under the name of what most operations use it for.

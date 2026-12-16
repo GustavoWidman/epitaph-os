@@ -55,6 +55,7 @@ pub fn io_uring_register(fd: i32, raw_opcode: u32, address: u64, count: u32) -> 
     }
     if fd == -1 {
         return match opcode {
+            IORING_REGISTER_QUERY => query(address, count),
             IORING_REGISTER_SEND_MSG_RING => send_message(address, count),
             _ => Err(Errno::EINVAL),
         };
@@ -122,6 +123,7 @@ fn one(address: u64, count: u32) -> Result<()> {
 impl Ring {
     fn register(self: &Arc<Self>, opcode: u32, address: u64, count: u32) -> Result {
         match opcode {
+            IORING_REGISTER_QUERY => query(address, count),
             IORING_REGISTER_BUFFERS => self.set_buffers(address, count, 0, false),
             IORING_REGISTER_FILES => self.set_files(address, count, 0, false),
             IORING_REGISTER_BUFFERS2 | IORING_REGISTER_FILES2 => {
@@ -808,4 +810,60 @@ fn send_message(address: u64, count: u32) -> Result {
     let file = process::file(sqe.fd)?;
     let target = RingFile::of(&file).ok_or(Errno::EBADFD)?;
     message.send(None, &target)
+}
+
+/// Each query reports its own status. Only a fault or a bound on the
+/// number or size of entries stops the walk through the caller's list.
+fn query(mut address: u64, count: u32) -> Result {
+    use uring::setup;
+    if count != 0 {
+        return Err(Errno::EINVAL);
+    }
+    for _ in 0..1000 {
+        if address == 0 {
+            return Ok(0);
+        }
+        let mut header: QueryHeader = uaccess::read(address)?;
+        let size = header.size as usize;
+        if size > PAGE_SIZE {
+            return Err(Errno::E2BIG);
+        }
+        let mut data = vec![0u8; size];
+        let mut written = 0;
+        header.result = if !matches!(header.query_op, 0 | 2) {
+            -(Errno::EOPNOTSUPP as i32)
+        } else if size == 0 || header.reserved != [0; 3] || header.result != 0 {
+            -(Errno::EINVAL as i32)
+        } else {
+            let ops = QueryOpcodes {
+                requests: Op::ALL.len() as u32,
+                registrations: IORING_REGISTER_LAST,
+                features: setup::FEATURES.into(),
+                setup: setup::FLAGS.into(),
+                enter: super::submit::ENTER_FLAGS.into(),
+                sqe: entry::FLAGS.into(),
+                queries: 4,
+                pad: 0,
+            };
+            uaccess::copy_from_user(
+                header.query_data,
+                &mut data[..size.min(size_of::<QueryOpcodes>())],
+            )?;
+            data.fill(0);
+            let rings = [at::CQES.to_le_bytes(), 64u64.to_le_bytes()].concat();
+            let answer = if header.query_op == 0 {
+                ops.as_bytes()
+            } else {
+                &rings
+            };
+            written = size.min(answer.len());
+            data[..written].copy_from_slice(&answer[..written]);
+            0
+        };
+        header.size = written as u32;
+        uaccess::copy_to_user(header.query_data, &data)?;
+        uaccess::write(address, &header)?;
+        address = header.next_entry;
+    }
+    Err(Errno::ERANGE)
 }

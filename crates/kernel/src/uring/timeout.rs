@@ -34,7 +34,14 @@ struct When {
 impl When {
     /// As `flags` say of the time at `address`.
     fn read(address: u64, flags: u32) -> Result<When> {
-        let time = read_duration(address)?;
+        let time = if flags & IORING_TIMEOUT_IMMEDIATE_ARG == 0 {
+            read_duration(address)?
+        } else {
+            if address > i64::MAX as u64 {
+                return Err(Errno::EINVAL);
+            }
+            Duration::from_nanos(address)
+        };
         Ok(When { time, flags })
     }
 
@@ -81,8 +88,11 @@ const CLOCKS: u32 = IORING_TIMEOUT_BOOTTIME | IORING_TIMEOUT_REALTIME;
 impl Timeout {
     pub fn read(sqe: &Sqe, is_linked: bool) -> Result<Timeout> {
         let flags = sqe.op_flags;
-        let known =
-            IORING_TIMEOUT_ABS | CLOCKS | IORING_TIMEOUT_ETIME_SUCCESS | IORING_TIMEOUT_MULTISHOT;
+        let known = IORING_TIMEOUT_ABS
+            | CLOCKS
+            | IORING_TIMEOUT_ETIME_SUCCESS
+            | IORING_TIMEOUT_MULTISHOT
+            | IORING_TIMEOUT_IMMEDIATE_ARG;
         let repeats = flags & IORING_TIMEOUT_MULTISHOT != 0;
         let wrong = flags & !known != 0
             || flags & CLOCKS == CLOCKS
@@ -189,8 +199,7 @@ impl Removal {
         let is_update = flags & UPDATES != 0;
         if sqe.flags & IOSQE_FIXED_FILE != 0
             || !is_update && flags != 0
-            || flags & !(UPDATES | IORING_TIMEOUT_ABS | CLOCKS) != 0
-            || flags & CLOCKS == CLOCKS
+            || flags & !(UPDATES | IORING_TIMEOUT_ABS | IORING_TIMEOUT_IMMEDIATE_ARG) != 0
         {
             return Err(Errno::EINVAL);
         }
