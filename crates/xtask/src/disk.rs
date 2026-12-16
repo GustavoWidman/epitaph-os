@@ -133,6 +133,9 @@ pub(crate) fn build_disk(
 ) -> Result<PathBuf, String> {
     let image = disk_image_path(target);
     let mut tree = test_root(target, "disk", deadline, runner, tests, store)?;
+    // Only tests that choose util-linux should get its mount and umount.
+    let tools = crate::nix_store::fetch(target.disk_env())?;
+    crate::initramfs::add_store(&mut tree, &tools, "nix/profile/disk")?;
     add_fixtures(&mut tree);
     tree.insert(
         format!("fixtures/{CLOSURE_ARCHIVE}"),
@@ -217,7 +220,10 @@ pub(crate) fn build_store_disk(
         "nix/registration".into(),
         Node::file(0o444, registration(&store.closure)?),
     );
-    let fs = write_disk(&image, &tree, &Size::of(&tree, STORE_ROOM))?;
+    // LTP probes the subdirectory limit with up to 65,535 directories
+    // alongside its filesystem image. Leave an inode for each of them.
+    let room = if suite == "apps" { ROOM } else { STORE_ROOM };
+    let fs = write_disk(&image, &tree, &Size::of(&tree, room))?;
     e2fsck(&fs, "-fn", &[0])?;
     Ok(image)
 }

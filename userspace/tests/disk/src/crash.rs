@@ -574,7 +574,8 @@ fn loop_mount() {
 }
 
 fn run(tool: &str, args: &[&str]) {
-    let result = std::process::Command::new(format!("/nix/profile/bin/{tool}"))
+    let dir = if tool == "truncate" { "bin" } else { "disk" };
+    let result = std::process::Command::new(format!("/nix/profile/{dir}/{tool}"))
         .args(args)
         .status();
     if !must(result, tool).success() {

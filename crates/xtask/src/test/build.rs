@@ -235,8 +235,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 }
             }
             if nix || disk {
+                let store = nix_store::fetch(target.nix_programs_env())?;
                 if nix {
-                    let store = nix_store::fetch(target.nix_programs_env())?;
                     let tests = files(&suites.nix, &binaries);
                     build_test_initramfs(
                         target,
@@ -249,7 +249,6 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     )?;
                 }
                 if disk {
-                    let store = nix_store::fetch(target.disk_env())?;
                     let mut programs = programs(&[
                         "crash",
                         "pressure",

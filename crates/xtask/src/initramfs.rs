@@ -159,7 +159,7 @@ pub(crate) fn packages_root(
         extra.insert(dir.to_string(), Node::directory(0o755));
     }
     extra.insert("usr/bin/env".to_string(), Node::symlink("/bin/env"));
-    add_store(&mut extra, store)?;
+    add_store(&mut extra, store, "nix/profile/bin")?;
     add_loader(&mut extra, store)?;
     if extra.contains_key("nix/profile/bin/nix") {
         extra.insert("etc/nix".to_string(), Node::directory(0o755));
@@ -222,7 +222,7 @@ fn test_files(
     extra.insert("init".to_string(), Node::file(0o755, read(runner)?));
     add_tests(&mut extra, suite, deadline, tests)?;
     if let Some(store) = store {
-        add_store(&mut extra, store)?;
+        add_store(&mut extra, store, "nix/profile/bin")?;
     }
     Ok(extra)
 }
@@ -370,11 +370,11 @@ const CA_CERTIFICATES: &str = "etc/ssl/certs/ca-certificates.crt";
 const CA_BUNDLE: &str = "etc/ssl/certs/ca-bundle.crt";
 
 /// Copies every path of the store's closure as it is, modes and links
-/// included, links each command of its programs from `/nix/profile/bin`,
+/// included, links each command of its programs from `bin_dir`,
 /// and links the CA certificates of a program that has them from
 /// `/etc/ssl/certs`.
-fn add_store(tree: &mut Tree, store: &Store) -> Result<(), String> {
-    for dir in ["nix", "nix/store", "nix/profile", "nix/profile/bin"] {
+pub(crate) fn add_store(tree: &mut Tree, store: &Store, bin_dir: &str) -> Result<(), String> {
+    for dir in ["nix", "nix/store", "nix/profile", bin_dir] {
         tree.insert(dir.to_string(), Node::directory(0o755));
     }
     for path in &store.closure {
@@ -411,7 +411,7 @@ fn add_store(tree: &mut Tree, store: &Store) -> Result<(), String> {
             let target = target
                 .to_str()
                 .ok_or_else(|| format!("path is not UTF-8: {}", target.display()))?;
-            tree.entry(format!("nix/profile/bin/{command}"))
+            tree.entry(format!("{bin_dir}/{command}"))
                 .or_insert(Node::symlink(target.to_string()));
         }
     }

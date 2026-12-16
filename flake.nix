@@ -82,10 +82,12 @@
         appPrograms = storePaths (p: with p; [
           bash
           coreutils
+          e2fsprogs
           fio
           git
           jdk25_headless
           nodejs
+          parted
           podman
           postgresql
           qemu-utils
@@ -152,8 +154,8 @@
           export EPITAPH_BUSYBOX_AARCH64="${busybox.aarch64}"
           export EPITAPH_NIX_X86_64="${nixPrograms "x86_64-linux"}"
           export EPITAPH_NIX_AARCH64="${nixPrograms "aarch64-linux"}"
-          export EPITAPH_DISK_X86_64="$EPITAPH_NIX_X86_64 ${diskTools "x86_64-linux"}"
-          export EPITAPH_DISK_AARCH64="$EPITAPH_NIX_AARCH64 ${diskTools "aarch64-linux"}"
+          export EPITAPH_DISK_X86_64="${diskTools "x86_64-linux"}"
+          export EPITAPH_DISK_AARCH64="${diskTools "aarch64-linux"}"
           export EPITAPH_STORE_X86_64="${storePrograms "x86_64-linux"}"
           export EPITAPH_STORE_AARCH64="${storePrograms "aarch64-linux"}"
           export EPITAPH_APPS_X86_64="${appPrograms "x86_64-linux"}"
