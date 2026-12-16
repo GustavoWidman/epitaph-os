@@ -45,9 +45,12 @@ impl Arm {
             return;
         }
         if let (Alu::And, Place::Immediate(k)) = (op.op, rhs) {
-            if let Some(mask) = Self::mask_field(k, 32) {
+            // The immediate already limits the result to the operand
+            // width. Non-contiguous masks need a register but can use
+            // the same flag calculation as logical immediates.
+            if k < 1 << bits {
                 let out = if live(P) { 27 } else { 3 };
-                self.logical_mask(Alu::And, 32, out, a, mask);
+                self.alu(Alu::And, out, a, Place::Immediate(k));
                 if flags {
                     if live(N) && k & (1 << (bits - 1)) != 0 {
                         self.left_justify(4, out, bits);

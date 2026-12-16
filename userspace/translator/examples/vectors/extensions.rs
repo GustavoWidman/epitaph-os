@@ -9,6 +9,7 @@ pub(super) fn check() {
     super::sha::check();
     loop_calls(&mut Random(SEED ^ 0x9400));
     super::program::shift_faults();
+    super::program::product_faults();
     super::program::promotions();
     super::program::indirect_links();
     super::program::upper_fault();
@@ -354,7 +355,17 @@ fn adjacent_words(rng: &mut Random) {
 fn immediate_comparisons(rng: &mut Random) {
     for k in 0..=255 {
         let mut c = sample(Arch::X86, rng);
-        c.bytes.extend([0x3c, k]);
+        // Test both register and memory forms with sparse masks.
+        c.auxiliary = false; // TEST leaves AF undefined on the CPU.
+        for rm in [0xc0, 0x06] {
+            c.bytes = vec![0xf6, rm, k];
+            let reference = c.execute(false);
+            if super::HOST == Arch::X86 {
+                assert_eq!(reference, c.execute(true));
+            }
+        }
+        c.auxiliary = true;
+        c.bytes = vec![0x3c, k];
         if k % 2 == 1 {
             c.bytes = vec![0x66, 0x3d, k, rng.next() as u8];
         }

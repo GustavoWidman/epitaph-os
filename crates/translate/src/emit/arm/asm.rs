@@ -496,8 +496,13 @@ impl Arm {
     pub(super) fn compare_sign(&mut self, a: u32, b: u32) {
         self.word(0xeb80fc1f | b << 16 | a << 5);
     }
-    pub(super) fn compare_zeros(&mut self) {
-        self.word(0xeb1f03ff);
+    pub(super) fn zero_with_flags(&mut self, dst: u32) {
+        const SUBS_ZR_ZR: u32 = 0xeb1f03e0;
+        self.word(SUBS_ZR_ZR | dst);
+    }
+    pub(super) fn product_overflow(&mut self, low: u32) {
+        const EOR_X4_X4_ASR63: u32 = 0xca80fc84;
+        self.word(EOR_X4_X4_ASR63 | low << 16);
     }
     pub(super) fn flip_carry_bit(&mut self, d: u32, a: u32) {
         self.word(0xd2630000 | a << 5 | d);

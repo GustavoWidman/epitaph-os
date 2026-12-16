@@ -52,8 +52,15 @@ impl Arm {
             {
                 FlagSource::Direct
             }
-            Mul if op.bits == 32 && op.live & ((1 << crate::C) | (1 << crate::V)) != 0 => {
-                FlagSource::Product
+            Mul if op.bits >= 32 && op.live & ((1 << crate::C) | (1 << crate::V)) != 0 => {
+                if op.bits == 32 {
+                    FlagSource::Product
+                } else {
+                    FlagSource::WideProduct
+                }
+            }
+            Xor | Sub if op.bits >= 32 && op.args[0] == op.args[1] && op.carry == Carry::Output => {
+                FlagSource::Zero
             }
             _ => return FlagSource::Inverted,
         };
@@ -69,10 +76,18 @@ impl Arm {
         // flags, using X4 as scratch, or taking an early exit. Loads and
         // stores are safe because their signal sites retain this recipe.
         for i in rest {
-            if let FlagSource::Shift(recipe) = source {
+            if matches!(
+                source,
+                FlagSource::Shift(_)
+                    | FlagSource::WideProduct
+                    | FlagSource::Product
+                    | FlagSource::Zero
+            ) {
                 // A masked count of zero also needs the old NZCV.
                 // Restrict the window to plain moves and addressing.
-                if (recipe.0.count.is_none() && i.writes.iter().any(|w| w.0 == 1))
+                let variable =
+                    matches!(source,FlagSource::Shift(recipe) if recipe.0.count.is_none());
+                if variable && i.writes.iter().any(|w|w.0==1)
                     || self.specialized(i)
                     || i.scalar.is_some()
                     || i.steps.iter().filter(|s| s.live).any(|s| {
@@ -97,6 +112,7 @@ impl Arm {
             }
             if let Some(next) = i.arithmetic.filter(|a| a.live != 0) {
                 if next.carry == Carry::Output
+                    && next.op != Mul
                     && !next
                         .args
                         .iter()
@@ -152,11 +168,14 @@ impl Arm {
             return;
         }
         if lhs == rhs && matches!(op.op, Xor | Sub) && op.carry == Carry::Output {
-            if flags {
-                self.compare_zeros()
-            } // CMP XZR,XZR
-            if let Some(r) = op.dst {
-                self.mov(self.reg(Place::State(r)).unwrap(), 31)
+            let dst = op.dst.map(|r| self.reg(Place::State(r)).unwrap());
+            if flags && source != FlagSource::Zero {
+                self.zero_with_flags(dst.unwrap_or(31));
+            } else if let Some(dst) = dst {
+                self.mov(dst, 31);
+            }
+            if source == FlagSource::Zero {
+                return;
             }
             if parity {
                 self.mov(27, 31)
@@ -252,6 +271,12 @@ impl Arm {
                 // differs from the sign extension of the retained half.
                 if !flags {
                     self.multiply(op.bits, dst, a, b);
+                    return;
+                }
+                if source == FlagSource::WideProduct {
+                    self.signed_high_product(4, a, b);
+                    self.multiply(64, dst, a, b);
+                    self.product_overflow(dst);
                     return;
                 }
                 if source == FlagSource::Product {

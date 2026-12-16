@@ -553,3 +553,39 @@ pub(super) fn string_faults() {
     }
     fault::install().unwrap();
 }
+
+/// The fault follows a zero idiom or a multiply. Its signal frame
+/// must include the deferred flags for both fitting and overflowing
+/// signed products, including when the destination aliases its input.
+pub(super) fn product_faults() {
+    if HOST != Arch::Arm {
+        return;
+    }
+    let mut rng = Random(SEED ^ 0x319);
+    let sentinel = u64::from_le_bytes([SENTINEL; 8]);
+    for n in 0..128 {
+        let mut c = super::integer::sample(Arch::X86, &mut rng);
+        if n % 2 == 0 {
+            c.before.r[0] = (rng.next() as i32 as i64) as u64;
+        }
+        c.bytes = match n % 5 {
+            0 => vec![0x31, 0xc0],
+            1 => vec![0x48, 0x29, 0xc0],
+            2 => vec![0x48, 0x0f, 0xaf, 0xc0],
+            3 => vec![0x48, 0x0f, 0xaf, 0xd0],
+            _ => vec![0x48, 0x6b, 0xc0, 0x38],
+        };
+        let expected = c.execute(false).0;
+        // ADD RAX,[RSI+4096] would overwrite all flags after a load.
+        c.bytes.extend([0x48, 0x03, 0x86, 0, 0x10, 0, 0]);
+        let mut snapshot = State::default();
+        protect(&mut snapshot);
+        c.linked_with(translate::Features {
+            private_memory: n % 3 == 0,
+            ..host::features()
+        });
+        completed(8, [sentinel; 2]);
+        assert_eq!(snapshot, expected, "{:02x?}", c.bytes);
+    }
+    fault::install().unwrap();
+}

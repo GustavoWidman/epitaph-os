@@ -141,6 +141,10 @@ pub enum FlagSource {
     Direct,
     /// X4 contains the full signed product of two 32-bit operands.
     Product,
+    /// X4 is the high product XOR the sign extension of the low half.
+    WideProduct,
+    /// Subtracting a register from itself or clearing it with XOR.
+    Zero,
     /// A shift defers its status until a synchronous fault.
     Shift(ShiftRecovery),
     /// The x86 host is re-entering an Arm loop with CMP flags still live.
@@ -176,6 +180,11 @@ impl FlagSource {
             Self::Inverted => (c ^ 1, v),
             Self::ArmCompare | Self::SavedRbx => unreachable!(),
             Self::Direct => (c, v),
+            Self::Zero => return [0, 1, 0, 0, 1, 0],
+            Self::WideProduct => {
+                let overflow = u64::from(regs[4] != 0);
+                (overflow, overflow)
+            }
             Self::Product => {
                 let full = regs[4] as i64;
                 let overflow = u64::from(i32::try_from(full).is_err());
