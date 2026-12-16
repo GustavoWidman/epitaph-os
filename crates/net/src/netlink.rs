@@ -33,6 +33,8 @@ pub mod kind {
     pub const NEW_ADDRESS: u16 = 20;
     pub const DEL_ADDRESS: u16 = 21;
     pub const GET_ADDRESS: u16 = 22;
+    pub const NEW_MULTICAST: u16 = 56;
+    pub const GET_MULTICAST: u16 = 58;
     pub const NEW_ROUTE: u16 = 24;
     pub const DEL_ROUTE: u16 = 25;
     pub const GET_ROUTE: u16 = 26;
@@ -265,6 +267,8 @@ pub mod ifa {
     pub const LABEL: u16 = 3;
     pub const BROADCAST: u16 = 4;
     pub const CACHEINFO: u16 = 6;
+    pub const MULTICAST: u16 = 7;
+    pub const MC_USERS: u16 = 12;
     pub const FLAGS: u16 = 8;
     pub const RT_PRIORITY: u16 = 9;
     pub const PROTO: u16 = 11;

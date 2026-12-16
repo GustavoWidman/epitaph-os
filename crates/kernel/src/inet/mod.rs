@@ -26,6 +26,7 @@ pub mod filter;
 pub mod forward;
 pub mod icmp;
 pub mod mib;
+pub mod multicast;
 pub mod netfilter;
 mod pair;
 pub mod ports;
@@ -124,7 +125,9 @@ pub struct Common {
     pub tos: u8,
     pub ttl: u8,
     /// `IP_MULTICAST_TTL` and `IPV6_MULTICAST_HOPS`
-    pub multicast_ttl: u8,
+    pub multicast: multicast::Options,
+    pub multicast6: multicast::Options,
+    pub multicast_address: Ipv4Addr,
     pub keepalive: bool,
     pub broadcast: bool,
     /// `SO_NO_CHECK`: UDP over IPv4 sends no checksums.
@@ -255,7 +258,10 @@ impl Asked {
     pub fn over(&self, mut options: Common) -> Common {
         options.device = self.device.unwrap_or(options.device);
         options.ttl = self.ttl.unwrap_or(options.ttl);
-        options.multicast_ttl = self.ttl.unwrap_or(options.multicast_ttl);
+        if let Some(ttl) = self.ttl {
+            options.multicast.hops = ttl;
+            options.multicast6.hops = ttl;
+        }
         options.tos = self.tos.unwrap_or(options.tos);
         options.mark = self.mark.unwrap_or(options.mark);
         options.transmit.departure = self.departure.unwrap_or(0);
@@ -277,7 +283,9 @@ impl Default for Common {
             send_timeout: None,
             tos: 0,
             ttl: DEFAULT_TTL,
-            multicast_ttl: 1,
+            multicast: multicast::Options::default(),
+            multicast6: multicast::Options::default(),
+            multicast_address: Ipv4Addr::UNSPECIFIED,
             keepalive: false,
             broadcast: false,
             no_check: false,
@@ -295,6 +303,14 @@ impl Default for Common {
 }
 
 impl Common {
+    pub fn group_options(&self, group: IpAddr) -> multicast::Options {
+        if group.is_ipv6() {
+            self.multicast6
+        } else {
+            self.multicast
+        }
+    }
+
     /// What sends the socket's packets along `path`.
     pub fn sender(&self, path: &Path) -> Sender {
         Sender {
@@ -306,6 +322,8 @@ impl Common {
             transmit: self.transmit,
             owner: Some(self.owner),
             local: path.local,
+            suppress_loop: !self.multicast.looping,
+            suppress_loop6: !self.multicast6.looping,
             own_mtu: self.discover >= Discover::Probe,
         }
     }
@@ -313,7 +331,7 @@ impl Common {
     /// How many hops a packet to `dst` may take.
     pub fn ttl_to(&self, dst: IpAddr) -> u8 {
         match dst.is_multicast() {
-            true => self.multicast_ttl,
+            true => self.group_options(dst).hops,
             false => self.ttl,
         }
     }
@@ -345,9 +363,24 @@ impl Common {
     /// What the route of a packet of `protocol` from `src`, or from whatever
     /// address the route has, to `dst` depends on.
     pub fn flow(&self, protocol: u8, src: SocketAddr, dst: SocketAddr) -> Flow {
+        let mut oif = self.device;
+        let mut source = Some(src.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_multicast());
+        if dst.ip().is_multicast() {
+            if let SocketAddr::V6(addr) = dst {
+                if addr.scope_id() != 0 {
+                    oif = addr.scope_id();
+                }
+            }
+            if oif == 0 {
+                oif = self.group_options(dst.ip()).index;
+            }
+            if dst.is_ipv4() && source.is_none() && !self.multicast_address.is_unspecified() {
+                source = Some(self.multicast_address.into());
+            }
+        }
         Flow {
-            src: Some(src.ip()).filter(|src| !src.is_unspecified()),
-            oif: self.device,
+            src: source,
+            oif,
             mark: self.mark,
             uid: self.owner.uid,
             tos: self.tos,
@@ -389,6 +422,7 @@ pub struct Tables {
     pub connections: tcp::Connections,
     pub udp: ports::Ports<udp::UdpSocket>,
     pub raw: icmp::RawSockets,
+    pub groups: multicast::Memberships,
     pub range: ports::Range,
     pub unprivileged: ports::Unprivileged,
     pub settings: settings::Settings,
@@ -637,6 +671,8 @@ pub struct Sender {
     pub local: Option<u64>,
     /// What routers said of the path's MTU does not count.
     pub own_mtu: bool,
+    pub suppress_loop: bool,
+    pub suppress_loop6: bool,
 }
 
 /// Packets a call sends, delivered by [`Queue::flush`] once the call holds
@@ -870,7 +906,7 @@ fn output(
     if filtered {
         return output_filtered(config, packet, sender, path, meta, out);
     }
-    leave_whole(config, &path, dst, packet, meta, out);
+    leave_whole(config, &path, dst, packet, sender, meta, out);
     true
 }
 
@@ -934,7 +970,15 @@ fn output_filtered(
         }
     }
     datagram.packet.transmit.priority = meta.priority;
-    leave_whole(config, &path, datagram.dst, datagram.packet, meta, out);
+    leave_whole(
+        config,
+        &path,
+        datagram.dst,
+        datagram.packet,
+        sender,
+        meta,
+        out,
+    );
     true
 }
 
@@ -946,9 +990,33 @@ fn leave_whole(
     path: &config::Path,
     dst: IpAddr,
     packet: Packet,
+    sender: Sender,
     meta: &mut Meta,
     out: &mut Queue,
 ) {
+    if dst.is_multicast() && path.oif != LOOPBACK {
+        let looping = if dst.is_ipv6() {
+            !sender.suppress_loop6
+        } else {
+            !sender.suppress_loop
+        };
+        if looping {
+            if let Some(link) = config.link(path.oif) {
+                let entrance = Entrance {
+                    link,
+                    ethernet: None,
+                    host: false,
+                    kind: None,
+                };
+                irq::with_room(|| {
+                    input(config, packet.clone(), entrance, &mut Meta::default(), out)
+                });
+            }
+        }
+        if packet.front().get(if dst.is_ipv6() { 7 } else { 8 }) == Some(&0) {
+            return;
+        }
+    }
     if let Some(packet) = leave(config, path, dst, packet, meta, out) {
         let quoted = net::icmp::Quoted::parse(packet.front());
         if let Some(quoted) = quoted {
@@ -1235,7 +1303,17 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
     if index != LOOPBACK && !group && !forward::valid_source(config, link, &flow, None) {
         return forward::martian(config, link, &datagram);
     }
-    if kind != RouteKind::Local && !matches!(datagram.protocol, ip::UDP | ip::ICMP | ip::ICMPV6) {
+    if datagram.dst.is_multicast()
+        && !matches!(datagram.protocol, ip::ICMPV6 | 2)
+        && !out
+            .net
+            .inet
+            .groups
+            .joined(config, index, datagram.dst, datagram.src)
+    {
+        return dropped();
+    }
+    if kind != RouteKind::Local && datagram.protocol == ip::TCP {
         return dropped();
     }
     if datagram.fragment {

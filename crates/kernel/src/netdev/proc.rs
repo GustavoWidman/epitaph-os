@@ -1,7 +1,7 @@
 //! The text of the `/proc/net` files about interfaces, routes and
 //! neighbors, in Linux's formats.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::{
     fmt::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -352,7 +352,7 @@ pub fn fib_triestat(net: &Net) -> String {
 }
 
 /// The multicast groups of `link` whose packets this machine takes.
-fn groups<'a>(config: &'a Config, link: &'a Link) -> impl Iterator<Item = IpAddr> + 'a {
+pub(super) fn groups(net: &Net, config: &Config, link: &Link) -> BTreeMap<IpAddr, usize> {
     const ALL_SYSTEMS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
     let v4 = link.is_up().then_some(IpAddr::V4(ALL_SYSTEMS));
     let mut v6: Vec<Ipv6Addr> = Vec::new();
@@ -369,7 +369,15 @@ fn groups<'a>(config: &'a Config, link: &'a Link) -> impl Iterator<Item = IpAddr
         v6.sort_unstable();
         v6.dedup();
     }
-    v4.into_iter().chain(v6.into_iter().map(IpAddr::V6))
+    let mut groups: BTreeMap<_, _> = v4
+        .into_iter()
+        .chain(v6.into_iter().map(IpAddr::V6))
+        .map(|addr| (addr, 1))
+        .collect();
+    for (group, members) in net.inet.groups.snapshot(link.index()) {
+        *groups.entry(group).or_default() += members.len();
+    }
+    groups
 }
 
 /// `/proc/net/dev_mcast`: the hardware addresses of those groups.
@@ -380,7 +388,7 @@ pub fn dev_mcast(net: &Net) -> String {
         if link.interface.kind != Kind::Ethernet {
             continue;
         }
-        for group in groups(&config, link) {
+        for group in groups(net, &config, link).into_keys() {
             let mac = match group {
                 IpAddr::V4(group) => Mac::ipv4_multicast(group),
                 IpAddr::V6(group) => Mac::ipv6_multicast(group),
@@ -407,9 +415,10 @@ pub fn igmp(net: &Net) -> String {
     let config = net.config();
     let mut out = String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
     for link in &config.links {
-        let groups: Vec<Ipv4Addr> = groups(&config, link)
-            .filter_map(|group| match group {
-                IpAddr::V4(group) => Some(group),
+        let groups: Vec<_> = groups(net, &config, link)
+            .into_iter()
+            .filter_map(|(group, count)| match group {
+                IpAddr::V4(group) => Some((group, count)),
                 IpAddr::V6(_) => None,
             })
             .collect();
@@ -419,8 +428,13 @@ pub fn igmp(net: &Net) -> String {
         let name = link.interface.name.as_str();
         let count = groups.len();
         let _ = writeln!(out, "{}\t{name:<10}: {count:5}      V3", link.index());
-        for group in groups {
-            let _ = writeln!(out, "\t\t\t\t{:08X} {:5} 0:00000000\t\t0", word(group), 1);
+        for (group, users) in groups {
+            let _ = writeln!(
+                out,
+                "\t\t\t\t{:08X} {:5} 0:00000000\t\t0",
+                word(group),
+                users
+            );
         }
     }
     out
@@ -431,14 +445,58 @@ pub fn igmp6(net: &Net) -> String {
     let config = net.config();
     let mut out = String::new();
     for link in &config.links {
-        for group in groups(&config, link) {
+        for (group, users) in groups(net, &config, link) {
             let IpAddr::V6(group) = group else {
                 continue;
             };
             let name = link.interface.name.as_str();
             let _ = write!(out, "{:<4} {name:<15} ", link.index());
             hex6(&mut out, group);
-            let _ = writeln!(out, " {:5} {:08X} 0", 1, 4);
+            let _ = writeln!(out, " {:5} {:08X} 0", users, 4);
+        }
+    }
+    out
+}
+
+pub fn mcfilter(net: &Net) -> String {
+    sources(net, false)
+}
+pub fn mcfilter6(net: &Net) -> String {
+    sources(net, true)
+}
+
+fn sources(net: &Net, six: bool) -> String {
+    let mut out = String::from(if six {
+        "Idx Device                Multicast Address                   Source Address    INC    EXC\n"
+    } else {
+        "Idx Device        MCA        SRC    INC    EXC\n"
+    });
+    for link in &net.config().links {
+        let index = link.index();
+        let name = link.interface.name.as_str();
+        for (group, members) in net.inet.groups.snapshot(index) {
+            if group.is_ipv6() != six {
+                continue;
+            }
+            let mut counts = BTreeMap::new();
+            for member in members {
+                for source in member.sources {
+                    counts.entry(source).or_insert([0usize; 2])[usize::from(member.include)] += 1;
+                }
+            }
+            for (source, [exclude, include]) in counts {
+                let _ = write!(out, "{index:3} {name:>6.6}");
+                for addr in [group, source] {
+                    out.push(' ');
+                    match addr {
+                        IpAddr::V4(addr) => {
+                            let _ = write!(out, "0x{:08x}", u32::from(addr));
+                        }
+                        IpAddr::V6(addr) => hex6(&mut out, addr),
+                    }
+                }
+                let _ = writeln!(out, " {include:6} {exclude:6}");
+            }
         }
     }
     out
