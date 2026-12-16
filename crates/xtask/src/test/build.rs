@@ -14,7 +14,7 @@ use crate::initramfs::{
     build_disk_initramfs, build_initramfs, build_services_initramfs, build_test_initramfs,
     test_initramfs_path,
 };
-use crate::linux_modules;
+use crate::linux_modules::{self, DISK, FILTER, USER, XTABLES};
 use crate::nix_store;
 use crate::nixos::{self, Manager};
 use crate::platform::Target;
@@ -204,7 +204,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             if user {
                 let tests = files(&suites.user, &binaries);
                 if needs(Initramfs::User, Some(Kernel::Linux)) {
-                    let modules = linux_modules::modules(target, &linux_modules::USER)?;
+                    let modules = linux_modules::modules(target, &[&USER[..], &FILTER].concat())?;
                     build_test_initramfs(
                         target,
                         "user",
@@ -337,7 +337,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             }
         }
         if needs(Initramfs::Disk, Some(Kernel::Linux)) {
-            let modules = linux_modules::modules(target, &linux_modules::DISK)?;
+            let modules = linux_modules::modules(target, &[&DISK[..], &FILTER, &XTABLES].concat())?;
             build_disk_initramfs(target, "disk-linux", &modules)?;
         }
         if needs(Initramfs::Disk, Some(Kernel::Epitaph)) {
