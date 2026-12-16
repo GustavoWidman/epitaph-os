@@ -1,13 +1,21 @@
-//! `NETLINK_ROUTE` requests and replies.
+//! Netlink: requests of `NETLINK_ROUTE` and their replies, and datagrams of
+//! any protocol.
 
 use std::ffi::c_int;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
-use crate::fail;
+use crate::net::raw::{recvmsg, sendmsg};
 use crate::net::*;
+use crate::ucred::Ucred;
+use crate::{fail, sys};
 
 pub const NETLINK_ROUTE: c_int = 0;
+pub const NETLINK_USERSOCK: c_int = 2;
+pub const NETLINK_KOBJECT_UEVENT: c_int = 15;
+
+const SO_PASSCRED: c_int = 16;
+const SCM_CREDENTIALS: u32 = 2;
 
 pub const NLM_F_REQUEST: u16 = 0x1;
 pub const NLM_F_MULTI: u16 = 0x2;
@@ -213,6 +221,73 @@ pub fn open_of(protocol: c_int, groups: u32) -> OwnedFd {
         "SO_RCVTIMEO",
     );
     fd
+}
+
+/// Has receives on `fd` tell who sent each datagram.
+pub fn ask_for_senders(fd: &OwnedFd) {
+    must(set_int(fd, SOL_SOCKET, SO_PASSCRED, 1), "SO_PASSCRED");
+}
+
+/// A datagram with who sent it: the address it came from and, where the
+/// socket asks for them, the credentials.
+#[derive(Debug)]
+pub struct Told {
+    pub from: SockaddrNl,
+    pub sender: Option<Ucred>,
+    pub data: Vec<u8>,
+}
+
+/// Receives the next datagram of `fd`, with the flags `flags`.
+pub fn hear(fd: &OwnedFd, flags: c_int) -> Result<Told, i32> {
+    let mut data = vec![0; 65536];
+    let mut vector = Iovec {
+        base: data.as_mut_ptr().cast(),
+        len: data.len(),
+    };
+    let mut from = SockaddrNl::default();
+    let mut control = [0u32; 16];
+    let mut header = MsgHdr::new(&mut vector, None);
+    header.name = (&raw mut from).cast();
+    header.namelen = size_of::<SockaddrNl>() as u32;
+    header.control = control.as_mut_ptr().cast();
+    header.controllen = size_of_val(&control) as u32;
+    // SAFETY: the header names buffers of the lengths it gives.
+    let got = unsafe { recvmsg(fd.as_raw_fd(), &mut header, flags) };
+    data.truncate(usize::try_from(got).map_err(|_| sys::errno())?);
+    let sender = (header.controllen != 0 && control[2..4] == [SOL_SOCKET as u32, SCM_CREDENTIALS])
+        .then(|| Ucred {
+            pid: control[4] as i32,
+            uid: control[5],
+            gid: control[6],
+        });
+    Ok(Told { from, sender, data })
+}
+
+/// Sends `data` to the socket with `port` and to the groups `groups`, or
+/// where it is connected without either, with the flags `flags`.
+pub fn tell(fd: &OwnedFd, to: Option<(u32, u32)>, data: &[u8], flags: c_int) -> Result<(), i32> {
+    let mut vector = Iovec {
+        base: data.as_ptr().cast_mut().cast(),
+        len: data.len(),
+    };
+    let mut header = MsgHdr::new(&mut vector, None);
+    let (pid, groups) = to.unwrap_or_default();
+    let mut to_address = SockaddrNl {
+        family: AF_NETLINK as u16,
+        pid,
+        groups,
+        ..Default::default()
+    };
+    if to.is_some() {
+        header.name = (&raw mut to_address).cast();
+        header.namelen = size_of::<SockaddrNl>() as u32;
+    }
+    // SAFETY: the header names buffers of the lengths it gives.
+    match unsafe { sendmsg(fd.as_raw_fd(), &header, flags) } {
+        sent if sent < 0 => Err(sys::errno()),
+        sent if sent as usize == data.len() => Ok(()),
+        sent => fail(format!("{sent} of {} bytes sent", data.len())),
+    }
 }
 
 /// The messages of the next datagram `fd` receives.
