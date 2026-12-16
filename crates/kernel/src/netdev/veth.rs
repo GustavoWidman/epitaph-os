@@ -1,44 +1,18 @@
 //! `veth`: two interfaces joined by a wire. What one sends the other
 //! receives, wherever each of them is.
 //!
-//! A sender hands its frame to the other end itself, as `lo` does. What
-//! that end answers would come back within the same call, and so on, so a
-//! CPU queues the frames in [`BACKLOG`] and the first to send empties it.
+//! What one sends goes to the other by the [`backlog`].
 
-use alloc::{
-    collections::VecDeque,
-    sync::{Arc, Weak},
-};
+use alloc::sync::{Arc, Weak};
 
 use net::wire::ethernet::Mac;
 use spin::Once;
 
-use super::{above, ethernet, Count, Device, Frame, Kind, Offloads, Port, What};
-use crate::{
-    percpu::{self, MAX_CPUS},
-    random,
-    sync::IrqSpinLock,
-};
+use super::{above, backlog, Device, Frame, Kind, Offloads, Port, What};
+use crate::{random, sync::IrqSpinLock};
 
 /// The largest MTU an end takes, as on Linux.
 const MAX_MTU: usize = 65535;
-
-/// The most frames a CPU has on the way, Linux's `netdev_max_backlog`.
-const ON_THE_WAY: usize = 1000;
-
-#[derive(Default)]
-struct Backlog {
-    frames: VecDeque<(Arc<Port>, Frame)>,
-    /// Someone is delivering them.
-    emptied: bool,
-}
-
-static BACKLOG: [IrqSpinLock<Backlog>; MAX_CPUS] = [const {
-    IrqSpinLock::new(Backlog {
-        frames: VecDeque::new(),
-        emptied: false,
-    })
-}; MAX_CPUS];
 
 /// One end.
 struct Veth {
@@ -48,7 +22,7 @@ struct Veth {
 impl Device for Veth {
     fn transmit(&self, frame: Frame) {
         if let Some(peer) = self.peer() {
-            deliver(peer, frame);
+            backlog::receive(peer, frame);
         }
     }
 
@@ -65,36 +39,6 @@ impl Device for Veth {
 
     fn what(&self) -> What<'_> {
         What::Veth
-    }
-}
-
-/// Has `to` receive `frame`, once this CPU is done with the frame it is
-/// delivering: for a sender that hands frames to an interface that may answer
-/// at once.
-pub fn deliver(to: Arc<Port>, frame: Frame) {
-    let backlog = &BACKLOG[percpu::this().id];
-    {
-        let mut backlog = backlog.lock();
-        if backlog.frames.len() == ON_THE_WAY {
-            to.count(Count::ReceiveDropped);
-            return;
-        }
-        backlog.frames.push_back((to, frame));
-        if core::mem::replace(&mut backlog.emptied, true) {
-            return;
-        }
-    }
-    loop {
-        let next = {
-            let mut backlog = backlog.lock();
-            let next = backlog.frames.pop_front();
-            backlog.emptied = next.is_some();
-            next
-        };
-        match next {
-            Some((to, frame)) => ethernet::receive_frame(&to, frame),
-            None => return,
-        }
     }
 }
 

@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use net::wire::ethernet::Tag;
 
 use super::{
-    above, config::Membership, ethernet, Count, Device, Frame, Kind, Offloads, Port, What,
+    above, backlog, config::Membership, ethernet, Count, Device, Frame, Kind, Offloads, Port, What,
 };
 
 /// `VLAN_FLAG_*`. The interface is up whatever the one below is.
@@ -77,7 +77,7 @@ impl Device for Vlan {
             control: self.id,
         };
         let Some(inner) = frame.header.tag.replace(tag) else {
-            return above::send_below(&self.lower, frame);
+            return backlog::send(self.lower.clone(), frame);
         };
         // The tag of a VLAN within this one is freight, in front of the
         // packet. Nothing below finds the packet's headers behind it.
@@ -86,7 +86,7 @@ impl Device for Vlan {
             let [c, d] = frame.header.ethertype.to_be_bytes();
             frame.packet.prepend(&[a, b, c, d]);
             frame.header.ethertype = inner.protocol;
-            above::send_below(&self.lower, frame);
+            backlog::send(self.lower.clone(), frame);
         });
         if sent.is_err() {
             self.lower.count(Count::SendError);

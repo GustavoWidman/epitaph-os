@@ -6,10 +6,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::{
-    above::{self, Above},
-    ethernet, veth, Device, Frame, Kind, Offloads, Port, What,
-};
+use super::{above::Above, backlog, Device, Frame, Kind, Offloads, Port, What};
 
 /// `MACVLAN_MODE_*`: what goes between the stations of one interface.
 pub mod mode {
@@ -50,13 +47,13 @@ impl Device for Macvlan {
                     continue;
                 }
                 if dst.is_multicast() {
-                    veth::deliver(port.clone(), frame.clone());
+                    backlog::receive(port.clone(), frame.clone());
                 } else if port.interface().is_some_and(|i| i.mac == dst) {
-                    return veth::deliver(port.clone(), frame);
+                    return backlog::receive(port.clone(), frame);
                 }
             }
         }
-        above::send_below(&self.lower, frame);
+        backlog::send(self.lower.clone(), frame);
     }
 
     fn offloads(&self) -> Offloads {
@@ -80,7 +77,7 @@ pub fn take(above: &Above, frame: Frame) -> Option<Frame> {
     let Frame { header, .. } = &frame;
     let passes = |port: &Arc<Port>| matches!(port.what(), What::Macvlan(macvlan) if macvlan.mode() == mode::PASSTHRU);
     if let Some(port) = above.macvlans.iter().find(|port| passes(port)) {
-        ethernet::receive_frame(port, frame);
+        backlog::receive(port.clone(), frame);
         return None;
     }
     let station = |port: &&Arc<Port>, mac| port.interface().is_some_and(|i| i.mac == mac);
@@ -88,14 +85,14 @@ pub fn take(above: &Above, frame: Frame) -> Option<Frame> {
         let Some(port) = above.macvlans.iter().find(|port| station(port, header.dst)) else {
             return Some(frame);
         };
-        ethernet::receive_frame(port, frame);
+        backlog::receive(port.clone(), frame);
         return None;
     }
     // A station that speaks to a group by a switch that reflects hears
     // itself no more than one on a wire does.
     for port in &above.macvlans {
         if !station(&port, header.src) {
-            ethernet::receive_frame(port, frame.clone());
+            backlog::receive(port.clone(), frame.clone());
         }
     }
     Some(frame)
