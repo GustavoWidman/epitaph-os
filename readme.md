@@ -303,6 +303,11 @@ every pull request runs `cargo fmt --check`, the host tests of the pure crates a
 qemu suite on both architectures, and it has to raise the workspace version in `Cargo.toml` and
 `Cargo.lock` unless it's labeled `no-release`.
 
+## license
+
+mit or apache-2.0, whichever you prefer: `LICENSE-MIT` and `LICENSE-APACHE`. anything you send in
+is licensed the same way unless you say otherwise.
+
 ---
 
 it isn't linux, but it's been asked to impersonate it so often that it's starting to believe it.
