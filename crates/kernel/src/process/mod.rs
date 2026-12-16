@@ -1567,6 +1567,18 @@ pub fn install(file: Arc<OpenFile>, close_on_exec: bool) -> Result<i32, abi::Err
     with_files(|files| files.insert(file, close_on_exec))
 }
 
+/// Opens the file that `open` makes at the lowest free descriptor of the
+/// calling thread's table, and makes none if there is no free one.
+pub fn install_with<E: From<abi::Errno>>(
+    close_on_exec: bool,
+    open: impl FnOnce() -> Result<Arc<OpenFile>, E>,
+) -> Result<i32, E> {
+    with_files(|files| {
+        let fd = files.reserve()?;
+        Ok(fd.fill(open()?, close_on_exec))
+    })
+}
+
 /// Runs `f` on the calling thread's filesystem context.
 #[inline]
 pub fn with_fs<R>(f: impl FnOnce(&FsContext) -> R) -> R {

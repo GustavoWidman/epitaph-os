@@ -126,9 +126,8 @@ impl How {
 }
 
 fn open(dirfd: i32, path: u64, how: How) -> Result {
-    let file = how.open(dirfd, &read_path(path)?)?;
-    let files = current().thread().files();
-    Ok(files.insert(file, how.closes_on_exec())? as u64)
+    let open = || how.open(dirfd, &read_path(path)?);
+    Ok(process::install_with(how.closes_on_exec(), open)? as u64)
 }
 
 pub fn openat(personality: Personality, dirfd: i32, path: u64, flags: u32, mode: u32) -> Result {
@@ -634,19 +633,11 @@ pub fn pipe2(personality: Personality, fds: u64, raw_flags: u32) -> Result {
     let flags = OpenFlags::decode(personality, raw_flags);
     let (reader, writer) = open_pipe(flags)?;
     let cloexec = flags.contains(OpenFlags::O_CLOEXEC);
-    let files = current().thread().files();
-    let read_fd = files.insert(reader, cloexec)?;
-    let write_fd = match files.insert(writer, cloexec) {
-        Ok(fd) => fd,
-        Err(err) => {
-            let _ = files.close(read_fd);
-            return Err(err);
-        }
-    };
-    if let Err(err) = uaccess::write(fds, &[read_fd, write_fd]) {
-        let _ = files.close(read_fd);
-        let _ = files.close(write_fd);
-        return Err(err);
-    }
-    Ok(0)
+    with_files(|files| {
+        let (first, second) = (files.reserve()?, files.reserve()?);
+        uaccess::write(fds, &[first.number(), second.number()])?;
+        first.fill(reader, cloexec);
+        second.fill(writer, cloexec);
+        Ok(0)
+    })
 }

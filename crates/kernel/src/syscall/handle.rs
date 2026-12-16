@@ -6,11 +6,7 @@ use cred::Capability;
 use vfs::{Handle, Path};
 
 use super::{read_path, with_caller, Result};
-use crate::{
-    fs::vfs,
-    process::{self, current},
-    uaccess,
-};
+use crate::{fs::vfs, process, uaccess};
 
 /// `MAX_HANDLE_SZ`.
 const HANDLE_MAX: u32 = 128;
@@ -138,7 +134,8 @@ pub fn open_by_handle_at(
         return Err(Errno::ESTALE);
     }
     let flags = OpenFlags::decode(personality, flags);
-    let file = with_caller(|caller| vfs().open_at(caller, location, flags))?;
-    let files = current().thread().files();
-    Ok(files.insert(file, flags.contains(OpenFlags::O_CLOEXEC))? as u64)
+    let fd = process::install_with(flags.contains(OpenFlags::O_CLOEXEC), || {
+        with_caller(|caller| vfs().open_at(caller, location, flags))
+    })?;
+    Ok(fd as u64)
 }

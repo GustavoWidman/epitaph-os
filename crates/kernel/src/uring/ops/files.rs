@@ -192,8 +192,9 @@ fn open(dirfd: i32, path: u64, how: Opening, file_index: u32) -> Result<Action> 
         false => TRY,
     };
     plain(where_, move |context| {
-        let file = how.open(dirfd, &path)?;
-        context.ring.install(file, place, how.closes_on_exec())
+        let open = || how.open(dirfd, &path);
+        let closes_on_exec = how.closes_on_exec();
+        context.ring.install_with(place, closes_on_exec, open)
     })
 }
 

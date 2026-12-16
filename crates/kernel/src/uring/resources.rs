@@ -16,7 +16,7 @@ use vfs::{FdTable, OpenFile};
 
 use super::{completion::Completion, is_ring, Result, Ring, Room};
 use crate::{
-    process::{current, Mm},
+    process::{self, current, Mm},
     uaccess,
 };
 
@@ -202,28 +202,39 @@ impl Ring {
         }
     }
 
-    /// Puts `file` where `place` says, and returns its descriptor, the slot
-    /// it was given, or 0 for a slot that the program chose.
+    /// [`Ring::install_with`] for a file that is there.
     pub(super) fn install(
         self: &Arc<Self>,
         file: Arc<OpenFile>,
         place: Place,
         closes_on_exec: bool,
     ) -> Result {
+        self.install_with(place, closes_on_exec, || Ok(file))
+    }
+
+    /// Puts the file that `open` makes where `place` says, and returns its
+    /// descriptor, the slot it was given, or 0 for a slot that the program
+    /// chose. Without a free descriptor it makes none.
+    pub(super) fn install_with(
+        self: &Arc<Self>,
+        place: Place,
+        closes_on_exec: bool,
+        open: impl FnOnce() -> Result<Arc<OpenFile>>,
+    ) -> Result {
         match place {
             Place::Descriptor => {
-                let files = current().thread().files();
-                Ok(files.insert(file, closes_on_exec)? as u64)
+                let fd = process::install_with(closes_on_exec, open)?;
+                Ok(fd as u64)
             }
             Place::Any => {
-                let node = self.registered(file, 0)?;
+                let node = self.registered(open()?, 0)?;
                 self.files.lock().add(node).map(u64::from)
             }
             Place::At(at) => {
                 if self.files.lock().len() == 0 {
                     return Err(Errno::ENXIO);
                 }
-                let node = self.registered(file, 0)?;
+                let node = self.registered(open()?, 0)?;
                 let old = self.files.lock().put(at, Some(node))?;
                 drop(old);
                 Ok(0)

@@ -553,9 +553,12 @@ pub fn connect(fd: i32, address: u64, length: u32) -> Result {
 
 pub fn accept4(fd: i32, address: u64, length: u64, flags: u32) -> Result {
     let (file, socket) = socket_of(fd)?;
-    let child = socket.accept(&file, address, length, flags)?;
+    if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
     let cloexec = flags & SOCK_CLOEXEC != 0;
-    Ok(process::install(child, cloexec)? as u64)
+    let accept = || socket.accept(&file, address, length, flags);
+    Ok(process::install_with(cloexec, accept)? as u64)
 }
 
 pub fn getsockname(fd: i32, address: u64, length: u64) -> Result {

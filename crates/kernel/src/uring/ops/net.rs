@@ -485,9 +485,10 @@ pub(super) fn accept(sqe: &Sqe) -> Result<Action> {
 
 impl Accept {
     fn accept(&self, context: &Context, socket: &AnySocket) -> Result {
-        let child = socket.accept(context.file(), self.address, self.length, self.flags)?;
+        let accept = || socket.accept(context.file(), self.address, self.length, self.flags);
         let closes_on_exec = self.flags & SOCK_CLOEXEC != 0;
-        context.ring.install(child, self.place, closes_on_exec)
+        let ring = context.ring;
+        ring.install_with(self.place, closes_on_exec, accept)
     }
 }
 
@@ -561,9 +562,9 @@ pub(super) fn socket(sqe: &Sqe) -> Result<Action> {
     let place = Place::from_raw(sqe.file_index);
     check_new(raw_type & !SOCK_TYPE_MASK, place)?;
     plain(How::Here, move |context| {
-        let socket = open_socket(domain, raw_type, protocol)?;
+        let open = || open_socket(domain, raw_type, protocol);
         let closes_on_exec = raw_type & SOCK_CLOEXEC != 0;
-        context.ring.install(socket, place, closes_on_exec)
+        context.ring.install_with(place, closes_on_exec, open)
     })
 }
 
