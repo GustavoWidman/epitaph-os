@@ -21,7 +21,7 @@ use super::{State, Task};
 use crate::{
     arch::TrapFrame,
     calls,
-    mm::{stack::TASK_STACK_PAGES, PAGE_SIZE},
+    mm::{stack::LARGE_STACK_PAGES, PAGE_SIZE},
     percpu::{self, PerCpu},
     process::{self, Held},
     sync::IrqSpinLock,
@@ -134,7 +134,7 @@ fn write_task(out: &mut dyn Write, task: &Task) -> fmt::Result {
 pub(crate) fn stack(task: &Task) -> impl Iterator<Item = u64> {
     let top = task.kernel_stack_top();
     let end = top.saturating_sub(size_of::<TrapFrame>());
-    let bottom = top.saturating_sub(TASK_STACK_PAGES * PAGE_SIZE);
+    let bottom = top.saturating_sub(LARGE_STACK_PAGES * PAGE_SIZE);
     // SAFETY: another CPU may be storing a new one, which a volatile read
     // takes whole.
     let saved = unsafe { ptr::read_volatile(task.saved_sp()) };
