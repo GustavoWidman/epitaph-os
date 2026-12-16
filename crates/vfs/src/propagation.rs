@@ -50,6 +50,8 @@ pub(crate) struct Group {
 pub(crate) enum Copied {
     /// As the mount itself: in the same group, with the same master.
     Alike,
+    /// With the same propagation, leaving the new mount without an ID map.
+    Unmapped,
     /// As a slave of a shared mount's group.
     Slave,
     /// The same, at the head of a group of its own.
@@ -138,7 +140,7 @@ pub(crate) fn nearest_master(mount: &Mount, seen: impl Fn(&Arc<Mount>) -> bool) 
 /// says.
 pub(crate) fn relate(of: &Arc<Mount>, copy: &Arc<Mount>, how: Copied) {
     let (group, above) = (peers(of), master(of));
-    if how == Copied::Alike {
+    if matches!(how, Copied::Alike | Copied::Unmapped) {
         copy.sharing.lock().unbindable = is_unbindable(of);
         set_master(copy, above);
         if let Some(group) = group {

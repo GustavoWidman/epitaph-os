@@ -164,6 +164,7 @@ numbers! {
     nanosleep 35 101
     open_by_handle_at 304 265
     open_tree 428 428
+    open_tree_attr 467 467
     openat 257 56
     openat2 437 437
     personality 135 92

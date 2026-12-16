@@ -345,24 +345,45 @@ fn install(path: Path, tree: Option<Arc<MountNs>>, cloexec: bool) -> Result {
 /// `open_tree`: a descriptor of the file `path` names, or with
 /// `OPEN_TREE_CLONE` of a copy of the mount that shows it, for `move_mount`
 /// to put somewhere.
-pub fn open_tree(dirfd: i32, path: u64, flags: u32) -> Result {
-    let at = flags & !(OPEN_TREE_CLONE | CLOEXEC | AT_RECURSIVE);
-    let allowed = AtFlags::AT_EMPTY_PATH | AtFlags::AT_NO_AUTOMOUNT | AtFlags::AT_SYMLINK_NOFOLLOW;
-    let recursive = flags & AT_RECURSIVE != 0;
-    let clone = flags & OPEN_TREE_CLONE != 0;
-    if at & !allowed.0 != 0 || recursive && !clone {
+pub fn open_tree_attr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) -> Result {
+    if attr == 0 && size != 0 {
         return Err(Errno::EINVAL);
     }
-    let mounts = if clone { Some(may_mount()?) } else { None };
-    let found = named(dirfd, &read_path(path)?, AtFlags(at))?;
-    let cloexec = flags & CLOEXEC != 0;
-    match mounts {
-        Some(mounts) => {
-            let (copy, tree) = mounts.copy_apart(&found, recursive)?;
-            install(copy, Some(tree), cloexec)
-        }
-        None => install(found, None, cloexec),
-    }
+    Ok(
+        process::install_with(flags & CLOEXEC != 0, || -> Result<Arc<OpenFile>> {
+            let at = flags & !(OPEN_TREE_CLONE | CLOEXEC | AT_RECURSIVE);
+            let allowed =
+                AtFlags::AT_EMPTY_PATH | AtFlags::AT_NO_AUTOMOUNT | AtFlags::AT_SYMLINK_NOFOLLOW;
+            let recursive = flags & AT_RECURSIVE != 0;
+            let clone = flags & OPEN_TREE_CLONE != 0;
+            if at & !allowed.0 != 0 || recursive && !clone {
+                return Err(Errno::EINVAL);
+            }
+            let mounts = if clone { Some(may_mount()?) } else { None };
+            let found = named(dirfd, &read_path(path)?, AtFlags(at))?;
+            let change = if attr == 0 {
+                None
+            } else {
+                mount_change(attr, size, clone)?
+            };
+            let (target, tree) = match mounts {
+                Some(mounts) => {
+                    let reset = change.as_ref().is_some_and(|c| c.reset_mapping);
+                    let (copy, tree) = if reset {
+                        mounts.copy_unmapped(&found, recursive)?
+                    } else {
+                        mounts.copy_apart(&found, recursive)?
+                    };
+                    (copy, Some(tree))
+                }
+                None => (found, None),
+            };
+            if let Some(change) = change {
+                change.apply(&target, recursive)?;
+            }
+            Ok(OpenFile::naming(target, Arc::new(tree)))
+        })? as u64,
+    )
 }
 
 const MOVE_MOUNT_F_SYMLINKS: u32 = 0x01;
@@ -756,6 +777,23 @@ pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) ->
     if flags & !(allowed.0 | AT_RECURSIVE) != 0 {
         return Err(Errno::EINVAL);
     }
+    if let Some(change) = mount_change(attr, size, false)? {
+        let found = named(dirfd, &read_path(path)?, AtFlags(flags & allowed.0))?;
+        change.apply(&found, flags & AT_RECURSIVE != 0)?;
+    }
+    Ok(0)
+}
+
+struct MountChange {
+    mounts: Arc<MountNs>,
+    on: MountFlags,
+    off: MountFlags,
+    to: Option<Propagation>,
+    owners: Option<UserNs>,
+    reset_mapping: bool,
+}
+
+fn mount_change(attr: u64, size: u64, clone: bool) -> Result<Option<MountChange>> {
     if size > PAGE_SIZE as u64 {
         return Err(Errno::E2BIG);
     }
@@ -776,7 +814,7 @@ pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) ->
     };
     let (set, clear, kind) = (word(0), word(1), word(2));
     if (set, clear, kind) == (0, 0, 0) {
-        return Ok(0);
+        return Ok(None);
     }
     let to = match kind {
         0 => None,
@@ -786,6 +824,12 @@ pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) ->
     let owners = match set & MOUNT_ATTR_IDMAP {
         0 => None,
         _ => Some(owners(word(3), &cred)?),
+    };
+    let reset_mapping = clone && (set | clear) & MOUNT_ATTR_IDMAP != 0;
+    let clear = if clone {
+        clear & !MOUNT_ATTR_IDMAP
+    } else {
+        clear
     };
     let (mut on, mut off) = (attributes(set & !MOUNT_ATTR_IDMAP)?, attributes(clear)?);
     match clear & MOUNT_ATTR_ATIME {
@@ -797,15 +841,28 @@ pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) ->
         }
         _ => return Err(Errno::EINVAL),
     }
-    let found = named(dirfd, &read_path(path)?, AtFlags(flags & allowed.0))?;
-    let recursive = flags & AT_RECURSIVE != 0;
-    let owners = owners.as_ref().map(|owners| (owners, &*cred));
-    mounts.set_flags(&found, recursive, owners, |old| old & !off | on)?;
-    if let Some(to) = to {
-        mounts.set_propagation(&found, to, recursive)?;
+    Ok(Some(MountChange {
+        mounts,
+        on,
+        off,
+        to,
+        owners,
+        reset_mapping,
+    }))
+}
+
+impl MountChange {
+    fn apply(self, found: &Path, recursive: bool) -> Result<()> {
+        let cred = process::cred();
+        let owners = self.owners.as_ref().map(|owners| (owners, &*cred));
+        self.mounts
+            .set_flags(found, recursive, owners, |old| old & !self.off | self.on)?;
+        if let Some(to) = self.to {
+            self.mounts.set_propagation(found, to, recursive)?;
+        }
+        procfs::mounts_changed();
+        Ok(())
     }
-    procfs::mounts_changed();
-    Ok(0)
 }
 
 /// The user namespace open as `fd`, for an ID-mapped mount. `EPERM` for the

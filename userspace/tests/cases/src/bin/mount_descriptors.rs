@@ -312,6 +312,29 @@ fn beneath() {
     must(umount(&path("from"), MNT_DETACH), "umount");
 }
 
+fn clone_with_attributes() {
+    let name = text(&path("from"));
+    let clone = |ptr, size| {
+        call(
+            Sys::open_tree_attr,
+            [CWD, at(&name), OPEN_TREE_CLONE, ptr, size],
+        )
+    };
+    let attr = [ATTR_RDONLY | ATTR_NOSUID, 0, 0, 0];
+    let ptr = attr.as_ptr() as u64;
+    assert_eq!(clone(0, 32), Err(EINVAL));
+    assert_eq!(clone(ptr, 31), Err(EINVAL));
+    assert_eq!(clone(1, 32), Err(cases::raw::EFAULT));
+    close(clone(0, 0).unwrap());
+    let copy = clone(ptr, 32).unwrap();
+    must(attach(copy, "to"), "attach read-only copy");
+    close(copy);
+    assert_eq!(writing("to/test"), Some(EROFS));
+    assert_eq!(writing("from/test"), None);
+    assert!(options("to").contains("nosuid"));
+    must(umount(&path("to"), 0), "remove copy");
+}
+
 fn unprivileged() {
     cases::identity::isolated(|| {
         become_user(1000, 100, &[]);
@@ -336,6 +359,7 @@ fn main() {
         for name in ["made", "from", "to"] {
             must(fs::create_dir(path(name)), name);
         }
+        clone_with_attributes();
         made();
         changed();
         picked();
