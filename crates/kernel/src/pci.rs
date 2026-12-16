@@ -25,8 +25,13 @@ const STATUS: u16 = 0x06;
 const CLASS: u16 = 0x08;
 const HEADER_TYPE: u16 = 0x0e;
 const BAR0: u16 = 0x10;
+/// The BARs of a function, and of one that is a bridge.
+const BARS: usize = 6;
+const BARS_OF_BRIDGE: usize = 2;
 const SECONDARY_BUS: u16 = 0x19;
 const CAPABILITIES: u16 = 0x34;
+const SUBSYSTEM: u16 = 0x2c;
+const COMMAND_IO: u16 = 1 << 0;
 const COMMAND_MEMORY: u16 = 1 << 1;
 const COMMAND_BUS_MASTER: u16 = 1 << 2;
 const COMMAND_INTX_DISABLE: u16 = 1 << 10;
@@ -34,8 +39,12 @@ const STATUS_CAPABILITIES: u16 = 1 << 4;
 const HEADER_MULTIFUNCTION: u8 = 0x80;
 const HEADER_BRIDGE: u8 = 0x01;
 
-pub const CAP_MSIX: u8 = 0x11;
 pub const CAP_VENDOR: u8 = 0x09;
+const CAP_EXPRESS: u8 = 0x10;
+pub const CAP_MSIX: u8 = 0x11;
+/// The bytes of configuration space a function has, and one of PCI Express.
+const CONFIG_SMALL: usize = 256;
+const CONFIG_LARGE: usize = 4096;
 /// The entries of the MSI-X table but one, in its control register.
 const MSIX_SIZE: u16 = 0x7ff;
 const MSIX_ENABLE: u16 = 1 << 15;
@@ -81,11 +90,24 @@ impl core::fmt::Display for Address {
     }
 }
 
+/// The addresses one BAR of a function answers at, or none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Region {
+    pub start: u64,
+    pub len: u64,
+    /// The low bits of the register, which say what kind of addresses.
+    pub kind: u32,
+}
+
 /// One PCI function and its configuration space.
+#[derive(Clone)]
 pub struct Function {
     pub address: Address,
     pub vendor: u16,
     pub device: u16,
+    /// The function that bridges to its bus, unless that is a root's.
+    pub bridge: Option<Address>,
+    pub regions: [Region; BARS],
     config: usize,
 }
 
@@ -115,6 +137,10 @@ impl Function {
         unsafe { mmio::write::<u16>(self.config + usize::from(offset & 0xffe), value) }
     }
 
+    fn write32(&self, offset: u16, value: u32) {
+        unsafe { mmio::write::<u32>(self.config + usize::from(offset & 0xffc), value) }
+    }
+
     /// Turns on memory decoding and bus mastering, so the device answers
     /// at its BARs and may reach memory, with legacy interrupts off.
     pub fn enable(&self) {
@@ -134,6 +160,79 @@ impl Function {
     /// down.
     pub fn class(&self) -> u32 {
         self.read32(CLASS) >> 8
+    }
+
+    pub fn revision(&self) -> u8 {
+        self.read8(CLASS)
+    }
+
+    /// The vendor and device number of the card the function is on.
+    pub fn subsystem(&self) -> (u16, u16) {
+        match self.is_bridge() {
+            true => (0, 0),
+            false => (self.read16(SUBSYSTEM), self.read16(SUBSYSTEM + 2)),
+        }
+    }
+
+    fn is_bridge(&self) -> bool {
+        self.read8(HEADER_TYPE) & !HEADER_MULTIFUNCTION == HEADER_BRIDGE
+    }
+
+    /// The bytes of its configuration space.
+    pub fn config_len(&self) -> usize {
+        let express = |&(id, _): &(u8, u16)| id == CAP_EXPRESS;
+        match self.capabilities().iter().any(express) {
+            true => CONFIG_LARGE,
+            false => CONFIG_SMALL,
+        }
+    }
+
+    /// Finds out where its BARs are and how much each covers, which takes it
+    /// off its addresses for the moment: no driver may have it yet.
+    fn find_regions(&mut self) {
+        let count = match self.read8(HEADER_TYPE) & !HEADER_MULTIFUNCTION {
+            0 => BARS,
+            HEADER_BRIDGE => BARS_OF_BRIDGE,
+            _ => return,
+        };
+        let command = self.read16(COMMAND);
+        self.write16(COMMAND, command & !(COMMAND_IO | COMMAND_MEMORY));
+        // What is in a register, and which of its bits can be set.
+        let ask = |index: usize| {
+            let register = BAR0 + index as u16 * 4;
+            let value = self.read32(register);
+            self.write32(register, u32::MAX);
+            let settable = self.read32(register);
+            self.write32(register, value);
+            (u64::from(value), u64::from(settable))
+        };
+        let mut regions = [Region::default(); BARS];
+        let mut index = 0;
+        while index < count {
+            let (mut value, mut settable) = ask(index);
+            let at = index;
+            index += 1;
+            let is_io = value & 1 != 0;
+            let fixed = if is_io { 0b11 } else { 0b1111 };
+            if !is_io && (value >> 1) & 0b11 == 0b10 && index < count {
+                let (high, settable_high) = ask(index);
+                value |= high << 32;
+                settable |= settable_high << 32;
+                index += 1;
+            }
+            let bits = settable & !fixed;
+            // The lowest bit that can be set is the length.
+            let len = bits & bits.wrapping_neg();
+            if len != 0 && value & !fixed != 0 {
+                regions[at] = Region {
+                    start: value & !fixed,
+                    len,
+                    kind: (value & fixed) as u32,
+                };
+            }
+        }
+        self.write16(COMMAND, command);
+        self.regions = regions;
     }
 
     /// The entries of the MSI-X table; 0 without one.
@@ -235,13 +334,14 @@ impl Function {
 }
 
 /// Every function on every bus the MCFG covers, found by walking down from
-/// each window's first bus through bridges.
+/// each window's first bus through bridges: a bridge comes before those
+/// behind it. Before any driver has one.
 pub fn functions() -> Vec<Function> {
     let mut found = Vec::new();
     for window in WINDOWS.get().into_iter().flatten() {
-        let mut buses = alloc::vec![window.first_bus];
+        let mut buses = alloc::vec![(window.first_bus, None)];
         let mut seen = [false; 256];
-        while let Some(bus) = buses.pop() {
+        while let Some((bus, bridge)) = buses.pop() {
             if core::mem::replace(&mut seen[usize::from(bus)], true) {
                 continue;
             }
@@ -253,19 +353,21 @@ pub fn functions() -> Vec<Function> {
                         device,
                         function,
                     };
-                    let Some(found_function) = probe(window, address) else {
+                    let Some(mut found_function) = probe(window, address) else {
                         if function == 0 {
                             break;
                         }
                         continue;
                     };
+                    found_function.bridge = bridge;
+                    found_function.find_regions();
                     let header = found_function.read8(HEADER_TYPE);
-                    if header & 0x7f == HEADER_BRIDGE {
+                    if found_function.is_bridge() {
                         let secondary = found_function.read8(SECONDARY_BUS);
                         if (window.first_bus..=window.last_bus).contains(&secondary)
                             && secondary > bus
                         {
-                            buses.push(secondary);
+                            buses.push((secondary, Some(address)));
                         }
                     }
                     found.push(found_function);
@@ -287,6 +389,8 @@ fn probe(window: &EcamWindow, address: Address) -> Option<Function> {
         address,
         vendor: 0,
         device: 0,
+        bridge: None,
+        regions: Default::default(),
         config,
     };
     let vendor = function.read16(0);
