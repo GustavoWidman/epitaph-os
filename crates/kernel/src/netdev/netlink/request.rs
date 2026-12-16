@@ -14,7 +14,7 @@ use abi::{
 };
 use net::netlink::{flags as nlm, group, kind, Attributes, Body, Error, Header, Message, Writer};
 
-use super::{address, bridge, link, neighbor, route, rule, Rights};
+use super::{address, bridge, link, neighbor, route, rule, stats, Rights};
 use crate::{
     namespace::Net,
     netdev::config::{Change, Config, Origin},
@@ -121,6 +121,7 @@ pub fn request(net: &Net, asker: &Asker, request: &Message) -> Result<Answer> {
         kind::GET_ADDRESS => return address::get(net, request, reply),
         kind::GET_ROUTE => return route::get(net, request, reply),
         kind::GET_NEIGHBOR => return neighbor::get(net, request, reply),
+        kind::GET_STATS => return stats::get(net, asker.strict, request, reply),
         kind::SET_LINK | kind::DEL_LINK if bridges => bridge::change_link(net, request)?,
         kind::NEW_NEIGHBOR | kind::DEL_NEIGHBOR if bridges => {
             bridge::change_station(net, request)?;
@@ -268,6 +269,7 @@ fn dump(net: &Net, strict: bool, family: u8, request: &Message, header: Header) 
         kind::GET_ROUTE => route::dump(net, strict, family, request, header),
         kind::GET_NEIGHBOR => neighbor::dump(net, strict, family, request, header),
         kind::GET_RULE => rule::dump(net, strict, family, request, header),
+        kind::GET_STATS => stats::dump(net, strict, request, header),
         _ => Err(Errno::EOPNOTSUPP.into()),
     }
 }

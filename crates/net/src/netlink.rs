@@ -42,6 +42,8 @@ pub mod kind {
     pub const NEW_RULE: u16 = 32;
     pub const DEL_RULE: u16 = 33;
     pub const GET_RULE: u16 = 34;
+    pub const NEW_STATS: u16 = 92;
+    pub const GET_STATS: u16 = 94;
     /// `RTM_MAX`: the last type `NETLINK_ROUTE` gives a meaning.
     pub const MAX: u16 = 123;
 }
@@ -308,6 +310,23 @@ pub mod fra {
     pub const IP_PROTO: u16 = 22;
     pub const SPORT_RANGE: u16 = 23;
     pub const DPORT_RANGE: u16 = 24;
+    pub const DSCP: u16 = 25;
+    pub const FLOWLABEL: u16 = 26;
+    pub const FLOWLABEL_MASK: u16 = 27;
+    pub const SPORT_MASK: u16 = 28;
+    pub const DPORT_MASK: u16 = 29;
+    pub const DSCP_MASK: u16 = 30;
+}
+
+/// Groups of a link's counts, `IFLA_STATS_*`.
+pub mod stats {
+    pub const LINK_64: u16 = 1;
+    pub const MAX: u16 = 5;
+
+    /// The bit of a request's filter that asks for a group.
+    pub const fn filter(group: u16) -> u32 {
+        1 << (group - 1)
+    }
 }
 
 /// Attributes of a neighbor.
@@ -611,6 +630,34 @@ impl Body for RouteBody {
         out.extend([self.family, self.dst_len, self.src_len, self.tos]);
         out.extend([self.table, self.protocol, self.scope, self.kind]);
         out.extend(self.flags.to_ne_bytes());
+    }
+}
+
+/// `struct if_stats_msg`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatsBody {
+    /// What lies between the family and the index, zero in a strict request.
+    pub padding: u32,
+    pub index: i32,
+    /// The groups asked for, by [`stats::filter`].
+    pub filter: u32,
+}
+
+impl Body for StatsBody {
+    const LEN: usize = 12;
+
+    fn parse(bytes: &[u8]) -> StatsBody {
+        StatsBody {
+            padding: u32::from_ne_bytes([0, bytes[1], bytes[2], bytes[3]]),
+            index: word(bytes, 4) as i32,
+            filter: word(bytes, 8),
+        }
+    }
+
+    fn emit(&self, out: &mut Vec<u8>) {
+        out.extend([0; 4]);
+        out.extend(self.index.to_ne_bytes());
+        out.extend(self.filter.to_ne_bytes());
     }
 }
 

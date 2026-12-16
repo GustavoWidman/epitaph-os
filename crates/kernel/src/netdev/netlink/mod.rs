@@ -32,6 +32,7 @@ mod netfilter;
 mod request;
 mod route;
 mod rule;
+mod stats;
 pub mod uevent;
 
 use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
