@@ -227,4 +227,71 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn paired_return_checks_the_guest_destination() {
+        let mut arena = Arena::new();
+        for (ret, expected) in [(0xd65f03c0, 8), (0xd65f0000, 0x1000)] {
+            let mut cache = Cache::default();
+            // BL 8; SVC #0; RET X30 (or RET X0 after a non-local exit).
+            for (pc, word) in [(0, 0x94000002u32), (4, 0xd4000001), (8, ret)] {
+                let bytes = word.to_le_bytes();
+                let u = unit(
+                    Arch::Arm,
+                    HOST,
+                    Features::default(),
+                    pc,
+                    cache.base(),
+                    |p| (p == pc).then_some(&bytes[..]),
+                )
+                .unwrap();
+                cache.insert(pc, u).unwrap();
+            }
+            let mut state = State::default();
+            state.r[0] = 0x1000;
+            let result = cache.enter(0, &mut state, &mut arena);
+            assert_eq!(state.pc, expected);
+            assert_eq!(
+                result,
+                if expected == 8 {
+                    Exit::Trap
+                } else {
+                    Exit::Indirect
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn deep_recursion_can_drop_predictions() {
+        // DEC EAX; JZ ret; CALL start; RET. Guest stack depth can
+        // exceed the bounded host prediction stack.
+        let bytes = [0xff, 0xc8, 0x74, 5, 0xe8, 0xf7, 0xff, 0xff, 0xff, 0xc3];
+        let mut cache = Cache::default();
+        for pc in [0, 9] {
+            let u = unit(
+                Arch::X86,
+                HOST,
+                Features {
+                    tso: true,
+                    ..Features::default()
+                },
+                pc,
+                cache.base(),
+                |p| bytes.get(p as usize..),
+            )
+            .unwrap();
+            cache.insert(pc, u).unwrap();
+        }
+        let mut arena = Arena::new();
+        let mut stack = [0u64; 600];
+        stack[599] = 0x1000;
+        let mut state = State::default();
+        state.r[0] = 600;
+        state.r[4] = stack.as_mut_ptr().wrapping_add(599) as u64;
+        assert_eq!(cache.enter(0, &mut state, &mut arena), Exit::Indirect);
+        assert_eq!(state.r[0], 0);
+        assert_eq!(state.pc, 0x1000);
+        assert_eq!(state.r[4], stack.as_ptr().wrapping_add(600) as u64);
+    }
 }

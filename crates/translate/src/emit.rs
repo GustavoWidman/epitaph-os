@@ -83,6 +83,8 @@ trait Machine {
     fn patch(&mut self, at: usize, to: usize);
     fn enter(&mut self);
     fn indirect(&mut self);
+    fn call(&mut self, next: u64) -> usize;
+    fn matched_return(&mut self);
     fn fallbacks(&mut self, _: &mut Vec<Site>) -> Vec<(usize, [u8; 4])> {
         Vec::new()
     }
@@ -223,7 +225,18 @@ fn graph<M: Machine>(
             &mut sites,
             node.targets.len() == 2,
         );
-        if let Some(&first) = node.targets.first() {
+        if let Exit::Call(next) = node.exit {
+            let call = m.call(next);
+            branches.push((m.jump(false), next));
+            if let Some(&target) = node.targets.first() {
+                branches.push((call, target))
+            } else {
+                let stub = m.code().len();
+                m.patch(call, stub);
+                m.indirect();
+                m.leave(0);
+            }
+        } else if let Some(&first) = node.targets.first() {
             if let Some(&taken) = node.targets.get(1) {
                 branches.push((
                     m.condition(node.instructions.last().unwrap().condition),
@@ -240,6 +253,9 @@ fn graph<M: Machine>(
                     base + stops.len()
                 }
                 _ => {
+                    if node.exit == Exit::Return {
+                        m.matched_return()
+                    }
                     m.indirect();
                     0
                 }

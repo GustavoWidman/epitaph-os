@@ -296,9 +296,9 @@ impl Arm {
 impl Machine for Arm {
     fn temps(&self) -> &'static [u8] {
         if self.native_flags {
-            &[23, 24, 25, 26]
+            &[23, 24, 25]
         } else if self.epilogue.is_some() {
-            &[23, 24, 25, 26, 27, 28]
+            &[23, 24, 25, 27, 28]
         } else {
             &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         }
@@ -318,10 +318,13 @@ impl Machine for Arm {
             self.word(0xa9bf03e0 | (r + 1) << 10 | r); // STP pre-index
         }
         self.mov(29, 1);
+        self.word(0x910003fa); // MOV X26,SP
+        self.mov(30, 31);
         self.homes(true);
         self.transfer_flags(true);
         let start = self.jump(false);
         self.epilogue = Some(self.code.len());
+        self.word(0x9100035f); // MOV SP,X26
         self.transfer_flags(false);
         self.homes(false);
         for r in (19u32..=29).rev().step_by(2) {
@@ -357,6 +360,32 @@ impl Machine for Arm {
             ));
         }
         patches
+    }
+    fn call(&mut self, next: u64) -> usize {
+        // At 256 outstanding calls forget predictions. The architectural
+        // return addresses are independent of these host records.
+        self.word(0x910003e3); // MOV X3,SP
+        self.word(0xcb030343); // SUB X3,X26,X3
+        self.word(0x36600063); // TBZ X3,#12,room
+        self.word(0x9100035f);
+        self.mov(30, 31);
+        self.read(true, Place::Immediate(next));
+        self.word(0xa9bf7be2); // STP X2,X30,[SP,#-16]!
+        let at = self.code.len();
+        self.word(0x94000000); // BL
+        at
+    }
+    fn matched_return(&mut self) {
+        self.word(0xb400015e); // CBZ X30,lookup
+        self.memory(true, 1, Place::State(crate::PC));
+        self.word(0xf94003e2); // LDR X2,[SP]
+        self.word(0xca020023); // EOR X3,X1,X2
+        self.word(0xb5000083); // CBNZ X3,miss
+        self.mov(3, 30);
+        self.word(0xa8c17be2); // LDP X2,X30,[SP],#16
+        self.word(0xd65f0060); // RET X3
+        self.word(0x9100035f); // MOV SP,X26
+        self.mov(30, 31);
     }
     fn indirect(&mut self) {
         self.memory(true, 1, Place::State(crate::PC));
@@ -470,7 +499,7 @@ impl Machine for Arm {
                 | ((offset as u32 & 0x7ffff) << 5)
         } else {
             assert!((-33554432..33554432).contains(&offset));
-            0x14000000 | (offset as u32 & 0x3ffffff)
+            (u32::from(self.code[at + 3] & 0xfc) << 24) | (offset as u32 & 0x3ffffff)
         };
         self.code[at..at + 4].copy_from_slice(&insn.to_le_bytes())
     }

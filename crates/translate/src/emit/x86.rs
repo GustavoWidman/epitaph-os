@@ -99,12 +99,13 @@ impl Machine for X86 {
     }
     fn enter(&mut self) {
         self.bytes(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
-        self.bytes(&[0x49, 0x89, 0xf7]); // MOV R15,RSI
+        self.bytes(&[0x56, 0x49, 0x89, 0xe7]); // PUSH RSI; MOV R15,RSP
         for &(slot, r) in registers(Arch::X86) {
             self.raw_memory(0x8b, r, Place::State(slot))
         }
         let start = self.jump(false);
         self.1 = Some(self.0.len());
+        self.bytes(&[0x4c, 0x89, 0xfc, 0x5e]); // MOV RSP,R15; POP RSI
         for &(slot, r) in registers(Arch::X86) {
             self.raw_memory(0x89, r, Place::State(slot))
         }
@@ -113,13 +114,31 @@ impl Machine for X86 {
         ]);
         self.patch(start, self.0.len());
     }
+    fn call(&mut self, next: u64) -> usize {
+        self.bytes(&[0x4c, 0x89, 0xf8, 0x48, 0x29, 0xe0]); // RAX = R15 - RSP
+        self.bytes(&[0xa9, 0, 0x10, 0, 0, 0x74, 3]); // TEST EAX,4096; JZ room
+        self.bytes(&[0x4c, 0x89, 0xfc]); // Discard a full prediction stack.
+        self.materialize(0, Place::Immediate(next));
+        self.0.push(0x50); // PUSH RAX
+        let at = self.0.len();
+        self.bytes(&[0xe8, 0, 0, 0, 0]);
+        at
+    }
+    fn matched_return(&mut self) {
+        self.memory(0x8b, 0, Place::State(crate::PC));
+        self.bytes(&[0x4c, 0x39, 0xfc, 0x74, 13]); // CMP RSP,R15; JE lookup
+        self.bytes(&[0x48, 0x39, 0x44, 0x24, 8, 0x75, 3]); // CMP [RSP+8],RAX; JNE miss
+        self.bytes(&[0xc2, 8, 0]); // RET 8
+        self.bytes(&[0x4c, 0x89, 0xfc]); // MOV RSP,R15
+    }
     fn indirect(&mut self) {
         self.memory(0x8b, 0, Place::State(crate::PC));
         self.bytes(&[0x48, 0x89, 0xc1, 0x48, 0xc1, 0xe1, 2]); // RCX = PC << 2
         self.bytes(&[0x81, 0xe1, 0xf0, 0xff, 0, 0]); // 16-byte entries
-        self.bytes(&[0x49, 0x39, 0x04, 0x0f, 0x75, 13]); // CMP [R15+RCX],RAX; JNE miss
-        self.bytes(&[0x49, 0x83, 0x7c, 0x0f, 8, 0, 0x74, 5]); // empty slot
-        self.bytes(&[0x41, 0xff, 0x64, 0x0f, 8]); // JMP [R15+RCX+8]
+        self.bytes(&[0x49, 0x8b, 0x17]); // MOV RDX,[R15]
+        self.bytes(&[0x48, 0x39, 0x04, 0x0a, 0x75, 12]); // CMP [RDX+RCX],RAX; JNE miss
+        self.bytes(&[0x48, 0x83, 0x7c, 0x0a, 8, 0, 0x74, 4]); // empty slot
+        self.bytes(&[0xff, 0x64, 0x0a, 8]); // JMP [RDX+RCX+8]
     }
     fn leave(&mut self, token: usize) {
         if let Some(epilogue) = self.1 {
@@ -144,7 +163,7 @@ impl Machine for X86 {
         at
     }
     fn patch(&mut self, at: usize, to: usize) {
-        let end = at + if self.0[at] == 0xe9 { 5 } else { 6 };
+        let end = at + if self.0[at] == 0x0f { 6 } else { 5 };
         let distance = i32::try_from(to as i64 - end as i64).unwrap();
         self.0[end - 4..end].copy_from_slice(&distance.to_le_bytes());
     }
