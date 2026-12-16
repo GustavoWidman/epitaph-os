@@ -5,6 +5,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
@@ -124,6 +125,35 @@ fn links() {
     ]);
     let want = vec![(1, -ECANCELED), (2, -EINVAL), (3, -ECANCELED), (4, 0)];
     expect(other.results(4), want, "a chain with a mistake");
+}
+
+/// Calls whose failure a chain does not mind.
+fn harmless_failures() {
+    const CWD: i32 = -100;
+    let ring = &Ring::new(8);
+    let socket = must(UnixDatagram::unbound(), "socket");
+    let path = |op| Sqe::new(op, 1).fd(CWD).at(c"/none/none".as_ptr() as u64, 0);
+    let not_aligned = Sqe::new(Op::MADVISE, 1).at(1, 4096);
+    for (sqe, error, what) in [
+        (path(Op::UNLINKAT), ENOENT, "unlinkat"),
+        (path(Op::MKDIRAT), ENOENT, "mkdirat"),
+        (not_aligned, EINVAL, "madvise"),
+        (
+            Sqe::new(Op::SHUTDOWN, 1).on(&socket).at(0, 9),
+            EINVAL,
+            "shutdown",
+        ),
+    ] {
+        for flags in [LINK, LINK | sqe::ASYNC] {
+            ring.start(&[sqe.with(flags), Sqe::nop(2)]);
+            expect(order(ring, 2), vec![(1, -error), (2, 0)], what);
+        }
+    }
+    // Others do end it.
+    for sqe in [path(Op::OPENAT), Sqe::new(Op::CLOSE, 1).fd(999)] {
+        ring.start(&[sqe.with(LINK), Sqe::nop(2)]);
+        expect(order(ring, 2)[1], (2, -ECANCELED), "a failure that counts");
+    }
 }
 
 /// A long chain, of requests done at once and by workers.
@@ -440,6 +470,7 @@ fn cancelled_in_a_worker() {
 
 fn main() {
     links();
+    harmless_failures();
     long_chain();
     longest_chain();
     quiet();

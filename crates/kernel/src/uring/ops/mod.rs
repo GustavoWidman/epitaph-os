@@ -184,7 +184,15 @@ impl Action {
             Action::Receive(receive) => receive.run(context),
             Action::Poll(poll) => poll.run(context),
             Action::Timeout(timeout) => timeout.run(context),
-            Action::Other(other) => other.run(context),
+            Action::Other(other) => match other.run(context) {
+                Flow::Done(outcome) if never_fails(context.name.op, &outcome) => {
+                    Flow::Done(Outcome {
+                        has_failed: false,
+                        ..outcome
+                    })
+                }
+                flow => flow,
+            },
         }
     }
 
@@ -240,6 +248,18 @@ impl Action {
             Action::Other(other) => other.call_off(),
             _ => None,
         }
+    }
+}
+
+/// Whether those linked to a request with `op` are made even if it ends in an
+/// error, as on Linux, where each operation has its own idea of that.
+fn never_fails(op: Op, outcome: &Outcome) -> bool {
+    match op {
+        Op::SHUTDOWN => !outcome.is(Errno::ENOTSOCK),
+        Op::FSYNC | Op::SYNC_FILE_RANGE | Op::FALLOCATE | Op::FTRUNCATE | Op::MADVISE => true,
+        Op::STATX | Op::RENAMEAT | Op::UNLINKAT | Op::MKDIRAT | Op::SYMLINKAT | Op::LINKAT => true,
+        Op::GETXATTR | Op::FGETXATTR | Op::SETXATTR | Op::FSETXATTR => true,
+        _ => false,
     }
 }
 
