@@ -104,22 +104,21 @@ pub fn link_of_ended(index: usize, process: &Process, cred: &Cred) -> Option<Nam
 
 impl Namespaces {
     /// What link `index` of [`LINKS`] stands for, for a thread of `process`
-    /// with `cred`. `None` for a pid namespace without a process so far.
-    pub fn link(&self, index: usize, process: &Process, cred: &Cred) -> Option<Namespace> {
-        Some(match LINKS[index] {
+    /// with `cred`.
+    pub fn link(&self, index: usize, process: &Process, cred: &Cred) -> Namespace {
+        match LINKS[index] {
             "cgroup" => Namespace::Cgroup(self.cgroup.clone()),
             "ipc" => Namespace::Ipc(self.ipc.clone()),
             "mnt" => Namespace::Mount(self.mounts.clone()),
             "net" => Namespace::Net(self.net.clone()),
             "pid" => Namespace::Pid(process.pid_ns().clone()),
-            "pid_for_children" if !self.pids.is_started() => return None,
             "pid_for_children" => Namespace::Pid(self.pids.clone()),
             "time" => Namespace::Time(self.time.clone()),
             "time_for_children" => Namespace::Time(self.time_for_children.clone()),
             "user" => Namespace::User(cred.user_ns.clone()),
             "uts" => Namespace::Uts(self.uts.clone()),
             _ => unreachable!("every link has a namespace"),
-        })
+        }
     }
 
     /// Those of the kinds `flags` asks for of a thread of `process` with

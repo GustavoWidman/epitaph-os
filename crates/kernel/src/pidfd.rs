@@ -209,9 +209,8 @@ impl FileOps for PidFd {
         let thread = task.user().ok_or(Errno::ESRCH)?;
         let namespaces = thread.live_namespaces().ok_or(Errno::ESRCH)?;
         process.check_inspect().map_err(|_| Errno::EACCES)?;
-        let namespace = namespaces
-            .link((cmd - FIRST_NAMESPACE) as usize, process, &thread.cred())
-            .ok_or(Errno::EOPNOTSUPP)?;
+        let index = (cmd - FIRST_NAMESPACE) as usize;
+        let namespace = namespaces.link(index, process, &thread.cred());
         crate::fs::nsfs::install(namespace)
     }
 
