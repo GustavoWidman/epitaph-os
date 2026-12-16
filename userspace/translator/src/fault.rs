@@ -141,6 +141,13 @@ unsafe fn restore(site: translate::Site, unit: &translate::Unit, context: &Ucont
     let state = unsafe { &mut *(address as *mut translate::State) };
     state.pc = site.pc;
     #[cfg(target_arch = "x86_64")]
+    if unit.guest == translate::Arch::X86 && host.fpstate != 0 {
+        // SAFETY: A non-null fpstate in the live Linux signal frame
+        // points to at least the legacy FXSAVE region.
+        let fp = unsafe { &*(host.fpstate as *const abi::x86_64::Fpstate) };
+        state.mxcsr.0 = u64::from(fp.mxcsr);
+    }
+    #[cfg(target_arch = "x86_64")]
     for (n, slot) in unit.locals.iter().enumerate() {
         if let Some(r) = slot {
             state.r[*r as usize] = gprs[10 + n];
@@ -158,12 +165,12 @@ unsafe fn restore(site: translate::Site, unit: &translate::Unit, context: &Ucont
         state.r[3] = host.r10;
     }
     #[cfg(target_arch = "aarch64")]
-    if unit.native_flags {
+    if unit.guest == translate::Arch::X86 {
         state.flags[..6].copy_from_slice(&site.flags.recover(host.pstate, &gprs));
     }
     #[cfg(target_arch = "aarch64")]
     if let Some((status, bytes)) = vectors(&host.__reserved.bytes) {
-        if unit.native_flags {
+        if unit.guest == translate::Arch::X86 {
             state.mxcsr.accumulate(status);
         }
         for (pair, src) in state.v[..16].iter_mut().zip(bytes.as_chunks::<16>().0) {

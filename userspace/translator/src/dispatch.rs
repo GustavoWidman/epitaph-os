@@ -253,7 +253,7 @@ mod tests {
             assert_eq!(
                 cache
                     .site(host as u64)
-                    .map(|(site, u)| (site.pc, u.native_flags)),
+                    .map(|(site, u)| (site.pc, u.guest == Arch::X86)),
                 Some((pc, true))
             );
             assert!(cache.align(host as u64));

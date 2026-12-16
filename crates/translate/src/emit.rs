@@ -331,6 +331,7 @@ pub(super) fn unit(
             base,
             nodes,
             native,
+            guest,
         ),
         Arch::X86 => graph(
             x86::X86::new(nodes).with_sse(sse),
@@ -338,6 +339,7 @@ pub(super) fn unit(
             base,
             nodes,
             native,
+            guest,
         ),
     }
 }
@@ -348,6 +350,7 @@ fn graph<M: Machine>(
     base: usize,
     nodes: &[Node],
     native_flags: bool,
+    guest: Arch,
 ) -> Unit {
     let mut sites = Vec::new();
     m.enter();
@@ -469,7 +472,7 @@ fn graph<M: Machine>(
         #[cfg(feature = "profile")]
         layout,
         alignment,
-        native_flags,
+        guest,
         locals: m.locals(),
         text: Block {
             code: core::mem::take(m.code()),

@@ -29,9 +29,9 @@ pub struct Unit {
     /// Ordered Arm access offsets and replacement branches. The target
     /// performs the same transfer with ordinary alignment and barriers.
     pub alignment: Vec<(usize, [u8; 4])>,
-    /// The Arm signal frame holds inverted x86 carry in PSTATE and
-    /// parity and auxiliary operands in X27 and X28.
-    pub native_flags: bool,
+    /// Identifies the register and floating-point conventions in
+    /// a synchronous signal frame.
+    pub guest: Arch,
     /// Additional guest slots cached in R10 and R11 inside this unit.
     /// Their identities can change only at external links.
     pub locals: [Option<u8>; 2],
