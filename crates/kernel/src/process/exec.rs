@@ -396,23 +396,35 @@ fn shares_fs_with(thread: &Thread, which: impl Fn(&Process) -> bool) -> bool {
 
 /// Ends every other thread of `process` and waits until they are gone, so
 /// the new image starts with the caller alone. That takes the tracer of one
-/// to collect it. `EAGAIN` if the process itself ends first.
+/// to collect it. Of threads that run programs at once the first goes on; the
+/// others fail with `EAGAIN` and end, as does the caller if the process itself
+/// ends first.
 fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) -> Result<(), Errno> {
-    process.with_threads(|threads| {
+    let ends = |task: &Arc<Task>| {
+        let thread = task.user().expect("a thread has a user side");
+        thread.exit_requested.load(Ordering::Acquire)
+    };
+    // Under the lock, so that no two have each other end.
+    let end_others = |threads: &[Arc<Task>]| {
+        if ends(caller) {
+            return Err(Errno::EAGAIN);
+        }
         for task in threads.iter().filter(|task| !Arc::ptr_eq(task, caller)) {
-            if let Some(thread) = task.user() {
-                thread.exit_requested.store(true, Ordering::Release);
+            if !ends(task) {
+                signal::end_thread(task);
             }
         }
-    });
-    signal::wake_others(process, caller);
-    let alone =
-        || process.with_threads(|threads| threads.len()) == 1 && !process.has_lingering_threads();
+        Ok(threads.len() == 1)
+    };
+    // One that was asked to end may have started another before it did.
     process.thread_exited.wait_until(|| {
         if matches!(process.life(), Life::Exiting(_)) {
             return Some(Err(Errno::EAGAIN));
         }
-        alone().then_some(Ok(()))
+        match process.with_threads(end_others) {
+            Ok(alone) => (alone && !process.has_lingering_threads()).then_some(Ok(())),
+            Err(err) => Some(Err(err)),
+        }
     })
 }
 
