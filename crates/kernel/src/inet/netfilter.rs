@@ -19,7 +19,11 @@ use core::{
 
 use abi::Errno;
 use filter::{
-    conntrack::{settings::Setting, tuple, Event, Space},
+    conntrack::{
+        settings::Setting,
+        tuple::{self, Tuple},
+        Event, Space,
+    },
     context::{
         self, Context, Device, Hook, Meta, Query, Reject, Route as Answer, Socket as Found, State,
     },
@@ -207,6 +211,26 @@ pub fn addresses_changed(net: &Net) {
         link.is_none() || config.address(index, address).is_none()
     });
     tell(net);
+}
+
+/// Where the TCP connection that a socket has at `local` with `remote` went
+/// when it began.
+pub fn original_destination(
+    net: &Net,
+    local: SocketAddr,
+    remote: SocketAddr,
+) -> Option<SocketAddr> {
+    let answers = Tuple {
+        src: tuple::address(local.ip()),
+        dst: tuple::address(remote.ip()),
+        sport: local.port(),
+        dport: remote.port(),
+        protocol: ip::TCP,
+        v6: local.is_ipv6(),
+    };
+    let (conn, _) = net.netfilter.space.find(&answers, now())?;
+    let first = &conn.original;
+    Some(SocketAddr::new(tuple::ip(first.dst, first.v6), first.dport))
 }
 
 /// `/proc/net/nf_conntrack`

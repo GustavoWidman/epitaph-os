@@ -26,6 +26,7 @@ use crate::{
         self,
         filter::Filter,
         icmp::RawSocket,
+        netfilter,
         tcp::{self, Data, TcpSocket},
         udp::{self, UdpSocket},
         Arrival, Asked, Common, Discover, Family, Owner, Socket, Tells,
@@ -118,6 +119,8 @@ pub(super) const IPV6_HOPLIMIT: u32 = 52;
 const IPV6_RECVTCLASS: u32 = 66;
 pub(super) const IPV6_TCLASS: u32 = 67;
 const IPV6_TRANSPARENT: u32 = 75;
+/// `SO_ORIGINAL_DST`, also of IPv6.
+const ORIGINAL_DST: u32 = 80;
 const IPV6_FREEBIND: u32 = 78;
 
 /// `ICMP_FILTER` at `SOL_RAW` and `ICMP6_FILTER` at `IPPROTO_ICMPV6`.
@@ -506,6 +509,23 @@ pub fn getsockname(socket: Socket, address: u64, length: u64) -> Result {
     Ok(0)
 }
 
+/// `SO_ORIGINAL_DST` and `IP6T_SO_ORIGINAL_DST`: where the peer of a
+/// connection sent it, before a rule led it here.
+fn original_destination(socket: &Socket, family: Family, room: OptionRoom) -> Result {
+    let Socket::Tcp(_) = socket else {
+        return Err(Errno::ENOPROTOOPT);
+    };
+    let peer = peer_address(socket).map_err(|_| Errno::ENOENT)?;
+    let address = netfilter::original_destination(socket.net(), local_address(socket), peer)
+        .filter(|address| address.is_ipv4() == (family == Family::V4))
+        .ok_or(Errno::ENOENT)?;
+    let (bytes, length) = encode(family, address);
+    if room.bytes()? < length {
+        return Err(Errno::EINVAL);
+    }
+    room.write(&bytes[..length], length)
+}
+
 fn peer_address(socket: &Socket) -> Result<SocketAddr> {
     match socket {
         Socket::Tcp(socket) => socket.peer_address(),
@@ -587,6 +607,11 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             let (bytes, length) = encode(socket.family(), peer_address(&socket)?);
             return room.name(&bytes[..length]);
         }
+    }
+    match (level, name) {
+        (IPPROTO_IP, ORIGINAL_DST) => return original_destination(&socket, Family::V4, room),
+        (IPPROTO_IPV6, ORIGINAL_DST) => return original_destination(&socket, Family::V6, room),
+        _ => {}
     }
     let options = common(&socket);
     let bytes = match (level, &socket) {
