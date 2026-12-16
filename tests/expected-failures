@@ -13,3 +13,5 @@ linux * user::overlay_confined
 epitaph * user::unix_urgent
 # Epitaph treats O_DIRECT pipes as byte streams.
 epitaph * user::pipe_packets
+# Epitaph accounts for pipe capacity in bytes and can compact partial pages.
+epitaph * user::pipe_slots
