@@ -539,6 +539,7 @@ struct State {
     remote: Option<IpAddr>,
     options: Common,
     inbox: Inbox,
+    hdrincl: bool,
     /// `ICMP_FILTER` or `ICMP6_FILTER`: a set bit blocks that type.
     icmp_filter: [u32; 8],
     filter: Filter,
@@ -594,6 +595,7 @@ impl RawSocket {
                     ..Common::default()
                 },
                 inbox: Inbox::default(),
+                hdrincl: protocol == RAW_PROTOCOL,
                 icmp_filter: [0; 8],
                 filter: Filter::default(),
                 error: None,
@@ -749,7 +751,7 @@ impl RawSocket {
     /// socket's protocol; as `asked`. A ping socket sends echo requests
     /// only, with its own ident.
     pub fn send(&self, data: &[u8], to: Option<SocketAddr>, asked: &Asked) -> Result<usize, Errno> {
-        let (local, dst, options) = {
+        let (local, dst, options, hdrincl) = {
             let state = self.state.lock();
             let dst = match to {
                 Some(to) => super::destination(to).ip(),
@@ -757,7 +759,7 @@ impl RawSocket {
             };
             let source = asked.source.filter(|source| !source.is_unspecified());
             let options = asked.over(state.options);
-            (source.or(state.local), dst, options)
+            (source.or(state.local), dst, options, state.hdrincl)
         };
         if dst.is_ipv6() != (self.family == Family::V6) {
             return Err(Errno::EINVAL);
@@ -772,7 +774,23 @@ impl RawSocket {
         if let Some(source) = local.filter(|_| asked.source.is_some() || options.freebind) {
             options.check_source(&self.net, source)?;
         }
-        if self.protocol == RAW_PROTOCOL && self.family == Family::V4 {
+        if hdrincl {
+            if self.family == Family::V6 {
+                let header =
+                    net::wire::ipv6::Header::parse(data, data.len()).map_err(|_| Errno::EINVAL)?;
+                let flow = self.flow(&options, Some(header.src.into()), header.dst.into());
+                let path = super::path(&self.net, flow)?;
+                if data.len() > options.mtu(&path) {
+                    return Err(Errno::EMSGSIZE);
+                }
+                let mut out = Queue::new(&self.net);
+                out.send_from(
+                    Packet::from_wire(Bytes::copy_from(data)),
+                    options.sender(&path),
+                );
+                out.send()?;
+                return Ok(data.len());
+            }
             return self.send_whole(data, options);
         }
         let flow = self.flow(&options, local, dst);
@@ -944,6 +962,14 @@ impl RawSocket {
             inode: self.inode.ino,
             v6: self.family == Family::V6,
         }
+    }
+
+    pub fn hdrincl(&self) -> bool {
+        self.state.lock().hdrincl
+    }
+
+    pub fn set_hdrincl(&self, on: bool) {
+        self.state.lock().hdrincl = on;
     }
 
     pub fn options(&self) -> Common {

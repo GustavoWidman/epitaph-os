@@ -121,6 +121,7 @@ const IPV6_MTU_DISCOVER: u32 = 23;
 const IPV6_MTU: u32 = 24;
 const IPV6_RECVERR: u32 = 25;
 const IPV6_V6ONLY: u32 = 26;
+const IPV6_HDRINCL: u32 = 36;
 const IPV6_RECVPKTINFO: u32 = 49;
 pub(super) const IPV6_PKTINFO: u32 = 50;
 const IPV6_RECVHOPLIMIT: u32 = 51;
@@ -208,13 +209,10 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
         SOCK_RAW => {
-            // Any protocol but the wildcard. `IPPROTO_RAW` sends whole IPv4
-            // packets; whole IPv6 ones are not supported.
+            // Any protocol but the wildcard. IPPROTO_RAW defaults to
+            // sending the program's own IP header.
             let protocol = match u8::try_from(protocol) {
                 Ok(0) | Err(_) => return Err(Errno::EPROTONOSUPPORT),
-                Ok(inet::icmp::RAW_PROTOCOL) if family == Family::V6 => {
-                    return Err(Errno::EPROTONOSUPPORT)
-                }
                 Ok(protocol) => protocol,
             };
             net.require(Capability::NetRaw)?;
@@ -801,7 +799,12 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IP_FREEBIND => int(options.freebind.into()),
             IP_TRANSPARENT => int(options.transparent.into()),
             IP_MTU_DISCOVER => int(options.discover as i64),
-            IP_RECVERR | IP_HDRINCL => int(0),
+            IP_HDRINCL => match &socket {
+                Socket::Raw(raw) if raw.family == Family::V6 => return Err(Errno::ENOPROTOOPT),
+                Socket::Raw(raw) => int(raw.hdrincl().into()),
+                _ => int(0),
+            },
+            IP_RECVERR => int(0),
             IP_BIND_ADDRESS_NO_PORT => int(options.no_port.into()),
             IP_MULTICAST_TTL => int(options.multicast.hops.into()),
             IP_MULTICAST_IF => options.multicast_address.octets().to_vec(),
@@ -811,6 +814,10 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             _ => return Err(Errno::ENOPROTOOPT),
         },
         (IPPROTO_IPV6, _) if socket.family() == Family::V6 => match name {
+            IPV6_HDRINCL => match &socket {
+                Socket::Raw(raw) if !raw.ping => int(raw.hdrincl().into()),
+                _ => return Err(Errno::ENOPROTOOPT),
+            },
             IPV6_V6ONLY => int(options.v6only.into()),
             IPV6_UNICAST_HOPS => int(options.ttl.into()),
             IPV6_TCLASS => int(options.tos.into()),
@@ -1221,11 +1228,21 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     let on = flag()?;
                     set_common(&socket, |options| options.no_port = on);
                 }
-                IP_HDRINCL if !matches!(socket, Socket::Raw(_)) => return Err(Errno::ENOPROTOOPT),
+                IP_HDRINCL => match &socket {
+                    Socket::Raw(raw) if !raw.ping && raw.family == Family::V4 => {
+                        raw.set_hdrincl(length != 0 && flag()?)
+                    }
+                    _ => return Err(Errno::ENOPROTOOPT),
+                },
                 _ => return Err(Errno::ENOPROTOOPT),
             }
         }
         (IPPROTO_IPV6, _) if socket.family() == Family::V6 => match name {
+            IPV6_HDRINCL => match &socket {
+                Socket::Raw(raw) if !raw.ping && length >= 4 => raw.set_hdrincl(flag()?),
+                Socket::Raw(raw) if !raw.ping => return Err(Errno::EINVAL),
+                _ => return Err(Errno::ENOPROTOOPT),
+            },
             IPV6_V6ONLY => {
                 let on = flag()?;
                 if local_address(&socket).port() != 0 {
