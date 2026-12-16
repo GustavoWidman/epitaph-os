@@ -34,8 +34,10 @@ let
   # and the hardware database, which only udev reads, is empty.
   linuxTools = lib.optionalAttrs (!host.stdenv.hostPlatform.isLinux) {
     sudo = tool "visudo" "";
-    systemdMinimal = tool "udevadm" "";
+    # Older than any systemd, so that nothing asks it to verify udev rules.
+    systemdMinimal = tool "udevadm" "" // { version = "0"; };
     systemd = tool "systemd-hwdb" "touch etc/udev/hwdb.bin";
+    libcap-text-verifier = tool "libcap-text-verifier" "";
   };
   tool =
     name: script:
@@ -58,10 +60,13 @@ let
         buildEnv
         closureInfo
         formats
+        nginx-config-formatter
         replaceVars
         replaceVarsWith
         substitute
         ;
+      libcap-text-verifier =
+        linuxTools.libcap-text-verifier or host.libcap-text-verifier;
       # Writers of scripts and settings, which check what they write.
       writers = import "${target.path}/pkgs/build-support/writers" {
         callPackages = lib.callPackagesWith (pkgs // { inherit (host) gixy; });
