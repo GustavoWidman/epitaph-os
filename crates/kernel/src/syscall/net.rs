@@ -344,11 +344,12 @@ impl AnySocket {
         let mut data = vec![0u8; (length as usize).min(CHUNK)];
         let received = socket.recv(&mut data, flags(raw_flags)?, file.nonblocking())?;
         uaccess::copy_to_user(buf, &data[..received.copied])?;
-        match &received.from {
-            // Nobody's name has no bytes, not even those of its family.
-            Address::Unnamed if address != 0 => put_address(address, address_length, &[])?,
-            name if address != 0 => write_address(address, address_length, name)?,
-            _ => {}
+        if address != 0 {
+            match socket.sender(&received) {
+                // Not even the bytes of its family.
+                Address::Unnamed => put_address(address, address_length, &[])?,
+                name => write_address(address, address_length, &name)?,
+            }
         }
         Ok(reported_length(&received, raw_flags))
     }
@@ -958,11 +959,13 @@ fn receive_message(
     if received.length > received.copied {
         out_flags |= MSG_TRUNC;
     }
-    if header.msg_name != 0 && received.from == Address::Unnamed {
-        header.msg_namelen = 0;
-    } else if header.msg_name != 0 {
+    if header.msg_name != 0 {
         let mut name = [0u8; ADDRESS_ROOM];
-        let whole = address_bytes(&received.from, &mut name);
+        let whole = match socket.sender(&received) {
+            // Not even the bytes of its family.
+            Address::Unnamed => 0,
+            sender => address_bytes(&sender, &mut name),
+        };
         let copied = whole.min(header.msg_namelen as usize);
         uaccess::copy_to_user(header.msg_name, &name[..copied])?;
         header.msg_namelen = whole as u32;

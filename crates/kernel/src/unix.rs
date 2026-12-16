@@ -186,8 +186,8 @@ fn inode_key(path: &Path) -> Key {
     Key::Inode(Arc::as_ptr(path.inode()) as *const () as usize)
 }
 
-/// The sender can have datagrams queued at several destinations. Keep
-/// its byte count with each message without retaining the socket.
+/// What a datagram adds to the bytes its sender has outstanding, at however
+/// many destinations, until it leaves its queue.
 struct Charge {
     total: Arc<AtomicUsize>,
     bytes: usize,
@@ -202,13 +202,14 @@ impl Drop for Charge {
 /// One message in a receive queue.
 struct Message {
     data: Vec<u8>,
-    charge: Charge,
     /// How much of `data` a stream reader has taken.
     taken: usize,
     rights: Vec<Arc<OpenFile>>,
     /// Gives back the sender's count of files in flight when dropped.
     _in_flight: InFlight,
+    _charge: Option<Charge>,
     cred: Sender,
+    /// The name of who sent it. All of a stream is from the peer.
     from: Address,
     /// When it came, if its socket was to tell so.
     at: Option<Duration>,
@@ -217,6 +218,11 @@ struct Message {
 impl Message {
     fn left(&self) -> &[u8] {
         &self.data[self.taken..]
+    }
+
+    /// What it takes of its queue's room.
+    fn cost(&self) -> usize {
+        self.data.len() + MESSAGE_OVERHEAD
     }
 }
 
@@ -294,6 +300,7 @@ pub struct Socket {
     /// The Landlock domain of the thread that made it.
     domain: Option<Domain>,
     state: IrqSpinLock<State>,
+    /// What the datagrams it sent that nobody has read take of their queues.
     outstanding: Arc<AtomicUsize>,
     head: Arc<Head>,
     inode: OwnedInode,
@@ -318,7 +325,8 @@ pub struct Received {
     pub rights: Vec<Arc<OpenFile>>,
     /// The sender's credentials, when the socket passes them.
     pub cred: Option<Sender>,
-    pub from: Address,
+    /// Who sent it; see [`Socket::sender`].
+    from: Address,
     /// When the message came, when the socket tells so. A stream has none.
     pub stamp: Option<Control>,
 }
@@ -768,19 +776,13 @@ impl Socket {
         }
     }
 
-    /// Takes no lock, for a caller that holds the one of either socket.
-    fn message(&self, data: &[u8], ancillary: Ancillary, from: Address) -> Message {
-        let bytes = data.len() + MESSAGE_OVERHEAD;
-        self.outstanding.fetch_add(bytes, Ordering::Relaxed);
+    fn message(data: &[u8], ancillary: Ancillary, from: Address) -> Message {
         Message {
-            charge: Charge {
-                total: self.outstanding.clone(),
-                bytes,
-            },
             data: data.to_vec(),
             taken: 0,
             rights: ancillary.rights,
             _in_flight: ancillary.in_flight,
+            _charge: None,
             cred: ancillary.cred.unwrap_or_else(Sender::sending),
             from,
             at: None,
@@ -803,7 +805,6 @@ impl Socket {
             return Ok(0);
         }
         let limit = self.limit();
-        let from = self.address();
         let mut sent = 0;
         while sent < data.len() {
             // Takes as much of the rest as the peer's queue has room for.
@@ -822,8 +823,8 @@ impl Socket {
                 }
                 let part = &data[sent..sent + chunk];
                 let ancillary = core::mem::take(&mut ancillary);
-                let message = self.message(part, ancillary, from.clone());
-                state.queued += message.charge.bytes;
+                let message = Self::message(part, ancillary, Address::Unnamed);
+                state.queued += message.cost();
                 state.queue.push_back(message);
                 Ok(Some(chunk))
             };
@@ -859,7 +860,16 @@ impl Socket {
         if data.len() > limit.saturating_sub(32) {
             return Err(Errno::EMSGSIZE);
         }
-        let mut message = Some(self.message(data, ancillary, self.address()));
+        let mut message = Self::message(data, ancillary, self.address());
+        let charge = message.cost();
+        if !self.kind.connected() {
+            self.outstanding.fetch_add(charge, Ordering::Relaxed);
+            message._charge = Some(Charge {
+                total: self.outstanding.clone(),
+                bytes: charge,
+            });
+        }
+        let mut message = Some(message);
         let me = self.this();
         let mut push = || -> Result<Option<()>, Errno> {
             if self.state.lock().write_shut {
@@ -881,7 +891,6 @@ impl Socket {
                     return Err(Errno::EPERM);
                 }
             }
-            let charge = data.len() + MESSAGE_OVERHEAD;
             if state.queued + charge > limit && !state.queue.is_empty() {
                 return Ok(None);
             }
@@ -990,6 +999,14 @@ impl Socket {
         Ok(received)
     }
 
+    /// The name of who sent what was received.
+    pub fn sender(&self, received: &Received) -> Address {
+        match self.kind {
+            Kind::Stream if received.copied > 0 => self.peer_address().unwrap_or_default(),
+            _ => received.from.clone(),
+        }
+    }
+
     /// The queue shrank: senders waiting for room in it may go on. Those of a
     /// stream wait at their own end.
     fn drained(&self) {
@@ -1010,6 +1027,15 @@ impl Socket {
             Kind::Stream | Kind::SeqPacket => {
                 state.queue.iter().map(|message| message.left().len()).sum()
             }
+        }
+    }
+
+    /// What was sent and not read yet takes of its queues, as `SIOCOUTQ`
+    /// reports it.
+    fn outstanding(&self) -> usize {
+        match self.peer() {
+            Some(peer) if self.kind.connected() => peer.state.lock().queued,
+            _ => self.outstanding.load(Ordering::Relaxed),
         }
     }
 
@@ -1186,12 +1212,6 @@ fn take_stream(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
     let mut rights = Vec::new();
     let mut cred: Option<Sender> = None;
     let mut index = 0;
-    let from = state
-        .queue
-        .front()
-        .expect("the queue is not empty")
-        .from
-        .clone();
     while copied < buf.len() {
         let Some(message) = state.queue.get_mut(index) else {
             break;
@@ -1220,7 +1240,7 @@ fn take_stream(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
                 .queue
                 .pop_front()
                 .expect("the message is at the front");
-            state.queued -= message.charge.bytes;
+            state.queued -= message.cost();
         }
         if carried {
             break;
@@ -1231,7 +1251,7 @@ fn take_stream(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
         length: copied,
         rights,
         cred,
-        from,
+        from: Address::Unnamed,
         stamp: None,
     }
 }
@@ -1251,7 +1271,7 @@ fn take_message(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
         message.rights.clone()
     } else {
         let message = state.queue.pop_front().expect("the queue is not empty");
-        state.queued -= message.charge.bytes;
+        state.queued -= message.cost();
         message.rights
     };
     Received {
@@ -1468,8 +1488,7 @@ impl FileOps for Socket {
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         match Ioctl(cmd) {
             Ioctl::TIOCOUTQ => {
-                let bytes = self.outstanding.load(Ordering::Relaxed);
-                uaccess::write(arg, &(bytes.min(i32::MAX as usize) as i32))?;
+                uaccess::write(arg, &(self.outstanding().min(i32::MAX as usize) as i32))?;
                 Ok(0)
             }
             Ioctl::FIONREAD if self.listening() => Err(Errno::EINVAL),
