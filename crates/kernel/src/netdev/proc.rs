@@ -380,6 +380,19 @@ pub(super) fn groups(net: &Net, config: &Config, link: &Link) -> BTreeMap<IpAddr
     groups
 }
 
+/// Multiple IP groups can map to the same link-layer address.
+pub(super) fn hardware_groups(net: &Net, config: &Config, link: &Link) -> BTreeMap<Mac, u32> {
+    let mut addresses: BTreeMap<_, _> = link.multicast.iter().copied().collect();
+    for group in groups(net, config, link).into_keys() {
+        let mac = match group {
+            IpAddr::V4(group) => Mac::ipv4_multicast(group),
+            IpAddr::V6(group) => Mac::ipv6_multicast(group),
+        };
+        *addresses.entry(mac).or_default() += 1;
+    }
+    addresses
+}
+
 /// `/proc/net/dev_mcast`: the hardware addresses of those groups.
 pub fn dev_mcast(net: &Net) -> String {
     let config = net.config();
@@ -388,17 +401,13 @@ pub fn dev_mcast(net: &Net) -> String {
         if link.interface.kind != Kind::Ethernet {
             continue;
         }
-        for group in groups(net, &config, link).into_keys() {
-            let mac = match group {
-                IpAddr::V4(group) => Mac::ipv4_multicast(group),
-                IpAddr::V6(group) => Mac::ipv6_multicast(group),
-            };
+        for (mac, users) in hardware_groups(net, &config, link) {
             let _ = write!(
                 out,
                 "{:<4} {:<15} {:<5} {:<5} ",
                 link.index(),
                 link.interface.name.as_str(),
-                1,
+                users,
                 0
             );
             for byte in mac.0 {

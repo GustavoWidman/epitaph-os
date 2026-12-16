@@ -82,6 +82,7 @@ pub struct Link {
     /// sockets, and the administrator's `IFF_PROMISC` and `IFF_ALLMULTI`.
     pub promiscuity: u32,
     pub all_multicast: u32,
+    pub multicast: Vec<(Mac, u32)>,
     pub unicast: u32,
     /// The index of the bridge it is a port of, zero for none.
     pub master: u32,
@@ -101,6 +102,7 @@ pub struct Link {
 pub enum Membership {
     Promiscuous,
     AllMulticast,
+    Multicast(Mac),
     /// The frames of another unicast address, which a card here receives
     /// by receiving every frame.
     Unicast,
@@ -127,6 +129,7 @@ impl Link {
             mtu,
             promiscuity: 0,
             all_multicast: 0,
+            multicast: Vec::new(),
             unicast: 0,
             master: 0,
             group: 0,
@@ -141,6 +144,17 @@ impl Link {
         match membership {
             Membership::Promiscuous => &mut self.promiscuity,
             Membership::AllMulticast => &mut self.all_multicast,
+            Membership::Multicast(mac) => {
+                let at = self
+                    .multicast
+                    .iter()
+                    .position(|entry| entry.0 == mac)
+                    .unwrap_or_else(|| {
+                        self.multicast.push((mac, 0));
+                        self.multicast.len() - 1
+                    });
+                &mut self.multicast[at].1
+            }
             Membership::Unicast => &mut self.unicast,
         }
     }
@@ -1047,11 +1061,12 @@ impl Draft {
         } else {
             count.saturating_sub(1)
         };
+        link.multicast.retain(|entry| entry.1 != 0);
         let interface = link.interface.clone();
         self.effects.push(Effect::ReceiveMode(interface));
         // Linux announces no change of the addresses a card receives.
         match membership {
-            Membership::Unicast => self.dirty = true,
+            Membership::Unicast | Membership::Multicast(_) => self.dirty = true,
             _ => self.change_link(index),
         }
         Ok(())
@@ -1701,6 +1716,23 @@ impl Net {
                 matches!(change, Link(_) | DelLink(_) | DelAddress(_))
             };
             let addresses = draft.changes.iter().any(addresses);
+            // A new IPv6 address also changes its solicited-node filter.
+            for change in &draft.changes {
+                let index = match change {
+                    Change::NewAddress(address) | Change::DelAddress(address) => address.ifindex,
+                    Change::Link(index) => *index,
+                    Change::DelLink(link) => {
+                        self.inet.groups.forget(link.index());
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if let Some(link) = draft.config.link(index) {
+                    if matches!(link.interface.what(), What::Card) && !draft.effects.iter().any(|effect|matches!(effect,Effect::ReceiveMode(card) if card.index==index)) {
+                        draft.effects.push(Effect::ReceiveMode(link.interface.clone()));
+                    }
+                }
+            }
             let generation = draft.config.generation;
             published.publish(draft.config);
             self.config.generation.store(generation, Ordering::Release);
@@ -1752,7 +1784,7 @@ pub(crate) fn set_receive_mode(interface: &Interface) {
     if let Some(link) = interface.net.config().link(interface.index) {
         device.set_receive_mode(
             link.promiscuity > 0 || link.unicast > 0,
-            link.all_multicast > 0,
+            link.all_multicast > 0 || interface.above().is_some(),
         );
     }
 }

@@ -114,6 +114,12 @@ fn reportable((index, group): Key) -> bool {
 }
 
 impl Reports {
+    pub(super) fn forget(&mut self, index: u32) {
+        self.pending.retain(|report| report.key.0 != index);
+        self.routers.retain(|(i, _), _| *i != index);
+        self.last.retain(|(i, _)| *i != index);
+    }
+
     fn arm(&mut self, net: &Net) {
         let Some(next) = self.pending.iter().map(|r| r.at).min() else {
             return;

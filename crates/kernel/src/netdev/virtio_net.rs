@@ -120,6 +120,10 @@ const NET_HEADER: usize = 12;
 const CTRL_RX: u8 = 0;
 const CTRL_RX_PROMISC: u8 = 0;
 const CTRL_RX_ALLMULTI: u8 = 1;
+const CTRL_MAC: u8 = 1;
+const CTRL_MAC_TABLE_SET: u8 = 0;
+const MAX_FILTERS: usize = 64;
+const COMMAND_BYTES: usize = 2 + 8 + 6 * MAX_FILTERS;
 const CTRL_MQ: u8 = 4;
 const CTRL_MQ_VQ_PAIRS_SET: u8 = 0;
 const CTRL_OK: u8 = 0;
@@ -269,7 +273,7 @@ struct Pair {
 
 /// A control command and the device's answer.
 struct Command {
-    request: [u8; 4],
+    request: [u8; COMMAND_BYTES],
     ack: u8,
 }
 
@@ -874,7 +878,7 @@ impl Net {
         let ctrl = self.ctrl.get().ok_or("no control queue")?;
         let mut queue = ctrl.lock();
         let mut message = Box::new(Command {
-            request: [0; 4],
+            request: [0; COMMAND_BYTES],
             ack: CTRL_PENDING,
         });
         message.request[0] = class;
@@ -1008,15 +1012,34 @@ impl Device for Net {
         self.offloads
     }
 
-    /// Promiscuous as packet sockets ask. The card takes every multicast
-    /// frame: the stack does not program its multicast filter, and IPv6
-    /// neighbor discovery needs the solicited-node and all-nodes groups.
-    fn set_receive_mode(&self, promiscuous: bool, _all_multicast: bool) {
+    /// CTRL_RX includes the MAC tables. Before the port exists, when
+    /// upper devices share this card, or when a table cannot be installed,
+    /// take all multicast so that neighbor discovery still works.
+    fn set_receive_mode(&self, promiscuous: bool, all_multicast: bool) {
         if self.features & F_CTRL_RX == 0 {
             return;
         }
         let promisc = self.command(CTRL_RX, CTRL_RX_PROMISC, &[u8::from(promiscuous)]);
-        let allmulti = self.command(CTRL_RX, CTRL_RX_ALLMULTI, &[1]);
+        let filtered = !all_multicast
+            && self
+                .port
+                .get()
+                .and_then(|port| port.link())
+                .is_some_and(|link| {
+                    let net = &link.interface.net;
+                    let groups = super::proc::hardware_groups(net, &net.config(), &link);
+                    if groups.len() > MAX_FILTERS {
+                        return false;
+                    }
+                    // No extra unicast addresses, then the multicast count and MACs.
+                    let mut table = vec![0; 4];
+                    table.extend((groups.len() as u32).to_le_bytes());
+                    for mac in groups.keys() {
+                        table.extend(mac.0);
+                    }
+                    self.command(CTRL_MAC, CTRL_MAC_TABLE_SET, &table).is_ok()
+                });
+        let allmulti = self.command(CTRL_RX, CTRL_RX_ALLMULTI, &[u8::from(!filtered)]);
         if let Err(err) = promisc.and(allmulti) {
             log!(
                 Warning,
