@@ -50,9 +50,9 @@ pub use self::file::{
 };
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{
-    holder_of, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage, FsStats,
-    Handle, Host, Inode, Metadata, NewNode, NodeKind, RenameMode, SetAttr, TimeSet, WriteAt,
-    S_ISGID, S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
+    holder_of, Arrival, Cached, Change, Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage,
+    FsStats, Handle, Host, Inode, Metadata, NewNode, NodeKind, RenameMode, SetAttr, TimeSet,
+    WriteAt, S_ISGID, S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::lock::{Lock, LockKind, Locks, Span, LAST_BYTE};
 pub use self::mount::MountFlags;
@@ -78,8 +78,8 @@ pub fn set_relax(relax: fn()) {
 }
 
 /// The relax strategy of the locks a filesystem call may hold while it
-/// sleeps on a disk: the namespace lock and a description's offset.
-pub(crate) struct Yield;
+/// sleeps on a disk.
+pub struct Yield;
 
 impl spin::RelaxStrategy for Yield {
     fn relax() {
@@ -91,7 +91,7 @@ impl spin::RelaxStrategy for Yield {
 }
 
 /// A lock held across calls into a filesystem that may sleep.
-pub(crate) type SleepyMutex<T> = spin::mutex::Mutex<T, Yield>;
+pub type SleepyMutex<T> = spin::mutex::Mutex<T, Yield>;
 
 /// The longest path a caller may pass, counting the terminating NUL.
 pub const PATH_MAX: usize = 4096;

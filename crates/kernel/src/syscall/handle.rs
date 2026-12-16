@@ -19,11 +19,11 @@ const HANDLE_MAX: u32 = 128;
 const INO64_GENERATION: i32 = 0x81;
 
 fn handle_of(location: &Path, only_identifies: bool) -> Result<Handle> {
+    if !only_identifies && !location.filesystem().finds_by_handle() {
+        return Err(Errno::EOPNOTSUPP);
+    }
     if let Some(handle) = location.inode().handle() {
         return Ok(handle);
-    }
-    if !only_identifies {
-        return Err(Errno::EOPNOTSUPP);
     }
     let mut bytes = location.metadata().ino.to_ne_bytes().to_vec();
     bytes.extend_from_slice(&[0; 4]);

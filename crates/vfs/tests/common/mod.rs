@@ -28,6 +28,12 @@ impl Host for FakeClock {
             tv_nsec: 0,
         }
     }
+
+    fn uuid(&self) -> [u8; 16] {
+        static MADE: AtomicUsize = AtomicUsize::new(1);
+        let made = MADE.fetch_add(1, Ordering::Relaxed) as u128;
+        (made << 64 | made).to_le_bytes()
+    }
 }
 
 /// `/dev/null` at (1, 3), and FIFOs backed by one buffer per inode.

@@ -1102,6 +1102,10 @@ fn start(
 }
 
 impl FileSystem for Ext4Fs {
+    fn finds_by_handle(&self) -> bool {
+        true
+    }
+
     fn by_handle(&self, handle: &Handle) -> vfs::Result<Arc<dyn Inode>> {
         let word = |at: usize| {
             let bytes = handle.bytes.get(at..at + 4)?;
@@ -1132,6 +1136,10 @@ impl FileSystem for Ext4Fs {
 
     fn name(&self) -> &'static str {
         "ext4"
+    }
+
+    fn uuid(&self) -> Option<[u8; 16]> {
+        Some(self.shared.fs.read().stats().uuid)
     }
 
     fn source(&self) -> Option<String> {

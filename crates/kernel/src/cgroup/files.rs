@@ -148,6 +148,10 @@ impl FileSystem for Filesystem {
         "cgroup2"
     }
 
+    fn finds_by_handle(&self) -> bool {
+        true
+    }
+
     fn by_handle(&self, handle: &Handle) -> Result<Arc<dyn Inode>> {
         let bytes = <[u8; 8]>::try_from(&handle.bytes[..]).map_err(|_| Errno::ESTALE)?;
         let ino = u64::from_ne_bytes(bytes);
