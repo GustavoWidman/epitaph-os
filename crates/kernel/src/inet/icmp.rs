@@ -792,7 +792,7 @@ impl RawSocket {
         if path.broadcast && !options.broadcast {
             return Err(Errno::EACCES);
         }
-        if !path.local && data.len() > options.mtu(&path) {
+        if path.local.is_none() && data.len() > options.mtu(&path) {
             return Err(Errno::EMSGSIZE);
         }
         if head[12..16] == [0; 4] {

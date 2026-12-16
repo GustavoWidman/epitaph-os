@@ -284,7 +284,7 @@ impl Common {
     /// error if it would have to be cut here and may not be.
     pub fn forbids_cutting(&self, path: &Path, dst: IpAddr, size: usize) -> Result<bool, Errno> {
         use Discover::*;
-        let whole = path.local || size <= self.mtu(path);
+        let whole = path.local.is_some() || size <= self.mtu(path);
         let cuts = dst.is_ipv4() && matches!(self.discover, Dont | Want | Omit);
         if !whole && !cuts {
             return Err(Errno::EMSGSIZE);
@@ -410,8 +410,9 @@ pub struct Path {
     pub own_mtu: usize,
     /// The MSS to offer to a TCP peer, zero for what the MTU allows.
     pub advmss: usize,
-    /// The packets stay on this machine.
-    pub local: bool,
+    /// The packets stay on this machine, says the configuration of this
+    /// generation.
+    pub local: Option<u64>,
     /// The destination is a broadcast address.
     pub broadcast: bool,
     /// The address to send from, unless the socket has its own.
@@ -439,7 +440,9 @@ pub fn unroutable(error: NoRoute) -> Errno {
 /// Where the packets of `flow` go; an error without a route.
 pub fn path(net: &Net, mut flow: Flow) -> Result<Path, Errno> {
     let config = net.config();
-    spread(net, &mut flow);
+    if !config.routes.by_destination(flow.dst.is_ipv6()) {
+        spread(net, &mut flow);
+    }
     let path = config.path(&flow).map_err(unroutable)?;
     let mut mtu = path.mtu;
     if !path.is_local() {
@@ -457,7 +460,7 @@ pub fn path(net: &Net, mut flow: Flow) -> Result<Path, Errno> {
         mtu,
         own_mtu: path.mtu,
         advmss,
-        local: path.is_local(),
+        local: path.is_local().then_some(config.generation),
         broadcast: path.kind == RouteKind::Broadcast,
         source: config.source_along(&path, flow.dst),
     })
@@ -537,9 +540,10 @@ pub struct Sender {
     pub device: u32,
     pub mark: u32,
     pub uid: u32,
-    /// The packet was built for this machine, so it takes no route: should
-    /// the address have gone since, the input path drops it.
-    pub local: bool,
+    /// The packet was built for this machine, as the configuration of this
+    /// generation had it, so it takes no route. Under another the input path
+    /// looks whether the address is still there.
+    pub local: Option<u64>,
     /// What routers said of the path's MTU does not count.
     pub own_mtu: bool,
 }
@@ -653,8 +657,10 @@ pub fn count_output(net: &Net, packet: &Packet) {
 #[inline]
 fn output(config: &Config, packet: Packet, sender: Sender, out: &mut Queue) {
     count_output(out.net, &packet);
-    if sender.local {
-        return loopback(config, packet, out);
+    // The short way past the places of the hooks below: what is said for this
+    // machine needs no route.
+    if let Some(generation) = sender.local {
+        return loopback(config, packet, generation == config.generation, out);
     }
     let Some(dst) = packet_destination(&packet) else {
         return;
@@ -707,7 +713,7 @@ fn leave(
     // interface.
     let link = config.link(path.oif)?;
     if link.interface.kind == Kind::Loopback {
-        loopback(config, packet, out);
+        loopback(config, packet, path.is_local(), out);
         return None;
     }
     if ip::packet_size(&packet) <= path.mtu {
@@ -747,15 +753,14 @@ fn fragments(mut packet: Packet, mtu: usize) -> Vec<Packet> {
 }
 
 /// Hands `packet` back to the input path through `lo`, which counts it as
-/// sent and received.
+/// sent and received. A packet whose route is known to be `local` needs no
+/// other.
 #[inline]
-fn loopback(config: &Config, packet: Packet, out: &mut Queue) {
+fn loopback(config: &Config, packet: Packet, local: bool, out: &mut Queue) {
     let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_up()) else {
         return;
     };
-    let length = packet.len();
-    lo.interface.count(Count::Sent(length));
-    lo.interface.count(Count::Received(length));
+    lo.interface.count(Count::Received(packet.len()));
     if out.net.packets.watched() {
         let kind = netdev::ethernet::ethertype_of(&packet);
         let header = Header::new(Mac::ZERO, Mac::ZERO, kind);
@@ -763,7 +768,8 @@ fn loopback(config: &Config, packet: Packet, out: &mut Queue) {
             netdev::packet::tap(&lo.interface, &header, &packet, direction);
         }
     }
-    input(config, packet, lo, true, out);
+    let kind = local.then_some(RouteKind::Local);
+    input(config, packet, lo, true, kind, out);
 }
 
 /// A packet that arrived on `link`, delivered to the sockets it is for or
@@ -771,13 +777,22 @@ fn loopback(config: &Config, packet: Packet, out: &mut Queue) {
 /// for a group of stations.
 pub fn receive(net: &Net, config: &Config, packet: Packet, link: &Link, host: bool) {
     let mut out = Queue::new(net);
-    input(config, packet, link, host, &mut out);
+    input(config, packet, link, host, None, &mut out);
     out.flush();
 }
 
 /// A packet arriving on `link`: for this machine, for a group, which reaches
-/// UDP and ICMP only, or for another machine.
-fn input(config: &Config, packet: Packet, link: &Link, host: bool, out: &mut Queue) {
+/// UDP and ICMP only, or for another machine. `kind` is that of its route if
+/// it has one already.
+#[inline]
+fn input(
+    config: &Config,
+    packet: Packet,
+    link: &Link,
+    host: bool,
+    kind: Option<RouteKind>,
+    out: &mut Queue,
+) {
     let index = link.index();
     let dropped = || link.interface.count(Count::ReceiveDropped);
     let stats = &out.net.inet.stats;
@@ -802,18 +817,18 @@ fn input(config: &Config, packet: Packet, link: &Link, host: bool, out: &mut Que
         iif: index,
         ..Flow::to(datagram.dst)
     };
-    if !config.routes.by_destination(v6) {
+    if kind.is_none() && !config.routes.by_destination(v6) {
         flow = datagram.flow(index);
         spread(out.net, &mut flow);
     }
-    let kind = if group {
-        RouteKind::Broadcast
-    } else {
-        match config.find(&flow) {
+    let kind = match kind {
+        _ if group => RouteKind::Broadcast,
+        Some(kind) => kind,
+        None => match config.find(&flow) {
             Ok(found) => found.route.kind,
             Err(error) if host => return forward::unroutable(config, link, &datagram, error, out),
             Err(_) => return dropped(),
-        }
+        },
     };
     match kind {
         RouteKind::Local | RouteKind::Broadcast => {}
@@ -851,9 +866,11 @@ fn input(config: &Config, packet: Packet, link: &Link, host: bool, out: &mut Que
 
 fn dispatch(datagram: &Datagram, index: u32, out: &mut Queue) {
     let v6 = datagram.dst.is_ipv6();
+    if datagram.protocol == ip::TCP {
+        return tcp::input(datagram, index, out);
+    }
     out.net.inet.stats.count(v6, Stat::InDelivers);
     match datagram.protocol {
-        ip::TCP => tcp::input(datagram, index, out),
         ip::UDP => udp::input(datagram, index, out),
         ip::ICMP | ip::ICMPV6 => icmp::input(datagram, index, out),
         protocol => {

@@ -152,7 +152,6 @@ pub fn send_frame(
         Kind::Loopback => {
             let direction = Direction::Outgoing;
             packet::tap_from(Some(sender), interface, &header, &packet, direction);
-            interface.count(Count::Sent(packet.len()));
             interface.count(Count::Received(packet.len()));
             input(config, link, Frame { header, packet }, false);
         }

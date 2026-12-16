@@ -23,6 +23,7 @@ pub enum Stat {
     InNoRoutes,
     InTooBig,
     InUnknownProtocols,
+    /// Packets for this machine, of which TCP's are in `TcpIn` alone.
     InDelivers,
     OutRequests,
     OutOctets,
@@ -54,6 +55,7 @@ pub enum Stat {
     /// Connections that failed before they were there, and reset ones.
     TcpAttemptFails,
     TcpEstablishedResets,
+    /// Segments that arrived, each also a packet of its version.
     TcpIn,
     TcpOut,
     TcpRetransmitted,
@@ -118,10 +120,18 @@ impl Stats {
     }
 
     pub fn get(&self, v6: bool, stat: Stat) -> u64 {
-        let one = |cpu: &Counters| cpu.0[usize::from(v6)][stat as usize].load(Ordering::Relaxed);
-        self.cpus
-            .iter()
-            .fold(0, |sum, cpu| sum.wrapping_add(one(cpu)))
+        let sum = |v6: bool, stat: Stat| {
+            let one =
+                |cpu: &Counters| cpu.0[usize::from(v6)][stat as usize].load(Ordering::Relaxed);
+            self.cpus
+                .iter()
+                .fold(0u64, |sum, cpu| sum.wrapping_add(one(cpu)))
+        };
+        match stat {
+            Stat::InDelivers => sum(v6, stat).wrapping_add(sum(v6, Stat::TcpIn)),
+            Stat::TcpIn => sum(false, stat).wrapping_add(sum(true, stat)),
+            _ => sum(v6, stat),
+        }
     }
 
     /// Counts an ICMP message of type `kind` that arrived, or was sent.

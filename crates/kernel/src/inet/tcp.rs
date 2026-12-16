@@ -174,7 +174,11 @@ impl Options {
             ttl: self.common.ttl,
             tos: self.common.tos,
             offload: true,
-            segment_limit: if path.local { 0 } else { SEGMENT_LIMIT },
+            segment_limit: if path.local.is_some() {
+                0
+            } else {
+                SEGMENT_LIMIT
+            },
         }
     }
 }
@@ -207,8 +211,8 @@ struct State {
     /// The socket is in the connection table under this key.
     hashed: Option<Key>,
     options: Options,
-    /// The connection's packets stay on this machine.
-    local_path: bool,
+    /// As in [`Sender::local`].
+    local_path: Option<u64>,
     read_shut: bool,
     /// A writer found no room: the next room made is announced.
     no_space: bool,
@@ -298,23 +302,23 @@ impl TcpSocket {
     pub fn new(family: Family, uid: u32, net: NetNs) -> Arc<TcpSocket> {
         let mut options = Options::default();
         options.common.uid = uid;
-        let socket = TcpSocket::with(family, &net, Phase::Idle, options);
+        let socket = TcpSocket::with(family, &net, options);
         socket.state.lock().hold = Some(net);
         socket
     }
 
-    fn with(family: Family, net: &Net, phase: Phase, options: Options) -> Arc<TcpSocket> {
+    fn with(family: Family, net: &Net, options: Options) -> Arc<TcpSocket> {
         Arc::new_cyclic(|me| TcpSocket {
             me: me.clone(),
             family,
             net: net.clone(),
             state: IrqSpinLock::new(State {
-                phase,
+                phase: Phase::Idle,
                 local: None,
                 bound: false,
                 hashed: None,
                 options,
-                local_path: false,
+                local_path: None,
                 read_shut: false,
                 no_space: false,
                 timer: None,
@@ -500,17 +504,14 @@ impl TcpSocket {
         ports.update(port, self, |entry| entry.remote = Some(remote))?;
         let iss = initial_sequence(local, remote);
         let ts_offset = flow_hash(local, remote, 4) as u32;
-        let mut connection = Connection::connect(
-            state.options.config(path),
-            local,
-            remote,
-            iss,
-            ts_offset,
-            now(),
-        );
-        connection.output(now(), &mut out.from(state.sender()));
-        tables.stats.count(false, Stat::TcpActiveOpens);
+        let config = state.options.config(path);
+        let sender = state.sender();
+        let connection = Connection::connect(config, local, remote, iss, ts_offset, now());
         state.phase = Phase::Connected(connection);
+        if let Phase::Connected(connection) = &mut state.phase {
+            connection.output(now(), &mut out.from(sender));
+        }
+        tables.stats.count(false, Stat::TcpActiveOpens);
         self.arm(&mut state);
         Ok(())
     }
@@ -1234,7 +1235,7 @@ impl TcpSocket {
         remote: SocketAddr,
         out: &mut Queue,
     ) {
-        let (child, filter, local_path) = {
+        let (options, filter, path) = {
             let mut state = self.state.lock();
             if arrived.kept(&state.filter) == 0 {
                 return;
@@ -1255,53 +1256,41 @@ impl TcpSocket {
                 return;
             };
             listen.half_open += 1;
-            let iss = initial_sequence(local, remote);
-            let ts_offset = flow_hash(local, remote, 4) as u32;
-            let connection = Connection::accept(
-                options.config(path),
-                local,
-                remote,
-                segment,
-                iss,
-                ts_offset,
-                now(),
-            );
-            let phase = Phase::Connected(connection);
-            let child = TcpSocket::with(self.family, &self.net, phase, options);
-            (child, filter, path.local)
+            (options, filter, path)
         };
-        {
-            let mut child_state = child.state.lock();
-            child_state.local = Some(local);
-            child_state.bound = true;
-            child_state.released = true;
-            child_state.hashed = Some((local, remote));
-            child_state.parent = Some(self.me.clone());
-            child_state.filter = filter;
-            child_state.local_path = local_path;
-        }
         let tables = &self.net.inet;
-        let hashed = tables.connections.add((local, remote), child.clone());
-        if let Ok(Some(old)) = &hashed {
-            old.abort();
-        }
-        if hashed.is_err() {
+        let child = TcpSocket::with(self.family, &self.net, options);
+        let mut state = child.state.lock();
+        let config = options.config(path);
+        let iss = initial_sequence(local, remote);
+        let ts_offset = flow_hash(local, remote, 4) as u32;
+        let connection = Connection::accept(config, local, remote, segment, iss, ts_offset, now());
+        state.phase = Phase::Connected(connection);
+        state.local = Some(local);
+        state.bound = true;
+        state.released = true;
+        state.hashed = Some((local, remote));
+        state.parent = Some(self.me.clone());
+        state.filter = filter;
+        state.local_path = path.local;
+        let Ok(recycled) = tables.connections.add((local, remote), child.clone()) else {
+            drop(state);
             if let Phase::Listening(listen) = &mut self.state.lock().phase {
                 listen.half_open = listen.half_open.saturating_sub(1);
             }
             return;
-        }
-        {
-            let state = child.state.lock();
-            let entry = child.entry(&state, local, false, Some(remote));
-            tables.tcp.add(entry);
-        }
-        let mut state = child.state.lock();
+        };
+        let entry = child.entry(&state, local, false, Some(remote));
+        tables.tcp.add(entry);
         let sender = state.sender();
         if let Phase::Connected(connection) = &mut state.phase {
             connection.output(now(), &mut out.from(sender));
         }
         child.arm(&mut state);
+        drop(state);
+        if let Some(old) = recycled {
+            old.abort();
+        }
     }
 
     /// The last descriptor closed, or an accepted connection dropped.
@@ -1563,7 +1552,7 @@ pub fn too_big(key: Key, sequence: u32, mtu: usize, out: &mut Queue) -> bool {
 pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let net = out.net;
     let stats = &net.inet.stats;
-    stats.count(false, Stat::TcpIn);
+    stats.count(datagram.dst.is_ipv6(), Stat::TcpIn);
     let mut segment = match Segment::parse(datagram) {
         Ok(segment) => segment,
         Err(error) => {
