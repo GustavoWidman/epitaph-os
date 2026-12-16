@@ -15,7 +15,7 @@ mod report;
 
 use std::collections::VecDeque;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -188,54 +188,24 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     for (target, accel) in &targets {
         println!("{} CPUs: {}", target.as_str(), accel.as_str());
     }
-    let queue = Mutex::new(boots.iter().collect::<VecDeque<&Boot>>());
-    let (tx, rx) = mpsc::channel();
-    let mut entries = Vec::new();
-    thread::scope(|scope| {
-        for _ in 0..jobs {
-            let tx = tx.clone();
-            let (queue, logs, runs, profiles) = (&queue, &logs, &runs, &profiles);
-            scope.spawn(move || loop {
-                let next = queue.lock().unwrap().pop_front();
-                let Some(boot) = next else { break };
-                let log = logs.join(format!("{}.log", boot.id()));
-                let report = boot::run(boot, &runs.join(boot.id()), &log);
-                let _ = fs::remove_dir_all(runs.join(boot.id()));
-                let taken = options.profile.then(|| profile::take(boot, &log, profiles));
-                let _ = tx.send((boot, log, report, taken));
-            });
+    let runner = Runner {
+        options: &options,
+        expected_failures,
+        logs,
+        runs,
+        profiles,
+        jobs,
+    };
+    let mut found = runner.run(&boots, "");
+    let again = second_chances(&boots, &found);
+    if !again.is_empty() {
+        println!("\nrunning what failed on Linux once more");
+        let (places, again): (Vec<usize>, Vec<Boot>) = again.into_iter().unzip();
+        for (place, second) in places.into_iter().zip(runner.run(&again, ".again")) {
+            report::forgive(&mut found[place], &second);
         }
-        drop(tx);
-        for (boot, log, report, taken) in rx {
-            let boot_name = boot.name();
-            for raw in report.results {
-                let shown = raw.name == boot_name || matches_any(&raw.name, &options.filters);
-                if !shown {
-                    continue;
-                }
-                let outcome = expected_failures.outcome(boot.kernel, boot.target, &raw);
-                let tail = (raw.name == boot_name && outcome == Outcome::Fail)
-                    .then(|| report.tail.clone())
-                    .flatten();
-                let entry = Entry {
-                    kernel: boot.kernel,
-                    target: boot.target,
-                    cpus: boot.cpus,
-                    raw,
-                    outcome,
-                    log: log.clone(),
-                    tail,
-                };
-                println!("{}", report::line(&entry));
-                entries.push(entry);
-            }
-            match taken {
-                Some(Ok(profiles)) => profiles.iter().for_each(|shown| println!("\n{shown}")),
-                Some(Err(why)) => eprintln!("no profile of {}: {why}", boot.id()),
-                None => {}
-            }
-        }
-    });
+    }
+    let mut entries: Vec<Entry> = found.into_iter().flatten().collect();
 
     entries.sort_by(|a, b| {
         (a.kernel, a.target, a.cpus, &a.raw.name).cmp(&(b.kernel, b.target, b.cpus, &b.raw.name))
@@ -261,6 +231,119 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         return Err(format!("no tests matched: {}", unmatched.join(", ")));
     }
     Ok(())
+}
+
+/// What every boot of a run shares.
+struct Runner<'a> {
+    options: &'a Options,
+    expected_failures: ExpectedFailures,
+    logs: PathBuf,
+    runs: PathBuf,
+    profiles: PathBuf,
+    /// Boots at once.
+    jobs: usize,
+}
+
+impl Runner<'_> {
+    /// Runs `boots`, printing each result as its boot ends, and returns what
+    /// each of them found. `suffix` sets their logs apart from those of
+    /// another run of the same boots.
+    fn run(&self, boots: &[Boot], suffix: &str) -> Vec<Vec<Entry>> {
+        let queue = Mutex::new(boots.iter().enumerate().collect::<VecDeque<_>>());
+        let (tx, rx) = mpsc::channel();
+        let mut found: Vec<Vec<Entry>> = boots.iter().map(|_| Vec::new()).collect();
+        thread::scope(|scope| {
+            for _ in 0..self.jobs {
+                let tx = tx.clone();
+                let queue = &queue;
+                scope.spawn(move || loop {
+                    let next = queue.lock().unwrap().pop_front();
+                    let Some((place, boot)) = next else { break };
+                    let log = self.logs.join(format!("{}{suffix}.log", boot.id()));
+                    let run = self.runs.join(boot.id());
+                    let report = boot::run(boot, &run, &log);
+                    let _ = fs::remove_dir_all(run);
+                    let taken = self
+                        .options
+                        .profile
+                        .then(|| profile::take(boot, &log, &self.profiles));
+                    let _ = tx.send((place, log, report, taken));
+                });
+            }
+            drop(tx);
+            for (place, log, report, taken) in rx {
+                let boot = &boots[place];
+                found[place] = self.judge(boot, report, &log);
+                for entry in &found[place] {
+                    println!("{}", report::line(entry));
+                }
+                match taken {
+                    Some(Ok(profiles)) => profiles.iter().for_each(|shown| println!("\n{shown}")),
+                    Some(Err(why)) => eprintln!("no profile of {}: {why}", boot.id()),
+                    None => {}
+                }
+            }
+        });
+        found
+    }
+
+    /// The results of `boot` that the filters ask for, held against the list
+    /// of expected failures.
+    fn judge(&self, boot: &Boot, report: boot::Report, log: &Path) -> Vec<Entry> {
+        let boot_name = boot.name();
+        let results = report.results.into_iter();
+        results
+            .filter(|raw| raw.name == boot_name || matches_any(&raw.name, &self.options.filters))
+            .map(|raw| {
+                let outcome = self
+                    .expected_failures
+                    .outcome(boot.kernel, boot.target, &raw);
+                let tail = (raw.name == boot_name && outcome == Outcome::Fail)
+                    .then(|| report.tail.clone())
+                    .flatten();
+                Entry {
+                    kernel: boot.kernel,
+                    target: boot.target,
+                    cpus: boot.cpus,
+                    raw,
+                    outcome,
+                    log: log.to_path_buf(),
+                    tail,
+                }
+            })
+            .collect()
+    }
+}
+
+/// The most boots of Linux that a run does again. When more than these fail,
+/// it is not by chance, and a run has to end in time.
+const SECOND_CHANCES: usize = 3;
+
+/// The boots of Linux in which a test failed, narrowed to what failed, each
+/// with its place in `boots`.
+///
+/// Linux says whether a test is right, not whether Epitaph is. A test that
+/// passes there the second time was put off by a busy host or by a bug of
+/// Linux that strikes now and then. The same failure on Epitaph is a bug to
+/// find, however rare, so Epitaph never gets a second chance.
+fn second_chances<'a>(boots: &[Boot<'a>], found: &[Vec<Entry>]) -> Vec<(usize, Boot<'a>)> {
+    let mut again = Vec::new();
+    for (place, (boot, entries)) in boots.iter().zip(found).enumerate() {
+        let failed: Vec<String> = entries
+            .iter()
+            .filter(|entry| entry.outcome == Outcome::Fail)
+            .map(|entry| entry.raw.name.clone())
+            .collect();
+        if boot.kernel == Kernel::Linux && !failed.is_empty() {
+            let mut boot = boot.clone();
+            narrow(&mut boot, &failed);
+            again.push((place, boot));
+        }
+    }
+    if again.len() > SECOND_CHANCES {
+        again.clear();
+    }
+    again
 }
 
 /// The boots a filter can reach: those holding a known name it matches,
