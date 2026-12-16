@@ -28,7 +28,7 @@ use crate::{
     locks,
     log::{self, kmsg, syslog, LEVELS},
     mm::{
-        self,
+        self, promise,
         tally::{self, Use},
         user::layout,
     },
@@ -637,9 +637,28 @@ static SYS_VM: Table = Table {
                 |text| set_within(&layout::RANDOM_BITS, layout::RANDOM_BITS_RANGE, text),
             ),
         ),
-        ("overcommit_memory", Entry::File(|| line(0))),
+        (
+            "overcommit_memory",
+            Entry::Control(
+                || line(promise::ALWAYS.load(Ordering::Relaxed).into()),
+                set_overcommit,
+            ),
+        ),
     ],
 };
+
+/// Nobody counts what all programs together asked for, which the third way
+/// of Linux is about.
+fn set_overcommit(text: &[u8]) -> vfs::Result<()> {
+    let always = match number(text)? {
+        0 => false,
+        1 => true,
+        2 => return Err(abi::Errno::EOPNOTSUPP),
+        _ => return Err(abi::Errno::EINVAL),
+    };
+    promise::ALWAYS.store(always, Ordering::Relaxed);
+    Ok(())
+}
 
 /// `/proc/sys/kernel/panic`: how many seconds after a panic the machine
 /// resets.

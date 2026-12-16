@@ -113,6 +113,8 @@ impl Traits {
     pub const DROPPABLE: Self = Self(1 << 11);
     /// A stack: a fault below it makes it longer, up to a limit.
     pub const GROWS_DOWN: Self = Self(1 << 12);
+    /// `MAP_NORESERVE`: it may be larger than the memory of the machine.
+    pub const NO_RESERVE: Self = Self(1 << 13);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -182,6 +184,11 @@ impl Vma {
         self.sharing == Sharing::Private
             && self.protection.contains(Protection::WRITE)
             && !self.traits.contains(Traits::GROWS_DOWN)
+    }
+
+    /// Whether its size counts as memory that the program asked for.
+    pub fn is_asked_for(&self) -> bool {
+        self.is_data() && !self.traits.contains(Traits::NO_RESERVE)
     }
 
     /// Whether stores through a shared mapping may reach what backs it.
