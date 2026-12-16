@@ -56,7 +56,7 @@ pub fn mq_open(name: u64, flags: u32, mode: u32, attr: u64) -> Result {
     let namespace = Namespace::current();
     let umask = current().thread().fs().umask();
     let fd = in_queues(&namespace, |caller| {
-        caller.files.check_room()?;
+        let fd = caller.files.reserve()?;
         let creates = flags.contains(OpenFlags::O_CREAT);
         let at = loop {
             match vfs().lookup(caller, AT_FDCWD, &name, AtFlags::empty()) {
@@ -86,9 +86,8 @@ pub fn mq_open(name: u64, flags: u32, mode: u32, attr: u64) -> Result {
                 Err(err) => return Err(err),
             }
         };
-        caller
-            .files
-            .insert(OpenFile::of_kernel(at, caller.cred, flags)?, true)
+        let file = OpenFile::of_kernel(at, caller.cred, flags)?;
+        Ok(fd.fill(file, true))
     })?;
     Ok(fd as u64)
 }

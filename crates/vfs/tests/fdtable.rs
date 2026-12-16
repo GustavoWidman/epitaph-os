@@ -1,10 +1,13 @@
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::thread;
 
 use abi::{OpenFlags, AT_FDCWD};
 use common::*;
-use vfs::{Errno, FdTable, Whence};
+use vfs::{Errno, FdTable, Reserved, Whence, NR_OPEN};
 
 /// A world with `/null`, whose driver counts releases, and `/f`.
 fn world() -> World {
@@ -172,4 +175,191 @@ fn a_forked_table_is_separate_but_shares_descriptions() {
     assert_eq!(child.insert(world.file(file), false), Ok(fd));
     world.files.close(fd).unwrap();
     assert_eq!(releases(&world), 1);
+}
+
+/// Random calls, each checked against what a plain map of the open
+/// descriptors says it has to do.
+#[test]
+fn many_calls_leave_the_descriptors_a_plain_map_has() {
+    const LIMIT: i32 = 5000;
+    let world = world();
+    let file = world.open("/f", RDONLY, 0).unwrap();
+    let file = world.file(file);
+    let table = FdTable::new(LIMIT as u32);
+    let mut open = BTreeMap::new();
+    let mut kept = BTreeMap::new();
+    let mut state = 7_u64;
+    let mut below = |end: i32| {
+        state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(99);
+        ((state >> 33) % end as u64) as i32
+    };
+    type Open = BTreeMap<i32, bool>;
+    type Kept<'a> = BTreeMap<i32, Reserved<'a>>;
+    let free_from = |open: &Open, kept: &Kept, min: i32| {
+        (min..LIMIT)
+            .find(|fd| !open.contains_key(fd) && !kept.contains_key(fd))
+            .ok_or(Errno::EMFILE)
+    };
+    for step in 0..40_000 {
+        // Mostly low ones, as programs have them.
+        let reach = [20, 20, 70, 70, 300, LIMIT][below(6) as usize];
+        let (fd, other, cloexec) = (below(reach), below(reach), below(2) == 0);
+        let known = open.get(&fd).copied();
+        match below(14) {
+            0..=2 => {
+                let got = table.insert(file.clone(), cloexec);
+                assert_eq!(got, free_from(&open, &kept, 0), "insert in step {step}");
+                open.insert(got.unwrap(), cloexec);
+            }
+            3..=5 => {
+                let closed = open.remove(&fd).map(|_| ()).ok_or(Errno::EBADF);
+                assert_eq!(table.close(fd), closed, "close in step {step}");
+            }
+            6 => {
+                let got = table.dup_min(fd, other, cloexec);
+                let wanted = known.ok_or(Errno::EBADF);
+                let wanted = wanted.and_then(|_| free_from(&open, &kept, other));
+                assert_eq!(got, wanted, "dup_min in step {step}");
+                open.extend(got.map(|new| (new, cloexec)));
+            }
+            7 if fd != other => {
+                let wanted = known.ok_or(Errno::EBADF).and_then(|_| match &kept {
+                    kept if kept.contains_key(&other) => Err(Errno::EBUSY),
+                    _ => Ok(other),
+                });
+                assert_eq!(table.dup2(fd, other), wanted, "dup2 in step {step}");
+                open.extend(wanted.map(|new| (new, false)));
+            }
+            8 => {
+                let marked = known.map(|_| ()).ok_or(Errno::EBADF);
+                assert_eq!(table.set_cloexec(fd, cloexec), marked);
+                open.extend(marked.map(|()| (fd, cloexec)));
+            }
+            9 if below(10) == 0 => {
+                let (first, last) = (fd.min(other), fd.max(other));
+                table
+                    .close_range(first as u32, last as u32, cloexec)
+                    .unwrap();
+                match cloexec {
+                    true => open.range_mut(first..=last).for_each(|one| *one.1 = true),
+                    false => open.retain(|fd, _| !(first..=last).contains(fd)),
+                }
+            }
+            10 if below(50) == 0 => {
+                table.close_on_exec();
+                open.retain(|_, cloexec| !*cloexec);
+            }
+            11 if kept.len() < 8 => {
+                let one = table.reserve().unwrap();
+                let number = one.number();
+                assert_eq!(Ok(number), free_from(&open, &kept, 0), "step {step}");
+                kept.insert(number, one);
+            }
+            12 => {
+                let first = kept.range(fd..).next().map(|(&fd, _)| fd);
+                let one = first.and_then(|fd| kept.remove(&fd));
+                if let Some(one) = one.filter(|_| other % 3 != 0) {
+                    open.insert(one.fill(file.clone(), cloexec), cloexec);
+                }
+            }
+            _ => {
+                assert_eq!(table.cloexec(fd), known.ok_or(Errno::EBADF));
+                assert_eq!(table.get(fd).is_ok(), known.is_some());
+            }
+        }
+        if step % 500 == 0 {
+            let copy = table.fork();
+            for table in [&table, &copy] {
+                let files: Vec<i32> = table.open_files().iter().map(|one| one.0).collect();
+                assert_eq!(files, open.keys().copied().collect::<Vec<_>>());
+                assert!(files.iter().all(|fd| table.cloexec(*fd) == Ok(open[fd])));
+            }
+            // The copy has none of them reserved.
+            let next = copy.insert(file.clone(), false);
+            assert_eq!(next, free_from(&open, &BTreeMap::new(), 0));
+        }
+    }
+    drop(kept);
+    let shared = Arc::strong_count(&file);
+    drop(table);
+    assert_eq!(Arc::strong_count(&file), shared - open.len());
+}
+
+#[test]
+fn a_reserved_descriptor_is_neither_free_nor_open() {
+    let world = world();
+    let table = FdTable::new(3);
+    let file = world.file(world.open("/f", RDONLY, 0).unwrap());
+    assert_eq!(table.insert(file.clone(), false), Ok(0));
+    let reserved = table.reserve().unwrap();
+    assert_eq!(reserved.number(), 1);
+    assert_eq!(table.get(1).err(), Some(Errno::EBADF));
+    assert_eq!(table.close(1), Err(Errno::EBADF));
+    assert_eq!(table.set_cloexec(1, true), Err(Errno::EBADF));
+    assert_eq!(table.dup2(0, 1), Err(Errno::EBUSY));
+    assert_eq!(table.dup2(1, 0), Err(Errno::EBADF));
+    table.close_range(1, 1, false).unwrap();
+    assert_eq!(table.insert(file.clone(), false), Ok(2));
+    assert_eq!(table.reserve().err(), Some(Errno::EMFILE));
+    assert_eq!(table.open_files().len(), 2);
+    assert_eq!(reserved.fill(file.clone(), true), 1);
+    assert_eq!(table.cloexec(1), Ok(true));
+
+    table.close(1).unwrap();
+    drop(table.reserve().unwrap());
+    assert_eq!(table.insert(file, false), Ok(1));
+    assert_eq!(table.cloexec(1), Ok(false));
+}
+
+#[test]
+fn a_descriptor_is_found_wherever_it_is() {
+    let world = world();
+    let table = FdTable::new(u32::MAX);
+    let file = world.open("/f", RDONLY, 0).unwrap();
+    let file = world.file(file);
+    let reach = NR_OPEN.load(Ordering::Relaxed) as i32;
+    let around = |fd: i32| [fd - 1, fd, fd + 1];
+    let fds = (4..20).flat_map(|bit| around(1 << bit));
+    let fds: Vec<i32> = fds.chain([0, reach - 1]).collect();
+    for &fd in &fds {
+        assert_eq!(table.get(fd).err(), Some(Errno::EBADF), "{fd}");
+        assert_eq!(table.insert_at(fd, file.clone(), false), Ok(fd));
+        assert!(Arc::ptr_eq(&table.get(fd).unwrap(), &file), "{fd}");
+    }
+    let past = table.insert_at(reach, file.clone(), false);
+    assert_eq!(past, Err(Errno::EMFILE));
+    for fd in [reach, i32::MAX, i32::MIN, -1] {
+        assert_eq!(table.get(fd).err(), Some(Errno::EBADF), "{fd}");
+    }
+    assert_eq!(table.open_files().len(), fds.len());
+}
+
+/// Others who open, close and replace descriptors never have a thread see
+/// its own gone or another file in its place.
+#[test]
+fn threads_find_their_descriptors_while_others_come_and_go() {
+    const THREADS: usize = 4;
+    let world = world();
+    let table = FdTable::new(1024);
+    let file = world.file(world.open("/f", RDONLY, 0).unwrap());
+    let own: Vec<_> = (0..THREADS)
+        .map(|_| world.file(world.open("/f", RDONLY, 0).unwrap()))
+        .collect();
+    let replaced = table.insert(file.clone(), false).unwrap();
+    thread::scope(|scope| {
+        for mine in &own {
+            scope.spawn(|| {
+                let fd = table.insert(mine.clone(), false).unwrap();
+                for _ in 0..20_000 {
+                    let other = table.insert(file.clone(), false).unwrap();
+                    assert!(Arc::ptr_eq(&table.get(other).unwrap(), &file));
+                    assert!(Arc::ptr_eq(&table.get(fd).unwrap(), mine));
+                    assert!(table.get(replaced).is_ok());
+                    table.dup2(fd, replaced).unwrap();
+                    table.close(other).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(table.open_files().len(), 1 + THREADS);
 }
