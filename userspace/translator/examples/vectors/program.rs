@@ -446,3 +446,40 @@ pub(super) fn stack_runs() {
     }
     fault::install().unwrap();
 }
+
+/// The target of BLR X30 is the old link register, including on a
+/// lookup miss. A matched return must restore the host continuation.
+pub(super) fn indirect_links() {
+    let mut rng = Random(SEED ^ 0xb17);
+    for base in [0, 1u64 << 36] {
+        for r in 0..=30 {
+            let mut cache = Cache::reserved();
+            let target = base + 8;
+            for (offset, word) in [
+                (0, 0xd63f0000u32 | (r as u32) << 5),
+                (4, 0xd4000001),
+                (8, 0xd65f03c0),
+            ] {
+                let pc = base + offset;
+                let bytes = word.to_le_bytes();
+                let unit =
+                    translate::unit(Arch::Arm, HOST, host::features(), pc, cache.base(), |p| {
+                        (p == pc).then_some(&bytes[..])
+                    })
+                    .unwrap();
+                cache.insert(pc, unit).unwrap();
+            }
+            for hit in [false, true] {
+                let mut state = super::integer::sample(Arch::Arm, &mut rng).before;
+                state.pc = base;
+                state.r[r] = if hit { target } else { target + 0x10000 };
+                let mut expected = state.clone();
+                expected.pc = state.r[r];
+                expected.r[30] = base + 4;
+                let exit = cache.enter(0, &mut state, &mut memory::Arena::new());
+                assert_eq!(exit, if hit { Exit::Trap } else { Exit::Indirect });
+                assert_eq!(state, expected);
+            }
+        }
+    }
+}

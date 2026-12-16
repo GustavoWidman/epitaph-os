@@ -8,6 +8,7 @@ mod forms;
 mod mxcsr;
 use asm::{LOAD, STORE};
 mod division;
+mod lookup;
 mod shifted;
 mod vector;
 
@@ -323,18 +324,17 @@ impl Machine for X86 {
         self.patch(start, self.0.len());
     }
     fn call(&mut self, next: u64) -> usize {
-        self.mov(0, 15);
-        self.subtract_stack_pointer(); // SUB RAX,RSP
-        self.test_stack_depth(); // TEST EAX,4096
-        let room = self.jump_equal(true);
-        self.mov(4, 15);
-        self.bind_short(room);
-        self.materialize(0, Place::Immediate(next));
-        self.push(0);
+        self.predict_return(next);
         self.call_relative()
     }
+    fn indirect_call(&mut self, next: u64) -> usize {
+        self.cache(false);
+        self.lookup(Some(next)).unwrap()
+    }
+    fn jump_target(&mut self, from: Place) {
+        self.materialize(0, from);
+    }
     fn matched_return(&mut self) {
-        self.memory(LOAD, 0, Place::State(crate::PC));
         self.compare_stack_base(); // CMP RSP,R15
         let empty = self.jump_equal(true);
         self.compare_return_address(); // CMP [RSP+8],RAX
@@ -348,18 +348,7 @@ impl Machine for X86 {
         self.integer_division(div)
     }
     fn indirect(&mut self) {
-        self.memory(LOAD, 0, Place::State(crate::PC));
-        self.mov(1, 0);
-        self.shift_table_index(); // SHL RCX,2
-        self.mask_table_index(); // AND ECX,0xfff0
-        self.load_table(); // MOV RDX,[R15]
-        self.compare_table_tag(); // CMP [RDX+RCX],RAX
-        let miss = self.jump_equal(false);
-        self.test_table_target(); // CMP [RDX+RCX+8],0
-        let empty = self.jump_equal(true);
-        self.jump_table_target(); // JMP [RDX+RCX+8]
-        self.bind_short(empty);
-        self.bind_short(miss)
+        self.lookup(None);
     }
     fn leave(&mut self, token: usize) {
         if let Some(epilogue) = self.1 {

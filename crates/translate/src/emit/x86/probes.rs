@@ -9,7 +9,7 @@ pub(crate) fn flow(bytes: &[u8]) -> Option<Option<isize>> {
         [0x0f, 0x80..=0x8f, d @ ..] | [0xe8 | 0xe9, d @ ..] => {
             i32::from_le_bytes(d.try_into().unwrap()) as isize
         }
-        [0xc2 | 0xc3, ..] | [0xff, 0x64, ..] => return Some(None),
+        [0xc2 | 0xc3, ..] | [0xff, 0x54 | 0x64, ..] => return Some(None),
         _ => return None,
     };
     Some(Some(bytes.len() as isize + disp))

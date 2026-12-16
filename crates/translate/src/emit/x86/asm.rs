@@ -404,8 +404,15 @@ impl X86 {
     pub(super) fn test_table_target(&mut self) {
         self.bytes(&[0x48, 0x83, 0x7c, 0x0a, 8, 0])
     }
-    pub(super) fn jump_table_target(&mut self) {
-        self.bytes(&[0xff, 0x64, 0x0a, 8])
+    pub(super) fn table_branch(&mut self, call: bool) {
+        const CALL: u8 = 0x54;
+        const JMP: u8 = 0x64;
+        self.bytes(&[0xff, if call { CALL } else { JMP }, 0x0a, 8])
+    }
+    pub(super) fn push_immediate(&mut self, word: u32) {
+        const PUSH: u8 = 0x68;
+        self.0.push(PUSH);
+        self.bytes(&word.to_le_bytes());
     }
     pub(super) fn mfence(&mut self) {
         self.bytes(&[0x0f, 0xae, 0xf0])

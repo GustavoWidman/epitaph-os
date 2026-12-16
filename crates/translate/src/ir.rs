@@ -355,7 +355,7 @@ impl Builder {
     pub(super) fn jump(&self, target: Value, exit: Exit) {
         // A lone indirect jump has no parallel writes that could
         // overwrite a register target before the lookup.
-        if exit == Exit::Indirect && self.writes.borrow().is_empty() {
+        if matches!(exit, Exit::Indirect | Exit::Return) && self.writes.borrow().is_empty() {
             self.writes.borrow_mut().push((PC, target));
         } else {
             self.write(PC, target);

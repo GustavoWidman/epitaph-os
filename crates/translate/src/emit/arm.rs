@@ -420,14 +420,13 @@ impl Machine for Arm {
         self.record_call(next);
         self.branch_link()
     }
-    fn indirect_call(&mut self, next: u64) -> Option<usize> {
+    fn indirect_call(&mut self, next: u64) -> usize {
         self.record_call(next);
-        self.lookup(true)
+        self.lookup(true).unwrap()
     }
     fn matched_return(&mut self) {
-        let ready = matches!(self.stack.take(), Some(stack::Prepared::Return));
-        if !ready {
-            self.memory(true, 1, Place::State(crate::PC));
+        if let Some(stack::Prepared::Jump(r)) = self.stack.take() {
+            self.mov(1, r);
         }
         let empty = self.branch_zero(30, true);
         // A mismatch discards the entire prediction stack, so the

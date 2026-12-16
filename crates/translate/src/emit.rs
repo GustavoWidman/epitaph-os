@@ -158,15 +158,11 @@ trait Machine {
     fn locals(&self) -> [Option<u8>; 2] {
         [None; 2]
     }
-    fn jump_target(&mut self, from: Place) {
-        self.copy(from, Place::State(PC));
-    }
+    fn jump_target(&mut self, from: Place);
     fn indirect(&mut self);
     /// A combined lookup and call leaves a continuation branch to link.
     /// A miss falls through with the guest PC published.
-    fn indirect_call(&mut self, _next: u64) -> Option<usize> {
-        None
-    }
+    fn indirect_call(&mut self, next: u64) -> usize;
     /// Branches to the checked exit must leave the divisor in operand one.
     fn divide(&mut self, div: crate::Division) -> Vec<usize>;
     fn call(&mut self, next: u64) -> usize;
@@ -329,12 +325,20 @@ fn body<M: Machine>(
             flags = m.fault_flags(op, &insns[index + 1..]);
             m.arithmetic(op, op.args.map(place), flags)
         }
+        let mut target = None;
         for &(r, v) in &i.writes {
             match (r, exit) {
                 (PC, Some(Exit::Branch(..) | Exit::Divide(_))) => m.read(false, place(v)),
-                (PC, Some(Exit::Indirect)) => m.jump_target(place(v)),
+                (PC, Some(Exit::Indirect | Exit::Return | Exit::Call(_))) => {
+                    target = Some(place(v))
+                }
                 _ => m.copy(place(v), Place::State(r)),
             }
+        }
+        // An x86 RET also commits RSP. Finish every parallel write
+        // before dedicating an operand register to the lookup.
+        if let Some(from) = target {
+            m.jump_target(from);
         }
         if let Some((jump, start)) = number {
             m.finish_numeric(jump, start);
@@ -430,27 +434,14 @@ fn graph<M: Machine>(
             slow.push((checks, pc, base + stops.len()));
         }
         if let Exit::Call(next) = node.exit {
-            if node.targets.is_empty() {
-                if let Some(ret) = m.indirect_call(next) {
-                    branches.push((ret, next));
-                    #[cfg(feature = "profile")]
-                    layout.misses.push(m.code().len());
-                    m.leave(0);
-                    continue;
-                }
-            }
-            let call = m.call(next);
-            // All matched returns publish the callee's locals. The
-            // caller may use the same registers for different slots.
-            m.cache(true);
-            branches.push((m.jump(false), next));
             if let Some(&target) = node.targets.first() {
-                branches.push((call, target))
+                branches.push((m.call(next), target));
+                // Matched returns publish the callee's locals. The
+                // caller can cache different slots in those registers.
+                m.cache(true);
+                branches.push((m.jump(false), next));
             } else {
-                let stub = m.code().len();
-                m.patch(call, stub);
-                m.cache(false);
-                m.indirect();
+                branches.push((m.indirect_call(next), next));
                 #[cfg(feature = "profile")]
                 layout.misses.push(m.code().len());
                 m.leave(0);

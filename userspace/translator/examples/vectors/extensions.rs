@@ -10,6 +10,7 @@ pub(super) fn check() {
     loop_calls(&mut Random(SEED ^ 0x9400));
     super::program::shift_faults();
     super::program::promotions();
+    super::program::indirect_links();
     super::program::stack_runs();
     addresses(&mut Random(SEED ^ 0xc5e));
     jump_targets(&mut Random(SEED ^ 0x3a9));
