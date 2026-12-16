@@ -13,6 +13,9 @@ until [ "$(readlink /proc/$other/ns/net)" != "$(readlink /proc/self/ns/net)" ]; 
 done
 over="nsenter --net --target $other"
 ip link add wire type veth peer name eth0 netns $other
+# udev gives the wire another hardware address, which has to come before
+# anyone learns the first.
+udevadm settle
 ip address add 10.91.0.1/24 dev wire
 ip link set wire up
 $over ip address add 10.91.0.2/24 dev eth0
@@ -36,7 +39,7 @@ guards iptables
 systemctl stop firewall
 connects 8081 "$over" || fail "the firewall outlived its service"
 
-mkdir -p /var/lib/nftables
+mkdir -p /run/nftables
 while read -r program; do
     $program || fail "$program"
 done < /etc/firewall-nftables

@@ -24,7 +24,7 @@ has $dir/log \
     '^Program terminated with signal SIGSEGV, Segmentation fault' \
     '^#0  target::fault \(address=16\) at ' \
     '^#1  0x[0-9a-f]+ in target::main \(\)' \
-    '^\$1 = .*value: 18' \
+    '^\$1 = .*[ (]18[)}]' \
     '^\$2 = .*0x10' \
     '^\* 1 +LWP [0-9]+' \
     '^  3 +LWP [0-9]+' \

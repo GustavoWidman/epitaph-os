@@ -126,7 +126,9 @@ fn weights_on_one_cpu() {
     let (small, large) = (heavy.below("small"), heavy.below("large"));
     heavy.set("cpu.weight", 300);
     large.set("cpu.weight", 200);
-    for group in [&light, &light, &light, &small, &large] {
+    // As many on each side: Linux gives a group more for each CPU that its
+    // tasks could keep busy.
+    for group in [&light, &light, &small, &large] {
         hog(group, true);
     }
     let pairs = [(&heavy, &light, 3.0), (&large, &small, 2.0)];

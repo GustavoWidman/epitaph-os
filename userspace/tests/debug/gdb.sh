@@ -42,5 +42,5 @@ has $dir/log \
 # which is C's if the processor's atomics are called.
 if grep -q '^watch' $dir/commands; then
     has $dir/log 'hit Hardware watchpoint [0-9]+: COUNTER' \
-        '^Old value = .*value( =|:) 0' '^New value = .*value( =|:) 3'
+        '^Old value = .*[ (]0[)}]' '^New value = .*[ (]3[)}]'
 fi
