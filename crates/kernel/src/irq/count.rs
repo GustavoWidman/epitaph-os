@@ -1,0 +1,136 @@
+//! Interrupt numbers common to the two architectures. The first three
+//! identify local sources, the rest name the slots of PCI messages.
+
+use crate::percpu::{self, MAX_CPUS};
+use alloc::{string::String, vec::Vec};
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
+
+const LOCAL: [&str; 3] = ["timer", "reschedule", "serial"];
+const HARD: usize = LOCAL.len() + super::SLOTS;
+const SOFT: [&str; 10] = [
+    "HI", "TIMER", "NET_TX", "NET_RX", "BLOCK", "IRQ_POLL", "TASKLET", "SCHED", "HRTIMER", "RCU",
+];
+
+#[repr(align(64))]
+struct Counts {
+    hard: [AtomicU64; HARD],
+    receive: AtomicU64,
+}
+
+static COUNTS: [Counts; MAX_CPUS] = [const {
+    Counts {
+        hard: [const { AtomicU64::new(0) }; HARD],
+        receive: AtomicU64::new(0),
+    }
+}; MAX_CPUS];
+
+pub fn timer() {
+    hard(0);
+}
+pub fn kick() {
+    hard(1);
+}
+pub fn console() {
+    hard(2);
+}
+pub(super) fn message(slot: usize) {
+    hard(LOCAL.len() + slot);
+}
+
+fn hard(number: usize) {
+    COUNTS[percpu::this().id].hard[number].fetch_add(1, Relaxed);
+}
+
+/// A pass over a receive queue or a delivery on the loopback interface.
+pub fn receive() {
+    COUNTS[percpu::this().id].receive.fetch_add(1, Relaxed);
+}
+
+impl Counts {
+    fn hard(&self, i: usize) -> u64 {
+        self.hard[i].load(Relaxed)
+    }
+
+    // Timer work runs once per timer interrupt. Block completions and
+    // rescheduling run in the interrupt itself, with no deferred pass.
+    fn soft(&self, i: usize) -> u64 {
+        match i {
+            1 => self.hard(0),
+            3 => self.receive.load(Relaxed),
+            _ => 0,
+        }
+    }
+}
+
+fn heading(width: usize) -> String {
+    let mut out = String::new();
+    let _ = write!(out, "{:width$} ", "");
+    for id in percpu::online().iter() {
+        let _ = write!(out, "      CPU{id:<2}");
+    }
+    out.push('\n');
+    out
+}
+
+pub fn interrupts() -> String {
+    let mut out = heading(4);
+    for i in 0..HARD {
+        if i >= LOCAL.len() && super::HANDLERS[i - LOCAL.len()].get().is_none() {
+            continue;
+        }
+        let _ = write!(out, "{i:4}:");
+        for id in percpu::online().iter() {
+            let _ = write!(out, " {:10}", COUNTS[id].hard(i));
+        }
+        if let Some(name) = LOCAL.get(i) {
+            let _ = writeln!(out, "  local  {name}");
+        } else {
+            let _ = writeln!(out, "  PCI-MSI  msi-{}", i - LOCAL.len());
+        }
+    }
+    out
+}
+
+pub fn softirqs() -> String {
+    let mut out = heading(12);
+    for (i, name) in SOFT.iter().enumerate() {
+        let _ = write!(out, "{name:>12}:");
+        for id in percpu::online().iter() {
+            let _ = write!(out, " {:10}", COUNTS[id].soft(i));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub fn stat(out: &mut String, soft: bool) {
+    let online = percpu::online();
+    let (name, n) = if soft {
+        ("softirq", SOFT.len())
+    } else {
+        ("intr", HARD)
+    };
+    let values: Vec<u64> = (0..n)
+        .map(|i| {
+            online
+                .iter()
+                .map(|id| {
+                    let cpu = &COUNTS[id];
+                    if soft {
+                        cpu.soft(i)
+                    } else {
+                        cpu.hard(i)
+                    }
+                })
+                .sum()
+        })
+        .collect();
+    let _ = write!(out, "{name} {}", values.iter().sum::<u64>());
+    for value in values {
+        let _ = write!(out, " {value}");
+    }
+    out.push('\n');
+}

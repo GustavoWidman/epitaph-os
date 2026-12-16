@@ -6,6 +6,8 @@
 //! handlers. A slot's handler is set once, before the device learns the
 //! message, and is read without a lock when the interrupt arrives.
 
+pub mod count;
+
 use alloc::{boxed::Box, vec::Vec};
 use core::ptr;
 
@@ -49,6 +51,7 @@ pub fn allocate_msi(
 /// Runs the handler of `slot`, from the architecture's interrupt entry.
 pub fn dispatch(slot: usize) {
     if let Some(handler) = HANDLERS.get(slot).and_then(Once::get) {
+        count::message(slot);
         handler();
     }
 }

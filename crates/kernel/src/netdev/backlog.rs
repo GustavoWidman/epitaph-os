@@ -10,7 +10,7 @@
 //! time, so any number of interfaces may stand on each other.
 
 use alloc::{collections::VecDeque, sync::Arc};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{above, ethernet, Count, Frame, Port};
 use crate::{irq, percpu, sync::IrqSpinLock};
@@ -40,6 +40,9 @@ struct Hop {
 /// The frames on their way on one CPU, which alone touches them. The flags
 /// spare a frame that finds room the lock.
 pub(crate) struct Backlog {
+    processed: AtomicU32,
+    dropped: AtomicU32,
+    squeezed: AtomicU32,
     hops: IrqSpinLock<VecDeque<Hop>>,
     /// There are some in `hops`. It changes under the lock.
     waiting: AtomicBool,
@@ -51,15 +54,46 @@ pub(crate) struct Backlog {
 impl Backlog {
     pub(crate) const fn new() -> Backlog {
         Backlog {
+            processed: AtomicU32::new(0),
+            dropped: AtomicU32::new(0),
+            squeezed: AtomicU32::new(0),
             hops: IrqSpinLock::new(VecDeque::new()),
             waiting: AtomicBool::new(false),
             emptied: AtomicBool::new(false),
         }
     }
 
+    /// Frames handed up to a protocol, including virtual links.
+    pub fn processed(&self, frames: usize) {
+        self.processed.fetch_add(frames as u32, Ordering::Relaxed);
+    }
+
+    /// The poll used its entire receive budget.
+    pub fn squeezed(&self) {
+        self.squeezed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn counts(&self) -> [u32; 4] {
+        let queued = self
+            .hops
+            .lock()
+            .iter()
+            .filter(|hop| matches!(hop.way, Way::In { .. }))
+            .count();
+        [
+            self.processed.load(Ordering::Relaxed),
+            self.dropped.load(Ordering::Relaxed),
+            self.squeezed.load(Ordering::Relaxed),
+            queued as u32,
+        ]
+    }
+
     fn push(&self, port: &Arc<Port>, frame: Frame, way: Way) {
         let mut hops = self.hops.lock();
         if hops.len() == ON_THE_WAY {
+            if matches!(way, Way::In { .. }) {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
             port.count(match way {
                 Way::In { .. } => Count::ReceiveDropped,
                 Way::Out => Count::SendDropped,

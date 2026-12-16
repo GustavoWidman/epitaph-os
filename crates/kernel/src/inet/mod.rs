@@ -592,6 +592,7 @@ impl Net {
             false => length.div_ceil(mss),
         };
         let stats = &self.inet.stats;
+        percpu::this().backlog.processed(packets);
         stats.add(v6, Stat::Straight, packets);
         let octets = length + packets * (ip + TCP);
         stats.add(v6, Stat::StraightOctets, octets);
@@ -949,6 +950,7 @@ fn loopback(config: &Config, packet: Packet, local: bool, meta: &mut Meta, out: 
     let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_up()) else {
         return;
     };
+    crate::irq::count::receive();
     lo.interface.count(Count::Received(packet.len()));
     if out.net.packets.watched() {
         let kind = netdev::ethernet::ethertype_of(&packet);
