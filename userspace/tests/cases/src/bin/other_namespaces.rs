@@ -320,7 +320,43 @@ fn clocks() {
     });
 }
 
+fn pidfd_namespaces() {
+    use cases::supervise::close;
+    let pidfd = must(
+        cases::supervise::pidfd_open(std::process::id() as i32, 0),
+        "pidfd_open",
+    );
+    let open = |request, arg| call(Sys::ioctl, [pidfd as u64, request, arg]);
+    expect(open(0xff01, 1), Err(EINVAL), "a nonzero namespace argument");
+    for (i, name) in [
+        "cgroup",
+        "ipc",
+        "mnt",
+        "net",
+        "pid",
+        "pid_for_children",
+        "time",
+        "time_for_children",
+        "user",
+        "uts",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let fd = must(open(0xff01 + i as u64, 0), name);
+        let link = must(fs::read_link(format!("/proc/self/fd/{fd}")), name);
+        assert_eq!(
+            link,
+            must(fs::read_link(format!("/proc/self/ns/{name}")), name)
+        );
+        expect(call(Sys::fcntl, [fd, 1, 0]), Ok(1), "close on exec");
+        close(fd as i32);
+    }
+    close(pidfd);
+}
+
 fn main() {
+    pidfd_namespaces();
     must(fs::create_dir_all(HERE), "mkdir");
     names();
     links();
