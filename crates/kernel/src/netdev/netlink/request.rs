@@ -298,6 +298,8 @@ pub fn notification(config: &Config, change: &Change, origin: Option<Origin>) ->
             }
             group::LINK
         }
+        // Of what else there is to say of these, devices' events tell.
+        Change::Appeared(_) | Change::Renamed(..) => group::LINK,
         Change::DelLink(gone) => {
             link::message(out, unasked(kind::DEL_LINK), gone, u32::MAX);
             group::LINK

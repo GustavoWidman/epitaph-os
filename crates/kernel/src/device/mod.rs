@@ -15,12 +15,15 @@ use alloc::{
 };
 use core::fmt::Write;
 
+use ::uevent::{Action, Event};
+use abi::Errno;
 use spin::Once;
 use vfs::Dev;
 
 use crate::{
     block::BlockDevice,
     dev,
+    netdev::netlink::uevent,
     pci::Function,
     percpu,
     sync::IrqSpinLock,
@@ -84,12 +87,17 @@ impl Subsystem {
         }
     }
 
+    /// `bus` or `class`, where its directory is.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Subsystem::Bus(_) => "bus",
+            Subsystem::Class(_) => "class",
+        }
+    }
+
     /// Its directory, as [`Device::path`] is.
     pub fn path(self) -> String {
-        match self {
-            Subsystem::Bus(name) => format!("bus/{name}"),
-            Subsystem::Class(name) => format!("class/{name}"),
-        }
+        format!("{}/{}", self.kind(), self.name())
     }
 }
 
@@ -132,6 +140,12 @@ impl Device {
         self.what.subsystem()
     }
 
+    /// Whether it is of the bus or class `name`, as `kind` says.
+    pub fn is_of(&self, kind: &str, name: &str) -> bool {
+        self.subsystem()
+            .is_some_and(|subsystem| subsystem.kind() == kind && subsystem.name() == name)
+    }
+
     pub fn driver(&self) -> Option<&'static str> {
         self.driver.get().copied()
     }
@@ -139,6 +153,29 @@ impl Device {
     /// `driver` has the device from here on.
     pub fn bind(&self, driver: &'static str) {
         self.driver.call_once(|| driver);
+        self.tell(Action::Bind);
+    }
+
+    fn tell(&self, action: Action) {
+        // Nobody can do anything about one that is too long.
+        let _ = self.announce(action, &[]);
+    }
+
+    /// Tells who listens of what happened to the device, with the keys
+    /// `first` before its own. Of one without a subsystem there is nothing
+    /// to tell.
+    pub fn announce(&self, action: Action, first: &[String]) -> Result<(), Errno> {
+        let Some(subsystem) = self.subsystem() else {
+            return Ok(());
+        };
+        let event = Event {
+            action,
+            path: &self.path,
+            subsystem: subsystem.name(),
+            first,
+            keys: &self.keys(),
+        };
+        uevent::announce(&event, None)
     }
 
     /// The kind of device among those of its subsystem.
@@ -203,7 +240,7 @@ impl Device {
             add("MINOR", &dev.minor);
             add("DEVNAME", &name);
             if let Some(perm) = perm {
-                add("DEVMODE", &format_args!("{perm:#05o}"));
+                add("DEVMODE", &format_args!("0{perm:o}"));
             }
         }
         if let Some(kind) = self.kind() {
@@ -250,6 +287,7 @@ pub fn add(on: Option<&Arc<Device>>, name: impl Into<String>, what: What) -> Arc
         driver: Once::new(),
     });
     DEVICES.lock().push(device.clone());
+    device.tell(Action::Add);
     device
 }
 

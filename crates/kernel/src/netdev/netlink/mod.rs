@@ -1,7 +1,8 @@
 //! Netlink sockets: of `NETLINK_ROUTE`, through which programs read and
 //! change links, addresses, routes, rules and neighbors and hear of changes,
 //! of `NETLINK_SOCK_DIAG`, which lists sockets, of `NETLINK_NETFILTER`, for
-//! the packet filter, and of `NETLINK_GENERIC`.
+//! the packet filter, of `NETLINK_KOBJECT_UEVENT`, which tells of devices,
+//! and of `NETLINK_GENERIC`.
 //!
 //! A send runs the requests in it before it returns, under the locks of
 //! the configuration they read or change, and queues the answers on the
@@ -31,6 +32,7 @@ mod netfilter;
 mod request;
 mod route;
 mod rule;
+pub mod uevent;
 
 use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
@@ -78,8 +80,13 @@ pub struct Rights<'a> {
 impl Rights<'_> {
     /// Whether they are enough to change the network `net`.
     fn over(&self, net: &Net) -> bool {
-        let administers = |cred: &Cred| cred.capable_in(&net.origin.owner, Capability::NetAdmin);
-        administers(&process::cred()) && self.opener.is_none_or(administers)
+        self.have(Capability::NetAdmin, net)
+    }
+
+    /// Whether `capability` over what belongs to `net` is among them.
+    fn have(&self, capability: Capability, net: &Net) -> bool {
+        let capable = |cred: &Cred| cred.capable_in(&net.origin.owner, capability);
+        capable(&process::cred()) && self.opener.is_none_or(capable)
     }
 }
 
@@ -95,6 +102,8 @@ pub enum Protocol {
     Diag = 4,
     /// `NETLINK_NETFILTER`
     Netfilter = 12,
+    /// `NETLINK_KOBJECT_UEVENT`
+    Uevent = 15,
     /// `NETLINK_GENERIC`
     Generic = 16,
 }
@@ -102,7 +111,7 @@ pub enum Protocol {
 impl Protocol {
     fn from_raw(protocol: u32) -> Option<Protocol> {
         use Protocol::*;
-        [Route, User, Diag, Netfilter, Generic]
+        [Route, User, Diag, Netfilter, Uevent, Generic]
             .into_iter()
             .find(|&known| known as u32 == protocol)
     }
@@ -117,7 +126,7 @@ impl Protocol {
             Protocol::Route => group::MAX,
             Protocol::Diag => CLOSED,
             Protocol::Netfilter => netfilter::LAST_GROUP,
-            Protocol::User => LEAST,
+            Protocol::User | Protocol::Uevent => LEAST,
             Protocol::Generic if group <= u64::BITS => {
                 return match group {
                     0 => Err(Errno::EINVAL),
@@ -290,6 +299,9 @@ pub type Sockets = IrqSpinLock<Vec<Arc<NetlinkSocket>>>;
 /// Announces `changes`, which made the `config` of `net`, to the sockets in
 /// their groups, and to the one that asked for them if it wants an echo.
 pub(super) fn announce(net: &Net, config: &Config, changes: &[Change], origin: Option<Origin>) {
+    for change in changes {
+        uevent::link_changed(config, change);
+    }
     let sockets = net.netlink.lock();
     let echo = origin.filter(|origin| origin.echo);
     let groups = sockets
@@ -386,6 +398,9 @@ impl NetlinkSocket {
             inode: socket_inode(),
         });
         socket.net.netlink.lock().push(socket.clone());
+        if socket.protocol == Protocol::Uevent {
+            uevent::listen(&socket);
+        }
         Ok(socket)
     }
 
@@ -401,8 +416,10 @@ impl NetlinkSocket {
             state.port
         };
         self.room.notify(WRITABLE);
-        if self.protocol == Protocol::Netfilter {
-            netfilter::closed(&self.net, port);
+        match self.protocol {
+            Protocol::Netfilter => netfilter::closed(&self.net, port),
+            Protocol::Uevent => uevent::closed(self),
+            _ => {}
         }
     }
 
@@ -539,6 +556,7 @@ impl NetlinkSocket {
             Protocol::Diag => diag::request(&self.net, &asker, message),
             Protocol::Netfilter => netfilter::request(&self.net, port, message),
             Protocol::Generic => generic::request(&asker, message),
+            Protocol::Uevent => uevent::request(&self.net, &asker, message),
             Protocol::User => Err(Errno::EOPNOTSUPP.into()),
         };
         match answer? {

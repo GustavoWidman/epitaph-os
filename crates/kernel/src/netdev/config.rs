@@ -281,6 +281,10 @@ pub fn scope_of(addr: IpAddr) -> u8 {
 pub enum Change {
     /// A link changed, or it appeared.
     Link(u32),
+    /// A link appeared.
+    Appeared(u32),
+    /// A link had this name until now.
+    Renamed(u32, Name),
     /// A link went, as it was at last.
     DelLink(Link),
     NewAddress(Address),
@@ -577,7 +581,8 @@ impl Draft {
         self.config.links.push(link);
         self.config.links.sort_by_key(Link::index);
         self.resolve_rules();
-        self.changes.push(Change::Link(index));
+        self.changes
+            .extend([Change::Appeared(index), Change::Link(index)]);
     }
 
     /// The index of one more link: `wanted`, or `EBUSY` if it is taken, or
@@ -642,6 +647,7 @@ impl Draft {
             return Ok(());
         }
         let name = self.config.free_name(wanted)?;
+        self.changes.push(Change::Renamed(index, old.name));
         self.replace(index, name, old.mac)?;
         let own = |a: &&mut Address| a.ifindex == index && a.label == old.name;
         for address in self.config.addresses.iter_mut().filter(own) {
