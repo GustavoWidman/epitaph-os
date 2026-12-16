@@ -643,16 +643,16 @@ fn ext4_mapped_pages() -> TestResult {
     )
 }
 
-/// A read-write mount of 1 KiB blocks fails with `EINVAL`, and on a
-/// read-only mount every change fails with `EROFS`.
+/// A block smaller than a logical sector fails with `EINVAL`. On a disk
+/// with smaller sectors the same image takes changes only while writable.
 fn ext4_read_only() -> TestResult {
-    let (device, _) = ram_device(image(), 128);
+    let (device, _) = ram_device_with(image(), |disk| disk.sector_size = 4096);
     check(
         matches!(
             ext4fs::mount(device, String::from("ram"), false),
             Err(Errno::EINVAL)
         ),
-        "a read-write mount of 1 KiB blocks was taken",
+        "a mount of 1 KiB blocks on 4 KiB sectors was taken",
     )?;
     let fs = mount(image()).map_err(|_| "the crafted image did not mount")?;
     let root = fs.root();
@@ -665,6 +665,18 @@ fn ext4_read_only() -> TestResult {
     check(
         stats.magic == 0xef53 && stats.block_size == BLOCK as u64,
         "statfs reports another filesystem",
+    )?;
+    fs.remount(false).map_err(|_| "remount read-write failed")?;
+    let file = root.lookup(b"sparse").map_err(|_| "no sparse file")?;
+    let at = vfs::WriteAt::Offset(BLOCK as u64);
+    check(
+        file.write_at(at, b"x") == Ok((1, BLOCK as u64 + 1)),
+        "1 KiB block write failed",
+    )?;
+    fs.remount(true).map_err(|_| "remount read-only failed")?;
+    check(
+        file.write_at(at, b"y") == Err(Errno::EROFS),
+        "a write passed after remount read-only",
     )
 }
 
