@@ -28,6 +28,13 @@ extern "C" fn parent_by_hand() {
     core::arch::naked_asm!("mov x8, #173", "svc #0", "nop", "nop", "ret");
 }
 
+/// Reads a register that the kernel answers for.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+extern "C" fn processor() {
+    core::arch::naked_asm!("mrs x0, midr_el1", "nop", "nop", "ret");
+}
+
 /// The lengths of a `nop`, of the instruction that loads a call's number,
 /// and of the one that makes it.
 const NOP: u64 = if X86_64 { 1 } else { 4 };
@@ -92,6 +99,20 @@ fn steps_over_a_call() {
         (SIGTRAP, code),
         "a step over a call",
     );
+    put_down(pid);
+}
+
+/// An instruction that the kernel carries out is a step like any other.
+#[cfg(target_arch = "aarch64")]
+fn steps_over_a_register() {
+    let pid = traced(0, pause);
+    let start = enter(pid, processor);
+    for n in 1..=2 {
+        step(pid);
+        let registers = Registers::of(pid);
+        expect(registers.pc(), start + n * NOP, "a step over a register");
+        expect(registers.result() != 0, true, "what the register has");
+    }
     put_down(pid);
 }
 
@@ -252,6 +273,8 @@ fn no_kernel_breakpoints() {
 fn main() {
     steps_over_instructions();
     steps_over_a_call();
+    #[cfg(target_arch = "aarch64")]
+    steps_over_a_register();
     steps_into_a_handler();
     breakpoint();
     hardware(Watch::Execute, "a hardware breakpoint");
