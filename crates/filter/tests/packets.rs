@@ -628,3 +628,14 @@ fn an_expired_connection_releases_its_port() {
     let second = out(&world, udp(other, server(53), b"2"));
     assert_eq!(ends(&second).0, (ROUTER.into(), 2000));
 }
+
+#[test]
+fn a_zero_limit_tracks_no_connections() {
+    let world = masquerading(family::INET);
+    world
+        .space
+        .settings
+        .set(filter::conntrack::settings::Setting::Max, 0);
+    fate(&world, 53);
+    assert_eq!(world.space.count(), 0);
+}
