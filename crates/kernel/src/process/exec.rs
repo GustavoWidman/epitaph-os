@@ -254,7 +254,8 @@ fn load<'a>(
     // for the script.
     let unreachable = named.is_under_descriptor() && files.cloexec(named.dirfd)?;
     let envp: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
-    let mut path = named.shown();
+    let started_as = named.shown();
+    let mut path = started_as.clone();
     let mut file = open(&named)?;
     let name = match named.path {
         b"" => file.running.name(),
@@ -284,6 +285,7 @@ fn load<'a>(
         let argv_slices: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
         let args = ExecArgs {
             path: &path,
+            started_as: &started_as,
             argv: &argv_slices,
             envp: &envp,
             credentials,

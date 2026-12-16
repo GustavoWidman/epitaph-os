@@ -55,6 +55,7 @@ fn find_busybox() -> Result<&'static [u8], &'static str> {
 fn args<'a>(path: &'a [u8], argv: &'a [&'a [u8]]) -> ExecArgs<'a> {
     ExecArgs {
         path,
+        started_as: path,
         argv,
         envp: ENVP,
         credentials: Credentials {
