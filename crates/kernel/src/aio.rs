@@ -6,7 +6,7 @@
 //! to itself and only writes it there; the head is the program's, and
 //! whatever it says only decides which events the program gets to see.
 
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{
@@ -72,32 +72,58 @@ fn key(request: &Arc<dyn Cancel>) -> (u64, usize) {
     (request.name(), Arc::as_ptr(request).cast::<()>() as usize)
 }
 
-/// The contexts of one address space, by the address of their ring, which is
-/// what a program calls them.
-pub struct Contexts(IrqSpinLock<BTreeMap<u64, Arc<Context>>>);
+/// The contexts of one address space.
+pub struct Contexts(IrqSpinLock<Names>);
+
+#[derive(Default)]
+struct Names {
+    /// By the address of their ring, which is what a program calls them.
+    known: BTreeMap<u64, Arc<Context>>,
+    /// Those whose ring the program unmapped and where another one is. Their
+    /// requests go on, but nobody can ask for them.
+    lost: Vec<Arc<Context>>,
+}
+
+impl Names {
+    fn insert(&mut self, id: u64, context: Arc<Context>) {
+        self.lost.extend(self.known.insert(id, context));
+    }
+}
 
 impl Contexts {
     pub(crate) const fn new() -> Contexts {
-        Contexts(IrqSpinLock::new(BTreeMap::new()))
+        Contexts(IrqSpinLock::new(Names {
+            known: BTreeMap::new(),
+            lost: Vec::new(),
+        }))
     }
 
     pub fn get(&self, id: u64) -> Result<Arc<Context>, Errno> {
-        self.0.lock().get(&id).cloned().ok_or(Errno::EINVAL)
+        let names = self.0.lock();
+        names.known.get(&id).cloned().ok_or(Errno::EINVAL)
     }
 
     /// Takes the context out, so that nobody else finds it.
     pub fn remove(&self, id: u64) -> Result<Arc<Context>, Errno> {
-        self.0.lock().remove(&id).ok_or(Errno::EINVAL)
+        self.0.lock().known.remove(&id).ok_or(Errno::EINVAL)
+    }
+
+    /// What was mapped at `from` is at `to`, and a context whose ring that is
+    /// goes by its new address.
+    pub fn moved(&self, from: u64, to: u64) {
+        let mut names = self.0.lock();
+        if let Some(context) = names.known.remove(&from) {
+            names.insert(to, context);
+        }
     }
 }
 
 /// The address space is gone: what may never end by itself does.
 impl Drop for Contexts {
     fn drop(&mut self) {
-        let contexts = core::mem::take(&mut *self.0.lock());
-        contexts
-            .into_values()
-            .for_each(|context| context.call_off());
+        let names = core::mem::take(&mut *self.0.lock());
+        let contexts = names.known.into_values().chain(names.lost);
+        contexts.for_each(|context| context.call_off());
     }
 }
 

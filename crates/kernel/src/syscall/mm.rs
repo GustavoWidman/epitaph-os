@@ -323,6 +323,9 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_address: u64
             return Err(Errno::EAGAIN);
         }
         let start = space.remap(old, old_len, new_len, to)?;
+        if start != old {
+            mm.aio.moved(old.as_u64(), start.as_u64());
+        }
         Ok((start.as_u64(), comes_at_once(traits)))
     })?;
     if locked && more > 0 {
