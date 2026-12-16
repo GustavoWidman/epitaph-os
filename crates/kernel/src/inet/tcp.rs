@@ -548,6 +548,7 @@ impl TcpSocket {
         remote: Option<SocketAddr>,
     ) -> Entry<TcpSocket> {
         Entry {
+            port_range: state.options.common.port_range,
             addr: addr.ip(),
             port: addr.port(),
             family: self.family,
@@ -646,7 +647,7 @@ impl TcpSocket {
         }
         let bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
         let flow = state.options.common.flow(ip::TCP, bound, remote);
-        let path = super::path(&self.net, flow)?;
+        let path = state.options.common.path(&self.net, flow)?;
         state.local_path = path.local;
         state.pair = None;
         let tables = &self.net.inet;
@@ -1398,6 +1399,7 @@ impl TcpSocket {
             let options = state.options;
             if let Phase::Connected(connection) = &mut state.phase {
                 let config = options.config(Path {
+                    gateway: false,
                     own_mtu: connection.config.mtu,
                     mtu: connection.config.mtu,
                     advmss: connection.config.advmss,
