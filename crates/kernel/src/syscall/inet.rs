@@ -750,7 +750,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                     Socket::Tcp(socket) => socket.listening().into(),
                     _ => 0,
                 }),
-                SocketOption::SO_DONTROUTE | SocketOption::SO_OOBINLINE => int(0),
+                SocketOption::SO_DONTROUTE => int(0),
+                SocketOption::SO_OOBINLINE => int(options.oob_inline.into()),
                 SocketOption::SO_RCVLOWAT | SocketOption::SO_SNDLOWAT => int(1),
                 SocketOption::SO_LINGER => {
                     let mut linger = int(options.linger.is_some().into());
@@ -1078,8 +1079,11 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     let linger = (on != 0).then_some(seconds.max(0) as u32);
                     set_common(&socket, |options| options.linger = linger);
                 }
+                SocketOption::SO_OOBINLINE => {
+                    let on = flag()?;
+                    set_common(&socket, |options| options.oob_inline = on);
+                }
                 SocketOption::SO_DONTROUTE
-                | SocketOption::SO_OOBINLINE
                 | SocketOption::SO_RCVLOWAT
                 | SocketOption::SO_SNDLOWAT => {
                     read_int(value, length)?;
@@ -1295,6 +1299,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
 /// The flags of a send or receive.
 #[derive(Clone, Copy, Debug, Default)]
 struct Flags {
+    urgent: bool,
     peek: bool,
     dont_wait: bool,
     wait_all: bool,
@@ -1303,14 +1308,15 @@ struct Flags {
     trunc: bool,
 }
 
-fn flags(raw: u32) -> Result<Flags> {
-    if raw & MSG_OOB != 0 {
+fn flags(socket: &Socket, raw: u32) -> Result<Flags> {
+    if raw & MSG_OOB != 0 && !matches!(socket, Socket::Tcp(_)) {
         return Err(Errno::EOPNOTSUPP);
     }
     if raw & MSG_ERRQUEUE != 0 {
         return Err(Errno::EAGAIN);
     }
     Ok(Flags {
+        urgent: raw & MSG_OOB != 0,
         peek: raw & MSG_PEEK != 0,
         dont_wait: raw & MSG_DONTWAIT != 0,
         wait_all: raw & MSG_WAITALL != 0,
@@ -1360,7 +1366,7 @@ pub fn send(
     asks: super::net::Control,
     raw_flags: u32,
 ) -> Result {
-    let flags = flags(raw_flags)?;
+    let flags = flags(socket, raw_flags)?;
     let nonblocking = file.nonblocking();
     let total = source.len();
     if let (Socket::Udp(_), Some(name)) = (socket, to) {
@@ -1390,6 +1396,7 @@ pub fn send(
     let result = match socket {
         Socket::Tcp(tcp) => {
             let send_flags = tcp::SendFlags {
+                urgent: flags.urgent,
                 dont_wait: flags.dont_wait,
                 more: flags.more,
             };
@@ -1522,7 +1529,11 @@ fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> R
                 dont_wait: flags.dont_wait,
                 wait_all: flags.wait_all,
             };
-            let copied = tcp.recv(room, recv_flags, nonblocking, &mut put)?;
+            let copied = if flags.urgent {
+                tcp.recv_urgent(flags.peek, &mut put)?
+            } else {
+                tcp.recv(room, recv_flags, nonblocking, &mut put)?
+            };
             Got {
                 copied,
                 length: copied,
@@ -1535,14 +1546,6 @@ fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> R
     })
 }
 
-fn receive_flags(socket: &Socket, raw: u32) -> Result<Flags> {
-    if matches!(socket, Socket::Tcp(_)) && raw & MSG_OOB != 0 {
-        // No urgent byte is pending.
-        return Err(Errno::EINVAL);
-    }
-    flags(raw)
-}
-
 pub fn recvfrom(
     file: &OpenFile,
     socket: &Socket,
@@ -1552,7 +1555,7 @@ pub fn recvfrom(
     address: u64,
     address_length: u64,
 ) -> Result {
-    let flags = receive_flags(socket, raw_flags)?;
+    let flags = flags(socket, raw_flags)?;
     let stream = matches!(socket, Socket::Tcp(_));
     let vectors = &[Iovec {
         iov_base: buf,
@@ -1579,11 +1582,11 @@ pub fn receive_message(
     header: &mut Msghdr,
     raw_flags: u32,
 ) -> Result {
-    let flags = receive_flags(socket, raw_flags)?;
+    let flags = flags(socket, raw_flags)?;
     let stream = matches!(socket, Socket::Tcp(_));
     let mut sink = Sink::new(vectors, stream && flags.trunc);
     let got = receive(file, socket, &mut sink, flags)?;
-    let mut out_flags = 0;
+    let mut out_flags = raw_flags & MSG_OOB;
     if got.length > got.copied {
         out_flags |= MSG_TRUNC;
     }

@@ -179,6 +179,8 @@ impl Events {
     pub const ERROR: Events = Events(8);
     /// The connection reached `CLOSED` and may be forgotten.
     pub const CLOSED: Events = Events(16);
+    /// The byte named by the urgent pointer is available.
+    pub const URGENT: Events = Events(32);
 
     pub fn has(self, other: Events) -> bool {
         self.0 & other.0 != 0

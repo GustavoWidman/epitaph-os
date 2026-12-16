@@ -363,6 +363,9 @@ const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0
 /// What a change of the connection may have made ready.
 fn poll_events(events: Events) -> PollEvents {
     let mut ready = PollEvents(0);
+    if events.has(Events::URGENT) {
+        ready = ready | PollEvents::PRI;
+    }
     if events.has(Events::READABLE) {
         ready = ready | READABLE | PollEvents::RDHUP;
     }
@@ -843,9 +846,14 @@ impl TcpSocket {
             let step = {
                 let mut state = self.state.lock();
                 let left = source.slice(sent..total);
-                let step = match self.give_some(&mut state, &left, flags.more, given) {
+                let direct = if flags.urgent {
+                    None
+                } else {
+                    self.give_some(&mut state, &left, flags.more, given)
+                };
+                let step = match direct {
                     Some(taken) => Ok(taken),
-                    None => self.queue_some(&mut state, &left, flags.more, &mut out),
+                    None => self.queue_some(&mut state, &left, flags, &mut out),
                 };
                 if step.is_ok_and(|taken| sent + taken < total) {
                     // The queue is full: the room acknowledgments make is
@@ -1006,7 +1014,7 @@ impl TcpSocket {
         &self,
         state: &mut State,
         source: &Source<'_>,
-        more: bool,
+        flags: SendFlags,
         out: &mut Queue,
     ) -> Result<usize, Errno> {
         let Phase::Connected(connection) = &mut state.phase else {
@@ -1022,13 +1030,26 @@ impl TcpSocket {
         }
         let take = connection.send_space().min(source.len());
         if take > 0 || source.len() == 0 {
-            self.queue(state, source.slice(0..take), more, out);
+            self.queue(
+                state,
+                source.slice(0..take),
+                flags.more,
+                flags.urgent && take > 0,
+                out,
+            );
         }
         Ok(take)
     }
 
     /// Queues all of `source` on a connection that can send.
-    fn queue(&self, state: &mut State, source: Source<'_>, more: bool, out: &mut Queue) {
+    fn queue(
+        &self,
+        state: &mut State,
+        source: Source<'_>,
+        more: bool,
+        urgent: bool,
+        out: &mut Queue,
+    ) {
         let sender = state.sender();
         let Phase::Connected(connection) = &mut state.phase else {
             return;
@@ -1049,8 +1070,29 @@ impl TcpSocket {
                 connection.write_copy(slice, more);
             }
         }
+        if urgent {
+            connection.mark_urgent();
+        }
         connection.output(now(), &mut out.from(sender));
         self.arm(state);
+    }
+
+    pub fn recv_urgent(
+        &self,
+        peek: bool,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno> {
+        let byte = {
+            let mut state = self.look();
+            if state.options.common.oob_inline {
+                return Err(Errno::EINVAL);
+            }
+            let Phase::Connected(connection) = &mut state.phase else {
+                return Err(Errno::ENOTCONN);
+            };
+            connection.urgent_byte(peek).ok_or(Errno::EINVAL)?
+        };
+        sink(byte.as_slice())
     }
 
     /// Receives up to `length` bytes into `sink`.
@@ -1069,7 +1111,10 @@ impl TcpSocket {
             let mut pieces: [Bytes; PIECES] = Default::default();
             let (taken, waiting) = {
                 let mut state = self.look();
-                if copied > 0 && state.has_only_failed() {
+                if copied > 0
+                    && (state.has_only_failed()
+                        || matches!(&state.phase, Phase::Connected(c) if c.urgent_offset()==Some(0)))
+                {
                     // The next call says so.
                     return Ok(copied);
                 }
@@ -1124,6 +1169,11 @@ impl TcpSocket {
                 match &state.phase {
                     Phase::Connected(connection) => (connection.readable()
                         > state.options.common.peek_start(flags.peek)
+                            + usize::from(
+                                !state.options.common.oob_inline
+                                    && connection.urgent_offset()
+                                        == Some(state.options.common.peek_start(flags.peek)),
+                            )
                         || connection.fin_received()
                         || connection.state() == TcpState::Closed
                         || state.read_shut)
@@ -1161,7 +1211,24 @@ impl TcpSocket {
         let Phase::Connected(connection) = &mut state.phase else {
             return Err(Errno::ENOTCONN);
         };
-        let offset = state.options.common.peek_start(peek);
+        let mut offset = state.options.common.peek_start(peek);
+        let mut length = length;
+        if let Some(mark) = connection.urgent_offset() {
+            if mark > offset {
+                length = length.min(mark - offset);
+            } else if mark == offset
+                && !state.options.common.oob_inline
+                && length > 0
+                && connection.readable() > offset
+            {
+                if peek {
+                    offset += 1;
+                } else {
+                    connection.read(1);
+                    state.options.common.read_bytes(false, 1);
+                }
+            }
+        }
         if connection.readable() > offset && length > 0 {
             let mut count = 0;
             let mut taken = 0;
@@ -1381,8 +1448,17 @@ impl TcpSocket {
 
     /// The bytes ready to read, for `FIONREAD`.
     pub fn readable_bytes(&self) -> usize {
-        match &self.look().phase {
-            Phase::Connected(connection) => connection.readable(),
+        let state = self.look();
+        match &state.phase {
+            Phase::Connected(connection) => match connection.urgent_offset() {
+                Some(0) if !state.options.common.oob_inline => {
+                    connection.readable().saturating_sub(1)
+                }
+                Some(n) if n > 0 && !state.options.common.oob_inline => {
+                    n.min(connection.readable())
+                }
+                _ => connection.readable(),
+            },
             _ => 0,
         }
     }
@@ -1407,7 +1483,13 @@ impl TcpSocket {
                 if closed {
                     ready = ready | READABLE | WRITABLE | PollEvents::HUP | PollEvents::RDHUP;
                 } else if connection.state().synchronized() {
-                    if connection.readable() > 0 || connection.fin_received() || read_shut {
+                    if connection.urgent_pending() {
+                        ready = ready | PollEvents::PRI;
+                    }
+                    let skip = usize::from(
+                        !state.options.common.oob_inline && connection.urgent_offset() == Some(0),
+                    );
+                    if connection.readable() > skip || connection.fin_received() || read_shut {
                         ready = ready | READABLE;
                     }
                     if connection.fin_received() || read_shut {
@@ -1879,6 +1961,7 @@ impl<'a> Source<'a> {
 /// `send` flags TCP acts on.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SendFlags {
+    pub urgent: bool,
     pub dont_wait: bool,
     pub more: bool,
 }
@@ -2093,6 +2176,12 @@ impl FileOps for TcpSocket {
             return crate::stamp::ioctl(cmd, arg, last);
         }
         match Ioctl(cmd) {
+            Ioctl(0x8905) => {
+                let at =
+                    matches!(&self.look().phase,Phase::Connected(c) if c.urgent_offset()==Some(0));
+                uaccess::write(arg, &i32::from(at))?;
+                Ok(0)
+            }
             Ioctl::TIOCOUTQ | Ioctl::FIONREAD | Ioctl(0x894b) if self.listening() => {
                 Err(Errno::EINVAL)
             }
@@ -2108,11 +2197,6 @@ impl FileOps for TcpSocket {
             }
             Ioctl::FIONREAD => {
                 uaccess::write(arg, &(self.readable_bytes() as i32))?;
-                Ok(0)
-            }
-            // Urgent data stays in line, so no mark is ever ahead.
-            Ioctl::SIOCATMARK => {
-                uaccess::write(arg, &0i32)?;
                 Ok(0)
             }
             _ => ioctl::ioctl(&self.net, cmd, arg, ioctl::Scope::Inet),
