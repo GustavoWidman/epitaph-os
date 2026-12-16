@@ -32,11 +32,15 @@ impl Cpu {
             }
             let [x, y] = s.args.map(|v| get(v, &temps));
             temps[id] = match s.op {
-                Op::SkipZero if x == 0 => {
+                Op::SkipZero(status) if x == 0 => {
+                    if let Some(r) = status {
+                        self.slots[r as usize] = 1;
+                        self.slots[RESERVATION as usize] = 0;
+                    }
                     self.slots[PC as usize] = y;
                     return Some(());
                 }
-                Op::SkipZero => 0,
+                Op::SkipZero(_) => 0,
                 Op::Fence => 0,
                 Op::Atomic(bits, kind) => {
                     let len = usize::from(bits / 8);
@@ -394,4 +398,35 @@ fn arm_lse_is_optional_on_the_host() {
         assert_eq!(words.contains(&0xf8e20023u32.to_le_bytes()), lse);
         assert_eq!(words.contains(&0xc85ffc23u32.to_le_bytes()), !lse)
     }
+}
+
+#[test]
+fn exclusive_store_checks_the_reservation() {
+    let mut cpu = Cpu::new();
+    cpu.memory[32] = 77;
+    cpu.slots[1] = 32;
+    cpu.slots[5] = 99;
+    let load = 0xc85ffc23u32.to_le_bytes();
+    let store = 0xc804fc25u32.to_le_bytes();
+    cpu.run(Arm, &load).unwrap();
+    cpu.run(Arm, &store).unwrap();
+    assert_eq!((cpu.memory[32], cpu.slots[3], cpu.slots[4]), (99, 77, 0));
+    cpu.slots[1] = 400;
+    cpu.run(Arm, &store).unwrap();
+    assert_eq!(cpu.slots[4], 1);
+    cpu.slots[1] = 32;
+    cpu.run(Arm, &load).unwrap();
+    cpu.run(Arm, &0xd5033f5fu32.to_le_bytes()).unwrap();
+    cpu.run(Arm, &store).unwrap();
+    assert_eq!(cpu.slots[4], 1)
+}
+
+#[test]
+fn bit_string_extends_before_its_base() {
+    let mut cpu = Cpu::new();
+    cpu.slots[1] = 64;
+    cpu.slots[2] = u64::MAX;
+    cpu.memory[63] = 128;
+    cpu.run(X86, &[0x48, 0x0f, 0xb3, 0x11]).unwrap();
+    assert_eq!((cpu.slots[C as usize], cpu.memory[63]), (1, 0))
 }

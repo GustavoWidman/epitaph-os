@@ -74,11 +74,17 @@ impl Machine for X86 {
         match op {
             Op::Fence => self.bytes(&[0x0f, 0xae, 0xf0]),
             Op::Atomic(bits, kind) => self.atomic(kind, bits),
-            Op::SkipZero => {
+            Op::SkipZero(status) => {
                 // TEST RAX,RAX; JNZ past the PC write and epilogue.
-                let skip = 8 + if frame == 0 { 0 } else { 7 };
+                let skip =
+                    8 + if frame == 0 { 0 } else { 7 } + if status.is_some() { 19 } else { 0 };
                 self.bytes(&[0x48, 0x85, 0xc0, 0x75, skip]);
                 self.memory(0x89, 1, Place::State(crate::PC));
+                if let Some(r) = status {
+                    self.write(Place::State(crate::RESERVATION));
+                    self.read(false, Place::Immediate(1));
+                    self.write(Place::State(r))
+                }
                 self.frame(frame, false);
             }
             Op::Compute(alu) => self.bytes(match alu {

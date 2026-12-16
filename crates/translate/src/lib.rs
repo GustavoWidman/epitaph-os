@@ -92,6 +92,9 @@ pub struct State {
     pub flags: [u64; 7],
     /// Low and high halves of each vector.
     pub v: [[u64; 2]; 32],
+    /// Local exclusive monitor. The first word holds an address and
+    /// width tag, zero when clear. The second holds the loaded value.
+    pub exclusive: [u64; 2],
 }
 
 const PC: u8 = 32;
@@ -104,8 +107,10 @@ const P: u8 = V + 1;
 const A: u8 = P + 1;
 const D: u8 = A + 1;
 const VECTOR: u8 = D + 1;
+const RESERVATION: u8 = VECTOR + 64;
+const EXPECTED: u8 = RESERVATION + 1;
 const SLOTS: usize = size_of::<State>() / size_of::<u64>();
-const _: () = assert!(SLOTS == VECTOR as usize + 64);
+const _: () = assert!(SLOTS == EXPECTED as usize + 1);
 
 /// Guest memory lies below this address. The runtime keeps the first and
 /// last pages inaccessible, including for straddling accesses.

@@ -467,6 +467,7 @@ impl Reader<'_> {
                 let full = b.alu(ReverseBytes, Reg(r), Imm(0));
                 b.write(r, b.alu(Shr, full, Imm((64 - bits).into())))
             }
+            0xba | 0xa3 | 0xab | 0xb3 | 0xbb => self.test_bit(op, bits)?,
             0xb6 | 0xb7 | 0xbe | 0xbf => {
                 let source = if op & 1 == 0 { 8 } else { 16 };
                 let (r, rm) = self.modrm(source)?;
@@ -491,7 +492,7 @@ impl Reader<'_> {
         let width = if self.short_addr { 32 } else { 64 };
         let count = b.low(Reg(RCX), width);
         if self.repeat != 0 {
-            b.step(crate::ir::Op::SkipZero, count, Imm(self.next()));
+            b.step(crate::ir::Op::SkipZero(None), count, Imm(self.next()));
         }
         let size = u64::from(bits / 8);
         let step = b.select(Reg(D), Imm(size.wrapping_neg()), Imm(size));
@@ -720,6 +721,36 @@ impl Reader<'_> {
                 b.flags(Add, old, value, b.low(b.alu(Add, old, value), bits), bits);
                 self.put(reg, bits, old)
             }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+impl Reader<'_> {
+    fn test_bit(&mut self, op: u8, bits: u8) -> Option<()> {
+        let b = self.b;
+        let (r, mut rm) = self.modrm(bits)?;
+        let (group, index) = if op == 0xba {
+            (r & 7, Imm(self.byte()?.into()))
+        } else {
+            // A register offset addresses a bit string, including bits
+            // before the base. Only the low bits select within the word.
+            if let Operand::Memory(addr, rip) = rm {
+                let bytes = b.alu(Sar, b.signed(Reg(r), bits), Imm(3));
+                let adjustment = b.alu(And, bytes, Imm(!(u64::from(bits / 8) - 1)));
+                rm = Operand::Memory(b.alu(Add, addr, adjustment), rip)
+            }
+            ((op >> 3) & 7, Reg(r))
+        };
+        let x = self.get(rm, bits);
+        let bit = b.alu(Shl, Imm(1), b.alu(And, index, Imm((bits - 1).into())));
+        b.write(C, b.invert(b.alu(Eq, b.alu(And, x, bit), Imm(0))));
+        match group {
+            4 => {}
+            5 => self.put(rm, bits, b.alu(Or, x, bit)),
+            6 => self.put(rm, bits, b.alu(And, x, b.alu(Xor, bit, Imm(u64::MAX)))),
+            7 => self.put(rm, bits, b.alu(Xor, x, bit)),
             _ => return None,
         }
         Some(())

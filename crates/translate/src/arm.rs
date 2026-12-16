@@ -266,6 +266,33 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             };
             put(b, d, value)
         }
+        _ if w & 0xfffff0ff == 0xd503305f => b.write(crate::RESERVATION, Imm(0)),
+        _ if w & 0x3fa07c00 == 0x08007c00 => {
+            let width = 8 << i.field(30, 2);
+            let addr = Reg(n);
+            let tag = b.alu(Or, addr, Imm(u64::from(width) << 32));
+            if i.bit(22) {
+                if m != SP {
+                    return None;
+                }
+                let value = b.load(addr, width);
+                b.write(crate::RESERVATION, tag);
+                b.write(crate::EXPECTED, value);
+                put(b, d, value);
+                if i.bit(15) {
+                    b.fence()
+                }
+            } else {
+                if m == SP || m == d || m == n {
+                    return None;
+                }
+                let held = b.alu(Eq, Reg(crate::RESERVATION), tag);
+                b.step(crate::ir::Op::SkipZero(Some(m)), held, Imm(next));
+                let old = b.atomic(Atomic::Compare(crate::EXPECTED), width, addr, reg(d));
+                b.write(m, b.invert(b.alu(Eq, old, Reg(crate::EXPECTED))));
+                b.jump(Imm(next), Exit::Direct(next))
+            }
+        }
         _ if w & 0xfffff0ff == 0xd50330bf || w & 0xfffff0ff == 0xd503309f => b.fence(),
         _ if w & 0x3fbffc00 == 0x089ffc00 => {
             let width = 8 << i.field(30, 2);

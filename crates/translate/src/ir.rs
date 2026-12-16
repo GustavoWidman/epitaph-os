@@ -73,7 +73,9 @@ pub(super) enum Op {
     Compute(Alu),
     Load(u8),
     Store(u8),
-    SkipZero,
+    /// Return before touching memory if the first operand is zero.
+    /// A failed exclusive store also sets its status register.
+    SkipZero(Option<u8>),
 }
 
 #[derive(Debug)]
@@ -111,6 +113,18 @@ impl Builder {
         }
     }
     pub(super) fn finish(self, pc: u64) -> Instruction {
+        // A guest store or supervisor entry may clear the local monitor.
+        // This also catches a store that puts the same value back.
+        if self.guest == Arch::Arm
+            && (self.exit.get() == Some(Exit::Trap)
+                || self
+                    .steps
+                    .borrow()
+                    .iter()
+                    .any(|s| matches!(s.op, Op::Store(_) | Op::Atomic(..))))
+        {
+            self.write(crate::RESERVATION, Imm(0));
+        }
         Instruction {
             pc,
             steps: self.steps.into_inner(),

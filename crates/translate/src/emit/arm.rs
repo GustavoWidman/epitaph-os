@@ -72,11 +72,16 @@ impl Machine for Arm {
         match op {
             Op::Fence => self.word(DMB_ISH),
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
-            Op::SkipZero => {
+            Op::SkipZero(status) => {
                 // CBNZ X1 skips the PC write and the short epilogue.
-                let words = 3 + u32::from(frame != 0);
+                let words = 3 + u32::from(frame != 0) + 3 * u32::from(status.is_some());
                 self.word(0xb5000001 | (words << 5));
                 self.memory(false, 2, Place::State(crate::PC));
+                if let Some(r) = status {
+                    self.memory(false, 31, Place::State(crate::RESERVATION));
+                    self.read(false, Place::Immediate(1));
+                    self.write(Place::State(r))
+                }
                 self.frame(frame, false);
             }
             Op::Compute(alu) => {
