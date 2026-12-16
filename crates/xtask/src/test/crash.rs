@@ -199,6 +199,8 @@ fn check(
 #[derive(Default)]
 struct Console {
     bytes: Vec<u8>,
+    /// How much of `bytes`, in whole lines, was searched for a fatal error.
+    checked: usize,
     stderr: String,
 }
 
@@ -232,16 +234,26 @@ impl Console {
         self.lines().iter().any(|line| line.contains(needle))
     }
 
-    fn fatal(&self) -> Option<String> {
-        self.lines().into_iter().find(|line| {
-            [
-                "Epitaph panic:",
-                "Kernel panic - not syncing",
-                "Epitaph init exited",
-            ]
-            .iter()
-            .any(|pattern| line.contains(pattern))
-        })
+    /// The first line of those that came since the last call in which a
+    /// kernel says that it failed. The checker lists thousands of files, and
+    /// QEMU may hand over a byte at a time.
+    fn fatal(&mut self) -> Option<String> {
+        let unread = &self.bytes[self.checked..];
+        let end = unread.iter().rposition(|&byte| byte == b'\n')? + 1;
+        self.checked += end;
+        String::from_utf8_lossy(&unread[..end])
+            .replace(['\r', '\x1e'], "")
+            .lines()
+            .find(|line| {
+                [
+                    "Epitaph panic:",
+                    "Kernel panic - not syncing",
+                    "Epitaph init exited",
+                ]
+                .iter()
+                .any(|pattern| line.contains(pattern))
+            })
+            .map(str::to_string)
     }
 
     /// `path -> "hash size"` of the lines that start with `prefix`.
