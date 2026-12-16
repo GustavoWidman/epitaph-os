@@ -8,7 +8,7 @@ use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use crate::{poll::Head, process::signal::Restart, sync::IrqSpinLock};
 
-/// The largest value the counter holds.
+/// The largest value a program may write. Kernel signals can go one higher.
 const MAX: u64 = u64::MAX - 1;
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
@@ -44,13 +44,16 @@ impl EventFd {
     /// be called from an interrupt handler. `by` is `poll::BY_RING` if a ring
     /// does.
     pub fn signal(&self, by: PollEvents) {
-        self.add(1);
+        {
+            let mut count = self.count.lock();
+            *count = count.saturating_add(1);
+        }
         self.head.echo(READABLE | by);
     }
 
     fn add(&self, value: u64) -> bool {
         let mut count = self.count.lock();
-        if MAX - *count < value {
+        if u64::MAX - *count <= value {
             return false;
         }
         *count += value;
@@ -98,6 +101,9 @@ impl FileOps for EventFd {
         let mut events = PollEvents(0);
         if count > 0 {
             events = events | READABLE;
+        }
+        if count == u64::MAX {
+            events = events | PollEvents::ERR;
         }
         if count < MAX {
             events = events | WRITABLE;
