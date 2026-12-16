@@ -308,6 +308,7 @@ add each kind of test.
 │   ├── coredump/      # what a core dump holds and where it goes
 │   ├── backtrace/     # the calls on a stack, found without frame pointers
 │   ├── klog/          # the kernel's log as a ring of bytes
+│   ├── buffer/        # bytes that one owner fills and many share
 │   ├── random/        # the random number generator behind getrandom and the vdso
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
 │   ├── overlay/       # several directories shown as one, with linux's layout on disk
@@ -329,6 +330,7 @@ add each kind of test.
 │   ├── rootfs/        # files laid over busybox in every image
 │   ├── console/       # the units of the images that boot into a shell
 │   ├── disk-initramfs/ # the init that mounts the disk and switches root
+│   ├── epitaph/       # the calls of epitaph's own, for programs made for it
 │   ├── init/          # the service manager, pid 1 of the shell's images and of nixos, and its systemctl
 │   └── tests/         # the userspace tests, their runner, and the suites of the other images
 ├── nixos/             # the nixos system the tests boot, and how any host evaluates one
@@ -337,7 +339,7 @@ add each kind of test.
 │   └── expected-failures
 ├── loader/            # systemd-boot configuration
 ├── targets/           # custom target specs, kept for reference
-└── docs/              # architecture, boot, nixos, testing and the roadmap
+└── docs/              # architecture, boot, native calls, nixos, testing and the roadmap
 ```
 
 ## hacking on it
