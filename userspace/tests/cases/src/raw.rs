@@ -176,6 +176,7 @@ numbers! {
     readahead 187 213
     readlinkat 267 78
     reboot 169 142
+    recvmsg 47 212
     removexattr 197 14
     renameat2 316 276
     request_key 249 218
