@@ -77,8 +77,8 @@ trait Machine {
     fn read(&mut self, second: bool, from: Place);
     fn write(&mut self, to: Place);
     fn apply(&mut self, op: Op, features: Features);
-    fn whole_vector(&self, i: &Instruction) -> bool;
-    fn instruction(&mut self, _i: &Instruction) -> bool {
+    fn specialized(&self, i: &Instruction) -> bool;
+    fn instruction(&mut self, _i: &Instruction, _features: Features) -> bool {
         false
     }
     fn select(&mut self, _op: Op, _args: [Place; 2], _out: Place, _features: Features) -> bool {
@@ -150,7 +150,7 @@ fn body<M: Machine>(
     let maps: Vec<_> = insns
         .iter()
         .map(|i| {
-            if m.whole_vector(i) {
+            if m.specialized(i) {
                 return Vec::new();
             }
             let (map, bytes) = allocate(i, m.temps());
@@ -167,7 +167,7 @@ fn body<M: Machine>(
             offset: m.code().len(),
             pc: i.pc,
         });
-        if m.instruction(i) {
+        if m.instruction(i, features) {
             continue;
         }
         // A sole result may land in its final register at the last

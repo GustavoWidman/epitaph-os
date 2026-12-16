@@ -691,11 +691,11 @@ impl Machine for X86 {
             self.write(to)
         }
     }
-    fn whole_vector(&self, i: &crate::ir::Instruction) -> bool {
+    fn specialized(&self, i: &crate::ir::Instruction) -> bool {
         self.1.is_some() && i.vector.is_some()
     }
-    fn instruction(&mut self, i: &Instruction) -> bool {
-        if self.whole_vector(i) {
+    fn instruction(&mut self, i: &Instruction, _: crate::Features) -> bool {
+        if self.specialized(i) {
             if !i.writes.is_empty() {
                 self.sse2(i.vector.unwrap())
             }

@@ -114,8 +114,16 @@ pub(super) struct Arithmetic {
     pub live: u128,
 }
 
+/// A repeated transfer with full-width indices and no segment override.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Repeat {
+    pub bits: u8,
+    pub copy: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct Instruction {
+    pub repeat: Option<Repeat>,
     pub vector: Option<crate::simd::Vector>,
     pub(super) arithmetic: Option<Arithmetic>,
     pub(super) condition: Option<u8>,
@@ -126,6 +134,7 @@ pub(super) struct Instruction {
 }
 
 pub(super) struct Builder {
+    pub repeat: Cell<Option<Repeat>>,
     pub vector: Cell<Option<crate::simd::Vector>>,
     pub(super) guest: Arch,
     pub(super) exit: Cell<Option<Exit>>,
@@ -143,6 +152,7 @@ pub(super) fn mask(bits: u8) -> u64 {
 impl Builder {
     pub(super) fn new(guest: Arch) -> Self {
         Self {
+            repeat: Cell::new(None),
             vector: Cell::new(None),
             guest,
             exit: Cell::new(None),
@@ -167,6 +177,7 @@ impl Builder {
             self.write(crate::RESERVATION, Imm(0));
         }
         Instruction {
+            repeat: self.repeat.get(),
             vector: self.vector.get(),
             pc,
             predicate: self.predicate.get(),

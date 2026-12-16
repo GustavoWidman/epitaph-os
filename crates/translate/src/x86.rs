@@ -680,6 +680,12 @@ impl Reader<'_> {
             b.low(Reg(r), width)
         };
         let kind = op & !1;
+        if self.repeat != 0 && !self.short_addr && !self.fs && matches!(kind, 0xa4 | 0xaa) {
+            b.repeat.set(Some(crate::ir::Repeat {
+                bits,
+                copy: kind == 0xa4,
+            }));
+        }
         let source = if matches!(kind, 0xa4 | 0xa6 | 0xac) {
             let mut addr = index(RSI);
             if self.fs {

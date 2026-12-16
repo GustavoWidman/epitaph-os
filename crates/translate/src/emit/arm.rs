@@ -2,6 +2,7 @@
 //! Keep X18 free on platforms where it belongs to the system.
 
 mod division;
+mod strings;
 
 use super::{Machine, Op, Place};
 use crate::ir::{Alu::*, Atomic, Carry};
@@ -380,11 +381,15 @@ impl Arm {
 }
 
 impl Machine for Arm {
-    fn whole_vector(&self, i: &crate::ir::Instruction) -> bool {
-        self.native_flags && i.vector.is_some()
+    fn specialized(&self, i: &crate::ir::Instruction) -> bool {
+        self.native_flags && (i.vector.is_some() || i.repeat.is_some())
     }
-    fn instruction(&mut self, i: &crate::ir::Instruction) -> bool {
-        if self.whole_vector(i) {
+    fn instruction(&mut self, i: &crate::ir::Instruction, features: crate::Features) -> bool {
+        if self.specialized(i) {
+            if let Some(repeat) = i.repeat {
+                self.repeat(repeat, features);
+                return true;
+            }
             if !i.writes.is_empty() {
                 self.neon(i.vector.unwrap())
             }

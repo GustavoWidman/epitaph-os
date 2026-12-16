@@ -7,6 +7,7 @@ use super::{Arch, Case, Random, HOST, SEED};
 pub(super) fn check() {
     let mut rng = Random(SEED ^ 0x1743);
     conditions(&mut rng);
+    strings(&mut rng);
     bit_strings(&mut rng);
     locked(&mut rng);
     extensions(&mut rng);
@@ -357,6 +358,76 @@ fn arm_memory(rng: &mut Random) {
                     | 2;
                 c.bytes = word.to_le_bytes().to_vec();
                 compare(&c)
+            }
+        }
+    }
+}
+
+/// The native wrapper normally uses RDI for State. Save it and use
+/// RDX and RBX to return the final destination and source indices.
+fn strings(rng: &mut Random) {
+    for size in [1, 2, 4, 8] {
+        for copy in [false, true] {
+            for backwards in [false, true] {
+                for count in [0, 1, 3] {
+                    let mut c = sample(Arch::X86, rng);
+                    let start = if backwards { 24 } else { 0 };
+                    let base = super::DATA as u64 + start;
+                    c.before.r[6] = base;
+                    c.before.r[7] = base + 32;
+                    c.before.r[1] = count;
+                    c.before.flags[6] = u64::from(backwards);
+                    c.bytes.push(0xf3);
+                    match size {
+                        2 => c.bytes.push(0x66),
+                        8 => c.bytes.push(0x48),
+                        _ => {}
+                    }
+                    c.bytes
+                        .push(if copy { 0xa4 } else { 0xaa } | u8::from(size != 1));
+                    let mut expected = c.before.clone();
+                    expected.pc = c.bytes.len() as u64;
+                    expected.r[1] = 0;
+                    let mut memory = c.memory;
+                    for _ in 0..count {
+                        let source = if copy {
+                            memory[((expected.r[6] - super::DATA as u64) / 8) as usize]
+                        } else {
+                            expected.r[0]
+                        };
+                        let dst = expected.r[7] - super::DATA as u64;
+                        let shift = (dst % 8) * 8;
+                        let mask = (u64::MAX >> (64 - size * 8)) << shift;
+                        let value = if copy { source } else { source << shift };
+                        let word = &mut memory[(dst / 8) as usize];
+                        *word = (*word & !mask) | (value & mask);
+                        let delta = if backwards {
+                            0u64.wrapping_sub(size)
+                        } else {
+                            size
+                        };
+                        if copy {
+                            expected.r[6] = expected.r[6].wrapping_add(delta);
+                        }
+                        expected.r[7] = expected.r[7].wrapping_add(delta);
+                    }
+                    let linked = c.linked();
+                    assert_eq!(linked, (expected.clone(), memory), "{:02x?}", c.bytes);
+                    if HOST == Arch::X86 {
+                        c.before.r[2] = base + 32;
+                        let mut wrapped =
+                            vec![0x57, 0x48, 0x89, 0xd7, if backwards { 0xfd } else { 0xfc }];
+                        wrapped.extend(&c.bytes);
+                        wrapped.extend([0xfc, 0x48, 0x89, 0xfa, 0x48, 0x89, 0xf3, 0x5f]);
+                        c.bytes = wrapped;
+                        let (mut native, data) = c.execute(true);
+                        native.pc = expected.pc;
+                        native.r[7] = native.r[2];
+                        native.r[6] = native.r[3];
+                        native.r[2..4].copy_from_slice(&expected.r[2..4]);
+                        assert_eq!(linked, (native, data));
+                    }
+                }
             }
         }
     }
