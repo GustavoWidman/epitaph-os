@@ -403,9 +403,13 @@ const PAIRS: [[&str; 2]; 2] = [
     ["console::console_input", "ktest::console::echo"],
 ];
 
-/// Has `boot` run only the tests the filters name. It runs all of them when a
-/// filter names the boot itself, or nothing but the host's checks of what the
-/// tests leave.
+/// Tests that judge nothing and take seconds, most of which they wait. They run
+/// only when a filter names them.
+const MEASUREMENTS: [&str; 3] = ["bench_memory", "memory_bench", "memory_idle"];
+
+/// Has `boot` run only the tests the filters name. It runs all of them but the
+/// [`MEASUREMENTS`] when a filter names the boot itself, or nothing but the
+/// host's checks of what the tests leave.
 fn narrow(boot: &mut Boot, filters: &[String]) {
     let BootKind::Image(image) = boot.kind else {
         return;
@@ -418,6 +422,10 @@ fn narrow(boot: &mut Boot, filters: &[String]) {
         || matches_any(&boot.name(), filters)
         || !(names_test || boot.reports_unknown())
     {
+        let is_measurement = |name: &str| MEASUREMENTS.iter().any(|it| matches(name, it));
+        boot.scripts.retain(|script| !is_measurement(&script.name));
+        let left_out = boot.expected.extract_if(.., |name| is_measurement(name));
+        boot.without = left_out.collect();
         return;
     }
     boot.only = filters.to_vec();
