@@ -90,6 +90,14 @@ impl Arm {
 
 use crate::simd::{Float, Sse};
 
+enum Denormal {
+    Ignore,
+    Report,
+    Binary(u32),
+    Dividend(u32),
+    Root,
+}
+
 impl Arm {
     fn move_to_float(&mut self, bits: u8, d: u32, n: u32) {
         const FMOV_S_W: u32 = 0x1e270000;
@@ -99,7 +107,7 @@ impl Arm {
 
     // Work on copies. The destination can alias either source, and a
     // NaN fallback still needs the original inputs. No step changes NZCV.
-    fn lane(&mut self, bits: u8, src: u32, dst: u32, output: bool, report: bool) {
+    fn lane(&mut self, bits: u8, src: u32, dst: u32, output: bool, report: Denormal) {
         let fraction = if bits == 64 { 52 } else { 23 };
         self.float_to_integer_reg(bits, 3, src);
         if src != dst {
@@ -119,11 +127,49 @@ impl Arm {
             self.alu(Or, 5, 5, Place::Immediate(0x30));
             self.raw_memory(false, 5, Place::State(MXCSR));
             self.bind(keep);
-        } else if report {
+        } else if !matches!(report, Denormal::Ignore) {
             let done = self.jump(false);
             self.bind(keep);
+            // NaN propagation and SQRT of a negative operand take
+            // precedence over the denormal-operand exception.
+            let mut zero_divisor = None;
+            let skip = match report {
+                Denormal::Root => {
+                    self.extract(4, 3, u32::from(bits) - 1, 1);
+                    Some(self.branch_zero(4, false))
+                }
+                Denormal::Binary(other) | Denormal::Dividend(other) => {
+                    self.float_to_integer_reg(bits, 3, other);
+                    let divisor_zero = if matches!(report, Denormal::Dividend(_)) {
+                        self.extract(4, 3, 0, u32::from(bits) - 1);
+                        Some(self.branch_zero(4, true))
+                    } else {
+                        None
+                    };
+                    self.extract(4, 3, fraction, u32::from(bits) - fraction - 1);
+                    self.alu(
+                        super::Xor,
+                        4,
+                        4,
+                        Place::Immediate(if bits == 64 { 2047 } else { 255 }),
+                    );
+                    let finite = self.branch_zero(4, false);
+                    self.extract(4, 3, 0, fraction);
+                    let nan = self.branch_zero(4, false);
+                    self.bind(finite);
+                    zero_divisor = divisor_zero;
+                    Some(nan)
+                }
+                _ => None,
+            };
             self.alu(Or, 5, 5, Place::Immediate(2));
             self.raw_memory(false, 5, Place::State(MXCSR));
+            if let Some(skip) = skip {
+                self.bind(skip);
+            }
+            if let Some(skip) = zero_divisor {
+                self.bind(skip);
+            }
             self.bind(done);
         } else {
             self.bind(keep);
@@ -132,13 +178,64 @@ impl Arm {
         self.bind(normal);
     }
 
+    // Arm detects tininess before rounding, SSE after rounding. Only
+    // the least normal magnitude can cross this boundary. X5 holds the
+    // prior sticky flags, which must survive a correction to UFC.
+    fn rounded_tininess(&mut self, bits: u8) {
+        self.float_to_integer_reg(bits, 3, 0);
+        self.extract(3, 3, 0, u32::from(bits) - 1);
+        self.alu(
+            super::Xor,
+            3,
+            3,
+            Place::Immediate(if bits == 64 { 1 << 52 } else { 1 << 23 }),
+        );
+        let other = self.branch_zero(3, false);
+        self.word(MRS_FPSR | 4);
+        self.alu(super::And, 4, 4, Place::Immediate(!8));
+        self.logical(Or, 32, 4, 4, 5);
+        self.word(MSR_FPSR | 4);
+        self.bind(other);
+    }
+
+    pub(in crate::emit::arm) fn sse_arithmetic(&mut self, op: Float, bits: u8, x: u32, y: u32) {
+        let rounds = matches!(op, Float::Mul | Float::Div);
+        if rounds {
+            self.word(MRS_FPSR | 5);
+        }
+        self.scalar_fp(op, bits, x, y);
+        if rounds {
+            self.rounded_tininess(bits);
+        }
+    }
+
     pub(in crate::emit::arm) fn sse_scalar(&mut self, op: Float, bits: u8, x: u32, y: u32) {
         if !matches!(op, Float::Sqrt) {
-            self.lane(bits, x, 0, false, true);
+            self.lane(
+                bits,
+                x,
+                0,
+                false,
+                if matches!(op, Float::Div) {
+                    Denormal::Dividend(y)
+                } else {
+                    Denormal::Binary(y)
+                },
+            );
         }
-        self.lane(bits, y, 1, false, true);
-        self.scalar_fp(op, bits, 0, 1);
-        self.lane(bits, 0, 0, true, false);
+        self.lane(
+            bits,
+            y,
+            1,
+            false,
+            if matches!(op, Float::Sqrt) {
+                Denormal::Root
+            } else {
+                Denormal::Binary(0)
+            },
+        );
+        self.sse_arithmetic(op, bits, 0, 1);
+        self.lane(bits, 0, 0, true, Denormal::Ignore);
     }
 
     pub(in crate::emit::arm) fn sse_comparison(
@@ -148,8 +245,8 @@ impl Arm {
         x: u32,
         y: u32,
     ) {
-        self.lane(bits, x, 0, false, true);
-        self.lane(bits, y, 1, false, true);
+        self.lane(bits, x, 0, false, Denormal::Binary(y));
+        self.lane(bits, y, 1, false, Denormal::Binary(0));
         self.compare_lanes(bits, signaling, 0, 1);
     }
 
@@ -202,20 +299,28 @@ impl Arm {
                 const FCVT_D_S: u32 = 0x1e22c000;
                 const FCVT_S_D: u32 = 0x1e624000;
                 if self.sse {
-                    self.lane(bits, 0, 0, false, true);
+                    self.lane(bits, 0, 0, false, Denormal::Report);
+                }
+                if self.sse && bits == 64 {
+                    self.word(MRS_FPSR | 5);
                 }
                 self.word(if bits == 32 { FCVT_D_S } else { FCVT_S_D });
+                if self.sse && bits == 64 {
+                    self.rounded_tininess(32);
+                }
                 let to = 96 - bits;
                 if self.sse {
-                    self.lane(to, 0, 0, true, false);
+                    self.lane(to, 0, 0, true, Denormal::Ignore);
                 }
                 self.float_to_integer_reg(to, 1, 0);
             }
             Sse::Integer { width, truncate } => {
                 const FRINTX: u32 = 0x1e274000;
                 const FCVTZS: u32 = 0x1e380000;
-                self.lane(bits, 0, 0, false, false);
+                self.lane(bits, 0, 0, false, Denormal::Ignore);
                 if !truncate {
+                    self.word(MRS_FPSR | 5);
+                    self.word(MSR_FPSR | 31);
                     self.word(FRINTX | precision);
                 }
                 // Negative overflow already saturates to the signed minimum.
@@ -237,6 +342,16 @@ impl Arm {
                 self.compare_fp(bits, 0, 1);
                 self.conditional_select(width, 1, 1, 3, LOWER);
                 self.write_nzcv(4);
+                if !truncate {
+                    // Invalid takes priority over inexact for this lane.
+                    self.word(MRS_FPSR | 3);
+                    self.extract(4, 3, 0, 1);
+                    let valid = self.branch_zero(4, true);
+                    self.alu(super::And, 3, 3, Place::Immediate(!16));
+                    self.bind(valid);
+                    self.logical(Or, 32, 3, 3, 5);
+                    self.word(MSR_FPSR | 3);
+                }
             }
         }
     }

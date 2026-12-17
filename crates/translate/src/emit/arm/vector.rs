@@ -45,7 +45,11 @@ impl Arm {
         let left =
             (x != y && !matches!(s.op, crate::simd::Float::Sqrt)).then(|| self.tiny(s.bits, x));
         let right = self.tiny(s.bits, y);
-        self.scalar_fp(s.op, s.bits, x, y);
+        if self.sse {
+            self.sse_arithmetic(s.op, s.bits, x, y);
+        } else {
+            self.scalar_fp(s.op, s.bits, x, y);
+        }
         let output = self.tiny(s.bits, 0);
         // An unordered result needs the original inputs to choose
         // the guest NaN payload. FCMEQ preserves incoming NZCV.
