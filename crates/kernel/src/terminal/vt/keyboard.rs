@@ -59,7 +59,12 @@ fn tables(cmd: u32, arg: u64) -> Result<()> {
                 uaccess::write(arg + 2, &value)?;
             } else {
                 let value = uaccess::read::<u16>(arg + 2)?;
-                layout().lock().set(index, value);
+                // Changing either side of a secure attention binding is privileged.
+                let mut tables = layout().lock();
+                if value == 0x20f || tables.get(index) == 0x20f {
+                    crate::process::require(cred::Capability::SysAdmin)?;
+                }
+                tables.set(index, value);
             }
         }
         0x4b48 => {
@@ -102,6 +107,7 @@ fn tables(cmd: u32, arg: u64) -> Result<()> {
     Ok(())
 }
 
+/// Per-terminal keyboard settings and shared key tables.
 pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64) -> Result<()> {
     let mut state = tty.state.lock();
     let kb = &mut state.screen.as_mut().unwrap().keyboard;

@@ -26,6 +26,7 @@ fn watch(n: u32) -> &'static Watch {
     })
 }
 
+/// Notify pollers of a change to this console.
 pub(super) fn update(n: u32) {
     if let Some(watch) = WATCHES[n as usize].get() {
         watch.changes.fetch_add(1, Ordering::Release);
@@ -33,6 +34,7 @@ pub(super) fn update(n: u32) {
     }
 }
 
+/// Create the three views of a terminal.
 pub(super) fn publish(n: u32) {
     for (kind, name) in [(0, "vcs"), (64, "vcsu"), (128, "vcsa")] {
         let path = if n == 0 {
@@ -44,6 +46,7 @@ pub(super) fn publish(n: u32) {
     }
 }
 
+/// Remove the views of deallocated terminals.
 pub(super) fn withdraw(numbers: &[u32]) {
     if numbers.is_empty() {
         return;
@@ -86,8 +89,8 @@ struct Dump {
 
 impl Dump {
     fn terminal(&self) -> Result<Arc<Terminal>> {
-        if self.number == 0 {
-            return get(0);
+        if self.number <= 1 {
+            return get(self.number);
         }
         TERMINALS
             .lock()
@@ -133,7 +136,9 @@ impl FileOps for Dump {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        if self.format == Format::Unicode && (offset % 4 != 0 || buf.len() % 4 != 0) {
+        if self.format == Format::Unicode
+            && (!offset.is_multiple_of(4) || !buf.len().is_multiple_of(4))
+        {
             return Err(Errno::EINVAL);
         }
         let seen = watch(self.number).changes.load(Ordering::Acquire);
@@ -152,7 +157,7 @@ impl FileOps for Dump {
                 Format::Text => cell(at).ch as u8,
                 Format::Unicode => (cell(at / 4).ch as u32).to_ne_bytes()[at % 4],
                 Format::Attributes if at < 4 => header[at],
-                Format::Attributes if at % 2 == 0 => cell((at - 4) / 2).ch as u8,
+                Format::Attributes if at.is_multiple_of(2) => cell((at - 4) / 2).ch as u8,
                 Format::Attributes => cell((at - 4) / 2).attribute(),
             };
         }

@@ -528,7 +528,7 @@ const REBOOT_CMD_RESTART2: u32 = 0xa1b2_c3d4;
 /// `reboot`, with `CAP_SYS_BOOT`: power off, halt or reset the machine, with
 /// the disks' own caches emptied first. In a pid namespace it ends that
 /// with a signal that tells how.
-
+/// Ctrl-Alt-Delete can either restart the machine or signal init.
 pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
     let process = current().process().clone();
     let ns = process.pid_ns();
