@@ -12,7 +12,7 @@ use std::{
 };
 
 use cases::{
-    fail,
+    ev, fail,
     identity::{expect, must},
     memory::kib,
     net::SOCK_STREAM,
@@ -80,36 +80,49 @@ fn main() {
         drop(others);
     });
     check("closed in a turn", &|| {
-        let (mut turns, others) = full(data);
-        turns.flush();
-        let (fd, place) = turns.queue.into_parts();
-        thread::scope(|scope| {
-            let waiter = scope.spawn(move || {
-                let mut events = [Event::default(); 32];
-                let args = (events.as_mut_ptr(), 32i64, 30_000_000i64);
-                extern "C" {
-                    fn syscall(number: i64, ...) -> i64;
-                }
-                // SAFETY: the events are there to be written to.
-                unsafe {
-                    syscall(
-                        TURN as i64,
-                        i64::from(fd),
-                        0i64,
-                        0i64,
-                        args.0,
-                        args.1,
-                        args.2,
-                    )
-                }
+        // The close has to find the waiter inside its turn. A waiter that
+        // comes to the call after the close gets EBADF, and the round
+        // starts over with a longer head start and a turn as much longer.
+        let mut head_start = Duration::from_millis(5);
+        loop {
+            let (mut turns, others) = full(data);
+            turns.flush();
+            let (fd, place) = turns.queue.into_parts();
+            let wait = 6 * head_start.as_nanos() as i64;
+            let (count, errno) = thread::scope(|scope| {
+                let waiter = scope.spawn(move || {
+                    let mut events = [Event::default(); 32];
+                    let args = (events.as_mut_ptr(), 32i64, wait);
+                    extern "C" {
+                        fn syscall(number: i64, ...) -> i64;
+                    }
+                    // SAFETY: the events are there to be written to.
+                    let count = unsafe {
+                        syscall(
+                            TURN as i64,
+                            i64::from(fd),
+                            0i64,
+                            0i64,
+                            args.0,
+                            args.1,
+                            args.2,
+                        )
+                    };
+                    (count, std::io::Error::last_os_error().raw_os_error())
+                });
+                thread::sleep(head_start);
+                must(call(Sys::close, [fd as u64]), "close");
+                waiter.join().expect("the waiter")
             });
-            thread::sleep(Duration::from_millis(5));
-            must(call(Sys::close, [fd as u64]), "close");
-            let count = waiter.join().expect("the waiter");
+            must(call(Sys::munmap, [place.base, place.len]), "munmap");
+            drop(others);
+            if count < 0 && errno == Some(ev::EBADF) && head_start < Duration::from_secs(1) {
+                head_start *= 2;
+                continue;
+            }
             expect(count >= 0, true, "a turn of a queue that is closed");
-        });
-        must(call(Sys::munmap, [place.base, place.len]), "munmap");
-        drop(others);
+            break;
+        }
     });
     check("in two processes", &|| {
         let (mut turns, others) = full(data);
