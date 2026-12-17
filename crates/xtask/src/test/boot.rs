@@ -188,7 +188,7 @@ impl Session {
                 flushes: image == Image::Bench,
                 ..data_drive(&disk)
             });
-            disks = drive_args(boot.disk, &drives)?;
+            disks = drive_args(boot.target, boot.disk, &drives)?;
         }
         let card = match image {
             // For udev to name. What its services ask of the world would

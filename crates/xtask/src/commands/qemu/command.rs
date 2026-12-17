@@ -217,11 +217,11 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     let disks = match options.disk {
         Some(device) => {
             let drives: Vec<Drive> = [Some(boot), root].into_iter().flatten().collect();
-            drive_args(device, &drives)?
+            drive_args(target, device, &drives)?
         }
         None => {
             let mut disks = boot_disk_args(target, &runtime_image)?;
-            disks.extend(drive_args(DiskDevice::VirtioBlk, root.as_slice())?);
+            disks.extend(drive_args(target, DiskDevice::VirtioBlk, root.as_slice())?);
             disks
         }
     };

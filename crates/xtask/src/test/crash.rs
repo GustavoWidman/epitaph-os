@@ -120,7 +120,7 @@ fn write_until_killed(
     delay: Duration,
     output: &mut String,
 ) -> Result<Files, String> {
-    let disks = drive_args(boot.disk, &[data_drive(image)])?;
+    let disks = drive_args(boot.target, boot.disk, &[data_drive(image)])?;
     let mut session = Session::spawn(kernel, boot, disks, None, MEMORY, work_dir)?;
     let mut console = Console::default();
     let start = Instant::now();
@@ -167,7 +167,7 @@ fn check(
     work_dir: &Path,
     output: &mut String,
 ) -> Result<Files, String> {
-    let disks = drive_args(boot.disk, &[data_drive(image)])?;
+    let disks = drive_args(boot.target, boot.disk, &[data_drive(image)])?;
     let mut session = Session::spawn(kernel, boot, disks, None, MEMORY, work_dir)?;
     let mut console = Console::default();
     let start = Instant::now();

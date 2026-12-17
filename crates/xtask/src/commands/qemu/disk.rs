@@ -4,6 +4,7 @@ use std::path::Path;
 
 use clap::ValueEnum;
 
+use crate::platform::Target;
 use crate::utils::{image_path_as_str, path_as_str};
 
 /// What a disk is attached as.
@@ -11,6 +12,7 @@ use crate::utils::{image_path_as_str, path_as_str};
 pub(crate) enum DiskDevice {
     VirtioBlk,
     VirtioScsi,
+    Sata,
     Nvme,
     /// An NVMe namespace with logical blocks of 4 KiB.
     #[value(name = "nvme-4k")]
@@ -22,6 +24,7 @@ impl DiskDevice {
         match self {
             Self::VirtioBlk => "virtio-blk",
             Self::VirtioScsi => "virtio-scsi",
+            Self::Sata => "sata",
             Self::Nvme => "nvme",
             Self::Nvme4k => "nvme-4k",
         }
@@ -53,13 +56,20 @@ pub(crate) struct Drive<'a> {
 
 /// `drives`, each on a `device` of its own, in the order a kernel finds
 /// them.
-pub(crate) fn drive_args(device: DiskDevice, drives: &[Drive]) -> Result<Vec<String>, String> {
+pub(crate) fn drive_args(
+    target: Target,
+    device: DiskDevice,
+    drives: &[Drive],
+) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut add = |option: &str, value: String| args.extend([option.to_string(), value]);
     if device == DiskDevice::VirtioScsi && !drives.is_empty() {
         add("-device", "virtio-scsi-pci,id=scsi".into());
     }
-    for drive in drives {
+    if device == DiskDevice::Sata && target == Target::Aarch64 && !drives.is_empty() {
+        add("-device", "ich9-ahci,id=sata".into());
+    }
+    for (port, drive) in drives.iter().enumerate() {
         let mut file = image_path_as_str(drive.image)?.to_string();
         if let Some(faults) = drive.faults {
             file = format!("blkdebug:{}:{file}", path_as_str(faults)?);
@@ -76,6 +86,14 @@ pub(crate) fn drive_args(device: DiskDevice, drives: &[Drive]) -> Result<Vec<Str
         let model = match device {
             DiskDevice::VirtioBlk => "virtio-blk-pci".to_string(),
             DiskDevice::VirtioScsi => "scsi-hd,bus=scsi.0".to_string(),
+            DiskDevice::Sata => {
+                let bus = if target == Target::Aarch64 {
+                    "sata"
+                } else {
+                    "ide"
+                };
+                format!("ide-hd,bus={bus}.{port},serial={id},wwn=0x500000000000000{port}")
+            }
             DiskDevice::Nvme => format!("nvme,serial={id}"),
             DiskDevice::Nvme4k => {
                 format!("nvme,serial={id},logical_block_size=4096,physical_block_size=4096")
@@ -130,9 +148,15 @@ mod tests {
             (DiskDevice::VirtioBlk, "virtio-blk-pci,"),
             (DiskDevice::VirtioScsi, "scsi-hd,"),
             (DiskDevice::Nvme, "nvme,"),
+            (DiskDevice::Sata, "ide-hd,"),
             (DiskDevice::Nvme4k, "nvme,"),
         ] {
-            let args = drive_args(device, &[drive("spare", false), drive("data", true)]).unwrap();
+            let args = drive_args(
+                Target::Aarch64,
+                device,
+                &[drive("spare", false), drive("data", true)],
+            )
+            .unwrap();
             let devices: Vec<&String> = args.iter().filter(|a| a.starts_with(model)).collect();
             assert_eq!(devices.len(), 2, "{args:?}");
             assert!(devices[0].ends_with(",drive=spare"), "{args:?}");
@@ -150,7 +174,7 @@ mod tests {
             faults: Some(Path::new("/faults.conf")),
             ..drive("spare", false)
         };
-        let args = drive_args(DiskDevice::Nvme, &[drive]).unwrap();
+        let args = drive_args(Target::Aarch64, DiskDevice::Nvme, &[drive]).unwrap();
         assert!(
             args[1].ends_with(",file=blkdebug:/faults.conf:disk.img"),
             "{args:?}"

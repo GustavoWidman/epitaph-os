@@ -15,12 +15,14 @@ use crate::utils::{path_as_str, required_env};
 /// the network boot, which boots the same initramfs, the virtio network
 /// driver and the packet sockets DHCP uses; and for the store boot the
 /// interfaces and overlays of containers and tunnels, and what lists sockets.
-pub(crate) const DISK: [&str; 16] = [
+pub(crate) const DISK: [&str; 18] = [
     "virtio_pci",
     "virtio_blk",
     "virtio_scsi",
     "sd_mod",
     "nvme",
+    "ahci",
+    "sr_mod",
     "ext4",
     "loop",
     "virtio_net",
