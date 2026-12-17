@@ -10,7 +10,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::build::{image_path, initramfs_path, kernel_path};
-use super::catalog::{Boot, BootKind, Image, Kernel, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB};
+use super::catalog::{
+    Boot, BootKind, Image, Kernel, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
+};
 use super::expect::{Script, Step};
 use super::hang;
 use super::net::Host;
@@ -229,12 +232,24 @@ impl Session {
                 ..data_drive(&disk)
             });
             let swap = work_dir.join("swap.img");
+            let faulty = work_dir.join("faulty.img");
+            let faulty_faults = work_dir.join("faulty-faults.conf");
             if image == Image::Swap {
                 blank_file(&swap, SWAP_DISK_MIB << 20)?;
                 drives.push(Drive {
                     id: "swap",
                     image: &swap,
                     faults: None,
+                    boots: false,
+                    flushes: false,
+                });
+                blank_file(&faulty, SWAP_FAULTY_MIB << 20)?;
+                fs::write(&faulty_faults, faulty_swap_faults())
+                    .map_err(|err| format!("failed to write {}: {err}", faulty_faults.display()))?;
+                drives.push(Drive {
+                    id: "faulty",
+                    image: &faulty,
+                    faults: Some(&faulty_faults),
                     boots: false,
                     flushes: false,
                 });
@@ -829,6 +844,21 @@ pub(super) fn data_drive(image: &Path) -> Drive<'_> {
         boots: false,
         flushes: false,
     }
+}
+
+/// The `blkdebug` configuration of the swap boot's small disk: writes of
+/// the pages of `SWAP_FAILED_WRITES` fail, and reads of those of
+/// `SWAP_FAILED_READS`, each request that covers the first sector of one.
+fn faulty_swap_faults() -> String {
+    let rule = |event: &str, page: u64| {
+        format!(
+            "[inject-error]\nevent = \"{event}\"\nerrno = \"5\"\nsector = \"{}\"\n",
+            page * 8
+        )
+    };
+    let writes = SWAP_FAILED_WRITES.map(|page| rule("write_aio", page));
+    let reads = SWAP_FAILED_READS.map(|page| rule("read_aio", page));
+    writes.chain(reads).collect()
 }
 
 /// A new file at `path` of `bytes` zeros, which take no room on the host
