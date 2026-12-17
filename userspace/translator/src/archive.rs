@@ -304,10 +304,12 @@ impl File {
                             )
                         }
                         .is_ok();
+                        #[allow(clippy::unnecessary_cast)]
+                        let mtime = stat.st_mtime as i64;
                         if ok
                             && stat.st_mode & 0o170000 == 0o100000
                             && stat.st_uid == uid
-                            && now.saturating_sub(stat.st_mtime as i64) > 3600
+                            && now.saturating_sub(mtime) > 3600
                         {
                             stale.push(entry);
                         }
