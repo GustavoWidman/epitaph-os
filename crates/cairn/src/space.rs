@@ -249,7 +249,16 @@ impl Space {
                     }
                 } else {
                     let page = &mut self.maps[i / PAGES][i % PAGES * BLOCK..][..BLOCK];
-                    link.load(disk, level.home(i), page)?;
+                    link.load(disk, level.home(i), &mut buf)?;
+                    // `Space::new` sets bits only for non-reserved blocks within the volume.
+                    if buf
+                        .iter()
+                        .zip(page.iter())
+                        .any(|(&got, &allowed)| got & !allowed != 0)
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    page.copy_from_slice(&buf);
                 }
             }
         }
