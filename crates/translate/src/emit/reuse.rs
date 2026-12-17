@@ -62,3 +62,31 @@ impl Address {
         skip
     }
 }
+
+#[test]
+fn reuse_an_address_only_while_its_inputs_survive() {
+    use crate::Arch::{Arm, X86};
+    let bytes = [
+        0x0f, 0x10, 0x04, 0x06, // MOVUPS XMM0,[RSI+RAX]
+        0x0f, 0x10, 0x0c, 0x06, // MOVUPS XMM1,[RSI+RAX]
+        0xb8, 8, 0, 0, 0, // MOV EAX,8
+        0x0f, 0x10, 0x14, 0x06, // MOVUPS XMM2,[RSI+RAX]
+        0x0f, 0x05,
+    ];
+    let u = crate::unit(
+        X86,
+        Arm,
+        crate::Features {
+            private_memory: true,
+            ..Default::default()
+        },
+        0,
+        0,
+        |pc| bytes.get(pc as usize..),
+    )
+    .unwrap();
+    let sites = &u.text.sites;
+    assert_eq!(sites[1].offset - sites[0].offset, 8);
+    assert_eq!(sites[2].offset - sites[1].offset, 4);
+    assert_eq!(sites[4].offset - sites[3].offset, 8);
+}

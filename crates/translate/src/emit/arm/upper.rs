@@ -121,3 +121,24 @@ impl Arm {
         count
     }
 }
+
+#[test]
+fn repeated_adds_keep_both_high_inputs_until_the_end() {
+    use crate::{
+        unit,
+        Arch::{Arm, X86},
+        Features,
+    };
+    for n in [1, 8] {
+        // VPADDD YMM0,YMM0,YMM1
+        let mut code = [0xc5, 0xfd, 0xfe, 0xc1].repeat(n);
+        code.extend([0x0f, 0x05]);
+        let u = unit(X86, Arm, Features::default(), 0, 0, |pc| {
+            code.get(pc as usize..)
+        })
+        .unwrap();
+        let sites = &u.text.sites;
+        // Two operations per addition plus address, two loads and a store.
+        assert_eq!(sites[n].offset - sites[0].offset, (2 * n + 4) * 4);
+    }
+}
