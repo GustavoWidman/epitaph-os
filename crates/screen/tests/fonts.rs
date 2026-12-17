@@ -41,3 +41,25 @@ fn psf1_aliases() {
         assert!(Font::parse(&file[..end]).is_none());
     }
 }
+
+#[test]
+fn psf2_odd_width_aliases_and_sequences() {
+    let mut file = Vec::new();
+    for word in [0x864ab572u32, 0, 36, 1, 2, 2, 1, 9] {
+        file.extend(word.to_le_bytes());
+    }
+    file.extend([0; 4]);
+    file.extend([0x80, 0x80, 0xff, 0]);
+    file.extend("αa".as_bytes());
+    file.extend([0xfe, b'b', b'c', 0xff, b'd', 0xff]);
+    let f = Font::parse(&file).unwrap();
+    assert_eq!(f.glyph('a'), f.glyph('α'));
+    assert_eq!(f.glyph('α'), Some(&[0x80, 0x80][..]));
+    assert_eq!(f.glyph('d'), Some(&[0xff, 0][..]));
+    assert!(f.glyph('b').is_none());
+    for word in [1, 2, 4, 5, 6, 7] {
+        let mut corrupt = file.clone();
+        corrupt[word * 4..word * 4 + 4].fill(255);
+        assert!(Font::parse(&corrupt).is_none());
+    }
+}

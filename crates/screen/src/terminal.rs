@@ -8,7 +8,7 @@ use crate::{
     grid::{Charset, Page},
     Cell, Style,
 };
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use unicode_width::UnicodeWidthChar;
 
 const COLORS: [u32; 16] = [
@@ -254,9 +254,9 @@ impl Terminal {
         }
         if self.state == State::Text
             && self.display_controls
-            && matches!(b, 7 | 9 | 11 | 24 | 26 | 127)
+            && matches!(b, 1..=7 | 9 | 11 | 16..=26 | 28..=31 | 127)
         {
-            self.print(ibm(b));
+            self.print(ibm(if self.mapping == 12 { b ^ 128 } else { b }));
             return;
         }
         match b {
@@ -370,13 +370,7 @@ impl Terminal {
         self.state = State::Text;
         match which {
             b'#' if b == b'8' => {
-                let saved = self.page.cursor;
-                let line = vec![b'E'; self.cols()];
-                for y in 0..self.rows() {
-                    self.move_to(0, y);
-                    self.ascii(&line);
-                }
-                self.page.cursor = saved;
+                self.page.align();
             }
             b'%' => match b {
                 b'@' => self.utf8 = false,
@@ -418,10 +412,17 @@ fn ascii_run(bytes: &[u8]) -> usize {
 
 // The linux terminfo entry selects the PC character set with SGR 11.
 fn ibm(b: u8) -> char {
+    const LOW: &str = " ☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼";
+    const HIGH: &str = concat!(
+        "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒ",
+        "áíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐",
+        "└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀",
+        "αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+    );
     match b {
-        0..=31=>" ☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼".chars().nth(b as usize).unwrap(),
-        32..=126=>b as char,
-        127=>'⌂',
-        _=>"ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ".chars().nth((b-128) as usize).unwrap(),
+        0..=31 => LOW.chars().nth(b as usize).unwrap(),
+        32..=126 => b as char,
+        127 => '⌂',
+        _ => HIGH.chars().nth((b - 128) as usize).unwrap(),
     }
 }

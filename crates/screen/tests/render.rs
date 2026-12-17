@@ -144,3 +144,18 @@ fn panic_text_wraps_and_clips() {
     Renderer::new(Font::parse(SMALL).unwrap(), PixelFormat::Bgrx).draw(&t, &mut reference);
     assert_eq!(memory.pixels, reference.pixels);
 }
+
+#[test]
+fn bright_background_and_cursor_shape() {
+    let mut t = Terminal::new(2, 1, 0);
+    let mut memory = Memory::new(16, 16);
+    let mut r = Renderer::new(Font::parse(SMALL).unwrap(), PixelFormat::Bgrx);
+    t.write(b"\x1b[5;48;2;255;0;5m \x1b[?4c");
+    r.draw(&t, &mut memory);
+    assert_eq!(memory.pixels[0], 0xff555a);
+    assert_eq!(memory.pixels[7 * 16 + 8], 0);
+    assert_eq!(memory.pixels[8 * 16 + 8], 0xaaaaaa);
+    t.write(b"\x1b[?1c");
+    r.draw(&t, &mut memory);
+    assert_eq!(memory.pixels[8 * 16 + 8], 0);
+}

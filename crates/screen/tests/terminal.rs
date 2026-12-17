@@ -170,3 +170,18 @@ fn random_streams() {
         }
     }
 }
+
+#[test]
+fn console_character_sets() {
+    let mut t = Terminal::new(4, 3, 1);
+    t.write(b"\x1b[11m\x10\x11\x18\x19\x1b[10m");
+    assert_eq!(text(&t), "►◄↑↓");
+    t.write(b"\x1b[2;3r\x1b[?6h\x1b#8");
+    assert_eq!(text(&t), "EEEE\nEEEE\nEEEE");
+    assert_eq!(t.cursor(), (0, 1, CursorShape::Underline));
+    for b in 0..=255 {
+        t.write(b"\x1b[11m");
+        t.write(&[b]);
+        t.write(b"\x1b[10m");
+    }
+}
