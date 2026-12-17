@@ -367,6 +367,14 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 } else {
                     nix_store::fetch(arch.apps_env())?
                 };
+                if foreign && selected("apps::podman") {
+                    // The container's filter checks the architecture of its calls.
+                    let busybox = nix_store::foreign(arch.busybox_env())?;
+                    tools.push((
+                        "apps/busybox".into(),
+                        busybox.programs[0].join("bin/busybox"),
+                    ));
+                }
                 if selected("apps::liburing") {
                     paths.add(liburing_tests(arch)?)?;
                 }
