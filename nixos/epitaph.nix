@@ -1,7 +1,7 @@
 # Boots a configuration under Epitaph's service manager, which the image
 # carries at a fixed path beside the store. Everything else, the activation
 # and the unit files included, is what NixOS makes of the configuration.
-{ pkgs, ... }:
+{ config, lib, pkgs, ... }:
 let
   manager = "/usr/lib/epitaph/init";
 
@@ -38,11 +38,25 @@ in
 {
   imports = [ ./without-bus.nix ];
 
-  boot.systemdExecutable = manager;
-  # With the attributes by which modules ask what systemd was built with.
-  systemd.package = pkgs.systemd // {
-    inherit (systemd) drvPath outPath type;
-    out = systemd;
-    outputs = [ "out" ];
+  options.boot.epitaph.translator.enable = lib.mkOption {
+    type = lib.types.bool;
+    default = true;
+    description = "Whether to include the translator for programs of the other architecture.";
+  };
+
+  config = {
+    # The image builder supplies the translator beside the manager. Only
+    # the choice to include it belongs to the NixOS generation.
+    system.systemBuilderCommands = lib.mkIf config.boot.epitaph.translator.enable ''
+      touch "$out/epitaph-translator"
+    '';
+
+    boot.systemdExecutable = manager;
+    # With the attributes by which modules ask what systemd was built with.
+    systemd.package = pkgs.systemd // {
+      inherit (systemd) drvPath outPath type;
+      out = systemd;
+      outputs = [ "out" ];
+    };
   };
 }

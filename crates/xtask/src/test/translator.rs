@@ -1,23 +1,12 @@
 //! Build both sets of inputs from the same source. The runner starts
 //! each program by execve, with a translator installed for the foreign set.
 use crate::{
+    commands::build::build_translator,
     initramfs::TestFile,
     platform::Target,
     utils::{build_dir, run_command, workspace_root},
 };
 use std::{fs, path::PathBuf, process::Command};
-
-pub(super) fn build(target: Target) -> Result<PathBuf, String> {
-    let dir = workspace_root().join("userspace/translator");
-    run_command(
-        Command::new(dir.join("build")).arg(target.as_str()),
-        "build the translator",
-    )?;
-    Ok(dir
-        .join("target")
-        .join(target.linux_target())
-        .join("release/translator"))
-}
 
 pub(super) fn programs(
     target: Target,
@@ -34,7 +23,10 @@ pub(super) fn programs(
     if bench {
         benchmark(target, files)?;
     }
-    files.push(TestFile::Tool("translator".into(), build(target)?));
+    files.push(TestFile::Tool(
+        "translator".into(),
+        build_translator(target)?,
+    ));
     for arch in ["aarch64", "x86_64"] {
         for name in [
             "c", "rust", "std", "atomic", "clock", "signals", "threads", "code", "float", "files",

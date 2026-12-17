@@ -8,7 +8,9 @@ use std::process::Command;
 use std::thread;
 
 use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest};
-use crate::commands::build::{build_kernel, build_loader, service_manager, Flavor};
+use crate::commands::build::{
+    build_kernel, build_loader, build_translator, service_manager, Flavor,
+};
 use crate::commands::image::assemble;
 use crate::disk::{
     build_disk, build_spare, build_store_disk, disk_image_path, store_image_path, write_file,
@@ -347,7 +349,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 )];
                 let foreign = std::env::var_os("EPITAPH_TRANSLATE_APPS").is_some();
                 let arch = if foreign {
-                    tools.push(("apps/translator".into(), translator::build(target)?));
+                    tools.push(("apps/translator".into(), build_translator(target)?));
                     tools.push((
                         "apps/install".into(),
                         translator::example(target, "install")?,
