@@ -141,9 +141,9 @@ impl Entry {
     /// `file`'s entry, made if there is none.
     fn of(file: &OpenFile) -> Result<Self, Errno> {
         let key = key(file)?;
+        let stat = file.stat();
         let mut files = bucket(key).lock();
         let locks = files.entry(key).or_insert_with(|| {
-            let stat = file.stat();
             Arc::new(FileLocks {
                 id: (Dev::decode(stat.dev), stat.ino),
                 state: SpinLock::new(State::default()),
