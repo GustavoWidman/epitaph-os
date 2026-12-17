@@ -695,3 +695,55 @@ fn a_lease_sees_opens_in_progress_and_forgets_failed_ones() {
     drop(file);
     path.run().unwrap();
 }
+
+#[test]
+fn an_open_and_a_lease_cannot_pass_each_other() {
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    // Stand in for the kernel's per-inode lease lock and its list of
+    // grants. The breaker has counted the opener but needs this lock
+    // before it can look at the grant.
+    static HELD: Mutex<bool> = Mutex::new(false);
+    static COUNTED: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+    fn check(_: &Arc<dyn vfs::Inode>, _: bool, _: bool) -> vfs::Result<()> {
+        COUNTED.lock().unwrap().take().unwrap().send(()).unwrap();
+        if *HELD.lock().unwrap() {
+            Err(Errno::EAGAIN)
+        } else {
+            Ok(())
+        }
+    }
+
+    let world = World::new();
+    for grant_first in [false, true] {
+        let name = if grant_first { "/grant" } else { "/open" };
+        let fd = world.open(name, CREAT | RDONLY, 0o600).unwrap();
+        let path = world.lookup(name).unwrap();
+        let usage = path.inode().usage().unwrap();
+        std::thread::scope(|scope| {
+            let (send, counted) = mpsc::channel();
+            *COUNTED.lock().unwrap() = Some(send);
+            let mut held = HELD.lock().unwrap();
+            // In the open-first case a previous lease left a hook but
+            // has already gone. Otherwise pause the first grant here,
+            // between checking for opens and publishing the lease.
+            usage.check_lease(true, check).unwrap();
+            let opening = scope.spawn(|| world.open(name, WRONLY, 0));
+            counted.recv_timeout(Duration::from_secs(10)).unwrap();
+            if grant_first {
+                *held = true;
+                drop(held);
+                assert_eq!(opening.join().unwrap(), Err(Errno::EAGAIN));
+            } else {
+                // Pause the writer between counting and checking. Even
+                // a read lease must see it before it finishes opening.
+                assert_eq!(usage.check_lease(false, check), Err(Errno::EAGAIN));
+                assert_eq!(usage.check_lease(true, check), Err(Errno::EAGAIN));
+                drop(held);
+                world.files.close(opening.join().unwrap().unwrap()).unwrap();
+            }
+        });
+        world.files.close(fd).unwrap();
+    }
+}
