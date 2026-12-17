@@ -127,7 +127,7 @@ impl Machine for Arm {
         flags: FlagSource,
         sites: &mut Vec<crate::Site>,
     ) -> usize {
-        if insns[0].wide.is_some() {
+        if insns[0].forms.wide.is_some() {
             self.upper_run(insns, flags, sites)
         } else {
             self.sha_run(insns, features, flags, sites)
@@ -153,7 +153,7 @@ impl Machine for Arm {
         })
     }
     fn fast_prefix(&mut self, insns: &[crate::ir::Instruction], sites: &mut Vec<crate::Site>) {
-        if insns[0].scalar.is_some() || insns[0].vector.is_some() {
+        if insns[0].forms.scalar.is_some() || insns[0].forms.vector.is_some() {
             self.arithmetic_run(insns, sites, false)
         } else {
             self.paired(insns, sites)
@@ -172,16 +172,16 @@ impl Machine for Arm {
         });
     }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
-        matches!(i.arm, Some(crate::ir::ArmForm::StorePair { .. }))
+        matches!(i.forms.arm, Some(crate::ir::ArmForm::StorePair { .. }))
             || self.native_flags
-                && (i.sse.is_some()
-                    || i.wide.is_some()
-                    || i.stack.is_some()
-                    || i.selection.is_some()
-                    || i.comparison.is_some()
-                    || i.vector.is_some()
-                    || i.repeat.is_some()
-                    || i.shift.is_some())
+                && (i.forms.sse.is_some()
+                    || i.forms.wide.is_some()
+                    || i.forms.stack.is_some()
+                    || i.forms.selection.is_some()
+                    || i.forms.comparison.is_some()
+                    || i.forms.vector.is_some()
+                    || i.forms.repeat.is_some()
+                    || i.forms.shift.is_some())
     }
     fn instruction(&mut self, i: &crate::ir::Instruction, features: crate::Features) -> bool {
         if self.specialized(i) {
@@ -192,7 +192,7 @@ impl Machine for Arm {
                 bits,
                 offset,
                 update,
-            }) = i.arm
+            }) = i.forms.arm
             {
                 self.memory(true, 1, Place::State(base));
                 if offset != 0 {
@@ -224,34 +224,34 @@ impl Machine for Arm {
                 }
                 return true;
             }
-            if let Some(form) = i.sse {
+            if let Some(form) = i.forms.sse {
                 self.sse_form(form, features);
                 return true;
             }
-            if let Some(stack) = i.stack {
+            if let Some(stack) = i.forms.stack {
                 self.stack_transfer(stack, features);
                 return true;
             }
-            if let Some(select) = i.selection {
+            if let Some(select) = i.forms.selection {
                 if !i.writes.is_empty() {
                     self.choose(select);
                 }
                 return true;
             }
-            if let Some(c) = i.comparison {
+            if let Some(c) = i.forms.comparison {
                 self.compare_scalar(c);
                 return true;
             }
-            if let Some(shift) = i.shift {
+            if let Some(shift) = i.forms.shift {
                 self.shift_register(shift, i);
                 return true;
             }
-            if let Some(repeat) = i.repeat {
+            if let Some(repeat) = i.forms.repeat {
                 self.repeat(i.pc, repeat, features);
                 return true;
             }
             if !i.writes.is_empty() {
-                self.neon(i.vector.unwrap())
+                self.neon(i.forms.vector.unwrap())
             }
             return true;
         }

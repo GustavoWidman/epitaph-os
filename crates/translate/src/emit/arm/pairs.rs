@@ -27,7 +27,7 @@ struct Access {
 
 impl Access {
     fn decode(i: &Instruction) -> Option<Self> {
-        let (mode, base, data, offset) = match i.stack {
+        let (mode, base, data, offset) = match i.forms.stack {
             Some(Stack::Push(r)) => (Mode::Push, 4, r, 0),
             Some(Stack::Pop(r)) => (Mode::Pop, 4, r, 0),
             None if i.arithmetic.is_none() => {

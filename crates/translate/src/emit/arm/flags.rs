@@ -89,7 +89,7 @@ impl Arm {
                     matches!(source,FlagSource::Shift(recipe) if recipe.0.count.is_none());
                 if variable && i.writes.iter().any(|w|w.0==1)
                     || self.specialized(i)
-                    || i.scalar.is_some()
+                    || i.forms.scalar.is_some()
                     || i.steps.iter().filter(|s| s.live).any(|s| {
                         matches!(s.op, Op::Compute(op) if !matches!(op, Add | AddShift(_) | Sub | And | Shl | Shr))
                     })

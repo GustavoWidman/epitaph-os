@@ -282,14 +282,14 @@ fn conversions_and_comparisons(
             if i.bit(3) && m != 0 {
                 return None;
             }
-            b.comparison.set(Some(crate::simd::Comparison {
+            b.forms.borrow_mut().comparison = Some(crate::simd::Comparison {
                 branch_only: false,
                 signaling: i.bit(4),
                 guest: b.guest,
                 bits,
                 x,
                 y: (!i.bit(3)).then_some(y),
-            }));
+            });
             compare(b, i, bits, a, if i.bit(3) { Imm(0) } else { c }, Imm(1))
         }
         _ if w & 0xfffffc00 == 0x9eae0000 => put(b, d, Reg(x + 1)),
@@ -529,13 +529,13 @@ fn binary_lanes(b: &Builder, i: &Word, [dst, x, y]: [u8; 3]) -> Option<()> {
             },
         };
         if let Some(op) = op {
-            b.vector.set(Some(crate::simd::Vector {
+            b.forms.borrow_mut().vector = Some(crate::simd::Vector {
                 dst,
                 x,
                 y,
                 op,
                 bits,
-            }));
+            });
         }
     }
     for half in 0..2 {

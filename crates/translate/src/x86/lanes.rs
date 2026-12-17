@@ -12,11 +12,11 @@ impl Reader<'_> {
         if let Operand::Register(src) = rm {
             if self.repeat == 0 && !(mixed && self.word) {
                 use crate::ir::{Shuffle, SseForm};
-                b.sse.set(Some(SseForm::Shuffle {
+                b.forms.borrow_mut().sse = Some(SseForm::Shuffle {
                     dst: r,
                     src,
                     kind: Shuffle::Words { mixed, control },
-                }));
+                });
             }
         }
         let input = self.xmm_source(rm, true)?;

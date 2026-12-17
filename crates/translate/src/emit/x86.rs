@@ -475,36 +475,36 @@ impl Machine for X86 {
         self.scalar_number(scalar)
     }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
-        if matches!(i.arm, Some(crate::ir::ArmForm::Neon(_))) {
+        if matches!(i.forms.arm, Some(crate::ir::ArmForm::Neon(_))) {
             return false;
         }
-        matches!(i.arm, Some(crate::ir::ArmForm::StorePair { .. }))
+        matches!(i.forms.arm, Some(crate::ir::ArmForm::StorePair { .. }))
             || self.epilogue.is_some()
-                && (i.arm.is_some()
-                    || i.vector.is_some()
-                    || (i.shifted.is_some() && i.arithmetic.is_none_or(|a| a.live != 0)))
+                && (i.forms.arm.is_some()
+                    || i.forms.vector.is_some()
+                    || (i.forms.shifted.is_some() && i.arithmetic.is_none_or(|a| a.live != 0)))
     }
     fn packed_number(&mut self, i: &Instruction) -> Option<usize> {
-        if let Some(crate::ir::ArmForm::Neon(w)) = i.arm {
+        if let Some(crate::ir::ArmForm::Neon(w)) = i.forms.arm {
             return self.neon_number(w);
         }
         None
     }
     fn instruction(&mut self, i: &Instruction, features: crate::Features) -> bool {
-        if let Some(crate::ir::ArmForm::Neon(w)) = i.arm {
+        if let Some(crate::ir::ArmForm::Neon(w)) = i.forms.arm {
             return self.neon(w, features.ssse3);
         }
         if self.specialized(i) {
-            if let Some(form) = i.arm {
+            if let Some(form) = i.forms.arm {
                 self.arm_form(form, i);
                 return true;
             }
-            if let Some(op) = i.shifted {
+            if let Some(op) = i.forms.shifted {
                 self.shifted(op, i);
                 return true;
             }
             if !i.writes.is_empty() {
-                self.sse2(i.vector.unwrap())
+                self.sse2(i.forms.vector.unwrap())
             }
             return true;
         }

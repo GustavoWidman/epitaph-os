@@ -65,7 +65,7 @@ pub(super) fn add_sub(b: &Builder, i: &Word) -> Option<()> {
     };
     let op = if i.bit(30) { Sub } else { Add };
     if i.bit(27) && !i.bit(21) {
-        b.shifted.set(Some(shifted_operand(i, op)));
+        b.forms.borrow_mut().shifted = Some(shifted_operand(i, op));
     }
     let result = b.low(b.alu(op, x, y), bits);
     if i.bit(29) {
@@ -128,7 +128,7 @@ pub(super) fn logical(b: &Builder, i: &Word) -> Option<()> {
     let op: [Alu; 4] = [And, Or, Xor, And];
     let op = op[i.field(29, 2) as usize];
     if !immediate {
-        b.shifted.set(Some(shifted_operand(i, op)));
+        b.forms.borrow_mut().shifted = Some(shifted_operand(i, op));
     }
     let x = reg(i.r(5));
     let result = b.low(b.alu(op, x, y), bits);

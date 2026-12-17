@@ -66,16 +66,16 @@ impl Bounds {
                     INPUT
                 })
             };
-            if let Some(s) = i.scalar.filter(|s| s.bits == 64) {
+            if let Some(s) = i.forms.scalar.filter(|s| s.bits == 64) {
                 let Some(bound) = read(s.x).combine(read(s.y), s.op) else {
                     break;
                 };
                 values[index(s.dst)] = Some(bound);
                 operations += 1;
-            } else if let Some(v) = i.vector.filter(|v| matches!(v.op, Packed::Copy)) {
+            } else if let Some(v) = i.forms.vector.filter(|v| matches!(v.op, Packed::Copy)) {
                 let bound = read(v.x);
                 values[index(v.dst)] = Some(bound);
-            } else if let Some(c) = i.comparison.filter(|c| c.bits == 64 && c.branch_only) {
+            } else if let Some(c) = i.forms.comparison.filter(|c| c.bits == 64 && c.branch_only) {
                 // A proved result can be zero but cannot be denormal. The
                 // same limits also cover a fresh operand of the final FCMP.
                 read(c.x);
@@ -158,7 +158,7 @@ impl Arm {
                 flags: FlagSource::Inverted,
                 offset: self.code.len(),
             });
-            if let Some(s) = i.scalar {
+            if let Some(s) = i.forms.scalar {
                 if clear {
                     // A full copy immediately overwritten in its low
                     // lane can supply both operands directly.
@@ -175,14 +175,14 @@ impl Arm {
                     });
                 self.scalar_result(tmp, s.op, 64, reg(&low, s.x), reg(&low, s.y));
                 low[index(s.dst)] = Some(tmp);
-            } else if let Some(c) = i.comparison {
+            } else if let Some(c) = i.forms.comparison {
                 self.compare_lanes(64, c.signaling, reg(&low, c.x), reg(&low, c.y.unwrap()));
             } else {
-                let v = i.vector.unwrap();
+                let v = i.forms.vector.unwrap();
                 if clear
                     && insns
                         .get(pos + 1)
-                        .and_then(|next| next.scalar)
+                        .and_then(|next| next.forms.scalar)
                         .is_some_and(|s| s.dst == v.dst)
                 {
                     copy = Some(v.x);
@@ -217,7 +217,7 @@ impl Arm {
             let Some(last) = i.last() else { break };
             if !matches!(node.exit, Exit::Branch(..))
                 || last.condition.is_none()
-                || last.repeat.is_some()
+                || last.forms.repeat.is_some()
             {
                 break;
             }
@@ -226,7 +226,7 @@ impl Arm {
             if n >= i.len() {
                 break;
             }
-            let compare = i[n - 1].comparison.is_some() && n + 1 == i.len();
+            let compare = i[n - 1].forms.comparison.is_some() && n + 1 == i.len();
             // Accept a terminal counting branch. A load, store or
             // other possible exit ends the trace before this block.
             if !compare
@@ -261,9 +261,9 @@ impl Arm {
         let mut high = 0u16;
         for &(block, n) in chain.iter().rev() {
             for i in block.instructions[..n].iter().rev() {
-                if let Some(s) = i.scalar {
+                if let Some(s) = i.forms.scalar {
                     high |= 1 << index(s.dst);
-                } else if let Some(v) = i.vector {
+                } else if let Some(v) = i.forms.vector {
                     let bit = 1 << index(v.dst);
                     if high & bit != 0 {
                         high = (high & !bit) | (1 << index(v.x));

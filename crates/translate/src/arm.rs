@@ -142,14 +142,14 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             };
             let code = i.field(12, 4) as u8;
             if n != SP {
-                b.arm.set(Some(ArmForm::Compare {
+                b.forms.borrow_mut().arm = Some(ArmForm::Compare {
                     lhs: n,
                     rhs: if i.bit(11) { Imm(m.into()) } else { reg(m) },
                     bits,
                     op,
                     cond: code,
                     fallback: (w & 15) as u8,
-                }));
+                });
             }
             let cond = b.condition(code);
             b.flags(op, x, y, b.low(b.alu(op, x, y), bits), bits);
@@ -292,12 +292,12 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         }
         _ if w & 0x7e000000 == 0x34000000 || w & 0x7e000000 == 0x36000000 => {
             if d != SP {
-                b.arm.set(Some(ArmForm::Test {
+                b.forms.borrow_mut().arm = Some(ArmForm::Test {
                     reg: d,
                     bits,
                     bit: i.bit(25).then_some(i.r(19) | ((w >> 26) as u8 & 32)),
                     nonzero: i.bit(24),
-                }));
+                });
             }
             let (value, width) = if i.bit(25) {
                 (b.bit(reg(d), i.r(19) | ((w >> 26) as u8 & 32)), 14)
@@ -330,12 +330,12 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 0 => Imm(!imm),
                 2 => Imm(imm),
                 3 => {
-                    b.arm.set(Some(ArmForm::Keep {
+                    b.forms.borrow_mut().arm = Some(ArmForm::Keep {
                         reg: d,
                         bits,
                         shift: shift as u8,
                         value: i.field(5, 16) as u16,
-                    }));
+                    });
                     b.alu(Or, b.alu(And, reg(d), Imm(!(0xffff << shift))), Imm(imm))
                 }
                 _ => return None,
@@ -350,7 +350,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 return None;
             }
             if n == m {
-                b.shifted.set(Some(crate::ir::Shifted {
+                b.forms.borrow_mut().shifted = Some(crate::ir::Shifted {
                     op: Or,
                     bits,
                     lhs: SP,
@@ -358,7 +358,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                     kind: crate::ir::ShiftKind::RotateRight,
                     count,
                     invert: false,
-                }));
+                });
             }
             let low = b.low(reg(m), bits);
             let value = if count == 0 {
@@ -567,8 +567,8 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         _ if w & 0x3a000000 == 0x38000000 => single(b, &i)?,
         _ => {
             simd(b, &i)?;
-            if b.vector.get().is_none() && b.arm.get().is_none() {
-                b.arm.set(Some(ArmForm::Neon(w)));
+            if b.forms.borrow().vector.is_none() && b.forms.borrow().arm.is_none() {
+                b.forms.borrow_mut().arm = Some(ArmForm::Neon(w));
             }
         }
     }
