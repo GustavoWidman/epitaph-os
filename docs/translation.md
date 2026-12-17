@@ -235,6 +235,32 @@ on Arm, all twelve variants completed without an outcome forbidden on
 x86. Both loads saw zero in 122,256 plain store-buffering rounds and
 in none of the fenced or locked rounds.
 
+## Executable memory
+
+The [map tracker](../userspace/translator/src/mappings.rs) reads the
+load permissions of the two initial images, then follows mapping calls.
+It records the permissions the guest requested separately from the
+pages it made read-only. It freezes a writable code page before the
+first instruction fetch and checks its bytes again before publication.
+A store fault there retires the units that read the page, restores write
+access and retries the guest instruction. A write forbidden by the
+guest's own protection goes through normal signal delivery.
+
+A replacement mapping invalidates old code before entering the kernel.
+A kernel copy that returns EFAULT can retry after temporary protections
+are lifted. The common read and receive paths release their destination
+first, since consuming a pipe or socket twice could lose input.
+
+Each entry into generated code records the current epoch under the
+dispatcher lock. Invalidation removes the affected roots from the index,
+clears cached targets on all threads and redirects links to exit stubs.
+It then advances the epoch. Until the last thread in an earlier epoch
+returns, the code, recovery sites, counters and exit tokens stay live.
+The [arena](../userspace/translator/src/arena.rs) coalesces their spans
+for reuse once the dispatcher can no longer return to them.
+`user::translator_code` checks replacements, syscall copies and a checksum
+from eight threads changing functions on the same page.
+
 ## Signal delivery and recovery
 
 A jump to an earlier instruction or itself enters a label that polls the

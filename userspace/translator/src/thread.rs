@@ -146,7 +146,7 @@ impl Pool {
             (&raw mut (*ptr).area.state).write(epitaph::translation::GONE);
         }
     }
-    pub fn clear_tables(&self) {
+    pub fn clear(&self, pc: u64) {
         for &address in &self.blocks {
             let ptr = address as *mut Thread;
             if Thread::gone(ptr) {
@@ -156,9 +156,7 @@ impl Pool {
             // installed under us while we hold the dispatch lock. Clear
             // just the address: even an old tag then gives a miss.
             let table = unsafe { &(*ptr).lookup };
-            for pair in table {
-                pair[1].store(0, Ordering::Release);
-            }
+            table[(pc as usize >> 2) % SLOTS][1].store(0, Ordering::Release);
         }
     }
 }

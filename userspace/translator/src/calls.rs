@@ -26,6 +26,11 @@ pub fn handle(s: &mut State) {
     if shares {
         crate::dispatch::share();
     }
+    // A pipe or socket can consume data before the kernel encounters a
+    // protected destination. Release known output buffers before the read.
+    if matches!(op, Some(Sysno::read | Sysno::pread64 | Sysno::recvfrom)) {
+        crate::dispatch::unprotect(args[1], args[2]);
+    }
     let result = match op {
         Some(Sysno::rt_sigreturn) => return crate::signal::restore(s),
         Some(Sysno::arch_prctl) => match args[0] {
@@ -40,10 +45,26 @@ pub fn handle(s: &mut State) {
         Some(op @ (Sysno::fork | Sysno::clone | Sysno::clone3 | Sysno::vfork)) => {
             crate::process::create(s, op, args)
         }
+        Some(
+            op @ (Sysno::mmap
+            | Sysno::mprotect
+            | Sysno::pkey_mprotect
+            | Sysno::munmap
+            | Sysno::mremap),
+        ) => crate::dispatch::change(op, number.into(), args),
         None => Err(Error(38)),
         // SAFETY: the kernel consumes the program's register arguments.
         // Calls that replace the translator's stack are handled separately.
-        _ => unsafe { program_call(number.into(), args) },
+        _ => unsafe {
+            let result = program_call(number.into(), args);
+            if result == Err(Error(14))
+                && crate::dispatch::unprotect(0, epitaph::translation::START)
+            {
+                program_call(number.into(), args)
+            } else {
+                result
+            }
+        },
     };
     if result == Err(Error(epitaph::translation::INTERRUPTED)) {
         return crate::signal::deliver(s, None);

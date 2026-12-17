@@ -78,11 +78,12 @@ pub fn write<T: Pod>(address: u64, value: &T) -> bool {
         return false;
     }
     // SAFETY: the source is valid. The copy can write only program memory.
-    unsafe {
+    let copy = || unsafe {
         copy_bytes(
             address as *mut u8,
             value.as_bytes().as_ptr(),
             size_of::<T>(),
         ) == 0
-    }
+    };
+    copy() || (crate::dispatch::unprotect(address, size_of::<T>() as u64) && copy())
 }

@@ -5,12 +5,14 @@
 extern crate alloc;
 
 mod access;
+mod arena;
 mod cache;
 mod calls;
 mod dispatch;
 mod heap;
 mod intrinsics;
 mod lock;
+mod mappings;
 mod process;
 mod recover;
 mod signal;
@@ -58,7 +60,7 @@ core::arch::global_asm!(".global _start","_start:","mov rdi,rsp","and rsp,-16","
 extern "C" fn boot(sp: *mut u64) -> ! {
     let start = start::read(sp);
     let ptr = Thread::new(start.state).unwrap();
-    dispatch::initialize(start.features, start.log, ptr);
+    dispatch::initialize(start.features, start.log, ptr, start.images);
     let stack = Thread::stack(ptr);
     // SAFETY: the mapping owns a fresh aligned stack. No value from
     // this frame is used once control passes to run.
@@ -72,6 +74,7 @@ extern "C" fn boot(sp: *mut u64) -> ! {
 
 extern "C" fn run(thread: &mut Thread) -> ! {
     thread.register();
+    dispatch::initial();
     resume(thread)
 }
 
