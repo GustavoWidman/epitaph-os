@@ -211,6 +211,13 @@ impl Controller {
         for (index, port) in hba.ports.iter().enumerate() {
             let n = PORTS.fetch_add(1, Ordering::Relaxed);
             let on = device::add(Some(device), format!("ata{n}"), What::AtaPort);
+            // path_id locates the controller-relative port through its
+            // class entry, whose name uses the system-wide ATA number.
+            device::add(
+                Some(&on),
+                on.name.clone(),
+                What::AtaPortClass(port.number + 1),
+            );
             let host = super::next_host();
             let on = device::add(Some(&on), format!("host{host}"), What::ScsiHost);
             let Some(id) = port.disk.get() else { continue };

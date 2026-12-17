@@ -36,3 +36,17 @@ done
 
 # One more event, asked for by writing to the disk's `uevent`.
 udevadm trigger --settle --action=change --name-match=/dev/disk/by-label/epitaph-root
+
+# On the AHCI disk, ata_id gets the serial and WWN through SG_IO.
+# Both the disk and the partition of the root must have persistent names.
+if [ -d /sys/block/sda ] && [ "$(cat /sys/block/sda/device/vendor | tr -d ' ')" = ATA ]; then
+    for name in ata-QEMU_HARDDISK_data wwn-0x5000000000000000; do
+        link=/dev/disk/by-id/$name
+        if [ "$(readlink -f "$link")" != /dev/sda ] ||
+           [ "$(readlink -f "$link-part1")" != /dev/sda1 ]; then
+            udevadm info --name=/dev/sda
+            ls -l /dev/disk/by-id
+            exit 1
+        fi
+    done
+fi
