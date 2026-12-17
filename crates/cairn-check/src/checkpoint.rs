@@ -1,0 +1,282 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+struct Pointer {
+    block: u32,
+    sum: u32,
+    generation: u64,
+}
+
+impl Pointer {
+    fn decode(b: &[u8]) -> Self {
+        Self {
+            block: word(b),
+            sum: word(&b[4..]),
+            generation: long(&b[8..]),
+        }
+    }
+}
+
+impl Prefix {
+    pub(super) fn checkpoint(&mut self, scan: &mut Scan<impl Device>) -> bool {
+        let blocks = scan.disk.blocks();
+        if blocks < FIRST + 22 {
+            scan.report.errors.push("block 0: volume too small".into());
+            return false;
+        }
+        let mut best = None;
+        for slot in 0..2 {
+            let mut b = [0; BLOCK];
+            if !scan.read(slot * 8, &mut b) || b == [0; BLOCK] {
+                continue;
+            }
+            let generation = long(&b[8..]);
+            let root = Pointer::decode(&b[32..]);
+            let mut valid = true;
+            for (ok, reason) in [
+                (&b[..8] == b"CAIRN003", "magic"),
+                (checksum(&b[..56]) == word(&b[56..]), "checksum"),
+                (b[60..].iter().all(|&v| v == 0), "padding"),
+                (generation > 0, "generation"),
+                (long(&b[16..]) >= 2, "object counter"),
+                (word(&b[24..]) < RING, "log head"),
+                (word(&b[28..]) == blocks, "device length"),
+                (self.root_valid(root, blocks, generation), "root pointer"),
+            ] {
+                if !ok {
+                    scan.report
+                        .errors
+                        .push(format!("superblock {slot}: invalid {reason}"));
+                    valid = false;
+                }
+            }
+            if valid {
+                if generation == self.generation {
+                    scan.report
+                        .errors
+                        .push(format!("superblock {slot}: duplicate generation"));
+                } else if generation > self.generation {
+                    self.generation = generation;
+                    best = Some(b);
+                }
+            }
+        }
+        let Some(b) = best else {
+            scan.report
+                .errors
+                .push("blocks 0 and 1: no valid checkpoint".into());
+            return false;
+        };
+        self.head = word(&b[24..]);
+        let state = &mut self.state;
+        state.end = blocks;
+        state.next = long(&b[16..]);
+        state.node(scan, Pointer::decode(&b[32..]), (0, 0, 0), None, None);
+        state.changed.insert(1);
+        state.validate("checkpoint", scan.report);
+        state.maps(scan, &b[48..]);
+        true
+    }
+
+    fn root_valid(&self, root: Pointer, blocks: u32, generation: u64) -> bool {
+        root.generation > 0
+            && root.generation <= generation
+            && root.block >= FIRST
+            && root.block <= blocks - 4
+            && (18..=GROUP - 4).contains(&((root.block - FIRST) % GROUP))
+    }
+}
+
+impl State {
+    fn node(
+        &mut self,
+        scan: &mut Scan<impl Device>,
+        ptr: Pointer,
+        low: Key,
+        high: Option<Key>,
+        expected: Option<u8>,
+    ) {
+        let block = ptr.block;
+        if !self.fits(block, 4) {
+            scan.report
+                .errors
+                .push(format!("node {block}: outside data area"));
+            return;
+        }
+        for n in block..block + 4 {
+            if !self.nodes.insert(n) || self.blocks.contains_key(&n) {
+                scan.report
+                    .errors
+                    .push(format!("node {block}: block {n} used twice"));
+                return;
+            }
+        }
+        let mut buf = vec![0; 4 * BLOCK];
+        if !scan.read(u64::from(block) * 8, &mut buf) {
+            return;
+        }
+        if checksum(&buf) != ptr.sum {
+            scan.report
+                .errors
+                .push(format!("node {block}: checksum mismatch"));
+        }
+        let level = buf[0];
+        let len = word(&buf[1..]) as usize;
+        if level > 7 || expected.is_some_and(|v| level != v) || !(6..=buf.len()).contains(&len) {
+            scan.report
+                .errors
+                .push(format!("node {block}: invalid level or length"));
+            return;
+        }
+        if buf[len..].iter().any(|&v| v != 0) {
+            scan.report
+                .errors
+                .push(format!("node {block}: nonzero padding"));
+        }
+        let mut children = Vec::new();
+        let mut prev = None;
+        let mut pos = 5;
+        while pos < len {
+            let at = format!("node {block} byte {pos}");
+            let bytes = &buf[pos..len];
+            if bytes.len() < if level == 0 { 21 } else { 33 } {
+                scan.report.errors.push(format!("{at}: truncated entry"));
+                break;
+            }
+            let k = key(bytes);
+            if prev.is_some_and(|p| k <= p)
+                || k < low
+                || high.is_some_and(|h| k >= h)
+                || (level > 0 && prev.is_none() && k != low)
+            {
+                scan.report
+                    .errors
+                    .push(format!("{at}: key {k:?} out of order or bounds"));
+            }
+            prev = Some(k);
+            if level == 0 {
+                let n = word(&bytes[17..]) as usize;
+                if n > bytes.len() - 21 {
+                    scan.report
+                        .errors
+                        .push(format!("{at}: item extends outside node"));
+                    break;
+                }
+                self.item(
+                    k,
+                    Some(&bytes[21..21 + n]),
+                    ptr.generation,
+                    true,
+                    &at,
+                    scan.report,
+                );
+                pos += 21 + n;
+            } else {
+                let child = Pointer::decode(&bytes[17..]);
+                if child.generation == 0 || child.generation > ptr.generation {
+                    scan.report
+                        .errors
+                        .push(format!("{at}: invalid child generation"));
+                }
+                children.push((k, child));
+                pos += 33;
+            }
+        }
+        let mut upper = high;
+        for (k, child) in children.into_iter().rev() {
+            self.node(scan, child, k, upper, Some(level - 1));
+            upper = Some(k);
+        }
+    }
+
+    fn maps(&self, scan: &mut Scan<impl Device>, root: &[u8]) {
+        let groups = (self.end - FIRST - 19) / GROUP + 1;
+        // Construct the expected bitmaps from the reachable blocks. Keep
+        // only nonempty pages of allocation bits on sparse devices.
+        let mut used = HashMap::new();
+        for &block in self.nodes.iter().chain(self.blocks.keys()) {
+            let n = block - FIRST;
+            let page = used.entry(n / 32768).or_insert_with(|| vec![0u8; BLOCK]);
+            page[(n as usize / 8) % BLOCK] |= 1 << (n % 8);
+        }
+        let mut levels = vec![groups * 8];
+        while *levels.last().unwrap() > 1 {
+            levels.push(levels.last().unwrap().div_ceil(512));
+        }
+        let mut links = vec![(0, word(root), word(&root[4..]))];
+        let mut buf = [0; BLOCK];
+        for depth in (0..levels.len()).rev() {
+            let mut next = Vec::new();
+            for (i, block, sum) in links {
+                let home = if depth == 0 {
+                    FIRST + (i / 8) * GROUP + 2 * (i % 8)
+                } else {
+                    let ordinal = levels[1..depth].iter().sum::<u32>() + i;
+                    FIRST + ordinal * GROUP + 16
+                };
+                if block != home && block != home + 1 {
+                    scan.report.errors.push(format!(
+                        "map level {depth} page {i}: invalid block {block}, expected {home} or {}",
+                        home + 1
+                    ));
+                    continue;
+                }
+                if !scan.read(u64::from(block) * 8, &mut buf) {
+                    continue;
+                }
+                if checksum(&buf) != sum {
+                    scan.report
+                        .errors
+                        .push(format!("map block {block}: checksum mismatch"));
+                }
+                if depth > 0 {
+                    let count = (levels[depth - 1] - i * 512).min(512) as usize;
+                    for (j, b) in buf[..count * 8].as_chunks::<8>().0.iter().enumerate() {
+                        next.push((i * 512 + j as u32, word(b), word(&b[4..])));
+                    }
+                    if buf[count * 8..].iter().any(|&b| b != 0) {
+                        scan.report
+                            .errors
+                            .push(format!("map block {block}: nonzero index padding"));
+                    }
+                } else {
+                    let mut expected = [0u8; BLOCK];
+                    let first = u64::from(FIRST) + u64::from(i) * 32768;
+                    let len = u64::from(self.end).saturating_sub(first).min(32768) as usize;
+                    expected[..len / 8].fill(255);
+                    if len % 8 != 0 {
+                        expected[len / 8] = (1 << (len % 8)) - 1;
+                    }
+                    if i % 8 == 0 {
+                        expected[..2].fill(0);
+                        expected[2] &= !3;
+                    }
+                    if let Some(page) = used.get(&i) {
+                        for (b, mask) in expected.iter_mut().zip(page) {
+                            *b &= !mask;
+                        }
+                    }
+                    if expected != buf {
+                        for (j, (&want, &got)) in expected.iter().zip(&buf).enumerate() {
+                            let mut diff = want ^ got;
+                            while diff != 0 {
+                                let bit = diff.trailing_zeros();
+                                let n = first + (8 * j) as u64 + u64::from(bit);
+                                let issue = if got & (1 << bit) != 0 {
+                                    "used or reserved but marked free"
+                                } else {
+                                    "unused but marked allocated"
+                                };
+                                scan.report
+                                    .errors
+                                    .push(format!("map block {block}: block {n} {issue}"));
+                                diff &= diff - 1;
+                            }
+                        }
+                    }
+                }
+            }
+            links = next;
+        }
+    }
+}
