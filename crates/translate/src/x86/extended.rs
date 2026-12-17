@@ -48,6 +48,7 @@ impl Reader<'_> {
         const MOVBE: u64 = 1 << 22;
         const AES: u64 = 1 << 25;
         const SHA: u64 = 1 << 29;
+        const CLFLUSH_SIZE: u64 = (64 / 8) << 8; // EBX[15:8] in eight-byte units
         const LAHF: u64 = 1;
         const LONG_MODE: u64 = 1 << 29;
         const SYSCALL: u64 = 1 << 11;
@@ -61,7 +62,11 @@ impl Reader<'_> {
             b.select(
                 basic,
                 vendor(*b"Genu"),
-                b.select(structured, Imm(SHA), Imm(0)),
+                b.select(
+                    structured,
+                    Imm(SHA),
+                    b.select(version, Imm(CLFLUSH_SIZE), Imm(0)),
+                ),
             ),
         );
         b.write(
@@ -160,6 +165,11 @@ impl Reader<'_> {
                 let (group, rm) = self.modrm(64)?;
                 match (group & 7, rm) {
                     (5..=7, Operand::Register(_)) => b.fence(),
+                    // CLFLUSH checks the address even on a coherent cache.
+                    (7, Operand::Memory(..)) => {
+                        self.get(rm, 8);
+                        b.fence();
+                    }
                     (0 | 1, Operand::Memory(..)) => self.fx_state(rm, group & 1 != 0)?,
                     (2 | 3, _) => self.mxcsr_transfer(group & 7, rm)?,
                     _ => return None,
