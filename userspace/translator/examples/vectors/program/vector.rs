@@ -154,3 +154,22 @@ pub(crate) fn store_faults() {
     assert_eq!(snapshot.pc, 5);
     fault::install().unwrap();
 }
+
+pub(crate) fn fused_faults() {
+    let mut rng = Random(SEED ^ 0xfaa);
+    let mut cache = Cache::reserved();
+    for split in [1, 8, 16, 24, 31] {
+        let mut c = crate::integer::sample(Arch::X86, &mut rng);
+        c.before.r[6] = (GUARD - split) as u64;
+        c.before.v[0][0] = 0x7ff0000000000001;
+        c.bytes.extend([0xc4, 0xe2, 0xf5, 0x98, 6]);
+        let mut snapshot = State::default();
+        protect(&mut snapshot);
+        let (after, _) = crate::x87::translated(&c, &mut cache);
+        completed(split, [u64::from_le_bytes([SENTINEL; 8]); 4]);
+        assert_eq!(snapshot, c.before);
+        assert_eq!(after.mxcsr.0 & 1, 1);
+        assert_eq!(after.v[0][0], 0x7ff8000000000001);
+    }
+    fault::install().unwrap();
+}

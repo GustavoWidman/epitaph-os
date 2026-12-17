@@ -213,3 +213,57 @@ fn avx_inventory() {
         include_str!("../../../../tests/translate/avx.txt"),
     );
 }
+
+#[path = "../../../../tests/translate/bmi.rs"]
+mod bmi;
+
+#[test]
+fn bit_manipulation_inventory() {
+    let mut forms = BTreeMap::new();
+    let features = Features {
+        guest_bit_counts: true,
+        ..Features::default()
+    };
+    let mut add = |bytes: &[u8]| {
+        let i = Decoder::new(64, bytes, DecoderOptions::NONE).decode();
+        assert_eq!(i.len(), bytes.len());
+        let memory = i.memory_base() != iced_x86::Register::None;
+        assert!(forms.insert((i.code(), memory), ()).is_none());
+        for host in [Arm, X86] {
+            translate(X86, host, features, 0, bytes).unwrap();
+        }
+    };
+    for rm in [0xc1, 6] {
+        for bits in [32, 64] {
+            for (op, prefix, group) in bmi::BMI {
+                let mut bytes = bmi::vex(op, prefix, bits, 0, group, rm).to_vec();
+                if op == 0xf0 {
+                    bytes.push(5);
+                }
+                add(&bytes);
+            }
+        }
+        for (_, prefix) in bmi::COUNTS {
+            for op in [0xbc, 0xbd] {
+                let mut bytes = prefix.to_vec();
+                bytes.extend([op, rm]);
+                add(&bytes);
+            }
+        }
+    }
+    for code in Code::values().filter(|c| {
+        c.op_code().mode64()
+            && matches!(
+                c.cpuid_features(),
+                [Feature::BMI1 | Feature::BMI2 | Feature::LZCNT]
+            )
+    }) {
+        for memory in [false, true] {
+            assert!(
+                forms.remove(&(code, memory)).is_some(),
+                "missing {code:?} memory={memory}"
+            );
+        }
+    }
+    assert!(forms.is_empty(), "{forms:?}");
+}

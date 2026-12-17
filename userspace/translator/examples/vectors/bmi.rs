@@ -1,5 +1,8 @@
 //! Random operand aliases, masks, oversized counts and memory sources.
 //! Use a bit-at-a-time oracle independent of the parallel bit network.
+#[path = "../../../../tests/translate/bmi.rs"]
+mod forms;
+
 use super::{integer::sample, Arch, Case, Random, State, SEED};
 
 fn scatter(data: u64, mut mask: u64, deposit: bool) -> u64 {
@@ -69,21 +72,7 @@ pub(super) fn check() {
     let mut rng = Random(SEED ^ 0xb812);
     for bits in [32, 64] {
         let mask = u64::MAX >> (64 - bits);
-        for (op, p, group) in [
-            (0xf2, 0, 0),
-            (0xf3, 0, 1),
-            (0xf3, 0, 2),
-            (0xf3, 0, 3),
-            (0xf7, 0, 0),
-            (0xf5, 0, 0),
-            (0xf5, 2, 0),
-            (0xf5, 3, 0),
-            (0xf6, 3, 0),
-            (0xf7, 1, 0),
-            (0xf7, 2, 0),
-            (0xf7, 3, 0),
-            (0xf0, 3, 0),
-        ] {
+        for (op, p, group) in forms::BMI {
             for n in 0..48 {
                 let mut c = sample(Arch::X86, &mut rng);
                 let r = if group != 0 {
@@ -124,14 +113,7 @@ pub(super) fn check() {
                 let y = c.before.r[v] & mask;
                 let mut expected = c.before.clone();
                 let rm = if mem { 6 } else { 0xc0 | src as u8 };
-                let control = ((bits == 64) as u8) << 7 | ((!v as u8 & 15) << 3) | p;
-                c.bytes.extend([
-                    0xc4,
-                    if op == 0xf0 { 0xe3 } else { 0xe2 },
-                    control,
-                    op,
-                    rm | (r as u8) << 3,
-                ]);
+                c.bytes.extend(forms::vex(op, p, bits, v, r, rm));
                 let mut carry = false;
                 let count = (y & (bits - 1)) as u32;
                 let mut dst = r;
@@ -206,19 +188,12 @@ pub(super) fn check() {
             }
         }
     }
-    for bits in [16, 32, 64] {
+    for (bits, prefix) in forms::COUNTS {
         for leading in [false, true] {
             for n in 0..48 {
                 let mut c = sample(Arch::X86, &mut rng);
-                if bits == 16 {
-                    c.bytes.push(0x66);
-                }
-                c.bytes.push(0xf3);
-                if bits == 64 {
-                    c.bytes.push(0x48);
-                }
+                c.bytes.extend_from_slice(prefix);
                 c.bytes.extend([
-                    0x0f,
                     if leading { 0xbd } else { 0xbc },
                     if n % 2 == 0 { 0xc1 } else { 6 },
                 ]);
