@@ -4,7 +4,6 @@
 //! to a fault on the upper half of a memory operand.
 
 mod fma;
-pub use fma::Fma;
 mod gather;
 mod half;
 mod lanes;

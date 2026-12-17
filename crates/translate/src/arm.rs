@@ -82,6 +82,20 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         NOP | XPACLRI | 0xd503251f /* CHKFEAT */ | 0xd503233f | 0xd503237f | 0xd50323bf | 0xd50323ff => {}
         _ if w & 0xffffff3f == 0xd503241f => {}
         ISB => b.fence(),
+        // FMADD, FMSUB, FNMADD and FNMSUB share the single-rounding
+        // implementation with x86. FMSUB subtracts the product.
+        _ if w & 0xff800000 == 0x1f000000 => {
+            b.jump(Imm(next),Exit::Fma(crate::Fma {
+                dst:d,
+                bits: if i.bit(22) {64} else {32},
+                count:1,
+                operands:crate::simd::fused::Operands::Arm {
+                    registers:[n,m,i.r(10)],
+                    negate:i.bit(15)^i.bit(21),
+                    subtract:i.bit(21),
+                }
+            }));
+        }
         // DC CVAU and IC IVAU. Executable writes already detach the
         // translations. Preserve ordering with respect to publication.
         _ if matches!(w & !31,0xd50b7b20|0xd50b7520) => b.fence(),
@@ -119,7 +133,8 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             b.flags(op, x, y, b.low(b.alu(op, x, y), bits), bits);
             condition_flags(b, &i, cond)
         }
-        _ if matches!(w & 0xbfe0fc00, 0x0e003c00 | 0x0e001c00) => {
+        _ if matches!(w & 0xbfe0fc00, 0x0e003c00 | 0x0e001c00)
+            || w & 0xffe08400 == 0x6e000400 => {
             let imm = i.field(16, 5);
             let size = imm.trailing_zeros();
             if size > 3 {
@@ -129,7 +144,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             let bit = (imm >> (size + 1)) * u32::from(width);
             let at = Imm(u64::from(bit % 64));
             let half = (bit / 64) as u8;
-            if i.bit(13) {
+            if !i.bit(29) && i.bit(13) {
                 if (width == 64) != i.bit(30) {
                     return None;
                 }
@@ -141,7 +156,11 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 }
                 let dst = crate::VECTOR + 2 * d + half;
                 let kept = b.alu(And, Reg(dst), Imm(!(mask(width) << (bit % 64))));
-                b.write(dst, b.alu(Or, kept, b.alu(Shl, b.low(reg(n), width), at)))
+                let value=if i.bit(29){
+                    let source=i.field(11,4) as u8 & !((1<<size)-1);
+                    b.alu(Shr,Reg(crate::VECTOR+2*n+source/8),Imm(u64::from(source%8)*8))
+                } else {reg(n)};
+                b.write(dst, b.alu(Or, kept, b.alu(Shl, b.low(value, width), at)))
             }
         }
         _ if matches!(w & 0xbfe0fc00, 0x0e000c00 | 0x0e000400) || w & 0xffe0fc00 == 0x5e000400 => {

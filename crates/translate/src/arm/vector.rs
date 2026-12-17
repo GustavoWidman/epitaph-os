@@ -18,6 +18,32 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
     let a = b.low(Reg(x), bits);
     let c = b.low(Reg(y), bits);
     match w {
+        _ if matches!(w & 0x9f20fc00, 0x0e20c000 | 0x0e208000 | 0x0e20a000) => {
+            multiply_long(b, i, dst, x, y)?
+        }
+        _ if w & 0xfffffc00 == 0x7ee08800 => {
+            // CMGE Dd,Dn,#0
+            b.write(dst, b.alu(Sub, b.bit(Reg(x), 63), Imm(1)));
+            b.write(dst + 1, Imm(0));
+        }
+        _ if w & 0x9fbffc00 == 0x0ea0f800 => {
+            if bits == 64 && !i.bit(30) {
+                return None;
+            }
+            let sign = if bits == 64 {
+                1 << 63
+            } else {
+                0x8000000080000000
+            };
+            for half in 0..2 {
+                let v = if i.bit(29) {
+                    b.alu(Xor, Reg(x + half), Imm(sign))
+                } else {
+                    b.alu(And, Reg(x + half), Imm(!sign))
+                };
+                b.write(dst + half, if half == 0 || i.bit(30) { v } else { Imm(0) });
+            }
+        }
         _ if w & 0x9f3fbc00 == 0x0e202800 => pairwise_long(b, i, dst, x)?,
         _ if w & 0xffa00c00 == 0x1e200c00 => {
             scalar(b.select(b.condition(i.field(12, 4) as u8), a, c));
@@ -135,8 +161,18 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 b.alu(Or, Reg(crate::FPSR), b.alu(Shl, borrow, Imm(27))),
             );
         }
-        _ if w & 0x7fbefc00 == 0x1e380000 => {
-            put(b, d, b.truncate_float(bits, a, i.bits(), i.bit(16)))
+        // FCVT[NPMZ]S/U. Round in the source format before saturation.
+        _ if w & 0x7fa6fc00 == 0x1e200000 => {
+            let mode = [0, 2, 1, 3][i.field(19, 2) as usize];
+            let value = if mode == 3 {
+                a
+            } else {
+                let (v, invalid, inexact) = crate::simd::round::integral(b, a, bits, Imm(mode));
+                let raised = b.alu(Or, invalid, b.alu(Shl, inexact, Imm(4)));
+                b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), raised));
+                v
+            };
+            put(b, d, b.truncate_float(bits, value, i.bits(), i.bit(16)))
         }
         _ if w & 0x7fbe0000 == 0x1e020000 => {
             let fractional = 64 - i.field(10, 6);
@@ -296,49 +332,8 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 b.write(dst + half, result)
             }
         }
-        _ if matches!(w & 0xbf20bc00, 0x0e001800 | 0x0e002800) => {
-            let width = 8 << i.field(22, 2);
-            if width == 64 && !i.bit(30) {
-                return None;
-            }
-            let count = if i.bit(30) { 128 / width } else { 64 / width };
-            let mut result = [Imm(0); 2];
-            // UZP concatenates the even or odd lanes. TRN alternates
-            // sources while selecting the same parity in each pair.
-            for j in 0..count {
-                let (base, pair) = if i.bit(13) {
-                    (if j % 2 == 0 { x } else { y }, j / 2)
-                } else {
-                    (if j < count / 2 { x } else { y }, j % (count / 2))
-                };
-                let bit = (pair * 2 + u8::from(i.bit(14))) * width;
-                let lane = b.low(
-                    b.alu(Shr, Reg(base + bit / 64), Imm(u64::from(bit % 64))),
-                    width,
-                );
-                let out = j * width;
-                let word = &mut result[usize::from(out / 64)];
-                *word = b.alu(Or, *word, b.alu(Shl, lane, Imm(u64::from(out % 64))));
-            }
-            b.write(dst, result[0]);
-            b.write(dst + 1, result[1])
-        }
-        _ if w & 0xbf20bc00 == 0x0e003800 => {
-            let bits = 8 << i.field(22, 2);
-            let high = u8::from(i.bit(14));
-            if bits == 64 && !i.bit(30) {
-                return None;
-            }
-            let part = |base| {
-                if i.bit(30) {
-                    Reg(base + high)
-                } else {
-                    b.alu(Shr, Reg(base), Imm(32 * u64::from(high)))
-                }
-            };
-            let halves = b.interleave(bits, part(x), part(y));
-            b.write(dst, halves[0]);
-            b.write(dst + 1, if i.bit(30) { halves[1] } else { Imm(0) })
+        _ if matches!(w & 0xbf20bc00, 0x0e001800 | 0x0e002800 | 0x0e003800) => {
+            permute(b, i, dst, x, y)?
         }
         _ if matches!(w & 0x9f20fc00, 0x0e20a400 | 0x0e20ac00) || w & 0xbf20fc00 == 0x0e20bc00 => {
             let width = 8 << i.field(22, 2);

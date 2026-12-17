@@ -2,6 +2,7 @@
 //! Keep the guest's NaN choice explicit. For a comparison, order the
 //! bit patterns as integers after folding the two zeros together.
 
+pub(crate) mod fused;
 pub(crate) mod round;
 
 use crate::ir::{

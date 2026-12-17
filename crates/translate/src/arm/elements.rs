@@ -319,3 +319,85 @@ pub(super) fn pairwise_long(b: &Builder, i: &Word, dst: u8, x: u8) -> Option<()>
     }
     Some(())
 }
+
+/// SMULL, UMULL and their accumulating and subtracting forms.
+pub(super) fn multiply_long(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> {
+    let width = 8u8 << i.field(22, 2);
+    if width == 64 {
+        return None;
+    }
+    for half in 0..2 {
+        let mut result = Imm(0);
+        for bit in (0..64u8).step_by(usize::from(2 * width)) {
+            let lane = |r| {
+                let part = Reg(r + u8::from(i.bit(30)));
+                let v = b.alu(Shr, part, Imm(u64::from(half * 32 + bit / 2)));
+                if i.bit(29) {
+                    b.low(v, width)
+                } else {
+                    b.signed(v, width)
+                }
+            };
+            let mut product = b.alu(Mul, lane(x), lane(y));
+            if !i.bit(14) {
+                let old = b.alu(Shr, Reg(dst + half), Imm(bit.into()));
+                product = b.alu(if i.bit(13) { Sub } else { Add }, old, product);
+            }
+            result = b.alu(
+                Or,
+                result,
+                b.alu(Shl, b.low(product, width * 2), Imm(bit.into())),
+            );
+        }
+        b.write(dst + half, result);
+    }
+    Some(())
+}
+
+/// ZIP interleaves matching halves. UZP and TRN take alternate lanes.
+pub(super) fn permute(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> {
+    if i.field(12, 2) != 3 {
+        let width = 8 << i.field(22, 2);
+        if width == 64 && !i.bit(30) {
+            return None;
+        }
+        let count = if i.bit(30) { 128 / width } else { 64 / width };
+        let mut result = [Imm(0); 2];
+        // UZP concatenates the even or odd lanes. TRN alternates
+        // sources while selecting the same parity in each pair.
+        for j in 0..count {
+            let (base, pair) = if i.bit(13) {
+                (if j % 2 == 0 { x } else { y }, j / 2)
+            } else {
+                (if j < count / 2 { x } else { y }, j % (count / 2))
+            };
+            let bit = (pair * 2 + u8::from(i.bit(14))) * width;
+            let lane = b.low(
+                b.alu(Shr, Reg(base + bit / 64), Imm(u64::from(bit % 64))),
+                width,
+            );
+            let out = j * width;
+            let word = &mut result[usize::from(out / 64)];
+            *word = b.alu(Or, *word, b.alu(Shl, lane, Imm(u64::from(out % 64))));
+        }
+        b.write(dst, result[0]);
+        b.write(dst + 1, result[1])
+    } else {
+        let bits = 8 << i.field(22, 2);
+        let high = u8::from(i.bit(14));
+        if bits == 64 && !i.bit(30) {
+            return None;
+        }
+        let part = |base| {
+            if i.bit(30) {
+                Reg(base + high)
+            } else {
+                b.alu(Shr, Reg(base), Imm(32 * u64::from(high)))
+            }
+        };
+        let halves = b.interleave(bits, part(x), part(y));
+        b.write(dst, halves[0]);
+        b.write(dst + 1, if i.bit(30) { halves[1] } else { Imm(0) })
+    }
+    Some(())
+}
