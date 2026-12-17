@@ -78,6 +78,21 @@ impl transmit::Ring for Tx {
     }
 }
 
+/// Frames the adapter can never take, dropped without being sent.
+#[derive(Default)]
+pub(super) struct Refused {
+    pub count: usize,
+    pub bytes: usize,
+}
+impl Refused {
+    fn take(&mut self, slot: Option<Box<Outgoing>>) {
+        if let Some(slot) = slot {
+            self.count += 1;
+            self.bytes += slot.frame.len();
+        }
+    }
+}
+
 pub(super) struct Output {
     // These allocations retain the physical runs named by the TD.
     header: Vec<u8>,
@@ -106,33 +121,51 @@ impl Output {
             count: 1,
         }
     }
+    /// Aggregates frames from the front of `pending`, copying no more
+    /// than one block can carry, and refuses a first frame no block holds.
     pub fn block(
         pending: &mut VecDeque<Box<Outgoing>>,
         format: ncm::Format,
         seq: u16,
-    ) -> Result<Self> {
-        let frames: Vec<_> = pending
-            .iter()
-            .map(|slot| {
-                let mut data = header(&slot.frame, false);
-                for piece in slot.frame.packet.payload.pieces() {
-                    data.extend_from_slice(piece)
-                }
-                data
-            })
-            .collect();
-        let (header, count) = format
-            .build(seq, frames.iter().map(Vec::as_slice))
-            .ok_or("frame exceeds NTB")?;
-        let bytes = pending.drain(..count).map(|slot| slot.frame.len()).sum();
-        Ok(Self {
-            header,
-            packet: None,
-            count,
-            bytes,
-        })
+        refused: &mut Refused,
+    ) -> Option<Self> {
+        loop {
+            let mut room = format.size();
+            let frames: Vec<_> = pending
+                .iter()
+                .take(format.count())
+                .take_while(|slot| {
+                    let fits = room != 0;
+                    room = room.saturating_sub(slot.frame.len());
+                    fits
+                })
+                .map(|slot| {
+                    let mut data = header(&slot.frame, false);
+                    for piece in slot.frame.packet.payload.pieces() {
+                        data.extend_from_slice(piece)
+                    }
+                    data
+                })
+                .collect();
+            if frames.is_empty() {
+                return None;
+            }
+            let Some((header, count)) = format.build(seq, frames.iter().map(Vec::as_slice)) else {
+                refused.take(pending.pop_front());
+                continue;
+            };
+            let bytes = pending.drain(..count).map(|slot| slot.frame.len()).sum();
+            return Some(Self {
+                header,
+                packet: None,
+                count,
+                bytes,
+            });
+        }
     }
-    pub fn realtek(pending: &mut VecDeque<Box<Outgoing>>) -> Result<Self> {
+    /// Packs frames from the front of `pending` into one transfer, and
+    /// refuses those the adapter cannot offload.
+    pub fn realtek(pending: &mut VecDeque<Box<Outgoing>>, refused: &mut Refused) -> Option<Self> {
         let mut header = Vec::new();
         let mut bytes = 0;
         let mut count = 0;
@@ -141,7 +174,10 @@ impl Output {
             let mac = slot.frame.header.len();
             let p = &mut slot.frame.packet;
             let off = if p.checksum == Checksum::Missing {
-                let c = gso::partial_checksum(p).map_err(|_| "bad checksum header")?;
+                let Ok(c) = gso::partial_checksum(p) else {
+                    refused.take(pending.pop_front());
+                    continue;
+                };
                 Some(rtl::Offload {
                     offset: mac + c.csum_start,
                     tcp: c.csum_offset == 16,
@@ -153,7 +189,8 @@ impl Output {
             };
             let Some(out) = rtl::reserve(&mut header, len, off) else {
                 if count == 0 {
-                    return Err("invalid Realtek frame".into());
+                    refused.take(pending.pop_front());
+                    continue;
                 }
                 break;
             };
@@ -173,7 +210,7 @@ impl Output {
             count += 1;
             pending.pop_front();
         }
-        Ok(Self {
+        (count != 0).then_some(Self {
             header,
             packet: None,
             count,
