@@ -77,7 +77,9 @@ pub(super) fn vectors(target: Target, files: &mut Vec<TestFile>) -> Result<(), S
         .unwrap_or_else(|_| "512".into())
         .parse::<usize>()
         .map_err(|e| e.to_string())?;
-    let config = build_dir(target).join("test/vector-count");
+    let dir = build_dir(target).join("test");
+    fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let config = dir.join("vector-count");
     fs::write(&config, format!("{count}\n")).map_err(|e| e.to_string())?;
     files.push(TestFile::Tool("vectors".into(), program));
     files.push(TestFile::Tool("vector-count".into(), config));
