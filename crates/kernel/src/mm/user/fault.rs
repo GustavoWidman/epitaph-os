@@ -193,43 +193,63 @@ impl AddressSpace {
         let table = self.root.table();
         let flags = page_flags(vma.protection, vma.protection.contains(Protection::WRITE));
         let (frame, _) = mapped;
+        let is_ours = |held: u32| shared || frame::page_info(frame).refcount() == held;
+        // The mapping is the fault's only hold on the frame, and stays only
+        // while its entry is held.
+        let Some(leaves) = LeafTable::find(table, page).map(LeafTable::hold) else {
+            return Ok(None);
+        };
+        if !leaves.still_maps(page, mapped) {
+            return Ok(None);
+        }
         if !shared && frame::page_info(frame).swap_note().is_some() {
             match swap::claim(frame) {
                 Claim::Alone | Claim::Shared => {}
                 Claim::Busy => {
                     let entry = swap::entry_of(frame).ok_or(Fault::Bus)?;
+                    drop(leaves);
                     return outcome.misses_swap(entry, Need::Idle);
                 }
             }
         }
-        let is_ours = || shared || frame::page_info(frame).refcount() == 1;
-        // Nobody writes to the frame for as long as it is mapped here like
-        // this, so a copy that is made before that is certain is good if it
-        // still is so then.
-        let copy = match is_ours() {
-            true => None,
-            false => Some(copy_frame(frame).ok_or(Fault::OutOfMemory)?),
+        if is_ours(1) {
+            let _ = paging::protect(table, page, flags);
+            tlb::flush_grant(&self.root, page);
+            return Ok(Some(frame));
+        }
+        // The copy is made with no lock held, from the frame as a reference
+        // of the fault's own keeps it. Nobody writes to it for as long as it
+        // is mapped here like this, so the copy is good if it still is then.
+        frame::page_info(frame).get();
+        drop(leaves);
+        let Some(copy) = copy_frame(frame) else {
+            frame::put_frames(frame);
+            return Err(Fault::OutOfMemory);
         };
         let leaves = LeafTable::find(table, page).map(LeafTable::hold);
         let still_maps = leaves.as_ref().map(|table| table.still_maps(page, mapped));
-        let (now, spare) = match (still_maps == Some(true), is_ours(), copy) {
-            (true, true, copy) => {
+        let (now, spare) = match (still_maps == Some(true), is_ours(2)) {
+            (true, true) => {
                 let _ = paging::protect(table, page, flags);
                 tlb::flush_grant(&self.root, page);
-                (Some(frame), copy)
+                (Some(frame), None)
             }
-            (true, false, Some(copy)) => {
+            (true, false) => {
                 let _ = paging::remap(Scope::User(&self.root), page, copy, flags);
                 outcome.gone.count(frame);
                 outcome.come.count(copy);
                 (Some(copy), Some(frame))
             }
-            (_, _, copy) => (None, copy),
+            (false, _) => (None, None),
         };
         drop(leaves);
+        if now != Some(copy) {
+            frame::put_frames(copy);
+        }
         if let Some(frame) = spare {
             frame::put_frames(frame);
         }
+        frame::put_frames(frame);
         Ok(now)
     }
 
