@@ -3,6 +3,30 @@ use super::{Arch, Exit, Fixup, Unit, THRESHOLD};
 use core::sync::atomic::Ordering;
 
 impl Exit {
+    fn in_range(self, limit: u64) -> bool {
+        match self {
+            Self::Direct(pc) | Self::Call(pc) => pc < limit,
+            Self::Branch(a, b) => a < limit && b < limit,
+            Self::Divide(d) => d.next < limit,
+            Self::Indirect
+            | Self::Return
+            | Self::Trap
+            | Self::Breakpoint
+            | Self::Counter(_)
+            | Self::X87(_)
+            | Self::Fma(_) => true,
+        }
+    }
+
+    fn preserves_order(self, root: u64, pc: u64, delta: u64) -> bool {
+        let ok = |target: u64| target.cmp(&root) == target.wrapping_add(delta).cmp(&pc);
+        match self {
+            Self::Direct(t) => ok(t),
+            Self::Branch(a, b) => ok(a) && ok(b),
+            _ => true,
+        }
+    }
+
     fn rebase(&mut self, delta: u64) {
         let adjust = |pc: &mut u64| *pc = pc.wrapping_add(delta);
         match self {
@@ -57,12 +81,42 @@ impl Unit {
         Some(())
     }
 
+    /// Check that every source span and direct branch/call target stays below
+    /// `limit` without wrapping around `u64`.
+    pub fn targets_in_range(&self, limit: u64) -> bool {
+        self.sources.iter().all(|(pc, bytes)| {
+            pc.checked_add(bytes.len() as u64)
+                .is_some_and(|end| end <= limit)
+        }) && self.links.iter().all(|link| link.target < limit)
+            && self.text.exit.in_range(limit)
+            && self.stops.iter().all(|exit| exit.in_range(limit))
+    }
+
     /// Patch an unlinked unit for a page-aligned slide and a fresh exit
     /// table. The caller must validate every rebased source before use.
     pub fn relocate(&mut self, host: Arch, pc: u64, base: usize) -> Option<()> {
-        let delta = pc.wrapping_sub(self.sources.first()?.0);
+        let root = self.sources.first()?.0;
+        let delta = pc.wrapping_sub(root);
         if delta & 4095 != 0 || !self.validate(host) {
             return None;
+        }
+        if delta != 0 {
+            let ok = |addr: u64| addr.cmp(&root) == addr.wrapping_add(delta).cmp(&pc);
+            if !self.sources.iter().all(|(addr, bytes)| {
+                ok(*addr)
+                    && addr
+                        .wrapping_add(delta)
+                        .checked_add(bytes.len() as u64)
+                        .is_some()
+            }) || !self.links.iter().all(|link| ok(link.target))
+                || !self.text.exit.preserves_order(root, pc, delta)
+                || !self
+                    .stops
+                    .iter()
+                    .all(|exit| exit.preserves_order(root, pc, delta))
+            {
+                return None;
+            }
         }
         let counter = self.remaining.as_ref().map(|n| {
             n.store(THRESHOLD, Ordering::Relaxed);
