@@ -16,6 +16,8 @@ const VALID: u64 = 1 << 0;
 const TABLE_OR_PAGE: u64 = 1 << 1;
 const ATTR_INDEX_NORMAL: u64 = 0 << 2;
 const ATTR_INDEX_DEVICE: u64 = 1 << 2;
+const ATTR_INDEX_UNCACHED: u64 = 2 << 2;
+const ATTR_INDEX: u64 = 0b111 << 2;
 const AP_EL0: u64 = 1 << 6;
 const AP_READ_ONLY: u64 = 1 << 7;
 const SH_INNER: u64 = 0b11 << 8;
@@ -42,6 +44,8 @@ impl Paging for Aarch64 {
         let mut entry = frame.as_u64() | VALID | TABLE_OR_PAGE | ACCESS_FLAG;
         entry |= if flags.contains(PageFlags::DEVICE) {
             ATTR_INDEX_DEVICE
+        } else if flags.contains(PageFlags::COMBINE) {
+            ATTR_INDEX_UNCACHED
         } else {
             ATTR_INDEX_NORMAL | SH_INNER
         };
@@ -198,8 +202,10 @@ impl Paging for Aarch64 {
         if entry & (if user { UXN } else { PXN }) == 0 {
             flags = flags | PageFlags::EXECUTE;
         }
-        if entry & ATTR_INDEX_DEVICE != 0 {
-            flags = flags | PageFlags::DEVICE;
+        match entry & ATTR_INDEX {
+            ATTR_INDEX_DEVICE => flags = flags | PageFlags::DEVICE,
+            ATTR_INDEX_UNCACHED => flags = flags | PageFlags::COMBINE,
+            _ => {}
         }
         flags
     }

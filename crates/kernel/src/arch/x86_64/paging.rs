@@ -3,7 +3,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use super::X86_64;
+use super::{cpu::write_msr, X86_64};
 use crate::{
     arch::contract::paging::{Entries, Paging, Reach},
     mm::{
@@ -18,6 +18,11 @@ const USER: u64 = 1 << 2;
 const WRITE_THROUGH: u64 = 1 << 3;
 const CACHE_DISABLE: u64 = 1 << 4;
 const HUGE: u64 = 1 << 7;
+/// `IA32_PAT`: the kinds of caching that the two bits before choose among, a
+/// byte for each. With the first bit alone it is write-combining, which no
+/// CPU starts with.
+const IA32_PAT: u32 = 0x277;
+const MEMORY_TYPES: u64 = 0x0007_0406_0007_0106;
 /// The translation holds under every tag and outlives a switch.
 const GLOBAL: u64 = 1 << 8;
 /// Marks a leaf the CPU sees as not present that still maps a frame: a
@@ -38,6 +43,12 @@ const CR3_KEEP: u64 = 1 << 63;
 
 /// Whether the CPUs tag their TLB entries. Set before the second one starts.
 static TAGGED: AtomicBool = AtomicBool::new(false);
+
+/// Says what the bits of an entry mean for the cache. Runs on each CPU,
+/// before it meets an entry with [`PageFlags::COMBINE`].
+pub(super) fn set_memory_types() {
+    write_msr(IA32_PAT, MEMORY_TYPES);
+}
 
 impl Paging for X86_64 {
     fn table_entry(table: PhysAddr) -> u64 {
@@ -62,6 +73,8 @@ impl Paging for X86_64 {
         }
         if flags.contains(PageFlags::DEVICE) {
             entry |= WRITE_THROUGH | CACHE_DISABLE;
+        } else if flags.contains(PageFlags::COMBINE) {
+            entry |= WRITE_THROUGH;
         }
         entry
     }
@@ -118,6 +131,7 @@ impl Paging for X86_64 {
     }
 
     fn init_kernel_address_space() {
+        set_memory_types();
         let root = kernel_root();
         let entries = table(root);
         for entry in &entries[KERNEL_FIRST_SLOT..] {
@@ -167,6 +181,8 @@ impl Paging for X86_64 {
         }
         if entry & CACHE_DISABLE != 0 {
             flags = flags | PageFlags::DEVICE;
+        } else if entry & WRITE_THROUGH != 0 {
+            flags = flags | PageFlags::COMBINE;
         }
         flags
     }

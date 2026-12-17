@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::arch::x86_64::__cpuid;
 
-use super::{apic, clock, cpu, kvm, random, serial, smp, X86_64};
+use super::{apic, clock, cpu, kvm, paging, random, serial, smp, X86_64};
 use crate::{
     acpi::{Fadt, Madt},
     arch::contract::platform::Platform,
@@ -19,6 +19,7 @@ impl Platform for X86_64 {
     }
 
     fn init_secondary_platform() {
+        paging::set_memory_types();
         apic::init_local_apic();
         apic::enable_timer();
         kvm::share_acknowledgements();
