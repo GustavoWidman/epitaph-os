@@ -15,12 +15,20 @@ const OTHER: &str = if cfg!(target_arch = "aarch64") {
     "aarch64"
 };
 const RUNS: usize = 5;
+const CACHE: &str = "EPITAPH_TRANSLATOR_CACHE";
+const DIR: &str = "/tmp/timing-cache";
+fn clear() {
+    let _ = fs::remove_dir_all(DIR);
+    fs::create_dir(DIR).unwrap();
+}
+
 const INPUT: &str = "/tmp/input";
 const OUT: &str = "/tmp/digest";
 const ERR: &str = "/tmp/diagnostics";
 struct Work<'a> {
     name: &'a str,
     count: usize,
+    warm: bool,
 }
 
 impl Work<'_> {
@@ -113,7 +121,7 @@ impl Work<'_> {
                     .stdin(Stdio::null());
             }
         }
-        cmd.env("EPITAPH_TRANSLATE_LOG", "1");
+        cmd.env("EPITAPH_TRANSLATE_LOG", "1").env(CACHE, DIR);
         cmd
     }
     fn run(&self, arch: &str, answer: &mut Option<Vec<u8>>) -> Option<f64> {
@@ -148,8 +156,15 @@ impl Work<'_> {
         let mut answer = None;
         let mut native = [0.0; RUNS];
         let mut foreign = [0.0; RUNS];
+        clear();
+        if self.warm {
+            self.run(OTHER, &mut answer)?;
+        }
         for (local, remote) in native.iter_mut().zip(&mut foreign) {
             *local = self.run(HOST, &mut answer)?;
+            if !self.warm {
+                clear();
+            }
             *remote = self.run(OTHER, &mut answer)?;
         }
         Some([native, foreign].map(|mut samples| {
@@ -167,7 +182,8 @@ impl Work<'_> {
             return None;
         }
         let ratio = (foreign - foreign_start) / (native - native_start);
-        println!("bench translate_{} {ratio:.5} ratio", self.name);
+        let mode = if self.warm { "warm" } else { "cold" };
+        println!("bench translate_{}_{mode} {ratio:.5} ratio", self.name);
         Some(())
     }
 }
@@ -204,32 +220,61 @@ fn main() {
     let file = File::open("/bin/translator").unwrap();
     epitaph::translation::install(Some(file.as_raw_fd())).unwrap();
     let request = fs::read_to_string("/bin/workloads").unwrap();
+    if request.trim() == "script" {
+        clear();
+        for mode in ["cold", "warm"] {
+            let start = Instant::now();
+            let result = Command::new("/nix/profile/bin/bash")
+                .args([
+                    "--norc",
+                    "-ec",
+                    "for ((i=0;i<200;i++)); do /nix/profile/bin/true; done",
+                ])
+                .env(CACHE, DIR)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            println!("bench script_{mode} {} us", start.elapsed().as_micros());
+        }
+        return;
+    }
     if request.trim() == "startup" {
-        for (name, path, entry) in [
-            ("native_entry", "/bin/ticks-aarch64", true),
-            ("translated_entry", "/bin/ticks-x86_64", true),
-            ("translated_true", "/nix/profile/bin/true", false),
-        ] {
-            let mut cmd = Command::new("/bin/startup-aarch64");
-            cmd.arg(path);
-            if entry {
-                cmd.arg("entry");
+        clear();
+        for mode in ["off", "cold", "warm"] {
+            for (name, path, kind) in [
+                ("native_entry", format!("/bin/ticks-{HOST}"), "native"),
+                ("translated_entry", format!("/bin/ticks-{OTHER}"), "entry"),
+                (
+                    "translated_true",
+                    "/nix/profile/bin/true".to_string(),
+                    "true",
+                ),
+            ] {
+                let output = Command::new(format!("/bin/startup-{HOST}"))
+                    .args([path.as_str(), kind, mode])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{name} {:?}", output.status);
+                let nanos = u64::from_le_bytes(output.stdout.try_into().unwrap());
+                println!("bench {name}_{mode} {nanos} ns");
             }
-            let output = cmd.output().unwrap();
-            assert!(output.status.success(), "{name} {:?}", output.status);
-            let nanos = u64::from_le_bytes(output.stdout.try_into().unwrap());
-            println!("bench {name} {nanos} ns");
         }
         return;
     }
     let mut failed = Vec::new();
     for name in request.split_ascii_whitespace() {
-        let mut work = Work { name, count: 0 };
-        if work.measure().is_none() {
-            failed.push(name);
-        }
-        for path in [INPUT, OUT, ERR] {
-            let _ = fs::remove_file(path);
+        for warm in [false, true] {
+            let mut work = Work {
+                name,
+                count: 0,
+                warm,
+            };
+            if work.measure().is_none() {
+                failed.push(name);
+            }
+            for path in [INPUT, OUT, ERR] {
+                let _ = fs::remove_file(path);
+            }
         }
     }
     assert!(failed.is_empty(), "failed workloads {failed:?}");

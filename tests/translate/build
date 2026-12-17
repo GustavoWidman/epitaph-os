@@ -46,10 +46,8 @@ for arch in aarch64 x86_64; do
         names="$names work kernel"
         "$EPITAPH_CLANG" --target="$target" -c ticks.S -o "$out/ticks-$arch.o"
         "$link" -flavor gnu -static "$out/ticks-$arch.o" -o "$out/ticks-$arch"
-        if [ "$arch" = aarch64 ]; then
-            "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c startup.c -o "$out/startup-$arch.o"
-            names="$names startup"
-        fi
+        "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c startup.c -o "$out/startup-$arch.o"
+        names="$names startup"
     fi
     for name in $names; do
         "$link" -flavor gnu -static "$lib/crt1.o" "$lib/crti.o" "$out/$name-$arch.o" \
