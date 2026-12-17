@@ -2,8 +2,8 @@
 //! failures before that point may restart the port reset sequence.
 use super::topology::Attached;
 use super::{
-    delay, input, storage, Bus, Endpoint, Error, Identity, Interface, Location, Mutex, Peripheral,
-    Pipe, Result, Ring, Setup, Shared,
+    delay, input, storage, tree, Bus, Endpoint, Error, Identity, Interface, Location, Mutex,
+    Peripheral, Pipe, Result, Ring, Setup, Shared,
 };
 use crate::log;
 use ::usb::{
@@ -60,6 +60,8 @@ fn interfaces(config: Configuration<'_>) -> Vec<FunctionDriver> {
 
 struct Descriptors {
     id: Identity,
+    raw: Vec<u8>,
+    bytes: Vec<u8>,
     functions: Vec<FunctionDriver>,
 }
 
@@ -172,7 +174,12 @@ impl Bus {
         mut loc: Location,
         descriptors: Descriptors,
     ) -> Result<Attached> {
-        let Descriptors { id, functions } = descriptors;
+        let Descriptors {
+            id,
+            raw,
+            bytes,
+            functions,
+        } = descriptors;
         let (hub, status) = configure_hub(dev, &mut loc, &functions, id)?;
         self.endpoints(dev, loc, &functions)?;
         log!(
@@ -190,46 +197,20 @@ impl Bus {
             }
             delay(u64::from(info.power_ms).max(100));
         }
-        let mut storage = Vec::new();
-        for function in &functions {
-            let interface = function.interface;
-            if (interface.class, interface.subclass, interface.protocol)
-                == (class::STORAGE, class::SCSI, class::BULK_ONLY)
-            {
-                match storage::attach(dev, &self.on, function, loc.rate) {
-                    Ok(queue) => storage.push(queue),
-                    Err(why) => log!(Warning, "Epitaph USB storage: {why}"),
-                }
-            }
-        }
-        let mut hid = Vec::new();
-        for function in &functions {
-            if function.interface.class == class::HID {
-                let name = dev
-                    .string(id.name)
-                    .unwrap_or_else(|| alloc::format!("USB {:04x}:{:04x}", id.vendor, id.product));
-                if let Some(input) = input::Hid::attach(
-                    dev,
-                    &self.on,
-                    function,
-                    id,
-                    name,
-                    dev.string(id.serial).unwrap_or_default(),
-                ) {
-                    hid.push(input);
-                }
-            }
-        }
+        let entry = tree::publish(self, dev, loc, id, raw, &bytes)?;
         let report = status.and_then(|ep| dev.interrupt(ep).ok());
-        let attached = Attached {
+        let mut attached = Attached {
+            entry,
+            interfaces: Vec::new(),
             dev: dev.clone(),
             location: loc,
             hub,
             report,
             first_scan: true,
-            storage,
-            hid,
+            storage: Vec::new(),
+            hid: Vec::new(),
         };
+        attached.bind_drivers(&functions);
         Ok(attached)
     }
 
@@ -307,7 +288,12 @@ fn read_and_select_configuration(dev: &Peripheral) -> Result<Descriptors> {
     let config = Configuration::parse(&bytes).ok_or("bad USB configuration")?;
     let functions = interfaces(config);
     dev.control(Setup::set_configuration(config.value), &mut [])?;
-    Ok(Descriptors { id, functions })
+    Ok(Descriptors {
+        id,
+        raw,
+        bytes,
+        functions,
+    })
 }
 
 fn configure_hub(
@@ -355,4 +341,48 @@ fn configure_hub(
             .copied();
     }
     Ok((hub, status))
+}
+
+impl Attached {
+    fn bind_drivers(&mut self, functions: &[FunctionDriver]) {
+        let entry = &self.entry;
+        let dev = &self.dev;
+        let crate::device::What::Usb(node) = &entry.what else {
+            unreachable!()
+        };
+        let id = node.id;
+        for function in functions {
+            let on = node.interface(entry, function.interface);
+            let interface = function.interface;
+            match (interface.class, interface.subclass, interface.protocol) {
+                (class::HUB, _, _) if self.hub.is_some() => on.bind("hub"),
+                (class::HID, _, _) => {
+                    let name = if node.product.is_empty() {
+                        alloc::format!("USB {:04x}:{:04x}", id.vendor, id.product)
+                    } else if node.manufacturer.is_empty() {
+                        node.product.clone()
+                    } else {
+                        alloc::format!("{} {}", node.manufacturer, node.product)
+                    };
+                    if let Some(input) =
+                        input::Hid::attach(dev, &on, function, id, name, node.serial.clone())
+                    {
+                        self.hid.push(input);
+                        on.bind("usbhid");
+                    }
+                }
+                (class::STORAGE, class::SCSI, class::BULK_ONLY) => {
+                    match storage::attach(dev, &on, function, self.location.rate) {
+                        Ok(queue) => {
+                            self.storage.push(queue);
+                            on.bind("usb-storage");
+                        }
+                        Err(why) => log!(Warning, "Epitaph USB storage: {why}"),
+                    }
+                }
+                _ => {}
+            }
+            self.interfaces.push(on);
+        }
+    }
 }

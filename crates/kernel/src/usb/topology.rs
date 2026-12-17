@@ -1,6 +1,6 @@
 //! A bus owns its devices in parent-first order. Unplug removes a
 //! subtree in reverse order without recursion.
-use super::{delay, input, storage, Device, Error, Host, Peripheral, Report, Result, Setup};
+use super::{delay, input, storage, tree, Device, Error, Host, Peripheral, Report, Result, Setup};
 use crate::{device::poll, log, time};
 use ::usb::{
     descriptor::Hub,
@@ -26,6 +26,8 @@ pub(super) struct Location {
     pub(super) slot_type: u8,
 }
 pub(super) struct Attached {
+    pub(super) entry: Arc<Device>,
+    pub(super) interfaces: Vec<Arc<Device>>,
     pub(super) dev: Arc<Peripheral>,
     pub(super) location: Location,
     pub(super) hub: Option<Hub>,
@@ -35,6 +37,7 @@ pub(super) struct Attached {
     pub(super) hid: Vec<input::Hid>,
 }
 pub(super) struct Bus {
+    pub(super) roots: Vec<tree::Root>,
     pub(super) host: Arc<Host>,
     pub(super) on: Arc<Device>,
     pub(super) devices: Vec<Attached>,
@@ -76,6 +79,10 @@ impl Bus {
         for queue in device.storage {
             queue.remove();
         }
+        for entry in device.interfaces {
+            crate::device::remove(&entry);
+        }
+        crate::device::remove(&device.entry);
     }
     fn present(&mut self, parent: u8, port: u8, connected: bool, changed: bool) -> bool {
         if let Some(index) = self

@@ -7,6 +7,7 @@ pub(crate) mod input;
 mod storage;
 mod topology;
 mod transfer;
+pub(crate) mod tree;
 use crate::{device::Device, dma::Shared, log, pci::Function, sched, sync::Mutex, time};
 use ::usb::{
     descriptor::{Device as Identity, Endpoint, Interface},
@@ -92,6 +93,7 @@ fn enumerate(controllers: Vec<(Arc<Device>, Function)>) {
                     host.update(port, topology::PORT_POWER);
                 }
                 buses.push(Bus {
+                    roots: tree::roots(&host, &on),
                     host,
                     on,
                     devices: Vec::new(),
@@ -111,6 +113,9 @@ fn enumerate(controllers: Vec<(Arc<Device>, Function)>) {
             if bus.host.dead() {
                 while let Some(device) = bus.devices.pop() {
                     Bus::remove(device);
+                }
+                for root in &bus.roots {
+                    root.remove();
                 }
                 return false;
             }

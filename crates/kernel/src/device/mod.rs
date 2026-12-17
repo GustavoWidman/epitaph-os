@@ -81,6 +81,8 @@ pub enum What {
     AtaPort,
     AtaPortClass(u32),
     Optical(scsi::Identity),
+    Usb(Arc<crate::usb::tree::Node>),
+    UsbInterface(::usb::descriptor::Interface),
     Input(Arc<crate::usb::input::Input>),
     ScsiHost,
     ScsiTarget,
@@ -103,7 +105,8 @@ pub enum Subsystem {
 }
 
 impl Subsystem {
-    pub const BUSES: [&'static str; 6] = ["cpu", "node", "pci", "platform", "scsi", "virtio"];
+    pub const BUSES: [&'static str; 7] =
+        ["cpu", "node", "pci", "platform", "scsi", "usb", "virtio"];
     pub const CLASSES: [&'static str; 8] = [
         "ata_port", "block", "input", "mem", "misc", "net", "nvme", "tty",
     ];
@@ -140,6 +143,7 @@ impl What {
             What::AtaPortClass(_) => Class("ata_port"),
             What::Nvme(_) => Class("nvme"),
             What::Block(_) => Class("block"),
+            What::Usb(_) | What::UsbInterface(_) => Bus("usb"),
             What::Input(_) => Class("input"),
             What::Node(node) => Class(node.class),
             What::Processor(_) => Bus("cpu"),
@@ -210,6 +214,8 @@ impl Device {
     /// The kind of device among those of its subsystem.
     fn kind(&self) -> Option<&'static str> {
         Some(match &self.what {
+            What::Usb(_) => "usb_device",
+            What::UsbInterface(_) => "usb_interface",
             What::ScsiHost => "scsi_host",
             What::ScsiTarget => "scsi_target",
             What::ScsiUnit(_) | What::Optical(_) => "scsi_device",
@@ -225,6 +231,7 @@ impl Device {
     /// for root alone, its permissions.
     pub fn node(&self) -> Option<(Dev, &str, Option<u32>)> {
         match &self.what {
+            What::Usb(node) => Some((node.dev, &node.path, Some(0o664))),
             What::Input(input) => Some((input.dev, &input.path, None)),
             What::Block(device) => Some((device.dev, &device.name, None)),
             What::Node(node) => {
@@ -250,6 +257,13 @@ impl Device {
                     class >> 8 & 0xff,
                     class & 0xff,
                 )
+            }
+            What::UsbInterface(i) => {
+                let What::Usb(node) = &self.parent.as_ref()?.what else {
+                    return None;
+                };
+                let d = node.id;
+                format!("usb:v{:04X}p{:04X}d{:04X}dc{:02X}dsc{:02X}dp{:02X}ic{:02X}isc{:02X}ip{:02X}in{:02X}",d.vendor,d.product,d.revision,d.class,d.subclass,d.protocol,i.class,i.subclass,i.protocol,i.number)
             }
             What::Virtio(id) => format!("virtio:d{id:08X}v{:08X}", crate::virtio_pci::VENDOR),
             What::Platform { modalias } => (*modalias).to_owned(),
@@ -289,6 +303,38 @@ impl Device {
             );
             add("PCI_SUBSYS_ID", &format_args!("{vendor:04X}:{device:04X}"));
             add("PCI_SLOT_NAME", &self.name);
+        }
+        let usb = match &self.what {
+            What::Usb(node) => {
+                add("BUSNUM", &format_args!("{:03}", node.bus));
+                add("DEVNUM", &format_args!("{:03}", node.number));
+                Some(node)
+            }
+            What::UsbInterface(i) => {
+                add(
+                    "INTERFACE",
+                    &format_args!("{}/{}/{}", i.class, i.subclass, i.protocol),
+                );
+                self.parent.as_ref().and_then(|p| {
+                    if let What::Usb(node) = &p.what {
+                        Some(node)
+                    } else {
+                        None
+                    }
+                })
+            }
+            _ => None,
+        };
+        if let Some(node) = usb {
+            let d = node.id;
+            add(
+                "PRODUCT",
+                &format_args!("{:x}/{:x}/{:x}", d.vendor, d.product, d.revision),
+            );
+            add(
+                "TYPE",
+                &format_args!("{}/{}/{}", d.class, d.subclass, d.protocol),
+            );
         }
         if let Some(modalias) = self.modalias() {
             add("MODALIAS", &modalias);
@@ -336,6 +382,18 @@ pub fn remove(device: &Arc<Device>) {
 /// Every device, each after the one it is on.
 pub fn all() -> Vec<Arc<Device>> {
     DEVICES.lock().clone()
+}
+
+/// Holds a character device across open even if it is unplugged meanwhile.
+pub fn character(number: Dev) -> Option<Arc<Device>> {
+    DEVICES
+        .lock()
+        .iter()
+        .find(|entry| {
+            !matches!(entry.what, What::Block(_))
+                && entry.node().is_some_and(|(dev, _, _)| dev == number)
+        })
+        .cloned()
 }
 
 /// Adds what there is in every machine: its processors and memory, the

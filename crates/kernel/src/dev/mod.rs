@@ -28,6 +28,9 @@ pub struct Node {
     pub class: &'static str,
 }
 
+pub(crate) const USB_MAJOR: u32 = 189;
+const INPUT_MAJOR: u32 = 13;
+
 const NULL: Dev = Dev::new(1, 3);
 const ZERO: Dev = Dev::new(1, 5);
 const FULL: Dev = Dev::new(1, 7);
@@ -172,15 +175,16 @@ impl SpecialFiles for Devices {
             Dev {
                 major: pty::MAJOR, ..
             } => Arc::new(pty::open_terminal(node, flags)?),
-            Dev { major: 13, .. } => {
-                for entry in crate::device::all() {
-                    if let crate::device::What::Input(input) = &entry.what {
-                        if input.dev == rdev {
-                            return input.open();
-                        }
-                    }
-                }
-                return Err(Errno::ENODEV);
+            Dev {
+                major: USB_MAJOR | INPUT_MAJOR,
+                ..
+            } => {
+                let entry = crate::device::character(rdev).ok_or(Errno::ENODEV)?;
+                return match &entry.what {
+                    crate::device::What::Usb(node) => Ok(node.open()),
+                    crate::device::What::Input(input) => input.open(),
+                    _ => Err(Errno::ENODEV),
+                };
             }
             _ => return Err(Errno::ENXIO),
         })
