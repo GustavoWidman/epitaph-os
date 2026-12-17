@@ -186,7 +186,8 @@ pub fn write(mut entries: Vec<Entry>) -> u64 {
 /// Frees up to `pages` frames that only the swap cache has and whose page
 /// is in swap, such as those read ahead that nobody used. Each area is
 /// looked at from where the last look stopped, for some slots for each
-/// page wanted, so that a cache of pages still mapped costs little.
+/// page wanted, so that a cache of pages still mapped costs little; an
+/// area smaller than one look is looked at whole.
 fn shrink_cache(account: Option<&Account>, pages: u64) -> u64 {
     /// The slots one look at an area goes through with its lock held.
     const LOOK_AT: u32 = 4096;
@@ -202,7 +203,8 @@ fn shrink_cache(account: Option<&Account>, pages: u64) -> u64 {
         let mut from = cursor.load(Ordering::Relaxed) % len;
         let budget = pages
             .saturating_mul(PER_PAGE)
-            .clamp(LOOK_AT.into(), len.into());
+            .max(LOOK_AT.into())
+            .min(len.into());
         let mut left = budget as u32;
         while freed < pages && left > 0 && super::CACHED.load(Ordering::Relaxed) > 0 {
             let mut wanted = [0u32; 64];
