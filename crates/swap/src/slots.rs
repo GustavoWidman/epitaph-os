@@ -1,0 +1,307 @@
+//! What each slot of an area holds: how many page table entries name it,
+//! the frame that has its page while that is in memory, what is under way
+//! between the two, and whom it is charged to.
+
+use alloc::{collections::TryReserveError, vec::Vec};
+
+/// The most entries that can name one slot.
+pub const MAX_COUNT: u32 = (1 << 24) - 1;
+
+const FRAME_MASK: u64 = 0xffff_ffff;
+const COUNT_SHIFT: u32 = 32;
+const COUNT_MASK: u64 = (MAX_COUNT as u64) << COUNT_SHIFT;
+/// Never holds a page: the header's slot and those `mkswap` found bad.
+const BAD: u64 = 1 << 56;
+/// Its frame holds what the slot does not yet.
+const DIRTY: u64 = 1 << 57;
+const READING: u64 = 1 << 58;
+const WRITING: u64 = 1 << 59;
+/// A write of it failed, so its frame stays for as long as it is named.
+const FAILED: u64 = 1 << 60;
+
+/// What one slot holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Slot(u64);
+
+impl Slot {
+    /// How many page table entries name it.
+    pub fn count(self) -> u32 {
+        ((self.0 & COUNT_MASK) >> COUNT_SHIFT) as u32
+    }
+
+    /// The number of the frame that has its page, which is in the cache.
+    pub fn frame(self) -> Option<u32> {
+        match (self.0 & FRAME_MASK) as u32 {
+            0 => None,
+            pfn => Some(pfn - 1),
+        }
+    }
+
+    pub fn is_bad(self) -> bool {
+        self.0 & BAD != 0
+    }
+
+    pub fn is_dirty(self) -> bool {
+        self.0 & DIRTY != 0
+    }
+
+    pub fn is_reading(self) -> bool {
+        self.0 & READING != 0
+    }
+
+    pub fn is_writing(self) -> bool {
+        self.0 & WRITING != 0
+    }
+
+    /// A read or a write of it is under way.
+    pub fn is_busy(self) -> bool {
+        self.0 & (READING | WRITING) != 0
+    }
+
+    pub fn has_failed(self) -> bool {
+        self.0 & FAILED != 0
+    }
+
+    /// Whether it holds nothing, and can be given out.
+    pub fn is_free(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether its frame may be freed: the page is on the disk and no read
+    /// or write of it is under way.
+    pub fn is_clean(self) -> bool {
+        self.0 & (DIRTY | READING | WRITING | FAILED) == 0
+    }
+}
+
+/// The slots of one area, and which are free.
+pub struct Slots {
+    slots: Vec<Slot>,
+    /// The account each slot is charged to, or 0.
+    owners: Vec<u32>,
+    /// A bit for each free slot.
+    free: Vec<u64>,
+    /// Where the search for a free slot starts.
+    next: u32,
+    /// The slots that hold something.
+    used: u32,
+    /// The slots that can hold something.
+    good: u32,
+}
+
+impl Slots {
+    /// The slots of an area of `pages` pages, of which the first and those
+    /// of `bad` never hold one.
+    pub fn new(pages: u32, bad: &[u32]) -> Result<Slots, TryReserveError> {
+        let pages = pages as usize;
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(pages)?;
+        slots.resize(pages, Slot(0));
+        let mut owners = Vec::new();
+        owners.try_reserve_exact(pages)?;
+        owners.resize(pages, 0);
+        let mut free = Vec::new();
+        free.try_reserve_exact(pages.div_ceil(64))?;
+        free.resize(pages.div_ceil(64), 0);
+        let mut made = Slots {
+            slots,
+            owners,
+            free,
+            next: 1,
+            used: 0,
+            good: 0,
+        };
+        for slot in 0..pages as u32 {
+            if slot == 0 || bad.binary_search(&slot).is_ok() {
+                made.slots[slot as usize] = Slot(BAD);
+            } else {
+                made.set_free(slot, true);
+                made.good += 1;
+            }
+        }
+        Ok(made)
+    }
+
+    /// The slots there are, the bad ones and the header's among them.
+    pub fn len(&self) -> u32 {
+        self.slots.len() as u32
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// The slots that can hold a page.
+    pub fn good(&self) -> u32 {
+        self.good
+    }
+
+    /// The slots that hold one, or are given out for one.
+    pub fn used(&self) -> u32 {
+        self.used
+    }
+
+    pub fn get(&self, slot: u32) -> Slot {
+        self.slots.get(slot as usize).copied().unwrap_or(Slot(BAD))
+    }
+
+    pub fn owner(&self, slot: u32) -> u32 {
+        self.owners[slot as usize]
+    }
+
+    fn set_free(&mut self, slot: u32, free: bool) {
+        let (word, bit) = (slot as usize / 64, 1u64 << (slot % 64));
+        match free {
+            true => self.free[word] |= bit,
+            false => self.free[word] &= !bit,
+        }
+    }
+
+    /// Gives out a free slot for the page in frame `pfn`, charged to
+    /// `owner`: in the cache, not yet written. The search goes on from the
+    /// last one given out, so that pages given slots one after another lie
+    /// together.
+    pub fn take(&mut self, pfn: u32, owner: u32) -> Option<u32> {
+        if self.used == self.good {
+            return None;
+        }
+        let words = self.free.len();
+        let first = self.next as usize / 64;
+        for step in 0..=words {
+            let word = (first + step) % words;
+            let mut bits = self.free[word];
+            if step == 0 {
+                // Not before the cursor, on the first pass.
+                bits &= !0u64 << (self.next % 64);
+            }
+            if bits == 0 {
+                continue;
+            }
+            let slot = (word * 64) as u32 + bits.trailing_zeros();
+            self.set_free(slot, false);
+            self.slots[slot as usize] = Slot((u64::from(pfn) + 1) | DIRTY);
+            self.owners[slot as usize] = owner;
+            self.used += 1;
+            self.next = (slot + 1) % self.len();
+            return Some(slot);
+        }
+        None
+    }
+
+    /// Counts one more entry that names `slot`. `false` if it has as many as
+    /// it can count.
+    #[must_use]
+    pub fn add(&mut self, slot: u32) -> bool {
+        let state = &mut self.slots[slot as usize];
+        if state.count() == MAX_COUNT {
+            return false;
+        }
+        state.0 += 1 << COUNT_SHIFT;
+        true
+    }
+
+    /// Counts one entry less, and returns what the slot holds then. A slot
+    /// that nothing names and that has no frame is free afterwards, and its
+    /// owner is returned too.
+    pub fn remove(&mut self, slot: u32) -> (Slot, Option<u32>) {
+        let state = &mut self.slots[slot as usize];
+        assert!(state.count() > 0, "a swap slot named less than it was");
+        state.0 -= 1 << COUNT_SHIFT;
+        let state = *state;
+        (state, self.release_if_unused(slot))
+    }
+
+    /// Frees `slot` if nothing names it and no frame has its page; returns
+    /// whom it was charged to then.
+    fn release_if_unused(&mut self, slot: u32) -> Option<u32> {
+        let state = self.slots[slot as usize];
+        if state.count() > 0 || state.frame().is_some() || state.is_busy() {
+            return None;
+        }
+        // A slot whose write failed is not given out again.
+        self.slots[slot as usize] = match state.has_failed() {
+            true => Slot(BAD),
+            false => {
+                self.set_free(slot, true);
+                Slot(0)
+            }
+        };
+        self.used -= 1;
+        if state.has_failed() {
+            self.good -= 1;
+        }
+        Some(core::mem::take(&mut self.owners[slot as usize]))
+    }
+
+    /// Puts frame `pfn` in the cache for `slot`, for a read of the slot
+    /// into it.
+    pub fn start_read(&mut self, slot: u32, pfn: u32) {
+        let state = &mut self.slots[slot as usize];
+        debug_assert!(state.frame().is_none() && state.count() > 0);
+        state.0 = (state.0 & !FRAME_MASK) | (u64::from(pfn) + 1) | READING;
+    }
+
+    /// The read of `slot` ended, well or not. A frame that could not be
+    /// read leaves the cache, and its number is returned.
+    pub fn end_read(&mut self, slot: u32, ok: bool) -> Option<u32> {
+        let state = &mut self.slots[slot as usize];
+        state.0 &= !READING;
+        match ok {
+            true => None,
+            false => {
+                let pfn = state.frame();
+                state.0 &= !FRAME_MASK;
+                self.release_if_unused(slot);
+                pfn
+            }
+        }
+    }
+
+    /// Marks `slot`, whose frame is dirty, as being written. `false` if it is
+    /// not dirty, or a read or write of it is under way.
+    pub fn start_write(&mut self, slot: u32) -> bool {
+        let state = &mut self.slots[slot as usize];
+        if !state.is_dirty() || state.is_busy() || state.frame().is_none() {
+            return false;
+        }
+        state.0 = state.0 & !DIRTY | WRITING;
+        true
+    }
+
+    /// The write of `slot` ended. One that failed keeps its frame for good.
+    pub fn end_write(&mut self, slot: u32, ok: bool) {
+        let state = &mut self.slots[slot as usize];
+        state.0 &= !WRITING;
+        if !ok {
+            state.0 |= FAILED;
+        }
+    }
+
+    /// Takes the frame of `slot` out of the cache. Returns whom the slot
+    /// was charged to if it is free now.
+    pub fn forget(&mut self, slot: u32) -> Option<u32> {
+        let state = &mut self.slots[slot as usize];
+        debug_assert!(!state.is_busy());
+        state.0 &= !(FRAME_MASK | DIRTY);
+        self.release_if_unused(slot)
+    }
+
+    /// The slots from `start` on, up to `end`, that are named, have no frame
+    /// and are not bad: what a read may bring in with the slot before them.
+    pub fn absent(&self, start: u32, end: u32) -> impl Iterator<Item = u32> + '_ {
+        let end = end.min(self.len());
+        (start.min(end)..end).take_while(move |&slot| {
+            let state = self.slots[slot as usize];
+            !state.is_bad() && state.count() > 0 && state.frame().is_none()
+        })
+    }
+
+    /// The slots that are named or hold a frame, from `start` on, with what
+    /// they hold.
+    pub fn in_use(&self, start: u32) -> impl Iterator<Item = (u32, Slot)> + '_ {
+        let slots = self.slots.iter().enumerate().skip(start as usize);
+        slots
+            .filter(|(_, state)| !state.is_bad() && !state.is_free())
+            .map(|(slot, &state)| (slot as u32, state))
+    }
+}

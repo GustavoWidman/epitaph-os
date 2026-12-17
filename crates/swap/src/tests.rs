@@ -1,0 +1,134 @@
+use alloc::vec;
+
+use abi::Errno;
+
+use super::*;
+
+const UUID: [u8; 16] = *b"0123456789abcdef";
+
+#[test]
+fn header_of_mkswap() {
+    let page = Header::write(1024, &[], UUID, b"swap");
+    let header = Header::parse(&page, 1024, false).unwrap();
+    assert_eq!(header.pages, 1024);
+    assert_eq!(header.good(), 1023);
+    assert_eq!(header.uuid, UUID);
+    assert_eq!(header.label, b"swap");
+}
+
+#[test]
+fn header_takes_the_shorter_size() {
+    let page = Header::write(16, &[], UUID, b"");
+    assert_eq!(Header::parse(&page, 1 << 20, false).unwrap().pages, 16);
+    assert_eq!(Header::parse(&page, 15, false), Err(Errno::EINVAL));
+}
+
+#[test]
+fn header_of_the_other_byte_order() {
+    let mut page = Header::write(64, &[3, 5], UUID, b"");
+    for at in [1024, 1028, 1032, 1536, 1540] {
+        page[at..at + 4].reverse();
+    }
+    let header = Header::parse(&page, 64, false).unwrap();
+    assert_eq!((header.pages, header.bad), (64, vec![3, 5]));
+}
+
+#[test]
+fn headers_linux_refuses() {
+    let good = Header::write(64, &[], UUID, b"");
+    let mut old = good.clone();
+    old[4086..].copy_from_slice(b"SWAP-SPACE");
+    assert_eq!(Header::parse(&old, 64, false), Err(Errno::EINVAL));
+    let mut version = good.clone();
+    version[1024] = 2;
+    assert_eq!(Header::parse(&version, 64, false), Err(Errno::EINVAL));
+    let empty = Header::write(1, &[], UUID, b"");
+    assert_eq!(Header::parse(&empty, 64, false), Err(Errno::EINVAL));
+    let outside = Header::write(64, &[64], UUID, b"");
+    assert_eq!(Header::parse(&outside, 64, false), Err(Errno::EINVAL));
+    let header = Header::write(64, &[0], UUID, b"");
+    assert_eq!(Header::parse(&header, 64, false), Err(Errno::EINVAL));
+    let bad_file = Header::write(64, &[3], UUID, b"");
+    assert_eq!(Header::parse(&bad_file, 64, true), Err(Errno::EINVAL));
+    let all_bad = Header::write(3, &[1, 2], UUID, b"");
+    assert_eq!(Header::parse(&all_bad, 3, false), Err(Errno::EINVAL));
+}
+
+#[test]
+fn entries_survive_page_tables() {
+    for entry in [
+        Entry::new(0, 1),
+        Entry::new(29, SLOTS - 1),
+        Entry::new(7, 12345),
+    ] {
+        let pte = entry.pte();
+        assert_eq!(pte & 1, 0, "present");
+        assert_eq!(pte & (1 << 9), 0, "PROT_NONE on x86_64");
+        assert_eq!(Entry::from_pte(pte), Some(entry));
+        assert_eq!(Entry::from_note(entry.note()), Some(entry));
+    }
+    assert_eq!(Entry::from_pte(0), None);
+    assert_eq!(Entry::from_pte(0x1000 | 1), None);
+    assert_eq!(Entry::from_note(0), None);
+}
+
+#[test]
+fn slots_go_out_in_order_and_skip_bad_ones() {
+    let mut slots = Slots::new(8, &[2, 3]).unwrap();
+    assert_eq!(slots.good(), 5);
+    let taken: alloc::vec::Vec<u32> = (0..5).map(|pfn| slots.take(pfn, 0).unwrap()).collect();
+    assert_eq!(taken, [1, 4, 5, 6, 7]);
+    assert_eq!(slots.take(9, 0), None);
+    assert_eq!(slots.used(), 5);
+}
+
+#[test]
+fn a_slot_is_free_once_nothing_names_it_and_its_frame_went() {
+    let mut slots = Slots::new(4, &[]).unwrap();
+    let slot = slots.take(40, 7).unwrap();
+    assert!(slots.add(slot) && slots.add(slot));
+    assert!(slots.start_write(slot));
+    slots.end_write(slot, true);
+    assert!(slots.get(slot).is_clean());
+    assert_eq!(slots.forget(slot), None);
+    assert_eq!(slots.remove(slot).1, None);
+    let (state, owner) = slots.remove(slot);
+    assert_eq!((state.count(), owner), (0, Some(7)));
+    assert_eq!(slots.used(), 0);
+    assert_eq!(slots.take(41, 0), Some(slot + 1));
+}
+
+#[test]
+fn a_slot_that_failed_is_never_given_out_again() {
+    let mut slots = Slots::new(3, &[]).unwrap();
+    let slot = slots.take(40, 0).unwrap();
+    assert!(slots.add(slot));
+    assert!(slots.start_write(slot));
+    slots.end_write(slot, false);
+    assert!(!slots.get(slot).is_clean());
+    slots.remove(slot);
+    assert_eq!(slots.forget(slot), Some(0));
+    assert!(slots.get(slot).is_bad());
+    assert_eq!(slots.good(), 1);
+    assert_eq!(slots.take(41, 0), Some(2));
+    assert_eq!(slots.take(42, 0), None);
+}
+
+#[test]
+fn reads_bring_what_follows() {
+    let mut slots = Slots::new(16, &[6]).unwrap();
+    for pfn in 0..8 {
+        let slot = slots.take(pfn, 0).unwrap();
+        assert!(slots.add(slot));
+        assert!(slots.start_write(slot));
+        slots.end_write(slot, true);
+        slots.forget(slot);
+    }
+    slots.start_read(3, 99);
+    let absent: alloc::vec::Vec<u32> = slots.absent(2, 10).collect();
+    assert_eq!(absent, [2]);
+    let absent: alloc::vec::Vec<u32> = slots.absent(4, 10).collect();
+    assert_eq!(absent, [4, 5]);
+    assert_eq!(slots.end_read(3, false), Some(99));
+    assert_eq!(slots.get(3).frame(), None);
+}
