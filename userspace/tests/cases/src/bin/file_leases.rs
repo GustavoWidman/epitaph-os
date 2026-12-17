@@ -588,11 +588,90 @@ fn copied(layers: &cases::overlays::Layers) {
     expect(sys::wait(child), 0, "truncate after release");
 }
 
+/// A metadata change can finish copy-up while a writer waits for the
+/// lease. It must neither release the writer nor strand it on the lower.
+fn copy_while_waiting(layers: &cases::overlays::Layers) {
+    use std::io::Write;
+
+    let path = layers.at("merged/wait");
+    let upper = layers.at("upper/wait");
+    let file = must(File::open(&path), "lease lower before writer");
+    set(&file, READ);
+    let writer = sys::spawn(|| {
+        let mut opened = must(
+            OpenOptions::new().append(true).open(&path),
+            "waiting writer",
+        );
+        must(opened.write_all(b"!"), "append after release");
+        0
+    });
+    signals::take(SIGIO);
+    blocked(writer, "WRITE");
+    expect(
+        fs::metadata(&upper).is_ok(),
+        false,
+        "writer stopped before copy-up",
+    );
+    isolated(|| {
+        must(
+            call(Sys::fchmodat, [CWD, at(&text(&path)), 0o600]),
+            "copy while blocked",
+        );
+    });
+    expect(
+        must(fs::metadata(&upper), "copy appeared").len(),
+        5,
+        "no write yet",
+    );
+    blocked(writer, "WRITE");
+    check(&file, UNLOCK);
+    set(&file, UNLOCK);
+    expect(sys::wait(writer), 0, "writer woke after copy-up");
+    expect(
+        must(fs::read(&upper), "read result"),
+        b"lower!".to_vec(),
+        "one append",
+    );
+    expect(signals::pending(SIGIO), false, "one break");
+}
+
+/// sysfs files have no VFS open counts of their own. A lease taken
+/// through the overlay must still exclude a second overlay description.
+fn uncounted_lower(layers: &cases::overlays::Layers) {
+    let lower = layers.at("low1");
+    must(
+        namespaces::mount("sysfs", &lower, "sysfs", 0),
+        "mount sysfs",
+    );
+    let options = format!("lowerdir={lower}/devices/system/cpu:{}", layers.at("low2"));
+    must(
+        cases::overlays::mount(&layers.at("merged"), &options),
+        "overlay with sysfs lower",
+    );
+    let path = layers.at("merged/online");
+    let file = must(File::open(&path), "overlaid sysfs file");
+    set(&file, WRITE);
+    check(&file, WRITE);
+    expect(
+        call(Sys::openat, [CWD, at(&text(&path)), O_NONBLOCK as u64, 0]),
+        Err(EAGAIN),
+        "break through overlay",
+    );
+    signals::take(SIGIO);
+    check(&file, READ);
+    set(&file, UNLOCK);
+    drop(must(File::open(&path), "open after unlock"));
+    drop(file);
+    layers.unmount();
+    must(namespaces::umount(&lower, 0), "unmount sysfs");
+}
+
 fn overlay() {
     namespaces::inside(0, || {
         let layers = cases::overlays::Layers::new("/tmp/lease-overlay");
         layers.put("upper/file", "data");
         layers.put("low1/copy", "lower");
+        layers.put("low1/wait", "lower");
         layers.put("low1/by-name", "lower");
         layers.put("low1/exclusive", "lower");
         for peer in [false, true] {
@@ -602,6 +681,7 @@ fn overlay() {
         }
         layers.mount("");
         copied(&layers);
+        copy_while_waiting(&layers);
         let read = |name: &str| must(File::open(layers.at(name)), name);
         let write = |name: &str| {
             OpenOptions::new()
@@ -712,6 +792,7 @@ fn overlay() {
         }
         drop(merged);
         layers.unmount();
+        uncounted_lower(&layers);
         must(fs::remove_dir_all(&layers.0), "remove layers");
     });
 }
