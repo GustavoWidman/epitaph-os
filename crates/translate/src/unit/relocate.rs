@@ -27,8 +27,14 @@ fn patch(code: &mut [u8], host: Arch, value: u64) -> Option<()> {
     match host {
         Arch::X86 => code.get_mut(..8)?.copy_from_slice(&value.to_le_bytes()),
         Arch::Arm => {
-            for (half, bytes) in code.get_mut(..16)?.chunks_exact_mut(4).enumerate() {
-                let word = u32::from_le_bytes(bytes.try_into().ok()?);
+            for (half, bytes) in code
+                .get_mut(..16)?
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let word = u32::from_le_bytes(*bytes);
                 let imm = (value >> (half * 16)) as u32 & 0xffff;
                 bytes.copy_from_slice(&((word & !(0xffff << 5)) | (imm << 5)).to_le_bytes());
             }
