@@ -77,6 +77,7 @@ pub(super) static ROOT: Table = Table {
         ("profile", Entry::Control(String::new, profile::control)),
         ("softirqs", Entry::File(crate::irq::count::softirqs)),
         ("stat", Entry::File(stat)),
+        ("swaps", Entry::File(swaps)),
         ("sys", Entry::Dir(&SYS)),
         ("sysrq-trigger", Entry::Trigger(sysrq::trigger)),
         ("sysvipc", Entry::Dir(&SYSVIPC)),
@@ -835,6 +836,13 @@ static SYS_VM: Table = Table {
             ),
         ),
         (
+            "page-cluster",
+            Entry::Control(
+                || limit(&mm::swap::CLUSTER),
+                |text| set_within(&mm::swap::CLUSTER, 0..=31, text),
+            ),
+        ),
+        (
             "overcommit_memory",
             Entry::Control(
                 || line(promise::ALWAYS.load(Ordering::Relaxed).into()),
@@ -843,6 +851,44 @@ static SYS_VM: Table = Table {
         ),
     ],
 };
+
+/// The inode number of `/proc/swaps`, whose changes `poll` tells.
+pub(super) fn is_swaps(ino: u64) -> bool {
+    let at = ROOT.entries.iter().position(|(name, _)| *name == "swaps");
+    at.is_some_and(|at| ino == (ROOT.id << 8) | (at as u64 + 1))
+}
+
+/// `/proc/swaps`: each swap area, with its size and use in KiB.
+fn swaps() -> String {
+    let root = super::pid::caller_root();
+    let mut out = String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+    mm::swap::for_each_area(|area| {
+        let mut name = Vec::new();
+        for &byte in &super::pid::path_name(&area.path, &root) {
+            match byte {
+                b' ' | b'\t' | b'\n' | b'\\' => {
+                    name.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+                }
+                byte => name.push(byte),
+            }
+        }
+        let (size, used) = area.size();
+        let (size, used) = (size * 4, used * 4);
+        let pad = |kib: u64| if kib < 10_000_000 { "\t" } else { "" };
+        let kind = if area.is_file { "file\t" } else { "partition" };
+        out.push_str(&String::from_utf8_lossy(&name));
+        let _ = writeln!(
+            out,
+            "{:>width$}{kind}\t{size}\t{}{used}\t{}{}",
+            " ",
+            pad(size),
+            pad(used),
+            area.priority,
+            width = 40usize.saturating_sub(name.len()).max(1),
+        );
+    });
+    out
+}
 
 /// Nobody counts what all programs together asked for, which the third way
 /// of Linux is about.
@@ -1029,8 +1075,8 @@ fn vmstat() -> String {
         ("nr_page_table_pages", tally::pages(Use::Tables)),
         ("pgpgin", input),
         ("pgpgout", output),
-        ("pswpin", 0),
-        ("pswpout", 0),
+        ("pswpin", mm::swap::stats().pages_in),
+        ("pswpout", mm::swap::stats().pages_out),
         ("pgfault", faults.minor + faults.major),
         ("pgmajfault", faults.major),
         ("oom_kill", cgroup::with_tree(|tree| tree.oom_kills())),
@@ -1058,6 +1104,7 @@ fn committed(shared: u64) -> u64 {
 
 fn meminfo() -> String {
     let stats = mm::stats();
+    let swap = mm::swap::stats();
     let kib = |bytes: u64| bytes / 1024;
     let pages = |pages: u64| pages * (mm::PAGE_SIZE as u64 / 1024);
     let shared = memory::in_use(Kind::Shared);
@@ -1073,9 +1120,9 @@ fn meminfo() -> String {
         ("MemAvailable", pages(memory::available())),
         ("Buffers", pages(buffers as u64)),
         ("Cached", pages(memory::in_use(Kind::File) + shared)),
-        ("SwapCached", 0),
-        ("SwapTotal", 0),
-        ("SwapFree", 0),
+        ("SwapCached", pages(swap.cached)),
+        ("SwapTotal", pages(swap.total)),
+        ("SwapFree", pages(swap.free)),
         ("Zswap", 0),
         ("Zswapped", 0),
         ("Dirty", pages(ext4::dirty_pages() as u64)),

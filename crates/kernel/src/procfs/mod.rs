@@ -23,7 +23,7 @@ use self::view::View;
 pub use self::{
     system::{RELEASE, VERSION},
     view::check_options,
-    watch::{mounts_changed, names_changed},
+    watch::{mounts_changed, names_changed, swaps_changed},
 };
 
 use alloc::{
@@ -418,6 +418,9 @@ impl Node {
         match self {
             Node::File(File::Name { which, .. }) => which(&UtsNs::current()).changes(),
             node if node.shows_mounts() => mounts::changes(),
+            Node::File(File::System { ino, .. }) if system::is_swaps(ino) => {
+                crate::mm::swap::changes()
+            }
             _ => 0,
         }
     }
@@ -899,6 +902,7 @@ impl FileOps for Opened {
             node if node.shows_mounts() => &watch::MOUNTS,
             Node::File(File::Pid(..) | File::FdInfo(..)) => return None,
             Node::File(File::Name { .. }) => &watch::NAMES,
+            Node::File(File::System { ino, .. }) if system::is_swaps(ino) => &watch::SWAPS,
             _ => &watch::OTHERS,
         };
         Some(watchers.head())
