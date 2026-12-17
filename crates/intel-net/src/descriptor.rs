@@ -77,6 +77,26 @@ impl Context {
         u32::from(self.mac) + u32::from(self.ip) + u32::from(self.transport)
     }
 
+    /// Takes out of `head`, the IP and TCP headers of a packet of `length`
+    /// bytes, what the card writes into each segment it cuts from it: the IP
+    /// length and checksum, and the length in the sum of the pseudo-header.
+    pub fn leave_lengths(self, head: &mut [u8], length: usize) {
+        if self.mss == 0 {
+            return;
+        }
+        let ip = usize::from(self.ip);
+        if self.ipv4 {
+            head[2..4].fill(0);
+            head[10..12].fill(0);
+        } else {
+            head[4..6].fill(0);
+        }
+        let at = ip + TCP_CHECKSUM as usize;
+        let sum = u16::from_be_bytes([head[at], head[at + 1]]);
+        let sum = without_length(sum, (length - ip) as u16);
+        head[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+    }
+
     pub fn encode(self, advanced: bool, frame: u32) -> Option<[u32; 4]> {
         let mac = u32::from(self.mac);
         let upper = mac + u32::from(self.ip);
@@ -155,8 +175,8 @@ pub fn done(status: u32) -> bool {
     status & DD != 0
 }
 
-/// TSO adds each segment's transport length to its pseudo-header sum.
-pub fn without_length(sum: u16, length: u16) -> u16 {
+/// Takes `length` out of the ones' complement sum of a pseudo-header.
+fn without_length(sum: u16, length: u16) -> u16 {
     let value = u32::from(sum) + u32::from(!length);
     (value as u16).wrapping_add((value >> 16) as u16)
 }

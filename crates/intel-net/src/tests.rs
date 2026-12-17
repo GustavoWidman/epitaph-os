@@ -164,7 +164,45 @@ fn tcp_contexts() {
     );
     assert_eq!(data(false, None, 60, 4, 60, true), [4, 0, 0x0b00003c, 0]);
     assert!(c.encode(true, 73).is_none());
-    assert_eq!(without_length(1234, 234), 1000);
+}
+
+#[test]
+fn headers_of_segments_leave_the_lengths_to_the_card() {
+    let mut context = Context {
+        mac: 14,
+        ip: 20,
+        transport: 20,
+        ipv4: true,
+        tcp: true,
+        mss: 1448,
+    };
+    let whole = || {
+        let mut head = [7u8; 60];
+        head[36..38].copy_from_slice(&1254u16.to_be_bytes());
+        head[56..58].copy_from_slice(&1254u16.to_be_bytes());
+        head
+    };
+    let mut wanted = whole();
+    wanted[2..4].fill(0);
+    wanted[10..12].fill(0);
+    wanted[36..38].copy_from_slice(&1000u16.to_be_bytes());
+    let mut head = whole();
+    context.leave_lengths(&mut head, 20 + 254);
+    assert_eq!(head, wanted);
+
+    context.ipv4 = false;
+    context.ip = 40;
+    let mut wanted = whole();
+    wanted[4..6].fill(0);
+    wanted[56..58].copy_from_slice(&1000u16.to_be_bytes());
+    let mut head = whole();
+    context.leave_lengths(&mut head, 40 + 254);
+    assert_eq!(head, wanted);
+
+    context.mss = 0;
+    let mut head = whole();
+    context.leave_lengths(&mut head, 40 + 254);
+    assert_eq!(head, whole());
 }
 
 #[test]
