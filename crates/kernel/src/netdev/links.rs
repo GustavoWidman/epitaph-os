@@ -466,4 +466,6 @@ pub fn end(net: &Net) {
     }
     net.stop();
     neighbor::end(net);
+    #[cfg(feature = "ktest")]
+    crate::test::net::ended(net);
 }

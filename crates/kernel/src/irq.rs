@@ -107,6 +107,15 @@ pub(crate) fn has_room(bytes: usize) -> bool {
     !stack.holds(here) || stack.holds(here - bytes)
 }
 
+/// Whether the caller is serving an interrupt or using its stack for
+/// local packet delivery. Neither may wait for the interrupted task.
+pub(crate) fn on_stack() -> bool {
+    let here = 0u8;
+    percpu::this()
+        .interrupt_stack
+        .holds(ptr::from_ref(&here).addr())
+}
+
 /// Runs `work` on the CPU's interrupt stack too, with interrupts masked
 /// meanwhile: it needs more room than a task may have left on its own, and
 /// is as short as what an interrupt does.
@@ -118,11 +127,7 @@ pub(crate) fn with_room(work: impl FnOnce()) {
         }
     };
     let enabled = CurrentArch::cpu().disable_interrupts();
-    let here = 0u8;
-    if percpu::this()
-        .interrupt_stack
-        .holds(ptr::from_ref(&here).addr())
-    {
+    if on_stack() {
         work();
     } else {
         // SAFETY: interrupts are masked and none is being served, so the

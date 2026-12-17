@@ -5,7 +5,8 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use net::{
@@ -30,6 +31,13 @@ use crate::{
         Offloads, ETHERNET_MTU,
     },
     percpu::{self, CpuSet},
+    process::work,
+    sched::{
+        self,
+        timer::{self, Expiry, TimerKey},
+        WaitQueue,
+    },
+    time,
 };
 
 pub(super) const TESTS: &[Test] = &[
@@ -44,6 +52,8 @@ pub(super) const TESTS: &[Test] = &[
     ("martian_sources", martian_sources),
     ("config_on_every_cpu", config_on_every_cpu),
     ("card_in_a_namespace", card_in_a_namespace),
+    ("last_hold_in_interrupt", last_hold_in_interrupt),
+    ("last_snapshot_in_interrupt", last_snapshot_in_interrupt),
 ];
 
 const MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x01]);
@@ -524,6 +534,7 @@ fn config_on_every_cpu() -> TestResult {
 /// A card moved to a network namespace receives there, and comes back when
 /// that ends.
 fn card_in_a_namespace() -> TestResult {
+    work::start_orphans();
     let wire = Arc::new(Wire {
         replies: AtomicUsize::new(0),
     });
@@ -561,6 +572,104 @@ fn card_in_a_namespace() -> TestResult {
         "it took no frame while up",
     )?;
     drop(net);
+    wait_for_work()?;
     check(here(&Net::INITIAL), "it did not come back")?;
     check(!port.is_up(), "it came back up")
+}
+
+/// A marker behind the work the test left on the FIFO.
+fn wait_for_work() -> TestResult {
+    struct Marker(AtomicBool, WaitQueue);
+
+    impl work::Work for Marker {
+        fn run(self: Arc<Self>, _: work::By) {
+            self.0.store(true, Ordering::Release);
+            self.1.wake_one();
+        }
+    }
+
+    let marker = Arc::new(Marker(AtomicBool::new(false), WaitQueue::new()));
+    work::orphan(marker.clone());
+    let deadline = time::now() + Duration::from_secs(2);
+    marker
+        .1
+        .wait_until_deadline(Some(deadline), || {
+            marker.0.load(Ordering::Acquire).then_some(())
+        })
+        .ok_or("orphaned work did not finish")
+}
+
+static WATCHED: AtomicU32 = AtomicU32::new(0);
+static ENDS: AtomicUsize = AtomicUsize::new(0);
+static ON_WORKER: AtomicBool = AtomicBool::new(false);
+
+/// Called at the end of interface teardown, once for the whole namespace.
+pub(crate) fn ended(net: &Net) {
+    if WATCHED.load(Ordering::Acquire) == net.origin.inode {
+        ON_WORKER.store(
+            sched::current().name() == "orphaned_work",
+            Ordering::Relaxed,
+        );
+        ENDS.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// The local timer must be able to return to the interrupted quota holder.
+fn drop_in_interrupt<T: Send + Sync + 'static>(value: T) -> TestResult {
+    struct Last<T>(T, Arc<AtomicBool>);
+
+    impl<T: Send + Sync> Expiry for Last<T> {
+        fn expire(self: Arc<Self>, _: TimerKey) {
+            let Last(value, done) = Arc::into_inner(self).expect("only the timer holds it");
+            drop(value);
+            done.store(true, Ordering::Release);
+        }
+    }
+
+    let done = Arc::new(AtomicBool::new(false));
+    cred::NsCount::with_quotas_locked(|| {
+        let deadline = time::now() + Duration::from_secs(2);
+        timer::arm(time::now(), Arc::new(Last(value, done.clone())));
+        while !done.load(Ordering::Acquire) {
+            check(time::now() < deadline, "the timer did not run")?;
+            crate::sync::relax();
+        }
+        Ok(())
+    })?;
+    wait_for_work()
+}
+
+fn last_hold_in_interrupt() -> TestResult {
+    work::start_orphans();
+    let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
+    let id = cred::namespace_id(net.origin.inode);
+    WATCHED.store(net.origin.inode, Ordering::Release);
+    drop_in_interrupt(net)?;
+    check(
+        ENDS.load(Ordering::Acquire) == 1,
+        "wrong number of teardowns",
+    )?;
+    check(
+        ON_WORKER.load(Ordering::Relaxed),
+        "teardown ran outside orphaned_work",
+    )?;
+    check(
+        cred::NsCount::next_after(id - 1).is_none_or(|(next, ..)| next != id),
+        "the namespace is still counted",
+    )
+}
+
+/// An old configuration can outlive the worker, as a router solicitation
+/// can keep an interface after the namespace has ended.
+fn last_snapshot_in_interrupt() -> TestResult {
+    work::start_orphans();
+    let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
+    let id = cred::namespace_id(net.origin.inode);
+    let snapshot = net.config();
+    drop(net);
+    wait_for_work()?;
+    let counted = || cred::NsCount::next_after(id - 1).is_some_and(|(next, ..)| next == id);
+    check(counted(), "the snapshot lost its namespace")?;
+    drop_in_interrupt(snapshot)?;
+    check(!counted(), "the snapshot left its namespace counted")
 }

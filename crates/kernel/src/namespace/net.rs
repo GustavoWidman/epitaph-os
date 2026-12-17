@@ -21,7 +21,7 @@ use super::Origin;
 use crate::{
     inet::{self, netfilter::Netfilter},
     netdev::{self, config, neighbor, netlink, packet},
-    process::{cred, current},
+    process::{cred, current, work},
     sync::IrqSpinLock,
     unix,
 };
@@ -31,7 +31,9 @@ const INITIAL: u32 = 0xeffffff9;
 
 /// What a network namespace has.
 pub struct Stack {
-    pub origin: Origin,
+    /// A timer or an old configuration can keep the stack past teardown
+    /// and return its namespace quota from an interrupt.
+    pub origin: work::DropInTask<Origin>,
     /// The [`NetNs`] there are.
     holds: AtomicUsize,
     /// The inodes of the others that programs here were shown, each at the
@@ -50,7 +52,7 @@ pub struct Stack {
 impl Stack {
     fn new(origin: Origin) -> Stack {
         Stack {
-            origin,
+            origin: origin.into(),
             holds: AtomicUsize::new(1),
             others: IrqSpinLock::new(Vec::new()),
             config: config::Current::default(),
@@ -169,12 +171,21 @@ impl Deref for NetNs {
 
 impl Drop for NetNs {
     fn drop(&mut self) {
-        let Some(stack) = &self.0 .0 else {
+        let Some(stack) = self.0 .0.take() else {
             return;
         };
         if stack.holds.fetch_sub(1, Ordering::AcqRel) == 1 {
-            inet::end(&self.0);
-            netdev::end(&self.0);
+            // No new hold can be taken. The last one may have gone in an
+            // interrupt, so let a thread take the interfaces and sockets down.
+            work::orphan(stack);
         }
+    }
+}
+
+impl work::Work for Stack {
+    fn run(self: Arc<Self>, _: work::By) {
+        let net = Net(Some(self));
+        inet::end(&net);
+        netdev::end(&net);
     }
 }

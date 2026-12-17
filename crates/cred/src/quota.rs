@@ -53,6 +53,12 @@ impl Quotas {
         }))
     }
 
+    #[cfg(feature = "ktest")]
+    pub(crate) fn while_locked<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _held = self.0.lock();
+        f()
+    }
+
     pub(crate) fn record(&self, id: u64, kind: NsKind, owner: u64) {
         self.0.lock().live.insert(id, (kind, owner));
     }
