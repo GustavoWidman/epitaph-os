@@ -52,3 +52,39 @@ $fabric nft add rule arp hosts in arp operation request counter drop
 $fabric nft list chain arp hosts in | grep -Eq 'packets [1-9]' || fail "no ARP count"
 $fabric nft flush ruleset
 $west ping -c 1 -W 5 10.84.0.1 >/dev/null || fail "no way to the bridge"
+
+# The namespace switch and the per-bridge switch each suffice.
+call_tables() { $fabric sh -c "echo $1 > /proc/sys/net/bridge/bridge-nf-call-iptables"; }
+call_tables 0
+$fabric iptables -A FORWARD -i br0 -o br0 -j DROP
+crosses || fail "forwarding went through iptables with both switches off"
+call_tables 1
+! crosses || fail "iptables did not isolate the ports"
+call_tables 0
+ip -n fabric link set br0 type bridge nf_call_iptables 1
+is "bridge setting" "$($fabric cat /sys/class/net/br0/bridge/nf_call_iptables)" 1
+! crosses || fail "the bridge switch did not isolate the ports"
+$fabric iptables -F FORWARD
+call_tables 1
+crosses || fail "nothing crosses after deleting the isolation rule"
+
+# A locally delivered request only comes to IP prerouting once.
+$fabric iptables -t raw -A PREROUTING -i br0 -d 10.84.0.1 -p icmp -j ACCEPT
+$west ping -c 1 -W 2 10.84.0.1 >/dev/null || fail "local delivery"
+is "prerouting count" "$($fabric iptables -t raw -nvxL PREROUTING | awk '/ACCEPT.*icmp/ {print $1}')" 1
+
+# A destination behind the same bridge needs another MAC, and the reply
+# must come from the address the sender chose.
+$fabric sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+ip -n fabric neigh flush dev br0
+$fabric iptables -t nat -A PREROUTING -i br0 -d 10.84.0.1 -p icmp -j DNAT --to-destination 10.84.0.3
+$fabric iptables -A FORWARD -s 10.84.0.3 -d 10.84.0.2 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+$west ping -c 1 -W 2 10.84.0.1 > reply || fail "no reply through DNAT"
+grep -q 'bytes from 10.84.0.1' reply || fail "wrong source on reply"
+is "tracked replies" "$($fabric iptables -nvxL FORWARD | awk '/ESTABLISHED/ {print $1}')" 1
+# A second namespace must not observe changes to the first one's switches.
+$west sh -c 'echo 0 > /proc/sys/net/bridge/bridge-nf-call-iptables'
+is "namespace setting" "$($fabric cat /proc/sys/net/bridge/bridge-nf-call-iptables)" 1
+case "$(uname -r)" in
+    *epitaph*) modprobe br_netfilter ;;
+esac
