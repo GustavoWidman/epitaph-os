@@ -179,3 +179,42 @@ fn fragmented_megabyte_wraps_the_bulk_ring() {
         }
     }
 }
+
+#[test]
+fn queued_short_packets_across_the_link() {
+    let memory = Ram(std::array::from_fn(|_| Cell::new(0)));
+    let mut producer = Producer::new(4096, 8).unwrap();
+    let mut device = Cursor::new(8).unwrap();
+    let td = normal([(0xfff0, 48), (0x44000, 80)].into_iter(), 128, 64).unwrap();
+    assert_eq!(td.len(), 3);
+    assert_eq!(
+        td.iter().map(|t| (t.status >> 17) & 31).collect::<Vec<_>>(),
+        [2, 2, 0]
+    );
+    assert_eq!(
+        td.iter().map(|t| t.control & IOC).collect::<Vec<_>>(),
+        [0, 0, IOC]
+    );
+    for batch in 0..64 {
+        let a = producer.submit(&memory, &td).unwrap();
+        let b = producer.submit(&memory, &td).unwrap();
+        for i in 0..6 {
+            let slot = (batch * 6 + i) % 7;
+            let event = Trb::new(trb::TRANSFER_EVENT, 4096 + 16 * slot, 13 << 24 | 5, 0);
+            let (own, other) = if i < 3 { (a, b) } else { (b, a) };
+            assert!(other.index(event).is_none());
+            let n = (i % 3) as usize;
+            assert_eq!(own.residual(event, &td), Some([117, 85, 5][n]));
+            let invalid = Trb {
+                status: 13 << 24 | 129,
+                ..event
+            };
+            assert!(own.residual(invalid, &td).is_none());
+            assert_eq!(
+                device.consume(&memory, 4096).unwrap().pointer,
+                td[n].pointer
+            );
+        }
+        assert!(device.consume(&memory, 4096).is_none());
+    }
+}
