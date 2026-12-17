@@ -374,11 +374,10 @@ mod tests {
         }
         assert!(bad.is_empty(), "pair_tier={pair_tier:?} bad={bad:#?}");
         for (pi, (guest, host)) in pairs.into_iter().enumerate() {
-            for tier_kind in 0..3 {
+            for (tier_kind, &count) in pair_tier[pi].iter().enumerate() {
                 assert!(
-                    pair_tier[pi][tier_kind] >= 200,
-                    "low count for {guest:?}->{host:?} tier{tier_kind}: {}",
-                    pair_tier[pi][tier_kind]
+                    count >= 200,
+                    "low count for {guest:?}->{host:?} tier{tier_kind}: {count}"
                 );
             }
             assert!(
