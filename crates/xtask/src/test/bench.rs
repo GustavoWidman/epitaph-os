@@ -37,9 +37,9 @@ pub(crate) struct Options {
     /// leaves the kernel of a checkout in `build/<arch>/test`.
     #[arg(long, value_parser = parse_other)]
     against: Vec<(String, PathBuf)>,
-    /// How many times each kernel boots.
-    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
-    rounds: u32,
+    /// How many times each kernel boots. Defaults to five, or three for Cairn.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    rounds: Option<u32>,
     /// The CPUs of the machines.
     #[arg(long, default_value_t = CATALOG_CPUS, value_parser = clap::value_parser!(u32).range(1..))]
     cpus: u32,
@@ -67,6 +67,18 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
             .ok_or("this host runs no machine on its own CPUs; name an --arch to emulate")?,
     };
     let accel = AccelChoice::Auto.of(target)?;
+    if options.filters == ["cairn"] {
+        if options.disk.is_some()
+            || !options.against.is_empty()
+            || options.json.is_some()
+            || options.linux_options.is_some()
+            || options.kernel.kernels().len() != 2
+        {
+            return Err("bench cairn accepts --arch, --cpus and --rounds".into());
+        }
+        return super::cairn::run(target, accel, options.cpus, options.rounds.unwrap_or(3));
+    }
+    let rounds = options.rounds.unwrap_or(5);
     let scripts = catalog::scripts()?;
     let suites = catalog::Suites::load()?;
     let mut kernels = options.kernel.kernels();
@@ -140,21 +152,21 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     }
     println!(
         "\n{} rounds of {} machines with {} CPUs each, one at a time",
-        options.rounds,
+        rounds,
         sides.len(),
         options.cpus
     );
     println!("{} CPUs: {}", target.as_str(), accel.as_str());
     let mut table = Table::default();
     let mut failed = 0;
-    for round in 0..options.rounds as usize {
+    for round in 0..rounds as usize {
         // Each goes first in turn, so that what drifts favors nobody.
         for at in 0..sides.len() {
             let (name, boot) = &sides[(round + at) % sides.len()];
             let log = logs.join(format!("{name}-{}-{round}.log", boot.id()));
             failed += time(name, boot, &runs.join(name), &log, &mut table);
         }
-        println!("round {} of {} done", round + 1, options.rounds);
+        println!("round {} of {} done", round + 1, rounds);
     }
     let _ = fs::remove_dir_all(&runs);
     println!("\n{}", table.text());

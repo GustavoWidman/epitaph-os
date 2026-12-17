@@ -5,6 +5,7 @@
 mod bench;
 mod boot;
 mod build;
+mod cairn;
 mod catalog;
 mod crash;
 mod expect;
