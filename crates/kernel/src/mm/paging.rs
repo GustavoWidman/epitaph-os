@@ -288,9 +288,10 @@ impl LeafTable {
 
 impl HeldTable {
     /// Whether the page at `virt`, which the table covers, is still in swap
-    /// at `entry`.
+    /// at `entry`, whatever bits a CPU set in the entry that is not present.
     pub fn still_swapped(&self, virt: VirtAddr, entry: SwapEntry) -> bool {
-        table(self.frame)[index(virt, 1)].load(Ordering::Relaxed) == entry.pte()
+        let pte = table(self.frame)[index(virt, 1)].load(Ordering::Relaxed);
+        SwapEntry::from_pte(pte) == Some(entry)
     }
 
     /// Maps the page at `virt`, which is in swap, to `frame`, which holds it
