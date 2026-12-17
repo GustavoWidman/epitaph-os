@@ -1,0 +1,217 @@
+//! ipset's protocol, and the references that rules take to live sets.
+
+mod common;
+
+use common::{
+    datagram, extension, hook, ipset, ipset_addr, udp, verdict, Batch, World, ACCEPT, DROP, INSIDE,
+    OUTSIDE,
+};
+use filter::{
+    hooks::Outcome,
+    ipset::Reply,
+    wire::{Attrs, Generic, Put},
+};
+use net::netlink::{messages, Writer};
+use std::time::Duration;
+
+fn status(reply: Reply) -> i32 {
+    match reply {
+        Reply::Done => 0,
+        Reply::Error(data) => i32::from_ne_bytes(data[16..20].try_into().unwrap()),
+        _ => panic!("expected NLMSG_ERROR or success"),
+    }
+}
+
+fn create(world: &World, name: &[u8], kind: &[u8], flags: u32) {
+    let request = ipset(2, 7, name, |o| {
+        o.string(3, kind);
+        o.u8(4, 0);
+        o.u8(5, 2);
+        o.nested(0x8007, |d| d.be32(0x4008, flags));
+    });
+    assert_eq!(status(world.ipset(&request)), 0);
+}
+
+fn ip(world: &World, cmd: u8, name: &[u8], addr: u32) -> i32 {
+    status(world.ipset(&ipset(cmd, 7, name, |o| {
+        o.nested(0x8007, |d| ipset_addr(d, 1, addr))
+    })))
+}
+
+#[test]
+fn dumped_headers_and_socket_indices() {
+    let world = World::new();
+    create(&world, b"one", b"hash:ip", 0);
+    create(&world, b"two", b"hash:ip", 0);
+    let mut option = [0; 44];
+    option[0] = 8;
+    option[4] = 6;
+    option[12..15].copy_from_slice(b"two");
+    world.machine.ipsets.sockopt(&mut option).unwrap();
+    assert_eq!(option[8], 2);
+    assert_eq!(option[12], 1);
+    for n in 1..=2000 {
+        assert_eq!(ip(&world, 9, b"two", n), 0);
+    }
+    for proto in [6, 7] {
+        let Reply::Dump(mut dump) = world.ipset(&ipset(8, proto, b"two", |_| {})) else {
+            panic!()
+        };
+        let mut addresses = Vec::new();
+        loop {
+            let mut writer = Writer::new(1024);
+            let end = dump.fill(&mut writer);
+            for message in messages(&writer.into_bytes()) {
+                let (_, data) = message.parse::<Generic>().unwrap();
+                let a = Attrs::new(data);
+                assert_eq!(a.u8(1).unwrap(), Some(proto));
+                assert_eq!(a.has(7), addresses.is_empty());
+                assert_eq!(a.has(11), addresses.is_empty() && proto == 7);
+                for (_, d) in a.nested(8).unwrap().iter() {
+                    addresses.push(Attrs::new(d).nested(1).unwrap().need32(1).unwrap());
+                }
+            }
+            if end {
+                break;
+            }
+        }
+        addresses.sort();
+        assert_eq!(addresses, (1..=2000).collect::<Vec<_>>());
+    }
+    assert_eq!(
+        status(world.ipset(&ipset(5, 7, b"two", |o| o.string(3, b"new")))),
+        0
+    );
+    option[0] = 7;
+    option[8] = 1;
+    world.machine.ipsets.sockopt(&mut option[..40]).unwrap();
+    assert_eq!(&option[8..12], b"new\0");
+    let Reply::Message(data) = world.ipset(&ipset(14, 7, b"new", |_| {})) else {
+        panic!()
+    };
+    assert_eq!(Attrs::new(&data[20..]).be16(11).unwrap(), Some(1));
+    let Reply::Message(data) = world.ipset(&ipset(15, 7, b"", |o| o.be16(0x400b, 1))) else {
+        panic!()
+    };
+    assert_eq!(
+        Attrs::new(&data[20..]).string(2, 32).unwrap(),
+        Some(&b"new"[..])
+    );
+}
+
+#[test]
+fn restore_points_at_the_first_bad_line() {
+    let world = World::new();
+    create(&world, b"s", b"hash:ip", 0);
+    let req = ipset(9, 7, b"s", |o| {
+        o.be32(0x4009, 15);
+        o.nested(0x8008, |adt| {
+            for (line, addr) in [(15, 1), (17, 1), (18, 2)] {
+                adt.nested(0x8007, |d| {
+                    ipset_addr(d, 1, addr);
+                    d.be32(0x4009, line);
+                });
+            }
+        });
+    });
+    let Reply::Error(error) = world.ipset(&req) else {
+        panic!()
+    };
+    assert_eq!(Attrs::new(&error[40..]).need32(9).unwrap(), 17);
+    assert_eq!(status(Reply::Error(error)), -4103);
+    assert_eq!(ip(&world, 11, b"s", 1), 0);
+    assert_eq!(ip(&world, 11, b"s", 2), -4103);
+}
+
+#[test]
+fn network_exceptions_and_expiry() {
+    let world = World::new();
+    let req = ipset(2, 7, b"n", |o| {
+        o.string(3, b"hash:net");
+        o.u8(4, 7);
+        o.u8(5, 2);
+        o.nested(0x8007, |d| d.be32(0x4006, 0));
+    });
+    assert_eq!(status(world.ipset(&req)), 0);
+    for (bits, flags, seconds) in [(8, 0, 0), (24, 4, 5)] {
+        let req = ipset(9, 7, b"n", |o| {
+            o.nested(0x8007, |d| {
+                ipset_addr(d, 1, 0x0a000011);
+                d.u8(3, bits);
+                d.be32(0x4008, flags);
+                d.be32(0x4006, seconds);
+            })
+        });
+        assert_eq!(status(world.ipset(&req)), 0);
+    }
+    assert_eq!(ip(&world, 11, b"n", 0x0a000012), -4103);
+    assert_eq!(ip(&world, 11, b"n", 0x0aff0012), 0);
+    world.machine.wait(Duration::from_secs(6));
+    assert_eq!(ip(&world, 11, b"n", 0x0a000012), 0);
+}
+
+fn fate(world: &World) -> Outcome {
+    let mut packet = datagram(udp(
+        ([10, 0, 0, 5].into(), 1000),
+        ([192, 0, 2, 5].into(), 2000),
+        b"hello",
+    ));
+    world.forward(&mut packet, &INSIDE, &OUTSIDE)
+}
+
+#[test]
+fn revisions_follow_a_swap_and_invalidate_cached_hits_and_misses() {
+    for revision in 0..=4 {
+        let mut world = World::new();
+        create(&world, b"s", b"hash:ip", 0);
+        create(&world, b"t", b"hash:ip", 0);
+        let mut info = vec![0; [32, 8, 8, 48, 48][revision as usize]];
+        if revision == 0 {
+            info[4] = 1;
+        } else {
+            info[2] = 1;
+            info[3] = 2;
+        }
+        world.load(
+            &Batch::new(2)
+                .table()
+                .base("f", "filter", (hook::FORWARD, 0), DROP)
+                .rule(
+                    "f",
+                    &[
+                        extension("match", "set", revision, &info),
+                        verdict(ACCEPT, None),
+                    ],
+                )
+                .end(),
+        );
+        assert_eq!(fate(&world), Outcome::Drop);
+        assert_eq!(status(world.ipset(&ipset(3, 7, b"s", |_| {}))), -4100);
+        assert_eq!(ip(&world, 9, b"s", 0x0a000005), 0);
+        assert_eq!(fate(&world), Outcome::Accept);
+        assert_eq!(ip(&world, 10, b"s", 0x0a000005), 0);
+        assert_eq!(fate(&world), Outcome::Drop);
+        assert_eq!(ip(&world, 9, b"t", 0x0a000005), 0);
+        assert_eq!(
+            status(world.ipset(&ipset(6, 7, b"s", |o| o.string(3, b"t")))),
+            0
+        );
+        assert_eq!(fate(&world), Outcome::Accept);
+    }
+}
+
+#[test]
+fn released_memory_can_be_reused() {
+    let mut world = World::new();
+    world.limits.memory = 8192;
+    create(&world, b"s", b"hash:ip", 0);
+    assert_eq!(ip(&world, 9, b"s", 1), 0);
+    assert!((2..100).any(|n| ip(&world, 9, b"s", n) == -(abi::Errno::ENOMEM as i32)));
+    let table = Batch::new(2).table().end();
+    assert!(world
+        .run(&table)
+        .iter()
+        .any(|ack| ack.error == Some(abi::Errno::ENOMEM)));
+    assert_eq!(status(world.ipset(&ipset(4, 7, b"", |_| {}))), 0);
+    world.load(&table);
+}

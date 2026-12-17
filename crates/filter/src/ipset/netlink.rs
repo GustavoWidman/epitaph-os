@@ -146,13 +146,19 @@ impl<'a> Attrs<'a> {
         }
     }
     fn address(&self, k: u16, width: u8) -> Result<u128> {
-        let mut address=None;
-        attributes(self.nested(k)?,|kind,bytes|{
-            if width==32 && kind==1|ORDER {address=Some(u128::from(u32::from_be_bytes(bytes.try_into().map_err(|_|4109)?)))}
-            if width==128 && kind==2|ORDER {address=Some(u128::from_be_bytes(bytes.try_into().map_err(|_|4110)?))}
+        let mut address = None;
+        attributes(self.nested(k)?, |kind, bytes| {
+            if width == 32 && kind == 1 | ORDER {
+                address = Some(u128::from(u32::from_be_bytes(
+                    bytes.try_into().map_err(|_| 4109)?,
+                )))
+            }
+            if width == 128 && kind == 2 | ORDER {
+                address = Some(u128::from_be_bytes(bytes.try_into().map_err(|_| 4110)?))
+            }
             Ok(())
         })?;
-        address.ok_or(if width==32{4109}else{4110})
+        address.ok_or(if width == 32 { 4109 } else { 4110 })
     }
 }
 
