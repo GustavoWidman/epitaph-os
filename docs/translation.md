@@ -328,3 +328,14 @@ The [bit operation table](../tests/translate/bmi.rs) supplies another
 compare them with independent integer operations and with the CPU when
 available. The inventory excludes the XSAVE family and XGETBV, which
 would also be needed to advertise AVX to programs.
+
+## Applications
+
+Run `EPITAPH_TRANSLATE_APPS=1 cargo xtask test apps --kernel epitaph
+--arch aarch64 --jobs 2` for x86 programs on Arm, or choose
+`--arch x86_64` for Arm programs on x86. The runner, shell and installer
+are native. The profile on the disk contains the other architecture's
+programs and libraries. The installer registers the translator before
+the shell adds that profile to its search path. A run restricted to
+`apps::commands` needs only bash and coreutils. Omit
+`EPITAPH_TRANSLATE_APPS` to test the corresponding native profile.

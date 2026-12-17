@@ -1,6 +1,10 @@
 # Read by every script of the suite.
 set -eu
 exec 2>&1
+if test -x /libexec/apps/install; then
+    /libexec/apps/install
+    export EPITAPH_TRANSLATE_LOG=1
+fi
 PATH=/nix/profile/bin:/bin:/sbin
 HOME=/root
 export PATH HOME

@@ -282,14 +282,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                         translator::programs(target, &mut tests)?;
                     }
                     let dynamic = user_tests.iter().any(|t| t.name() == "translator_dynamic");
-                    let store = dynamic
-                        .then(|| {
-                            nix_store::foreign(match target {
-                                Target::Aarch64 => "EPITAPH_TRANSLATED_X86_64",
-                                Target::X86_64 => "EPITAPH_TRANSLATED_AARCH64",
-                            })
-                        })
-                        .transpose()?;
+                    let store = dynamic.then(|| translator::commands(target)).transpose()?;
                     build_test_initramfs(
                         target,
                         "user",
@@ -338,19 +331,52 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 }
             }
             if apps {
-                let mut paths = nix_store::fetch(target.apps_env())?;
-                paths.add(liburing_tests(target)?)?;
-                paths.add(nix_store::build(&format!("ltp-tests-{}", target.as_str()))?)?;
+                let mut tools = vec![(
+                    "apps/setup.sh".into(),
+                    userspace_dir().join("apps/lib/setup.sh"),
+                )];
+                let foreign = std::env::var_os("EPITAPH_TRANSLATE_APPS").is_some();
+                let arch = if foreign {
+                    tools.push(("apps/translator".into(), translator::build(target)?));
+                    tools.push((
+                        "apps/install".into(),
+                        translator::example(target, "install")?,
+                    ));
+                    match target {
+                        Target::X86_64 => Target::Aarch64,
+                        Target::Aarch64 => Target::X86_64,
+                    }
+                } else {
+                    target
+                };
+                let selected = |name: &str| {
+                    boots
+                        .iter()
+                        .any(|boot| boot.expected.iter().any(|t| t == name))
+                };
+                let commands_only = suites.apps.iter().all(|test| {
+                    test.name() == "commands" || !selected(&format!("apps::{}", test.name()))
+                });
+                let mut paths = if foreign && commands_only {
+                    translator::commands(target)?
+                } else if foreign {
+                    nix_store::foreign(arch.apps_env())?
+                } else {
+                    nix_store::fetch(arch.apps_env())?
+                };
+                if selected("apps::liburing") {
+                    paths.add(liburing_tests(arch)?)?;
+                }
+                if selected("apps::ltp") {
+                    paths.add(nix_store::build(&format!("ltp-tests-{}", arch.as_str()))?)?;
+                }
                 build_store_disk(
                     target,
                     Image::Apps.as_str(),
                     Image::Apps.test_deadline(),
                     &runner,
                     &files(&suites.apps, &binaries),
-                    &[(
-                        "apps/setup.sh".to_string(),
-                        userspace_dir().join("apps/lib/setup.sh"),
-                    )],
+                    &tools,
                     &paths,
                 )?;
             }

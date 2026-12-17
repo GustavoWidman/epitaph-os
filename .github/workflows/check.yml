@@ -120,6 +120,11 @@ jobs:
             build/test-logs/
             build/test-results.json
           if-no-files-found: ignore
+      - name: Run foreign bash and coreutils from a native shell
+        if: matrix.root == 'disk' && matrix.arch == 'x86_64'
+        env:
+          EPITAPH_TRANSLATE_APPS: '1'
+        run: cargo xtask test apps::commands --arch x86_64 --kernel epitaph --jobs 2
       - uses: ./.github/actions/save
         with:
           cache: ${{ matrix.arch }}-${{ matrix.root }}
