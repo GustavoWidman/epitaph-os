@@ -53,7 +53,8 @@ behind that sit the pieces a linux program expects to find:
 - **supervision**: pidfds that never name the wrong process, cgroup v2 with cpu weights and
   quotas, memory limits that kill nobody outside the group, process limits, a freezer and a kill
   file that ends a fork bomb in one write, and inotify.
-- **terminals** on the serial port or as pseudo-terminals from `/dev/ptmx`, with job control.
+- **terminals** on the firmware display with usb and ps/2 keyboards, on the serial port or as
+  pseudo-terminals from `/dev/ptmx`, with job control.
   nixpkgs' `sshd` logs an ordinary user in over loopback, privilege separation and sandbox on.
 - **files** through a vfs with tmpfs, procfs, devtmpfs, devpts, cgroup2, overlayfs and ext4, read-write
   through a jbd2 journal that replays what linux leaves behind. file data lives in a page cache that `read`,
@@ -327,6 +328,8 @@ add each kind of test.
 │   ├── random/        # the random number generator behind getrandom and the vdso
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
 │   ├── overlay/       # several directories shown as one, with linux's layout on disk
+│   ├── keymap/        # keyboard tables, modifiers and console keys
+│   ├── screen/        # console cells, scrollback, fonts and rendering
 │   ├── tty/           # the linux tty line discipline as a pure state machine
 │   ├── ext4/          # ext4 and its jbd2 journal, tested against e2fsck and linux
 │   ├── ipc/           # system v objects and posix message queues
