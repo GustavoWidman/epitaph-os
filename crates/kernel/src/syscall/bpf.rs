@@ -203,8 +203,7 @@ fn load(attributes: &Attributes) -> Result {
     if !capable(Capability::NetAdmin) {
         return Err(Errno::EPERM);
     }
-    // Past the type to attach it as, which does not matter for these, there
-    // are only descriptions of the program's source, and its maps.
+    // The legacy skb programs may be attached in either direction.
     if !matches!(kind, DEVICE_PROGRAM | SKB_PROGRAM)
         || attributes.word(64) != 0
         || (kind == SKB_PROGRAM && attributes.word(68) > 1)
@@ -327,7 +326,9 @@ fn attach(attributes: &Attributes) -> Result {
     }
     let sharing = Sharing::from_flags(flags & !REPLACE)?;
     let filter = program(attributes.word(4))?;
-    if (hook == Hook::Device) != matches!(filter.program, Program::Device(_)) {
+    if !capable(Capability::NetAdmin)
+        || (hook == Hook::Device) != matches!(filter.program, Program::Device(_))
+    {
         return Err(Errno::EINVAL);
     }
     let group = file(attributes.word(0))?;
@@ -438,7 +439,7 @@ fn info(attributes: &Attributes) -> Result {
     let mut words = asked.words;
     let mut set = |at: usize, value: u32| words[at / 4] = value;
     // How much there is of what it has not: machine code and its symbols,
-    // maps, descriptions of its functions and lines, and tags of its parts.
+    // descriptions of its functions and lines, and tags of its parts.
     for count in [16, 20, 52, 104, 108, 144, 148, 168, 180] {
         set(count, 0);
     }

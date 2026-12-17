@@ -111,6 +111,21 @@ fn attached() {
     let deny = load(&[instruction(0xb7, 0, 0, 0, 0), EXIT]).unwrap();
     let pass = load(&[instruction(0xb7, 0, 0, 0, 1), EXIT]).unwrap();
     change(8, &top, deny, OUT, OVERRIDE).unwrap();
+    isolated(|| {
+        become_user(1000, 100, &[]);
+        expect(
+            change(8, &below, pass, OUT, OVERRIDE),
+            Err(EINVAL),
+            "attach with inherited descriptors",
+        );
+        expect(
+            change(9, &top, deny, OUT, 0),
+            Ok(0),
+            "detach with inherited descriptors",
+        );
+    });
+    assert!(query(&below, OUT).is_empty());
+    change(8, &top, deny, OUT, OVERRIDE).unwrap();
     change(8, &below, pass, OUT, OVERRIDE).unwrap();
     assert_eq!(query(&below, OUT), [info(pass)[1]]);
     change(9, &below, pass, OUT, 0).unwrap();

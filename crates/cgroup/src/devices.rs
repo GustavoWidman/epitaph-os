@@ -5,6 +5,8 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use bpf::{device, skb};
 
+use crate::{Id, Result, Tree};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hook {
     Ingress,
@@ -26,8 +28,6 @@ impl Program {
         }
     }
 }
-
-use crate::{Id, Result, Tree};
 
 /// How many programs one group takes, `BPF_CGROUP_MAX_PROGS`.
 const MAX: usize = 64;
