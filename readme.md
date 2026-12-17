@@ -359,7 +359,7 @@ add each kind of test.
 │   └── expected-failures
 ├── loader/            # systemd-boot configuration
 ├── targets/           # custom target specs, kept for reference
-└── docs/              # architecture, boot, native calls, nixos, testing and the roadmap
+└── docs/              # architecture, boot, native calls, nixos, testing, the roadmap, cairn
 ```
 
 ## hacking on it
