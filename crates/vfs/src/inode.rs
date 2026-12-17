@@ -1,6 +1,6 @@
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::Range;
@@ -323,17 +323,26 @@ pub struct FileUsage {
     opens: Mutex<Opens>,
 }
 
-/// Called after counting an open, without the count lock held.
+/// Called after counting an open, without any count lock held.
 type BreakLeases = fn(&Arc<dyn Inode>, bool, bool) -> Result<()>;
+
+/// Leases and their waiters stay on the inode where they were taken.
+/// Every layer holding the data also checks that inode on open.
+#[derive(Clone)]
+struct Hook {
+    view: Weak<dyn Inode>,
+    check: BreakLeases,
+}
 
 #[derive(Default)]
 struct Opens {
     total: usize,
     writers: usize,
-    breaker: Option<BreakLeases>,
-    /// The real inode an overlay currently reads and writes. Its counts
-    /// include ours, even for readers opened before a copy-up.
-    backing: Option<Arc<dyn Inode>>,
+    hooks: Vec<Hook>,
+    /// During copy-up the upper inode needs the counts and hooks before
+    /// it gets a name. Keep them on the lower until the switch finishes.
+    lower: Option<Arc<dyn Inode>>,
+    upper: Option<Arc<dyn Inode>>,
 }
 
 impl core::fmt::Debug for Opens {
@@ -345,45 +354,118 @@ impl core::fmt::Debug for Opens {
     }
 }
 
-impl FileUsage {
-    /// Switch an overlay's open counts along with its data. Lock from
-    /// the overlay towards its backing. No lease callback runs here.
-    pub fn set_backing(&self, backing: &Arc<dyn Inode>) {
-        let mut opens = self.opens.lock();
-        if opens
-            .backing
-            .as_ref()
-            .is_some_and(|old| same_inode(old, backing))
-        {
-            return;
+impl Opens {
+    fn layers(&self) -> impl Iterator<Item = (&FileUsage, bool)> {
+        self.lower
+            .iter()
+            .map(|i| (i, true))
+            .chain(self.upper.iter().map(|i| (i, false)))
+            .filter_map(|(inode, lower)| Some((inode.usage()?, lower)))
+    }
+
+    fn register(&mut self, hook: &Hook) {
+        self.hooks.retain(|old| old.view.strong_count() != 0);
+        if !self.hooks.iter().any(|old| old.view.ptr_eq(&hook.view)) {
+            self.hooks.push(hook.clone());
         }
-        if let Some(usage) = backing.usage() {
-            usage.count(backing, opens.total, opens.writers);
+    }
+
+    fn count(&mut self, total: usize, writers: usize, hooks: &[Hook]) {
+        self.total += total;
+        self.writers += writers;
+        for hook in hooks {
+            self.register(hook);
         }
-        if let Some(old) = opens.backing.replace(backing.clone()) {
-            if let Some(usage) = old.usage() {
-                usage.uncount(opens.total, opens.writers);
+        for (layer, lower) in self.layers() {
+            layer
+                .opens
+                .lock()
+                .count(total, if lower { 0 } else { writers }, hooks);
+        }
+    }
+
+    fn uncount(&mut self, total: usize, writers: usize, hooks: &[Hook]) {
+        self.total -= total;
+        self.writers -= writers;
+        // Once the last description closes no lease can remain. Remove
+        // its forwarded checks even if the backing has other open views.
+        let removed = if self.total == 0 {
+            core::mem::take(&mut self.hooks)
+        } else {
+            if !hooks.is_empty() {
+                self.hooks
+                    .retain(|old| !hooks.iter().any(|hook| old.view.ptr_eq(&hook.view)));
+            }
+            Vec::new()
+        };
+        let hooks = if removed.is_empty() { hooks } else { &removed };
+        for (layer, lower) in self.layers() {
+            layer
+                .opens
+                .lock()
+                .uncount(total, if lower { 0 } else { writers }, hooks);
+        }
+    }
+
+    /// A write or O_TRUNC will use the upper even if it does not exist
+    /// yet. Copying from the lower must not break a lease on that file.
+    fn checks(&self, changing: bool, out: &mut Vec<Hook>) {
+        for hook in &self.hooks {
+            if !out.iter().any(|seen| seen.view.ptr_eq(&hook.view)) {
+                out.push(hook.clone());
+            }
+        }
+        for (layer, lower) in self.layers() {
+            if !lower || !changing {
+                layer.opens.lock().checks(changing, out);
             }
         }
     }
 
-    /// The inode on which a grant excludes new opens.
-    pub fn lease_inode(inode: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
-        let mut real = inode.clone();
-        loop {
-            let next = real.usage()?.opens.lock().backing.clone();
-            match next {
-                Some(next) => real = next,
-                None => return Some(real),
-            }
+    fn set_layer(&mut self, next: Option<&Arc<dyn Inode>>, lower: bool) {
+        let slot = if lower {
+            &mut self.lower
+        } else {
+            &mut self.upper
+        };
+        match (slot.as_ref(), next) {
+            (Some(old), Some(new)) if same_inode(old, new) => return,
+            (None, None) => return,
+            _ => {}
         }
+        let writers = if lower { 0 } else { self.writers };
+        if let Some(usage) = next.and_then(|inode| inode.usage()) {
+            usage.opens.lock().count(self.total, writers, &self.hooks);
+        }
+        if let Some(usage) = slot.as_ref().and_then(|inode| inode.usage()) {
+            usage.opens.lock().uncount(self.total, writers, &self.hooks);
+        }
+        *slot = next.cloned();
+    }
+}
+
+impl FileUsage {
+    /// Lock from the overlay towards its layers. No lease callback runs
+    /// here. A layer without open counts leaves the overlay in charge.
+    pub fn set_backing(&self, lower: Option<&Arc<dyn Inode>>, upper: Option<&Arc<dyn Inode>>) {
+        let mut opens = self.opens.lock();
+        opens.set_layer(upper, false);
+        opens.set_layer(lower, true);
     }
 
     /// Under the kernel's lock for the leases of this inode, check for
     /// conflicting opens and make subsequent opens consult those leases.
     /// Either the grant sees the open, or the open sees the breaker and
     /// must take the same kernel lock before proceeding.
-    pub fn check_lease(&self, exclusive: bool, breaker: BreakLeases) -> Result<()> {
+    pub fn check_lease(inode: &Arc<dyn Inode>, exclusive: bool, check: BreakLeases) -> Result<()> {
+        let hook = Hook {
+            view: Arc::downgrade(inode),
+            check,
+        };
+        inode.usage().ok_or(Errno::EINVAL)?.check(exclusive, &hook)
+    }
+
+    fn check(&self, exclusive: bool, hook: &Hook) -> Result<()> {
         let mut opens = self.opens.lock();
         let conflict = if exclusive {
             opens.total != 1 || self.write_count.load(Ordering::Acquire) < 0
@@ -393,59 +475,45 @@ impl FileUsage {
         if conflict {
             return Err(Errno::EAGAIN);
         }
-        opens.breaker = Some(breaker);
-        Ok(())
-    }
-
-    fn count(
-        &self,
-        inode: &Arc<dyn Inode>,
-        total: usize,
-        writers: usize,
-    ) -> Option<(BreakLeases, Arc<dyn Inode>)> {
-        let mut opens = self.opens.lock();
-        opens.total += total;
-        opens.writers += writers;
-        match &opens.backing {
-            Some(real) => real.usage()?.count(real, total, writers),
-            None => opens.breaker.map(|check| (check, inode.clone())),
-        }
-    }
-
-    fn uncount(&self, total: usize, writers: usize) {
-        let mut opens = self.opens.lock();
-        opens.total -= total;
-        opens.writers -= writers;
-        if let Some(usage) = opens.backing.as_ref().and_then(|real| real.usage()) {
-            usage.uncount(total, writers);
-        }
-    }
-
-    pub(crate) fn open(&self, inode: &Arc<dyn Inode>, write: bool, flags: OpenFlags) -> Result<()> {
-        if let Some((check, real)) = self.count(inode, 1, usize::from(write)) {
-            check(&real, write, flags.contains(OpenFlags::O_NONBLOCK))
-                .inspect_err(|_| self.close(write))?;
+        opens.register(hook);
+        for (layer, _) in opens.layers() {
+            layer.check(exclusive, hook)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn open(&self, write: bool, flags: OpenFlags) -> Result<()> {
+        let hooks = {
+            let mut opens = self.opens.lock();
+            opens.count(1, usize::from(write), &[]);
+            let mut hooks = Vec::new();
+            opens.checks(write || flags.contains(OpenFlags::O_TRUNC), &mut hooks);
+            hooks
+        };
+        let nonblocking = flags.contains(OpenFlags::O_NONBLOCK);
+        let check = |hook: &Hook, nowait| match hook.view.upgrade() {
+            Some(view) => (hook.check)(&view, write, nowait),
+            None => Ok(()),
+        };
+        // Notify holders on every view before sleeping on any one of them.
+        let result = if hooks.len() > 1 {
+            let mut result = Ok(());
+            for hook in &hooks {
+                result = result.and(check(hook, true));
+            }
+            if !nonblocking && result == Err(Errno::EAGAIN) {
+                hooks.iter().try_for_each(|hook| check(hook, false))
+            } else {
+                result
+            }
+        } else {
+            hooks.iter().try_for_each(|hook| check(hook, nonblocking))
+        };
+        result.inspect_err(|_| self.close(write))
     }
 
     pub(crate) fn close(&self, write: bool) {
-        self.uncount(1, usize::from(write));
-    }
-
-    /// Keep grants out while an overlay moves its opens to a new inode.
-    /// Never wait for a lease while holding the overlay's copy-up lock.
-    pub fn while_copying<T>(
-        inode: &Arc<dyn Inode>,
-        change: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        let Some(usage) = inode.usage() else {
-            return change();
-        };
-        usage.open(inode, true, OpenFlags::O_NONBLOCK)?;
-        let result = change();
-        usage.close(true);
-        result
+        self.opens.lock().uncount(1, usize::from(write), &[]);
     }
 
     /// `ETXTBSY` while the file runs.

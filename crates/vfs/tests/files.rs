@@ -663,10 +663,15 @@ fn an_unnamed_file_takes_seals_and_keeps_them() {
 #[test]
 fn a_lease_sees_opens_in_progress_and_forgets_failed_ones() {
     fn refuse(inode: &Arc<dyn vfs::Inode>, write: bool, nonblocking: bool) -> vfs::Result<()> {
-        let usage = inode.usage().unwrap();
-        assert_eq!(usage.check_lease(true, refuse), Err(Errno::EAGAIN));
+        assert_eq!(
+            vfs::FileUsage::check_lease(inode, true, refuse),
+            Err(Errno::EAGAIN)
+        );
         if write {
-            assert_eq!(usage.check_lease(false, refuse), Err(Errno::EAGAIN));
+            assert_eq!(
+                vfs::FileUsage::check_lease(inode, false, refuse),
+                Err(Errno::EAGAIN)
+            );
         }
         Err(if nonblocking {
             Errno::EAGAIN
@@ -678,11 +683,11 @@ fn a_lease_sees_opens_in_progress_and_forgets_failed_ones() {
     let world = World::new();
     world.write_file("/f", b"data");
     let path = world.lookup("/f").unwrap();
-    let usage = path.inode().usage().unwrap();
+    let inode = path.inode();
     let fd = world.open("/f", RDONLY, 0).unwrap();
     let file = world.file(fd);
     world.files.close(fd).unwrap();
-    usage.check_lease(true, refuse).unwrap();
+    vfs::FileUsage::check_lease(inode, true, refuse).unwrap();
     assert_eq!(world.open("/f", RDONLY, 0), Err(Errno::EINTR));
     assert_eq!(
         world.open("/f", WRONLY | OpenFlags::O_NONBLOCK, 0),
@@ -690,8 +695,8 @@ fn a_lease_sees_opens_in_progress_and_forgets_failed_ones() {
     );
     assert_eq!(path.truncate(&world.cred, 0), Err(Errno::EINTR));
     assert_eq!(path.stat().size, 4);
-    usage.check_lease(true, refuse).unwrap();
-    usage.check_lease(false, refuse).unwrap();
+    vfs::FileUsage::check_lease(inode, true, refuse).unwrap();
+    vfs::FileUsage::check_lease(inode, false, refuse).unwrap();
     drop(file);
     path.run().unwrap();
 }
@@ -720,15 +725,14 @@ fn an_open_and_a_lease_cannot_pass_each_other() {
         let name = if grant_first { "/grant" } else { "/open" };
         let fd = world.open(name, CREAT | RDONLY, 0o600).unwrap();
         let path = world.lookup(name).unwrap();
-        let usage = path.inode().usage().unwrap();
+        let inode = path.inode();
         std::thread::scope(|scope| {
             let (send, counted) = mpsc::channel();
             *COUNTED.lock().unwrap() = Some(send);
             let mut held = HELD.lock().unwrap();
-            // In the open-first case a previous lease left a hook but
-            // has already gone. Otherwise pause the first grant here,
-            // between checking for opens and publishing the lease.
-            usage.check_lease(true, check).unwrap();
+            // Install the check that pauses the opener. For grant-first
+            // this also starts the grant, paused until we publish it below.
+            vfs::FileUsage::check_lease(inode, true, check).unwrap();
             let opening = scope.spawn(|| world.open(name, WRONLY, 0));
             counted.recv_timeout(Duration::from_secs(10)).unwrap();
             if grant_first {
@@ -738,8 +742,14 @@ fn an_open_and_a_lease_cannot_pass_each_other() {
             } else {
                 // Pause the writer between counting and checking. Even
                 // a read lease must see it before it finishes opening.
-                assert_eq!(usage.check_lease(false, check), Err(Errno::EAGAIN));
-                assert_eq!(usage.check_lease(true, check), Err(Errno::EAGAIN));
+                assert_eq!(
+                    vfs::FileUsage::check_lease(inode, false, check),
+                    Err(Errno::EAGAIN)
+                );
+                assert_eq!(
+                    vfs::FileUsage::check_lease(inode, true, check),
+                    Err(Errno::EAGAIN)
+                );
                 drop(held);
                 world.files.close(opening.join().unwrap().unwrap()).unwrap();
             }
