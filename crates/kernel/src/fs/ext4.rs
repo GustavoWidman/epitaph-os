@@ -87,7 +87,7 @@ use crate::{
 };
 
 mod fiemap;
-pub use fiemap::fiemap;
+pub use fiemap::{fiemap, swap_runs};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// Files whose writeback is in flight at once.

@@ -276,6 +276,16 @@ impl HeldTable {
     }
 }
 
+impl LeafTable {
+    /// Notes that the page at `virt`, which the table covers and where
+    /// nothing is, is in swap at `entry`.
+    pub fn place_swapped(&mut self, virt: VirtAddr, entry: SwapEntry) {
+        let place = &table(self.frame)[index(virt, 1)];
+        debug_assert_eq!(place.load(Ordering::Relaxed), 0);
+        place.store(entry.pte(), Ordering::Relaxed);
+    }
+}
+
 impl HeldTable {
     /// Whether the page at `virt`, which the table covers, is still in swap
     /// at `entry`.

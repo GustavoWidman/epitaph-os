@@ -56,7 +56,8 @@ pub struct PageInfo {
     /// `cgroup::memory` notes of it, or 0.
     next: AtomicU32,
     /// The free block before. While the block is a page table, whether a CPU
-    /// holds it.
+    /// holds it. While it is a page of a program in the swap cache, the
+    /// note of its swap entry; otherwise `NO_PFN`.
     prev: AtomicU32,
 }
 
@@ -107,6 +108,30 @@ impl PageInfo {
     #[inline]
     pub fn set_note(&self, note: u32) {
         self.next.store(note, Ordering::Relaxed);
+    }
+
+    /// The swap entry whose page the frame holds, as `mm::swap` notes it,
+    /// for a page of a program.
+    #[inline]
+    pub fn swap_note(&self) -> Option<u32> {
+        match self.prev.load(Ordering::Acquire) {
+            // A page table's: never a program's page.
+            0 | 1 | NO_PFN => None,
+            note => Some(note),
+        }
+    }
+
+    /// Notes the swap entry of the page, or `NO_PFN` for none, under the
+    /// lock of the swap area.
+    #[inline]
+    pub fn set_swap_note(&self, note: u32) {
+        self.prev.store(note, Ordering::Release);
+    }
+
+    /// Takes away a reference that is certainly not the last.
+    pub fn put_not_last(&self) {
+        let previous = self.refcount.fetch_sub(1, Ordering::AcqRel);
+        assert!(previous > 1, "dropping the last reference to a frame");
     }
 
     /// Where the first free object of a slab is, as `heap` counts. A slab's
@@ -504,6 +529,7 @@ fn release(pfn: usize, order: usize) {
         info.set_note(0);
     }
     info.object.store(0, Ordering::Relaxed);
+    info.prev.store(NO_PFN, Ordering::Relaxed);
     if order == 0 {
         let cached = cache::with_frames(|frames| {
             if !frames.push(pfn as u32) {
@@ -557,7 +583,15 @@ pub fn put_frames(frames: PhysAddr) {
     assert!(previous != 0, "reference count underflow");
     if previous == 1 {
         release(frames.pfn(), info.order());
+    } else if previous == 2 && info.swap_note().is_some() {
+        // Only the swap cache has the page now.
+        super::swap::unmapped(frames);
     }
+}
+
+/// How many frames are free, with those that CPUs keep.
+pub fn free_pages() -> usize {
+    FRAMES.lock().free_pages + cache::CACHED_FRAMES.load(Ordering::Relaxed)
 }
 
 /// Hands a frame the loader reserved, such as a table of the identity map,
@@ -627,6 +661,7 @@ impl FreeLists {
         let info = self.info(pfn).unwrap();
         info.set(FrameState::Allocated, order);
         info.set_note(0);
+        info.prev.store(NO_PFN, Ordering::Relaxed);
         info.refcount.store(1, Ordering::Release);
         self.free_pages -= 1 << order;
         Some(pfn)
@@ -639,6 +674,7 @@ impl FreeLists {
             let info = self.info(pfn).unwrap();
             info.set(FrameState::Allocated, 0);
             info.set_note(0);
+            info.prev.store(NO_PFN, Ordering::Relaxed);
             info.refcount.store(1, Ordering::Release);
         }
         Some(first)

@@ -1,0 +1,247 @@
+//! What swap does in an address space: pages of private memory age, go
+//! out, and come back for `swapoff`.
+
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use ::swap::Entry;
+use cgroup::memory::Kind;
+
+use super::{page_flags, take_out, usage::is_memory, AddressSpace, Resident, Sharing, Traits, Vma};
+use crate::{
+    cgroup::memory::{self, Account},
+    mm::{
+        paging::{self, Entry as Place, Leaf},
+        swap,
+        tlb::{Batch, Scope},
+        VirtAddr, PAGE_SIZE,
+    },
+};
+
+/// What [`AddressSpace::scan`] did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Scanned {
+    /// The pages of addresses it went through.
+    pub looked: u64,
+    /// Whether it came to the end of the address space and began again.
+    pub wrapped: bool,
+    /// Whether a page could not go for want of room in swap.
+    pub full: bool,
+}
+
+impl Vma {
+    /// Whether its pages may go to swap: those of private memory that is
+    /// not locked.
+    fn swaps(&self) -> bool {
+        self.sharing == Sharing::Private && !self.traits.contains(Traits::LOCKED)
+    }
+}
+
+/// What happens to one page that a scan finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Push {
+    /// It goes out unless it was used since the last look.
+    Old,
+    /// It goes out now.
+    Now,
+    /// It only ages: `MADV_COLD`.
+    Age,
+}
+
+impl AddressSpace {
+    /// Looks at pages of private memory from where the last scan ended, for
+    /// `budget` pages of addresses: a page that was used since the last
+    /// look is noted as not, and one that was not goes to swap, or is
+    /// dropped if its mapping is droppable. With `account`, only its pages
+    /// do. Adds the entries of the pages that went to `out`, which the
+    /// caller writes once it has dropped the lock.
+    pub fn scan(
+        &mut self,
+        budget: u64,
+        account: Option<&Account>,
+        out: &mut Vec<Entry>,
+    ) -> Scanned {
+        let mut scanned = Scanned::default();
+        let mut at = self.scan_from;
+        let mut gone = Resident::default();
+        let mut batch = Batch::new(Scope::User(&self.root));
+        while scanned.looked < budget && !scanned.full {
+            let next = self.mapping_from(VirtAddr::new(at));
+            let Some(vma) = next else {
+                if scanned.wrapped {
+                    break;
+                }
+                scanned.wrapped = true;
+                at = 0;
+                continue;
+            };
+            let start = at.max(vma.start.as_u64());
+            let left = (budget - scanned.looked) * PAGE_SIZE as u64;
+            let end = vma.end.as_u64().min(start.saturating_add(left));
+            if vma.swaps() {
+                let pieces = PushPieces {
+                    vma,
+                    account,
+                    how: Push::Old,
+                };
+                pieces.walk(
+                    self.root.table(),
+                    start..end,
+                    &mut batch,
+                    &mut gone,
+                    out,
+                    &mut scanned,
+                );
+            }
+            scanned.looked += (end - start) / PAGE_SIZE as u64;
+            at = end;
+        }
+        self.scan_from = at;
+        drop(batch);
+        self.counts.take(gone);
+        scanned
+    }
+
+    /// `MADV_PAGEOUT` and `MADV_COLD` for `range`, which lies in one
+    /// mapping: its pages of private memory go to swap at once, or are
+    /// noted as unused. The entries of those that went are for the caller
+    /// to write, from [`AddressSpace::take_pushed`].
+    pub(super) fn push(&mut self, range: Range<u64>, now: bool) {
+        let mut pushed = core::mem::take(&mut self.pushed);
+        let vma = self.vma_at(VirtAddr::new(range.start)).expect("a mapping");
+        if !vma.swaps() {
+            self.pushed = pushed;
+            return;
+        }
+        let mut gone = Resident::default();
+        let mut batch = Batch::new(Scope::User(&self.root));
+        let pieces = PushPieces {
+            vma,
+            account: None,
+            how: if now { Push::Now } else { Push::Age },
+        };
+        let mut scanned = Scanned::default();
+        pieces.walk(
+            self.root.table(),
+            range,
+            &mut batch,
+            &mut gone,
+            &mut pushed,
+            &mut scanned,
+        );
+        drop(batch);
+        self.pushed = pushed;
+        self.counts.take(gone);
+    }
+
+    /// The entries of the pages that `MADV_PAGEOUT` sent to swap, to write.
+    pub fn take_pushed(&mut self) -> Vec<Entry> {
+        core::mem::take(&mut self.pushed)
+    }
+
+    /// Maps the pages of area `area` that the swap cache holds again, for
+    /// `swapoff`, and returns how many.
+    pub fn unuse(&mut self, area: usize) -> u64 {
+        let mut mapped = 0;
+        let mut come = Resident::default();
+        let root = self.root.table();
+        for vma in self.vmas.values() {
+            paging::entries(root, vma.start, vma.end, |place| {
+                let Place::Swapped(swapped) = place else {
+                    return;
+                };
+                if swapped.entry.area() != area {
+                    return;
+                }
+                if let swap::Found::Page(frame, _) = swap::take(swapped.entry, false) {
+                    swapped.fill(frame, page_flags(vma.protection, false));
+                    come.count(frame);
+                    mapped += 1;
+                }
+            });
+        }
+        self.counts.bring(come);
+        mapped
+    }
+
+    /// How many of the pages are in swap.
+    pub fn swapped(&self) -> u64 {
+        self.vmas().map(|vma| self.swapped_in(vma).0).sum()
+    }
+
+    /// How many pages of `vma`, one of the mappings here, are in swap, and
+    /// what they come to in bytes when each is divided among the entries
+    /// that name it.
+    pub fn swapped_in(&self, vma: &Vma) -> (u64, u64) {
+        let (mut pages, mut share) = (0, 0);
+        paging::entries(self.root().table(), vma.start, vma.end, |place| {
+            if let Place::Swapped(swapped) = place {
+                pages += 1;
+                share += PAGE_SIZE as u64 / u64::from(swap::count(swapped.entry).max(1));
+            }
+        });
+        (pages, share)
+    }
+}
+
+/// A walk that sends pages of one mapping to swap.
+struct PushPieces<'a> {
+    vma: &'a Vma,
+    account: Option<&'a Account>,
+    how: Push,
+}
+
+impl PushPieces<'_> {
+    fn walk(
+        &self,
+        root: crate::mm::PhysAddr,
+        range: Range<u64>,
+        batch: &mut Batch,
+        gone: &mut Resident,
+        out: &mut Vec<Entry>,
+        scanned: &mut Scanned,
+    ) {
+        let (start, end) = (VirtAddr::new(range.start), VirtAddr::new(range.end));
+        let droppable = self.vma.traits.contains(Traits::DROPPABLE);
+        paging::leaves(root, start, end, |mut leaf| {
+            if scanned.full || !self.wanted(&leaf) {
+                return;
+            }
+            if self.how != Push::Now && leaf.is_young() {
+                leaf.make_old();
+                return;
+            }
+            if self.how == Push::Age {
+                return;
+            }
+            if droppable {
+                take_out(leaf, batch, gone);
+                return;
+            }
+            if out.try_reserve(1).is_err() {
+                scanned.full = true;
+                return;
+            }
+            let frame = leaf.frame();
+            let Some(pushed) = swap::push_out(frame) else {
+                scanned.full = true;
+                return;
+            };
+            let virt = leaf.virt;
+            gone.count(frame);
+            batch.page(virt);
+            batch.release(leaf.swap_out(pushed.entry));
+            out.push(pushed.entry);
+        });
+    }
+
+    /// Whether the page of `leaf` is one of a program's own that may go.
+    fn wanted(&self, leaf: &Leaf) -> bool {
+        let frame = leaf.frame();
+        is_memory(frame)
+            && memory::kind_of(frame) == Some(Kind::Private)
+            && self
+                .account
+                .is_none_or(|account| memory::is_charged_to(frame, account))
+    }
+}

@@ -139,3 +139,40 @@ pub fn fiemap(inode: &dyn Inode, arg: u64) -> Result<()> {
     header[2] = u64::from(flags & SYNC) | (u64::from(count) << 32);
     uaccess::write(arg, &header)
 }
+
+/// Runs of a swap file on its disk: each page that starts a run, with the
+/// run's first sector.
+pub type Runs = alloc::vec::Vec<(u32, u64)>;
+
+/// Where the first `pages` pages of the file are on the device of its
+/// filesystem, for a swap file: each page that starts a run of them on the
+/// disk, with the run's first sector. `EINVAL` for a file that is not of
+/// ext4, has holes or data in its inode, or a run that does not start on a
+/// page of the disk.
+pub fn swap_runs(
+    inode: &dyn Inode,
+    pages: u64,
+) -> Result<(alloc::sync::Arc<crate::block::BlockDevice>, Runs)> {
+    const PAGE: u64 = crate::mm::PAGE_SIZE as u64;
+    let any: &dyn core::any::Any = inode;
+    let node = any.downcast_ref::<Node>().ok_or(Errno::EINVAL)?;
+    node.write_back()?;
+    let end = pages * PAGE;
+    let mut runs = alloc::vec::Vec::new();
+    let mut at = 0;
+    while at < end {
+        let run = node.next_extent(at, end, false)?.ok_or(Errno::EINVAL)?;
+        let aligned = run.physical.is_multiple_of(PAGE) && run.logical == at;
+        if run.flags & (DELALLOC | DATA_INLINE | UNKNOWN) != 0 || !aligned {
+            return Err(Errno::EINVAL);
+        }
+        runs.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+        runs.push(((at / PAGE) as u32, run.physical / crate::block::SECTOR_SIZE));
+        at = (run.logical + run.length).min(end);
+        if !at.is_multiple_of(PAGE) && at < end {
+            return Err(Errno::EINVAL);
+        }
+        sched::reschedule_if_needed();
+    }
+    Ok((node.shared.device.clone(), runs))
+}

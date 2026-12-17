@@ -8,6 +8,7 @@ mod file;
 mod gaps;
 pub mod layout;
 mod object;
+mod swap;
 mod usage;
 mod vma;
 
@@ -25,6 +26,7 @@ pub use self::{
     fault::{Access, Fault, Outcome},
     file::FileObject,
     object::{KernelPages, MemoryObject, SharedAnonymous},
+    swap::Scanned,
     usage::{Faulted, Resident, Share, Usage},
     vma::{Backing, Protection, Sharing, Traits, Vma, VmaName},
 };
@@ -36,7 +38,8 @@ use self::{
 };
 use super::{
     frame,
-    paging::{self, Leaf, LeafTable, PageFlags},
+    paging::{self, Entry as Place, Leaf, LeafTable, PageFlags},
+    swap as swap_space,
     tlb::{self, Batch, Root, Scope},
     PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
 };
@@ -91,14 +94,24 @@ pub struct AddressSpace {
     missing: Option<Missing>,
     counts: Counts,
     gaps: Gaps,
+    /// Where the next look for pages to send to swap begins.
+    scan_from: u64,
+    /// The pages that `MADV_PAGEOUT` sent to swap, to write.
+    pushed: Vec<::swap::Entry>,
 }
 
 /// What a fault could not do without sleeping: read a page into memory,
 /// ready one for a store, or read what comes after the pages it mapped.
 pub struct Missing {
-    object: Arc<dyn MemoryObject>,
-    index: u64,
+    from: From,
     need: Need,
+}
+
+/// Where a missing page is.
+enum From {
+    /// Page `index` of an object.
+    Object(Arc<dyn MemoryObject>, u64),
+    Swap(::swap::Entry),
 }
 
 enum Need {
@@ -108,6 +121,8 @@ enum Need {
     Store,
     /// What follows the pages from it to this one, which are mapped.
     Next(u64),
+    /// That a read or a write of it ends.
+    Idle,
 }
 
 impl Missing {
@@ -126,13 +141,26 @@ impl Missing {
     /// Reads the page in, or readies it for stores, sleeping if it must.
     /// Never called under a lock.
     pub fn resolve(&self) -> Result<(), Fault> {
+        let (object, index) = match &self.from {
+            From::Object(object, index) => (object, *index),
+            From::Swap(entry) => {
+                return match self.need {
+                    Need::Idle => {
+                        swap_space::wait_idle(*entry);
+                        Ok(())
+                    }
+                    _ => swap_space::read(*entry),
+                };
+            }
+        };
         match self.need {
-            Need::Store => self.object.prepare_write(self.index),
-            Need::Read(nearby) => self.object.load(self.index, nearby),
+            Need::Store => object.prepare_write(index),
+            Need::Read(nearby) => object.load(index, nearby),
             Need::Next(end) => {
-                self.object.read_on(&(self.index..end));
+                object.read_on(&(index..end));
                 Ok(())
             }
+            Need::Idle => Ok(()),
         }
     }
 }
@@ -171,6 +199,8 @@ impl AddressSpace {
             missing: None,
             counts: Counts::default(),
             gaps: Gaps::new(layout.mmap_top),
+            scan_from: 0,
+            pushed: Vec::new(),
         })
     }
 
@@ -621,23 +651,34 @@ impl AddressSpace {
                     continue;
                 }
             }
-            paging::leaves(root, vma.start, vma.end, |mut leaf| {
+            paging::entries(root, vma.start, vma.end, |place| {
                 if result.is_err() {
                     return;
                 }
-                if private && leaf.flags().contains(PageFlags::WRITE) {
-                    leaf.protect(page_flags(vma.protection, false));
-                    batch.page(leaf.virt);
+                let virt = match &place {
+                    Place::Page(leaf) => leaf.virt,
+                    Place::Swapped(swapped) => swapped.virt,
+                };
+                if !table.as_ref().is_some_and(|table| table.covers(virt)) {
+                    table = LeafTable::make(child_root, virt).ok();
                 }
-                if !table.as_ref().is_some_and(|table| table.covers(leaf.virt)) {
-                    table = LeafTable::make(child_root, leaf.virt).ok();
-                }
-                match &mut table {
-                    Some(table) => {
+                let Some(table) = &mut table else {
+                    result = Err(Errno::ENOMEM);
+                    return;
+                };
+                match place {
+                    Place::Page(mut leaf) => {
+                        if private && leaf.flags().contains(PageFlags::WRITE) {
+                            leaf.protect(page_flags(vma.protection, false));
+                            batch.page(leaf.virt);
+                        }
                         table.map(leaf.virt, shared_ref(leaf.frame()), leaf.flags());
                         pages.count(leaf.frame());
                     }
-                    None => result = Err(Errno::ENOMEM),
+                    Place::Swapped(swapped) if swap_space::dup(swapped.entry) => {
+                        table.place_swapped(swapped.virt, swapped.entry);
+                    }
+                    Place::Swapped(_) => result = Err(Errno::ENOMEM),
                 }
             });
         }
@@ -849,10 +890,19 @@ impl AddressSpace {
         let root = self.root.table();
         let kept = (end - start).min(new_len);
         let mut leaves = Vec::new();
-        paging::leaves(root, VirtAddr::new(start), VirtAddr::new(end), |leaf| {
-            let flags = leaf.flags();
-            leaves.push((leaf.virt, leaf.unmap(), flags));
-        });
+        let mut swapped = Vec::new();
+        paging::entries(
+            root,
+            VirtAddr::new(start),
+            VirtAddr::new(end),
+            |place| match place {
+                Place::Page(leaf) => {
+                    let flags = leaf.flags();
+                    leaves.push((leaf.virt, leaf.unmap(), flags));
+                }
+                Place::Swapped(place) => swapped.push((place.virt, place.clear())),
+            },
+        );
         let mut failed = false;
         let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(&self.root));
@@ -867,6 +917,20 @@ impl AddressSpace {
             }
         }
         drop(batch);
+        for (virt, entry) in swapped {
+            let offset = virt.as_u64() - start;
+            let moved_to = VirtAddr::new(target + offset);
+            let table = (offset < kept)
+                .then(|| LeafTable::make(root, moved_to).ok())
+                .flatten();
+            match table {
+                Some(mut table) => table.place_swapped(moved_to, entry),
+                None => {
+                    failed |= offset < kept;
+                    swap_space::free(entry);
+                }
+            }
+        }
         self.counts.take(gone);
         if leaves_old {
             let mut left = moved.clone();
@@ -995,6 +1059,7 @@ impl AddressSpace {
             let vma = self.vmas.remove(&key).expect("listed mapping");
             self.counts.shrink(vma.pages());
             self.unmap_where(vma.start, vma.end, |_| true);
+            self.forget_swapped(vma.start, vma.end);
         }
         self.note_free(start, end);
     }
@@ -1012,6 +1077,16 @@ impl AddressSpace {
         drop(batch);
         self.counts.take(gone);
     }
+
+    /// Drops the entries of the pages from `start` to `end` that are in
+    /// swap.
+    fn forget_swapped(&mut self, start: VirtAddr, end: VirtAddr) {
+        paging::entries(self.root.table(), start, end, |place| {
+            if let Place::Swapped(swapped) = place {
+                swap_space::free(swapped.clear());
+            }
+        });
+    }
 }
 
 impl Drop for AddressSpace {
@@ -1020,15 +1095,18 @@ impl Drop for AddressSpace {
     fn drop(&mut self) {
         self.root.release();
         let mut pages = Resident::default();
-        paging::leaves(
+        paging::entries(
             self.root.table(),
             VirtAddr::new(0),
             VirtAddr::new(USER_END),
-            |leaf| {
-                if cfg!(debug_assertions) {
-                    pages.count(leaf.frame());
+            |place| match place {
+                Place::Page(leaf) => {
+                    if cfg!(debug_assertions) {
+                        pages.count(leaf.frame());
+                    }
+                    frame::put_frames(leaf.frame());
                 }
-                frame::put_frames(leaf.frame());
+                Place::Swapped(swapped) => swap_space::free(swapped.entry),
             },
         );
         debug_assert_eq!(pages, self.resident());

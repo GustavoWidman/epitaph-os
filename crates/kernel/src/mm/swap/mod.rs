@@ -1,0 +1,529 @@
+//! Swap: where pages of programs' private memory go when memory runs short,
+//! and come back from on the next touch. `docs/architecture.md` describes
+//! the design; the `swap` crate has the formats and the slot maps.
+//!
+//! A page on its way out or back in is in the swap cache: its slot names
+//! the frame, the frame notes its entry, and the cache holds a reference to
+//! the frame. A frame in the cache is mapped read-only wherever it is
+//! mapped, so it stays what its slot holds once that is written.
+//!
+//! Locks, outermost first: an address space, a held last-level table, the
+//! table of areas, one area's slots, the frame lists. No I/O happens under
+//! any of them, and nothing frees a frame under an area's lock.
+
+mod area;
+mod writer;
+
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use ::swap::{Entry, AREAS as MOST_AREAS};
+
+pub use self::{
+    area::{swapoff, swapon, Area},
+    writer::{may_take, reclaim, wake_writer, write},
+};
+use super::{
+    frame::{self, Purpose},
+    PhysAddr, PAGE_SIZE,
+};
+use crate::{cgroup::memory, mm::user::Fault, sched::WaitQueue, sync::IrqSpinLock};
+
+/// The areas in use, by number, and the order in which pages go to them.
+struct Table {
+    areas: [Option<Arc<Area>>; MOST_AREAS],
+    /// The numbers of the areas, by priority from the highest.
+    order: [u8; MOST_AREAS],
+    len: usize,
+}
+
+static TABLE: IrqSpinLock<Table> = IrqSpinLock::new(Table {
+    areas: [const { None }; MOST_AREAS],
+    order: [0; MOST_AREAS],
+    len: 0,
+});
+
+/// Pages in the swap cache, and pages read from and written to swap.
+static CACHED: AtomicU64 = AtomicU64::new(0);
+static PAGES_IN: AtomicU64 = AtomicU64::new(0);
+static PAGES_OUT: AtomicU64 = AtomicU64::new(0);
+/// Turns over the areas of one priority.
+static TURN: AtomicUsize = AtomicUsize::new(0);
+/// How often an area came or went.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+/// Who waits for a read or a write of a slot to end.
+static IO: WaitQueue = WaitQueue::new();
+
+/// How many pages after one that a fault reads go with it, as a power of
+/// two: `/proc/sys/vm/page-cluster`.
+pub static CLUSTER: AtomicU32 = AtomicU32::new(3);
+/// The most `CLUSTER` gives.
+const MOST_CLUSTER: usize = 5;
+
+/// What `/proc/meminfo` and `/proc/vmstat` say of swap.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub total: u64,
+    pub free: u64,
+    pub cached: u64,
+    pub pages_in: u64,
+    pub pages_out: u64,
+}
+
+/// How often an area came or went, for who polls `/proc/swaps`.
+pub fn changes() -> u64 {
+    CHANGES.load(Ordering::Relaxed)
+}
+
+pub fn stats() -> Stats {
+    let (mut total, mut used) = (0, 0);
+    for_each_area(|area| {
+        if area.is_taking() {
+            let slots = area.slots.lock();
+            total += u64::from(slots.good());
+            used += u64::from(slots.used());
+        }
+    });
+    Stats {
+        total,
+        free: total.saturating_sub(used),
+        cached: CACHED.load(Ordering::Relaxed),
+        pages_in: PAGES_IN.load(Ordering::Relaxed),
+        pages_out: PAGES_OUT.load(Ordering::Relaxed),
+    }
+}
+
+/// Calls `f` on every area, by priority from the highest.
+pub fn for_each_area(f: impl FnMut(&Arc<Area>)) {
+    let mut areas: [Option<Arc<Area>>; MOST_AREAS] = [const { None }; MOST_AREAS];
+    {
+        let table = TABLE.lock();
+        for (at, &index) in table.order[..table.len].iter().enumerate() {
+            areas[at] = table.areas[usize::from(index)].clone();
+        }
+    }
+    areas.iter().flatten().for_each(f);
+}
+
+fn area(index: usize) -> Option<Arc<Area>> {
+    TABLE.lock().areas.get(index)?.clone()
+}
+
+fn frame_of(pfn: u32) -> PhysAddr {
+    PhysAddr::from_pfn(pfn as usize)
+}
+
+/// The entry of the swap cache's page at `frame`.
+pub fn entry_of(frame: PhysAddr) -> Option<Entry> {
+    Entry::from_note(frame::page_info(frame).swap_note()?)
+}
+
+/// Takes the page at `frame` out of the swap cache: the caller has its
+/// slot's lock and took the frame out of the slot.
+fn uncache(frame: PhysAddr) {
+    frame::page_info(frame).set_swap_note(frame::NO_PFN);
+    CACHED.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// What took a slot off the books, given back once no lock is held.
+#[derive(Default)]
+#[must_use]
+struct Gone {
+    owner: Option<u32>,
+    frame: Option<PhysAddr>,
+}
+
+impl Gone {
+    fn finish(self) {
+        if let Some(owner) = self.owner {
+            memory::uncharge_swap(owner);
+        }
+        if let Some(frame) = self.frame {
+            frame::put_frames(frame);
+        }
+    }
+}
+
+/// What [`push_out`] did.
+pub struct Pushed {
+    pub entry: Entry,
+    /// Whether the page is not in swap yet, and has to be written.
+    pub new: bool,
+}
+
+/// Gives the page of a program's private memory at `frame`, which a held
+/// table maps, an entry in swap that the table names instead once the
+/// caller has taken the frame out of it. The page goes to the swap cache,
+/// which keeps the frame until it is written. `None` if no area has room,
+/// or its group may not have more in swap.
+pub fn push_out(frame: PhysAddr) -> Option<Pushed> {
+    let pfn = frame.pfn() as u32;
+    if let Some(entry) = entry_of(frame) {
+        let area = area(entry.area())?;
+        let mut slots = area.slots.lock();
+        if slots.get(entry.slot()).frame() != Some(pfn) || !slots.add(entry.slot()) {
+            return None;
+        }
+        return Some(Pushed { entry, new: false });
+    }
+    let owner = memory::charge_swap(frame)?;
+    let taken = take_slot(pfn, owner);
+    if taken.is_none() {
+        memory::uncharge_swap(owner);
+    }
+    let entry = taken?;
+    Some(Pushed { entry, new: true })
+}
+
+/// A slot for the page at `pfn`, in the area of the highest priority that
+/// has room, turning over those of the same priority.
+fn take_slot(pfn: u32, owner: u32) -> Option<Entry> {
+    let table = TABLE.lock();
+    let order = &table.order[..table.len];
+    let turn = TURN.fetch_add(1, Ordering::Relaxed);
+    let mut start = 0;
+    while start < order.len() {
+        let priority = |at: usize| {
+            table.areas[usize::from(order[at])]
+                .as_ref()
+                .map(|a| a.priority)
+        };
+        let end = (start..order.len())
+            .find(|&at| priority(at) != priority(start))
+            .unwrap_or(order.len());
+        let same = end - start;
+        for step in 0..same {
+            let index = usize::from(order[start + (turn + step) % same]);
+            let Some(area) = table.areas[index].as_ref().filter(|area| area.is_taking()) else {
+                continue;
+            };
+            let mut slots = area.slots.lock();
+            let Some(slot) = slots.take(pfn, owner) else {
+                continue;
+            };
+            let added = slots.add(slot);
+            debug_assert!(added);
+            let entry = Entry::new(index, slot);
+            let info = frame::page_info(frame_of(pfn));
+            // The swap cache's reference.
+            info.get();
+            info.set_swap_note(entry.note());
+            CACHED.fetch_add(1, Ordering::Relaxed);
+            return Some(entry);
+        }
+        start = end;
+    }
+    None
+}
+
+/// What a fault finds of a page in swap.
+pub enum Found {
+    /// The frame that holds it, with a reference for the caller's entry,
+    /// and whether it is the caller's alone, to store to.
+    Page(PhysAddr, bool),
+    /// It has to be read.
+    Absent,
+    /// A read or a write of it has to end first.
+    Busy,
+    /// Its area is gone, which no entry outlives.
+    Lost,
+}
+
+/// The page in swap at `entry`, for a fault that holds the table that names
+/// it and puts the frame in its place: the entry no longer counts. With
+/// `write`, the page is the caller's alone if nothing else has it, and
+/// leaves the swap cache.
+pub fn take(entry: Entry, write: bool) -> Found {
+    let Some(area) = area(entry.area()) else {
+        return Found::Lost;
+    };
+    let slot = entry.slot();
+    let mut slots = area.slots.lock();
+    let state = slots.get(slot);
+    if state.count() == 0 {
+        return Found::Lost;
+    }
+    let Some(pfn) = state.frame() else {
+        return Found::Absent;
+    };
+    if state.is_reading() || write && state.is_writing() {
+        return Found::Busy;
+    }
+    let frame = frame_of(pfn);
+    let info = frame::page_info(frame);
+    info.get();
+    let (state, _) = slots.remove(slot);
+    let alone = write && state.count() == 0 && !state.is_busy() && info.refcount() == 2;
+    if !alone {
+        return Found::Page(frame, false);
+    }
+    let owner = slots.forget(slot);
+    uncache(frame);
+    info.put_not_last();
+    drop(slots);
+    Gone { owner, frame: None }.finish();
+    Found::Page(frame, true)
+}
+
+/// What [`claim`] found.
+pub enum Claim {
+    /// The page left the swap cache: the caller's mapping has it alone.
+    Alone,
+    /// Others have it too.
+    Shared,
+    /// A write of it has to end first.
+    Busy,
+}
+
+/// Has the page at `frame`, which the caller maps read-only and is in the
+/// swap cache, leave the cache for a store, if nothing else has it.
+pub fn claim(frame: PhysAddr) -> Claim {
+    let Some(entry) = entry_of(frame) else {
+        return Claim::Shared;
+    };
+    let Some(area) = area(entry.area()) else {
+        return Claim::Shared;
+    };
+    let mut slots = area.slots.lock();
+    let state = slots.get(entry.slot());
+    let info = frame::page_info(frame);
+    if state.frame() != Some(frame.pfn() as u32) || state.count() != 0 || info.refcount() != 2 {
+        return Claim::Shared;
+    }
+    if state.is_busy() {
+        return Claim::Busy;
+    }
+    let owner = slots.forget(entry.slot());
+    uncache(frame);
+    info.put_not_last();
+    drop(slots);
+    Gone { owner, frame: None }.finish();
+    Claim::Alone
+}
+
+/// Has another entry name the page in swap at `entry`, for `fork`: `false`
+/// if it is named as often as a slot counts.
+pub fn dup(entry: Entry) -> bool {
+    area(entry.area()).is_some_and(|area| area.slots.lock().add(entry.slot()))
+}
+
+/// Drops an entry that named the page in swap at `entry`, and the slot and
+/// the swap cache's frame once nothing names it.
+pub fn free(entry: Entry) {
+    let Some(area) = area(entry.area()) else {
+        return;
+    };
+    let slot = entry.slot();
+    let mut slots = area.slots.lock();
+    if slots.get(slot).count() == 0 {
+        return;
+    }
+    let (state, owner) = slots.remove(slot);
+    let mut gone = Gone { owner, frame: None };
+    if let Some(pfn) = state
+        .frame()
+        .filter(|_| state.count() == 0 && !state.is_busy())
+    {
+        let frame = frame_of(pfn);
+        if frame::page_info(frame).refcount() == 1 {
+            gone.owner = slots.forget(slot);
+            uncache(frame);
+            gone.frame = Some(frame);
+        }
+    }
+    drop(slots);
+    gone.finish();
+}
+
+/// Called once nothing but the swap cache has the page at `frame`: frees
+/// it, and its slot, if no entry names it either.
+pub fn unmapped(frame: PhysAddr) {
+    let Some(entry) = entry_of(frame) else {
+        return;
+    };
+    let Some(area) = area(entry.area()) else {
+        return;
+    };
+    let mut slots = area.slots.lock();
+    let state = slots.get(entry.slot());
+    let only_cached = state.frame() == Some(frame.pfn() as u32)
+        && state.count() == 0
+        && !state.is_busy()
+        && frame::page_info(frame).refcount() == 1;
+    if !only_cached {
+        return;
+    }
+    let owner = slots.forget(entry.slot());
+    uncache(frame);
+    drop(slots);
+    Gone {
+        owner,
+        frame: Some(frame),
+    }
+    .finish();
+}
+
+/// How many entries name the page in swap at `entry`, for `SwapPss`.
+pub fn count(entry: Entry) -> u32 {
+    area(entry.area()).map_or(0, |area| area.slots.lock().get(entry.slot()).count())
+}
+
+/// Waits until no read or write of the page at `entry` is on its way.
+pub fn wait_idle(entry: Entry) {
+    let Some(area) = area(entry.area()) else {
+        return;
+    };
+    IO.wait_until(|| (!area.slots.lock().get(entry.slot()).is_busy()).then_some(()));
+}
+
+/// The frames a read takes at most: the page and those after it.
+const MOST_READ: usize = 1 << MOST_CLUSTER;
+
+/// Reads the page in swap at `entry` into the swap cache, and as many
+/// after it as `/proc/sys/vm/page-cluster` says, of those that are named
+/// and not in memory, while the machine has memory to spare. Waits for
+/// memory for the page itself. Called with nothing held.
+pub fn read(entry: Entry) -> Result<(), Fault> {
+    let Some(area) = area(entry.area()) else {
+        return Ok(());
+    };
+    let first = loop {
+        match frame::alloc_frame(Purpose::Program) {
+            Some(frame) => break frame,
+            None if memory::wait_for_some() => {}
+            None => return Err(Fault::OutOfMemory),
+        }
+    };
+    let mut spare = [PhysAddr::new(0); MOST_READ];
+    let mut spares = 0;
+    let cluster = 1usize << (CLUSTER.load(Ordering::Relaxed) as usize).min(MOST_CLUSTER);
+    let plenty = 4 * frame::kept();
+    while spares + 1 < cluster && frame::free_pages() > plenty {
+        let Some(frame) = frame::alloc_frame(Purpose::Program) else {
+            break;
+        };
+        spare[spares] = frame;
+        spares += 1;
+    }
+    let mut reading = [(0u32, PhysAddr::new(0), 0u32); MOST_READ];
+    let mut count = 0;
+    {
+        let mut slots = area.slots.lock();
+        let state = slots.get(entry.slot());
+        if state.count() > 0 && state.frame().is_none() {
+            let wanted = slots.absent(entry.slot(), entry.slot().saturating_add(1 + spares as u32));
+            let wanted: alloc::vec::Vec<u32> = wanted.collect();
+            for slot in wanted {
+                let frame = match count {
+                    0 => first,
+                    at => spare[at - 1],
+                };
+                slots.start_read(slot, frame.pfn() as u32);
+                let note = Entry::new(entry.area(), slot).note();
+                frame::page_info(frame).set_swap_note(note);
+                reading[count] = (slot, frame, slots.owner(slot));
+                count += 1;
+            }
+        }
+    }
+    for &frame in spare[..spares].iter().skip(count.saturating_sub(1)) {
+        frame::put_frames(frame);
+    }
+    if count == 0 {
+        frame::put_frames(first);
+        wait_idle(entry);
+        return Ok(());
+    }
+    let reading = &reading[..count];
+    for &(_, frame, owner) in reading {
+        memory::charge_back(frame, owner);
+    }
+    CACHED.fetch_add(count as u64, Ordering::Relaxed);
+    let ok = area.read(reading.iter().map(|&(slot, frame, _)| (slot, frame)));
+    let mut failed = [None; MOST_READ];
+    {
+        let mut slots = area.slots.lock();
+        for (at, &(slot, frame, _)) in reading.iter().enumerate() {
+            if let Some(pfn) = slots.end_read(slot, ok) {
+                uncache(frame_of(pfn));
+                failed[at] = Some(frame);
+            }
+        }
+    }
+    failed.into_iter().flatten().for_each(frame::put_frames);
+    IO.wake_all();
+    if !ok {
+        return Err(Fault::Bus);
+    }
+    PAGES_IN.fetch_add(count as u64, Ordering::Relaxed);
+    for &(slot, frame, _) in reading {
+        let _ = slot;
+        // A process that ended meanwhile left the page to the cache alone.
+        if frame::page_info(frame).refcount() == 1 {
+            unmapped(frame);
+        }
+    }
+    Ok(())
+}
+
+/// Writes the pages at `entries`, of one area, that are not in swap yet,
+/// waits for the writes, and frees the frames that only the swap cache has
+/// of all of them. Returns how many it freed.
+fn write_out(area: &Area, entries: &[Entry]) -> u64 {
+    let mut writing = alloc::vec::Vec::new();
+    if writing.try_reserve(entries.len()).is_ok() {
+        let mut slots = area.slots.lock();
+        for entry in entries {
+            if slots.start_write(entry.slot()) {
+                let pfn = slots.get(entry.slot()).frame().expect("a page to write");
+                writing.push((entry.slot(), frame_of(pfn)));
+            }
+        }
+    }
+    if !writing.is_empty() {
+        let ok = area.write(writing.iter().copied());
+        let mut slots = area.slots.lock();
+        for &(slot, _) in &writing {
+            slots.end_write(slot, ok);
+        }
+        drop(slots);
+        IO.wake_all();
+        if ok {
+            PAGES_OUT.fetch_add(writing.len() as u64, Ordering::Relaxed);
+        }
+    }
+    drop_clean(area, entries.iter().map(|entry| entry.slot()))
+}
+
+/// Frees the frames of `slots` that only the swap cache has and that are in
+/// swap, and returns how many.
+fn drop_clean(area: &Area, wanted: impl Iterator<Item = u32>) -> u64 {
+    if !area.is_taking() {
+        return 0;
+    }
+    let mut freed = 0;
+    for slot in wanted {
+        let mut slots = area.slots.lock();
+        let state = slots.get(slot);
+        let Some(pfn) = state.frame().filter(|_| state.is_clean()) else {
+            continue;
+        };
+        let frame = frame_of(pfn);
+        if frame::page_info(frame).refcount() != 1 {
+            continue;
+        }
+        let owner = slots.forget(slot);
+        uncache(frame);
+        drop(slots);
+        Gone {
+            owner,
+            frame: Some(frame),
+        }
+        .finish();
+        freed += 1;
+    }
+    freed
+}
+
+/// The bytes of a page, as a slot holds it.
+const SLOT_BYTES: u32 = PAGE_SIZE as u32;

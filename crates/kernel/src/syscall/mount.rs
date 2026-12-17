@@ -932,3 +932,23 @@ pub(crate) fn may_give_privileges(path: &Path, cred: &Cred, mounts: &MountNs) ->
         && path.is_seen_in(mounts)
         && cred.user_ns.is_within(path.filesystem_owner())
 }
+
+/// `swapon`: gives the partition or file at `path`, which `mkswap` made,
+/// to swap: see `mm::swap::swapon`.
+pub fn swapon(path: u64, flags: u32) -> Result {
+    process::require(Capability::SysAdmin)?;
+    let path = read_path(path)?;
+    let at = named(AT_FDCWD, &path, AtFlags::empty())?;
+    crate::mm::swap::swapon(at, flags)?;
+    Ok(0)
+}
+
+/// `swapoff`: brings the pages in the area at `path` back and takes the
+/// area away.
+pub fn swapoff(path: u64) -> Result {
+    process::require(Capability::SysAdmin)?;
+    let path = read_path(path)?;
+    let at = named(AT_FDCWD, &path, AtFlags::empty())?;
+    crate::mm::swap::swapoff(at)?;
+    Ok(0)
+}

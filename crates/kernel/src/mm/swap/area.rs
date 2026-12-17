@@ -1,0 +1,396 @@
+//! Swap areas: a partition or a file that `swapon` gave pages to, and
+//! `swapoff` takes back.
+
+use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+use abi::Errno;
+use swap::{Header, Slots, AREAS as MOST_AREAS, PAGE as HEADER_BYTES};
+use vfs::{FileType, Path, Running};
+
+use super::{frame_of, uncache, Gone, CACHED, IO, SLOT_BYTES, TABLE};
+use crate::{
+    block::{self, Batch, BlockDevice, BlockFile, Op, Segment, SECTOR_SIZE},
+    fs, log,
+    mm::{
+        frame::{self, Purpose},
+        PhysAddr, PAGE_SIZE,
+    },
+    process, sched,
+    sync::{IrqSpinLock, Mutex},
+};
+
+/// Sectors in a page.
+const SECTORS: u64 = PAGE_SIZE as u64 / SECTOR_SIZE;
+
+/// Pages in swap, and where they are.
+pub struct Area {
+    pub(super) index: usize,
+    /// What `swapon` was given.
+    pub path: Path,
+    pub is_file: bool,
+    pub priority: i32,
+    device: Arc<BlockDevice>,
+    /// The page that starts each run of the area's pages on the device, by
+    /// page, and the run's first sector.
+    runs: Vec<(u32, u64)>,
+    pub(super) slots: IrqSpinLock<Slots>,
+    /// Whether pages may go there: not while `swapoff` empties it.
+    taking: AtomicBool,
+    /// What keeps the device or the file the area's own.
+    _hold: Hold,
+}
+
+enum Hold {
+    /// No filesystem mounts the device, and no other area has it.
+    Device { _claim: BlockFile },
+    /// Nobody writes to the file.
+    File { _running: Running },
+}
+
+/// Serializes `swapon` and `swapoff`.
+static CHANGING: Mutex<()> = Mutex::new(());
+/// The priority an area gets that is given none: -2 for the first, and one
+/// less for each after it.
+static NEXT_PRIORITY: AtomicI32 = AtomicI32::new(-2);
+
+impl Area {
+    pub fn is_taking(&self) -> bool {
+        self.taking.load(Ordering::Acquire)
+    }
+
+    /// The pages it holds, and how many of them are in use.
+    pub fn size(&self) -> (u64, u64) {
+        let slots = self.slots.lock();
+        (u64::from(slots.good()), u64::from(slots.used()))
+    }
+
+    /// The sector of the device where `slot` is.
+    fn sector(&self, slot: u32) -> u64 {
+        let run = self.runs.partition_point(|&(page, _)| page <= slot) - 1;
+        let (page, sector) = self.runs[run];
+        sector + u64::from(slot - page) * SECTORS
+    }
+
+    /// Reads the pages of `slots` into their frames; whether all went well.
+    pub(super) fn read(&self, slots: impl Iterator<Item = (u32, PhysAddr)>) -> bool {
+        self.transfer(slots, Op::Read)
+    }
+
+    /// Writes the frames of `slots` there; whether all went well.
+    pub(super) fn write(&self, slots: impl Iterator<Item = (u32, PhysAddr)>) -> bool {
+        self.transfer(slots, Op::Write)
+    }
+
+    fn transfer(&self, slots: impl Iterator<Item = (u32, PhysAddr)>, op: Op) -> bool {
+        let mut batch = Batch::new(&self.device);
+        for (slot, frame) in slots {
+            let segment = Segment {
+                phys: frame.as_u64(),
+                len: SLOT_BYTES,
+            };
+            let sector = self.sector(slot);
+            let added = match op {
+                Op::Read => batch.read(sector, segment),
+                _ => batch.write(sector, segment),
+            };
+            if added.is_err() {
+                return false;
+            }
+        }
+        batch.submit().wait().is_ok()
+    }
+}
+
+/// `swapon`: gives the pages of the partition or file at `path` to swap,
+/// with the priority in `flags` if they say so. Discards are not sent, so
+/// their flags change nothing.
+pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
+    if flags & !swap::SWAP_FLAGS_VALID != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let _changing = CHANGING.lock();
+    let meta = path.metadata();
+    let in_use = |area: &Arc<Area>| same(area, &path);
+    let mut taken = false;
+    super::for_each_area(|area| taken |= in_use(area));
+    if taken {
+        return Err(Errno::EBUSY);
+    }
+    let mut first = [0u8; HEADER_BYTES];
+    let (device, runs, hold, header, is_file) = match meta.file_type {
+        FileType::BlockDevice => {
+            let device = block::device(meta.rdev).ok_or(Errno::ENXIO)?;
+            if device.disk.loop_device().is_some() {
+                // Its driver reads and writes a file, through pages it
+                // allocates: not what memory that runs short can wait for.
+                return Err(Errno::EINVAL);
+            }
+            let claim = BlockFile::open(device.clone(), true)?;
+            check(&device)?;
+            device.cache.read(&device, 0, &mut first)?;
+            let header = Header::parse(&first, device.bytes() / PAGE_SIZE as u64, false)?;
+            let mut runs = Vec::new();
+            runs.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+            runs.push((0, 0));
+            (device, runs, Hold::Device { _claim: claim }, header, false)
+        }
+        FileType::Regular => {
+            let running = path.run()?;
+            let file = path.inode();
+            if file.read_at(0, &mut first)? < first.len() {
+                return Err(Errno::EINVAL);
+            }
+            let header = Header::parse(&first, meta.size / PAGE_SIZE as u64, true)?;
+            let (device, runs) = fs::ext4::swap_runs(&**file, u64::from(header.pages))?;
+            check(&device)?;
+            (device, runs, Hold::File { _running: running }, header, true)
+        }
+        _ => return Err(Errno::EINVAL),
+    };
+    let slots = Slots::new(header.pages, &header.bad).map_err(|_| Errno::ENOMEM)?;
+    let priority = match flags & swap::SWAP_FLAG_PREFER {
+        0 => NEXT_PRIORITY.fetch_sub(1, Ordering::Relaxed),
+        _ => (flags & swap::SWAP_FLAG_PRIO_MASK) as i32,
+    };
+    // What the area writes goes past the device's cache, which must not
+    // keep anything older.
+    device.cache.forget(0..u64::MAX);
+    let mut table = TABLE.lock();
+    let index = (0..MOST_AREAS)
+        .find(|&index| table.areas[index].is_none())
+        .ok_or(Errno::EPERM)?;
+    let area = Arc::new(Area {
+        index,
+        path,
+        is_file,
+        priority,
+        device,
+        runs,
+        slots: IrqSpinLock::new(slots),
+        taking: AtomicBool::new(true),
+        _hold: hold,
+    });
+    table.areas[index] = Some(area.clone());
+    let len = table.len;
+    let at = table.order[..len]
+        .iter()
+        .position(|&other| {
+            let other = table.areas[usize::from(other)].as_ref();
+            other.is_some_and(|other| other.priority < priority)
+        })
+        .unwrap_or(len);
+    table.order.copy_within(at..len, at + 1);
+    table.order[at] = index as u8;
+    table.len += 1;
+    drop(table);
+    super::CHANGES.fetch_add(1, Ordering::Relaxed);
+    log!(
+        Info,
+        "Epitaph swap: {} pages on {}, priority {priority}",
+        header.good(),
+        area.device.name
+    );
+    super::writer::start();
+    Ok(())
+}
+
+/// `EPERM` for a device that takes no writes, and `EINVAL` for one whose
+/// blocks are larger than a page.
+fn check(device: &BlockDevice) -> Result<(), Errno> {
+    if device.read_only() {
+        return Err(Errno::EPERM);
+    }
+    if u64::from(device.disk.logical()) > PAGE_SIZE as u64 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
+}
+
+/// Whether `path` names what `area` has: the same device or file.
+fn same(area: &Area, path: &Path) -> bool {
+    let meta = path.metadata();
+    match meta.file_type {
+        FileType::BlockDevice => !area.is_file && area.device.dev == meta.rdev,
+        _ => area.is_file && Arc::ptr_eq(area.path.inode(), path.inode()),
+    }
+}
+
+/// `swapoff`: brings every page of the area at `path` back into memory and
+/// takes the area away. `ENOMEM` if memory cannot hold them, and the area
+/// stays.
+pub fn swapoff(path: Path) -> Result<(), Errno> {
+    let _changing = CHANGING.lock();
+    let mut found = None;
+    super::for_each_area(|area| {
+        if same(area, &path) {
+            found = Some(area.clone());
+        }
+    });
+    let area = found.ok_or(Errno::EINVAL)?;
+    area.taking.store(false, Ordering::Release);
+    if let Err(error) = empty(&area) {
+        area.taking.store(true, Ordering::Release);
+        return Err(error);
+    }
+    let mut table = TABLE.lock();
+    table.areas[area.index] = None;
+    let len = table.len;
+    if let Some(at) = table.order[..len]
+        .iter()
+        .position(|&index| usize::from(index) == area.index)
+    {
+        table.order.copy_within(at + 1..len, at);
+        table.len -= 1;
+    }
+    drop(table);
+    super::CHANGES.fetch_add(1, Ordering::Relaxed);
+    if area.priority < 0 && area.priority == NEXT_PRIORITY.load(Ordering::Relaxed) + 1 {
+        let _ = NEXT_PRIORITY.compare_exchange(
+            area.priority - 1,
+            area.priority,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+    Ok(())
+}
+
+/// How many slots are read at a time while an area empties.
+const READ_AT_ONCE: usize = 64;
+
+/// Brings every page of `area`, which takes no more, back into the address
+/// spaces that have it, and takes them out of the swap cache.
+fn empty(area: &Area) -> Result<(), Errno> {
+    let mut idle_rounds = 0;
+    loop {
+        if process::signal::is_ending(process::current().process()) {
+            return Err(Errno::EINTR);
+        }
+        read_all(area)?;
+        let mut mapped = 0;
+        process::for_each_mm(|mm| mapped += mm.with(|space| space.unuse(area.index)));
+        let left = area
+            .slots
+            .lock()
+            .in_use(0)
+            .any(|(_, state)| state.count() > 0);
+        if !left {
+            break;
+        }
+        // An entry that a fork copies meanwhile comes the next time.
+        idle_rounds = if mapped == 0 { idle_rounds + 1 } else { 0 };
+        if idle_rounds > 100 {
+            log!(
+                Error,
+                "Epitaph swap: pages of {} have nobody",
+                area.device.name
+            );
+            return Err(Errno::EBUSY);
+        }
+        sched::reschedule_if_needed();
+    }
+    // What is left are frames that only mappings have now.
+    let idle = || {
+        let slots = area.slots.lock();
+        let busy = slots.in_use(0).any(|(_, state)| state.is_busy());
+        (!busy).then_some(())
+    };
+    IO.wait_until(idle);
+    loop {
+        let mut slots = area.slots.lock();
+        let Some((slot, state)) = slots.in_use(0).next() else {
+            break;
+        };
+        let owner = slots.forget(slot);
+        let frame = state.frame().map(frame_of);
+        if let Some(frame) = frame {
+            uncache(frame);
+        }
+        drop(slots);
+        Gone { owner, frame }.finish();
+    }
+    Ok(())
+}
+
+/// Reads every page of `area` that is named and not in memory into the
+/// swap cache, waiting for memory for each. `ENOMEM` if there is none.
+fn read_all(area: &Area) -> Result<(), Errno> {
+    let mut from = 0;
+    loop {
+        let mut wanted = [0u32; READ_AT_ONCE];
+        let mut count = 0;
+        {
+            let slots = area.slots.lock();
+            let absent = slots.in_use(from).filter(|(_, state)| {
+                state.count() > 0 && state.frame().is_none() && !state.is_busy()
+            });
+            for (slot, _) in absent.take(READ_AT_ONCE) {
+                wanted[count] = slot;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        from = wanted[count - 1] + 1;
+        let mut frames = [PhysAddr::new(0); READ_AT_ONCE];
+        for frame in &mut frames[..count] {
+            *frame = loop {
+                match frame::alloc_frame(Purpose::Program) {
+                    Some(frame) => break frame,
+                    None if crate::cgroup::memory::wait_for_some() => {}
+                    None => {
+                        let taken = &frames[..count];
+                        taken
+                            .iter()
+                            .filter(|f| f.as_u64() != 0)
+                            .for_each(|&f| frame::put_frames(f));
+                        return Err(Errno::ENOMEM);
+                    }
+                }
+            };
+        }
+        let mut reading = [(0u32, PhysAddr::new(0)); READ_AT_ONCE];
+        let mut taken = 0;
+        {
+            let mut slots = area.slots.lock();
+            for &slot in &wanted[..count] {
+                let state = slots.get(slot);
+                if state.count() == 0 || state.frame().is_some() || state.is_busy() {
+                    continue;
+                }
+                let frame = frames[taken];
+                slots.start_read(slot, frame.pfn() as u32);
+                let note = swap::Entry::new(area.index, slot).note();
+                frame::page_info(frame).set_swap_note(note);
+                crate::cgroup::memory::charge_back(frame, slots.owner(slot));
+                reading[taken] = (slot, frame);
+                taken += 1;
+            }
+        }
+        frames[taken..count]
+            .iter()
+            .for_each(|&f| frame::put_frames(f));
+        CACHED.fetch_add(taken as u64, Ordering::Relaxed);
+        let ok = area.read(reading[..taken].iter().copied());
+        let mut failed = [None; READ_AT_ONCE];
+        {
+            let mut slots = area.slots.lock();
+            for (at, &(slot, frame)) in reading[..taken].iter().enumerate() {
+                if slots.end_read(slot, ok).is_some() {
+                    uncache(frame);
+                    failed[at] = Some(frame);
+                }
+            }
+        }
+        failed.into_iter().flatten().for_each(frame::put_frames);
+        IO.wake_all();
+        if !ok {
+            log!(Error, "Epitaph swap: {} failed a read", area.device.name);
+            return Err(Errno::EIO);
+        }
+        super::PAGES_IN.fetch_add(taken as u64, Ordering::Relaxed);
+        sched::reschedule_if_needed();
+    }
+}

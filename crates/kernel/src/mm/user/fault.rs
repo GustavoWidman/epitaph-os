@@ -1,19 +1,21 @@
 use alloc::sync::Arc;
 use core::{ops::Range, ptr};
 
+use ::swap::Entry as SwapEntry;
 use cgroup::memory::Kind;
 
 use super::{
     layout::STACK_GUARD,
     object::{copy_frame, is_guard, shared_ref, zero_page},
-    page_flags, page_floor, AddressSpace, Backing, MemoryObject, Missing, Need, Protection,
+    page_flags, page_floor, AddressSpace, Backing, From, MemoryObject, Missing, Need, Protection,
     Resident, Sharing, Traits, Vma, MMAP_MIN,
 };
 use crate::{
     cgroup::memory,
     mm::{
         frame::{self, Purpose},
-        paging::{self, LeafTable, PageFlags},
+        paging::{self, LeafTable, Mapping, PageFlags},
+        swap::{self, Claim, Found},
         tlb::{self, Scope},
         PhysAddr, VirtAddr, PAGE_SIZE,
     },
@@ -149,15 +151,20 @@ impl AddressSpace {
         }
         let page = VirtAddr::new(page_floor(addr.as_u64()));
         loop {
-            let resolved = match paging::query(self.root.table(), page) {
-                Some((frame, _)) if is_guard(frame) => return Err(Fault::Unmapped),
-                Some((frame, flags)) if !write || flags.contains(PageFlags::WRITE) => {
+            let resolved = match paging::lookup(self.root.table(), page) {
+                Some(Mapping::Page(frame, _)) if is_guard(frame) => return Err(Fault::Unmapped),
+                Some(Mapping::Page(frame, flags)) if !write || flags.contains(PageFlags::WRITE) => {
                     if write {
                         tlb::flush_grant(&self.root, page);
                     }
+                    // A CPU that does not note uses itself faults for it.
+                    paging::make_young(self.root.table(), page);
                     return Ok(frame);
                 }
-                Some(mapped) => self.make_writable(vma, page, mapped, outcome)?,
+                Some(Mapping::Page(frame, flags)) => {
+                    self.make_writable(vma, page, (frame, flags), outcome)?
+                }
+                Some(Mapping::Swapped(entry)) => self.swap_in(vma, page, entry, write, outcome)?,
                 None => self.bring(vma, page, write, outcome)?,
             };
             if let Some(frame) = resolved {
@@ -186,6 +193,15 @@ impl AddressSpace {
         let table = self.root.table();
         let flags = page_flags(vma.protection, vma.protection.contains(Protection::WRITE));
         let (frame, _) = mapped;
+        if !shared && frame::page_info(frame).swap_note().is_some() {
+            match swap::claim(frame) {
+                Claim::Alone | Claim::Shared => {}
+                Claim::Busy => {
+                    let entry = swap::entry_of(frame).ok_or(Fault::Bus)?;
+                    return outcome.misses_swap(entry, Need::Idle);
+                }
+            }
+        }
         let is_ours = || shared || frame::page_info(frame).refcount() == 1;
         // Nobody writes to the frame for as long as it is mapped here like
         // this, so a copy that is made before that is certain is good if it
@@ -215,6 +231,38 @@ impl AddressSpace {
             frame::put_frames(frame);
         }
         Ok(now)
+    }
+
+    /// Maps the page at `page` again, which is in swap at `entry`: the
+    /// frame that the swap cache has, read-only unless the page is this
+    /// mapping's alone and `write` asks for a store. `None` if another
+    /// fault was faster, or the page has to be copied for the store.
+    fn swap_in(
+        &self,
+        vma: &Vma,
+        page: VirtAddr,
+        entry: SwapEntry,
+        write: bool,
+        outcome: &mut Outcome,
+    ) -> Result<Option<PhysAddr>, Fault> {
+        let Some(leaves) = LeafTable::find(self.root.table(), page) else {
+            return Ok(None);
+        };
+        let mut leaves = leaves.hold();
+        if !leaves.still_swapped(page, entry) {
+            return Ok(None);
+        }
+        match swap::take(entry, write) {
+            Found::Page(frame, alone) => {
+                let writable = alone && vma.protection.contains(Protection::WRITE);
+                leaves.fill(page, frame, page_flags(vma.protection, writable));
+                outcome.come.count(frame);
+                Ok((writable || !write).then_some(frame))
+            }
+            Found::Absent => outcome.misses_swap(entry, Need::Read(vma.traits.nearby())),
+            Found::Busy => outcome.misses_swap(entry, Need::Idle),
+            Found::Lost => Err(Fault::Bus),
+        }
     }
 
     /// Maps the page at `page`, where nothing is mapped, and perhaps others
@@ -287,8 +335,7 @@ impl AddressSpace {
                 let mapped = map_around(&mut leaves, vma, object, *first_page, page, come);
                 if object.reads_on(&mapped) {
                     outcome.missing = Some(Missing {
-                        object: object.clone(),
-                        index: mapped.start,
+                        from: From::Object(object.clone(), mapped.start),
                         need: Need::Next(mapped.end),
                     });
                 }
@@ -307,8 +354,17 @@ impl Outcome {
         need: Need,
     ) -> Result<T, Fault> {
         self.missing = Some(Missing {
-            object: object.clone(),
-            index,
+            from: From::Object(object.clone(), index),
+            need,
+        });
+        Err(Fault::Missing)
+    }
+
+    /// Notes what the page in swap at `entry` needs before the fault can go
+    /// on.
+    fn misses_swap<T>(&mut self, entry: SwapEntry, need: Need) -> Result<T, Fault> {
+        self.missing = Some(Missing {
+            from: From::Swap(entry),
             need,
         });
         Err(Fault::Missing)
