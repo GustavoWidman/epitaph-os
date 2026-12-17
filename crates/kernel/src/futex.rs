@@ -32,6 +32,9 @@ pub const MATCH_ANY: u32 = u32::MAX;
 
 const BUCKETS: usize = 256;
 
+/// What a waiter sleeps on. Shared memory never goes to swap, so the frame
+/// of a shared word stays the same while it is mapped; private memory may,
+/// and is named by where it is mapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Private { mm: usize, address: u64 },
