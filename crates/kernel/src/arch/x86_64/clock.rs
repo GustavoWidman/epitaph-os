@@ -9,7 +9,7 @@ use core::{
 
 use super::{
     apic,
-    cpu::{has_rdtscp, inb, inl, outb, read_tsc},
+    cpu::{has_rdtscp, inb, inl, outb, read_msr, read_tsc, write_msr},
     kvm,
 };
 use crate::power;
@@ -127,6 +127,31 @@ fn measure_by_pit() -> Option<Rates> {
     apic::stop_timer();
     outb(SYSTEM_CONTROL, control);
     Rates::of(passed, apic, count, PIT_HZ)
+}
+
+/// What firmware or a driver before the kernel moved the boot CPU's TSC by.
+static ADJUSTMENT: AtomicU64 = AtomicU64::new(0);
+const IA32_TSC_ADJUST: u32 = 0x3b;
+
+/// Whether the CPU tells, and takes, how far its TSC is from where it started.
+fn has_adjustment() -> bool {
+    const LEAF: u32 = 7;
+    __cpuid(0).eax >= LEAF && __cpuid(LEAF).ebx & 1 << 1 != 0
+}
+
+pub(super) fn share_adjustment() {
+    if has_adjustment() {
+        ADJUSTMENT.store(read_msr(IA32_TSC_ADJUST), Ordering::Relaxed);
+    }
+}
+
+/// Puts the TSC of this CPU in step with the boot CPU's. All of them start at
+/// the same moment, but some firmware moves them apart after that.
+pub(super) fn take_adjustment() {
+    let adjustment = ADJUSTMENT.load(Ordering::Relaxed);
+    if has_adjustment() && read_msr(IA32_TSC_ADJUST) != adjustment {
+        write_msr(IA32_TSC_ADJUST, adjustment);
+    }
 }
 
 pub(super) fn tsc_hz() -> u64 {
