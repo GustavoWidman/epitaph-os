@@ -300,7 +300,7 @@ impl Reader<'_> {
                 let reg = Operand::Register(self.ext(op));
                 self.byte_swap(reg, reg, bits)
             }
-            0xba | 0xa3 | 0xab | 0xb3 | 0xbb => self.test_bit(op, bits)?,
+            0xba | 0xa3 | 0xab | 0xb3 | 0xbb => self.test_bit(op, bits, false)?,
             0xb6 | 0xb7 | 0xbe | 0xbf => {
                 let source = if op & 1 == 0 { 8 } else { 16 };
                 let (r, rm) = self.modrm(source)?;
@@ -323,6 +323,9 @@ impl Reader<'_> {
         let bits = if op & 1 != 0 { self.bits() } else { 8 };
         if op == 0x0f {
             let ext = self.byte()?;
+            if matches!(ext, 0xba | 0xab | 0xb3 | 0xbb) {
+                return self.test_bit(ext, bits, true);
+            }
             return self.exchange(ext);
         }
         let (g, rm) = self.modrm(bits)?;
@@ -415,7 +418,7 @@ impl Reader<'_> {
 }
 
 impl Reader<'_> {
-    fn test_bit(&mut self, op: u8, bits: u8) -> Option<()> {
+    fn test_bit(&mut self, op: u8, bits: u8, locked: bool) -> Option<()> {
         let b = self.b;
         let (r, mut rm) = self.modrm(bits)?;
         let (group, index) = if op == 0xba {
@@ -430,16 +433,25 @@ impl Reader<'_> {
             }
             ((op >> 3) & 7, Reg(r))
         };
-        let x = self.get(rm, bits);
         let bit = b.alu(Shl, Imm(1), b.alu(And, index, Imm((bits - 1).into())));
-        b.write(C, b.invert(b.alu(Eq, b.alu(And, x, bit), Imm(0))));
-        match group {
-            4 => {}
-            5 => self.put(rm, bits, b.alu(Or, x, bit)),
-            6 => self.put(rm, bits, b.alu(And, x, b.alu(Xor, bit, Imm(u64::MAX)))),
-            7 => self.put(rm, bits, b.alu(Xor, x, bit)),
+        let operation = match group {
+            4 if !locked => None,
+            5 => Some((Or, Atomic::Or, bit)),
+            6 => Some((And, Atomic::And, b.alu(Xor, bit, Imm(u64::MAX)))),
+            7 => Some((Xor, Atomic::Xor, bit)),
             _ => return None,
-        }
+        };
+        let x = if locked {
+            let (_, kind, source) = operation?;
+            b.atomic(kind, bits, self.addr(rm, true)?, source)
+        } else {
+            let x = self.get(rm, bits);
+            if let Some((op, _, source)) = operation {
+                self.put(rm, bits, b.alu(op, x, source));
+            }
+            x
+        };
+        b.write(C, b.invert(b.alu(Eq, b.alu(And, x, bit), Imm(0))));
         Some(())
     }
 }
