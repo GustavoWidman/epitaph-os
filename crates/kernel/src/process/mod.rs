@@ -239,21 +239,15 @@ pub fn for_each(mut f: impl FnMut(&Arc<Process>)) {
     }
 }
 
-/// Calls `f` once on every address space a living thread uses, outside
-/// the process table's lock.
+/// Every address space, for as long as anything has it: those of living
+/// threads, and also that of a child of `fork` before it runs and those
+/// that jobs of the I/O workers hold for the threads they act for. Those
+/// that went leave the list when the next comes.
+static SPACES: crate::sync::Mutex<Vec<Weak<Mm>>> = crate::sync::Mutex::new(Vec::new());
+
+/// Calls `f` once on every address space, with no lock held.
 pub fn for_each_mm(mut f: impl FnMut(&Arc<Mm>)) {
-    let mut spaces: Vec<Arc<Mm>> = Vec::new();
-    for_each(|process| {
-        process.with_threads(|threads| {
-            for thread in threads.iter().filter_map(|task| task.user()) {
-                if let Some(mm) = thread.resources.peek().mm.clone() {
-                    if !spaces.iter().any(|known| Arc::ptr_eq(known, &mm)) {
-                        spaces.push(mm);
-                    }
-                }
-            }
-        })
-    });
+    let spaces: Vec<Arc<Mm>> = SPACES.lock().iter().filter_map(Weak::upgrade).collect();
     for mm in &spaces {
         f(mm);
     }
@@ -939,13 +933,17 @@ pub struct Mm {
 
 impl Mm {
     pub fn new(space: AddressSpace) -> Arc<Mm> {
-        Arc::new(Mm {
+        let mm = Arc::new(Mm {
             root: space.root().clone(),
             space: SplitLock::new(space),
             has_grown: AtomicBool::new(false),
             barriers: AtomicU32::new(0),
             aio: aio::Contexts::new(),
-        })
+        });
+        let mut spaces = SPACES.lock();
+        spaces.retain(|known| known.strong_count() > 0);
+        spaces.push(Arc::downgrade(&mm));
+        mm
     }
 
     /// What a child of `fork` starts with.
