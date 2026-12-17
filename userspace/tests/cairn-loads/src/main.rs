@@ -89,12 +89,11 @@ fn main() {
     let nar = fs::read("/store.nar").unwrap();
     let entries = cairn_loads::unpack(&nar);
     fs::create_dir("/bench").unwrap();
-    let mkfs = format!("/nix/profile/bin/mkfs.{kind}");
-    assert!(Command::new(mkfs)
-        .arg("/dev/vda")
-        .status()
-        .unwrap()
-        .success());
+    let mut mkfs = Command::new(format!("/nix/profile/bin/mkfs.{kind}"));
+    if kind == "ext4" {
+        mkfs.args(["-E", "lazy_itable_init=0,lazy_journal_init=0"]);
+    }
+    assert!(mkfs.arg("/dev/vda").status().unwrap().success());
     assert!(Command::new("mount")
         .args(["-t", kind, "/dev/vda", "/bench"])
         .status()
