@@ -134,9 +134,9 @@ fn formats() {
 }
 
 #[test]
-fn panic_text_wraps_and_clips() {
+fn panic_text_wraps_and_shows_its_end() {
     let mut memory = Memory::new(19, 33);
-    panic_screen(&mut memory, PixelFormat::Bgrx, 19, 33, "ABé\nhidden");
+    panic_screen(&mut memory, PixelFormat::Bgrx, 19, 33, "hidden\nABé\n");
     let mut t = Terminal::new(2, 2, 0);
     t.write(b"\x1b[?25l\x1b[97;48;2;0;0;85mAB? ");
     let mut reference = Memory::new(19, 33);
