@@ -43,9 +43,6 @@ impl Prefix {
                 scan.report.interrupted = Some(format!("{at}: record checksum mismatch"));
                 return;
             }
-            if buf[len..].iter().any(|&v| v != 0) {
-                scan.report.errors.push(format!("{at}: nonzero padding"));
-            }
             let mut changes = Vec::new();
             let mut pos = 16;
             while pos < len - 4 {
