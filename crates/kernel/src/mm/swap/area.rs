@@ -171,6 +171,7 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
             check(&device)?;
             (device, runs, Hold::File { _running: running }, header, true)
         }
+        FileType::Directory => return Err(Errno::EISDIR),
         _ => return Err(Errno::EINVAL),
     };
     let slots = Slots::new(header.pages, &header.bad).map_err(|_| Errno::ENOMEM)?;
