@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -66,6 +67,20 @@ pub fn mount_kernel_filesystems() -> Vec<String> {
     problems
 }
 
+/// The same disk boots on Linux, which has no translator call.
+pub fn install_translator(host: &Host) -> io::Result<()> {
+    if !host.kernel_release.contains("epitaph") {
+        return Ok(());
+    }
+    let file = match fs::File::open("/usr/lib/epitaph/translator") {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    epitaph::translation::install(Some(file.as_raw_fd()))
+        .map_err(|error| io::Error::from_raw_os_error(error.0))
+}
+
 /// Brings the loopback device up, which nothing else does.
 pub fn start_loopback() -> io::Result<()> {
     // SAFETY: zeroes are a valid request, which outlives the calls.
@@ -75,7 +90,6 @@ pub fn start_loopback() -> io::Result<()> {
             libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
             0,
         ))?;
-        use std::os::fd::AsRawFd;
         let mut request: libc::ifreq = std::mem::zeroed();
         for (to, from) in request.ifr_name.iter_mut().zip(b"lo") {
             *to = *from as libc::c_char;

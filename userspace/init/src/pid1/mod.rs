@@ -195,6 +195,9 @@ impl Init {
         }
         // Says that a manager with systemd's interfaces runs this system.
         let (host, first_boot) = setup::host();
+        if let Err(error) = setup::install_translator(&host) {
+            problems.push(format!("cannot install the translator: {error}"));
+        }
         problems.extend(setup::generate());
         let command_line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
         let environments = setup::environments();

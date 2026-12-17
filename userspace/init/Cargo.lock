@@ -11,11 +11,19 @@ name = "bpf"
 version = "0.133.1"
 
 [[package]]
+name = "epitaph"
+version = "0.133.1"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "init"
 version = "0.1.0"
 dependencies = [
  "abi",
  "bpf",
+ "epitaph",
  "libc",
  "unit",
 ]
