@@ -108,11 +108,11 @@ pub(crate) fn drive_args(
 /// A virtio entropy device, on the host's random numbers.
 pub(crate) const RNG_ARGS: [&str; 2] = ["-device", "virtio-rng-pci"];
 
-/// A virtio-scsi disk and an NVMe namespace that read as zeros and keep
+/// SCSI, NVMe and SATA disks and an optical drive that read as zeros and keep
 /// nothing they are sent, for tests of their drivers alone.
-pub(crate) fn null_drive_args() -> Vec<String> {
+pub(crate) fn null_drive_args(target: Target) -> Vec<String> {
     let null = |id| format!("if=none,id={id},driver=null-co,size=16M,read-zeroes=on");
-    [
+    let mut args = [
         "-drive",
         &null("null-scsi"),
         "-device",
@@ -125,7 +125,38 @@ pub(crate) fn null_drive_args() -> Vec<String> {
         "nvme,serial=null,drive=null-nvme",
     ]
     .map(str::to_string)
-    .to_vec()
+    .to_vec();
+    let bus = if target == Target::Aarch64 {
+        args.extend(["-device", "ich9-ahci,id=sata"].map(str::to_string));
+        "sata"
+    } else {
+        "ide"
+    };
+    // The raw driver emits read_aio for blkdebug. Fail every fourth
+    // sector of the 32 reads in sata_bad_sectors.
+    let mut sata = String::from(
+        "if=none,id=null-sata,driver=raw,\
+        file.driver=blkdebug,file.image.driver=null-co,file.image.size=16M,\
+        file.image.read-zeroes=on",
+    );
+    for index in 0..8 {
+        let sector = 1024 + index * 4;
+        sata.push_str(&format!(
+            ",file.inject-error.{index}.event=read_aio,\
+            file.inject-error.{index}.sector={sector},file.inject-error.{index}.errno=5"
+        ));
+    }
+    args.extend([
+        "-drive".into(),
+        sata,
+        "-device".into(),
+        format!("ide-hd,bus={bus}.0,drive=null-sata"),
+        "-drive".into(),
+        format!("{},readonly=on", null("null-cd")),
+        "-device".into(),
+        format!("ide-cd,bus={bus}.1,drive=null-cd"),
+    ]);
+    args
 }
 
 #[cfg(test)]
