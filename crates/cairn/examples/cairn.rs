@@ -20,32 +20,49 @@ struct Disk<'a> {
     counts: Stats,
 }
 
+fn position(sector: u64, len: usize) -> Result<usize> {
+    let at = usize::try_from(sector)
+        .ok()
+        .and_then(|s| s.checked_mul(SECTOR))
+        .ok_or(Error::Corrupt)?;
+    if !len.is_multiple_of(SECTOR) || at > CAPACITY || len > CAPACITY - at {
+        return Err(Error::Corrupt);
+    }
+    Ok(at)
+}
+
 impl Device for Disk<'_> {
     fn blocks(&self) -> u32 {
         (CAPACITY / BLOCK) as u32
     }
     fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
         self.counts.reads += 1;
-        let at = sector as usize * SECTOR;
+        let at = position(sector, data.len())?;
         match &self.backing {
             Backing::File(_, file) => file.read_exact_at(data, at as u64).map_err(|_| Error::Io),
             Backing::Memory(bytes) => {
-                data.copy_from_slice(&bytes.borrow()[at..at + data.len()]);
+                data.copy_from_slice(
+                    bytes
+                        .borrow()
+                        .get(at..at + data.len())
+                        .ok_or(Error::Corrupt)?,
+                );
                 Ok(())
             }
         }
     }
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
-        assert!(
-            data.len().is_multiple_of(SECTOR) && sector as usize * SECTOR + data.len() <= CAPACITY
-        );
         self.counts.writes += 1;
         self.counts.bytes += data.len() as u64;
-        let at = sector as usize * SECTOR;
+        let at = position(sector, data.len())?;
         match &self.backing {
             Backing::File(_, file) => file.write_all_at(data, at as u64).map_err(|_| Error::Io),
             Backing::Memory(bytes) => {
-                bytes.borrow_mut()[at..at + data.len()].copy_from_slice(data);
+                bytes
+                    .borrow_mut()
+                    .get_mut(at..at + data.len())
+                    .ok_or(Error::Corrupt)?
+                    .copy_from_slice(data);
                 Ok(())
             }
         }
@@ -243,5 +260,24 @@ fn main() {
     let mut host = Host { fs };
     for line in cairn_loads::run(&mut host, &archive) {
         println!("{line}");
+    }
+}
+
+#[test]
+fn outside_the_device() {
+    let memory = RefCell::new(vec![0; SECTOR]);
+    let mut disk = Disk {
+        backing: Backing::Memory(&memory),
+        counts: Stats::default(),
+    };
+    for sector in [1, (CAPACITY / SECTOR) as u64, u64::MAX] {
+        assert_eq!(
+            disk.read_sectors(sector, &mut [0; SECTOR]),
+            Err(Error::Corrupt)
+        );
+        assert_eq!(
+            disk.write_sectors(sector, &[0; SECTOR]),
+            Err(Error::Corrupt)
+        );
     }
 }

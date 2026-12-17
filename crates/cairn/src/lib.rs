@@ -21,6 +21,9 @@ const SECTORS: u32 = (BLOCK / SECTOR) as u32;
 const LOG_START: u64 = 2 * SECTORS as u64;
 const LOG: u32 = 65536 * SECTORS;
 const BASE: u32 = 2 + LOG / SECTORS;
+const SUPER_PREFIX: usize = 8 + 8; // magic, generation
+const RECORD_HEADER: usize = 4 + 8 + 4; // length, generation, previous checksum
+const RECORD_OVERHEAD: usize = RECORD_HEADER + 4; // trailing checksum
 const MAGIC: &[u8; 8] = b"CAIRN002";
 
 pub trait Device {
@@ -114,7 +117,7 @@ impl Pending {
     }
 
     fn size(&self) -> usize {
-        20 + self.items.len() + self.data_len
+        RECORD_OVERHEAD + self.items.len() + self.data_len
     }
 
     fn encode(&self, record: &mut Vec<u8>) {
@@ -179,7 +182,7 @@ impl<D: Device> Volume<D> {
         fs.tree.set(
             Key(ROOT, INODE, 0),
             Some(files::inode(Kind::Directory, 0, 0, false)),
-        );
+        )?;
         fs.checkpoint()?;
         Ok(fs)
     }
@@ -211,7 +214,7 @@ impl<D: Device> Volume<D> {
     pub fn mount(mut disk: D) -> Result<Self> {
         let (generation, slot, buf) = Self::superblock(&mut disk)?;
         let mut fs = Self::empty(disk)?;
-        let mut bytes = &buf[16..BLOCK - 4];
+        let mut bytes = &buf[SUPER_PREFIX..BLOCK - 4];
         fs.generation = generation;
         fs.checkpoint_generation = generation;
         fs.slot = slot;
@@ -222,7 +225,8 @@ impl<D: Device> Volume<D> {
         }
         let root = Pointer::decode(&mut bytes)?;
         fs.space.load(&mut fs.disk, slot, &mut bytes)?;
-        fs.tree.load(&mut fs.disk, root, Key::default(), 8)?;
+        fs.tree
+            .load(&mut fs.disk, root, Key::default(), tree::MAX_DEPTH)?;
         fs.replay()?;
         Ok(fs)
     }
@@ -237,6 +241,10 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
+    fn next_generation(&self) -> Result<u64> {
+        self.generation.checked_add(1).ok_or(Error::Corrupt)
+    }
+
     fn write_log(&mut self) -> Result<()> {
         if self.pending.items.is_empty() {
             return Ok(());
@@ -246,11 +254,12 @@ impl<D: Device> Volume<D> {
         if sectors > LOG - self.used {
             return Err(Error::Full);
         }
+        let generation = self.next_generation()?;
         let record = &mut self.buffer;
         record.clear();
         record.reserve(sectors as usize * SECTOR);
         record.extend((size as u32).to_le_bytes());
-        record.extend((self.generation + 1).to_le_bytes());
+        record.extend(generation.to_le_bytes());
         record.extend(self.chain.to_le_bytes());
         self.pending.encode(record);
         self.chain = crc(record);
@@ -277,9 +286,9 @@ impl<D: Device> Volume<D> {
                 .read_sectors(LOG_START + u64::from(at), &mut record[..SECTOR])?;
             let mut input = &record[..];
             let size = u32le(&mut input)? as usize;
-            if size < 20
+            if size < RECORD_OVERHEAD
                 || size > (LOG - self.used) as usize * SECTOR
-                || u64le(&mut input)? != self.generation + 1
+                || u64le(&mut input)? != self.next_generation()?
                 || u32le(&mut input)? != self.chain
             {
                 break;
@@ -298,7 +307,7 @@ impl<D: Device> Volume<D> {
             if sum != u32le(&mut &record[size - 4..])? {
                 break;
             }
-            let mut body = &record[16..size - 4];
+            let mut body = &record[RECORD_HEADER..size - 4];
             let mut changes = Vec::new();
             while !body.is_empty() {
                 let key = Key::decode(&mut body)?;
@@ -390,7 +399,7 @@ impl<D: Device> Volume<D> {
         }
         self.write_pages()?;
         let slot = 1 - self.slot;
-        let generation = self.generation + 1;
+        let generation = self.next_generation()?;
         let root = self
             .tree
             .save(&mut self.disk, &mut self.space, generation)?;

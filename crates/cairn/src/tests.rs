@@ -396,3 +396,19 @@ fn partial_and_replaced_allocations_share_a_record() -> Result<()> {
     check(&mut Volume::mount(fs.disk)?, id, &data);
     Ok(())
 }
+
+#[test]
+fn invalid_checksummed_records() -> Result<()> {
+    for (key, value) in [
+        (Key(ROOT, INLINE, 0), vec![0; 4 * BLOCK]),
+        (Key(0, FREE, 0), 1u32.to_le_bytes().to_vec()),
+        (Key(0, FREE, BASE.into()), 1u32.to_le_bytes().to_vec()),
+        (Key(0, FREE, u64::MAX), 1u32.to_le_bytes().to_vec()),
+    ] {
+        let mut fs = Volume::format(Disk::default())?;
+        fs.pending.item(key, Some(&value));
+        fs.fsync(ROOT)?;
+        assert!(matches!(Volume::mount(fs.disk), Err(Error::Corrupt)));
+    }
+    Ok(())
+}
