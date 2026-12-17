@@ -286,7 +286,10 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     let dynamic = user_tests.iter().any(|t| {
                         matches!(
                             t.name(),
-                            "translator_dynamic" | "translator_cache" | "translator_bench"
+                            "translator_dynamic"
+                                | "translator_cache"
+                                | "translator_cache_integrity"
+                                | "translator_bench"
                         )
                     });
                     let store = dynamic.then(|| translator::commands(target)).transpose()?;

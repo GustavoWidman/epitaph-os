@@ -452,12 +452,14 @@ a loop and a signal interrupting a blocked read.
 
 The translator test harness repeats commands with caching disabled,
 with an empty directory and with the preceding run's cache.
-`user::translator_cache` checks unit counts across exec, concurrent
-writers, fork and exec chains, corrupted files, rewrites with restored
-timestamps, replacement by rename and truncation. It maps a text
-fixture at two different addresses and checks the fault PC, saved
-registers and resumption across a page boundary. Writable and anonymous
-copies of the same instructions must still miss after becoming executable.
+`user::translator_cache` checks unit counts across exec, cross-program reuse
+and fork and exec chains. `user::translator_cache_integrity` covers concurrent
+writers, corrupted files, rewrites with restored timestamps, replacement by
+rename and truncation; it maps a text fixture at two different addresses and
+checks the fault PC, saved registers and resumption across a page boundary.
+Writable and anonymous copies of the same instructions must still miss after
+becoming executable. `user::translator_cache_trust` covers the trust policy,
+stale temporary-file reaping and exit/flush lifecycle.
 Run `cargo test -p translate` to compare relocated units with fresh output from
 both emitters, including the seeded randomized differential test across all four
 guest/host pairs and every tier. The vectors example also checks every
