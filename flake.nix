@@ -139,14 +139,17 @@
           pkgs.xz
         ];
         lintPackages = [ pkgs.actionlint pkgs.shellcheck ];
+        # The C compiler for the `abi` tests and the translator's test inputs.
+        clangShellHook = ''
+          export EPITAPH_CLANG="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
+        '';
         # What the tests of the `abi` crate compare it with.
-        abiShellHook = ''
+        abiShellHook = clangShellHook + ''
           export EPITAPH_LINUX_HEADERS_X86_64="${linuxHeaders.x86_64}"
           export EPITAPH_LINUX_HEADERS_AARCH64="${linuxHeaders.aarch64}"
           # Linux leaves the SCSI generic header to libc.
           export EPITAPH_GLIBC_HEADERS_X86_64="${nixpkgs.legacyPackages.x86_64-linux.glibc.dev}"
           export EPITAPH_GLIBC_HEADERS_AARCH64="${nixpkgs.legacyPackages.aarch64-linux.glibc.dev}"
-          export EPITAPH_CLANG="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
         '';
         imageShellHook = ''
           export EPITAPH_OVMF_CODE="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_CODE.fd"
@@ -206,7 +209,7 @@
         # person does.
         devShells.ci = pkgs.mkShell {
           packages = [ (rustToolchain [ ]) pkgs.llvmPackages.llvm ] ++ imagePackages ++ lintPackages;
-          shellHook = imageShellHook;
+          shellHook = clangShellHook + imageShellHook;
         };
 
         # What the host tests need.
