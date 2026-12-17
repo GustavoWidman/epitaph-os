@@ -286,8 +286,9 @@ pub struct NetlinkSocket {
     net: NetNs,
     kind: u32,
     protocol: Protocol,
-    /// What who opened it may do.
-    opener: Arc<Cred>,
+    /// NFLOG may still have the socket in the receive interrupt when
+    /// the opener closes it and leaves its credentials to the socket.
+    opener: process::work::DropInTask<Arc<Cred>>,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     /// Tells the programs that send to it of room in the queue.
@@ -393,7 +394,7 @@ impl NetlinkSocket {
         let socket = Arc::new(NetlinkSocket {
             kind,
             protocol,
-            opener: process::cred(),
+            opener: process::cred().into(),
             net,
             state: IrqSpinLock::new(State::default()),
             head: Arc::new(Head::new()),
@@ -757,7 +758,7 @@ impl LinkSocket for NetlinkSocket {
                 return self.send_to_port(message, port, peer, flags & MSG_DONTWAIT != 0);
             }
         }
-        let opener = to.is_none().then_some(&*self.opener);
+        let opener = to.is_none().then_some(self.opener.as_ref());
         self.requests(port, &Rights { opener }, &data);
         Ok(())
     }
