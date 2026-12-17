@@ -76,6 +76,7 @@ trait Machine {
     }
     fn environment(&mut self, enter: bool);
     fn enter(&mut self);
+    fn link(&mut self) -> usize;
     fn countdown(&mut self, address: u64, pc: u64);
     fn vector_run(
         &mut self,
@@ -347,7 +348,7 @@ pub(super) fn unit(
     features: Features,
     base: usize,
     nodes: &[Node],
-    remaining: Option<alloc::boxed::Box<core::cell::Cell<u64>>>,
+    remaining: Option<alloc::boxed::Box<core::sync::atomic::AtomicU64>>,
 ) -> Unit {
     let sse = guest == Arch::X86;
     let native = sse && host == Arch::Arm;
@@ -380,14 +381,19 @@ fn graph<M: Machine>(
     nodes: &[Node],
     native_flags: bool,
     guest: Arch,
-    remaining: Option<alloc::boxed::Box<core::cell::Cell<u64>>>,
+    remaining: Option<alloc::boxed::Box<core::sync::atomic::AtomicU64>>,
 ) -> Unit {
     let mut sites = Vec::new();
     m.enter();
-    let entry = m.code().len();
-    if let Some(counter) = &remaining {
+    // A cold entry has a dedicated fallthrough jump. Promotion may
+    // redirect it while a different CPU is executing the countdown.
+    let entry = if let Some(counter) = &remaining {
+        let at = m.link();
         m.countdown(counter.as_ptr() as u64, nodes[0].pc);
-    }
+        at
+    } else {
+        m.code().len()
+    };
     m.cache(true);
     let mut labels = Vec::new();
     let mut branches = Vec::new();
@@ -541,7 +547,7 @@ fn graph<M: Machine>(
             m.cache(false);
             let pending = poll(target).map(|offset| m.poll(offset));
             links.push(Link {
-                offset: m.jump(false),
+                offset: m.link(),
                 target,
             });
             if let Some(at) = pending {

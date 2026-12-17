@@ -14,6 +14,18 @@ pub fn handle(s: &mut State) {
     if op == Some(Sysno::sigaltstack) {
         args[2] = s.r[SP];
     }
+    // A private file mapping need not observe the file changing. Shared
+    // mappings and kernel-owned rings introduce another memory observer.
+    let shares = match op {
+        Some(Sysno::mmap) => args[3] & u64::from(abi::MapFlags::MAP_SHARED.0) != 0,
+        Some(Sysno::shmat | Sysno::io_setup) => true,
+        Some(Sysno::io_uring_setup) => crate::access::value::<abi::uring::Params>(args[1])
+            .is_some_and(|p| p.flags & abi::uring::IORING_SETUP_NO_MMAP != 0),
+        _ => false,
+    };
+    if shares {
+        crate::dispatch::share();
+    }
     let result = match op {
         Some(Sysno::rt_sigreturn) => return crate::signal::restore(s),
         Some(Sysno::arch_prctl) => match args[0] {
@@ -25,7 +37,10 @@ pub fn handle(s: &mut State) {
             0x1003 => Err(Error(14)),
             _ => Err(Error(22)),
         },
-        Some(Sysno::clone | Sysno::clone3 | Sysno::vfork) | None => Err(Error(38)),
+        Some(op @ (Sysno::fork | Sysno::clone | Sysno::clone3 | Sysno::vfork)) => {
+            crate::process::create(s, op, args)
+        }
+        None => Err(Error(38)),
         // SAFETY: the kernel consumes the program's register arguments.
         // Calls that replace the translator's stack are handled separately.
         _ => unsafe { program_call(number.into(), args) },

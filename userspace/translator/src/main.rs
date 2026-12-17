@@ -11,6 +11,7 @@ mod dispatch;
 mod heap;
 mod intrinsics;
 mod lock;
+mod process;
 mod recover;
 mod signal;
 mod start;
@@ -56,8 +57,8 @@ core::arch::global_asm!(".global _start","_start:","mov rdi,rsp","and rsp,-16","
 
 extern "C" fn boot(sp: *mut u64) -> ! {
     let start = start::read(sp);
-    dispatch::initialize(start.features, start.log);
-    let ptr = Thread::new(start.state);
+    let ptr = Thread::new(start.state).unwrap();
+    dispatch::initialize(start.features, start.log, ptr);
     let stack = Thread::stack(ptr);
     // SAFETY: the mapping owns a fresh aligned stack. No value from
     // this frame is used once control passes to run.
@@ -90,7 +91,7 @@ extern "C" fn resume(thread: &mut Thread) -> ! {
         if vdso::handle(s) {
             continue;
         }
-        let exit = match dispatch::execute(s, &mut thread.lookup) {
+        let exit = match dispatch::execute(s, &thread.lookup) {
             Ok(exit) => exit,
             Err(signo) => {
                 signal::deliver(s, Some(&signal::fault(signo, s.pc)));

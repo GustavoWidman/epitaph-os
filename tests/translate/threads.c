@@ -1,0 +1,46 @@
+// libc supplies the guest stack and TLS. The clone trampoline supplies
+// their independent counterparts in the translator.
+typedef unsigned long thread;
+extern int pthread_create(thread *, const void *, void *(*)(void *), void *);
+extern int pthread_join(thread, void **);
+extern int fork(void), vfork(void), waitpid(int, int *, int);
+extern int execl(const char *, const char *, ...);
+extern void _exit(int);
+static _Thread_local unsigned long local = 3;
+static unsigned long counter;
+static unsigned ready;
+static void *worker(void *arg) {
+    if (local != 3) return 0;
+    local = (unsigned long)arg;
+    __atomic_add_fetch(&ready, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) < 4) {}
+    for (unsigned i=0;i<1000;i++) __atomic_fetch_add(&counter, 1, __ATOMIC_SEQ_CST);
+    return (void *)local;
+}
+static int reap(int child, int expected) {
+    int status=0;
+    return child<0 || waitpid(child,&status,0)!=child || status!=expected<<8;
+}
+int main(void) {
+    local=91;
+    for (int group=0;group<3;group++) {
+        thread threads[4];
+        ready=0;
+        for (unsigned long i=0;i<4;i++)
+            if (pthread_create(threads+i,0,worker,(void *)(i+10))) return 1;
+        int child=fork();
+        if (!child) _exit(local==91 ? 7 : 8);
+        if (reap(child,7)) return 2;
+        for (unsigned long i=0;i<4;i++) {
+            void *result=0;
+            if (pthread_join(threads[i],&result) || (unsigned long)result!=i+10) return 3;
+        }
+        if (local!=91 || counter!=4000*(group+1)) return 4;
+    }
+    int child=vfork();
+    if (!child) {
+        execl("/bin/true","true",(char *)0);
+        _exit(9);
+    }
+    return reap(child,0) ? 5 : 0;
+}

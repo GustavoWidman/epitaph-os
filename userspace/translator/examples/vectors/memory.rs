@@ -9,9 +9,9 @@ pub(crate) const WRITE: i32 = 2;
 const EXEC: i32 = 4;
 const PRIVATE: i32 = 2;
 #[cfg(not(target_os = "macos"))]
-const ANON: i32 = 0x20;
+pub(crate) const ANON: i32 = 0x20;
 #[cfg(target_os = "macos")]
-const ANON: i32 = 0x1000;
+pub(crate) const ANON: i32 = 0x1000;
 const FAILED: *mut c_void = usize::MAX as *mut c_void;
 
 unsafe extern "C" {

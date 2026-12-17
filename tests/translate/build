@@ -17,7 +17,7 @@ for arch in aarch64 x86_64; do
     rustc --edition 2021 --target "$target" -C linker="$link" -C relocation-model=static -C panic=abort -C opt-level=2 std.rs -o "$out/std-$arch"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c clock.c -o "$out/clock-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c signals.c -o "$out/signals-$arch.o"
-    names="c rust atomic float files clock signals"
+    names="c rust atomic float files clock signals threads"
     set --
     if [ "$arch" = aarch64 ]; then
         "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -march=armv8-a+lse -c atomic.c -o "$out/lse-$arch.o"
@@ -25,6 +25,7 @@ for arch in aarch64 x86_64; do
         set -- -mno-outline-atomics
     fi
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 "$@" -c atomic.c -o "$out/atomic-$arch.o"
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 "$@" -c threads.c -o "$out/threads-$arch.o"
     faults="fault illegal"
     if [ "$arch" = x86_64 ]; then faults="$faults divide alignment"; fi
     for fault in $faults; do

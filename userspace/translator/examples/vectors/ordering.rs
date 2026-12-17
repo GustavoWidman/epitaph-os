@@ -123,3 +123,6 @@ fn together(left: &Code, right: &Code, rounds: usize, buffer: bool) {
         }
     });
 }
+
+#[cfg(test)]
+mod litmus;

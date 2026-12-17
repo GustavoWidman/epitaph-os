@@ -29,7 +29,8 @@ pub(super) fn programs(target: Target, files: &mut Vec<TestFile>) -> Result<(), 
     files.push(TestFile::Tool("translator".into(), build(target)?));
     for arch in ["aarch64", "x86_64"] {
         for name in [
-            "c", "rust", "std", "atomic", "clock", "signals", "float", "files", "fault", "illegal",
+            "c", "rust", "std", "atomic", "clock", "signals", "threads", "float", "files", "fault",
+            "illegal",
         ] {
             let file = format!("{name}-{arch}");
             files.push(TestFile::Tool(file.clone(), guests.join(file)));

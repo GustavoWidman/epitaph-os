@@ -29,10 +29,18 @@ impl Text {
         let from = self.address + link.offset;
         let bytes = link.encoding(HOST, from, target).unwrap();
         assert!(link.offset + bytes.len() <= self.unit.text.code.len());
-        // SAFETY: the emitter reserves the jump field inside this unit.
-        // All targets have completed instruction cache maintenance.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), from as *mut u8, bytes.len()) }
-        publish(from, bytes.len());
+        // Only the displacement of an x86 E9 changes. Its opcode was
+        // installed before publication. On Arm replace one complete B.
+        let field = from + bytes.len() - size_of::<u32>();
+        assert!(field.is_multiple_of(4));
+        let word = u32::from_le_bytes(bytes.last_chunk().copied().unwrap());
+        // SAFETY: link fields are aligned inside the private, executable
+        // mapping. Release orders all target writes before this transfer.
+        // An observer of the old value may execute the old target until
+        // it leaves generated code, so reclamation waits for that exit.
+        unsafe { core::sync::atomic::AtomicU32::from_ptr(field as *mut u32) }
+            .store(word, Ordering::Release);
+        publish(field, size_of::<u32>());
     }
 }
 fn publish(_addr: usize, _len: usize) {
@@ -41,6 +49,7 @@ fn publish(_addr: usize, _len: usize) {
 }
 
 struct Cache {
+    threads: crate::thread::Pool,
     features: Features,
     log: bool,
     start: usize,
@@ -51,10 +60,11 @@ struct Cache {
     stops: Vec<Exit>,
 }
 
-pub fn initialize(features: Features, log: bool) {
+pub fn initialize(features: Features, log: bool, first: *mut Thread) {
     let start = system::map(CAPACITY, READ | WRITE | EXEC).unwrap();
     START.store(start, Ordering::Release);
     *CACHE.lock() = Some(Cache {
+        threads: crate::thread::Pool::new(first),
         features,
         log,
         start,
@@ -159,21 +169,26 @@ fn fetch(pc: u64) -> Option<Vec<u8>> {
     (n != 0).then_some(bytes)
 }
 
-pub fn execute(state: &mut State, table: &mut Table) -> Result<Exit, i32> {
+pub fn execute(state: &mut State, table: &Table) -> Result<Exit, i32> {
     let address = {
         let mut guard = CACHE.lock();
         let cache = guard.as_mut().unwrap();
         let pc = state.pc;
         let index = cache.lookup(pc)?;
         let text = &cache.text[index];
-        table[(pc as usize >> 2) % SLOTS] = [pc, text.entry() as u64];
+        // Only this thread can install a pair or read it in generated
+        // code. Invalidation under the same lock only clears the target.
+        // Publish it last, once both the code and the tag are ready.
+        let slot = &table[(pc as usize >> 2) % SLOTS];
+        slot[0].store(pc, Ordering::Relaxed);
+        slot[1].store(text.entry() as u64, Ordering::Release);
         text.address
     };
     // SAFETY: only host code produced by the emitter is installed. It
     // obeys the C ABI and the table and state outlive the execution.
     let run: extern "C" fn(*mut State, *const [u64; 2]) -> usize =
         unsafe { core::mem::transmute(address) };
-    Ok(match run(state, table.as_ptr()) {
+    Ok(match run(state, table.as_ptr().cast()) {
         0 => Exit::Indirect,
         n => CACHE.lock().as_ref().unwrap().stops[n - 1],
     })
@@ -244,4 +259,49 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
         m.sp = top;
     }
     true
+}
+/// Fork copies both the cache and the allocator. All runtime allocations
+/// while a guest runs happen under this lock, so both copies are idle.
+pub fn fork(call: impl FnOnce() -> epitaph::Result<u64>) -> epitaph::Result<u64> {
+    let mut guard = CACHE.lock();
+    let result = call()?;
+    if result == 0 {
+        guard.as_mut().unwrap().threads.after_fork();
+    }
+    Ok(result)
+}
+
+pub fn allocate(state: State, shared: bool) -> epitaph::Result<*mut Thread> {
+    let mut guard = CACHE.lock();
+    let cache = guard.as_mut().unwrap();
+    if shared {
+        cache.share();
+    }
+    cache.threads.allocate(state)
+}
+
+pub fn cancel(ptr: *mut Thread) {
+    let _guard = CACHE.lock();
+    crate::thread::Pool::release(ptr);
+}
+
+pub fn share() {
+    CACHE.lock().as_mut().unwrap().share();
+}
+
+impl Cache {
+    fn share(&mut self) {
+        if self.features.private_memory {
+            // No second observer exists yet. There can be no outstanding
+            // return predictions or units in flight, including in vfork,
+            // where every other owner of the address space is suspended.
+            self.features.private_memory = false;
+            self.index.clear();
+            self.waiting.clear();
+            self.threads.clear_tables();
+            self.stops.clear();
+            self.text.clear();
+            self.used = 0;
+        }
+    }
 }

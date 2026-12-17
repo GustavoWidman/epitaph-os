@@ -395,6 +395,12 @@ impl X86 {
     pub(super) fn mask_table_index(&mut self) {
         self.bytes(&[0x81, 0xe1, 0xf0, 0xff, 0, 0])
     }
+    pub(super) fn load_count(&mut self) {
+        self.bytes(&[0x48, 0x8b, 0x08, 0x48, 0x85, 0xc9]); // MOV RCX,[RAX] / TEST RCX,RCX
+    }
+    pub(super) fn store_decremented_count(&mut self) {
+        self.bytes(&[0x48, 0xff, 0xc9, 0x48, 0x89, 0x08]); // DEC RCX / MOV [RAX],RCX
+    }
     pub(super) fn load_table(&mut self) {
         self.bytes(&[0x49, 0x8b, 0x17])
     }
@@ -402,12 +408,14 @@ impl X86 {
         self.bytes(&[0x48, 0x39, 0x04, 0x0a])
     }
     pub(super) fn test_table_target(&mut self) {
-        self.bytes(&[0x48, 0x83, 0x7c, 0x0a, 8, 0])
+        // Pin the sampled entry in RDX. Invalidation can clear the slot
+        // between this test and the transfer, even on a table hit.
+        self.bytes(&[0x48, 0x8b, 0x54, 0x0a, 8, 0x48, 0x85, 0xd2]) // MOV RDX,[RDX+RCX+8] / TEST RDX,RDX
     }
     pub(super) fn table_branch(&mut self, call: bool) {
-        const CALL: u8 = 0x54;
-        const JMP: u8 = 0x64;
-        self.bytes(&[0xff, if call { CALL } else { JMP }, 0x0a, 8])
+        const CALL_RDX: u8 = 0xd2;
+        const JMP_RDX: u8 = 0xe2;
+        self.bytes(&[0xff, if call { CALL_RDX } else { JMP_RDX }])
     }
     pub(super) fn push_immediate(&mut self, word: u32) {
         const PUSH: u8 = 0x68;
