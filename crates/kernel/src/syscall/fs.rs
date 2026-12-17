@@ -11,7 +11,7 @@ use cred::Capability;
 use landlock::Fs;
 use vfs::{Access, FdTable, FileType, OpenFile, Whence};
 
-use super::{mount_ids, read_path, with_caller, Result};
+use super::{mount_ids, net::AnySocket, read_path, with_caller, Result};
 use crate::{
     fs::vfs,
     locks,
@@ -597,11 +597,10 @@ fn get_owner(file: &Arc<OpenFile>) -> i32 {
 pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
     let file = file(fd)?;
     match Ioctl(cmd) {
-        // FIOSETOWN and SIOCSPGRP share the owner used by F_SETOWN.
-        Ioctl(0x8901..=0x8904) if super::net::AnySocket::of(&file).is_ok() => {
-            if cmd <= 0x8902 {
-                return set_owner(&file, uaccess::read(arg)?);
-            }
+        Ioctl::FIOSETOWN | Ioctl::SIOCSPGRP if AnySocket::of(&file).is_ok() => {
+            set_owner(&file, uaccess::read(arg)?)
+        }
+        Ioctl::FIOGETOWN | Ioctl::SIOCGPGRP if AnySocket::of(&file).is_ok() => {
             uaccess::write(arg, &get_owner(&file))?;
             Ok(0)
         }

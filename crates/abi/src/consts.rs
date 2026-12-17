@@ -407,8 +407,8 @@ constants! {
 }
 
 constants! {
-    /// `ioctl` request numbers: of terminals, of files in general and of
-    /// `/dev/random`.
+    /// `ioctl` request numbers: of terminals, of files in general, of
+    /// sockets and of `/dev/random`.
     pub struct Ioctl(u32);
     FIGETBSZ = 2;
     TCGETS = 0x5401;
@@ -463,12 +463,21 @@ constants! {
     FIOCLEX = 0x5451;
     FIOASYNC = 0x5452;
     FIOQSIZE = 0x5460;
+    FIOSETOWN = 0x8901;
+    SIOCSPGRP = 0x8902;
+    FIOGETOWN = 0x8903;
+    SIOCGPGRP = 0x8904;
+    SIOCATMARK = 0x8905;
+    SIOCGSTAMP_OLD = 0x8906;
+    SIOCGSTAMPNS_OLD = 0x8907;
+    SIOCOUTQNSD = 0x894b;
+    SIOCGSTAMP_NEW = 0x8010_8906;
+    SIOCGSTAMPNS_NEW = 0x8010_8907;
     FIFREEZE = 0xc004_5877;
     FITHAW = 0xc004_5878;
     FICLONE = 0x4004_9409;
     FICLONERANGE = 0x4020_940d;
     FIDEDUPERANGE = 0xc018_9436;
-    SIOCATMARK = 0x8905;
     FS_IOC_GETFLAGS = 0x8008_6601;
     FS_IOC_SETFLAGS = 0x4008_6602;
     FS_IOC_FIEMAP = 0xc020_660b;
@@ -802,7 +811,9 @@ constants! {
     SO_KEEPALIVE = 9;
     SO_OOBINLINE = 10;
     SO_NO_CHECK = 11;
+    SO_PRIORITY = 12;
     SO_LINGER = 13;
+    SO_BSDCOMPAT = 14;
     SO_REUSEPORT = 15;
     SO_PASSCRED = 16;
     SO_PEERCRED = 17;
@@ -816,15 +827,23 @@ constants! {
     SO_PEERSEC = 31;
     SO_SNDBUFFORCE = 32;
     SO_RCVBUFFORCE = 33;
+    SO_PASSSEC = 34;
     SO_PROTOCOL = 38;
     SO_DOMAIN = 39;
     SO_PEEK_OFF = 42;
+    SO_INCOMING_NAPI_ID = 56;
     SO_COOKIE = 57;
     SO_PEERGROUPS = 59;
+    /// With times of 64 bits on every architecture.
+    SO_RCVTIMEO_NEW = 66;
+    SO_SNDTIMEO_NEW = 67;
     SO_NETNS_COOKIE = 71;
+    SO_RESERVE_MEM = 73;
+    SO_TXREHASH = 74;
     SO_PASSPIDFD = 76;
     SO_PEERPIDFD = 77;
     SO_PASSRIGHTS = 83;
+    SO_INQ = 84;
     SO_RIGHTS_NOTRUNC = 85;
 }
 

@@ -45,6 +45,7 @@ use crate::{
     netdev::{config::scope_of, ioctl},
     poll::Head,
     process::signal::Restart,
+    stamp::{self, Last},
     sync::IrqSpinLock,
     uaccess,
 };
@@ -290,21 +291,19 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let Some(quoted) = Quoted::parse(&bytes).filter(|q| net.is_local(q.src)) else {
         return;
     };
-    let unreachable = |quoted: &Quoted, error, hard, out: &mut Queue| {
-        if quoted.protocol == ip::UDP {
-            let local = SocketAddr::new(quoted.src, quoted.source_port());
-            let remote = SocketAddr::new(quoted.dst, quoted.destination_port());
-            let data = &bytes[quoted.payload_at..];
-            let report = super::udp::Complaint {
-                offender: datagram.src,
-                kind: header.kind,
-                code: header.code,
-                data,
-            };
-            super::udp::complaint(out.net, local, remote, error, hard, report);
-        } else {
-            unreachable(quoted, error, hard, out)
+    let failed = |quoted: &Quoted, error, hard, out: &mut Queue| {
+        if quoted.protocol != ip::UDP {
+            return unreachable(quoted, error, hard, out);
         }
+        let local = SocketAddr::new(quoted.src, quoted.source_port());
+        let remote = SocketAddr::new(quoted.dst, quoted.destination_port());
+        let report = super::udp::Complaint {
+            offender: datagram.src,
+            kind: header.kind,
+            code: header.code,
+            data: &bytes[quoted.payload_at..],
+        };
+        super::udp::complaint(out.net, local, remote, error, hard, report);
     };
     let size = u32::from_be_bytes(header.rest) as usize;
     if v6 {
@@ -312,15 +311,15 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
         match (header.kind, header.code) {
             (PACKET_TOO_BIG, _) => too_big(&quoted, size, out),
             (DEST_UNREACHABLE, NO_ROUTE) => {
-                unreachable(&quoted, Errno::ENETUNREACH, false, out);
+                failed(&quoted, Errno::ENETUNREACH, false, out);
             }
             (DEST_UNREACHABLE, BEYOND_SCOPE | ADDRESS_UNREACHABLE) | (TIME_EXCEEDED, _) => {
-                unreachable(&quoted, Errno::EHOSTUNREACH, false, out);
+                failed(&quoted, Errno::EHOSTUNREACH, false, out);
             }
             (DEST_UNREACHABLE, PORT_UNREACHABLE) => {
-                unreachable(&quoted, Errno::ECONNREFUSED, true, out);
+                failed(&quoted, Errno::ECONNREFUSED, true, out);
             }
-            (DEST_UNREACHABLE, _) => unreachable(&quoted, Errno::EACCES, true, out),
+            (DEST_UNREACHABLE, _) => failed(&quoted, Errno::EACCES, true, out),
             _ => {}
         }
     } else {
@@ -328,18 +327,18 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
         match (header.kind, header.code) {
             (DEST_UNREACHABLE, FRAGMENTATION_NEEDED) => too_big(&quoted, size & 0xffff, out),
             (DEST_UNREACHABLE, NET_UNREACHABLE) => {
-                unreachable(&quoted, Errno::ENETUNREACH, false, out);
+                failed(&quoted, Errno::ENETUNREACH, false, out);
             }
             (DEST_UNREACHABLE, HOST_UNREACHABLE) | (TIME_EXCEEDED, _) => {
-                unreachable(&quoted, Errno::EHOSTUNREACH, false, out);
+                failed(&quoted, Errno::EHOSTUNREACH, false, out);
             }
             (DEST_UNREACHABLE, PROTOCOL_UNREACHABLE) => {
-                unreachable(&quoted, Errno::ENOPROTOOPT, true, out);
+                failed(&quoted, Errno::ENOPROTOOPT, true, out);
             }
             (DEST_UNREACHABLE, PORT_UNREACHABLE) => {
-                unreachable(&quoted, Errno::ECONNREFUSED, true, out);
+                failed(&quoted, Errno::ECONNREFUSED, true, out);
             }
-            (DEST_UNREACHABLE, _) => unreachable(&quoted, Errno::EHOSTUNREACH, true, out),
+            (DEST_UNREACHABLE, _) => failed(&quoted, Errno::EHOSTUNREACH, true, out),
             (REDIRECT, _) => {
                 let gateway = Ipv4Addr::from(header.rest);
                 redirected(net, datagram.src, index, quoted.dst, gateway);
@@ -558,6 +557,8 @@ struct State {
     remote: Option<IpAddr>,
     options: Common,
     inbox: Inbox,
+    last: Last,
+    /// `IP_HDRINCL` and `IPV6_HDRINCL`: sends bring their own IP header.
     hdrincl: bool,
     /// `ICMP_FILTER` or `ICMP6_FILTER`: a set bit blocks that type.
     icmp_filter: [u32; 8],
@@ -613,6 +614,7 @@ impl RawSocket {
                     ..Common::new(family, owner)
                 },
                 inbox: Inbox::default(),
+                last: Last::default(),
                 hdrincl: protocol == RAW_PROTOCOL,
                 icmp_filter: [0; 8],
                 filter: Filter::default(),
@@ -911,7 +913,13 @@ impl RawSocket {
             if let Some(error) = state.error.take() {
                 return Some(Err(error));
             }
-            state.inbox.take(flags.peek, 0).map(Ok)
+            let message = state.inbox.take(flags.peek, 0)?;
+            let state = &mut *state;
+            state
+                .options
+                .stamps
+                .read(&mut state.last, message.arrival.at);
+            Some(Ok(message))
         };
         let message = match take() {
             Some(result) => result?,
@@ -1067,9 +1075,12 @@ impl FileOps for RawSocket {
     }
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
-        if crate::stamp::is_ioctl(cmd) {
-            let last = self.state.lock().inbox.last;
-            return crate::stamp::ioctl(cmd, arg, last);
+        if stamp::is_ioctl(cmd) {
+            let at = {
+                let state = &mut *self.state.lock();
+                state.options.stamps.last(&mut state.last)
+            };
+            return stamp::ioctl(cmd, arg, at);
         }
         match Ioctl(cmd) {
             Ioctl::TIOCOUTQ if !self.ping => {

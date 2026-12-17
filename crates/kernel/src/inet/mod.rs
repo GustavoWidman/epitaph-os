@@ -124,18 +124,29 @@ pub struct Common {
     pub send_timeout: Option<Duration>,
     pub tos: u8,
     pub ttl: u8,
-    /// `IP_MULTICAST_TTL` and `IPV6_MULTICAST_HOPS`
+    /// How multicast datagrams of each family leave.
     pub multicast: multicast::Options,
     pub multicast6: multicast::Options,
+    /// `IP_MULTICAST_IF`: the address they leave from over IPv4.
     pub multicast_address: Ipv4Addr,
-    /// SO_PEEK_OFF. Negative offsets select the front of the queue.
+    /// `SO_PEEK_OFF`: how far into the queue the next `MSG_PEEK` looks.
+    /// Below 0 each looks at the front.
     pub peek_offset: i32,
+    /// `SO_OOBINLINE`: urgent bytes stay in the stream.
     pub oob_inline: bool,
+    /// `SO_RCVLOWAT`: how many bytes a read of a stream waits for.
     pub low_water: usize,
+    /// `IP_BIND_ADDRESS_NO_PORT`: a bind to port 0 leaves the choice of a
+    /// port to `connect` or the first send.
     pub no_port: bool,
+    /// `IP_LOCAL_PORT_RANGE`: the first ephemeral port in the lower half and
+    /// the last in the upper, zero for those of the namespace.
     pub port_range: u32,
+    /// `IP_UNICAST_IF` and `IPV6_UNICAST_IF`: the interface that packets to
+    /// one host leave through, zero for that of their route.
     pub unicast_if: u32,
     pub unicast_if6: u32,
+    /// `SO_DONTROUTE`: only hosts on the socket's own links are reached.
     pub dont_route: bool,
     pub keepalive: bool,
     pub broadcast: bool,
@@ -211,12 +222,18 @@ impl Tells {
     pub const HOP_LIMIT: Tells = Tells(1 << 4);
     /// `IPV6_RECVTCLASS`
     pub const CLASS: Tells = Tells(1 << 5);
+    /// `IP_RECVORIGDSTADDR` and `IPV6_RECVORIGDSTADDR`
     pub const DESTINATION: Tells = Tells(1 << 6);
     pub const DESTINATION6: Tells = Tells(1 << 7);
+    /// `SO_RCVMARK`
     pub const MARK: Tells = Tells(1 << 8);
+    /// `SO_RCVPRIORITY`
     pub const PRIORITY: Tells = Tells(1 << 9);
+    /// `SO_RXQ_OVFL`: how many datagrams were dropped so far.
     pub const DROPS: Tells = Tells(1 << 10);
+    /// `SO_SELECT_ERR_QUEUE`: `poll` shows errors as priority data too.
     pub const SELECT_ERROR: Tells = Tells(1 << 11);
+    /// `TCP_INQ`: how many bytes a read of a stream left.
     pub const TCP_INQ: Tells = Tells(1 << 12);
 
     pub fn has(self, one: Tells) -> bool {
@@ -231,11 +248,13 @@ impl Tells {
 /// What the IP header and the arrival of a datagram say of it.
 #[derive(Clone, Copy, Debug)]
 pub struct Arrival {
+    pub to: IpAddr,
+    /// The port it was sent to, zero for a protocol that has none.
     pub port: u16,
     pub priority: u32,
     pub mark: u32,
+    /// The datagrams its socket had dropped by then.
     pub drops: u32,
-    pub to: IpAddr,
     pub index: u32,
     pub ttl: u8,
     pub tos: u8,
@@ -248,11 +267,11 @@ pub struct Arrival {
 impl Arrival {
     pub fn of(datagram: &Datagram, index: u32) -> Arrival {
         Arrival {
+            to: datagram.dst,
             port: 0,
             priority: 0,
             mark: 0,
             drops: 0,
-            to: datagram.dst,
             index,
             ttl: datagram.ttl,
             tos: datagram.tos,
@@ -346,6 +365,7 @@ impl Common {
         options
     }
 
+    /// Where a read starts: past the offset for a peek, else at the front.
     pub fn peek_start(&self, peek: bool) -> usize {
         if peek {
             self.peek_offset.max(0) as usize
@@ -354,6 +374,8 @@ impl Common {
         }
     }
 
+    /// Moves the offset with the `count` bytes that a read got: past them
+    /// for a peek, else back with those behind them.
     pub fn read_bytes(&mut self, peek: bool, count: usize) {
         if self.peek_offset >= 0 {
             let count = count.min(i32::MAX as usize) as i32;
@@ -422,6 +444,8 @@ impl Common {
         })
     }
 
+    /// The path of `flow`, `ENETUNREACH` when it leads over a router and the
+    /// socket takes none.
     pub fn path(&self, net: &Net, flow: Flow) -> Result<Path, Errno> {
         let route = path(net, flow)?;
         if self.dont_route && route.gateway {
@@ -564,6 +588,7 @@ pub fn kernel_instant(at: net::Instant) -> crate::time::Instant {
 /// Where packets to a destination go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Path {
+    /// A router is on it.
     gateway: bool,
     /// The largest packet that gets there, as far as is known.
     pub mtu: usize,
@@ -751,6 +776,8 @@ pub struct Sender {
     pub local: Option<u64>,
     /// What routers said of the path's MTU does not count.
     pub own_mtu: bool,
+    /// Sockets of this machine do not hear its multicast packets of each
+    /// family.
     pub suppress_loop: bool,
     pub suppress_loop6: bool,
 }

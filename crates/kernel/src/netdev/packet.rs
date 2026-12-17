@@ -45,6 +45,7 @@ use crate::{
     namespace::{Net, NetNs},
     poll::Head,
     process::cred,
+    stamp::{self, Last},
     sync::{IrqSpinLock, Mutex, Published},
     uaccess,
 };
@@ -64,15 +65,21 @@ const MAC_LEN: usize = 6;
 /// What a VLAN tag adds to the longest frame.
 const VLAN_TAG: usize = 4;
 
-const SOL_PACKET: u32 = 263;
+pub const SOL_PACKET: u32 = 263;
 const PACKET_ADD_MEMBERSHIP: u32 = 1;
 const PACKET_DROP_MEMBERSHIP: u32 = 2;
 const PACKET_STATISTICS: u32 = 6;
 const PACKET_AUXDATA: u32 = 8;
 const PACKET_VERSION: u32 = 10;
+pub const PACKET_HDRLEN: u32 = 11;
 const PACKET_VNET_HDR: u32 = 15;
-const PACKET_VNET_HDR_SZ: u32 = 24;
+const PACKET_FANOUT: u32 = 18;
+const PACKET_ROLLOVER_STATS: u32 = 21;
 const PACKET_IGNORE_OUTGOING: u32 = 23;
+const PACKET_VNET_HDR_SZ: u32 = 24;
+/// The length of a virtio header with its count of buffers, which is zero
+/// here.
+const VNET_LEN_MERGEABLE: usize = vnet::LEN + 2;
 
 const PACKET_MR_MULTICAST: u16 = 0;
 const PACKET_MR_PROMISC: u16 = 1;
@@ -281,6 +288,7 @@ fn address(protocol: u16, interface: Option<&Interface>, kind: u8, mac: Mac) -> 
 struct Frame {
     /// When it came, if the socket was to tell so.
     at: Option<Duration>,
+    /// The offloads of the packet, for a socket that takes them.
     vnet: vnet::Header,
     data: Vec<u8>,
     /// The frame's length before the filter cut it.
@@ -347,13 +355,16 @@ impl Member {
 #[derive(Default)]
 struct State {
     frames: VecDeque<Arc<Frame>>,
-    last: Option<Duration>,
+    last: Last,
     bytes: usize,
     /// `PACKET_STATISTICS`: the frames queued and dropped since last read.
     queued: u32,
     dropped: u32,
     auxdata: bool,
+    /// `PACKET_VERSION`, the layout of the statistics.
     version: i32,
+    /// `PACKET_VNET_HDR_SZ`: the length of the virtio header before each
+    /// frame, zero for none.
     vnet: usize,
     settings: Settings,
     error: Option<Errno>,
@@ -794,15 +805,11 @@ impl LinkSocket for PacketSocket {
             vnet.apply(header_len, &mut packet)
                 .map_err(|_| Errno::EINVAL)?;
         }
-        if packet.gso.is_none()
-            && data.len()
-                > longest
-                    + if ethernet && header.tag.is_some() {
-                        VLAN_TAG
-                    } else {
-                        0
-                    }
-        {
+        let tag = match ethernet && header.tag.is_some() {
+            true => VLAN_TAG,
+            false => 0,
+        };
+        if packet.gso.is_none() && data.len() > longest + tag {
             return Err(Errno::EMSGSIZE);
         }
         link_layer::send_frame(&config, link, header, packet, self);
@@ -829,10 +836,9 @@ impl LinkSocket for PacketSocket {
         })?;
         let (auxdata, stamps, prefix) = {
             let mut state = self.state.lock();
-            if frame.at.is_none() {
-                state.last = Some(crate::time::realtime());
-            }
-            (state.auxdata, state.settings.stamps, state.vnet)
+            let stamps = state.settings.stamps;
+            stamps.read(&mut state.last, frame.at);
+            (state.auxdata, stamps, state.vnet)
         };
         let copied = if prefix == 0 {
             sink(&frame.data[..frame.data.len().min(max)])?
@@ -883,8 +889,9 @@ impl LinkSocket for PacketSocket {
                 .to_ne_bytes()
                 .to_vec(),
             PACKET_VNET_HDR_SZ => (self.state.lock().vnet as i32).to_ne_bytes().to_vec(),
-            18 => 0i32.to_ne_bytes().to_vec(), // No fanout group.
-            21 => return Err(Errno::EINVAL),   // No rollover statistics.
+            // The socket is in no fanout group, so it has no statistics of one.
+            PACKET_FANOUT => 0i32.to_ne_bytes().to_vec(),
+            PACKET_ROLLOVER_STATS => return Err(Errno::EINVAL),
             PACKET_AUXDATA => i32::from(self.state.lock().auxdata).to_ne_bytes().to_vec(),
             PACKET_IGNORE_OUTGOING => {
                 let ignore = self.hook().is_some_and(|hook| hook.ignore_outgoing);
@@ -919,8 +926,10 @@ impl LinkSocket for PacketSocket {
                 self.state.lock().vnet = match (name, size) {
                     (_, 0) => 0,
                     (PACKET_VNET_HDR, _) => vnet::LEN,
-                    (_, 10 | 12) => size as usize,
-                    _ => return Err(Errno::EINVAL),
+                    (_, size) => match usize::try_from(size) {
+                        Ok(size @ (vnet::LEN | VNET_LEN_MERGEABLE)) => size,
+                        _ => return Err(Errno::EINVAL),
+                    },
                 };
                 Ok(())
             }
@@ -973,9 +982,12 @@ impl FileOps for PacketSocket {
     }
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
-        if crate::stamp::is_ioctl(cmd) {
-            let last = self.state.lock().last;
-            return crate::stamp::ioctl(cmd, arg, last);
+        if stamp::is_ioctl(cmd) {
+            let at = {
+                let state = &mut *self.state.lock();
+                state.settings.stamps.last(&mut state.last)
+            };
+            return stamp::ioctl(cmd, arg, at);
         }
         let value = match Ioctl(cmd) {
             Ioctl::FIONREAD => {

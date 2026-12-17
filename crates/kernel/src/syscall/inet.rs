@@ -61,10 +61,11 @@ const SOL_RAW: u32 = 255;
 const MSG_MORE: u32 = 0x8000;
 
 /// Accepted.
-pub(super) const SO_PRIORITY: u32 = 12;
+pub(super) const SO_PRIORITY: u32 = SocketOption::SO_PRIORITY.0;
 pub(super) const SO_RCVTIMEO: u32 = SocketOption::SO_RCVTIMEO.0;
 pub(super) const SO_SNDTIMEO: u32 = SocketOption::SO_SNDTIMEO.0;
-const SO_BINDTODEVICE: u32 = 25;
+pub(super) const SO_BINDTODEVICE: u32 = 25;
+const SOL_SOCKET: u32 = SocketOption::SOL_SOCKET.0;
 const SO_BINDTOIFINDEX: u32 = 62;
 pub(super) const SO_MARK: u32 = 36;
 const SO_MAX_PACING_RATE: u32 = 47;
@@ -97,7 +98,7 @@ pub(super) const IP_TTL: u32 = 2;
 const IP_HDRINCL: u32 = 3;
 pub(super) const IP_ORIGDSTADDR: u32 = 20;
 pub(super) const IPV6_ORIGDSTADDR: u32 = 74;
-const SO_RXQ_OVFL: u32 = 40;
+pub(super) const SO_RXQ_OVFL: u32 = 40;
 const SO_SELECT_ERR_QUEUE: u32 = 45;
 const SO_RCVMARK: u32 = 75;
 const SO_RCVPRIORITY: u32 = 82;
@@ -831,7 +832,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 _ => int(0),
             },
             IP_RECVERR => {
-                int(matches!(&socket,Socket::Udp(udp) if udp.receive_errors(false)).into())
+                int(matches!(&socket, Socket::Udp(udp) if udp.receive_errors(false)).into())
             }
             IP_BIND_ADDRESS_NO_PORT => int(options.no_port.into()),
             IP_MULTICAST_TTL => int(options.multicast.hops.into()),
@@ -863,7 +864,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IPV6_TRANSPARENT => int(options.transparent.into()),
             IPV6_MTU_DISCOVER => int(options.discover as i64),
             IPV6_RECVERR => {
-                int(matches!(&socket,Socket::Udp(udp) if udp.receive_errors(true)).into())
+                int(matches!(&socket, Socket::Udp(udp) if udp.receive_errors(true)).into())
             }
             _ => return Err(Errno::ENOPROTOOPT),
         },
@@ -897,10 +898,10 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
 /// What the option `name` of `level` has a receive tell.
 fn told_by(level: u32, name: u32) -> Tells {
     match (level, name) {
-        (1, SO_SELECT_ERR_QUEUE) => Tells::SELECT_ERROR,
-        (1, SO_RXQ_OVFL) => Tells::DROPS,
-        (1, SO_RCVMARK) => Tells::MARK,
-        (1, SO_RCVPRIORITY) => Tells::PRIORITY,
+        (SOL_SOCKET, SO_SELECT_ERR_QUEUE) => Tells::SELECT_ERROR,
+        (SOL_SOCKET, SO_RXQ_OVFL) => Tells::DROPS,
+        (SOL_SOCKET, SO_RCVMARK) => Tells::MARK,
+        (SOL_SOCKET, SO_RCVPRIORITY) => Tells::PRIORITY,
         (IPPROTO_IP, IP_ORIGDSTADDR) => Tells::DESTINATION,
         (IPPROTO_IPV6, IPV6_ORIGDSTADDR) => Tells::DESTINATION6,
         (IPPROTO_IP, IP_PKTINFO) => Tells::INFO,
@@ -930,6 +931,8 @@ fn set_transparent(socket: &Socket, on: bool) -> Result<()> {
     Ok(())
 }
 
+/// `IP_UNICAST_IF`, or `IPV6_UNICAST_IF` for `six`, whose index has the
+/// order of the network.
 fn unicast_if(socket: &Socket, value: u64, length: u32, six: bool) -> Result<()> {
     if length != 4 {
         return Err(Errno::EINVAL);
@@ -961,8 +964,8 @@ fn set_discover(socket: &Socket, value: u64, length: u32) -> Result<()> {
     Ok(())
 }
 
-/// `SO_PRIORITY`. Priorities above those of
-/// interactive programs are for who administers the network.
+/// Reads the value of `SO_PRIORITY`. Priorities above those of interactive
+/// programs are for who administers the network.
 pub(super) fn set_priority(net: &Net, value: u64, length: u32) -> Result<u32> {
     let priority = read_int(value, length)?;
     if !(0..=6).contains(&priority)
@@ -1188,7 +1191,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 }
                 SocketOption::SO_RCVLOWAT => {
                     let number = read_int(value, length)?;
-                    let size = if number < 0 { i32::MAX } else { number.max(1) } as usize;
+                    let size = super::net::low_water(number) as usize;
                     let size = if matches!(socket, Socket::Tcp(_)) {
                         size.min(buffers(&socket).1 / 2)
                     } else {
@@ -1253,6 +1256,10 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 TCP_NOTSENT_LOWAT => {
                     tcp.set_options(|options| options.notsent_lowat = number as u32)
                 }
+                // Hints a connection does without: it waits a minute in
+                // `FIN_WAIT_2`, offers the window it has room for and sends no
+                // data with a SYN.
+                TCP_LINGER2 | TCP_WINDOW_CLAMP | TCP_FASTOPEN => {}
                 _ => return Err(Errno::ENOPROTOOPT),
             }
         }
@@ -1411,7 +1418,6 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
             IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP | MCAST_JOIN_GROUP..=MCAST_MSFILTER => {
                 multicast::membership(&socket, true, name, value, length)?
             }
-
             IPV6_RECVERR => match &socket {
                 Socket::Udp(udp) if length >= 4 => udp.set_receive_errors(true, flag()?),
                 Socket::Udp(_) => return Err(Errno::EINVAL),

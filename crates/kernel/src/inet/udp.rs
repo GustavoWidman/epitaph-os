@@ -9,16 +9,23 @@ use alloc::{
     collections::VecDeque,
     format,
     sync::{Arc, Weak},
+    vec,
     vec::Vec,
 };
-use core::net::{IpAddr, SocketAddr};
+use core::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
-use abi::{Errno, Ioctl};
+use abi::{
+    socket::{AF_INET, AF_INET6},
+    Errno, Ioctl,
+};
 use buffer::Buffer;
 use net::{
     gso,
     ip::{self, Datagram, Route},
-    wire::{udp, Malformed},
+    wire::{ethernet::ethertype, udp, Malformed},
     Bytes, Payload,
 };
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
@@ -33,8 +40,9 @@ use crate::{
     netdev::{ioctl, socket::Control},
     poll::Head,
     process::{signal::Restart, with_cred},
+    stamp::{self, Last, Stamps},
     sync::IrqSpinLock,
-    uaccess,
+    time, uaccess,
 };
 
 /// Linux's `rmem_default` and `wmem_default`, the buffers a datagram
@@ -43,6 +51,16 @@ pub const DEFAULT_BUFFER: usize = 212_992;
 /// What a queued datagram costs besides its bytes, so that a flood of
 /// empty datagrams fills the queue too.
 const OVERHEAD: usize = 256;
+
+/// The messages of the error queue: `IP_RECVERR` and `IPV6_RECVERR` at the
+/// level of their protocols.
+const RECVERR: (u32, u32) = (0, 11);
+const RECVERR6: (u32, u32) = (41, 25);
+
+/// Where an entry of the error queue came from, `SO_EE_ORIGIN_*`.
+const ORIGIN_ICMP: u8 = 2;
+const ORIGIN_ICMP6: u8 = 3;
+const ORIGIN_TIMESTAMPING: u8 = 4;
 
 /// The largest payload of one datagram: what fits in an IPv4 datagram,
 /// and in the 16-bit length of an IPv6 payload.
@@ -75,7 +93,6 @@ pub struct Message {
 #[derive(Default)]
 pub struct Inbox {
     messages: VecDeque<Message>,
-    pub last: Option<core::time::Duration>,
     bytes: usize,
 }
 
@@ -91,6 +108,8 @@ impl Inbox {
         true
     }
 
+    /// The next datagram, or with `peek` a look at the one that the byte
+    /// `offset` of the queue is in, from that byte on.
     pub fn take(&mut self, peek: bool, mut offset: usize) -> Option<Message> {
         if peek {
             for message in &self.messages {
@@ -104,9 +123,6 @@ impl Inbox {
             return None;
         }
         let message = self.messages.pop_front()?;
-        if message.arrival.at.is_none() {
-            self.last = Some(crate::time::timestamp());
-        }
         self.bytes -= message.data.len() + OVERHEAD;
         Some(message)
     }
@@ -191,13 +207,53 @@ pub struct Complaint<'a> {
     pub data: &'a [u8],
 }
 
-/// An extended error or software transmit timestamp waiting on the error queue.
+/// What the error queue has of a datagram that was sent: an error it met, or
+/// when it left.
 pub struct Sent {
+    /// The bytes of it that are known.
     pub data: Vec<u8>,
     pub control: Vec<Control>,
+    /// Where it went, unless this tells of a time.
     pub destination: Option<SocketAddr>,
     error: Option<Errno>,
 }
+
+/// The `sock_extended_err` with what `origin` has to say of a datagram, and
+/// the address behind it: that of `offender`, if there is one.
+fn extended(
+    v6: bool,
+    error: Errno,
+    [origin, kind, code]: [u8; 3],
+    data: u32,
+    offender: Option<IpAddr>,
+) -> Control {
+    let mut bytes = Vec::with_capacity(16 + 28);
+    bytes.extend((error as u32).to_ne_bytes());
+    bytes.extend([origin, kind, code, 0]);
+    bytes.extend(0u32.to_ne_bytes());
+    bytes.extend(data.to_ne_bytes());
+    let (level, name) = if v6 { RECVERR6 } else { RECVERR };
+    match offender {
+        Some(IpAddr::V4(addr)) => {
+            bytes.extend((AF_INET as u16).to_ne_bytes());
+            bytes.extend([0; 2]);
+            bytes.extend(addr.octets());
+        }
+        Some(IpAddr::V6(addr)) => {
+            bytes.extend((AF_INET6 as u16).to_ne_bytes());
+            bytes.extend([0; 6]);
+            bytes.extend(addr.octets());
+        }
+        None => {}
+    }
+    bytes.resize(16 + if v6 { 28 } else { 16 }, 0);
+    Control {
+        level,
+        kind: name,
+        data: bytes,
+    }
+}
+
 struct State {
     /// The bound address, in its own family: an IPv6 socket bound to an
     /// IPv4-mapped address holds the IPv4 one.
@@ -208,6 +264,7 @@ struct State {
     local_path: Option<super::Path>,
     options: Common,
     inbox: Inbox,
+    last: Last,
     error: Option<Errno>,
     read_shut: bool,
     write_shut: bool,
@@ -222,10 +279,24 @@ struct State {
     cork: bool,
     /// The datagram that the sends so far have left to be added to.
     pending: Option<Outgoing>,
+    /// The error queue, and what it holds against the receive buffer.
     sent: VecDeque<Sent>,
     sent_bytes: usize,
+    /// The number of the next send whose time is told.
     next_id: u32,
+    /// `IP_RECVERR` and `IPV6_RECVERR`
     receive_errors: [bool; 2],
+}
+
+impl State {
+    /// Puts `sent` on the error queue if there is room.
+    fn keep(&mut self, sent: Sent) {
+        let cost = sent.data.len() + OVERHEAD;
+        if self.sent_bytes + self.inbox.bytes + cost <= limit(&self.options) {
+            self.sent_bytes += cost;
+            self.sent.push_back(sent);
+        }
+    }
 }
 
 pub struct UdpSocket {
@@ -271,6 +342,7 @@ impl UdpSocket {
                 local_path: None,
                 options: Common::new(family, owner),
                 inbox: Inbox::default(),
+                last: Last::default(),
                 error: None,
                 read_shut: false,
                 write_shut: false,
@@ -582,18 +654,20 @@ impl UdpSocket {
             let data = if options.stamps.only_time() {
                 Vec::new()
             } else {
+                // `lo` gives its packets an Ethernet header.
                 let mut ethernet = [0u8; 14];
-                ethernet[12..].copy_from_slice(
-                    &if dst.is_ipv4() { 0x0800u16 } else { 0x86ddu16 }.to_be_bytes(),
-                );
-                let header = if path.local.is_some() {
-                    &ethernet[..]
-                } else {
-                    &[]
+                let kind = match dst.is_ipv4() {
+                    true => ethertype::IPV4,
+                    false => ethertype::IPV6,
+                };
+                ethernet[12..].copy_from_slice(&kind.to_be_bytes());
+                let header = match path.local.is_some() {
+                    true => &ethernet[..],
+                    false => &[],
                 };
                 net::View::new(header, &packet).copy(usize::MAX)
             };
-            (data, crate::time::realtime())
+            (data, time::realtime())
         });
         out.send_from(packet, sender);
         out.send()?;
@@ -603,47 +677,33 @@ impl UdpSocket {
         Ok(())
     }
 
+    /// Puts on the error queue that the packet with `data` left at `at`, as
+    /// `stamps` asks.
     #[cold]
-    fn sent(&self, data: Vec<u8>, at: core::time::Duration, stamps: crate::stamp::Stamps) {
+    fn sent(&self, data: Vec<u8>, at: Duration, stamps: Stamps) {
         let Some(stamp) = stamps.software(Some(at)) else {
             return;
         };
-        // sock_extended_err, followed by an unspecified offender address.
-        let (level, kind, addr) = match self.family {
-            Family::V4 => (0, 11, 16),
-            Family::V6 => (41, 25, 28),
-        };
-        let mut error = alloc::vec![0;16+addr];
-        error[..4].copy_from_slice(&(Errno::ENOMSG as u32).to_ne_bytes());
-        error[4] = 4; // SO_EE_ORIGIN_TIMESTAMPING
         let mut state = self.state.lock();
-        if stamps.id() {
-            error[12..16].copy_from_slice(&state.next_id.to_ne_bytes());
-            state.next_id = state.next_id.wrapping_add(1);
-        }
-        let cost = data.len() + OVERHEAD;
-        if state.sent_bytes + state.inbox.bytes + cost > limit(&state.options) {
-            return;
-        }
-        state.sent_bytes += cost;
-        state.sent.push_back(Sent {
+        let id = match stamps.id() {
+            true => state.next_id,
+            false => 0,
+        };
+        state.next_id = state.next_id.wrapping_add(stamps.id().into());
+        let origin = [ORIGIN_TIMESTAMPING, 0, 0];
+        let told = extended(self.family == Family::V6, Errno::ENOMSG, origin, id, None);
+        state.keep(Sent {
             data,
             destination: None,
             error: None,
-            control: alloc::vec![
-                stamp,
-                Control {
-                    level,
-                    kind,
-                    data: error,
-                },
-            ],
+            control: vec![stamp, told],
         });
         let events = error_events(&state.options);
         drop(state);
         self.head.notify(events);
     }
 
+    /// `IP_RECVERR`, or `IPV6_RECVERR` for `six`.
     pub fn receive_errors(&self, six: bool) -> bool {
         self.state.lock().receive_errors[usize::from(six)]
     }
@@ -663,6 +723,7 @@ impl UdpSocket {
         }
     }
 
+    /// Takes the next entry of the error queue, `EAGAIN` without one.
     pub fn recv_error(&self) -> Result<Sent, Errno> {
         let mut state = self.state.lock();
         let sent = state.sent.pop_front().ok_or(Errno::EAGAIN)?;
@@ -688,11 +749,12 @@ impl UdpSocket {
             }
             let offset = state.options.peek_start(flags.peek);
             if let Some(message) = state.inbox.take(flags.peek, offset) {
+                let state = &mut *state;
                 let length = message.data.len();
-                state.options.read_bytes(
-                    flags.peek,
-                    if flags.peek { length.min(max) } else { length },
-                );
+                let read = if flags.peek { length.min(max) } else { length };
+                state.options.read_bytes(flags.peek, read);
+                let stamps = state.options.stamps;
+                stamps.read(&mut state.last, message.arrival.at);
                 if !flags.peek {
                     let stats = &self.net.inet.stats;
                     stats.count(message.arrival.to.is_ipv6(), Stat::UdpIn);
@@ -985,8 +1047,9 @@ pub fn input(datagram: &Datagram, index: u32, group: bool, meta: &super::Meta, o
     }
 }
 
-/// An ICMP error says a datagram from `local` of `net` to `remote` did not
-/// get there.
+/// The host that `report` names returned a datagram that went from `local` of
+/// `net` to `remote`, for the reason `error`. A socket that asked for such
+/// errors gets them all, any other that is connected those that are `hard`.
 pub fn complaint(
     net: &Net,
     local: SocketAddr,
@@ -1005,35 +1068,17 @@ pub fn complaint(
     let mut state = socket.state.lock();
     let six = remote.is_ipv6();
     if state.receive_errors[usize::from(six)] {
-        let cost = report.data.len() + OVERHEAD;
-        if state.sent_bytes + state.inbox.bytes + cost <= limit(&state.options) {
-            let (level, kind, origin, size) = if six { (41, 25, 3, 28) } else { (0, 11, 2, 16) };
-            let mut extended = alloc::vec![0;16+size];
-            extended[..4].copy_from_slice(&(error as u32).to_ne_bytes());
-            extended[4..7].copy_from_slice(&[origin, report.kind, report.code]);
-            match report.offender {
-                IpAddr::V4(addr) if !six => {
-                    extended[16] = 2;
-                    extended[20..24].copy_from_slice(&addr.octets());
-                }
-                IpAddr::V6(addr) if six => {
-                    extended[16] = 10;
-                    extended[24..40].copy_from_slice(&addr.octets());
-                }
-                _ => return,
-            }
-            state.sent.push_back(Sent {
-                data: report.data.to_vec(),
-                destination: Some(remote),
-                error: Some(error),
-                control: alloc::vec![Control {
-                    level,
-                    kind,
-                    data: extended
-                }],
-            });
-            state.sent_bytes += cost;
-        }
+        let origin = match six {
+            true => ORIGIN_ICMP6,
+            false => ORIGIN_ICMP,
+        };
+        let origin = [origin, report.kind, report.code];
+        state.keep(Sent {
+            data: report.data.to_vec(),
+            destination: Some(remote),
+            error: Some(error),
+            control: vec![extended(six, error, origin, 0, Some(report.offender))],
+        });
     } else if !hard || state.remote.is_none() {
         return;
     }
@@ -1043,6 +1088,8 @@ pub fn complaint(
     socket.head.notify(events);
 }
 
+/// An ICMP error says a datagram from `local` of `net` to `remote` did not
+/// get there.
 pub fn failed(net: &Net, local: SocketAddr, remote: SocketAddr, error: Errno) {
     let connected = |entry: &Entry<UdpSocket>| entry.remote.is_some();
     let ports = &net.inet.udp;
@@ -1092,9 +1139,12 @@ impl FileOps for UdpSocket {
     }
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
-        if crate::stamp::is_ioctl(cmd) {
-            let last = self.state.lock().inbox.last;
-            return crate::stamp::ioctl(cmd, arg, last);
+        if stamp::is_ioctl(cmd) {
+            let at = {
+                let state = &mut *self.state.lock();
+                state.options.stamps.last(&mut state.last)
+            };
+            return stamp::ioctl(cmd, arg, at);
         }
         match Ioctl(cmd) {
             Ioctl::TIOCOUTQ => {
