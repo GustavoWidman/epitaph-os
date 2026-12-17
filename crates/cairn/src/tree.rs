@@ -49,6 +49,8 @@ struct Leaf {
 pub(super) struct Tree {
     leaves: BTreeMap<Key, Leaf>,
     obsolete: Vec<u32>,
+    #[cfg(test)]
+    pub replaced: Vec<Key>,
 }
 
 impl Tree {
@@ -90,6 +92,8 @@ impl Tree {
             self.obsolete.push(ptr.0);
         }
         if let Some(old) = leaf.items.remove(&key) {
+            #[cfg(test)]
+            self.replaced.push(key);
             leaf.bytes -= 21 + old.len();
         }
         if let Some(v) = value {

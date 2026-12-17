@@ -134,3 +134,113 @@ fn block_of(fs: &Volume<Disk>, id: u64, index: u64) -> u32 {
     let (_, mut v) = fs.tree.floor(Key(id, EXTENT, index)).unwrap();
     u32le(&mut v).unwrap()
 }
+
+// A cut loses the entire volatile queue, including the request at which
+// power failed. Keep the writer going on a separate branch of the simulation.
+struct Power {
+    recovered: Volume<Disk>,
+    pending: Vec<(u32, Vec<u8>)>,
+    files: usize,
+    appends: usize,
+    cuts: usize,
+}
+
+impl Power {
+    fn cut(&mut self) -> Result<()> {
+        use cairn_loads::pattern;
+        let fs = &mut self.recovered;
+        // Memoize the common part of mount: the same checkpoint and log
+        // prefix yield the same tree. flush() proves no byte they depend on
+        // has changed. Also start cold periodically and after the last sync.
+        let (generation, slot, _) = Volume::superblock(&mut fs.disk)?;
+        assert_eq!((generation, slot), (fs.checkpoint_generation, fs.slot));
+        fs.replay()?;
+        let mut start_files = self.files.saturating_sub(1);
+        let mut start_appends = self.appends.saturating_sub(1);
+        if self.cuts.is_multiple_of(2048) || self.pending.is_empty() {
+            *fs = Volume::mount(core::mem::take(&mut fs.disk))?;
+            start_files = 0;
+            start_appends = 0;
+        }
+        if self.files > 0 {
+            let dir = fs.lookup(ROOT, b"small")?;
+            for i in start_files..self.files {
+                let id = fs.lookup(dir, format!("{i}").as_bytes())?;
+                check(fs, id, &pattern::<1024>(i));
+            }
+        }
+        // Induction over the durable prefix. No checked item can be
+        // replaced or deleted, except for the growing file's size and
+        // the empty inline value removed by its first append.
+        if self.appends > 0 {
+            let id = fs.lookup(ROOT, b"append")?;
+            assert_eq!(fs.stat(id)?, (Kind::File, self.appends * BLOCK));
+            for key in fs.tree.replaced.drain(..) {
+                assert!(key == Key(id, INODE, 0) || key == Key(id, INLINE, 0));
+            }
+            for i in start_appends..self.appends {
+                let mut page = [0; BLOCK];
+                assert_eq!(fs.read(id, i * BLOCK, &mut page)?, BLOCK);
+                assert_eq!(page, pattern(i));
+            }
+        } else {
+            assert!(fs.tree.replaced.is_empty());
+        }
+        Ok(())
+    }
+}
+
+impl Device for Power {
+    fn blocks(&self) -> u32 {
+        self.recovered.disk.blocks()
+    }
+    fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
+        assert!(self.pending.is_empty());
+        self.recovered.disk.read(block, data)
+    }
+    fn write(&mut self, block: u32, data: &[u8]) -> Result<()> {
+        self.pending.push((block, data.to_vec()));
+        self.cuts += 1;
+        self.cut()
+    }
+    fn flush(&mut self) -> Result<()> {
+        let disk = &mut self.recovered.disk;
+        for (block, data) in self.pending.drain(..) {
+            for (i, page) in data.as_chunks::<BLOCK>().0.iter().enumerate() {
+                let old = disk.blocks.insert(block + i as u32, page.to_vec());
+                assert!(old.is_none() || (block == 2 && old.unwrap() == [0; BLOCK]));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn every_write_of_durable_creates_and_appends() -> Result<()> {
+    use cairn_loads::{pattern, COUNT};
+    let blank = Volume::format(Disk::default())?.disk;
+    let mut fs = Volume::mount(Power {
+        recovered: Volume::mount(blank)?,
+        pending: Vec::new(),
+        files: 0,
+        appends: 0,
+        cuts: 0,
+    })?;
+    let dir = fs.mkdir(ROOT, b"small")?;
+    for i in 0..COUNT {
+        let id = fs.file(dir, format!("{i}").as_bytes(), &pattern::<1024>(i))?;
+        fs.fsync(id)?;
+        fs.disk.files += 1;
+    }
+    fs.fsync(dir)?;
+    fs.disk.cut()?;
+    let id = fs.file(ROOT, b"append", &[])?;
+    for i in 0..COUNT {
+        fs.append(id, &pattern::<BLOCK>(i))?;
+        fs.fsync(id)?;
+        fs.disk.appends += 1;
+    }
+    fs.disk.cut()?;
+    assert_eq!(fs.disk.cuts, 3 * COUNT);
+    Ok(())
+}
