@@ -318,6 +318,16 @@ impl Session {
         {
             command.args(["-device", "ramfb"]);
         }
+        if boot.target == crate::platform::Target::Aarch64
+            && boot.expected.iter().any(|name| name == "user::vt")
+        {
+            command.args([
+                "-device",
+                "qemu-xhci,id=input",
+                "-device",
+                "usb-kbd,bus=input.0,port=1",
+            ]);
+        }
         let gdb = (kernel == Kernel::Epitaph).then(GdbSocket::new);
         if let Some(gdb) = &gdb {
             command.args(gdb.args()?);
@@ -427,6 +437,14 @@ impl Session {
                     fatal = Some((line.trim().to_string(), now));
                 }
                 hooks.see(line);
+                if line.trim() == "vt-test key"
+                    && boot.expected.iter().any(|name| name == "user::vt")
+                {
+                    let send = r#"{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"a"}],"hold-time":40}}"#;
+                    if let Err(why) = self.monitor.connect().and_then(|mut qmp| qmp.run(send)) {
+                        fatal = Some((why, now));
+                    }
+                }
                 if let Some(step) = usb::asked(line).filter(|_| image == Image::Usb) {
                     if let Err(why) = usb::run(&self.monitor, step) {
                         fatal = Some((why, now));

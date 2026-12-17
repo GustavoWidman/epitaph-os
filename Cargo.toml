@@ -16,6 +16,7 @@ members = [
   "crates/gpt",
   "crates/ipc",
   "crates/kernel",
+  "crates/keymap",
   "crates/keys",
   "crates/klog",
   "crates/landlock",

@@ -196,6 +196,9 @@ impl Terminal {
             (0, 3) => self.display_controls = on,
             (0, 4) => self.insert = on,
             (0, 20) => self.newline = on,
+            (b'?', 1) => self.application_cursor = on,
+            (b'?', 9 | 1000 | 1002 | 1003) => self.mouse = on,
+            (b'?', 2004) => self.bracketed = on,
             (b'?', 5) => self.reverse = on,
             (b'?', 6) => {
                 self.origin = on;

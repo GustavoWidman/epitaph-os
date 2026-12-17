@@ -392,6 +392,7 @@ dependencies = [
  "filter",
  "gpt 0.114.0",
  "ipc",
+ "keymap",
  "keys",
  "klog",
  "landlock",
@@ -412,6 +413,10 @@ dependencies = [
  "vfs",
  "virtio",
 ]
+
+[[package]]
+name = "keymap"
+version = "0.114.0"
 
 [[package]]
 name = "keys"

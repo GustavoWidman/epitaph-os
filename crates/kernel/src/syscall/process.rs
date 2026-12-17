@@ -528,8 +528,7 @@ const REBOOT_CMD_RESTART2: u32 = 0xa1b2_c3d4;
 /// `reboot`, with `CAP_SYS_BOOT`: power off, halt or reset the machine, with
 /// the disks' own caches emptied first. In a pid namespace it ends that
 /// with a signal that tells how.
-/// Ctrl-Alt-Del has no meaning on a serial console, so its setting is
-/// accepted and ignored.
+
 pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
     let process = current().process().clone();
     let ns = process.pid_ns();
@@ -548,7 +547,10 @@ pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
         return Ok(0);
     }
     match cmd {
-        REBOOT_CMD_CAD_ON | REBOOT_CMD_CAD_OFF => Ok(0),
+        REBOOT_CMD_CAD_ON | REBOOT_CMD_CAD_OFF => {
+            crate::terminal::vt::keyboard::set_reboot(cmd == REBOOT_CMD_CAD_ON);
+            Ok(0)
+        }
         REBOOT_CMD_POWER_OFF | REBOOT_CMD_HALT => {
             crate::block::shut_down(crate::block::Shutdown::PowerOff);
             power::power_off()

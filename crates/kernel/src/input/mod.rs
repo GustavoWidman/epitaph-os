@@ -62,7 +62,9 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// Console input hook. The console can consume Linux key codes here:
 /// value 1 presses, 0 releases and 2 repeats a key.
-fn console_key(_code: u16, _value: i32) {}
+fn console_key(code: u16, value: i32) {
+    crate::terminal::vt::keyboard::key(code as u8, value);
+}
 
 struct Queue {
     events: VecDeque<[u8; RECORD]>,

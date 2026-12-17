@@ -108,7 +108,11 @@ pub(crate) const XTABLES: [&str; 43] = [
 ];
 /// What the user boot loads: the packet sockets its tests open, the interfaces
 /// they make, the overlays they mount, and what lists sockets.
-pub(crate) const USER: [&str; 14] = [
+pub(crate) const USER: [&str; 18] = [
+    "xhci_pci",
+    "usbhid",
+    "hid_generic",
+    "evdev",
     "af_packet",
     "overlay",
     "veth",
