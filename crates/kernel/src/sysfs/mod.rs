@@ -3,8 +3,8 @@
 //! on, with files that tell of it and change it. `bus`, `class`, `block` and
 //! `dev` find them again by links.
 //!
-//! None of it is stored: what a directory has in it is worked out at each
-//! look from what the machine has then.
+//! A directory is worked out at each lookup. Each opening of a file keeps
+//! what it said when the reading began, through the read that finds EOF.
 
 mod block;
 mod device;
@@ -17,12 +17,13 @@ use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 
 use abi::{Errno, Timespec};
 use vfs::{
-    inotify::Identity, Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode,
-    NodeKind, RenameMode, Result, SetAttr, WriteAt,
+    inotify::Identity, Access, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
+    NewNode, NodeKind, OpenFile, PollEvents, RenameMode, Result, SetAttr, WriteAt,
 };
 
 use crate::{
     device::{all, Device},
+    fs::text::Text,
     namespace::Net,
     netdev::Link,
 };
@@ -85,6 +86,7 @@ enum Thing {
     Interface(u32),
 }
 
+#[derive(Clone)]
 enum Content {
     Dir,
     /// The path from the root of what the link leads to.
@@ -95,6 +97,7 @@ enum Content {
     },
 }
 
+#[derive(Clone)]
 struct Node {
     tree: Arc<Tree>,
     thing: Thing,
@@ -191,6 +194,10 @@ impl Node {
         })?
     }
 
+    fn bytes(&self) -> Result<Vec<u8>> {
+        self.with_file(|files, name| files.read(name))
+    }
+
     /// What there is in the directory by name, or only what is called
     /// `wanted`.
     fn entries(&self, wanted: Option<&str>) -> Result<BTreeMap<String, Node>> {
@@ -281,6 +288,13 @@ impl Node {
         }
     }
 
+    fn size(&self) -> u64 {
+        match self.content {
+            Content::File { size, .. } => size,
+            _ => 0,
+        }
+    }
+
     /// The same for what is the same, even under another name.
     fn ino(&self) -> u64 {
         match &self.thing {
@@ -292,15 +306,57 @@ impl Node {
     }
 }
 
+struct Opened {
+    node: Node,
+    text: Text,
+}
+
+impl FileOps for Opened {
+    fn size(&self) -> Option<u64> {
+        Some(self.node.size())
+    }
+
+    fn read(&self, _: &OpenFile, buf: &mut [u8]) -> Result<usize> {
+        self.read_at(0, buf)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.text.read_at(offset, buf, || self.node.bytes())
+    }
+
+    fn write(&self, _: &OpenFile, buf: &[u8]) -> Result<usize> {
+        self.write_at(0, buf)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+        let (written, _) = self.node.write_at(WriteAt::Offset(offset), buf)?;
+        if written != 0 {
+            self.text.invalidate();
+        }
+        Ok(written)
+    }
+
+    fn poll(&self, _: &OpenFile) -> PollEvents {
+        PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
+    }
+}
+
 impl Inode for Node {
-    fn open(&self, _: &vfs::Cred) -> Result<Option<Arc<dyn vfs::FileOps>>> {
+    fn open(&self, _: &vfs::Cred) -> Result<Option<Arc<dyn FileOps>>> {
+        if !matches!(self.content, Content::File { perm, .. } if perm & 0o444 != 0) {
+            return Ok(None);
+        }
         if self.path == "active"
             && matches!(&self.thing, Thing::Device(device) if matches!(device.what, crate::device::What::Virtual(0)))
         {
             return Ok(Some(Arc::new(crate::terminal::vt::Foreground::open())));
         }
-        Ok(None)
+        Ok(Some(Arc::new(Opened {
+            node: self.clone(),
+            text: Text::default(),
+        })))
     }
+
     fn metadata(&self) -> Metadata {
         let (uid, gid) = match self.thing {
             Thing::Interface(_) => {
@@ -320,10 +376,7 @@ impl Inode for Node {
             gid: gid.unwrap_or(0),
             may_have_acl: false,
             rdev: Dev::default(),
-            size: match self.content {
-                Content::File { size, .. } => size,
-                _ => 0,
-            },
+            size: self.size(),
             blocks: 0,
             atime: start,
             mtime: start,
@@ -359,8 +412,9 @@ impl Inode for Node {
         }
     }
 
+    /// An overlay can read its lower inode without opening it.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let text = self.with_file(|files, name| files.read(name))?;
+        let text = self.bytes()?;
         let start = usize::try_from(offset).map_or(text.len(), |offset| offset.min(text.len()));
         let len = buf.len().min(text.len() - start);
         buf[..len].copy_from_slice(&text[start..start + len]);
