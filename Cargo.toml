@@ -8,6 +8,7 @@ members = [
   "crates/bpf",
   "crates/buffer",
   "crates/cairn",
+  "crates/cairn-device",
   "crates/cgroup",
   "crates/clock",
   "crates/coredump",

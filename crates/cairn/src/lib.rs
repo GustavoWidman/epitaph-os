@@ -28,31 +28,7 @@ const RECORD_HEADER: usize = 4 + 8 + 4; // length, generation, previous checksum
 const RECORD_OVERHEAD: usize = RECORD_HEADER + 4; // trailing checksum
 const MAGIC: &[u8; 8] = b"CAIRN003";
 
-pub trait Device {
-    fn blocks(&self) -> u32;
-    fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()>;
-    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()>;
-    fn flush(&mut self) -> Result<()>;
-
-    fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
-        self.read_sectors(u64::from(block) * u64::from(SECTORS), data)
-    }
-    fn write(&mut self, block: u32, data: &[u8]) -> Result<()> {
-        self.write_sectors(u64::from(block) * u64::from(SECTORS), data)
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Error {
-    Io,
-    Full,
-    Corrupt,
-    Missing,
-    Exists,
-    Invalid,
-    NotEmpty,
-}
-pub type Result<T> = core::result::Result<T, Error>;
+pub use cairn_device::{Device, Error, Result};
 
 // The host library dispatches to the CPU's CRC-32C instructions.
 #[cfg(not(target_os = "none"))]
