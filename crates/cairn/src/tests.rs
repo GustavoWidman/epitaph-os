@@ -542,3 +542,46 @@ fn checkpoint_writes_only_changed_map_paths() -> Result<()> {
     check(&mut fs, id, b"contents");
     Ok(())
 }
+
+#[test]
+fn sparse_volume_changes_two_index_branches() -> Result<()> {
+    const GROUP: u32 = 1 << 18;
+    let mut fs = Volume::format(Disk {
+        capacity: Some(BASE + 1025 * GROUP),
+        ..Disk::default()
+    })?;
+    fs.disk.writes.clear();
+    // Move the cursor without changing this bitmap page. The two-block
+    // file straddles pages 1 and 2 in the final group. The old leaf is
+    // retired in group 0, under a different index page.
+    let last = BASE + 1024 * GROUP;
+    let start = last + 65535;
+    fs.space.claim(last + 18, start - last - 18)?;
+    fs.space.release(last + 18, start - last - 18);
+    let data = [42; 2 * BLOCK];
+    let id = fs.file(ROOT, b"far", &data)?;
+    assert_eq!(block_of(&fs, id, 0), start);
+    fs.checkpoint()?;
+    let expected = [
+        BASE + 1,
+        last + 3,
+        last + 5,
+        BASE + 17,
+        BASE + 16 * GROUP + 17,
+        BASE + 17 * GROUP + 17,
+    ];
+    let pages: Vec<_> = fs
+        .disk
+        .writes
+        .iter()
+        .copied()
+        .filter(|&(sector, _)| {
+            sector >= first_sector(BASE)
+                && (sector - first_sector(BASE)) % first_sector(GROUP) < first_sector(18)
+        })
+        .collect();
+    assert_eq!(pages, expected.map(|block| (first_sector(block), BLOCK)));
+    let mut fs = Volume::mount(fs.disk)?;
+    check(&mut fs, id, &data);
+    Ok(())
+}
