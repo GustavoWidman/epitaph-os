@@ -26,6 +26,7 @@ members = [
   "crates/overlay",
   "crates/pids",
   "crates/ptrace",
+  "crates/queue",
   "crates/random",
   "crates/sched",
   "crates/screen",
