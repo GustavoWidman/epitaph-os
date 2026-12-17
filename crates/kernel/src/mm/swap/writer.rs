@@ -215,7 +215,7 @@ fn shrink_cache(account: Option<&Account>, pages: u64) -> u64 {
             let end = from.saturating_add(left.min(LOOK_AT)).min(len);
             {
                 let slots = area.slots.lock();
-                let looked = slots.in_use(from).take_while(|&(slot, _)| slot < end);
+                let looked = slots.in_use(from..end);
                 let cached = looked.filter(|(_, state)| {
                     state.frame().is_some_and(|pfn| {
                         let frame = frame_of(pfn);

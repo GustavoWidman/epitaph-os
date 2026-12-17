@@ -203,3 +203,27 @@ fn a_write_that_fails_after_the_last_entry_went_leaves_a_frame_nobody_names() {
     assert!(slots.get(slot).is_bad());
     assert_eq!(slots.used(), 0);
 }
+
+#[test]
+fn named_and_busy_slots_are_counted() {
+    let mut slots = Slots::new(8, &[]).unwrap();
+    let first = slots.take(40, 0).unwrap();
+    let second = slots.take(41, 0).unwrap();
+    assert_eq!(slots.named(), 0);
+    assert!(slots.add(first) && slots.add(first) && slots.add(second));
+    assert_eq!(slots.named(), 2);
+    slots.flushed(first);
+    assert!(slots.start_write(first, 40));
+    assert_eq!(slots.busy(), 1);
+    slots.end_write(first, true);
+    assert_eq!(slots.busy(), 0);
+    slots.remove(first);
+    assert_eq!(slots.named(), 2);
+    slots.remove(first);
+    slots.remove(second);
+    assert_eq!(slots.named(), 0);
+    let in_use: alloc::vec::Vec<u32> = slots.in_use(0..8).map(|(slot, _)| slot).collect();
+    assert_eq!(in_use, [first, second]);
+    assert_eq!(slots.in_use(second..8).count(), 1);
+    assert_eq!(slots.in_use(5..20).count(), 0);
+}

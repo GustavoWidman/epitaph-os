@@ -13,6 +13,7 @@
 //! the slot from being given out again.
 
 use alloc::{collections::TryReserveError, vec::Vec};
+use core::ops::Range;
 
 /// The most entries that can name one slot.
 pub const MAX_COUNT: u32 = (1 << 24) - 1;
@@ -112,6 +113,10 @@ pub struct Slots {
     used: u32,
     /// The slots that can hold something.
     good: u32,
+    /// The slots that entries name.
+    named: u32,
+    /// The slots that a read or a write is under way of.
+    busy: u32,
 }
 
 impl Slots {
@@ -135,6 +140,8 @@ impl Slots {
             next: 1,
             used: 0,
             good: 0,
+            named: 0,
+            busy: 0,
         };
         for slot in 0..pages as u32 {
             if slot == 0 || bad.binary_search(&slot).is_ok() {
@@ -164,6 +171,16 @@ impl Slots {
     /// The slots that hold one, or are given out for one.
     pub fn used(&self) -> u32 {
         self.used
+    }
+
+    /// The slots that page table entries name.
+    pub fn named(&self) -> u32 {
+        self.named
+    }
+
+    /// The slots that a read or a write is under way of.
+    pub fn busy(&self) -> u32 {
+        self.busy
     }
 
     pub fn get(&self, slot: u32) -> Slot {
@@ -223,8 +240,10 @@ impl Slots {
     #[must_use]
     pub fn add(&mut self, slot: u32) -> bool {
         let state = &mut self.slots[slot as usize];
-        if state.count() == MAX_COUNT {
-            return false;
+        match state.count() {
+            MAX_COUNT => return false,
+            0 => self.named += 1,
+            _ => {}
         }
         state.0 += 1 << COUNT_SHIFT;
         true
@@ -244,6 +263,9 @@ impl Slots {
         assert!(state.count() > 0, "a swap slot named less than it was");
         state.0 -= 1 << COUNT_SHIFT;
         let state = *state;
+        if state.count() == 0 {
+            self.named -= 1;
+        }
         (state, self.release_if_unused(slot))
     }
 
@@ -274,8 +296,9 @@ impl Slots {
     /// into it.
     pub fn start_read(&mut self, slot: u32, pfn: u32) {
         let state = &mut self.slots[slot as usize];
-        debug_assert!(state.frame().is_none() && state.count() > 0);
+        debug_assert!(state.frame().is_none() && state.count() > 0 && !state.is_busy());
         state.0 = (state.0 & !FRAME_MASK) | (u64::from(pfn) + 1) | READING;
+        self.busy += 1;
     }
 
     /// The read of `slot` ended, well or not. A frame that could not be
@@ -283,7 +306,9 @@ impl Slots {
     /// slot was charged to if nothing names it any longer and it is free.
     pub fn end_read(&mut self, slot: u32, ok: bool) -> (Option<u32>, Option<u32>) {
         let state = &mut self.slots[slot as usize];
+        debug_assert!(state.is_reading());
         state.0 &= !READING;
+        self.busy -= 1;
         match ok {
             true => (None, None),
             false => {
@@ -304,23 +329,27 @@ impl Slots {
             return false;
         }
         state.0 = state.0 & !DIRTY | WRITING;
+        self.busy += 1;
         true
     }
 
     /// The write of `slot` ended. One that failed keeps its frame for good.
     pub fn end_write(&mut self, slot: u32, ok: bool) {
         let state = &mut self.slots[slot as usize];
+        debug_assert!(state.is_writing());
         state.0 &= !WRITING;
+        self.busy -= 1;
         if !ok {
             state.0 |= FAILED;
         }
     }
 
     /// Takes the frame of `slot` out of the cache. Returns whom the slot
-    /// was charged to if it is free now.
+    /// was charged to if it is free now. Not while a read or a write of it
+    /// is under way, which goes to or from the frame.
     pub fn forget(&mut self, slot: u32) -> Option<u32> {
         let state = &mut self.slots[slot as usize];
-        debug_assert!(!state.is_busy());
+        assert!(!state.is_busy(), "a frame left the swap cache during I/O");
         state.0 &= !(FRAME_MASK | DIRTY | HELD);
         self.release_if_unused(slot)
     }
@@ -335,12 +364,15 @@ impl Slots {
         })
     }
 
-    /// The slots that are named or hold a frame, from `start` on, with what
-    /// they hold.
-    pub fn in_use(&self, start: u32) -> impl Iterator<Item = (u32, Slot)> + '_ {
-        let slots = self.slots.iter().enumerate().skip(start as usize);
+    /// The slots of `range` that are named or hold a frame, with what they
+    /// hold.
+    pub fn in_use(&self, range: Range<u32>) -> impl Iterator<Item = (u32, Slot)> + '_ {
+        let end = range.end.min(self.len());
+        let start = range.start.min(end);
+        let slots = self.slots[start as usize..end as usize].iter();
         slots
-            .filter(|(_, state)| !state.is_bad() && !state.is_free())
-            .map(|(slot, &state)| (slot as u32, state))
+            .zip(start..)
+            .filter(|(state, _)| !state.is_bad() && !state.is_free())
+            .map(|(&state, slot)| (slot, state))
     }
 }

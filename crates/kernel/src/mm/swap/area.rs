@@ -72,8 +72,15 @@ static CHANGING: Mutex<()> = Mutex::new(());
 static NEXT_PRIORITY: AtomicI32 = AtomicI32::new(-2);
 
 impl Area {
+    /// Whether pages may go there. Who gives out a slot or names one again
+    /// looks under the area's lock, which `swapoff` changes it under.
     pub fn is_taking(&self) -> bool {
         self.taking.load(Ordering::Acquire)
+    }
+
+    fn set_taking(&self, taking: bool) {
+        let _slots = self.slots.lock();
+        self.taking.store(taking, Ordering::Release);
     }
 
     /// The pages it holds, and how many of them are in use.
@@ -254,9 +261,9 @@ pub fn swapoff(path: Path) -> Result<(), Errno> {
         }
     });
     let area = found.ok_or(Errno::EINVAL)?;
-    area.taking.store(false, Ordering::Release);
+    area.set_taking(false);
     if let Err(error) = empty(&area) {
-        area.taking.store(true, Ordering::Release);
+        area.set_taking(true);
         return Err(error);
     }
     let mut table = TABLE.lock();
@@ -284,6 +291,9 @@ pub fn swapoff(path: Path) -> Result<(), Errno> {
 
 /// How many slots are read at a time while an area empties.
 const READ_AT_ONCE: usize = 64;
+/// The slots one look at an area goes through with its lock held, while
+/// it empties.
+const LOOK_AT: u32 = 4096;
 
 /// Brings every page of `area`, which takes no more, back into the address
 /// spaces that have it, and takes them out of the swap cache.
@@ -296,12 +306,7 @@ fn empty(area: &Area) -> Result<(), Errno> {
         read_all(area)?;
         let mut mapped = 0;
         process::for_each_mm(|mm| mapped += mm.with(|space| space.unuse(area.index)));
-        let left = area
-            .slots
-            .lock()
-            .in_use(0)
-            .any(|(_, state)| state.count() > 0);
-        if !left {
+        if area.slots.lock().named() == 0 {
             break;
         }
         // An entry that a fork copies meanwhile comes the next time.
@@ -316,25 +321,51 @@ fn empty(area: &Area) -> Result<(), Errno> {
         }
         sched::reschedule_if_needed();
     }
-    // What is left are frames that only mappings have now.
-    let idle = || {
-        let slots = area.slots.lock();
-        let busy = slots.in_use(0).any(|(_, state)| state.is_busy());
-        (!busy).then_some(())
-    };
-    IO.wait_until(idle);
-    loop {
-        let mut slots = area.slots.lock();
-        let Some((slot, state)) = slots.in_use(0).next() else {
-            break;
-        };
-        let owner = slots.forget(slot);
-        let frame = state.frame().map(frame_of);
-        if let Some(frame) = frame {
-            uncache(frame);
+    // What is left are frames that only mappings have now, and the slots of
+    // writes that an older list of pages still makes.
+    let len = area.slots.lock().len();
+    let mut from = 0;
+    while from < len {
+        let end = from.saturating_add(LOOK_AT).min(len);
+        let mut gone = [const { None }; READ_AT_ONCE];
+        let mut count = 0;
+        let mut busy = None;
+        {
+            let mut slots = area.slots.lock();
+            let mut wanted = [0u32; READ_AT_ONCE];
+            let mut found = 0;
+            for (slot, state) in slots.in_use(from..end) {
+                if state.is_busy() {
+                    busy = Some(slot);
+                    break;
+                }
+                if found == wanted.len() {
+                    break;
+                }
+                wanted[found] = slot;
+                found += 1;
+            }
+            for &slot in &wanted[..found] {
+                let frame = slots.get(slot).frame().map(frame_of);
+                let owner = slots.forget(slot);
+                if let Some(frame) = frame {
+                    uncache(frame);
+                }
+                gone[count] = Some(Gone { owner, frame });
+                count += 1;
+            }
+            from = match (busy, found) {
+                (Some(slot), _) => slot,
+                (None, READ_AT_ONCE) => wanted[found - 1] + 1,
+                (None, _) => end,
+            };
         }
-        drop(slots);
-        Gone { owner, frame }.finish();
+        gone.into_iter().flatten().for_each(Gone::finish);
+        if let Some(slot) = busy {
+            let idle = || (!area.slots.lock().get(slot).is_busy()).then_some(());
+            IO.wait_until(idle);
+        }
+        sched::reschedule_if_needed();
     }
     Ok(())
 }
@@ -357,24 +388,29 @@ fn frame_to_read_into() -> Option<PhysAddr> {
 /// Reads every page of `area` that is named and not in memory into the
 /// swap cache. `ENOMEM` once the machine has no memory left for them.
 fn read_all(area: &Area) -> Result<(), Errno> {
+    let len = area.slots.lock().len();
     let mut from = 0;
-    loop {
+    while from < len {
         let mut wanted = [0u32; READ_AT_ONCE];
         let mut count = 0;
         {
+            let end = from.saturating_add(LOOK_AT).min(len);
             let slots = area.slots.lock();
-            let absent = slots.in_use(from).filter(|(_, state)| {
+            let absent = slots.in_use(from..end).filter(|(_, state)| {
                 state.count() > 0 && state.frame().is_none() && !state.is_busy()
             });
             for (slot, _) in absent.take(READ_AT_ONCE) {
                 wanted[count] = slot;
                 count += 1;
             }
+            from = match count {
+                READ_AT_ONCE => wanted[count - 1] + 1,
+                _ => end,
+            };
         }
         if count == 0 {
-            return Ok(());
+            continue;
         }
-        from = wanted[count - 1] + 1;
         let mut frames = [PhysAddr::new(0); READ_AT_ONCE];
         for frame in &mut frames[..count] {
             *frame = match frame_to_read_into() {
@@ -435,4 +471,5 @@ fn read_all(area: &Area) -> Result<(), Errno> {
         super::PAGES_IN.fetch_add(taken as u64, Ordering::Relaxed);
         sched::reschedule_if_needed();
     }
+    Ok(())
 }
