@@ -1,7 +1,7 @@
 # What the `nixos` boot adds to the machine it tests: a user to log in as, a
 # port the firewall keeps closed, and the tests, which run once the system is
 # up and then switch it off.
-{ extendModules, lib, pkgs, ... }:
+{ config, extendModules, foreignPkgs, lib, pkgs, ... }:
 let
   # The same machine with a firewall of nftables, not of iptables.
   # Checking its rules takes a Linux to run them in.
@@ -27,6 +27,11 @@ in
   # The programs that start it, a line each.
   environment.etc."firewall-nftables".text =
     lib.concatLines other.config.systemd.services.nftables.serviceConfig.ExecStart;
+
+  # Keep the other architecture's loader and libc with its uname, off PATH.
+  environment.etc."foreign/uname" = lib.mkIf (config.boot.epitaph.translator.enable or false) {
+    source = "${foreignPkgs.coreutils}/bin/uname";
+  };
 
   users.users.visitor = {
     isNormalUser = true;
