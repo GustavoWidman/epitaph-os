@@ -924,9 +924,10 @@ impl Device for Net {
         self.pairs().len()
     }
 
-    fn byte_limit(&self, index: usize) -> Option<(usize, usize)> {
-        let tx = self.pairs().get(index)?.tx.lock();
-        Some((tx.limit.limit(), tx.limit.inflight()))
+    fn byte_limit(&self, index: usize, visit: &mut dyn FnMut(&mut queue::ByteLimit)) {
+        if let Some(pair) = self.pairs().get(index) {
+            visit(&mut pair.tx.lock().limit);
+        }
     }
 
     fn hardware(&self) -> Option<&Arc<device::Device>> {
