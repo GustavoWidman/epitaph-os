@@ -17,8 +17,8 @@
 //! headers and its payload slices, through an indirect table when the card
 //! takes one, so a frame uses one ring entry and its payload is never
 //! copied. Finished frames are reclaimed when the next one is sent. When
-//! the ring is full, frames wait in a bounded backlog that the queue's
-//! interrupt drains; past the bound they are dropped and counted.
+//! the ring reaches its descriptor or byte limit, the discipline holds
+//! frames until the completion interrupt. A timer wakes a shaped queue.
 //!
 //! With checksum offload the card finishes TCP and UDP checksums, and with
 //! segmentation offload it cuts TCP super-segments; without, the output
@@ -921,6 +921,11 @@ impl Net {
 impl Device for Net {
     fn queue_pairs(&self) -> usize {
         self.pairs().len()
+    }
+
+    fn byte_limit(&self, index: usize) -> Option<(usize, usize)> {
+        let tx = self.pairs().get(index)?.tx.lock();
+        Some((tx.limit.limit(), tx.limit.inflight()))
     }
 
     fn hardware(&self) -> Option<&Arc<device::Device>> {
