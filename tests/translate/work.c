@@ -147,6 +147,56 @@ static word matrix(word seed) {
     return digest;
 }
 
+// Three syscall loops contend with one stream of cold code. Each stub
+// has its own PC, and no page changes while a worker is running.
+extern void *mmap(void *,word,int,int,int,long);
+extern int mprotect(void *,word,int);
+extern long syscall(long,...);
+enum { CALLERS=3, STUBS=4096 };
+static unsigned started;
+static void *caller(void *arg) {
+#ifdef __x86_64__
+    const long getpid_nr=39;
+#else
+    const long getpid_nr=172;
+#endif
+    long id=syscall(getpid_nr);
+    __atomic_add_fetch(&started,1,__ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&started,__ATOMIC_ACQUIRE)<=CALLERS) {}
+    word count=(word)arg;
+    for (word i=0;i<count;i++)
+        if (syscall(getpid_nr)!=id) return 0;
+    return (void *)1;
+}
+static int contention(word count) {
+    word threads[CALLERS];
+    unsigned *code=mmap(0,STUBS*8,3,0x22,-1,0);
+    if (code==(void *)-1) return 5;
+    for (unsigned i=0;i<STUBS;i++) {
+#ifdef __x86_64__
+        code[2*i]=0xb8 | i<<8; // MOV EAX,imm32
+        code[2*i+1]=0xc300; // high immediate byte, RET
+#else
+        code[2*i]=0x52800000 | i<<5; // MOV W0,imm16
+        code[2*i+1]=0xd65f03c0; // RET
+#endif
+    }
+    if (mprotect(code,STUBS*8,5)) return 6;
+    for (word i=0;i<CALLERS;i++)
+        if (pthread_create(threads+i,0,caller,(void *)count)) return 7;
+    while (__atomic_load_n(&started,__ATOMIC_ACQUIRE)<CALLERS) {}
+    __atomic_add_fetch(&started,1,__ATOMIC_SEQ_CST);
+    word total=0;
+    if (count) for (unsigned i=0;i<STUBS;i++)
+        total+=((unsigned (*)(void))(code+2*i))();
+    for (word i=0;i<CALLERS;i++) {
+        void *result=0;
+        if (pthread_join(threads[i],&result) || !result) return 8;
+    }
+    if (count && total!=STUBS*(STUBS-1)/2) return 9;
+    return write(1,&total,sizeof total)!=sizeof total;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) return 2;
     word repeat = 1;
@@ -155,6 +205,7 @@ int main(int argc, char **argv) {
         for (char *p = argv[2]; *p; ++p)
             repeat = repeat * 10 + *p - '0';
     }
+    if (argv[1][0]=='e') return contention(repeat);
     word x = 17;
     for (word i = 0; i < SIZE; ++i) {
         if ((i & 3) == 0) x = mix(x, i);
