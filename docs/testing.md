@@ -29,6 +29,7 @@ nix develop -c cargo xtask test --json build/results.json
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `FILTERS...` | all | Keep tests whose name contains the filter's `::` segments in a row: `mm`, `ktest::mm`, `mm::heap_churn` |
+| `--skip FILTER` | none | Use the same matching to omit a boot or ignore a test result. Repeat for more exclusions |
 | `--arch` | `all` | `x86_64`, `aarch64` or `all` |
 | `--kernel` | `both` | `epitaph`, `linux` or `both` |
 | `--cpus N` | all | Run only the boots whose machine has N CPUs, and give that many to a boot that runs only on request |
@@ -43,6 +44,8 @@ nix develop -c cargo xtask test --json build/results.json
 | `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::wake_bench`, `user::sched_bench`, `user::share_bench`, `user::random_bench`, `user::map_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `services::bench`, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
 The `rust`, `fsbench`, `hello`, `apps`, `nixos-systemd` and `server` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
+
+`--skip boot::swap` leaves the whole swap boot out. With `swap --skip swap::touch` the boot still runs, but xtask omits `swap::touch` from the list and results. A skipped test can still run inside the guest, so other tests keep their prerequisites. A skip that matches nothing has no effect. An empty selection is an error.
 
 ## Comparing kernels
 

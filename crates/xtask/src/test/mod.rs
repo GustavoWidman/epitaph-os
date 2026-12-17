@@ -40,6 +40,9 @@ use crate::utils::workspace_root;
 pub(crate) struct Options {
     /// Keep tests whose name holds these `::` segments in a row.
     filters: Vec<String>,
+    /// Omit matching boots and test results. May be repeated.
+    #[arg(long, value_name = "FILTER")]
+    skip: Vec<String>,
     #[arg(long, value_enum, default_value = "all")]
     arch: Arch,
     #[arg(long, value_enum, default_value = "both")]
@@ -163,13 +166,16 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         all.iter_mut().for_each(|boot| boot.disk = disk);
     }
     let mut boots = select(all, &options.filters);
+    let mut unmatched = exclude(&mut boots, &options.filters, &options.skip);
     for boot in &mut boots {
         narrow(boot, &options.filters);
     }
     if boots.is_empty() {
+        let mut filters = options.filters.clone();
+        filters.extend(options.skip.iter().map(|f| format!("--skip {f}")));
         return Err(format!(
             "no tests matched filters: {}{}",
-            options.filters.join(", "),
+            filters.join(", "),
             options
                 .cpus
                 .map(|cpus| format!(" with {cpus} CPUs"))
@@ -180,7 +186,10 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     if options.list {
         for boot in &boots {
             println!("{}", boot.id());
-            for name in boot.known_names() {
+            for name in boot
+                .known_names()
+                .filter(|n| !matches_any(n, &options.skip))
+            {
                 println!("  {name}");
             }
             if boot.reports_unknown() {
@@ -246,12 +255,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     if failed > 0 {
         return Err(format!("{failed} test(s) failed"));
     }
-    let unmatched: Vec<&str> = options
-        .filters
-        .iter()
-        .map(String::as_str)
-        .filter(|filter| !entries.iter().any(|e| matches(&e.raw.name, filter)))
-        .collect();
+    unmatched.retain(|filter| !entries.iter().any(|e| matches(&e.raw.name, filter)));
     if !unmatched.is_empty() {
         return Err(format!("no tests matched: {}", unmatched.join(", ")));
     }
@@ -320,7 +324,12 @@ impl Runner<'_> {
         let boot_name = boot.name();
         let results = report.results.into_iter();
         results
-            .filter(|raw| raw.name == boot_name || matches_any(&raw.name, &self.options.filters))
+            .filter(|raw| {
+                raw.name == boot_name
+                    || self.options.filters.is_empty()
+                    || matches_any(&raw.name, &self.options.filters)
+            })
+            .filter(|raw| !matches_any(&raw.name, &self.options.skip))
             .map(|raw| {
                 let outcome = self
                     .expected_failures
@@ -412,6 +421,37 @@ fn select<'a>(boots: Vec<Boot<'a>>, filters: &[String]) -> Vec<Boot<'a>> {
         .collect()
 }
 
+/// A positional filter that matched something we skip is accounted for,
+/// even though that name won't appear in the results. Keep prerequisites
+/// inside a surviving boot, such as the lease the other network tests use.
+fn exclude<'a>(boots: &mut Vec<Boot>, filters: &'a [String], skip: &[String]) -> Vec<&'a str> {
+    let mut unmatched: Vec<_> = filters.iter().map(String::as_str).collect();
+    if skip.is_empty() {
+        return unmatched;
+    }
+    unmatched.retain(|filter| !matches_any(filter, skip));
+    if !filters.is_empty() && unmatched.is_empty() {
+        boots.clear();
+        return unmatched;
+    }
+    boots.retain(|boot| {
+        let omit = matches_any(&boot.name(), skip);
+        if filters.is_empty() {
+            return !omit;
+        }
+        let mut keep = boot.reports_unknown();
+        for name in boot.known_names() {
+            if omit || matches_any(&name, skip) {
+                unmatched.retain(|filter| !matches(&name, filter));
+            } else if matches_any(&name, filters) {
+                keep = true;
+            }
+        }
+        !omit && keep
+    });
+    unmatched
+}
+
 /// Tests that run only together: what the host does, and the guest's end of
 /// it.
 const PAIRS: [[&str; 2]; 5] = [
@@ -492,7 +532,7 @@ fn narrow(boot: &mut Boot, filters: &[String]) {
 }
 
 fn matches_any(name: &str, filters: &[String]) -> bool {
-    filters.is_empty() || filters.iter().any(|filter| matches(name, filter))
+    filters.iter().any(|filter| matches(name, filter))
 }
 
 /// Whether the `::` segments of `filter` appear in a row in `name`.
@@ -504,7 +544,57 @@ fn matches(name: &str, filter: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::matches;
+    use super::*;
+    use crate::platform::Accel;
+
+    fn disk_boot(image: catalog::Image, names: &[&str]) -> Boot<'static> {
+        Boot {
+            kernel: Kernel::Linux,
+            target: Target::Aarch64,
+            accel: Accel::Tcg,
+            cpus: 4,
+            disk: DiskDevice::VirtioBlk,
+            kind: BootKind::Image(image),
+            scripts: vec![],
+            expected: names.iter().map(|name| name.to_string()).collect(),
+            only: vec![],
+            without: vec![],
+            variant: catalog::Variant::default(),
+        }
+    }
+
+    #[test]
+    fn skipping_a_boot_accounts_for_its_tests_but_not_unknown_filters() {
+        let mut boots = vec![
+            disk_boot(catalog::Image::Swap, &["swap::touch"]),
+            disk_boot(catalog::Image::Disk, &["disk::fsck"]),
+        ];
+        let filters = ["touch".into(), "disk".into(), "typo".into()];
+        let unmatched = exclude(&mut boots, &filters, &["boot::swap".into()]);
+        assert_eq!(unmatched, ["disk", "typo"]);
+        assert_eq!(boots.len(), 1);
+        assert_eq!(boots[0].name(), "boot::disk");
+    }
+
+    #[test]
+    fn skips_remove_only_matching_results_until_the_last_match_is_gone() {
+        let mut boots = vec![disk_boot(
+            catalog::Image::Swap,
+            &["swap::touch", "swap::off"],
+        )];
+        let filters = ["touch".into(), "off".into()];
+        let skip = ["swap::touch".into(), "unused".into()];
+        assert_eq!(exclude(&mut boots, &filters, &skip), ["off"]);
+        assert_eq!(boots.len(), 1);
+        assert!(!matches_any("swap::off", &skip));
+        assert!(matches_any("swap::touch", &skip));
+        exclude(
+            &mut boots,
+            &filters,
+            &["swap::touch".into(), "swap::off".into()],
+        );
+        assert!(boots.is_empty());
+    }
 
     #[test]
     fn filters_match_whole_segments_in_a_row() {
