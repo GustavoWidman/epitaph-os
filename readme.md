@@ -75,7 +75,7 @@ behind that sit the pieces a linux program expects to find:
   driver, with limits, seccomp profiles, device filters, `exec`, volumes and `podman build`. podman's
   default network works too: containers find each other by name, get out through nat and publish ports.
 - **a firewall**: nftables with sets, maps, connection tracking and nat, for each network namespace.
-  `nft`, `iptables` and `conntrack` from nixpkgs run unmodified and list their rules as linux does,
+  `nft`, `iptables`, `ipset` and `conntrack` from nixpkgs run unmodified and list their rules as linux does,
   and the nixos firewall runs on either backend.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, posix timers, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
@@ -279,7 +279,7 @@ add each kind of test.
   duplicate address detection. bridges don't speak spanning tree, so a loop of them is a loop,
   and ipv6 datagrams larger than the mtu get `EMSGSIZE` instead of fragments.
 - **the firewall reads ip and nothing else.** rules for frames on a bridge, arp and single
-  devices are refused, and so are flowtables, ipset and the `recent` match. `docs/architecture.md`
+  devices are refused, and so are flowtables and the `recent` match. `docs/architecture.md`
   has the whole list.
 - **ext4 runs its journal in ordered mode only.** it reads and writes 1, 2 and 4 KiB blocks
   on disks whose logical sectors fit them. quota, `meta_bg`, encryption, verity and casefold
