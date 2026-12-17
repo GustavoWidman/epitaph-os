@@ -25,7 +25,7 @@ static volatile int count;
 static unsigned char from[8192] __attribute__((aligned(4096)));
 static unsigned char to[8192] __attribute__((aligned(4096)));
 extern int mprotect(void *, word, int);
-static volatile int resumed;
+static volatile int resumed, protection;
 #endif
 enum { ILL = 4, SEGV = 11, ALRM = 14, USR1 = 10, ONSTACK = 0x08000000, SIGINFO = 4 };
 
@@ -34,6 +34,10 @@ static void receive(int sig, void *info, void *uc) {
     if (*(int *)info != sig) _exit(22);
     word *frame = uc;
 #ifdef __x86_64__
+    if (protection) {
+        if (sig != SEGV || ((int *)info)[2] != 128 || ((word *)info)[2]) _exit(30);
+        _exit(0);
+    }
     // REP MOVSB must resume with precisely the bytes before the
     // protected page committed, even after a sequence of wide stores.
     if (sig == SEGV && ((word *)info)[2] == (word)(to + 4096)) {
@@ -84,10 +88,23 @@ int main(int argc, char **argv) {
     if (child < 0 || waitpid(child,&status,0) != child || (status & 127) != SEGV) return 27;
 #ifdef __x86_64__
     if (argc > 1) {
-    word gs, magic = 0x12345678, readback;
-    if (syscall(158,0x1001,&magic) || syscall(158,0x1004,&gs) || gs != (word)&magic) return 28;
-    __asm__ volatile("mov %%gs:0,%0" : "=r"(readback) :: "memory");
-    if (readback != magic || syscall(158,0x1001,0)) return 29;
+        word gs, magic = 0x12345678, readback;
+        if (syscall(158,0x1001,&magic) || syscall(158,0x1004,&gs) || gs != (word)&magic) return 28;
+        __asm__ volatile("mov %%gs:0,%0" : "=r"(readback) :: "memory");
+        if (readback != magic || syscall(158,0x1001,0)) return 29;
+        for (int op = 0; op < 3; op++) {
+            child = fork();
+            if (child == 0) {
+                unsigned image[128] __attribute__((aligned(16))) = {0};
+                image[6] = 0x10000;
+                protection = 1;
+                if (op == 0) __asm__ volatile("ldmxcsr %0" :: "m"(image[6]));
+                if (op == 1) __asm__ volatile("fxrstor %0" :: "m"(image) : "memory");
+                if (op == 2) __asm__ volatile("movdqa (%0), %%xmm0" :: "r"(image+1) : "xmm0");
+                _exit(31);
+            }
+            if (child < 0 || waitpid(child,&status,0) != child || status) return 32+op;
+        }
     }
 #endif
     if (raise(USR1) || count != 1) return 2;
@@ -106,7 +123,10 @@ int main(int argc, char **argv) {
     if (value != 42 || vector != 126 || count != 3) return 4;
     long timer[4] = {0, 0, 0, 20000};
     if (setitimer(0, timer, 0)) return 5;
-    while (count == 3) {}
+    // Keep this loop free of calls so only a generated poll can deliver
+    // the timer. Bound it in case the poll disappears.
+    for (word spins = 0; count == 3; ++spins)
+        if (spins == 1000000000UL) return 35;
     if (count != 4) return 6;
     int fds[2];
     char byte;

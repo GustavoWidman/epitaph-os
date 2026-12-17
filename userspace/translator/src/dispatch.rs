@@ -463,7 +463,18 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
     unsafe {
         crate::recover::restore(site, &text.unit, context);
         if !retry {
-            (&raw mut (*ptr).raised).write(*info);
+            let mut fault = *info;
+            // Arm may strip the top-byte tag when reporting the fault.
+            // A guest #GP carries SI_KERNEL and a null fault address.
+            let page_mask = 0x00ff_ffff_ffff_f000;
+            if GUEST == Arch::X86
+                && info.si_signo == 11
+                && address & page_mask == translate::GENERAL_PROTECTION & page_mask
+            {
+                fault.si_code = 128;
+                fault._sifields[0] = 0;
+            }
+            (&raw mut (*ptr).raised).write(fault);
         }
     }
     // SAFETY: the interrupted frame will not resume. Its epoch guard
