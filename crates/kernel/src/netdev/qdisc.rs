@@ -20,6 +20,11 @@ use queue::{Kind, Packet, Queue};
 
 pub static BACKLOG: AtomicU32 = AtomicU32::new(1000);
 pub static WEIGHT: AtomicU32 = AtomicU32::new(64);
+
+pub fn budget(capacity: usize) -> usize {
+    (WEIGHT.load(Ordering::Relaxed) as usize).clamp(1, capacity)
+}
+
 pub static DEFAULT: IrqSpinLock<Kind> = IrqSpinLock::new(Kind::FqCodel(queue::Fair::DEFAULT));
 
 pub fn default_queue(length: u32) -> Queue<Pending> {
