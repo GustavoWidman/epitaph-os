@@ -184,3 +184,31 @@ $router iptables -t nat -C POSTROUTING -s 10.83.1.0/24 ! -o to-left -j MASQUERAD
     || fail "iptables -C does not find a rule"
 $router iptables -t nat -F PREROUTING
 ! connects 10.83.1.1 8080 || fail "iptables: the published port stayed"
+
+# Rules keep the index across a swap. The target records the hosts that
+# reached an open port, and the match blocks a second connection from them.
+$router ipset create blocked hash:ip,port counters comment
+$router ipset create pending hash:ip,port counters comment
+$router ipset add pending 10.83.1.2,6:80 comment source
+$router ipset save pending > saved
+$router ipset destroy pending
+$router ipset restore < saved
+is "ipset save after restore" "$($router ipset save pending)" "$(cat saved)"
+$router iptables -I FORWARD -p tcp -m set --match-set blocked src,dst -j REJECT --reject-with tcp-reset
+connects 10.83.2.2 80 || fail "an empty set matched"
+$router ipset swap blocked pending
+! connects 10.83.2.2 80 || fail "a swapped entry did not match"
+$router ipset list blocked | grep -Eq '^10.83.1.2,6:80 packets [1-9].*comment "source"' || fail "ipset counters"
+! $router ipset destroy blocked 2> said || fail "destroyed the set of a rule"
+grep -q "in use" said || fail "ipset destroy gave: $(cat said)"
+$router iptables -D FORWARD 1
+$router ipset destroy blocked
+$router ipset create seen hash:ip timeout 60
+$router iptables -I FORWARD -i to-left -j SET --add-set seen src --timeout 1 --exist
+connects 10.83.2.2 80 || fail "SET stopped a packet"
+$router ipset test seen 10.83.1.2 || fail "SET missed the sender"
+! $left ipset list seen 2> /dev/null || fail "a set crossed namespaces"
+sleep 1.1
+! $router ipset test seen 10.83.1.2 2> /dev/null || fail "an entry outlived its timeout"
+$router iptables -D FORWARD 1
+$router ipset destroy
