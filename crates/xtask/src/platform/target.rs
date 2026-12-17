@@ -9,6 +9,14 @@ pub(crate) enum Target {
 }
 
 impl Target {
+    /// The boot entry of a machine whose console is a serial pipe.
+    pub(crate) fn serial_console(self) -> &'static str {
+        match self {
+            Self::X86_64 => "console=ttyS0,115200",
+            Self::Aarch64 => "console=ttyAMA0",
+        }
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::X86_64 => "x86_64",

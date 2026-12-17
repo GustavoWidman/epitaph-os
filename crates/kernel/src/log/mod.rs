@@ -116,7 +116,7 @@ pub fn say(level: Level, text: fmt::Arguments<'_>) {
         let mut output = console::lock();
         let now = time::now().as_nanos();
         LOG.lock().add(Priority::kernel(level), now, text);
-        if LEVELS.shows(level) {
+        if crate::terminal::console::serial_output() && LEVELS.shows(level) {
             let _ = fmt::write(&mut output, text);
             output.write(b"\n");
         }
@@ -131,7 +131,7 @@ fn say_for_program(message: &[u8]) {
         let mut output = console::lock();
         let now = time::now().as_nanos();
         LOG.lock().add_bytes(priority, now, text);
-        if LEVELS.shows(priority.level()) {
+        if crate::terminal::console::serial_output() && LEVELS.shows(priority.level()) {
             output.write(text.strip_suffix(b"\n").unwrap_or(text));
             output.write(b"\n");
         }
@@ -181,6 +181,9 @@ fn announce() {
 /// The interrupt of [`announce`].
 pub(crate) fn deliver() {
     if NEWS.load(Ordering::Relaxed) && NEWS.swap(false, Ordering::AcqRel) {
+        if crate::terminal::console::screen_output() {
+            crate::terminal::vt::log_ready();
+        }
         if let Some(readers) = READERS.get() {
             readers.notify(PollEvents::IN | PollEvents::RDNORM);
         }
@@ -189,4 +192,22 @@ pub(crate) fn deliver() {
 
 fn readers() -> Arc<Head> {
     READERS.call_once(|| Arc::new(Head::new())).clone()
+}
+
+/// Register the display as a reader. Its wakeups come from the same
+/// deferred interrupt as those of /dev/kmsg.
+pub(crate) fn subscribe() -> klog::Cursor {
+    readers();
+    LOG.lock().first()
+}
+
+/// Copy one record without holding the ring lock while displaying it.
+pub(crate) fn next(cursor: &mut klog::Cursor, text: &mut [u8]) -> Option<usize> {
+    loop {
+        let (record, after) = LOG.lock().read(*cursor, text)?;
+        *cursor = after;
+        if LEVELS.shows(record.priority.level()) {
+            return Some(record.len.min(text.len()));
+        }
+    }
 }

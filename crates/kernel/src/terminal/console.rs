@@ -36,7 +36,7 @@ fn terminal() -> &'static Arc<Terminal> {
 /// Opens `/dev/console`, which outlives every hangup.
 pub fn open() -> TerminalFile {
     TerminalFile {
-        terminal: terminal().clone(),
+        terminal: selected(),
         hangups: None,
     }
 }
@@ -82,11 +82,96 @@ pub(super) fn transmit(tty: &mut Tty) {
 /// Reads like `read(2)` on the console for a kernel thread: blocks for
 /// input, honoring canonical mode, `VMIN` and `VTIME`.
 pub fn read(buf: &mut [u8]) -> usize {
-    let terminal = terminal();
+    let terminal = selected();
     let side = &terminal.side;
     let wait = |seen, deadline| {
         let changed = || (side.changes() != seen).then_some(());
         Ok(side.head.wait_kernel(INPUT, deadline, changed).is_some())
     };
     terminal.read(buf, false, || false, wait).unwrap_or(0)
+}
+
+/// Kernel output can go to both devices. The last one is /dev/console.
+#[derive(Default)]
+struct Choice {
+    serial: bool,
+    screen: bool,
+    foreground: bool,
+}
+
+static CHOICE: Once<Choice> = Once::new();
+
+/// Called when the firmware display becomes usable, before its first message.
+pub(crate) fn select() {
+    CHOICE.call_once(|| {
+        let mut choice = Choice::default();
+        for option in crate::cmdline::options() {
+            let Some(value) = option.strip_prefix("console=") else {
+                continue;
+            };
+            let name = value.split(',').next().unwrap_or_default();
+            if name == NAMES.terminal {
+                choice.serial = true;
+                choice.foreground = false;
+            } else if name == "tty0" {
+                choice.screen = true;
+                choice.foreground = true;
+            }
+        }
+        if !choice.serial {
+            choice.screen = true;
+            choice.foreground = true;
+        }
+        choice
+    });
+}
+
+/// Before display discovery and on headless machines the UART is the console.
+pub(crate) fn serial_output() -> bool {
+    CHOICE.get().is_none_or(|choice| choice.serial)
+}
+
+/// Whether the display worker should read kernel messages.
+pub(crate) fn screen_output() -> bool {
+    CHOICE.get().is_some_and(|choice| choice.screen)
+}
+
+fn selected() -> Arc<Terminal> {
+    if CHOICE.get().is_some_and(|choice| choice.foreground) {
+        if let Ok(front) = super::vt::get(0) {
+            return front;
+        }
+    }
+    terminal().clone()
+}
+
+/// Enabled consoles in command line order, preferred console last.
+pub(crate) fn active() -> alloc::string::String {
+    let port = NAMES.terminal;
+    match CHOICE.get() {
+        Some(c) if !c.serial => "tty0\n".into(),
+        Some(c) if c.screen && c.foreground => alloc::format!("{port} tty0\n"),
+        Some(c) if c.screen => alloc::format!("tty0 {port}\n"),
+        _ => alloc::format!("{port}\n"),
+    }
+}
+
+/// /proc/consoles lists the preferred console first.
+pub(crate) fn consoles() -> alloc::string::String {
+    use core::fmt::Write;
+    let mut out = alloc::string::String::new();
+    for (index, name) in active().split_whitespace().rev().enumerate() {
+        let (ops, dev) = if name == "tty0" {
+            ("-WU", Dev::new(4, super::vt::active()))
+        } else {
+            ("-W-", SERIAL)
+        };
+        let preferred = if index == 0 { 'C' } else { ' ' };
+        let _ = writeln!(
+            out,
+            "{name:<21}{ops} (E{preferred} p  ) {:4}:{}",
+            dev.major, dev.minor
+        );
+    }
+    out
 }

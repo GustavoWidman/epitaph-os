@@ -21,7 +21,7 @@ use crate::{
     pci::Function,
     percpu::{self, CpuSet},
     process::cred,
-    terminal::console::NAMES,
+    terminal::{console, vt},
     virtio_pci,
 };
 
@@ -171,9 +171,10 @@ const SCSI: &[File<scsi::Identity>] = &[
     File::text("vendor", |of| Ok(format!("{}\n", of.vendor))),
 ];
 
-const CONSOLE: &[File<Device>] = &[File::text("active", |_| {
-    Ok(format!("{}\n", NAMES.terminal))
+const FOREGROUND: &[File<Device>] = &[File::text("active", |_| {
+    Ok(format!("tty{}\n", vt::active()))
 })];
+const CONSOLE: &[File<Device>] = &[File::text("active", |_| Ok(console::active()))];
 
 /// `topology`: every processor is a core of its own, all in one package.
 const TOPOLOGY: &[File<usize>] = &[
@@ -283,6 +284,7 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
             with(&of("", SCSI, identity), &of("", kind, &()))
         }
         What::Nvme(identity) => with(&of("", NVME, identity), &own(ADDRESSED)),
+        What::Virtual(0) => with(&own(FOREGROUND), &none),
         What::Node(node) if node.name == b"console" => with(&own(CONSOLE), &none),
         What::Processor(cpu) => {
             const ONLINE: &[File<()>] = &[File::fixed("online", "1\n")];

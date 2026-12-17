@@ -293,6 +293,14 @@ impl Node {
 }
 
 impl Inode for Node {
+    fn open(&self, _: &vfs::Cred) -> Result<Option<Arc<dyn vfs::FileOps>>> {
+        if self.path == "active"
+            && matches!(&self.thing, Thing::Device(device) if matches!(device.what, crate::device::What::Virtual(0)))
+        {
+            return Ok(Some(Arc::new(crate::terminal::vt::Foreground::open())));
+        }
+        Ok(None)
+    }
     fn metadata(&self) -> Metadata {
         let (uid, gid) = match self.thing {
             Thing::Interface(_) => {
