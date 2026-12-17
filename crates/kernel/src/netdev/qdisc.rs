@@ -51,14 +51,14 @@ pub struct Outgoing {
 /// device slot. Direct sends need no allocation for the software context.
 pub enum Pending {
     Software(Box<Outgoing>),
-    Hardware(Box<super::virtio_net::TxSlot>),
+    Virtio(Box<super::virtio_net::TxSlot>),
 }
 
 impl Pending {
     fn frame(&self) -> &Frame {
         match self {
             Self::Software(out) => &out.frame,
-            Self::Hardware(slot) => &slot.frame,
+            Self::Virtio(slot) => &slot.frame,
         }
     }
 }
@@ -70,7 +70,7 @@ impl Packet for Pending {
     fn memory(&self) -> u32 {
         let storage = match self {
             Self::Software(out) => core::mem::size_of_val(&**out),
-            Self::Hardware(slot) => core::mem::size_of_val(&**slot),
+            Self::Virtio(slot) => core::mem::size_of_val(&**slot),
         };
         self.bytes() + (size_of::<Self>() + storage) as u32
     }
@@ -92,7 +92,7 @@ impl Packet for Pending {
     fn mark_ce(&mut self) {
         match self {
             Self::Software(out) => out.frame.mark_ce(),
-            Self::Hardware(slot) => slot.frame.mark_ce(),
+            Self::Virtio(slot) => slot.frame.mark_ce(),
         }
     }
 }
