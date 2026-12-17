@@ -125,7 +125,7 @@ impl Net {
 
     fn poll(&self, pair: &Pair, index: usize) -> bool {
         crate::irq::count::receive();
-        let budget = (qdisc::WEIGHT.load(Ordering::Relaxed) as usize).clamp(1, COUNT);
+        let budget = qdisc::budget(COUNT);
         let mut frames = Vec::with_capacity(budget);
         let mut taken = 0;
         {
