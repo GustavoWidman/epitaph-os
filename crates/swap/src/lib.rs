@@ -1,0 +1,31 @@
+//! Swap areas as the kernel keeps them, without any I/O: the header that
+//! `mkswap` writes at the start of an area, the entries that stand for a
+//! page in a page table while it is out, and what each slot of an area
+//! holds.
+
+#![no_std]
+
+extern crate alloc;
+
+mod entry;
+mod header;
+mod slots;
+#[cfg(test)]
+mod tests;
+
+pub use entry::{Entry, AREAS, SLOTS};
+pub use header::{Header, MAX_BAD_PAGES, PAGE};
+pub use slots::{Slot, Slots, MAX_COUNT};
+
+/// The bits of `swapon`'s flags: a priority of its own, and discards.
+pub const SWAP_FLAG_PREFER: u32 = 0x8000;
+pub const SWAP_FLAG_PRIO_MASK: u32 = 0x7fff;
+pub const SWAP_FLAG_DISCARD: u32 = 0x10000;
+pub const SWAP_FLAG_DISCARD_ONCE: u32 = 0x20000;
+pub const SWAP_FLAG_DISCARD_PAGES: u32 = 0x40000;
+/// Every flag `swapon` knows.
+pub const SWAP_FLAGS_VALID: u32 = SWAP_FLAG_PRIO_MASK
+    | SWAP_FLAG_PREFER
+    | SWAP_FLAG_DISCARD
+    | SWAP_FLAG_DISCARD_ONCE
+    | SWAP_FLAG_DISCARD_PAGES;

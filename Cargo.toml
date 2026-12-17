@@ -34,6 +34,7 @@ members = [
   "crates/queue",
   "crates/random",
   "crates/sched",
+  "crates/swap",
   "crates/screen",
   "crates/scsi",
   "crates/translate",
