@@ -31,3 +31,6 @@ optional = true
 [[example]]
 name = "json"
 required-features = ["serde_json"]
+
+[dev-dependencies]
+arm-host = { path = "../../tests/translate/arm-host" }

@@ -4,6 +4,8 @@
 
 #[path = "vectors/aes.rs"]
 mod aes;
+#[path = "vectors/arm.rs"]
+mod arm;
 #[path = "vectors/bmi.rs"]
 mod bmi;
 #[cfg(not(target_os = "macos"))]
@@ -506,7 +508,10 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("native-record") => oracle::record(),
         Some("aes") => aes::check(),
-        Some("lanes") => families::lanes(),
+        Some("lanes") => {
+            arm::replay();
+            families::lanes();
+        }
         Some("families") => families::check(args[1].parse().unwrap()),
         Some("integer") => integer::check(),
         Some("packed-strings") => packed_strings::check(),

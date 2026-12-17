@@ -7,6 +7,10 @@ name = "abi"
 version = "0.127.0"
 
 [[package]]
+name = "arm-host"
+version = "0.127.0"
+
+[[package]]
 name = "epitaph"
 version = "0.127.0"
 dependencies = [
@@ -105,6 +109,7 @@ name = "translator"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "arm-host",
  "epitaph",
  "serde_json",
  "translate",

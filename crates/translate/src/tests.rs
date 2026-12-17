@@ -23,6 +23,8 @@ impl Cpu {
         let mut temps = vec![0; i.steps.len()];
         let mut vector = None;
         let mut mxcsr = None;
+        #[cfg(target_arch = "aarch64")]
+        let mut raised = 0;
         let get = |v, temps: &[u64], slots: &[u64]| match v {
             Reg(r) => slots[r as usize],
             Imm(c) => c,
@@ -33,6 +35,15 @@ impl Cpu {
                 continue;
             }
             let [x, y] = s.args.map(|v| get(v, &temps, &self.slots));
+            #[cfg(target_arch = "aarch64")]
+            if i.arm_fp {
+                if let Some(value) =
+                    hardware::arithmetic(s.op, x, y, self.slots[FPCR as usize], &mut raised)
+                {
+                    temps[id] = value;
+                    continue;
+                }
+            }
             temps[id] = match s.op {
                 Op::SkipZero(status) if x == 0 => {
                     if let Some(r) = status {
@@ -246,6 +257,10 @@ impl Cpu {
         }
         for (r, x) in writes {
             self.slots[r as usize] = x
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.slots[FPSR as usize] |= raised;
         }
         Some(())
     }
@@ -559,4 +574,5 @@ fn long_string_blocks_stop_at_an_instruction_boundary() {
 mod arm_simd;
 mod cases;
 mod half;
+mod hardware;
 mod inventory;
