@@ -151,10 +151,15 @@ impl Gone {
     }
 }
 
-/// What [`push_out`] did.
+/// A page that [`push_out`] sent to swap.
+#[derive(Clone, Copy, Debug)]
 pub struct Pushed {
     pub entry: Entry,
-    /// Whether the page is not in swap yet, and has to be written.
+    /// The frame that holds it until it is written: a write of the slot
+    /// takes this frame or none, as the slot may be another page's by then.
+    pub frame: PhysAddr,
+    /// Whether the page is not in swap yet, and has to be written. Its slot
+    /// is held until the caller [`settle`]s it.
     pub new: bool,
 }
 
@@ -163,7 +168,8 @@ pub struct Pushed {
 /// caller has taken the frame out of it. The page goes to the swap cache,
 /// which keeps the frame until it is written. `None` if no area has room,
 /// its group may not have more in swap, or its slot is in an area that
-/// `swapoff` empties.
+/// `swapoff` empties. Until the caller flushed the TLBs that may still let
+/// CPUs store to the page and [`settle`]d it, a new slot is not written.
 pub fn push_out(frame: PhysAddr) -> Option<Pushed> {
     let pfn = frame.pfn() as u32;
     if let Some(entry) = entry_of(frame) {
@@ -173,7 +179,11 @@ pub fn push_out(frame: PhysAddr) -> Option<Pushed> {
         if slots.get(entry.slot()).frame() != Some(pfn) || !slots.add(entry.slot()) {
             return None;
         }
-        return Some(Pushed { entry, new: false });
+        return Some(Pushed {
+            entry,
+            frame,
+            new: false,
+        });
     }
     let owner = memory::charge_swap(frame)?;
     let taken = take_slot(pfn, owner);
@@ -181,7 +191,32 @@ pub fn push_out(frame: PhysAddr) -> Option<Pushed> {
         memory::uncharge_swap(owner);
     }
     let entry = taken?;
-    Some(Pushed { entry, new: true })
+    Some(Pushed {
+        entry,
+        frame,
+        new: true,
+    })
+}
+
+/// Lets the slots of `pushed` be written: whoever sent their pages to swap
+/// flushed the TLBs that let CPUs store to them. Called with the address
+/// space's lock still held, so that each slot is still the one given out.
+pub fn settle(pushed: &[Pushed]) {
+    let mut last: Option<Arc<Area>> = None;
+    for pushed in pushed.iter().filter(|pushed| pushed.new) {
+        let index = pushed.entry.area();
+        if last.as_ref().is_none_or(|area| area.index != index) {
+            last = area(index);
+        }
+        let Some(area) = last.as_ref() else {
+            continue;
+        };
+        let mut slots = area.slots.lock();
+        let slot = pushed.entry.slot();
+        if slots.get(slot).frame() == Some(pushed.frame.pfn() as u32) {
+            slots.flushed(slot);
+        }
+    }
 }
 
 /// A slot for the page at `pfn`, in the area of the highest priority that
@@ -267,7 +302,7 @@ pub fn take(entry: Entry, write: bool) -> Found {
     // only the swap cache and the caller have the frame, and the cache's
     // reference goes in the same step as that is seen.
     let release = write || slots.used() * 2 > slots.good();
-    let alone = release && state.count() == 0 && !state.is_busy() && info.put_if(2);
+    let alone = release && state.is_unnamed() && info.put_if(2);
     if !alone {
         return Found::Page(frame, false);
     }
@@ -309,7 +344,7 @@ pub fn claim(frame: PhysAddr) -> Claim {
     if state.is_busy() {
         return Claim::Busy;
     }
-    if !info.put_if(2) {
+    if !state.is_unnamed() || !info.put_if(2) {
         return Claim::Shared;
     }
     let owner = slots.forget(entry.slot());
@@ -338,10 +373,7 @@ pub fn free(entry: Entry) {
     }
     let (state, owner) = slots.remove(slot);
     let mut gone = Gone { owner, frame: None };
-    if let Some(pfn) = state
-        .frame()
-        .filter(|_| state.count() == 0 && !state.is_busy())
-    {
+    if let Some(pfn) = state.frame().filter(|_| state.is_unnamed()) {
         let frame = frame_of(pfn);
         if frame::page_info(frame).refcount() == 1 {
             gone.owner = slots.forget(slot);
@@ -365,8 +397,7 @@ pub fn unmapped(frame: PhysAddr) {
     let mut slots = area.slots.lock();
     let state = slots.get(entry.slot());
     let only_cached = state.frame() == Some(frame.pfn() as u32)
-        && state.count() == 0
-        && !state.is_busy()
+        && state.is_unnamed()
         && frame::page_info(frame).refcount() == 1;
     if !only_cached {
         return;
@@ -490,17 +521,17 @@ pub fn read(entry: Entry) -> Result<(), Fault> {
     Ok(())
 }
 
-/// Writes the pages at `entries`, of one area, that are not in swap yet,
+/// Writes the pages of `pushed`, of one area, that are not in swap yet,
 /// waits for the writes, and frees the frames that only the swap cache has
 /// of all of them. Returns how many it freed.
-fn write_out(area: &Area, entries: &[Entry]) -> u64 {
+fn write_out(area: &Area, pushed: &[Pushed]) -> u64 {
     let mut writing = alloc::vec::Vec::new();
-    if writing.try_reserve(entries.len()).is_ok() {
+    if writing.try_reserve(pushed.len()).is_ok() {
         let mut slots = area.slots.lock();
-        for entry in entries {
-            if slots.start_write(entry.slot()) {
-                let pfn = slots.get(entry.slot()).frame().expect("a page to write");
-                writing.push((entry.slot(), frame_of(pfn)));
+        for pushed in pushed {
+            let slot = pushed.entry.slot();
+            if slots.start_write(slot, pushed.frame.pfn() as u32) {
+                writing.push((slot, pushed.frame));
             }
         }
     }
@@ -516,7 +547,7 @@ fn write_out(area: &Area, entries: &[Entry]) -> u64 {
             PAGES_OUT.fetch_add(writing.len() as u64, Ordering::Relaxed);
         }
     }
-    drop_clean(area, entries.iter().map(|entry| entry.slot()))
+    drop_clean(area, pushed.iter().map(|pushed| pushed.entry.slot()))
 }
 
 /// Frees the frames of `slots` that only the swap cache has and that are in

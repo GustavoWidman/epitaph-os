@@ -89,7 +89,8 @@ fn a_slot_is_free_once_nothing_names_it_and_its_frame_went() {
     let mut slots = Slots::new(4, &[]).unwrap();
     let slot = slots.take(40, 7).unwrap();
     assert!(slots.add(slot) && slots.add(slot));
-    assert!(slots.start_write(slot));
+    slots.flushed(slot);
+    assert!(slots.start_write(slot, 40));
     slots.end_write(slot, true);
     assert!(slots.get(slot).is_clean());
     assert_eq!(slots.forget(slot), None);
@@ -105,7 +106,8 @@ fn a_slot_that_failed_is_never_given_out_again() {
     let mut slots = Slots::new(3, &[]).unwrap();
     let slot = slots.take(40, 0).unwrap();
     assert!(slots.add(slot));
-    assert!(slots.start_write(slot));
+    slots.flushed(slot);
+    assert!(slots.start_write(slot, 40));
     slots.end_write(slot, false);
     assert!(!slots.get(slot).is_clean());
     slots.remove(slot);
@@ -122,7 +124,8 @@ fn reads_bring_what_follows() {
     for pfn in 0..8 {
         let slot = slots.take(pfn, 0).unwrap();
         assert!(slots.add(slot));
-        assert!(slots.start_write(slot));
+        slots.flushed(slot);
+        assert!(slots.start_write(slot, pfn));
         slots.end_write(slot, true);
         slots.forget(slot);
     }
@@ -133,4 +136,39 @@ fn reads_bring_what_follows() {
     assert_eq!(absent, [4, 5]);
     assert_eq!(slots.end_read(3, false), Some(99));
     assert_eq!(slots.get(3).frame(), None);
+}
+
+#[test]
+fn a_slot_is_written_once_its_pusher_flushed_and_only_from_its_frame() {
+    let mut slots = Slots::new(4, &[]).unwrap();
+    let slot = slots.take(40, 0).unwrap();
+    assert!(slots.add(slot));
+    assert!(slots.get(slot).is_held());
+    assert!(!slots.start_write(slot, 40));
+    slots.flushed(slot);
+    assert!(!slots.start_write(slot, 41));
+    assert!(slots.start_write(slot, 40));
+    assert!(!slots.start_write(slot, 40));
+    slots.end_write(slot, true);
+    assert!(slots.get(slot).is_clean());
+}
+
+#[test]
+fn a_slot_given_to_another_page_is_not_written_from_an_old_list() {
+    // One slot only, so that the next page gets it.
+    let mut slots = Slots::new(2, &[]).unwrap();
+    let slot = slots.take(40, 0).unwrap();
+    assert!(slots.add(slot));
+    slots.flushed(slot);
+    // A store fault takes the page back before it was written.
+    slots.remove(slot);
+    assert_eq!(slots.forget(slot), Some(0));
+    assert_eq!(slots.take(50, 0), Some(slot));
+    assert!(slots.add(slot));
+    // The list that named it for frame 40 finds it held, then not its own.
+    assert!(!slots.start_write(slot, 40));
+    assert!(!slots.start_write(slot, 50));
+    slots.flushed(slot);
+    assert!(!slots.start_write(slot, 40));
+    assert!(slots.start_write(slot, 50));
 }

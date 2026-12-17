@@ -1,6 +1,16 @@
 //! What each slot of an area holds: how many page table entries name it,
 //! the frame that has its page while that is in memory, what is under way
 //! between the two, and whom it is charged to.
+//!
+//! A slot is free, or given out for the page of a frame. It is dirty from
+//! then until a write of it starts, and while the one it was given to may
+//! still have CPUs that store to the page through entries their TLBs keep,
+//! it is held as well: until that one says they flushed them, nobody writes
+//! it. A write that starts only takes the frame its caller names, so that a
+//! slot that was freed and given to another page meanwhile is not written
+//! from an old list. A read or a write of a slot makes it busy, and a write
+//! that failed keeps the frame for as long as entries name the slot, and
+//! the slot from being given out again.
 
 use alloc::{collections::TryReserveError, vec::Vec};
 
@@ -18,6 +28,9 @@ const READING: u64 = 1 << 58;
 const WRITING: u64 = 1 << 59;
 /// A write of it failed, so its frame stays for as long as it is named.
 const FAILED: u64 = 1 << 60;
+/// Given out to one whose CPUs may still store to its page: not written
+/// until it [`Slots::flushed`] them.
+const HELD: u64 = 1 << 61;
 
 /// What one slot holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,6 +75,11 @@ impl Slot {
         self.0 & FAILED != 0
     }
 
+    /// Whether the one it was given out to has yet to flush its TLBs.
+    pub fn is_held(self) -> bool {
+        self.0 & HELD != 0
+    }
+
     /// Whether it holds nothing, and can be given out.
     pub fn is_free(self) -> bool {
         self.0 == 0
@@ -70,7 +88,14 @@ impl Slot {
     /// Whether its frame may be freed: the page is on the disk and no read
     /// or write of it is under way.
     pub fn is_clean(self) -> bool {
-        self.0 & (DIRTY | READING | WRITING | FAILED) == 0
+        self.0 & (DIRTY | READING | WRITING | FAILED | HELD) == 0
+    }
+
+    /// Whether its frame is of no use to anyone but those that map it:
+    /// nothing names the slot and no read or write of it is under way.
+    /// Whatever the slot holds, the frame may then leave the cache.
+    pub fn is_unnamed(self) -> bool {
+        self.count() == 0 && !self.is_busy() && !self.is_held()
     }
 }
 
@@ -158,9 +183,10 @@ impl Slots {
     }
 
     /// Gives out a free slot for the page in frame `pfn`, charged to
-    /// `owner`: in the cache, not yet written. The search goes on from the
-    /// last one given out, so that pages given slots one after another lie
-    /// together.
+    /// `owner`: in the cache, not yet written, and held until the caller
+    /// [`Slots::flushed`] what its CPUs keep of the page. The search goes on
+    /// from the last one given out, so that pages given slots one after
+    /// another lie together.
     pub fn take(&mut self, pfn: u32, owner: u32) -> Option<u32> {
         if self.used == self.good {
             return None;
@@ -179,7 +205,7 @@ impl Slots {
             }
             let slot = (word * 64) as u32 + bits.trailing_zeros();
             self.set_free(slot, false);
-            self.slots[slot as usize] = Slot((u64::from(pfn) + 1) | DIRTY);
+            self.slots[slot as usize] = Slot((u64::from(pfn) + 1) | DIRTY | HELD);
             self.owners[slot as usize] = owner;
             self.used += 1;
             self.next = (slot + 1) % self.len();
@@ -198,6 +224,12 @@ impl Slots {
         }
         state.0 += 1 << COUNT_SHIFT;
         true
+    }
+
+    /// Notes that whom `slot` was given out to flushed its TLBs, so that no
+    /// CPU stores to the page any longer: it may be written from now on.
+    pub fn flushed(&mut self, slot: u32) {
+        self.slots[slot as usize].0 &= !HELD;
     }
 
     /// Counts one entry less, and returns what the slot holds then. A slot
@@ -257,11 +289,13 @@ impl Slots {
         }
     }
 
-    /// Marks `slot`, whose frame is dirty, as being written. `false` if it is
-    /// not dirty, or a read or write of it is under way.
-    pub fn start_write(&mut self, slot: u32) -> bool {
+    /// Marks `slot` as being written from frame `pfn`. `false` unless the
+    /// slot has that frame and it is dirty, nobody holds it, and no read
+    /// or write of it is under way.
+    pub fn start_write(&mut self, slot: u32, pfn: u32) -> bool {
         let state = &mut self.slots[slot as usize];
-        if !state.is_dirty() || state.is_busy() || state.frame().is_none() {
+        let ready = state.is_dirty() && !state.is_held() && !state.is_busy();
+        if !ready || state.frame() != Some(pfn) {
             return false;
         }
         state.0 = state.0 & !DIRTY | WRITING;
@@ -282,7 +316,7 @@ impl Slots {
     pub fn forget(&mut self, slot: u32) -> Option<u32> {
         let state = &mut self.slots[slot as usize];
         debug_assert!(!state.is_busy());
-        state.0 &= !(FRAME_MASK | DIRTY);
+        state.0 &= !(FRAME_MASK | DIRTY | HELD);
         self.release_if_unused(slot)
     }
 
