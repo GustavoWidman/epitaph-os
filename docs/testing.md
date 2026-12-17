@@ -228,6 +228,32 @@ An idle CPU is in `wait_for_interrupt`, which `aarch64` runs with interrupts mas
 
 When a panic or an exception stops the kernel, the log ends with the calls it prints, named the same way, and the summary shows the 12 innermost. `cargo xtask run` ends QEMU in that case and prints the calls by name; what its console showed stays in `build/<arch>/console.log`.
 
+## Instruction translation
+
+`cargo test -p translate hardware` on an Arm host executes a fixed list
+of register-only instructions with seeded inputs under all combinations
+of rounding mode, FZ and DN. Set `EPITAPH_ARM_ROUNDS=64` to exercise
+more inputs. Set `EPITAPH_RECORD_ARM="$PWD/tests/translate/arm.txt"`
+to regenerate the first round of native checksums. The translator
+workspace's `cargo test --example vectors` checks generated code,
+including the recorded Arm instructions. The boot tests run the same
+recordings on the other host architecture.
+
+On x86-64 Linux, the translator workspace's `vectors` example writes
+native reference data to standard output. Use `native-record` for
+`tests/translate/native.txt`, `record 4096` for `x86_64.txt`,
+`inventory record` for `v2.txt` and `avx record` for `avx.txt`.
+The recorder needs the optional extensions it tests. Its header
+identifies the CPU. Replay regenerates the inputs from the seed and
+compares results with the stored checksums.
+
+For a longer ordering run in the translator workspace on Arm, use
+`EPITAPH_LITMUS_ROUNDS=100000 cargo test --release --example vectors
+x86_ordering -- --nocapture`. This also checks that the unfenced
+store-buffering test admits a weak result. The [translation
+guide](translation.md#timings) describes application and startup
+measurements, including the concurrent dispatcher workload.
+
 ## Results
 
 Each result prints on one line:

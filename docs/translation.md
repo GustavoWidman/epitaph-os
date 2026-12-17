@@ -98,7 +98,20 @@ lanes to be zero. Other inputs use per-operation checks.
 SSE arithmetic on an x86 host retains the CPU's NaN choice. On Arm it
 follows the first-NaN rule in Intel SDM volume 1, table 4-8.
 
+For Arm guests each instruction that uses host floating-point arithmetic
+installs the current guest rounding mode, accumulates exceptions in FPSR
+and restores the caller's environment. The IR also applies FPCR to
+integer implementations of conversions, comparisons, rounding and NaN
+selection. Input flushing records IDC. A flushed output under Arm FZ
+raises UFC without the inexact flag that accompanies an x86 FTZ result.
+On x86, SSE handles common packed arithmetic and permutations. The
+ordinary lane operations handle exceptional values and missing features.
+
 The x87 stack uses software extended precision in logical stack order.
+Arm units can continue past MMX operations when TOP and the tags already
+describe a full, unrotated stack and ST(0) is unchanged. A register
+addition to another stack slot can also stay in the unit when its
+significands add exactly and the exponent stays in range.
 FXSAVE rotates the tag mask into physical order. Instruction and operand
 pointers and the last x87 opcode are untracked. The x87 transcendental
 instruction set remains incomplete.
@@ -109,7 +122,10 @@ The [VEX decoder](../crates/translate/src/x86/avx.rs) fetches the full
 source before arithmetic and reuses SSE expressions for 128-bit lanes.
 For FMA, generated code captures the third operand before an exit. The
 dispatcher aligns the full product and addend in 128 bits and rounds
-once. This also works on an x86 host without FMA.
+once. On x86 with FMA3 and OS support for AVX state, Arm scalar fused
+operations on ordinary inputs can continue in the unit. The dispatcher
+handles input flushing, special results and the boundary at which Arm
+and x86 differ on the detection of tininess.
 
 YMM high halves occupy `State.v[16..32]`. VEX.128 writes clear them.
 On Arm a register-only run caches up to seven halves in V0 through V6,
@@ -188,6 +204,8 @@ tables, symbol lists and versions as the kernel. Each address names a
 trap. The dispatcher recognizes these addresses on entry and reads time
 through the host vDSO into a local variable. A checked copy transfers
 the result to the guest. An invalid output pointer returns EFAULT.
+The getrandom parameter query returns ENOSYS so libc can use the
+system call without allocating an opaque vDSO state.
 
 ## Process and cache
 
@@ -212,8 +230,11 @@ successors, preferring the busier arm of each branch. It redirects
 the old entry to the new one when within branch range. The old code
 and its fault map remain valid until the next flush.
 
-The dispatcher serializes translation and linking under a futex lock.
-The lock spans fork so the child inherits a consistent cache and heap.
+A generation lock serializes cache misses. The cache lock protects
+source reads, map changes, reclamation and publication. The decoder and
+emitters run outside that lock. A changed epoch or memory mode discards
+an in-flight translation. Fork takes both locks in generation order so
+the child inherits a consistent cache and heap.
 A thread or vfork child runs on its own block. A direct vfork gives
 the translator no way to pass a separate host stack. The runtime uses
 clone with CLONE_VM, CLONE_VFORK and SIGCHLD, so a syscall filter sees
@@ -253,16 +274,23 @@ guest's own protection goes through normal signal delivery.
 
 A replacement mapping invalidates old code before entering the kernel.
 A kernel copy that returns EFAULT can retry after temporary protections
-are lifted. The common read and receive paths release their destination
-first, since consuming a pipe or socket twice could lose input.
+are lifted on frozen pages. Reads, vector reads and message receives
+release their destinations first, since consuming a pipe or socket
+twice could lose input. The runtime conservatively thaws frozen pages
+for operations with indirect asynchronous destinations. An outstanding
+kernel write still requires coordination with any later freeze.
 
-Each entry into generated code records the current epoch under the
-dispatcher lock. Invalidation removes the affected roots from the index,
+A dispatcher publishes the current epoch in its thread slot and checks
+it again before following the atomic bucket chain. A changed epoch
+forces a retry. Installed lookups, entry and exit take no cache lock.
+Invalidation removes the affected roots from the index,
 clears cached targets on all threads and redirects links to exit stubs.
 It then advances the epoch. Until the last thread in an earlier epoch
 returns, the code, recovery sites, counters and exit tokens stay live.
 The [arena](../userspace/translator/src/arena.rs) coalesces their spans
-for reuse once the dispatcher can no longer return to them.
+for reuse once the dispatcher can no longer return to them. On exhaustion,
+the dispatcher requests a poll from threads that could retain old code.
+The executable arena holds the only copy of installed machine code.
 `user::translator_code` checks replacements, syscall copies and a checksum
 from eight threads changing functions on the same page.
 
@@ -356,7 +384,9 @@ EPITAPH_TIMEOUT_SCALE=50 cargo xtask bench user::translator_bench --kernel epita
 ```
 
 Set `EPITAPH_TRANSLATE_WORK` to a space-separated selection of the
-fourteen workloads or to `startup` for the entry and exit measurements.
+fourteen workloads, `startup` for the entry and exit measurements, or
+`exits` for three threads making system calls while a fourth runs a
+sequence of newly generated functions.
 Each [workload](../userspace/translator/examples/timing.rs) alternates
 five native and five translated processes on identical inputs. It
 compares all output bytes, takes each executable's median wall time and
@@ -374,13 +404,30 @@ the child, so it also includes process teardown and wakeup. Each boot
 reports the median of 21 samples for each program.
 
 On Arm hardware with four virtual CPUs, the medians over three boots
-were 7.71 µs to native entry, 25.46 µs to translated entry and 24.11 ms
-to the end of x86 coreutils `true`. To separate generation from execution,
-a diagnostic build read the counter around each miss, from instruction
+were 7.79 µs to native entry, 24.92 µs to translated entry and 14.15 ms
+to the end of x86 coreutils `true`. A separate diagnostic build with
+retained code buffers timed each miss, from instruction
 fetch through inserting and linking the unit. In that build `true`
 took 26.81 ms, including 25.78 ms generating and publishing 2,758 units
 across the loader, libc and program. This is about 96% of elapsed time.
 The translator keeps no generated code across exec.
+
+Sharing translations across exec would require a stable kernel identity
+for the executable file and a change generation that covers writes,
+truncation and writable aliases. An immutable sealed image or a verified
+content digest could supply an alternative key. A cache entry would
+also need the source offsets, guest and host architecture and features,
+translator ABI and memory ordering mode. Installation must validate
+every source page, relocate addresses for the new mapping, and rebuild
+links, counters, recovery metadata and exit tokens. A read-only
+executable mapping with a separate writable alias for trusted patching
+would let the arena avoid writable executable pages.
+
+The concurrent `exits` workload runs 100,000 calls per worker while
+another thread executes 4,096 distinct functions. On a four-CPU Arm
+guest, median elapsed time relative to native execution was 18.48
+with the dispatcher lock and 2.22 with epoch-protected lookup. Each
+ratio is the median of three boots with process startup subtracted.
 
 ### Workload comparison
 
