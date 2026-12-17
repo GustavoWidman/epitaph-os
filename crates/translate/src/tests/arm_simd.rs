@@ -281,3 +281,25 @@ fn arm_comparisons_and_rounding_observe_fpcr() {
         }
     }
 }
+
+#[test]
+fn fused_element_reads_the_old_destination() {
+    for (word, want) in [
+        (0x4f801020u32, [3., 4., 5., 6.]),
+        (0x4f805020, [-1., 0., 1., 2.]),
+        (0x4e21cc20, [5., 6., 7., 8.]),
+    ] {
+        let mut cpu = Cpu::new();
+        let Exit::Fma(op) = cpu.run(Arm, &word.to_le_bytes()).unwrap() else {
+            panic!()
+        };
+        let mut state = State::default();
+        let pack = |v: [f32; 4]| {
+            [0, 2].map(|n| u64::from(v[n].to_bits()) | u64::from(v[n + 1].to_bits()) << 32)
+        };
+        state.v[0] = pack([1., 2., 3., 4.]);
+        state.v[1] = pack([2.; 4]);
+        op.complete(&mut state);
+        assert_eq!(state.v[0], pack(want));
+    }
+}

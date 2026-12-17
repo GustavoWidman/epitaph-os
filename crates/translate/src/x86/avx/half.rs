@@ -140,7 +140,10 @@ impl Builder {
         for (bit, condition) in [
             (1, denormal),
             (3, overflow),
-            (4, self.alu(And, tiny, inexact)),
+            (
+                4,
+                self.alu(And, self.alu(Less, rounded, Imm(1024)), inexact),
+            ),
             (5, self.alu(Or, inexact, overflow)),
         ] {
             flags = self.alu(Or, flags, self.alu(Shl, condition, Imm(bit)));
