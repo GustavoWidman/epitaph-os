@@ -14,6 +14,7 @@ pub mod handles;
 pub mod holes_and_whiteouts;
 pub mod identity;
 pub mod idmapped_mounts;
+pub mod ip_bpf;
 pub mod ipc;
 pub mod landlock;
 pub mod memory;

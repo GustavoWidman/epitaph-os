@@ -343,7 +343,29 @@ fn apart() {
         let stream = must(TcpStream::connect(to), "connect");
         let bytes: Vec<u8> = (0..2_000_000u32).map(|n| ((n * 31) >> 3) as u8).collect();
         exchange(stream, &bytes);
+        // The socket keeps its cgroup when the sender moves back. Neither
+        // the network namespace nor the veth peer changes the attribution.
+        use cases::{groups::Group, ip_bpf as bpf, supervise::close};
+        let group = Group::new("veth-ip", "");
+        let dir = group.open();
+        let counts = [bpf::IN, bpf::OUT].map(|hook| {
+            let map = bpf::map(bpf::ARRAY, 4, 2).unwrap();
+            let fd = bpf::load(&bpf::firewall(hook == bpf::IN, None, map)).unwrap();
+            bpf::change(8, &dir, fd, hook, bpf::MULTI).unwrap();
+            close(fd);
+            map
+        });
+        group.set("cgroup.procs", 0);
         let socket = must(UdpSocket::bind("10.7.0.1:0"), "a socket");
+        Group::root().set("cgroup.procs", 0);
+        let deny = bpf::load(&[bpf::instruction(0xb7, 0, 0, 0, 0), bpf::EXIT]).unwrap();
+        bpf::change(8, &dir, deny, bpf::OUT, bpf::MULTI).unwrap();
+        assert_eq!(
+            socket.send_to(b"blocked", to).unwrap_err().raw_os_error(),
+            Some(EPERM)
+        );
+        bpf::change(9, &dir, deny, bpf::OUT, 0).unwrap();
+        close(deny);
         must(
             socket.set_read_timeout(Some(Duration::from_secs(2))),
             "a timeout",
@@ -352,6 +374,11 @@ fn apart() {
         let mut room = [0; 8000];
         let (n, _) = must(socket.recv_from(&mut room), "its echo");
         expect(room[..n] == bytes[..1400], true, "the echo");
+        assert_eq!(bpf::counters(counts[0]), [1, 1428]);
+        assert_eq!(bpf::counters(counts[1]), [2, 1463]);
+        for map in counts {
+            close(map);
+        }
         parent.give();
         expect(cases::sys::wait(other), 0, "the other");
         // The other namespace ended, and its end of the pair with it.

@@ -1,0 +1,238 @@
+//! Control group IP programs and the maps systemd uses with them.
+
+use std::{
+    fs::File,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream, UdpSocket},
+    time::Duration,
+};
+
+use cases::groups::Group;
+use cases::identity::{become_user, expect, isolated};
+use cases::ip_bpf::*;
+use cases::raw::*;
+use cases::supervise::close;
+
+fn maps() {
+    expect(map(ARRAY, 8, 2), Err(EINVAL), "array index size");
+    expect(map(TRIE, 4, 2), Err(EINVAL), "empty address");
+    let array = map(ARRAY, 4, 2).unwrap();
+    let fields = info(array);
+    assert_eq!(fields[0], ARRAY);
+    assert_ne!(fields[1], 0);
+    assert_eq!(&fields[2..7], &[4, 8, 2, 0, u32::from_ne_bytes(*b"test")]);
+    assert_eq!(element(1, array, &[0], 0, 0), Ok(0));
+    assert_eq!(element(2, array, &[0], 35, 1), Err(EEXIST));
+    assert_eq!(element(2, array, &[0], 35, 2), Ok(35));
+    assert_eq!(element(1, array, &[0], 0, 0), Ok(35));
+    assert_eq!(element(3, array, &[0], 0, 0), Err(EINVAL));
+    assert_eq!(element(2, array, &[2], 1, 0), Err(E2BIG));
+    assert_eq!(element(1, array, &[2], 0, 0), Err(ENOENT));
+    assert_eq!(element(4, array, &[], 0, 0), Ok(0));
+    assert_eq!(element(4, array, &[0], 0, 0), Ok(1));
+    assert_eq!(element(4, array, &[1], 0, 0), Err(ENOENT));
+    close(array);
+    let trie = map(TRIE, 8, 3).unwrap();
+    let ip = |bits, byte| [bits, u32::from_ne_bytes([10, byte, 0, 0])];
+    assert_eq!(element(4, trie, &[], 0, 0), Err(ENOENT));
+    for (bits, byte) in [(8, 0), (16, 2), (12, 128)] {
+        element(2, trie, &ip(bits, byte), bits.into(), 0).unwrap();
+    }
+    for (bits, byte, found) in [(32, 2, 16), (15, 2, 8), (32, 129, 12), (32, 16, 8)] {
+        expect(
+            element(1, trie, &ip(bits, byte), 0, 0),
+            Ok(found),
+            "longest prefix",
+        );
+    }
+    expect(element(2, trie, &ip(16, 1), 4, 0), Err(ENOSPC), "full trie");
+    expect(
+        element(2, trie, &ip(16, 2), 7, 0),
+        Ok(7),
+        "replace in a full trie",
+    );
+    let mut key = Vec::new();
+    for (bits, byte) in [(16, 2), (12, 128), (8, 0)] {
+        let next = element(4, trie, &key, 0, 0).unwrap();
+        key = vec![next as u32, (next >> 32) as u32];
+        assert_eq!(key, ip(bits, byte));
+    }
+    assert_eq!(element(4, trie, &key, 0, 0), Err(ENOENT));
+    element(3, trie, &ip(16, 2), 0, 0).unwrap();
+    assert_eq!(element(1, trie, &ip(32, 2), 0, 0), Ok(8));
+    assert_eq!(element(3, trie, &ip(16, 2), 0, 0), Err(ENOENT));
+    close(trie);
+}
+
+fn refused() {
+    use instruction as i;
+    let allow = i(0xb7, 0, 0, 0, 1);
+    let probe = load(&[allow, EXIT]).unwrap();
+    close(probe);
+    let mut a = [0; 36];
+    a[..3].copy_from_slice(&[(-EBADF) as u32, (-EBADF) as u32, OUT]);
+    assert_eq!(bpf(9, &mut a), Err(EBADF));
+    assert_eq!(load(&[EXIT]), Err(EACCES));
+    assert_eq!(load(&[allow]), Err(EINVAL));
+    assert_eq!(load(&[i(0x61, 2, 1, 4096, 0), allow, EXIT]), Err(EACCES));
+    assert_eq!(load(&[i(0x62, 10, 0, -516, 0), allow, EXIT]), Err(EACCES));
+    let array = map(ARRAY, 4, 2).unwrap();
+    let p = firewall(false, None, array);
+    close(load(&p).unwrap());
+    for (at, bad, what) in [
+        (14, i(0x15, 1, 0, 2, 0), "clobbered helper register"),
+        (14, i(0xb7, 1, 0, 0, 1), "unchecked null"),
+        (16, i(0xdb, 0, 1, 8, 0), "past map value"),
+    ] {
+        let mut wrong = p.clone();
+        wrong[at] = bad;
+        wrong[7] = i(0x61, 0, 6, 0, 0); // A variable array index may miss.
+        expect(load(&wrong), Err(EACCES), what);
+    }
+    close(array);
+    isolated(|| {
+        become_user(1000, 100, &[]);
+        assert_eq!(map(ARRAY, 4, 2), Err(EPERM));
+        assert_eq!(load(&[allow, EXIT]), Err(EPERM));
+    });
+}
+
+fn main() {
+    maps();
+    refused();
+    attached();
+}
+
+fn attached() {
+    let group = Group::new("ip-programs", "");
+    let child = group.below("child");
+    let top = group.open();
+    let below = child.open();
+    let deny = load(&[instruction(0xb7, 0, 0, 0, 0), EXIT]).unwrap();
+    let pass = load(&[instruction(0xb7, 0, 0, 0, 1), EXIT]).unwrap();
+    change(8, &top, deny, OUT, OVERRIDE).unwrap();
+    change(8, &below, pass, OUT, OVERRIDE).unwrap();
+    assert_eq!(query(&below, OUT), [info(pass)[1]]);
+    change(9, &below, pass, OUT, 0).unwrap();
+    assert_eq!(query(&below, OUT), [info(deny)[1]]);
+    change(9, &top, deny, OUT, 0).unwrap();
+    assert!(query(&below, OUT).is_empty());
+
+    let allow = localhost();
+    let counts = [IN, OUT].map(|hook| {
+        let map = map(ARRAY, 4, 2).unwrap();
+        let program = load(&firewall(hook == IN, Some(allow), map)).unwrap();
+        let fields = info(program);
+        assert_eq!(fields[0], 8);
+        assert_eq!(fields[13], 3);
+        change(8, &top, program, hook, MULTI).unwrap();
+        assert_eq!(query(&below, hook), [fields[1]]);
+        close(program);
+        map
+    });
+    for fd in allow {
+        close(fd);
+    }
+    let root = Group::root();
+    child.set("cgroup.procs", 0);
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = udp.local_addr().unwrap();
+    udp.set_nonblocking(true).unwrap();
+    root.set("cgroup.procs", 0);
+    let mut buf = [0; 64];
+    udp.send_to(b"hello", to).unwrap();
+    assert_eq!(udp.recv(&mut buf).unwrap(), 5);
+    for fd in counts {
+        assert_eq!(counters(fd), [1, 33]);
+    }
+    // Closing the loader's descriptors and moving the process leave the
+    // socket subject to later changes to its original group.
+    change(8, &below, deny, OUT, MULTI).unwrap();
+    change(8, &below, pass, OUT, MULTI).unwrap();
+    assert_eq!(&query(&below, OUT)[..2], &[info(deny)[1], info(pass)[1]]);
+    assert_eq!(
+        udp.send_to(b"dropped", to).unwrap_err().raw_os_error(),
+        Some(EPERM)
+    );
+    assert_eq!(counters(counts[1]), [2, 68]);
+    for fd in [pass, deny] {
+        change(9, &below, fd, OUT, 0).unwrap();
+    }
+    change(8, &below, deny, IN, MULTI).unwrap();
+    udp.send_to(b"lost", to).unwrap();
+    assert_eq!(
+        udp.recv(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    change(9, &below, deny, IN, 0).unwrap();
+    child.set("cgroup.procs", 0);
+    let v6 = UdpSocket::bind("[::1]:0").unwrap();
+    v6.send_to(b"v6", v6.local_addr().unwrap()).unwrap();
+    assert_eq!(v6.recv(&mut buf).unwrap(), 2);
+    assert_eq!(counters(counts[0]), [3, 115]);
+    assert_eq!(counters(counts[1]), [4, 150]);
+    for (addr, family) in [
+        ("127.0.0.1:0", cases::net::AF_INET),
+        ("[::1]:0", cases::net::AF_INET6),
+    ] {
+        let listener = TcpListener::bind(addr).unwrap();
+        let dest = listener.local_addr().unwrap();
+        change(8, &below, deny, OUT, MULTI).unwrap();
+        expect(
+            TcpStream::connect_timeout(&dest, Duration::from_millis(30))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut,
+            "blocked SYN",
+        );
+        change(9, &below, deny, OUT, 0).unwrap();
+        let mut client = TcpStream::connect(dest).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let before = counts.map(counters);
+        client.write_all(b"data").unwrap();
+        peer.read_exact(&mut buf[..4]).unwrap();
+        assert_eq!(&buf[..4], b"data");
+        for (map, [n, bytes]) in counts.into_iter().zip(before) {
+            let after = counters(map);
+            assert!(after[0] > n && after[1] >= bytes + 44);
+        }
+        change(8, &below, deny, IN, MULTI).unwrap();
+        client.write_all(b"drop").unwrap();
+        assert_eq!(
+            cases::net::poll_one(&peer, cases::net::POLLIN, 10).unwrap(),
+            0
+        );
+        change(9, &below, deny, IN, 0).unwrap();
+        drop(client);
+        drop(peer);
+        raw(addr, family, &below, deny, counts);
+    }
+    root.set("cgroup.procs", 0);
+    for fd in [pass, deny, counts[0], counts[1]] {
+        close(fd);
+    }
+}
+
+fn raw(addr: &str, family: i32, dir: &File, deny: i32, counts: [i32; 2]) {
+    use cases::net::{connect, poll_one, recv, send, socket_of, POLLIN, SOCK_RAW};
+    let socket = socket_of(family, SOCK_RAW, 253).unwrap();
+    connect(&socket, addr.parse().unwrap()).unwrap();
+    let before = counts.map(counters);
+    send(&socket, b"raw", 0).unwrap();
+    let mut bytes = [0; 64];
+    let size = recv(&socket, &mut bytes, 0).unwrap();
+    assert!(bytes[..size].ends_with(b"raw"));
+    for (map, [n, _]) in counts.into_iter().zip(before) {
+        assert!(counters(map)[0] > n);
+    }
+    change(8, dir, deny, OUT, MULTI).unwrap();
+    assert_eq!(
+        send(&socket, b"raw", 0).unwrap_err().raw_os_error(),
+        Some(EPERM)
+    );
+    change(9, dir, deny, OUT, 0).unwrap();
+    change(8, dir, deny, IN, MULTI).unwrap();
+    send(&socket, b"raw", 0).unwrap();
+    assert_eq!(poll_one(&socket, POLLIN, 10).unwrap(), 0);
+    change(9, dir, deny, IN, 0).unwrap();
+}
