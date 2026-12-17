@@ -501,6 +501,16 @@ static SYS_FS_MQUEUE: Table = Table {
     ],
 };
 
+/// Who sees addresses of the kernel's. `/proc/<pid>/stack`, the only file that
+/// has any, is for `CAP_SYS_ADMIN` alone, so that only 2, nobody, changes
+/// something.
+static KPTR_RESTRICT: AtomicU32 = AtomicU32::new(0);
+
+/// Whether files show 0 for each address of the kernel's.
+pub(super) fn hides_addresses() -> bool {
+    KPTR_RESTRICT.load(Ordering::Relaxed) == 2
+}
+
 static SYS_KERNEL: Table = Table {
     id: 4,
     entries: &[
@@ -551,6 +561,13 @@ static SYS_KERNEL: Table = Table {
             Entry::Control(io_uring_group, set_io_uring_group),
         ),
         ("keys", Entry::Dir(&SYS_KERNEL_KEYS)),
+        (
+            "kptr_restrict",
+            Entry::Control(
+                || limit(&KPTR_RESTRICT),
+                |text| set_within(&KPTR_RESTRICT, 0..=2, text),
+            ),
+        ),
         ("modprobe", Entry::Control(modprobe, set_modprobe)),
         (
             "msg_next_id",
