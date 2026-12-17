@@ -80,7 +80,21 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     }
     let rounds = options.rounds.unwrap_or(5);
     let scripts = catalog::scripts()?;
-    let suites = catalog::Suites::load()?;
+    let mut suites = catalog::Suites::load()?;
+    // This workload only exists in an explicit Epitaph benchmark run.
+    if options
+        .filters
+        .iter()
+        .any(|f| f == "user::translator_bench")
+    {
+        if options.kernel.kernels().contains(&Kernel::Linux) {
+            return Err("user::translator_bench requires --kernel epitaph".into());
+        }
+        suites.user.push(catalog::UserTest::Script(
+            "translator_bench".into(),
+            workspace_root().join("tests/translate/bench.sh"),
+        ));
+    }
     let mut kernels = options.kernel.kernels();
     if !options.against.is_empty() && !kernels.contains(&Kernel::Epitaph) {
         // Its images are the ones the others are like.
