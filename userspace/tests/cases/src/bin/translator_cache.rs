@@ -1,14 +1,18 @@
 //! Reuse translations across exec, including the interpreter and libc.
 use cases::{
     raw::{self, Sys},
+    trace,
     translator::{installed_once, FOREIGN},
 };
 use std::{
     fs,
-    io::Write,
-    os::unix::{
-        fs::{chown, symlink, DirBuilderExt, PermissionsExt},
-        process::CommandExt,
+    io::{Read, Write},
+    os::{
+        fd::FromRawFd,
+        unix::{
+            fs::{chown, symlink, DirBuilderExt, PermissionsExt},
+            process::CommandExt,
+        },
     },
     path::Path,
     process::Command,
@@ -279,30 +283,137 @@ fn trust_and_lifecycle() {
     fs::remove_file(&extra).unwrap();
 
     // Planted temporary files do not block publication. Stale ones (>1h old)
-    // are removed before publishing while fresh ones remain.
+    // matching our exact pattern are removed while fresh ones and look-alikes survive.
     make_dir(DIR, 0o700);
     for slot in ["tmp0", "tmp1", "tmp2", "tmp3", "tmp.0.0"] {
         fs::write(format!("{DIR}/{STEM}.{slot}"), b"planted").unwrap();
     }
+    let set_old_mtime = |path: &str, secs: i64| {
+        let p = raw::text(path);
+        let times = [secs, 0, secs, 0];
+        // AT_SYMLINK_NOFOLLOW (0x100) sets mtime on symlinks without following them.
+        raw::call(
+            Sys::utimensat,
+            [raw::CWD, raw::at(&p), times.as_ptr() as u64, 0x100],
+        )
+        .unwrap();
+    };
+    let old_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(7200) as i64;
     let old_tmp = format!("{DIR}/{STEM}.tmp.0000000000000001.0000000000000001");
     let fresh_tmp = format!("{DIR}/{STEM}.tmp.0000000000000002.0000000000000002");
     fs::write(&old_tmp, b"stale").unwrap();
     fs::write(&fresh_tmp, b"fresh").unwrap();
-    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&old_tmp)
-        .unwrap()
-        .set_modified(old_time)
-        .unwrap();
+    set_old_mtime(&old_tmp, old_secs);
+    let wrong_stem = format!("{DIR}/units-other.tmp.0000000000000003.0000000000000003");
+    let wrong_width = format!("{DIR}/{STEM}.tmp.000000000000004.0000000000000004");
+    let non_hex = format!("{DIR}/{STEM}.tmp.000000000000000g.0000000000000005");
+    let matching_dir = format!("{DIR}/{STEM}.tmp.0000000000000006.0000000000000006");
+    let matching_sym = format!("{DIR}/{STEM}.tmp.0000000000000007.0000000000000007");
+    for f in [&wrong_stem, &wrong_width, &non_hex] {
+        fs::write(f, b"keep").unwrap();
+        set_old_mtime(f, old_secs);
+    }
+    fs::create_dir(&matching_dir).unwrap();
+    set_old_mtime(&matching_dir, old_secs);
+    symlink(&fresh_tmp, &matching_sym).unwrap();
+    set_old_mtime(&matching_sym, old_secs);
     assert_eq!(counts(&small, &[ARG]).1, 0);
     assert!(Path::new(&snapshot).exists());
     assert!(
-        !Path::new(&old_tmp).exists(),
+        fs::symlink_metadata(&old_tmp).is_err(),
         "stale temp file was not reaped"
     );
     assert!(Path::new(&fresh_tmp).exists(), "fresh temp file was reaped");
+    for (label, path) in [
+        ("wrong stem", &wrong_stem),
+        ("wrong hex width", &wrong_width),
+        ("non-hex", &non_hex),
+        ("matching dir", &matching_dir),
+        ("matching symlink", &matching_sym),
+    ] {
+        assert!(
+            fs::symlink_metadata(path).is_ok(),
+            "reaper removed {label}: {path}"
+        );
+    }
     assert!(counts(&small, &[ARG]).1 > cold_small.0 * 9 / 10);
+
+    // Relative EPITAPH_TRANSLATOR_CACHE works normally, and is disabled when
+    // getcwd is outside the chroot root (does not start with '/').
+    let rel_dir = "/tmp/rel-cache";
+    let rel_snap = format!("{rel_dir}/{STEM}");
+    make_dir(rel_dir, 0o700);
+    let run_rel = || {
+        let output = Command::new(&small)
+            .arg(ARG)
+            .current_dir("/tmp")
+            .env(CACHE, "rel-cache")
+            .env(LOG, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "rel: {} {log}", output.status);
+        assert!(log.contains("dirty=false"), "rel: {log:?}");
+        log.rsplit_once("restored=")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    assert_eq!(run_rel(), 0);
+    assert!(Path::new(&rel_snap).exists());
+    assert!(run_rel() > cold_small.0 * 9 / 10);
+
+    let jail = "/tmp/jail";
+    let jail_cache = "/tmp/jail/rel-cache";
+    let jail_snap = format!("{jail_cache}/{STEM}");
+    make_dir(jail, 0o700);
+    make_dir(jail_cache, 0o700);
+    make_dir(rel_dir, 0o700);
+    let jail_bin = format!("{jail}/c");
+    fs::copy(&small, &jail_bin).unwrap();
+    fs::set_permissions(&jail_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    {
+        let tmp_c = raw::text("/tmp");
+        let jail_c = raw::text(jail);
+        let prog = raw::text("/c");
+        let arg0 = raw::text("c");
+        let arg1 = raw::text(ARG);
+        let env0 = raw::text("EPITAPH_TRANSLATOR_CACHE=rel-cache");
+        let env1 = raw::text("EPITAPH_TRANSLATE_LOG=1");
+        let argv = [raw::at(&arg0), raw::at(&arg1), 0];
+        let envp = [raw::at(&env0), raw::at(&env1), 0];
+        let mut cmd = Command::new(&small);
+        // SAFETY: all CStrings stay alive in the closure through chroot and execve.
+        unsafe {
+            cmd.pre_exec(move || {
+                raw::call(Sys::chdir, [raw::at(&tmp_c)])
+                    .and_then(|_| raw::call(Sys::chroot, [raw::at(&jail_c)]))
+                    .and_then(|_| {
+                        raw::call(
+                            Sys::execve,
+                            [raw::at(&prog), argv.as_ptr() as u64, envp.as_ptr() as u64],
+                        )
+                    })
+                    .map(|_| {
+                        let _ = (&arg0, &arg1, &env0, &env1);
+                    })
+                    .map_err(std::io::Error::from_raw_os_error)
+            });
+        }
+        assert_cache_off(cmd, "chroot outside root");
+        assert!(!Path::new(&jail_snap).exists());
+        assert!(!Path::new(&rel_snap).exists());
+    }
+    fs::remove_dir_all(jail).unwrap();
+    fs::remove_dir_all(rel_dir).unwrap();
 
     // No directory descriptor stays open across guest execution.
     let threads = format!("/bin/threads-{FOREIGN}");
@@ -351,13 +462,10 @@ fn trust_and_lifecycle() {
     assert!(!Path::new(&snapshot).exists());
 
     // Thread exits do not publish; exit_group and last-thread plain exit each
-    // publish exactly once. For cancel_exit, the worker's SYS_exit is rejected
-    // by seccomp, so cancel_exit clears its exiting flag and the unfiltered main
-    // thread's subsequent plain exit sees the worker still alive and skips flushing.
-    for (label, args, expect_flush) in [
-        ("exit_group", vec![snapshot.as_str()], true),
-        ("last_thread_exit", vec!["e", snapshot.as_str()], true),
-        ("cancel_exit", vec!["c", snapshot.as_str()], false),
+    // publish exactly once.
+    for (label, args) in [
+        ("exit_group", vec![snapshot.as_str()]),
+        ("last_thread_exit", vec!["e", snapshot.as_str()]),
     ] {
         make_dir(DIR, 0o700);
         let threaded = Command::new(&threads)
@@ -376,17 +484,96 @@ fn trust_and_lifecycle() {
             .lines()
             .filter(|line| line.starts_with("translator: generated="))
             .count();
-        let expected = usize::from(expect_flush);
-        assert_eq!(flushes, expected, "{label}: got {log:?}");
-        assert_eq!(
-            Path::new(&snapshot).exists(),
-            expect_flush,
-            "{label}: unexpected snapshot state"
-        );
-        if expect_flush {
-            assert!(log.contains("dirty=false"), "{label}: {log:?}");
-        }
+        assert_eq!(flushes, 1, "{label}: got {log:?}");
+        assert!(Path::new(&snapshot).exists(), "{label}: missing snapshot");
+        assert!(log.contains("dirty=false"), "{label}: {log:?}");
     }
+
+    // cancel_exit via ptrace: canceling worker's SYS_exit(42) avoids seccomp's
+    // LIMITED mode so main's plain exit skips flushing while worker is alive,
+    // worker sees no snapshot, and worker's exit_group then flushes once.
+    make_dir(DIR, 0o700);
+    let mut pipe_fds = [0i32; 2];
+    raw::call(Sys::pipe2, [pipe_fds.as_mut_ptr() as u64, 0o2000000]).unwrap();
+    let [rd, wr] = pipe_fds;
+    let prog = raw::text(&threads);
+    let arg0 = raw::text("threads");
+    let arg1 = raw::text("c");
+    let arg2 = raw::text(&snapshot);
+    let env0 = raw::text(&format!("{CACHE}={DIR}"));
+    let env1 = raw::text(&format!("{LOG}=1"));
+    let pid = trace::traced(
+        trace::O_TRACESYSGOOD | trace::O_TRACECLONE | trace::O_EXITKILL,
+        || {
+            let argv = [raw::at(&arg0), raw::at(&arg1), raw::at(&arg2), 0];
+            let envp = [raw::at(&env0), raw::at(&env1), 0];
+            raw::call(Sys::dup3, [wr as u64, 2, 0]).unwrap();
+            raw::call(
+                Sys::execve,
+                [raw::at(&prog), argv.as_ptr() as u64, envp.as_ptr() as u64],
+            )
+            .unwrap();
+            127
+        },
+    );
+    raw::call(Sys::close, [wr as u64]).unwrap();
+    // SAFETY: rd is a newly created pipe read descriptor owned here.
+    let mut stderr = unsafe { fs::File::from_raw_fd(rd) };
+    let guest_nr_exit: u64 = if FOREIGN == "x86_64" { 60 } else { 93 };
+    trace::ptrace(trace::CONT, pid, 0, 0).unwrap();
+    let mut cancelled = false;
+    loop {
+        let mut status: i32 = 0;
+        let tid = raw::call(
+            Sys::wait4,
+            [u64::MAX, &raw mut status as u64, trace::WALL as u64, 0],
+        )
+        .unwrap() as trace::Pid;
+        if status & 0x7f == 0 {
+            let code = (status >> 8) & 0xff;
+            assert_eq!(code, 0, "cancel_exit tid={tid} exited {code}");
+            if tid == pid {
+                break;
+            }
+            continue;
+        }
+        assert_eq!(
+            status & 0xff,
+            0x7f,
+            "cancel_exit tid={tid} status={status:#x}"
+        );
+        let sig = (status >> 8) & 0xff;
+        let event = status >> 16;
+        let mut inject = 0u64;
+        if event == 0 && sig == trace::SIGTRAP | 0x80 && tid != pid && !cancelled {
+            let info = trace::call_info(tid);
+            if info.op == 1 && info.data[0] == guest_nr_exit && info.data[1] == 42 {
+                trace::set_number(tid, -1);
+                cancelled = true;
+            }
+        } else if event == 0 && sig != trace::SIGTRAP && sig != trace::SIGSTOP {
+            inject = sig as u64;
+        }
+        let req = if tid != pid && !cancelled {
+            trace::SYSCALL
+        } else {
+            trace::CONT
+        };
+        let _ = trace::ptrace(req, tid, 0, inject);
+    }
+    assert!(cancelled, "cancel_exit: never intercepted SYS_exit(42)");
+    let mut log = String::new();
+    stderr.read_to_string(&mut log).unwrap();
+    let flushes = log
+        .lines()
+        .filter(|line| line.starts_with("translator: generated="))
+        .count();
+    assert_eq!(flushes, 1, "cancel_exit: got {log:?}");
+    assert!(log.contains("dirty=false"), "cancel_exit: {log:?}");
+    assert!(
+        Path::new(&snapshot).exists(),
+        "cancel_exit: missing snapshot"
+    );
 }
 
 fn main() {
