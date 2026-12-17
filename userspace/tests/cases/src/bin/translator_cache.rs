@@ -81,6 +81,14 @@ fn library() {
     let cold = counts(&program, &["a", "1"]);
     let warm = counts(&program, &["b", "1"]);
     assert!(warm.2 > 0 && warm.0 < cold.0, "{cold:?} {warm:?}");
+    // The same instructions at the same address must miss when mapped
+    // writable first, including an anonymous copy sealed with mprotect.
+    for mapping in ["c", "d"] {
+        let run = || counts(&program, &[mapping, "1"]);
+        run();
+        let again = run();
+        assert!(again.0 >= 2 && again.1 > 0, "{mapping} {again:?}");
+    }
     let mut file = fs::OpenOptions::new().write(true).open(PATH).unwrap();
     let before = file.metadata().unwrap();
     file.write_all(&image(2)).unwrap();

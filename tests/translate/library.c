@@ -10,6 +10,8 @@ struct action {
 extern int sigaction(int, const struct action *, struct action *);
 extern void *mmap(void *,word,int,int,int,long);
 extern int open(const char *,int,...);
+extern long read(int,void *,word);
+extern int mprotect(void *,word,int);
 extern void _exit(int);
 
 static word entry;
@@ -32,7 +34,12 @@ int main(int argc,char **argv) {
     word address=argv[1][0]=='a' ? 0x50000000UL : 0x1234560000UL;
     unsigned expected=argv[2][0]-'0';
     int fd=open("/tmp/fixture.text",0);
-    if (fd<0 || mmap((void *)address,8192,5,0x12,fd,0)!=(void *)address) return 2;
+    int anon=argv[1][0]=='d', writable=argv[1][0]=='c' || anon;
+    void *text=(void *)address;
+    if (fd<0 || mmap(text,8192,writable ? 3 : 5,anon ? 0x32 : 0x12,
+                     anon ? -1 : fd,0)!=text) return 2;
+    if (anon && read(fd,text,8192)!=8192) return 5;
+    if (writable && mprotect(text,8192,5)) return 6;
     struct action action={receive,{0},4,0};
     if (sigaction(11,&action,0)) return 3;
     entry=address+4088;
