@@ -1611,6 +1611,8 @@ impl Connection {
         }
         let srtt = self.srtt.unwrap_or(Duration::ZERO);
         Info {
+            pacing_rate: u64::MAX,
+            max_pacing_rate: u64::MAX,
             state: self.state.linux(),
             ca_state: if self.loss {
                 4

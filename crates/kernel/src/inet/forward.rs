@@ -238,6 +238,7 @@ pub fn forward(
         }
     }
     let stats = &out.net.inet.stats;
+    datagram.packet.transmit.priority = meta.priority;
     let Datagram { dst, packet, .. } = datagram;
     stats.count(v6, Stat::OutForwarded);
     let _ = leave(config, &path, dst, packet, meta, out);

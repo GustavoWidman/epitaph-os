@@ -143,7 +143,9 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
             let timeout = read_timeval(value, length)?;
             socket.set_settings(&mut |settings| settings.send_timeout = timeout);
         }
-        SO_PRIORITY => set_priority(socket.net(), value, length)?,
+        SO_PRIORITY => {
+            set_priority(socket.net(), value, length)?;
+        }
         name if Stamps::have(name) => {
             let on = read_int(value, length)? != 0;
             socket.set_settings(&mut |settings| settings.stamps.set(name, on));

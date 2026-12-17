@@ -159,6 +159,25 @@ pub enum Checksum {
     Missing,
 }
 
+/// What an output queue needs from the sending socket. Rates are in
+/// bytes per second and departure is an absolute monotonic time in ns.
+#[derive(Clone, Copy, Debug)]
+pub struct Transmit {
+    pub rate: u64,
+    pub departure: u64,
+    pub priority: u32,
+}
+
+impl Default for Transmit {
+    fn default() -> Self {
+        Self {
+            rate: u64::MAX,
+            departure: 0,
+            priority: 0,
+        }
+    }
+}
+
 /// A packet: its network and transport headers inline, its payload in
 /// shared slices. A packet from the wire keeps everything in its payload
 /// and no head, until something writes to its headers.
@@ -175,6 +194,7 @@ pub struct Packet {
     pub gso: Option<u16>,
     /// A transmit queue selected by the firewall, if the device has it.
     pub tx_queue: Option<u16>,
+    pub transmit: Transmit,
 }
 
 impl Packet {
@@ -187,6 +207,7 @@ impl Packet {
             checksum,
             gso: None,
             tx_queue: None,
+            transmit: Transmit::default(),
         };
         packet.head[..head.len()].copy_from_slice(head);
         packet
@@ -207,6 +228,7 @@ impl Packet {
             checksum: Checksum::Unchecked,
             gso: None,
             tx_queue: None,
+            transmit: Transmit::default(),
         }
     }
 

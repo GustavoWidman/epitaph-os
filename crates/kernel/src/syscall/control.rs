@@ -65,6 +65,11 @@ pub(super) fn asked(net: &Net, family: Family, given: super::net::Control) -> Re
             number => u8::try_from(number).map(Some).map_err(|_| Errno::EINVAL),
         };
         match (level, kind) {
+            (level, super::inet::SO_TXTIME) if level == SocketOption::SOL_SOCKET.0 => {
+                asked.departure = Some(u64::from_ne_bytes(
+                    data.try_into().map_err(|_| Errno::EINVAL)?,
+                ));
+            }
             (level, SO_MARK) if level == SocketOption::SOL_SOCKET.0 => {
                 super::inet::may_mark(net)?;
                 asked.mark = Some(number()? as u32);

@@ -63,6 +63,8 @@ pub(super) const SO_RCVTIMEO: u32 = SocketOption::SO_RCVTIMEO.0;
 pub(super) const SO_SNDTIMEO: u32 = SocketOption::SO_SNDTIMEO.0;
 const SO_BINDTODEVICE: u32 = 25;
 pub(super) const SO_MARK: u32 = 36;
+const SO_MAX_PACING_RATE: u32 = 47;
+pub(super) const SO_TXTIME: u32 = 61;
 
 const TCP_NODELAY: u32 = 1;
 const TCP_MAXSEG: u32 = 2;
@@ -688,7 +690,20 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
         (level, _) if level == SocketOption::SOL_SOCKET.0 => match name {
             SO_RCVTIMEO => timeval(options.receive_timeout),
             SO_SNDTIMEO => timeval(options.send_timeout),
-            SO_PRIORITY => int(0),
+            SO_PRIORITY => int(options.transmit.priority.into()),
+            SO_MAX_PACING_RATE => {
+                let rate = options.transmit.rate;
+                if room.bytes()? >= 8 {
+                    rate.to_ne_bytes().to_vec()
+                } else {
+                    int(rate.min(u64::from(u32::MAX)) as i64)
+                }
+            }
+            SO_TXTIME => [
+                1u32.to_ne_bytes(),
+                options.txtime.unwrap_or(0).to_ne_bytes(),
+            ]
+            .concat(),
             name if Stamps::have(name) => int(options.stamps.is_on(name).into()),
             SO_BINDTODEVICE => bound_device(&socket),
             SO_MARK => int(options.mark as i32 as i64),
@@ -838,9 +853,9 @@ fn set_discover(socket: &Socket, value: u64, length: u32) -> Result<()> {
     Ok(())
 }
 
-/// `SO_PRIORITY`, which changes nothing here. Priorities above those of
+/// `SO_PRIORITY`. Priorities above those of
 /// interactive programs are for who administers the network.
-pub(super) fn set_priority(net: &Net, value: u64, length: u32) -> Result<()> {
+pub(super) fn set_priority(net: &Net, value: u64, length: u32) -> Result<u32> {
     let priority = read_int(value, length)?;
     if !(0..=6).contains(&priority)
         && !net.allows(Capability::NetRaw)
@@ -848,7 +863,7 @@ pub(super) fn set_priority(net: &Net, value: u64, length: u32) -> Result<()> {
     {
         return Err(Errno::EPERM);
     }
-    Ok(())
+    Ok(priority as u32)
 }
 
 /// Reads an `int` option, which Linux takes from a shorter value too.
@@ -915,7 +930,32 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 let timeout = read_timeval(value, length)?;
                 set_common(&socket, |options| options.send_timeout = timeout);
             }
-            SO_PRIORITY => set_priority(socket.net(), value, length)?,
+            SO_PRIORITY => {
+                let priority = set_priority(socket.net(), value, length)?;
+                set_common(&socket, |options| options.transmit.priority = priority);
+            }
+            SO_MAX_PACING_RATE => {
+                let rate = if length >= 8 {
+                    uaccess::read::<u64>(value)?
+                } else {
+                    match uaccess::read::<u32>(value)? {
+                        u32::MAX => u64::MAX,
+                        n => u64::from(n),
+                    }
+                };
+                set_common(&socket, |options| options.transmit.rate = rate);
+            }
+            SO_TXTIME => {
+                if length != 8 {
+                    return Err(Errno::EINVAL);
+                }
+                let bits = uaccess::read::<u64>(value)?;
+                let flags = (bits >> 32) as u32;
+                if bits as u32 != 1 || flags & !3 != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                set_common(&socket, |options| options.txtime = Some(flags));
+            }
             name if Stamps::have(name) => {
                 let on = flag()?;
                 set_common(&socket, |options| options.stamps.set(name, on));
@@ -1260,6 +1300,9 @@ pub fn send(
         Socket::Tcp(_) => Asked::default(),
         _ => control::asked(socket.net(), socket.family(), asks)?,
     };
+    if asked.departure.is_some() && common(socket).txtime.is_none() {
+        return Err(Errno::EINVAL);
+    }
     let to = match to {
         None => None,
         Some(_) if matches!(socket, Socket::Tcp(_)) => None,

@@ -62,7 +62,10 @@ pub fn fragment(packet: &Packet, mtu: usize, id: u16) -> Result<Vec<Packet>, Mal
             0 => &first[..header_len + upper],
             _ => &later[..header_len],
         };
-        fragments.push(Packet::new(head, payload, Checksum::Unchecked));
+        let mut part = Packet::new(head, payload, Checksum::Unchecked);
+        part.tx_queue = packet.tx_queue;
+        part.transmit = packet.transmit;
+        fragments.push(part);
         offset += take;
         if last {
             return Ok(fragments);

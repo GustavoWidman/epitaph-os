@@ -107,6 +107,10 @@ impl Family {
 /// The options every internet socket has.
 #[derive(Clone, Copy, Debug)]
 pub struct Common {
+    /// Socket priority, rate in bytes/s and earliest departure in monotonic ns.
+    pub transmit: net::bytes::Transmit,
+    /// SO_TXTIME flags for CLOCK_MONOTONIC, absent until enabled.
+    pub txtime: Option<u32>,
     pub reuseaddr: bool,
     pub reuseport: bool,
     /// `IPV6_V6ONLY`: an IPv6 socket that takes no IPv4 traffic.
@@ -235,6 +239,8 @@ impl Arrival {
 /// has.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Asked {
+    /// SCM_TXTIME in nanoseconds on CLOCK_MONOTONIC.
+    pub departure: Option<u64>,
     pub source: Option<IpAddr>,
     pub device: Option<u32>,
     pub ttl: Option<u8>,
@@ -252,6 +258,7 @@ impl Asked {
         options.multicast_ttl = self.ttl.unwrap_or(options.multicast_ttl);
         options.tos = self.tos.unwrap_or(options.tos);
         options.mark = self.mark.unwrap_or(options.mark);
+        options.transmit.departure = self.departure.unwrap_or(0);
         options
     }
 }
@@ -259,6 +266,8 @@ impl Asked {
 impl Default for Common {
     fn default() -> Common {
         Common {
+            transmit: net::bytes::Transmit::default(),
+            txtime: None,
             reuseaddr: false,
             reuseport: false,
             v6only: false,
@@ -294,6 +303,7 @@ impl Common {
                 device => device,
             },
             mark: self.mark,
+            transmit: self.transmit,
             owner: Some(self.owner),
             local: path.local,
             own_mtu: self.discover >= Discover::Probe,
@@ -609,6 +619,8 @@ const SPARE_ROOM: usize = 64;
 /// What the route of a packet depends on besides its headers.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sender {
+    /// Socket priority, rate in bytes/s and earliest departure in monotonic ns.
+    pub transmit: net::bytes::Transmit,
     /// The interface its socket is bound to, zero for none.
     pub device: u32,
     pub mark: u32,
@@ -646,7 +658,8 @@ impl<'a> Queue<'a> {
     }
 
     #[inline]
-    pub fn send_from(&mut self, packet: Packet, sender: Sender) {
+    pub fn send_from(&mut self, mut packet: Packet, sender: Sender) {
+        packet.transmit = sender.transmit;
         if self.packets.capacity() == 0 {
             self.packets = core::mem::take(&mut *SPARE[percpu::this().id].lock());
         }
@@ -886,6 +899,7 @@ fn output_filtered(
     };
     let v6 = datagram.dst.is_ipv6();
     meta.mark = sender.mark;
+    meta.priority = sender.transmit.priority;
     let mut crossing = Crossing {
         hook: Hook::Output,
         iif: None,
@@ -914,6 +928,7 @@ fn output_filtered(
             return false;
         }
     }
+    datagram.packet.transmit.priority = meta.priority;
     leave_whole(config, &path, datagram.dst, datagram.packet, meta, out);
     true
 }
