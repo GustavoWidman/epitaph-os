@@ -138,11 +138,6 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
     let (device, runs, hold, header, is_file) = match meta.file_type {
         FileType::BlockDevice => {
             let device = block::device(meta.rdev).ok_or(Errno::ENXIO)?;
-            if device.disk.loop_device().is_some() {
-                // Its driver reads and writes a file, through pages it
-                // allocates: not what memory that runs short can wait for.
-                return Err(Errno::EINVAL);
-            }
             let claim = BlockFile::open(device.clone(), true)?;
             check(&device)?;
             device.cache.read(&device, 0, &mut first)?;
@@ -222,10 +217,15 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
 }
 
 /// `EPERM` for a device that takes no writes, and `EINVAL` for one whose
-/// blocks are larger than a page.
+/// blocks are larger than a page, or for a loop device, whether the area is
+/// the device or a file on it: its driver reads and writes a file through
+/// pages it allocates, which memory that runs short cannot wait for.
 fn check(device: &BlockDevice) -> Result<(), Errno> {
     if device.read_only() {
         return Err(Errno::EPERM);
+    }
+    if device.disk.loop_device().is_some() {
+        return Err(Errno::EINVAL);
     }
     if u64::from(device.disk.logical()) > PAGE_SIZE as u64 {
         return Err(Errno::EINVAL);
