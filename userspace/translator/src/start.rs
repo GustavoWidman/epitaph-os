@@ -95,10 +95,14 @@ pub fn read(sp: *mut u64) -> Start {
     let mut program = Stack(state.r[SP] as *mut u64);
     let mut log = false;
     let mut directory = None;
+    let mut seen_directory = false;
     program.environment(|entry| {
         log |= entry.starts_with(b"EPITAPH_TRANSLATE_LOG=");
-        if directory.is_none() {
-            directory = crate::archive::directory(entry);
+        if !seen_directory {
+            if let Some(value) = crate::archive::directory(entry) {
+                seen_directory = true;
+                directory = value;
+            }
         }
     });
     let mut images = crate::mappings::Images::default();

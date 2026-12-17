@@ -36,14 +36,15 @@ unsafe extern "C" {
     static translator_build_id: [u8; 20];
 }
 
-/// The sole policy for finding the cache. Returns the raw directory name
-/// without performing any filesystem I/O.
-pub fn directory(entry: &[u8]) -> Option<Vec<u8>> {
+/// The sole policy for finding the cache. Returns `Some` for a matching
+/// environment entry even when empty or too long, so callers stop at the
+/// first occurrence as `getenv` does. Performs no filesystem I/O.
+pub fn directory(entry: &[u8]) -> Option<Option<Vec<u8>>> {
     let name = entry.strip_prefix(b"EPITAPH_TRANSLATOR_CACHE=")?;
     if name.is_empty() || name.len() > 4000 {
-        return None;
+        return Some(None);
     }
-    Some(name.to_vec())
+    Some(Some(name.to_vec()))
 }
 
 fn euid() -> Option<u32> {
