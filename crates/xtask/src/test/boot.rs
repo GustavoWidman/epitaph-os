@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::build::{image_path, initramfs_path, kernel_path};
-use super::catalog::{Boot, BootKind, Image, Kernel, SHUTDOWN_TEST};
+use super::catalog::{Boot, BootKind, Image, Kernel, SCREEN_PANIC, SHUTDOWN_TEST};
 use super::expect::{Script, Step};
 use super::hang;
 use super::net::Host;
@@ -98,6 +98,41 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
             &kernel_path(boot.target, boot.kind),
             work_dir,
         ),
+        BootKind::Image(Image::Default) if boot.console().panic => {
+            let mut ordinary = boot.clone();
+            ordinary.expected.retain(|name| name != SCREEN_PANIC);
+            let mut report = if ordinary.scripts.is_empty() {
+                Report {
+                    results: Vec::new(),
+                    tail: None,
+                }
+            } else {
+                run_once(&ordinary, work_dir, log)
+            };
+            let mut screen = boot.clone();
+            screen.variant.options = Some("console=tty0 TERM=linux".into());
+            let mut output = String::new();
+            let result = Session::start(&screen, work_dir).and_then(|mut machine| {
+                let result = super::vt::panic(
+                    &machine.monitor,
+                    work_dir,
+                    &mut output,
+                    boot.target == crate::platform::Target::Aarch64,
+                );
+                let _ = machine.child.kill();
+                let _ = machine.child.wait();
+                result
+            });
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = file.write_all(output.as_bytes());
+            }
+            let name = SCREEN_PANIC.to_string();
+            report.results.push(match result {
+                Ok(()) => Raw::pass(name, start.elapsed()),
+                Err(why) => Raw::fail(name, Some(start.elapsed()), why),
+            });
+            return report;
+        }
         BootKind::Image(image) => {
             let mut report = match Session::start(boot, work_dir) {
                 Ok(session) => session.run(boot, work_dir, log),
@@ -310,23 +345,19 @@ impl Session {
                 &disks,
             )?,
         };
-        if boot
-            .expected
-            .iter()
-            .any(|name| name == "user::vt" || name == "user::console_throughput")
-            && boot.target == crate::platform::Target::Aarch64
-        {
-            command.args(["-device", "ramfb"]);
-        }
-        if boot.target == crate::platform::Target::Aarch64
-            && boot.expected.iter().any(|name| name == "user::vt")
-        {
-            command.args([
-                "-device",
-                "qemu-xhci,id=input",
-                "-device",
-                "usb-kbd,bus=input.0,port=1",
-            ]);
+        let console = boot.console();
+        if boot.target == crate::platform::Target::Aarch64 {
+            if console.screen {
+                command.args(["-device", "ramfb"]);
+            }
+            if console.keyboard() {
+                command.args([
+                    "-device",
+                    "qemu-xhci,id=input",
+                    "-device",
+                    "usb-kbd,bus=input.0,port=1",
+                ]);
+            }
         }
         let gdb = (kernel == Kernel::Epitaph).then(GdbSocket::new);
         if let Some(gdb) = &gdb {
@@ -437,9 +468,12 @@ impl Session {
                     fatal = Some((line.trim().to_string(), now));
                 }
                 hooks.see(line);
-                if line.trim() == "vt-test key"
-                    && boot.expected.iter().any(|name| name == "user::vt")
-                {
+                if line.trim_end().ends_with("vt-test login") && boot.console().login {
+                    if let Err(why) = super::vt::login(&self.monitor, work_dir, &mut looks) {
+                        fatal = Some((why, now));
+                    }
+                }
+                if line.trim() == "vt-test key" && boot.console().key {
                     let send = r#"{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"a"}],"hold-time":40}}"#;
                     if let Err(why) = self.monitor.connect().and_then(|mut qmp| qmp.run(send)) {
                         fatal = Some((why, now));

@@ -15,6 +15,7 @@ mod protocol;
 mod report;
 mod touched;
 mod usb;
+mod vt;
 
 use std::collections::VecDeque;
 use std::fs;
@@ -410,9 +411,11 @@ const PAIRS: [[&str; 2]; 2] = [
     ["console::console_input", "ktest::console::echo"],
 ];
 
-/// Tests that judge nothing and take seconds, most of which they wait. They run
-/// only when a filter names them.
-const MEASUREMENTS: [&str; 4] = [
+/// Measurements and boots that need the monitor to drive a local console.
+/// Run these only when a filter names them.
+const OPT_IN: [&str; 6] = [
+    "screen_panic",
+    "vt_login",
     "console_throughput",
     "bench_memory",
     "memory_bench",
@@ -420,7 +423,7 @@ const MEASUREMENTS: [&str; 4] = [
 ];
 
 /// Has `boot` run only the tests the filters name. It runs all of them but the
-/// [`MEASUREMENTS`] when a filter names the boot itself, or nothing but the
+/// [`OPT_IN`] when a filter names the boot itself, or nothing but the
 /// host's checks of what the tests leave.
 fn narrow(boot: &mut Boot, filters: &[String]) {
     let BootKind::Image(image) = boot.kind else {
@@ -434,9 +437,9 @@ fn narrow(boot: &mut Boot, filters: &[String]) {
         || matches_any(&boot.name(), filters)
         || !(names_test || boot.reports_unknown())
     {
-        let is_measurement = |name: &str| MEASUREMENTS.iter().any(|it| matches(name, it));
-        boot.scripts.retain(|script| !is_measurement(&script.name));
-        let left_out = boot.expected.extract_if(.., |name| is_measurement(name));
+        let is_opt_in = |name: &str| OPT_IN.iter().any(|it| matches(name, it));
+        boot.scripts.retain(|script| !is_opt_in(&script.name));
+        let left_out = boot.expected.extract_if(.., |name| is_opt_in(name));
         boot.without = left_out.collect();
         return;
     }
