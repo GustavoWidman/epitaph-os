@@ -173,10 +173,14 @@ pub struct Pushed {
 pub fn push_out(frame: PhysAddr) -> Option<Pushed> {
     let pfn = frame.pfn() as u32;
     if let Some(entry) = entry_of(frame) {
-        // Not back to an area that swapoff empties.
-        let area = area(entry.area()).filter(|area| area.is_taking())?;
+        let area = area(entry.area())?;
         let mut slots = area.slots.lock();
-        if slots.get(entry.slot()).frame() != Some(pfn) || !slots.add(entry.slot()) {
+        // Not back to an area that swapoff empties: it stops taking pages
+        // under this lock.
+        if !area.is_taking() || slots.get(entry.slot()).frame() != Some(pfn) {
+            return None;
+        }
+        if !slots.add(entry.slot()) {
             return None;
         }
         return Some(Pushed {
@@ -238,10 +242,14 @@ fn take_slot(pfn: u32, owner: u32) -> Option<Entry> {
         let same = end - start;
         for step in 0..same {
             let index = usize::from(order[start + (turn + step) % same]);
-            let Some(area) = table.areas[index].as_ref().filter(|area| area.is_taking()) else {
+            let Some(area) = table.areas[index].as_ref() else {
                 continue;
             };
             let mut slots = area.slots.lock();
+            // `swapoff` stops an area taking pages under its lock.
+            if !area.is_taking() {
+                continue;
+            }
             let Some(slot) = slots.take(pfn, owner) else {
                 continue;
             };
