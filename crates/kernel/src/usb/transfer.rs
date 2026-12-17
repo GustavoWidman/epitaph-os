@@ -1,4 +1,4 @@
-//! A pipe carries one transfer at a time, recovery included. The pipes of a
+//! Sleeping transfers own the pipe through recovery. The pipes of a
 //! device do not wait for each other, so a keyboard goes on while a disk in
 //! the same device is busy. Disable Slot can cancel a transfer while its
 //! submitter sleeps.

@@ -135,20 +135,11 @@ impl Transfer {
         self.short.lock().unwrap_or(event.residue())
     }
     pub fn remaining(&self, event: Trb, td: &[Trb]) -> usize {
-        // Residual length on a short normal TRB excludes later TRBs.
-        // They are skipped by the controller and cannot count as data.
-        let Some(index) = self.pending.index(event) else {
-            return usize::MAX;
-        };
-        let skipped = if self.ep > xhci::EP0 && event.code() == completion::SHORT_PACKET {
-            td[index + 1..]
-                .iter()
-                .map(|transfer| (transfer.status & xhci::LENGTH_MASK) as usize)
-                .sum()
+        if self.ep == xhci::EP0 {
+            self.residue(event)
         } else {
-            0
-        };
-        self.residue(event) + skipped
+            self.pending.residual(event, td).unwrap_or(usize::MAX)
+        }
     }
     fn accepts(&self, event: Trb) -> bool {
         if self.slot == 0 {

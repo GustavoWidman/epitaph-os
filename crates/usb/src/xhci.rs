@@ -257,8 +257,8 @@ impl Cursor {
     }
 }
 
-/// A pipe has at most one TD pending. Only an address in that TD
-/// can complete it, including either side of a link.
+/// A producer publishes complete TDs. Its owner reserves ring space
+/// through completion, including on both sides of a link.
 pub struct Producer {
     base: u64,
     cursor: Cursor,
@@ -271,6 +271,25 @@ pub struct Pending {
     len: usize,
 }
 impl Pending {
+    /// A short normal TRB reports its own residual length. The controller
+    /// skips every subsequent TRB of that TD.
+    pub fn residual(self, event: Trb, td: &[Trb]) -> Option<usize> {
+        let index = self.index(event)?;
+        if td.len() != self.len {
+            return None;
+        }
+        let length = |trb: &Trb| (trb.status & LENGTH_MASK) as usize;
+        if event.residue() > length(&td[index]) {
+            return None;
+        }
+        let skipped = match event.code() {
+            completion::SHORT_PACKET => td[index + 1..].iter().map(length).sum(),
+            completion::SUCCESS if index + 1 == self.len => 0,
+            _ => return None,
+        };
+        Some(event.residue() + skipped)
+    }
+
     /// Returns the zero-based TRB index within this outstanding transfer.
     pub fn index(self, event: Trb) -> Option<usize> {
         let offset = event.pointer.checked_sub(self.base)?;
