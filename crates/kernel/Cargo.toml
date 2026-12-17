@@ -48,6 +48,7 @@ pids = { path = "../pids" }
 ptrace.workspace = true
 random = { path = "../random" }
 scsi = { path = "../scsi" }
+swap = { path = "../swap" }
 keymap = { path = "../keymap" }
 tty = { path = "../tty" }
 uevent.workspace = true

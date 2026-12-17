@@ -37,6 +37,9 @@ const CTR_PHYSICAL: u64 = 0b11 << 14;
 
 /// `TCR_EL1.AS`: `TTBR0_EL1` holds a tag of 16 bits and not 8.
 const TCR_WIDE_TAGS: u64 = 1 << 36;
+/// `TCR_EL1.HA`: the CPU sets the access flag of an entry itself, rather
+/// than fault on an entry without it.
+const TCR_HARDWARE_ACCESS: u64 = 1 << 39;
 /// Where a tag goes in `TTBR0_EL1` and in what a TLB instruction takes.
 const TAG_SHIFT: u64 = 48;
 
@@ -222,6 +225,20 @@ impl Paging for Aarch64 {
         } else {
             0
         };
+        let more_features: u64;
+        // SAFETY: the register only describes the CPU.
+        unsafe {
+            asm!(
+                "mrs {}, id_aa64mmfr1_el1",
+                out(reg) more_features,
+                options(nomem, nostack, preserves_flags)
+            )
+        };
+        // `HAFDBS`, of which a CPU has as many as the boot CPU.
+        let hardware_access = match more_features & 0xf {
+            0 => 0,
+            _ => TCR_HARDWARE_ACCESS,
+        };
         unsafe {
             asm!(
                 "msr ttbr0_el1, {}",
@@ -231,7 +248,7 @@ impl Paging for Aarch64 {
                 "dsb ish",
                 "isb",
                 in(reg) empty.as_u64(),
-                in(reg) read_tcr() | wide_tags,
+                in(reg) read_tcr() | wide_tags | hardware_access,
                 options(nostack, preserves_flags)
             );
         }
@@ -258,6 +275,20 @@ impl Paging for Aarch64 {
             _ => {}
         }
         flags
+    }
+
+    fn is_young(entry: u64) -> bool {
+        entry & ACCESS_FLAG != 0
+    }
+
+    /// An access through the entry then faults, and the fault sets the flag
+    /// again, unless the CPU does it itself (`TCR_EL1.HA`).
+    fn old(entry: u64) -> u64 {
+        entry & !ACCESS_FLAG
+    }
+
+    fn young(entry: u64) -> u64 {
+        entry | ACCESS_FLAG
     }
 
     fn init_user_root(_root: PhysAddr) {}

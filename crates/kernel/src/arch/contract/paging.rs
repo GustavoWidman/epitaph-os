@@ -59,6 +59,12 @@ pub trait Paging {
     /// The access rights a present leaf entry grants.
     fn leaf_flags(entry: u64) -> PageFlags;
 
+    /// Whether a present leaf entry notes that its page was used.
+    fn is_young(entry: u64) -> bool;
+    /// The leaf entry without that note, and with it.
+    fn old(entry: u64) -> u64;
+    fn young(entry: u64) -> u64;
+
     /// Turns a zeroed table into the root of a user address space, giving it
     /// whatever the kernel half needs at the root level.
     fn init_user_root(root: PhysAddr);

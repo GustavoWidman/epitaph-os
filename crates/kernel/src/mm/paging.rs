@@ -8,6 +8,10 @@
 //! narrowing a mapping does not flush any TLB: the caller collects the pages
 //! in a `tlb::Batch`, which flushes every CPU that may hold them before the
 //! frames are freed.
+//!
+//! A last-level entry that is not present may stand for a page that is in
+//! swap: [`Entry::Swapped`]. The walks that look at what an address space
+//! holds see those too; those that look at frames do not.
 
 use alloc::vec::Vec;
 use core::{
@@ -15,6 +19,8 @@ use core::{
     slice,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+use ::swap::Entry as SwapEntry;
 
 use super::{
     code, frame,
@@ -224,9 +230,10 @@ impl LeafTable {
         self.entries(range).all(CurrentArch::is_present)
     }
 
-    /// Whether no page of `range`, which the table covers, is mapped.
+    /// Whether no page of `range`, which the table covers, is mapped or in
+    /// swap.
     pub fn is_free(&self, range: Range<u64>) -> bool {
-        !self.entries(range).any(CurrentArch::is_present)
+        self.entries(range).all(|entry| entry == 0)
     }
 
     pub fn covers(&self, virt: VirtAddr) -> bool {
@@ -234,12 +241,12 @@ impl LeafTable {
     }
 
     /// Maps the page at `virt`, which the table covers, to `frame`; `false`
-    /// if something is mapped there.
+    /// if something is mapped there, or the page is in swap.
     pub fn map(&mut self, virt: VirtAddr, frame: PhysAddr, flags: PageFlags) -> bool {
         debug_assert!(self.covers(virt) && virt.is_page_aligned());
         debug_assert!(frame.as_u64().is_multiple_of(PAGE_SIZE as u64));
         let entry = &table(self.frame)[index(virt, 1)];
-        let free = !CurrentArch::is_present(entry.load(Ordering::Relaxed));
+        let free = entry.load(Ordering::Relaxed) == 0;
         if free {
             // Another thread that gets to the page through the entry finds
             // what was written to it before.
@@ -266,6 +273,23 @@ impl HeldTable {
         CurrentArch::is_present(entry)
             && CurrentArch::entry_address(entry) == frame
             && CurrentArch::leaf_flags(entry) == flags
+    }
+}
+
+impl HeldTable {
+    /// Whether the page at `virt`, which the table covers, is still in swap
+    /// at `entry`.
+    pub fn still_swapped(&self, virt: VirtAddr, entry: SwapEntry) -> bool {
+        table(self.frame)[index(virt, 1)].load(Ordering::Relaxed) == entry.pte()
+    }
+
+    /// Maps the page at `virt`, which is in swap, to `frame`, which holds it
+    /// again. No CPU has a translation for an entry that is not present, so
+    /// none needs a flush.
+    pub fn fill(&mut self, virt: VirtAddr, frame: PhysAddr, flags: PageFlags) {
+        let place = &table(self.frame)[index(virt, 1)];
+        debug_assert!(SwapEntry::from_pte(place.load(Ordering::Relaxed)).is_some());
+        place.store(leaf_entry(frame, flags), Ordering::Release);
     }
 }
 
@@ -305,6 +329,45 @@ pub fn query(root: PhysAddr, virt: VirtAddr) -> Option<(PhysAddr, PageFlags)> {
         CurrentArch::entry_address(entry),
         CurrentArch::leaf_flags(entry),
     ))
+}
+
+/// What a last-level entry holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mapping {
+    /// A frame, with these access rights.
+    Page(PhysAddr, PageFlags),
+    /// Nothing in memory: the page is in swap.
+    Swapped(SwapEntry),
+}
+
+/// What the entry of the 4 KiB page at `virt` holds, if anything.
+pub fn lookup(root: PhysAddr, virt: VirtAddr) -> Option<Mapping> {
+    let place = leaf_place(root, virt)?;
+    let entry = place.load(Ordering::Relaxed);
+    if CurrentArch::is_present(entry) {
+        let (frame, flags) = (
+            CurrentArch::entry_address(entry),
+            CurrentArch::leaf_flags(entry),
+        );
+        return Some(Mapping::Page(frame, flags));
+    }
+    SwapEntry::from_pte(entry).map(Mapping::Swapped)
+}
+
+/// Notes that the page at `virt`, which is mapped, was used, where the CPU
+/// does not do that itself. An entry without the note is never held in a
+/// TLB, so none needs a flush.
+pub fn make_young(root: PhysAddr, virt: VirtAddr) {
+    if let Ok((place, entry)) = leaf(root, virt) {
+        if !CurrentArch::is_young(entry) {
+            let _ = place.compare_exchange(
+                entry,
+                CurrentArch::young(entry),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
 }
 
 /// Changes the access rights of the page at `virt`, keeping its frame. A
@@ -365,18 +428,97 @@ impl Leaf<'_> {
         self.place.store(0, Ordering::Relaxed);
         self.frame()
     }
+
+    /// Whether the page was used since its entry was made or last
+    /// [`Leaf::make_old`].
+    pub fn is_young(&self) -> bool {
+        CurrentArch::is_young(self.entry)
+    }
+
+    /// Takes the note that the page was used away, so that the next use
+    /// sets it again once the caller has flushed the page.
+    pub fn make_old(&mut self) {
+        let old = CurrentArch::old(self.entry);
+        // The CPU may set the note meanwhile, and keeps it then.
+        if self
+            .place
+            .compare_exchange(self.entry, old, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.entry = old;
+        }
+    }
+
+    /// Puts the page's swap entry in place of its frame, which it returns.
+    /// The caller flushes the page.
+    pub fn swap_out(self, entry: SwapEntry) -> PhysAddr {
+        self.place.store(entry.pte(), Ordering::Relaxed);
+        self.frame()
+    }
+}
+
+/// A page in swap, and its entry in the table that would map it.
+pub struct Swapped<'a> {
+    pub virt: VirtAddr,
+    pub entry: SwapEntry,
+    place: &'a AtomicU64,
+}
+
+impl Swapped<'_> {
+    /// Takes the entry out, and returns it.
+    pub fn clear(self) -> SwapEntry {
+        self.place.store(0, Ordering::Relaxed);
+        self.entry
+    }
+
+    /// Maps `frame`, which holds the page again, in place of the entry.
+    pub fn fill(self, frame: PhysAddr, flags: PageFlags) {
+        self.place
+            .store(leaf_entry(frame, flags), Ordering::Release);
+    }
+}
+
+/// What a walk of an address space finds in a last-level table.
+pub enum Entry<'a> {
+    Page(Leaf<'a>),
+    Swapped(Swapped<'a>),
 }
 
 /// Calls `visit` for every present page in `start..end`, in address order,
 /// skipping missing tables.
 pub fn leaves(root: PhysAddr, start: VirtAddr, end: VirtAddr, mut visit: impl FnMut(Leaf)) {
-    let range = start.as_u64()..end.as_u64();
-    walk(root, LEVELS, 0, &range, false, &mut visit);
+    entries(root, start, end, |entry| {
+        if let Entry::Page(leaf) = entry {
+            visit(leaf);
+        }
+    });
 }
 
 /// [`leaves`] for who shares the address space with faults: holds each
 /// last-level table while it visits the pages there.
 pub fn leaves_beside(root: PhysAddr, start: VirtAddr, end: VirtAddr, mut visit: impl FnMut(Leaf)) {
+    entries_beside(root, start, end, |entry| {
+        if let Entry::Page(leaf) = entry {
+            visit(leaf);
+        }
+    });
+}
+
+/// Calls `visit` for every present page and every page in swap in
+/// `start..end`, in address order.
+pub fn entries(root: PhysAddr, start: VirtAddr, end: VirtAddr, mut visit: impl FnMut(Entry)) {
+    let range = start.as_u64()..end.as_u64();
+    walk(root, LEVELS, 0, &range, false, &mut visit);
+}
+
+/// [`entries`] for who shares the address space with faults, like
+/// [`leaves_beside`].
+pub fn entries_beside(
+    root: PhysAddr,
+    start: VirtAddr,
+    end: VirtAddr,
+    mut visit: impl FnMut(Entry),
+) {
     let range = start.as_u64()..end.as_u64();
     walk(root, LEVELS, 0, &range, true, &mut visit);
 }
@@ -389,7 +531,7 @@ fn walk(
     base: u64,
     range: &Range<u64>,
     holds: bool,
-    visit: &mut impl FnMut(Leaf),
+    visit: &mut impl FnMut(Entry),
 ) {
     let leaves = || LeafTable {
         base,
@@ -404,14 +546,21 @@ fn walk(
         let place = &table(table_frame)[slot as usize];
         let entry = place.load(Ordering::Relaxed);
         if !CurrentArch::is_present(entry) {
+            if let (1, Some(swapped)) = (level, SwapEntry::from_pte(entry)) {
+                visit(Entry::Swapped(Swapped {
+                    virt: VirtAddr::new(low),
+                    entry: swapped,
+                    place,
+                }));
+            }
             continue;
         }
         if level == 1 {
-            visit(Leaf {
+            visit(Entry::Page(Leaf {
                 virt: VirtAddr::new(low),
                 place,
                 entry,
-            });
+            }));
         } else if CurrentArch::is_table(entry) {
             walk(
                 CurrentArch::entry_address(entry),
@@ -435,7 +584,7 @@ fn first_in(table_frame: PhysAddr, level: usize, base: u64, range: &Range<u64>) 
         let low = base + slot * span;
         let entry = table(table_frame)[slot as usize].load(Ordering::Relaxed);
         if !CurrentArch::is_present(entry) {
-            None
+            (level == 1 && SwapEntry::from_pte(entry).is_some()).then_some(low)
         } else if level > 1 && CurrentArch::is_table(entry) {
             first_in(CurrentArch::entry_address(entry), level - 1, low, range)
         } else {
@@ -444,7 +593,7 @@ fn first_in(table_frame: PhysAddr, level: usize, base: u64, range: &Range<u64>) 
     })
 }
 
-/// The first page of `range` that is mapped under `root`.
+/// The first page of `range` that is mapped under `root`, or in swap.
 pub fn first_leaf(root: PhysAddr, range: Range<u64>) -> Option<VirtAddr> {
     first_in(root, LEVELS, 0, &range).map(VirtAddr::new)
 }
@@ -594,6 +743,19 @@ pub fn table(table: PhysAddr) -> &'static [AtomicU64] {
     // SAFETY: the direct map reaches every table, and whoever changes one
     // does so through these entries.
     unsafe { slice::from_raw_parts(table.to_virt().as_ptr(), ENTRIES_PER_TABLE) }
+}
+
+/// The place of the last-level entry of `virt`, if there is a table for it.
+fn leaf_place(root: PhysAddr, virt: VirtAddr) -> Option<&'static AtomicU64> {
+    let mut current = root;
+    for level in (2..=LEVELS).rev() {
+        let entry = table(current)[index(virt, level)].load(Ordering::Relaxed);
+        if !CurrentArch::is_present(entry) || !CurrentArch::is_table(entry) {
+            return None;
+        }
+        current = CurrentArch::entry_address(entry);
+    }
+    Some(&table(current)[index(virt, 1)])
 }
 
 /// The place of the last-level entry of `virt` and what it holds, if that
