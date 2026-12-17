@@ -258,7 +258,13 @@ impl Model {
             }
             io.write(RLPML, (self.mtu + 22) as u32);
         } else {
-            io.change(RFCTL, 0, EXTENDED_RX | DISABLE_STORAGE);
+            // An ACK already raises its queue interrupt. The extra ACK
+            // cause would send the same packet to the link vector too.
+            io.change(
+                RFCTL,
+                0,
+                EXTENDED_RX | DISABLE_STORAGE | DISABLE_ACK_INTERRUPT,
+            );
         }
         if queues > 1 {
             for (i, &v) in key.iter().enumerate() {
