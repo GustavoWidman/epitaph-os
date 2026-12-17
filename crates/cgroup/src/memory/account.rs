@@ -10,6 +10,14 @@ use super::{Settings, NO_LIMIT};
 
 /// Set in [`Account::pages`] until the group is gone.
 const LIVE: u64 = 1 << 63;
+/// Where [`Account::pages`] counts pages in swap, above those in memory,
+/// so that an account stays until the last of either is gone.
+const SWAP_SHIFT: u32 = 37;
+const SWAP_PAGE: u64 = 1 << SWAP_SHIFT;
+const MEMORY: u64 = SWAP_PAGE - 1;
+const SWAP: u64 = (LIVE - 1) & !MEMORY;
+/// The most pages in swap that one account counts.
+pub const MOST_SWAP: u64 = SWAP >> SWAP_SHIFT;
 
 /// What a page holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +66,8 @@ struct Counts {
 pub struct Account<T> {
     pub owner: T,
     parent: Option<Arc<Account<T>>>,
-    /// The charged pages, and [`LIVE`].
+    /// The charged pages in memory, those in swap above them, and
+    /// [`LIVE`].
     pages: AtomicU64,
     /// The most that were charged at once: ever, and since
     /// [`Account::watch_peak`].
@@ -66,7 +75,22 @@ pub struct Account<T> {
     recent_peak: AtomicU64,
     max: AtomicU64,
     high: AtomicU64,
+    /// The most pages in swap, and the most that ever were.
+    swap_max: AtomicU64,
+    swap_peak: AtomicU64,
+    /// How often a page could not go to swap for `swap_max` here, and for
+    /// any reason.
+    swap_events: [AtomicU64; 2],
     cpus: Box<[Counts]>,
+}
+
+/// Why a page of a group did not go to swap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapEvent {
+    /// The group or one above it has as many as it may.
+    Max,
+    /// The page stayed in memory.
+    Fail,
 }
 
 impl<T> Account<T> {
@@ -80,6 +104,9 @@ impl<T> Account<T> {
             recent_peak: AtomicU64::new(0),
             max: AtomicU64::new(NO_LIMIT),
             high: AtomicU64::new(NO_LIMIT),
+            swap_max: AtomicU64::new(NO_LIMIT),
+            swap_peak: AtomicU64::new(0),
+            swap_events: [const { AtomicU64::new(0) }; 2],
             cpus: (0..cpus).map(|_| Counts::default()).collect(),
         })
     }
@@ -97,11 +124,67 @@ impl<T> Account<T> {
     pub fn configure(&self, settings: Settings) {
         self.max.store(settings.max, Ordering::Relaxed);
         self.high.store(settings.high, Ordering::Relaxed);
+        self.swap_max.store(settings.swap_max, Ordering::Relaxed);
     }
 
     /// The charged pages, with those that CPUs hold in stock.
     pub fn pages(&self) -> u64 {
-        self.pages.load(Ordering::Relaxed) & !LIVE
+        self.pages.load(Ordering::Relaxed) & MEMORY
+    }
+
+    /// The pages in swap that are charged here.
+    pub fn swap(&self) -> u64 {
+        (self.pages.load(Ordering::Relaxed) & SWAP) >> SWAP_SHIFT
+    }
+
+    pub fn swap_max(&self) -> u64 {
+        self.swap_max.load(Ordering::Relaxed)
+    }
+
+    pub fn swap_peak(&self) -> u64 {
+        self.swap_peak.load(Ordering::Relaxed)
+    }
+
+    /// How often `event` happened here.
+    pub fn swap_events(&self, event: SwapEvent) -> u64 {
+        self.swap_events[event as usize].load(Ordering::Relaxed)
+    }
+
+    /// Counts that a page charged here did not go to swap, for `event`.
+    pub fn count_swap(&self, event: SwapEvent) {
+        self.swap_events[event as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Charges a page in swap here and above, or nothing: then returns the
+    /// first account whose limit is in the way.
+    pub fn try_charge_swap(&self) -> Result<(), &Account<T>> {
+        for account in self.upward() {
+            let now = account.pages.fetch_add(SWAP_PAGE, Ordering::Relaxed) + SWAP_PAGE;
+            let now = (now & SWAP) >> SWAP_SHIFT;
+            if now > account.swap_max() || now == MOST_SWAP {
+                for charged in self.upward() {
+                    charged.pages.fetch_sub(SWAP_PAGE, Ordering::Relaxed);
+                    if core::ptr::eq(charged, account) {
+                        account.count_swap(SwapEvent::Max);
+                        return Err(account);
+                    }
+                }
+            }
+            if now > account.swap_peak.load(Ordering::Relaxed) {
+                account.swap_peak.fetch_max(now, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives a page in swap back, and has `gone` let go of each account
+    /// that nothing uses any more.
+    pub fn uncharge_swap(&self, mut gone: impl FnMut(&Account<T>)) {
+        for account in self.upward() {
+            if account.pages.fetch_sub(SWAP_PAGE, Ordering::AcqRel) == SWAP_PAGE {
+                gone(account);
+            }
+        }
     }
 
     pub fn max(&self) -> u64 {
@@ -133,7 +216,7 @@ impl<T> Account<T> {
     /// account whose limit is in the way. The group must not go meanwhile.
     pub fn try_charge(&self, pages: u64) -> Result<(), &Account<T>> {
         for account in self.upward() {
-            let now = (account.pages.fetch_add(pages, Ordering::Relaxed) + pages) & !LIVE;
+            let now = (account.pages.fetch_add(pages, Ordering::Relaxed) + pages) & MEMORY;
             if now > account.max() {
                 for charged in self.upward() {
                     charged.pages.fetch_sub(pages, Ordering::Relaxed);
@@ -150,7 +233,7 @@ impl<T> Account<T> {
     /// Charges `pages` here and above, whatever the limits.
     pub fn charge(&self, pages: u64) {
         for account in self.upward() {
-            let now = (account.pages.fetch_add(pages, Ordering::Relaxed) + pages) & !LIVE;
+            let now = (account.pages.fetch_add(pages, Ordering::Relaxed) + pages) & MEMORY;
             account.reached(now);
         }
     }
