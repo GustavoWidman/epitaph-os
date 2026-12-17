@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.119.0"
+version = "0.120.0"
 
 [[package]]
 name = "bpf"
-version = "0.119.0"
+version = "0.120.0"
 
 [[package]]
 name = "init"
@@ -28,7 +28,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "unit"
-version = "0.119.0"
+version = "0.120.0"
 dependencies = [
  "abi",
  "bpf",
