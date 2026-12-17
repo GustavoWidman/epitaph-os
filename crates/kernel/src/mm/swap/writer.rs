@@ -31,8 +31,9 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// Where the next look for frames that only the swap cache has starts in
 /// each area.
 static SHRINK_FROM: [AtomicU32; MOST_AREAS] = [const { AtomicU32::new(0) }; MOST_AREAS];
-/// The last reclaim found nothing that could go, and no page has gone to
-/// swap or come from it since.
+/// The last reclaim for the whole machine found nothing that could go, and
+/// no page has gone to swap since. A group's reclaim that finds nothing
+/// says nothing of the rest of the machine.
 static HOPELESS: AtomicBool = AtomicBool::new(false);
 
 /// How often the writer looks at the free memory while it has nothing to
@@ -161,7 +162,9 @@ pub fn reclaim(account: Option<&Account>, pages: u64) -> u64 {
         }
     }
     freed += write(out);
-    HOPELESS.store(freed == 0, Ordering::Relaxed);
+    if account.is_none() {
+        HOPELESS.store(freed == 0, Ordering::Relaxed);
+    }
     freed
 }
 
