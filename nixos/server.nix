@@ -152,6 +152,14 @@
   # A user who runs containers has a range of ids for those inside.
   users.users.visitor.autoSubUidGidRange = true;
 
+  # A swap file, which systemd makes and turns on at boot.
+  swapDevices = [
+    {
+      device = "/var/lib/swapfile";
+      size = 32;
+    }
+  ];
+
   # What its tests use besides.
   environment.systemPackages = [ pkgs.jq pkgs.socat ];
 }
