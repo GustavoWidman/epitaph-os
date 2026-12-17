@@ -6,6 +6,7 @@ use crate::ir::{ArmForm, Carry};
 impl X86 {
     pub(super) fn arm_form(&mut self, form: ArmForm, i: &Instruction) {
         match form {
+            ArmForm::Neon(_) => unreachable!(),
             ArmForm::StorePair {
                 first,
                 second,

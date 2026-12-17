@@ -9,6 +9,7 @@ mod mxcsr;
 use asm::{LOAD, STORE};
 mod division;
 mod lookup;
+mod neon;
 mod shifted;
 mod vector;
 
@@ -474,13 +475,25 @@ impl Machine for X86 {
         self.scalar_number(scalar)
     }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
+        if matches!(i.arm, Some(crate::ir::ArmForm::Neon(_))) {
+            return false;
+        }
         matches!(i.arm, Some(crate::ir::ArmForm::StorePair { .. }))
             || self.epilogue.is_some()
                 && (i.arm.is_some()
                     || i.vector.is_some()
                     || (i.shifted.is_some() && i.arithmetic.is_none_or(|a| a.live != 0)))
     }
-    fn instruction(&mut self, i: &Instruction, _: crate::Features) -> bool {
+    fn packed_number(&mut self, i: &Instruction) -> Option<usize> {
+        if let Some(crate::ir::ArmForm::Neon(w)) = i.arm {
+            return self.neon_number(w);
+        }
+        None
+    }
+    fn instruction(&mut self, i: &Instruction, features: crate::Features) -> bool {
+        if let Some(crate::ir::ArmForm::Neon(w)) = i.arm {
+            return self.neon(w, features.ssse3);
+        }
         if self.specialized(i) {
             if let Some(form) = i.arm {
                 self.arm_form(form, i);
