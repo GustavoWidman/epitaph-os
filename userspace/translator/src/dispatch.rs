@@ -148,7 +148,7 @@ impl Cache {
     }
 
     fn invalidate(&mut self, r: core::ops::Range<u64>) {
-        let victims = self.maps.take(r.clone());
+        let victims = self.maps.sources.take(r.clone());
         if !victims.is_empty() {
             // No dispatcher can install another edge under this lock.
             // Remove the roots first, then tables and every incoming edge.
@@ -275,12 +275,11 @@ impl Cache {
     }
 }
 
-// A single compiler keeps fork's heap snapshot consistent. Each fetch
-// records its source pages under the map lock. Invalidation of even a
-// speculative source advances EPOCH, so stale work cannot be published.
+// A single compiler keeps fork's heap snapshot consistent. The reverse
+// index tracks this root from its first fetch through publication.
 fn compile(pc: u64) -> Result<(), i32> {
     let _generator = GENERATE.lock();
-    let (features, hot, epoch, log) = {
+    let (features, hot, log) = {
         let mut guard = CACHE.lock();
         let cache = guard.as_mut().unwrap();
         cache.collect();
@@ -289,12 +288,8 @@ fn compile(pc: u64) -> Result<(), i32> {
             Some(_) => true,
             None => false,
         };
-        (
-            cache.features,
-            hot,
-            EPOCH.load(Ordering::Relaxed),
-            cache.log,
-        )
+        cache.maps.sources.begin(pc);
+        (cache.features, hot, cache.log)
     };
     let hits = |target| {
         let guard = CACHE.lock();
@@ -323,7 +318,7 @@ fn compile(pc: u64) -> Result<(), i32> {
     let mut guard = CACHE.lock();
     let cache = guard.as_mut().unwrap();
     if !stable.get()
-        || EPOCH.load(Ordering::Relaxed) != epoch
+        || !cache.maps.sources.valid()
         || cache.features.private_memory != features.private_memory
     {
         return Ok(());

@@ -585,3 +585,7 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../src/sources.rs"]
+mod sources;

@@ -90,6 +90,39 @@ static int stress(void){
     return 0;
 }
 
+// Give the invalidator a supply of translated pages so it need not
+// acquire the compiler lock to refill the cache while a unit is built.
+enum { PAGES=512, FRESH=32 };
+static uint starting, finished;
+static void *invalidate(void *base) {
+    uint *p=base;
+    __atomic_store_n(&starting,1,__ATOMIC_RELEASE);
+    for (uint i=0;i<PAGES;i++) {
+        if (__atomic_load_n(&finished,__ATOMIC_ACQUIRE)) break;
+        if (mprotect(p+i*PAGE/4,PAGE,RX)) return (void *)1;
+    }
+    return 0;
+}
+
+static int progress(void) {
+    uint *p=mmap(0,(PAGES+FRESH)*PAGE,RWX,PRIVATE_ANON,-1,0);
+    if (p==(void *)-1) return 40;
+    for (uint i=0;i<PAGES+FRESH;i++) {
+        uint *start=p+i*PAGE/4;
+        initialize(start,i);
+        if (i<PAGES && ((function)start)()!=i) return 41;
+    }
+    word tid;
+    if (pthread_create(&tid,0,invalidate,p)) return 42;
+    while (!__atomic_load_n(&starting,__ATOMIC_ACQUIRE)) {}
+    for (uint i=PAGES;i<PAGES+FRESH;i++)
+        if (((function)(p+i*PAGE/4))()!=i) return 43;
+    __atomic_store_n(&finished,1,__ATOMIC_RELEASE);
+    void *error;
+    if (pthread_join(tid,&error) || error) return 44;
+    return munmap(p,(PAGES+FRESH)*PAGE)!=0;
+}
+
 int main(void){
     code=mmap(0,PAGE,RWX,PRIVATE_ANON,-1,0);
     if (code==(void *)-1) return 1;
@@ -136,6 +169,8 @@ int main(void){
     close(fds[1]);
     initialize(code,19);
     if (run()!=19) return 20;
+    int advanced=progress();
+    if (advanced) return advanced;
     // Force a kernel copy to the same page through the EFAULT retry path.
 #ifdef __aarch64__
     enum { CLOCK_GETTIME = 113 };

@@ -232,8 +232,9 @@ and its fault map remain valid until the next flush.
 
 A generation lock serializes cache misses. The cache lock protects
 source reads, map changes, reclamation and publication. The decoder and
-emitters run outside that lock. A changed epoch or memory mode discards
-an in-flight translation. Fork takes both locks in generation order so
+emitters run outside that lock. Invalidating a source of the unit being
+built or changing the memory mode discards the translation.
+Unrelated invalidations leave the compiler running. Fork takes both locks in generation order so
 the child inherits a consistent cache and heap.
 A thread or vfork child runs on its own block. A direct vfork gives
 the translator no way to pass a separate host stack. The runtime uses
