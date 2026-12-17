@@ -20,6 +20,10 @@ left_out() {
     min-timeout-wait) ;;
     # Wants a host that answers for an address nobody has.
     conn-unreach) ;;
+    # Closes descriptor 0 twice. The second time it is the ring that its other
+    # thread is about to wait on, which loses what came for it unless that
+    # thread is faster.
+    socket) ;;
     # Fails on Linux too, and Epitaph does not resize rings.
     resize-rings) ;;
     # Wants /proc/stat to count the time processors wait for a disk.
