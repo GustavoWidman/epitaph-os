@@ -173,8 +173,6 @@ munmap04
 perf_event_open01
 # No /proc/sys/fs/pipe-user-pages-soft.
 pipe15
-# No /proc/sys/fs/protected_hardlinks.
-prot_hsymlinks
 # remap_file_pages returns ENOSYS.
 remap_file_pages01 remap_file_pages02
 # request_key with a forbidden destination returns ENOKEY.
