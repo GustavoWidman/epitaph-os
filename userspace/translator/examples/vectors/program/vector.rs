@@ -85,7 +85,7 @@ pub(crate) fn half_faults() {
 pub(crate) fn gather_faults() {
     let mut rng = Random(SEED ^ 0x90);
     let fill = u64::from_le_bytes([SENTINEL; 8]);
-    for fault_at in 0..8 {
+    for (fault_at, sparse) in (0..8).flat_map(|i| [(i, false), (i, true)]) {
         let mut c = crate::integer::sample(Arch::X86, &mut rng);
         c.before.r[6] = DATA as u64;
         // VPGATHERDD YMM0, [RSI+YMM3], YMM2
@@ -95,7 +95,14 @@ pub(crate) fn gather_faults() {
             let word = (i / 2) % 2;
             let shift = 32 * (i % 2);
             let index = if i == fault_at { PAGE } else { i * 4 };
-            c.before.v[lane + 2][word] = u64::MAX;
+            let active = i == fault_at || i % 3 != 1;
+            let field = if sparse {
+                (rng.next() & 0x7fff_ffff) | (u64::from(active) << 31)
+            } else {
+                0xffff_ffff
+            };
+            let masks = &mut c.before.v[lane + 2][word];
+            *masks = (*masks & !(0xffff_ffffu64 << shift)) | field << shift;
             let indices = &mut c.before.v[lane + 3][word];
             *indices = (*indices & !(0xffff_ffffu64 << shift)) | (index as u64) << shift;
         }
@@ -104,6 +111,12 @@ pub(crate) fn gather_faults() {
         let (after, _) = c.linked_with(host::features());
         completed(16, [fill; 2]);
         let mut expected = c.before;
+        for lane in [2, 18] {
+            for word in &mut expected.v[lane] {
+                let expand = |x: u64| ((x as i32 >> 31) as u32) as u64;
+                *word = expand(*word) | (expand(*word >> 32) << 32);
+            }
+        }
         for i in 0..8 {
             if i == fault_at {
                 assert_eq!(snapshot, expected);
@@ -111,6 +124,9 @@ pub(crate) fn gather_faults() {
             let lane = (i / 4) * 16;
             let word = (i / 2) % 2;
             let mask = 0xffff_ffffu64 << (32 * (i % 2));
+            if expected.v[lane + 2][word] & mask == 0 {
+                continue;
+            }
             let data = if i == fault_at { fill } else { c.memory[i / 2] };
             let out = &mut expected.v[lane][word];
             *out = (*out & !mask) | (data & mask);

@@ -267,3 +267,17 @@ fn bit_manipulation_inventory() {
     }
     assert!(forms.is_empty(), "{forms:?}");
 }
+
+#[test]
+fn gather_requires_distinct_registers_and_vsib() {
+    for (rm, sib) in [
+        (4, 6),       // index aliases the destination
+        (4, 0x16),    // index aliases the mask
+        (0x14, 0x1e), // destination aliases the mask
+        (6, 0),       // no SIB
+        (0xc4, 0),    // register source
+    ] {
+        let bytes = [0xc4, 0xe2, 0x6d, 0x90, rm, sib];
+        assert!(decode(X86, 0, &bytes).is_err(), "{bytes:02x?}");
+    }
+}

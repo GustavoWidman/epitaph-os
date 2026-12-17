@@ -33,6 +33,18 @@ impl Reader<'_> {
             commit(slot(dst, bit), Imm(0));
             commit(slot(mask_reg, bit), Imm(0));
         }
+        // The restart mask already contains full-width elements
+        // even if the very first active address faults.
+        for bit in (0..width).step_by(64) {
+            let m = slot(mask_reg, bit);
+            let mut expanded = Imm(0);
+            for offset in (0..64).step_by(usize::from(bits)) {
+                let active = b.bit(Reg(m), offset + bits - 1);
+                let field = Imm(mask(bits) << offset);
+                expanded = b.alu(Or, expanded, b.select(active, field, Imm(0)));
+            }
+            commit(m, expanded);
+        }
         for i in 0..count {
             let bit = i * u16::from(bits);
             let offset = (bit % 64) as u8;
