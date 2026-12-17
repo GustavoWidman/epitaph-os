@@ -169,7 +169,10 @@ impl Pending {
         let input = config.link(meta.physical_in)?;
         let (master, number) = input.interface.bridge()?;
         let bridge = super::above::bridge_of(&master)?;
-        if interface.index != meta.bridge_input || !input.is_up() {
+        if interface.index != meta.bridge_input
+            || master.link()?.index() != meta.bridge_index
+            || !input.is_up()
+        {
             return None;
         }
         header.dst = mac;
@@ -178,6 +181,7 @@ impl Pending {
             super::Frame {
                 header,
                 packet: self.packet,
+                hooks: interface.net.netfilter.active_hooks(),
                 filter: Some(meta),
             },
         );

@@ -216,6 +216,8 @@ impl Offloads {
 pub struct Frame {
     pub header: Header,
     pub packet: Packet,
+    /// Active hooks at this device, before any bridge port is selected.
+    pub hooks: u32,
     /// Allocated only while passing link-layer rules.
     pub filter: Option<Box<filter::context::Meta>>,
 }
@@ -226,6 +228,7 @@ impl Frame {
         Self {
             header,
             packet,
+            hooks: 0,
             filter: None,
         }
     }
@@ -488,6 +491,13 @@ impl Port {
 
     pub fn what(&self) -> What<'_> {
         self.device().map_or(What::Card, |device| device.what())
+    }
+
+    /// Borrows this port's link from a bridge's configuration snapshot.
+    /// A port moved to another namespace can have the same index there.
+    pub fn link_in<'a>(&self, config: &'a Config) -> Option<&'a Link> {
+        let link = config.link(self.place.get()?.index)?;
+        core::ptr::eq(&*link.interface.port, self).then_some(link)
     }
 
     /// The link as it is where it is, unless it is gone.

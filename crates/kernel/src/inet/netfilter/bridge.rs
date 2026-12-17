@@ -94,14 +94,15 @@ pub(super) fn enabled(own: &Link, layout: &Layout, frame: &Frame, hook: Hook) ->
 
 /// Chooses the VLAN standing on the bridge when the administrator asked
 /// for it and such a link exists.
-fn logical(own: &Link, header: &Header) -> Option<Link> {
+fn logical<'a>(config: &'a Config, own: &Link, header: &Header) -> Option<&'a Link> {
     let tag = header.tag?;
     let above = own.interface.above()?;
-    above.vlan(tag.protocol, tag.vid())?.link()
+    above.vlan(tag.protocol, tag.vid())?.link_in(config)
 }
 
 /// Runs the corresponding IP hook with the bridge as the logical device.
 pub(super) fn pass(
+    config: &Config,
     own: &Link,
     input: Option<&Link>,
     output: Option<&Link>,
@@ -110,11 +111,20 @@ pub(super) fn pass(
 ) -> bool {
     let net = &own.interface.net;
     let mut out = Queue::new(net);
-    let config = net.config();
     let Some(proto) = protocol(frame) else {
         return false;
     };
-    let mut packet = frame.packet.clone();
+    let filtered = out.is_filtered(hook, proto == ethertype::IPV6);
+    if hook != Hook::Prerouting && !filtered {
+        if let Some(meta) = &mut frame.filter {
+            meta.physical_out = output.map_or(0, Link::index);
+        }
+        return true;
+    }
+    let mut packet = core::mem::replace(
+        &mut frame.packet,
+        net::Packet::from_pieces(net::Payload::new()),
+    );
     let mut ppp = [0; PPP_HEADER];
     if frame.header.ethertype == SESSION {
         ppp.copy_from_slice(&packet.front()[..PPP_HEADER]);
@@ -132,9 +142,11 @@ pub(super) fn pass(
             .netfilter
             .bridge
             .enabled(VLAN_INPUT)
-            .then(|| logical(own, &frame.header))
+            .then(|| logical(config, own, &frame.header))
             .flatten();
-        meta.bridge_input = vlan.as_ref().unwrap_or(own).index();
+        meta.namespace = net.origin.inode;
+        meta.bridge_index = own.index();
+        meta.bridge_input = vlan.unwrap_or(own).index();
         meta.physical_in = input.map_or(0, Link::index);
         meta.physical_out = 0;
         if datagram.fragment && datagram.dst.is_ipv4() && out.is_tracked() {
@@ -147,6 +159,13 @@ pub(super) fn pass(
     } else {
         meta.physical_out = output.map_or(0, Link::index);
     }
+    if !filtered {
+        frame.packet = datagram.packet;
+        if frame.header.ethertype == SESSION {
+            frame.packet.prepend(&ppp);
+        }
+        return true;
+    }
     let logical = config.link(meta.bridge_input).unwrap_or(own);
     let crossing = Crossing {
         hook,
@@ -156,14 +175,28 @@ pub(super) fn pass(
         owner: None,
     };
     let dst = datagram.dst;
-    let verdict = out.pass(&config, crossing, &mut datagram, meta);
+    let verdict = out.pass(config, crossing, &mut datagram, meta);
     out.flush();
     if verdict == Passage::Stopped {
         return false;
     }
+    if frame.header.ethertype == SESSION {
+        let Ok(length) = u16::try_from(datagram.packet.len() + 2) else {
+            return false;
+        };
+        ppp[4..6].copy_from_slice(&length.to_be_bytes());
+    }
     if hook == Hook::Prerouting
         && dst != datagram.dst
-        && !translated(&config, own, logical, &datagram, meta, &mut frame.header)
+        && !translated(
+            config,
+            own,
+            logical,
+            &datagram,
+            meta,
+            &mut frame.header,
+            &ppp,
+        )
     {
         return false;
     }
@@ -183,6 +216,7 @@ fn translated(
     datagram: &ip::Datagram,
     meta: &Meta,
     header: &mut Header,
+    ppp: &[u8; PPP_HEADER],
 ) -> bool {
     let mut flow = datagram.flow(logical.index());
     flow.mark = meta.mark;
@@ -197,10 +231,17 @@ fn translated(
         return false;
     }
     let address = route.gateway.unwrap_or(datagram.dst);
+    let mut packet = datagram.packet.clone();
+    if header.ethertype == SESSION {
+        packet.prepend(ppp);
+    }
+    let mut waiting = alloc::boxed::Box::new(meta.clone());
+    waiting.resume_bridge = true;
     let pending = Frame {
         header: *header,
-        packet: datagram.packet.clone(),
-        filter: Some(alloc::boxed::Box::new(meta.clone())),
+        packet,
+        hooks: 0,
+        filter: Some(waiting),
     };
     let Some(mac) = neighbor::resolve_bridge(&logical.interface, address, pending) else {
         return false;

@@ -111,6 +111,11 @@ pub struct Netfilter {
 }
 
 impl Netfilter {
+    /// Active hooks for a frame resuming after neighbour resolution.
+    pub fn active_hooks(&self) -> u32 {
+        self.active.load(Ordering::Acquire)
+    }
+
     /// The ruleset there is.
     pub fn ruleset(&self) -> Arc<Ruleset> {
         match self.published.get() {
@@ -457,6 +462,11 @@ impl context::Host for Machine<'_> {
         }
     }
 
+    fn reassemble(&self, device: u32, fragment: &Datagram) -> Option<Datagram> {
+        let link = self.config.link(device)?;
+        super::reassemble(fragment.clone(), link, &mut Queue::new(self.net))
+    }
+
     fn transmit(&self, device: u32, context: &Context, next: Option<IpAddr>) {
         frame::transmit(self.config, device, context, next);
     }
@@ -560,7 +570,7 @@ impl Queue<'_> {
             },
             datagram,
             ethernet,
-            bridge: config.link(meta.bridge_input).map(|link| context::Bridge {
+            bridge: config.link(meta.bridge_index).map(|link| context::Bridge {
                 index: link.index(),
                 name: link.name(),
                 mac: link.interface.mac.0,

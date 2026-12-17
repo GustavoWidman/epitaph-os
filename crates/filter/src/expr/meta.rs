@@ -183,6 +183,8 @@ impl Key {
                     context.iif.is_some()
                 } else {
                     context.oif.is_some()
+                        && (context.nfproto == crate::context::family::BRIDGE
+                            || context.meta.physical_out != 0)
                 };
                 let name = context
                     .bridge

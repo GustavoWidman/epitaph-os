@@ -114,6 +114,11 @@ pub fn parse(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expression>> {
 }
 
 impl Payload {
+    /// Byte offset from the network header, for a fixed network load.
+    pub(crate) fn network_offset(&self) -> Option<usize> {
+        (self.base == Base::Network).then_some(self.offset)
+    }
+
     /// Reads the bytes to the front of `out`, which has room for them.
     #[inline]
     fn read(&self, context: &Context, out: &mut [u8]) -> bool {

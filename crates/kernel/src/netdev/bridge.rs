@@ -591,8 +591,8 @@ impl Bridge {
 
     /// Where the station `mac` of the VLAN `vid` is, if anybody heard it. An
     /// address of this machine is so in every VLAN.
-    fn find(&self, layout: &Layout, mac: Mac, vid: u16) -> Option<Station> {
-        let (now, ageing) = (inet::now(), layout.ageing());
+    fn find(&self, layout: &Layout, mac: Mac, vid: u16, now: net::Instant) -> Option<Station> {
+        let ageing = layout.ageing();
         let mut shard = self.shard(mac).lock();
         let found = shard.find(mac, vid, now, ageing);
         if found.is_some() || vid == 0 {
@@ -603,8 +603,7 @@ impl Bridge {
     }
 
     /// Notes that `mac` is behind port `number`.
-    fn hear(&self, mac: Mac, vid: u16, number: u16) {
-        let now = inet::now();
+    fn hear(&self, mac: Mac, vid: u16, number: u16, now: net::Instant) {
         let heard = {
             let mut shard = self.shard(mac).lock();
             // This machine's addresses are in no VLAN in particular.
@@ -645,13 +644,15 @@ impl Bridge {
         let Some(vid) = layout.switch.enter(&port.vlans, header.tag) else {
             return drop();
         };
+        // Source learning and destination lookup share the arrival time.
+        let now = inet::now();
         if port.flags.has(Flags::LOCKED) {
-            let there = self.find(&layout, header.src, vid);
+            let there = self.find(&layout, header.src, vid, now);
             if there.is_none_or(|station| station.port != number) {
                 return drop();
             }
         } else if port.flags.has(Flags::LEARNING) {
-            self.hear(header.src, vid, number);
+            self.hear(header.src, vid, number, now);
         }
         if port.state != State::Forwarding {
             return drop();
@@ -660,7 +661,7 @@ impl Bridge {
             self.flood(&layout, Some(from), vid, &frame);
             return self.up(&layout, from, vid, frame, false);
         }
-        let there = self.find(&layout, header.dst, vid);
+        let there = self.find(&layout, header.dst, vid, now);
         let ours = there.is_some_and(|station| station.origin == Origin::Local);
         if self.promiscuous.load(Ordering::Relaxed) && !ours {
             self.up(&layout, from, vid, frame.clone(), false);
@@ -721,10 +722,19 @@ impl Bridge {
         frame: &mut Frame,
         hook: Hook,
     ) -> bool {
-        frame.filter.is_none()
-            || self.own().and_then(|port| port.link()).is_some_and(|own| {
-                inet::netfilter::frame::bridge(&own, layout, from, to, frame, hook)
-            })
+        if !inet::netfilter::frame::needed(frame, hook) {
+            return true;
+        }
+        let Some(port) = self.own() else { return false };
+        let Some(place) = port.place.get() else {
+            return false;
+        };
+        let config = place.net.config();
+        let Some(own) = config.link(place.index) else {
+            return false;
+        };
+        core::ptr::eq(&*own.interface.port, &*port)
+            && inet::netfilter::frame::bridge(&config, own, layout, from, to, frame, hook)
     }
 
     fn send(&self, layout: &Layout, from: Option<usize>, to: usize, mut frame: Frame) {
@@ -903,7 +913,7 @@ impl Device for Bridge {
         if header.dst.is_multicast() {
             return self.flood(&layout, None, vid, &frame);
         }
-        match self.find(&layout, header.dst, vid) {
+        match self.find(&layout, header.dst, vid, inet::now()) {
             Some(station) if station.origin == Origin::Local => {}
             Some(station) => self.forward(&layout, None, vid, station.port, frame),
             None => self.flood(&layout, None, vid, &frame),

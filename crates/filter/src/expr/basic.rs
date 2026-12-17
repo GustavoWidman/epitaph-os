@@ -130,6 +130,14 @@ pub fn number(bytes: &[u8; 16], length: usize) -> u128 {
 }
 
 impl Compare {
+    /// First four bytes required by an equality test, in network order.
+    pub(crate) fn required_word(&self) -> Option<u32> {
+        if self.relation != Relation::Equal || self.length < 4 {
+            return None;
+        }
+        Some((self.value >> (8 * (self.length - 4))) as u32)
+    }
+
     #[inline]
     pub fn holds(&self, bytes: &[u8; 16]) -> bool {
         let value = number(bytes, self.length.into());

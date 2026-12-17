@@ -93,7 +93,22 @@ impl Match {
                 let has_ports = matches!(build.compat, Some((6 | 17 | 33 | 132 | 136, false)));
                 has_ports && fields.u8(1) <= 15 && fields.u8(0) <= 2
             }
-            "physdev" => (1..=31).contains(&fields.u8(65)),
+            "physdev" => {
+                let flags = fields.u8(65);
+                for (bit, at) in [(1, 0), (2, 32)] {
+                    if flags & bit == 0 {
+                        continue;
+                    }
+                    let name = fields.array::<16>(at);
+                    if name[0] == 0 {
+                        return Err(Errno::EINVAL.into());
+                    }
+                    if !name.contains(&0) {
+                        return Err(Errno::ENAMETOOLONG.into());
+                    }
+                }
+                (1..=31).contains(&flags)
+            }
             "statistic" => fields.u16(0) <= 1 && fields.u16(2) & !1 == 0,
             "rpfilter" => fields.u8(0) & !0xf == 0,
             _ => true,
