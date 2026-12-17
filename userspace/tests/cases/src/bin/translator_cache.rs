@@ -171,7 +171,7 @@ fn trust_and_lifecycle(expected_cold: usize) {
             cmd.pre_exec(move || {
                 raw::call(sys, ids)
                     .map(|_| ())
-                    .map_err(|e| std::io::Error::from_raw_os_error(e))
+                    .map_err(std::io::Error::from_raw_os_error)
             });
         }
         assert_cache_off(cmd, label);
