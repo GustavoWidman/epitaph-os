@@ -198,7 +198,7 @@ fn cpuid_uses_the_guest_leaf_and_preserves_flags() {
     assert_eq!(cpu.slots[0], 7);
     assert_eq!(cpu.slots[3], u32::from_le_bytes(*b"Genu") as u64);
     for (leaf, subleaf, registers) in [
-        (1, 0, [0, 0x02d8_2203, 0x0780_8111, 0]),
+        (1, 0, [0, 0x02d8_2203, 0x0788_8111, 8 << 8]),
         (7, 1 << 32, [0, 0, 0, 1 << 29]),
         (7, 1, [0; 4]),
         (0x8000_0000, 0, [0x8000_0001, 0, 0, 0]),
@@ -636,12 +636,12 @@ fn x86_absolute_moves_stack_destinations_and_locked_bits() {
 fn x86_pop_flags_preserves_the_user_mode_interrupt_flag() {
     let mut cpu = Cpu::new();
     cpu.slots[4] = 32;
-    cpu.memory[32..40].copy_from_slice(&0xcd5u64.to_le_bytes());
+    cpu.memory[32..40].copy_from_slice(&0x200cd5u64.to_le_bytes());
     cpu.run(X86, &[0x9d]).unwrap();
     assert_eq!(cpu.slots[4], 40);
     cpu.run(X86, &[0x9c]).unwrap();
     assert_eq!(cpu.slots[4], 32);
-    assert_eq!(&cpu.memory[32..40], &0xed7u64.to_le_bytes());
+    assert_eq!(&cpu.memory[32..40], &0x200ed7u64.to_le_bytes());
 }
 
 #[test]
