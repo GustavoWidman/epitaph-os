@@ -15,7 +15,7 @@ pub trait Card: Device {
     /// Return the queue and its lock for a valid ring index.
     fn tx(&self, index: usize) -> Option<&IrqSpinLock<Transmit<Self::Ring>>>;
     /// Return the network port once it has been registered.
-    fn port(&self) -> Option<&Arc<Port>>;
+    fn port(&self) -> Option<Arc<Port>>;
     /// Return the handle that defers doorbells on the sending CPU.
     fn bell(&self) -> Option<Bell>;
 }
@@ -114,7 +114,7 @@ impl<R: Ring> Transmit<R> {
                     }
                     let Some(pending) = pending else {
                         if let Some(port) = card.port() {
-                            self.discipline.arm(port, index);
+                            self.discipline.arm(&port, index);
                         }
                         break;
                     };
