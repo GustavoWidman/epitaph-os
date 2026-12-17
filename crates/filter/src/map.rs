@@ -123,7 +123,7 @@ impl<T> Map<T> {
     /// Adds a value, which the caller knows is not there.
     pub fn insert(&mut self, hash: u64, value: T) {
         if self.len == self.chains.len() {
-            self.grow();
+            self.resize((self.chains.len() * 2).max(8));
         }
         let chain = self.chain(hash);
         let next = self.chains[chain].take();
@@ -131,8 +131,17 @@ impl<T> Map<T> {
         self.len += 1;
     }
 
-    fn grow(&mut self) {
-        let size = (self.chains.len() * 2).max(8);
+    /// Bound the storage retained when a set has given up most of its
+    /// elements and returned their charges to the namespace.
+    pub(crate) fn compact(&mut self) {
+        if self.len == 0 {
+            self.chains = Vec::new();
+        } else if self.chains.len() > 8 && self.len <= self.chains.len() / 4 {
+            self.resize((2 * self.len).next_power_of_two().max(8));
+        }
+    }
+
+    fn resize(&mut self, size: usize) {
         let mut chains = Vec::new();
         chains.resize_with(size, || None);
         let old = core::mem::replace(&mut self.chains, chains);

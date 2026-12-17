@@ -411,6 +411,10 @@ impl<'a> Batch<'a> {
     ) -> Batch<'a> {
         let half = || u64::from(host.random()) << 32 | u64::from(host.random());
         let secret = Secret([half(), half()]);
+        let mut limits = limits;
+        if let Some(sets) = host.ipsets() {
+            limits.memory = sets.available(ruleset.cost, limits.memory);
+        }
         let mut ruleset = ruleset.clone();
         ruleset.generation = match ruleset.generation.wrapping_add(1) {
             0 => 1,
