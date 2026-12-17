@@ -61,18 +61,29 @@ impl Head {
     /// `events` may have become ready: wakes the watchers that asked about
     /// any of them. Call it after the change, outside the file's own lock.
     pub fn notify(&self, events: PollEvents) {
-        {
+        self.call(|watchers| watchers.wake(events));
+    }
+
+    /// [`Head::notify`] for work that another may do: returns whether one of
+    /// those that watch goes on to see to it.
+    pub fn share(&self, events: PollEvents) -> bool {
+        self.call(|watchers| watchers.wake_to_share(events))
+    }
+
+    #[inline]
+    fn call<R>(&self, wake: impl FnOnce(&Watchers) -> R) -> R {
+        let result = {
             let watchers = self.watchers.lock();
             // Interrupts stay masked while the lock is held, so the CPU and
             // the depth are the caller's.
             let depth = &percpu::this().echoes.depth;
             depth.store(depth.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
-            for watcher in watchers.of(events) {
-                watcher.clone().wake(events);
-            }
+            let result = wake(&watchers);
             depth.store(depth.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
-        }
+            result
+        };
         Echoes::settle();
+        result
     }
 
     /// `notify` for a head that a watcher may announce as it is woken: an
@@ -228,6 +239,14 @@ impl Watcher for Task {
         self.set_woken();
         sched::wake(&self);
     }
+
+    /// A task that has looked at what it waits for and not yet left the
+    /// wait would not look again, so only one that sleeps counts.
+    fn wake_to_share(self: Arc<Self>, _events: PollEvents) -> bool {
+        let goes_on = self.set_woken_to_share();
+        sched::wake(&self);
+        goes_on
+    }
 }
 
 /// Blocks the calling task, which already watches every head that can
@@ -262,6 +281,8 @@ pub fn block_until<T>(
         if let Some(restart) = restart.filter(|_| interrupted()) {
             return Err(signal::interrupted(restart));
         }
+        task.set_dozing(true);
         wall::sleep_until_woken(deadline, || task.is_woken() || interrupted());
+        task.set_dozing(false);
     }
 }

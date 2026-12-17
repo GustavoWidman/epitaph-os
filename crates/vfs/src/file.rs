@@ -309,6 +309,14 @@ pub trait Watcher: Send + Sync {
     /// lock, maybe in an interrupt handler, so it must not block.
     fn wake(self: Arc<Self>, events: PollEvents);
 
+    /// [`Watcher::wake`] for one that shares its work. Returns whether
+    /// somebody who waited goes on to see to it, and not only because of
+    /// something that came before.
+    fn wake_to_share(self: Arc<Self>, events: PollEvents) -> bool {
+        self.wake(events);
+        true
+    }
+
     /// The open file description it was hooked to with
     /// [`OpenFile::on_release`] is going away.
     fn released(self: Arc<Self>) {}
@@ -375,6 +383,9 @@ impl PollEvents {
     pub const WRNORM: PollEvents = PollEvents(0x100);
     pub const WRBAND: PollEvents = PollEvents(0x200);
     pub const RDHUP: PollEvents = PollEvents(0x2000);
+    /// Not an event: a watcher that asks with it shares its work with the
+    /// others that do, and one of them is enough.
+    pub const SHARED: PollEvents = PollEvents(1 << 28);
 
     pub const fn contains(self, other: PollEvents) -> bool {
         self.0 & other.0 == other.0

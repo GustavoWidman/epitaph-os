@@ -1,7 +1,9 @@
 use core::{
     array,
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{
+        fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    },
 };
 
 use ::{
@@ -93,6 +95,9 @@ pub struct Task {
     /// Set when something the task watches for readiness announced a
     /// change; see `poll::block`.
     woken: AtomicBool,
+    /// Set while the task sleeps in `poll::block` and will look at what it
+    /// waits for again once it wakes.
+    dozes: AtomicBool,
     /// Set while a call of the task's must not wait; see `sched::attempt`.
     pub(super) impatient: AtomicBool,
     pub(super) time: Counter,
@@ -163,6 +168,7 @@ impl Task {
             kernel_stack_top: top,
             kernel_stack: IrqSpinLock::new(Some(stack)),
             woken: AtomicBool::new(false),
+            dozes: AtomicBool::new(false),
             impatient: AtomicBool::new(false),
             time: Counter::new(),
             waits: AtomicU64::new(0),
@@ -193,6 +199,7 @@ impl Task {
             kernel_stack_top: 0,
             kernel_stack: IrqSpinLock::new(None),
             woken: AtomicBool::new(false),
+            dozes: AtomicBool::new(false),
             impatient: AtomicBool::new(false),
             time: Counter::new(),
             waits: AtomicU64::new(0),
@@ -340,6 +347,24 @@ impl Task {
 
     pub fn take_woken(&self) -> bool {
         self.woken.swap(false, Ordering::AcqRel)
+    }
+
+    /// Marks the task as one that sleeps until a wake and then looks again
+    /// at what it waits for, or as one that left that sleep.
+    pub fn set_dozing(&self, dozes: bool) {
+        self.dozes.store(dozes, Ordering::Relaxed);
+        // Pairs with the fence in `set_woken_to_share`: either the task sees
+        // the wake that comes, or the waker sees that the task left its sleep.
+        fence(Ordering::SeqCst);
+    }
+
+    /// Marks the task woken, and returns whether it was asleep in
+    /// `poll::block` with no other wake since it fell asleep, so that it
+    /// goes on to see to this one.
+    pub fn set_woken_to_share(&self) -> bool {
+        let was_woken = self.woken.swap(true, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+        !was_woken && self.dozes.load(Ordering::Relaxed)
     }
 
     /// Runs `f` on where the task is, `None` in the root. The caller has the
