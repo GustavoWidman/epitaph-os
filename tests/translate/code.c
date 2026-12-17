@@ -11,6 +11,17 @@ extern long syscall(long,...);
 struct vector { void *base; word len; };
 extern long readv(int, const struct vector *, int);
 extern int pipe(int *),close(int);
+extern int socketpair(int,int,int,int *);
+struct message {
+    void *name;
+    uint namelen, pad;
+    struct vector *iov;
+    word count;
+    void *control;
+    word controllen;
+    uint flags, reserved;
+};
+struct batch { struct message msg; uint length, pad; };
 extern long read(int,void *,word),write(int,const void *,word);
 extern int pthread_create(word *,const void *,void *(*)(void *),void *);
 extern int pthread_join(word,void **);
@@ -102,6 +113,27 @@ int main(void){
     close(fds[0]);
     publish(code);
     if (run()!=23) return 19;
+    // A datagram is consumed as a whole. The second vector reaches
+    // frozen text after the kernel has copied the first vector.
+#ifdef __aarch64__
+    enum { RECVMSG = 212, RECVMMSG = 243 };
+#else
+    enum { RECVMSG = 47, RECVMMSG = 299 };
+#endif
+    if (socketpair(1,2,0,fds)) return 21;
+    for (uint batch=0;batch<2;batch++) {
+        pair[1]=instruction(25+batch);
+        prefix=0;
+        struct batch m={.msg={.iov=output,.count=2}};
+        if (write(fds[1],pair,8)!=8) return 22;
+        if (batch) {
+            if (syscall(RECVMMSG,fds[0],&m,1,0x40,0)!=1 || m.length!=8) return 23;
+        } else if (syscall(RECVMSG,fds[0],&m.msg,0x40)!=8) return 24;
+        publish(code);
+        if (prefix!=42 || run()!=25+batch) return 25;
+    }
+    close(fds[0]);
+    close(fds[1]);
     initialize(code,19);
     if (run()!=19) return 20;
     // Force a kernel copy to the same page through the EFAULT retry path.
