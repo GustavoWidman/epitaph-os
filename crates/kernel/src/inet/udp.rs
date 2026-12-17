@@ -303,6 +303,7 @@ pub struct UdpSocket {
     me: Weak<UdpSocket>,
     pub family: Family,
     pub net: NetNs,
+    group: Arc<crate::cgroup::PacketFilters>,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     inode: OwnedInode,
@@ -336,6 +337,7 @@ impl UdpSocket {
             me: me.clone(),
             family,
             net,
+            group: crate::cgroup::PacketFilters::current(),
             state: IrqSpinLock::new(State {
                 local: None,
                 remote: None,
@@ -609,7 +611,7 @@ impl UdpSocket {
             data,
         } = outgoing;
         let length = data.len();
-        let sender = options.sender(&path);
+        let sender = options.sender(&path, &self.group);
         let ip_header = if dst.is_ipv4() { 20 } else { 40 };
         let size = usize::from(segment);
         let segment = (size != 0 && length > size).then_some(size);
@@ -797,6 +799,9 @@ impl UdpSocket {
 
     /// A datagram for this socket, which arrived on interface `index`.
     fn deliver(&self, datagram: &Datagram, index: u32, mut message: Message) {
+        if !self.group.receive(datagram) {
+            return;
+        }
         let end = datagram.upper + udp::HEADER + message.data.len();
         let queued = {
             let mut state = self.state.lock();

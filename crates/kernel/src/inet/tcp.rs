@@ -241,6 +241,7 @@ enum Phase {
 }
 
 struct State {
+    group: Arc<crate::cgroup::PacketFilters>,
     phase: Phase,
     /// The bound address, in its own family: an IPv6 socket bound to an
     /// IPv4-mapped address holds the IPv4 one.
@@ -347,6 +348,7 @@ impl State {
     /// What sends the connection's packets.
     fn sender(&self) -> Sender {
         Sender {
+            group: self.group.sender(),
             local: self.local_path,
             device: self.options.common.device,
             mark: self.options.common.mark,
@@ -440,17 +442,28 @@ impl TcpSocket {
             common: Common::new(family, owner),
             ..Options::default()
         };
-        let socket = TcpSocket::with(family, &net, options);
+        let socket = TcpSocket::with(
+            family,
+            &net,
+            options,
+            crate::cgroup::PacketFilters::current(),
+        );
         socket.state.lock().hold = Some(net);
         socket
     }
 
-    fn with(family: Family, net: &Net, options: Options) -> Arc<TcpSocket> {
+    fn with(
+        family: Family,
+        net: &Net,
+        options: Options,
+        group: Arc<crate::cgroup::PacketFilters>,
+    ) -> Arc<TcpSocket> {
         Arc::new_cyclic(|me| TcpSocket {
             me: me.clone(),
             family,
             net: net.clone(),
             state: IrqSpinLock::new(State {
+                group,
                 phase: Phase::Idle,
                 local: None,
                 bound: false,
@@ -496,9 +509,10 @@ impl TcpSocket {
     }
 
     /// What the other end of a pair has to know of this one.
-    fn as_end(&self, state: &State) -> pair::Socket<'_> {
+    fn as_end<'a>(&'a self, state: &'a State) -> pair::Socket<'a> {
         pair::Socket {
             socket: self.me.clone(),
+            group: &state.group,
             head: &self.head,
             room: state.room(),
             wants_segments: state.filter.is_set(),
@@ -532,6 +546,7 @@ impl TcpSocket {
         // sender's buffer. A user timeout needs the peer's actual window.
         connection.config.user_timeout.is_zero()
             && connection.is_up_to_date()
+            && !state.group.active()
             && pair.is_open()
             && !self.net.watches_lo()
             && state.local_path == Some(self.net.generation())
@@ -668,8 +683,13 @@ impl TcpSocket {
         if let Some(old) = recycled {
             old.abort();
         }
-        out.flush();
         result?;
+        if let Err(error) = out.send() {
+            let mut state = self.state.lock();
+            self.forget(&mut state);
+            state.phase = Phase::Idle;
+            return Err(error);
+        }
         if nonblocking {
             return Err(Errno::EINPROGRESS);
         }
@@ -1840,6 +1860,9 @@ impl TcpSocket {
         let after = {
             let mut state = self.look();
             let sender = state.sender();
+            if !state.group.receive(arrived.datagram) {
+                return true;
+            }
             let keep = arrived.kept(&state.filter);
             let Phase::Connected(connection) = &mut state.phase else {
                 return false;
@@ -1877,9 +1900,9 @@ impl TcpSocket {
         remote: SocketAddr,
         out: &mut Queue,
     ) {
-        let (options, filter, path) = {
+        let (options, filter, path, group) = {
             let mut state = self.state.lock();
-            if arrived.kept(&state.filter) == 0 {
+            if !state.group.receive(arrived.datagram) || arrived.kept(&state.filter) == 0 {
                 return;
             }
             let filter = state.filter.clone();
@@ -1902,7 +1925,7 @@ impl TcpSocket {
                 return;
             };
             listen.half_open += 1;
-            (options, filter, path)
+            (options, filter, path, state.group.clone())
         };
         let tables = &self.net.inet;
         let child = TcpSocket::with(
@@ -1912,6 +1935,7 @@ impl TcpSocket {
                 fastopen: 0,
                 ..options
             },
+            group,
         );
         let mut state = child.state.lock();
         let config = options.config(path);

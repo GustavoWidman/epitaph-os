@@ -1,12 +1,31 @@
-//! Which devices the processes of a group may use. There is no file for it:
-//! whoever has the group's directory open attaches BPF programs to the
-//! group, with `BPF_PROG_ATTACH`, and each of those of the group and of the
-//! groups above it has to allow what a process does.
+//! Cgroup BPF attachment, sharing and inheritance, independently per hook.
 
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
-use bpf::device::Program;
+use bpf::{device, skb};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hook {
+    Ingress,
+    Egress,
+    Device,
+}
+
+#[derive(Debug)]
+pub enum Program {
+    Device(device::Program),
+    Packet(skb::Program),
+}
+
+impl Program {
+    pub fn instructions(&self) -> &[device::Instruction] {
+        match self {
+            Self::Device(p) => p.instructions(),
+            Self::Packet(p) => p.instructions(),
+        }
+    }
+}
 
 use crate::{Id, Result, Tree};
 
@@ -88,12 +107,13 @@ impl<T: Clone> Tree<T> {
     pub fn attach_filter(
         &mut self,
         id: Id,
+        hook: Hook,
         filter: Arc<Filter>,
         old: Option<&Arc<Filter>>,
         sharing: Sharing,
         expected: u64,
     ) -> Result<()> {
-        let filters = &self.live(id)?.filters;
+        let filters = &self.live(id)?.filters[hook as usize];
         let several = sharing == Sharing::Several;
         if old.is_some() && !several {
             return Err(Errno::EINVAL);
@@ -102,7 +122,7 @@ impl<T: Clone> Tree<T> {
         let nearest = self
             .upward(id)
             .skip(1)
-            .map(|above| &self.group(above).filters)
+            .map(|above| &self.group(above).filters[hook as usize])
             .find(|above| !above.attached.is_empty());
         if nearest.is_some_and(|above| above.sharing == Sharing::Alone) {
             return Err(Errno::EPERM);
@@ -122,7 +142,7 @@ impl<T: Clone> Tree<T> {
             None if filters.place(&filter).is_some() => return Err(Errno::EINVAL),
             None => None,
         };
-        let filters = &mut self.group_mut(id).filters;
+        let filters = &mut self.group_mut(id).filters[hook as usize];
         match place {
             Some(place) => filters.attached[place] = filter,
             None => filters.attached.push(filter),
@@ -137,11 +157,12 @@ impl<T: Clone> Tree<T> {
     pub fn detach_filter(
         &mut self,
         id: Id,
+        hook: Hook,
         filter: Option<&Arc<Filter>>,
         expected: u64,
     ) -> Result<()> {
         self.live(id)?;
-        let filters = &mut self.group_mut(id).filters;
+        let filters = &mut self.group_mut(id).filters[hook as usize];
         filters.expect(expected)?;
         let place = match filters.sharing {
             Sharing::Several => filters.place(filter.ok_or(Errno::EINVAL)?),
@@ -156,8 +177,8 @@ impl<T: Clone> Tree<T> {
     }
 
     /// The programs of group `id` itself.
-    pub fn filters(&self, id: Id) -> Result<Attached> {
-        let filters = &self.live(id)?.filters;
+    pub fn filters(&self, id: Id, hook: Hook) -> Result<Attached> {
+        let filters = &self.live(id)?.filters[hook as usize];
         Ok(Attached {
             sharing: filters.sharing,
             filters: filters.attached.clone(),
@@ -166,10 +187,10 @@ impl<T: Clone> Tree<T> {
     }
 
     /// The programs that have to allow what a process of group `id` does.
-    pub fn effective_filters(&self, id: Id) -> Vec<Arc<Filter>> {
+    pub fn effective_filters(&self, id: Id, hook: Hook) -> Vec<Arc<Filter>> {
         let mut found = Vec::new();
         for above in self.upward(id) {
-            let filters = &self.group(above).filters;
+            let filters = &self.group(above).filters[hook as usize];
             if found.is_empty() || filters.sharing == Sharing::Several {
                 found.extend(filters.attached.iter().cloned());
             }

@@ -13,6 +13,7 @@
 mod devices;
 pub mod files;
 pub mod memory;
+mod packets;
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
@@ -38,6 +39,7 @@ use crate::{
 };
 
 pub use self::devices::{change_filters, permit_device};
+pub use self::packets::{refresh, PacketFilters};
 pub use cgroup::{devices::Filter, Id, Members, ROOT};
 
 type Tree = cgroup::Tree<Arc<Dir>>;

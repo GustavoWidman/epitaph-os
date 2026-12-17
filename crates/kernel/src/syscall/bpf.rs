@@ -4,8 +4,11 @@ mod maps;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, sync::Weak, vec::Vec};
 
-use ::bpf::device::{Instruction, Program, Refused, MAX_INSTRUCTIONS};
-use ::cgroup::devices::Sharing;
+use ::bpf::{
+    device::{self, Instruction, Refused, MAX_INSTRUCTIONS},
+    skb,
+};
+use ::cgroup::devices::{Hook, Program, Sharing};
 use abi::{Errno, OpenFlags};
 use cred::Capability;
 use vfs::{FileOps, OpenFile, PollEvents};
@@ -29,6 +32,23 @@ const PROG_QUERY: u32 = 16;
 /// `BPF_PROG_TYPE_CGROUP_DEVICE` and what attaches one, `BPF_CGROUP_DEVICE`.
 const DEVICE_PROGRAM: u32 = 15;
 const TO_DEVICES: u32 = 6;
+const SKB_PROGRAM: u32 = 8;
+
+fn hook(kind: u32) -> Result<Hook> {
+    match kind {
+        0 => Ok(Hook::Ingress),
+        1 => Ok(Hook::Egress),
+        TO_DEVICES => Ok(Hook::Device),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+fn program_type(program: &Program) -> u32 {
+    match program {
+        Program::Packet(_) => SKB_PROGRAM,
+        Program::Device(_) => DEVICE_PROGRAM,
+    }
+}
 
 /// `BPF_F_REPLACE`.
 const REPLACE: u32 = 4;
@@ -141,7 +161,8 @@ impl FileOps for ProgramFile {
 
     fn fdinfo(&self) -> String {
         format!(
-            "prog_type:\t{DEVICE_PROGRAM}\nprog_jited:\t0\nprog_id:\t{}\n",
+            "prog_type:\t{}\nprog_jited:\t0\nprog_id:\t{}\n",
+            program_type(&self.0.program),
             self.0.id
         )
     }
@@ -184,7 +205,10 @@ fn load(attributes: &Attributes) -> Result {
     }
     // Past the type to attach it as, which does not matter for these, there
     // are only descriptions of the program's source, and its maps.
-    if kind != DEVICE_PROGRAM || attributes.word(64) != 0 {
+    if !matches!(kind, DEVICE_PROGRAM | SKB_PROGRAM)
+        || attributes.word(64) != 0
+        || (kind == SKB_PROGRAM && attributes.word(68) > 1)
+    {
         return Err(Errno::EINVAL);
     }
     attributes.end_at(72)?;
@@ -193,14 +217,34 @@ fn load(attributes: &Attributes) -> Result {
     let instructions = chunks.iter().copied().map(Instruction::decode).collect();
     uaccess::read::<u8>(attributes.long(16))?;
     let name = name(attributes, 48)?;
-    let program = Program::check(instructions).map_err(|refused| {
-        let told = tell(attributes, &format!("{refused:?}\n"));
-        told.err().unwrap_or(match refused {
-            Refused::Length => Errno::E2BIG,
-            Refused::Unset(_) | Refused::Load(_) => Errno::EACCES,
-            _ => Errno::EINVAL,
+    let program = if kind == SKB_PROGRAM {
+        let mut error = Errno::EBADF;
+        let checked = skb::Program::check(instructions, |fd| match maps::table(fd as u32) {
+            Ok(map) => Some(map),
+            Err(e) => {
+                error = e;
+                None
+            }
         })
-    })?;
+        .map_err(|refused| {
+            let told = tell(attributes, &format!("{refused:?}\n"));
+            told.err().unwrap_or(match refused {
+                skb::Refused::Descriptor(_) => error,
+                skb::Refused::Access(_) => Errno::EACCES,
+                skb::Refused::Operation(_) => Errno::EINVAL,
+            })
+        })?;
+        Program::Packet(checked)
+    } else {
+        Program::Device(device::Program::check(instructions).map_err(|refused| {
+            let told = tell(attributes, &format!("{refused:?}\n"));
+            told.err().unwrap_or(match refused {
+                Refused::Length => Errno::E2BIG,
+                Refused::Unset(_) | Refused::Load(_) => Errno::EACCES,
+                _ => Errno::EINVAL,
+            })
+        })?)
+    };
     let filter = {
         let uid = process::cred().uid;
         let mut loaded = LOADED.lock();
@@ -277,11 +321,15 @@ fn program(fd: u32) -> Result<Arc<Filter>> {
 fn attach(attributes: &Attributes) -> Result {
     let (kind, flags) = (attributes.word(8), attributes.word(12));
     attributes.end_at(32)?;
-    if kind != TO_DEVICES || attributes.word(20) != 0 {
+    let hook = hook(kind)?;
+    if attributes.word(20) != 0 {
         return Err(Errno::EINVAL);
     }
     let sharing = Sharing::from_flags(flags & !REPLACE)?;
     let filter = program(attributes.word(4))?;
+    if (hook == Hook::Device) != matches!(filter.program, Program::Device(_)) {
+        return Err(Errno::EINVAL);
+    }
     let group = file(attributes.word(0))?;
     cgroup::change_filters(group.path(), |_, _| Ok(()))?;
     let old = match flags & REPLACE != 0 {
@@ -290,20 +338,25 @@ fn attach(attributes: &Attributes) -> Result {
         false => None,
     };
     cgroup::change_filters(group.path(), |tree, id| {
-        tree.attach_filter(id, filter, old.as_ref(), sharing, attributes.long(24))
+        tree.attach_filter(id, hook, filter, old.as_ref(), sharing, attributes.long(24))?;
+        cgroup::refresh(tree, id, hook);
+        Ok(())
     })?;
     Ok(0)
 }
 
 fn detach(attributes: &Attributes) -> Result {
     attributes.end_at(32)?;
-    if attributes.word(8) != TO_DEVICES || attributes.word(12) != 0 || attributes.word(20) != 0 {
+    let hook = hook(attributes.word(8))?;
+    if attributes.word(12) != 0 || attributes.word(20) != 0 {
         return Err(Errno::EINVAL);
     }
     let group = file(attributes.word(0))?;
     let filter = program(attributes.word(4)).ok();
     cgroup::change_filters(group.path(), |tree, id| {
-        tree.detach_filter(id, filter.as_ref(), attributes.long(24))
+        tree.detach_filter(id, hook, filter.as_ref(), attributes.long(24))?;
+        cgroup::refresh(tree, id, hook);
+        Ok(())
     })?;
     Ok(0)
 }
@@ -316,14 +369,15 @@ fn query(attributes: &Attributes) -> Result {
     let (flags, room) = (attributes.word(8), attributes.word(24) as usize);
     let effective = flags & EFFECTIVE != 0;
     let each = attributes.long(32);
-    if flags & !EFFECTIVE != 0 || attributes.word(4) != TO_DEVICES || effective && each != 0 {
+    let hook = hook(attributes.word(4))?;
+    if flags & !EFFECTIVE != 0 || effective && each != 0 {
         return Err(Errno::EINVAL);
     }
     let group = file(attributes.word(0))?;
     let (filters, flags, revision) = cgroup::change_filters(group.path(), |tree, id| {
-        let own = tree.filters(id)?;
+        let own = tree.filters(id, hook)?;
         Ok(match effective {
-            true => (tree.effective_filters(id), 0, 0),
+            true => (tree.effective_filters(id, hook), 0, 0),
             false => (own.filters, own.sharing.flags(), own.revision),
         })
     })?;
@@ -388,7 +442,13 @@ fn info(attributes: &Attributes) -> Result {
     for count in [16, 20, 52, 104, 108, 144, 148, 168, 180] {
         set(count, 0);
     }
-    set(0, DEVICE_PROGRAM);
+    set(0, program_type(&filter.program));
+    if let Program::Packet(p) = &filter.program {
+        set(52, p.maps().len() as u32);
+        for (i, map) in p.maps().iter().take(asked.word(52) as usize).enumerate() {
+            uaccess::write(asked.long(56) + i as u64 * 4, &map.id())?;
+        }
+    }
     set(4, filter.id);
     set(40, filter.loaded as u32);
     set(44, (filter.loaded >> 32) as u32);

@@ -578,6 +578,7 @@ pub struct RawSocket {
     /// zero until it has one.
     ident: AtomicU16,
     pub net: NetNs,
+    group: Arc<crate::cgroup::PacketFilters>,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     inode: OwnedInode,
@@ -604,6 +605,7 @@ impl RawSocket {
             ping,
             ident: AtomicU16::new(0),
             net,
+            group: crate::cgroup::PacketFilters::current(),
             state: IrqSpinLock::new(State {
                 local: None,
                 bound: false,
@@ -701,6 +703,9 @@ impl RawSocket {
                 return false;
             }
             let limit = state.options.receive_buffer.unwrap_or(DEFAULT_BUFFER);
+            if blocked || !self.group.receive(datagram) {
+                return true;
+            }
             // The same bytes as `raw_data` gives.
             let start = match self.family {
                 Family::V4 if !self.ping => 0,
@@ -709,7 +714,7 @@ impl RawSocket {
             let keep = state
                 .filter
                 .keep_datagram(&self.net, datagram, start..datagram.end, index);
-            if blocked || keep == 0 {
+            if keep == 0 {
                 return true;
             }
             let mut message = Message {
@@ -808,7 +813,7 @@ impl RawSocket {
                 let mut out = Queue::new(&self.net);
                 out.send_from(
                     Packet::from_wire(Bytes::copy_from(data)),
-                    options.sender(&path),
+                    options.sender(&path, &self.group),
                 );
                 out.send()?;
                 return Ok(data.len());
@@ -837,7 +842,7 @@ impl RawSocket {
             dont_fragment: whole,
             offload: false,
         };
-        let sender = options.sender(&path);
+        let sender = options.sender(&path, &self.group);
         let mut out = Queue::new(&self.net);
         if self.is_icmp() {
             if data.len() < icmp::HEADER {
@@ -896,7 +901,7 @@ impl RawSocket {
         let rest = Payload::from_bytes(Bytes::copy_from(&data[head.len()..]));
         let packet = Packet::new(&head, rest, Checksum::Unchecked);
         let mut out = Queue::new(&self.net);
-        out.send_from(packet, options.sender(&path));
+        out.send_from(packet, options.sender(&path, &self.group));
         out.send()?;
         Ok(data.len())
     }

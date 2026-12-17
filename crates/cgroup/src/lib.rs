@@ -121,7 +121,7 @@ struct Group<T> {
     cpu: cpu::Settings,
     memory: memory::Memory,
     pids: Pids,
-    filters: devices::Filters,
+    filters: [devices::Filters; 3],
 }
 
 impl<T> Group<T> {
@@ -175,7 +175,7 @@ impl<T: Clone> Tree<T> {
             cpu: cpu::Settings::DEFAULT,
             memory: memory::Memory::new(),
             pids: Pids::new(0),
-            filters: devices::Filters::default(),
+            filters: Default::default(),
         };
         self.groups.insert(id, group);
         id
