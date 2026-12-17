@@ -31,20 +31,36 @@ pub enum Hook {
     Forward = 2,
     Output = 3,
     Postrouting = 4,
+    /// On receipt, before any upper device.
+    Ingress = 5,
+    /// On transmission, before segmentation.
+    Egress = 6,
 }
 
 impl Hook {
-    pub const COUNT: usize = 5;
+    /// Number of slots per family in the hook table.
+    pub const COUNT: usize = 7;
     pub const ALL: [Hook; Hook::COUNT] = [
         Hook::Prerouting,
         Hook::Input,
         Hook::Forward,
         Hook::Output,
         Hook::Postrouting,
+        Hook::Ingress,
+        Hook::Egress,
     ];
 
     pub fn from_number(number: u32) -> Option<Hook> {
         Hook::ALL.get(number as usize).copied()
+    }
+
+    /// The wire numbers for ARP and device hooks start again at zero.
+    pub fn number(self, family: u8) -> u32 {
+        match (family, self) {
+            (family::ARP, Hook::Input) | (family::NETDEV, Hook::Ingress) => 0,
+            (family::ARP, Hook::Output) | (family::NETDEV, Hook::Egress) => 1,
+            _ => self as u32,
+        }
     }
 
     /// Its bit in a mask of hooks.
@@ -146,6 +162,8 @@ pub trait Host {
     fn breathe(&self) {}
     /// Writes a line of the kernel's log.
     fn log(&self, level: u8, line: &[u8]);
+    /// Sends a copy of the frame as it stands at this expression.
+    fn transmit(&self, _device: u32, _context: &Context, _next: Option<IpAddr>) {}
 }
 
 /// What the packet is to the connection it is part of.
@@ -182,6 +200,10 @@ pub struct Meta {
     /// Transmit queue requested by the SET target.
     pub queue: Option<u16>,
     pub track: Track,
+    /// Inode of the network namespace that owns this frame's metadata.
+    pub namespace: u32,
+    /// Number of sends by netdev rules on the way here.
+    pub redirects: u8,
     /// Set by `meta nftrace`.
     pub trace: bool,
 }
@@ -195,13 +217,30 @@ pub enum Reject {
     Reset,
 }
 
+/// The bridge of a port and, when filtering VLANs, its PVID and protocol.
+#[derive(Clone, Copy)]
+pub struct Bridge {
+    /// Bridge name padded to 16 bytes with zeros.
+    pub name: [u8; 16],
+    /// Ethernet address of the bridge.
+    pub mac: [u8; 6],
+    /// Port VLAN ID and tag EtherType, both in host byte order.
+    pub vlan: Option<(u16, u16)>,
+}
+
 /// A packet in a hook.
 pub struct Context<'a> {
     pub hook: Hook,
     pub ethertype: u16,
+    /// Family of the running base chain, or zero for IP.
+    pub nfproto: u8,
     pub datagram: &'a mut Datagram,
     /// The Ethernet header it came with.
-    pub ethernet: Option<&'a [u8]>,
+    pub ethernet: Option<&'a mut [u8]>,
+    /// The bridge of the port at this hook.
+    pub bridge: Option<Bridge>,
+    /// PACKET_* when the link layer has classified the frame.
+    pub packet_type: Option<u8>,
     pub iif: Option<&'a dyn Device>,
     pub oif: Option<&'a dyn Device>,
     pub meta: &'a mut Meta,
@@ -224,7 +263,7 @@ impl Context<'_> {
     }
 
     pub fn is_ip(&self) -> bool {
-        self.is_v4() || self.is_v6()
+        self.datagram.upper != 0 && (self.is_v4() || self.is_v6())
     }
 
     /// `NFPROTO_*` of the packet.

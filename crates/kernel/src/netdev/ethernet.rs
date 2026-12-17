@@ -45,7 +45,7 @@ use super::{
     Count, Direction, Frame, Interface, Kind, Offloads, Port,
 };
 use crate::{
-    inet,
+    inet::{self, netfilter::frame as filter},
     namespace::Net,
     sched::timer::{self, Expiry, TimerKey},
 };
@@ -69,7 +69,7 @@ pub fn receive(port: &Port, mut frame: Payload, offload: &vnet::Header) {
         port.count(Count::ReceiveError);
         return;
     }
-    receive_frame(port, Frame { header, packet });
+    receive_frame(port, Frame::new(header, packet));
 }
 
 /// A frame that came to `port`, wherever its interface is.
@@ -85,6 +85,7 @@ pub fn arrive(port: &Port, mut frame: Frame, ours: bool) {
     let Some(place) = port.place.get() else {
         return;
     };
+    frame.enter(&place.net);
     let config = place.net.config();
     if let Some(link) = config.link(place.index) {
         input(&config, link, frame, ours);
@@ -111,14 +112,25 @@ fn input(config: &config::Config, link: &Link, frame: Frame, ours: bool) {
         Direction::OtherHost
     };
     packet::tap(interface, header, &frame.packet, direction);
-    let frame = match interface.above() {
+    let mut frame = frame;
+    if !filter::incoming(link, &mut frame, direction) {
+        return;
+    }
+    let mut frame = match interface.above() {
         None => frame,
         Some(above) => match above::take(&above, frame) {
             None => return,
             Some(frame) => frame,
         },
     };
-    let Frame { header, packet } = frame;
+    if frame.header.ethertype == ethertype::ARP && !filter::arp(link, &mut frame, true) {
+        return;
+    }
+    let Frame {
+        header,
+        packet,
+        filter,
+    } = frame;
     let elsewhere = header.tag.is_some_and(|tag| tag.vid() != 0);
     if direction == Direction::OtherHost || elsewhere {
         return;
@@ -127,7 +139,15 @@ fn input(config: &config::Config, link: &Link, frame: Frame, ours: bool) {
         ethertype::IPV6 if link.conf6.disabled() => interface.count(Count::ReceiveDropped),
         ethertype::IPV4 | ethertype::IPV6 => {
             let host = direction == Direction::Host;
-            inet::receive(&interface.net, config, packet, link, &header, host);
+            inet::receive(
+                &interface.net,
+                config,
+                packet,
+                link,
+                &header,
+                host,
+                filter.map(|meta| *meta).unwrap_or_default(),
+            );
         }
         ethertype::ARP if interface.kind == Kind::Ethernet => {
             arp_input(link, config, packet.front());
@@ -148,7 +168,7 @@ pub fn send_frame(
     let interface = &link.interface;
     match interface.kind {
         Kind::Ethernet | Kind::Bare => {
-            transmit(interface, Frame { header, packet }, Some(sender));
+            transmit(interface, Frame::new(header, packet), Some(sender));
         }
         Kind::Loopback => {
             let direction = Direction::Outgoing;
@@ -157,13 +177,13 @@ pub fn send_frame(
                 return super::qdisc::send(
                     interface,
                     super::qdisc::Outgoing {
-                        frame: Frame { header, packet },
+                        frame: Frame::new(header, packet),
                         local: None,
                     },
                 );
             }
             interface.count(Count::Received(packet.len()));
-            input(config, link, Frame { header, packet }, false);
+            input(config, link, Frame::new(header, packet), false);
         }
     }
 }
@@ -204,18 +224,23 @@ pub fn ethertype_of(packet: &Packet) -> u16 {
 /// Sends the IP packet `packet` to `dst` on `interface`.
 pub fn send(interface: &Interface, dst: Mac, packet: Packet) {
     let header = Header::new(dst, interface.mac, ethertype_of(&packet));
-    transmit(interface, Frame { header, packet }, None);
+    transmit(interface, Frame::new(header, packet), None);
 }
 
 /// Hands `frame` to the device of `interface`, with what the device cannot
 /// do for it done: a super-segment cut, a missing checksum computed. The
 /// packet sockets see it, except `sender`, who made it.
 pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocket>) {
+    let mut frame = frame;
+    frame.enter(&interface.net);
+    if !filter::outgoing(interface, &mut frame) {
+        return;
+    }
     let Some(device) = interface.device() else {
         return;
     };
     let mut send = |frame: Frame| {
-        let Frame { header, packet } = &frame;
+        let Frame { header, packet, .. } = &frame;
         packet::tap_from(sender, interface, header, packet, Direction::Outgoing);
         if interface.traffic.active() {
             return super::qdisc::send(interface, super::qdisc::Outgoing { frame, local: None });
@@ -257,10 +282,7 @@ pub fn finish(
         return finish(frame);
     };
     for packet in gso::segment(&frame.packet, usize::from(mss))? {
-        finish(Frame {
-            header: frame.header,
-            packet,
-        })?;
+        finish(Frame::new(frame.header, packet))?;
     }
     Ok(())
 }
@@ -282,7 +304,10 @@ fn send_arp(interface: &Interface, dst: Mac, message: &arp::Message) {
     message.emit(&mut body);
     let packet = Packet::new(&body, Payload::new(), Checksum::Unchecked);
     let header = Header::new(dst, interface.mac, ethertype::ARP);
-    transmit(interface, Frame { header, packet }, None);
+    let mut frame = Frame::new(header, packet);
+    if filter::arp_output(interface, &mut frame) {
+        transmit(interface, frame, None);
+    }
 }
 
 fn arp_input(link: &Link, config: &config::Config, body: &[u8]) {

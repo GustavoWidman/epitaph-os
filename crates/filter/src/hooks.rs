@@ -30,7 +30,16 @@ enum Step {
 }
 
 /// The families of packets that have hooks of their own.
-const FAMILIES: usize = 2;
+const FAMILIES: usize = 5;
+const BRIDGE: usize = 2;
+const ARP: usize = 3;
+const DEVICE: usize = 4;
+/// Bits in the namespace's active mask for link-layer hooks.
+pub const BRIDGE_MASK: u32 = 0x1f << 16;
+pub const ARP_INPUT: u32 = 1 << 24;
+pub const ARP_OUTPUT: u32 = 1 << 25;
+pub const INGRESS: u32 = 1 << 26;
+pub const EGRESS: u32 = 1 << 27;
 const V4: usize = 0;
 const V6: usize = 1;
 
@@ -114,7 +123,10 @@ impl Hooks {
             let families: &[usize] = match table.family {
                 family::IPV4 => &[V4],
                 family::IPV6 => &[V6],
-                family::INET => &[V4, V6],
+                family::INET => &[V4, V6, DEVICE],
+                family::BRIDGE => &[BRIDGE],
+                family::ARP => &[ARP],
+                family::NETDEV => &[DEVICE],
                 _ => &[],
             };
             if table.is_dormant() {
@@ -133,11 +145,16 @@ impl Hooks {
                 of_table |= set.needs();
             }
             for &of in families {
-                needs[of] |= of_table;
+                if matches!(of, V4 | V6 | BRIDGE) {
+                    needs[of] |= of_table;
+                }
                 for (place, chain) in &chains {
                     let Some(base) = &chain.base else {
                         continue;
                     };
+                    if (of == DEVICE) != matches!(base.hook, Hook::Ingress | Hook::Egress) {
+                        continue;
+                    }
                     if base.kind == Kind::Nat {
                         needs[of] |= need::TRACK | need::NAT;
                     }
@@ -158,10 +175,10 @@ impl Hooks {
                 let here = found
                     .iter()
                     .filter(|based| based.of == of && based.hook == hook);
-                family[hook as usize] = steps(hook, needs[of], here);
+                family[hook as usize] = steps(of, hook, needs[of], here);
             }
         }
-        hooks.needs = needs[V4] | needs[V6];
+        hooks.needs = needs[V4] | needs[V6] | needs[BRIDGE];
         hooks
     }
 
@@ -177,7 +194,13 @@ impl Hooks {
         for (of, family) in self.steps.iter().enumerate() {
             for (hook, steps) in family.iter().enumerate() {
                 if !steps.is_empty() {
-                    mask |= 1 << (of * 8 + hook);
+                    mask |= match (of, Hook::ALL[hook]) {
+                        (ARP, Hook::Input) => ARP_INPUT,
+                        (ARP, _) => ARP_OUTPUT,
+                        (DEVICE, Hook::Ingress) => INGRESS,
+                        (DEVICE, _) => EGRESS,
+                        _ => 1 << (of * 8 + hook),
+                    };
                 }
             }
         }
@@ -200,11 +223,29 @@ impl Hooks {
             ethertype::IPV6 => V6,
             _ => V4,
         };
+        self.evaluate(of, context)
+    }
+
+    /// Runs the link-layer hooks. The two ingress families share priority
+    /// order, but only IP packets reach an inet chain.
+    pub fn frame(&self, family: u8, context: &mut Context) -> Outcome {
+        let of = match family {
+            family::BRIDGE => BRIDGE,
+            family::ARP => ARP,
+            family::NETDEV => DEVICE,
+            _ => return Outcome::Drop,
+        };
+        self.evaluate(of, context)
+    }
+
+    fn evaluate(&self, of: usize, context: &mut Context) -> Outcome {
         let mut reroute = false;
         for step in &self.steps[of][context.hook as usize] {
             let verdict = match step {
                 Step::Track => {
-                    context.space.track(context);
+                    if context.is_ip() {
+                        context.space.track(context);
+                    }
                     Verdict::Accept
                 }
                 Step::Chain {
@@ -257,13 +298,22 @@ impl Hooks {
 }
 
 /// The steps of a hook with the chains `here`, in order.
-fn steps<'a>(hook: Hook, needs: u32, here: impl Iterator<Item = &'a Based>) -> Vec<Step> {
+fn steps<'a>(
+    of: usize,
+    hook: Hook,
+    needs: u32,
+    here: impl Iterator<Item = &'a Based>,
+) -> Vec<Step> {
     let mut all: Vec<(i32, Step)> = Vec::new();
+    if matches!(hook, Hook::Ingress | Hook::Egress) && of != DEVICE {
+        return Vec::new();
+    }
     if needs & need::TRACK != 0 {
         match hook {
+            Hook::Output if of == BRIDGE => {}
             Hook::Prerouting | Hook::Output => all.push((priority::TRACK, Step::Track)),
             Hook::Input | Hook::Postrouting => all.push((priority::LAST, Step::Confirm)),
-            Hook::Forward => {}
+            Hook::Forward | Hook::Ingress | Hook::Egress => {}
         }
     }
     let mut nat = Vec::new();
@@ -298,6 +348,25 @@ fn run_base(table: &Table, place: u32, context: &mut Context) -> Verdict {
     let Some(base) = table.chain(place).and_then(|chain| chain.base.as_ref()) else {
         return Verdict::Accept;
     };
+    if !base.devices.is_empty() {
+        let Some(device) = context.iif.or(context.oif) else {
+            return Verdict::Accept;
+        };
+        let name = device.name();
+        let end = name
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(name.len());
+        if table.family == family::INET && !context.is_ip()
+            || !base
+                .devices
+                .iter()
+                .any(|binding| binding.matches(&name[..end]))
+        {
+            return Verdict::Accept;
+        }
+    }
+    context.nfproto = table.family;
     match run(table, place, context) {
         Verdict::Accept => Verdict::Accept,
         Verdict::Drop => Verdict::Drop,

@@ -1240,7 +1240,7 @@ fn schedule_loopback(lo: &Link, packet: Packet, local: bool, direct: bool, meta:
     netdev::qdisc::send(
         &lo.interface,
         netdev::qdisc::Outgoing {
-            frame: netdev::Frame { header, packet },
+            frame: netdev::Frame::new(header, packet),
             local: Some(context),
         },
     );
@@ -1321,6 +1321,7 @@ pub fn receive(
     link: &Link,
     header: &Header,
     host: bool,
+    mut meta: Meta,
 ) {
     let mut out = Queue::new(net);
     let entrance = Entrance {
@@ -1329,7 +1330,7 @@ pub fn receive(
         host,
         kind: None,
     };
-    input(config, packet, entrance, &mut Meta::default(), &mut out);
+    input(config, packet, entrance, &mut meta, &mut out);
     out.flush();
 }
 

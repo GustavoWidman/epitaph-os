@@ -15,6 +15,7 @@ use crate::{
 
 mod basic;
 mod connection;
+mod device;
 mod exthdr;
 mod lookup;
 mod meta;
@@ -177,6 +178,7 @@ pub fn parse(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expression>> {
         b"byteorder" => Arc::new(basic::ByteOrder::parse(body, build)?),
         b"lookup" => Arc::new(Lookup::parse(body, build)?),
         b"dynset" => Arc::new(lookup::Dynset::parse(body, build)?),
+        b"dup" | b"fwd" => Arc::new(device::Send::parse(body, build, name == b"dup")?),
         b"payload" => payload::parse(body, build)?,
         b"exthdr" => Arc::new(exthdr::Exthdr::parse(body, build)?),
         b"meta" => Arc::new(meta::Meta::parse(body, build)?),

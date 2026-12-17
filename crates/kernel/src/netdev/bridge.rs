@@ -25,6 +25,7 @@ use core::{
 };
 
 use abi::Errno;
+use filter::context::Hook;
 use net::{
     bridge::{Audience, Flags, Heard, Origin, State, Station, Stations, Switch},
     netlink::{ifla_br, ifla_brport},
@@ -621,7 +622,7 @@ impl Bridge {
     }
 
     /// A frame that came by port `number`.
-    pub(super) fn input(&self, number: u16, frame: Frame) {
+    pub(super) fn input(&self, number: u16, mut frame: Frame) {
         let Some(layout) = self.layout.get() else {
             return;
         };
@@ -637,6 +638,10 @@ impl Bridge {
         if header.dst.0[..5] == RESERVED && !passes(&layout, header.dst.0[5]) {
             return;
         }
+        if !self.pass(&layout, Some(from), None, &mut frame, Hook::Prerouting) {
+            return drop();
+        }
+        let header = frame.header;
         let Some(vid) = layout.switch.enter(&port.vlans, header.tag) else {
             return drop();
         };
@@ -653,15 +658,15 @@ impl Bridge {
         }
         if header.dst.is_multicast() {
             self.flood(&layout, Some(from), vid, &frame);
-            return self.up(&layout, vid, frame, false);
+            return self.up(&layout, from, vid, frame, false);
         }
         let there = self.find(&layout, header.dst, vid);
         let ours = there.is_some_and(|station| station.origin == Origin::Local);
         if self.promiscuous.load(Ordering::Relaxed) && !ours {
-            self.up(&layout, vid, frame.clone(), false);
+            self.up(&layout, from, vid, frame.clone(), false);
         }
         match there {
-            _ if ours => self.up(&layout, vid, frame, true),
+            _ if ours => self.up(&layout, from, vid, frame, true),
             Some(station) => self.forward(&layout, Some(from), vid, station.port, frame),
             None => self.flood(&layout, Some(from), vid, &frame),
         }
@@ -669,7 +674,7 @@ impl Bridge {
 
     /// Hands `frame` to the bridge's own interface, for this machine if
     /// `ours` says so.
-    fn up(&self, layout: &Layout, vid: u16, mut frame: Frame, ours: bool) {
+    fn up(&self, layout: &Layout, from: usize, vid: u16, mut frame: Frame, ours: bool) {
         let Some(tag) = layout
             .switch
             .leave(&layout.switch.own, vid, frame.header.tag)
@@ -677,6 +682,9 @@ impl Bridge {
             return;
         };
         frame.header.tag = tag;
+        if !self.pass(layout, Some(from), None, &mut frame, Hook::Input) {
+            return;
+        }
         if let Some(own) = self.own() {
             backlog::receive_as(&own, frame, ours);
         }
@@ -700,6 +708,32 @@ impl Bridge {
         let vlans = &layout.switch.ports[to].vlans;
         if let Some(tag) = layout.switch.leave(vlans, vid, frame.header.tag) {
             frame.header.tag = tag;
+            self.send(layout, from, to, frame);
+        }
+    }
+
+    #[inline]
+    fn pass(
+        &self,
+        layout: &Layout,
+        from: Option<usize>,
+        to: Option<usize>,
+        frame: &mut Frame,
+        hook: Hook,
+    ) -> bool {
+        frame.filter.is_none()
+            || self.own().and_then(|port| port.link()).is_some_and(|own| {
+                inet::netfilter::frame::bridge(&own, layout, from, to, frame, hook)
+            })
+    }
+
+    fn send(&self, layout: &Layout, from: Option<usize>, to: usize, mut frame: Frame) {
+        let hook = if from.is_some() {
+            Hook::Forward
+        } else {
+            Hook::Output
+        };
+        if self.pass(layout, from, Some(to), &mut frame, hook) {
             backlog::send(&layout.members[to].port, frame);
         }
     }
@@ -712,7 +746,7 @@ impl Bridge {
             if let Some(tag) = switch.leave(vlans, vid, frame.header.tag) {
                 let mut frame = frame.clone();
                 frame.header.tag = tag;
-                backlog::send(&layout.members[to].port, frame);
+                self.send(layout, from, to, frame);
             }
         }
     }
