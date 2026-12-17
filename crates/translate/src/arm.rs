@@ -514,7 +514,10 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                     b.ordered()
                 }
             } else {
-                if m != SP && (m == d || m == n) {
+                // For constrained status/base overlap, use the incoming
+                // address and commit the status only after the access.
+                // The failed-reservation path writes it without a store.
+                if m != SP && m == d {
                     return None;
                 }
                 let held = b.alu(Eq, Reg(crate::RESERVATION), tag);
