@@ -215,3 +215,13 @@ fn snapshot_keeps_viewport_when_output_continues() {
     assert_eq!(text(&frame), "next\nlast!");
     assert_eq!(frame.cursor(), live.cursor());
 }
+
+#[test]
+fn palette_and_loaded_glyphs() {
+    let mut terminal = Terminal::new(2, 1, 0);
+    terminal.set_palette([7; 48]);
+    assert_eq!(terminal.palette(), [7; 48]);
+    let font = screen::Font::bitmap(8, 2, &[1, 2, 3, 4], &[[65, 1]]).unwrap();
+    assert_eq!(font.glyph('A'), Some(&[3, 4][..]));
+    assert!(screen::Font::bitmap(0, 2, &[], &[]).is_none());
+}

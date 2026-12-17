@@ -94,6 +94,36 @@ impl<'a> Font<'a> {
         })
     }
 
+    /// Packed rows for the console font ioctls.
+    pub fn bitmaps(&self) -> &[u8] {
+        self.data
+    }
+
+    /// Unicode aliases in the font, ordered by scalar.
+    pub fn aliases(&self) -> &[(char, usize)] {
+        self.aliases.as_deref().unwrap_or_default()
+    }
+
+    /// A console font with a separately supplied Unicode map.
+    pub fn bitmap(width: usize, height: usize, data: &'a [u8], map: &[[u16; 2]]) -> Option<Self> {
+        let size = width.div_ceil(8).checked_mul(height)?;
+        if size == 0 || !data.len().is_multiple_of(size) {
+            return None;
+        }
+        let mut aliases: Vec<_> = map
+            .iter()
+            .filter_map(|&[ch, index]| Some((char::from_u32(ch.into())?, index as usize)))
+            .collect();
+        aliases.sort_unstable();
+        Some(Self {
+            width,
+            height,
+            size,
+            data,
+            aliases: Some(aliases),
+        })
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }

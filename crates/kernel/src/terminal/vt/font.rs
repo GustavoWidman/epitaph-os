@@ -1,0 +1,203 @@
+//! Font ioctls use whole bytes per row and, unless requested otherwise,
+//! 32 rows per character. The renderer needs just the rows in use.
+use super::{changed, switch, Terminal};
+use crate::{display, uaccess};
+use abi::{Errno, Winsize};
+use alloc::{sync::Arc, vec, vec::Vec};
+use screen::Font;
+use vfs::Result;
+
+#[derive(Clone)]
+pub(super) struct Face {
+    width: usize,
+    height: usize,
+    data: Vec<u8>,
+    map: Vec<[u16; 2]>,
+}
+
+impl Face {
+    pub(super) fn builtin() -> Arc<Self> {
+        static DEFAULT: spin::Once<Arc<Face>> = spin::Once::new();
+        DEFAULT
+            .call_once(|| {
+                let font = Font::parse(screen::SMALL).unwrap();
+                let map = font
+                    .aliases()
+                    .iter()
+                    .filter_map(|&(ch, index)| Some([u16::try_from(ch as u32).ok()?, index as u16]))
+                    .collect();
+                Arc::new(Self {
+                    width: font.width(),
+                    height: font.height(),
+                    data: font.bitmaps().to_vec(),
+                    map,
+                })
+            })
+            .clone()
+    }
+
+    pub(super) fn font(&self) -> Font<'_> {
+        Font::bitmap(self.width, self.height, &self.data, &self.map).unwrap()
+    }
+
+    fn stride(&self) -> usize {
+        self.width.div_ceil(8) * self.height
+    }
+
+    fn count(&self) -> usize {
+        (self.data.len() / self.stride()).min(512)
+    }
+}
+
+/// Install a new grid and send SIGWINCH after dropping the line lock.
+pub(super) fn resize(tty: &Terminal, rows: u16, cols: u16, face: Option<Arc<Face>>) -> Result<()> {
+    let display = display::get().ok_or(Errno::ENODEV)?;
+    let (signal, group) = {
+        let mut state = tty.state.lock();
+        let screen = state.screen.as_mut().unwrap();
+        let font = face.as_ref().unwrap_or(&screen.face);
+        let width = display.width / font.width;
+        let height = display.height / font.height;
+        let cols = if cols == 0 { width } else { cols as usize };
+        let rows = if rows == 0 { height } else { rows as usize };
+        if cols == 0 || rows == 0 || cols > width || rows > height || rows * cols > 65536 {
+            return Err(Errno::EINVAL);
+        }
+        let size = Winsize {
+            ws_row: rows as u16,
+            ws_col: cols as u16,
+            ws_xpixel: (cols * font.width) as u16,
+            ws_ypixel: (rows * font.height) as u16,
+        };
+        if let Some(face) = face {
+            screen.face = face
+        }
+        screen.cells.resize(cols, rows);
+        (state.tty.set_window_size(size), state.foreground())
+    };
+    if let Some(signal) = signal {
+        super::super::signal_group(group, signal);
+        switch::event(8, tty.dev.minor, tty.dev.minor);
+    }
+    changed(tty.dev.minor);
+    Ok(())
+}
+
+fn operation(tty: &Terminal, arg: u64, face: Arc<Face>) -> Result<()> {
+    let [op, flags, width, height, count] = uaccess::read::<[u32; 5]>(arg)?;
+    let ptr = uaccess::read::<u64>(arg + 24)?;
+    match op {
+        0 | 4 => {
+            let height = height as usize;
+            let width = width as usize;
+            if !(1..=32).contains(&width)
+                || !(1..=32).contains(&height)
+                || !matches!(count, 256 | 512)
+            {
+                return Err(Errno::EINVAL);
+            }
+            let row = width.div_ceil(8);
+            let stride = row * if op == 4 { height } else { 32 };
+            let bytes = uaccess::read_vec(ptr, stride * count as usize)?;
+            let data = bytes
+                .chunks_exact(stride)
+                .flat_map(|glyph| glyph[..row * height].iter().copied())
+                .collect();
+            let font = Arc::new(Face {
+                width,
+                height,
+                data,
+                map: face.map.clone(),
+            });
+            resize(tty, 0, 0, Some(font))
+        }
+        1 | 5 => {
+            if ptr != 0 {
+                if width < face.width as u32
+                    || height < face.height as u32
+                    || count < face.count() as u32
+                {
+                    return Err(Errno::ENOSPC);
+                }
+                let stride = face.width.div_ceil(8) * if op == 5 { face.height } else { 32 };
+                let mut expanded = vec![0; stride * face.count()];
+                for (out, glyph) in expanded
+                    .chunks_exact_mut(stride)
+                    .zip(face.data.chunks_exact(face.stride()))
+                {
+                    out[..glyph.len()].copy_from_slice(glyph);
+                }
+                uaccess::copy_to_user(ptr, &expanded)?;
+            }
+            uaccess::write_all(
+                arg,
+                &[
+                    op,
+                    flags,
+                    face.width as u32,
+                    face.height as u32,
+                    face.count() as u32,
+                ],
+            )
+        }
+        2 => resize(tty, 0, 0, Some(Face::builtin())),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64) -> Result<()> {
+    let mut face = tty.state.lock().screen.as_ref().unwrap().face.clone();
+    match cmd {
+        0x4b72 => return operation(tty, arg, face),
+        0x4b6d => return resize(tty, 0, 0, Some(Face::builtin())),
+        0x4b66 => {
+            let capacity = uaccess::read::<u16>(arg)? as usize;
+            let pairs: Vec<_> = face
+                .map
+                .iter()
+                .copied()
+                .filter(|pair| (pair[1] as usize) < face.count())
+                .collect();
+            uaccess::write(arg, &(pairs.len() as u16))?;
+            if capacity < pairs.len() {
+                return Err(Errno::ENOMEM);
+            }
+            return uaccess::write_all(uaccess::read(arg + 8)?, &pairs);
+        }
+        0x4b67 => {
+            let count = uaccess::read::<u16>(arg)? as usize;
+            let mut pairs = vec![[0u16; 2]; count];
+            uaccess::read_all(uaccess::read(arg + 8)?, &mut pairs)?;
+            let map = &mut Arc::make_mut(&mut face).map;
+            pairs.extend_from_slice(map);
+            pairs.sort_by_key(|pair| pair[0]);
+            pairs.dedup_by_key(|pair| pair[0]);
+            *map = pairs;
+        }
+        0x4b68 => Arc::make_mut(&mut face).map.clear(),
+        0x4b70 => {
+            let palette = tty.state.lock().screen.as_ref().unwrap().cells.palette();
+            return uaccess::copy_to_user(arg, &palette);
+        }
+        0x4b71 => {
+            let palette = uaccess::read::<[u8; 48]>(arg)?;
+            let terminals = super::TERMINALS.lock().clone();
+            for terminal in terminals.iter().flatten() {
+                terminal
+                    .state
+                    .lock()
+                    .screen
+                    .as_mut()
+                    .unwrap()
+                    .cells
+                    .set_palette(palette);
+            }
+            changed(super::active());
+            return Ok(());
+        }
+        _ => return Err(Errno::ENOTTY),
+    }
+    tty.state.lock().screen.as_mut().unwrap().face = face;
+    changed(tty.dev.minor);
+    Ok(())
+}

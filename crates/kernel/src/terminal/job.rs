@@ -229,6 +229,9 @@ pub fn hang_up(terminal: &Arc<Terminal>, session_ends: bool) {
     if session_ends {
         signal_group(foreground, Signal::SIGHUP);
     }
+    if matches!(terminal.line, Line::Virtual) {
+        super::vt::switch::hung_up(terminal);
+    }
     terminal.side.announce(HUNG_UP);
     if let Some(master) = terminal.master() {
         master.side.announce(HUNG_UP);
@@ -241,6 +244,7 @@ pub fn hang_up(terminal: &Arc<Terminal>, session_ends: bool) {
 /// last one, gets `SIGHUP` and `SIGCONT`.
 /// `children` are the process's, still its own.
 pub fn process_ends(process: &Arc<Process>, children: &[Arc<Process>]) {
+    super::vt::switch::departed(process);
     let group = process.group();
     if group.sid == process.pid() {
         let left = process.controlling.lock().left.take();

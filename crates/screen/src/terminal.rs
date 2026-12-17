@@ -102,6 +102,27 @@ impl Terminal {
         }
     }
 
+    /// Linux palette, in red, green, blue order.
+    pub fn palette(&self) -> [u8; 48] {
+        let mut bytes = [0; 48];
+        for (rgb, color) in bytes.chunks_exact_mut(3).zip(self.colors) {
+            rgb.copy_from_slice(&color.to_be_bytes()[1..]);
+        }
+        bytes
+    }
+
+    /// Replace all sixteen indexed colors.
+    pub fn set_palette(&mut self, bytes: [u8; 48]) {
+        for (color, rgb) in self.colors.iter_mut().zip(bytes.chunks_exact(3)) {
+            *color = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
+        }
+    }
+
+    /// Scroll the viewport by a signed number of rows towards live output.
+    pub fn scroll(&mut self, rows: i32) {
+        self.scrollback(self.page.offset.saturating_add_signed(-(rows as isize)));
+    }
+
     pub fn cols(&self) -> usize {
         self.page.cols
     }
