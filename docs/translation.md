@@ -300,7 +300,10 @@ not authenticate the writer. The runtime enforces the following trust policy:
   rejecting a symlink in any path component. It must be a directory owned by the
   effective UID with no group or other write bits (`mode & 0o022 == 0`);
   otherwise the cache stays off.
-- No directory descriptor is kept open across guest execution. After loading the
+- No descriptor is kept while the guest runs, except during the flush itself,
+  when other threads of an exiting or exec-ing process may still be running (a
+  sibling could close or `dup2` over that descriptor before `renameat`, though
+  the same user can already write to the directory). After loading the
   snapshot, the runtime records `st_dev` and `st_ino` and closes both
   descriptors. At flush time, it reopens the directory with the same `openat2`
   and `fstat` checks and publishes only if `st_dev` and `st_ino` still match.
@@ -343,11 +346,15 @@ branch targets fall outside the guest user address range or wrap around are not
 cached because their back-edge poll placement depends on the load address.
 `exit_group`, the `exit` of the last live thread, `execve` and `execveat` flush
 dirty snapshots (individual non-final thread exits do not). Before publishing,
-the writer removes any regular `units-*.tmp.<pid>.<nonce>` file owned by the
-effective UID whose `mtime` is more than an hour old. Publication writes to an
-exclusively created temporary file named with the PID and 64 random bits, calls
-`fsync`, and renames the complete file into place relative to the reopened
-directory descriptor so a killed writer cannot block later writes. Concurrent
+the writer scans the directory and removes up to 64 regular files per flush
+matching `units-arm.tmp.<16-hex-pid>.<16-hex-nonce>` or
+`units-x86.tmp.<16-hex-pid>.<16-hex-nonce>` (lowercase hexadecimal, 47 bytes
+total) that are owned by the effective UID and whose `mtime` is more than an
+hour old (`newfstatat` with `AT_SYMLINK_NOFOLLOW`, so directories and symlinks
+are left alone). Publication writes to an exclusively created temporary file
+with the same pattern, calls `fsync`, and renames the complete file into place
+relative to the reopened directory descriptor so a killed writer cannot block
+later writes. Concurrent
 readers get one complete version. Concurrent writers can lose additions when the
 last rename wins. A signal can discard unflushed work. Each host has a limit of
 8 MiB per snapshot and evicts the oldest complete records in batches. A
@@ -557,24 +564,26 @@ These timings use four virtual CPUs and the median of three boots.
 Arm runs on hardware with x86-64 programs. The reverse direction uses
 `--arch x86_64` under QEMU TCG with Arm programs. TCG also translates
 the x86 instructions installed from the cache, so these numbers
-describe the emulator as well as the guest runtime. Base uses the
-translator from `385e655c2` with the same two-architecture clock driver.
-Off uses the cache-capable translator with the variable unset.
+describe the emulator as well as the guest runtime. Arm `base` is the same tree without the cache, measured with the same
+three-round `EPITAPH_TRANSLATE_WORK=startup` command as Arm
+`off`/`cold`/`warm`.
+`x86 TCG` `base` was measured separately on release 0.128.0 with the two-architecture
+clock driver. Off uses the cache-capable translator with the variable unset.
 
 | Host | Cache | Native entry (µs) | Translated entry (µs) | Translated `true` (ms) | 200 commands (s) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Arm | base | 6.958 | 23.583 | 14.367 | — |
+| Arm | base | 6.291 | 20.458 | 12.591 | — |
 | Arm | off | 7.333 | 25.416 | 10.189 | — |
 | Arm | cold | 6.666 | 28.541 | 10.812 | 1.557 |
 | Arm | warm | 6.750 | 25.666 | 2.438 | 1.433 |
-| x86 TCG | base | 165.145 | 647.999 | 447.158 | — |
+| x86 TCG | base (0.128.0) | 165.145 | 647.999 | 447.158 | — |
 | x86 TCG | off | 106.083 | 478.988 | 357.001 | — |
 | x86 TCG | cold | 120.040 | 643.982 | 379.135 | 74.333 |
 | x86 TCG | warm | 119.002 | 570.983 | 277.483 | 72.290 |
 
 On Arm, translated entry time was 25.416 µs with the cache off (22.083–26.541 µs),
 28.541 µs cold (28.208–31.083 µs), and 25.666 µs warm (25.083–29.791 µs),
-compared to 23.583 µs on base. A tiny static program has little translation to
+compared to 20.458 µs (19.875–22.125 µs) without the cache. A tiny static program has little translation to
 amortize the directory lookup and snapshot handling. For dynamic `true`, a warm
 run took 2.438 ms (22.5% of the 10.812 ms cold time, a 4.43× speedup); cold time
 includes saving the snapshot and was 0.62 ms above the same build with the cache
@@ -594,7 +603,7 @@ ratio is the median of three boots with process startup subtracted.
 
 Each entry gives elapsed time divided by native time after subtracting
 startup, as a median and range across three complete four-CPU boots.
-Base runs the same fixed counts on `385e655c2`. Each workload ran in
+Base runs the same fixed counts on release 0.128.0. Each workload ran in
 one or more selected groups, with three boots per build. Cold and warm
 ran in sequence on the same boot, each with its own native samples.
 Every output comparison passed. Compare ratios within a host. The
