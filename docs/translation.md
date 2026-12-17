@@ -365,3 +365,12 @@ The latter includes entering the dispatcher to execute RDTSC. The
 coreutils measurement ends when the parent returns from waiting for
 the child, so it also includes process teardown and wakeup. Each boot
 reports the median of 21 samples for each program.
+
+On Arm hardware with four virtual CPUs, the medians over three boots
+were 7.71 µs to native entry, 25.46 µs to translated entry and 24.11 ms
+to the end of x86 coreutils `true`. To separate generation from execution,
+a diagnostic build read the counter around each miss, from instruction
+fetch through inserting and linking the unit. In that build `true`
+took 26.81 ms, including 25.78 ms generating and publishing 2,758 units
+across the loader, libc and program. This is about 96% of elapsed time.
+The translator keeps no generated code across exec.
