@@ -49,6 +49,11 @@ pub enum Error {
 }
 pub type Result<T> = core::result::Result<T, Error>;
 
+// The host library dispatches to the CPU's CRC-32C instructions.
+#[cfg(not(target_os = "none"))]
+use crc32c::crc32c as crc;
+
+#[cfg(target_os = "none")]
 fn crc(bytes: &[u8]) -> u32 {
     const CRC: crc::Crc<u32, crc::Table<16>> =
         crc::Crc::<u32, crc::Table<16>>::new(&crc::CRC_32_ISCSI);
