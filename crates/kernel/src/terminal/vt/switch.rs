@@ -13,12 +13,15 @@ use crate::{
 };
 use abi::{Errno, Signal};
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Once;
 use vfs::{PollEvents, Result};
 
 static SERIALIZE: Mutex<()> = Mutex::new(());
 static LOCKED: AtomicBool = AtomicBool::new(false);
+// One bit per VT_PROCESS terminal. Most process exits have no owner to check.
+static CONTROLLED: AtomicU64 = AtomicU64::new(0);
+/// Switches observed by readers of tty0/active.
 pub(super) static GENERATION: AtomicU32 = AtomicU32::new(0);
 static EVENTS: IrqSpinLock<[[u32; 4]; 4]> = IrqSpinLock::new([[0; 4]; 4]);
 
@@ -35,6 +38,7 @@ fn head() -> &'static Arc<Head> {
     HEAD.call_once(|| Arc::new(Head::new()))
 }
 
+/// Publish a switch, blanking change or resize for VT_WAITEVENT.
 pub(super) fn event(kind: u32, old: u32, new: u32) {
     let mut events = EVENTS.lock();
     let slot = &mut events[kind.trailing_zeros() as usize];
@@ -75,6 +79,13 @@ fn install(terminal: &Terminal, arg: u64) -> Result<()> {
         owner: Arc::downgrade(process::current().process()),
         pending: None,
     };
+    let _guard = SERIALIZE.lock();
+    let bit = 1 << terminal.dev.minor;
+    if bytes[0] == 1 {
+        CONTROLLED.fetch_or(bit, Ordering::Release);
+    } else {
+        CONTROLLED.fetch_and(!bit, Ordering::Release);
+    }
     terminal.state.lock().screen.as_mut().unwrap().mode = mode;
     Ok(())
 }
@@ -111,6 +122,7 @@ fn finish(to: u32) -> Result<()> {
 fn reset(terminal: &Terminal) {
     let mut state = terminal.state.lock();
     let screen = state.screen.as_mut().unwrap();
+    CONTROLLED.fetch_and(!(1 << terminal.dev.minor), Ordering::Release);
     screen.mode = Mode::default();
     screen.graphics = false;
     screen.keyboard.mode = keymap::Mode::Unicode;
@@ -166,12 +178,18 @@ fn release(terminal: &Terminal, answer: u64) -> Result<()> {
 
 /// Never leave a pending switch dependent on a departed controller.
 pub(crate) fn departed(owner: &Arc<Process>) {
-    if crate::display::get().is_none() {
+    if CONTROLLED.load(Ordering::Acquire) == 0 {
         return;
     }
     let _guard = SERIALIZE.lock();
-    let terminals = TERMINALS.lock().clone();
-    for tty in terminals.iter().flatten() {
+    let mut controlled = CONTROLLED.load(Ordering::Acquire);
+    while controlled != 0 {
+        let index = controlled.trailing_zeros() as usize;
+        controlled &= controlled - 1;
+        let terminal = TERMINALS.lock()[index].clone();
+        let Some(tty) = terminal.as_ref() else {
+            continue;
+        };
         let mode = tty.state.lock().screen.as_ref().unwrap().mode.clone();
         if mode.bytes[0] == 1 && mode.owner.ptr_eq(&Arc::downgrade(owner)) {
             reset(tty);
@@ -215,6 +233,7 @@ fn deallocate(n: u32) -> Result<()> {
         return Err(Errno::ENXIO);
     }
     let _guard = SERIALIZE.lock();
+    let _allocation = super::ALLOCATION.lock();
     let mut removed = alloc::vec::Vec::new();
     let mut terminals = TERMINALS.lock();
     for (index, entry) in terminals.iter_mut().enumerate().skip(1) {
@@ -226,7 +245,8 @@ fn deallocate(n: u32) -> Result<()> {
             if n != 0 {
                 return Err(Errno::EBUSY);
             }
-        } else if number != 1 {
+        } else if number != 1 && entry.is_some() {
+            CONTROLLED.fetch_and(!(1 << number), Ordering::Release);
             *entry = None;
             removed.push(number);
         }
@@ -236,6 +256,7 @@ fn deallocate(n: u32) -> Result<()> {
     Ok(())
 }
 
+/// Terminal switching and process control requests.
 pub(super) fn ioctl(terminal: &Terminal, cmd: u32, arg: u64) -> Result<u64> {
     let number = arg as u32;
     match cmd {

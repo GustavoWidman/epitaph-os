@@ -7,15 +7,17 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use screen::Font;
 use vfs::Result;
 
+/// An immutable renderer snapshot, shared until the console changes font.
 #[derive(Clone)]
 pub(super) struct Face {
-    width: usize,
-    height: usize,
+    pub(super) width: usize,
+    pub(super) height: usize,
     data: Vec<u8>,
     map: Vec<[u16; 2]>,
 }
 
 impl Face {
+    /// The same initial font for every terminal.
     pub(super) fn builtin() -> Arc<Self> {
         static DEFAULT: spin::Once<Arc<Face>> = spin::Once::new();
         DEFAULT
@@ -36,6 +38,7 @@ impl Face {
             .clone()
     }
 
+    /// Borrow the glyph rows and resolve Unicode aliases for drawing.
     pub(super) fn font(&self) -> Font<'_> {
         Font::bitmap(self.width, self.height, &self.data, &self.map).unwrap()
     }
@@ -83,8 +86,11 @@ pub(super) fn resize(tty: &Terminal, rows: u16, cols: u16, face: Option<Arc<Face
     Ok(())
 }
 
-fn operation(tty: &Terminal, arg: u64, face: Arc<Face>) -> Result<()> {
+fn operation(tty: &Terminal, arg: u64, face: Arc<Face>, permit: bool) -> Result<()> {
     let [op, flags, width, height, count] = uaccess::read::<[u32; 5]>(arg)?;
+    if !permit && !matches!(op, 1 | 5) {
+        return Err(Errno::EPERM);
+    }
     let ptr = uaccess::read::<u64>(arg + 24)?;
     match op {
         0 | 4 => {
@@ -145,10 +151,11 @@ fn operation(tty: &Terminal, arg: u64, face: Arc<Face>) -> Result<()> {
     }
 }
 
-pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64) -> Result<()> {
+/// Font, Unicode mapping and palette requests.
+pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64, permit: bool) -> Result<()> {
     let mut face = tty.state.lock().screen.as_ref().unwrap().face.clone();
     match cmd {
-        0x4b72 => return operation(tty, arg, face),
+        0x4b72 => return operation(tty, arg, face, permit),
         0x4b6d => return resize(tty, 0, 0, Some(Face::builtin())),
         0x4b66 => {
             let capacity = uaccess::read::<u16>(arg)? as usize;

@@ -9,7 +9,7 @@ use crate::{
     device::{self, What},
     display::{self, Display},
     sched,
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, Mutex},
 };
 use abi::{Errno, OpenFlags, Winsize};
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
@@ -17,13 +17,18 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
-use screen::{Font, Renderer};
+use screen::Renderer;
 use tty::Tty;
 use vfs::Dev;
 
 const LAST: u32 = 63;
 static ACTIVE: AtomicU32 = AtomicU32::new(1);
 static TERMINALS: IrqSpinLock<Vec<Option<Arc<Terminal>>>> = IrqSpinLock::new(Vec::new());
+// Serialize creation with removal of the matching screen dump nodes.
+static ALLOCATION: Mutex<()> = Mutex::new(());
+// Entering graphics mode waits for the last text frame to finish.
+static PAINT: Mutex<()> = Mutex::new(());
+static INVALID: AtomicBool = AtomicBool::new(false);
 static WORK: sched::WaitQueue = sched::WaitQueue::new();
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
@@ -66,15 +71,19 @@ pub(super) fn get(number: u32) -> Result<Arc<Terminal>, Errno> {
     if number > LAST {
         return Err(Errno::ENXIO);
     }
-    let mut terminals = TERMINALS.lock();
     let index = number as usize;
-    if terminals.len() <= index {
-        terminals.resize(index + 1, None);
+    if let Some(Some(tty)) = TERMINALS.lock().get(index) {
+        return Ok(tty.clone());
     }
-    if let Some(tty) = &terminals[index] {
+    let _allocation = ALLOCATION.lock();
+    if let Some(Some(tty)) = TERMINALS.lock().get(index) {
         return Ok(tty.clone());
     }
     let tty = create(display, number);
+    let mut terminals = TERMINALS.lock();
+    if terminals.len() <= index {
+        terminals.resize(index + 1, None);
+    }
     terminals[index] = Some(tty.clone());
     drop(terminals);
     if number != 1 {
@@ -84,9 +93,9 @@ pub(super) fn get(number: u32) -> Result<Arc<Terminal>, Errno> {
 }
 
 fn create(display: Display, number: u32) -> Arc<Terminal> {
-    let font = Font::parse(screen::SMALL).unwrap();
-    let cols = display.width / font.width();
-    let rows = display.height / font.height();
+    let face = font::Face::builtin();
+    let cols = display.width / face.width;
+    let rows = display.height / face.height;
     let mut tty = Tty::new();
     tty.set_window_size(Winsize {
         ws_col: cols as u16,
@@ -97,7 +106,7 @@ fn create(display: Display, number: u32) -> Arc<Terminal> {
     let terminal = Terminal::new(Dev::new(4, number), Line::Virtual, tty);
     terminal.state.lock().screen = Some(Box::new(Screen {
         cells: screen::Terminal::new(cols, rows, 256),
-        face: font::Face::builtin(),
+        face,
         mode: switch::Mode::default(),
         graphics: false,
         keyboard: keymap::Keyboard::default(),
@@ -129,6 +138,11 @@ pub(super) fn changed(number: u32) {
         return;
     }
     vcs::update(0);
+    log_ready();
+}
+
+/// The log interrupt only wakes the worker.
+pub(crate) fn log_ready() {
     if !DIRTY.swap(true, Ordering::AcqRel) {
         WORK.wake_one();
     }
@@ -148,7 +162,19 @@ fn draw(mut display: Display) {
         if let Some(cursor) = &mut cursor {
             let destination =
                 get(REDIRECT.load(Ordering::Acquire)).unwrap_or_else(|_| terminal.clone());
-            drain_log(cursor, &destination);
+            if drain_log(cursor, &destination) {
+                vcs::update(destination.dev.minor);
+                if destination.dev.minor == active() {
+                    vcs::update(0);
+                }
+            }
+        }
+        let paint = PAINT.lock();
+        if terminal.dev.minor != active() {
+            continue;
+        }
+        if INVALID.swap(false, Ordering::Acquire) {
+            renderer.invalidate();
         }
         let next = {
             let state = terminal.state.lock();
@@ -169,21 +195,18 @@ fn draw(mut display: Display) {
             frame.write(b"\x1b[0m\x1b[2J\x1b[?25l");
         }
         renderer.draw(&frame, &mut display);
+        drop(paint);
+        drop(terminal);
         sched::sleep(Duration::from_nanos(16_666_667));
     }
 }
 
-/// The log interrupt only wakes the worker.
-pub(crate) fn log_ready() {
-    changed(active());
-}
-
-fn drain_log(cursor: &mut klog::Cursor, terminal: &Terminal) {
+fn drain_log(cursor: &mut klog::Cursor, terminal: &Terminal) -> bool {
     let mut text = [0; klog::TEXT_MAX];
     // Limit each frame even if another CPU is filling the ring continuously.
-    for _ in 0..128 {
+    for record in 0..128 {
         let Some(n) = crate::log::next(cursor, &mut text) else {
-            return;
+            return record != 0;
         };
         let mut state = terminal.state.lock();
         let cells = &mut state.screen.as_mut().unwrap().cells;
@@ -194,6 +217,7 @@ fn drain_log(cursor: &mut klog::Cursor, terminal: &Terminal) {
         cells.take_replies();
     }
     log_ready();
+    true
 }
 
 static SWITCHES: spin::Once<Arc<crate::poll::Head>> = spin::Once::new();
@@ -258,8 +282,7 @@ pub(super) fn ioctl(tty: &Arc<Terminal>, cmd: u32, arg: u64) -> vfs::Result<u64>
     use crate::{process, uaccess};
     let permit =
         super::job::is_controlling(tty) || process::capable(cred::Capability::SysTtyConfig);
-    let mutates = match cmd {
-        0x4b72 => !matches!(uaccess::read::<u32>(arg)?, 1 | 5),
+    let mutates = matches!(cmd,
         0x5602
         | 0x5605..=0x5607
         | 0x5609..=0x560c
@@ -279,9 +302,7 @@ pub(super) fn ioctl(tty: &Arc<Terminal>, cmd: u32, arg: u64) -> vfs::Result<u64>
         | 0x4b68
         | 0x4b6d
         | 0x4b71
-        | 0x4bfb => true,
-        _ => false,
-    };
+        | 0x4bfb);
     if mutates && !permit {
         return Err(Errno::EPERM);
     }
@@ -289,7 +310,9 @@ pub(super) fn ioctl(tty: &Arc<Terminal>, cmd: u32, arg: u64) -> vfs::Result<u64>
         0x5600..=0x560f | 0x80085610 => return switch::ioctl(tty, cmd, arg),
         0x4b2f | 0x4b30 => {}
         0x4b3a if arg <= 3 => {
+            let _paint = PAINT.lock();
             tty.state.lock().screen.as_mut().unwrap().graphics = arg == 1;
+            INVALID.store(true, Ordering::Release);
             changed(tty.dev.minor);
         }
         0x4b3a => return Err(Errno::EINVAL),
@@ -297,7 +320,7 @@ pub(super) fn ioctl(tty: &Arc<Terminal>, cmd: u32, arg: u64) -> vfs::Result<u64>
             let graphics = tty.state.lock().screen.as_ref().unwrap().graphics;
             uaccess::write(arg, &i32::from(graphics))?;
         }
-        0x4b66..=0x4b68 | 0x4b6d | 0x4b70..=0x4b72 => font::ioctl(tty, cmd, arg)?,
+        0x4b66..=0x4b68 | 0x4b6d | 0x4b70..=0x4b72 => font::ioctl(tty, cmd, arg, permit)?,
         0x541c => return linux(arg, permit),
         _ => keyboard::ioctl(tty, cmd, arg)?,
     }
