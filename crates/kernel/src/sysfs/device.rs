@@ -264,6 +264,10 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
     };
     let none = own(&[]);
     match &device.what {
+        What::AtaPortClass(number) => {
+            const PORT: &[File<u32>] = &[File::text("port_no", |number| Ok(format!("{number}\n")))];
+            with(&of("", PORT, number), &none)
+        }
         What::Pci(function) => with(&of("", PCI, function), &none),
         What::Virtio(_) => with(&own(VIRTIO), &none),
         What::ScsiUnit(identity) | What::Optical(identity) => {

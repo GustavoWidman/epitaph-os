@@ -79,6 +79,7 @@ pub enum What {
         modalias: &'static str,
     },
     AtaPort,
+    AtaPortClass(u32),
     Optical(scsi::Identity),
     ScsiHost,
     ScsiTarget,
@@ -102,7 +103,8 @@ pub enum Subsystem {
 
 impl Subsystem {
     pub const BUSES: [&'static str; 6] = ["cpu", "node", "pci", "platform", "scsi", "virtio"];
-    pub const CLASSES: [&'static str; 6] = ["block", "mem", "misc", "net", "nvme", "tty"];
+    pub const CLASSES: [&'static str; 7] =
+        ["ata_port", "block", "mem", "misc", "net", "nvme", "tty"];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -133,6 +135,7 @@ impl What {
             What::Virtio(_) => Bus("virtio"),
             What::Platform { .. } => Bus("platform"),
             What::ScsiHost | What::ScsiTarget | What::ScsiUnit(_) | What::Optical(_) => Bus("scsi"),
+            What::AtaPortClass(_) => Class("ata_port"),
             What::Nvme(_) => Class("nvme"),
             What::Block(_) => Class("block"),
             What::Node(node) => Class(node.class),
