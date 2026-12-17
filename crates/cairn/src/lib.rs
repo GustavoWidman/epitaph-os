@@ -67,9 +67,10 @@ fn u64le(bytes: &mut &[u8]) -> Result<u64> {
     Ok(u64::from_le_bytes(take(bytes, 8)?.try_into().unwrap()))
 }
 
-// The log holds ordinary item replacements and deletions, plus three
-// operations on data. NEW installs a freshly allocated extent, FREE retires
-// part of one, and PAGE replaces a single block in place at checkpoint.
+// The log holds ordinary item replacements and deletions, plus
+// operations on data. NEW names a fresh extent already sent to disk.
+// LOGGED carries a fresh extent's data, PAGE replaces existing blocks
+// in place at checkpoint and FREE retires a run.
 const INODE: u8 = 1;
 const NAME: u8 = 2;
 const INLINE: u8 = 3;
@@ -78,6 +79,7 @@ const PARENT: u8 = 5;
 const NEW: u8 = 6;
 const FREE: u8 = 7;
 const PAGE: u8 = 8;
+const LOGGED: u8 = 9;
 type Change = (Key, Option<Vec<u8>>);
 
 pub struct Volume<D> {

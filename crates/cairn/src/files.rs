@@ -1,6 +1,7 @@
 use super::*;
 
 const INLINE_LIMIT: usize = BLOCK - 1;
+const DIRECT: usize = 64 * 1024;
 const RUN: usize = 256 * BLOCK;
 
 fn kind(tag: u8) -> Result<Kind> {
@@ -180,7 +181,7 @@ impl<D: Device> Volume<D> {
             if data.len() <= INLINE_LIMIT {
                 changes.push((Key(id, INLINE, 0), Some(data.to_vec())));
             } else {
-                self.allocate(id, 0, data, &mut changes)?;
+                self.allocate(id, 0, data, data.len() < DIRECT, &mut changes)?;
             }
         }
         self.record(changes)?;
@@ -192,27 +193,43 @@ impl<D: Device> Volume<D> {
         id: u64,
         start: usize,
         data: &[u8],
+        logged: bool,
         changes: &mut Vec<Change>,
     ) -> Result<()> {
         for (i, bytes) in data.chunks(RUN).enumerate() {
-            let mut padded;
-            let bytes = if bytes.len().is_multiple_of(BLOCK) {
-                bytes
+            let count = bytes.len().div_ceil(BLOCK);
+            let block = self.space.allocate(count as u32)?;
+            let index = (start + i * (RUN / BLOCK)) as u64;
+            if logged {
+                let mut v = Vec::with_capacity(4 + bytes.len());
+                v.extend(block.to_le_bytes());
+                v.extend(bytes);
+                changes.push((Key(id, LOGGED, index), Some(v)));
             } else {
-                padded = bytes.to_vec();
-                padded.resize(bytes.len().next_multiple_of(BLOCK), 0);
-                &padded
-            };
-            let block = self.space.allocate((bytes.len() / BLOCK) as u32)?;
-            self.disk.write(block, bytes)?;
-            let mut v = block.to_le_bytes().to_vec();
-            v.extend((self.generation + 1).to_le_bytes());
-            for page in bytes.as_chunks::<BLOCK>().0.iter() {
-                v.extend(crc(page).to_le_bytes());
+                let mut padded;
+                let bytes = if bytes.len().is_multiple_of(BLOCK) {
+                    bytes
+                } else {
+                    padded = Vec::with_capacity(count * BLOCK);
+                    padded.extend(bytes);
+                    padded.resize(count * BLOCK, 0);
+                    &padded
+                };
+                self.disk.write(block, bytes)?;
+                changes.push((Key(id, NEW, index), Some(self.descriptor(block, bytes))));
             }
-            changes.push((Key(id, NEW, (start + i * (RUN / BLOCK)) as u64), Some(v)));
         }
         Ok(())
+    }
+
+    fn descriptor(&self, block: u32, data: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(12 + 4 * (data.len() / BLOCK));
+        v.extend(block.to_le_bytes());
+        v.extend((self.generation + 1).to_le_bytes());
+        for page in data.as_chunks::<BLOCK>().0 {
+            v.extend(crc(page).to_le_bytes());
+        }
+        v
     }
 
     fn extent(&self, id: u64, index: usize) -> Result<(Key, Extent<'_>, usize)> {
@@ -284,6 +301,7 @@ impl<D: Device> Volume<D> {
             return Ok(());
         }
         let end = offset.checked_add(data.len()).ok_or(Error::Invalid)?;
+        let logged = data.len() < DIRECT;
         let mut changes = Vec::new();
         let inline = Key(id, INLINE, 0);
         if let Some(old) = self.tree.get(inline) {
@@ -294,24 +312,27 @@ impl<D: Device> Volume<D> {
                 changes.push((inline, Some(v)));
             } else {
                 changes.push((inline, None));
-                self.allocate(id, 0, &v, &mut changes)?;
+                self.allocate(id, 0, &v, logged, &mut changes)?;
             }
         } else if offset == size && offset.is_multiple_of(BLOCK) {
-            self.allocate(id, offset / BLOCK, data, &mut changes)?;
+            self.allocate(id, offset / BLOCK, data, logged, &mut changes)?;
         } else {
             let start = offset / BLOCK;
             let last = end.div_ceil(BLOCK);
             let old_end = last.min(size.div_ceil(BLOCK));
             // Replay must still be able to verify the original allocation if
             // a checkpoint stops half way through writing pages in place.
-            if data.len() < 65536 {
+            if logged {
                 let mut index = start;
                 while index < old_end {
                     let (_, e, pos) = self.extent(id, index)?;
                     let whole = pos == 0
                         && offset <= index * BLOCK
                         && end >= size.min((index + e.count()) * BLOCK);
-                    if !whole && e.birth > self.checkpoint_generation {
+                    if !whole
+                        && e.birth > self.checkpoint_generation
+                        && !self.pages.contains_key(&(e.block + pos as u32))
+                    {
                         self.checkpoint()?;
                         break;
                     }
@@ -333,7 +354,7 @@ impl<D: Device> Volume<D> {
                 let complete = pos == 0
                     && offset <= index * BLOCK
                     && end >= size.min((index + e.count()) * BLOCK);
-                if complete || data.len() >= 65536 {
+                if complete || !logged {
                     changes.push((key, None));
                     if pos != 0 {
                         changes.push((key, Some(e.slice(0, pos))));
@@ -352,6 +373,7 @@ impl<D: Device> Volume<D> {
                         id,
                         index,
                         &buf[(index - start) * BLOCK..][..count * BLOCK],
+                        logged,
                         &mut changes,
                     )?;
                 } else {
@@ -365,7 +387,13 @@ impl<D: Device> Volume<D> {
                 index += count;
             }
             if last > old_end {
-                self.allocate(id, old_end, &buf[(old_end - start) * BLOCK..], &mut changes)?;
+                self.allocate(
+                    id,
+                    old_end,
+                    &buf[(old_end - start) * BLOCK..],
+                    logged,
+                    &mut changes,
+                )?;
             }
         }
         changes.push((
@@ -410,6 +438,30 @@ impl<D: Device> Volume<D> {
     pub(super) fn apply(&mut self, changes: Vec<Change>, replay: bool) -> Result<()> {
         for (mut key, value) in changes {
             match key.1 {
+                LOGGED => {
+                    let mut bytes = value.as_deref().ok_or(Error::Corrupt)?;
+                    let block = u32le(&mut bytes)?;
+                    if bytes.is_empty() || bytes.len() > RUN {
+                        return Err(Error::Corrupt);
+                    }
+                    let count = bytes.len().div_ceil(BLOCK);
+                    if replay {
+                        self.space.claim(block, count as u32)?;
+                    }
+                    let mut v = Vec::with_capacity(12 + 4 * count);
+                    v.extend(block.to_le_bytes());
+                    v.extend((self.generation + 1).to_le_bytes());
+                    for (i, data) in bytes.chunks(BLOCK).enumerate() {
+                        let mut page = Vec::with_capacity(BLOCK);
+                        page.extend(data);
+                        page.resize(BLOCK, 0);
+                        v.extend(crc(&page).to_le_bytes());
+                        self.pages.insert(block + i as u32, page);
+                    }
+                    key.1 = EXTENT;
+                    self.tree.set(key, Some(v));
+                    continue;
+                }
                 NEW => {
                     let e = Extent::parse(value.as_deref().ok_or(Error::Corrupt)?)?;
                     if replay {

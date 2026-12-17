@@ -108,9 +108,12 @@ fn broken_tail_and_alternate_root() -> Result<()> {
     fs.fsync(id)?;
     fs.append(id, &[4; BLOCK])?;
     fs.fsync(id)?;
-    let mut lost = fs.disk.clone();
-    lost.sectors.remove(&first_sector(block_of(&fs, id, 0)));
-    check(&mut Volume::mount(lost)?, id, b"hi");
+    // Losing any sector of the append must discard the whole record.
+    for sector in LOG_START + 1..LOG_START + u64::from(fs.used) {
+        let mut lost = fs.disk.clone();
+        assert!(lost.sectors.remove(&sector).is_some());
+        check(&mut Volume::mount(lost)?, id, b"hi");
+    }
     let mut torn = fs.disk.clone();
     torn.sectors.get_mut(&(LOG_START + 1)).unwrap()[38] ^= 1;
     check(&mut Volume::mount(torn)?, id, b"hi");
@@ -149,6 +152,7 @@ struct Power {
     files: usize,
     appends: usize,
     cuts: usize,
+    flushes: usize,
 }
 
 impl Power {
@@ -210,13 +214,17 @@ impl Device for Power {
         self.cut()
     }
     fn flush(&mut self) -> Result<()> {
+        // A cut at the flush can still lose everything since the last one.
+        self.flushes += 1;
+        self.cut()?;
         let disk = &mut self.recovered.disk;
         for (sector, data) in self.pending.drain(..) {
             for (i, page) in data.as_chunks::<SECTOR>().0.iter().enumerate() {
                 let old = disk.sectors.insert(sector + i as u64, page.to_vec());
                 assert!(
                     old.is_none()
-                        || (sector + (i as u64) < LOG_START + u64::from(SECTORS)
+                        || ((LOG_START..LOG_START + u64::from(SECTORS))
+                            .contains(&(sector + i as u64))
                             && old.unwrap() == [0; SECTOR])
                 );
             }
@@ -235,6 +243,7 @@ fn every_write_of_durable_creates_and_appends() -> Result<()> {
         files: 0,
         appends: 0,
         cuts: 0,
+        flushes: 0,
     })?;
     let dir = fs.mkdir(ROOT, b"small")?;
     for i in 0..COUNT {
@@ -244,6 +253,7 @@ fn every_write_of_durable_creates_and_appends() -> Result<()> {
     }
     fs.fsync(dir)?;
     fs.disk.cut()?;
+    assert_eq!((fs.disk.cuts, fs.disk.flushes), (COUNT, COUNT + 1));
     let id = fs.file(ROOT, b"append", &[])?;
     for i in 0..COUNT {
         fs.append(id, &pattern::<BLOCK>(i))?;
@@ -251,7 +261,7 @@ fn every_write_of_durable_creates_and_appends() -> Result<()> {
         fs.disk.appends += 1;
     }
     fs.disk.cut()?;
-    assert_eq!(fs.disk.cuts, 3 * COUNT);
+    assert_eq!((fs.disk.cuts, fs.disk.flushes), (2 * COUNT, 2 * COUNT + 1));
     Ok(())
 }
 
@@ -290,5 +300,58 @@ fn replay_repairs_an_interrupted_in_place_write() -> Result<()> {
     check(&mut fs, id, &expected);
     fs.disk.sectors.get_mut(&first_sector(block + 2)).unwrap()[0] ^= 1;
     assert_eq!(fs.read(id, 2 * BLOCK, &mut [0]), Err(Error::Corrupt));
+    Ok(())
+}
+
+#[test]
+fn missing_direct_write_ends_replay() -> Result<()> {
+    let mut fs = Volume::format(Disk::default())?;
+    let id = fs.file(ROOT, b"x", b"hi")?;
+    fs.fsync(id)?;
+    fs.append(id, &[4; 65536])?;
+    fs.fsync(id)?;
+    let block = block_of(&fs, id, 0);
+    assert!(fs.disk.sectors.remove(&first_sector(block)).is_some());
+    check(&mut Volume::mount(fs.disk)?, id, b"hi");
+    Ok(())
+}
+
+#[test]
+fn logged_appends_merge_at_checkpoint() -> Result<()> {
+    let mut fs = Volume::format(Disk::default())?;
+    let id = fs.file(ROOT, b"x", &[])?;
+    fs.disk.writes.clear();
+    let mut expected = Vec::new();
+    for byte in 1..=4 {
+        fs.append(id, &[byte; BLOCK])?;
+        expected.extend([byte; BLOCK]);
+        check(&mut fs, id, &expected);
+        fs.fsync(id)?;
+        assert_eq!(fs.disk.writes.len(), byte as usize);
+        assert_eq!(fs.disk.writes.last().unwrap().1, BLOCK + SECTOR);
+    }
+    let home = first_sector(block_of(&fs, id, 0));
+    assert!(!fs.disk.sectors.contains_key(&home));
+    let mut fs = Volume::mount(fs.disk)?;
+    check(&mut fs, id, &expected);
+    fs.disk.writes.clear();
+    fs.checkpoint()?;
+    assert_eq!(fs.disk.writes[0], (home, expected.len()));
+    check(&mut Volume::mount(fs.disk)?, id, &expected);
+    Ok(())
+}
+
+#[test]
+fn direct_extent_survives_interrupted_overwrite() -> Result<()> {
+    let mut fs = Volume::format(Disk::default())?;
+    let mut expected = vec![1; 65536];
+    let id = fs.file(ROOT, b"db", &expected)?;
+    fs.fsync(id)?;
+    fs.write(id, BLOCK, &[2; BLOCK * 2])?;
+    fs.fsync(id)?;
+    let block = block_of(&fs, id, 0);
+    fs.disk.write(block + 1, &[2; BLOCK])?;
+    expected[BLOCK..3 * BLOCK].fill(2);
+    check(&mut Volume::mount(fs.disk)?, id, &expected);
     Ok(())
 }
