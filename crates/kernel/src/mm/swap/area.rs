@@ -43,9 +43,26 @@ pub struct Area {
 
 enum Hold {
     /// No filesystem mounts the device, and no other area has it.
-    Device { _claim: BlockFile },
+    Device { _claim: Claim },
     /// Nobody writes to the file.
     File { _running: Running },
+}
+
+/// The claim of an area on its device, which also refuses writes through
+/// the device's file while it lasts.
+struct Claim(BlockFile);
+
+impl Claim {
+    fn new(file: BlockFile) -> Claim {
+        file.device.swap.store(true, Ordering::Release);
+        Claim(file)
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.0.device.swap.store(false, Ordering::Release);
+    }
 }
 
 /// Serializes `swapon` and `swapoff`.
@@ -133,7 +150,15 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
             let mut runs = Vec::new();
             runs.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
             runs.push((0, 0));
-            (device, runs, Hold::Device { _claim: claim }, header, false)
+            (
+                device,
+                runs,
+                Hold::Device {
+                    _claim: Claim::new(claim),
+                },
+                header,
+                false,
+            )
         }
         FileType::Regular => {
             let running = path.run()?;

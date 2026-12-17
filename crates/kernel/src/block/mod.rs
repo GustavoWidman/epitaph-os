@@ -314,6 +314,9 @@ pub struct BlockDevice {
     pub partition: Option<Partition>,
     /// An opener may have found this device just before its removal.
     pub removed: AtomicBool,
+    /// Whether it is a swap area, whose slots only swap writes: writes
+    /// through its file fail with `ETXTBSY`.
+    pub swap: AtomicBool,
     pub cache: Cache,
     /// The requests sent through this device; a whole disk's are the
     /// disk's.
@@ -911,6 +914,7 @@ fn whole_disk(disk: Disk, dev: Dev) -> Arc<BlockDevice> {
         sectors: disk.sectors,
         partition: None,
         removed: AtomicBool::new(false),
+        swap: AtomicBool::new(false),
         cache: Cache::new(),
         stats: Arc::default(),
     })
