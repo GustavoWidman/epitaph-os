@@ -1,8 +1,12 @@
 //! The numbered Linux consoles. Writers work on a terminal's cells. Only
 //! the display worker sees pixels, from a snapshot taken between writes.
+mod command;
 mod font;
+/// Keyboard input and the global Linux key tables.
 pub(crate) mod keyboard;
+/// Process-controlled foreground changes.
 pub(super) mod switch;
+/// Text, attributes and Unicode through the screen character devices.
 pub(crate) mod vcs;
 use super::{Line, News, State, Terminal, TerminalFile};
 use crate::{
@@ -13,6 +17,7 @@ use crate::{
 };
 use abi::{Errno, OpenFlags, Winsize};
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
+use command::*;
 use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
@@ -48,8 +53,8 @@ pub(crate) fn start() {
     };
     vcs::publish(0);
     vcs::publish(1);
-    for n in 0..=LAST {
-        device::add(None, format!("tty{n}"), What::Virtual(n));
+    for number in 0..=LAST {
+        device::add(None, format!("tty{number}"), What::Virtual(number));
     }
     if sched::spawn("display", move || draw(display)).is_err() {
         crate::log!(Error, "Epitaph cannot start display worker");
@@ -61,10 +66,12 @@ pub(crate) fn open(number: u32, flags: OpenFlags) -> Result<TerminalFile, Errno>
     TerminalFile::open(get(number)?, flags, number == 0)
 }
 
+/// The foreground terminal number, starting at one.
 pub(crate) fn active() -> u32 {
     ACTIVE.load(Ordering::Acquire)
 }
 
+/// Lazily allocate one terminal and publish its screen devices.
 pub(super) fn get(number: u32) -> Result<Arc<Terminal>, Errno> {
     let display = display::get().ok_or(Errno::ENODEV)?;
     let number = if number == 0 { active() } else { number };
@@ -119,11 +126,11 @@ pub(super) fn transmit(state: &mut State, news: &mut News) {
     let screen = state.screen.as_mut().unwrap();
     let mut chunk = [0; 1024];
     loop {
-        let n = state.tty.transmit(&mut chunk);
-        if n == 0 {
+        let count = state.tty.transmit(&mut chunk);
+        if count == 0 {
             break;
         }
-        screen.cells.write(&chunk[..n]);
+        screen.cells.write(&chunk[..count]);
         news.redraw = true;
         for byte in screen.cells.take_replies() {
             news.readers |= state.tty.receive(byte).wake_readers;
@@ -205,12 +212,12 @@ fn drain_log(cursor: &mut klog::Cursor, terminal: &Terminal) -> bool {
     let mut text = [0; klog::TEXT_MAX];
     // Limit each frame even if another CPU is filling the ring continuously.
     for record in 0..128 {
-        let Some(n) = crate::log::next(cursor, &mut text) else {
+        let Some(count) = crate::log::next(cursor, &mut text) else {
             return record != 0;
         };
         let mut state = terminal.state.lock();
         let cells = &mut state.screen.as_mut().unwrap().cells;
-        for line in text[..n].split(|&byte| byte == b'\n') {
+        for line in text[..count].split(|&byte| byte == b'\n') {
             cells.write(line);
             cells.write(b"\r\n");
         }
@@ -278,50 +285,53 @@ impl vfs::FileOps for Foreground {
 static BLANK: AtomicBool = AtomicBool::new(false);
 static REDIRECT: AtomicU32 = AtomicU32::new(0);
 
+/// Dispatch the Linux console requests after checking the controlling tty.
 pub(super) fn ioctl(tty: &Arc<Terminal>, cmd: u32, arg: u64) -> vfs::Result<u64> {
     use crate::{process, uaccess};
     let permit =
         super::job::is_controlling(tty) || process::capable(cred::Capability::SysTtyConfig);
     let mutates = matches!(cmd,
-        0x5602
-        | 0x5605..=0x5607
-        | 0x5609..=0x560c
-        | 0x560f
-        | 0x4b2f
-        | 0x4b30
-        | 0x4b32
-        | 0x4b3a
-        | 0x4b45
-        | 0x4b47
-        | 0x4b49
-        | 0x4b4b
-        | 0x4b52
-        | 0x4b63
-        | 0x4b65
-        | 0x4b67
-        | 0x4b68
-        | 0x4b6d
-        | 0x4b71
-        | 0x4bfb);
+        VT_SETMODE
+        | VT_RELDISP..=VT_WAITACTIVE
+        | VT_RESIZE..=VT_UNLOCKSWITCH
+        | VT_SETACTIVATE
+        | KIOCSOUND
+        | KDMKTONE
+        | KDSETLED
+        | KDSETMODE
+        | KDSKBMODE
+        | KDSKBENT
+        | KDSKBSENT
+        | KDSKBDIACR
+        | KDKBDREP
+        | KDSKBMETA
+        | KDSKBLED
+        | PIO_UNIMAP
+        | PIO_UNIMAPCLR
+        | PIO_FONTRESET
+        | PIO_CMAP
+        | KDSKBDIACRUC);
     if mutates && !permit {
         return Err(Errno::EPERM);
     }
     match cmd {
-        0x5600..=0x560f | 0x80085610 => return switch::ioctl(tty, cmd, arg),
-        0x4b2f | 0x4b30 => {}
-        0x4b3a if arg <= 3 => {
+        VT_OPENQRY..=VT_SETACTIVATE | VT_GETCONSIZECSRPOS => return switch::ioctl(tty, cmd, arg),
+        KIOCSOUND | KDMKTONE => {}
+        KDSETMODE if arg <= 3 => {
             let _paint = PAINT.lock();
             tty.state.lock().screen.as_mut().unwrap().graphics = arg == 1;
             INVALID.store(true, Ordering::Release);
             changed(tty.dev.minor);
         }
-        0x4b3a => return Err(Errno::EINVAL),
-        0x4b3b => {
+        KDSETMODE => return Err(Errno::EINVAL),
+        KDGETMODE => {
             let graphics = tty.state.lock().screen.as_ref().unwrap().graphics;
             uaccess::write(arg, &i32::from(graphics))?;
         }
-        0x4b66..=0x4b68 | 0x4b6d | 0x4b70..=0x4b72 => font::ioctl(tty, cmd, arg, permit)?,
-        0x541c => return linux(arg, permit),
+        GIO_UNIMAP..=PIO_UNIMAPCLR | PIO_FONTRESET | GIO_CMAP..=KDFONTOP => {
+            font::ioctl(tty, cmd, arg, permit)?
+        }
+        TIOCLINUX => return linux(arg, permit),
         _ => keyboard::ioctl(tty, cmd, arg)?,
     }
     Ok(0)
@@ -331,18 +341,26 @@ fn linux(arg: u64, permit: bool) -> vfs::Result<u64> {
     use crate::uaccess;
     let command = uaccess::read::<u8>(arg)?;
     match command {
-        4 | 14 if permit => {
-            BLANK.store(command == 14, Ordering::Release);
+        TIOCL_UNBLANKSCREEN | TIOCL_BLANKSCREEN if permit => {
+            BLANK.store(command == TIOCL_BLANKSCREEN, Ordering::Release);
             changed(active());
-            switch::event(if command == 14 { 2 } else { 4 }, active(), active());
+            switch::event(
+                if command == TIOCL_BLANKSCREEN {
+                    VT_EVENT_BLANK
+                } else {
+                    VT_EVENT_UNBLANK
+                },
+                active(),
+                active(),
+            );
         }
-        6 => uaccess::write(arg, &keyboard::modifiers())?,
-        7 | 18 => {
+        TIOCL_GETSHIFTSTATE => uaccess::write(arg, &keyboard::modifiers())?,
+        TIOCL_GETMOUSEREPORTING | TIOCL_GETBRACKETEDPASTE => {
             let report = {
                 let terminal = get(0)?;
                 let state = terminal.state.lock();
                 let cells = &state.screen.as_ref().unwrap().cells;
-                if command == 7 {
+                if command == TIOCL_GETMOUSEREPORTING {
                     cells.mouse
                 } else {
                     cells.bracketed
@@ -350,8 +368,11 @@ fn linux(arg: u64, permit: bool) -> vfs::Result<u64> {
             };
             uaccess::write(arg, &u8::from(report))?;
         }
-        10 if permit => {}
-        11 => {
+        // The firmware provides no VESA power controls. Validate its mode byte.
+        TIOCL_SETVESABLANK if permit => {
+            let _ = uaccess::read::<u8>(arg + 1)?;
+        }
+        TIOCL_SETKMSGREDIRECT => {
             crate::process::require(cred::Capability::SysAdmin)?;
             let number = uaccess::read::<u8>(arg + 1)? as u32;
             if number > LAST {
@@ -359,9 +380,9 @@ fn linux(arg: u64, permit: bool) -> vfs::Result<u64> {
             }
             REDIRECT.store(number, Ordering::Release);
         }
-        12 => return Ok(u64::from(active() - 1)),
-        13 if permit => {
-            let lines = uaccess::read::<i32>(arg + 4)?;
+        TIOCL_GETFGCONSOLE => return Ok(u64::from(active() - 1)),
+        TIOCL_SCROLLCONSOLE if permit => {
+            let lines = uaccess::read::<i32>(arg + size_of::<i32>() as u64)?;
             get(0)?
                 .state
                 .lock()
@@ -372,15 +393,17 @@ fn linux(arg: u64, permit: bool) -> vfs::Result<u64> {
                 .scroll(lines);
             changed(active());
         }
-        15 => {
+        TIOCL_BLANKEDSCREEN => {
             return Ok(if BLANK.load(Ordering::Acquire) {
                 active().into()
             } else {
                 0
             })
         }
-        17 => return Ok(REDIRECT.load(Ordering::Acquire).into()),
-        4 | 10 | 13 | 14 => return Err(Errno::EPERM),
+        TIOCL_GETKMSGREDIRECT => return Ok(REDIRECT.load(Ordering::Acquire).into()),
+        TIOCL_UNBLANKSCREEN | TIOCL_SETVESABLANK | TIOCL_SCROLLCONSOLE | TIOCL_BLANKSCREEN => {
+            return Err(Errno::EPERM)
+        }
         _ => return Err(Errno::EINVAL),
     }
     Ok(0)

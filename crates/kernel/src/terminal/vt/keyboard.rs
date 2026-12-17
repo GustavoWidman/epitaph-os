@@ -1,11 +1,12 @@
 //! Keyboard modes and lamps belong to a console. The tables that loadkeys
 //! installs apply to the whole keyboard.
+use super::command::*;
 use super::Terminal;
 use crate::{input, sync::Mutex, uaccess};
 use abi::Errno;
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
-use keymap::{Action, Mode, Modifiers, Tables, META_BIT, META_ESCAPE};
+use keymap::{Action, Mode, Modifiers, Tables, K_SAK, META_BIT, META_ESCAPE};
 use vfs::Result;
 
 fn layout() -> &'static Mutex<Tables> {
@@ -17,7 +18,7 @@ static REBOOT: AtomicBool = AtomicBool::new(true);
 static REPEAT: Mutex<[u32; 2]> = Mutex::new([250, 33]);
 
 fn accents(cmd: u32, arg: u64) -> Result<()> {
-    let unicode = cmd >= 0x4bfa;
+    let unicode = cmd >= KDGKBDIACRUC;
     if cmd & 1 == 0 {
         let entries = layout().lock().accents.clone();
         uaccess::write(arg, &(entries.len() as u32))?;
@@ -52,22 +53,22 @@ fn accents(cmd: u32, arg: u64) -> Result<()> {
 
 fn tables(cmd: u32, arg: u64) -> Result<()> {
     match cmd {
-        0x4b46 | 0x4b47 => {
+        KDGKBENT | KDSKBENT => {
             let index = uaccess::read::<[u8; 2]>(arg)?;
-            if cmd == 0x4b46 {
+            if cmd == KDGKBENT {
                 let value = layout().lock().get(index);
                 uaccess::write(arg + 2, &value)?;
             } else {
                 let value = uaccess::read::<u16>(arg + 2)?;
                 // Changing either side of a secure attention binding is privileged.
                 let mut tables = layout().lock();
-                if value == 0x20f || tables.get(index) == 0x20f {
+                if value == K_SAK || tables.get(index) == K_SAK {
                     crate::process::require(cred::Capability::SysAdmin)?;
                 }
                 tables.set(index, value);
             }
         }
-        0x4b48 => {
+        KDGKBSENT => {
             let key = uaccess::read::<u8>(arg)?;
             let mut string = layout()
                 .lock()
@@ -78,7 +79,7 @@ fn tables(cmd: u32, arg: u64) -> Result<()> {
             string.push(0);
             uaccess::copy_to_user(arg + 1, &string)?;
         }
-        0x4b49 => {
+        KDSKBSENT => {
             let key = uaccess::read::<u8>(arg)?;
             let mut string = uaccess::read_vec(arg + 1, 512)?;
             let len = string
@@ -88,8 +89,8 @@ fn tables(cmd: u32, arg: u64) -> Result<()> {
             string.truncate(len);
             layout().lock().functions.insert(key, string);
         }
-        0x4b4a | 0x4b4b | 0x4bfa | 0x4bfb => accents(cmd, arg)?,
-        0x4b52 => {
+        KDGKBDIACR | KDSKBDIACR | KDGKBDIACRUC | KDSKBDIACRUC => accents(cmd, arg)?,
+        KDKBDREP => {
             let requested = uaccess::read::<[i32; 2]>(arg)?;
             let mut repeat = REPEAT.lock();
             for (old, new) in repeat.iter_mut().zip(requested) {
@@ -112,13 +113,13 @@ pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64) -> Result<()> {
     let mut state = tty.state.lock();
     let kb = &mut state.screen.as_mut().unwrap().keyboard;
     let value = match cmd {
-        0x4b31 => u32::from(kb.leds()),
-        0x4b33 => 2,
-        0x4b44 => kb.mode as u32,
-        0x4b62 => kb.meta,
-        0x4b64 => u32::from(kb.flags),
-        0x4b32 | 0x4b65 => {
-            if cmd == 0x4b32 {
+        KDGETLED => u32::from(kb.leds()),
+        KDGKBTYPE => 2,
+        KDGKBMODE => kb.mode as u32,
+        KDGKBMETA => kb.meta,
+        KDGKBLED => u32::from(kb.flags),
+        KDSETLED | KDSKBLED => {
+            if cmd == KDSETLED {
                 kb.lamps = (arg < 8).then_some(arg as u8)
             } else if arg & !0x77 == 0 {
                 kb.flags = arg as u8
@@ -132,11 +133,11 @@ pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64) -> Result<()> {
             }
             return Ok(());
         }
-        0x4b45 => {
+        KDSKBMODE => {
             kb.mode = Mode::decode(arg).ok_or(Errno::EINVAL)?;
             return state.tty.flush(abi::FlushQueue::TCIFLUSH);
         }
-        0x4b63 => {
+        KDSKBMETA => {
             kb.meta = u32::try_from(arg)
                 .ok()
                 .filter(|value| matches!(*value, META_BIT | META_ESCAPE))
@@ -150,7 +151,7 @@ pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64) -> Result<()> {
     };
     drop(state);
     match cmd {
-        0x4b31 | 0x4b33 | 0x4b64 => uaccess::write(arg, &(value as u8)),
+        KDGETLED | KDGKBTYPE | KDGKBLED => uaccess::write(arg, &(value as u8)),
         _ => uaccess::write(arg, &value),
     }
 }

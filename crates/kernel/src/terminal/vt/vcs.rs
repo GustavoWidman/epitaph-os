@@ -19,30 +19,30 @@ struct Watch {
 
 static WATCHES: [Once<Watch>; 64] = [const { Once::new() }; 64];
 
-fn watch(n: u32) -> &'static Watch {
-    WATCHES[n as usize].call_once(|| Watch {
+fn watch(number: u32) -> &'static Watch {
+    WATCHES[number as usize].call_once(|| Watch {
         changes: AtomicU64::new(1),
         head: Arc::new(Head::new()),
     })
 }
 
 /// Notify pollers of a change to this console.
-pub(super) fn update(n: u32) {
-    if let Some(watch) = WATCHES[n as usize].get() {
+pub(super) fn update(number: u32) {
+    if let Some(watch) = WATCHES[number as usize].get() {
         watch.changes.fetch_add(1, Ordering::Release);
         watch.head.notify(PollEvents::PRI | PollEvents::ERR);
     }
 }
 
 /// Create the three views of a terminal.
-pub(super) fn publish(n: u32) {
+pub(super) fn publish(number: u32) {
     for (kind, name) in [(0, "vcs"), (64, "vcsu"), (128, "vcsa")] {
-        let path = if n == 0 {
+        let path = if number == 0 {
             name.into()
         } else {
-            format!("{name}{n}")
+            format!("{name}{number}")
         };
-        device::add(None, path, What::Vcs(kind + n));
+        device::add(None, path, What::Vcs(kind + number));
     }
 }
 
@@ -58,8 +58,8 @@ pub(super) fn withdraw(numbers: &[u32]) {
             }
         }
     }
-    for &n in numbers {
-        update(n)
+    for &number in numbers {
+        update(number)
     }
 }
 
@@ -101,7 +101,7 @@ impl Dump {
     }
 }
 
-/// Resolve the minor number without creating a terminal on a numbered open.
+/// Resolve a screen device. Only the initial console exists before a tty open.
 pub(crate) fn open(minor: u32) -> Result<Arc<dyn FileOps>> {
     let format = match minor / 64 {
         0 => Format::Text,
@@ -148,11 +148,16 @@ impl FileOps for Dump {
         let len = buf
             .len()
             .min(self.format.size(cells).saturating_sub(offset as usize));
-        let (x, y, _) = cells.cursor();
-        let header = [cells.rows() as u8, cells.cols() as u8, x as u8, y as u8];
-        let cell = |i: usize| cells.dump_cell(i, self.number == 0);
-        for (i, out) in buf[..len].iter_mut().enumerate() {
-            let at = offset as usize + i;
+        let (column, row, _) = cells.cursor();
+        let header = [
+            cells.rows() as u8,
+            cells.cols() as u8,
+            column as u8,
+            row as u8,
+        ];
+        let cell = |index: usize| cells.dump_cell(index, self.number == 0);
+        for (index, out) in buf[..len].iter_mut().enumerate() {
+            let at = offset as usize + index;
             *out = match self.format {
                 Format::Text => cell(at).ch as u8,
                 Format::Unicode => (cell(at / 4).ch as u32).to_ne_bytes()[at % 4],
@@ -175,22 +180,22 @@ impl FileOps for Dump {
         let len = buf
             .len()
             .min(self.format.size(cells).saturating_sub(offset as usize));
-        let (mut x, mut y, _) = cells.cursor();
-        for (i, &byte) in buf[..len].iter().enumerate() {
-            let at = offset as usize + i;
+        let (mut column, mut row, _) = cells.cursor();
+        for (index, &byte) in buf[..len].iter().enumerate() {
+            let at = offset as usize + index;
             if self.format == Format::Text {
                 cells.write_cell(at, byte, false);
             } else {
                 match at {
                     0 | 1 => {}
-                    2 => x = byte as usize,
-                    3 => y = byte as usize,
+                    2 => column = byte as usize,
+                    3 => row = byte as usize,
                     _ => cells.write_cell((at - 4) / 2, byte, at % 2 == 1),
                 }
             }
         }
         if self.number != 0 && self.format == Format::Attributes && offset < 4 {
-            cells.position(x, y);
+            cells.position(column, row);
         }
         drop(state);
         changed(tty.dev.minor);
