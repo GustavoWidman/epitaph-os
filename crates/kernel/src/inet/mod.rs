@@ -1034,25 +1034,31 @@ fn loopback(
         return;
     };
     if lo.interface.traffic.active() {
-        let header = Header::new(
-            Mac::ZERO,
-            Mac::ZERO,
-            netdev::ethernet::ethertype_of(&packet),
-        );
-        let context = netdev::qdisc::Local {
-            local,
-            direct,
-            meta: core::mem::take(meta),
-        };
-        return netdev::qdisc::send(
-            &lo.interface,
-            netdev::qdisc::Pending {
-                frame: netdev::Frame { header, packet },
-                local: Some(context),
-            },
-        );
+        return schedule_loopback(lo, packet, local, direct, meta);
     }
     loopback_input(config, lo, packet, local, direct, meta, out);
+}
+
+/// Only configured loopback links need to save the hook state with the frame.
+#[cold]
+fn schedule_loopback(lo: &Link, packet: Packet, local: bool, direct: bool, meta: &mut Meta) {
+    let header = Header::new(
+        Mac::ZERO,
+        Mac::ZERO,
+        netdev::ethernet::ethertype_of(&packet),
+    );
+    let context = netdev::qdisc::Local {
+        local,
+        direct,
+        meta: core::mem::take(meta),
+    };
+    netdev::qdisc::send(
+        &lo.interface,
+        netdev::qdisc::Outgoing {
+            frame: netdev::Frame { header, packet },
+            local: Some(context),
+        },
+    );
 }
 
 pub(crate) fn resume_loopback(net: &Net, packet: Packet, mut context: netdev::qdisc::Local) {

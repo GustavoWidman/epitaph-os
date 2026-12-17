@@ -12,7 +12,8 @@
 //! without a copy. Only what fills little of its buffer is copied out of it,
 //! as a socket would otherwise hold much more memory than data.
 //!
-//! Sending takes the calling CPU's queue lock. A frame goes out as the
+//! The firewall or flow hash selects the transmit ring. The sender
+//! prepares its slot before locking that ring. A frame goes out as the
 //! virtio header and the Ethernet header in one buffer, then the packet's
 //! headers and its payload slices, through an indirect table when the card
 //! takes one, so a frame uses one ring entry and its payload is never
@@ -230,10 +231,10 @@ impl Rx {
 }
 
 /// One frame the device reads, kept at a fixed address until it is done.
-struct TxSlot {
+pub struct TxSlot {
     /// The virtio header, then the Ethernet header, with a tag or without.
     header: [u8; NET_HEADER + ethernet::HEADER + ethernet::TAG],
-    frame: Frame,
+    pub(super) frame: Frame,
     table: [Descriptor; TX_SEGMENTS],
     /// Stands in for `table` when the frame's data is in more pieces.
     long_table: Vec<Descriptor>,
@@ -716,9 +717,8 @@ impl Net {
                         }
                         break;
                     };
-                    let Some(slot) = self.prepare(pending.frame) else {
-                        self.count(Count::SendError);
-                        continue;
+                    let Pending::Hardware(slot) = pending else {
+                        unreachable!("software frame in a hardware queue");
                     };
                     slot
                 };
@@ -951,21 +951,22 @@ impl Device for Net {
         if pairs.is_empty() {
             return self.count(Count::SendDropped);
         }
-        let own = percpu::this().id % pairs.len();
-        let index = frame.packet.tx_queue.map(usize::from).filter(|&i| i < pairs.len()).unwrap_or(own);
+        let index = queue::transmit_queue(&frame, pairs.len());
+        let Some(slot) = self.prepare(frame) else {
+            return self.count(Count::SendError);
+        };
         let mut tx = pairs[index].tx.lock();
-        let pending = Pending { frame, local: None };
-        if tx.retry.is_none() && tx.discipline.queue.bypass(&pending) {
+        if tx.retry.is_none() && tx.discipline.queue.bypass(&slot.frame) {
             Self::reclaim(&mut tx);
             if tx.limit.available() && tx.queue.ring.free() != 0 {
-                tx.discipline.queue.sent_direct(&pending);
-                let Some(slot) = self.prepare(pending.frame) else {
-                    return self.count(Count::SendError);
-                };
+                tx.discipline.queue.sent_direct(&slot.frame);
                 match self.add(&mut tx, slot) {
                     Ok(()) => {
                         // A deferred doorbell rings only the local queue.
-                        let waits = || index == own && self.bell.get().is_some_and(|bell| bell.waits());
+                        let waits = || {
+                            index == percpu::this().id % pairs.len()
+                                && self.bell.get().is_some_and(|bell| bell.waits())
+                        };
                         if tx.queue.ring.unpublished() < MOST_UNTOLD && waits() {
                             tx.queue.ring.expose();
                         } else {
@@ -982,7 +983,7 @@ impl Device for Net {
         }
         let queue = &mut tx.discipline.queue;
         let before = queue.stats.drops;
-        queue.enqueue(pending, time::now().as_nanos());
+        queue.enqueue(Pending::Hardware(slot), time::now().as_nanos());
         for _ in before..queue.stats.drops {
             self.count(Count::SendDropped);
         }
