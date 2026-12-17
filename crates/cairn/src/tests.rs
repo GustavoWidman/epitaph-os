@@ -373,3 +373,26 @@ fn eight_overwrites_fit_one_sector_of_overhead() -> Result<()> {
     check(&mut Volume::mount(fs.disk)?, id, &expected);
     Ok(())
 }
+
+#[test]
+fn partial_and_replaced_allocations_share_a_record() -> Result<()> {
+    let mut fs = Volume::format(Disk::default())?;
+    fs.disk.writes.clear();
+    let mut data = vec![7; 3 * BLOCK + 11];
+    let id = fs.file(ROOT, b"x", &data)?;
+    fs.write(id, BLOCK, &[5; BLOCK])?;
+    data[BLOCK..2 * BLOCK].fill(5);
+    fs.append(id, &[8; 2 * BLOCK])?;
+    data.extend([8; 2 * BLOCK]);
+    fs.file(ROOT, b"gone", &[3; BLOCK])?;
+    fs.remove(ROOT, b"gone")?;
+    assert!(fs.disk.writes.is_empty());
+    fs.fsync(id)?;
+    assert_eq!(fs.disk.writes.len(), 1);
+    let mut fs = Volume::mount(fs.disk)?;
+    assert_eq!(fs.lookup(ROOT, b"gone"), Err(Error::Missing));
+    check(&mut fs, id, &data);
+    fs.checkpoint()?;
+    check(&mut Volume::mount(fs.disk)?, id, &data);
+    Ok(())
+}
