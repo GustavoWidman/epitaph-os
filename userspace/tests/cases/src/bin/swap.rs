@@ -577,7 +577,7 @@ fn touch(disk: &str) {
 fn forked(disk: &str) {
     let area = Area::on(disk, 0);
     // Pages on swap before the fork count half for each.
-    let region = private(1024);
+    let region = private_for_smaps(1024);
     fill(&region, 0..1024, 3);
     page_out(&region, 0..1024);
     let (ready, done) = sys::pipe_pair();
