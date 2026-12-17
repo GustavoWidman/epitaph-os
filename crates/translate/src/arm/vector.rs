@@ -371,6 +371,9 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ if w & 0x9fbffc00 == 0x0ea1b800 || w & 0xdfbffc00 == 0x5ea1b800 => {
             truncate_lanes(b, i, dst, x, bits)?;
         }
+        _ if matches!(w & 0xbf00f400, 0x0f008000 | 0x2f000000 | 0x2f004000) => {
+            integer_by_element(b, i, dst, x)?;
+        }
         _ if w & 0xbf80f400 == 0x0f809000 || w & 0xff80f400 == 0x5f809000 => {
             multiply_element(b, i, dst, x, y, bits)?;
         }

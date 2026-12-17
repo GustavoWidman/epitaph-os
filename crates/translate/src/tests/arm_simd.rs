@@ -184,3 +184,30 @@ fn arm_float_extrema_distinguish_zeros_and_quiet_nan_inputs() {
         );
     }
 }
+
+#[test]
+fn indexed_multiply_selects_the_register_and_lane_by_element_size() {
+    let mut cpu = Cpu::new();
+    let v = VECTOR as usize;
+    cpu.slots[v + 14] = 0xffff_ffff_0000_0002;
+    cpu.slots[v + 26] = 3;
+    cpu.run(Arm, &0x4f8d80e7u32.to_le_bytes()).unwrap(); // MUL V7.4S,V7.4S,V13.S[0]
+    assert_eq!(cpu.slots[v + 14], 0xffff_fffd_0000_0006);
+    cpu.slots[v + 4] = 0x0002_0003_0000_ffff;
+    cpu.slots[v + 27] = 0x0004_0000_0000_0000;
+    cpu.slots[v + 10] = 1;
+    cpu.run(Arm, &0x6f7d0845u32.to_le_bytes()).unwrap(); // MLA V5.8H,V2.8H,V13.H[7]
+    assert_eq!(cpu.slots[v + 10], 0x0008_000c_0000_fffd);
+}
+
+#[test]
+fn exact_rounding_records_discarded_fractions() {
+    for (instruction, flags) in [(0x1e674000u32, 16), (0x1e67c000, 0)] {
+        let mut cpu = Cpu::new();
+        cpu.slots[VECTOR as usize] = 1.25f64.to_bits();
+        cpu.slots[crate::FPCR as usize] = 1 << 22; // toward positive infinity
+        cpu.run(Arm, &instruction.to_le_bytes()).unwrap();
+        assert_eq!(cpu.slots[VECTOR as usize], 2f64.to_bits());
+        assert_eq!(cpu.slots[crate::FPSR as usize], flags);
+    }
+}
