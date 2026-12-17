@@ -42,7 +42,7 @@ impl Arm {
     /// value. Both paths include the full ordering of a locked operation.
     pub(super) fn atomic(&mut self, kind: Atomic, bits: u8, lse: bool) {
         self.barrier();
-        if lse {
+        if lse && !matches!(kind, Atomic::Negate) {
             match kind {
                 Atomic::And => self.not_register(2, 2),
                 Atomic::Compare(31) => self.mov(3, 31),
@@ -66,6 +66,10 @@ impl Arm {
             let mut mismatch = None;
             let source = match kind {
                 Atomic::Swap => 2,
+                Atomic::Negate => {
+                    self.alu(Sub, 5, 31, Place::Register(3));
+                    5
+                }
                 Atomic::Compare(_) => {
                     self.logical(Xor, 64, 4, 3, 5);
                     mismatch = Some(self.branch_zero(4, false));

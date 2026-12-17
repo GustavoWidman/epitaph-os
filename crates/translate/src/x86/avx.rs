@@ -47,13 +47,18 @@ impl Reader<'_> {
             self.rex = 0x40 | ((!first >> 5) & 4);
             (1, first)
         };
-        let v = Vex {
+        let mut v = Vex {
             map,
             prefix: control & 3,
             op: self.byte()?,
             input: (!control >> 3) & 15,
             long: control & 4 != 0,
         };
+        // VEX.LIG scalar forms always use one 128-bit register.
+        if matches!((map,v.prefix,v.op),(1,2|3,0x10|0x11|0x2a|0x2c|0x2d|0x51..=0x53|0x58..=0x5f|0xc2)|(1,0|1,0x2e|0x2f)|(3,1,0xa|0xb))
+        {
+            v.long = false;
+        }
         match (map, v.prefix, v.op) {
             (2, _, 0xf2..=0xf3 | 0xf5..=0xf7) | (3, 3, 0xf0) if !v.long => {
                 self.bmi((map, v.prefix, v.op), v.input)

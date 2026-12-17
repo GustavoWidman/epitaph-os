@@ -527,6 +527,7 @@ impl X86 {
     }
     pub(super) fn logic_candidate(&mut self, kind: Atomic) {
         let opcode = match kind {
+            Atomic::Negate => return self.bytes(&[0x48, 0xf7, 0xde]), // NEG RSI
             Atomic::And => 0x21,
             Atomic::Or => 0x09,
             Atomic::Xor => 0x31,

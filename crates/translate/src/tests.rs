@@ -149,6 +149,7 @@ impl Cpu {
                     value[..len].copy_from_slice(bytes);
                     let old = u64::from_le_bytes(value);
                     let next = match kind {
+                        ir::Atomic::Negate => old.wrapping_neg(),
                         ir::Atomic::Add => old.wrapping_add(y),
                         ir::Atomic::And => old & y,
                         ir::Atomic::Or => old | y,
