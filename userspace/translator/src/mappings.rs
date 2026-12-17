@@ -233,6 +233,9 @@ impl<'a> Fetch<'a> {
         bytes.truncate(done);
         (done != 0).then_some(bytes)
     }
+    pub fn blocked(&self) -> bool {
+        self.blocked.get()
+    }
     pub fn stable(&self) -> bool {
         let mut scratch = [0; PAGE];
         !self.blocked.get()
