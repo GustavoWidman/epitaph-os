@@ -1813,3 +1813,74 @@ fn default_mss(remote: SocketAddr) -> usize {
         DEFAULT_MSS_V6
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Packet;
+    use alloc::vec::Vec;
+
+    fn segment(packet: Packet) -> Segment {
+        Segment::parse(&ip::parse(packet).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn urgent_pointer_survives_segmentation_and_loss() {
+        for segment_limit in [0, 64 << 10] {
+            let config = Config {
+                segment_limit,
+                ..Config::default()
+            };
+            let local = "192.0.2.1:1234".parse().unwrap();
+            let remote = "192.0.2.2:5678".parse().unwrap();
+            let now = Instant(0);
+            let mut wire = Vec::new();
+            // The urgent write crosses sequence number zero.
+            let mut tx = Connection::connect(config, local, remote, Seq(u32::MAX - 2000), 0, now);
+            tx.output(now, &mut wire);
+            let syn = segment(wire.pop().unwrap());
+            let mut rx = Connection::accept(config, remote, local, &syn, Seq(10), 0, now);
+            rx.output(now, &mut wire);
+            tx.input(now, &segment(wire.pop().unwrap()), &mut wire);
+            rx.input(now, &segment(wire.pop().unwrap()), &mut wire);
+            assert!(wire.is_empty());
+
+            let first = tx.written_to();
+            let data = [42; 10_000];
+            assert_eq!(tx.write(&data, false), data.len());
+            tx.mark_urgent();
+            tx.output(now, &mut wire);
+            let check = |packet: Packet| {
+                assert_eq!(packet.gso, None);
+                let seg = segment(packet);
+                assert!(seg.has(Flags::URG));
+                assert_eq!(
+                    seg.seq() + usize::from(seg.header.urgent),
+                    first + data.len()
+                );
+                seg
+            };
+            let sent: Vec<_> = wire.drain(..).map(check).collect();
+            assert!(sent.len() >= 6);
+            assert_eq!(sent[0].seq(), first);
+            let last = sent.last().unwrap();
+            assert_eq!(last.seq() + last.len(), first + data.len());
+
+            // Lose two adjacent segments. The next three SACKs report a
+            // hole large enough for a super-segment on an offloading route.
+            for seg in [&sent[0], &sent[3], &sent[4], &sent[5]] {
+                let mut replies = Vec::new();
+                rx.input(now, seg, &mut replies);
+                for ack in replies {
+                    tx.input(now, &segment(ack), &mut wire);
+                }
+            }
+            assert!(!wire.is_empty());
+            for (i, packet) in wire.into_iter().enumerate() {
+                let resent = check(packet);
+                assert_eq!(resent.seq(), sent[i + 1].seq());
+                assert_eq!(resent.len(), sent[i + 1].len());
+            }
+        }
+    }
+}
