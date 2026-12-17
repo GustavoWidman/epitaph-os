@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use alloc::sync::Arc;
 
 use super::{
-    devices::{Filter, Sharing},
+    devices::{Filter, Hook, Program, Sharing},
     *,
 };
 
@@ -590,7 +590,7 @@ fn filter(id: u32) -> Arc<Filter> {
     let instructions = allow.map(bpf::device::Instruction::decode);
     Arc::new(Filter {
         id,
-        program: bpf::device::Program::check(instructions.to_vec()).unwrap(),
+        program: Program::Device(bpf::device::Program::check(instructions.to_vec()).unwrap()),
         name: [0; 16],
         uid: 0,
         loaded: 0,
@@ -604,23 +604,24 @@ fn programs_run_for_a_group_and_those_below() {
     let b = make(&mut tree, a, "b");
     let [one, two, three] = [1, 2, 3].map(filter);
     let run = |tree: &Tree<Id>, id| -> Vec<u32> {
-        let all = tree.effective_filters(id);
+        let all = tree.effective_filters(id, Hook::Device);
         all.iter().map(|filter| filter.id).collect()
     };
     let several = Sharing::Several;
     assert!(run(&tree, b).is_empty());
-    tree.attach_filter(a, one.clone(), None, several, 0)
+    tree.attach_filter(a, Hook::Device, one.clone(), None, several, 0)
         .unwrap();
-    tree.attach_filter(a, two.clone(), None, several, 0)
+    tree.attach_filter(a, Hook::Device, two.clone(), None, several, 0)
         .unwrap();
-    tree.attach_filter(b, three.clone(), None, several, 0)
+    tree.attach_filter(b, Hook::Device, three.clone(), None, several, 0)
         .unwrap();
     assert_eq!(run(&tree, b), [3, 1, 2]);
     assert_eq!(run(&tree, a), [1, 2]);
     assert!(run(&tree, ROOT).is_empty());
 
-    let mut again =
-        |filter: &Arc<Filter>, old| tree.attach_filter(a, filter.clone(), old, several, 0);
+    let mut again = |filter: &Arc<Filter>, old| {
+        tree.attach_filter(a, Hook::Device, filter.clone(), old, several, 0)
+    };
     assert_eq!(again(&one, None), Err(Errno::EINVAL));
     assert_eq!(again(&three, Some(&three)), Err(Errno::ENOENT));
     assert_eq!(again(&two, Some(&one)), Err(Errno::EINVAL));
@@ -628,15 +629,24 @@ fn programs_run_for_a_group_and_those_below() {
     assert_eq!(again(&three, Some(&one)), Ok(()));
     assert_eq!(run(&tree, a), [3, 2]);
 
-    assert_eq!(tree.detach_filter(a, None, 0), Err(Errno::EINVAL));
-    assert_eq!(tree.detach_filter(a, Some(&one), 0), Err(Errno::ENOENT));
-    let known = tree.filters(a).unwrap().revision;
-    assert_eq!(tree.detach_filter(a, Some(&two), known), Ok(()));
-    let late = tree.detach_filter(a, Some(&three), known);
+    assert_eq!(
+        tree.detach_filter(a, Hook::Device, None, 0),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        tree.detach_filter(a, Hook::Device, Some(&one), 0),
+        Err(Errno::ENOENT)
+    );
+    let known = tree.filters(a, Hook::Device).unwrap().revision;
+    assert_eq!(
+        tree.detach_filter(a, Hook::Device, Some(&two), known),
+        Ok(())
+    );
+    let late = tree.detach_filter(a, Hook::Device, Some(&three), known);
     assert_eq!(late, Err(Errno::ESTALE));
     assert_eq!(run(&tree, b), [3, 3]);
     tree.remove(a, b"b").unwrap();
-    assert_eq!(tree.filters(b).unwrap_err(), Errno::ENODEV);
+    assert_eq!(tree.filters(b, Hook::Device).unwrap_err(), Errno::ENODEV);
 }
 
 #[test]
@@ -645,9 +655,9 @@ fn a_program_alone_allows_none_below() {
     let a = make(&mut tree, ROOT, "a");
     let b = make(&mut tree, a, "b");
     let [one, two] = [1, 2].map(filter);
-    let sharing = |tree: &Tree<Id>| tree.filters(a).unwrap().sharing;
+    let sharing = |tree: &Tree<Id>| tree.filters(a, Hook::Device).unwrap().sharing;
     let attach = |tree: &mut Tree<Id>, id, filter: &Arc<Filter>, sharing| {
-        tree.attach_filter(id, filter.clone(), None, sharing, 0)
+        tree.attach_filter(id, Hook::Device, filter.clone(), None, sharing, 0)
     };
     attach(&mut tree, a, &one, Sharing::Alone).unwrap();
     for each in [Sharing::Alone, Sharing::Overridable, Sharing::Several] {
@@ -656,21 +666,25 @@ fn a_program_alone_allows_none_below() {
     let other = attach(&mut tree, a, &two, Sharing::Several);
     assert_eq!(other, Err(Errno::EPERM));
     attach(&mut tree, a, &two, Sharing::Alone).unwrap();
-    assert_eq!(tree.effective_filters(b)[0].id, 2);
+    assert_eq!(tree.effective_filters(b, Hook::Device)[0].id, 2);
 
-    tree.detach_filter(a, None, 0).unwrap();
-    assert_eq!(tree.detach_filter(a, None, 0), Err(Errno::ENOENT));
+    tree.detach_filter(a, Hook::Device, None, 0).unwrap();
+    assert_eq!(
+        tree.detach_filter(a, Hook::Device, None, 0),
+        Err(Errno::ENOENT)
+    );
     attach(&mut tree, a, &one, Sharing::Overridable).unwrap();
     assert_eq!(sharing(&tree).flags(), 1);
     attach(&mut tree, b, &two, Sharing::Alone).unwrap();
-    let run = tree.effective_filters(b);
+    let run = tree.effective_filters(b, Hook::Device);
     assert_eq!(run.iter().map(|filter| filter.id).collect::<Vec<_>>(), [2]);
 }
 
 #[test]
 fn a_group_takes_so_many_programs() {
     let mut tree = tree();
-    let mut attach = |id| tree.attach_filter(ROOT, filter(id), None, Sharing::Several, 0);
+    let mut attach =
+        |id| tree.attach_filter(ROOT, Hook::Device, filter(id), None, Sharing::Several, 0);
     assert!((0..64).all(|id| attach(id) == Ok(())));
     assert_eq!(attach(64), Err(Errno::E2BIG));
     assert_eq!(Sharing::from_flags(3), Err(Errno::EINVAL));

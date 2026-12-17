@@ -3,6 +3,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bpf::device::Request;
+use cgroup::devices::{Hook, Program};
 use vfs::{Access, Dev, DeviceUse, Errno, FileType, Path};
 
 use super::{files::Dir, with_tree, Id, Tree};
@@ -27,8 +28,12 @@ pub fn permit_device(kind: FileType, rdev: Dev, what: DeviceUse) -> vfs::Result<
         minor: rdev.minor,
     };
     let process = process::current().process().clone();
-    let filters = with_tree(|tree| tree.effective_filters(process.membership().group()));
-    match filters.iter().all(|filter| filter.program.allows(request)) {
+    let filters =
+        with_tree(|tree| tree.effective_filters(process.membership().group(), Hook::Device));
+    match filters
+        .iter()
+        .all(|filter| matches!(&filter.program,Program::Device(p) if p.allows(request)))
+    {
         true => Ok(()),
         false => Err(Errno::EPERM),
     }

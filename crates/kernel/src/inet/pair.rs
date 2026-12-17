@@ -83,6 +83,7 @@ struct Reader {
 
 /// Where the receiver is.
 struct Place {
+    group: Arc<crate::cgroup::PacketFilters>,
     socket: Weak<TcpSocket>,
     head: Arc<Head>,
 }
@@ -112,6 +113,7 @@ pub enum Wish {
 
 /// What one end is.
 pub struct Socket<'a> {
+    pub group: &'a Arc<crate::cgroup::PacketFilters>,
     pub socket: Weak<TcpSocket>,
     pub head: &'a Arc<Head>,
     /// Its receive buffer.
@@ -143,6 +145,7 @@ impl Way {
     /// `socket` is what this leads to.
     fn join(&self, socket: Socket) {
         self.reader.0.place.call_once(|| Place {
+            group: socket.group.clone(),
             socket: socket.socket,
             head: socket.head.clone(),
         });
@@ -205,6 +208,10 @@ impl End {
     pub fn is_open(&self) -> bool {
         let reader = &self.outward().reader.0;
         !reader.wants_segments.load(Ordering::Acquire)
+            && reader
+                .place
+                .get()
+                .is_some_and(|place| !place.group.active())
     }
 
     /// The bytes before `written` that the program at the other end has not

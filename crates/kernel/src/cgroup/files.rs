@@ -195,6 +195,7 @@ impl FileSystem for Filesystem {
 
 /// The directory of a group, which is also its handle in the hierarchy.
 pub struct Dir {
+    pub(super) packets: Once<Arc<super::PacketFilters>>,
     id: Id,
     /// The group as the scheduler has it.
     cpu: Arc<sched::Group>,
@@ -225,6 +226,7 @@ impl Dir {
         };
         let above = above.filter(|above| above.id != ROOT);
         Arc::new(Dir {
+            packets: Once::new(),
             id,
             cpu: sched::Group::new(id, above.map(|above| above.cpu.clone())),
             memory: IrqSpinLock::new(None),

@@ -396,8 +396,9 @@ impl Common {
     }
 
     /// What sends the socket's packets along `path`.
-    pub fn sender(&self, path: &Path) -> Sender {
+    pub fn sender(&self, path: &Path, group: &Arc<crate::cgroup::PacketFilters>) -> Sender {
         Sender {
+            group: group.sender(),
             device: match self.device {
                 0 => path.device,
                 device => device,
@@ -761,8 +762,9 @@ static SPARE: [IrqSpinLock<VecDeque<(Packet, Sender)>>; MAX_CPUS] =
 const SPARE_ROOM: usize = 64;
 
 /// What the route of a packet depends on besides its headers.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Sender {
+    group: Option<Arc<crate::cgroup::PacketFilters>>,
     /// Socket priority, rate in bytes/s and earliest departure in monotonic ns.
     pub transmit: net::bytes::Transmit,
     /// The interface its socket is bound to, zero for none.
@@ -884,7 +886,7 @@ pub struct From<'a, 'net> {
 impl net::tcp::Output for From<'_, '_> {
     fn send(&mut self, packet: Packet) {
         self.queue.net.inet.stats.tcp_out(&packet);
-        self.queue.send_from(packet, self.sender);
+        self.queue.send_from(packet, self.sender.clone());
     }
 
     fn count(&mut self, event: net::tcp::Counter) {
@@ -980,6 +982,14 @@ fn output(
     meta.mark = sender.mark;
     meta.priority = sender.transmit.priority;
     let filtered = out.is_filtered_leaving();
+    if !filtered
+        && sender
+            .group
+            .as_ref()
+            .is_some_and(|group| !group.send(&packet))
+    {
+        return false;
+    }
     // What is said for this machine needs no route, but passes hooks by.
     if let Some(generation) = sender.local.filter(|_| !filtered) {
         loopback(
@@ -1008,7 +1018,7 @@ fn output(
         spread(out.net, &mut flow);
     }
     flow.oif = sender.device;
-    let Some(path) = path_out(config, &flow, sender, out) else {
+    let Some(path) = path_out(config, &flow, &sender, out) else {
         out.net.inet.stats.count(v6, Stat::OutNoRoutes);
         return true;
     };
@@ -1021,7 +1031,7 @@ fn output(
 
 /// Where a packet of this machine goes, with what routers said of the way.
 #[inline]
-fn path_out(config: &Config, flow: &Flow, sender: Sender, out: &Queue) -> Option<config::Path> {
+fn path_out(config: &Config, flow: &Flow, sender: &Sender, out: &Queue) -> Option<config::Path> {
     let mut path = config.path(flow).ok()?;
     if path.kind == RouteKind::Unicast {
         if let Some(learned) = out.net.inet.learned.get(flow.dst) {
@@ -1061,7 +1071,7 @@ fn output_filtered(
             Passage::Stopped => return false,
             Passage::Elsewhere => {
                 let flow = out.flow_again(&datagram, meta, &sender);
-                let Some(other) = path_out(config, &flow, sender, out) else {
+                let Some(other) = path_out(config, &flow, &sender, out) else {
                     out.net.inet.stats.count(v6, Stat::OutNoRoutes);
                     return false;
                 };
@@ -1075,6 +1085,13 @@ fn output_filtered(
         if out.pass(config, crossing, &mut datagram, meta) == Passage::Stopped {
             return false;
         }
+    }
+    if sender
+        .group
+        .as_ref()
+        .is_some_and(|group| !group.send(&datagram.packet))
+    {
+        return false;
     }
     datagram.packet.transmit.priority = meta.priority;
     leave_whole(
