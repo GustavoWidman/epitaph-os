@@ -148,6 +148,25 @@ pub(crate) fn note(level: Level, line: &[u8]) {
     announce();
 }
 
+/// Fills `text` with the last messages that fit, a line each, and returns how
+/// long they are: nothing while a hung CPU keeps the log.
+pub(crate) fn tail(text: &mut [u8]) -> usize {
+    let Some(log) = LOG.lock_patiently() else {
+        return 0;
+    };
+    let mut len = 0;
+    let mut next = log.last(log.first(), text.len());
+    while let Some((record, after)) = log.read(next, &mut text[len..]) {
+        len = (len + record.len).min(text.len());
+        if let Some(end) = text.get_mut(len) {
+            *end = b'\n';
+            len += 1;
+        }
+        next = after;
+    }
+    len
+}
+
 /// Has the readers told of a message. Whoever says one may hold locks that a
 /// wakeup takes, so the calling CPU interrupts itself: it serves that once it
 /// lets interrupts in, which it does not while it holds one of those.

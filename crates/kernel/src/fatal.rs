@@ -12,7 +12,7 @@ use core::{
 
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
-    cmdline, console, percpu, power, smp, time,
+    cmdline, console, display, percpu, power, smp, time,
 };
 
 /// Seconds until the machine resets: never if 0, at once if below.
@@ -82,6 +82,7 @@ fn stop() -> ! {
 /// What comes after the report of a failure: the machine stands still or
 /// resets.
 pub(crate) fn end() -> ! {
+    display::show_log();
     let seconds = RESET_AFTER.load(Ordering::Relaxed);
     if seconds == 0 || !time::runs() {
         CurrentArch::cpu().halt()

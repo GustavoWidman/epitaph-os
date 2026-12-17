@@ -397,6 +397,7 @@ dependencies = [
  "ptrace",
  "random",
  "sched",
+ "screen",
  "scsi",
  "spin",
  "tty",
