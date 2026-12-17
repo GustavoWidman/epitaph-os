@@ -94,6 +94,8 @@ pub mod port {
     pub const LOW_SPEED: u32 = 1 << 9;
     pub const HIGH_SPEED: u32 = 1 << 10;
     pub const CONNECTION_CHANGE: u32 = 1 << 16;
+    pub const C_HUB_LOCAL_POWER: u16 = 0;
+    pub const C_HUB_OVER_CURRENT: u16 = 1;
     pub const RESET: u16 = 4;
     pub const POWER: u16 = 8;
     pub const C_CONNECTION: u16 = 16;
@@ -183,6 +185,11 @@ impl Setup {
             port.into(),
             4,
         )
+    }
+
+    /// Clears a feature of the hub itself.
+    pub fn clear_hub_feature(feature: u16) -> Self {
+        Self::new(request::CLASS, request::CLEAR_FEATURE, feature, 0, 0)
     }
 
     /// Sets a feature on a one-based downstream port.
