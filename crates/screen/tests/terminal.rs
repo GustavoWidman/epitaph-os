@@ -185,3 +185,17 @@ fn console_character_sets() {
         t.write(b"\x1b[10m");
     }
 }
+
+#[test]
+fn recycled_lines_use_the_current_erase_colour() {
+    let mut t = Terminal::new(8, 2, 1);
+    t.write(b"abc\r\nxyz\x1b[42m\r\n\r\n");
+    t.resize(12, 2);
+    t.write(b"\r\n\x1b[44m\r\n");
+    for (y, bg) in [(0, 2), (1, 4)] {
+        for c in t.row(y) {
+            assert_eq!(c.ch, ' ');
+            assert_eq!(c.style.bg, Color::Indexed(bg));
+        }
+    }
+}
