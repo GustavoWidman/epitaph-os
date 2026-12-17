@@ -140,8 +140,6 @@ fanotify01 fanotify02 fanotify03 fanotify04 fanotify05 fanotify06 fanotify07
 fanotify08 fanotify09 fanotify11 fanotify12 fanotify13 fanotify14 fanotify15
 fanotify16 fanotify17 fanotify18 fanotify19 fanotify20 fanotify21 fanotify22
 fanotify24 fanotify25
-# F_SETLEASE returns EINVAL.
-fcntl23 fcntl23_64 fcntl27 fcntl27_64
 # MADV_HWPOISON returns EINVAL.
 madvise07
 # A locked hole of a file takes no page, so it counts as nonresident.

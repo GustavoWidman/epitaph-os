@@ -4,6 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,8 @@ const F_SETLEASE: u64 = 1024;
 const F_GETLEASE: u64 = 1025;
 const F_SETSIG: u64 = 10;
 const F_SETOWN: u64 = 8;
+const F_GETOWN: u64 = 9;
+const F_GETSIG: u64 = 11;
 const READ: u64 = 0;
 const WRITE: u64 = 1;
 const UNLOCK: u64 = 2;
@@ -85,6 +88,13 @@ fn grants() {
         expect(fcntl(&file, F_SETLEASE, READ), Err(EACCES), "not the owner");
     });
 
+    // CAP_LEASE suffices for a file owned by another user.
+    let chown = |uid| call(Sys::fchown, [file.as_raw_fd() as u64, uid, u32::MAX.into()]);
+    must(chown(1000), "give file away");
+    set(&file, WRITE);
+    set(&file, UNLOCK);
+    must(chown(0), "take file back");
+
     let other = writer();
     expect(fcntl(&other, F_SETLEASE, READ), Err(EAGAIN), "writable fd");
     expect(
@@ -138,13 +148,21 @@ fn listed(file: &File, state: &str, kind: &str) {
     }
 }
 
-fn blocked(child: i32) {
+fn blocked(child: i32, kind: &str) {
     thread::sleep(Duration::from_millis(40));
     expect(
         call(Sys::wait4, [child as u64, 0, sys::WNOHANG as u64, 0]),
         Ok(0),
         "breaker still waiting",
     );
+    let row = format!("-> LEASE BREAKER {kind} {child} <none>:0 0 EOF");
+    let table = must(fs::read_to_string("/proc/locks"), "locks with waiter");
+    if !table
+        .lines()
+        .any(|line| line.split_whitespace().skip(1).eq(row.split_whitespace()))
+    {
+        fail(format!("missing {row} in {table}"));
+    }
 }
 
 fn open_breaks_write() {
@@ -158,7 +176,7 @@ fn open_breaks_write() {
     expect(signals::take(SIGIO).code, 128, "default signal");
     check(&file, READ);
     listed(&file, "BREAKING", "READ");
-    blocked(child);
+    blocked(child, "READ");
     expect(
         fcntl(&file, F_SETLEASE, WRITE),
         Err(EAGAIN),
@@ -183,11 +201,13 @@ fn nonblocking_breaks() {
     set(&file, READ);
     expect(nonblocking(false), Ok(()), "reader after downgrade");
     let second = reader();
-    set(&second, READ);
+    // SETLEASE in a child preserves the owner the parent chose. Both
+    // descriptions must be notified, even after the child has exited.
     must(
         fcntl(&second, F_SETOWN, std::process::id().into()),
         "set owner",
     );
+    isolated(|| set(&second, READ));
     expect(nonblocking(true), Err(EAGAIN), "nonblocking writer");
     signals::take(sys::SIGUSR1);
     signals::take(SIGIO);
@@ -195,6 +215,8 @@ fn nonblocking_breaks() {
     check(&second, UNLOCK);
     listed(&file, "BREAKING", "UNLCK");
     set(&file, UNLOCK);
+    expect(fcntl(&file, F_GETOWN, 0), Ok(0), "owner after unlock");
+    expect(fcntl(&file, F_GETSIG, 0), Ok(0), "signal after unlock");
     expect(nonblocking(true), Err(EAGAIN), "one lease left");
     expect(signals::pending(SIGIO), false, "no second notification");
     drop(second);
@@ -210,7 +232,7 @@ fn truncate_breaks_read() {
     });
     signals::take(SIGIO);
     check(&file, UNLOCK);
-    blocked(child);
+    blocked(child, "WRITE");
     expect(file.metadata().unwrap().len(), 4, "size before unlock");
     set(&file, UNLOCK);
     expect(sys::wait(child), 0, "truncate after unlock");
@@ -233,6 +255,41 @@ fn interrupted() {
     set(&file, UNLOCK);
 }
 
+/// Keep a successful open alive in the join handle until after the
+/// lease attempt. There must never be two successes, even momentarily.
+fn racing_opens() {
+    let file = reader();
+    for kind in [READ, WRITE] {
+        for _ in 0..32 {
+            let start = Barrier::new(2);
+            thread::scope(|scope| {
+                let other = scope.spawn(|| {
+                    start.wait();
+                    OpenOptions::new()
+                        .write(kind == READ)
+                        .read(kind == WRITE)
+                        .custom_flags(O_NONBLOCK)
+                        .open(LINK)
+                });
+                start.wait();
+                let lease = fcntl(&file, F_SETLEASE, kind);
+                let opened = other.join().unwrap();
+                if let Err(error) = &opened {
+                    expect(error.raw_os_error(), Some(EAGAIN), "racing open");
+                }
+                match lease {
+                    Ok(_) => {
+                        expect(opened.is_ok(), false, "conflicting open alongside a lease");
+                        set(&file, UNLOCK);
+                        signals::take(SIGIO);
+                    }
+                    Err(error) => expect(error, EAGAIN, "racing lease"),
+                }
+            });
+        }
+    }
+}
+
 fn limits() {
     let file = reader();
     let enabled = must(fs::read_to_string(ENABLE), "read leases-enable");
@@ -253,6 +310,11 @@ fn limits() {
         fail(format!("break took {elapsed:?}"));
     }
     check(&file, UNLOCK);
+    expect(
+        fcntl(&file, F_SETLEASE, UNLOCK),
+        Err(EAGAIN),
+        "expired lease has gone",
+    );
     drop(other);
     set(&file, WRITE);
     expect(nonblocking(false), Err(EAGAIN), "start downgrade");
@@ -273,6 +335,7 @@ fn main() {
     nonblocking_breaks();
     truncate_breaks_read();
     interrupted();
+    racing_opens();
     limits();
     must(fs::remove_file(LINK), "unlink");
     must(fs::remove_file(PATH), "remove");
