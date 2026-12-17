@@ -8,12 +8,31 @@ impl X86 {
             self.bytes(&[0xf3, 0x48, 0x0f, 0xb8, 0xc0]);
             return;
         }
-        self.bytes(&[0x31, 0xc9]); // XOR ECX,ECX
-        let top = self.code.len();
-        self.bytes(&[0x48, 0xd1, 0xe8, 0x83, 0xd1, 0]); // SHR RAX,1 and ADC ECX,0
-        self.test_accumulator();
-        self.retry_mismatch(top);
-        self.mov(0, 1);
+        // Parallel counts in pairs, nibbles and bytes. RDX can hold
+        // an allocated temporary in a unit with cached guest locals.
+        self.push(2);
+        for (shift, mask) in [
+            (1, 0x5555_5555_5555_5555),
+            (2, 0x3333_3333_3333_3333),
+            (4, 0x0f0f_0f0f_0f0f_0f0f),
+        ] {
+            self.materialize(2, Place::Immediate(mask));
+            self.mov(1, 0);
+            self.bytes(&[0x48, 0xc1, 0xe9, shift]); // SHR RCX
+            if shift != 4 {
+                self.binary(0x21, 1, 2);
+            }
+            if shift == 2 {
+                self.binary(0x21, 0, 2);
+            }
+            self.binary(if shift == 1 { 0x29 } else { 0x01 }, 0, 1);
+            if shift == 4 {
+                self.binary(0x21, 0, 2);
+            }
+        }
+        self.materialize(1, Place::Immediate(0x0101_0101_0101_0101));
+        self.bytes(&[0x48, 0x0f, 0xaf, 0xc1, 0x48, 0xc1, 0xe8, 56]); // IMUL; SHR
+        self.pop(2);
     }
 
     pub(in crate::emit::x86) fn crc(&mut self, bits: u8, castagnoli: bool, hardware: bool) {

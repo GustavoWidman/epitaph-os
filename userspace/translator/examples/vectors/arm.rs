@@ -4,16 +4,20 @@ use arm_host::{Registers, INVENTORY};
 
 #[cfg_attr(test, test)]
 pub(super) fn replay() {
+    replay_with(host::features());
+    replay_with(translate::Features::default());
+}
+
+fn replay_with(features: translate::Features) {
     let mut recorded = include_str!("../../../../tests/translate/arm.txt").lines();
     let mut bad = 0;
     for &(word, name) in INVENTORY {
         let (encoding, expected) = recorded.next().unwrap().split_once(' ').unwrap();
         assert_eq!(word, u32::from_str_radix(encoding, 16).unwrap());
-        let text = translate::translate(Arch::Arm, HOST, host::features(), 0, &word.to_le_bytes())
-            .unwrap();
+        let text = translate::translate(Arch::Arm, HOST, features, 0, &word.to_le_bytes()).unwrap();
         let code = Code::new(&text.code);
         let bytes = word.to_le_bytes();
-        let unit = translate::unit(Arch::Arm, HOST, host::features(), 0, 0, |pc| {
+        let unit = translate::unit(Arch::Arm, HOST, features, 0, 0, |pc| {
             bytes.get(pc as usize..)
         })
         .unwrap();
