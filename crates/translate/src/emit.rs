@@ -114,7 +114,8 @@ trait Machine {
         [None; 2]
     }
     fn jump_target(&mut self, from: Place);
-    fn indirect(&mut self);
+    fn indirect(&mut self, signal: Option<u16>);
+    fn poll(&mut self, offset: u16) -> usize;
     /// A combined lookup and call leaves a continuation branch to link.
     /// A miss falls through with the guest PC published.
     fn indirect_call(&mut self, next: u64) -> usize;
@@ -393,13 +394,25 @@ fn graph<M: Machine>(
     let mut links = Vec::new();
     let mut stops = Vec::new();
     let mut slow = Vec::new();
+    let mut notifications = Vec::new();
+    let poll = |pc| {
+        features
+            .signal
+            .filter(|_| nodes.iter().any(|n| n.back_edges().any(|to| to == pc)))
+    };
     #[cfg(feature = "profile")]
     let mut layout = profile::Layout::default();
     for (index, node) in nodes.iter().enumerate() {
         #[cfg(feature = "profile")]
         layout.nodes.push((sites.len(), m.code().len()));
         labels.push((node.pc, m.code().len()));
-        if node.targets.get(1) == Some(&node.pc) && m.loop_body(node, features, &mut sites) {
+        if let Some(offset) = poll(node.pc) {
+            notifications.push((m.poll(offset), node.pc));
+        }
+        if features.signal.is_none()
+            && node.targets.get(1) == Some(&node.pc)
+            && m.loop_body(node, features, &mut sites)
+        {
             let next = node.targets[0];
             if nodes.get(index + 1).is_none_or(|n| n.pc != next) {
                 branches.push((m.jump(false), next));
@@ -485,7 +498,11 @@ fn graph<M: Machine>(
                     if node.exit == Exit::Return {
                         m.matched_return()
                     }
-                    m.indirect();
+                    m.indirect(if node.exit == Exit::Indirect {
+                        features.signal
+                    } else {
+                        None
+                    });
                     #[cfg(feature = "profile")]
                     layout.misses.push(m.code().len());
                     0
@@ -507,6 +524,14 @@ fn graph<M: Machine>(
         m.cache(false);
         m.leave(token);
     }
+    for (at, pc) in notifications {
+        let stub = m.code().len();
+        m.patch(at, stub);
+        m.cache(false);
+        m.read(false, Place::Immediate(pc));
+        m.write(Place::State(PC));
+        m.leave(0);
+    }
     for (at, target) in branches {
         if let Some(&(_, offset)) = labels.iter().find(|(pc, _)| *pc == target) {
             m.patch(at, offset);
@@ -514,10 +539,15 @@ fn graph<M: Machine>(
             let offset = m.code().len();
             m.patch(at, offset);
             m.cache(false);
+            let pending = poll(target).map(|offset| m.poll(offset));
             links.push(Link {
                 offset: m.jump(false),
                 target,
             });
+            if let Some(at) = pending {
+                let stub = m.code().len();
+                m.patch(at, stub);
+            }
             m.read(false, Place::Immediate(target));
             m.write(Place::State(PC));
             m.leave(0);

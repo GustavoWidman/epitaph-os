@@ -114,6 +114,12 @@ pub fn clock(id: u64) -> Result<Timespec, i64> {
     Ok(time)
 }
 
+#[cfg(target_arch = "x86_64")]
+pub fn restorer() -> Option<u64> {
+    let first = BASE.load(Ordering::Acquire);
+    (first != 0).then_some(first + 3 * 4)
+}
+
 pub fn handle(s: &mut State) -> bool {
     let first = BASE.load(Ordering::Acquire);
     let delta = s.pc.wrapping_sub(first);
@@ -146,7 +152,10 @@ pub fn handle(s: &mut State) -> bool {
                 EFAULT
             }
         }),
-        (Arch::Arm, 3) => return false,
+        (Arch::Arm, 3) => {
+            crate::signal::restore(s);
+            return true;
+        }
         _ => {
             let op = match (GUEST, delta / 4) {
                 (_, 1) => Sysno::gettimeofday,
@@ -166,7 +175,8 @@ pub fn handle(s: &mut State) -> bool {
         Arch::X86 => {
             let mut bytes = [0; 8];
             if access::read(s.r[SP], &mut bytes) != 8 {
-                crate::dispatch::raise(11, s.r[SP]);
+                crate::signal::deliver(s, Some(&crate::signal::fault(11, s.r[SP])));
+                return true;
             }
             s.r[SP] = s.r[SP].wrapping_add(8);
             u64::from_le_bytes(bytes)

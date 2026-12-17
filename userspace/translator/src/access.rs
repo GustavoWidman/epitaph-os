@@ -1,10 +1,7 @@
 //! A guest pointer may fault even after checking its range. Keep the
 //! faultable instructions between two labels, outside Rust references.
+use crate::recover::Ucontext;
 use crate::{system, thread::Thread};
-#[cfg(target_arch = "aarch64")]
-use abi::aarch64::Ucontext;
-#[cfg(target_arch = "x86_64")]
-use abi::x86_64::Ucontext;
 use abi::{Pod, Siginfo};
 use epitaph::translation::START;
 
@@ -48,11 +45,14 @@ extern "C" fn fault(_signal: i32, _info: &Siginfo, context: &mut Ucontext) {
     let pc = &mut context.uc_mcontext.pc;
     #[cfg(target_arch = "x86_64")]
     let pc = &mut context.uc_mcontext.rip;
+    let host = *pc;
     let copy = copy_begin as *const () as u64..copy_end as *const () as u64;
     if copy.contains(pc) {
         *pc = copy_error as *const () as u64;
+    } else if crate::dispatch::recover(host, _info, context) {
+        // Resume the fallback transfer or reenter on the empty host stack.
     } else {
-        system::log(format_args!("translator fault at {:#x}\n", *pc));
+        system::log(format_args!("translator fault at {:#x}\n", host));
         system::exit(127);
     }
     let ptr = Thread::current();
@@ -66,6 +66,13 @@ pub fn read(address: u64, dst: &mut [u8]) -> usize {
     // checks the source through the page tables and returns on a fault.
     len - unsafe { copy_bytes(dst.as_mut_ptr(), address as *const u8, len) }
 }
+pub fn value<T: Pod>(address: u64) -> Option<T> {
+    let mut out = T::zeroed();
+    // SAFETY: Pod has no padding and accepts every bit pattern.
+    let bytes = unsafe { core::slice::from_raw_parts_mut((&raw mut out).cast(), size_of::<T>()) };
+    (read(address, bytes) == size_of::<T>()).then_some(out)
+}
+
 pub fn write<T: Pod>(address: u64, value: &T) -> bool {
     if START.saturating_sub(address) < size_of::<T>() as u64 {
         return false;

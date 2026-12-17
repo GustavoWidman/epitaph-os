@@ -11,6 +11,8 @@ mod dispatch;
 mod heap;
 mod intrinsics;
 mod lock;
+mod recover;
+mod signal;
 mod start;
 mod system;
 mod thread;
@@ -69,12 +71,33 @@ extern "C" fn boot(sp: *mut u64) -> ! {
 
 extern "C" fn run(thread: &mut Thread) -> ! {
     thread.register();
+    resume(thread)
+}
+
+extern "C" fn resume(thread: &mut Thread) -> ! {
     loop {
         let s = &mut thread.state;
+        if thread.raised.si_signo != 0 {
+            let info = thread.raised;
+            thread.raised.si_signo = 0;
+            signal::deliver(s, Some(&info));
+            continue;
+        }
+        if Thread::pending() {
+            signal::deliver(s, None);
+            continue;
+        }
         if vdso::handle(s) {
             continue;
         }
-        match dispatch::execute(s, &mut thread.lookup) {
+        let exit = match dispatch::execute(s, &mut thread.lookup) {
+            Ok(exit) => exit,
+            Err(signo) => {
+                signal::deliver(s, Some(&signal::fault(signo, s.pc)));
+                continue;
+            }
+        };
+        match exit {
             Exit::Trap => calls::handle(s),
             Exit::Counter(register) => {
                 let value = system::counter();
@@ -89,7 +112,8 @@ extern "C" fn run(thread: &mut Thread) -> ! {
             }
             Exit::Divide(d) => {
                 if d.complete(s).is_none() {
-                    dispatch::raise(8, s.pc)
+                    dispatch::divide(s.pc);
+                    signal::deliver(s, Some(&signal::fault(8, s.pc)))
                 }
             }
             Exit::Fma(op) => op.complete(s),

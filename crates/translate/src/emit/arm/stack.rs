@@ -88,7 +88,7 @@ impl Arm {
         self.push_pair(NEXT, 30);
     }
 
-    pub(super) fn lookup(&mut self, call: bool) -> Option<usize> {
+    pub(super) fn lookup(&mut self, call: bool, signal: Option<u16>) -> Option<usize> {
         let pending = self.stack.take();
         let pc = match pending {
             Some(Prepared::Call(Some(r)) | Prepared::Jump(r)) => r,
@@ -98,6 +98,7 @@ impl Arm {
                 TARGET
             }
         };
+        let pending_signal = signal.map(|offset| self.poll(offset));
         self.extract(2, pc, 2, 12);
         self.add_shifted(2, 29, 2, 4);
         self.word_pair(true, 2, 3, 4, 0);
@@ -108,6 +109,9 @@ impl Arm {
         let ret = call.then(|| self.jump(false));
         self.bind(empty);
         self.bind(miss);
+        if let Some(at) = pending_signal {
+            self.bind(at);
+        }
         if pending.is_some() {
             self.memory(false, pc, Place::State(crate::PC));
         }

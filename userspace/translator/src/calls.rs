@@ -15,6 +15,7 @@ pub fn handle(s: &mut State) {
         args[2] = s.r[SP];
     }
     let result = match op {
+        Some(Sysno::rt_sigreturn) => return crate::signal::restore(s),
         Some(Sysno::arch_prctl) => match args[0] {
             0x1002 if args[1] < epitaph::translation::START => {
                 s.tls = args[1];
@@ -29,5 +30,8 @@ pub fn handle(s: &mut State) {
         // Calls that replace the translator's stack are handled separately.
         _ => unsafe { program_call(number.into(), args) },
     };
+    if result == Err(Error(epitaph::translation::INTERRUPTED)) {
+        return crate::signal::deliver(s, None);
+    }
     s.r[0] = result.unwrap_or_else(|e| (-i64::from(e.0)) as u64);
 }

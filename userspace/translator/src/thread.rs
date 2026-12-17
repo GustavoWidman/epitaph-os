@@ -12,6 +12,7 @@ pub struct Thread {
     own: usize,
     pub state: State,
     pub area: Area,
+    pub raised: abi::Siginfo,
     pub lookup: Table,
 }
 
@@ -48,6 +49,24 @@ impl Thread {
             core::arch::asm!("mov {},fs:[0]",out(reg)ptr,options(nostack));
         }
         ptr
+    }
+
+    pub const SIGNAL: u16 =
+        (core::mem::offset_of!(Self, area) - core::mem::offset_of!(Self, state)) as u16;
+
+    fn notification() -> &'static core::sync::atomic::AtomicU32 {
+        // SAFETY: the word is aligned and this thread's mapping remains
+        // reserved through GONE. The kernel writes only this four-byte word.
+        unsafe { core::sync::atomic::AtomicU32::from_ptr(&raw mut (*Self::current()).area.state) }
+    }
+    pub fn pending() -> bool {
+        Self::notification().load(core::sync::atomic::Ordering::Acquire)
+            == epitaph::translation::SIGNALLED
+    }
+    pub fn acknowledge() {
+        // The kernel will either include another signal in its selection
+        // or announce it again after the call.
+        Self::notification().store(0, core::sync::atomic::Ordering::Release);
     }
 
     pub fn register(&mut self) {

@@ -56,6 +56,12 @@ impl Arm {
     pub(super) fn pop_pair(&mut self, a: u32, b: u32) {
         self.word(0xa8c103e0 | b << 10 | a)
     }
+    pub(super) fn load_notification(&mut self, offset: u16) {
+        // LDR W5,[X0,#offset] zero extends for CBNZ without touching NZCV.
+        const LDR_W5_X0: u32 = 0xb9400005;
+        assert!(offset < 16384 && offset.is_multiple_of(4));
+        self.word(LDR_W5_X0 | (u32::from(offset) / 4) << 10);
+    }
     pub(super) fn branch_zero(&mut self, r: u32, zero: bool) -> usize {
         let at = self.code.len();
         self.word((if zero { 0xb4000000 } else { 0xb5000000 }) | r);

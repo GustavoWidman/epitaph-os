@@ -90,6 +90,7 @@ pub fn read(sp: *mut u64) -> Start {
         }
     });
     let mut features = features(caps);
+    features.signal = Some(crate::Thread::SIGNAL);
     features.private_memory = GUEST == Arch::X86;
     Start {
         state,

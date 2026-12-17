@@ -1,16 +1,20 @@
 //! Code and its exit tokens have the same lifetime. Only the entry
 //! lookup and publication run under the lock. Linked execution does not.
+use crate::Thread;
 use crate::{
     lock::Lock,
     system::{self, EXEC, READ, WRITE},
     thread::{Table, SLOTS},
     GUEST, HOST,
 };
+use abi::Siginfo;
 use alloc::{collections::BTreeMap, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use translate::{tiered_unit, Arch, Exit, Features, Link, State, Tier, Unit};
 
 const CAPACITY: usize = 128 << 20;
 const ALIGNMENT: usize = 64;
+static START: AtomicUsize = AtomicUsize::new(0);
 static CACHE: Lock<Option<Cache>> = Lock::new(None);
 
 struct Text {
@@ -48,10 +52,12 @@ struct Cache {
 }
 
 pub fn initialize(features: Features, log: bool) {
+    let start = system::map(CAPACITY, READ | WRITE | EXEC).unwrap();
+    START.store(start, Ordering::Release);
     *CACHE.lock() = Some(Cache {
         features,
         log,
-        start: system::map(CAPACITY, READ | WRITE | EXEC).unwrap(),
+        start,
         used: 0,
         index: BTreeMap::new(),
         waiting: BTreeMap::new(),
@@ -108,9 +114,9 @@ impl Cache {
         index
     }
 
-    fn lookup(&mut self, pc: u64) -> usize {
+    fn lookup(&mut self, pc: u64) -> Result<usize, i32> {
         let tier = match self.index.get(&pc) {
-            Some(&n) if !self.text[n].unit.promote() => return n,
+            Some(&n) if !self.text[n].unit.promote() => return Ok(n),
             Some(_) => true,
             None => false,
         };
@@ -129,10 +135,8 @@ impl Cache {
             tier,
             fetch,
         )
-        .unwrap_or_else(|_| {
-            let Some(bytes) = fetch(pc) else {
-                raise(11, pc)
-            };
+        .map_err(|_| {
+            let Some(bytes) = fetch(pc) else { return 11 };
             if self.log {
                 let count = bytes.len().min(if GUEST == Arch::Arm { 4 } else { 15 });
                 system::log(format_args!(
@@ -140,9 +144,9 @@ impl Cache {
                     &bytes[..count]
                 ));
             }
-            raise(4, pc)
-        });
-        self.install(pc, unit)
+            4
+        })?;
+        Ok(self.install(pc, unit))
     }
 }
 
@@ -155,12 +159,12 @@ fn fetch(pc: u64) -> Option<Vec<u8>> {
     (n != 0).then_some(bytes)
 }
 
-pub fn execute(state: &mut State, table: &mut Table) -> Exit {
+pub fn execute(state: &mut State, table: &mut Table) -> Result<Exit, i32> {
     let address = {
         let mut guard = CACHE.lock();
         let cache = guard.as_mut().unwrap();
         let pc = state.pc;
-        let index = cache.lookup(pc);
+        let index = cache.lookup(pc)?;
         let text = &cache.text[index];
         table[(pc as usize >> 2) % SLOTS] = [pc, text.entry() as u64];
         text.address
@@ -169,20 +173,75 @@ pub fn execute(state: &mut State, table: &mut Table) -> Exit {
     // obeys the C ABI and the table and state outlive the execution.
     let run: extern "C" fn(*mut State, *const [u64; 2]) -> usize =
         unsafe { core::mem::transmute(address) };
-    match run(state, table.as_ptr()) {
+    Ok(match run(state, table.as_ptr()) {
         0 => Exit::Indirect,
         n => CACHE.lock().as_ref().unwrap().stops[n - 1],
+    })
+}
+
+pub fn divide(pc: u64) {
+    if CACHE.lock().as_ref().unwrap().log {
+        system::log(format_args!("translator: divide error at {pc:#x}\n"));
     }
 }
 
-pub fn raise(signo: i32, pc: u64) -> ! {
-    use abi::{Pod, Siginfo};
-    let mut info = Siginfo {
-        si_signo: signo,
-        si_code: 1,
-        ..Siginfo::zeroed()
+/// A runtime fault can arrive with the cache lock held. Check the host
+/// PC against the arena before trying to acquire it on the fault stack.
+pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext) -> bool {
+    let pc = host as usize;
+    if pc.wrapping_sub(START.load(Ordering::Acquire)) >= CAPACITY {
+        return false;
+    }
+    let guard = CACHE.lock();
+    let cache = guard.as_ref().unwrap();
+    let i = cache.text.partition_point(|t| t.address <= pc);
+    if i == 0 {
+        return false;
+    }
+    let text = &cache.text[i - 1];
+    let offset = pc - text.address;
+    #[cfg(target_arch = "aarch64")]
+    if info.si_signo == 7 && info.si_code == 1 {
+        if let Ok(i) = text.unit.alignment.binary_search_by_key(&offset, |a| a.0) {
+            // Resume the barrier-protected fallback on this thread. The
+            // original ordered access remains intact for aligned callers.
+            let branch = i32::from_le_bytes(text.unit.alignment[i].1);
+            let delta = (branch << 6) >> 4;
+            context.uc_mcontext.pc = host.wrapping_add_signed(i64::from(delta));
+            return true;
+        }
+    }
+    let Some(site) = text.unit.text.site(offset) else {
+        return false;
     };
-    info._sifields[0] = pc;
-    let _ = epitaph::translation::signal(Some(&info), 0);
-    system::exit(128 + signo as u64)
+    let ptr = Thread::current();
+    // SAFETY: this PC is in a running unit with the state base in its
+    // invariant register. The interrupted execution is abandoned. Nothing
+    // in a generated frame needs dropping and no lock survives entry.
+    unsafe {
+        crate::recover::restore(site, &text.unit, context);
+        (&raw mut (*ptr).raised).write(*info);
+    }
+    if cache.log {
+        system::log(format_args!(
+            "translator: memory or arithmetic fault at {:#018x}\n",
+            site.pc
+        ));
+    }
+    let m = &mut context.uc_mcontext;
+    let resume = crate::resume as *const () as u64;
+    let top = Thread::stack(ptr) as u64;
+    #[cfg(target_arch = "x86_64")]
+    {
+        m.rip = resume;
+        m.rdi = ptr as u64;
+        m.rsp = top - 8;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        m.pc = resume;
+        m.regs[0] = ptr as u64;
+        m.sp = top;
+    }
+    true
 }

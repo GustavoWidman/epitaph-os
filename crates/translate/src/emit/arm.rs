@@ -365,7 +365,7 @@ impl Machine for Arm {
     }
     fn indirect_call(&mut self, next: u64) -> usize {
         self.record_call(next);
-        self.lookup(true).unwrap()
+        self.lookup(true, None).unwrap()
     }
     fn matched_return(&mut self) {
         if let Some(stack::Prepared::Jump(r)) = self.stack.take() {
@@ -392,8 +392,12 @@ impl Machine for Arm {
         let target = self.operand(from, false);
         self.stack = Some(stack::Prepared::Jump(target));
     }
-    fn indirect(&mut self) {
-        self.lookup(false);
+    fn poll(&mut self, offset: u16) -> usize {
+        self.load_notification(offset);
+        self.branch_zero(5, false)
+    }
+    fn indirect(&mut self, signal: Option<u16>) {
+        self.lookup(false, signal);
     }
     fn leave(&mut self, token: usize) {
         if let Some(epilogue) = self.epilogue {
