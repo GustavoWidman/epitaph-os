@@ -72,6 +72,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
+name = "arm-host"
+version = "0.127.0"
+
+[[package]]
 name = "ata"
 version = "0.127.0"
 
@@ -873,6 +877,7 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 name = "translate"
 version = "0.127.0"
 dependencies = [
+ "arm-host",
  "iced-x86",
  "yaxpeax-arch",
  "yaxpeax-arm",
