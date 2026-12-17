@@ -29,6 +29,7 @@ pub mod config;
 pub mod doorbell;
 pub mod dummy;
 pub mod ethernet;
+mod ethtool;
 pub mod intel;
 pub mod ioctl;
 pub mod links;
@@ -254,6 +255,12 @@ pub trait Device: Send + Sync {
         None
     }
 
+    fn rss(&self) -> bool {
+        false
+    }
+    fn rx_checksum(&self) -> bool {
+        false
+    }
     fn offloads(&self) -> Offloads;
 
     /// Receives every frame on the link, or every multicast frame, or only

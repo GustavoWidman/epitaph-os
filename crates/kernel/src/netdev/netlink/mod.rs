@@ -558,7 +558,7 @@ impl NetlinkSocket {
             Protocol::Route => request::request(&self.net, &asker, message),
             Protocol::Diag => diag::request(&self.net, &asker, message),
             Protocol::Netfilter => netfilter::request(&self.net, port, message),
-            Protocol::Generic => generic::request(&asker, message),
+            Protocol::Generic => generic::request(&self.net, &asker, message),
             Protocol::Uevent => uevent::request(&self.net, &asker, message),
             Protocol::User => Err(Errno::EOPNOTSUPP.into()),
         };

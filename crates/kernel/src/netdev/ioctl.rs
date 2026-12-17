@@ -70,12 +70,6 @@ const BRCTL_VERSION: u64 = 1;
 /// The most indexes of bridges a call lists.
 const MOST_BRIDGES: usize = 2048;
 
-/// What `SIOCETHTOOL` tells: the driver, in a `struct ethtool_drvinfo`, and
-/// whether there is a link.
-const ETHTOOL_GDRVINFO: u32 = 0x3;
-const ETHTOOL_GLINK: u32 = 0xa;
-const DRVINFO: usize = 196;
-
 /// `sizeof(struct ifreq)`: the name, then a union of 24 bytes.
 const IFREQ: usize = 40;
 /// `sizeof(struct rtentry)`.
@@ -251,7 +245,7 @@ pub fn ioctl(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> 
         }
         SIOCETHTOOL => {
             let at = u64::from_ne_bytes(value[..8].try_into().expect("8 bytes"));
-            return ethtool(&link, at);
+            return super::ethtool::ioctl(&link, at);
         }
         SIOCBRADDIF | SIOCBRDELIF => {
             net.require(Capability::NetAdmin)?;
@@ -365,31 +359,6 @@ fn change_port(bridge: &Link, port: &Link, new: bool) -> Result<u64, Errno> {
             links::release(&port.interface);
         }
         (false, _) => return Err(Errno::EINVAL),
-    }
-    Ok(0)
-}
-
-/// `SIOCETHTOOL`: what can be asked of every interface. The rest is of
-/// cards, and `EOPNOTSUPP`.
-fn ethtool(link: &Link, at: u64) -> Result<u64, Errno> {
-    match uaccess::read::<u32>(at)? {
-        ETHTOOL_GDRVINFO => {
-            let driver = match (link.interface.what().name(), link.interface.kind) {
-                (Some(name), _) => name,
-                (None, Kind::Ethernet) => "virtio_net",
-                (None, _) => return Err(Errno::EOPNOTSUPP),
-            };
-            let mut info = [0u8; DRVINFO];
-            info[..4].copy_from_slice(&ETHTOOL_GDRVINFO.to_ne_bytes());
-            info[4..4 + driver.len()].copy_from_slice(driver.as_bytes());
-            info[36..39].copy_from_slice(b"1.0");
-            uaccess::copy_to_user(at, &info)?;
-        }
-        ETHTOOL_GLINK => {
-            let works = link.is_up() && link.interface.carrier();
-            uaccess::write(at + 4, &u32::from(works))?;
-        }
-        _ => return Err(Errno::EOPNOTSUPP),
     }
     Ok(0)
 }
