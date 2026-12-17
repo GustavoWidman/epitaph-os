@@ -56,6 +56,7 @@ pub(super) static ROOT: Table = Table {
     entries: &[
         ("cgroups", Entry::File(cgroup::controllers)),
         ("cmdline", Entry::File(cmdline)),
+        ("consoles", Entry::File(crate::terminal::console::consoles)),
         ("cpuinfo", Entry::File(cpuinfo::show)),
         ("devices", Entry::File(devices)),
         ("misc", Entry::File(misc)),

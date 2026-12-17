@@ -36,6 +36,7 @@ pub(crate) fn init(boot_info: &BootInfo) {
     match Display::map(&found, caching(boot_info)) {
         Ok(display) => {
             let Display { width, height, .. } = *DISPLAY.call_once(|| display);
+            crate::terminal::console::select();
             kprintln!("Epitaph screen width={width} height={height}");
         }
         Err(why) => log!(Warning, "Epitaph screen: {why}"),

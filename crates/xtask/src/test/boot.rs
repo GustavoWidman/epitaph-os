@@ -291,9 +291,15 @@ impl Session {
                 let built = boot.variant.image.clone();
                 let built = built.unwrap_or_else(|| image_path(boot.target, boot.kind));
                 let image = prepare_runtime_image(work_dir, &built)?;
-                if !options.is_empty() {
-                    set_kernel_options(boot.target, &image, &options, work_dir)?;
-                }
+                let options = if options
+                    .split_whitespace()
+                    .any(|s| s.starts_with("console="))
+                {
+                    options
+                } else {
+                    format!("{} {options}", boot.target.serial_console())
+                };
+                set_kernel_options(boot.target, &image, &options, work_dir)?;
                 disks.extend(boot_disk_args(boot.target, &image)?);
                 qemu_command(boot.machine(memory), &vars, &disks)?
             }

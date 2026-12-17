@@ -46,11 +46,11 @@ pub(crate) fn open(number: u32, flags: OpenFlags) -> Result<TerminalFile, Errno>
     TerminalFile::open(get(number)?, flags, number == 0)
 }
 
-fn active() -> u32 {
+pub(crate) fn active() -> u32 {
     ACTIVE.load(Ordering::Acquire)
 }
 
-fn get(number: u32) -> Result<Arc<Terminal>, Errno> {
+pub(super) fn get(number: u32) -> Result<Arc<Terminal>, Errno> {
     let display = display::get().ok_or(Errno::ENODEV)?;
     let number = if number == 0 { active() } else { number };
     if number > LAST {
@@ -109,16 +109,100 @@ pub(super) fn changed(number: u32) {
 }
 
 fn draw(mut display: Display) {
+    let mut cursor = super::console::screen_output().then(crate::log::subscribe);
+    if cursor.is_some() {
+        log_ready();
+    }
     let mut renderer = Renderer::new(Font::parse(screen::SMALL).unwrap(), display.format);
     let mut frame = screen::Terminal::new(1, 1, 0);
     loop {
         WORK.wait_until(|| DIRTY.swap(false, Ordering::AcqRel).then_some(()));
         let Ok(terminal) = get(0) else { continue };
         {
+            if let Some(cursor) = &mut cursor {
+                drain_log(cursor, &terminal);
+            }
             let state = terminal.state.lock();
             state.screen.as_ref().unwrap().cells.snapshot(&mut frame);
         }
         renderer.draw(&frame, &mut display);
         sched::sleep(Duration::from_nanos(16_666_667));
+    }
+}
+
+/// The log interrupt only wakes the worker.
+pub(crate) fn log_ready() {
+    changed(active());
+}
+
+fn drain_log(cursor: &mut klog::Cursor, terminal: &Terminal) {
+    let mut text = [0; klog::TEXT_MAX];
+    // Limit each frame even if another CPU is filling the ring continuously.
+    for _ in 0..128 {
+        let Some(n) = crate::log::next(cursor, &mut text) else {
+            return;
+        };
+        let mut state = terminal.state.lock();
+        let cells = &mut state.screen.as_mut().unwrap().cells;
+        for line in text[..n].split(|&byte| byte == b'\n') {
+            cells.write(line);
+            cells.write(b"\r\n");
+        }
+        cells.take_replies();
+    }
+    log_ready();
+}
+
+static SWITCHES: spin::Once<Arc<crate::poll::Head>> = spin::Once::new();
+
+/// One opening of tty0/active. A read acknowledges the last switch.
+pub(crate) struct Foreground(AtomicU32);
+
+impl Foreground {
+    /// Subscribe at the current console.
+    pub(crate) fn open() -> Self {
+        Self(AtomicU32::new(active()))
+    }
+}
+
+impl vfs::FileOps for Foreground {
+    fn size(&self) -> Option<u64> {
+        Some(4096)
+    }
+
+    fn read(&self, _: &vfs::OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
+        self.read_at(0, buf)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> vfs::Result<usize> {
+        let number = active();
+        let text = format!("tty{number}\n");
+        let bytes = text.as_bytes().get(offset as usize..).unwrap_or_default();
+        let len = bytes.len().min(buf.len());
+        buf[..len].copy_from_slice(&bytes[..len]);
+        self.0.store(number, Ordering::Release);
+        Ok(len)
+    }
+
+    fn write(&self, _: &vfs::OpenFile, _: &[u8]) -> vfs::Result<usize> {
+        Err(Errno::EIO)
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn vfs::PollHead>> {
+        Some(
+            SWITCHES
+                .call_once(|| Arc::new(crate::poll::Head::new()))
+                .clone(),
+        )
+    }
+
+    fn poll(&self, _: &vfs::OpenFile) -> vfs::PollEvents {
+        use vfs::PollEvents as Events;
+        let ready = Events::IN | Events::OUT | Events::RDNORM | Events::WRNORM;
+        if active() == self.0.load(Ordering::Acquire) {
+            ready
+        } else {
+            ready | Events::PRI | Events::ERR
+        }
     }
 }

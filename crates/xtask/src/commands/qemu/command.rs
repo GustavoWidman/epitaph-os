@@ -175,7 +175,13 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
         true => Flavor::Release,
         false => Flavor::Debug,
     };
-    let mut kernel_options = terminal_options();
+    let mut kernel_options = if options.screen {
+        vec!["console=tty0".to_string(), "TERM=linux".to_string()]
+    } else {
+        let mut options = terminal_options();
+        options.push(target.serial_console().to_string());
+        options
+    };
     let root = if has_packages {
         let store = fetch_packages(target, &packages)?;
         let host_key = options.ssh.then(ssh::host_key).transpose()?;
