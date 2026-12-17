@@ -634,3 +634,42 @@ fn rename_and_exchange() -> Result<()> {
     assert_eq!(fs.lookup(dir, b"sub")?, id);
     Ok(())
 }
+
+#[test]
+fn truncate_preserves_prefix_and_clears_tail() -> Result<()> {
+    let mut fs = Volume::format(Disk::default())?;
+    let mut data = vec![5; 65537];
+    let id = fs.file_with_mode(ROOT, b"x", &data, true)?;
+    assert_eq!(fs.truncate(ROOT, 0), Err(Error::Invalid));
+    assert_eq!(fs.truncate(id, usize::MAX), Err(Error::Full));
+    for size in [
+        8193,
+        9500,
+        8192,
+        4096,
+        4095,
+        4096,
+        0,
+        5,
+        2,
+        300 * BLOCK + 3,
+        257 * BLOCK,
+        0,
+    ] {
+        fs.truncate(id, size)?;
+        data.resize(size, 0);
+        check(&mut fs, id, &data);
+        fs.fsync(id)?;
+        fs = Volume::mount(fs.disk)?;
+        assert!(fs.executable(id)?);
+        check(&mut fs, id, &data);
+        fs.checkpoint()?;
+        fs = Volume::mount(fs.disk)?;
+        check(&mut fs, id, &data);
+        if size != 0 {
+            fs.write(id, size - 1, &[9])?;
+            data[size - 1] = 9;
+        }
+    }
+    Ok(())
+}

@@ -486,6 +486,98 @@ impl<D: Device> Volume<D> {
         self.record(changes)
     }
 
+    /// Resize a regular file. Unused bytes in its last block are zero,
+    /// so growing within that block needs only an inode change.
+    pub fn truncate(&mut self, id: u64, size: usize) -> Result<()> {
+        self.writable()?;
+        let (kind, old) = self.stat(id)?;
+        if kind != Kind::File {
+            return Err(Error::Invalid);
+        }
+        if old == size {
+            return Ok(());
+        }
+        if size.div_ceil(BLOCK) > self.disk.blocks() as usize {
+            return Err(Error::Full);
+        }
+        let mut changes = Vec::new();
+        let inline = Key(id, INLINE, 0);
+        if size <= INLINE_LIMIT {
+            let mut bytes = vec![0; size];
+            self.read(id, 0, &mut bytes)?;
+            changes.push((inline, Some(bytes)));
+        }
+        if size < old && old > INLINE_LIMIT {
+            let keep = if size <= INLINE_LIMIT {
+                0
+            } else {
+                size.div_ceil(BLOCK)
+            };
+            let first = self.extent(id, keep.saturating_sub(1))?.0;
+            for (&key, value) in self.tree.range(first, Key(id, EXTENT, u64::MAX)) {
+                let e = Extent::parse(value)?;
+                let retained = keep.saturating_sub(key.2 as usize);
+                if retained >= e.count() {
+                    continue;
+                }
+                changes.push((key, (retained != 0).then(|| e.slice(0, retained))));
+                changes.push((
+                    Key(0, FREE, u64::from(e.block) + retained as u64),
+                    Some(((e.count() - retained) as u32).to_le_bytes().to_vec()),
+                ));
+            }
+            // PAGE updates the checksums of the retained slice.
+            if keep != 0 && !size.is_multiple_of(BLOCK) {
+                let index = keep - 1;
+                let (_, extent, pos) = self.extent(id, index)?;
+                // Replay verifies a direct allocation before applying PAGE.
+                if extent.birth > self.checkpoint_generation
+                    && !self.pages.contains_key(&(extent.block + pos as u32))
+                {
+                    self.checkpoint()?;
+                }
+                let mut page = self.page(id, index)?;
+                page[size % BLOCK..].fill(0);
+                changes.push((Key(id, PAGE, index as u64), Some(page)));
+            }
+        } else if size > INLINE_LIMIT {
+            let mut start = old.div_ceil(BLOCK) * BLOCK;
+            if old <= INLINE_LIMIT {
+                start = 0;
+                changes.push((inline, None));
+            }
+            // Bound the zero buffer even for a multi-gigabyte extension.
+            let mut bytes = vec![0; size.saturating_sub(start).min(RUN)];
+            if start == 0 {
+                self.read(id, 0, &mut bytes)?;
+            }
+            while start < size {
+                let len = (size - start).min(RUN);
+                self.allocate(
+                    id,
+                    start / BLOCK,
+                    &bytes[..len],
+                    size - old < DIRECT,
+                    &mut changes,
+                )?;
+                if start == 0 {
+                    bytes[..old].fill(0);
+                }
+                start += len;
+            }
+        }
+        changes.push((
+            Key(id, INODE, 0),
+            Some(inode(
+                kind,
+                size,
+                self.next_generation()?,
+                self.executable(id)?,
+            )),
+        ));
+        self.record(changes)
+    }
+
     fn check_name(&self, parent: u64, name: &[u8]) -> Result<()> {
         if self.stat(parent)?.0 != Kind::Directory
             || name.is_empty()
