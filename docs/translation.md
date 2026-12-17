@@ -11,8 +11,9 @@ unwinder, dynamic relocations or Rust standard library.
 ## From bytes to executable code
 
 [translate](../crates/translate/src/lib.rs) takes the two instruction sets,
-host features, a guest PC and a byte slice. It uses `alloc`, forbids unsafe
-code and has no runtime dependencies. The decoders follow the
+host features, a guest PC and a byte slice. It uses `alloc` and forbids unsafe
+code. The optional `persist` feature adds the binary unit codec. The
+decoders follow the
 [AMD64 APM, volume 3](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24594.pdf),
 [Intel SDM, volume 2](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
 and [Arm DDI 0602](https://developer.arm.com/documentation/ddi0602/latest/).
@@ -275,6 +276,61 @@ on Arm, all twelve variants completed without an outcome forbidden on
 x86. Both loads saw zero in 122,256 plain store-buffering rounds and
 in none of the fenced or locked rounds.
 
+## Reusing units across exec
+
+Set `EPITAPH_TRANSLATOR_CACHE` to an existing directory in the guest before
+starting a translated program. For example, create a private directory
+with `mkdir -m 700 "$HOME/translations"` and run
+`export EPITAPH_TRANSLATOR_CACHE="$HOME/translations"`. Use a directory
+whose contents and parent path you trust as executable code. The file
+checksum detects damage but cannot authenticate the writer. Unset the
+variable to disable both reads and writes. To clear the cache, stop
+writers and remove `units-arm`, `units-x86` and their `.tmp[0-3]` files
+from that directory. An empty value disables caching too.
+
+The [archive](../userspace/translator/src/archive.rs) reads a bounded
+snapshot before guest entry, closes the descriptor and indexes the
+records in memory. Its header identifies the linker build ID, format,
+guest ABI, both architectures and all emitter features. The lookup
+includes the memory ordering mode and promotion tier. A page offset and
+first byte narrow the search across all programs and libraries. No file
+name, inode or timestamp can authorize a hit.
+
+The decoder retains the exact bytes consumed at every node. Before
+publication the runtime checks that each rebased span still belongs to
+executable, nonwritable file pages and compares every byte using the
+fault-handled copy routine under the map lock. It records all source
+pages in the invalidation index. Writable, anonymous and shared mappings
+and pages made writable then executable are excluded. An unreadable or
+changed span sends the root through normal compilation.
+
+The IR distinguishes guest addresses from numeric constants. The
+emitters record the fields of MOVZ/MOVK sequences or MOVABS, including
+PC-relative data, return predictions and exit stubs. Installation
+applies a page-aligned slide to guest fields, recovery PCs, links and
+continuations. It binds each token to the new exit table and each cold
+entry to a fresh countdown. The ordinary installer publishes the text
+and resolves links. Each process collects its own visits and promotes
+at the same threshold. A promoted graph also carries the successor
+counts used to select its nodes. A different profile triggers compilation.
+
+New templates enter the memory buffer before link patching. Exit and
+exec calls write dirty snapshots to an exclusively created temporary
+file and rename a complete write into place. Concurrent readers get one
+complete version. Concurrent writers can lose additions when the last
+rename wins. A signal can discard unflushed work. Each host has a
+limit of 8 MiB per snapshot and evicts the oldest complete records in
+batches. Four temporary names per host bound space during concurrent
+writes. If killed writers leave all four occupied, remove the temporary
+files with writers stopped to resume publication. The XXH3 checksum
+covers the header and all records. A failed read, a different build or
+a checksum mismatch starts an empty cache.
+`EPITAPH_TRANSLATE_LOG=1` reports generated, restored and relocated
+unit counts at flush time. In the four-CPU cache test, x86 `true` on Arm
+generated 2,803 units with an empty directory. Arm `true` on x86 generated
+2,346. The second invocation in each direction relocated every unit and
+generated zero new units.
+
 ## Executable memory
 
 The [map tracker](../userspace/translator/src/mappings.rs) reads the
@@ -291,7 +347,11 @@ Only side-effect-free queries can retry a kernel copy after EFAULT.
 Reads, waits, receives and other consuming calls thaw their destinations
 before entering the kernel. The map tracker excludes those ranges from
 freezing through the return of the call, even if another thread compiles
-from the same page. Indirect requests such as ring submissions reserve
+from the same page. A blocked root registers a generation under the map
+lock and waits on a private futex after releasing both locks. Returning
+calls advance the generation before waking waiters. A 10 ms timeout
+allows signal and mapping checks during an indefinitely blocked call.
+Indirect requests such as ring submissions reserve
 all writable code pages for the duration of the call. Asynchronous
 writes after the call returns still require kernel coordination.
 
@@ -305,7 +365,7 @@ returns, the code, recovery sites, counters and exit tokens stay live.
 The [arena](../userspace/translator/src/arena.rs) coalesces their spans
 for reuse once the dispatcher can no longer return to them. On exhaustion,
 the dispatcher requests a poll from threads that could retain old code.
-The executable arena holds the only copy of installed machine code.
+The executable arena holds the linked machine code.
 `user::translator_code` checks replacements, syscall copies and a checksum
 from eight threads changing functions on the same page.
 
@@ -350,6 +410,19 @@ coreutils and bash and `user::translator_vectors_cpu` to compare
 generated blocks with native results. `user::translator_signals` checks
 alternate stacks, edits to signal frames, fault addresses, a timer in
 a loop and a signal interrupting a blocked read.
+
+The translator test harness repeats commands with caching disabled,
+with an empty directory and with the preceding run's cache.
+`user::translator_cache` checks unit counts across exec, concurrent
+writers, fork and exec chains, corrupted files, rewrites with restored
+timestamps, replacement by rename and truncation. It maps a text
+fixture at two different addresses and checks the fault PC, saved
+registers and resumption across a page boundary. Writable and anonymous
+copies of the same instructions must still miss after becoming executable.
+Run
+`cargo test -p translate --all-features` to compare relocated units
+with fresh output from both emitters. The vectors example also checks
+every single-bit flip and truncation of a sample archive.
 
 The [inventory test](../crates/translate/src/tests/inventory.rs) enumerates
 legacy long-mode opcodes in the independent decoder's MMX, FXSR,
@@ -409,7 +482,8 @@ EPITAPH_TIMEOUT_SCALE=50 cargo xtask bench user::translator_bench --kernel epita
 ```
 
 Set `EPITAPH_TRANSLATE_WORK` to a space-separated selection of the
-fourteen workloads, `startup` for the entry and exit measurements, or
+fourteen workloads, `startup` for the entry and exit measurements,
+`script` for a translated Bash loop running coreutils `true` 200 times, or
 `exits` for three threads making system calls while a fourth runs a
 sequence of newly generated functions.
 Each [workload](../userspace/translator/examples/timing.rs) alternates
@@ -417,36 +491,33 @@ five native and five translated processes on identical inputs. It
 compares all output bytes, takes each executable's median wall time and
 subtracts its own median with zero work. The reported ratio divides the
 translated difference by the native difference. Translation, linking
-and cache maintenance are timed. Each process begins with an empty
-cache. The command takes the median ratio across boots.
+and cache maintenance are timed. For cold samples the driver clears the
+directory before each translated process. For warm samples it primes the
+directory once with the same input, separately for zero and full work.
+The command takes the median ratio across boots.
 
-For startup the child reads the Arm virtual counter immediately before
+For startup on Arm the child reads the virtual counter immediately before
 `execve`. The first instruction in the short static program is either
 a native counter read or a translated RDTSC, which reads the same clock.
 The latter includes entering the dispatcher to execute RDTSC. The
 coreutils measurement ends when the parent returns from waiting for
 the child, so it also includes process teardown and wakeup. Each boot
-reports the median of 21 samples for each program.
+reports the median of 21 samples for each program. On x86 the native
+counter is RDTSC calibrated against the monotonic clock over 20 ms.
+Translated CNTVCT reads the monotonic clock in nanoseconds. The driver
+clears the cache before each cold sample and primes it once per program
+for warm samples. The script starts with an empty directory, shares it
+among all 200 children and runs a second time with the same directory.
 
-On Arm hardware with four virtual CPUs, the medians over three boots
-were 7.79 µs to native entry, 24.92 µs to translated entry and 14.15 ms
+The baseline on Arm hardware with four virtual CPUs had three-boot
+medians of 7.79 µs to native entry, 24.92 µs to translated entry and 14.15 ms
 to the end of x86 coreutils `true`. A separate diagnostic build with
 retained code buffers timed each miss, from instruction
 fetch through inserting and linking the unit. In that build `true`
 took 26.81 ms, including 25.78 ms generating and publishing 2,758 units
 across the loader, libc and program. This is about 96% of elapsed time.
-The translator keeps no generated code across exec.
-
-Sharing translations across exec would require a stable kernel identity
-for the executable file and a change generation that covers writes,
-truncation and writable aliases. An immutable sealed image or a verified
-content digest could supply an alternative key. A cache entry would
-also need the source offsets, guest and host architecture and features,
-translator ABI and memory ordering mode. Installation must validate
-every source page, relocate addresses for the new mapping, and rebuild
-links, counters, recovery metadata and exit tokens. A read-only
-executable mapping with a separate writable alias for trusted patching
-would let the arena avoid writable executable pages.
+The persistent cache reuses these units after the source checks
+described above.
 
 The concurrent `exits` workload runs 100,000 calls per worker while
 another thread executes 4,096 distinct functions. On a four-CPU Arm
