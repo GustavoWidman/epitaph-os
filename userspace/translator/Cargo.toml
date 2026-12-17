@@ -7,6 +7,9 @@ publish = false
 
 [workspace]
 
+[features]
+profile = ["translate/profile"]
+
 [dependencies]
 abi = { path = "../../crates/abi" }
 translate = { path = "../../crates/translate" }

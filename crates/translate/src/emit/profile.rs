@@ -5,7 +5,7 @@
 use super::{arm, x86};
 use crate::{Arch, Block, Unit};
 use alloc::{collections::BTreeSet, vec, vec::Vec};
-use core::cell::Cell;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Offsets of the scalar and optional grouped repeat loop heads.
 #[derive(Clone, Copy, Default, Debug)]
@@ -27,13 +27,13 @@ pub struct Run {
     pub offset: usize,
     /// Number of instructions without the probe.
     pub instructions: usize,
-    hits: Cell<u64>,
+    hits: AtomicU64,
 }
 
 impl Run {
     /// Executions since publication.
     pub fn hits(&self) -> u64 {
-        self.hits.get()
+        self.hits.load(Ordering::Relaxed)
     }
 }
 
@@ -160,7 +160,7 @@ pub fn instrument(unit: &mut Unit, host: Arch, lengths: &[usize]) -> Profile {
             offset: p[0],
             instructions: offsets.binary_search(&p[1]).unwrap()
                 - offsets.binary_search(&p[0]).unwrap(),
-            hits: Cell::new(0),
+            hits: AtomicU64::new(0),
         })
         .collect();
     for at in deferred {

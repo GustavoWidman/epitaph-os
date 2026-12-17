@@ -282,6 +282,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "profile", target_arch = "aarch64"))]
+    fn counted_register_operation() {
+        let code = [0x48, 0x01, 0xc8, 0xcc]; // ADD RAX,RCX, then INT3.
+        let mut unit = unit(Arch::X86, HOST, Features::default(), 0, 0, |p| {
+            code.get(p as usize..)
+        })
+        .unwrap();
+        let profile = translate::profile::instrument(&mut unit, HOST, &[]);
+        let mut cache = Cache::default();
+        let index = cache.insert(0, unit).unwrap();
+        for n in 1..=64 {
+            let mut state = State::default();
+            state.r[0] = u64::MAX;
+            state.r[1] = n;
+            assert_eq!(cache.enter(index, &mut state), Exit::Breakpoint);
+            assert_eq!(state.r[0], n - 1);
+            assert_eq!(state.flags[0], 1);
+            assert_eq!(profile.entries(), n);
+        }
+    }
+
+    #[test]
     fn selected_memory_forms_and_high_halves() {
         fn run(bytes: &[u8], s: &mut State, features: Features) {
             let mut cache = Cache::default();
