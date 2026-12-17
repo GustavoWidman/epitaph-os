@@ -566,6 +566,35 @@ pub(crate) enum BootKind {
     Crash(Crash),
 }
 
+/// This test boots with the display as its only console.
+pub(super) const SCREEN_PANIC: &str = "console::screen_panic";
+
+/// Local display and host input needed by the selected tests.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub(super) struct Console {
+    pub screen: bool,
+    pub key: bool,
+    pub login: bool,
+    pub panic: bool,
+}
+
+impl Console {
+    fn include(&mut self, name: &str) {
+        match name {
+            "user::vt" => self.key = true,
+            "user::console_throughput" | "store::kbd" => {}
+            "nixos::vt_login" | "nixos-systemd::vt_login" => self.login = true,
+            SCREEN_PANIC => self.panic = true,
+            _ => return,
+        }
+        self.screen = true;
+    }
+
+    pub(super) fn keyboard(self) -> bool {
+        self.key || self.login || self.panic
+    }
+}
+
 /// One QEMU instance.
 #[derive(Clone)]
 pub(crate) struct Boot<'a> {
@@ -601,6 +630,15 @@ pub(crate) struct Variant {
 }
 
 impl Boot<'_> {
+    /// Derive hardware after filtering, including on a second boot.
+    pub(super) fn console(&self) -> Console {
+        let mut console = Console::default();
+        for name in &self.expected {
+            console.include(name);
+        }
+        console
+    }
+
     /// The machine it runs on, with `memory` as QEMU's `-m` takes it.
     pub(crate) fn machine<'a>(&self, memory: &'a str) -> Machine<'a> {
         Machine {
@@ -843,6 +881,9 @@ pub(crate) fn boots<'a>(
                     .iter()
                     .map(|test| format!("{}::{}", image.as_str(), test.name()))
                     .collect();
+                if image == Image::Default && kernel == Kernel::Epitaph {
+                    expected.push(SCREEN_PANIC.to_string());
+                }
                 expected.extend(image.own_tests());
                 expected.extend(image.host_tests().iter().map(|name| name.to_string()));
                 expected.extend(image.host_checks().iter().map(|name| name.to_string()));
@@ -932,4 +973,25 @@ fn files(dir: &Path, extension: &str) -> Result<Vec<(String, PathBuf)>, String> 
     }
     files.sort();
     Ok(files)
+}
+
+#[cfg(test)]
+mod console_tests {
+    use super::*;
+
+    #[test]
+    fn local_hardware_follows_the_selected_tests() {
+        let mut console = Console::default();
+        console.include("console::shell");
+        assert!(!console.screen && !console.keyboard());
+        console.include("store::kbd");
+        assert!(console.screen && !console.keyboard());
+        console.include("user::vt");
+        assert!(console.keyboard() && console.key && !console.panic);
+        console.include(SCREEN_PANIC);
+        assert!(console.panic);
+        let mut guest = Console::default();
+        guest.include("nixos::vt_login");
+        assert!(guest.screen && guest.keyboard() && guest.login);
+    }
 }

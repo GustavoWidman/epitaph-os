@@ -16,7 +16,21 @@ pub(crate) fn read_text(file: &Path) -> Result<String, String> {
     text_of(&picture).ok_or_else(|| format!("{} is no PPM picture", file.display()))
 }
 
+/// Read the foreground colors of a text console on a black background.
+pub(crate) fn read_console(file: &Path) -> Result<String, String> {
+    let picture = fs::read(file).map_err(|err| format!("no picture of the screen: {err}"))?;
+    recognize(&picture, console_ink).ok_or_else(|| format!("{} is no PPM picture", file.display()))
+}
+
+fn console_ink(pixel: &[u8; 3]) -> bool {
+    pixel.iter().any(|&component| component >= 128)
+}
+
 fn text_of(picture: &[u8]) -> Option<String> {
+    recognize(picture, |pixel| *pixel == [0xff; 3])
+}
+
+fn recognize(picture: &[u8], ink: fn(&[u8; 3]) -> bool) -> Option<String> {
     // The format, the width, the height and the most of a color, each before
     // a space, then three bytes for each pixel.
     let mut parts = picture.splitn(5, |byte| byte.is_ascii_whitespace());
@@ -37,7 +51,7 @@ fn text_of(picture: &[u8]) -> Option<String> {
             let start = (row * font.height() + y) * width + column * font.width();
             pixels[start..start + font.width()]
                 .iter()
-                .fold(0, |bits, pixel| bits << 1 | u8::from(*pixel == [0xff; 3]))
+                .fold(0, |bits, pixel| bits << 1 | u8::from(ink(pixel)))
         });
         (' '..='~')
             .find(|&ch| {
@@ -74,6 +88,41 @@ mod tests {
                 self.0[start..start + 3].copy_from_slice(&[r, g, b]);
             }
         }
+    }
+
+    #[test]
+    fn first_glyph_during_and_after_a_repaint() {
+        use screen::{Renderer, Terminal};
+
+        struct Capture {
+            picture: Picture,
+            halfway: Option<String>,
+        }
+
+        impl Surface for Capture {
+            fn row(&mut self, row: usize, column: usize, pixels: &[u32]) {
+                self.picture.row(row, column, pixels);
+                if row == 7 {
+                    self.halfway = recognize(&self.picture.0, console_ink);
+                }
+            }
+        }
+
+        let mut capture = Capture {
+            picture: Picture([HEAD, &[0; WIDTH * HEIGHT * 3]].concat()),
+            halfway: None,
+        };
+        let font = Font::parse(SMALL).unwrap();
+        let mut renderer = Renderer::new(font, PixelFormat::Bgrx);
+        let mut terminal = Terminal::new(12, 2, 0);
+        terminal.write(b"\x1b[?25l pitaph");
+        renderer.draw(&terminal, &mut capture);
+        capture.halfway = None;
+        terminal.write(b"\rE");
+        renderer.draw(&terminal, &mut capture);
+        assert_eq!(capture.halfway.as_deref(), Some("�pitaph\n\n"));
+        let complete = recognize(&capture.picture.0, console_ink);
+        assert_eq!(complete.as_deref(), Some("Epitaph\n\n"));
     }
 
     #[test]
