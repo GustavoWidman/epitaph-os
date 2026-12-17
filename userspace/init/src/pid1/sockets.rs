@@ -65,7 +65,7 @@ fn one(listen: &Listen, socket: &Socket) -> io::Result<OwnedFd> {
                 .open(path)?;
             file.into()
         }
-        Listen::Netlink { family, groups } => netlink(family, *groups)?,
+        Listen::Netlink { family, groups } => netlink(family, *groups, socket)?,
     };
     if let Some(path) = listen.path() {
         let missing = |what: &str, name: &str| {
@@ -121,7 +121,7 @@ const NETLINK: [(&str, i32); 10] = [
     ("scsitransport", libc::NETLINK_SCSITRANSPORT),
 ];
 
-fn netlink(family: &str, groups: u32) -> io::Result<OwnedFd> {
+fn netlink(family: &str, groups: u32, socket: &Socket) -> io::Result<OwnedFd> {
     let number = NETLINK
         .iter()
         .find(|(name, _)| *name == family)
@@ -136,6 +136,7 @@ fn netlink(family: &str, groups: u32) -> io::Result<OwnedFd> {
         address.nl_family = libc::AF_NETLINK as _;
         address.nl_groups = groups;
         set_option(&fd, libc::SOL_SOCKET, libc::SO_PASSCRED, 1)?;
+        set_buffers(&fd, socket)?;
         let size = mem::size_of_val(&address) as libc::socklen_t;
         check(libc::bind(
             fd.as_raw_fd(),
@@ -259,16 +260,26 @@ fn bind_unix(path: &str, kind: i32, socket: &Socket) -> io::Result<OwnedFd> {
     ready(fd, kind, socket)
 }
 
-fn ready(fd: OwnedFd, kind: i32, socket: &Socket) -> io::Result<OwnedFd> {
-    for (size, option) in [
-        (socket.receive_buffer, libc::SO_RCVBUF),
-        (socket.send_buffer, libc::SO_SNDBUF),
+/// Gives a socket the buffers its unit asks for.
+fn set_buffers(fd: &OwnedFd, socket: &Socket) -> io::Result<()> {
+    for (size, beyond_limit, up_to_limit) in [
+        (socket.receive_buffer, libc::SO_RCVBUFFORCE, libc::SO_RCVBUF),
+        (socket.send_buffer, libc::SO_SNDBUFFORCE, libc::SO_SNDBUF),
     ] {
         if let Some(size) = size {
             let size = i32::try_from(size).unwrap_or(i32::MAX);
-            set_option(&fd, libc::SOL_SOCKET, option, size)?;
+            // `net.core.rmem_max` and `wmem_max` limit what programs ask for,
+            // not what the system's units do. In a container that may not go
+            // beyond the limits, as much as they allow has to do.
+            set_option(fd, libc::SOL_SOCKET, beyond_limit, size)
+                .or_else(|_| set_option(fd, libc::SOL_SOCKET, up_to_limit, size))?;
         }
     }
+    Ok(())
+}
+
+fn ready(fd: OwnedFd, kind: i32, socket: &Socket) -> io::Result<OwnedFd> {
+    set_buffers(&fd, socket)?;
     if kind != libc::SOCK_DGRAM {
         // SAFETY: no pointers.
         check(unsafe { libc::listen(fd.as_raw_fd(), socket.backlog) })?;

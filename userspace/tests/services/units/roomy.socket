@@ -1,0 +1,8 @@
+[Unit]
+Description=Sockets with larger buffers than net.core.rmem_max and wmem_max
+
+[Socket]
+ListenStream=/run/roomy
+ListenNetlink=kobject-uevent 1
+ReceiveBuffer=16M
+SendBuffer=24M
