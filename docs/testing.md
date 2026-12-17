@@ -691,7 +691,7 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | `lint` | `cargo xtask lint`, and whether the lockfiles match the manifests |
 | `unit tests` | `cargo test` of the crates that run on the host |
 | `x86_64 on initramfs`, `x86_64 on disk` | One half each of `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM |
-| `aarch64 on initramfs`, `aarch64 on disk` | The same for `aarch64`, emulated and on Epitaph only |
+| `aarch64 on initramfs (1/2)`, `aarch64 on initramfs (2/2)`, `aarch64 on disk` | Epitaph on emulated `aarch64`. Two runners split the initramfs tests and a third runs the disk tests. |
 | `Rust targets` | The `rust` boot on Epitaph for both architectures. The job builds the toolchain once and runs alongside the other QEMU jobs. |
 | `host tests`, `qemu tests` | Nothing: they pass when the jobs above did, and are what the branch rules ask for |
 

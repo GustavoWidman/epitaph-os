@@ -74,28 +74,46 @@ jobs:
           cache: unit
 
   boot:
-    name: ${{ matrix.arch }} on ${{ matrix.root }}
+    name: ${{ matrix.arch }} on ${{ matrix.root }}${{ matrix.suffix }}
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
-        root: [initramfs, disk]
         include:
           - arch: x86_64
+            root: initramfs
+            kernel: both
+            scale: 2
+          - arch: x86_64
+            root: disk
             kernel: both
             scale: 2
           # Emulated, and so many times slower: reference.yml runs Linux.
           - arch: aarch64
+            root: initramfs
+            kernel: epitaph
+            scale: 4
+            suffix: " (1/2)"
+            filters: --shard 1/2
+            key: "-1"
+          - arch: aarch64
+            root: initramfs
+            kernel: epitaph
+            scale: 4
+            suffix: " (2/2)"
+            filters: --shard 2/2
+            key: "-2"
+          - arch: aarch64
+            root: disk
             kernel: epitaph
             scale: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
-          cache: ${{ matrix.arch }}-${{ matrix.root }}
+          cache: ${{ matrix.arch }}-${{ matrix.root }}${{ matrix.key }}
       # Less than the job may take, so that the logs of a boot that hangs are
       # kept.
       - name: Boot every test
@@ -105,7 +123,7 @@ jobs:
           EPITAPH_SHARED_HOST: "1"
         run: >-
           cargo xtask test --arch ${{ matrix.arch }} --root ${{ matrix.root }}
-          --kernel ${{ matrix.kernel }} --json build/test-results.json
+          --kernel ${{ matrix.kernel }} --json build/test-results.json ${{ matrix.filters }}
       - name: Read every unit file of the NixOS machine
         if: matrix.root == 'disk'
         run: |
@@ -115,14 +133,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-logs-${{ matrix.arch }}-${{ matrix.root }}
+          name: test-logs-${{ matrix.arch }}-${{ matrix.root }}${{ matrix.key }}
           path: |
             build/test-logs/
             build/test-results.json
           if-no-files-found: ignore
       - uses: ./.github/actions/save
         with:
-          cache: ${{ matrix.arch }}-${{ matrix.root }}
+          cache: ${{ matrix.arch }}-${{ matrix.root }}${{ matrix.key }}
 
   translated-commands:
     name: Translated shell commands on x86_64
