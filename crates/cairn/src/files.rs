@@ -156,6 +156,7 @@ impl<D: Device> Volume<D> {
         data: &[u8],
         executable: bool,
     ) -> Result<u64> {
+        self.writable()?;
         if self.stat(parent)?.0 != Kind::Directory
             || name.is_empty()
             || name.len() > 255
@@ -192,6 +193,27 @@ impl<D: Device> Volume<D> {
         Ok(id)
     }
 
+    fn cancel_allocations(&mut self, changes: &[Change]) -> Result<()> {
+        // One overwrite may have reserved runs in several extents.
+        // None of these changes has reached the log or tree.
+        for (key, value) in changes {
+            let mut bytes = value.as_deref().unwrap_or_default();
+            match key.1 {
+                NEW => {
+                    let e = Extent::parse(bytes)?;
+                    self.space.release(e.block, e.count() as u32);
+                }
+                LOGGED => {
+                    let block = u32le(&mut bytes)?;
+                    self.space
+                        .release(block, bytes.len().div_ceil(BLOCK) as u32);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn allocate(
         &mut self,
         id: u64,
@@ -202,7 +224,13 @@ impl<D: Device> Volume<D> {
     ) -> Result<()> {
         for (i, bytes) in data.chunks(RUN).enumerate() {
             let count = bytes.len().div_ceil(BLOCK);
-            let block = self.space.allocate(count as u32)?;
+            let block = match self.space.allocate(count as u32) {
+                Ok(block) => block,
+                Err(err) => {
+                    self.cancel_allocations(changes)?;
+                    return Err(err);
+                }
+            };
             let index = (start + i * (RUN / BLOCK)) as u64;
             if logged {
                 let mut v = Vec::with_capacity(4 + count * BLOCK);
@@ -219,7 +247,7 @@ impl<D: Device> Volume<D> {
                     padded.resize(count * BLOCK, 0);
                     &padded
                 };
-                self.disk.write(block, bytes)?;
+                self.commit(|fs| fs.disk.write(block, bytes))?;
                 changes.push((Key(id, NEW, index), Some(self.descriptor(block, bytes)?)));
             }
         }
@@ -298,6 +326,7 @@ impl<D: Device> Volume<D> {
 
     /// Writes may extend the file. The prototype has no sparse files.
     pub fn write(&mut self, id: u64, offset: usize, data: &[u8]) -> Result<()> {
+        self.writable()?;
         let (kind, size) = self.stat(id)?;
         if kind != Kind::File || offset > size {
             return Err(Error::Invalid);
@@ -421,6 +450,7 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn remove(&mut self, parent: u64, name: &[u8]) -> Result<()> {
+        self.writable()?;
         let id = self.lookup(parent, name)?;
         let mut changes = vec![(name_key(parent, name), None)];
         for (&k, v) in self.tree.range(Key(id, 0, 0), Key(id, u8::MAX, u64::MAX)) {

@@ -153,6 +153,7 @@ pub struct Volume<D> {
     pending: Pending,
     buffer: Vec<u8>,
     in_place: bool,
+    failed: bool,
 }
 
 impl<D: Device> Volume<D> {
@@ -172,6 +173,7 @@ impl<D: Device> Volume<D> {
             pending: Pending::default(),
             buffer: Vec::new(),
             in_place: false,
+            failed: false,
         })
     }
 
@@ -231,10 +233,28 @@ impl<D: Device> Volume<D> {
         Ok(fs)
     }
 
+    fn writable(&self) -> Result<()> {
+        if self.failed {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+
+    // An error here may leave partial changes in memory or on disk.
+    // Only a fresh mount can tell which prefix is safe to build on.
+    fn commit(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        self.writable()?;
+        let result = f(self);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
     // A record starts at a sector boundary. Several changes can share the
     // record up to a durability barrier. Never rewrite a flushed tail sector.
     fn record(&mut self, changes: Vec<Change>) -> Result<()> {
-        self.apply(changes, false)?;
+        self.commit(|fs| fs.apply(changes, false))?;
         if self.used + self.pending.size().div_ceil(SECTOR) as u32 >= LOG / 3 {
             self.checkpoint()?;
         }
@@ -333,9 +353,14 @@ impl<D: Device> Volume<D> {
     /// The log is ordered, so making one object durable also covers its
     /// directory entry and everything before it.
     pub fn fsync(&mut self, id: u64) -> Result<()> {
-        self.stat(id)?;
-        self.write_log()?;
-        self.disk.flush()
+        // IDs are consecutive and never reused. A handle may outlive its name.
+        if !(ROOT..self.next).contains(&id) {
+            return Err(Error::Missing);
+        }
+        self.commit(|fs| {
+            fs.write_log()?;
+            fs.disk.flush()
+        })
     }
 
     fn cache_run(
@@ -388,6 +413,10 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn checkpoint(&mut self) -> Result<()> {
+        self.commit(Self::save)
+    }
+
+    fn save(&mut self) -> Result<()> {
         // A new root can commit fresh blocks directly. Only in-place
         // writes need a durable log to repair the old root after a cut.
         if self.in_place {

@@ -88,6 +88,13 @@ impl Space {
         Err(Error::Full)
     }
 
+    pub fn release(&mut self, block: u32, count: u32) {
+        for i in block..block + count {
+            let (group, byte, mask) = Self::location(i);
+            self.maps[group][byte] |= mask;
+        }
+    }
+
     pub fn retire(&mut self, block: u32, count: u32) -> Result<()> {
         self.validate(block, count)?;
         self.retired.push((block, count));
@@ -95,11 +102,8 @@ impl Space {
     }
 
     pub fn save(&mut self, disk: &mut impl Device, slot: u32, header: &mut Vec<u8>) -> Result<()> {
-        for (block, count) in self.retired.drain(..) {
-            for i in block..block + count {
-                let (group, byte, mask) = Self::location(i);
-                self.maps[group][byte] |= mask;
-            }
+        while let Some((block, count)) = self.retired.pop() {
+            self.release(block, count);
         }
         for (i, map) in self.maps.iter().enumerate() {
             disk.write(BASE + i as u32 * GROUP + slot * MAP, map)?;
