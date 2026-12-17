@@ -295,14 +295,17 @@ not authenticate the writer. The runtime enforces the following trust policy:
 
 - Caching is disabled with no filesystem I/O when `AT_SECURE` (auxiliary vector
   type 23) is nonzero, or when the real and effective user or group IDs differ.
-- The directory is opened once before guest entry with
-  `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, rejecting a symlink in any path
-  component (`openat2` with `RESOLVE_NO_SYMLINKS`, falling back to a
-  component-by-component `openat` walk with `O_NOFOLLOW` on `ENOSYS`). It must
-  be a directory owned by the effective UID with no group or other write bits
-  (`mode & 0o022 == 0`); otherwise the cache stays off.
-- Every subsequent `openat`, `renameat` and `unlinkat` runs strictly relative to
-  that directory descriptor. The path string is never resolved again.
+- The directory is resolved to an absolute path before guest entry and opened
+  with `openat2` (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, `RESOLVE_NO_SYMLINKS`),
+  rejecting a symlink in any path component. It must be a directory owned by the
+  effective UID with no group or other write bits (`mode & 0o022 == 0`);
+  otherwise the cache stays off.
+- No directory descriptor is kept open across guest execution. After loading the
+  snapshot, the runtime records `st_dev` and `st_ino` and closes both
+  descriptors. At flush time, it reopens the directory with the same `openat2`
+  and `fstat` checks and publishes only if `st_dev` and `st_ino` still match.
+- Every snapshot `openat`, `newfstatat`, `renameat` and `unlinkat` runs strictly
+  relative to the opened directory descriptor.
 - After opening the snapshot, `fstat` must report a regular file owned by the
   effective UID with `mode & 0o022 == 0` and `nlink == 1`, and the read length
   comes from `fstat`. Otherwise the snapshot is ignored.
@@ -310,8 +313,7 @@ not authenticate the writer. The runtime enforces the following trust policy:
   observed when the directory was opened.
 
 The [archive](../userspace/translator/src/archive.rs) reads a bounded
-snapshot before guest entry, closes the snapshot descriptor (keeping the
-`O_CLOEXEC` directory descriptor for publication) and indexes the
+snapshot before guest entry, closes both descriptors and indexes the
 records in memory. Its header identifies the linker build ID, format,
 guest ABI, both architectures and all emitter features. The lookup
 includes the memory ordering mode and promotion tier. A page offset and
@@ -340,17 +342,21 @@ New templates enter the memory buffer before link patching. Units whose direct
 branch targets fall outside the guest user address range or wrap around are not
 cached because their back-edge poll placement depends on the load address.
 `exit_group`, the `exit` of the last live thread, `execve` and `execveat` flush
-dirty snapshots (individual non-final thread exits do not). Publication writes
-to an exclusively created temporary file named with the PID and 64 random bits,
-calls `fsync`, and renames the complete file into place relative to the pinned
+dirty snapshots (individual non-final thread exits do not). Before publishing,
+the writer removes any regular `units-*.tmp.<pid>.<nonce>` file owned by the
+effective UID whose `mtime` is more than an hour old. Publication writes to an
+exclusively created temporary file named with the PID and 64 random bits, calls
+`fsync`, and renames the complete file into place relative to the reopened
 directory descriptor so a killed writer cannot block later writes. Concurrent
 readers get one complete version. Concurrent writers can lose additions when the
 last rename wins. A signal can discard unflushed work. Each host has a limit of
 8 MiB per snapshot and evicts the oldest complete records in batches. A
 hand-written bounded binary format validates every length, discriminant,
-register index and link offset before use, and an FNV-1a 64-bit checksum covers
-the header and all records. A failed read, a different build or a checksum
-mismatch starts an empty cache.
+register index, sorted table, fixup offset/range and link offset before use
+(skipping any corrupt record in a bucket rather than aborting lookup), and a
+4-lane 64-bit word-at-a-time checksum (format 4, measured at 0.039 ms/MiB on
+AArch64) covers the header and all records. A failed read, a different build or
+a checksum mismatch starts an empty cache.
 `EPITAPH_TRANSLATE_LOG=1` reports generated, restored and relocated
 unit counts at flush time. In the four-CPU cache test, x86 `true` on Arm
 generated 2,803 units with an empty directory. Arm `true` on x86 generated
@@ -558,23 +564,24 @@ Off uses the cache-capable translator with the variable unset.
 | Host | Cache | Native entry (µs) | Translated entry (µs) | Translated `true` (ms) | 200 commands (s) |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Arm | base | 6.958 | 23.583 | 14.367 | — |
-| Arm | off | 7.416 | 27.750 | 11.013 | — |
-| Arm | cold | 7.833 | 32.416 | 11.884 | 1.557 |
-| Arm | warm | 8.208 | 31.916 | 2.858 | 1.433 |
+| Arm | off | 7.333 | 25.416 | 10.189 | — |
+| Arm | cold | 6.666 | 28.541 | 10.812 | 1.557 |
+| Arm | warm | 6.750 | 25.666 | 2.438 | 1.433 |
 | x86 TCG | base | 165.145 | 647.999 | 447.158 | — |
 | x86 TCG | off | 106.083 | 478.988 | 357.001 | — |
 | x86 TCG | cold | 120.040 | 643.982 | 379.135 | 74.333 |
 | x86 TCG | warm | 119.002 | 570.983 | 277.483 | 72.290 |
 
-On Arm, translated entry time increased from 23.583 µs (base) to 27.750 µs with
-the cache off and about 32 µs with the cache enabled (32.416 µs cold, 31.916 µs
-warm). A tiny static program has little translation to amortize the directory
-lookup and snapshot handling. For dynamic `true`, a warm run took 24.1% of its
-cold time (a 4.16× speedup); cold time includes saving the snapshot and was
-0.87 ms above the same build with the cache off. The x86 virtual machine took
-73.2% of cold time on a hit. Neither direction reached a fifth of cold time. In
-the cold script the first `true` can reuse library code from Bash. The other 199
-calls can also reuse code from the first `true` in both runs.
+On Arm, translated entry time was 25.416 µs with the cache off (22.083–26.541 µs),
+28.541 µs cold (28.208–31.083 µs), and 25.666 µs warm (25.083–29.791 µs),
+compared to 23.583 µs on base. A tiny static program has little translation to
+amortize the directory lookup and snapshot handling. For dynamic `true`, a warm
+run took 2.438 ms (22.5% of the 10.812 ms cold time, a 4.43× speedup); cold time
+includes saving the snapshot and was 0.62 ms above the same build with the cache
+off (10.189 ms). The x86 virtual machine took 73.2% of cold time on a hit.
+Neither direction reached a fifth of cold time. In the cold script the first
+`true` can reuse library code from Bash. The other 199 calls can also reuse code
+from the first `true` in both runs.
 
 The concurrent `exits` workload runs 100,000 calls per worker on Arm
 and 10,000 on x86 while another thread executes 4,096 distinct
