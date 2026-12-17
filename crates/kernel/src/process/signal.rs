@@ -624,10 +624,37 @@ fn generate(
             // As above, for any of the threads.
             if let Some(task) = target.or_else(unblocked) {
                 wake(&task);
+                // It may have come to block the signal before it was told,
+                // and then it leaves the signal to the others.
+                if blocked(&task) {
+                    retarget(process, bit(signal));
+                }
             }
         }
     }
     Ok(Fate::Queued)
+}
+
+/// Has threads of `process` that let them through look at those of `signals`
+/// that wait for it, as a thread that was told of them takes them no more.
+pub(super) fn retarget(process: &Process, signals: u64) {
+    let mut left = process.pending.lock().set() & signals;
+    if left == 0 {
+        return;
+    }
+    process.with_threads(|threads| {
+        for task in threads {
+            let user = task.user().expect("a process's tasks are user tasks");
+            let mask = user.with_signals(|signals| signals.mask);
+            if left & !mask != 0 && !user.trace().is_standing() {
+                wake(task);
+                left &= mask;
+            }
+            if left == 0 {
+                break;
+            }
+        }
+    });
 }
 
 /// Makes the thread of `task` look at its signals, whether it waits or runs.
@@ -835,24 +862,42 @@ fn deliverable(thread: &Thread) -> bool {
     (own | shared) & !mask != 0
 }
 
-/// Puts back the mask that a call such as `ppoll` replaced while it waited.
-pub fn restore_mask(thread: &Thread) {
-    let saved = thread.with_signals(|signals| {
-        let saved = signals.saved_mask.take();
-        signals.mask = saved.unwrap_or(signals.mask);
-        saved
+/// Has `thread`, which is the caller, block what `change` makes of its mask,
+/// and returns the mask from before. Signals that it lets through then, it
+/// takes on the way back to user mode, and those of the process that it was to
+/// take and no longer does, it leaves to the other threads.
+pub fn change_mask(thread: &Thread, change: impl FnOnce(&mut ThreadSignals)) -> u64 {
+    let (old, new) = thread.with_signals(|signals| {
+        let old = signals.mask;
+        change(signals);
+        signals.mask &= !UNBLOCKABLE;
+        (old, signals.mask)
     });
-    if saved.is_some() {
-        mask_changed(thread);
+    if new & !old != 0 && thread.is_notified() {
+        retarget(thread.process(), new & !old);
     }
-}
-
-/// Has the calling thread, which changed its mask, take a signal that it
-/// lets through on the way back to user mode.
-pub fn mask_changed(thread: &Thread) {
-    if deliverable(thread) {
+    if old & !new != 0 && deliverable(thread) {
         thread.notify();
     }
+    old
+}
+
+/// Blocks `mask` for a call that puts the mask back on its way out, or leaves
+/// that to the signal that interrupts it.
+pub fn replace_mask(thread: &Thread, mask: u64) {
+    change_mask(thread, |signals| {
+        signals.saved_mask = Some(signals.mask);
+        signals.mask = mask;
+    });
+}
+
+/// Puts back the mask that a call such as `ppoll` replaced while it waited.
+pub fn restore_mask(thread: &Thread) {
+    change_mask(thread, |signals| {
+        if let Some(saved) = signals.saved_mask.take() {
+            signals.mask = saved;
+        }
+    });
 }
 
 /// The error a wait returns when a signal interrupts it, recording how
@@ -1145,13 +1190,12 @@ fn begin_handler(thread: &Thread, delivery: &SignalDelivery) {
     } = delivery;
     let signal = signal_of(info);
     let flags = action.sa_flags;
-    thread.with_signals(|signals| {
+    change_mask(thread, |signals| {
         // The mask of a call that let the signal through still holds.
-        let mut blocked = signals.mask | action.sa_mask;
+        signals.mask |= action.sa_mask;
         if flags & SigactionFlags::SA_NODEFER.0 == 0 {
-            blocked |= bit(signal);
+            signals.mask |= bit(signal);
         }
-        signals.mask = blocked & !UNBLOCKABLE;
         if delivery.stack_top.is_some() && altstack.ss_flags & SS_AUTODISARM != 0 {
             signals.altstack = super::NO_ALTSTACK;
         }
@@ -1167,7 +1211,9 @@ fn begin_handler(thread: &Thread, delivery: &SignalDelivery) {
     }
     // More pending signals stack their frames on this one before the
     // handler runs, as on Linux.
-    mask_changed(thread);
+    if deliverable(thread) {
+        thread.notify();
+    }
 }
 
 /// Builds the signal frame for `action` and enters the handler with the
@@ -1209,15 +1255,12 @@ pub fn sigreturn(frame: &mut TrapFrame) -> u64 {
 /// Puts back the `mask` that a signal frame saved, and the alternate stack
 /// unless the calling thread, with the stack pointer `sp` now, is on it.
 fn leave_handler(mask: u64, altstack: SigaltStack, sp: u64) {
-    let current = current();
-    let thread = current.thread();
-    thread.with_signals(|signals| {
-        signals.mask = mask & !UNBLOCKABLE;
+    change_mask(current().thread(), |signals| {
+        signals.mask = mask;
         if !on_stack(&signals.altstack, sp) {
             signals.altstack = valid_altstack(altstack).unwrap_or(signals.altstack);
         }
     });
-    mask_changed(thread);
 }
 
 /// The setting `sigaltstack` stores for `stack`, or `None` if it would

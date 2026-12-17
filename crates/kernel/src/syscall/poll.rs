@@ -15,7 +15,7 @@ use crate::{
     poll::{self, ALWAYS},
     process::{
         current, persona,
-        signal::{self, Restart, UNBLOCKABLE},
+        signal::{self, Restart},
         with_files, work,
     },
     sched, time,
@@ -108,10 +108,7 @@ pub(crate) fn with_sigmask(sigmask: u64, set_size: u64, call: impl FnOnce() -> R
     let mask: u64 = uaccess::read(sigmask)?;
     let current = current();
     let thread = current.thread();
-    thread.with_signals(|signals| {
-        signals.saved_mask = Some(signals.mask);
-        signals.mask = mask & !UNBLOCKABLE;
-    });
+    signal::replace_mask(thread, mask);
     let result = call();
     if result != Err(Errno::EINTR) {
         // The handler of the signal that interrupts the call runs under the
