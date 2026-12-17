@@ -54,8 +54,8 @@ use super::{
     Count, Device, Frame, Offloads, Port, ETHERNET_MTU, MIN_MTU,
 };
 use crate::{
-    device,
-    irq::{self, Handler},
+    device, dma,
+    irq::Handler,
     kprintln, log, mm,
     pci::Function,
     percpu::{self, CpuSet},
@@ -347,7 +347,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
 
     let cpus: Vec<usize> = percpu::online().iter().collect();
     let offered = if has(F_MQ) { max_pairs.max(1) } else { 1 };
-    let entries = transport.function.msix_entries();
+    let entries = transport.function.vectors();
     if entries < 3 {
         return Err("too few MSI-X vectors");
     }
@@ -384,9 +384,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
     }
     let changed = net.clone();
     targets.push((cpus[0], Box::new(move || changed.config_interrupt())));
-    let requester_id = net.transport.function.requester_id();
-    let messages = irq::allocate_msi(requester_id, targets)?;
-    net.transport.function.enable_msix(&messages)?;
+    net.transport.function.interrupt(targets)?;
     net.transport.set_config_vector(2 * count as u16)?;
 
     let event_index = has(virtio_pci::F_EVENT_IDX);
@@ -530,14 +528,10 @@ impl Net {
         let Some(mut buffer) = rx.buffers.get_mut(usize::from(head)).and_then(Option::take) else {
             return self.count(Count::ReceiveError);
         };
-        let len = len as usize;
-        if len > buffer.room() {
+        if dma::received(&mut buffer, len as usize).is_err() {
             rx.merge = None;
             return self.count(Count::ReceiveError);
         }
-        // SAFETY: the device says that it wrote that many bytes, and it is
-        // trusted with all of memory.
-        unsafe { buffer.wrote(len) };
         let (mut merge, skip) = match rx.merge.take() {
             Some(merge) => (merge, 0),
             None => match self.start(&buffer) {

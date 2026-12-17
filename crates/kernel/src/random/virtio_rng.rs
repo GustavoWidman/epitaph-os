@@ -13,7 +13,7 @@ use virtio::Segment;
 use super::{credit, mix, seeded};
 use crate::{
     device::Device,
-    irq::{self, Handler},
+    irq::Handler,
     pci::Function,
     percpu,
     sync::IrqSpinLock,
@@ -55,8 +55,7 @@ fn setup(function: Function) -> Result<Arc<Rng>, &'static str> {
         Box::new(move || device.interrupt())
     };
     let targets = vec![(percpu::this().id, handler)];
-    let messages = irq::allocate_msi(transport.function.requester_id(), targets)?;
-    transport.function.enable_msix(&messages)?;
+    transport.function.interrupt(targets)?;
     let queue = transport.setup_queue(0, 1, 0, false)?;
     device.queue.call_once(|| {
         IrqSpinLock::new(Requests {

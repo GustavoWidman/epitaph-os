@@ -1,7 +1,7 @@
 //! NVMe controllers over PCI, and their namespaces as disks.
 //!
 //! The controller gets one I/O queue pair per CPU, up to what it grants
-//! and has MSI-X vectors for, each interrupting the CPU that submits on it.
+//! and has interrupts for, each interrupting the CPU that submits on it.
 //! A command names its memory by page: the caller's own frames, through a
 //! list the queue keeps for each slot when there are more than two. Admin
 //! commands are rare and wait for their completion by polling, so they
@@ -27,16 +27,15 @@ use super::{
     Disk, Driver, Features, Kind, Limits, Op, Request, SECTOR_SIZE,
 };
 use crate::{
-    arch::{CurrentArch, Platform},
-    device::{self, Device, What},
-    irq::{self, Handler},
+    device::{self, poll, Device, What},
+    dma::Shared,
+    irq::Handler,
     kprintln, log,
-    mm::{frame, PhysAddr},
-    mmio,
+    mm::frame,
+    mmio::Registers,
     pci::Function,
-    percpu, sched,
+    percpu,
     sync::{IrqSpinLock, Mutex},
-    time,
     virtio_pci::bus_address,
 };
 
@@ -119,14 +118,14 @@ struct Queue {
 struct Admin {
     pair: Pair,
     memory: [u64; 2],
-    page: PhysAddr,
+    page: Shared,
 }
 
 struct Controller {
     function: Function,
     index: u32,
-    registers: usize,
-    doorbells: usize,
+    registers: Registers,
+    doorbells: Registers,
     capabilities: Capabilities,
     admin: Mutex<Admin>,
     /// Queue `n` here is the controller's queue `n + 1`.
@@ -145,24 +144,22 @@ struct Namespace {
 /// Brings up the controller `function` and adds its namespaces as disks.
 pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static str> {
     function.enable();
-    let registers = function.map_bar(0, 0, DOORBELLS)?;
-    // SAFETY: the capability register lies in the mapped registers.
-    let capabilities = Capabilities(unsafe { mmio::read::<u64>(registers + CAP) });
+    let registers = function.registers(0, 0, DOORBELLS)?;
+    let capabilities = Capabilities(registers.read(CAP));
     if !capabilities.usable() {
         return Err("no NVM command set with 4 KiB pages");
     }
     let cpus: Vec<usize> = percpu::online().iter().collect();
-    let wanted = cpus.len().min(function.msix_entries());
+    let wanted = cpus.len().min(function.vectors());
     if wanted == 0 {
-        return Err("no MSI-X vectors");
+        return Err("no interrupts by message");
     }
     // The admin queue's doorbells come first.
-    let doorbells = function.map_bar(
+    let doorbells = function.registers(
         0,
         DOORBELLS as u64,
         2 * (wanted + 1) * capabilities.doorbell_stride(),
     )?;
-    let requester_id = function.requester_id();
     let (pair, memory) = allocate_pair(ADMIN_ENTRIES.min(entries(capabilities)))?;
     let controller = Arc::new(Controller {
         function,
@@ -173,7 +170,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
         admin: Mutex::new(Admin {
             pair,
             memory,
-            page: frame::alloc_zeroed_frames(0).ok_or("out of memory for an identify page")?,
+            page: Shared::new(nvme::PAGE as usize)?,
         }),
         queues: Once::new(),
         shutdown: Once::new(),
@@ -186,17 +183,16 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
             (cpus[queue], handler)
         })
         .collect();
-    let messages = irq::allocate_msi(requester_id, targets)?;
-    controller.function.enable_msix(&messages)?;
+    controller.function.interrupt(targets)?;
 
     let mut admin = controller.admin.lock();
     controller.enable(&mut admin)?;
     controller.command(&mut admin, |page| {
         Command::identify(Identify::Controller, page)
     })?;
-    let limits = nvme::controller(admin.page());
+    let limits = nvme::controller(&admin.page());
     let name = format!("nvme{}", controller.index);
-    let identity = nvme::Identity::read(admin.page());
+    let identity = nvme::Identity::read(&admin.page());
     let on = device::add(Some(device), name, What::Nvme(identity.clone()));
     let shutdown = Duration::from_millis(u64::from(limits.shutdown_ms));
     controller
@@ -217,7 +213,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
         controller.command(&mut admin, |page| {
             Command::identify(Identify::NamespacesAfter(after), page)
         })?;
-        let listed = nvme::active_namespaces(admin.page());
+        let listed = nvme::active_namespaces(&admin.page());
         let Some(&last) = listed.last() else {
             return Ok(());
         };
@@ -230,15 +226,15 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
                 Command::identify(Identify::Namespace(id), page)
             })?;
             ordinal += 1;
-            let mut names = Names::read(admin.page());
-            match nvme::namespace(admin.page()) {
+            let mut names = Names::read(&admin.page());
+            match nvme::namespace(&admin.page()) {
                 Ok(found) => {
                     // An old controller does not know the command.
                     let listed = controller.command(&mut admin, |page| {
                         Command::identify(Identify::NamesOf(id), page)
                     });
                     if listed.is_ok() {
-                        names.add(admin.page());
+                        names.add(&admin.page());
                     }
                     let wwid = names.best(&identity, id);
                     let name = NamespaceName { ordinal, id, wwid };
@@ -345,42 +341,20 @@ fn allocate_pair(entries: u16) -> Result<(Pair, [u64; 2]), &'static str> {
 
 impl Admin {
     /// What the last identify command returned.
-    fn page(&self) -> &[u8; 4096] {
-        // SAFETY: the page is the admin queue's, and the controller writes
-        // it only during a command, which needs `&mut self`.
-        unsafe { &*self.page.to_virt().as_ptr() }
-    }
-}
-
-/// Waits until `done` holds, giving up after `limit`: spins for the moment
-/// hardware usually takes, then sleeps between looks.
-fn poll(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let start = time::now();
-    loop {
-        if done() {
-            return true;
-        }
-        let waited = time::now().saturating_duration_since(start);
-        if waited > limit {
-            return false;
-        }
-        if waited > Duration::from_millis(1) {
-            sched::sleep(Duration::from_millis(1));
-        } else {
-            core::hint::spin_loop();
-        }
+    fn page(&self) -> Box<[u8; 4096]> {
+        let mut page = Box::new([0; 4096]);
+        self.page.read(0, &mut *page);
+        page
     }
 }
 
 impl Controller {
     fn read(&self, register: usize) -> u32 {
-        // SAFETY: every register named here lies in the mapped registers.
-        unsafe { mmio::read::<u32>(self.registers + register) }
+        self.registers.read(register)
     }
 
     fn write(&self, register: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { mmio::write::<u32>(self.registers + register, value) }
+        self.registers.write(register, value);
     }
 
     /// Tells the controller the new tail of submission queue `queue`.
@@ -394,10 +368,8 @@ impl Controller {
     }
 
     fn ring(&self, doorbell: usize, value: u16) {
-        CurrentArch::io_barrier();
-        let address = self.doorbells + doorbell * self.capabilities.doorbell_stride();
-        // SAFETY: `setup` mapped the doorbells of every queue there is.
-        unsafe { mmio::write::<u32>(address, u32::from(value)) };
+        let offset = doorbell * self.capabilities.doorbell_stride();
+        self.doorbells.write(offset, u32::from(value));
     }
 
     fn ready_timeout(&self) -> Duration {
@@ -424,7 +396,6 @@ impl Controller {
             self.write(register, address as u32);
             self.write(register + 4, (address >> 32) as u32);
         }
-        CurrentArch::io_barrier();
         self.write(CC, CC_ENTRY_SIZES | CC_ENABLE);
         poll(self.ready_timeout(), || {
             self.read(CSTS) & (CSTS_READY | CSTS_FATAL) != 0
@@ -442,7 +413,7 @@ impl Controller {
         admin: &mut Admin,
         make: impl FnOnce(u64) -> Command,
     ) -> Result<u32, &'static str> {
-        let command = make(admin.page.as_u64());
+        let command = make(admin.page.address(0));
         admin
             .pair
             .submit(command)

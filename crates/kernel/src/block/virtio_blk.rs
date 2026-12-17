@@ -15,7 +15,7 @@ use virtio::{fill_indirect, Descriptor, Segment as Buffer};
 use super::{Disk, Driver, Features, Kind, Limits, Op, Request};
 use crate::{
     device::Device,
-    irq::{self, Handler},
+    irq::Handler,
     pci::Function,
     percpu,
     sync::IrqSpinLock,
@@ -136,7 +136,6 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
     let count = usize::from(offered).min(cpus.len()).max(1);
     let indirect = has(virtio_pci::F_INDIRECT_DESC);
     let event_index = has(virtio_pci::F_EVENT_IDX);
-    let requester_id = transport.function.requester_id();
     let blk = Arc::new(Blk {
         transport,
         indirect,
@@ -149,8 +148,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
             (cpus[queue], handler)
         })
         .collect();
-    let messages = irq::allocate_msi(requester_id, targets)?;
-    blk.transport.function.enable_msix(&messages)?;
+    blk.transport.function.interrupt(targets)?;
     let mut queues = Vec::with_capacity(count);
     for index in 0..count as u16 {
         let queue = blk

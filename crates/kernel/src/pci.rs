@@ -1,6 +1,6 @@
 //! PCI: configuration space through the ACPI MCFG windows, bus
 //! enumeration, memory BARs as the firmware assigned them, capabilities and
-//! MSI-X.
+//! interrupts by message, MSI-X or else MSI.
 //!
 //! The firmware has already assigned every BAR, so the kernel only reads
 //! them. Each bus's configuration space is mapped, 1 MiB at a time, the
@@ -12,10 +12,10 @@ use spin::Once;
 
 use crate::{
     acpi::{self, EcamWindow},
-    irq::Msi,
+    irq::{self, Handler, Msi},
     log,
     mm::{paging::map_mmio, PhysAddr},
-    mmio,
+    mmio::{self, Registers},
     sync::IrqSpinLock,
 };
 
@@ -40,12 +40,18 @@ const STATUS_CAPABILITIES: u16 = 1 << 4;
 const HEADER_MULTIFUNCTION: u8 = 0x80;
 const HEADER_BRIDGE: u8 = 0x01;
 
+const CAP_MSI: u8 = 0x05;
 pub const CAP_VENDOR: u8 = 0x09;
 const CAP_EXPRESS: u8 = 0x10;
-pub const CAP_MSIX: u8 = 0x11;
+const CAP_MSIX: u8 = 0x11;
 /// The bytes of configuration space a function has, and one of PCI Express.
 const CONFIG_SMALL: usize = 256;
 const CONFIG_LARGE: usize = 4096;
+/// The control register of MSI: on, how many messages the function may use,
+/// and whether its address has 64 bits.
+const MSI_ENABLE: u16 = 1 << 0;
+const MSI_GRANTED: u16 = 0b111 << 4;
+const MSI_64_BIT: u16 = 1 << 7;
 /// The entries of the MSI-X table but one, in its control register.
 const MSIX_SIZE: u16 = 0x7ff;
 const MSIX_ENABLE: u16 = 1 << 15;
@@ -292,18 +298,69 @@ impl Function {
         (address != 0).then_some(address)
     }
 
-    /// Maps `len` bytes at `offset` into memory BAR `index`.
-    pub fn map_bar(&self, index: u8, offset: u64, len: usize) -> Result<usize, &'static str> {
+    /// The `len` bytes of registers at `offset` of memory BAR `index`.
+    pub fn registers(&self, index: u8, offset: u64, len: usize) -> Result<Registers, &'static str> {
         let base = self.bar(index).ok_or("an unassigned BAR")?;
-        let start = base.checked_add(offset).ok_or("a BAR offset overflows")?;
-        map_mmio(PhysAddr::new(start), len)
-            .map(|virt| virt.as_u64() as usize)
-            .map_err(|_| "cannot map a BAR")
+        let region = self.regions[usize::from(index)];
+        match offset.checked_add(len as u64) {
+            Some(end) if end <= region.len => {}
+            _ => return Err("registers past the end of a BAR"),
+        }
+        // SAFETY: the firmware gave the addresses to the function.
+        unsafe { Registers::map(PhysAddr::new(base + offset), len) }
+    }
+
+    /// How many interrupts the function can tell apart, 0 if it raises none by
+    /// message.
+    pub fn vectors(&self) -> usize {
+        let has_msi = |&(id, _): &(u8, u16)| id == CAP_MSI;
+        match self.msix_entries() {
+            0 => self.capabilities().iter().any(has_msi).into(),
+            entries => entries,
+        }
+    }
+
+    /// Has the function interrupt the CPU of each of `targets`, whose handler
+    /// runs there. The function knows them by their place in the list. Of
+    /// those that [`Function::vectors`] counts, each can have one.
+    pub fn interrupt(&self, targets: Vec<(usize, Handler)>) -> Result<(), &'static str> {
+        if targets.len() > self.vectors() {
+            return Err("more handlers than the function has interrupts");
+        }
+        let messages = irq::allocate_msi(self.requester_id(), targets)?;
+        match self.msix_entries() {
+            0 => self.enable_msi(messages.first().ok_or("no interrupt")?),
+            _ => self.enable_msix(&messages),
+        }
+    }
+
+    /// Has the function raise all its interrupts by `message`.
+    fn enable_msi(&self, message: &Msi) -> Result<(), &'static str> {
+        let (_, cap) = self
+            .capabilities()
+            .into_iter()
+            .find(|&(id, _)| id == CAP_MSI)
+            .ok_or("no MSI capability")?;
+        let data = u16::try_from(message.data).map_err(|_| "a message too long for MSI")?;
+        let control = self.read16(cap + 2) & !(MSI_ENABLE | MSI_GRANTED);
+        self.write16(cap + 2, control);
+        self.write32(cap + 4, message.address as u32);
+        let high = (message.address >> 32) as u32;
+        if control & MSI_64_BIT != 0 {
+            self.write32(cap + 8, high);
+            self.write16(cap + 12, data);
+        } else if high == 0 {
+            self.write16(cap + 8, data);
+        } else {
+            return Err("a message out of reach for MSI");
+        }
+        self.write16(cap + 2, control | MSI_ENABLE);
+        Ok(())
     }
 
     /// Points the first `messages.len()` MSI-X table entries at `messages`,
     /// masks the rest, and turns MSI-X on.
-    pub fn enable_msix(&self, messages: &[Msi]) -> Result<(), &'static str> {
+    fn enable_msix(&self, messages: &[Msi]) -> Result<(), &'static str> {
         let (_, cap) = self
             .capabilities()
             .into_iter()
@@ -315,14 +372,14 @@ impl Function {
             return Err("more vectors than MSI-X table entries");
         }
         let table = self.read32(cap + 4);
-        let mapped = self.map_bar(
+        let registers = self.registers(
             (table & 0b111) as u8,
             u64::from(table & !0b111),
             entries * MSIX_ENTRY,
         )?;
         self.write16(cap + 2, control | MSIX_ENABLE | MSIX_FUNCTION_MASK);
         for index in 0..entries {
-            let entry = mapped + index * MSIX_ENTRY;
+            let entry = index * MSIX_ENTRY;
             let (words, control) = match messages.get(index) {
                 Some(msi) => (
                     [msi.address as u32, (msi.address >> 32) as u32, msi.data],
@@ -330,13 +387,10 @@ impl Function {
                 ),
                 None => ([0; 3], MSIX_VECTOR_MASKED),
             };
-            // SAFETY: the entry lies in the mapped table.
-            unsafe {
-                for (word, value) in words.into_iter().enumerate() {
-                    mmio::write::<u32>(entry + word * 4, value);
-                }
-                mmio::write::<u32>(entry + 12, control);
+            for (word, value) in words.into_iter().enumerate() {
+                registers.write::<u32>(entry + word * 4, value);
             }
+            registers.write::<u32>(entry + 12, control);
         }
         self.write16(cap + 2, (control | MSIX_ENABLE) & !MSIX_FUNCTION_MASK);
         Ok(())
