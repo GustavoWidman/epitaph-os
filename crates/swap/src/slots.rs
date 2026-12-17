@@ -174,6 +174,10 @@ impl Slots {
         self.owners[slot as usize]
     }
 
+    fn is_free_slot(&self, slot: u32) -> bool {
+        self.free[slot as usize / 64] & (1u64 << (slot % 64)) != 0
+    }
+
     fn set_free(&mut self, slot: u32, free: bool) {
         let (word, bit) = (slot as usize / 64, 1u64 << (slot % 64));
         match free {
@@ -247,7 +251,8 @@ impl Slots {
     /// whom it was charged to then.
     fn release_if_unused(&mut self, slot: u32) -> Option<u32> {
         let state = self.slots[slot as usize];
-        if state.count() > 0 || state.frame().is_some() || state.is_busy() {
+        let given_out = !self.is_free_slot(slot) && !state.is_bad();
+        if !given_out || state.count() > 0 || state.frame().is_some() || state.is_busy() {
             return None;
         }
         // A slot whose write failed is not given out again.
@@ -274,17 +279,17 @@ impl Slots {
     }
 
     /// The read of `slot` ended, well or not. A frame that could not be
-    /// read leaves the cache, and its number is returned.
-    pub fn end_read(&mut self, slot: u32, ok: bool) -> Option<u32> {
+    /// read leaves the cache, and its number is returned, with whom the
+    /// slot was charged to if nothing names it any longer and it is free.
+    pub fn end_read(&mut self, slot: u32, ok: bool) -> (Option<u32>, Option<u32>) {
         let state = &mut self.slots[slot as usize];
         state.0 &= !READING;
         match ok {
-            true => None,
+            true => (None, None),
             false => {
                 let pfn = state.frame();
                 state.0 &= !FRAME_MASK;
-                self.release_if_unused(slot);
-                pfn
+                (pfn, self.release_if_unused(slot))
             }
         }
     }

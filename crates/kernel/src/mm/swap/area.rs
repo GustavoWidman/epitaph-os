@@ -412,17 +412,21 @@ fn read_all(area: &Area) -> Result<(), Errno> {
             .for_each(|&f| frame::put_frames(f));
         CACHED.fetch_add(taken as u64, Ordering::Relaxed);
         let ok = area.read(reading[..taken].iter().copied());
-        let mut failed = [None; READ_AT_ONCE];
+        let mut gone = [const { None }; READ_AT_ONCE];
         {
             let mut slots = area.slots.lock();
             for (at, &(slot, frame)) in reading[..taken].iter().enumerate() {
-                if slots.end_read(slot, ok).is_some() {
+                let (failed, owner) = slots.end_read(slot, ok);
+                if failed.is_some() {
                     uncache(frame);
-                    failed[at] = Some(frame);
                 }
+                gone[at] = Some(Gone {
+                    owner,
+                    frame: failed.map(|_| frame),
+                });
             }
         }
-        failed.into_iter().flatten().for_each(frame::put_frames);
+        gone.into_iter().flatten().for_each(Gone::finish);
         IO.wake_all();
         if !ok {
             log!(Error, "Epitaph swap: {} failed a read", area.device.name);

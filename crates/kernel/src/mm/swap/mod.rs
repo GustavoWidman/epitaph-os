@@ -495,72 +495,90 @@ pub fn read(entry: Entry) -> Result<(), Fault> {
     }
     CACHED.fetch_add(count as u64, Ordering::Relaxed);
     let ok = area.read(reading.iter().map(|&(slot, frame, _)| (slot, frame)));
-    let mut failed = [None; MOST_READ];
+    // A page that fails with those read ahead may fail alone, or not.
+    let (first, first_frame, _) = reading[0];
+    let first_ok = ok || count > 1 && area.read(core::iter::once((first, first_frame)));
+    let read_well = |at: usize| if at == 0 { first_ok } else { ok };
+    let mut gone = [const { None }; MOST_READ];
     {
         let mut slots = area.slots.lock();
         for (at, &(slot, frame, _)) in reading.iter().enumerate() {
-            if let Some(pfn) = slots.end_read(slot, ok) {
+            let (failed, owner) = slots.end_read(slot, read_well(at));
+            if let Some(pfn) = failed {
                 uncache(frame_of(pfn));
-                failed[at] = Some(frame);
+            }
+            if failed.is_some() || owner.is_some() {
+                gone[at] = Some(Gone {
+                    owner,
+                    frame: failed.map(|_| frame),
+                });
             }
         }
     }
-    failed.into_iter().flatten().for_each(frame::put_frames);
+    gone.into_iter().flatten().for_each(Gone::finish);
     IO.wake_all();
-    if !ok {
-        return Err(Fault::Bus);
-    }
-    PAGES_IN.fetch_add(count as u64, Ordering::Relaxed);
-    for &(slot, frame, _) in reading {
-        let _ = slot;
+    let come = (0..count).filter(|&at| read_well(at));
+    PAGES_IN.fetch_add(come.clone().count() as u64, Ordering::Relaxed);
+    for at in come {
+        let frame = reading[at].1;
         // A process that ended meanwhile left the page to the cache alone.
         if frame::page_info(frame).refcount() == 1 {
             unmapped(frame);
         }
     }
-    Ok(())
+    match first_ok {
+        true => Ok(()),
+        false => Err(Fault::Bus),
+    }
 }
+
+/// The pages one write sends at most.
+const WRITE_AT_ONCE: usize = 64;
 
 /// Writes the pages of `pushed`, of one area, that are not in swap yet,
 /// waits for the writes, and frees the frames that only the swap cache has
 /// of all of them. Returns how many it freed.
 fn write_out(area: &Area, pushed: &[Pushed]) -> u64 {
-    let mut writing = alloc::vec::Vec::new();
-    if writing.try_reserve(pushed.len()).is_ok() {
-        let mut slots = area.slots.lock();
-        for pushed in pushed {
-            let slot = pushed.entry.slot();
-            if slots.start_write(slot, pushed.frame.pfn() as u32) {
-                writing.push((slot, pushed.frame));
+    for some in pushed.chunks(WRITE_AT_ONCE) {
+        let mut writing = [(0u32, PhysAddr::new(0)); WRITE_AT_ONCE];
+        let mut count = 0;
+        {
+            let mut slots = area.slots.lock();
+            for pushed in some {
+                let slot = pushed.entry.slot();
+                if slots.start_write(slot, pushed.frame.pfn() as u32) {
+                    writing[count] = (slot, pushed.frame);
+                    count += 1;
+                }
             }
         }
-    }
-    if !writing.is_empty() {
+        if count == 0 {
+            continue;
+        }
+        let writing = &writing[..count];
         let ok = area.write(writing.iter().copied());
         let mut slots = area.slots.lock();
-        for &(slot, _) in &writing {
+        for &(slot, _) in writing {
             slots.end_write(slot, ok);
         }
         drop(slots);
         IO.wake_all();
         if ok {
-            PAGES_OUT.fetch_add(writing.len() as u64, Ordering::Relaxed);
+            PAGES_OUT.fetch_add(count as u64, Ordering::Relaxed);
         }
     }
     drop_clean(area, pushed.iter().map(|pushed| pushed.entry.slot()))
 }
 
-/// Frees the frames of `slots` that only the swap cache has and that are in
-/// swap, and returns how many.
+/// Frees the frames of `slots` that only the swap cache has, of pages that
+/// are in swap or that nothing names any longer, and returns how many.
 fn drop_clean(area: &Area, wanted: impl Iterator<Item = u32>) -> u64 {
-    if !area.is_taking() {
-        return 0;
-    }
     let mut freed = 0;
     for slot in wanted {
         let mut slots = area.slots.lock();
         let state = slots.get(slot);
-        let Some(pfn) = state.frame().filter(|_| state.is_clean()) else {
+        let droppable = state.is_clean() && area.is_taking() || state.is_unnamed();
+        let Some(pfn) = state.frame().filter(|_| droppable) else {
             continue;
         };
         let frame = frame_of(pfn);
