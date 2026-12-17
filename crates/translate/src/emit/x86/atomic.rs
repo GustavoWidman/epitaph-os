@@ -8,7 +8,7 @@ impl X86 {
     fn logic(&mut self, kind: Atomic, bits: u8) {
         self.mov(2, 0);
         self.load(bits, 0, 2, None, 0);
-        let retry = self.0.len();
+        let retry = self.code.len();
         self.mov(6, 0);
         self.logic_candidate(kind);
         self.locked_candidate(bits);

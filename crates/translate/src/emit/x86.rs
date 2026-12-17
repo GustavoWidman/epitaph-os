@@ -18,11 +18,16 @@ use crate::{registers, Arch};
 use alloc::vec::Vec;
 
 #[derive(Default)]
-pub(super) struct X86(Vec<u8>, Option<usize>, [Option<u8>; 2], bool);
+pub(super) struct X86 {
+    code: Vec<u8>,
+    epilogue: Option<usize>,
+    locals: [Option<u8>; 2],
+    sse: bool,
+}
 
 impl X86 {
     pub(super) fn with_sse(mut self, enabled: bool) -> Self {
-        self.3 = enabled;
+        self.sse = enabled;
         self
     }
     pub(super) fn new(nodes: &[super::Node]) -> Self {
@@ -78,7 +83,7 @@ impl X86 {
             counts[slot as usize] = 0;
         }
         let mut x = Self::default();
-        for slot in &mut x.2 {
+        for slot in &mut x.locals {
             let (r, &score) = counts.iter().enumerate().max_by_key(|&(_, n)| n).unwrap();
             if score < 4 {
                 break;
@@ -107,12 +112,12 @@ impl X86 {
     fn reg(&self, from: Place) -> Option<u8> {
         match from {
             Place::Register(r) => Some(r),
-            Place::State(g) if self.1.is_some() => registers(Arch::X86)
+            Place::State(g) if self.epilogue.is_some() => registers(Arch::X86)
                 .iter()
                 .find(|p| p.0 == g)
                 .map(|p| p.1)
                 .or_else(|| {
-                    self.2
+                    self.locals
                         .iter()
                         .position(|r| *r == Some(g))
                         .map(|i| 10 + i as u8)
@@ -146,7 +151,7 @@ impl X86 {
 }
 impl Machine for X86 {
     fn saves_rbx(&self) -> bool {
-        self.1.is_some()
+        self.epilogue.is_some()
     }
     fn loop_body(
         &mut self,
@@ -204,16 +209,16 @@ impl Machine for X86 {
             })
             .map_or(0, |n| n + 1);
         let (loads, rest) = body.split_at(end);
-        let start = self.0.len();
+        let start = self.code.len();
         let first = sites.len();
         for i in loads {
             sites.push(Site {
                 pc: i.pc,
-                offset: self.0.len(),
+                offset: self.code.len(),
                 flags: FlagSource::Inverted,
             });
             if !self.loop_load(i) {
-                self.0.truncate(start);
+                self.code.truncate(start);
                 sites.truncate(first);
                 return false;
             }
@@ -222,10 +227,10 @@ impl Machine for X86 {
         // distinct fault PCs from the same loads after the back edge.
         let mut back = start;
         if !loads.is_empty() {
-            let len = self.0.len() - start;
+            let len = self.code.len() - start;
             let skip = self.jump(false);
-            back = self.0.len();
-            self.0.extend_from_within(start..start + len);
+            back = self.code.len();
+            self.code.extend_from_within(start..start + len);
             for n in first..first + loads.len() {
                 let site = sites[n];
                 sites.push(Site {
@@ -234,18 +239,18 @@ impl Machine for X86 {
                     ..site
                 });
             }
-            self.patch(skip, self.0.len());
+            self.patch(skip, self.code.len());
         }
         super::body(self, features, rest, sites, None);
         sites.push(Site {
             pc: cmp.pc,
-            offset: self.0.len(),
+            offset: self.code.len(),
             flags: FlagSource::Inverted,
         });
         assert!(self.immediate(group, Place::State(r), k, op.bits));
         sites.push(Site {
             pc: branch.pc,
-            offset: self.0.len(),
+            offset: self.code.len(),
             flags: FlagSource::ArmCompare,
         });
         let jump = self.condition(Some(cc));
@@ -254,7 +259,7 @@ impl Machine for X86 {
         true
     }
     fn cache(&mut self, load: bool) {
-        for (n, r) in self.2.into_iter().enumerate() {
+        for (n, r) in self.locals.into_iter().enumerate() {
             if let Some(r) = r {
                 self.raw_memory(
                     if load { LOAD } else { STORE },
@@ -265,28 +270,31 @@ impl Machine for X86 {
         }
     }
     fn locals(&self) -> [Option<u8>; 2] {
-        self.2
+        self.locals
     }
     fn temps(&self) -> &'static [u8] {
-        if self.2[0].is_some() {
+        if self.locals[0].is_some() {
             &[2, 6]
-        } else if self.1.is_some() {
+        } else if self.epilogue.is_some() {
             &[10, 11]
         } else {
             &[8, 9, 10, 11]
         }
     }
     fn code(&mut self) -> &mut Vec<u8> {
-        &mut self.0
+        &mut self.code
     }
     fn frame(&mut self, size: usize, enter: bool) {
         self.assemble_frame(size, enter)
+    }
+    fn arm_next_lane(&mut self) {
+        self.accumulate_status();
     }
     fn arm_environment(&mut self, enter: bool) {
         self.arm_control(enter);
     }
     fn compare_fast(&mut self, c: crate::simd::Comparison) -> Option<usize> {
-        if self.1.is_none() || c.guest != Arch::Arm {
+        if self.epilogue.is_none() || c.guest != Arch::Arm {
             return None;
         }
         let slow = self.flush_enabled();
@@ -294,19 +302,19 @@ impl Machine for X86 {
         self.compare_scalar(c);
         self.arm_control(false);
         let done = self.jump(false);
-        self.patch(slow, self.0.len());
+        self.patch(slow, self.code.len());
         Some(done)
     }
     fn environment(&mut self, enter: bool) {
-        if self.3 {
+        if self.sse {
             self.sse_environment(enter);
         }
     }
     fn link(&mut self) -> usize {
         // E9 has a one-byte opcode. Align its four-byte displacement so
         // the runtime can replace that field with a single aligned store.
-        while !(self.0.len() + 1).is_multiple_of(4) {
-            self.0.push(0x90);
+        while !(self.code.len() + 1).is_multiple_of(4) {
+            self.code.push(0x90);
         }
         self.jump(false)
     }
@@ -338,7 +346,7 @@ impl Machine for X86 {
             self.raw_memory(LOAD, r, Place::State(slot))
         }
         let start = self.jump(false);
-        self.1 = Some(self.0.len());
+        self.epilogue = Some(self.code.len());
         self.mov(4, 15);
         self.pop(6);
         for &(slot, r) in registers(Arch::X86) {
@@ -349,7 +357,7 @@ impl Machine for X86 {
         }
         self.environment(false);
         self.return_pop(0);
-        self.patch(start, self.0.len());
+        self.patch(start, self.code.len());
     }
     fn call(&mut self, next: u64) -> usize {
         self.predict_return(next);
@@ -377,16 +385,16 @@ impl Machine for X86 {
     }
     fn poll(&mut self, offset: u16) -> usize {
         const CMP_DWORD_RDI_IMM8: [u8; 2] = [0x83, 0xbf];
-        self.0.extend(CMP_DWORD_RDI_IMM8);
-        self.0.extend(u32::from(offset).to_le_bytes());
-        self.0.push(0);
+        self.code.extend(CMP_DWORD_RDI_IMM8);
+        self.code.extend(u32::from(offset).to_le_bytes());
+        self.code.push(0);
         self.assemble_condition(Some(5)) // JNE
     }
     fn indirect(&mut self, signal: Option<u16>) {
         self.lookup(None, signal);
     }
     fn leave(&mut self, token: usize) {
-        if let Some(epilogue) = self.1 {
+        if let Some(epilogue) = self.epilogue {
             self.read(false, Place::Immediate(token as u64));
             let at = self.jump(false);
             self.patch(at, epilogue);
@@ -429,10 +437,10 @@ impl Machine for X86 {
         const MOVQ_XMM1_RAX: [u8; 5] = [0x66, 0x48, 0x0f, 0x6e, 0xc8];
         const PUNPCKLQDQ: [u8; 4] = [0x66, 0x0f, 0x6c, 0xc1];
         self.read(false, words[0]);
-        self.0.extend(MOVQ_XMM0_RAX);
+        self.code.extend(MOVQ_XMM0_RAX);
         self.read(false, words[1]);
-        self.0.extend(MOVQ_XMM1_RAX);
-        self.0.extend(PUNPCKLQDQ);
+        self.code.extend(MOVQ_XMM1_RAX);
+        self.code.extend(PUNPCKLQDQ);
         self.read(false, addr);
         self.movdqu_indirect(false);
     }
@@ -464,7 +472,7 @@ impl Machine for X86 {
     }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
         matches!(i.arm, Some(crate::ir::ArmForm::StorePair { .. }))
-            || self.1.is_some()
+            || self.epilogue.is_some()
                 && (i.arm.is_some()
                     || i.vector.is_some()
                     || (i.shifted.is_some() && i.arithmetic.is_none_or(|a| a.live != 0)))
@@ -488,7 +496,7 @@ impl Machine for X86 {
             return false;
         };
         if dst >= 32
-            || self.1.is_none()
+            || self.epilogue.is_none()
             || i.steps
                 .iter()
                 .enumerate()
@@ -541,13 +549,13 @@ impl Machine for X86 {
             Op::StoreQuad(_) | Op::Commit(_) => unreachable!(),
             Op::MaskedLoad(bits) => {
                 const TEST_ECX: [u8; 2] = [0x85, 0xc9];
-                self.0.extend(TEST_ECX);
+                self.code.extend(TEST_ECX);
                 let read = self.jump_equal(false);
                 self.mov(0, 1);
                 let skip = self.jump(false);
                 self.bind_short(read);
                 self.indirect_access(true, bits);
-                let end = self.0.len();
+                let end = self.code.len();
                 self.patch(skip, end);
             }
             Op::MaskedStore { .. } | Op::ProbeWrite => unreachable!(),

@@ -67,7 +67,7 @@ impl X86 {
                 const PCLMULQDQ: [u8; 5] = [0x66, 0x0f, 0x3a, 0x44, 0xc1];
                 self.movdqu(true, 1, right);
                 self.bytes(&PCLMULQDQ);
-                self.0.push(control);
+                self.code.push(control);
                 return self.movdqu(false, 0, v.dst);
             }
             Copy => return self.movdqu(false, 0, v.dst),
@@ -81,8 +81,8 @@ impl X86 {
             Mul => 0xd5,
             Equal => 0x74 + size,
             Greater => 0x64 + size,
-            Min => 0xda + 16 * size,
-            Max => 0xde + 16 * size,
+            Min(signed) => 0xda + 16 * u8::from(signed),
+            Max(signed) => 0xde + 16 * u8::from(signed),
             SaturatingAdd(signed) => 0xdc + 16 * u8::from(signed) + size,
             SaturatingSub(signed) => 0xd8 + 16 * u8::from(signed) + size,
             Average => 0xe0 + 3 * size,
@@ -143,7 +143,7 @@ impl X86 {
         signaling: bool,
     ) {
         if bits == 64 {
-            self.0.push(0x66);
+            self.code.push(0x66);
         }
         if let Some(slot) = slot {
             self.bytes(&[0x0f, 0x2e | u8::from(signaling), 0x87]);
@@ -161,7 +161,7 @@ impl X86 {
     /// values before the one potentially faulting guest store.
     pub(in crate::emit::x86) fn pack_pair(&mut self, bits: u8, first: u8, second: u8) {
         for (xmm, slot) in [(0, first), (1, second)] {
-            self.0.push(0x66);
+            self.code.push(0x66);
             if slot == 31 {
                 self.bytes(&[0x0f, 0xef, 0xc0 | (xmm << 3) | xmm]);
             } else if let Some(r) = self.reg(Place::State(slot)) {
@@ -177,7 +177,7 @@ impl X86 {
     }
 
     pub(in crate::emit::x86) fn store_pair(&mut self, bits: u8, base: u8, offset: i32) {
-        self.0.push(if bits == 32 { 0x66 } else { 0xf3 });
+        self.code.push(if bits == 32 { 0x66 } else { 0xf3 });
         self.width_prefix(32, 0, base);
         self.bytes(&[
             0x0f,
@@ -185,7 +185,7 @@ impl X86 {
             0x80 | (base & 7),
         ]);
         if base & 7 == 4 {
-            self.0.push(0x24);
+            self.code.push(0x24);
         }
         self.bytes(&offset.to_le_bytes());
     }

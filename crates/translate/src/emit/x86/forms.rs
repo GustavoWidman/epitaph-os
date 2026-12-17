@@ -77,7 +77,7 @@ impl X86 {
                     return;
                 };
                 let done = self.jump(false);
-                self.patch(skip, self.0.len());
+                self.patch(skip, self.code.len());
                 for (bit, slot) in [crate::V, crate::C, crate::Z, crate::N]
                     .into_iter()
                     .enumerate()
@@ -86,7 +86,7 @@ impl X86 {
                         self.flag_literal(slot, (fallback >> bit) & 1);
                     }
                 }
-                self.patch(done, self.0.len());
+                self.patch(done, self.code.len());
             }
         }
     }

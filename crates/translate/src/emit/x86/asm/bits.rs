@@ -9,7 +9,7 @@ impl X86 {
             return;
         }
         self.bytes(&[0x31, 0xc9]); // XOR ECX,ECX
-        let top = self.0.len();
+        let top = self.code.len();
         self.bytes(&[0x48, 0xd1, 0xe8, 0x83, 0xd1, 0]); // SHR RAX,1 and ADC ECX,0
         self.test_accumulator();
         self.retry_mismatch(top);
@@ -19,11 +19,11 @@ impl X86 {
     pub(in crate::emit::x86) fn crc(&mut self, bits: u8, castagnoli: bool, hardware: bool) {
         if hardware && castagnoli {
             if bits == 16 {
-                self.0.push(0x66);
+                self.code.push(0x66);
             }
-            self.0.push(0xf2);
+            self.code.push(0xf2);
             if bits == 64 {
-                self.0.push(0x48);
+                self.code.push(0x48);
             }
             self.bytes(&[0x0f, 0x38, 0xf0 | u8::from(bits != 8), 0xc1]);
             return;
@@ -53,13 +53,13 @@ impl X86 {
             self.bytes(&[0x48, 0x0f, 0xba, 0xa7]);
             self.bytes(&(u32::from(slot) * 8).to_le_bytes());
         }
-        self.0.push(bit);
+        self.code.push(bit);
     }
 
     pub(in crate::emit::x86) fn flag_literal(&mut self, slot: u8, bit: u8) {
         self.bytes(&[0xc6, 0x87]);
         self.bytes(&(u32::from(slot) * 8).to_le_bytes());
-        self.0.push(bit);
+        self.code.push(bit);
     }
 
     /// MOVK updates one 16-bit field. Rotate a pinned register to put
@@ -70,11 +70,11 @@ impl X86 {
                 self.width_prefix(bits, 0, r);
                 self.bytes(&[0xc1, 0xc8 | (r & 7), shift]);
             }
-            self.0.push(0x66);
+            self.code.push(0x66);
             if r >= 8 {
-                self.0.push(0x41);
+                self.code.push(0x41);
             }
-            self.0.push(0xb8 | (r & 7));
+            self.code.push(0xb8 | (r & 7));
             self.bytes(&value.to_le_bytes());
             if shift != 0 {
                 self.width_prefix(bits, 0, r);

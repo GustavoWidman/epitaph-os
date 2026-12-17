@@ -20,7 +20,7 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
     let a = b.low(Reg(x), bits);
     let c = b.low(Reg(y), bits);
     match w {
-        _ if w & 0xffa0cc00 == 0x1e204800 => scalar(extreme(b, i, a, c, bits)),
+        _ if w & 0xffa0cc00 == 0x1e204800 => scalar(extreme(b, a, c, bits, i.bit(12), i.bit(13))),
         _ if w & 0xffa0cc00 == 0x1e200800 => {
             let op = [Float::Mul, Float::Div, Float::Add, Float::Sub][i.field(12, 2) as usize];
             b.scalar.set(Some(crate::simd::Scalar {
@@ -49,25 +49,11 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
                 Imm([0, 2, 1, 3][i.field(15, 2) as usize])
             } else if i.bit(16) {
                 // FRINTI and FRINTX take the rounding direction from FPCR.
-                let control = Reg(crate::FPCR);
-                b.alu(
-                    Or,
-                    b.alu(Shl, b.bit(control, 22), Imm(1)),
-                    b.bit(control, 23),
-                )
+                rounding_mode(b)
             } else {
                 Imm(4) // FRINTA, nearest with ties away from zero
             };
-            let a = b.arm_input(a, bits, Imm(1));
-            let (result, invalid, inexact) = crate::simd::round::integral(b, a, bits, mode);
-            let raised = if w & 0xffbffc00 == 0x1e274000 {
-                // Only FRINTX raises inexact for a discarded fraction.
-                b.alu(Or, invalid, b.alu(Shl, inexact, Imm(4)))
-            } else {
-                invalid
-            };
-            b.raise(raised);
-            scalar(b.default_nan(result, bits))
+            scalar(round_lane(b, a, bits, mode, w & 0xffbffc00 == 0x1e274000))
         }
         _ if w & 0xffbffc00 == 0x1e20c000 => scalar(b.low(a, bits - 1)),
         _ if w & 0xffbffc00 == 0x1e214000 => scalar(b.alu(Xor, a, Imm(1 << (bits - 1)))),
@@ -92,9 +78,16 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
 /// Ordered equality treats the two zeros alike. FMIN prefers negative
 /// zero and FMAX positive zero. The numeric forms ignore a single quiet
 /// NaN, while a signaling NaN always raises invalid and is quieted.
-fn extreme(b: &Builder, i: &Word, a: Value, c: Value, bits: u8) -> Value {
+pub(super) fn extreme(
+    b: &Builder,
+    a: Value,
+    c: Value,
+    bits: u8,
+    min: bool,
+    numeric: bool,
+) -> Value {
     let [a, c] = [a, c].map(|v| b.arm_input(v, bits, Imm(1)));
-    let min = i.bit(12);
+
     let [less, equal, unordered] = b.float_order(bits, a, c);
     let ordered = b.select(less, if min { a } else { c }, if min { c } else { a });
     let result = b.select(equal, b.alu(if min { Or } else { And }, a, c), ordered);
@@ -106,7 +99,7 @@ fn extreme(b: &Builder, i: &Word, a: Value, c: Value, bits: u8) -> Value {
     let first = b.select(nan, a, c);
     let value = b.select(invalid, b.select(signaling(a), a, c), first);
     let mut value = b.default_nan(b.alu(Or, value, Imm(1 << quiet)), bits);
-    if i.bit(13) {
+    if numeric {
         let one = b.alu(Xor, nan, b.nan(c, bits));
         value = b.select(
             b.alu(And, one, b.invert(invalid)),
@@ -228,4 +221,24 @@ pub(super) fn compare(b: &Builder, i: &Word, bits: u8, a: Value, c: Value, enabl
     };
     b.raise(b.alu(And, enabled, b.alu(Or, signals(a), signals(c))));
     b.compare_float(bits, a, c);
+}
+
+pub(super) fn rounding_mode(b: &Builder) -> Value {
+    let control = Reg(crate::FPCR);
+    b.alu(
+        Or,
+        b.alu(Shl, b.bit(control, 22), Imm(1)),
+        b.bit(control, 23),
+    )
+}
+
+pub(super) fn round_lane(b: &Builder, a: Value, bits: u8, mode: Value, exact: bool) -> Value {
+    let a = b.arm_input(a, bits, Imm(1));
+    let (result, invalid, inexact) = crate::simd::round::integral(b, a, bits, mode);
+    b.raise(if exact {
+        b.alu(Or, invalid, b.alu(Shl, inexact, Imm(4)))
+    } else {
+        invalid
+    });
+    b.default_nan(result, bits)
 }
