@@ -512,3 +512,33 @@ fn colliding_names_survive_replay_and_removal() -> Result<()> {
 }
 
 mod power;
+
+#[test]
+fn checkpoint_writes_only_changed_map_paths() -> Result<()> {
+    let mut fs = Volume::format(Disk {
+        capacity: Some(BASE + (1024 << 18)),
+        ..Disk::default()
+    })?;
+    fs.disk.writes.clear();
+    fs.checkpoint()?;
+    assert_eq!(fs.disk.writes, [(first_sector(fs.slot), BLOCK)]);
+    fs.disk.writes.clear();
+    fs.file(ROOT, b"new", b"contents")?;
+    fs.checkpoint()?;
+    // One bitmap page, its parent and the root. The root is index page 16.
+    let pages: Vec<_> = fs
+        .disk
+        .writes
+        .iter()
+        .filter(|&&(sector, len)| sector >= first_sector(BASE) && len == BLOCK)
+        .map(|&(sector, _)| sector / u64::from(SECTORS))
+        .collect();
+    assert_eq!(
+        pages,
+        [BASE + 1, BASE + 17, BASE + (16 << 18) + 17].map(u64::from)
+    );
+    let mut fs = Volume::mount(fs.disk)?;
+    let id = fs.lookup(ROOT, b"new")?;
+    check(&mut fs, id, b"contents");
+    Ok(())
+}

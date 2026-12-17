@@ -21,10 +21,10 @@ const SECTORS: u32 = (BLOCK / SECTOR) as u32;
 const LOG_START: u64 = 2 * SECTORS as u64;
 const LOG: u32 = 65536 * SECTORS;
 const BASE: u32 = 2 + LOG / SECTORS;
-const SUPER_PREFIX: usize = 8 + 8; // magic, generation
+const SUPER_SIZE: usize = 56; // through the space root
 const RECORD_HEADER: usize = 4 + 8 + 4; // length, generation, previous checksum
 const RECORD_OVERHEAD: usize = RECORD_HEADER + 4; // trailing checksum
-const MAGIC: &[u8; 8] = b"CAIRN002";
+const MAGIC: &[u8; 8] = b"CAIRN003";
 
 pub trait Device {
     fn blocks(&self) -> u32;
@@ -137,6 +137,57 @@ impl Pending {
     }
 }
 
+struct Super {
+    generation: u64,
+    next: u64,
+    head: u32,
+    root: Pointer,
+    space: [u8; 8],
+}
+
+impl Super {
+    fn parse(buf: &[u8], blocks: u32) -> Result<Self> {
+        let mut bytes = buf;
+        if buf.len() != BLOCK || take(&mut bytes, 8)? != MAGIC {
+            return Err(Error::Corrupt);
+        }
+        let generation = u64le(&mut bytes)?;
+        let next = u64le(&mut bytes)?;
+        let head = u32le(&mut bytes)?;
+        if generation == 0 || next <= ROOT || head >= LOG || u32le(&mut bytes)? != blocks {
+            return Err(Error::Corrupt);
+        }
+        let root = Pointer::decode(&mut bytes)?;
+        root.validate(blocks, generation)?;
+        let space = take(&mut bytes, 8)?.try_into().unwrap();
+        if u32le(&mut bytes)? != crc(&buf[..SUPER_SIZE]) || bytes.iter().any(|&b| b != 0) {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            generation,
+            next,
+            head,
+            root,
+            space,
+        })
+    }
+}
+
+fn changes(mut body: &[u8]) -> Result<Vec<Change>> {
+    let mut changes = Vec::new();
+    while !body.is_empty() {
+        let key = Key::decode(&mut body)?;
+        let n = u32le(&mut body)?;
+        let value = if n == u32::MAX {
+            None
+        } else {
+            Some(take(&mut body, n as usize)?.to_vec())
+        };
+        changes.push((key, value));
+    }
+    Ok(changes)
+}
+
 pub struct Volume<D> {
     disk: D,
     tree: Tree,
@@ -196,39 +247,35 @@ impl<D: Device> Volume<D> {
         &self.disk
     }
 
-    fn superblock(disk: &mut D) -> Result<(u64, u32, Vec<u8>)> {
+    fn superblock(disk: &mut D) -> Result<(u64, u32, Super)> {
+        if disk.blocks() < BASE + 2 * space::MAP + tree::NODE_BLOCKS {
+            return Err(Error::Corrupt);
+        }
         let mut best = None;
         for slot in 0..2 {
-            let mut buf = vec![0; BLOCK];
+            let mut buf = [0; BLOCK];
             disk.read(slot, &mut buf)?;
-            let (mut bytes, mut sum) = buf.split_at(BLOCK - 4);
-            if take(&mut bytes, 8)? != MAGIC || crc(&buf[..BLOCK - 4]) != u32le(&mut sum)? {
+            if buf == [0; BLOCK] {
                 continue;
             }
-            let generation = u64le(&mut bytes)?;
-            if best.as_ref().is_none_or(|(g, _, _)| generation > *g) {
-                best = Some((generation, slot, buf));
+            let header = Super::parse(&buf, disk.blocks())?;
+            if best.as_ref().is_none_or(|(g, _, _)| header.generation > *g) {
+                best = Some((header.generation, slot, header));
             }
         }
         best.ok_or(Error::Corrupt)
     }
 
     pub fn mount(mut disk: D) -> Result<Self> {
-        let (generation, slot, buf) = Self::superblock(&mut disk)?;
+        let (generation, slot, header) = Self::superblock(&mut disk)?;
         let mut fs = Self::empty(disk)?;
-        let mut bytes = &buf[SUPER_PREFIX..BLOCK - 4];
         fs.generation = generation;
         fs.checkpoint_generation = generation;
         fs.slot = slot;
-        fs.next = u64le(&mut bytes)?;
-        fs.head = u32le(&mut bytes)?;
-        if fs.head >= LOG || u32le(&mut bytes)? != fs.disk.blocks() {
-            return Err(Error::Corrupt);
-        }
-        let root = Pointer::decode(&mut bytes)?;
-        fs.space.load(&mut fs.disk, slot, &mut bytes)?;
-        fs.tree
-            .load(&mut fs.disk, root, Key::default(), tree::MAX_DEPTH)?;
+        fs.next = header.next;
+        fs.head = header.head;
+        fs.space.load(&mut fs.disk, &mut &header.space[..])?;
+        fs.tree.load(&mut fs.disk, &fs.space, header.root)?;
         fs.replay()?;
         Ok(fs)
     }
@@ -327,20 +374,11 @@ impl<D: Device> Volume<D> {
             if sum != u32le(&mut &record[size - 4..])? {
                 break;
             }
-            let mut body = &record[RECORD_HEADER..size - 4];
-            let mut changes = Vec::new();
-            while !body.is_empty() {
-                let key = Key::decode(&mut body)?;
-                let n = u32le(&mut body)?;
-                let value = if n == u32::MAX {
-                    None
-                } else {
-                    Some(take(&mut body, n as usize)?.to_vec())
-                };
+            let changes = changes(&record[RECORD_HEADER..size - 4])?;
+            for (key, value) in &changes {
                 if key.1 == NEW && !self.valid_data(value.as_deref().ok_or(Error::Corrupt)?)? {
                     return Ok(());
                 }
-                changes.push((key, value));
             }
             self.apply(changes, true)?;
             self.used += sectors;
@@ -439,12 +477,10 @@ impl<D: Device> Volume<D> {
         header.extend(head.to_le_bytes());
         header.extend(self.disk.blocks().to_le_bytes());
         root.encode(&mut header);
-        self.space.save(&mut self.disk, slot, &mut header)?;
-        if header.len() > BLOCK - 4 {
-            return Err(Error::Full);
-        }
-        header.resize(BLOCK - 4, 0);
+        self.space.save(&mut self.disk, &mut header)?;
+        debug_assert_eq!(header.len(), SUPER_SIZE);
         header.extend(crc(&header).to_le_bytes());
+        header.resize(BLOCK, 0);
         self.disk.flush()?;
         self.disk.write(slot, &header)?;
         self.disk.flush()?;
