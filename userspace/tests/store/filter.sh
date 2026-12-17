@@ -219,3 +219,53 @@ while read -r expected command; do
     $router $command > said 2>&1 || status=$?
     is "$command ($(cat said))" "$status" "$expected"
 done < /libexec/store/ipset-tests
+
+# An ordered union, ports, networks and masks in both address families.
+$router ipset restore <<'SETS'
+create ports bitmap:port range 1-1024
+add ports 80-82
+create tuple hash:ip,port,ip
+add tuple 10.83.1.2,6:80,10.83.2.2
+create second hash:ip,port,net family inet6
+add second 2001:db8::1,6:80,2001:db8:1::/64
+create networks hash:net,port
+add networks 10.83.0.0/16,6:80
+add networks 10.83.1.0/24,6:80 nomatch
+create devices hash:net,iface
+add devices 10.83.1.0/24,to- wildcard
+create masked hash:ip family inet6 netmask 64 bucketsize 8
+add masked 2001:db8::1
+create macs hash:mac
+add macs 02:00:00:00:00:01
+create pairs bitmap:ip,mac range 10.83.1.0/24
+add pairs 10.83.1.2,02:00:00:00:00:01
+create union list:set
+add union networks
+add union tuple before networks
+SETS
+$router ipset test union tuple before networks
+$router ipset test ports 81
+$router ipset test second 2001:db8::1,6:80,2001:db8:1::4
+$router ipset test masked 2001:db8::5
+$router ipset test devices 10.83.1.2,to-left
+$router ipset test pairs 10.83.1.2,02:00:00:00:00:01
+$router ipset test macs 02:00:00:00:00:01
+! $router ipset test networks 10.83.1.2,6:80 2> /dev/null || fail "ignored nomatch"
+$router ipset test networks 10.83.2.2,6:80
+$router iptables -I FORWARD -p tcp -m set --match-set union src,dst,dst -j REJECT --reject-with tcp-reset
+! connects 10.83.2.2 80 || fail "tuple in list:set missed a connection"
+$router ipset del union tuple
+connects 10.83.2.2 80 || fail "nomatch in list:set stopped a connection"
+$router iptables -D FORWARD 1
+$router ipset flush union
+$router ipset destroy
+
+# A mark from an entry can be used in a later rule.
+$router ipset create marks hash:ip skbinfo
+$router ipset add marks 10.83.1.2 skbmark 0x42/0xff skbprio 1:2 skbqueue 0
+$router iptables -t mangle -I FORWARD -j SET --map-set marks src --map-mark
+$router iptables -I FORWARD -p tcp -m mark --mark 0x42/0xff -j REJECT --reject-with tcp-reset
+! connects 10.83.2.2 80 || fail "SET did not apply the mark"
+$router iptables -t mangle -D FORWARD 1
+$router iptables -D FORWARD 1
+$router ipset destroy
