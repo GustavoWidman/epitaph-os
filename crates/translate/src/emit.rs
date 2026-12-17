@@ -128,6 +128,9 @@ trait Machine {
     fn indirect_call(&mut self, next: u64) -> usize;
     /// Branches to the checked exit must leave the divisor in operand one.
     fn divide(&mut self, div: crate::Division) -> Vec<usize>;
+    fn fused(&mut self, _op: crate::Fma) -> Vec<usize> {
+        unreachable!()
+    }
     fn call(&mut self, next: u64) -> usize;
     fn matched_return(&mut self);
     fn fallbacks(&mut self, _: &mut Vec<Site>) -> Vec<(usize, [u8; 4])> {
@@ -476,7 +479,14 @@ fn graph<M: Machine>(
             let checks = m.divide(div);
             let pc = node.instructions.last().unwrap().pc;
             stops.push(node.exit);
-            slow.push((checks, pc, base + stops.len()));
+            slow.push((checks, pc, base + stops.len(), true));
+        }
+        if let Exit::Fma(op) = node.exit {
+            if let Some(&next) = node.targets.first() {
+                let checks = m.fused(op);
+                stops.push(node.exit);
+                slow.push((checks, next, base + stops.len(), false));
+            }
         }
         if let Exit::Call(next) = node.exit {
             if let Some(&target) = node.targets.first() {
@@ -518,7 +528,7 @@ fn graph<M: Machine>(
         } else {
             m.cache(false);
             let token = match node.exit {
-                Exit::Trap | Exit::Counter(_) | Exit::X87(_) | Exit::Fma(_) => {
+                Exit::Trap | Exit::Breakpoint | Exit::Counter(_) | Exit::X87(_) | Exit::Fma(_) => {
                     stops.push(node.exit);
                     base + stops.len()
                 }
@@ -541,12 +551,14 @@ fn graph<M: Machine>(
     }
     #[cfg(feature = "profile")]
     layout.nodes.push((sites.len(), m.code().len()));
-    for (checks, pc, token) in slow {
+    for (checks, pc, token, divisor) in slow {
         let target = m.code().len();
         for at in checks {
             m.patch(at, target);
         }
-        m.write(Place::State(crate::DIVISOR));
+        if divisor {
+            m.write(Place::State(crate::DIVISOR));
+        }
         m.read(false, Place::Immediate(pc));
         m.write(Place::State(PC));
         m.cache(false);

@@ -428,6 +428,7 @@ impl Reader<'_> {
                 self.put(Register(RAX), width, Reg(r));
                 self.put(Register(r), width, Reg(RAX));
             }
+            0xcc => b.exit.set(Some(Exit::Breakpoint)),
             0x9b => {} // FWAIT, exceptions are masked.
             0x9c if !self.word => self.push(self.packed_flags()),
             0x9d => {

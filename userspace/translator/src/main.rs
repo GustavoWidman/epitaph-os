@@ -103,6 +103,11 @@ extern "C" fn resume(thread: &mut Thread) -> ! {
         };
         match exit {
             Exit::Trap => calls::handle(s),
+            Exit::Breakpoint => {
+                let mut trap = signal::fault(5, 0);
+                trap.si_code = 128; // SI_KERNEL
+                signal::deliver(s, Some(&trap));
+            }
             Exit::Counter(register) => {
                 let value = system::counter();
                 match register {

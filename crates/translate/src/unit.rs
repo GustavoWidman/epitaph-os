@@ -121,6 +121,9 @@ fn graph<B: AsRef<[u8]>>(
         match exit {
             Exit::Direct(target) => targets.push(target),
             Exit::Divide(div) => targets.push(div.next),
+            Exit::Fma(op) if host == Arch::X86 && features.fma && op.scalar_arm() => {
+                targets.push(last.pc.wrapping_add(4))
+            }
             Exit::Branch(yes, no) => targets.extend([no, yes]),
             Exit::Call(_) => {
                 if let Some(&(_, Value::Imm(target))) = last.writes.iter().find(|w| w.0 == PC) {
@@ -182,11 +185,12 @@ fn graph<B: AsRef<[u8]>>(
     loop {
         let mut changed = false;
         for (idx, node) in nodes.iter_mut().enumerate().rev() {
-            let mut live = if node.targets.is_empty() || matches!(node.exit, Exit::Divide(_)) {
-                ir::ALL
-            } else {
-                1 << PC
-            };
+            let mut live =
+                if node.targets.is_empty() || matches!(node.exit, Exit::Divide(_) | Exit::Fma(_)) {
+                    ir::ALL
+                } else {
+                    1 << PC
+                };
             for target in &node.targets {
                 if features.signal.is_some() && polls.contains(target) {
                     live = ir::ALL;

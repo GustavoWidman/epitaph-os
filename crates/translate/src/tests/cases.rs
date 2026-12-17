@@ -716,3 +716,27 @@ fn x86_hints_wait_enter_and_scalar_vex() {
         assert_eq!(run(0xfe), run(0xfa));
     }
 }
+
+#[test]
+fn breakpoint_advances_and_fma3_keeps_a_continuation() {
+    let mut cpu = Cpu::new();
+    assert_eq!(cpu.run(X86, &[0xcc]), Ok(Exit::Breakpoint));
+    assert_eq!(cpu.slots[PC as usize], 1);
+    let code = 0x1f020c20u32.to_le_bytes();
+    for fma in [true, false] {
+        let block = unit(
+            Arm,
+            X86,
+            Features {
+                fma,
+                ..Default::default()
+            },
+            0,
+            0,
+            |pc| code.get(pc as usize..),
+        )
+        .unwrap();
+        assert_eq!(block.links.iter().any(|l| l.target == 4), fma);
+        assert!(matches!(block.stops.as_slice(), [Exit::Fma(_)]));
+    }
+}

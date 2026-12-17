@@ -12,6 +12,13 @@ pub(super) fn replay() {
         let text = translate::translate(Arch::Arm, HOST, host::features(), 0, &word.to_le_bytes())
             .unwrap();
         let code = Code::new(&text.code);
+        let bytes = word.to_le_bytes();
+        let unit = translate::unit(Arch::Arm, HOST, host::features(), 0, 0, |pc| {
+            bytes.get(pc as usize..)
+        })
+        .unwrap();
+        let mut cache = super::dispatch::Cache::default();
+        let entry = cache.insert(0, unit).unwrap();
         let mut expected = expected.split_whitespace();
         for index in 0..16 {
             let mut r = Registers::input(word, index);
@@ -23,6 +30,12 @@ pub(super) fn replay() {
                 ..Default::default()
             };
             state.flags[..4].copy_from_slice(&r.flags);
+            let mut linked = state.clone();
+            match cache.enter(entry, &mut linked) {
+                Exit::Fma(op) => op.complete(&mut linked),
+                Exit::Indirect => {}
+                other => panic!("{name} {other:?}"),
+            }
             // SAFETY: the built-in inventory consists solely of register
             // operations. The executable mapping outlives each invocation.
             unsafe {
@@ -34,6 +47,7 @@ pub(super) fn replay() {
                 other => panic!("{name} {other:?}"),
             }
             assert_eq!(state.pc, 4, "{name}");
+            assert_eq!(state, linked, "{name} {index}");
             r.r = state.r;
             r.v = state.v;
             r.fpcr = state.fpcr;
