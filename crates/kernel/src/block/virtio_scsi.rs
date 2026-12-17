@@ -9,7 +9,7 @@
 //! command at once, and sending them again.
 
 use alloc::{boxed::Box, collections::VecDeque, format, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use scsi::{Addressing, Cdb, Outcome, Unmap};
 use spin::Once;
@@ -69,9 +69,6 @@ const RETRIES: u8 = 5;
 const INQUIRY_LEN: u16 = 36;
 /// The bytes asked for of every other answer.
 const ANSWER_LEN: usize = PAGE_SIZE;
-
-/// How many hosts there are.
-static HOSTS: AtomicU32 = AtomicU32::new(0);
 
 /// How a command names its logical unit.
 type Address = [u8; 8];
@@ -259,7 +256,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
     host.queues.call_once(|| queues);
     host.transport.driver_ok();
     watchdog::watch(host.clone());
-    let number = HOSTS.fetch_add(1, Ordering::Relaxed);
+    let number = super::next_host();
     let on = device::add(Some(device), format!("host{number}"), What::ScsiHost);
     host.scan(&on, number, &config);
     Ok(())

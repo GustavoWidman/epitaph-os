@@ -26,6 +26,7 @@ pub mod ptrace;
 pub mod rseq;
 pub mod sched;
 pub mod seccomp;
+pub mod sg;
 mod syscall;
 pub mod timex;
 mod types;

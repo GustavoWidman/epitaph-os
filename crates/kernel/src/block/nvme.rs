@@ -709,7 +709,7 @@ impl Driver for Namespace {
         }
     }
 
-    fn shut_down(&self) {
+    fn shut_down(&self, _how: super::Shutdown) {
         let controller = &self.controller;
         let _admin = controller.admin.lock();
         if controller.is_shut_down.swap(true, Ordering::AcqRel) {

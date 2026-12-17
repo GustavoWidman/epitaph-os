@@ -30,7 +30,7 @@ const LOOP: &[File<crate::block::loop_device::Loop>] = &[
 ];
 
 const OWN: &[File<BlockDevice>] = &[
-    File::fixed("alignment_offset", "0\n"),
+    File::text("alignment_offset", |device| line(device.alignment().into())),
     File::fixed("discard_alignment", "0\n"),
     File::text("inflight", |device| {
         let [reads, writes] = device.stats().inflight();
@@ -58,7 +58,7 @@ const DISK: &[File<Disk>] = &[
     File::fixed("ext_range", "256\n"),
     File::fixed("hidden", "0\n"),
     File::fixed("range", "16\n"),
-    File::fixed("removable", "0\n"),
+    File::text("removable", |disk| line(disk.removable().into())),
 ];
 
 const NAMED: &[File<Disk>] = &[
