@@ -457,6 +457,18 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 Under systemd, `nixos-systemd::boot_waits` checks how long PID 1 takes to get to the generators and how long the mount of `/run/wrappers` waits after `local-fs-pre.target`. It allows for the speed of the machine by measuring how long the same boot spent running generators and loading units.
 
+### Control group IP programs
+
+`user::ip_programs` loads the instructions of systemd 262.2, exercises the array and longest-prefix map commands, checks refusals and moves a process away from its sockets. It sends TCP, UDP and raw IP over both loopback families. `user::veth` counts an exchange between network namespaces. Under systemd, `server::ip_accounting` gives a transient unit `IPAddressDeny=any`, `IPAddressAllow=localhost` and `IPAccounting=yes`. It checks the error on a connected UDP socket and all four counters for one byte echoed on loopback.
+
+```sh
+cargo xtask test user::ip_programs user::veth --arch aarch64 --kernel both --release --jobs 3
+cargo xtask test server::ip_accounting --arch aarch64 --kernel both --root disk --release --jobs 1
+cargo xtask bench user::bench_ip_programs --arch aarch64 --rounds 5
+```
+
+The timing test runs only when named. It puts both endpoints in one group. Each sample sends and receives 8,000 connected 32-byte UDP datagrams and transfers 32 MiB of TCP in 16 KiB writes, each read before the next. The three settings take turns going first over nine samples. Each boot reports median rates, nanoseconds per transfer and the median of the differences from the bare group within each sample. The egress program's machine code size shows whether Linux compiled it. Run on an idle host.
+
 ### A server test
 
 A shell script `userspace/tests/server/<name>.sh` is the test `server::<name>`. `nixos/server.nix` adds to the system of the `nixos` boot what a server runs, with systemd and all that asks it for things over D-Bus: logind, oomd, resolvconf, dhcpcd, timesyncd, dbus-broker, PostgreSQL, Prometheus with its exporters and the Alertmanager, Loki, Vector, Tailscale, Docker and Podman. `server::failed` names every unit that did not start, with the end of its journal. The others each put a service to its use: `server::session` logs in over SSH and looks for the session and the user's own systemd, `server::metrics` asks Prometheus for what the node exporter read of the kernel, `server::logs` follows a line from the journal through Vector into Loki and back, `server::docker` and `server::podman` run, connect and stop containers, `server::coredump` has systemd-coredump keep the core of a program that crashes and say where that was, and `server::network` checks what dhcpcd made of DHCP and of a router's advertisement.
