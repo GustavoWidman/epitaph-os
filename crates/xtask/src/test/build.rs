@@ -552,8 +552,8 @@ const DISK_PROGRAMS: [&str; 6] = [
 /// Up to this many tests build faster one by one than with all others.
 const FEW: usize = 8;
 
-/// What goes into the image of the `user` boots: every test of `all`, or only
-/// those that `boots` run if they are few, each as a program of its own.
+/// The tests the user boots run. A shard packs just its tests so the
+/// command line need not list them. A few build faster as separate programs.
 fn user_tests(boots: &[&Boot], all: &[UserTest]) -> Vec<UserTest> {
     let wanted = |test: &&UserTest| {
         let name = format!("{}::{}", Image::User.as_str(), test.name());
@@ -561,7 +561,7 @@ fn user_tests(boots: &[&Boot], all: &[UserTest]) -> Vec<UserTest> {
     };
     let wanted: Vec<&UserTest> = all.iter().filter(wanted).collect();
     if wanted.len() > FEW {
-        return all.to_vec();
+        return wanted.into_iter().cloned().collect();
     }
     let alone = |test: &UserTest| match test {
         UserTest::Applet(name) => UserTest::Program(name.clone()),

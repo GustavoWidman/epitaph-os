@@ -14,6 +14,7 @@ mod net;
 mod profile;
 mod protocol;
 mod report;
+mod shard;
 mod touched;
 mod usb;
 mod vt;
@@ -43,6 +44,9 @@ pub(crate) struct Options {
     /// Omit matching boots and test results. May be repeated.
     #[arg(long, value_name = "FILTER")]
     skip: Vec<String>,
+    /// Run part I of N of the selected tests, numbered from 1.
+    #[arg(long, value_name = "I/N")]
+    shard: Option<shard::Shard>,
     #[arg(long, value_enum, default_value = "all")]
     arch: Arch,
     #[arg(long, value_enum, default_value = "both")]
@@ -183,12 +187,29 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         ));
     }
 
+    if let Some(shard) = options.shard {
+        // A name matched in another shard satisfies a positional filter.
+        // Only a ktest boot can settle a name the catalog doesn't know.
+        unmatched.retain(|f| {
+            !boots
+                .iter()
+                .any(|b| b.known_names().any(|n| matches(&n, f)))
+        });
+        if !unmatched.is_empty() && !boots.iter().any(Boot::reports_unknown) {
+            return Err(format!("no tests matched: {}", unmatched.join(", ")));
+        }
+        boots.retain_mut(|boot| shard.keep(boot));
+        if !boots.iter().any(Boot::reports_unknown) {
+            unmatched.clear();
+        }
+    }
+
     if options.list {
         for boot in &boots {
             println!("{}", boot.id());
             for name in boot
                 .known_names()
-                .filter(|n| !matches_any(n, &options.skip))
+                .filter(|n| !boot.shared.contains(n) && !matches_any(n, &options.skip))
             {
                 println!("  {name}");
             }
@@ -199,6 +220,13 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         return Ok(());
     }
 
+    // A nonempty selection can leave some shards with no work.
+    if boots.is_empty() {
+        if let Some(path) = &options.json {
+            report::write_json(&[], path)?;
+        }
+        return Ok(());
+    }
     build::build(&boots, &suites, flavor)?;
     let root = workspace_root()
         .canonicalize()
@@ -239,6 +267,16 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
             report::forgive(&mut found[place], &second);
         }
     }
+    // A failed prerequisite fails every shard that needs it, even when
+    // another shard counts its result. Wait for retries before deciding.
+    let failed = found
+        .iter()
+        .flatten()
+        .filter(|e| e.outcome.failed())
+        .count();
+    for (boot, entries) in boots.iter().zip(&mut found) {
+        entries.retain(|e| !boot.shared.contains(&e.raw.name));
+    }
     let mut entries: Vec<Entry> = found.into_iter().flatten().collect();
 
     entries.sort_by(|a, b| {
@@ -251,7 +289,6 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         "{}",
         report::summary(&entries, started.elapsed(), boots.len())
     );
-    let failed = entries.iter().filter(|e| e.outcome.failed()).count();
     if failed > 0 {
         return Err(format!("{failed} test(s) failed"));
     }
@@ -306,7 +343,11 @@ impl Runner<'_> {
                 let boot = &boots[place];
                 found[place] = self.judge(boot, report, &log);
                 for entry in &found[place] {
-                    println!("{}", report::line(entry));
+                    if boot.shared.contains(&entry.raw.name) {
+                        println!("prerequisite {}", report::line(entry));
+                    } else {
+                        println!("{}", report::line(entry));
+                    }
                 }
                 match taken {
                     Some(Ok(profiles)) => profiles.iter().for_each(|shown| println!("\n{shown}")),
@@ -559,6 +600,7 @@ mod tests {
             expected: names.iter().map(|name| name.to_string()).collect(),
             only: vec![],
             without: vec![],
+            shared: vec![],
             variant: catalog::Variant::default(),
         }
     }

@@ -761,6 +761,8 @@ pub(crate) struct Boot<'a> {
     pub(crate) only: Vec<String>,
     /// The filters that say which it leaves out.
     pub(crate) without: Vec<String>,
+    /// Prerequisites checked here whose results another shard counts.
+    pub(super) shared: Vec<String>,
     pub(crate) variant: Variant,
 }
 
@@ -1050,6 +1052,7 @@ pub(crate) fn boots<'a>(
                     expected: expected.clone(),
                     only: Vec::new(),
                     without: Vec::new(),
+                    shared: Vec::new(),
                     variant: Variant::default(),
                 }));
             }
@@ -1080,6 +1083,7 @@ pub(crate) fn boots<'a>(
                     expected: Vec::new(),
                     only: Vec::new(),
                     without: Vec::new(),
+                    shared: Vec::new(),
                     variant: Variant::default(),
                 }));
             }
@@ -1095,6 +1099,7 @@ pub(crate) fn boots<'a>(
                     expected: Vec::new(),
                     only: Vec::new(),
                     without: Vec::new(),
+                    shared: Vec::new(),
                     variant: Variant::default(),
                 }));
             }
