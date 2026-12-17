@@ -64,6 +64,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             Image::Disk
             | Image::Scsi
             | Image::Nvme
+            | Image::Sata
             | Image::Pressure
             | Image::Net
             | Image::Bench

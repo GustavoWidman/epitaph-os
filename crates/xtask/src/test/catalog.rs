@@ -62,6 +62,8 @@ pub(crate) enum Image {
     Scsi,
     /// The same on an NVMe namespace with 4 KiB logical blocks.
     Nvme,
+    /// The device tests on SATA disks behind an AHCI controller.
+    Sata,
     /// The disk image on a small machine. `/libexec/pressure` takes most of
     /// its memory and then writes and reads back a file larger than what is
     /// left, and `/libexec/out_of_memory` takes more than there is.
@@ -108,7 +110,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -116,6 +118,7 @@ impl Image {
         Self::Disk,
         Self::Scsi,
         Self::Nvme,
+        Self::Sata,
         Self::Pressure,
         Self::Net,
         Self::Bench,
@@ -139,6 +142,7 @@ impl Image {
             Self::Disk => "disk",
             Self::Scsi => "scsi",
             Self::Nvme => "nvme",
+            Self::Sata => "sata",
             Self::Pressure => "pressure",
             Self::Net => "net",
             Self::Bench => "fsbench",
@@ -168,6 +172,7 @@ impl Image {
             Self::Disk => Some("disk"),
             Self::Scsi => Some("scsi"),
             Self::Nvme => Some("nvme"),
+            Self::Sata => Some("sata"),
             Self::Pressure => Some("pressure"),
             Self::Net => Some("net"),
             Self::Bench => Some("fsbench"),
@@ -216,6 +221,7 @@ impl Image {
             | Self::Disk
             | Self::Scsi
             | Self::Nvme
+            | Self::Sata
             | Self::Net
             | Self::Bench
             | Self::Store
@@ -284,9 +290,13 @@ impl Image {
     /// The disk of `target` that it boots from a copy of.
     pub(crate) fn disk_path(self, target: Target) -> Option<PathBuf> {
         match self {
-            Self::Disk | Self::Scsi | Self::Nvme | Self::Pressure | Self::Net | Self::Bench => {
-                Some(disk_image_path(target))
-            }
+            Self::Disk
+            | Self::Scsi
+            | Self::Nvme
+            | Self::Sata
+            | Self::Pressure
+            | Self::Net
+            | Self::Bench => Some(disk_image_path(target)),
             Self::Store | Self::Hello | Self::Apps | Self::Debug => {
                 Some(store_image_path(target, self.as_str()))
             }
@@ -302,7 +312,7 @@ impl Image {
     /// Whether the spare disk, with its bad blocks, comes before its data
     /// disk.
     pub(crate) fn has_spare(self) -> bool {
-        matches!(self, Self::Disk | Self::Scsi | Self::Nvme)
+        matches!(self, Self::Disk | Self::Scsi | Self::Nvme | Self::Sata)
     }
 
     /// What its disks are attached as, unless the caller asks for another
@@ -311,6 +321,7 @@ impl Image {
         match self {
             Self::Scsi => DiskDevice::VirtioScsi,
             Self::Nvme => DiskDevice::Nvme4k,
+            Self::Sata => DiskDevice::Sata,
             _ => DiskDevice::VirtioBlk,
         }
     }
@@ -322,6 +333,7 @@ impl Image {
             Self::Disk => &["disk::fsck", "disk::written", "disk::metadata"],
             Self::Scsi => &["scsi::fsck", "scsi::written"],
             Self::Nvme => &["nvme::fsck", "nvme::written"],
+            Self::Sata => &["sata::fsck", "sata::written"],
             Self::Pressure => &["pressure::fsck"],
             Self::Bench => &["fsbench::fsck"],
             Self::Store => &["store::fsck"],
@@ -370,7 +382,7 @@ impl Image {
                     .collect();
                 vec![("test-suite", format!("{suite}\n")), ("test-run", run)]
             }
-            Self::Scsi | Self::Nvme => {
+            Self::Scsi | Self::Nvme | Self::Sata => {
                 let run: String = DEVICE_TESTS
                     .iter()
                     .map(|file| match file.strip_suffix(".sh") {
@@ -419,7 +431,7 @@ impl Image {
                 .iter()
                 .map(|test| format!("pressure::{test}"))
                 .collect(),
-            Self::Scsi | Self::Nvme => DEVICE_TESTS
+            Self::Scsi | Self::Nvme | Self::Sata => DEVICE_TESTS
                 .iter()
                 .map(|file| format!("{}::{}", self.as_str(), file.trim_end_matches(".sh")))
                 .collect(),
@@ -732,7 +744,12 @@ impl Suites {
             Image::Services => &self.services,
             Image::Nixos | Image::NixosSystemd => &self.nixos,
             Image::Server => &self.server,
-            Image::Ktest | Image::Scsi | Image::Nvme | Image::Pressure | Image::Default => &[],
+            Image::Ktest
+            | Image::Scsi
+            | Image::Nvme
+            | Image::Sata
+            | Image::Pressure
+            | Image::Default => &[],
         }
     }
 }
