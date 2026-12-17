@@ -60,7 +60,6 @@ io_uring04 recvmsg03 sendto02 setsockopt08 setsockopt10
 msgctl05 semctl08 shmctl06
 # Needs another filesystem than tmpfs.
 fcntl24 fcntl24_64 fcntl25 fcntl25_64 fcntl26 fcntl26_64 fcntl32 fcntl32_64
-fcntl33 fcntl33_64
 # Needs more space or memory.
 mallinfo2_01 sendfile09 sendfile09_64
 # No ACL headers.

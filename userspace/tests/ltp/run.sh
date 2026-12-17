@@ -10,6 +10,11 @@ if [ "${1-}" = --one ] && [ -n "${LTPROOT-}" ]; then
     # A free loop number is a hint. Serialize device users before the
     # timeout starts so two tests cannot pick the same number.
     case $name in
+    # Lease breaks need a filesystem other than tmpfs. The apps root
+    # already has ext4, so these tests need no loop device.
+    fcntl33|fcntl33_64)
+        export TMPDIR=/ltp
+        ;;
     cachestat01|cachestat04|chdir01|chmod09|close_range01|copy_file_range01|\
     copy_file_range02|creat09|execveat03|fallocate01|fallocate04|fallocate05|\
     fallocate06|fanotify01|fanotify03|fanotify05|fanotify06|fanotify09|fanotify10|\
