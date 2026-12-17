@@ -3,7 +3,11 @@ use super::*;
 use crate::simd::Float;
 
 pub(super) fn convert_integer(b: &Builder, i: &Word, d: u8, bits: u8, a: Value) {
-    let mode = [0, 2, 1, 3][i.field(19, 2) as usize];
+    let mode = if i.bit(18) {
+        4 // FCVTAS and FCVTAU round ties away from zero.
+    } else {
+        [0, 2, 1, 3][i.field(19, 2) as usize]
+    };
     let value = if mode == 3 {
         a
     } else {

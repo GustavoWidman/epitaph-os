@@ -551,6 +551,7 @@ fn long_string_blocks_stop_at_an_instruction_boundary() {
         .contains(&(PC, Imm(next))));
 }
 
+mod arm_simd;
 mod cases;
 mod half;
 mod inventory;
