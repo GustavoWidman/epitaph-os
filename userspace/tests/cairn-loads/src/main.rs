@@ -19,6 +19,7 @@ impl Files for Linux {
             .map(|v| v.parse().unwrap())
             .collect();
         Stats {
+            reads: fields[0],
             writes: fields[4],
             bytes: fields[6] * 512,
             flushes: fields[15],
