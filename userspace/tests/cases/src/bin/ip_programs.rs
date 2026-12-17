@@ -101,6 +101,7 @@ fn main() {
     maps();
     refused();
     attached();
+    live();
 }
 
 fn attached() {
@@ -250,4 +251,93 @@ fn raw(addr: &str, family: i32, dir: &File, deny: i32, counts: [i32; 2]) {
     send(&socket, b"raw", 0).unwrap();
     assert_eq!(poll_one(&socket, POLLIN, 10).unwrap(), 0);
     change(9, dir, deny, IN, 0).unwrap();
+}
+
+/// Policy and membership in a prefix map may change with both sockets open.
+/// Count every attempt separately from what the firewall itself accepts.
+fn live() {
+    let root = Group::root();
+    let parent = Group::new("live", "");
+    let child = parent.below("client");
+    let top = parent.open();
+    let below = child.open();
+    let allow = localhost();
+    let accepted = map(ARRAY, 4, 2).unwrap();
+    let attempts = map(ARRAY, 4, 2).unwrap();
+    let policy = load(&firewall(false, Some(allow), accepted)).unwrap();
+    let count = load(&firewall(false, None, attempts)).unwrap();
+    let deny = load(&[instruction(0xb7, 0, 0, 0, 0), EXIT]).unwrap();
+    change(8, &below, count, OUT, MULTI).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    child.set("cgroup.procs", 0);
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.connect(udp.local_addr().unwrap()).unwrap();
+    root.set("cgroup.procs", 0);
+    let mut buf = [0; 1];
+    let send = || {
+        udp.send(b"x").unwrap();
+        assert_eq!(udp.recv(&mut [0]).unwrap(), 1);
+    };
+    let refused = || assert_eq!(udp.send(b"x").unwrap_err().raw_os_error(), Some(EPERM));
+    send();
+    change(8, &top, deny, OUT, MULTI).unwrap();
+    refused();
+    change(9, &top, deny, OUT, 0).unwrap();
+    send();
+    change(8, &top, policy, OUT, MULTI).unwrap();
+    send();
+    element(3, allow[0], &[8, 127], 0, 0).unwrap();
+    refused();
+    element(2, allow[0], &[8, 127], 1, 0).unwrap();
+    send();
+    assert_eq!(counters(attempts), [6, 174]);
+    assert_eq!(counters(accepted), [2, 58]);
+    element(2, accepted, &[1], 0, 0).unwrap();
+    send();
+    assert_eq!(counters(accepted), [3, 29]);
+
+    // Only the client belongs to the child. The server's ACKs therefore
+    // do not contribute to the client's egress totals.
+    child.set("cgroup.procs", 0);
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    root.set("cgroup.procs", 0);
+    let (mut server, _) = listener.accept().unwrap();
+    client.set_nodelay(true).unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    client.write_all(b"a").unwrap();
+    server.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, *b"a");
+    for parent_rule in [true, false] {
+        let before = counters(attempts);
+        let passed = counters(accepted);
+        if parent_rule {
+            change(8, &top, deny, OUT, MULTI).unwrap();
+        } else {
+            element(3, allow[0], &[8, 127], 0, 0).unwrap();
+        }
+        client.write_all(b"b").unwrap();
+        assert_eq!(
+            cases::net::poll_one(&server, cases::net::POLLIN, 10).unwrap(),
+            0
+        );
+        assert_eq!(counters(attempts)[0], before[0] + 1);
+        assert_eq!(counters(accepted)[0], passed[0] + u64::from(parent_rule));
+        if parent_rule {
+            change(9, &top, deny, OUT, 0).unwrap();
+        } else {
+            element(2, allow[0], &[8, 127], 1, 0).unwrap();
+        }
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, *b"b");
+        assert_eq!(counters(attempts)[0], before[0] + 2);
+        assert_eq!(
+            counters(accepted)[0],
+            passed[0] + 1 + u64::from(parent_rule)
+        );
+    }
+    for fd in [policy, count, deny, attempts, accepted, allow[0], allow[1]] {
+        close(fd);
+    }
 }
