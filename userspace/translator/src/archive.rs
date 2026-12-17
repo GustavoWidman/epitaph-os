@@ -47,6 +47,33 @@ pub fn directory(entry: &[u8]) -> Option<Option<Vec<u8>>> {
     Some(Some(name.to_vec()))
 }
 
+fn absolute(path: &[u8]) -> Option<Vec<u8>> {
+    if path.is_empty() || path.contains(&0) {
+        return None;
+    }
+    if path.starts_with(b"/") {
+        return (path.len() < 4096).then(|| path.to_vec());
+    }
+    let mut cwd = [0u8; 4096];
+    // SAFETY: getcwd has the full writable buffer for the duration of the call.
+    let len = unsafe {
+        call(
+            number(Sysno::getcwd),
+            [cwd.as_mut_ptr() as u64, cwd.len() as u64, 0, 0, 0, 0],
+        )
+    }
+    .ok()? as usize;
+    let base = cwd.get(..len.checked_sub(1)?)?;
+    if base.len() + 1 + path.len() >= 4096 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(base.len() + 1 + path.len());
+    out.extend_from_slice(base);
+    out.push(b'/');
+    out.extend_from_slice(path);
+    Some(out)
+}
+
 fn euid() -> Option<u32> {
     // SAFETY: geteuid takes no arguments and reads no user memory.
     unsafe { call(number(Sysno::geteuid), [0; 6]) }
@@ -99,31 +126,7 @@ impl File {
         .map(Self)
     }
 
-    fn walk_dir(path: &[u8], flags: Flags) -> Option<Self> {
-        let mut current: Option<Self> = if path.starts_with(b"/") {
-            Some(Self::open_at(DIR, b"/\0", flags).ok()?)
-        } else {
-            None
-        };
-        for part in path.split(|&b| b == b'/') {
-            if part.is_empty() {
-                continue;
-            }
-            if part.len() > 255 {
-                return None;
-            }
-            let mut name = [0u8; 256];
-            name[..part.len()].copy_from_slice(part);
-            let base = current.as_ref().map_or(DIR, |f| f.0);
-            current = Some(Self::open_at(base, &name, flags).ok()?);
-        }
-        match current {
-            Some(dir) => Some(dir),
-            None => Self::open_at(DIR, b".\0", flags).ok(),
-        }
-    }
-
-    fn open_dir(path: &[u8], uid: u32) -> Option<Self> {
+    fn open_dir(path: &[u8], uid: u32) -> Option<(Self, Stat)> {
         if path.is_empty() || path.len() >= 4096 || path.contains(&0) {
             return None;
         }
@@ -140,7 +143,7 @@ impl File {
             resolve: RESOLVE_NO_SYMLINKS,
         };
         // SAFETY: buf is NUL-terminated and both buf and how live through openat2.
-        let dir = match unsafe {
+        let dir = unsafe {
             call(
                 number(Sysno::openat2),
                 [
@@ -152,16 +155,14 @@ impl File {
                     0,
                 ],
             )
-        } {
-            Ok(fd) => Self(fd),
-            Err(Error(38)) => Self::walk_dir(path, Flags::O_RDONLY | Flags::O_DIRECTORY)?,
-            Err(_) => return None,
-        };
+        }
+        .ok()
+        .map(Self)?;
         let stat = fstat(dir.0)?;
         if stat.st_mode & 0o170000 != 0o040000 || stat.st_uid != uid || stat.st_mode & 0o022 != 0 {
             return None;
         }
-        Some(dir)
+        Some((dir, stat))
     }
 
     fn read(dir: u64, uid: u32) -> Option<Vec<u8>> {
@@ -313,7 +314,9 @@ fn word(bytes: &[u8], offset: usize) -> Option<u32> {
 pub type Observations = Vec<(u64, u64)>;
 
 pub struct Archive {
-    dir: File,
+    path: Vec<u8>,
+    dev: u64,
+    ino: u64,
     uid: u32,
     bytes: Vec<u8>,
     header: usize,
@@ -329,15 +332,21 @@ pub struct Archive {
 impl Archive {
     pub fn load(path: &[u8], features: Features) -> Option<Self> {
         let uid = euid()?;
-        let dir = File::open_dir(path, uid)?;
+        let path = absolute(path)?;
+        let (dir, stat) = File::open_dir(&path, uid)?;
         // SAFETY: the linker script names the descriptor of the allocated
         // GNU build-id note produced by --build-id=sha1.
         let build = unsafe { translator_build_id };
         let header = format::header(build, GUEST, HOST, ABI as u8, features);
+        let data = File::read(dir.0, uid).and_then(|data| format::verify(data, &header));
+        // Keep no descriptor open across guest execution.
+        drop(dir);
         let mut cache = Self {
             header: header.len(),
             start: header.len(),
-            dir,
+            path,
+            dev: stat.st_dev,
+            ino: stat.st_ino,
             uid,
             bytes: header,
             heads: vec![0; BUCKETS],
@@ -347,9 +356,7 @@ impl Archive {
             restored: 0,
             relocated: 0,
         };
-        if let Some(data) =
-            File::read(cache.dir.0, cache.uid).and_then(|data| format::verify(data, &cache.bytes))
-        {
+        if let Some(data) = data {
             if let Some(size) = word(&data, cache.header) {
                 if let Some(start) = cache
                     .header
@@ -525,9 +532,13 @@ impl Archive {
 
     pub fn flush(&mut self, log: bool) {
         if self.dirty && euid() == Some(self.uid) {
-            format::seal(&mut self.bytes);
-            self.dirty = !File::publish(self.dir.0, &self.bytes);
-            self.bytes.truncate(self.bytes.len() - 8);
+            if let Some((dir, stat)) = File::open_dir(&self.path, self.uid) {
+                if stat.st_dev == self.dev && stat.st_ino == self.ino {
+                    format::seal(&mut self.bytes);
+                    self.dirty = !File::publish(dir.0, &self.bytes);
+                    self.bytes.truncate(self.bytes.len() - 8);
+                }
+            }
         }
         if log {
             system::log(format_args!(
