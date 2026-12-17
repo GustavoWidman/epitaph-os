@@ -23,6 +23,7 @@ const DIR: &str = "/tmp/translations";
 const CACHE: &str = "EPITAPH_TRANSLATOR_CACHE";
 const LOG: &str = "EPITAPH_TRANSLATE_LOG";
 const TRUE: &str = "/nix/profile/bin/true";
+const SMALL_ARG: &str = "123456789012345";
 const STEM: &str = if cfg!(target_arch = "aarch64") {
     "units-arm"
 } else {
@@ -96,6 +97,30 @@ fn image(result: u32) -> Vec<u8> {
     };
     file[4088..4088 + code.len()].copy_from_slice(&code);
     file
+}
+
+fn corruption() {
+    let small = format!("/bin/c-{FOREIGN}");
+    let file = format!("{DIR}/{STEM}");
+    make_dir(DIR, 0o700);
+    let cold = counts(&small, &[SMALL_ARG]);
+    assert!(cold.0 > 0 && cold.1 == 0, "{cold:?}");
+    let valid = fs::read(&file).unwrap();
+    assert!(valid.len() >= 9, "snapshot too short: {}", valid.len());
+    for bit in 0..8 {
+        let mut corrupt = valid.clone();
+        corrupt[valid.len() * (bit + 1) / 9] ^= 1 << bit;
+        fs::write(&file, corrupt).unwrap();
+        assert_eq!(counts(&small, &[SMALL_ARG]).1, 0, "bit {bit} flip loaded");
+    }
+    fs::write(&file, &valid[..valid.len() / 2]).unwrap();
+    assert_eq!(
+        counts(&small, &[SMALL_ARG]).1,
+        0,
+        "truncated snapshot loaded"
+    );
+    fs::write(&file, fs::read(&small).unwrap()).unwrap();
+    assert_eq!(counts(&small, &[SMALL_ARG]).1, 0, "ELF snapshot loaded");
 }
 
 fn library() {
@@ -578,9 +603,7 @@ fn trust_and_lifecycle() {
 
 fn main() {
     installed_once(|| {
-        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
-            .create(DIR)
-            .unwrap();
+        make_dir(DIR, 0o700);
         let cold = counts(TRUE, &[]);
         let warm = counts(TRUE, &[]);
 
@@ -602,26 +625,9 @@ fn main() {
             .unwrap();
         assert!(off.status.success() && off.stderr.is_empty());
         assert_eq!(fs::read(&file).unwrap(), valid);
-        for bit in 0..8 {
-            let mut corrupt = valid.clone();
-            corrupt[valid.len() * (bit + 1) / 9] ^= 1 << bit;
-            fs::write(&file, corrupt).unwrap();
-            assert_eq!(counts(TRUE, &[]).1, 0);
-        }
-        fs::write(&file, &valid[..valid.len() / 2]).unwrap();
-        assert_eq!(counts(TRUE, &[]).1, 0);
-        fs::write(&file, fs::read(TRUE).unwrap()).unwrap();
-        assert_eq!(counts(TRUE, &[]).1, 0);
+        // Run both bash checks before clearing the snapshot so the first reuses
+        // true's loader and libc and the second reuses bash's own units.
         assert!(counts("/nix/profile/bin/bash", &["--norc", "-c", "true"]).1 > 100);
-        fs::remove_file(&file).unwrap();
-        let children: Vec<_> = (0..4)
-            .map(|_| Command::new(TRUE).env(CACHE, DIR).spawn().unwrap())
-            .collect();
-        for mut child in children {
-            assert!(child.wait().unwrap().success());
-        }
-        assert!(counts(TRUE, &[]).1 > cold.0 * 9 / 10);
-        assert_eq!(fs::read_dir(DIR).unwrap().count(), 1);
         counts(
             "/nix/profile/bin/bash",
             &[
@@ -631,6 +637,16 @@ fn main() {
             ],
         );
         fs::remove_file(&file).unwrap();
+        let children: Vec<_> = (0..4)
+            .map(|_| Command::new(TRUE).env(CACHE, DIR).spawn().unwrap())
+            .collect();
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        assert!(counts(TRUE, &[]).1 > cold.0 * 9 / 10);
+        assert_eq!(fs::read_dir(DIR).unwrap().count(), 1);
+        corruption();
+        make_dir(DIR, 0o700);
         library();
         trust_and_lifecycle();
         fs::remove_dir_all(DIR).unwrap();
