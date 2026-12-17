@@ -185,7 +185,9 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
 fn char_location(device: &crate::device::Device, create: bool) -> Option<(Arc<dyn Inode>, &str)> {
     if !matches!(
         device.what,
-        crate::device::What::Input(_) | crate::device::What::Usb(_)
+        crate::device::What::Input(_)
+            | crate::device::What::Usb(_)
+            | crate::device::What::Virtual(_)
     ) {
         return None;
     }

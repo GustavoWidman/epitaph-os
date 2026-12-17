@@ -84,6 +84,8 @@ pub enum What {
     Usb(Arc<crate::usb::tree::Node>),
     UsbInterface(::usb::descriptor::Interface),
     Input(Arc<crate::input::Input>),
+    /// Virtual terminal on the firmware display.
+    Virtual(u32),
     ScsiHost,
     ScsiTarget,
     ScsiUnit(scsi::Identity),
@@ -145,6 +147,7 @@ impl What {
             What::Block(_) => Class("block"),
             What::Usb(_) | What::UsbInterface(_) => Bus("usb"),
             What::Input(_) => Class("input"),
+            What::Virtual(_) => Class("tty"),
             What::Node(node) => Class(node.class),
             What::Processor(_) => Bus("cpu"),
             What::Memory => Bus("node"),
@@ -232,6 +235,7 @@ impl Device {
     pub fn node(&self) -> Option<(Dev, &str, Option<u32>)> {
         match &self.what {
             What::Usb(node) => Some((node.dev, &node.path, Some(0o664))),
+            What::Virtual(n) => Some((Dev::new(4, *n), &self.name, Some(0o620))),
             What::Input(input) => Some((input.dev, &input.path, None)),
             What::Block(device) => Some((device.dev, &device.name, None)),
             What::Node(node) => {
@@ -406,6 +410,7 @@ fn add_fixed() {
     let modalias = NAMES.modalias;
     let port = add(None, NAMES.port, What::Platform { modalias });
     port.bind(NAMES.driver);
+    crate::terminal::vt::start();
     for node in &dev::NODES {
         let on = (node.dev == SERIAL).then_some(&port);
         let name = node.name.rsplit(|&byte| byte == b'/').next();

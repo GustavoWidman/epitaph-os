@@ -245,7 +245,9 @@ pub fn process_ends(process: &Arc<Process>, children: &[Arc<Process>]) {
     if group.sid == process.pid() {
         let left = process.controlling.lock().left.take();
         match of(process) {
-            Some(terminal) if matches!(terminal.line, Line::Serial) => hang_up(&terminal, true),
+            Some(terminal) if matches!(terminal.line, Line::Serial | Line::Virtual) => {
+                hang_up(&terminal, true)
+            }
             Some(terminal) => {
                 let foreground = release(&terminal);
                 signal_group(foreground, Signal::SIGHUP);

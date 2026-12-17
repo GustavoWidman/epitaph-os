@@ -304,6 +304,14 @@ impl Session {
                 &disks,
             )?,
         };
+        if boot
+            .expected
+            .iter()
+            .any(|name| name == "user::vt" || name == "user::console_throughput")
+            && boot.target == crate::platform::Target::Aarch64
+        {
+            command.args(["-device", "ramfb"]);
+        }
         let gdb = (kernel == Kernel::Epitaph).then(GdbSocket::new);
         if let Some(gdb) = &gdb {
             command.args(gdb.args()?);

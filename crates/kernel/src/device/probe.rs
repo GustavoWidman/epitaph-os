@@ -81,13 +81,16 @@ const DRIVERS: [Driver; 7] = [
 /// driver may sleep while it reads a disk. One that cannot use its device
 /// leaves it without a driver.
 pub fn probe() {
+    // Sizing PCI BARs briefly disables memory decoding, including writes
+    // to the firmware framebuffer. Finish before starting the display worker.
+    let functions = pci::functions();
     super::add_fixed();
     crate::block::loop_device::init();
     let mut found: Vec<(Arc<Device>, Function)> = Vec::new();
     let mut roots = BTreeMap::new();
     let mut bridges = BTreeMap::new();
     let mut virtio = 0..;
-    for function in pci::functions() {
+    for function in functions {
         let address = function.address;
         let bridge = function.bridge.and_then(|bridge| bridges.get(&bridge));
         let root = roots.entry(address.segment).or_insert_with(|| {
