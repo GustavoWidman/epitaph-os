@@ -11,7 +11,7 @@ use clap::Args;
 use super::catalog::{self, Boot, BootKind, Kernel, Variant};
 use super::report::{json_string, Status};
 use super::{boot, build, narrow, select, KernelChoice};
-use crate::commands::build::Flavor;
+use crate::commands::{build::Flavor, DiskDevice};
 use crate::platform::{Accel, AccelChoice, Target};
 use crate::utils::workspace_root;
 
@@ -27,6 +27,9 @@ pub(crate) struct Options {
     /// something about a kernel.
     #[arg(long)]
     arch: Option<Target>,
+    /// Attach the benchmark data disk to this controller.
+    #[arg(long)]
+    disk: Option<DiskDevice>,
     #[arg(long, value_enum, default_value = "both")]
     kernel: KernelChoice,
     /// Time another Epitaph kernel as well, with the same programs: its ELF
@@ -73,6 +76,10 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     }
     let mut all = catalog::boots(&[(target, accel)], &kernels, &scripts, &suites);
     all.retain(|boot| boot.cpus == CATALOG_CPUS && matches!(boot.kind, BootKind::Image(_)));
+    if let Some(disk) = options.disk {
+        all.retain(|boot| boot.disk == DiskDevice::VirtioBlk && boot.uses_disk());
+        all.iter_mut().for_each(|boot| boot.disk = disk);
+    }
     let mut boots = select(all, &options.filters);
     for boot in &mut boots {
         narrow(boot, &options.filters);
