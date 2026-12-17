@@ -18,11 +18,17 @@ pub struct Entry {
 /// In a last-level page table entry: not present to the CPU on either
 /// architecture, as bit 0 is clear, and not empty.
 const PTE_MARK: u64 = 1 << 1;
-const PTE_AREA_SHIFT: u32 = 2;
-const PTE_AREA_MASK: u64 = 0x1f << PTE_AREA_SHIFT;
 /// The slot sits where a frame's address would, clear of the bits that
 /// mark a page as present, or as `PROT_NONE` on `x86_64` (bit 9).
 const PTE_SLOT_SHIFT: u32 = 12;
+/// The area sits above the address, in bits that no CPU of either
+/// architecture looks at in an entry that is not present.
+const PTE_AREA_SHIFT: u32 = 52;
+const PTE_AREA_MASK: u64 = 0x1f << PTE_AREA_SHIFT;
+/// The accessed and dirty bits of `x86_64`, which some CPUs set in an entry
+/// that is not present, as Linux knows of Xeon Phi: an entry holds nothing
+/// there, and they mean nothing in one.
+const PTE_SET_BY_CPU: u64 = 1 << 5 | 1 << 6;
 const PTE_KNOWN: u64 = PTE_MARK | PTE_AREA_MASK | ((SLOT_MASK as u64) << PTE_SLOT_SHIFT);
 
 impl Entry {
@@ -70,6 +76,7 @@ impl Entry {
     /// The entry a page table entry stands for, if it is one: not present
     /// and marked so.
     pub const fn from_pte(pte: u64) -> Option<Entry> {
+        let pte = pte & !PTE_SET_BY_CPU;
         if pte & 1 != 0 || pte & PTE_MARK == 0 || pte & !PTE_KNOWN != 0 {
             return None;
         }

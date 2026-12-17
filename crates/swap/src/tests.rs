@@ -64,7 +64,9 @@ fn entries_survive_page_tables() {
         let pte = entry.pte();
         assert_eq!(pte & 1, 0, "present");
         assert_eq!(pte & (1 << 9), 0, "PROT_NONE on x86_64");
+        assert_eq!(pte & (1 << 5 | 1 << 6), 0, "accessed or dirty on x86_64");
         assert_eq!(Entry::from_pte(pte), Some(entry));
+        assert_eq!(Entry::from_pte(pte | 1 << 5 | 1 << 6), Some(entry));
         assert_eq!(Entry::from_note(entry.note()), Some(entry));
     }
     assert_eq!(Entry::from_pte(0), None);
