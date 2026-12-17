@@ -83,16 +83,15 @@ const X86_64_CPU: &str = concat!(
 /// Privileged Access Never.
 const AARCH64_CPU: &str = "neoverse-n1";
 
-/// No window, the serial console on this terminal, with what it shows in
-/// `log` too, and QEMU's monitor behind Ctrl-A: `x` quits, `b` sends a break
-/// and `c` switches to the monitor. Every other key, Ctrl-C too, goes to the
-/// machine.
+/// The serial console on this terminal, with what it shows in `log` too, and
+/// QEMU's monitor behind Ctrl-A: `x` quits, `b` sends a break and `c` switches
+/// to the monitor. Every other key, Ctrl-C too, goes to the machine.
 fn interactive_args(log: &Path) -> Result<Vec<String>, String> {
     let chardev = format!(
         "stdio,id=console,mux=on,signal=off,logfile={}",
         path_as_str(log)?
     );
-    let args = ["-display", "none", "-chardev", &chardev];
+    let args = ["-chardev", &chardev];
     let console = ["-serial", "chardev:console", "-mon", "chardev=console"];
     Ok(args
         .into_iter()
@@ -104,6 +103,15 @@ fn interactive_args(log: &Path) -> Result<Vec<String>, String> {
 /// No window, the serial console on QEMU's stdin and stdout, and a machine
 /// that exits instead of rebooting.
 pub(crate) const HEADLESS: [&str; 5] = ["-display", "none", "-serial", "stdio", "-no-reboot"];
+
+/// What gives a machine a screen that the firmware sets up. The board of
+/// x86_64 has one of its own.
+pub(super) fn screen_args(target: Target) -> &'static [&'static str] {
+    match target {
+        Target::X86_64 => &[],
+        Target::Aarch64 => &["-device", "ramfb"],
+    }
+}
 
 /// What `cargo xtask run` boots, and on which machine.
 #[derive(Args)]
@@ -134,6 +142,9 @@ pub(crate) struct RunOptions {
     /// reach it.
     #[arg(long)]
     ssh: bool,
+    /// Show the machine's screen in a window.
+    #[arg(long)]
+    screen: bool,
     /// Build the kernel without its debug assertions.
     #[arg(long)]
     release: bool,
@@ -219,6 +230,10 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
         command.args(card.args());
     }
     command.args(RNG_ARGS);
+    match options.screen {
+        true => command.args(screen_args(target)),
+        false => command.args(["-display", "none"]),
+    };
     // A build while the machine runs replaces the kernel that its addresses
     // are from.
     let kernel = dir.join("kernel-running.elf");

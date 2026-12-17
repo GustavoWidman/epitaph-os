@@ -16,7 +16,7 @@ use super::hang;
 use super::net::Host;
 use super::protocol::{self, End, Suite};
 use super::report::{Raw, Status};
-use super::touched::{self, Monitor};
+use super::touched;
 use crate::commands::{
     boot_disk_args, drive_args, linux_command, null_drive_args, prepare_firmware_vars,
     prepare_runtime_image, qemu_command, run_exception_test, scaled, spawn_stderr_reader,
@@ -27,6 +27,7 @@ use crate::disk::{
 };
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
+use crate::monitor::Monitor;
 use crate::net::Card;
 use crate::platform::Accel;
 use crate::stop::{describe_stop, Description, STOPPED};
@@ -372,7 +373,7 @@ impl Session {
                 hooks.see(line);
                 if let Some(name) = touched::asked(line) {
                     let memory = image.memory();
-                    match self.monitor.report(boot.target, &memory, name, work_dir) {
+                    match touched::report(&self.monitor, boot.target, &memory, name, work_dir) {
                         Ok(report) => looks.push_str(&report),
                         Err(why) => looks.push_str(&format!("host: no look at {name}: {why}\n")),
                     }

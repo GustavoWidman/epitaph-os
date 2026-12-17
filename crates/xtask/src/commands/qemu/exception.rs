@@ -2,11 +2,12 @@ use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use super::command::{
-    boot_disk_args, prepare_firmware_vars, prepare_runtime_image, qemu_command, scaled, Machine,
-    HEADLESS,
+    boot_disk_args, prepare_firmware_vars, prepare_runtime_image, qemu_command, scaled,
+    screen_args, Machine, HEADLESS,
 };
 use super::output::{
     qemu_output_text, spawn_stderr_reader, spawn_stdout_reader, stop_qemu, stop_spawned_qemu,
@@ -15,11 +16,13 @@ use super::output::{
 use crate::elf::resolve_kernel_symbol;
 use crate::gdbstub::{GdbClient, GdbSocket};
 use crate::image::set_kernel_options;
+use crate::monitor::Monitor;
+use crate::picture::read_text;
 use crate::platform::{ExceptionKind, Target};
 
 /// Boots the `ktest` kernel in `image` to wait, patches a faulting instruction in
-/// through the gdbstub and waits for the kernel's exception report. Returns
-/// the outcome and the console output.
+/// through the gdbstub and waits for the kernel's exception report, on the
+/// console and on the screen. Returns the outcome and the console output.
 pub(crate) fn run_exception_test(
     machine: Machine,
     kind: ExceptionKind,
@@ -33,7 +36,15 @@ pub(crate) fn run_exception_test(
         let firmware_vars = prepare_firmware_vars(machine.target, work_dir)?;
         let runtime_image = prepare_runtime_image(work_dir, image)?;
         set_kernel_options(machine.target, &runtime_image, "probe", work_dir)?;
-        test_qemu_gdbstub_exception(case, kernel, &firmware_vars, &runtime_image, &mut output)
+        let picture = work_dir.join("screen.ppm");
+        test_qemu_gdbstub_exception(
+            case,
+            kernel,
+            &firmware_vars,
+            &runtime_image,
+            &picture,
+            &mut output,
+        )
     })();
     // The QEMU helpers append the whole console to their errors; the log
     // keeps it, the reason needs only the first line.
@@ -103,6 +114,7 @@ fn test_qemu_gdbstub_exception(
     kernel: &Path,
     firmware_vars: &Path,
     runtime_image: &Path,
+    picture: &Path,
     output: &mut String,
 ) -> Result<(), String> {
     let gdb = GdbSocket::new();
@@ -113,6 +125,9 @@ fn test_qemu_gdbstub_exception(
     )?;
     command.args(HEADLESS).arg("-no-shutdown");
     command.args(gdb.args()?);
+    let monitor = Monitor::new();
+    command.args(monitor.args()?);
+    command.args(screen_args(case.machine.target));
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = command.spawn().map_err(|err| {
@@ -162,7 +177,8 @@ fn test_qemu_gdbstub_exception(
 
         // The second line has the calls: at least the probe's loop.
         let stopped = format!("Epitaph stopped at {patch_point:#x} in 0x");
-        for expected in [case.expected_report(patch_point), stopped] {
+        let report = case.expected_report(patch_point);
+        for expected in [&report, &stopped] {
             wait_for_serial_contains(
                 &mut child,
                 &rx,
@@ -172,13 +188,40 @@ fn test_qemu_gdbstub_exception(
                 expected.as_bytes(),
             )?;
         }
-        Ok(())
+        wait_for_screen(&monitor, deadline, picture, &[report.trim_end(), &stopped])
     })();
 
     stop_qemu(&mut child, &rx, &mut stdout_bytes, &mut stderr_text);
     *output = qemu_output_text(&stdout_bytes, &stderr_text);
     result
 }
+
+/// Waits until the machine's screen shows every part of `expected`, whose
+/// spaces do not count, as a line may go on in the next row. `picture` is the
+/// last look at the screen.
+fn wait_for_screen(
+    monitor: &Monitor,
+    deadline: Instant,
+    picture: &Path,
+    expected: &[&str],
+) -> Result<(), String> {
+    let dense = |text: &str| text.split_whitespace().collect::<String>();
+    let mut commands = monitor.connect()?;
+    loop {
+        commands.take_picture(picture)?;
+        let text = dense(&read_text(picture)?);
+        let Some(missing) = expected.iter().find(|part| !text.contains(&dense(part))) else {
+            return Ok(());
+        };
+        if Instant::now() >= deadline {
+            return Err(format!("the screen does not show {missing:?}"));
+        }
+        thread::sleep(SCREEN_POLL);
+    }
+}
+
+/// How often the screen is looked at.
+const SCREEN_POLL: Duration = Duration::from_millis(100);
 
 fn resolve_patch_point(kernel: &Path) -> Result<u64, String> {
     let bytes =
