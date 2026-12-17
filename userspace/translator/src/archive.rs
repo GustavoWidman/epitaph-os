@@ -12,12 +12,11 @@ use alloc::{vec, vec::Vec};
 use bincode::{config, enc::write::Writer, error::EncodeError};
 use epitaph::call;
 use translate::{Features, Unit};
-use xxhash_rust::xxh3::xxh3_64;
+mod format;
 
 const LIMIT: usize = 8 << 20;
 const BUCKETS: usize = 16384;
 const DIR: u64 = AT_FDCWD as u64;
-const FORMAT: u32 = 1;
 const NAME: &[u8] = if cfg!(target_arch = "aarch64") {
     b"/units-arm\0"
 } else {
@@ -98,11 +97,6 @@ impl File {
             }
             bytes.set_len(size);
         }
-        let end = size - 8;
-        if xxh3_64(&bytes[..end]).to_le_bytes() != bytes[end..] {
-            return None;
-        }
-        bytes.truncate(end);
         Some(bytes)
     }
 
@@ -176,6 +170,7 @@ fn word(bytes: &[u8], offset: usize) -> Option<u32> {
 pub struct Archive {
     path: Vec<u8>,
     bytes: Vec<u8>,
+    header: usize,
     start: usize,
     heads: Vec<u32>,
     chain: Vec<(u32, u32)>,
@@ -190,12 +185,9 @@ impl Archive {
         // SAFETY: the linker script names the descriptor of the allocated
         // GNU build-id note produced by --build-id=sha1.
         let build = unsafe { translator_build_id };
-        let header = bincode::encode_to_vec(
-            (FORMAT, build, GUEST, HOST, ABI as u8, features),
-            config::standard(),
-        )
-        .unwrap();
+        let header = format::header(build, GUEST, HOST, ABI as u8, features);
         let mut cache = Self {
+            header: header.len(),
             start: header.len(),
             path,
             bytes: header,
@@ -205,10 +197,19 @@ impl Archive {
             generated: 0,
             restored: 0,
         };
-        if let Some(data) = File::read(&cache.path).filter(|b| b.starts_with(&cache.bytes)) {
-            if cache.index(&data).is_some() {
+        if let Some(data) =
+            File::read(&cache.path).and_then(|data| format::verify(data, &cache.bytes))
+        {
+            if let Some(size) = word(&data, cache.header) {
+                cache.start = cache.header + 4 + size as usize;
+            }
+            if cache.start > cache.header
+                && cache.start <= data.len()
+                && cache.index(&data).is_some()
+            {
                 cache.bytes = data;
             } else {
+                cache.start = cache.header;
                 cache.heads.fill(0);
                 cache.chain.clear();
             }
@@ -217,6 +218,7 @@ impl Archive {
     }
 
     fn index(&mut self, data: &[u8]) -> Option<()> {
+        self.chain.reserve(data.len() / 512);
         let mut at = self.start;
         while at < data.len() {
             let len = word(data, at)? as usize;
@@ -253,11 +255,21 @@ impl Archive {
                 continue;
             }
             let end = at + word(&self.bytes, at)? as usize;
-            let bytes = &self.bytes[at + 8..end];
+            let prefix = match self.bytes[at + 8] {
+                0 => &[][..],
+                1 => &self.bytes[self.header + 4..self.start],
+                _ => return None,
+            };
+            let bytes = &self.bytes[at + 9..end];
             let (mut unit, n): (Unit, _) =
                 bincode::decode_from_slice(bytes, config::standard().with_limit::<LIMIT>()).ok()?;
-            if n == bytes.len()
-                && unit.guest == GUEST
+            if !unit.text.code.is_empty() || n == bytes.len() {
+                return None;
+            }
+            unit.text.code.reserve_exact(prefix.len() + bytes.len() - n);
+            unit.text.code.extend_from_slice(prefix);
+            unit.text.code.extend_from_slice(&bytes[n..]);
+            if unit.guest == GUEST
                 && unit.relocate(HOST, pc, base).is_some()
                 && maps.validate(pc, &unit.sources)
             {
@@ -268,17 +280,37 @@ impl Archive {
         None
     }
 
-    pub fn record(&mut self, maps: &Maps, unit: &Unit, private: bool, hot: bool) {
+    pub fn record(&mut self, maps: &Maps, unit: &mut Unit, private: bool, hot: bool) {
         self.generated += 1;
         if !maps.eligible(&unit.sources) {
             return;
         }
         let (pc, source) = &unit.sources[0];
+        // Each unit repeats its C entry and return sequence. Keep one
+        // common copy and fall back to full text for a different prologue.
+        let code = core::mem::take(&mut unit.text.code);
+        if self.start == self.header {
+            self.bytes
+                .extend_from_slice(&(unit.entry as u32).to_le_bytes());
+            self.bytes.extend_from_slice(&code[..unit.entry]);
+            self.start = self.bytes.len();
+        }
+        if (4096..8192).contains(&self.bytes.len()) && self.bytes.capacity() < 1 << 20 {
+            self.bytes.reserve_exact((1 << 20) - self.bytes.len());
+        }
+        let prefix = &self.bytes[self.header + 4..self.start];
+        let shared = unit.entry == prefix.len() && code.starts_with(prefix);
+        let skip = if shared { unit.entry } else { 0 };
         let at = self.bytes.len();
         self.bytes.extend_from_slice(&[0; 4]);
         self.bytes
             .extend_from_slice(&key(*pc, source[0], private, hot).to_le_bytes());
-        bincode::encode_into_writer(unit, Append(&mut self.bytes), config::standard()).unwrap();
+        self.bytes.push(u8::from(shared));
+        bincode::encode_into_writer(&*unit, Append(&mut self.bytes), config::standard()).unwrap();
+        let body = self.bytes.len();
+        self.bytes.extend_from_slice(&code[skip..]);
+        unit.clear_bindings(HOST, skip, &mut self.bytes[body..]);
+        unit.text.code = code;
         let len = (self.bytes.len() - at) as u32;
         self.bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());
         self.dirty = true;
@@ -300,8 +332,7 @@ impl Archive {
 
     pub fn flush(&mut self, log: bool) {
         if self.dirty {
-            self.bytes
-                .extend_from_slice(&xxh3_64(&self.bytes).to_le_bytes());
+            format::seal(&mut self.bytes);
             self.dirty = !File::publish(&self.path, &self.bytes);
             self.bytes.truncate(self.bytes.len() - 8);
         }

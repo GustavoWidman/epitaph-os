@@ -4,6 +4,9 @@
 
 #[path = "vectors/aes.rs"]
 mod aes;
+#[cfg(test)]
+#[path = "../src/archive/format.rs"]
+mod archive_format;
 #[path = "vectors/arm.rs"]
 mod arm;
 #[path = "vectors/bmi.rs"]
