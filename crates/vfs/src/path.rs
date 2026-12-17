@@ -166,26 +166,30 @@ impl Path {
         }
     }
 
-    /// Changes the file's data with `change`, as whoever has it open for
-    /// writing may.
+    /// Exclude execution and read-only remounts for a temporary write.
+    pub(crate) fn with_write_access<T>(&self, change: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.start_writing()?;
+        let result = change();
+        self.stop_writing();
+        result
+    }
+
+    /// Reserve access before a truncate by name or an overlay copy-up.
     pub(crate) fn while_writing<T>(
         &self,
         flags: OpenFlags,
         change: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        self.start_writing()?;
-        // Keep a writer counted through the change, even for truncate
-        // by name or O_TRUNC on a read-only description.
-        let changed = match self.regular_usage() {
-            Some(usage) => usage.open(self, true, flags).and_then(|()| {
-                let result = change();
-                usage.close(true);
-                result
-            }),
-            None => change(),
-        };
-        self.stop_writing();
-        changed
+        self.with_write_access(|| {
+            let Some(usage) = self.regular_usage() else {
+                return change();
+            };
+            let write = flags & OpenFlags::O_ACCMODE != OpenFlags::O_RDONLY;
+            usage.open(self, write, flags)?;
+            let result = change();
+            usage.close(write);
+            result
+        })
     }
 
     /// Runs the file as a program, which nobody writes until the result is

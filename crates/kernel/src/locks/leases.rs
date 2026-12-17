@@ -8,11 +8,11 @@
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicI32, Ordering},
     time::Duration,
 };
 
-use abi::{Errno, LockType};
+use abi::{Errno, LockType, OpenFlags};
 use cred::Capability;
 use vfs::{AccessMode, FileType, OpenFile, Path, Result};
 
@@ -27,8 +27,8 @@ use crate::{
     time::{self, Instant},
 };
 
-pub static ENABLED: AtomicU32 = AtomicU32::new(1);
-pub static BREAK_TIME: AtomicU32 = AtomicU32::new(45);
+pub static ENABLED: AtomicI32 = AtomicI32::new(1);
+pub static BREAK_TIME: AtomicI32 = AtomicI32::new(45);
 
 #[derive(Default)]
 pub(super) struct Leases {
@@ -180,30 +180,49 @@ impl Leases {
     }
 }
 
-pub fn get(file: &OpenFile) -> Result<u64> {
-    if file.is_path_only() {
-        return Err(Errno::EBADF);
-    }
-    let Some(entry) = Entry::existing(file) else {
-        return Ok(LockType::F_UNLCK.0 as u64);
-    };
+/// The requested type while a break is pending. A pending unlock still
+/// owns a lease and therefore still supplies O_ASYNC.
+fn target(file: &OpenFile) -> Option<LockType> {
+    let entry = Entry::existing(file)?;
     let locks = entry.locks();
     let mut state = locks.state.lock();
     state.leases.expire(locks);
     let owner = Owner::description(file);
-    let target = state
+    state
         .leases
         .held
         .iter()
         .find(|lease| lease.owner == owner)
-        .map_or(LockType::F_UNLCK, Lease::target);
-    Ok(target.0 as u64)
+        .map(Lease::target)
+}
+
+pub fn get(file: &OpenFile) -> Result<u64> {
+    if file.is_path_only() {
+        return Err(Errno::EBADF);
+    }
+    Ok(target(file).unwrap_or(LockType::F_UNLCK).0 as u64)
+}
+
+/// Report the lease's asynchronous notification registration without
+/// holding a strong reference to the description until timeout.
+pub fn flags(file: &OpenFile) -> OpenFlags {
+    let flags = file.flags();
+    if file
+        .path()
+        .is_some_and(|p| p.file_type() == FileType::Regular)
+        && target(file).is_some()
+    {
+        flags | OpenFlags::FASYNC
+    } else {
+        flags
+    }
 }
 
 pub fn set(file: &OpenFile, fd: i32, arg: i32) -> Result<u64> {
     let access = file.access().ok_or(Errno::EBADF)?;
-    let path = file.path().ok_or(Errno::EINVAL)?;
-    if path.file_type() != FileType::Regular {
+    // Linux rejects directories before checking ownership. Other file
+    // types go through the owner check before the filesystem is asked.
+    if file.path().is_some_and(Path::is_dir) {
         return Err(Errno::EINVAL);
     }
     let kind = LockType(i16::try_from(arg).map_err(|_| Errno::EINVAL)?);
@@ -214,9 +233,13 @@ pub fn set(file: &OpenFile, fd: i32, arg: i32) -> Result<u64> {
         return Err(Errno::EINVAL);
     }
     let cred = process::cred();
-    if path.metadata().uid != cred.fsuid && !cred.capable(Capability::Lease) {
+    if file.stat().uid != cred.fsuid && !cred.capable(Capability::Lease) {
         return Err(Errno::EACCES);
     }
+    let path = file
+        .path()
+        .filter(|path| path.file_type() == FileType::Regular)
+        .ok_or(Errno::EINVAL)?;
     let usage = path.inode().usage().ok_or(Errno::EINVAL)?;
     let owner = Owner {
         pid: current().process().pid(),
@@ -273,8 +296,8 @@ fn break_leases(path: &Path, write: bool, nonblocking: bool) -> Result<()> {
     let leases = &mut state.leases;
     leases.expire(locks);
     let deadline = match BREAK_TIME.load(Ordering::Relaxed) {
-        0 => Instant::NEVER,
-        seconds => time::now() + Duration::from_secs(seconds.into()),
+        ..=0 => Instant::NEVER,
+        seconds => time::now() + Duration::from_secs(seconds as u64),
     };
     for lease in &mut leases.held {
         if lease.request(write, deadline) {

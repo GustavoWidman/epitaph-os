@@ -391,7 +391,9 @@ fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u6
             Ok(0)
         }
         FcntlCmd::F_CREATED_QUERY => Ok(u64::from(files.get(fd)?.created())),
-        FcntlCmd::F_GETFL => Ok(files.get(fd)?.flags().encode(personality).into()),
+        FcntlCmd::F_GETFL => Ok(locks::leases::flags(&*files.get(fd)?)
+            .encode(personality)
+            .into()),
         FcntlCmd::F_GET_SEALS => {
             let file = files.get(fd)?;
             Ok(sealable(&file)?.seals()?.0.into())

@@ -884,7 +884,9 @@ impl OpenFile {
     /// `O_TRUNC`: empties the regular file, just opened for `cred`.
     pub(crate) fn empty(&self, cred: &Cred) -> Result<()> {
         let path = self.path.as_ref().ok_or(Errno::EBADF)?;
-        path.while_writing(self.flags(), || {
+        // Linux checks leases once, by open mode. Even O_RDONLY|O_TRUNC
+        // may empty the file while another reader holds a read lease.
+        path.with_write_access(|| {
             path.shed_privileges(cred)?;
             path.change(&SetAttr {
                 size: Some(0),
