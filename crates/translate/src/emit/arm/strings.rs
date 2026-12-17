@@ -34,7 +34,7 @@ impl Arm {
     /// cannot expose part of a group. A forward copy must not read a
     /// byte it has yet to write within the same group.
     /// Keep RCX and RSI unchanged until the store commits RDI.
-    fn copy_groups(&mut self, bits: u8) -> usize {
+    fn copy_groups(&mut self, bits: u8, pc: u64, signal: Option<u16>) -> usize {
         let elements = 128 / bits;
         let backward = self.branch_zero(2, false);
         self.logical(Or, 64, 3, SI, DI);
@@ -65,6 +65,7 @@ impl Arm {
         {
             self.iterations.wide = Some((top, elements));
         }
+        self.repeat_poll(pc, signal);
         self.quad(true, 0, SI);
         self.store_quad_post(0, DI);
         self.add_immediate(SI, SI, 16);
@@ -80,20 +81,33 @@ impl Arm {
         done
     }
 
-    pub(super) fn repeat(&mut self, op: Repeat, features: Features) {
+    // Here the indices and remaining count describe the next element.
+    // A handler resumes at the original REP instruction, including when
+    // a wide copy has already committed several groups.
+    fn repeat_poll(&mut self, pc: u64, signal: Option<u16>) {
+        if let Some(offset) = signal {
+            let branch = self.poll(offset);
+            self.repeat_polls.push((branch, pc));
+        }
+    }
+
+    pub(super) fn repeat(&mut self, pc: u64, op: Repeat, features: Features) {
         let empty = op.counted.then(|| self.branch_zero(CX, true));
         #[cfg(feature = "profile")]
         {
             self.iterations = Default::default();
         }
         self.raw_memory(true, 2, Place::State(D));
-        let done =
-            (features.private_memory && op.copy && op.counted).then(|| self.copy_groups(op.bits));
+        let done = (features.private_memory && op.copy && op.counted)
+            .then(|| self.copy_groups(op.bits, pc, features.signal));
         self.string_step(op.bits);
         let top = self.code.len();
         #[cfg(feature = "profile")]
         {
             self.iterations.scalar = top;
+        }
+        if op.counted {
+            self.repeat_poll(pc, features.signal);
         }
         let source = if op.copy {
             self.access(features, op.bits, true, SI, 1, 0);

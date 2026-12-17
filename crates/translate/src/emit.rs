@@ -117,6 +117,7 @@ trait Machine {
     fn jump_target(&mut self, from: Place);
     fn indirect(&mut self, signal: Option<u16>);
     fn poll(&mut self, offset: u16) -> usize;
+    fn internal_polls(&mut self, _exits: &mut Vec<(usize, u64)>) {}
     /// A combined lookup and call leaves a continuation branch to link.
     /// A miss falls through with the guest PC published.
     fn indirect_call(&mut self, next: u64) -> usize;
@@ -530,6 +531,7 @@ fn graph<M: Machine>(
         m.cache(false);
         m.leave(token);
     }
+    m.internal_polls(&mut notifications);
     for (at, pc) in notifications {
         let stub = m.code().len();
         m.patch(at, stub);
