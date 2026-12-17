@@ -93,8 +93,9 @@ pub struct Census(IrqSpinLock<BTreeMap<u32, u64>>);
 
 /// The threads, zombies included.
 pub(super) static THREADS: Census = Census::new();
-/// The timers of `timer_create`.
-pub(super) static TIMERS: Census = Census::new();
+/// The real-time signals that wait, and the timers of `timer_create`, each of
+/// which has a signal of its own.
+pub(super) static SIGNALS: Census = Census::new();
 /// The bytes POSIX message queues have room for.
 pub static QUEUE_BYTES: Census = Census::new();
 
@@ -165,6 +166,21 @@ pub(super) fn count_new_thread(process: &Process, cred: &Cred) -> Result<Counted
     }
     let limit = process.soft_limit(RLIMIT_NPROC);
     THREADS.count(cred.uid, limit).ok_or(Errno::EAGAIN)
+}
+
+impl Process {
+    /// Counts one more signal that waits for the process, which belongs to
+    /// its user. `None` past its `RLIMIT_SIGPENDING`.
+    pub(super) fn count_signal(&self) -> Option<Counted> {
+        SIGNALS.count(self.cred().uid, self.soft_limit(RLIMIT_SIGPENDING))
+    }
+
+    /// How many signals the user of the process has waiting, and how many the
+    /// process lets it have.
+    pub fn signal_queue(&self) -> (u64, u64) {
+        let held = SIGNALS.of(self.cred().uid);
+        (held, self.soft_limit(RLIMIT_SIGPENDING))
+    }
 }
 
 /// The resource limits the first process starts with, as Linux sets them.

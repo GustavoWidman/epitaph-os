@@ -142,7 +142,7 @@ impl Thread {
         self.translation.area.store(0, Ordering::Relaxed);
         self.translation.forget_announced();
         if let Some(info) = self.translation.take_passed() {
-            let _ = self.with_signals(|signals| signals.pending.add(info.into()));
+            self.with_signals(|signals| signals.pending.put_back(info));
         }
         self.translation.set_restart(None);
     }

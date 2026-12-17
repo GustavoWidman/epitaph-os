@@ -21,8 +21,8 @@ use landlock::Scope;
 use vfs::PollEvents;
 
 use super::{
-    coredump, current, exit, timers::Shot, trace, translation, Current, Life, Notice, Pid, Process,
-    Thread, ThreadSignals, NSIG, SS_DISABLE,
+    coredump, current, exit, limits::Counted, timers::Shot, trace, translation, Current, Life,
+    Notice, Pid, Process, Thread, ThreadSignals, NSIG, SS_DISABLE,
 };
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
@@ -97,8 +97,6 @@ const IGNORED_BY_DEFAULT: u64 =
     bit(Signal::SIGCHLD) | bit(Signal::SIGCONT) | bit(Signal::SIGURG) | bit(Signal::SIGWINCH);
 /// Real-time signals queue each instance; the others collapse into one.
 const FIRST_REALTIME: u32 = 32;
-/// The most real-time signals one pending set queues.
-const QUEUE_LIMIT: usize = 1024;
 
 /// Whether `number` is a signal number.
 pub fn valid(number: u32) -> bool {
@@ -163,7 +161,45 @@ pub enum Fate {
 #[derive(Default)]
 pub struct Pending {
     set: u64,
-    queue: VecDeque<Message>,
+    /// What they say, but for one that is past the limit of its receiver.
+    queue: VecDeque<Queued>,
+}
+
+struct Queued {
+    message: Message,
+    place: Place,
+}
+
+/// What a signal takes of the `RLIMIT_SIGPENDING` of its receiver.
+enum Place {
+    /// Nothing. A set holds one standard signal of each kind, and that of a
+    /// timer is counted with the timer.
+    Free,
+    Counted {
+        _held: Counted,
+    },
+    /// There is none left.
+    Full,
+}
+
+impl Queued {
+    fn new(message: Message, receiver: &Process) -> Queued {
+        let place = if message.signal().0 < FIRST_REALTIME || message.shot.is_some() {
+            Place::Free
+        } else if let Some(_held) = receiver.count_signal() {
+            Place::Counted { _held }
+        } else {
+            Place::Full
+        };
+        Queued { message, place }
+    }
+
+    /// Whether the signal arrives even when what it says does not.
+    fn arrives_bare(&self) -> bool {
+        let is_sent_by_kill = self.message.info.si_code == SI_USER;
+        let is_standard = self.message.signal().0 < FIRST_REALTIME;
+        self.message.shot.is_none() && (is_standard || is_sent_by_kill)
+    }
 }
 
 impl Pending {
@@ -171,21 +207,30 @@ impl Pending {
         self.set
     }
 
-    /// Queues `message`; a standard signal already pending absorbs it. That
-    /// of a timer, which has only one, is queued whatever is there.
-    pub(super) fn add(&mut self, message: Message) -> Result<(), Errno> {
-        let signal = message.signal();
-        if message.shot.is_none() {
-            if signal.0 < FIRST_REALTIME && self.set & bit(signal) != 0 {
-                return Ok(());
-            }
-            if self.queue.len() >= QUEUE_LIMIT {
-                return Err(Errno::EAGAIN);
-            }
+    /// Adds a signal; a standard one already pending absorbs it. That of a
+    /// timer, which has only one, is queued whatever is there. `EAGAIN` for a
+    /// real-time signal there is no place for, unless `kill` sent it: that
+    /// arrives without saying who did.
+    fn add(&mut self, one: Queued) -> Result<(), Errno> {
+        let signal = one.message.signal();
+        let absorbs = signal.0 < FIRST_REALTIME && one.message.shot.is_none();
+        if absorbs && self.set & bit(signal) != 0 {
+            return Ok(());
         }
-        self.queue.push_back(message);
+        let fits = !matches!(one.place, Place::Full) && self.queue.try_reserve(1).is_ok();
+        if fits {
+            self.queue.push_back(one);
+        } else if !one.arrives_bare() {
+            return Err(Errno::EAGAIN);
+        }
         self.set |= bit(signal);
         Ok(())
+    }
+
+    /// Adds the signal of `info` again, which was taken and not acted on.
+    pub(super) fn put_back(&mut self, info: Siginfo) {
+        let (message, place) = (info.into(), Place::Free);
+        let _ = self.add(Queued { message, place });
     }
 
     /// Takes the lowest pending signal outside `blocked`, a fault first.
@@ -200,18 +245,21 @@ impl Pending {
             ready
         };
         let signal = Signal(pick.trailing_zeros() + 1);
-        let index = self
-            .queue
-            .iter()
-            .position(|message| message.signal() == signal)
-            .expect("a pending signal has its siginfo queued");
-        Some(self.remove(index))
+        let queued = |one: &Queued| one.message.signal() == signal;
+        match self.queue.iter().position(queued) {
+            Some(index) => Some(self.remove(index)),
+            None => {
+                self.set &= !bit(signal);
+                Some(info(signal, SI_USER).into())
+            }
+        }
     }
 
     fn remove(&mut self, index: usize) -> Message {
-        let message = self.queue.remove(index).expect("index in range");
+        let message = self.queue.remove(index).expect("index in range").message;
         let signal = message.signal();
-        if !self.queue.iter().any(|other| other.signal() == signal) {
+        let same = |other: &Queued| other.message.signal() == signal;
+        if !self.queue.iter().any(same) {
             self.set &= !bit(signal);
         }
         message
@@ -221,16 +269,20 @@ impl Pending {
     fn discard(&mut self, signals: u64, shots: &mut Vec<Message>) {
         if self.set & signals != 0 {
             self.set &= !signals;
-            let dropped = |message: &Message| bit(message.signal()) & signals != 0;
-            let shot = |message: &&Message| message.shot.is_some() && dropped(message);
-            shots.extend(self.queue.iter().filter(shot));
-            self.queue.retain(|message| !dropped(message));
+            self.queue.retain(|Queued { message, .. }| {
+                let dropped = bit(message.signal()) & signals != 0;
+                if dropped && message.shot.is_some() {
+                    shots.push(*message);
+                }
+                !dropped
+            });
         }
     }
 
     /// Drops the one signal `shot`; reports whether it was there.
     fn forget(&mut self, shot: Shot) -> bool {
-        let found = self.queue.iter().position(|one| one.shot == Some(shot));
+        let sent = |one: &Queued| one.message.shot == Some(shot);
+        let found = self.queue.iter().position(sent);
         found.map(|index| self.remove(index)).is_some()
     }
 }
@@ -643,7 +695,8 @@ fn generate(
             if !keeps && !traced && ignores(process, signal) {
                 return Ok(Fate::Ignored);
             }
-            user.with_signals(|signals| signals.pending.add(message))?;
+            let queued = Queued::new(message, process);
+            user.with_signals(|signals| signals.pending.add(queued))?;
             process.signal_head().notify(QUEUED);
             // A thread that unblocked the signal meanwhile may have looked
             // for it before it was there.
@@ -663,7 +716,8 @@ fn generate(
             if !keeps && !traced && ignores(process, signal) {
                 return Ok(Fate::Ignored);
             }
-            process.pending.lock().add(message)?;
+            let queued = Queued::new(message, process);
+            process.pending.lock().add(queued)?;
             process.signal_head().notify(QUEUED);
             // As above, for any of the threads.
             if let Some(task) = target.or_else(unblocked) {
@@ -796,7 +850,7 @@ impl Thread {
 /// Signal number `index` of those that `thread`, or its process if `shared`,
 /// has yet to take, in the order they came.
 pub fn nth_pending(thread: &Thread, shared: bool, index: usize) -> Option<Siginfo> {
-    let nth = |pending: &Pending| pending.queue.get(index).map(|message| message.info);
+    let nth = |pending: &Pending| pending.queue.get(index).map(|one| one.message.info);
     match shared {
         true => nth(&thread.process().pending.lock()),
         false => thread.with_signals(|signals| nth(&signals.pending)),
@@ -1101,7 +1155,7 @@ fn tell_translator(
     let thread = current.thread();
     while let Some((info, _)) = next_handler(current, frame, restart, Handlers::Leave)? {
         if !thread.translation.pass(info) {
-            let _ = thread.with_signals(|signals| signals.pending.add(info.into()));
+            thread.with_signals(|signals| signals.pending.put_back(info));
         }
         thread.translation.announce();
     }
@@ -1216,9 +1270,9 @@ fn next_handler(
             // The tracer chose one that the thread blocks, or had the thread
             // block this one. It waits until the thread lets it through.
             if for_all {
-                let _ = process.pending.lock().add(info.into());
+                process.pending.lock().put_back(info);
             } else {
-                let _ = thread.with_signals(|signals| signals.pending.add(info.into()));
+                thread.with_signals(|signals| signals.pending.put_back(info));
             }
             continue;
         }
