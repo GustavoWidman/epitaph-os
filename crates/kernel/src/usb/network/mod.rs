@@ -336,11 +336,11 @@ impl Device for Card {
         let speed = self.speed.load(Ordering::Acquire);
         (speed != 0).then_some((speed, self.full.load(Ordering::Acquire)))
     }
-    fn set_receive_mode(&self, promiscuous: bool, all_multicast: bool) {
-        self.mode.store(
-            u16::from(promiscuous) | (u16::from(all_multicast) * 2),
-            Ordering::Release,
-        );
+    /// Multicast stays on whatever is asked: the stack keeps no list of
+    /// groups to filter by, and IPv6 neighbour discovery needs them.
+    fn set_receive_mode(&self, promiscuous: bool, _all_multicast: bool) {
+        self.mode
+            .store(u16::from(promiscuous) | 2, Ordering::Release);
         self.wake.notify()
     }
 }
