@@ -38,6 +38,13 @@ jobs:
       matrix:
         include:
           - root: initramfs
+            suffix: " (1/2)"
+            filters: --shard 1/2
+            artifact: -1
+          - root: initramfs
+            suffix: " (2/2)"
+            filters: --shard 2/2
+            artifact: -2
           - root: disk
             suffix: " (other boots)"
             filters: --skip boot::swap --skip boot::store --skip boot::disk
