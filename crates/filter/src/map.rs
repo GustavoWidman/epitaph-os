@@ -180,6 +180,29 @@ impl<T> Map<T> {
         }
     }
 
+    /// Reads at most `left` values, resuming at a chain and a position
+    /// within it. The cursor owns no reference across changes to the map.
+    pub(crate) fn page(
+        &self,
+        cursor: &mut (usize, usize),
+        left: &mut usize,
+        mut visit: impl FnMut(&T),
+    ) -> bool {
+        while let Some(chain) = self.chains.get(cursor.0) {
+            let nodes = core::iter::successors(chain.as_deref(), |node| node.next.as_deref());
+            for node in nodes.skip(cursor.1) {
+                if *left == 0 {
+                    return false;
+                }
+                visit(&node.value);
+                cursor.1 += 1;
+                *left -= 1;
+            }
+            *cursor = (cursor.0 + 1, 0);
+        }
+        true
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.chains.iter().flat_map(|chain| {
             core::iter::successors(chain.as_deref(), |node| node.next.as_deref())

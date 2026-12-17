@@ -12,6 +12,7 @@ use crate::{
 };
 
 mod matches;
+mod set;
 mod targets;
 
 /// `NFNL_SUBSYS_NFT_COMPAT`
@@ -135,10 +136,22 @@ impl Info {
 }
 
 pub fn parse_match(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expression>> {
+    if attrs.string(NAME, LONGEST + 1)? == Some(b"set") {
+        return Ok(Arc::new(set::Rule::parse(
+            Info::parse(matches::KNOWN, attrs)?,
+            build,
+        )?));
+    }
     Ok(Arc::new(matches::Match::parse(attrs, build)?))
 }
 
 pub fn parse_target(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expression>> {
+    if attrs.string(NAME, LONGEST + 1)? == Some(b"SET") {
+        return Ok(Arc::new(set::Rule::parse(
+            Info::parse(targets::KNOWN, attrs)?,
+            build,
+        )?));
+    }
     Ok(Arc::new(targets::Target::parse(attrs, build)?))
 }
 

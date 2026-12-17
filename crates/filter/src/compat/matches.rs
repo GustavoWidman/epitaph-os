@@ -35,6 +35,7 @@ pub static KNOWN: &[Known] = &[
     known("physdev", &[(0, 66)]),
     known("pkttype", &[(0, 8)]),
     known("rpfilter", &[(0, 1)]),
+    known("set", &[(0, 32), (1, 4), (2, 4), (3, 48), (4, 48)]),
     known("state", &[(0, 4)]),
     Known {
         shown: Some(16),

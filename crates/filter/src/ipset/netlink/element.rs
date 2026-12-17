@@ -1,0 +1,354 @@
+//! A range of hosts is stepped by the set's netmask. A range of networks
+//! is split into the largest aligned blocks it contains.
+
+use super::*;
+
+#[derive(Clone, Copy, Default)]
+struct Range {
+    first: u128,
+    last: u128,
+    prefix: u8,
+    step: u128,
+}
+
+impl Range {
+    fn parse(d: &Attrs, c: &Config, n: usize, network: bool, test: bool) -> Result<Self> {
+        let (ip, to, cidr) = if n == 0 {
+            (IP, IP_TO, CIDR)
+        } else {
+            (IP2, IP2_TO, CIDR2)
+        };
+        let width = c.width();
+        let mut first = d.address(ip, width)?;
+        let bits = if d.has(cidr) { d.byte(cidr)? } else { width };
+        if bits > width || (bits == 0 && !c.fields().contains(&Iface)) {
+            return Err(4104);
+        }
+        let mut last = first;
+        let mut prefix = 0;
+        let mut step = 1;
+        if d.has(to) && !test {
+            if width != 32 {
+                return Err(4356);
+            }
+            last = d.address(to, width)?;
+            if first > last {
+                core::mem::swap(&mut first, &mut last);
+            }
+            if network {
+                if first == 0 && last == u32::MAX as u128 {
+                    return Err(4357);
+                }
+                step = 0;
+                prefix = 33;
+            }
+        } else if network {
+            prefix = bits + 1;
+            first &= mask(bits, width);
+            last = first;
+        } else if !test && bits < width {
+            if width == 128 {
+                return Err(4356);
+            }
+            first &= mask(bits, width);
+            last = first | !mask(bits, width) & u128::from(u32::MAX);
+        }
+        if !network && n == 0 && c.netmask < width {
+            first &= c.mask;
+            last &= c.mask;
+            step = 1 << (width - c.netmask);
+        }
+        Ok(Self {
+            first,
+            last,
+            prefix,
+            step,
+        })
+    }
+    fn values(self) -> impl Iterator<Item = (u128, u8)> {
+        let mut next = Some(self.first);
+        core::iter::from_fn(move || {
+            let ip = next.filter(|&i| i <= self.last)?;
+            let (step, prefix) = if self.step == 0 && self.last > ip {
+                let n = ip.trailing_zeros().min((self.last - ip + 1).ilog2());
+                (1u128 << n, 33 - n as u8)
+            } else {
+                (self.step.max(1), self.prefix)
+            };
+            next = if ip == self.last {
+                None
+            } else {
+                ip.checked_add(step)
+            };
+            Some((ip, prefix))
+        })
+    }
+}
+
+impl Element {
+    fn parse(c: &Config, d: &Attrs, now: u64) -> Result<Self> {
+        for (flag, kinds, error) in [
+            (COUNTERS, &[BYTES, PACKETS][..], 4111),
+            (COMMENT, &[TEXT][..], 4112),
+            (SKBINFO, &[SKBMARK, PRIORITY, QUEUE][..], 4114),
+        ] {
+            if c.flags & flag == 0 && kinds.iter().any(|&k| d.has(k)) {
+                return Err(error);
+            }
+        }
+        if c.timeout.is_none() && d.has(TIMEOUT) {
+            return Err(4107);
+        }
+        let timeout = d.number(TIMEOUT, c.timeout.unwrap_or(0))?;
+        let extra = if c.flags & (COUNTERS | SKBINFO) != 0 || d.has(TEXT) {
+            Some(Box::new(Extension {
+                packets: d.large(PACKETS, u64::MAX)?.into(),
+                bytes: d.large(BYTES, u64::MAX)?.into(),
+                comment: if d.has(TEXT) {
+                    d.string(TEXT, 255)?.into()
+                } else {
+                    Box::default()
+                },
+                skb: Skb {
+                    mark: d.large(SKBMARK, 0)?,
+                    priority: d.number(PRIORITY, 0)?,
+                    queue: if d.has(QUEUE) { d.small(QUEUE)? } else { 0 },
+                },
+            }))
+        } else {
+            None
+        };
+        Ok(Element {
+            flags: d.number(FLAGS, 0)?,
+            expires: expires(now, timeout),
+            extra,
+            ..Element::default()
+        })
+    }
+}
+
+impl Set {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply(
+        &self,
+        sets: &Sets,
+        d: &Attrs,
+        cmd: u8,
+        exist: bool,
+        now: u64,
+        host: &dyn Host,
+        work: &mut usize,
+    ) -> Result<()> {
+        let c = &self.config;
+        let test = cmd == 11;
+        if c.list() {
+            return self.member(sets, d, cmd, exist, now);
+        }
+        let mut ranges = [Range::default(); 2];
+        let mut key = Key::default();
+        let mut mac = 0;
+        let mut ports = 0..=0;
+        let flags = d.number(FLAGS, 0)?;
+        if flags & NOMATCH != 0 && !c.fields().contains(&Net) {
+            return Err(PROTOCOL);
+        }
+        for (i, field) in c.fields().iter().enumerate() {
+            match field {
+                Ip | Net => {
+                    let n = usize::from(i != 0);
+                    ranges[n] = Range::parse(d, c, n, *field == Net, test)?;
+                }
+                Mark => {
+                    if !d.has(MARK) {
+                        return Err(PROTOCOL);
+                    }
+                    key.mark = d.number(MARK, 0)?;
+                }
+                Mac => {
+                    if i != 0 && !d.has(ETHER) {
+                        continue;
+                    }
+                    let mut raw = [0; 8];
+                    raw[2..].copy_from_slice(&d.array::<6>(ETHER)?);
+                    let address = u64::from_be_bytes(raw);
+                    if i == 0 {
+                        ranges[0].first = address.into();
+                        ranges[0].last = address.into();
+                    } else {
+                        mac = address;
+                    }
+                }
+                Iface => {
+                    let name = d.string(IFACE, 15)?;
+                    if name.is_empty() {
+                        return Err(PROTOCOL);
+                    }
+                    let mut bytes = [0; 16];
+                    bytes[..name.len()].copy_from_slice(name);
+                    ranges[1].first = u128::from_be_bytes(bytes);
+                    ranges[1].last = ranges[1].first;
+                    key.prefix.1 = if flags & WILDCARD != 0 {
+                        (name.len() * 8) as u8
+                    } else {
+                        128
+                    };
+                    key.mark = flags & 2;
+                }
+                Port => {
+                    let mut lo = d.small(PORT)?;
+                    let mut hi = if !test && d.has(PORT_TO) {
+                        d.small(PORT_TO)?
+                    } else {
+                        lo
+                    };
+                    if !c.bitmap() {
+                        if !d.has(PROTO) {
+                            return Err(4355);
+                        }
+                        key.proto = d.byte(PROTO)?;
+                        match key.proto {
+                            0 => return Err(4354),
+                            6 | 17 | 33 | 132 | 136 => {}
+                            1 | 58 => hi = lo,
+                            _ => {
+                                lo = 0;
+                                hi = 0;
+                            }
+                        }
+                    }
+                    ports = lo.min(hi)..=lo.max(hi);
+                }
+                Name => return Err(PROTOCOL),
+            }
+        }
+        for (first, x) in ranges[0].values() {
+            for (second, y) in ranges[1].values() {
+                for port in ports.clone() {
+                    *work += 1;
+                    if *work > 1 << 20 {
+                        return Err(4357);
+                    }
+                    if *work % 256 == 0 {
+                        host.breathe();
+                    }
+                    let mut k = Key {
+                        ip: [first, second],
+                        port,
+                        ..key
+                    };
+                    k.prefix.0 = [x, y];
+                    c.normalize(&mut k)?;
+                    if test {
+                        let options = Options {
+                            flags: if flags & NOMATCH != 0 { 128 } else { 0 },
+                            ..Options::default()
+                        };
+                        return self
+                            .lookup(k, mac, now, options, 0)
+                            .map(|_| ())
+                            .ok_or(EXIST);
+                    }
+                    let e = Element {
+                        key: k,
+                        mac: mac.into(),
+                        ..Element::parse(c, d, now)?
+                    };
+                    if c.timeout.is_some() && *work==1 && self.state.lock().count >= c.max {
+                        self.purge(now, false);
+                    }
+                    self.change(e, cmd == 9, exist, now)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn member(&self, sets: &Sets, d: &Attrs, cmd: u8, exist: bool, now: u64) -> Result<()> {
+        let name = d.name(NAME)?;
+        let slot = sets.find(name).ok_or(4352)?;
+        if slot.get().config.list() {
+            return Err(4353);
+        }
+        let before = d.number(FLAGS, 0)? & 1 != 0;
+        if before && !d.has(REF) {
+            return Err(4354);
+        }
+        let reference = if d.has(REF) {
+            Some(sets.find(d.name(REF)?).ok_or(4355)?)
+        } else {
+            None
+        };
+        if self.config.timeout.is_some() {
+            self.purge(now, false)
+        }
+        let mut state = self.state.lock();
+        let position = |s: &Slot| {
+            state
+                .members
+                .iter()
+                .position(|(entry, _)| entry.slot.index == s.index)
+        };
+        let found = position(&slot);
+        let at = if let Some(r) = reference {
+            let p = position(&r).ok_or(4357)?;
+            if cmd != 9
+                && found
+                    != if before {
+                        p.checked_sub(1)
+                    } else {
+                        Some(p + 1)
+                    }
+            {
+                return Err(if cmd == 11 { EXIST } else { 4357 });
+            }
+            p + usize::from(!before)
+        } else {
+            state.members.len()
+        };
+        match cmd {
+            11 => found.map(|_| ()).ok_or(EXIST),
+            10 => {
+                if let Some(i) = found {
+                    let (_, e) = state.members.remove(i);
+                    self.forget(&mut state, &e);
+                } else if !exist {
+                    return Err(EXIST);
+                }
+                Ok(())
+            }
+            _ => {
+                if found.is_some() && !exist {
+                    return Err(EXIST);
+                }
+                if found.is_none() && state.count >= self.config.max {
+                    return Err(4356);
+                }
+                let e = Element::parse(&self.config, d, now)?;
+                let old = found.map_or(0, |i| state.members[i].1.cost());
+                if let Some(ext) = &e.extra {
+                    for count in [&ext.bytes, &ext.packets] {
+                        let _ = count.compare_exchange(u64::MAX, 0, Relaxed, Relaxed);
+                    }
+                }
+                self.budget.change(old, e.cost(), self.limit)?;
+                state.cost = state.cost - old + e.cost();
+                if let Some(i) = found {
+                    state.members[i].1 = e;
+                } else {
+                    state.members.insert(
+                        at,
+                        (
+                            Named {
+                                name: name.into(),
+                                slot,
+                            },
+                            e,
+                        ),
+                    );
+                    state.count += 1;
+                }
+                Ok(())
+            }
+        }
+    }
+}

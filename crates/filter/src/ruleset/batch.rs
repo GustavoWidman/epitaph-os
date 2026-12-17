@@ -267,7 +267,22 @@ fn attempt(
         }
         if header.kind == END {
             ended = true;
-            add(&message, Ok(()), &mut failed);
+            // The packet path can still grow an ipset during the batch.
+            // Reserve the difference before committing live changes.
+            if !failed && batch.check().is_err() {return Attempt::Senseless(last);}
+            let fits = failed
+                || host
+                    .ipsets()
+                    .is_none_or(|sets| sets.rules(ruleset.cost, batch.ruleset.cost, limits.memory));
+            add(
+                &message,
+                if fits {
+                    Ok(())
+                } else {
+                    Err(Errno::ENOMEM.into())
+                },
+                &mut failed,
+            );
             break;
         }
         host.breathe();
@@ -299,9 +314,6 @@ fn attempt(
             acks,
             ..Outcome::default()
         });
-    }
-    if batch.check().is_err() {
-        return Attempt::Senseless(last);
     }
     let seq = batch.reply.seq;
     let (ruleset, mut events) = batch.commit();
@@ -461,6 +473,10 @@ impl<'a> Batch<'a> {
 
     pub fn set(&self, table: u32, place: u32) -> Result<&Arc<Set>> {
         Ok(self.table(table).set(place).ok_or(Errno::ENOENT)?)
+    }
+
+    pub(crate) fn ipsets(&self) -> Option<&crate::ipset::Sets> {
+        self.host.ipsets()
     }
 
     /// Counts what something new takes, or fails when it is too much.
@@ -2017,6 +2033,9 @@ impl Ruleset {
                 table.owner = None;
                 table.flags &= !table_flag::OWNER;
             }
+        }
+        if let Some(sets) = host.ipsets() {
+            sets.rules(self.cost, batch.ruleset.cost, limits.memory);
         }
         batch.commit()
     }
