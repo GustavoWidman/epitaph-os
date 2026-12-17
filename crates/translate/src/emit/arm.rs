@@ -560,7 +560,7 @@ impl Machine for Arm {
             Op::Crc { bits, castagnoli } => self.crc(bits, castagnoli, features.crc32),
             Op::SignedFloat(bits) => self.signed_float(bits),
             Op::Float(op, bits) => self.float_binary(op, bits),
-            Op::Fence => self.barrier(),
+            Op::Fence { .. } => self.barrier(),
             Op::ComparePair(bits) => self.compare_pair(bits),
             Op::StoreExclusivePair(first, second) => self.store_exclusive_pair(first, second),
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),

@@ -14,7 +14,7 @@ pub(super) fn zero_block(b: &Builder, address: Value) {
     }
 }
 
-fn transfer(b: &Builder, addr: Value, r: u8, bits: u8, load: bool, vector: bool) {
+pub(super) fn transfer(b: &Builder, addr: Value, r: u8, bits: u8, load: bool, vector: bool) {
     if vector {
         let lo = crate::VECTOR + 2 * r;
         let second = b.alu(Add, addr, Imm(8));
@@ -111,11 +111,11 @@ pub(super) fn single(b: &Builder, i: &Word) -> Option<()> {
         b.alu(Add, Reg(n), offset)
     } else {
         let mode = i.field(10, 2);
-        if mode == 2 {
+        if mode == 2 && vector {
             return None;
         }
         let updated = b.alu(Add, Reg(n), Imm(i.offset(12, 9, 0)));
-        if mode != 0 {
+        if mode & 1 != 0 {
             if !vector && n != SP && n == r {
                 return None;
             }

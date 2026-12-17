@@ -49,7 +49,7 @@ impl Scan {
                         | Op::StoreQuad(_)
                         | Op::Commit(_)
                         | Op::SkipZero(_)
-                        | Op::Fence
+                        | Op::Fence { .. }
                         | Op::ComparePair(_)
                         | Op::Transfer { .. }
                 )

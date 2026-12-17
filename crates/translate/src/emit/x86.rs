@@ -556,7 +556,8 @@ impl Machine for X86 {
             Op::SignedFloat(bits) => self.signed_to_float(bits),
             Op::Float(op, bits) => self.float_binary(op, bits),
             Op::Transfer { load, slot } => self.transfer_vector(slot, load),
-            Op::Fence => self.mfence(),
+            Op::Fence { full: true } => self.mfence(),
+            Op::Fence { full: false } => {}
             Op::ComparePair(bits) => self.compare_pair(bits),
             Op::StoreExclusivePair(first, second) => self.store_exclusive_pair(first, second),
             Op::Atomic(bits, kind) => self.atomic(kind, bits),

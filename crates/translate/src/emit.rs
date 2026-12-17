@@ -299,8 +299,10 @@ fn body<M: Machine>(
                 if let Some(r) = status {
                     m.read(false, Place::Immediate(0));
                     m.write(Place::State(crate::RESERVATION));
-                    m.read(false, Place::Immediate(1));
-                    m.write(Place::State(r));
+                    if r != 31 {
+                        m.read(false, Place::Immediate(1));
+                        m.write(Place::State(r));
+                    }
                 }
                 m.frame(size, false);
                 m.cache(false);
@@ -318,7 +320,7 @@ fn body<M: Machine>(
                 s.op,
                 Op::Store(..)
                     | Op::SkipZero(_)
-                    | Op::Fence
+                    | Op::Fence { .. }
                     | Op::ComparePair(_)
                     | Op::Transfer { .. }
             ) {

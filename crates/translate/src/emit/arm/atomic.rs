@@ -45,13 +45,18 @@ impl Arm {
         if lse {
             match kind {
                 Atomic::And => self.not_register(2, 2),
+                Atomic::Compare(31) => self.mov(3, 31),
                 Atomic::Compare(r) => self.memory(true, 3, Place::State(r)),
                 _ => {}
             }
             self.lse(kind, bits);
         } else {
             if let Atomic::Compare(r) = kind {
-                self.memory(true, 5, Place::State(r));
+                if r == 31 {
+                    self.mov(5, 31)
+                } else {
+                    self.memory(true, 5, Place::State(r));
+                }
                 if bits != 64 {
                     self.extend_low(5, 5, bits, false);
                 }

@@ -33,7 +33,11 @@ impl X86 {
         }
         if let Atomic::Compare(r) = kind {
             self.mov(2, 0);
-            self.memory(LOAD, 0, Place::State(r));
+            if r == 31 {
+                self.materialize(0, Place::Immediate(0));
+            } else {
+                self.memory(LOAD, 0, Place::State(r));
+            }
         }
         self.atomic_source(kind, bits);
         if !matches!(kind, Atomic::Compare(_)) {

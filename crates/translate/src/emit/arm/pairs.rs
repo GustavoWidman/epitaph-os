@@ -126,7 +126,8 @@ impl Arm {
                     access.offset,
                 ),
             }
-            // Only the first address in the pair can fault.
+            // Either access can fault. Both restart at a.pc so the
+            // entire pair is retried before the next instruction.
             sites.push(Site {
                 pc: b.pc,
                 offset: self.code.len(),

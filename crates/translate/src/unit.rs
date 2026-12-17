@@ -136,7 +136,7 @@ fn graph<B: AsRef<[u8]>>(
             if matches!(exit, Exit::Divide(_)) {
                 // Pass the fetched divisor in the branch operand register.
                 // Only the slow path needs its memory home.
-                debug_assert_eq!(last.writes[0].0, crate::DIVISOR);
+                assert_eq!(last.writes[0].0, crate::DIVISOR);
                 last.writes[0].0 = PC;
             }
             if let Some(cond) = last.predicate {
