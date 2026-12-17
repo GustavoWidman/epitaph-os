@@ -336,6 +336,9 @@ impl Set {
                     true
                 }
             });
+            if members.len() <= members.capacity() / 4 {
+                members.shrink_to_fit();
+            }
             state.members = members;
         }
         self.purge_parts(now, flush, 0, 1);
@@ -353,9 +356,7 @@ impl Set {
                     true
                 }
             });
-            if map.is_empty() {
-                *map = Map::new();
-            }
+            map.compact();
             self.generation.fetch_add(1, Release);
         }
     }
@@ -393,6 +394,7 @@ impl Set {
             let found = old.as_ref().is_some_and(|e| !e.expired(now));
             if let Some(e) = old {
                 self.forget(&mut state, &e);
+                map.compact();
                 self.generation.fetch_add(1, Release);
             }
             return if found || exist { Ok(()) } else { Err(EXIST) };
@@ -402,11 +404,14 @@ impl Set {
                 return Err(FULL);
             }
             drop(map);
-            for part in &self.parts {
+            // Start in a part chosen by the incoming key's secret hash.
+            let start = hash as usize & (self.parts.len() - 1);
+            for part in self.parts[start..].iter().chain(&self.parts[..start]) {
                 let mut part = part.lock();
                 let victim = part.iter().next().map(|e| e.key);
                 if let Some(k) = victim {
                     old = part.remove(k.hash(self.secret), |e| e.key == k);
+                    part.compact();
                     break;
                 }
             }
@@ -491,6 +496,10 @@ pub struct Sets {
 }
 
 impl Sets {
+    pub(crate) fn available(&self, old: usize, limit: usize) -> usize {
+        limit.saturating_sub(self.budget.used.load(Relaxed).saturating_sub(old))
+    }
+
     pub(crate) fn rules(&self, old: usize, new: usize, limit: usize) -> bool {
         self.budget.change(old, new, limit).is_ok()
     }

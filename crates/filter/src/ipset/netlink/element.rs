@@ -310,6 +310,9 @@ impl Set {
             10 => {
                 if let Some(i) = found {
                     let (_, e) = state.members.remove(i);
+                    if state.members.len() <= state.members.capacity() / 4 {
+                        state.members.shrink_to_fit();
+                    }
                     self.forget(&mut state, &e);
                 } else if !exist {
                     return Err(EXIST);
