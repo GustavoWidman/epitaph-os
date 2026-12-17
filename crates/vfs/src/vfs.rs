@@ -16,11 +16,11 @@ use crate::inotify;
 use crate::mount::{cover, Mount, MountFlags, Mounted};
 use crate::mount_ns::{MountNs, NewMount};
 use crate::path::Path;
-use crate::walk::{Last, Parent, Start, Walk};
+use crate::walk::{Last, Parent, Role, Start, Walk};
 use crate::{
-    Access, AclKind, Acls, Change, Dev, Errno, FdTable, FileSystem, FileType, FsContext, Handle,
-    Inode, Metadata, NewNode, NodeKind, RenameMode, Result, SleepyMutex, PATH_MAX, S_ISGID,
-    WHITEOUT_DEV,
+    shared_dirs, Access, AclKind, Acls, Change, Dev, Errno, FdTable, FileSystem, FileType,
+    FsContext, Handle, Inode, Metadata, NewNode, NodeKind, RenameMode, Result, SleepyMutex,
+    PATH_MAX, S_ISGID, WHITEOUT_DEV,
 };
 
 pub const RENAME_NOREPLACE: u32 = 1;
@@ -627,9 +627,12 @@ impl Vfs {
                     if flags.contains(OpenFlags::O_NOFOLLOW) {
                         return Err(Errno::ELOOP);
                     }
-                    parent = walk.follow(&parent.dir, &existing)?;
+                    parent = walk.follow(&parent.dir, &existing, Role::Target)?;
                 }
-                Ok(existing) => return Ok((existing, false)),
+                Ok(existing) => {
+                    shared_dirs::may_open_instead(caller.cred, &parent.dir, &existing)?;
+                    return Ok((existing, false));
+                }
                 Err(Errno::ENOENT) => {
                     if parent.dir.read_only() {
                         return Err(Errno::EROFS);
@@ -806,6 +809,7 @@ impl Vfs {
         if !Arc::ptr_eq(&old.mount, &dir.mount) {
             return Err(Errno::EXDEV);
         }
+        shared_dirs::may_link(caller.cred, &old)?;
         if old.has_flag(crate::flags::PROTECTED) {
             return Err(Errno::EPERM);
         }
