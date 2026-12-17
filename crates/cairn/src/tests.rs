@@ -480,3 +480,33 @@ fn sync_after_unlink() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn colliding_names_survive_replay_and_removal() -> Result<()> {
+    let a = b"u\nz\xeez,\x10\nh\xc4(\xb2F\x84Z\x8c\xfa";
+    let b = b"\x85^\x08\xe4\x8e\x18p<j\x9c:\xd2^\x8e^\xb2\xe0";
+    assert_ne!(a, b);
+    assert_eq!(files::name_key(ROOT, a), files::name_key(ROOT, b));
+    let mut fs = Volume::format(Disk::default())?;
+    let first = fs.file(ROOT, a, b"first")?;
+    let second = fs.mkdir(ROOT, b)?;
+    assert_eq!(fs.file(ROOT, a, b""), Err(Error::Exists));
+    assert_eq!(fs.mkdir(ROOT, b), Err(Error::Exists));
+    fs.fsync(ROOT)?;
+    let mut fs = Volume::mount(fs.disk)?;
+    assert_eq!(fs.list(ROOT)?.len(), 2);
+    assert_eq!(fs.lookup(ROOT, a)?, first);
+    assert_eq!(fs.lookup(ROOT, b)?, second);
+    fs.checkpoint()?;
+    let mut fs = Volume::mount(fs.disk)?;
+    fs.remove(ROOT, a)?;
+    fs.fsync(ROOT)?;
+    let mut fs = Volume::mount(fs.disk)?;
+    assert_eq!(fs.lookup(ROOT, a), Err(Error::Missing));
+    assert_eq!(fs.lookup(ROOT, b)?, second);
+    fs.file(ROOT, a, b"again")?;
+    fs.remove(ROOT, a)?;
+    fs.remove(ROOT, b)?;
+    assert!(fs.list(ROOT)?.is_empty());
+    Ok(())
+}
