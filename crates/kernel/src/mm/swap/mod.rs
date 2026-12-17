@@ -155,11 +155,13 @@ pub struct Pushed {
 /// table maps, an entry in swap that the table names instead once the
 /// caller has taken the frame out of it. The page goes to the swap cache,
 /// which keeps the frame until it is written. `None` if no area has room,
-/// or its group may not have more in swap.
+/// its group may not have more in swap, or its slot is in an area that
+/// `swapoff` empties.
 pub fn push_out(frame: PhysAddr) -> Option<Pushed> {
     let pfn = frame.pfn() as u32;
     if let Some(entry) = entry_of(frame) {
-        let area = area(entry.area())?;
+        // Not back to an area that swapoff empties.
+        let area = area(entry.area()).filter(|area| area.is_taking())?;
         let mut slots = area.slots.lock();
         if slots.get(entry.slot()).frame() != Some(pfn) || !slots.add(entry.slot()) {
             return None;

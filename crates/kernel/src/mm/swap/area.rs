@@ -339,8 +339,23 @@ fn empty(area: &Area) -> Result<(), Errno> {
     Ok(())
 }
 
+/// A frame for a page that `swapoff` reads back, from memory that the
+/// machine has to spare, or that files or other areas give back for it.
+/// `None` once nothing more goes: `swapoff` then fails rather than end a
+/// process for its pages.
+fn frame_to_read_into() -> Option<PhysAddr> {
+    const AT_ONCE: u64 = 64;
+    while frame::shortage() > 0 {
+        let taken = crate::cgroup::memory::reclaim_files(AT_ONCE);
+        if taken == 0 && super::reclaim(None, AT_ONCE) == 0 {
+            return None;
+        }
+    }
+    frame::alloc_frame(Purpose::Program)
+}
+
 /// Reads every page of `area` that is named and not in memory into the
-/// swap cache, waiting for memory for each. `ENOMEM` if there is none.
+/// swap cache. `ENOMEM` once the machine has no memory left for them.
 fn read_all(area: &Area) -> Result<(), Errno> {
     let mut from = 0;
     loop {
@@ -362,18 +377,15 @@ fn read_all(area: &Area) -> Result<(), Errno> {
         from = wanted[count - 1] + 1;
         let mut frames = [PhysAddr::new(0); READ_AT_ONCE];
         for frame in &mut frames[..count] {
-            *frame = loop {
-                match frame::alloc_frame(Purpose::Program) {
-                    Some(frame) => break frame,
-                    None if crate::cgroup::memory::wait_for_some() => {}
-                    None => {
-                        let taken = &frames[..count];
-                        taken
-                            .iter()
-                            .filter(|f| f.as_u64() != 0)
-                            .for_each(|&f| frame::put_frames(f));
-                        return Err(Errno::ENOMEM);
-                    }
+            *frame = match frame_to_read_into() {
+                Some(frame) => frame,
+                None => {
+                    let taken = &frames[..count];
+                    taken
+                        .iter()
+                        .filter(|f| f.as_u64() != 0)
+                        .for_each(|&f| frame::put_frames(f));
+                    return Err(Errno::ENOMEM);
                 }
             };
         }
