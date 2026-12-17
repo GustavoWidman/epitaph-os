@@ -72,6 +72,20 @@ fn request(kind: &str, name: &str, ring: i32) -> Key {
     call(Sys::request_key, args).map(|key| key as i32)
 }
 
+/// [`request`] for one to be made, which takes `/sbin/request-key`.
+fn request_anew(kind: &str, name: &str, ring: i32) -> Key {
+    let (kind, name, callout) = (text(kind), text(name), text("how"));
+    let args = [at(&kind), at(&name), at(&callout), ring as u64];
+    call(Sys::request_key, args).map(|key| key as i32)
+}
+
+/// The keys in a keyring.
+fn listed(ring: i32) -> Vec<i32> {
+    let serials = must(bytes(READ, ring), "read a keyring");
+    let (serials, _) = serials.as_chunks::<4>();
+    serials.iter().copied().map(i32::from_ne_bytes).collect()
+}
+
 fn bytes(operation: u64, key: i32) -> Result<Vec<u8>, i32> {
     let len = ctl(operation, [key.into(), 0, 0, 0])?;
     let mut data = vec![0u8; len as usize];
@@ -197,6 +211,69 @@ fn keyrings() {
 }
 
 /// The keyrings of a thread, a process and a user.
+/// A key that nobody could make stands for that for a while.
+fn negative() {
+    must(one(JOIN_SESSION, 0), "a session");
+    let made = request_anew("user", "wanted", PROCESS);
+    expect(made, Err(ENOENT), "no program to make it");
+    let negative = listed(PROCESS)[0];
+    let name = described(negative);
+    expect(name.ends_with(";wanted"), true, "what it is called");
+    let used = [
+        one(READ, negative),
+        two(LINK, negative, SESSION),
+        one(REVOKE, negative),
+        one(INVALIDATE, negative),
+    ];
+    expect(used, [Err(ENOKEY); 4], "using it");
+    let again = request_anew("user", "wanted", 0);
+    expect(again, Err(ENOKEY), "asking again");
+    expect(two(UNLINK, negative, PROCESS), Ok(0), "dropping it");
+    let made = request_anew("user", "wanted", PROCESS);
+    expect(made, Err(ENOENT), "asking once it is gone");
+    let key = listed(PROCESS)[0];
+    let added = add("user", "wanted", "here", PROCESS);
+    expect(added, Ok(key), "adding what was wanted");
+    expect(data(key), Ok("here".into()), "its payload");
+
+    // The session's keyring is where it goes without another, if the caller
+    // may write there.
+    expect(listed(SESSION), vec![], "a new session");
+    must(one(CLEAR, PROCESS), "clear the process's keyring");
+    must(one(SET_REQKEY_KEYRING, 3), "to the session's keyring");
+    let made = request_anew("user", "other", 0);
+    expect(made, Err(ENOENT), "into the session's keyring");
+    expect(listed(SESSION).len(), 1, "what is in it");
+    must(two(SETPERM, SESSION, 0x0b00_0000), "take writing away");
+    let made = request_anew("user", "third", 0);
+    expect(made, Err(EACCES), "into a keyring it may not write to");
+    expect(listed(SESSION).len(), 1, "what is in it still");
+}
+
+/// What a user's keys may take, to the byte.
+fn quota() {
+    become_user(2000, 2000, &[]);
+    let used = || {
+        let users = must(fs::read_to_string("/proc/key-users"), "the users");
+        let line = users.lines().find(|line| line.starts_with(" 2000:"));
+        let bytes = line.and_then(|line| line.split_whitespace().last());
+        let (used, most) = bytes
+            .and_then(|bytes| bytes.split_once('/'))
+            .expect("bytes");
+        let number = |text: &str| must(text.parse::<usize>(), "a number");
+        (number(used), number(most))
+    };
+    must(add("user", "first", "x", THREAD), "the first key");
+    let (before, most) = used();
+    // The name has its NUL, and a link takes 4 bytes.
+    let room = most - before - "name".len() - 1 - 4;
+    let payload = "x".repeat(room + 1);
+    expect(add("user", "name", &payload, THREAD), Err(EDQUOT), "a byte");
+    expect(used(), (before, most), "what that left");
+    must(add("user", "name", &payload[1..], THREAD), "all there is");
+    expect(used(), (most, most), "what that took");
+}
+
 fn own() {
     for (which, name) in [(THREAD, "_tid"), (PROCESS, "_pid")] {
         expect(one(GET_KEYRING_ID, which), Err(ENOKEY), name);
@@ -310,10 +387,12 @@ fn files() {
 }
 
 fn main() {
-    let checks: [(&str, fn()); 7] = [
+    let checks: [(&str, fn()); 9] = [
         ("containers", containers),
         ("changed", changed),
         ("keyrings", keyrings),
+        ("negative", negative),
+        ("quota", quota),
         ("own", own),
         ("owners", owners),
         ("to_the_parent", to_the_parent),

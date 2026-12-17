@@ -75,6 +75,10 @@ impl Search<'_> {
                 }
                 return Verdict::Withheld;
             }
+            if body.negative {
+                self.failure = Errno::ENOKEY;
+                return Verdict::Withheld;
+            }
         }
         if self.wanted.is_some_and(|wanted| !Arc::ptr_eq(wanted, key)) {
             return Verdict::Other;

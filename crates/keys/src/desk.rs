@@ -12,7 +12,9 @@ use cred::{Capability, Cred};
 use spin::{Mutex, MutexGuard};
 
 use crate::held::Held;
-use crate::key::{Body, Index, Key, KeyType, Need, ALL, LINK_BYTES, OWNER, PERMISSIONS, POSSESSOR};
+use crate::key::{
+    Body, Index, Key, KeyType, Need, Room, ALL, LINK_BYTES, OWNER, PERMISSIONS, POSSESSOR,
+};
 use crate::search::{check_nesting, possessed, Search};
 use crate::{Keys, OfUser, Result, State};
 
@@ -25,6 +27,18 @@ const USER_SESSION_KEYRING: i32 = -5;
 /// program that makes a key on request has.
 const REQUEST_KEYS: [i32; 2] = [-7, -8];
 
+/// The `KEY_REQKEY_DEFL_*`: which keyring gets keys made on request. The
+/// default is the first there is of the thread's, the process's and the
+/// session's.
+const DEFAULT: i32 = 0;
+const THREAD: i32 = 1;
+const PROCESS: i32 = 2;
+const SESSION: i32 = 3;
+const USER: i32 = 4;
+const USER_SESSION: i32 = 5;
+/// That of the thread for which a program makes a key, or the default.
+const REQUESTOR: i32 = 7;
+
 /// `KEYCTL_MOVE_EXCL`: to fail where the key would take another's place.
 const MOVE_EXCL: u32 = 1;
 
@@ -34,6 +48,22 @@ const OF_THREAD: u32 = ALL << POSSESSOR | (Need::View as u32) << OWNER;
 const OF_SESSION: u32 = OF_THREAD | (Need::Read as u32) << OWNER;
 const OF_NAMED_SESSION: u32 = OF_SESSION | (Need::Link as u32) << OWNER;
 const OF_USER: u32 = (ALL & !(Need::SetAttr as u32)) << POSSESSOR | ALL << OWNER;
+
+/// For how many seconds a key that could not be made says so.
+const NEGATIVE_FOR: i64 = 60;
+
+/// The permissions of a new key that is no keyring's of the above.
+fn of_new(kind: KeyType) -> u32 {
+    let mut possessor = Need::View as u32
+        | Need::Search as u32
+        | Need::Link as u32
+        | Need::SetAttr as u32
+        | Need::Write as u32;
+    if kind.readable() {
+        possessor |= Need::Read as u32;
+    }
+    possessor << POSSESSOR | (Need::View as u32) << OWNER
+}
 
 /// A key someone asked for by its number, and whether they possess it.
 struct Found {
@@ -65,6 +95,20 @@ impl Desk<'_> {
     /// may use as `need` says.
     fn find(&mut self, id: i32, missing: Missing, need: Need) -> Result<Found> {
         let found = self.name(id, missing)?;
+        if found.key.body.lock().negative {
+            return Err(Errno::ENOKEY);
+        }
+        self.check(found, need)
+    }
+
+    /// [`Desk::find`] for what may be done to a key that could not be made
+    /// as well.
+    fn find_any(&mut self, id: i32, missing: Missing, need: Need) -> Result<Found> {
+        let found = self.name(id, missing)?;
+        self.check(found, need)
+    }
+
+    fn check(&self, found: Found, need: Need) -> Result<Found> {
         found.key.valid(self.now)?;
         found.key.permits(self.cred, found.possessed, need)?;
         Ok(found)
@@ -180,6 +224,7 @@ impl Desk<'_> {
                 expiry: None,
                 revoked: None,
                 invalid: false,
+                negative: false,
                 restricted: false,
                 payload: Vec::new(),
                 links: BTreeMap::new(),
@@ -311,7 +356,8 @@ impl Desk<'_> {
         let usable = called.filter(|key| {
             let known = {
                 let body = key.body.lock();
-                body.revoked.is_none() && ns.local_uid(body.user.uid).is_some()
+                let usable = body.revoked.is_none() && !body.negative;
+                usable && ns.local_uid(body.user.uid).is_some()
             };
             known && key.permits(self.cred, false, Need::Search).is_ok()
         });
@@ -333,6 +379,18 @@ impl Desk<'_> {
             true => Err(Errno::EPERM),
             false => Ok(()),
         }
+    }
+
+    /// Keeps the room in the quota that a link to `index` in `ring` takes,
+    /// until there is one. Fails as [`Desk::check_room`] does.
+    fn reserve(&self, ring: &Key, index: &Index) -> Result<Room> {
+        self.check_room(ring, index)?;
+        let body = ring.body.lock();
+        let bytes = match body.links.contains_key(index) {
+            true => 0,
+            false => LINK_BYTES,
+        };
+        Ok(Room::new(body.user.clone(), bytes))
     }
 
     /// Puts `key` in `ring`, in place of one of the same type and
@@ -382,7 +440,9 @@ impl Desk<'_> {
 
     fn change(&self, key: &Key, payload: Vec<u8>) -> Result<()> {
         self.fill(key, payload)?;
-        key.body.lock().expiry = None;
+        let mut body = key.body.lock();
+        body.expiry = None;
+        body.negative = false;
         Ok(())
     }
 
@@ -403,32 +463,34 @@ impl Desk<'_> {
         kind.takes(&payload)?;
         let description = description.ok_or(Errno::EINVAL)?;
         let index = (kind, Arc::from(description));
-        self.check_room(&ring.key, &index)?;
+        let room = self.reserve(&ring.key, &index)?;
         let there = ring.key.body.lock().links.get(&index).cloned();
         if let Some(key) = there.filter(|key| kind.updatable() && !key.body.lock().gone()) {
             key.permits(self.cred, ring.possessed, Need::Write)?;
             self.change(&key, payload)?;
             return Ok(key.serial);
         }
-        let mut may = Need::View as u32
-            | Need::Search as u32
-            | Need::Link as u32
-            | Need::SetAttr as u32
-            | Need::Write as u32;
-        if kind.readable() {
-            may |= Need::Read as u32;
-        }
-        let perm = may << POSSESSOR | (Need::View as u32) << OWNER;
-        let key = self.make(index, (self.cred.fsuid, self.cred.fsgid), perm, false)?;
+        let owner = (self.cred.fsuid, self.cred.fsgid);
+        let key = self.make(index, owner, of_new(kind), false)?;
         self.fill(&key, payload)?;
         let key = self.publish(key);
+        drop(room);
         put(&ring.key, &key);
         Ok(key.serial)
     }
 
     /// `request_key`: the key of this type and description in the thread's
-    /// keyrings, which goes into the keyring `to` as well.
-    pub fn request(&mut self, kind: &[u8], description: &[u8], to: Option<i32>) -> Result<i32> {
+    /// keyrings, which goes into the keyring `to` as well. With `makes`, the
+    /// caller wants one that is not there made. There is no program that
+    /// would, so that fails with `ENOENT`, and a negative key in `to` says
+    /// so to those who ask next.
+    pub fn request(
+        &mut self,
+        kind: &[u8],
+        description: &[u8],
+        to: Option<i32>,
+        makes: bool,
+    ) -> Result<i32> {
         let to = match to {
             Some(to) => Some(self.find(to, Missing::Make, Need::Write)?.key),
             None => None,
@@ -437,12 +499,63 @@ impl Desk<'_> {
         let index = (kind, Arc::from(description));
         let mut search = self.search(&index);
         search.skips_expired = true;
-        let found = self.search_held(&mut search);
-        let key = found.map_err(|err| match err {
-            Errno::EAGAIN => Errno::ENOKEY,
-            err => err,
-        })?;
-        self.lead(&key, true, to)
+        match self.search_held(&mut search) {
+            Ok(key) => self.lead(&key, true, to),
+            Err(Errno::EAGAIN) if makes => {
+                self.refuse(index, to)?;
+                Err(Errno::ENOENT)
+            }
+            Err(Errno::EAGAIN) => Err(Errno::ENOKEY),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Puts a negative key in `to`, or where the thread wants keys that are
+    /// made on request.
+    fn refuse(&mut self, index: Index, to: Option<Arc<Key>>) -> Result<()> {
+        let to = match to {
+            Some(to) => to,
+            None => self.default_ring()?,
+        };
+        if to.kind() != KeyType::Keyring {
+            return Err(Errno::ENOTDIR);
+        }
+        let room = self.reserve(&to, &index)?;
+        let owner = (self.cred.fsuid, self.cred.fsgid);
+        let perm = of_new(index.0);
+        let mut key = self.make(index, owner, perm, false)?;
+        let body = key.body.get_mut();
+        body.negative = true;
+        body.expiry = Some(self.now.saturating_add(NEGATIVE_FOR));
+        let key = self.publish(key);
+        drop(room);
+        put(&to, &key);
+        Ok(())
+    }
+
+    /// The keyring that `KEYCTL_SET_REQKEY_KEYRING` chose, or the next one
+    /// that there is. `EACCES` if the thread may not add to it.
+    fn default_ring(&mut self) -> Result<Arc<Key>> {
+        let held = &self.held;
+        let choice = held.default;
+        let thread = held.thread.clone();
+        let thread = thread.filter(|_| matches!(choice, DEFAULT | THREAD | REQUESTOR));
+        let process = held.process.clone();
+        let process = process.filter(|_| matches!(choice, DEFAULT..=PROCESS | REQUESTOR));
+        let session = held.session.clone();
+        let session = session.filter(|_| matches!(choice, DEFAULT..=SESSION | REQUESTOR));
+        let ring = match thread.or(process).or(session) {
+            Some(ring) => ring,
+            None => {
+                let (user, session) = self.of_user()?;
+                match choice {
+                    USER => user,
+                    _ => session,
+                }
+            }
+        };
+        ring.permits(self.cred, true, Need::Write)?;
+        Ok(ring)
     }
 
     /// The number of `key`, which a search found, once it is in `to`.
@@ -577,7 +690,7 @@ impl Desk<'_> {
     /// `KEYCTL_DESCRIBE`: the type, owner, group, permissions and
     /// description, with a NUL at the end.
     pub fn describe(&mut self, id: i32) -> Result<Vec<u8>> {
-        let key = self.find(id, Missing::Fail, Need::View)?.key;
+        let key = self.find_any(id, Missing::Fail, Need::View)?.key;
         let body = key.body.lock();
         let ns = &self.cred.user_ns;
         let (uid, gid) = (ns.shown_uid(body.uid), ns.shown_gid(body.gid));
@@ -594,6 +707,9 @@ impl Desk<'_> {
     pub fn read(&mut self, id: i32) -> Result<(KeyType, Vec<u8>)> {
         let found = self.name(id, Missing::Fail).map_err(|_| Errno::ENOKEY)?;
         let key = found.key;
+        if key.body.lock().negative {
+            return Err(Errno::ENOKEY);
+        }
         let readable = key.permits(self.cred, found.possessed, Need::Read);
         if !found.possessed {
             readable?;
@@ -624,7 +740,7 @@ impl Desk<'_> {
         if uid.is_none() && gid.is_none() {
             return Ok(());
         }
-        let key = self.find(id, Missing::Make, Need::SetAttr)?.key;
+        let key = self.find_any(id, Missing::Make, Need::SetAttr)?.key;
         let (old_uid, old_gid) = {
             let body = key.body.lock();
             (body.uid, body.gid)
@@ -657,7 +773,7 @@ impl Desk<'_> {
         if perm & !PERMISSIONS != 0 {
             return Err(Errno::EINVAL);
         }
-        let key = self.find(id, Missing::Make, Need::SetAttr)?.key;
+        let key = self.find_any(id, Missing::Make, Need::SetAttr)?.key;
         let mut body = key.body.lock();
         if body.uid != self.cred.fsuid && !self.rules() {
             return Err(Errno::EACCES);
@@ -668,7 +784,7 @@ impl Desk<'_> {
 
     /// `KEYCTL_SET_TIMEOUT`: has a key expire in `seconds`, or never for 0.
     pub fn set_timeout(&mut self, id: i32, seconds: u32) -> Result<()> {
-        let key = self.find(id, Missing::Make, Need::SetAttr)?.key;
+        let key = self.find_any(id, Missing::Make, Need::SetAttr)?.key;
         let expiry = self.now.saturating_add(seconds.into());
         key.body.lock().expiry = (seconds != 0).then_some(expiry);
         Ok(())
@@ -696,23 +812,25 @@ impl Desk<'_> {
     }
 
     /// `KEYCTL_GET_SECURITY`: whether the thread may ask for the label of a
-    /// key, which none has.
+    /// key, which none has. One that it may not view is as good as none,
+    /// unless the thread is the program that makes it, which none is.
     pub fn may_view(&mut self, id: i32) -> Result<()> {
-        self.find(id, Missing::Fail, Need::View).map(drop)
+        match self.find_any(id, Missing::Fail, Need::View) {
+            Err(Errno::EACCES) => Err(Errno::ENOKEY),
+            found => found.map(drop),
+        }
     }
 
     /// `KEYCTL_SET_REQKEY_KEYRING`: remembers which keyring programs that
     /// make keys on request put them in, and returns the one before.
     pub fn set_default(&mut self, to: i32) -> Result<i32> {
         const NO_CHANGE: i32 = -1;
-        const THREAD: i32 = 1;
-        const PROCESS: i32 = 2;
         let old = self.held.default;
         match to {
             NO_CHANGE => return Ok(old),
             THREAD => drop(self.name(THREAD_KEYRING, Missing::Make)?),
             PROCESS => drop(self.name(PROCESS_KEYRING, Missing::Make)?),
-            0 | 3 | 4 | 5 | 7 => {}
+            DEFAULT | SESSION | USER | USER_SESSION | REQUESTOR => {}
             _ => return Err(Errno::EINVAL),
         }
         self.held.default = to;
@@ -737,19 +855,21 @@ impl Desk<'_> {
             let body = key.body.lock();
             let flag = |set: bool, letter: char| if set { letter } else { '-' };
             let (revoked, invalid) = (flag(body.revoked.is_some(), 'R'), flag(body.invalid, 'i'));
+            let negative = flag(body.negative, 'N');
             // The look itself holds one.
             let uses = Arc::strong_count(&key) - 1;
             let left = time_left(&body, self.now);
             let (uid, gid) = (ns.shown_uid(body.uid), ns.shown_gid(body.gid));
             let _ = write!(
                 out,
-                "{:08x} I{revoked}-Q--{invalid} {uses:5} {left:>4} {:08x} {uid:5} {gid:5} {:<9} {}",
+                "{:08x} I{revoked}-Q-{negative}{invalid} {uses:5} {left:>4} {:08x} {uid:5} {gid:5} {:<9} {}",
                 key.serial,
                 body.perm,
                 key.kind().name(),
                 String::from_utf8_lossy(key.description()),
             );
             let _ = match (key.kind(), body.links.len()) {
+                _ if body.negative => writeln!(out),
                 (KeyType::Keyring, 0) => writeln!(out, ": empty"),
                 (KeyType::Keyring, count) => writeln!(out, ": {count}"),
                 _ => writeln!(out, ": {}", body.payload.len()),

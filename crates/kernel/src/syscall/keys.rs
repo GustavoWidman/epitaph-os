@@ -121,14 +121,16 @@ pub fn add_key(type_: u64, description: u64, payload: u64, len: u64, ring: i32) 
 }
 
 /// `request_key`. No program is started that would make a key that is not
-/// there from the text at `callout`.
+/// there from the text at `callout`, as on a Linux without
+/// `/sbin/request-key`.
 pub fn request_key(type_: u64, description: u64, callout: u64, ring: i32) -> Result {
     let kind = kind(type_)?;
     let description = string(description, DESCRIPTION_MAX)?;
     if callout != 0 {
         string(callout, PAGE_SIZE)?;
     }
-    let key = with_keys(|mut keys| keys.request(&kind, &description, destination(ring)))?;
+    let (to, makes) = (destination(ring), callout != 0);
+    let key = with_keys(|mut keys| keys.request(&kind, &description, to, makes))?;
     Ok(key as u64)
 }
 

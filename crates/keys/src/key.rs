@@ -150,6 +150,9 @@ pub(crate) struct Body {
     pub(crate) expiry: Option<i64>,
     pub(crate) revoked: Option<i64>,
     pub(crate) invalid: bool,
+    /// There was nobody to make it. It stands for that until it expires, so
+    /// that those who look for it do not ask again.
+    pub(crate) negative: bool,
     /// Whether the keyring takes no more links.
     pub(crate) restricted: bool,
     pub(crate) payload: Vec<u8>,
@@ -235,6 +238,25 @@ impl Key {
             0 => Err(Errno::EACCES),
             _ => Ok(()),
         }
+    }
+}
+
+/// Bytes that count for a user until this is dropped.
+pub(crate) struct Room {
+    user: Arc<User>,
+    bytes: usize,
+}
+
+impl Room {
+    pub(crate) fn new(user: Arc<User>, bytes: usize) -> Room {
+        user.take(0, bytes);
+        Room { user, bytes }
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.user.give_back(0, self.bytes);
     }
 }
 
