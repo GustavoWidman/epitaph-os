@@ -1,0 +1,521 @@
+//! The x87 register stack is stored in logical ST order. A memory
+//! operation runs in generated code before committing status or a pop.
+//! Rounded stores are prepared whenever ST(0) or the control word changes.
+
+mod fx;
+mod mmx;
+mod number;
+use super::{Operand, Reader};
+use crate::{
+    ir::{Alu::*, Value::*},
+    State,
+};
+use core::cmp::Ordering;
+use number::{Number, Rounding, INVALID, ROUNDED_UP};
+
+const TOP: u16 = 7 << 11;
+const C0: u16 = 1 << 8;
+const C2: u16 = 1 << 10;
+const C3: u16 = 1 << 14;
+const STACK_FAULT: u16 = 1 << 6;
+const CONTROL: u8 = crate::X87 + 10;
+const STORES: u8 = CONTROL + 1;
+
+/// Extended precision values, their control and status words, and the
+/// narrow forms of the top value used by generated memory stores.
+#[repr(C)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FloatingStack {
+    values: [u64; 8],
+    high: [u16; 8],
+    control: u16,
+    status: u16,
+    empty: u16,
+    reserved: u16,
+    stores: [u64; 5],
+}
+
+impl Default for FloatingStack {
+    fn default() -> Self {
+        let mut stack = Self {
+            values: [Number::INDEFINITE.parts().0; 8],
+            high: [Number::INDEFINITE.parts().1; 8],
+            control: 0x037f,
+            status: 0,
+            empty: 0xff,
+            reserved: 0,
+            stores: [0; 5],
+        };
+        stack.prepare();
+        stack
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Binary {
+    Add,
+    Mul,
+    Sub,
+    Div,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Input {
+    Float(u8),
+    Integer(u8),
+    Truncate(u8),
+    Register(u8),
+    Zero,
+    One,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Initialize,
+    Restore,
+    Empty,
+    Mmx(Option<u8>),
+    Clear,
+    Control,
+    Load(Input),
+    Save(Input, bool),
+    Exchange(u8),
+    Conditional {
+        src: u8,
+        condition: u8,
+        invert: bool,
+    },
+    Sign(bool),
+    Remainder(bool),
+    Integral,
+    Sqrt,
+    Calculate {
+        kind: Binary,
+        src: Input,
+        dst: u8,
+        reverse: bool,
+        pop: bool,
+    },
+    Compare {
+        src: Input,
+        quiet: bool,
+        pop: u8,
+        flags: bool,
+    },
+}
+
+/// The register operation that remains after the memory access has
+/// succeeded. Complete it before dispatching the next guest instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct X87(Action);
+
+impl FloatingStack {
+    fn top(&self) -> u16 {
+        (self.status & TOP) >> 11
+    }
+
+    fn read(&mut self, index: u8) -> Number {
+        if self.empty & (1 << index) != 0 {
+            self.status |= INVALID | STACK_FAULT;
+            return Number::INDEFINITE;
+        }
+        Number::extended(self.values[index as usize], self.high[index as usize])
+    }
+    fn write(&mut self, index: u8, value: Number) {
+        self.empty &= !(1 << index);
+        (self.values[index as usize], self.high[index as usize]) = value.parts();
+    }
+    fn push(&mut self, mut value: Number) {
+        if self.empty & 0x80 == 0 {
+            self.status |= INVALID | STACK_FAULT | ROUNDED_UP;
+            value = Number::INDEFINITE;
+        }
+        self.status = (self.status & !TOP) | ((self.top().wrapping_sub(1) & 7) << 11);
+        self.values.rotate_right(1);
+        self.high.rotate_right(1);
+        self.empty = (self.empty << 1) & 0xff;
+        self.write(0, value);
+    }
+    fn pop(&mut self) {
+        self.status = (self.status & !TOP) | (((self.top() + 1) & 7) << 11);
+        self.values.rotate_left(1);
+        self.high.rotate_left(1);
+        self.empty = (self.empty >> 1) | 0x80;
+    }
+    fn convert(&self, value: Number, format: Input) -> (u64, u16) {
+        let mode = Rounding::new(self.control);
+        match format {
+            Input::Float(80) => (value.parts().0, 0),
+            Input::Float(bits) => value.encode(bits, mode),
+            Input::Integer(bits) => value.to_integer(bits, mode),
+            Input::Truncate(bits) => value.to_integer(bits, Rounding::Zero),
+            _ => unreachable!(),
+        }
+    }
+    fn prepare(&mut self) {
+        let value = if self.empty & 1 == 0 {
+            self.read(0)
+        } else {
+            Number::INDEFINITE
+        };
+        self.stores = [0; 5];
+        for (format, word, shift) in STORE_FORMATS {
+            let bits = format.width();
+            let raw = self.convert(value, format).0 & crate::ir::mask(bits);
+            self.stores[word as usize] |= raw << shift;
+        }
+    }
+}
+
+impl Input {
+    fn width(self) -> u8 {
+        match self {
+            Self::Float(bits) | Self::Integer(bits) | Self::Truncate(bits) => bits,
+            _ => unreachable!(),
+        }
+    }
+}
+
+// Format, state word and bit position. FISTTP always truncates, even
+// when FIST and FISTP use the same operand with a different rounding mode.
+const STORE_FORMATS: [(Input, u8, u8); 8] = [
+    (Input::Float(32), 0, 0),
+    (Input::Float(64), 1, 0),
+    (Input::Integer(16), 2, 0),
+    (Input::Integer(32), 2, 32),
+    (Input::Integer(64), 3, 0),
+    (Input::Truncate(16), 2, 16),
+    (Input::Truncate(32), 0, 32),
+    (Input::Truncate(64), 4, 0),
+];
+
+impl X87 {
+    /// Commit the x87 result. The ordinary masked exception modes
+    /// preserve sticky status until FNCLEX or FNINIT.
+    pub fn complete(self, state: &mut State) {
+        let f = &mut state.x87;
+        let operand = state.divisor;
+        let high = state.expected_high as u16;
+        let input = |f: &mut FloatingStack, src| match src {
+            Input::Truncate(_) => unreachable!(),
+            Input::One => Number::integer(1),
+            Input::Zero => Number::default(),
+            Input::Register(r) => f.read(r),
+            Input::Integer(bits) => {
+                Number::integer(((operand << (64 - bits)) as i64) >> (64 - bits))
+            }
+            Input::Float(80) => Number::extended(operand, high),
+            Input::Float(bits) => {
+                let (value, flags) = Number::binary(operand, bits);
+                f.status |= flags;
+                value
+            }
+        };
+        if !matches!(
+            self.0,
+            Action::Restore | Action::Control | Action::Clear | Action::Mmx(_) | Action::Empty
+        ) {
+            f.status &= !ROUNDED_UP;
+        }
+        match self.0 {
+            Action::Restore => {}
+            Action::Initialize => *f = FloatingStack::default(),
+            Action::Empty => f.empty = 0xff,
+            Action::Mmx(dst) => {
+                let top = f.top() as usize;
+                f.values.rotate_right(top);
+                f.high.rotate_right(top);
+                f.status &= !TOP;
+                f.empty = 0;
+                if let Some(r) = dst {
+                    f.values[r as usize] = operand;
+                    f.high[r as usize] = u16::MAX;
+                }
+            }
+            Action::Clear => f.status &= 0x7f00,
+            Action::Control => f.control = (operand as u16 & 0x1f3f) | 0x40,
+            Action::Conditional {
+                src,
+                condition,
+                invert,
+            } => {
+                let [carry, zero, _, _, parity, ..] = state.flags;
+                let test = [carry, zero, carry | zero, parity][condition as usize];
+                // Both stack operands must exist even when the move is skipped.
+                let empty = f.empty & (1 | (1 << src)) != 0;
+                if empty || (test != 0) != invert {
+                    let value = if empty {
+                        f.status |= INVALID | STACK_FAULT;
+                        Number::INDEFINITE
+                    } else {
+                        f.read(src)
+                    };
+                    f.write(0, value);
+                }
+            }
+            Action::Load(src) => {
+                let value = input(f, src);
+                f.push(value);
+            }
+            Action::Save(dst, pop) => {
+                let value = f.read(0);
+                if let Input::Register(r) = dst {
+                    f.write(r, value);
+                } else {
+                    f.status |= f.convert(value, dst).1;
+                }
+                if pop {
+                    f.pop();
+                }
+            }
+            Action::Exchange(r) => {
+                let (x, y) = (f.read(0), f.read(r));
+                f.write(0, y);
+                f.write(r, x);
+            }
+            Action::Sign(abs) => {
+                let mut x = f.read(0);
+                x.negative = !abs && !x.negative;
+                f.write(0, x);
+            }
+            Action::Remainder(nearest) => {
+                let (value, flags) = f.read(0).remainder(f.read(1), nearest);
+                f.status = (f.status & !(C0 | C2 | C3)) | flags;
+                f.write(0, value);
+            }
+            Action::Integral | Action::Sqrt => {
+                let x = f.read(0);
+                let (value, flags) = if self.0 == Action::Integral {
+                    x.integral(f.control)
+                } else {
+                    x.sqrt(f.control)
+                };
+                f.status |= flags;
+                f.write(0, value);
+            }
+            Action::Calculate {
+                kind,
+                src,
+                dst,
+                reverse,
+                pop,
+            } => {
+                let (x, y) = (f.read(dst), input(f, src));
+                let (a, b) = if reverse { (y, x) } else { (x, y) };
+                let (value, flags) = a.arithmetic(b, kind, f.control);
+                f.status |= flags;
+                f.write(dst, value);
+                if pop {
+                    f.pop();
+                }
+            }
+            Action::Compare {
+                src,
+                quiet,
+                pop,
+                flags,
+            } => {
+                let (x, y) = (f.read(0), input(f, src));
+                let (less, equal, unordered) = match x.compare(y) {
+                    None => {
+                        if !quiet || x.signaling() || y.signaling() {
+                            f.status |= INVALID;
+                        }
+                        (1, 1, 1)
+                    }
+                    Some(Ordering::Equal) => (0, 1, 0),
+                    Some(Ordering::Less) => (1, 0, 0),
+                    Some(Ordering::Greater) => (0, 0, 0),
+                };
+                if flags {
+                    state.flags[..6].copy_from_slice(&[less, equal, 0, 0, unordered, 0]);
+                } else {
+                    f.status = (f.status & !(C0 | C2 | C3))
+                        | (less as u16 * C0)
+                        | (equal as u16 * C3)
+                        | (unordered as u16 * C2);
+                }
+                for _ in 0..pop {
+                    f.pop();
+                }
+            }
+        }
+        f.prepare();
+    }
+}
+
+fn arithmetic(group: u8, src: Input, dst: u8, swap: bool, pop: bool) -> Option<Action> {
+    let kind = match group {
+        0 => Binary::Add,
+        1 => Binary::Mul,
+        4 | 5 => Binary::Sub,
+        6 | 7 => Binary::Div,
+        _ => return None,
+    };
+    Some(Action::Calculate {
+        kind,
+        src,
+        dst,
+        reverse: group >= 4 && ((group & 1 != 0) ^ swap),
+        pop,
+    })
+}
+
+impl Reader<'_> {
+    /// Decode legacy register and memory forms using the normal
+    /// effective-address reader. All stack operations use physical 80-bit data.
+    pub(super) fn x87(&mut self, op: u8) -> Option<()> {
+        use Action::*;
+        use Input::*;
+        let b = self.b;
+        let (group, rm) = self.modrm(64)?;
+        let group = group & 7;
+        let action = if let Operand::Register(reg) = rm {
+            let r = reg & 7;
+            let src = Register(r);
+            match (op, group, r) {
+                (0xda | 0xdb, 0..=3, _) => Conditional {
+                    src: r,
+                    condition: group,
+                    invert: op == 0xdb,
+                },
+                (0xdb, 4, 3) => Initialize,
+                (0xdb, 4, 2) => Clear,
+                (0xd9, 0, _) => Load(src),
+                (0xd9, 1, _) => Exchange(r),
+                (0xd9, 4, 0 | 1) => Sign(r == 1),
+                (0xd9, 4, 4) => Compare {
+                    src: Zero,
+                    quiet: false,
+                    pop: 0,
+                    flags: false,
+                },
+                (0xd9, 5, 0) => Load(One),
+                (0xd9, 5, 6) => Load(Zero),
+                (0xd9, 6, 5) => Remainder(true),
+                (0xd9, 7, 0) => Remainder(false),
+                (0xd9, 7, 2) => Sqrt,
+                (0xd9, 7, 4) => Integral,
+                (0xdf, 4, 0) => {
+                    self.put(Operand::Register(0), 16, b.alu(Shr, Reg(CONTROL), Imm(16)));
+                    return Some(());
+                }
+                (0xdd, 2 | 3, _) => Save(src, group == 3),
+                (0xdd, 4 | 5, _) => Compare {
+                    src,
+                    quiet: true,
+                    pop: group & 1,
+                    flags: false,
+                },
+                (0xdb | 0xdf, 5 | 6, _) => Compare {
+                    src,
+                    quiet: group == 5,
+                    pop: u8::from(op == 0xdf),
+                    flags: true,
+                },
+                (0xda, 5, 1) | (0xde, 3, 1) => Compare {
+                    src,
+                    quiet: op == 0xda,
+                    pop: 2,
+                    flags: false,
+                },
+                (0xd8, 2 | 3, _) => Compare {
+                    src,
+                    quiet: false,
+                    pop: group & 1,
+                    flags: false,
+                },
+                (0xd8, _, _) => arithmetic(group, src, 0, false, false)?,
+                (0xdc | 0xde, _, _) => arithmetic(group, Register(0), r, true, op == 0xde)?,
+                _ => return None,
+            }
+        } else {
+            let addr = self.addr(rm, true)?;
+            let fetch = |bits| b.write(crate::DIVISOR, b.load(addr, bits));
+            match (op, group) {
+                (0xd9, 5) => {
+                    fetch(16);
+                    Control
+                }
+                (0xd9, 7) | (0xdd, 7) => {
+                    let value = if op == 0xd9 {
+                        Reg(CONTROL)
+                    } else {
+                        b.alu(Shr, Reg(CONTROL), Imm(16))
+                    };
+                    b.store(addr, 16, value);
+                    return Some(());
+                }
+                (0xdb, 5) => {
+                    fetch(64);
+                    b.write(crate::EXPECTED_HIGH, b.load(b.alu(Add, addr, Imm(8)), 16));
+                    Load(Float(80))
+                }
+                (0xdb, 7) => {
+                    let empty = b.bit(Reg(CONTROL), 32);
+                    let (lo, hi) = Number::INDEFINITE.parts();
+                    b.store(addr, 64, b.select(empty, Imm(lo), Reg(crate::X87)));
+                    b.store(
+                        b.alu(Add, addr, Imm(8)),
+                        16,
+                        b.select(empty, Imm(hi.into()), Reg(crate::X87 + 8)),
+                    );
+                    Save(Float(80), true)
+                }
+                (0xd8 | 0xda | 0xdc | 0xde, _) => {
+                    let bits = match op {
+                        0xde => 16,
+                        0xdc => 64,
+                        _ => 32,
+                    };
+                    fetch(bits);
+                    let src = if op & 2 == 0 {
+                        Float(bits)
+                    } else {
+                        Integer(bits)
+                    };
+                    if matches!(group, 2 | 3) {
+                        Compare {
+                            src,
+                            quiet: false,
+                            pop: group & 1,
+                            flags: false,
+                        }
+                    } else {
+                        arithmetic(group, src, 0, false, false)?
+                    }
+                }
+                (0xd9 | 0xdb | 0xdd | 0xdf, 0 | 2 | 3)
+                | (0xdf, 5 | 7)
+                | (0xdb | 0xdd | 0xdf, 1) => {
+                    let index = match (op, group) {
+                        (0xdf, 1) => 5,
+                        (0xdb, 1) => 6,
+                        (0xdd, 1) => 7,
+                        (0xd9, _) => 0,
+                        (0xdd, _) => 1,
+                        (0xdb, _) => 3,
+                        (0xdf, 5 | 7) => 4,
+                        _ => 2,
+                    };
+                    let (format, word, shift) = STORE_FORMATS[index];
+                    let bits = format.width();
+                    if group == 0 || group == 5 {
+                        fetch(bits);
+                        Load(format)
+                    } else {
+                        b.store(
+                            addr,
+                            bits,
+                            b.alu(Shr, Reg(STORES + word), Imm(shift.into())),
+                        );
+                        Save(format, group & 1 != 0)
+                    }
+                }
+                _ => return None,
+            }
+        };
+        b.jump(Imm(self.next()), crate::Exit::X87(X87(action)));
+        Some(())
+    }
+}
