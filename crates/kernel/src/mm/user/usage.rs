@@ -360,15 +360,11 @@ impl AddressSpace {
 
 /// What `/proc/<pid>/pagemap` says of a page in swap at `entry`: its area
 /// in the lowest 5 bits and its slot above them, as Linux has them, for who
-/// may see where pages are.
+/// may see where pages are. Like Linux, it says nothing of how many map it.
 fn swapped_entry(entry: ::swap::Entry, shows_where: bool) -> u64 {
     let place = (entry.area() as u64) | (u64::from(entry.slot()) << 5);
     let place = if shows_where { place } else { 0 };
-    let exclusive = match crate::mm::swap::count(entry) {
-        1 => page_map::EXCLUSIVE,
-        _ => 0,
-    };
-    page_map::SWAPPED | exclusive | place
+    page_map::SWAPPED | place
 }
 
 /// How many mappings have the page of memory in `frame`.

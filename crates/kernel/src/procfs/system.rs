@@ -862,7 +862,7 @@ pub(super) fn is_swaps(ino: u64) -> bool {
 fn swaps() -> String {
     let root = super::pid::caller_root();
     let mut out = String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
-    mm::swap::for_each_area(|area| {
+    mm::swap::for_each_area_in_place(|area| {
         let mut name = Vec::new();
         for &byte in &super::pid::path_name(&area.path, &root) {
             match byte {
