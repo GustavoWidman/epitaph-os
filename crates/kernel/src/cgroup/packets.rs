@@ -105,7 +105,7 @@ impl DatagramCache {
     #[cold]
     fn resolve(&mut self, chain: &Chain, stamp: u64, src: IpAddr, dst: IpAddr) -> Option<()> {
         let action = chain.specialize(src, dst);
-        if action.as_ref().is_some_and(|a| !a.valid()) {
+        if stamp != chain.version() || action.as_ref().is_some_and(|a| !a.valid()) {
             return None;
         }
         self.0 = Some(Box::new(Decision {
@@ -123,22 +123,30 @@ impl DatagramCache {
 pub struct Direct {
     stamps: [u64; 4],
     data: Action,
-    ack: Action,
+    /// When both directions see the same hooks and IP fields, add their
+    /// totals together and visit each counter once.
+    ack: Option<Action>,
 }
 
 impl Direct {
     fn valid(&self, stamps: [u64; 4]) -> bool {
-        self.stamps == stamps && self.data.valid() && self.ack.valid()
+        self.stamps == stamps && self.data.valid() && self.ack.as_ref().is_none_or(Action::valid)
     }
 
     fn accepts(&self) -> bool {
-        self.data.accepts() && self.ack.accepts()
+        self.data.accepts() && self.ack.as_ref().is_none_or(Action::accepts)
     }
 
     pub fn count(&self, packets: usize, bytes: usize, acks: usize, header: usize) {
-        self.data.count(packets as u64, bytes as u64);
-        if acks != 0 {
-            self.ack.count(acks as u64, (acks * header) as u64);
+        let ack_bytes = acks * header;
+        if let Some(ack) = &self.ack {
+            self.data.count(packets as u64, bytes as u64);
+            if acks != 0 {
+                ack.count(acks as u64, ack_bytes as u64);
+            }
+        } else {
+            self.data
+                .count((packets + acks) as u64, (bytes + ack_bytes) as u64);
         }
     }
 }
@@ -174,6 +182,15 @@ impl PacketFilters {
         self.ingress.active() || self.egress.active()
     }
 
+    fn stamps(&self, peer: &Self) -> [u64; 4] {
+        [
+            self.egress.version(),
+            peer.ingress.version(),
+            peer.egress.version(),
+            self.ingress.version(),
+        ]
+    }
+
     /// A write cannot bypass a program that would reject either the data
     /// or the acknowledgment. Leave all additions to the path that delivers.
     #[inline]
@@ -184,12 +201,7 @@ impl PacketFilters {
         src: IpAddr,
         dst: IpAddr,
     ) -> Result<Option<&'a Direct>, ()> {
-        let stamps = [
-            self.egress.version(),
-            peer.ingress.version(),
-            peer.egress.version(),
-            self.ingress.version(),
-        ];
+        let stamps = self.stamps(peer);
         if stamps.iter().all(|s| s & 1 == 0) {
             return Ok(None);
         }
@@ -209,10 +221,15 @@ impl PacketFilters {
     ) -> Option<Box<Direct>> {
         let mut data = self.egress.specialize(src, dst)?;
         data.append(peer.ingress.specialize(src, dst)?);
-        let mut ack = peer.egress.specialize(dst, src)?;
-        ack.append(self.ingress.specialize(dst, src)?);
+        let ack = if core::ptr::eq(self, peer) && src == dst {
+            None
+        } else {
+            let mut ack = peer.egress.specialize(dst, src)?;
+            ack.append(self.ingress.specialize(dst, src)?);
+            Some(ack)
+        };
         let direct = Direct { stamps, data, ack };
-        direct.valid(stamps).then(|| Box::new(direct))
+        direct.valid(self.stamps(peer)).then(|| Box::new(direct))
     }
 
     #[inline]
