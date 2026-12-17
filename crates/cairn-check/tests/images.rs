@@ -288,3 +288,47 @@ fn cli_is_read_only_and_reports_multiple_faults() {
         "{text}"
     );
 }
+
+fn seal(header: &mut [u8]) {
+    let sum = crc32c(&header[..56]);
+    header[56..60].copy_from_slice(&sum.to_le_bytes());
+}
+
+#[test]
+fn both_headers_are_checked_but_only_one_owns_blocks() {
+    let mut disk = image(tree(), FREE);
+    let mut newer = disk.0[&0].clone();
+    newer[8..16].copy_from_slice(&2u64.to_le_bytes());
+    seal(&mut newer);
+    disk.0.insert(1, newer);
+    let older = disk.0.get_mut(&0).unwrap();
+    older[36] ^= 1; // The stale tree's blocks can have other contents.
+    seal(older);
+    assert!(check(&mut disk).is_clean());
+    let older = disk.0.get_mut(&0).unwrap();
+    older[48..52].copy_from_slice(&END.to_le_bytes());
+    seal(older);
+    expect(disk, "superblock 0", "map root pointer");
+}
+
+#[test]
+fn malformed_frames_stop_at_their_boundary() {
+    let mut disk = image(tree(), FREE);
+    let leaf = disk.0.get_mut(&LEAF).unwrap();
+    leaf[22..26].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut bytes = leaf.clone();
+    bytes.resize(4 * B, 0);
+    let header = disk.0.get_mut(&0).unwrap();
+    header[36..40].copy_from_slice(&crc32c(&bytes).to_le_bytes());
+    seal(header);
+    expect(disk, "node 65556 byte 5", "outside node");
+
+    let mut disk = image(tree(), FREE);
+    let mut log = record(2, 0, (2, 1, 0, inode(1, 8192)));
+    log[33..37].copy_from_slice(&0xffff_fffe_u32.to_le_bytes());
+    let sum = crc32c(&log[..55]);
+    log[55..59].copy_from_slice(&sum.to_le_bytes());
+    log.resize(B, 0);
+    disk.0.insert(2, log);
+    expect(disk, "log sector 16 byte 16", "outside record");
+}

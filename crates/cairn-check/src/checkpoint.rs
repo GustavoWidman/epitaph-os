@@ -17,17 +17,33 @@ impl Pointer {
     }
 }
 
+fn map_levels(blocks: u32) -> Vec<u32> {
+    let groups = (blocks - FIRST - 19) / GROUP + 1;
+    let mut levels = vec![groups * 8];
+    while *levels.last().unwrap() > 1 {
+        levels.push(levels.last().unwrap().div_ceil(512));
+    }
+    levels
+}
+
 impl Prefix {
-    pub(super) fn checkpoint(&mut self, scan: &mut Scan<impl Device>) -> bool {
+    pub(super) fn checkpoint(&mut self, scan: &mut Scan<'_>) -> bool {
         let blocks = scan.disk.blocks();
         if blocks < FIRST + 22 {
             scan.report.errors.push("block 0: volume too small".into());
             return false;
         }
+        let levels = map_levels(blocks);
+        let root_home = FIRST + (levels[1..].iter().sum::<u32>() - 1) * GROUP + 16;
+        let mut blank = None;
         let mut best = None;
         for slot in 0..2 {
             let mut b = [0; BLOCK];
-            if !scan.read(slot * 8, &mut b) || b == [0; BLOCK] {
+            if !scan.read(slot * 8, &mut b) {
+                continue;
+            }
+            if b == [0; BLOCK] {
+                blank = Some(slot);
                 continue;
             }
             let generation = long(&b[8..]);
@@ -41,7 +57,11 @@ impl Prefix {
                 (long(&b[16..]) >= 2, "object counter"),
                 (word(&b[24..]) < RING, "log head"),
                 (word(&b[28..]) == blocks, "device length"),
-                (self.root_valid(root, blocks, generation), "root pointer"),
+                (Self::root_valid(root, blocks, generation), "root pointer"),
+                (
+                    (root_home..=root_home + 1).contains(&word(&b[48..])),
+                    "map root pointer",
+                ),
             ] {
                 if !ok {
                     scan.report
@@ -67,6 +87,13 @@ impl Prefix {
                 .push("blocks 0 and 1: no valid checkpoint".into());
             return false;
         };
+        if let Some(slot) = blank {
+            if slot != 1 || self.generation != 1 {
+                scan.report
+                    .errors
+                    .push(format!("superblock {slot}: missing header"));
+            }
+        }
         self.head = word(&b[24..]);
         let state = &mut self.state;
         state.end = blocks;
@@ -78,7 +105,7 @@ impl Prefix {
         true
     }
 
-    fn root_valid(&self, root: Pointer, blocks: u32, generation: u64) -> bool {
+    fn root_valid(root: Pointer, blocks: u32, generation: u64) -> bool {
         root.generation > 0
             && root.generation <= generation
             && root.block >= FIRST
@@ -90,7 +117,7 @@ impl Prefix {
 impl State {
     fn node(
         &mut self,
-        scan: &mut Scan<impl Device>,
+        scan: &mut Scan<'_>,
         ptr: Pointer,
         low: Key,
         high: Option<Key>,
@@ -189,8 +216,7 @@ impl State {
         }
     }
 
-    fn maps(&self, scan: &mut Scan<impl Device>, root: &[u8]) {
-        let groups = (self.end - FIRST - 19) / GROUP + 1;
+    fn maps(&self, scan: &mut Scan<'_>, root: &[u8]) {
         // Construct the expected bitmaps from the reachable blocks. Keep
         // only nonempty pages of allocation bits on sparse devices.
         let mut used = HashMap::new();
@@ -199,10 +225,7 @@ impl State {
             let page = used.entry(n / 32768).or_insert_with(|| vec![0u8; BLOCK]);
             page[(n as usize / 8) % BLOCK] |= 1 << (n % 8);
         }
-        let mut levels = vec![groups * 8];
-        while *levels.last().unwrap() > 1 {
-            levels.push(levels.last().unwrap().div_ceil(512));
-        }
+        let levels = map_levels(self.end);
         let mut links = vec![(0, word(root), word(&root[4..]))];
         let mut buf = [0; BLOCK];
         for depth in (0..levels.len()).rev() {
@@ -244,7 +267,7 @@ impl State {
                     let first = u64::from(FIRST) + u64::from(i) * 32768;
                     let len = u64::from(self.end).saturating_sub(first).min(32768) as usize;
                     expected[..len / 8].fill(255);
-                    if len % 8 != 0 {
+                    if !len.is_multiple_of(8) {
                         expected[len / 8] = (1 << (len % 8)) - 1;
                     }
                     if i % 8 == 0 {

@@ -69,16 +69,19 @@ impl Prefix {
         }
         self.log(&mut scan);
         self.state.verify_data(&mut scan);
+        if !report.is_clean() {
+            *self = Self::default();
+        }
         report
     }
 }
 
-struct Scan<'a, D> {
-    disk: &'a mut D,
+struct Scan<'a> {
+    disk: &'a mut dyn Device,
     report: &'a mut Report,
 }
 
-impl<D: Device> Scan<'_, D> {
+impl Scan<'_> {
     fn read(&mut self, sector: u64, bytes: &mut [u8]) -> bool {
         if self.disk.read_sectors(sector, bytes).is_err() {
             self.report
