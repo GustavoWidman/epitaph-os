@@ -33,6 +33,7 @@ members = [
   "crates/uevent",
   "crates/unit",
   "crates/uring",
+  "crates/usb",
   "crates/vfs",
   "crates/virtio",
   "crates/xtask",
