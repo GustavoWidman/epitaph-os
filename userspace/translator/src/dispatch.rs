@@ -82,14 +82,23 @@ impl Text {
         self.address + self.unit.entry
     }
     fn patch(&self, link: Link, target: Option<usize>) {
-        let from = self.address + link.offset;
-        let bytes = link.field(HOST, from, target).unwrap();
         let displacement = usize::from(HOST == Arch::X86);
-        assert!(link.offset + displacement + bytes.len() <= self.len);
-        // Only the displacement of an x86 E9 changes. Its opcode was
-        // installed before publication. On Arm replace one complete B.
+        let Some(end) = link.offset.checked_add(displacement + size_of::<u32>()) else {
+            return;
+        };
+        let Some(from) = self.address.checked_add(link.offset) else {
+            return;
+        };
+        if end > self.len {
+            return;
+        }
         let field = from + displacement;
-        assert!(field.is_multiple_of(4));
+        if !field.is_multiple_of(4) {
+            return;
+        }
+        let Some(bytes) = link.field(HOST, from, target) else {
+            return;
+        };
         let word = u32::from_le_bytes(bytes);
         // SAFETY: link fields are aligned inside the private, executable
         // mapping. Release orders all target writes before this transfer.

@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 mod relocate;
 
-const THRESHOLD: u64 = 32;
+pub(crate) const THRESHOLD: u64 = 32;
 
 /// Cold entries count visits before loading local registers. A promoted
 /// graph follows the most frequently entered successors first.
@@ -31,13 +31,12 @@ impl Unit {
     }
 }
 
-const MAX_NODES: usize = 16;
+pub(crate) const MAX_NODES: usize = 16;
 const BUDGET: usize = 192;
 
 /// An external direct edge. The original bytes fall through to a stub
 /// which writes the destination PC and returns to the dispatcher.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct Link {
     /// Offset of the host jump.
     pub offset: usize,
@@ -47,7 +46,6 @@ pub struct Link {
 
 /// Generated control flow, including every synchronous fault site.
 #[derive(Debug)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct Unit {
     /// Original bytes of each decoded basic block in a relocatable unit.
     pub sources: Vec<(u64, Vec<u8>)>,
@@ -79,7 +77,6 @@ pub struct Unit {
 }
 
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub(crate) enum Fixup {
     Guest(u64),
     Counter,

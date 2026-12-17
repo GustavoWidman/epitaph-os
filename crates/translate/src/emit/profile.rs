@@ -9,18 +9,50 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Offsets of the scalar and optional grouped repeat loop heads.
 #[derive(Clone, Copy, Default, Debug)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub(super) struct Iterations {
     pub(super) scalar: usize,
     pub(super) wide: Option<(usize, u8)>,
 }
 
 #[derive(Default, Debug)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub(crate) struct Layout {
     pub(super) nodes: Vec<(usize, usize)>,
     pub(super) misses: Vec<usize>,
     pub(super) repeats: Vec<(usize, Iterations)>,
+}
+
+impl Layout {
+    pub(crate) fn encode(&self, w: &mut crate::codec::Writer<'_>) {
+        w.put_slice(&self.nodes, |w, &(a, b)| {
+            w.put_usize(a);
+            w.put_usize(b);
+        });
+        w.put_slice(&self.misses, |w, &m| w.put_usize(m));
+        w.put_slice(&self.repeats, |w, &(at, it)| {
+            w.put_usize(at);
+            w.put_usize(it.scalar);
+            w.put_opt(it.wide, |w, (off, n)| {
+                w.put_usize(off);
+                w.put_u8(n);
+            });
+        });
+    }
+
+    pub(crate) fn decode(r: &mut crate::codec::Reader<'_>, cap: usize) -> Option<Self> {
+        let nodes = r.get_vec(cap, |r| Some((r.get_usize()?, r.get_usize()?)))?;
+        let misses = r.get_vec(cap, crate::codec::Reader::get_usize)?;
+        let repeats = r.get_vec(cap, |r| {
+            let at = r.get_usize()?;
+            let scalar = r.get_usize()?;
+            let wide = r.get_opt(|r| Some((r.get_usize()?, r.get_u8()?)))?;
+            Some((at, Iterations { scalar, wide }))
+        })?;
+        Some(Self {
+            nodes,
+            misses,
+            repeats,
+        })
+    }
 }
 
 /// A run of host instructions with one entry and no interior branches.

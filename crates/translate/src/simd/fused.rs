@@ -7,7 +7,6 @@ use crate::{ir::mask, Mxcsr, State};
 /// A fused operation whose memory operand has already been captured.
 /// The dispatcher can complete it without touching guest memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct Fma {
     pub(crate) dst: u8,
     pub(crate) operands: Operands,
@@ -16,7 +15,6 @@ pub struct Fma {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub(crate) enum Operands {
     X86 {
         input: u8,
@@ -31,6 +29,79 @@ pub(crate) enum Operands {
 }
 
 impl Fma {
+    pub(crate) fn encode(self, w: &mut crate::codec::Writer<'_>) {
+        w.put_u8(self.dst);
+        w.put_u8(self.bits);
+        w.put_u8(self.count);
+        match self.operands {
+            Operands::X86 { input, opcode } => {
+                w.put_u8(0);
+                w.put_u8(input);
+                w.put_u8(opcode);
+            }
+            Operands::Arm {
+                registers,
+                negate,
+                subtract,
+                element,
+            } => {
+                w.put_u8(1);
+                for reg in registers {
+                    w.put_u8(reg);
+                }
+                w.put_bool(negate);
+                w.put_bool(subtract);
+                w.put_opt(element, crate::codec::Writer::put_u8);
+            }
+        }
+    }
+
+    pub(crate) fn decode(r: &mut crate::codec::Reader<'_>) -> Option<Self> {
+        let dst = r.get_u8()?;
+        let bits = r.get_u8()?;
+        let count = r.get_u8()?;
+        if !matches!(bits, 32 | 64) || count == 0 {
+            return None;
+        }
+        let width = usize::from(count) * usize::from(bits);
+        let operands = match r.get_u8()? {
+            0 => {
+                let input = r.get_u8()?;
+                let opcode = r.get_u8()?;
+                if dst >= 16 || input >= 16 || width > 256 || !matches!(opcode >> 4, 9..=11) {
+                    return None;
+                }
+                Operands::X86 { input, opcode }
+            }
+            1 => {
+                let registers = r.get_array::<3>()?;
+                let negate = r.get_bool()?;
+                let subtract = r.get_bool()?;
+                let element = r.get_opt(crate::codec::Reader::get_u8)?;
+                if dst >= 32
+                    || registers.iter().any(|&reg| reg >= 32)
+                    || width > 128
+                    || element.is_some_and(|el| usize::from(el) * usize::from(bits) >= 128)
+                {
+                    return None;
+                }
+                Operands::Arm {
+                    registers,
+                    negate,
+                    subtract,
+                    element,
+                }
+            }
+            _ => return None,
+        };
+        Some(Self {
+            dst,
+            operands,
+            bits,
+            count,
+        })
+    }
+
     pub(crate) fn scalar_arm(self) -> bool {
         self.count == 1 && matches!(self.operands, Operands::Arm { element: None, .. })
     }
