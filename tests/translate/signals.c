@@ -19,6 +19,12 @@ extern int *__errno_location(void);
 extern void _exit(int);
 static unsigned char alt[65536];
 static volatile int count;
+#ifdef __x86_64__
+static unsigned char from[8192] __attribute__((aligned(4096)));
+static unsigned char to[8192] __attribute__((aligned(4096)));
+extern int mprotect(void *, word, int);
+static volatile int resumed;
+#endif
 enum { ILL = 4, SEGV = 11, ALRM = 14, USR1 = 10, ONSTACK = 0x08000000, SIGINFO = 4 };
 
 static void receive(int sig, void *info, void *uc) {
@@ -26,6 +32,14 @@ static void receive(int sig, void *info, void *uc) {
     if (*(int *)info != sig) _exit(22);
     word *frame = uc;
 #ifdef __x86_64__
+    // REP MOVSB must resume with precisely the bytes before the
+    // protected page committed, even after a sequence of wide stores.
+    if (sig == SEGV && ((word *)info)[2] == (word)(to + 4096)) {
+        if (frame[13] != (word)(to + 4096) || frame[14] != (word)(from + 4096)
+            || frame[19] != 4096 || mprotect(to + 4096, 4096, 3)) _exit(25);
+        ++resumed;
+        return;
+    }
     word *pc = frame + 21;
     word *value = frame + 18;
     word *vector = (word *)frame[28] + 20;
@@ -74,5 +88,14 @@ int main(void) {
     char byte;
     if (pipe(fds) || setitimer(0, timer, 0)) return 7;
     if (read(fds[0], &byte, 1) != -1 || *__errno_location() != 4 || count != 5) return 8;
+#ifdef __x86_64__
+    for (word i = 0; i < sizeof(from); i++) from[i] = 1 + (i & 127);
+    if (mprotect(to + 4096, 4096, 1)) return 9;
+    unsigned char *src = from, *dst = to;
+    word remaining = sizeof(from);
+    __asm__ volatile("rep movsb" : "+S"(src), "+D"(dst), "+c"(remaining) :: "memory");
+    if (resumed != 1 || remaining || src != from + sizeof(from) || dst != to + sizeof(to)) return 10;
+    for (word i = 0; i < sizeof(from); i++) if (to[i] != from[i]) return 11;
+#endif
     return 0;
 }

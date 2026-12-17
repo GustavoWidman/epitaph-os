@@ -270,10 +270,6 @@ pub fn tiered_unit<B: AsRef<[u8]>>(
         }
         let mut previous = None;
         for i in &mut node.instructions {
-            if features.signal.is_some() && i.repeat.is_some_and(|r| r.counted) {
-                // Keep the explicit back edge so REP is interruptible.
-                i.repeat = None;
-            }
             if i.vector.is_some_and(|v| match v.op {
                 crate::simd::Packed::Carryless(_) => !features.carryless,
                 crate::simd::Packed::Aes(_) => !features.aes,

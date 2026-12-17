@@ -27,6 +27,7 @@ pub(super) struct Arm {
     epilogue: Option<usize>,
     ordered: Vec<Ordered>,
     nan_paths: Vec<NanPath>,
+    repeat_polls: Vec<(usize, u64)>,
     float_branch: Option<crate::simd::Comparison>,
     stack: Option<stack::Prepared>,
     native_flags: bool,
@@ -245,7 +246,7 @@ impl Machine for Arm {
                 return true;
             }
             if let Some(repeat) = i.repeat {
-                self.repeat(repeat, features);
+                self.repeat(i.pc, repeat, features);
                 return true;
             }
             if !i.writes.is_empty() {
@@ -400,6 +401,9 @@ impl Machine for Arm {
     fn jump_target(&mut self, from: Place) {
         let target = self.operand(from, false);
         self.stack = Some(stack::Prepared::Jump(target));
+    }
+    fn internal_polls(&mut self, exits: &mut Vec<(usize, u64)>) {
+        exits.append(&mut self.repeat_polls);
     }
     fn poll(&mut self, offset: u16) -> usize {
         self.load_notification(offset);
