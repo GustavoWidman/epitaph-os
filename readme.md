@@ -124,6 +124,9 @@ nix develop
 cargo xtask run x86_64
 cargo xtask run aarch64 --smp 2
 
+# with the machine's screen in a window
+cargo xtask run x86_64 --screen
+
 # the same with packages from nixpkgs, network, and no debug assertions
 cargo xtask run aarch64 --net --release --with python3,curl,git
 

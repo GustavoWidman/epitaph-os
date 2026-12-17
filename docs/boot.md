@@ -24,7 +24,7 @@ The loader reads `/EFI/epitaph/kernel-<arch>.elf`, copies its `PT_LOAD` segments
 - every RAM range of the firmware memory map at `PHYS_OFFSET` (`0xffff_8000_0000_0000`), read-write and never executable, with 1 GiB or 2 MiB blocks where alignment allows;
 - an identity map of the same RAM, read-only and executable, used only by the instructions that switch tables and jump.
 
-On `x86_64` the loader enables `EFER.NXE` and loads `CR3`. On `aarch64` it requires EL1, programs `MAIR_EL1` (attribute 0 normal write-back, attribute 1 Device-nGnRE), `TCR_EL1` (48-bit halves, 4 KiB granules), `TTBR0_EL1` with the identity map and `TTBR1_EL1` with the kernel tables, with translation off for the switch.
+On `x86_64` the loader enables `EFER.NXE` and loads `CR3`. On `aarch64` it requires EL1, programs `MAIR_EL1` (attribute 0 normal write-back, attribute 1 Device-nGnRE, attribute 2 normal uncached), `TCR_EL1` (48-bit halves, 4 KiB granules), `TTBR0_EL1` with the identity map and `TTBR1_EL1` with the kernel tables, with translation off for the switch.
 
 The loader tags its own allocations with OS-loader memory types so the kernel can read ownership off the memory map:
 
@@ -36,6 +36,8 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 | `0x8000_0003` | The initramfs, read from `/EFI/epitaph/initramfs-<arch>.cpio` |
 
 A missing initramfs leaves `initrd_phys` and `initrd_len` zero. The kernel reads the archive through the direct map and can hand its frames to the allocator once nothing reads it.
+
+`framebuffer` in `BootInfo` describes the screen that the firmware set up, or is all zero.
 
 The loader gathers a seed for the kernel's random number generator: 32 bytes from the firmware's `EFI_RNG_PROTOCOL`, and up to 32 that a boot loader before it, such as systemd-boot, left in the `LINUX_EFI_RANDOM_SEED_TABLE` configuration table, which it wipes. The kernel wipes the seed in turn once it is mixed in. `seed_len` is zero when neither is there. OVMF has the protocol on a CPU with RDRAND; edk2 for QEMU's `virt` machine has it with a virtio entropy device. The device tree's `/chosen/rng-seed` is out of reach, since that firmware describes the machine with ACPI and passes on no device tree.
 
