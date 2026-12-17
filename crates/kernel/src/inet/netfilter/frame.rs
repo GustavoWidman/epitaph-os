@@ -3,9 +3,7 @@
 //! across these hooks, including when a bridge floods copies to many ports.
 
 use super::{Machine, Reject};
-use crate::netdev::{
-    backlog, bridge::Layout, neighbor, Config, Direction, Frame, Interface, Link, What,
-};
+use crate::netdev::{backlog, bridge::Layout, neighbor, Config, Direction, Frame, Interface, Link};
 use core::{net::IpAddr, sync::atomic::Ordering};
 use filter::{
     context::{family, Bridge, Context, Device, Hook},
@@ -21,9 +19,7 @@ use net::{
 #[inline]
 pub fn incoming(link: &Link, frame: &mut Frame, direction: Direction) -> bool {
     let mask = link.interface.net.netfilter.active.load(Ordering::Acquire);
-    if mask & hooks::BRIDGE_MASK != 0 || mask & 0xffff != 0 && link.interface.bridge().is_some() {
-        frame.filter.get_or_insert_default();
-    }
+    frame.hooks = mask;
     mask & hooks::INGRESS == 0
         || single(link, frame, family::NETDEV, Hook::Ingress, Some(direction))
 }
@@ -32,9 +28,7 @@ pub fn incoming(link: &Link, frame: &mut Frame, direction: Direction) -> bool {
 #[inline]
 pub fn outgoing(interface: &Interface, frame: &mut Frame) -> bool {
     let mask = interface.net.netfilter.active.load(Ordering::Acquire);
-    if mask & hooks::BRIDGE_MASK != 0 && matches!(interface.what(), What::Bridge(_)) {
-        frame.filter.get_or_insert_default();
-    }
+    frame.hooks = mask;
     mask & hooks::EGRESS == 0
         || interface
             .link()
@@ -75,7 +69,7 @@ fn single(
         output: (!input).then_some(link),
         direction,
     };
-    path.pass(frame, hook, None)
+    path.pass(&link.interface.net.config(), frame, hook, None)
 }
 
 /// The ports a frame came and goes by. Neither is the bridge interface.
@@ -87,9 +81,29 @@ struct Path<'a> {
     direction: Option<Direction>,
 }
 
+/// Whether a bridge hook or the postrouting hook that follows it has
+/// work. Only IP prerouting decides whether to carry IP state onward.
+#[inline]
+pub fn needed(frame: &Frame, hook: Hook) -> bool {
+    let mask = frame.hooks;
+    if mask == 0 {
+        return false;
+    }
+    let post = matches!(hook, Hook::Forward | Hook::Output);
+    let bridge = hook.bit() | if post { Hook::Postrouting.bit() } else { 0 };
+    mask & hooks::bridge_bits(bridge) != 0
+        || (hook == Hook::Prerouting && mask & hooks::IP_MASK != 0)
+        || (hook == Hook::Forward
+            && frame
+                .filter
+                .as_ref()
+                .is_some_and(|meta| meta.bridge_input != 0))
+}
+
 /// What a frame passes on arrival, delivery to the bridge, or departure
 /// through a port. A locally generated frame starts at output.
 pub fn bridge(
+    config: &Config,
     own: &Link,
     layout: &Layout,
     from: Option<usize>,
@@ -97,7 +111,11 @@ pub fn bridge(
     frame: &mut Frame,
     hook: Hook,
 ) -> bool {
-    let link = |index: usize| layout.members[index].port.link();
+    let carries_ip = super::bridge::enabled(own, layout, frame, hook);
+    if !carries_ip && frame.hooks & hooks::BRIDGE_MASK == 0 {
+        return true;
+    }
+    let link = |index: usize| layout.members[index].port.link_in(config);
     let input = from.and_then(link);
     let output = to.and_then(link);
     if from.is_some() != input.is_some() || to.is_some() != output.is_some() {
@@ -126,8 +144,8 @@ pub fn bridge(
     let mut path = Path {
         family: family::BRIDGE,
         bridge: Some(bridge),
-        input: input.as_ref(),
-        output: output.as_ref(),
+        input,
+        output,
         direction: Some(direction),
     };
     // A neighbour resolved while DNAT was waiting. The packet already
@@ -135,19 +153,21 @@ pub fn bridge(
     if hook == Hook::Prerouting
         && frame
             .filter
-            .as_ref()
-            .is_some_and(|meta| meta.bridge_input != 0)
+            .as_mut()
+            .is_some_and(|meta| core::mem::take(&mut meta.resume_bridge))
     {
-        return path.pass(frame, hook, Some(true));
+        return path.pass(config, frame, hook, Some(true));
     }
-    let carries_ip = super::bridge::enabled(own, layout, frame, hook);
     let mut pass = |path: &Path, hook| {
-        if !carries_ip {
-            return path.pass(frame, hook, None);
+        if frame.hooks & hooks::BRIDGE_MASK == 0 {
+            return super::bridge::pass(config, own, input, output, frame, hook);
         }
-        path.pass(frame, hook, Some(false))
-            && super::bridge::pass(own, input.as_ref(), output.as_ref(), frame, hook)
-            && path.pass(frame, hook, Some(true))
+        if !carries_ip {
+            return path.pass(config, frame, hook, None);
+        }
+        path.pass(config, frame, hook, Some(false))
+            && super::bridge::pass(config, own, input, output, frame, hook)
+            && path.pass(config, frame, hook, Some(true))
     };
     if !pass(&path, hook) {
         return false;
@@ -160,7 +180,7 @@ pub fn bridge(
 }
 
 impl Path<'_> {
-    fn pass(&self, frame: &mut Frame, hook: Hook, after: Option<bool>) -> bool {
+    fn pass(&self, config: &Config, frame: &mut Frame, hook: Hook, after: Option<bool>) -> bool {
         let Some(link) = self.input.or(self.output) else {
             return false;
         };
@@ -168,11 +188,13 @@ impl Path<'_> {
         let Some(rules) = net.netfilter.published.get() else {
             return true;
         };
-        if self.family == family::BRIDGE && rules.hooks.active() & hooks::BRIDGE_MASK == 0 {
+        if self.family == family::BRIDGE
+            && (!rules.hooks.has_bridge(hook, after)
+                || rules.hooks.misses_bridge(hook, frame.packet.front()))
+        {
             return true;
         }
-        let config = net.config();
-        let machine = Machine::of(net, &config);
+        let machine = Machine::of(net, config);
         let mut bytes = [0; 14 + TAG];
         frame.header.emit(&mut bytes);
         let bytes = &mut bytes[..frame.header.len()];

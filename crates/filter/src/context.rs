@@ -174,6 +174,11 @@ pub trait Host {
     fn breathe(&self) {}
     /// Writes a line of the kernel's log.
     fn log(&self, level: u8, line: &[u8]);
+    /// A complete IPv4 datagram at the bridge tracking step, if this
+    /// fragment finished one.
+    fn reassemble(&self, _device: u32, _fragment: &Datagram) -> Option<Datagram> {
+        None
+    }
     /// An ARP reply sent from a bridge port.
     fn arp_reply(&self, _device: u32, _message: &net::wire::arp::Message) {}
     /// Sends a packet record to the listener of an NFLOG group.
@@ -226,6 +231,10 @@ pub struct Meta {
     pub physical_out: u32,
     /// Logical input interface index for br_netfilter, zero for none.
     pub bridge_input: u32,
+    /// Master of the ingress port, even when the logical input is a VLAN.
+    pub bridge_index: u32,
+    /// Resume after br_netfilter when DNAT has waited for a neighbour.
+    pub resume_bridge: bool,
     /// An IPv4 packet assembled for bridge connection tracking.
     pub reassembled: bool,
     /// Set by `meta nftrace`.

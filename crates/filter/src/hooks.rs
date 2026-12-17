@@ -15,6 +15,8 @@ use crate::{
 /// What packets go through in one hook, in this order.
 #[derive(Clone)]
 enum Step {
+    /// Puts IPv4 fragments together at the bridge tracking priority.
+    Reassemble,
     /// Looks for the connection.
     Track,
     Chain {
@@ -34,12 +36,24 @@ const FAMILIES: usize = 5;
 const BRIDGE: usize = 2;
 const ARP: usize = 3;
 const DEVICE: usize = 4;
-/// Bits in the namespace's active mask for link-layer hooks.
-pub const BRIDGE_MASK: u32 = 0x1f << 16;
+/// IPv4 and IPv6 hooks in the active mask.
+pub const IP_MASK: u32 = 0xffff;
+/// All bridge hooks in the active mask.
+pub const BRIDGE_MASK: u32 = bridge_bits(0x1f);
+/// ARP input in the active mask.
 pub const ARP_INPUT: u32 = 1 << 24;
+/// ARP output in the active mask.
 pub const ARP_OUTPUT: u32 = 1 << 25;
+/// Netdev and inet ingress in the active mask.
 pub const INGRESS: u32 = 1 << 26;
+/// Netdev egress in the active mask.
 pub const EGRESS: u32 = 1 << 27;
+
+/// Converts a mask of hook numbers to bridge bits in the active mask.
+pub const fn bridge_bits(bits: u32) -> u32 {
+    bits << (BRIDGE * 8)
+}
+
 const V4: usize = 0;
 const V6: usize = 1;
 
@@ -57,8 +71,77 @@ pub struct Hooks {
     steps: [[Vec<Step>; Hook::COUNT]; FAMILIES],
     /// Where br_netfilter calls into IP, by bridge hook.
     bridge_split: [usize; Hook::COUNT],
+    /// Bits a frame must match before any bridge rule can act.
+    bridge_test: [Option<RequiredBits>; Hook::COUNT],
     /// [`need`], of all rules.
     needs: u32,
+}
+
+/// A necessary condition shared by every rule in an accepting hook.
+/// Keep only bits on which all compared words agree. A hit still runs
+/// the original rules, including their counters and verdicts.
+#[derive(Clone, Copy)]
+struct RequiredBits {
+    offset: usize,
+    value: u32,
+    mask: u32,
+}
+
+impl RequiredBits {
+    fn of(steps: &[Step]) -> Option<Self> {
+        let mut common: Option<Self> = None;
+        for step in steps {
+            let Step::Chain { table, chain, .. } = step else {
+                return None;
+            };
+            let chain = table.chain(*chain)?;
+            let base = chain.base.as_ref()?;
+            if !base.accepts || base.counter.is_some() {
+                return None;
+            }
+            let mut start = 0;
+            while let Some(Op::Rule(end)) = chain.code.get(start) {
+                let end = *end as usize;
+                let (offset, value) = Self::required(&chain.code[start + 1..end])?;
+                let test = common.get_or_insert(Self {
+                    offset,
+                    value,
+                    mask: u32::MAX,
+                });
+                if test.offset != offset {
+                    return None;
+                }
+                test.mask &= !(test.value ^ value);
+                start = end;
+            }
+        }
+        common.filter(|test| test.mask != 0)
+    }
+
+    fn required(rule: &[Op]) -> Option<(usize, u32)> {
+        for op in rule {
+            match op {
+                Op::PayloadCompare(payload, comparison) => {
+                    if let (Some(offset), Some(value)) =
+                        (payload.network_offset(), comparison.required_word())
+                    {
+                        return Some((offset, value));
+                    }
+                }
+                Op::Meta(crate::expr::MetaKey::Protocol, _) | Op::Compare(..) => {}
+                // No counter, jump or other observable operation may be skipped.
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn misses(self, front: &[u8]) -> bool {
+        let Some(bytes) = front.get(self.offset..).and_then(<[u8]>::first_chunk) else {
+            return false;
+        };
+        (u32::from_be_bytes(*bytes) ^ self.value) & self.mask != 0
+    }
 }
 
 /// A chain that packets come to from outside, for one of [`FAMILIES`].
@@ -179,12 +262,13 @@ impl Hooks {
                     .filter(|based| based.of == of && based.hook == hook);
                 let steps = steps(of, hook, needs[of], here);
                 if of == BRIDGE {
+                    hooks.bridge_test[hook as usize] = RequiredBits::of(&steps);
                     let priority = match hook {
                         Hook::Postrouting => i32::MAX,
                         _ => 0,
                     };
                     hooks.bridge_split[hook as usize] = steps.partition_point(|step| match step {
-                        Step::Track => true,
+                        Step::Reassemble | Step::Track => true,
                         Step::Chain { table, chain, .. } => table
                             .chain(*chain)
                             .and_then(|chain| chain.base.as_ref())
@@ -255,6 +339,23 @@ impl Hooks {
         self.evaluate(of, context)
     }
 
+    /// Whether bytes at the start of a network packet rule out every
+    /// action at this bridge hook, including a drop by policy.
+    pub fn misses_bridge(&self, hook: Hook, front: &[u8]) -> bool {
+        self.bridge_test[hook as usize].is_some_and(|test| test.misses(front))
+    }
+
+    /// Whether the bridge needs to hand a frame to this part of a hook.
+    pub fn has_bridge(&self, hook: Hook, after: Option<bool>) -> bool {
+        let count = self.steps[BRIDGE][hook as usize].len();
+        let split = self.bridge_split[hook as usize];
+        match after {
+            Some(true) => count != split,
+            Some(false) => split != 0,
+            None => count != 0,
+        }
+    }
+
     /// Runs one side of the bridge hook that passes frames to IP.
     pub fn bridge(&self, context: &mut Context, after: bool) -> Outcome {
         let hook = context.hook as usize;
@@ -270,6 +371,18 @@ impl Hooks {
         let mut reroute = false;
         for step in steps {
             let verdict = match step {
+                Step::Reassemble => {
+                    if context.is_v4() && context.datagram.fragment {
+                        let Some(whole) = context.iif.and_then(|input| {
+                            context.host.reassemble(input.index(), context.datagram)
+                        }) else {
+                            return Outcome::Drop;
+                        };
+                        *context.datagram = whole;
+                        context.meta.reassembled = true;
+                    }
+                    Verdict::Accept
+                }
                 Step::Track => {
                     if context.is_ip() {
                         context.space.track(context);
@@ -338,6 +451,10 @@ fn steps<'a>(
     }
     if needs & need::TRACK != 0 {
         match hook {
+            Hook::Prerouting if of == BRIDGE => {
+                all.push((priority::TRACK, Step::Reassemble));
+                all.push((priority::TRACK, Step::Track));
+            }
             Hook::Output if of == BRIDGE => {}
             Hook::Prerouting | Hook::Output => all.push((priority::TRACK, Step::Track)),
             Hook::Input | Hook::Postrouting => all.push((priority::LAST, Step::Confirm)),
@@ -367,7 +484,7 @@ fn steps<'a>(
         };
         all.push((at, Step::Nat(nat)));
     }
-    all.sort_by_key(|&(at, _)| at);
+    all.sort_by_key(|(at, step)| (*at, matches!(step, Step::Confirm)));
     all.into_iter().map(|(_, step)| step).collect()
 }
 

@@ -415,3 +415,79 @@ fn ethernet_address_and_ip_port_must_both_match() {
         Outcome::Drop
     );
 }
+
+#[test]
+fn physical_port_names_have_to_fit() {
+    for (flags, offset) in [(1, 0), (2, 32)] {
+        for (byte, error) in [(0, Errno::EINVAL), (b'a', Errno::ENAMETOOLONG)] {
+            let mut world = World::new();
+            let mut info = [0; 66];
+            info[65] = flags;
+            info[offset..offset + 16].fill(byte);
+            let batch = Batch::new(family::IPV4)
+                .table()
+                .base("f", "filter", (2, 0), ACCEPT)
+                .rule("f", &[common::extension("match", "physdev", 0, &info)])
+                .end();
+            assert!(world.run(&batch).iter().any(|ack| ack.error == Some(error)));
+            assert!(world.ruleset.hooks.is_empty());
+        }
+    }
+}
+
+#[test]
+fn bridge_priorities_straddle_ip_hooks() {
+    let mut world = World::new();
+    world.load(
+        &Batch::new(family::BRIDGE)
+            .table()
+            .base("before", "filter", (0, -300), ACCEPT)
+            .base("after", "filter", (2, 200), ACCEPT)
+            .base("last", "filter", (4, 300), ACCEPT)
+            .end(),
+    );
+    let hooks = &world.ruleset.hooks;
+    for (hook, before) in [
+        (Hook::Prerouting, true),
+        (Hook::Forward, false),
+        (Hook::Postrouting, true),
+    ] {
+        assert!(hooks.has_bridge(hook, None));
+        assert_eq!(hooks.has_bridge(hook, Some(false)), before);
+        assert_eq!(hooks.has_bridge(hook, Some(true)), !before);
+    }
+}
+
+#[test]
+fn bridge_can_skip_only_when_every_rule_misses_before_any_effect() {
+    for (policy, count, skipped) in [
+        (ACCEPT, false, true),
+        (DROP, false, false),
+        (ACCEPT, true, false),
+    ] {
+        let mut batch = Batch::new(family::BRIDGE);
+        batch.table().base("across", "filter", (2, 0), policy);
+        for last in [1, 2] {
+            let mut conditions = vec![meta(1), equals(&[8, 0])];
+            if count {
+                conditions.push(common::expression("counter", |_| {}));
+            }
+            conditions.extend([
+                payload(1, 16, 4),
+                equals(&[192, 0, 2, last]),
+                verdict(DROP, None),
+            ]);
+            batch.rule("across", &conditions);
+        }
+        let mut world = World::new();
+        world.load(&batch.end());
+        let misses = |bytes: &[u8]| world.ruleset.hooks.misses_bridge(Hook::Forward, bytes);
+        let mut front = [0; 20];
+        assert_eq!(misses(&front), skipped);
+        assert!(!misses(&front[..19]));
+        for last in [1, 2] {
+            front[16..].copy_from_slice(&[192, 0, 2, last]);
+            assert!(!misses(&front));
+        }
+    }
+}

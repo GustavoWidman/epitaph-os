@@ -113,10 +113,11 @@ fn input(config: &config::Config, link: &Link, frame: Frame, ours: bool) {
     };
     packet::tap(interface, header, &frame.packet, direction);
     let mut frame = frame;
+    let above = interface.above();
     if !filter::incoming(link, &mut frame, direction) {
         return;
     }
-    let mut frame = match interface.above() {
+    let mut frame = match above {
         None => frame,
         Some(above) => match above::take(&above, frame) {
             None => return,
@@ -130,6 +131,7 @@ fn input(config: &config::Config, link: &Link, frame: Frame, ours: bool) {
         header,
         packet,
         filter,
+        ..
     } = frame;
     let elsewhere = header.tag.is_some_and(|tag| tag.vid() != 0);
     if direction == Direction::OtherHost || elsewhere {
