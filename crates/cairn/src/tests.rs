@@ -3,12 +3,13 @@ use alloc::format;
 
 #[derive(Default, Clone)]
 struct Disk {
+    capacity: Option<u32>,
     blocks: BTreeMap<u32, Vec<u8>>,
     writes: Vec<(u32, usize)>,
 }
 impl Device for Disk {
     fn blocks(&self) -> u32 {
-        BASE + 32768
+        self.capacity.unwrap_or(BASE + 32768)
     }
     fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
         for (i, buf) in data.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
@@ -22,6 +23,7 @@ impl Device for Disk {
     }
     fn write(&mut self, block: u32, data: &[u8]) -> Result<()> {
         assert!(data.len().is_multiple_of(BLOCK));
+        assert!(block as usize + data.len() / BLOCK <= self.blocks() as usize);
         self.writes.push((block, data.len()));
         for (i, buf) in data.as_chunks::<BLOCK>().0.iter().enumerate() {
             self.blocks.insert(block + i as u32, buf.to_vec());
@@ -242,5 +244,43 @@ fn every_write_of_durable_creates_and_appends() -> Result<()> {
     }
     fs.disk.cut()?;
     assert_eq!(fs.disk.cuts, 3 * COUNT);
+    Ok(())
+}
+
+#[test]
+fn group_tail_has_room_for_both_maps() -> Result<()> {
+    let mut fs = Volume::format(Disk {
+        capacity: Some(BASE + (1 << 18) + 9),
+        ..Disk::default()
+    })?;
+    fs.file(ROOT, b"x", b"data")?;
+    fs.checkpoint()?;
+    assert_eq!(Volume::mount(fs.disk)?.list(ROOT)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn replay_repairs_an_interrupted_in_place_write() -> Result<()> {
+    let mut fs = Volume::format(Disk::default())?;
+    let id = fs.file(ROOT, b"db", &[1; BLOCK * 4])?;
+    fs.fsync(id)?;
+    fs.write(id, BLOCK, &[2; BLOCK * 2])?;
+    fs.fsync(id)?;
+    fs.write(id, BLOCK, &[3; BLOCK])?;
+    fs.fsync(id)?;
+    let block = block_of(&fs, id, 0);
+    // The first page reached its home, the second did not. The old root
+    // and log still have to recover both, including the repeated overwrite.
+    fs.disk.write(block + 1, &[3; BLOCK])?;
+    let mut fs = Volume::mount(fs.disk)?;
+    let mut expected = [1; BLOCK * 4];
+    expected[BLOCK..2 * BLOCK].fill(3);
+    expected[2 * BLOCK..3 * BLOCK].fill(2);
+    check(&mut fs, id, &expected);
+    fs.checkpoint()?;
+    let mut fs = Volume::mount(fs.disk)?;
+    check(&mut fs, id, &expected);
+    fs.disk.blocks.get_mut(&(block + 2)).unwrap()[0] ^= 1;
+    assert_eq!(fs.read(id, 2 * BLOCK, &mut [0]), Err(Error::Corrupt));
     Ok(())
 }

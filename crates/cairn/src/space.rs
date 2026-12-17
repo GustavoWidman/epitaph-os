@@ -15,6 +15,9 @@ pub(super) struct Space {
 
 impl Space {
     pub fn new(end: u32) -> Result<Self> {
+        // A tail shorter than both copies of its map cannot hold data.
+        let tail = end.saturating_sub(BASE) % GROUP;
+        let end = if tail <= 2 * MAP { end - tail } else { end };
         let mut maps = Vec::new();
         for start in (BASE..end).step_by(GROUP as usize) {
             let len = GROUP.min(end - start);
