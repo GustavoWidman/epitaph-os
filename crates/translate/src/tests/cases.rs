@@ -740,3 +740,102 @@ fn breakpoint_advances_and_fma3_keeps_a_continuation() {
         assert!(matches!(block.stops.as_slice(), [Exit::Fma(_)]));
     }
 }
+
+#[test]
+fn integer_products_and_narrow_memory_shifts() {
+    for a in [0, 1, 127, 128, 0xffff, 1 << 31, 1 << 63, u64::MAX] {
+        for b in [0, 1, 3, 1 << 63, u64::MAX] {
+            for signed in [false, true] {
+                let mut cpu = Cpu::new();
+                cpu.slots[0] = a;
+                cpu.slots[1] = b;
+                let product = if signed {
+                    ((a as i64 as i128) * (b as i64 as i128)) as u128
+                } else {
+                    u128::from(a) * u128::from(b)
+                };
+                cpu.run(X86, &[0x48, 0xf7, if signed { 0xe9 } else { 0xe1 }])
+                    .unwrap();
+                assert_eq!(cpu.slots[0], product as u64);
+                assert_eq!(cpu.slots[2], (product >> 64) as u64);
+                let overflow = if signed {
+                    i64::try_from(product as i128).is_err()
+                } else {
+                    product > u64::MAX.into()
+                };
+                for slot in [C, V] {
+                    assert_eq!(cpu.slots[slot as usize], u64::from(overflow));
+                }
+            }
+        }
+        for op in [
+            &[0x48, 0x6b, 0xc1, 0xfd][..],
+            &[0x48, 0x69, 0xc1, 0xfd, 0xff, 0xff, 0xff],
+        ] {
+            let mut cpu = Cpu::new();
+            cpu.slots[1] = a;
+            cpu.run(X86, op).unwrap();
+            assert_eq!(cpu.slots[0], a.wrapping_mul(-3i64 as u64));
+        }
+        for (code, mask) in [
+            (&[0xc0, 0x21, 3][..], 0xff),
+            (&[0x66, 0xc1, 0x21, 3], 0xffff),
+        ] {
+            let mut cpu = Cpu::new();
+            cpu.memory[1..9].copy_from_slice(&a.to_le_bytes());
+            cpu.slots[1] = 1;
+            cpu.run(X86, code).unwrap();
+            assert_eq!(
+                cpu.memory[1..9],
+                ((a & !mask) | ((a << 3) & mask)).to_le_bytes()
+            );
+        }
+    }
+}
+
+#[test]
+fn segment_offsets_control_transfers_and_strings() {
+    let mut cpu = Cpu::new();
+    cpu.slots[TLS as usize] = 32;
+    cpu.slots[1] = 0x1_0000_0004;
+    cpu.memory[36] = 81;
+    cpu.run(X86, &[0x64, 0x67, 0x8b, 0x01]).unwrap();
+    assert_eq!(cpu.slots[0], 81);
+    cpu.run(X86, &[0x64, 0x67, 0x8d, 0x41, 3]).unwrap();
+    assert_eq!(cpu.slots[0], 7);
+    cpu.run(X86, &[0x96]).unwrap();
+    assert_eq!(cpu.slots[6], 7);
+    cpu.slots[7] = 36;
+    cpu.memory[7] = 81;
+    cpu.run(X86, &[0xac, 0xae]).unwrap(); // LODSB, SCASB
+    assert_eq!(
+        (
+            cpu.slots[0],
+            cpu.slots[6],
+            cpu.slots[7],
+            cpu.slots[Z as usize]
+        ),
+        (81, 8, 37, 1)
+    );
+    cpu.memory[8] = 1;
+    cpu.run(X86, &[0xa6]).unwrap(); // CMPSB
+    assert_eq!(cpu.slots[Z as usize], 0);
+    cpu.slots[1] = 2;
+    cpu.run(X86, &[0xe2, 6]).unwrap();
+    assert_eq!((cpu.slots[1], cpu.slots[PC as usize]), (1, 8));
+    cpu.run(X86, &[0xe2, 6]).unwrap();
+    assert_eq!((cpu.slots[1], cpu.slots[PC as usize]), (0, 2));
+    cpu.run(X86, &[0xe3, 6]).unwrap();
+    assert_eq!(cpu.slots[PC as usize], 8);
+    cpu.slots[4] = 64;
+    cpu.memory[64] = 91;
+    cpu.run(X86, &[0xc2, 16, 0]).unwrap();
+    assert_eq!((cpu.slots[4], cpu.slots[PC as usize]), (88, 91));
+    for code in [
+        &[0xf0, 0x89, 0x01][..],
+        &[0x0f, 0xae, 0xc0],
+        &[0xc5, 0xf0, 0x28, 0xc1],
+    ] {
+        assert!(decode(X86, 0, code).is_err(), "{code:x?}");
+    }
+}
