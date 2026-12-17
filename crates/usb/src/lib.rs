@@ -45,6 +45,8 @@ impl Setup {
 /// USB interface class, subclass and protocol codes.
 pub mod class {
     pub const HID: u8 = 3;
+    pub const HID_BOOT: u8 = 1;
+    pub const HID_KEYBOARD: u8 = 1;
     pub const STORAGE: u8 = 8;
     pub const HUB: u8 = 9;
     pub const SCSI: u8 = 6;
@@ -143,6 +145,9 @@ pub mod request {
     pub const SET_CONFIGURATION: u8 = 9;
     pub const SET_INTERFACE: u8 = 11;
     pub const SET_HUB_DEPTH: u8 = 12;
+    pub const SET_REPORT: u8 = 9;
+    pub const SET_IDLE: u8 = 10;
+    pub const SET_PROTOCOL: u8 = 11;
     pub const GET_MAX_LUN: u8 = 0xfe;
     pub const BULK_RESET: u8 = 0xff;
     pub const ENDPOINT_HALT: u16 = 0;

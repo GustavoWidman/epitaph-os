@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 mod configure;
 mod host;
-pub(crate) mod input;
+mod input;
 mod storage;
 mod topology;
 mod transfer;
