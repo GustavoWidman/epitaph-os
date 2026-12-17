@@ -4,7 +4,7 @@ use alloc::{collections::BTreeMap, format, string::ToString, sync::Arc, vec::Vec
 
 use super::{add, Device, What};
 use crate::{
-    block::{nvme, virtio_blk, virtio_scsi},
+    block::{ahci, nvme, virtio_blk, virtio_scsi},
     log,
     netdev::virtio_net,
     pci::{self, Function},
@@ -39,7 +39,7 @@ impl Takes {
 
 /// Each with the devices it takes, in the order the drivers start: the one
 /// that brings random numbers is first, and the disks come before the cards.
-const DRIVERS: [Driver; 5] = [
+const DRIVERS: [Driver; 6] = [
     Driver {
         name: "virtio_rng",
         takes: Takes::Virtio(virtio_pci::ENTROPY),
@@ -54,6 +54,11 @@ const DRIVERS: [Driver; 5] = [
         name: "virtio_scsi",
         takes: Takes::Virtio(virtio_pci::SCSI),
         probe: virtio_scsi::probe,
+    },
+    Driver {
+        name: "ahci",
+        takes: Takes::Class(ahci::CLASS),
+        probe: ahci::probe,
     },
     Driver {
         name: "nvme",

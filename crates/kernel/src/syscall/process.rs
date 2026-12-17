@@ -550,11 +550,11 @@ pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
     match cmd {
         REBOOT_CMD_CAD_ON | REBOOT_CMD_CAD_OFF => Ok(0),
         REBOOT_CMD_POWER_OFF | REBOOT_CMD_HALT => {
-            crate::block::shut_down();
+            crate::block::shut_down(crate::block::Shutdown::PowerOff);
             power::power_off()
         }
         REBOOT_CMD_RESTART | REBOOT_CMD_RESTART2 => {
-            crate::block::shut_down();
+            crate::block::shut_down(crate::block::Shutdown::Restart);
             power::reset()
         }
         _ => Err(Errno::EINVAL),

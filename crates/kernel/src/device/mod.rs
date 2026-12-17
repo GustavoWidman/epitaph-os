@@ -78,6 +78,8 @@ pub enum What {
     Platform {
         modalias: &'static str,
     },
+    AtaPort,
+    Optical(scsi::Identity),
     ScsiHost,
     ScsiTarget,
     ScsiUnit(scsi::Identity),
@@ -126,11 +128,11 @@ impl What {
     fn subsystem(&self) -> Option<Subsystem> {
         use Subsystem::{Bus, Class};
         Some(match self {
-            What::PciRoot => return None,
+            What::PciRoot | What::AtaPort => return None,
             What::Pci(_) => Bus("pci"),
             What::Virtio(_) => Bus("virtio"),
             What::Platform { .. } => Bus("platform"),
-            What::ScsiHost | What::ScsiTarget | What::ScsiUnit(_) => Bus("scsi"),
+            What::ScsiHost | What::ScsiTarget | What::ScsiUnit(_) | What::Optical(_) => Bus("scsi"),
             What::Nvme(_) => Class("nvme"),
             What::Block(_) => Class("block"),
             What::Node(node) => Class(node.class),
@@ -204,7 +206,7 @@ impl Device {
         Some(match &self.what {
             What::ScsiHost => "scsi_host",
             What::ScsiTarget => "scsi_target",
-            What::ScsiUnit(_) => "scsi_device",
+            What::ScsiUnit(_) | What::Optical(_) => "scsi_device",
             What::Block(device) => match device.partition {
                 Some(_) => "partition",
                 None => "disk",
@@ -244,6 +246,7 @@ impl Device {
             }
             What::Virtio(id) => format!("virtio:d{id:08X}v{:08X}", crate::virtio_pci::VENDOR),
             What::Platform { modalias } => (*modalias).to_owned(),
+            What::Optical(_) => "scsi:t-0x05".to_owned(),
             What::ScsiUnit(_) => "scsi:t-0x00".to_owned(),
             _ => return None,
         })

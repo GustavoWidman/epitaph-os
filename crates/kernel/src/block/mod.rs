@@ -12,6 +12,7 @@
 //! pages ([`cache`]), which filesystems read their metadata through and
 //! `/dev/vda` reads through.
 
+pub mod ahci;
 mod buffer;
 pub use buffer::{Bounce, Submitted};
 pub mod cache;
@@ -100,6 +101,13 @@ pub struct Request {
     pub(crate) done: stats::Ticket,
 }
 
+/// What happens to the machine after the block layer flushes each disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shutdown {
+    PowerOff,
+    Restart,
+}
+
 /// What a disk's driver does.
 pub trait Driver: Send + Sync {
     /// Starts `requests`, each of whole logical blocks within the disk and
@@ -107,10 +115,24 @@ pub trait Driver: Send + Sync {
     /// completion is signalled once.
     fn submit(&self, requests: Vec<Request>);
 
-    /// Tells the hardware that the machine is about to lose power. Requests
+    /// Prepares the hardware for power off or a restart. Requests
     /// sent from here on may never complete. Called once for each disk of
     /// the hardware.
-    fn shut_down(&self) {}
+    fn shut_down(&self, _how: Shutdown) {}
+
+    /// Geometry and generation of a removable medium.
+    fn media(&self) -> Option<&Media> {
+        None
+    }
+    /// Check for media changes before a new open.
+    fn refresh(&self, _device: &BlockDevice) {}
+    /// Byte offset of the first aligned logical block.
+    fn alignment(&self) -> u32 {
+        0
+    }
+    fn ioctl(&self, _device: &BlockDevice, _cmd: u32, _arg: u64) -> Result<u64, Errno> {
+        Err(Errno::ENOTTY)
+    }
 }
 
 /// How large one request may grow.
@@ -147,6 +169,7 @@ pub struct Features {
 pub enum Kind {
     Virtio,
     Scsi,
+    Optical,
     /// A namespace of a controller, both as Linux counts them.
     Nvme {
         controller: u32,
@@ -193,6 +216,12 @@ impl Media {
 }
 
 impl Disk {
+    fn refresh(&self, device: &BlockDevice) {
+        if let Backend::Hardware(driver) = &self.driver {
+            driver.refresh(device);
+        }
+    }
+
     /// The file driver of a virtual disk.
     pub fn loop_device(&self) -> Option<&Arc<loop_device::Loop>> {
         match &self.driver {
@@ -202,7 +231,14 @@ impl Disk {
     }
 
     fn media(&self) -> Option<&Media> {
-        self.loop_device().map(|driver| &driver.media)
+        match &self.driver {
+            Backend::Hardware(driver) => driver.media(),
+            Backend::File(driver) => Some(&driver.media),
+        }
+    }
+
+    pub fn removable(&self) -> bool {
+        matches!(&self.driver, Backend::Hardware(driver) if driver.media().is_some())
     }
 
     /// The smallest transfer the medium accepts, in bytes.
@@ -296,6 +332,14 @@ impl BlockDevice {
 
     fn is_whole(&self) -> bool {
         self.partition.is_none()
+    }
+
+    pub fn alignment(&self) -> u32 {
+        let Backend::Hardware(driver) = &self.disk.driver else {
+            return 0;
+        };
+        let size = u64::from(self.disk.physical());
+        ((u64::from(driver.alignment()) + size - self.start * SECTOR_SIZE % size) % size) as u32
     }
 
     pub fn bytes(&self) -> u64 {
@@ -718,6 +762,13 @@ fn merges(
 static DEVICES: IrqSpinLock<BTreeMap<Dev, Arc<BlockDevice>>> = IrqSpinLock::new(BTreeMap::new());
 /// How many disks of each family were named, and the extended minors given.
 static VIRTIO_DISKS: AtomicU32 = AtomicU32::new(0);
+static OPTICAL: AtomicU32 = AtomicU32::new(0);
+static HOSTS: AtomicU32 = AtomicU32::new(0);
+
+fn next_host() -> u32 {
+    HOSTS.fetch_add(1, Ordering::Relaxed)
+}
+
 static SCSI_DISKS: AtomicU32 = AtomicU32::new(0);
 static EXTENDED_MINORS: AtomicU32 = AtomicU32::new(0);
 /// The sequence number last given to a disk.
@@ -764,6 +815,10 @@ impl Kind {
                 let index = VIRTIO_DISKS.fetch_add(1, Ordering::Relaxed);
                 let first = Dev::new(VIRTIO_MAJOR, index * MINORS_PER_DISK);
                 (format!("vd{}", letters(index)), Numbers::Range(first))
+            }
+            Kind::Optical => {
+                let index = OPTICAL.fetch_add(1, Ordering::Relaxed);
+                (format!("sr{index}"), Numbers::Range(Dev::new(11, index)))
             }
             Kind::Scsi => {
                 let index = SCSI_DISKS.fetch_add(1, Ordering::Relaxed);
@@ -813,7 +868,11 @@ pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
         disk.features.discard,
         disk.features.write_zeroes,
     );
-    let partitions = partitions(&whole, &numbers);
+    let partitions = if kind == Kind::Optical {
+        Vec::new()
+    } else {
+        partitions(&whole, &numbers)
+    };
     let on = publish(Some(on), whole);
     for partition in partitions {
         publish(Some(&on), partition);
@@ -861,7 +920,7 @@ fn withdraw(entry: &Arc<Device>) {
 /// Empties the disks' own caches and shuts their hardware down, before the
 /// machine is powered off or reset. What filesystems still hold in memory
 /// is lost, as on Linux.
-pub fn shut_down() {
+pub fn shut_down(how: Shutdown) {
     let mut disks = devices();
     disks.retain(|device| device.is_whole());
     for disk in &disks {
@@ -875,7 +934,7 @@ pub fn shut_down() {
     }
     for disk in &disks {
         if let Backend::Hardware(driver) = &disk.disk.driver {
-            driver.shut_down();
+            driver.shut_down(how);
         }
     }
 }

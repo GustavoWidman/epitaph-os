@@ -94,15 +94,32 @@ impl CheckFile {
 
     /// Compiles the file and panics with clang's diagnostics if any check fails.
     pub fn check(self) {
+        self.compile(&["-nostdinc"]);
+    }
+
+    pub fn check_with_libc(self) {
+        let var = match self.personality {
+            Personality::LinuxX86_64 => "EPITAPH_GLIBC_HEADERS_X86_64",
+            Personality::LinuxAarch64 => "EPITAPH_GLIBC_HEADERS_AARCH64",
+        };
+        self.compile(&[
+            "-nostdlibinc",
+            "-isystem",
+            &format!("{}/include", required_env(var)),
+        ]);
+    }
+
+    fn compile(self, extra: &[&str]) {
         let target = match self.personality {
             Personality::LinuxX86_64 => "x86_64-linux-gnu",
             Personality::LinuxAarch64 => "aarch64-linux-gnu",
         };
         let mut child = Command::new(required_env("EPITAPH_CLANG"))
             .arg(format!("--target={target}"))
-            .args(["-nostdinc", "-fsyntax-only", "-x", "c", "-"])
+            .args(["-fsyntax-only", "-x", "c", "-"])
             .arg("-I")
             .arg(include_dir(self.personality))
+            .args(extra)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

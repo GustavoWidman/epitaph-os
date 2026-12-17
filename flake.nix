@@ -139,6 +139,9 @@
         abiShellHook = ''
           export EPITAPH_LINUX_HEADERS_X86_64="${linuxHeaders.x86_64}"
           export EPITAPH_LINUX_HEADERS_AARCH64="${linuxHeaders.aarch64}"
+          # Linux leaves the SCSI generic header to libc.
+          export EPITAPH_GLIBC_HEADERS_X86_64="${nixpkgs.legacyPackages.x86_64-linux.glibc.dev}"
+          export EPITAPH_GLIBC_HEADERS_AARCH64="${nixpkgs.legacyPackages.aarch64-linux.glibc.dev}"
           export EPITAPH_CLANG="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
         '';
         imageShellHook = ''

@@ -101,6 +101,7 @@ impl BlockFile {
     /// Counts an open against removal and takes a claim for a mount or
     /// an open with `O_EXCL`.
     pub fn open(device: Arc<BlockDevice>, exclusive: bool) -> Result<Self, Errno> {
+        device.disk.refresh(&device);
         let mut users = device.disk.users.lock();
         if device
             .disk
@@ -323,10 +324,8 @@ impl FileOps for BlockFile {
                 uaccess::write(arg, &ahead)?;
             }
             BLKGETDISKSEQ => uaccess::write(arg, &disk.diskseq())?,
-            // The kernel takes no disk to have a best request size, blocks
-            // that start elsewhere than at 0, or zones, or to promise zeros
-            // after a discard.
-            BLKIOOPT | BLKALIGNOFF | BLKDISCARDZEROES | BLKGETZONESZ | BLKGETNRZONES => {
+            BLKALIGNOFF => uaccess::write(arg, &device.alignment())?,
+            BLKIOOPT | BLKDISCARDZEROES | BLKGETZONESZ | BLKGETNRZONES => {
                 uaccess::write(arg, &0u32)?;
             }
             FS_IOC_GETLBMD_CAP => uaccess::write(arg, &[0u8; METADATA_CAP_BYTES])?,
@@ -337,7 +336,7 @@ impl FileOps for BlockFile {
             BLKROSET => {
                 process::require(Capability::SysAdmin)?;
                 let ro: i32 = uaccess::read(arg)?;
-                let media = disk.media().ok_or(Errno::EOPNOTSUPP)?;
+                let media = &disk.loop_device().ok_or(Errno::EOPNOTSUPP)?.media;
                 let _users = disk.users.lock();
                 let locked = disk
                     .loop_device()
@@ -374,10 +373,13 @@ impl FileOps for BlockFile {
             BLKDISCARD => self.erase(file, Op::Discard, arg)?,
             BLKZEROOUT => self.erase(file, Op::WriteZeroes, arg)?,
             _ => {
+                if let super::Backend::Hardware(driver) = &disk.driver {
+                    return driver.ioctl(device, cmd, arg);
+                }
                 return disk
                     .loop_device()
                     .ok_or(Errno::ENOTTY)?
-                    .ioctl(self, file, cmd, arg)
+                    .ioctl(self, file, cmd, arg);
             }
         }
         Ok(0)

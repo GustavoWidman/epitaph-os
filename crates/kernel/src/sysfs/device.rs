@@ -168,7 +168,6 @@ const SCSI: &[File<scsi::Identity>] = &[
     File::text("model", |of| Ok(format!("{}\n", of.model))),
     File::text("rev", |of| Ok(format!("{}\n", of.revision))),
     File::fixed("state", "running\n"),
-    File::fixed("type", "0\n"),
     File::text("vendor", |of| Ok(format!("{}\n", of.vendor))),
 ];
 
@@ -267,7 +266,16 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
     match &device.what {
         What::Pci(function) => with(&of("", PCI, function), &none),
         What::Virtio(_) => with(&own(VIRTIO), &none),
-        What::ScsiUnit(identity) => with(&of("", SCSI, identity), &none),
+        What::ScsiUnit(identity) | What::Optical(identity) => {
+            const DISK: &[File<()>] = &[File::fixed("type", "0\n")];
+            const CD: &[File<()>] = &[File::fixed("type", "5\n")];
+            let kind = if matches!(device.what, What::Optical(_)) {
+                CD
+            } else {
+                DISK
+            };
+            with(&of("", SCSI, identity), &of("", kind, &()))
+        }
         What::Nvme(identity) => with(&of("", NVME, identity), &own(ADDRESSED)),
         What::Node(node) if node.name == b"console" => with(&own(CONSOLE), &none),
         What::Processor(cpu) => {
