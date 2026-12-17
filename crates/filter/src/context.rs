@@ -204,6 +204,14 @@ pub struct Meta {
     pub namespace: u32,
     /// Number of sends by netdev rules on the way here.
     pub redirects: u8,
+    /// Index of the ingress bridge port, zero for none.
+    pub physical_in: u32,
+    /// Index of the egress bridge port, zero for none.
+    pub physical_out: u32,
+    /// Logical input interface index for br_netfilter, zero for none.
+    pub bridge_input: u32,
+    /// An IPv4 packet assembled for bridge connection tracking.
+    pub reassembled: bool,
     /// Set by `meta nftrace`.
     pub trace: bool,
 }

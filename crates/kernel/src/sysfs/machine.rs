@@ -141,6 +141,7 @@ pub fn directories(at: &str) -> Vec<String> {
             "block", "bus", "class", "dev", "devices", "firmware", "fs", "kernel", "module",
             "power",
         ],
+        "module" => &["br_netfilter", "nf_conntrack_bridge"],
         "bus" => &Subsystem::BUSES,
         "class" => &Subsystem::CLASSES,
         "dev" => &["block", "char"],

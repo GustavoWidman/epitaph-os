@@ -59,6 +59,7 @@ use crate::{
     time,
 };
 
+pub mod bridge;
 pub mod frame;
 
 /// What the rules of `net` may take: a namespace that anybody may make has
@@ -97,6 +98,8 @@ pub struct Netfilter {
     published: Published<Arc<Ruleset>>,
     /// Held by who changes the ruleset.
     writer: Mutex<()>,
+    /// Namespace switches under `/proc/sys/net/bridge`.
+    pub bridge: bridge::Settings,
     pub space: Space,
     pub ipsets: filter::ipset::Sets,
     /// The timer that takes away what timed out runs.

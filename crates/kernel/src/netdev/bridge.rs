@@ -734,7 +734,22 @@ impl Bridge {
             Hook::Output
         };
         if self.pass(layout, from, Some(to), &mut frame, hook) {
-            backlog::send(&layout.members[to].port, frame);
+            let member = &layout.members[to];
+            if frame.filter.as_ref().is_some_and(|meta| meta.reassembled)
+                && frame.packet.len() > member.mtu
+                && frame.packet.gso.is_none()
+            {
+                if let Some(id) = frame.packet.front().get(4..6) {
+                    let id = u16::from_be_bytes([id[0], id[1]]);
+                    if let Ok(pieces) = net::frag::fragment(&frame.packet, member.mtu, id) {
+                        for packet in pieces {
+                            backlog::send(&member.port, Frame::new(frame.header, packet));
+                        }
+                    }
+                }
+                return;
+            }
+            backlog::send(&member.port, frame);
         }
     }
 
