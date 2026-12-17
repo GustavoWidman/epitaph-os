@@ -30,6 +30,7 @@ nix develop -c cargo xtask test --json build/results.json
 | --- | --- | --- |
 | `FILTERS...` | all | Keep tests whose name contains the filter's `::` segments in a row: `mm`, `ktest::mm`, `mm::heap_churn` |
 | `--skip FILTER` | none | Use the same matching to omit a boot or ignore a test result. Repeat for more exclusions |
+| `--shard I/N` | `1/1` | Run part I of N of the selection, numbered from 1 |
 | `--arch` | `all` | `x86_64`, `aarch64` or `all` |
 | `--kernel` | `both` | `epitaph`, `linux` or `both` |
 | `--cpus N` | all | Run only the boots whose machine has N CPUs, and give that many to a boot that runs only on request |
@@ -46,6 +47,10 @@ nix develop -c cargo xtask test --json build/results.json
 The `rust`, `fsbench`, `hello`, `apps`, `nixos-systemd` and `server` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
 `--skip boot::swap` leaves the whole swap boot out. With `swap --skip swap::touch` the boot still runs, but xtask omits `swap::touch` from the list and results. A skipped test can still run inside the guest, so other tests keep their prerequisites. A skip that matches nothing has no effect. An empty selection is an error.
+
+To divide the same selection between two machines, give one `--shard 1/2` and the other `--shard 2/2`. With the same N, the hash of a test's name puts it on the same machine across runs, kernels and CPU counts. The two ends of a test run together. A boot whose tests only the guest knows, such as `ktest`, goes whole to one machine. A shard with no work succeeds.
+
+Each machine boots only the images it needs. The guest gets the names to run through `tests=`. The `user` list can exceed the kernel command line, so its initramfs holds only that shard's tests and the guest gets `tests=user`. Every shard checks its boots and runs prerequisites such as DHCP. The shard with the first selected test counts the boot result and the checks at shutdown. The other shards still report a failure. Use `--list` on each machine to see the partition.
 
 ## Comparing kernels
 
