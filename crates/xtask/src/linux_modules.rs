@@ -54,12 +54,27 @@ pub(crate) const FILTER: [&str; 16] = [
     "nft_socket",
 ];
 /// What the disk boots load on top for the matches and targets of iptables.
-pub(crate) const XTABLES: [&str; 28] = [
+pub(crate) const XTABLES: [&str; 43] = [
     "nft_compat",
     "ipt_REJECT",
     "ip6t_REJECT",
     "ipt_rpfilter",
     "ip6t_rpfilter",
+    "ip_set_hash_ip",
+    "ip_set_hash_net",
+    "ip_set_hash_ipport",
+    "ip_set_hash_netport",
+    "ip_set_hash_ipportip",
+    "ip_set_hash_ipportnet",
+    "ip_set_hash_netnet",
+    "ip_set_hash_netiface",
+    "ip_set_hash_mac",
+    "ip_set_hash_ipmark",
+    "ip_set_bitmap_ip",
+    "ip_set_bitmap_ipmac",
+    "ip_set_bitmap_port",
+    "ip_set_list_set",
+    "xt_set",
     "xt_CT",
     "xt_LOG",
     "xt_MASQUERADE",
