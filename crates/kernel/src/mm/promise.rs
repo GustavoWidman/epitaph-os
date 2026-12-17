@@ -13,9 +13,9 @@ pub static ALWAYS: AtomicBool = AtomicBool::new(false);
 const SMALL: u64 = (16 << 20) / PAGE_SIZE as u64;
 
 /// Whether a program may ask for `pages` pages at once: not for more than the
-/// machine has.
+/// machine has in memory and on swap.
 pub fn may_ask_for(pages: u64) -> bool {
     pages <= SMALL
         || ALWAYS.load(Ordering::Relaxed)
-        || pages <= super::stats().total_bytes / PAGE_SIZE as u64
+        || pages <= super::stats().total_bytes / PAGE_SIZE as u64 + super::swap::stats().total
 }

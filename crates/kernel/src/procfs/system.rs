@@ -1139,7 +1139,7 @@ fn meminfo() -> String {
         ("NFS_Unstable", 0),
         ("Bounce", 0),
         ("WritebackTmp", 0),
-        ("CommitLimit", kib(stats.total_bytes)),
+        ("CommitLimit", kib(stats.total_bytes) + pages(swap.total)),
         ("Committed_AS", pages(committed(shared))),
         (
             "VmallocTotal",
