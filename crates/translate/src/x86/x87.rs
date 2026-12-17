@@ -72,6 +72,15 @@ enum Input {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Initialize,
+    Examine,
+    Free(u8),
+    Rotate(bool),
+    Constant(u8),
+    Extract,
+    Scale,
+    LoadDecimal,
+    StoreDecimal,
+    RestoreImage,
     Restore,
     Environment,
     Empty,
@@ -226,6 +235,63 @@ impl X87 {
         }
         match self.0 {
             Action::Restore => {}
+            Action::RestoreImage => {
+                // FRSTOR supplies logical values along with the new TOP.
+                f.status = (operand >> 16) as u16;
+                f.load_environment(operand);
+            }
+            Action::Free(index) => f.empty |= 1 << index,
+            Action::Rotate(increment) => {
+                let delta = if increment { 1 } else { 7 };
+                f.values.rotate_left(delta);
+                f.high.rotate_left(delta);
+                f.empty = u16::from((f.empty as u8).rotate_right(delta as u32));
+                f.status = (f.status & !TOP) | (((f.top() + delta as u16) & 7) << 11);
+            }
+            Action::Constant(index) => f.push(Number::constant(index, f.control)),
+            Action::Examine => {
+                let exp = f.high[0] & 0x7fff;
+                let sig = f.values[0];
+                let class = match (f.empty & 1, exp, sig) {
+                    (1, _, _) => C3 | C0,
+                    (_, 0, 0) => C3,
+                    (_, 0, _) => C3 | C2,
+                    (_, _, v) if v >> 63 == 0 => 0,
+                    (_, 0x7fff, 0x8000000000000000) => C2 | C0,
+                    (_, 0x7fff, _) => C0,
+                    _ => C2,
+                };
+                f.status = (f.status & !(C3 | C2 | C0)) | class | ((f.high[0] >> 15) << 9);
+            }
+            Action::Extract => {
+                let (exponent, significand, flags) = f.read(0).extract();
+                f.write(0, exponent);
+                f.push(significand);
+                f.status |= flags;
+            }
+            Action::Scale => {
+                let (value, flags) = f.read(0).scale(f.read(1), f.control);
+                f.status |= flags;
+                f.write(0, value);
+            }
+            Action::LoadDecimal => {
+                let digits = u128::from(operand) | (u128::from(high & 0xff) << 64);
+                let value = (0..18)
+                    .rev()
+                    .fold(0i64, |a, k| a * 10 + ((digits >> (4 * k)) & 15) as i64);
+                let mut number = Number::integer(value);
+                number.negative = high >> 15 != 0;
+                f.push(number);
+            }
+            Action::StoreDecimal => {
+                let (rounded, flags) = f.read(0).to_integer(64, Rounding::new(f.control));
+                f.status |= if (rounded as i64).unsigned_abs() >= 1_000_000_000_000_000_000 {
+                    INVALID
+                } else {
+                    flags
+                };
+                f.pop();
+            }
             Action::Environment => f.load_environment(operand),
             Action::Initialize => *f = FloatingStack::default(),
             Action::Empty => f.empty = 0xff,
@@ -399,6 +465,12 @@ impl Reader<'_> {
                     pop: 0,
                     flags: false,
                 },
+                (0xd9, 4, 5) => Examine,
+                (0xd9, 5, 1..=5) => Constant(r),
+                (0xd9, 6, 4) => Extract,
+                (0xd9, 6, 6 | 7) => Rotate(r == 7),
+                (0xd9, 7, 5) => Scale,
+                (0xdd, 0, _) => Free(r),
                 (0xd9, 5, 0) => Load(One),
                 (0xd9, 5, 6) => Load(Zero),
                 (0xd9, 6, 5) => Remainder(true),
@@ -442,7 +514,17 @@ impl Reader<'_> {
             let addr = self.addr(rm, true)?;
             let fetch = |bits| b.write(crate::DIVISOR, b.load(addr, bits));
             match (op, group) {
-                (0xd9, 4 | 6) => return self.environment(addr, group == 4),
+                (0xd9, 4 | 6) => return self.environment(addr, group == 4, false),
+                (0xdd, 4 | 6) => return self.environment(addr, group == 4, true),
+                (0xdf, 4) => {
+                    fetch(64);
+                    b.write(crate::EXPECTED_HIGH, b.load(b.alu(Add, addr, Imm(8)), 16));
+                    LoadDecimal
+                }
+                (0xdf, 6) => {
+                    self.store_decimal(addr);
+                    StoreDecimal
+                }
                 (0xd9, 5) => {
                     fetch(16);
                     Control
