@@ -5,7 +5,10 @@
 
 use alloc::vec::Vec;
 
-use crate::mm::PhysAddr;
+use crate::{
+    mm::{PhysAddr, PAGE_SIZE},
+    mmio::Registers,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcpiError {
@@ -144,14 +147,24 @@ pub fn ecam_windows(rsdp: u64) -> Result<Vec<EcamWindow>, AcpiError> {
 
 /// What the kernel needs from the FADT to turn the machine off or reset
 /// it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Fadt {
     pub soft_off: Option<SoftOff>,
+    /// The sleep control register, which machines without PM1 registers have,
+    /// and what turns the machine off there.
+    pub sleep_control: Option<(ByteRegister, u8)>,
     pub psci: Option<PsciConduit>,
-    /// The I/O port and value of the reset register.
-    pub reset: Option<(u16, u8)>,
+    /// The reset register and what resets the machine there.
+    pub reset: Option<(ByteRegister, u8)>,
     /// The I/O port of the power management timer.
     pub timer: Option<u16>,
+}
+
+/// A register of one byte that the FADT names.
+#[derive(Clone, Debug)]
+pub enum ByteRegister {
+    Port(u16),
+    Memory(Registers),
 }
 
 /// Entering the S5 (soft off) sleep state through the PM1 control
@@ -188,8 +201,10 @@ impl Fadt {
                 0 => PsciConduit::Smc,
                 _ => PsciConduit::Hvc,
             });
+        let sleep_types = soft_off_types(fadt);
         Ok(Self {
-            soft_off: soft_off(fadt),
+            soft_off: sleep_types.and_then(|types| soft_off(fadt, types)),
+            sleep_control: sleep_types.and_then(|(sleep_type, _)| sleep_control(fadt, sleep_type)),
             psci,
             reset: reset_register(fadt),
             timer: io_port(fadt, 208, 76),
@@ -197,15 +212,18 @@ impl Fadt {
     }
 }
 
-fn soft_off(fadt: Bytes) -> Option<SoftOff> {
-    let pm1a_control = io_port(fadt, 172, 64)?;
+/// SLP_TYPa and SLP_TYPb of the S5 sleep state, from the DSDT.
+fn soft_off_types(fadt: Bytes) -> Option<(u16, u16)> {
     let dsdt = match fadt.get::<u64>(140) {
         Some(address) if address != 0 => address,
         _ => u64::from(fadt.get::<u32>(40)?),
     };
     let dsdt = table(dsdt, b"DSDT").ok()?;
-    let (sleep_type_a, sleep_type_b) =
-        s5_sleep_types(dsdt.slice(SDT_HEADER_LEN, dsdt.len - SDT_HEADER_LEN))?;
+    s5_sleep_types(dsdt.slice(SDT_HEADER_LEN, dsdt.len - SDT_HEADER_LEN))
+}
+
+fn soft_off(fadt: Bytes, (sleep_type_a, sleep_type_b): (u16, u16)) -> Option<SoftOff> {
+    let pm1a_control = io_port(fadt, 172, 64)?;
     let smi_command = u16::try_from(fadt.get::<u32>(48)?).unwrap_or(0);
     let acpi_enable = fadt.get::<u8>(52)?;
     Some(SoftOff {
@@ -217,15 +235,41 @@ fn soft_off(fadt: Bytes) -> Option<SoftOff> {
     })
 }
 
-/// The reset register, when the FADT flags say it has one in I/O space.
-fn reset_register(fadt: Bytes) -> Option<(u16, u8)> {
+/// The sleep control register and the byte that enters the sleep state with
+/// `sleep_type` there.
+fn sleep_control(fadt: Bytes, sleep_type: u16) -> Option<(ByteRegister, u8)> {
+    const SLP_EN: u8 = 1 << 5;
+    let value = (sleep_type as u8 & 0b111) << 2 | SLP_EN;
+    Some((byte_register(fadt, 244)?, value))
+}
+
+/// The reset register, when the FADT flags say it has one.
+fn reset_register(fadt: Bytes) -> Option<(ByteRegister, u8)> {
     const RESET_REG_SUP: u32 = 1 << 10;
-    const SYSTEM_IO: u8 = 1;
-    if fadt.get::<u32>(112)? & RESET_REG_SUP == 0 || fadt.get::<u8>(116)? != SYSTEM_IO {
+    if fadt.get::<u32>(112)? & RESET_REG_SUP == 0 {
         return None;
     }
-    let port = u16::try_from(fadt.get::<u64>(120)?).ok()?;
-    Some((port, fadt.get::<u8>(128)?))
+    Some((byte_register(fadt, 116)?, fadt.get::<u8>(128)?))
+}
+
+/// The register at the extended address at `offset`, or None when that is
+/// empty or in a space other than memory and I/O.
+fn byte_register(fadt: Bytes, offset: usize) -> Option<ByteRegister> {
+    const SYSTEM_MEMORY: u8 = 0;
+    const SYSTEM_IO: u8 = 1;
+    let address = fadt.get::<u64>(offset + 4).filter(|&at| at != 0)?;
+    match fadt.get::<u8>(offset)? {
+        SYSTEM_MEMORY => {
+            // SAFETY: the firmware has a register of the machine's there.
+            let page = unsafe {
+                Registers::map(PhysAddr::new(address & !(PAGE_SIZE as u64 - 1)), PAGE_SIZE)
+            };
+            let within = address as usize % PAGE_SIZE;
+            Some(ByteRegister::Memory(page.ok()?.window(within, 1).ok()?))
+        }
+        SYSTEM_IO => Some(ByteRegister::Port(u16::try_from(address).ok()?)),
+        _ => None,
+    }
 }
 
 /// The I/O port of a FADT register block: the extended address when it is

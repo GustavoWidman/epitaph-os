@@ -54,11 +54,18 @@ pub(super) struct DescriptorTablePointer {
 }
 
 pub(super) fn load(idt: &[IdtEntry; 256]) {
-    let descriptor = DescriptorTablePointer {
+    point_at(DescriptorTablePointer {
         limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
         base: idt.as_ptr() as u64,
-    };
+    });
+}
 
+/// Leaves this CPU without a handler for any vector.
+pub(super) fn unload() {
+    point_at(DescriptorTablePointer { limit: 0, base: 0 });
+}
+
+fn point_at(descriptor: DescriptorTablePointer) {
     unsafe {
         core::arch::asm!("lidt [{0}]", in(reg) &descriptor, options(readonly, nostack, preserves_flags));
     }

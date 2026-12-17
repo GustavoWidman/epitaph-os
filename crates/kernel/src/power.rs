@@ -10,6 +10,7 @@ use crate::{
 
 static FADT: IrqSpinLock<Fadt> = IrqSpinLock::new(Fadt {
     soft_off: None,
+    sleep_control: None,
     psci: None,
     reset: None,
     timer: None,
@@ -29,21 +30,19 @@ pub fn init(rsdp: u64) {
 
 /// What the FADT says about power and, on aarch64, PSCI.
 pub fn fadt() -> Fadt {
-    *FADT.lock()
+    FADT.lock().clone()
 }
 
 /// Turns the machine off, or halts this CPU when the firmware gave no way
 /// to or the machine stayed on.
 pub fn power_off() -> ! {
-    let fadt = *FADT.lock();
-    CurrentArch::power_off(&fadt);
+    CurrentArch::power_off(&fadt());
     CurrentArch::cpu().halt()
 }
 
 /// Resets the machine, or halts this CPU when the firmware gave no way to
 /// or the machine kept running.
 pub fn reset() -> ! {
-    let fadt = *FADT.lock();
-    CurrentArch::reset(&fadt);
+    CurrentArch::reset(&fadt());
     CurrentArch::cpu().halt()
 }

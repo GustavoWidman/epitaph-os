@@ -1,13 +1,29 @@
 use alloc::vec::Vec;
 use core::arch::x86_64::__cpuid;
 
-use super::{apic, clock, cpu, kvm, paging, random, serial, smp, X86_64};
+use super::{apic, clock, cpu, exception, kvm, paging, random, serial, smp, X86_64};
 use crate::{
-    acpi::{Fadt, Madt},
+    acpi::{ByteRegister, Fadt, Madt},
     arch::contract::platform::Platform,
     irq::Msi,
     time::{self, Instant},
 };
+
+fn write_byte(register: &ByteRegister, value: u8) {
+    match register {
+        ByteRegister::Port(port) => cpu::outb(*port, value),
+        ByteRegister::Memory(register) => register.write(0, value),
+    }
+}
+
+/// Gives the chipset some 20 ms. Counts reads of a port, of close to 1 us each,
+/// rather than time, which may not run yet.
+fn settle() {
+    const POST_CODE: u16 = 0x80;
+    for _ in 0..20_000 {
+        cpu::inb(POST_CODE);
+    }
+}
 
 impl Platform for X86_64 {
     fn init_platform(madt: &Madt) {
@@ -86,15 +102,26 @@ impl Platform for X86_64 {
         clock::rtc_unix_seconds()
     }
 
-    /// The FADT reset register, then the keyboard controller's reset line,
-    /// which every PC chipset QEMU emulates still wires up.
+    /// The FADT's reset register, then the line of the keyboard controller, the
+    /// reset control register of the chipset and a fault that no CPU survives,
+    /// as firmware does not always tell of a register that works.
     fn reset(fadt: &Fadt) {
         const KEYBOARD_CONTROLLER: u16 = 0x64;
         const PULSE_RESET: u8 = 0xfe;
-        if let Some((port, value)) = fadt.reset {
-            cpu::outb(port, value);
+        const RESET_CONTROL: u16 = 0xcf9;
+        const HARD: u8 = 1 << 1;
+        const RESET_CPU: u8 = 1 << 2;
+        if let Some((register, value)) = &fadt.reset {
+            write_byte(register, *value);
+            settle();
         }
         cpu::outb(KEYBOARD_CONTROLLER, PULSE_RESET);
+        settle();
+        // The edge of the second bit resets, as the first one says.
+        cpu::outb(RESET_CONTROL, HARD);
+        cpu::outb(RESET_CONTROL, HARD | RESET_CPU);
+        settle();
+        exception::fault_for_good()
     }
 
     fn power_off(fadt: &Fadt) {
@@ -102,6 +129,9 @@ impl Platform for X86_64 {
         const SLP_TYP: u16 = 0b111 << 10;
         const SLP_EN: u16 = 1 << 13;
         let Some(soft_off) = fadt.soft_off else {
+            if let Some((register, value)) = &fadt.sleep_control {
+                write_byte(register, *value);
+            }
             return;
         };
         let control = soft_off.pm1a_control;
