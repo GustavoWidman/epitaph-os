@@ -63,7 +63,7 @@ pub(crate) fn receive() {
         None => while next().is_some() {},
     }
     if let Some(key) = command {
-        sysrq::run(key);
+        sysrq::run_typed(key);
     }
 }
 

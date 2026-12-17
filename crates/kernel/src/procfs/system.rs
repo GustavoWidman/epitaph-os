@@ -612,6 +612,13 @@ static SYS_KERNEL: Table = Table {
         ("shmall", Entry::Control(ipc::shmall, ipc::set_shmall)),
         ("shmmax", Entry::Control(ipc::shmmax, ipc::set_shmmax)),
         ("shmmni", Entry::Control(ipc::shmmni, ipc::set_shmmni)),
+        (
+            "sysrq",
+            Entry::Control(
+                || limit(&sysrq::ENABLED),
+                |text| set_limit(&sysrq::ENABLED, text),
+            ),
+        ),
         ("tainted", Entry::File(|| line(0))),
         ("threads-max", Entry::File(|| line(65536))),
         ("version", Entry::File(|| text(VERSION))),
