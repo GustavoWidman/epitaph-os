@@ -390,7 +390,7 @@ fn compile(pc: u64) -> Result<(), i32> {
     {
         return Ok(());
     }
-    let unit = result.map_err(|_| {
+    let mut unit = result.map_err(|_| {
         let Some(bytes) = failed.flatten() else {
             return 11;
         };
@@ -404,7 +404,7 @@ fn compile(pc: u64) -> Result<(), i32> {
         4
     })?;
     if let Some(archive) = &mut cache.archive {
-        archive.record(&cache.maps, &unit, features.private_memory, hot);
+        archive.record(&cache.maps, &mut unit, features.private_memory, hot);
     }
     cache.install(pc, unit, storage);
     Ok(())

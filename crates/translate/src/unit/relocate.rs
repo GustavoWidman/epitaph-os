@@ -23,7 +23,32 @@ impl Exit {
     }
 }
 
+fn patch(code: &mut [u8], host: Arch, value: u64) -> Option<()> {
+    match host {
+        Arch::X86 => code.get_mut(..8)?.copy_from_slice(&value.to_le_bytes()),
+        Arch::Arm => {
+            for (half, bytes) in code.get_mut(..16)?.chunks_exact_mut(4).enumerate() {
+                let word = u32::from_le_bytes(bytes.try_into().ok()?);
+                let imm = (value >> (half * 16)) as u32 & 0xffff;
+                bytes.copy_from_slice(&((word & !(0xffff << 5)) | (imm << 5)).to_le_bytes());
+            }
+        }
+    }
+
+    Some(())
+}
+
 impl Unit {
+    /// Remove process pointers from a copy of the code suffix. The
+    /// shared C prologue contains no address fields.
+    pub fn clear_bindings(&self, host: Arch, start: usize, suffix: &mut [u8]) {
+        for &(offset, kind) in &self.fixups {
+            if matches!(kind, Fixup::Token(_) | Fixup::Counter) {
+                patch(&mut suffix[offset - start..], host, 0).unwrap();
+            }
+        }
+    }
+
     /// Patch an unlinked unit for a page-aligned slide and a fresh exit
     /// table. The caller must validate every rebased source before use.
     pub fn relocate(&mut self, host: Arch, pc: u64, base: usize) -> Option<()> {
@@ -40,6 +65,7 @@ impl Unit {
         });
         for (offset, kind) in &mut self.fixups {
             let value = match kind {
+                Fixup::Guest(_) if delta == 0 => continue,
                 Fixup::Guest(target) => {
                     *target = target.wrapping_add(delta);
                     *target
@@ -50,18 +76,10 @@ impl Unit {
                 Fixup::Token(_) => return None,
                 Fixup::Counter => counter?,
             };
-            let code = self.text.code.get_mut(*offset..)?;
-            match host {
-                Arch::X86 => code.get_mut(..8)?.copy_from_slice(&value.to_le_bytes()),
-                Arch::Arm => {
-                    for (half, bytes) in code.get_mut(..16)?.chunks_exact_mut(4).enumerate() {
-                        let word = u32::from_le_bytes(bytes.try_into().ok()?);
-                        let imm = (value >> (half * 16)) as u32 & 0xffff;
-                        bytes
-                            .copy_from_slice(&((word & !(0xffff << 5)) | (imm << 5)).to_le_bytes());
-                    }
-                }
-            }
+            patch(self.text.code.get_mut(*offset..)?, host, value)?;
+        }
+        if delta == 0 {
+            return Some(());
         }
         for (addr, _) in &mut self.sources {
             *addr = addr.wrapping_add(delta);
