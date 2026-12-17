@@ -339,3 +339,29 @@ programs and libraries. The installer registers the translator before
 the shell adds that profile to its search path. A run restricted to
 `apps::commands` needs only bash and coreutils. Omit
 `EPITAPH_TRANSLATE_APPS` to test the corresponding native profile.
+
+## Timings
+
+In the development shell on Arm, run
+
+```
+EPITAPH_TIMEOUT_SCALE=50 cargo xtask bench user::translator_bench --kernel epitaph --arch aarch64 --rounds 3
+```
+
+Set `EPITAPH_TRANSLATE_WORK` to a space-separated selection of the
+fourteen workloads or to `startup` for the entry and exit measurements.
+Each [workload](../userspace/translator/examples/timing.rs) alternates
+five native and five translated processes on identical inputs. It
+compares all output bytes, takes each executable's median wall time and
+subtracts its own median with zero work. The reported ratio divides the
+translated difference by the native difference. Translation, linking
+and cache maintenance are timed. Each process begins with an empty
+cache. The command takes the median ratio across boots.
+
+For startup the child reads the Arm virtual counter immediately before
+`execve`. The first instruction in the short static program is either
+a native counter read or a translated RDTSC, which reads the same clock.
+The latter includes entering the dispatcher to execute RDTSC. The
+coreutils measurement ends when the parent returns from waiting for
+the child, so it also includes process teardown and wakeup. Each boot
+reports the median of 21 samples for each program.

@@ -279,9 +279,12 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                         t.name().starts_with("translator_")
                             && !t.name().starts_with("translator_vectors_")
                     }) {
-                        translator::programs(target, &mut tests)?;
+                        let bench = user_tests.iter().any(|t| t.name() == "translator_bench");
+                        translator::programs(target, &mut tests, bench)?;
                     }
-                    let dynamic = user_tests.iter().any(|t| t.name() == "translator_dynamic");
+                    let dynamic = user_tests
+                        .iter()
+                        .any(|t| matches!(t.name(), "translator_dynamic" | "translator_bench"));
                     let store = dynamic.then(|| translator::commands(target)).transpose()?;
                     build_test_initramfs(
                         target,

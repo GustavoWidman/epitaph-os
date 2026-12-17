@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Supply just the static programs the requested workloads need.
+set -eu
+out=$1
+cd "$(dirname "$0")/../.."
+root=$PWD
+fetch() {
+    nix build --no-link --print-out-paths --builders '' --max-jobs 0 --inputs-from "$root" "nixpkgs#$1"
+}
+for arch in aarch64 x86_64; do
+    pkgs=legacyPackages.$arch-linux.pkgsStatic
+    target=$arch-unknown-linux-musl
+    rm -f "$out"/{sqlite,lua,zstd,busybox,openssl,json}-"$arch"
+    for work in $(cat "$out/workloads"); do
+        case $work in
+            json)
+                (cd userspace/translator && RUSTFLAGS="-C relocation-model=static" cargo build \
+                    --locked --release --target "$target" --example json --features serde_json)
+                ln -sf "$root/userspace/translator/target/$target/release/examples/json" "$out/json-$arch"
+                ;;
+            gzip|bzip2|sha256sum)
+                busybox=$EPITAPH_BUSYBOX_AARCH64
+                if [ "$arch" = x86_64 ]; then busybox=$EPITAPH_BUSYBOX_X86_64; fi
+                nix build --no-link --builders '' --max-jobs 0 "$busybox"
+                ln -sf "$busybox/bin/busybox" "$out/busybox-$arch"
+                ;;
+            sqlite|aes-ctr|sha256|zstd)
+                case $work in
+                    sqlite) name=sqlite; binary=sqlite3 ;;
+                    zstd) name=zstd; binary=zstd ;;
+                    *) name=openssl; binary=openssl ;;
+                esac
+                pkg=$(fetch "$pkgs.$name.bin")
+                ln -sf "$pkg/bin/$binary" "$out/$name-$arch"
+                ;;
+            lua)
+                if [ "$arch" = x86_64 ]; then
+                    pkg=$(fetch "$pkgs.lua")
+                    ln -sf "$pkg/bin/lua" "$out/lua-$arch"
+                else
+                    # The Arm reference uses the same release built with Zig.
+                    src=$(fetch "$pkgs.lua.src")
+                    zig=$(fetch zig)
+                    mkdir -p "$out/lua"
+                    tar -xf "$src" -C "$out/lua" --strip-components=1
+                    (cd "$out/lua/src" && rm -f luac.c && "$zig/bin/zig" cc \
+                        -target aarch64-linux-musl -O2 -static ./*.c -lm -o "$out/lua-$arch")
+                fi
+                ;;
+        esac
+    done
+done
