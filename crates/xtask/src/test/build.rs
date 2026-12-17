@@ -349,7 +349,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             }
             if store || hello {
                 let lib = userspace_dir().join("store/lib");
-                let mut programs = ["setup.sh", "run.nix"]
+                let mut programs = ["setup.sh", "run.nix", "bridge.sh"]
                     .map(|name| (format!("store/{name}"), lib.join(name)))
                     .to_vec();
                 let mut paths = nix_store::fetch(target.store_programs_env())?;

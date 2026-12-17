@@ -440,6 +440,12 @@ impl context::Host for Machine<'_> {
         })
     }
 
+    fn arp_reply(&self, device: u32, message: &net::wire::arp::Message) {
+        if let Some(link) = self.config.link(device) {
+            crate::netdev::ethernet::send_arp(&link.interface, message.target_mac, message);
+        }
+    }
+
     fn nflog(&self, context: &Context, group: u16, prefix: &[u8], length: Option<u32>) {
         if let Some((socket, message)) = self
             .net

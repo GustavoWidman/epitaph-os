@@ -1,0 +1,4 @@
+IPv4    0800    ip
+ARP     0806    arp
+802_1Q  8100    vlan
+IPv6    86DD    ip6

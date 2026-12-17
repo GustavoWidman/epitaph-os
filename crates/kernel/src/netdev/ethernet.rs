@@ -299,11 +299,12 @@ fn cut(frame: &Frame, offloads: Offloads) -> Option<u16> {
     (!able).then_some(mss)
 }
 
-fn send_arp(interface: &Interface, dst: Mac, message: &arp::Message) {
+/// Sends an ARP message from this interface through the output hooks.
+pub(crate) fn send_arp(interface: &Interface, dst: Mac, message: &arp::Message) {
     let mut body = [0u8; arp::LEN];
     message.emit(&mut body);
     let packet = Packet::new(&body, Payload::new(), Checksum::Unchecked);
-    let header = Header::new(dst, interface.mac, ethertype::ARP);
+    let header = Header::new(dst, message.sender_mac, ethertype::ARP);
     let mut frame = Frame::new(header, packet);
     if filter::arp_output(interface, &mut frame) {
         transmit(interface, frame, None);

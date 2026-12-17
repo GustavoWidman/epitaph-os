@@ -7,10 +7,12 @@ use abi::Errno;
 use net::netlink::{AttributeWriter, Header, Message, Writer};
 
 use crate::{
+    context::family,
     expr::{Build, Expression},
     wire::{message_type, Answer, Asker, Attrs, Generic, Put, Result},
 };
 
+mod bridge;
 mod matches;
 mod set;
 mod targets;
@@ -110,7 +112,9 @@ impl Info {
     fn parse(list: &'static [Known], attrs: &Attrs) -> Result<Info> {
         let (known, revision, size) = find(list, attrs)?;
         let bytes = attrs.get(INFO).ok_or(Errno::EINVAL)?;
-        if bytes.len() < size || bytes.len() > size.next_multiple_of(8) || size > MOST {
+        if known.name == "among" {
+            bridge::validate_among(bytes)?;
+        } else if bytes.len() < size || bytes.len() > size.next_multiple_of(8) || size > MOST {
             return Err(Errno::EINVAL.into());
         }
         Ok(Info {
@@ -136,6 +140,9 @@ impl Info {
 }
 
 pub fn parse_match(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expression>> {
+    if build.family == family::BRIDGE {
+        return bridge::parse(attrs, bridge::MATCHES, false);
+    }
     if attrs.string(NAME, LONGEST + 1)? == Some(b"set") {
         return Ok(Arc::new(set::Rule::parse(
             Info::parse(matches::KNOWN, attrs)?,
@@ -146,6 +153,12 @@ pub fn parse_match(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expressio
 }
 
 pub fn parse_target(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expression>> {
+    if build.family == family::BRIDGE {
+        return bridge::parse(attrs, bridge::TARGETS, true);
+    }
+    if build.family == family::ARP {
+        return bridge::parse(attrs, bridge::ARP, true);
+    }
     if attrs.string(NAME, LONGEST + 1)? == Some(b"SET") {
         return Ok(Arc::new(set::Rule::parse(
             Info::parse(targets::KNOWN, attrs)?,
@@ -164,8 +177,11 @@ pub fn request(asker: &Asker, message: &Message) -> Result<Answer> {
     }
     let attrs = Attrs::new(rest);
     let target = attrs.need32(IS_TARGET)?;
-    let list = match target {
-        0 => matches::KNOWN,
+    let list = match (body.family, target) {
+        (family::BRIDGE, 0) => bridge::MATCHES,
+        (family::BRIDGE, _) => bridge::TARGETS,
+        (family::ARP, 1) => bridge::ARP,
+        (_, 0) => matches::KNOWN,
         _ => targets::KNOWN,
     };
     let (known, revision, _) = find(list, &attrs)?;

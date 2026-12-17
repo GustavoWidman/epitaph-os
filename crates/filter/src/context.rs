@@ -23,6 +23,18 @@ pub mod family {
     pub const IPV6: u8 = 10;
 }
 
+/// Linux packet types carried by a frame.
+pub mod packet_type {
+    /// Addressed to the receiving device.
+    pub const HOST: u8 = 0;
+    /// Addressed to every station.
+    pub const BROADCAST: u8 = 1;
+    /// Addressed to a multicast group.
+    pub const MULTICAST: u8 = 2;
+    /// Unicast for another station.
+    pub const OTHERHOST: u8 = 3;
+}
+
 /// The places on a packet's way where chains hook in, `NF_INET_*`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Hook {
@@ -162,6 +174,8 @@ pub trait Host {
     fn breathe(&self) {}
     /// Writes a line of the kernel's log.
     fn log(&self, level: u8, line: &[u8]);
+    /// An ARP reply sent from a bridge port.
+    fn arp_reply(&self, _device: u32, _message: &net::wire::arp::Message) {}
     /// Sends a packet record to the listener of an NFLOG group.
     fn nflog(&self, _context: &Context, _group: u16, _prefix: &[u8], _length: Option<u32>) {}
     /// Sends a copy of the frame as it stands at this expression.

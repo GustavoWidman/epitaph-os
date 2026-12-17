@@ -88,9 +88,7 @@ pub fn packet_type(context: &Context) -> u8 {
     if let Some(kind) = context.packet_type {
         return kind;
     }
-    const HOST: u8 = 0;
-    const BROADCAST: u8 = 1;
-    const MULTICAST: u8 = 2;
+    use crate::context::packet_type::{BROADCAST, HOST, MULTICAST};
     if matches!(context.hook, Hook::Output) || context.iif.is_none() {
         return HOST;
     }
