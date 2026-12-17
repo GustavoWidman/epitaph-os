@@ -380,6 +380,8 @@ fn select<'a>(boots: Vec<Boot<'a>>, filters: &[String]) -> Vec<Boot<'a>> {
     let boots: Vec<Boot> = boots
         .into_iter()
         .filter(|boot| match boot.kind {
+            // CI emulates aarch64, and the x86_64 runs boot this adapter
+            // already, so aarch64 boots it only when asked.
             BootKind::Image(catalog::Image::UsbNet)
                 if boot.target == Target::Aarch64 && filters.is_empty() =>
             {
