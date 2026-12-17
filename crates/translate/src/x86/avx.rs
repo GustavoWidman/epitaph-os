@@ -153,7 +153,7 @@ impl Reader<'_> {
             Operand::Register(n) => {
                 let (to, from) = if load { (r, n) } else { (n, r) };
                 let source = VECTOR + 2 * from;
-                self.b.wide.set(Some((
+                self.b.forms.borrow_mut().wide = Some((
                     Vector {
                         dst: VECTOR + 2 * to,
                         x: source,
@@ -162,7 +162,7 @@ impl Reader<'_> {
                         op: Packed::Copy,
                     },
                     v.long,
-                )));
+                ));
                 self.b.write_vector(to, false, pair(from, false));
                 self.b.write_vector(
                     to,
@@ -280,7 +280,7 @@ impl Reader<'_> {
             };
         }
         let lane = v.expression(self.b, immediate)?;
-        if let (Some(mut vector), Operand::Register(y)) = (lane.vector, rm) {
+        if let (Some(mut vector), Operand::Register(y)) = (lane.forms.vector, rm) {
             // The AES, SHA and polynomial emitters have implicit
             // operands or scratch requirements of their own.
             if !matches!(
@@ -291,7 +291,7 @@ impl Reader<'_> {
                 vector.dst = VECTOR + 2 * dst;
                 vector.x = input(vector.x);
                 vector.y = input(vector.y);
-                self.b.wide.set(Some((vector, v.long)));
+                self.b.forms.borrow_mut().wide = Some((vector, v.long));
             }
         }
         for high in [false, true] {

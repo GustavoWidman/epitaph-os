@@ -76,7 +76,7 @@ impl Arm {
         i: &Instruction,
         rest: &[Instruction],
     ) -> Option<FlagSource> {
-        let shift = i.shift?;
+        let shift = i.forms.shift?;
         if !self.native_flags
             || matches!(shift.kind, RotateLeft | RotateRight)
             || shift.count == Some(0)

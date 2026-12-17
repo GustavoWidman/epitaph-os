@@ -37,13 +37,13 @@ impl Reader<'_> {
         let x = words([Reg(dst), Reg(dst + 1)]);
         let y = words(self.xmm_source(rm, true)?);
         if let Operand::Register(n) = rm {
-            b.vector.set(Some(Vector {
+            b.forms.borrow_mut().vector = Some(Vector {
                 dst,
                 x: dst,
                 y: VECTOR + 2 * n,
                 bits: 32,
                 op: Packed::Sha(kind),
-            }));
+            });
         }
         let result = b.hash_words(kind, x, y);
         for (h, [low, high]) in result.as_chunks::<2>().0.iter().enumerate() {

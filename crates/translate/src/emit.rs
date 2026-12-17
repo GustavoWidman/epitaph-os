@@ -214,7 +214,7 @@ fn body<M: Machine>(
         if index < emitted {
             continue;
         }
-        if i.wide.is_some() || i.vector.is_some() {
+        if i.forms.wide.is_some() || i.forms.vector.is_some() {
             let count = m.vector_run(&insns[index..], features, flags, sites);
             if count > 0 {
                 emitted = index + count;
@@ -228,7 +228,7 @@ fn body<M: Machine>(
             offset: m.code().len(),
             pc: i.pc,
         });
-        if i.shift.is_some() {
+        if i.forms.shift.is_some() {
             if let Some(source) = m.defer_shift(i, &insns[index + 1..]) {
                 flags = source;
                 address = reuse::Address::default();
@@ -248,10 +248,11 @@ fn body<M: Machine>(
             m.arm_environment(true);
         }
         let number = i
+            .forms
             .scalar
             .filter(|_| !i.writes.is_empty())
             .and_then(|s| m.numeric(s))
-            .or_else(|| i.comparison.and_then(|c| m.compare_fast(c)))
+            .or_else(|| i.forms.comparison.and_then(|c| m.compare_fast(c)))
             .or_else(|| m.packed_number(i))
             .map(|jump| (jump, m.code().len()));
         // A sole result may land in its final register at the last
@@ -461,7 +462,7 @@ fn graph<M: Machine>(
             && node
                 .instructions
                 .first()
-                .is_some_and(|i| i.scalar.is_some() || i.vector.is_some())
+                .is_some_and(|i| i.forms.scalar.is_some() || i.forms.vector.is_some())
         {
             m.arithmetic_trace(node, nodes, features, &mut sites, &mut branches);
         }
@@ -518,7 +519,7 @@ fn graph<M: Machine>(
         } else if let Some(&first) = node.targets.first() {
             if let Some(&taken) = node.targets.get(1) {
                 let last = node.instructions.last().unwrap();
-                if native_flags && last.repeat.is_some() {
+                if native_flags && last.forms.repeat.is_some() {
                     // The string loop tests RCX at its own back edge.
                     #[cfg(feature = "profile")]
                     layout.repeats.push((sites.len() - 1, m.iterations()));

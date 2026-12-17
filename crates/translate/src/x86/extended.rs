@@ -263,12 +263,12 @@ impl Reader<'_> {
                 // A memory source must fault even on the false path.
                 if let Operand::Register(src) = rm {
                     if op & 14 != 10 {
-                        b.selection.set(Some(crate::ir::Selection::Move {
+                        b.forms.borrow_mut().selection = Some(crate::ir::Selection::Move {
                             code: op & 15,
                             dst: r,
                             src,
                             bits,
-                        }));
+                        });
                     }
                 }
                 let result = b.select(b.condition(op & 15), self.get(rm, bits), Reg(r));
@@ -279,11 +279,11 @@ impl Reader<'_> {
                 let (_, rm) = self.modrm(8)?;
                 if let Operand::Register(dst) | Operand::High(dst) = rm {
                     if op & 14 != 10 {
-                        b.selection.set(Some(crate::ir::Selection::Set {
+                        b.forms.borrow_mut().selection = Some(crate::ir::Selection::Set {
                             code: op & 15,
                             dst,
                             high: matches!(rm, Operand::High(_)),
-                        }));
+                        });
                     }
                 }
                 self.put(rm, 8, b.condition(op & 15))

@@ -73,13 +73,13 @@ impl Reader<'_> {
         }
         if op == 0x44 {
             if let Operand::Register(n) = rm {
-                b.vector.set(Some(crate::simd::Vector {
+                b.forms.borrow_mut().vector = Some(crate::simd::Vector {
                     dst,
                     x: dst,
                     y: VECTOR + n * 2,
                     bits: 64,
                     op: crate::simd::Packed::Carryless(control & 0x11),
-                }));
+                });
             }
             let lhs = x[usize::from(control & 1)];
             let rhs = y[usize::from((control >> 4) & 1)];

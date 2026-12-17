@@ -96,7 +96,7 @@ impl Arm {
         };
         let mut count = 0;
         for i in insns {
-            let Some((v, long)) = i.wide else {
+            let Some((v, long)) = i.forms.wide else {
                 break;
             };
             sites.push(Site {

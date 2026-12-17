@@ -189,10 +189,10 @@ pub(super) struct Arithmetic {
 mod forms;
 pub(crate) use forms::*;
 
-#[derive(Debug)]
-pub(super) struct Instruction {
-    /// Host arithmetic reads FPCR and contributes exceptions to FPSR.
-    pub arm_fp: bool,
+/// Optional instruction selections. The decoder fills these alongside
+/// the portable steps, which define dependencies on every host.
+#[derive(Debug, Default)]
+pub(super) struct Forms {
     pub arm: Option<ArmForm>,
     pub stack: Option<Stack>,
     pub sse: Option<SseForm>,
@@ -205,6 +205,13 @@ pub(super) struct Instruction {
     pub vector: Option<crate::simd::Vector>,
     /// Register-only VEX operation and its L bit.
     pub wide: Option<(crate::simd::Vector, bool)>,
+}
+
+#[derive(Debug)]
+pub(super) struct Instruction {
+    /// Host arithmetic reads FPCR and contributes exceptions to FPSR.
+    pub arm_fp: bool,
+    pub forms: Forms,
     pub(super) arithmetic: Option<Arithmetic>,
     pub(super) condition: Option<u8>,
     pub(super) pc: u64,
@@ -214,17 +221,7 @@ pub(super) struct Instruction {
 }
 
 pub(super) struct Builder {
-    pub arm: Cell<Option<ArmForm>>,
-    pub stack: Cell<Option<Stack>>,
-    pub sse: Cell<Option<SseForm>>,
-    pub selection: Cell<Option<Selection>>,
-    pub shifted: Cell<Option<Shifted>>,
-    pub shift: Cell<Option<Shift>>,
-    pub repeat: Cell<Option<Repeat>>,
-    pub comparison: Cell<Option<crate::simd::Comparison>>,
-    pub scalar: Cell<Option<crate::simd::Scalar>>,
-    pub vector: Cell<Option<crate::simd::Vector>>,
-    pub wide: Cell<Option<(crate::simd::Vector, bool)>>,
+    pub forms: RefCell<Forms>,
     pub(super) guest: Arch,
     pub(super) native_sse: bool,
     pub(super) guest_bit_counts: bool,
@@ -243,17 +240,7 @@ pub(super) fn mask(bits: u8) -> u64 {
 impl Builder {
     pub(super) fn new(guest: Arch) -> Self {
         Self {
-            arm: Cell::new(None),
-            stack: Cell::new(None),
-            sse: Cell::new(None),
-            selection: Cell::new(None),
-            shifted: Cell::new(None),
-            shift: Cell::new(None),
-            repeat: Cell::new(None),
-            comparison: Cell::new(None),
-            scalar: Cell::new(None),
-            vector: Cell::new(None),
-            wide: Cell::new(None),
+            forms: RefCell::default(),
             guest,
             native_sse: false,
             guest_bit_counts: false,
@@ -290,17 +277,7 @@ impl Builder {
                 .any(|s| matches!(s.op, Op::Float(..) | Op::SignedFloat(_) | Op::Sse(..)));
         Instruction {
             arm_fp,
-            arm: self.arm.get(),
-            stack: self.stack.get(),
-            sse: self.sse.get(),
-            selection: self.selection.get(),
-            shifted: self.shifted.get(),
-            shift: self.shift.get(),
-            repeat: self.repeat.get(),
-            comparison: self.comparison.get(),
-            scalar: self.scalar.get(),
-            vector: self.vector.get(),
-            wide: self.wide.get(),
+            forms: self.forms.into_inner(),
             pc,
             predicate: self.predicate.get(),
             arithmetic: self.arithmetic.get(),
@@ -554,7 +531,7 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
         let keep = |&(r, _): &(u8, Value)| output & (1 << r) != 0;
         if prune {
             i.writes.retain(keep);
-            if let Some(scalar) = &mut i.scalar {
+            if let Some(scalar) = &mut i.forms.scalar {
                 const NZCV: u128 = (1 << N) | (1 << Z) | (1 << C) | (1 << V);
                 scalar.flags_live = output & NZCV != 0;
             }

@@ -20,11 +20,11 @@ impl Reader<'_> {
         };
         let kind = op & !1;
         if !self.short_addr && self.segment.is_none() && matches!(kind, 0xa4 | 0xaa) {
-            b.repeat.set(Some(crate::ir::Repeat {
+            b.forms.borrow_mut().repeat = Some(crate::ir::Repeat {
                 bits,
                 counted: self.repeat != 0,
                 copy: kind == 0xa4,
-            }));
+            });
         }
         let source = if matches!(kind, 0xa4 | 0xa6 | 0xac) {
             let mut addr = index(RSI);
@@ -109,7 +109,7 @@ impl Reader<'_> {
         if let Operand::Register(reg) = rm {
             if bits >= 32 && !matches!(kind, 2 | 3) {
                 use crate::ir::{Shift, ShiftKind::*};
-                b.shift.set(Some(Shift {
+                b.forms.borrow_mut().shift = Some(Shift {
                     reg,
                     bits,
                     kind: match kind {
@@ -124,7 +124,7 @@ impl Reader<'_> {
                         Imm(n) => Some(n as u8 & (bits - 1)),
                         _ => None,
                     },
-                }));
+                });
             }
         }
         let count = b.low(count, if bits == 64 { 6 } else { 5 });

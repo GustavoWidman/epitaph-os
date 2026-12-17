@@ -13,13 +13,13 @@ type Pair = [Value; 2];
 impl Builder {
     pub(super) fn aes(&self, dst: u8, source: Operand, x: Pair, y: Pair, op: Aes) {
         if let Operand::Register(n) = source {
-            self.vector.set(Some(Vector {
+            self.forms.borrow_mut().vector = Some(Vector {
                 dst,
                 x: dst,
                 y: VECTOR + n * 2,
                 bits: 8,
                 op: Packed::Aes(op),
-            }));
+            });
         }
         let result = match op {
             Aes::InverseMix => y.map(|word| self.mix_columns(word, true)),

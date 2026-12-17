@@ -67,14 +67,14 @@ pub(super) fn pair(b: &Builder, i: &Word) -> Option<()> {
     }
     if !load && !vector {
         let delta = i.offset(15, 7, scale) as i32;
-        b.arm.set(Some(ArmForm::StorePair {
+        b.forms.borrow_mut().arm = Some(ArmForm::StorePair {
             first: r,
             second: t,
             base: n,
             bits: 8 << scale,
             offset: if mode == 1 { 0 } else { delta },
             update: if mode & 1 == 0 { 0 } else { delta },
-        }));
+        });
     }
     let second = b.alu(Add, addr, Imm(1 << scale));
     for (address, register) in [(addr, r), (second, t)] {

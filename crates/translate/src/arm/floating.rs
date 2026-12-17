@@ -23,7 +23,7 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
         _ if w & 0xffa0cc00 == 0x1e204800 => scalar(extreme(b, a, c, bits, i.bit(12), i.bit(13))),
         _ if w & 0xffa0cc00 == 0x1e200800 => {
             let op = [Float::Mul, Float::Div, Float::Add, Float::Sub][i.field(12, 2) as usize];
-            b.scalar.set(Some(crate::simd::Scalar {
+            b.forms.borrow_mut().scalar = Some(crate::simd::Scalar {
                 flags_live: true,
                 guest: b.guest,
                 op,
@@ -31,7 +31,7 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
                 dst,
                 x,
                 y,
-            }));
+            });
             scalar(b.float(op, bits, a, c))
         }
         _ if w & 0xffa0fc00 == 0x1e208800 => {
@@ -58,7 +58,7 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
         _ if w & 0xffbffc00 == 0x1e20c000 => scalar(b.low(a, bits - 1)),
         _ if w & 0xffbffc00 == 0x1e214000 => scalar(b.alu(Xor, a, Imm(1 << (bits - 1)))),
         _ if w & 0xffbffc00 == 0x1e21c000 => {
-            b.scalar.set(Some(crate::simd::Scalar {
+            b.forms.borrow_mut().scalar = Some(crate::simd::Scalar {
                 flags_live: true,
                 guest: b.guest,
                 op: Float::Sqrt,
@@ -66,7 +66,7 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
                 dst,
                 x,
                 y: x,
-            }));
+            });
             scalar(b.float(Float::Sqrt, bits, a, a))
         }
 

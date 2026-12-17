@@ -35,7 +35,7 @@ impl Reader<'_> {
                 } else {
                     Shuffle::Align(count)
                 };
-                b.sse.set(Some(SseForm::Shuffle { dst, src, kind }));
+                b.forms.borrow_mut().sse = Some(SseForm::Shuffle { dst, src, kind });
             }
             let pair = |r| [Reg(VECTOR + 2 * r), Reg(VECTOR + 2 * r + 1)];
             let x = pair(dst);

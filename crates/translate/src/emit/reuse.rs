@@ -15,7 +15,7 @@ impl Address {
         map: &[Place],
         temp: Place,
     ) -> Option<usize> {
-        if i.scalar.is_some() || i.arithmetic.is_some() {
+        if i.forms.scalar.is_some() || i.arithmetic.is_some() {
             self.0 = None;
             return None;
         }

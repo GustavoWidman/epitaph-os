@@ -240,7 +240,7 @@ impl Reader<'_> {
     }
     fn push(&self, value: Value) {
         if let Reg(r) = value {
-            self.b.stack.set(Some(crate::ir::Stack::Push(r)));
+            self.b.forms.borrow_mut().stack = Some(crate::ir::Stack::Push(r));
         }
         let sp = self.b.alu(Sub, Reg(RSP), Imm(8));
         self.b.store(sp, 64, value);
@@ -249,10 +249,10 @@ impl Reader<'_> {
     fn jump(&self, target: Value, call: bool) {
         let exit = if call {
             if !matches!(target, Temp(_)) {
-                self.b.stack.set(Some(crate::ir::Stack::Call {
+                self.b.forms.borrow_mut().stack = Some(crate::ir::Stack::Call {
                     next: self.next(),
                     target: if let Reg(r) = target { Some(r) } else { None },
-                }));
+                });
             }
             self.push(Imm(self.next()));
             Exit::Call(self.next())
@@ -360,7 +360,7 @@ impl Reader<'_> {
                 };
                 if let Register(r) = rm {
                     if bits == 64 {
-                        b.stack.set(Some(crate::ir::Stack::Pop(r)));
+                        b.forms.borrow_mut().stack = Some(crate::ir::Stack::Pop(r));
                     }
                 }
                 let value = b.load(Reg(RSP), bits);
@@ -481,7 +481,7 @@ impl Reader<'_> {
             0xc2 | 0xc3 if !self.word => {
                 let pop = if op == 0xc2 { self.imm(16)? } else { 0 };
                 if pop + 8 < 4096 {
-                    b.stack.set(Some(crate::ir::Stack::Return(8 + pop as u32)));
+                    b.forms.borrow_mut().stack = Some(crate::ir::Stack::Return(8 + pop as u32));
                 }
                 b.jump(b.load(Reg(RSP), 64), Exit::Return);
                 b.write(RSP, b.alu(Add, Reg(RSP), Imm(8 + pop)))

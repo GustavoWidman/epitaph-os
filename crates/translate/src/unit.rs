@@ -233,7 +233,7 @@ fn float_branch(block: &mut [Instruction], live: u128) {
         return;
     }
     let [.., cmp, jump] = block else { return };
-    let (Some(c), Some(code)) = (&mut cmp.comparison, jump.condition) else {
+    let (Some(c), Some(code)) = (&mut cmp.forms.comparison, jump.condition) else {
         return;
     };
     jump.condition = Some(match code {
@@ -280,7 +280,7 @@ pub fn tiered_unit<B: AsRef<[u8]>>(
         }
         let mut previous = None;
         for i in &mut node.instructions {
-            if i.vector.is_some_and(|v| match v.op {
+            if i.forms.vector.is_some_and(|v| match v.op {
                 crate::simd::Packed::Carryless(_) => !features.carryless,
                 crate::simd::Packed::Aes(_) => !features.aes,
                 crate::simd::Packed::Sha(kind) => {
@@ -288,7 +288,7 @@ pub fn tiered_unit<B: AsRef<[u8]>>(
                 }
                 _ => false,
             }) {
-                i.vector = None;
+                i.forms.vector = None;
             }
             if guest == host {
                 i.condition = None;
@@ -304,7 +304,7 @@ pub fn tiered_unit<B: AsRef<[u8]>>(
             previous = i.arithmetic.map(|a| a.op);
             ir::native_flags(i);
             if !native {
-                if let Some(ir::ArmForm::Test { bit, nonzero, .. }) = i.arm {
+                if let Some(ir::ArmForm::Test { bit, nonzero, .. }) = i.forms.arm {
                     // BT sets CF to the selected bit. CMP with zero sets
                     // ZF for a zero input. Flip the low bit for JNC/JNZ.
                     i.condition = Some(if bit.is_some() {

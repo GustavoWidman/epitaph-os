@@ -104,7 +104,7 @@ impl Arm {
         flags: FlagSource,
         sites: &mut Vec<Site>,
     ) -> usize {
-        let Some(first) = insns[0].vector else {
+        let Some(first) = insns[0].forms.vector else {
             return 0;
         };
         if !self.native_flags
@@ -129,7 +129,7 @@ impl Arm {
             }
             let offset = self.code.len();
             let state = |r| [first.dst, first.y].contains(&r);
-            match (i.vector, i.sse) {
+            match (i.forms.vector, i.forms.sse) {
                 (Some(v), _) if matches!(v.op, Packed::Sha(Sha::Rounds256)) => {
                     let reg = |slot| u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
                     match phase {
