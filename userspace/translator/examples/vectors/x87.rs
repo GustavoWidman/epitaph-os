@@ -65,9 +65,41 @@ fn compare(case: &Case, cache: &mut Cache) {
     }
 }
 
+fn legacy_stack(cache: &mut Cache) {
+    let mut rng = Random(SEED ^ 0x87d9);
+    for body in [
+        &[0xd9, 0xe9, 0xdb, 0x7e, 16][..], // FLDL2T
+        &[0xd9, 0xea, 0xdb, 0x7e, 16],     // FLDL2E
+        &[0xd9, 0xeb, 0xdb, 0x7e, 16],     // FLDPI
+        &[0xd9, 0xec, 0xdb, 0x7e, 16],     // FLDLG2
+        &[0xd9, 0xed, 0xdb, 0x7e, 16],     // FLDLN2
+        &[
+            0xd9, 0xe8, 0xd9, 0xf6, 0xdf, 0xe0, 0xd9, 0xf7, 0xdb, 0x7e, 16,
+        ], // Rotate TOP in both directions.
+        &[0xd9, 0xe8, 0xdd, 0xc0, 0xd9, 0xe5, 0xdf, 0xe0], // FFREE and FXAM
+        &[0xd9, 0xee, 0xd9, 0xe0, 0xd9, 0xe5, 0xdf, 0xe0], // FXAM on negative zero
+        &[0xdf, 0x2e, 0xd9, 0xf4, 0xd9, 0xfd, 0xdb, 0x7e, 16], // FILD, FXTRACT, FSCALE
+        &[0xdf, 0x26, 0xdf, 0x76, 16],     // FBLD and FBSTP
+        // Keep the processor-specific instruction pointers of the saved
+        // environment outside the bytes compared by the recorder.
+        &[
+            0xd9, 0xeb, 0xdd, 0x76, 64, 0x9b, 0xdd, 0x66, 64, 0xdb, 0x7e, 16,
+        ],
+    ] {
+        let mut case = super::integer::sample(Arch::X86, &mut rng);
+        case.memory[0] = 0x1234_5678;
+        case.memory[1] = 0x8000;
+        case.bytes.extend([0xdb, 0xe3]);
+        case.bytes.extend(body);
+        case.bytes.extend([0xdb, 0xe3]);
+        compare(&case, cache);
+    }
+}
+
 pub(super) fn check() {
     let mut rng = Random(SEED ^ 0x87);
     let mut cache = Cache::default();
+    legacy_stack(&mut cache);
     mmx(&mut rng, &mut cache);
     conversions(&mut rng, &mut cache);
     mmx_lanes(&mut rng, &mut cache);
