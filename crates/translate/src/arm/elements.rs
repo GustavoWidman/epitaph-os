@@ -198,26 +198,48 @@ pub(super) fn count_bits(b: &Builder, mut v: Value) -> Value {
     v
 }
 
-/// LD1R through LD4R read one structure, then fill each vector with its field.
-pub(super) fn replicate(b: &Builder, i: &Word) -> Option<()> {
+/// LD1 through LD4 and ST1 through ST4 access one lane of each
+/// register. The replicate forms broadcast the loaded lane.
+pub(super) fn single_structure(b: &Builder, i: &Word) -> Option<()> {
     let (d, n, m) = (i.r(0), i.r(5), i.r(16));
     if !i.bit(23) && m != 0 {
         return None;
     }
-    let bits = 8u8 << i.field(10, 2);
+    let load = i.bit(22);
+    let size = i.field(10, 2);
+    let s = i.bit(12);
+    let replicate = i.field(14, 2) == 3;
+    let (bits, lane) = match i.field(14, 2) {
+        0 => (8, i.field(10, 3)),
+        1 if size & 1 == 0 => (16, i.field(11, 2)),
+        2 if size == 0 => (32, u32::from(s)),
+        2 if size == 1 && !s => (64, 0),
+        3 if load && !s => (8u8 << size, 0),
+        _ => return None,
+    };
     let bytes = u64::from(bits / 8);
     let fields = 1 + 2 * u8::from(i.bit(13)) + u8::from(i.bit(21));
+    let at = lane as u8 * bits;
     for f in 0..fields {
         let address = b.alu(Add, Reg(n), Imm(u64::from(f) * bytes));
-        let mut value = b.load(address, bits);
-        let mut width = bits;
-        while width < 64 {
-            value = b.alu(Or, value, b.alu(Shl, value, Imm(u64::from(width))));
-            width *= 2;
-        }
         let dst = crate::VECTOR + 2 * ((d + f) & 31);
-        b.write(dst, value);
-        b.write(dst + 1, if i.bit(30) { value } else { Imm(0) });
+        let part = dst + u8::from(i.bit(30));
+        if replicate {
+            let mut value = b.load(address, bits);
+            let mut width = bits;
+            while width < 64 {
+                value = b.alu(Or, value, b.alu(Shl, value, Imm(u64::from(width))));
+                width *= 2;
+            }
+            b.write(dst, value);
+            b.write(dst + 1, if i.bit(30) { value } else { Imm(0) });
+        } else if load {
+            let value = b.load(address, bits);
+            let keep = b.alu(And, Reg(part), Imm(!(mask(bits) << at)));
+            b.write(part, b.alu(Or, keep, b.alu(Shl, value, Imm(at.into()))));
+        } else {
+            b.store(address, bits, b.alu(Shr, Reg(part), Imm(at.into())));
+        }
     }
     if i.bit(23) {
         let delta = if m == SP {
@@ -259,6 +281,41 @@ pub(super) fn shift_immediate(b: &Builder, i: &Word, dst: u8, x: u8) -> Option<(
             }
         };
         b.write(dst + half, value);
+    }
+    Some(())
+}
+
+/// SADDLP/UADDLP and their accumulating forms. Adjacent narrow lanes
+/// add into a lane twice as wide, so no intermediate can overflow.
+pub(super) fn pairwise_long(b: &Builder, i: &Word, dst: u8, x: u8) -> Option<()> {
+    let width = 8u8 << i.field(22, 2);
+    if width == 64 {
+        return None;
+    }
+    for half in 0..2 {
+        let mut result = Imm(0);
+        if half == 0 || i.bit(30) {
+            for bit in (0..64u8).step_by(usize::from(2 * width)) {
+                let lane = |offset: u8| {
+                    let v = b.alu(Shr, Reg(x + half), Imm(offset.into()));
+                    if i.bit(29) {
+                        b.low(v, width)
+                    } else {
+                        b.signed(v, width)
+                    }
+                };
+                let mut sum = b.alu(Add, lane(bit), lane(bit + width));
+                if i.bit(14) {
+                    sum = b.alu(Add, sum, b.alu(Shr, Reg(dst + half), Imm(bit.into())));
+                }
+                result = b.alu(
+                    Or,
+                    result,
+                    b.alu(Shl, b.low(sum, width * 2), Imm(bit.into())),
+                );
+            }
+        }
+        b.write(dst + half, result);
     }
     Some(())
 }

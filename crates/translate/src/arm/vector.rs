@@ -18,6 +18,19 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
     let a = b.low(Reg(x), bits);
     let c = b.low(Reg(y), bits);
     match w {
+        _ if w & 0x9f3fbc00 == 0x0e202800 => pairwise_long(b, i, dst, x)?,
+        _ if w & 0xffa00c00 == 0x1e200c00 => {
+            scalar(b.select(b.condition(i.field(12, 4) as u8), a, c));
+        }
+        _ if matches!(w & 0xfffffc00, 0x1e22c000 | 0x1e624000) => {
+            let value = b.step(
+                crate::ir::Op::Sse(crate::simd::Sse::Precision, bits),
+                a,
+                Imm(0),
+            );
+            b.write(dst, b.low(value, 96 - bits));
+            b.write(dst + 1, Imm(0));
+        }
         _ if w & 0xbffffc00 == 0x0e205800 => {
             b.write(dst, count_bits(b, Reg(x)));
             b.write(
@@ -442,15 +455,22 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 b.write(dst + half, v)
             }
         }
-        _ if w & 0xbf3ffc00 == 0x0e200800 => {
-            // REV64 reverses the lane order within each 64-bit half.
+        _ if matches!(w & 0xbf3ffc00, 0x0e200800 | 0x2e200800 | 0x0e201800) => {
+            // REV16/32/64 exchange progressively larger groups of lanes.
+            let limit = if i.bit(12) {
+                1
+            } else if i.bit(29) {
+                2
+            } else {
+                3
+            };
             let size = i.field(22, 2);
-            if size == 3 {
+            if size >= limit {
                 return None;
             }
             for half in 0..2 {
                 let mut v = Reg(x + half);
-                for stride in size..3 {
+                for stride in size..limit {
                     let shift = 8 << stride;
                     let low = u64::MAX / ((1u64 << shift) + 1);
                     let even = b.alu(Shl, b.alu(And, v, Imm(low)), Imm(shift));
