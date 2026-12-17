@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
 use space::Space;
 use tree::{Key, Pointer, Tree};
 
@@ -91,7 +91,8 @@ pub struct Volume<D> {
     disk: D,
     tree: Tree,
     space: Space,
-    pages: BTreeMap<u32, Vec<u8>>,
+    // Index each block separately so later writes can replace part of a run.
+    pages: BTreeMap<u32, (Rc<Vec<u8>>, usize)>,
     slot: u32,
     generation: u64,
     checkpoint_generation: u64,
@@ -288,6 +289,43 @@ impl<D: Device> Volume<D> {
         self.disk.flush()
     }
 
+    fn cache_run(&mut self, block: u32, data: Vec<u8>, start: usize) {
+        let run = Rc::new(data);
+        for (i, at) in (start..run.len()).step_by(BLOCK).enumerate() {
+            self.pages.insert(block + i as u32, (run.clone(), at));
+        }
+    }
+
+    fn write_pages(&mut self) -> Result<()> {
+        let mut pages = core::mem::take(&mut self.pages).into_iter().peekable();
+        let mut merged = Vec::new();
+        while let Some((block, (run, start))) = pages.next() {
+            let mut end = start + BLOCK;
+            let mut next = block + 1;
+            merged.clear();
+            while let Some((_, (other, at))) = pages.next_if(|(b, _)| *b == next) {
+                next += 1;
+                if merged.is_empty() && Rc::ptr_eq(&run, &other) && at == end {
+                    end += BLOCK;
+                } else {
+                    if merged.is_empty() {
+                        merged.extend_from_slice(&run[start..end]);
+                    }
+                    merged.extend_from_slice(&other[at..at + BLOCK]);
+                }
+            }
+            self.disk.write(
+                block,
+                if merged.is_empty() {
+                    &run[start..end]
+                } else {
+                    &merged
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn checkpoint(&mut self) -> Result<()> {
         // A new root can commit fresh blocks directly. Only in-place
         // writes need a durable log to repair the old root after a cut.
@@ -298,18 +336,7 @@ impl<D: Device> Volume<D> {
         } else {
             self.pending.truncate(16);
         }
-        if !self.pages.is_empty() {
-            let mut pages = core::mem::take(&mut self.pages).into_iter().peekable();
-            while let Some((block, mut run)) = pages.next() {
-                while pages
-                    .peek()
-                    .is_some_and(|(b, _)| *b == block + (run.len() / BLOCK) as u32)
-                {
-                    run.append(&mut pages.next().unwrap().1);
-                }
-                self.disk.write(block, &run)?;
-            }
-        }
+        self.write_pages()?;
         let slot = 1 - self.slot;
         let generation = self.generation + 1;
         let root = self
