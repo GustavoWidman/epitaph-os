@@ -3,11 +3,11 @@
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     time::Duration,
 };
 
-use ::swap::Entry;
+use ::swap::{Entry, AREAS as MOST_AREAS};
 
 use super::{area, drop_clean, frame_of, write_out, TABLE};
 use crate::{
@@ -28,6 +28,9 @@ static WAKE: WaitQueue = WaitQueue::new();
 static SCANNING: Mutex<()> = Mutex::new(());
 /// The address space the next reclaim starts with.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+/// Where the next look for frames that only the swap cache has starts in
+/// each area.
+static SHRINK_FROM: [AtomicU32; MOST_AREAS] = [const { AtomicU32::new(0) }; MOST_AREAS];
 /// The last reclaim found nothing that could go, and no page has gone to
 /// swap or come from it since.
 static HOPELESS: AtomicBool = AtomicBool::new(false);
@@ -181,20 +184,32 @@ pub fn write(mut entries: Vec<Entry>) -> u64 {
 }
 
 /// Frees up to `pages` frames that only the swap cache has and whose page
-/// is in swap, such as those read ahead that nobody used.
+/// is in swap, such as those read ahead that nobody used. Each area is
+/// looked at from where the last look stopped, for some slots for each
+/// page wanted, so that a cache of pages still mapped costs little.
 fn shrink_cache(account: Option<&Account>, pages: u64) -> u64 {
     /// The slots one look at an area goes through with its lock held.
     const LOOK_AT: u32 = 4096;
+    /// The slots looked at for each page wanted.
+    const PER_PAGE: u64 = 16;
     let mut freed = 0;
     super::for_each_area(|area| {
-        let mut from = 0;
         let len = area.slots.lock().len();
-        while freed < pages && from < len && super::CACHED.load(Ordering::Relaxed) > 0 {
+        if len == 0 {
+            return;
+        }
+        let cursor = &SHRINK_FROM[area.index];
+        let mut from = cursor.load(Ordering::Relaxed) % len;
+        let budget = pages
+            .saturating_mul(PER_PAGE)
+            .clamp(LOOK_AT.into(), len.into());
+        let mut left = budget as u32;
+        while freed < pages && left > 0 && super::CACHED.load(Ordering::Relaxed) > 0 {
             let mut wanted = [0u32; 64];
             let mut count = 0;
+            let end = from.saturating_add(left.min(LOOK_AT)).min(len);
             {
                 let slots = area.slots.lock();
-                let end = from.saturating_add(LOOK_AT);
                 let looked = slots.in_use(from).take_while(|&(slot, _)| slot < end);
                 let cached = looked.filter(|(_, state)| {
                     state.frame().is_some_and(|pfn| {
@@ -208,13 +223,16 @@ fn shrink_cache(account: Option<&Account>, pages: u64) -> u64 {
                     wanted[count] = slot;
                     count += 1;
                 }
-                from = match count {
-                    64 => wanted[count - 1] + 1,
-                    _ => end,
-                };
             }
+            let next = match count {
+                64 => wanted[count - 1] + 1,
+                _ => end,
+            };
+            left = left.saturating_sub(next - from);
+            from = if next >= len { 0 } else { next };
             freed += drop_clean(area, wanted[..count].iter().copied());
         }
+        cursor.store(from, Ordering::Relaxed);
     });
     freed
 }

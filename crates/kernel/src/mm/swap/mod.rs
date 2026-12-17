@@ -393,8 +393,9 @@ const MOST_READ: usize = 1 << MOST_CLUSTER;
 
 /// Reads the page in swap at `entry` into the swap cache, and as many
 /// after it as `/proc/sys/vm/page-cluster` says, of those that are named
-/// and not in memory, while the machine has memory to spare. Waits for
-/// memory for the page itself. Called with nothing held.
+/// and not in memory, while the machine is not short of memory: what is
+/// read ahead and not used is the first to go again. Waits for memory for
+/// the page itself. Called with nothing held.
 pub fn read(entry: Entry) -> Result<(), Fault> {
     let Some(area) = area(entry.area()) else {
         return Ok(());
@@ -409,8 +410,8 @@ pub fn read(entry: Entry) -> Result<(), Fault> {
     let mut spare = [PhysAddr::new(0); MOST_READ];
     let mut spares = 0;
     let cluster = 1usize << (CLUSTER.load(Ordering::Relaxed) as usize).min(MOST_CLUSTER);
-    let plenty = 4 * frame::kept();
-    while spares + 1 < cluster && frame::free_pages() > plenty {
+    let enough = frame::kept() + MOST_READ;
+    while spares + 1 < cluster && frame::free_pages() > enough {
         let Some(frame) = frame::alloc_frame(Purpose::Program) else {
             break;
         };
@@ -423,9 +424,14 @@ pub fn read(entry: Entry) -> Result<(), Fault> {
         let mut slots = area.slots.lock();
         let state = slots.get(entry.slot());
         if state.count() > 0 && state.frame().is_none() {
-            let wanted = slots.absent(entry.slot(), entry.slot().saturating_add(1 + spares as u32));
-            let wanted: alloc::vec::Vec<u32> = wanted.collect();
-            for slot in wanted {
+            let mut wanted = [0u32; MOST_READ];
+            let end = entry.slot().saturating_add(1 + spares as u32);
+            let mut found = 0;
+            for slot in slots.absent(entry.slot(), end) {
+                wanted[found] = slot;
+                found += 1;
+            }
+            for &slot in &wanted[..found] {
                 let frame = match count {
                     0 => first,
                     at => spare[at - 1],
