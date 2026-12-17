@@ -519,7 +519,34 @@ across the loader, libc and program. This is about 96% of elapsed time.
 The persistent cache reuses these units after the source checks
 described above.
 
-The concurrent `exits` workload runs 100,000 calls per worker while
+### Process startup
+
+These timings use four virtual CPUs and the median of three boots.
+Arm runs on hardware with x86-64 programs. The reverse direction uses
+`--arch x86_64` under QEMU TCG with Arm programs. TCG also translates
+the x86 instructions installed from the cache, so these numbers
+describe the emulator as well as the guest runtime.
+
+| Host | Cache | Native entry (µs) | Translated entry (µs) | Translated `true` (ms) | 200 commands (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Arm | off | 7.416 | 27.750 | 11.013 | — |
+| Arm | cold | 7.833 | 32.416 | 11.884 | 1.557 |
+| Arm | warm | 8.208 | 31.916 | 2.858 | 1.433 |
+| x86 TCG | off | 106.083 | 478.988 | 357.001 | — |
+| x86 TCG | cold | 120.040 | 643.982 | 379.135 | 74.333 |
+| x86 TCG | warm | 119.002 | 570.983 | 277.483 | 72.290 |
+
+On Arm a warm `true` took 24.1% of its cold time, a 4.16× speedup.
+Cold time includes saving the snapshot and was 0.87 ms above the same
+build with the cache off. The x86 virtual machine took 73.2% of cold
+time on a hit. Neither direction reached a fifth of cold time.
+A tiny static program has little translation to amortize the directory
+lookup and snapshot handling. In the cold script only the first
+invocation of each command starts without its preceding invocation's
+translations. The other 199 calls can reuse them in both runs.
+
+The concurrent `exits` workload runs 100,000 calls per worker on Arm
+and 10,000 on x86 while
 another thread executes 4,096 distinct functions. On a four-CPU Arm
 guest, median elapsed time relative to native execution was 18.48
 with the dispatcher lock and 2.22 with epoch-protected lookup. Each
