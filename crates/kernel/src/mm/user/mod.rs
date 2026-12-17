@@ -414,6 +414,12 @@ impl AddressSpace {
         }
         let start = checked_range(start, len).map_err(|_| Errno::EINVAL)?;
         self.check_unsealed(start, start + len)?;
+        let cuts_out = |vma: &Vma| vma.start.as_u64() < start && start + len < vma.end.as_u64();
+        if self.vmas.len() >= MAP_COUNT.load(Ordering::Relaxed)
+            && self.vma_at(VirtAddr::new(start)).is_some_and(cuts_out)
+        {
+            return Err(Errno::ENOMEM);
+        }
         self.remove_range(start, start + len);
         Ok(())
     }
@@ -444,6 +450,16 @@ impl AddressSpace {
         }
         if protection.contains(Protection::EXEC) && self.has_noexec_file(start, end) {
             return Err(Errno::EACCES);
+        }
+        if self.vmas.len() + 2 > MAP_COUNT.load(Ordering::Relaxed) {
+            let is_cut = |&at: &u64| {
+                let vma = self.vma_at(VirtAddr::new(at));
+                vma.is_some_and(|vma| vma.start.as_u64() < at && vma.protection != protection)
+            };
+            let cuts = [start, end].iter().filter(|at| is_cut(at)).count();
+            if cuts > 0 && self.vmas.len() + cuts > MAP_COUNT.load(Ordering::Relaxed) {
+                return Err(Errno::ENOMEM);
+            }
         }
 
         self.split_at(start);
