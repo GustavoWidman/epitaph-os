@@ -1,0 +1,88 @@
+"""Drive QMP from the serial console, checking the guest side of each step."""
+import errno
+import fcntl
+import glob
+import mmap
+import os
+import select
+import struct
+import subprocess
+import time
+
+
+def ask(step):
+    with open("/dev/console", "w") as console:
+        print("usb-test", step, file=console)
+
+
+def until(test):
+    end = time.monotonic() + 4
+    while time.monotonic() < end:
+        result = test()
+        if result:
+            return result
+        time.sleep(0.01)
+    raise AssertionError("timeout waiting for USB device")
+
+
+def event_node():
+    for path in glob.glob("/dev/input/event*"):
+        with open(path, "rb", buffering=0) as f:
+            bus, *_ = struct.unpack("HHHH", fcntl.ioctl(f, 0x80084502, bytes(8)))
+            if bus == 3:
+                return path
+
+
+ask("keyboard")
+node = until(event_node)
+with open(node, "r+b", buffering=0) as f:
+    version, = struct.unpack("I", fcntl.ioctl(f, 0x80044501, bytes(4)))
+    assert version == 0x10001
+    print(fcntl.ioctl(f, 0x80804506, bytes(128)).split(b"\0")[0])
+    assert fcntl.ioctl(f, 0x80604521, bytes(96))[3] & 64
+    fcntl.ioctl(f, 0x400445a0, struct.pack("i", 1))
+    fcntl.ioctl(f, 0x40084503, struct.pack("II", 200, 40))
+    assert fcntl.ioctl(f, 0x80084503, bytes(8)) == struct.pack("II", 200, 40)
+    fcntl.ioctl(f, 0x40044590, 1)
+    poll = select.poll()
+    poll.register(f, select.POLLIN)
+    ask("type")
+    values = []
+    while not values or values[-1] != 0:
+        assert poll.poll(2000), "no input"
+        for sec, usec, kind, code, value in struct.iter_unpack("qqHHi", f.read(24 * 32)):
+            print("event", sec, usec, kind, code, value)
+            if (kind, code) == (1, 30):
+                values.append(value)
+    assert values[0] == 1 and 2 in values
+    f.write(struct.pack("qqHHi", 0, 0, 17, 1, 1) + bytes(24))
+    assert fcntl.ioctl(f, 0x80084519, bytes(8))[0] & 2
+    fcntl.ioctl(f, 0x40044590, 0)
+    ask("remove-keyboard")
+    until(lambda: not os.path.exists(node))
+    assert poll.poll(1000)[0][1] & select.POLLHUP
+
+before = set(glob.glob("/dev/sd?"))
+ask("disk")
+disk = until(lambda: set(glob.glob("/dev/sd?")) - before).pop()
+at = "/tmp/hotplug"
+os.mkdir(at)
+subprocess.run(["mount", "-t", "ext4", "-o", "ro", disk, at], check=True)
+# Bypass the page cache so each iteration reaches the stick.
+fd = os.open(at + "/bad-write", os.O_RDONLY | os.O_DIRECT)
+with mmap.mmap(-1, 65536) as buf:
+    assert os.preadv(fd, [buf], 0) == len(buf)
+    ask("remove-disk")
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        try:
+            n = os.preadv(fd, [buf], 0)
+        except OSError as error:
+            assert error.errno in (errno.EIO, errno.ENODEV, errno.ENXIO)
+            break
+        assert n == len(buf)
+    else:
+        raise AssertionError("disk still readable")
+os.close(fd)
+until(lambda: not os.path.exists(disk))
+subprocess.run(["umount", at], check=True)

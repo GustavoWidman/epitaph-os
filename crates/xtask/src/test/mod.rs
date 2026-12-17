@@ -14,6 +14,7 @@ mod profile;
 mod protocol;
 mod report;
 mod touched;
+mod usb;
 
 use std::collections::VecDeque;
 use std::fs;
