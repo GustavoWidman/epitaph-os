@@ -30,30 +30,39 @@ defaults:
 
 jobs:
   linux:
-    name: Linux for aarch64 on ${{ matrix.root }}
+    name: Linux for aarch64 on ${{ matrix.root }}${{ matrix.suffix }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        root: [initramfs, disk]
+        include:
+          - root: initramfs
+          - root: disk
+            suffix: " (except swap)"
+            filters: --skip boot::swap
+          # The swap boot needs the runner's CPUs to itself under emulation.
+          - root: disk
+            suffix: " (swap)"
+            filters: swap
+            artifact: -swap
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
           cache: aarch64-${{ matrix.root }}
-      - name: Boot every test on Linux
+      - name: Boot the selected tests on Linux
         env:
           EPITAPH_TIMEOUT_SCALE: "10"
           EPITAPH_SHARED_HOST: "1"
         run: >-
           cargo xtask test --arch aarch64 --root ${{ matrix.root }}
-          --kernel linux --json build/test-results.json
+          --kernel linux --json build/test-results.json ${{ matrix.filters }}
       - name: Keep the boot logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: reference-logs-${{ matrix.root }}
+          name: reference-logs-${{ matrix.root }}${{ matrix.artifact }}
           path: |
             build/test-logs/
             build/test-results.json
