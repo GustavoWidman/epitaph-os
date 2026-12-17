@@ -1,0 +1,323 @@
+//! Array and longest-prefix maps held by descriptors and loaded programs.
+
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
+use core::{
+    cmp::Reverse,
+    ops::Bound,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
+
+use abi::{Errno, OpenFlags};
+use bpf::map::{Map, Value};
+use cred::Capability;
+use vfs::{FileOps, OpenFile, PollEvents};
+
+use super::{capable, file, name, Attributes, Fields, Result};
+use crate::{process, sync::IrqSpinLock, uaccess};
+
+const ARRAY: u32 = 2;
+const LPM_TRIE: u32 = 11;
+const NO_PREALLOC: u32 = 1;
+const NOEXIST: u64 = 1;
+const EXIST: u64 = 2;
+
+static LAST: AtomicU32 = AtomicU32::new(0);
+
+pub(super) struct Table {
+    id: u32,
+    name: [u8; 16],
+    key: usize,
+    value: usize,
+    limit: u32,
+    data: Data,
+}
+
+enum Data {
+    Array(Vec<AtomicU64>),
+    Trie(IrqSpinLock<Trie>),
+}
+
+/// The last address in a prefix sorts after every address in its left
+/// subtree. Among equal ends, longer prefixes come first. This gives
+/// GET_NEXT_KEY the postorder of Linux's trie without a walk from the root.
+type Prefix = (u128, Reverse<u32>);
+
+#[derive(Default)]
+struct Trie {
+    entries: BTreeMap<Prefix, (u128, Arc<[AtomicU64]>)>,
+    /// Only lengths present in the table need a probe, at most 129.
+    lengths: BTreeMap<Reverse<u32>, usize>,
+}
+
+fn prefix(address: u128, bits: u32) -> Prefix {
+    (
+        address | u128::MAX.checked_shr(bits).unwrap_or(0),
+        Reverse(bits),
+    )
+}
+
+fn index(key: &[u8]) -> Option<u32> {
+    Some(u32::from_ne_bytes(key.get(..4)?.try_into().ok()?))
+}
+
+fn address(key: &[u8]) -> Option<(u128, u32)> {
+    let bits = index(key)?;
+    let bytes = &key[4..];
+    if bits as usize > bytes.len() * 8 || bytes.len() > 16 {
+        return None;
+    }
+    let mut full = [0; 16];
+    full[..bytes.len()].copy_from_slice(bytes);
+    Some((u128::from_be_bytes(full), bits))
+}
+
+impl Map for Table {
+    fn id(&self) -> u32 {
+        self.id
+    }
+    fn key_size(&self) -> usize {
+        self.key
+    }
+    fn value_size(&self) -> usize {
+        self.value
+    }
+
+    fn lookup(&self, key: &[u8]) -> Option<Value<'_>> {
+        match &self.data {
+            Data::Array(words) => {
+                let stride = self.value.div_ceil(8);
+                let start = index(key)? as usize * stride;
+                Some(Value::Array(words.get(start..start + stride)?))
+            }
+            Data::Trie(trie) => {
+                let (ip, bits) = address(key)?;
+                let trie = trie.lock();
+                for (&Reverse(length), _) in trie.lengths.range(Reverse(bits)..) {
+                    if let Some((_, value)) = trie.entries.get(&prefix(ip, length)) {
+                        return Some(Value::Entry(value.clone()));
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+impl Table {
+    fn update(&self, key: &[u8], value: &[u8], flags: u64) -> Result {
+        if flags > EXIST {
+            return Err(Errno::EINVAL);
+        }
+        let words = value.chunks(8).map(|chunk| {
+            let mut bytes = [0; 8];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            u64::from_ne_bytes(bytes)
+        });
+        match &self.data {
+            Data::Array(_) => {
+                let entry = self.lookup(key).ok_or(Errno::E2BIG)?;
+                if flags == NOEXIST {
+                    return Err(Errno::EEXIST);
+                }
+                for (word, new) in entry.words().iter().zip(words) {
+                    word.store(new, Ordering::Relaxed);
+                }
+            }
+            Data::Trie(trie) => {
+                let (ip, bits) = address(key).ok_or(Errno::EINVAL)?;
+                let p = prefix(ip, bits);
+                let value = words.map(AtomicU64::new).collect();
+                let mut trie = trie.lock();
+                if trie.entries.contains_key(&p) {
+                    if flags == NOEXIST {
+                        return Err(Errno::EEXIST);
+                    }
+                } else {
+                    if flags == EXIST {
+                        return Err(Errno::ENOENT);
+                    }
+                    if trie.entries.len() >= self.limit as usize {
+                        return Err(Errno::ENOSPC);
+                    }
+                    *trie.lengths.entry(p.1).or_default() += 1;
+                }
+                trie.entries.insert(p, (ip, value));
+            }
+        }
+        Ok(0)
+    }
+
+    fn delete(&self, key: &[u8]) -> Result {
+        let Data::Trie(trie) = &self.data else {
+            return Err(Errno::EINVAL);
+        };
+        let (ip, bits) = address(key).ok_or(Errno::EINVAL)?;
+        let p = prefix(ip, bits);
+        let mut trie = trie.lock();
+        trie.entries.remove(&p).ok_or(Errno::ENOENT)?;
+        if let Some(count) = trie.lengths.get_mut(&p.1) {
+            *count -= 1;
+            if *count == 0 {
+                trie.lengths.remove(&p.1);
+            }
+        }
+        Ok(0)
+    }
+
+    fn next(&self, key: Option<&[u8]>) -> Result<Vec<u8>> {
+        match &self.data {
+            Data::Array(_) => {
+                let next = key
+                    .and_then(index)
+                    .filter(|&i| i < self.limit)
+                    .map_or(0, |i| i + 1);
+                if next == self.limit {
+                    return Err(Errno::ENOENT);
+                }
+                Ok(next.to_ne_bytes().to_vec())
+            }
+            Data::Trie(trie) => {
+                let trie = trie.lock();
+                let after = key
+                    .and_then(address)
+                    .map(|(ip, bits)| prefix(ip, bits))
+                    .filter(|p| trie.entries.contains_key(p))
+                    .map_or(Bound::Unbounded, Bound::Excluded);
+                let ((_, Reverse(bits)), (ip, _)) = trie
+                    .entries
+                    .range((after, Bound::Unbounded))
+                    .next()
+                    .ok_or(Errno::ENOENT)?;
+                let mut next = bits.to_ne_bytes().to_vec();
+                next.extend_from_slice(&ip.to_be_bytes()[..self.key - 4]);
+                Ok(next)
+            }
+        }
+    }
+
+    fn kind(&self) -> u32 {
+        match self.data {
+            Data::Array(_) => ARRAY,
+            Data::Trie(_) => LPM_TRIE,
+        }
+    }
+
+    pub(super) fn info(&self, attr: &Attributes) -> Result {
+        let mut info = Fields::<26>::read(attr.long(8), attr.word(4))?;
+        info.words.fill(0);
+        info.words[..6].copy_from_slice(&[
+            self.kind(),
+            self.id,
+            self.key as u32,
+            self.value as u32,
+            self.limit,
+            u32::from(self.kind() == LPM_TRIE),
+        ]);
+        for (word, bytes) in info.words[6..10].iter_mut().zip(self.name.as_chunks().0) {
+            *word = u32::from_ne_bytes(*bytes);
+        }
+        let bytes: Vec<_> = info
+            .words
+            .iter()
+            .flat_map(|word| word.to_ne_bytes())
+            .collect();
+        uaccess::copy_to_user(info.address, &bytes[..info.size])?;
+        attr.put(4, info.size as u32)?;
+        Ok(0)
+    }
+}
+
+impl FileOps for Table {
+    fn read(&self, _: &OpenFile, _: &mut [u8]) -> vfs::Result<usize> {
+        Err(Errno::EINVAL)
+    }
+    fn write(&self, _: &OpenFile, _: &[u8]) -> vfs::Result<usize> {
+        Err(Errno::EINVAL)
+    }
+    fn poll(&self, _: &OpenFile) -> PollEvents {
+        PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
+    }
+    fn name(&self) -> Vec<u8> {
+        b"anon_inode:bpf-map".to_vec()
+    }
+    fn fdinfo(&self) -> String {
+        format!("map_type:\t{}\nkey_size:\t{}\nvalue_size:\t{}\nmax_entries:\t{}\nmap_flags:\t{:#x}\nmap_id:\t{}\n", self.kind(), self.key, self.value, self.limit, u32::from(self.kind()==LPM_TRIE), self.id)
+    }
+}
+
+pub(super) fn create(attr: &Attributes) -> Result {
+    if !capable(Capability::Bpf) {
+        return Err(Errno::EPERM);
+    }
+    attr.end_at(44)?;
+    let (key, value, limit) = (attr.word(4) as usize, attr.word(8) as usize, attr.word(12));
+    if limit == 0 || value == 0 || attr.long(20) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let name = name(attr, 28)?;
+    let data = match (attr.word(0), attr.word(16)) {
+        (ARRAY, 0) if key == 4 => {
+            let count = value.div_ceil(8) * limit as usize;
+            if count > 8 * 1024 * 1024 {
+                return Err(Errno::ENOMEM);
+            }
+            let mut words = Vec::new();
+            words.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
+            words.resize_with(count, AtomicU64::default);
+            Data::Array(words)
+        }
+        (LPM_TRIE, NO_PREALLOC) if (5..=20).contains(&key) && value <= 65536 => {
+            Data::Trie(IrqSpinLock::default())
+        }
+        _ => return Err(Errno::EINVAL),
+    };
+    let id = LAST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let table = Arc::new(Table {
+        id,
+        name,
+        key,
+        value,
+        limit,
+        data,
+    });
+    let file = OpenFile::anonymous(table, OpenFlags::O_RDWR)?;
+    Ok(process::install(file, true)? as u64)
+}
+
+pub(super) fn table(fd: u32) -> Result<Arc<Table>> {
+    file(fd)?.ops_as::<Table>().ok_or(Errno::EINVAL)
+}
+
+pub(super) fn element(command: u32, attr: &Attributes) -> Result {
+    attr.end_at(32)?;
+    let table = table(attr.word(0))?;
+    let flags = attr.long(24);
+    if command != 2 && flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let key = attr.long(8);
+    let value = attr.long(16);
+    if command == 4 {
+        let key = (key != 0)
+            .then(|| uaccess::read_vec(key, table.key))
+            .transpose()?;
+        uaccess::copy_to_user(value, &table.next(key.as_deref())?)?;
+        return Ok(0);
+    }
+    let key = uaccess::read_vec(key, table.key)?;
+    match command {
+        1 => {
+            let entry = table.lookup(&key).ok_or(Errno::ENOENT)?;
+            let mut bytes: Vec<_> = entry
+                .words()
+                .iter()
+                .flat_map(|word| word.load(Ordering::Relaxed).to_ne_bytes())
+                .collect();
+            bytes.truncate(table.value);
+            uaccess::copy_to_user(value, &bytes)?;
+            Ok(0)
+        }
+        2 => table.update(&key, &uaccess::read_vec(value, table.value)?, flags),
+        _ => table.delete(&key),
+    }
+}

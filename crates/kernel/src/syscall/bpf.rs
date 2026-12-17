@@ -1,6 +1,6 @@
-//! `bpf`, for the programs that limit the devices of control groups. There
-//! are no maps and no programs of another type, and asking for one fails
-//! with `EINVAL`, as on a Linux that was built without.
+//! The BPF programs of control groups and their maps.
+
+mod maps;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, sync::Weak, vec::Vec};
 
@@ -150,6 +150,8 @@ impl FileOps for ProgramFile {
 pub fn bpf(command: u32, attributes: u64, size: u32) -> Result {
     let attributes = Attributes::read(attributes, size)?;
     match command {
+        0 => maps::create(&attributes),
+        1..=4 => maps::element(command, &attributes),
         PROG_LOAD => load(&attributes),
         PROG_ATTACH => attach(&attributes),
         PROG_DETACH => detach(&attributes),
@@ -190,7 +192,7 @@ fn load(attributes: &Attributes) -> Result {
     let (chunks, _) = bytes.as_chunks();
     let instructions = chunks.iter().copied().map(Instruction::decode).collect();
     uaccess::read::<u8>(attributes.long(16))?;
-    let name = name(attributes)?;
+    let name = name(attributes, 48)?;
     let program = Program::check(instructions).map_err(|refused| {
         let told = tell(attributes, &format!("{refused:?}\n"));
         told.err().unwrap_or(match refused {
@@ -225,10 +227,10 @@ fn load(attributes: &Attributes) -> Result {
 }
 
 /// The name that a program is loaded with: letters, digits, `_` and `.`.
-fn name(attributes: &Attributes) -> Result<[u8; 16]> {
+fn name(attributes: &Attributes, start: usize) -> Result<[u8; 16]> {
     let mut name = [0; 16];
     for (at, four) in name.as_chunks_mut().0.iter_mut().enumerate() {
-        *four = attributes.word(48 + at * 4).to_ne_bytes();
+        *four = attributes.word(start + at * 4).to_ne_bytes();
     }
     let end = name.iter().position(|&byte| byte == 0);
     let (text, _) = name.split_at(end.ok_or(Errno::EINVAL)?);
@@ -374,6 +376,9 @@ fn by_id(attributes: &Attributes) -> Result {
 /// `BPF_OBJ_GET_INFO_BY_FD` of a program. Its tag, a hash of it, is zero.
 fn info(attributes: &Attributes) -> Result {
     attributes.end_at(16)?;
+    if let Some(map) = file(attributes.word(0))?.ops_as::<maps::Table>() {
+        return map.info(attributes);
+    }
     let filter = program(attributes.word(0))?;
     let asked = Fields::<INFO_WORDS>::read(attributes.long(8), attributes.word(4))?;
     let mut words = asked.words;
