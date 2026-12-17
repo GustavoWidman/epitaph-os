@@ -145,6 +145,66 @@ zstd at level 1 in groups of 128 KiB halves the store. A higher level or larger 
 
 The first three rows are averages from the [prototype](#the-prototype). A durability barrier rounds the tail of the log up to a whole 512-byte sector. Cold reads and digests remain estimates.
 
+## The format
+
+This section specifies the host prototype, version `CAIRN003`. Integers are unsigned, little endian, with widths in bits. Fields are consecutive without alignment. Checksums are CRC-32C (iSCSI, reflected polynomial 0x82f63b78, initial and final XOR 0xffffffff). Block and sector numbers start at zero. A block is 4,096 bytes and a sector 512 bytes.
+
+### Checkpoint
+
+Blocks 0 and 1 each contain a superblock. Format writes slot 0 at generation 1 and leaves slot 1 zero. Checkpoints alternate slots. All meaningful bytes fit in the first sector. Read both headers and use the greater generation. Only that header owns live blocks. The other header's descendants may have been reused, even while its checksum is good.
+
+| Byte | Width | Field |
+| ---: | ---: | --- |
+| 0 | 64 | ASCII `CAIRN003` |
+| 8 | 64 | Positive checkpoint generation |
+| 16 | 64 | Next unused object number, at least 2 |
+| 24 | 32 | First log sector relative to sector 16, below 524,288 |
+| 28 | 32 | Device length in blocks |
+| 32 | 128 | Tree pointer |
+| 48 | 64 | Free-space index link |
+| 56 | 32 | Checksum of bytes 0 through 55 |
+
+The rest of each superblock is zero. A tree pointer is a block (32), checksum (32) of the whole four-block node and generation (64), positive and at most that of its parent. A map link is a block (32) and checksum (32) of one whole block.
+
+### Allocation
+
+Blocks 2 through 65,537 form the log. Groups start at block 65,538 and every 262,144 blocks thereafter. Ignore a final fragment of 18 blocks or fewer. The first group must hold at least 22 blocks. Blocks 0 through 17 relative to each group are reserved. Each node and data extent fits wholly within the remaining blocks of one group.
+
+For group g, bitmap page p (0 through 7) occupies either relative block 2p or 2p + 1. It describes group blocks 32,768p through 32,768p + 32,767, low bit first in each byte. A bit is one exactly for a free block. Reserved and out-of-range bits are zero. The checkpoint map accounts for the checkpoint tree and its file data, before replay.
+
+Number bitmap pages in group order, including all eight for a short group. Pack their links into index pages of 512 links, zeroing unused bytes. Repeat with links to those pages until one page remains. Number the index pages consecutively from zero, bottom level first, left to right within each level. Index page i occupies relative block 16 or 17 of group i. The superblock holds the link to the last page. Each changed page switches homes at checkpoint.
+
+### Tree and items
+
+A node begins with level (8, 0 for leaves through 7) and used byte count (32, including these five bytes, at most 16,384). One or more entries exactly fill the used area. The rest is zero. Keys are triples (object 64, tag 8, argument 64), strictly increasing in numeric tuple order. An internal entry is a key and tree pointer to the level below. The key is an inclusive lower bound, the next key an exclusive upper bound. The first bound equals the parent's lower bound and the last range inherits its upper bound. The root spans (0,0,0) through the end of key space. Leaf keys may start above their lower bound.
+
+A leaf entry is a key, length (32, at most 4,096) and that many value bytes. Object numbers start at 1 (the root directory) and stay below the next unused number. Kinds are directory 0, regular file 1 and symlink 2.
+
+| Tag | Argument | Value |
+| --- | --- | --- |
+| 1 INODE | 0 | Kind (8), byte size (64), change generation (64), executable (8, 0 or 1, only files may set it) |
+| 2 NAME | Name hash | One or more records of child object (64), kind (8), name bytes. A single zero separates records, with none at the end |
+| 3 INLINE | 0 | Exactly the file bytes or symlink target |
+| 4 EXTENT | Logical block number in the file | First physical block (32), birth generation (64), then one checksum (32) per consecutive block, 1 through 256 checksums |
+| 5 PARENT | Parent object | Name bytes |
+
+Names contain 1 through 255 bytes, exclude slash and NUL and cannot be `.` or `..`. The hash is FNV-1a starting at 0xcbf29ce484222325, XOR each byte then multiply by 0x100000001b3 modulo 2⁶⁴. Names are unique within a directory. Link counts are implicit. The root has no incoming name or parent. Each other inode has exactly one of each, agreeing on parent, name and child, and its parent chain reaches the root. Directories have size zero and no content items. Only directories hold NAME items. Symlinks and files below 4,096 bytes have one INLINE item, even when empty. Larger files have only extents covering exactly the rounded-up size without gaps or overlaps. Unused bytes in the last block are zero and covered by its checksum. Generations cannot exceed the containing node or record generation. Only the root inode may have generation zero. An extent keeps its birth generation when sliced.
+
+### Log and recovery
+
+Start at the checkpoint's log sector with predecessor checksum zero. Records wrap at the end of the ring. Read at most one ring. Each starts on a sector boundary and contains length (32, including header and final checksum), generation (64, one greater than its predecessor or the checkpoint), predecessor checksum (32), a sequence of changes and a checksum (32) over everything from length through the last change. Zero padding to the sector boundary lies outside length and checksum. Old generations beyond the live prefix are stale. A torn record or missing direct data ends recovery before that record. Without a separate durable tail pointer a damaged last record and an interrupted write can look identical.
+
+Each change has leaf entry framing. Length 0xffffffff deletes the key and carries no bytes. Tags 1 through 5 replace or delete ordinary items. The following operations carry values and apply in sequence.
+
+| Tag | Key object, argument | Value and effect |
+| --- | --- | --- |
+| 6 NEW | File, logical block | EXTENT value for newly allocated blocks already written to the device. Verify all their checksums before accepting the record |
+| 7 FREE | 0, physical block | Block count (32). Retire the run and discard any cached pages for it |
+| 8 PAGE | File, logical block | One or more whole blocks within a single extent. Overlay them on the device bytes and replace their checksums |
+| 9 LOGGED | File, logical block | Physical block (32) and 1 through 1,048,576 data bytes. Allocate, pad with zeros to whole blocks and derive the EXTENT with the record generation and checksums |
+
+NEW and LOGGED claim free blocks. FREE makes blocks reusable only after the next checkpoint. Ordinary EXTENT edits can keep slices of existing allocations. Each complete record must leave the allocations and items in agreement. INODE changes raise the next object number past the object if needed. Apply all changes in a record together. Check the final data through the overlay because a checkpoint may have written any subset of PAGE blocks in place before publishing its superblock.
+
 ## Keeping it right
 
 - The `cairn` crate has no `unsafe` code, no locks and no clock, and asks for blocks through a trait, like the `ext4` crate. The prototype uses a file or a simulated disk. A kernel implementation would use the disk's page cache.
@@ -187,9 +247,9 @@ To isolate the prototype's CPU cost, the same single thread runs Cairn on a 2 Gi
 
 A separate run of the vector example under macOS `sample` at 1 ms intervals shows time going to CRC-32C, copies, tree lookups and updates, and allocation. Sampling spans verification too, so the counts include reading and comparing the two GiB checked around database writeback. The host uses hardware CRC-32C where available. The checksum of the record covers the data it carries, and each file block has its own checksum for later reads. Changing those checksums edits the resident extent in place. The log and the page cache share a run of data until a barrier needs a contiguous buffer.
 
-The prototype keeps the leaves in memory, splits them by byte count and packs the upper levels of the 16 KiB B+ tree at each checkpoint. A group has a bitmap for each superblock. The 256 MiB ring holds records chained by CRC-32C, one per batch of changes through a file barrier. A record that crosses the end of the ring takes two requests. This format requires a device that accepts 512-byte writes. A device with 4 KiB logical sectors would need to round each record up to 4 KiB.
+The prototype keeps the leaves in memory, splits them by byte count and packs the upper levels of the 16 KiB B+ tree at each checkpoint. The superblock selects the live copy of each bitmap page through the index. The 256 MiB ring holds records chained by CRC-32C, one per batch of changes through a file barrier. A record that crosses the end of the ring takes two requests. This format requires a device that accepts 512-byte writes. A device with 4 KiB logical sectors would need to round each record up to 4 KiB.
 
-Files below 4 KiB and symlink targets are inline. For writes below 64 KiB to new blocks, Cairn reserves the blocks and keeps the bytes in memory with the pending changes. A file barrier writes them together. Replay recovers the reservation and bytes from the record alone. A read sees the latest version of each block. A checkpoint writes adjacent blocks together, even across records. It can commit fresh blocks directly through the new root. Before overwriting existing blocks in place it writes and flushes the log that can repair them. Checkpoints run at one third full or on request. New extents hold up to 1 MiB each. The prototype has no truncate, rename, background writeback, sparse files, full-volume reserve, compression or sharing. It accepts `fsync` on an issued object number after unlink. A failed device write, flush or checkpoint blocks further changes until remount. Names with the same directory hash share one item, limited to 4 KiB.
+Files below 4 KiB and symlink targets are inline. For writes below 64 KiB to new blocks, Cairn reserves the blocks and keeps the bytes in memory with the pending changes. A file barrier writes them together. Replay recovers the reservation and bytes from the record alone. A read sees the latest version of each block. A checkpoint writes adjacent blocks together, even across records. It can commit fresh blocks directly through the new root. Before overwriting existing blocks in place it writes and flushes the log that can repair them. Checkpoints run at one third full or on request. New extents hold up to 1 MiB each. The prototype has no background writeback, sparse files, full-volume reserve, compression or sharing. It accepts `fsync` on an issued object number after unlink. A failed device write, flush or checkpoint blocks further changes until remount. Names with the same directory hash share one item, limited to 4 KiB.
 
 The device holds at most 2³² − 1 blocks of 4 KiB, one block short of 16 TiB including the superblocks and log. Each group reserves two homes for each of eight bitmap pages and one index page. The superblock points at the root of a checksummed index with 512 children per page. A checkpoint writes each changed bitmap page and each ancestor once, to its other home. A page whose changes cancel costs no write.
 
