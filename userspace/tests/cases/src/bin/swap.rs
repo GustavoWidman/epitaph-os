@@ -1561,9 +1561,11 @@ fn model(disk: &str, seed: u64, steps: usize) {
         }
     }
     check_all(&region, &states, steps);
-    // Pages of the program itself may be on swap too, after a pressure.
-    let swapped = own_swapped_kib();
+    // Pages of the program itself may be on swap too, after a pressure,
+    // and come back when it touches them: the count of the region's comes
+    // first, so that what reads VmSwap twice touches the same pages twice.
     let in_region = count_swapped(&region, 0..pages) as u64 * 4;
+    let swapped = own_swapped_kib();
     drop(region);
     check("VmSwap at the end", own_swapped_kib(), swapped - in_region);
     area.off();
