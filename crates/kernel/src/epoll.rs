@@ -84,16 +84,11 @@ struct Gate {
 }
 
 impl Gate {
-    /// Takes `interest` in and announces it to who waits for the epoll.
-    fn call(&self, interest: &Arc<Interest>, events: PollEvents) {
-        {
-            let mut called = self.called.lock();
-            called.push(interest.clone());
-            self.count.store(called.len() as u32, Ordering::Release);
-        }
-        if self.head.is_watched() {
-            self.head.notify(READY | events & BY_RING);
-        }
+    /// Takes `interest` in, for who looks next.
+    fn leave(&self, interest: &Arc<Interest>) {
+        let mut called = self.called.lock();
+        called.push(interest.clone());
+        self.count.store(called.len() as u32, Ordering::Release);
     }
 
     /// Swaps the interests that were called for `empty`.
@@ -194,6 +189,16 @@ impl Interest {
         self.events.load(Ordering::Relaxed) & flag.0 != 0
     }
 
+    /// Takes note of `events`, if it waits for them and nothing came since
+    /// somebody last looked at the epoll.
+    fn is_stirred_by(self: &Arc<Self>, events: PollEvents) -> bool {
+        if !self.wanted().intersects(events) || self.is_called.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.gate.leave(self);
+        true
+    }
+
     /// It may be ready: puts it on the ready list unless it is there.
     fn stir(self: &Arc<Self>, state: &mut State) {
         state.clock += 1;
@@ -248,10 +253,19 @@ impl State {
 
 impl Watcher for Interest {
     fn wake(self: Arc<Self>, events: PollEvents) {
-        if !self.wanted().intersects(events) || self.is_called.swap(true, Ordering::AcqRel) {
-            return;
+        let gate = &self.gate;
+        if self.is_stirred_by(events) && gate.head.is_watched() {
+            gate.head.notify(READY | events & BY_RING);
         }
-        self.gate.call(&self, events);
+    }
+
+    /// With `EPOLLEXCLUSIVE`. An epoll that nobody waits for will tell who
+    /// looks at it next, and leaves the work to another.
+    fn wake_to_share(self: Arc<Self>, events: PollEvents) -> bool {
+        let gate = &self.gate;
+        self.is_stirred_by(events)
+            && gate.head.is_watched()
+            && gate.head.share(READY | events & BY_RING)
     }
 
     fn released(self: Arc<Self>) {
@@ -380,7 +394,11 @@ impl Epoll {
         }
         let watcher: Arc<dyn Watcher> = interest.clone();
         file.on_release(watcher.clone());
-        head.watch(watcher, PollEvents(events & !PRIVATE));
+        let shared = match event.events & EpollFlags::EPOLLEXCLUSIVE.0 {
+            0 => PollEvents(0),
+            _ => PollEvents::SHARED,
+        };
+        head.watch(watcher, PollEvents(events & !PRIVATE) | shared);
         self.check_now(&interest, file);
         Ok(())
     }

@@ -196,6 +196,32 @@ impl Watchers {
             .filter(move |entry| entry.events.intersects(events))
             .map(|entry| &entry.watcher)
     }
+
+    /// Wakes those that asked about one of `events`, in the order they came.
+    /// Of those that share their work, the others do not hear of it once
+    /// somebody sees to it. Who can read may not be who can write, so all of
+    /// them hear of both at once.
+    pub fn wake(&self, events: PollEvents) {
+        let one_is_enough = !events.contains(PollEvents::IN | PollEvents::OUT);
+        let mut is_seen_to = false;
+        let entries = self.entries.iter().map(|(_, entry)| entry);
+        for entry in entries.filter(|entry| entry.events.intersects(events)) {
+            if !entry.events.intersects(PollEvents::SHARED) {
+                entry.watcher.clone().wake(events);
+            } else if !is_seen_to {
+                let goes_on = entry.watcher.clone().wake_to_share(events);
+                is_seen_to = goes_on && one_is_enough;
+            }
+        }
+    }
+
+    /// Wakes those that asked about one of `events`. Returns whether one of
+    /// them goes on to see to it, as [`Watcher::wake_to_share`] says.
+    pub fn wake_to_share(&self, events: PollEvents) -> bool {
+        let wake =
+            |goes_on, watcher: &Arc<dyn Watcher>| watcher.clone().wake_to_share(events) || goes_on;
+        self.of(events).fold(false, wake)
+    }
 }
 
 impl Default for Watchers {

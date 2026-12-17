@@ -97,3 +97,54 @@ fn watchers_are_found_by_what_they_are() {
         }
     }
 }
+
+/// One that shares its work, and says whether it goes on to do it.
+struct Sharer {
+    heard: Mutex<u32>,
+    goes_on: bool,
+}
+
+impl Watcher for Sharer {
+    fn wake(self: Arc<Self>, _events: PollEvents) {
+        *self.heard.lock().unwrap() += 1;
+    }
+
+    fn wake_to_share(self: Arc<Self>, events: PollEvents) -> bool {
+        let goes_on = self.goes_on;
+        self.wake(events);
+        goes_on
+    }
+}
+
+#[test]
+fn one_of_those_that_share_is_enough() {
+    let both = PollEvents::IN | PollEvents::OUT;
+    let alone = Arc::new(Ear::default());
+    let sharers = [false, true, false, true].map(|goes_on| {
+        let heard = Mutex::new(0);
+        Arc::new(Sharer { heard, goes_on })
+    });
+    let mut watchers = Watchers::new();
+    for sharer in &sharers {
+        watchers.add(sharer.clone(), both | PollEvents::SHARED);
+    }
+    watchers.add(alone.clone(), both);
+    let heard = || sharers.each_ref().map(|one| *one.heard.lock().unwrap());
+    watchers.wake(PollEvents::IN);
+    assert_eq!(heard(), [1, 1, 0, 0]);
+    watchers.wake(PollEvents::OUT);
+    assert_eq!(heard(), [2, 2, 0, 0]);
+    // Who reads may be another than who writes.
+    watchers.wake(both);
+    assert_eq!(heard(), [3, 3, 1, 1]);
+    assert_eq!(*alone.0.lock().unwrap(), 3);
+
+    assert!(watchers.wake_to_share(PollEvents::IN));
+    for sharer in &sharers {
+        let sharer: Arc<dyn Watcher> = sharer.clone();
+        watchers.remove(&sharer);
+    }
+    let alone: Arc<dyn Watcher> = alone;
+    watchers.remove(&alone);
+    assert!(!watchers.wake_to_share(PollEvents::IN));
+}
