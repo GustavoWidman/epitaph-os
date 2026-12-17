@@ -569,7 +569,7 @@ mod instrumentation {
     pub(crate) fn probe(code: &mut Vec<u8>, address: usize) {
         code.extend([0x9c, 0x50, 0x48, 0xb8]); // PUSHFQ; PUSH RAX; MOVABS RAX,imm64
         code.extend(address.to_le_bytes());
-        code.extend([0x48, 0xff, 0x00, 0x58, 0x9d]); // INC [RAX]; POP RAX; POPFQ
+        code.extend([0xf0, 0x48, 0xff, 0x00, 0x58, 0x9d]); // LOCK INC [RAX]; POP RAX; POPFQ
     }
 }
 #[cfg(feature = "profile")]
