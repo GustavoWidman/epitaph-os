@@ -293,9 +293,9 @@ add each kind of test.
   segmentation offload, so the driver's code for those has never seen a device. there is no
   duplicate address detection. bridges don't speak spanning tree, so a loop of them is a loop,
   and ipv6 datagrams larger than the mtu get `EMSGSIZE` instead of fragments.
-- **the firewall reads ip and nothing else.** rules for frames on a bridge, arp and single
-  devices are refused, and so are flowtables and the `recent` match. `docs/architecture.md`
-  has the whole list.
+- **the firewall has no flowtables.** it filters ip, arp, bridges and individual devices.
+  the `recent` match and some other extensions are missing. `docs/architecture.md` has the
+  whole list.
 - **ext4 runs its journal in ordered mode only.** it reads and writes 1, 2 and 4 KiB blocks
   on disks whose logical sectors fit them. quota, `meta_bg`, encryption, verity and casefold
   are refused.
