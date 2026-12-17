@@ -102,7 +102,7 @@ fn benchmark(target: Target, files: &mut Vec<TestFile>) -> Result<(), String> {
     const ALL: &str = "sqlite zstd sha256sum bzip2 dense gzip links vm mandelbrot strings lua json aes-ctr sha256";
     let dir = build_dir(target).join("test/guests");
     let workloads = std::env::var("EPITAPH_TRANSLATE_WORK").unwrap_or_else(|_| ALL.into());
-    let startup = target == Target::Aarch64 && workloads.trim() == "startup";
+    let startup = matches!(workloads.trim(), "startup" | "script");
     if !startup
         && (workloads.trim().is_empty()
             || workloads
@@ -116,7 +116,12 @@ fn benchmark(target: Target, files: &mut Vec<TestFile>) -> Result<(), String> {
     files.push(TestFile::Tool("workloads".into(), config));
     files.push(TestFile::Tool("timing".into(), example(target, "timing")?));
     if startup {
-        for name in ["ticks-aarch64", "ticks-x86_64", "startup-aarch64"] {
+        for name in [
+            "ticks-aarch64",
+            "ticks-x86_64",
+            "startup-aarch64",
+            "startup-x86_64",
+        ] {
             files.push(TestFile::Tool(name.into(), dir.join(name)));
         }
         return Ok(());
