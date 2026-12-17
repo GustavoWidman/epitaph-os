@@ -282,6 +282,111 @@ mod tests {
     }
 
     #[test]
+    fn selected_memory_forms_and_high_halves() {
+        fn run(bytes: &[u8], s: &mut State, features: Features) {
+            let mut cache = Cache::default();
+            // INT3 preserves RCX so paired loads and scaled indices remain observable.
+            let code = [bytes, &[0xcc]].concat();
+            let u = unit(Arch::X86, HOST, features, 0, cache.base(), |pc| {
+                code.get(pc as usize..)
+            })
+            .unwrap();
+            let entry = cache.insert(0, u).unwrap();
+            s.pc = 0;
+            assert_eq!(cache.enter(entry, s), Exit::Breakpoint);
+            assert_eq!(s.pc, code.len() as u64);
+        }
+        let mut s = State::default();
+        let private = Features {
+            private_memory: true,
+            ..Default::default()
+        };
+        let mut data = [0x1234u64, 0x4567, 0x789a, 0xbcde, 0xa, 0xb, 0xc, 0xd];
+        s.r[6] = data.as_mut_ptr() as u64;
+        // Repeated indexed loads can share their address only until EAX changes.
+        run(
+            &[
+                0x0f, 0x10, 4, 6, 0x0f, 0x10, 12, 6, 0xb8, 8, 0, 0, 0, 0x0f, 0x10, 20, 6,
+            ],
+            &mut s,
+            private,
+        );
+        assert_eq!(
+            s.v[..3],
+            [[data[0], data[1]], [data[0], data[1]], [data[1], data[2]]]
+        );
+        for (op, dup, local) in [
+            (0x8b, false, true),
+            (0x89, true, true),
+            (0x8b, true, true),
+            (0x89, false, false),
+        ] {
+            let mut code = Vec::new();
+            s.r[..4].copy_from_slice(&[1, 2, 3, 4]);
+            data = [8, 9, 10, 11, 12, 13, 14, 15];
+            let mut registers = s.r;
+            let mut memory = data;
+            for n in 0..8 {
+                let r = if dup { 0 } else { n % 4 };
+                code.extend([0x48, op, 0x46 | (r << 3), n * 8]);
+                if op == 0x8b {
+                    registers[r as usize] = memory[n as usize];
+                } else {
+                    memory[n as usize] = registers[r as usize];
+                }
+            }
+            s.r[6] = data.as_mut_ptr() as u64;
+            run(
+                &code,
+                &mut s,
+                Features {
+                    private_memory: local,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(s.r[..4], registers[..4]);
+            assert_eq!(data, memory);
+        }
+        let mut page = vec![0u8; 0x8010];
+        s.r[6] = page.as_mut_ptr() as u64;
+        for (sib, scale) in [(0x8e, 4), (0xce, 8)] {
+            s.r[1] = 3;
+            page[3 * scale..3 * scale + 4].copy_from_slice(&0xfedc1234u32.to_le_bytes());
+            run(&[0x8b, 0x0c, sib], &mut s, private);
+            assert_eq!(s.r[1], 0xfedc1234);
+        }
+        for offset in [0x7ff8u32, 0x8000, 257] {
+            let mut code = vec![0x48, 0x89, 0x86];
+            code.extend(offset.to_le_bytes());
+            s.r[0] = u64::from(offset) * 0x123456789;
+            run(&code, &mut s, private);
+            let start = offset as usize;
+            assert_eq!(page[start..start + 8], s.r[0].to_le_bytes());
+            code[1] = 0x8b;
+            s.r[0] = 0;
+            run(&code, &mut s, private);
+            assert_eq!(s.r[0], u64::from(offset) * 0x123456789);
+        }
+        for n in [1, 8] {
+            for half in [0, 16] {
+                s.v[half] = [0xffff_ffff, 0x1234_5678_ffff_fffe];
+                s.v[half + 1] = [1, 0x1000_0000_0000_0003];
+            }
+            run(&[0xc5, 0xfd, 0xfe, 0xc1].repeat(n), &mut s, private);
+            for half in [0, 16] {
+                assert_eq!(
+                    s.v[half],
+                    [
+                        n as u64 - 1,
+                        ((0x1234_5678 + n as u64 * 0x1000_0000) << 32) | (3 * n as u64 - 2)
+                    ]
+                );
+                assert_eq!(s.v[half + 1], [1, 0x1000_0000_0000_0003]);
+            }
+        }
+    }
+
+    #[test]
     fn packed_registers_survive_links_and_aliases() {
         // PADDUSB XMM15,XMM14 followed by PUNPCKHBW XMM15,XMM15.
         let mut cache = Cache::default();
