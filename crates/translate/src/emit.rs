@@ -131,6 +131,9 @@ trait Machine {
     fn indirect_call(&mut self, next: u64) -> usize;
     /// Branches to the checked exit must leave the divisor in operand one.
     fn divide(&mut self, div: crate::Division) -> Vec<usize>;
+    fn floating_stack(&mut self, _op: crate::x86::Inline) -> Vec<usize> {
+        unreachable!()
+    }
     fn fused(&mut self, _op: crate::Fma) -> Vec<usize> {
         unreachable!()
     }
@@ -484,6 +487,13 @@ fn graph<M: Machine>(
             let pc = node.instructions.last().unwrap().pc;
             stops.push(node.exit);
             slow.push((checks, pc, base + stops.len(), true));
+        }
+        if let Exit::X87(op) = node.exit {
+            if let Some(&next) = node.targets.first() {
+                let checks = m.floating_stack(op.inline().unwrap());
+                stops.push(node.exit);
+                slow.push((checks, next, base + stops.len(), false));
+            }
         }
         if let Exit::Fma(op) = node.exit {
             if let Some(&next) = node.targets.first() {

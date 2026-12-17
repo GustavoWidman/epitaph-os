@@ -200,7 +200,27 @@ const STORE_FORMATS: [(Input, u8, u8); 8] = [
     (Input::Truncate(64), 4, 0),
 ];
 
+pub(crate) enum Inline {
+    Mmx(Option<u8>),
+    Add(u8),
+}
+
 impl X87 {
+    // Updating ST(0) also requires the prepared store conversions.
+    pub(crate) fn inline(self) -> Option<Inline> {
+        match self.0 {
+            Action::Mmx(dst) if dst != Some(0) => Some(Inline::Mmx(dst)),
+            Action::Calculate {
+                kind: Binary::Add,
+                src: Input::Register(0),
+                dst,
+                pop: false,
+                ..
+            } if dst != 0 => Some(Inline::Add(dst)),
+            _ => None,
+        }
+    }
+
     /// Commit the x87 result. The ordinary masked exception modes
     /// preserve sticky status until FNCLEX or FNINIT.
     pub fn complete(self, state: &mut State) {

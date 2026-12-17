@@ -16,6 +16,7 @@ mod sse4;
 mod ssse3;
 mod vector;
 mod x87;
+pub(crate) use x87::Inline;
 pub use x87::{FloatingStack, X87};
 
 pub use division::Division;
