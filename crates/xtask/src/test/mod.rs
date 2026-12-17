@@ -424,7 +424,8 @@ const PAIRS: [[&str; 2]; 5] = [
 
 /// Measurements and boots that need the monitor to drive a local console.
 /// Run these only when a filter names them.
-const OPT_IN: [&str; 6] = [
+const OPT_IN: [&str; 7] = [
+    "bench_ip_programs",
     "screen_panic",
     "vt_login",
     "console_throughput",
