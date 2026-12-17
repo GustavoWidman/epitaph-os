@@ -491,5 +491,70 @@ pub enum Kind {
     Symlink,
 }
 
+#[cfg(feature = "fuzzing")]
+pub mod fuzz {
+    use super::*;
+
+    pub fn parse_superblock(buf: &[u8], blocks: u32) -> Result<()> {
+        Super::parse(buf, blocks).map(|_| ())
+    }
+
+    pub fn load_superblock(disk: &mut impl Device) -> Result<u64> {
+        Volume::superblock(disk).map(|(generation, _, _)| generation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_tree_node(
+        node: &[u8],
+        block: u32,
+        sum: u32,
+        generation: u64,
+        low: (u64, u8, u64),
+        high: Option<(u64, u8, u64)>,
+        expected: Option<u8>,
+        blocks: u32,
+    ) -> Result<()> {
+        tree::parse(
+            node,
+            Pointer(block, sum, generation),
+            Key(low.0, low.1, low.2),
+            high.map(|k| Key(k.0, k.1, k.2)),
+            expected,
+            blocks,
+        )
+        .map(|_| ())
+    }
+
+    pub fn load_tree(
+        disk: &mut impl Device,
+        root_block: u32,
+        root_sum: u32,
+        root_generation: u64,
+    ) -> Result<()> {
+        let space = Space::new(disk.blocks())?;
+        let mut tree = Tree::default();
+        tree.load(disk, &space, Pointer(root_block, root_sum, root_generation))
+    }
+
+    pub fn parse_log_changes(body: &[u8]) -> Result<()> {
+        changes(body).map(|_| ())
+    }
+
+    pub fn load_map_index(disk: &mut impl Device, root_link: &[u8; 8]) -> Result<()> {
+        let mut space = Space::new(disk.blocks())?;
+        space.load(disk, &mut &root_link[..])?;
+        // A loaded bitmap must only allow valid free blocks to be allocated.
+        match space.allocate(1) {
+            Ok(block) => {
+                space.validate(block, 1)?;
+                space.release(block, 1);
+            }
+            Err(Error::Full) => {}
+            Err(err) => panic!("loaded bitmap failed allocation invariant: {err:?}"),
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests;

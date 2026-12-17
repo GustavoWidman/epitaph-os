@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["userspace/tests/cairn-loads"]
+exclude = ["userspace/tests/cairn-loads", "crates/cairn/fuzz"]
 members = [
   "crates/abi",
   "crates/ata",

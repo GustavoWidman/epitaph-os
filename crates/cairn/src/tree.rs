@@ -30,7 +30,7 @@ impl Key {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Pointer(u32, u32, u64);
+pub(super) struct Pointer(pub(super) u32, pub(super) u32, pub(super) u64);
 
 impl Pointer {
     pub fn encode(self, out: &mut Vec<u8>) {
@@ -56,7 +56,7 @@ impl Pointer {
 }
 
 #[derive(Default)]
-struct Leaf {
+pub(super) struct Leaf {
     items: BTreeMap<Key, Vec<u8>>,
     bytes: usize,
     saved: Option<Pointer>,
@@ -247,12 +247,12 @@ impl Tree {
     }
 }
 
-enum Node {
+pub(super) enum Node {
     Leaf(Leaf),
     Branch(u8, Vec<(Key, Pointer)>),
 }
 
-fn parse(
+pub(super) fn parse(
     node: &[u8],
     ptr: Pointer,
     low: Key,
