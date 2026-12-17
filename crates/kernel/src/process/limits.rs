@@ -189,7 +189,10 @@ impl Process {
     /// Counts one more signal that waits for the process, which belongs to
     /// its user. `None` past its `RLIMIT_SIGPENDING`.
     pub(super) fn count_signal(&self) -> Option<Counted> {
-        SIGNALS.count(self.cred().uid, self.soft_limit(RLIMIT_SIGPENDING))
+        SIGNALS.count(
+            self.with_cred(|cred| cred.uid),
+            self.soft_limit(RLIMIT_SIGPENDING),
+        )
     }
 
     /// How many signals the user of the process has waiting, and how many the
