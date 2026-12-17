@@ -380,6 +380,11 @@ fn select<'a>(boots: Vec<Boot<'a>>, filters: &[String]) -> Vec<Boot<'a>> {
     let boots: Vec<Boot> = boots
         .into_iter()
         .filter(|boot| match boot.kind {
+            BootKind::Image(catalog::Image::UsbNet)
+                if boot.target == Target::Aarch64 && filters.is_empty() =>
+            {
+                false
+            }
             BootKind::Image(image) if image.on_request() => filters
                 .iter()
                 .any(|filter| filter.split("::").any(|part| part == image.as_str())),
@@ -406,7 +411,8 @@ fn select<'a>(boots: Vec<Boot<'a>>, filters: &[String]) -> Vec<Boot<'a>> {
 
 /// Tests that run only together: what the host does, and the guest's end of
 /// it.
-const PAIRS: [[&str; 2]; 4] = [
+const PAIRS: [[&str; 2]; 5] = [
+    ["usbnet::hostfwd_host", "usbnet::hostfwd"],
     ["e1000e::hostfwd_host", "e1000e::hostfwd"],
     ["igb::hostfwd_host", "igb::hostfwd"],
     [net::HOSTFWD_TEST, "net::hostfwd"],

@@ -21,6 +21,7 @@ pub(super) fn run(monitor: &Monitor, step: &str) -> Result<(), String> {
         "disk" => {
             r#"{"execute":"device_add","arguments":{"driver":"usb-storage","bus":"xhci.0","port":"4","id":"removable","drive":"stick"}}"#
         }
+        "remove-network" => r#"{"execute":"device_del","arguments":{"id":"nic0"}}"#,
         "remove-disk" => r#"{"execute":"device_del","arguments":{"id":"removable"}}"#,
         _ => return Err(format!("unknown step of a USB test: {step}")),
     };
