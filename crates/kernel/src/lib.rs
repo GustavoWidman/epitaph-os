@@ -17,6 +17,7 @@ pub mod cmdline;
 pub mod console;
 pub mod dev;
 pub mod device;
+pub mod dma;
 pub mod epoll;
 pub mod eventfd;
 pub mod exception;
