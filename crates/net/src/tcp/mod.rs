@@ -44,7 +44,7 @@ pub struct Config {
     pub mtu: usize,
     /// The MSS to offer to the peer, zero for what `mtu` allows.
     pub advmss: usize,
-    /// TCP_MAXSEG limits both the advertised and the peer's MSS.
+    /// `TCP_MAXSEG`: the most the segments of both directions may have.
     pub max_segment: Option<usize>,
     pub send_buffer: usize,
     pub receive_buffer: usize,
@@ -59,8 +59,10 @@ pub struct Config {
     /// Retransmissions of a SYN before connecting fails, Linux's
     /// `tcp_syn_retries`.
     pub syn_retries: u32,
-    /// How long data may go unacknowledged without progress, zero for the retransmission limit.
+    /// How long data may go without any acknowledgment before the connection
+    /// fails, zero for as long as retransmissions last.
     pub user_timeout: Duration,
+    /// The first segments are acknowledged at once.
     pub quick_ack: bool,
     pub ttl: u8,
     pub tos: u8,
@@ -187,7 +189,7 @@ impl Events {
     pub const ERROR: Events = Events(8);
     /// The connection reached `CLOSED` and may be forgotten.
     pub const CLOSED: Events = Events(16);
-    /// The byte named by the urgent pointer is available.
+    /// The byte that the urgent pointer names came.
     pub const URGENT: Events = Events(32);
 
     pub fn has(self, other: Events) -> bool {
@@ -379,6 +381,7 @@ pub struct Info {
     pub bytes_retrans: u64,
     /// Bytes queued to send and not yet acknowledged.
     pub send_queue: u32,
+    /// Those of them never sent.
     pub notsent_bytes: u32,
     /// Bytes received and not yet read.
     pub receive_queue: u32,

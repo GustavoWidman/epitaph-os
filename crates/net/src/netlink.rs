@@ -361,6 +361,8 @@ pub mod group {
     pub const IPV6_ADDRESS: u32 = 9;
     pub const IPV6_ROUTE: u32 = 11;
     pub const IPV6_RULE: u32 = 19;
+    pub const IPV4_MULTICAST: u32 = 37;
+    pub const IPV6_MULTICAST: u32 = 38;
     /// `RTNLGRP_MAX`.
     pub const MAX: u32 = 38;
 }

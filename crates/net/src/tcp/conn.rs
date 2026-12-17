@@ -62,8 +62,10 @@ pub struct Connection {
     snd_max: Seq,
     /// Where the data the program wrote ends.
     snd_end: Seq,
-    /// The outgoing pointer names the byte *after* the urgent byte.
+    /// The byte after the last urgent one sent, until it is acknowledged.
     urgent_out: Option<Seq>,
+    /// The last urgent byte announced, until the reader is past it, and
+    /// whether the program took it apart from the stream.
     urgent_in: Option<Seq>,
     urgent_read: bool,
     snd_wnd: usize,
@@ -117,6 +119,7 @@ pub struct Connection {
     retries: u32,
 
     rto_at: Option<Instant>,
+    /// When data was first out with no acknowledgment since.
     unacked_since: Option<Instant>,
     ack_at: Option<Instant>,
     persist_at: Option<Instant>,
@@ -397,8 +400,9 @@ impl Connection {
         self.snd_end.since(self.snd_una)
     }
 
+    /// Bytes written and never sent.
     pub fn unsent(&self) -> usize {
-        self.snd_end.since(self.snd_nxt)
+        self.snd_end.since(self.snd_max)
     }
 
     /// Whether `poll` reports the socket writable: the queue at most two
@@ -434,16 +438,19 @@ impl Connection {
         self.hold = more;
     }
 
-    /// Mark the last queued byte urgent until acknowledged.
+    /// Marks the last byte written as urgent.
     pub fn mark_urgent(&mut self) {
         self.urgent_out = Some(self.snd_end);
     }
 
+    /// How far into what is to be read the urgent byte is, whether it came
+    /// yet or not.
     pub fn urgent_offset(&self) -> Option<usize> {
         let at = self.urgent_in?;
         usize::try_from(at.diff(self.read_to())).ok()
     }
 
+    /// Whether the urgent byte came and waits to be read.
     pub fn urgent_pending(&self) -> bool {
         !self.urgent_read
             && self
@@ -451,7 +458,8 @@ impl Connection {
                 .is_some_and(|offset| offset < self.readable())
     }
 
-    /// An out-of-band read leaves the position of the mark intact.
+    /// Reads the urgent byte, once, or looks at it. It keeps its place in
+    /// the stream.
     pub fn urgent_byte(&mut self, peek: bool) -> Option<Bytes> {
         if self.urgent_read {
             return None;
@@ -684,7 +692,8 @@ impl Connection {
         self.stats.last_data_received = now;
     }
 
-    /// TCP_QUICKACK can request an immediate answer to pending data.
+    /// `TCP_QUICKACK`: acknowledges at once, what came before included, or
+    /// no longer.
     pub fn quick_ack(&mut self, on: bool) {
         self.quick_acks = u32::from(on);
         if on && self.ack_at.is_some() {
@@ -693,6 +702,8 @@ impl Connection {
     }
 
     // Timers.
+
+    /// When data has gone unacknowledged for the time of `TCP_USER_TIMEOUT`.
     fn user_deadline(&self) -> Option<Instant> {
         if self.config.user_timeout.is_zero() {
             return None;
@@ -1214,11 +1225,7 @@ impl Connection {
     /// was SACKed.
     fn retransmit_hole(&mut self, now: Instant, from: Seq, out: &mut impl Output) {
         let size = self.segment_size();
-        let limit = if self.urgent_out.is_some() {
-            size
-        } else {
-            size.max(self.config.segment_limit)
-        };
+        let limit = self.super_segment(size);
         let (start, end, most) = match self.scoreboard.next_hole(from) {
             Some((start, end)) => (start, end, limit),
             None if from == self.snd_una => (from, self.snd_max, size),
@@ -1424,6 +1431,16 @@ impl Connection {
         self.mss.saturating_sub(options.len()).max(1)
     }
 
+    /// The most that goes into one super-segment of segments of `size`. What
+    /// cuts it repeats its urgent pointer, which would then name another byte
+    /// in each segment, so with one out each goes alone.
+    fn super_segment(&self, size: usize) -> usize {
+        match self.urgent_out {
+            Some(_) => size,
+            None => size.max(self.config.segment_limit),
+        }
+    }
+
     /// Sends one segment and does its bookkeeping.
     fn transmit(
         &mut self,
@@ -1624,7 +1641,7 @@ impl Connection {
             let unsent = self.snd_end.since(self.snd_nxt);
             let window = self.snd_wnd.min(self.cwnd);
             let room = (self.snd_una + window).since(self.snd_nxt);
-            let limit = size.max(self.config.segment_limit);
+            let limit = self.super_segment(size);
             let mut length = limit.min(unsent).min(room);
             if self.snd_nxt < self.snd_max {
                 if let Some((hole_start, hole_end)) = self.scoreboard.next_hole(self.snd_nxt) {
@@ -1765,7 +1782,7 @@ impl Connection {
             bytes_sent: self.stats.bytes_sent,
             bytes_retrans: self.stats.bytes_retrans,
             send_queue: self.snd_end.since(self.snd_una) as u32,
-            notsent_bytes: self.snd_end.since(self.snd_max) as u32,
+            notsent_bytes: self.unsent() as u32,
             receive_queue: self.receive.ready() as u32,
         }
     }
