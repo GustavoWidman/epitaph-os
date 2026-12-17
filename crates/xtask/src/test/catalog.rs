@@ -402,12 +402,17 @@ impl Image {
                         None => format!("{file} /tests/{file}\n"),
                     })
                     .collect();
-                let mut etc=vec![("test-suite", format!("{}\n", self.as_str()))];
-                if self==Self::Usb{
+                let mut etc = vec![("test-suite", format!("{}\n", self.as_str()))];
+                if self == Self::Usb {
+                    const HOTPLUG: &str = include_str!("../../../../userspace/tests/usb/hotplug.py");
+                    const READ: &str = include_str!("../../../../userspace/tests/usb/sequential.py");
                     run.push_str("hotplug /nix/profile/bin/python3 /etc/hotplug.py\n");
-                    etc.push(("hotplug.py",include_str!("../../../../userspace/tests/usb/hotplug.py").into()));
+                    run.push_str("sequential /nix/profile/bin/python3 /etc/sequential.py\n");
+                    etc.push(("hotplug.py", HOTPLUG.into()));
+                    etc.push(("sequential.py", READ.into()));
                 }
-                etc.push(("test-run",run));etc
+                etc.push(("test-run",run));
+                etc
             }
             Self::Apps => std::env::var("EPITAPH_LTP")
                 .ok()
@@ -449,6 +454,7 @@ impl Image {
                 .iter()
                 .map(|file| format!("{}::{}", self.as_str(), file.trim_end_matches(".sh")))
                 .chain((self == Self::Usb).then(|| "usb::hotplug".to_string()))
+                .chain((self == Self::Usb).then(|| "usb::sequential".to_string()))
                 .collect(),
             _ => Vec::new(),
         }
