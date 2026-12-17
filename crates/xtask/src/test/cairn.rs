@@ -150,7 +150,7 @@ pub(super) fn run(target: Target, accel: Accel, cpus: u32, rounds: u32) -> Resul
         ]),
         "build the Cairn host benchmark",
     )?;
-    let mut samples = BTreeMap::new();
+    let mut samples: BTreeMap<_, Vec<[u64; 6]>> = BTreeMap::new();
     for round in 0..rounds as usize {
         for i in 0..SIDES.len() {
             let side = SIDES[(i + round) % SIDES.len()];
@@ -163,6 +163,7 @@ pub(super) fn run(target: Target, accel: Accel, cpus: u32, rounds: u32) -> Resul
                 memory_is_ready: true,
             };
             let log = sample(machine, &dir, side, round + 1)?;
+            let mut total = [0; 6];
             for load in LOADS {
                 let prefix = format!("cairn {load} ");
                 let row = log
@@ -177,15 +178,27 @@ pub(super) fn run(target: Target, accel: Accel, cpus: u32, rounds: u32) -> Resul
                 let values: [u64; 6] = values
                     .try_into()
                     .map_err(|_| format!("short measurement: {row}"))?;
-                samples
-                    .entry((load, side))
-                    .or_insert_with(Vec::new)
-                    .push(values);
+                // Add writeback within the same boot before taking medians.
+                if load == "database" {
+                    total = values;
+                } else if load == "drain" {
+                    if values[0] != total[0] {
+                        return Err("database and drain operation counts differ".into());
+                    }
+                    for i in 1..6 {
+                        total[i] += values[i];
+                    }
+                }
+                samples.entry((load, side)).or_default().push(values);
             }
+            samples
+                .entry(("with_writeback", side))
+                .or_default()
+                .push(total);
         }
     }
     println!("load filesystem operations writes bytes flushes wall_ms cpu_ms cpu_us/op");
-    for load in LOADS {
+    for load in LOADS.into_iter().chain(["with_writeback"]) {
         for side in SIDES {
             let rows = &samples[&(load, side)];
             let median = |i: usize| {
