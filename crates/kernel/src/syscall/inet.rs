@@ -663,6 +663,20 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
         }
     }
     match (level, name) {
+        (IPPROTO_IP, 83) => {
+            let net = socket.net();
+            if !net.allows(Capability::NetAdmin) {
+                return Err(Errno::EPERM);
+            }
+            let mut data = [0; 44];
+            let bytes = data.get_mut(..room.bytes()?).ok_or(Errno::EINVAL)?;
+            uaccess::copy_from_user(room.address, bytes)?;
+            {
+                let _writer = net.netfilter.writer();
+                net.netfilter.ipsets.sockopt(bytes)?;
+            }
+            return room.fill(bytes);
+        }
         (IPPROTO_IP, ORIGINAL_DST) => return original_destination(&socket, Family::V4, room),
         (IPPROTO_IPV6, ORIGINAL_DST) => return original_destination(&socket, Family::V6, room),
         _ => {}

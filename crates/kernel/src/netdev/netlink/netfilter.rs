@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use abi::Errno;
 use filter::{
-    compat, conntrack,
+    compat, conntrack, ipset,
     ruleset::{self, run_batch, Ruleset},
     wire,
 };
@@ -164,6 +164,23 @@ pub(super) fn request(net: &Net, port: u32, message: &Message) -> Result<Answer>
             answer
         }
         compat::SUBSYSTEM => compat::request(asker, message),
+        ipset::SUBSYSTEM => {
+            let _writer = filter.writer();
+            let config = net.config();
+            let machine = Machine::of(net, &config);
+            return Ok(
+                match filter.ipsets.request(port, message, &machine, limits(net)) {
+                    ipset::Reply::Done => Answer::Done,
+                    ipset::Reply::Message(data) => Answer::Reply(data),
+                    ipset::Reply::Error(data) => Answer::Error(data),
+                    ipset::Reply::Dump(mut dump) => {
+                        Answer::Dump(Dump::streaming(dump.header, move |writer, _| {
+                            dump.fill(writer)
+                        }))
+                    }
+                },
+            );
+        }
         _ => Err(Errno::EINVAL.into()),
     };
     let blamed = |refused: wire::Refused| Refused {
