@@ -511,7 +511,7 @@ fn standalone(tests: &[UserTest]) -> impl Iterator<Item = &str> {
 
 /// Builds the test programs and, when needed, the service manager. Returns
 /// the directory of the programs and the path of the manager.
-fn build_programs(
+pub(super) fn build_programs(
     target: Target,
     bins: &[&str],
     manager: bool,

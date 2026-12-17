@@ -256,7 +256,7 @@ pub(crate) fn build_disk_initramfs(
 }
 
 /// `/lib/modules` with `modules`, `(file name, contents)`.
-fn add_modules(tree: &mut Tree, modules: &[(String, Vec<u8>)]) {
+pub(crate) fn add_modules(tree: &mut Tree, modules: &[(String, Vec<u8>)]) {
     for dir in ["lib", "lib/modules"] {
         tree.insert(dir.to_string(), Node::directory(0o755));
     }
