@@ -39,6 +39,17 @@ impl Pointer {
         out.extend(self.2.to_le_bytes());
     }
 
+    pub fn validate(self, blocks: u32, generation: u64) -> Result<()> {
+        if self.0 < BASE
+            || blocks.saturating_sub(self.0) < NODE_BLOCKS
+            || self.2 == 0
+            || self.2 > generation
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
     pub fn decode(input: &mut &[u8]) -> Result<Self> {
         Ok(Self(u32le(input)?, u32le(input)?, u64le(input)?))
     }
@@ -203,49 +214,97 @@ impl Tree {
         entries.first().map(|e| e.1).ok_or(Error::Corrupt)
     }
 
-    pub fn load(
-        &mut self,
-        disk: &mut impl Device,
-        root: Pointer,
-        low: Key,
-        limit: u8,
-    ) -> Result<()> {
-        let mut node = vec![0; NODE];
-        disk.read(root.0, &mut node)?;
-        let level = node[0];
-        if crc(&node) != root.1 || level >= limit {
-            return Err(Error::Corrupt);
-        }
-        let mut input = &node[1..];
-        let len = u32le(&mut input)? as usize;
-        let mut items = node.get(HEADER..len).ok_or(Error::Corrupt)?;
-        if level == 0 {
-            let mut leaf = Leaf {
-                saved: Some(root),
-                bytes: items.len(),
-                ..Leaf::default()
-            };
-            while !items.is_empty() {
-                let k = Key::decode(&mut items)?;
-                let size = u32le(&mut items)? as usize;
-                if size > MAX_VALUE || k < low || leaf.items.contains_key(&k) {
+    pub fn load(&mut self, disk: &mut impl Device, space: &Space, root: Pointer) -> Result<()> {
+        let mut todo = vec![(root, Key::default(), None, None)];
+        let mut seen = alloc::collections::BTreeSet::new();
+        let mut buf = vec![0; NODE];
+        while let Some((ptr, low, high, expected)) = todo.pop() {
+            space.validate(ptr.0, NODE_BLOCKS)?;
+            for b in ptr.0..ptr.0 + NODE_BLOCKS {
+                if !seen.insert(b) {
                     return Err(Error::Corrupt);
                 }
-                leaf.items.insert(k, take(&mut items, size)?.to_vec());
             }
-            if self.leaves.insert(low, leaf).is_some() {
-                return Err(Error::Corrupt);
-            }
-        } else {
-            if items.is_empty() {
-                return Err(Error::Corrupt);
-            }
-            self.obsolete.push(root.0);
-            while !items.is_empty() {
-                let k = Key::decode(&mut items)?;
-                self.load(disk, Pointer::decode(&mut items)?, k, level)?;
+            disk.read(ptr.0, &mut buf)?;
+            let node = parse(&buf, ptr, low, high, expected, disk.blocks())?;
+            match node {
+                Node::Leaf(leaf) => {
+                    if self.leaves.insert(low, leaf).is_some() {
+                        return Err(Error::Corrupt);
+                    }
+                }
+                Node::Branch(level, children) => {
+                    self.obsolete.push(ptr.0);
+                    let mut upper = high;
+                    for (key, child) in children.into_iter().rev() {
+                        todo.push((child, key, upper, Some(level - 1)));
+                        upper = Some(key);
+                    }
+                }
             }
         }
         Ok(())
     }
+}
+
+enum Node {
+    Leaf(Leaf),
+    Branch(u8, Vec<(Key, Pointer)>),
+}
+
+fn parse(
+    node: &[u8],
+    ptr: Pointer,
+    low: Key,
+    high: Option<Key>,
+    expected: Option<u8>,
+    blocks: u32,
+) -> Result<Node> {
+    let mut input = node;
+    let level = take(&mut input, 1)?[0];
+    let len = u32le(&mut input)? as usize;
+    if node.len() != NODE
+        || crc(node) != ptr.1
+        || level >= MAX_DEPTH
+        || expected.is_some_and(|n| n != level)
+    {
+        return Err(Error::Corrupt);
+    }
+    let mut items = node.get(HEADER..len).ok_or(Error::Corrupt)?;
+    if items.is_empty() || node[len..].iter().any(|&b| b != 0) {
+        return Err(Error::Corrupt);
+    }
+    let mut leaf = Leaf {
+        saved: Some(ptr),
+        bytes: items.len(),
+        ..Leaf::default()
+    };
+    let mut children = Vec::new();
+    let mut last = None;
+    while !items.is_empty() {
+        let k = Key::decode(&mut items)?;
+        if k < low || high.is_some_and(|h| k >= h) || last.is_some_and(|l| k <= l) {
+            return Err(Error::Corrupt);
+        }
+        if level == 0 {
+            let size = u32le(&mut items)? as usize;
+            if size > MAX_VALUE {
+                return Err(Error::Corrupt);
+            }
+            leaf.items.insert(k, take(&mut items, size)?.to_vec());
+        } else {
+            if last.is_none() && k != low {
+                return Err(Error::Corrupt);
+            }
+            let child = Pointer::decode(&mut items)?;
+            child.validate(blocks, ptr.2)?;
+            children.push((k, child));
+        }
+        last = Some(k);
+    }
+    Ok(if level == 0 {
+        Node::Leaf(leaf)
+    } else {
+        Node::Branch(level, children)
+    })
 }
