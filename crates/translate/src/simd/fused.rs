@@ -24,6 +24,7 @@ pub(crate) enum Operands {
         registers: [u8; 3],
         negate: bool,
         subtract: bool,
+        element: Option<u8>,
     },
 }
 
@@ -39,20 +40,32 @@ impl Fma {
                 registers,
                 negate,
                 subtract,
+                element,
             } => {
-                let values = registers.map(|r| state.v[usize::from(r)][0] & mask(bits));
-                // MXCSR and FPCR encode directed rounding in opposite orders.
-                let mode = (state.fpcr >> 22) & 3;
-                let mut status = Mxcsr(((mode & 1) << 14) | ((mode & 2) << 12));
-                if state.fpcr & (1 << 24) != 0 {
-                    status.0 |= 0x8040;
+                // Snapshot all sources before overwriting an aliased lane.
+                let source = registers.map(|r| state.v[usize::from(r)]);
+                let mut result = [0; 2];
+                for lane in 0..self.count {
+                    let extract = |r: usize, index: u8| {
+                        let bit = index * bits;
+                        (source[r][usize::from(bit / 64)] >> (bit % 64)) & mask(bits)
+                    };
+                    let mut values = [
+                        extract(0, lane),
+                        extract(1, element.unwrap_or(lane)),
+                        extract(2, lane),
+                    ];
+                    if negate {
+                        values[0] ^= format.sign;
+                    }
+                    if subtract {
+                        values[2] ^= format.sign;
+                    }
+                    let value = format.arm_fused(values, state.fpcr, &mut state.fpsr);
+                    let bit = lane * bits;
+                    result[usize::from(bit / 64)] |= value << (bit % 64);
                 }
-                let mut value = format.fused(values, negate, subtract, &mut status);
-                if state.fpcr & (1 << 25) != 0 && value & !format.sign > format.infinity {
-                    value = format.infinity | (1 << (format.fraction - 1));
-                }
-                state.v[usize::from(self.dst)] = [value, 0];
-                state.fpsr |= (status.0 & 1) | ((status.0 >> 1) & 0x1e);
+                state.v[usize::from(self.dst)] = result;
                 return;
             }
         };
@@ -109,7 +122,68 @@ impl Format {
         }
     }
 
+    fn arm_fused(&self, mut inputs: [u64; 3], control: u64, flags: &mut u64) -> u64 {
+        let quiet = 1 << (self.fraction - 1);
+        let default = self.infinity | quiet;
+        let flush = control & (1 << 24) != 0;
+        let magnitude = |x: u64| x & !self.sign;
+        if flush {
+            for x in &mut inputs {
+                if (1..1 << self.fraction).contains(&magnitude(*x)) {
+                    *x &= self.sign;
+                    *flags |= 128;
+                }
+            }
+        }
+        // FPMulAdd considers the addend first within each NaN class.
+        let [x, y, z] = inputs;
+        let ordered = [z, x, y];
+        let propagate = |x| {
+            if control & (1 << 25) != 0 {
+                default
+            } else {
+                x | quiet
+            }
+        };
+        if let Some(v) = ordered
+            .into_iter()
+            .find(|&v| magnitude(v) > self.infinity && v & quiet == 0)
+        {
+            *flags |= 1;
+            return propagate(v);
+        }
+        if (magnitude(x) == 0 && magnitude(y) == self.infinity)
+            || (magnitude(y) == 0 && magnitude(x) == self.infinity)
+        {
+            *flags |= 1;
+            return default;
+        }
+        if let Some(v) = ordered.into_iter().find(|&v| magnitude(v) > self.infinity) {
+            return propagate(v);
+        }
+        let mode = control >> 22 & 3;
+        let mut status = Mxcsr(((mode & 1) << 14) | ((mode & 2) << 12) | (u64::from(flush) << 15));
+        let value = self.arithmetic(inputs, false, false, &mut status, true);
+        *flags |= (status.0 & 1) | ((status.0 >> 1) & 0x1e);
+        if magnitude(value) > self.infinity {
+            default
+        } else {
+            value
+        }
+    }
+
     fn fused(&self, inputs: [u64; 3], negate: bool, subtract: bool, status: &mut Mxcsr) -> u64 {
+        self.arithmetic(inputs, negate, subtract, status, false)
+    }
+
+    fn arithmetic(
+        &self,
+        inputs: [u64; 3],
+        negate: bool,
+        subtract: bool,
+        status: &mut Mxcsr,
+        arm: bool,
+    ) -> u64 {
         let quiet = 1 << (self.fraction - 1);
         let magnitude = |x: u64| x & !self.sign;
         let nan = |x: &u64| magnitude(*x) > self.infinity;
@@ -198,10 +272,10 @@ impl Format {
         } else {
             return zero;
         };
-        self.round(sum, scale, sign, status)
+        self.round(sum, scale, sign, status, arm)
     }
 
-    fn round(&self, sum: u128, scale: i32, sign: u64, status: &mut Mxcsr) -> u64 {
+    fn round(&self, sum: u128, scale: i32, sign: u64, status: &mut Mxcsr, arm: bool) -> u64 {
         let exponent = sum.ilog2() as i32 + scale + self.bias;
         let mode = status.0 >> 13 & 3;
         let away = mode == if sign == 0 { 2 } else { 1 };
@@ -221,9 +295,9 @@ impl Format {
             };
             (kept + u64::from(up), low != 0)
         };
-        if exponent <= 0 {
+        if exponent <= 0 && (arm || mantissa < 1 << self.fraction) {
             if status.0 & 0x8000 != 0 {
-                status.0 |= 0x30;
+                status.0 |= if arm { 0x10 } else { 0x30 };
                 return sign;
             }
             if inexact {
@@ -332,6 +406,48 @@ mod tests {
                 result.to_bits()
             );
             assert_eq!(status.0 & 63, flags);
+        }
+    }
+
+    #[test]
+    fn tininess_and_flush_modes() {
+        let f = Format::new(32);
+        let args = [0x3f7ff800, 0x00800400, 0];
+        for env in [0x1f80, 0x9f80, 0x1fc0, 0x9fc0] {
+            for rc in 0..4 {
+                let mut status = Mxcsr(env | rc << 13);
+                let normal = matches!(rc, 0 | 2);
+                let result = f.fused(args, false, false, &mut status);
+                assert_eq!(
+                    result,
+                    if normal {
+                        0x800000
+                    } else if env & 0x8000 != 0 {
+                        0
+                    } else {
+                        0x7fffff
+                    }
+                );
+                assert_eq!(status.0 & 63, if normal { 32 } else { 48 });
+            }
+        }
+        let mut flags = 0;
+        assert_eq!(f.arm_fused(args, 1 << 24, &mut flags), 0);
+        assert_eq!(flags, 8);
+    }
+    #[test]
+    fn arm_nan_priority_and_flush() {
+        let f = Format::new(32);
+        for (input, mode, want, status) in [
+            ([0x7fc00001, 0, 0x7fc00002], 0, 0x7fc00002, 0),
+            ([0x7f800001, 0, 0x7fc00002], 0, 0x7fc00001, 1),
+            ([0xff800001, 0, 0x7fc00002], 2, 0x7fc00000, 1),
+            ([0, 0x7f800000, 0x7fc00002], 0, 0x7fc00000, 1),
+            ([1, 0x7f800000, 0], 1, 0x7fc00000, 129),
+        ] {
+            let mut flags = 0;
+            assert_eq!(f.arm_fused(input, mode << 24, &mut flags), want);
+            assert_eq!(flags, status);
         }
     }
 }

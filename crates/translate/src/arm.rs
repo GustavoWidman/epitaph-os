@@ -93,9 +93,29 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 bits: if i.bit(22) {64} else {32},
                 count:1,
                 operands:crate::simd::fused::Operands::Arm {
-                    registers:[n,m,i.r(10)],
+                    registers:[n,m,i.r(10)],element:None,
                     negate:i.bit(15)^i.bit(21),
                     subtract:i.bit(21),
+                }
+            }));
+        }
+        // FMLA and FMLS, vector or indexed element (including scalar).
+        _ if w & 0xbf20fc00 == 0x0e20cc00 ||
+            matches!(w & 0xbf80f400,0x0f801000|0x0f805000) ||
+            matches!(w & 0xff80f400,0x5f801000|0x5f805000) => {
+            let bits = if i.bit(22) {64} else {32};
+            let indexed=i.bit(24);
+            if bits==64 && (!i.bit(30) || indexed && i.bit(21)) {return None;}
+            let element=indexed.then(|| if bits==64 { u8::from(i.bit(11)) } else {
+                2*u8::from(i.bit(11))+u8::from(i.bit(21))
+            });
+            let count=if i.bit(28) {1} else if i.bit(30) {128/bits} else {64/bits};
+            b.jump(Imm(next),Exit::Fma(crate::Fma {
+                dst:d,bits,count,
+                operands:crate::simd::fused::Operands::Arm {
+                    registers:[n,m,d],element,
+                    negate:if indexed {i.bit(14)} else {i.bit(23)},
+                    subtract:false,
                 }
             }));
         }

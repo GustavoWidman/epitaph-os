@@ -55,3 +55,12 @@ fn all_half_encodings() {
         assert_eq!(cpu.slots[usize::from(MXCSR)], 0x9fc0 | u64::from(invalid));
     }
 }
+
+#[test]
+fn rounding_to_the_first_normal_half() {
+    let mut cpu = Cpu::new();
+    cpu.slots[VECTOR as usize] = 0x387fffff;
+    cpu.run(X86, &[0xc4, 0xe3, 0x79, 0x1d, 0xc2, 0]).unwrap();
+    assert_eq!(cpu.slots[VECTOR as usize + 4], 1024);
+    assert_eq!(cpu.slots[MXCSR as usize], 32);
+}

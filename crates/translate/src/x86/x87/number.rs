@@ -226,7 +226,7 @@ impl Number {
         let tiny = (1 - fmt.maximum - exponent).max(0) as u32;
         let drop = POINT + 1 - fmt.precision + tiny;
         let (rounded, mut status) = mode.round(negative, mag, drop);
-        if tiny > 0 && status & INEXACT != 0 {
+        if tiny > 0 && rounded < 1 << (fmt.precision - 1) && status & INEXACT != 0 {
             status |= UNDERFLOW;
         }
         if rounded == 0 {
@@ -509,4 +509,17 @@ impl Number {
             Rounding::new(control),
         )
     }
+}
+
+#[test]
+fn underflow_requires_a_tiny_rounded_significand() {
+    let (result, flags) = Number::rounded(
+        false,
+        -127,
+        (1u128 << (POINT + 1)) - 1,
+        Format::binary(32),
+        Rounding::Nearest,
+    );
+    assert_eq!(result.exponent, -126);
+    assert_eq!(flags & (INEXACT | UNDERFLOW), INEXACT);
 }
