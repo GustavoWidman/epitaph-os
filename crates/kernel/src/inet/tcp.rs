@@ -683,13 +683,9 @@ impl TcpSocket {
         if let Some(old) = recycled {
             old.abort();
         }
+        // TCP retries a SYN that the egress program discards.
+        out.flush();
         result?;
-        if let Err(error) = out.send() {
-            let mut state = self.state.lock();
-            self.forget(&mut state);
-            state.phase = Phase::Idle;
-            return Err(error);
-        }
         if nonblocking {
             return Err(Errno::EINPROGRESS);
         }
