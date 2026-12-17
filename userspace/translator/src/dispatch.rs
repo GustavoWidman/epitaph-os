@@ -21,12 +21,36 @@ use alloc::{
 use core::{
     mem::MaybeUninit,
     ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use translate::{tiered_unit, Arch, Exit, Features, Link, State, Tier, Unit};
 
 static START: AtomicUsize = AtomicUsize::new(0);
 static CACHE: Lock<Option<Cache>> = Lock::new(None);
+
+// An odd generation has at least one compiler waiting on an output.
+// Register under CACHE so a return between unlock and FUTEX_WAIT
+// changes the expected value and the wait fails immediately.
+static OUTPUTS: AtomicU32 = AtomicU32::new(0);
+
+fn wait_output(sequence: u32) {
+    // Recheck pending signals and mapping replacements even if the
+    // syscall holding the old page never returns.
+    let timeout = [0u64, 10_000_000];
+    let args = [
+        OUTPUTS.as_ptr() as u64,
+        128,
+        sequence.into(),
+        timeout.as_ptr() as u64,
+        0,
+        0,
+    ];
+    // SAFETY: the aligned futex is static and the relative timespec
+    // remains on this thread's stack through the wait.
+    unsafe {
+        let _ = epitaph::call(system::number(abi::Sysno::futex), args);
+    }
+}
 
 static GENERATE: Lock<()> = Lock::new(());
 static EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -300,12 +324,16 @@ fn compile(pc: u64) -> Result<(), i32> {
             .map_or(0, |&i| cache.text[&i].unit.visits())
     };
     let tier = if hot { Tier::Hot(&hits) } else { Tier::Cold };
+    let blocked = core::cell::Cell::new(None);
     let stable = core::cell::Cell::new(true);
     let read = |address| {
         let mut guard = CACHE.lock();
         let cache = guard.as_mut().unwrap();
         let fetch = Fetch::new(&mut cache.maps, pc);
         let bytes = fetch.read(address);
+        if fetch.blocked() {
+            blocked.set(Some(OUTPUTS.fetch_or(1, Ordering::Relaxed) | 1));
+        }
         if !fetch.stable() {
             stable.set(false);
         }
@@ -314,6 +342,16 @@ fn compile(pc: u64) -> Result<(), i32> {
     let storage = Arc::<Text>::new_uninit();
     let base = Arc::as_ptr(&storage) as usize;
     let result = tiered_unit(GUEST, HOST, features, pc, base, tier, read);
+    if let Some(sequence) = blocked.get() {
+        drop(result);
+        drop(storage);
+        drop(_generator);
+        if log {
+            system::log(format_args!("translator: waiting for syscall output\n"));
+        }
+        wait_output(sequence);
+        return Ok(());
+    }
     let failed = result.is_err().then(|| read(pc));
     let mut guard = CACHE.lock();
     let cache = guard.as_mut().unwrap();
@@ -596,13 +634,22 @@ impl Outputs {
 impl Drop for Outputs {
     fn drop(&mut self) {
         if self.0 {
-            CACHE
-                .lock()
+            let mut guard = CACHE.lock();
+            guard
                 .as_mut()
                 .unwrap()
                 .maps
                 .outputs
                 .remove(&(Thread::current() as usize));
+            if OUTPUTS.load(Ordering::Relaxed) & 1 != 0 {
+                OUTPUTS.fetch_add(1, Ordering::Release);
+                drop(guard);
+                let args = [OUTPUTS.as_ptr() as u64, 129, i32::MAX as u64, 0, 0, 0];
+                // SAFETY: wake uses only the static, aligned futex word.
+                unsafe {
+                    let _ = epitaph::call(system::number(abi::Sysno::futex), args);
+                }
+            }
         }
     }
 }
