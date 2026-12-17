@@ -22,7 +22,7 @@ use crate::{
 };
 use ::usb::{
     cdc::{Function, Protocol},
-    rndis,
+    rndis, rtl,
 };
 use alloc::{
     collections::VecDeque,
@@ -33,7 +33,7 @@ use alloc::{
 use buffer::Bytes;
 use control::Control;
 use core::{
-    sync::atomic::{AtomicU16, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
     time::Duration,
 };
 use net::{vnet, wire::ethernet::Mac, Payload};
@@ -47,15 +47,18 @@ pub(super) struct Card {
     wake: Arc<Signal>,
     mode: AtomicU16,
     speed: AtomicU32,
+    full: AtomicBool,
+    realtek: bool,
 }
 
 pub(super) fn attach(
     dev: &Arc<Peripheral>,
     on: &Arc<device::Device>,
     f: Function,
+    rate: u32,
 ) -> Result<Arc<Card>> {
     let mut control = Control::new(dev, f);
-    let mac = Mac(control.start()?);
+    let mac = Mac(control.start(rate)?);
     control.filter(2)?;
     let wake = Arc::new(Signal::new());
     let card = Arc::new(Card {
@@ -65,6 +68,8 @@ pub(super) fn attach(
         wake,
         mode: AtomicU16::new(2),
         speed: AtomicU32::new(control.speed),
+        full: AtomicBool::new(true),
+        realtek: f.protocol == Protocol::Realtek,
     });
     let interface = netdev::add_ethernet(card.clone(), mac, 1500, 1500);
     card.port.call_once(|| Arc::downgrade(&interface.port));
@@ -140,9 +145,11 @@ impl Card {
         let mut pending = VecDeque::new();
         let mut frames = VecDeque::new();
         let mut seq = 0u16;
-        let mut keepalive = time::now() + Duration::from_secs(5);
+        let mut keepalive = time::now();
         let size = control.ncm.map_or(
-            if f.protocol == Protocol::Rndis {
+            if self.realtek {
+                rtl::RECEIVE
+            } else if f.protocol == Protocol::Rndis {
                 rndis::RECEIVE
             } else {
                 2048
@@ -164,7 +171,11 @@ impl Card {
                     pipe.kick();
                 }
             }
-            if f.protocol == Protocol::Rndis && time::now() >= keepalive {
+            if self.realtek && time::now() >= keepalive {
+                // Some revisions signal only a carrier transition.
+                control.status(&[], self);
+                keepalive = time::now() + Duration::from_secs(2);
+            } else if f.protocol == Protocol::Rndis && time::now() >= keepalive {
                 control.command(rndis::KEEPALIVE, 0, 0)?;
                 keepalive = time::now() + Duration::from_secs(5);
             }
@@ -187,7 +198,9 @@ impl Card {
             }
             pending.append(&mut self.tx.lock().ring.pending);
             while !pending.is_empty() && tx.room() >= 24 {
-                let output = if let Some(params) = control.ncm {
+                let output = if self.realtek {
+                    Output::realtek(&mut pending)?
+                } else if let Some(params) = control.ncm {
                     let block = Output::block(&mut pending, params.output, seq)?;
                     seq = seq.wrapping_add(1);
                     block
@@ -216,6 +229,7 @@ impl Card {
                 b.truncate(n);
                 let ranges = match control.ncm {
                     Some(p) => p.input.frames(&b),
+                    None if self.realtek => rtl::frames(&b),
                     None if f.protocol == Protocol::Rndis => rndis::frames(&b),
                     None => Some(core::iter::once(0..n).collect()),
                 };
@@ -228,7 +242,8 @@ impl Card {
                 // A small reply can reuse even a large aggregate's allocation.
                 if ranges.iter().all(|range| range.len() < 256) {
                     for range in ranges {
-                        frames.push_back(Bytes::copy_from(&b[range]));
+                        let valid = self.realtek && rtl::verified(&b, range.start);
+                        frames.push_back((Bytes::copy_from(&b[range]), valid));
                     }
                     b.resize(size, 0);
                     post(&mut rx, b)?;
@@ -236,11 +251,15 @@ impl Card {
                 }
                 let data = Bytes::from_vec(b);
                 for range in ranges {
-                    frames.push_back(if range.len() < 256 {
-                        Bytes::copy_from(&data[range])
-                    } else {
-                        data.slice(range)
-                    });
+                    let valid = self.realtek && rtl::verified(&data, range.start);
+                    frames.push_back((
+                        if range.len() < 256 {
+                            Bytes::copy_from(&data[range])
+                        } else {
+                            data.slice(range)
+                        },
+                        valid,
+                    ));
                 }
             }
             while rx.len() < 32 {
@@ -250,8 +269,12 @@ impl Card {
             if !frames.is_empty() {
                 crate::irq::count::receive();
                 let _hold = doorbell::hold();
-                for data in frames.drain(..budget.min(frames.len())) {
-                    ethernet::receive(port, Payload::from_bytes(data), &vnet::Header::default());
+                for (data, valid) in frames.drain(..budget.min(frames.len())) {
+                    let header = vnet::Header {
+                        flags: if valid { vnet::DATA_VALID } else { 0 },
+                        ..Default::default()
+                    };
+                    ethernet::receive(port, Payload::from_bytes(data), &header);
                 }
             }
             if !frames.is_empty() || taken == budget {
@@ -259,7 +282,7 @@ impl Card {
                 sched::yield_now();
             } else {
                 self.wake
-                    .wait((f.protocol == Protocol::Rndis).then_some(keepalive));
+                    .wait((self.realtek || f.protocol == Protocol::Rndis).then_some(keepalive));
             }
         }
         Ok(())
@@ -299,14 +322,19 @@ impl Device for Card {
         }
     }
     fn offloads(&self) -> Offloads {
-        Offloads::default()
+        Offloads {
+            checksum: self.realtek,
+            tso4: self.realtek,
+            tso6: self.realtek,
+            uso: false,
+        }
     }
     fn hardware(&self) -> Option<&Arc<device::Device>> {
         Some(&self.on)
     }
     fn speed_duplex(&self) -> Option<(u32, bool)> {
         let speed = self.speed.load(Ordering::Acquire);
-        (speed != 0).then_some((speed, true))
+        (speed != 0).then_some((speed, self.full.load(Ordering::Acquire)))
     }
     fn set_receive_mode(&self, promiscuous: bool, all_multicast: bool) {
         self.mode.store(

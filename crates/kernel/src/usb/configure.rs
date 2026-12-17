@@ -9,7 +9,7 @@ use crate::log;
 use ::usb::{
     cdc, class,
     descriptor::{kind, Configuration, Descriptor, Hub},
-    endpoint, port, request, speed,
+    endpoint, port, request, rtl, speed,
     xhci::{self, trb, Trb},
 };
 use alloc::{sync::Arc, vec::Vec};
@@ -228,10 +228,12 @@ impl Bus {
                 })
             };
             if let (Some(control), Some(data)) = (interface(f.control), interface(f.data.number)) {
-                match super::network::attach(dev, control, f) {
+                match super::network::attach(dev, control, f, loc.rate) {
                     Ok(card) => {
                         control.bind(f.protocol.driver());
-                        data.bind(f.protocol.driver());
+                        if f.data.number != f.control {
+                            data.bind(f.protocol.driver());
+                        }
                         attached.network = Some(card);
                     }
                     Err(why) => log!(Warning, "Epitaph USB network: {why}"),
@@ -320,7 +322,10 @@ fn read_and_select_configuration(dev: &Peripheral) -> Result<Descriptors> {
         let Some(config) = Configuration::parse(&bytes) else {
             continue;
         };
-        let network = cdc::find(config);
+        let network = cdc::find(config)
+            .into_iter()
+            .chain(rtl::find(config, id.vendor, id.product))
+            .max_by_key(|f| f.protocol);
         let functions = interfaces(config, network);
         let mut seen = [false; 256];
         if functions
