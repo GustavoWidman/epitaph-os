@@ -446,7 +446,7 @@ pub(super) fn fdinfo(pid: Pid, fd: i32) -> Result<Vec<u8>> {
         Ok((files, process.personality()))
     })?;
     let file = files.get(fd).map_err(|_| Errno::ENOENT)?;
-    let mut flags = file.flags();
+    let mut flags = crate::locks::leases::flags(&file);
     if files.cloexec(fd) == Ok(true) {
         flags |= OpenFlags::O_CLOEXEC;
     }

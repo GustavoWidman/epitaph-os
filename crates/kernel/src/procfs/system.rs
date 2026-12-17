@@ -6,7 +6,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::Write,
     ops::RangeInclusive,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicI32, AtomicU32, Ordering},
 };
 
 use ::cgroup::memory::Kind;
@@ -484,15 +484,15 @@ static SYS_FS: Table = Table {
         (
             "lease-break-time",
             Entry::Control(
-                || limit(&locks::leases::BREAK_TIME),
-                |text| set_limit(&locks::leases::BREAK_TIME, text),
+                || signed(&locks::leases::BREAK_TIME),
+                |text| set_signed(&locks::leases::BREAK_TIME, text),
             ),
         ),
         (
             "leases-enable",
             Entry::Control(
-                || limit(&locks::leases::ENABLED),
-                |text| set_limit(&locks::leases::ENABLED, text),
+                || signed(&locks::leases::ENABLED),
+                |text| set_signed(&locks::leases::ENABLED, text),
             ),
         ),
         ("mqueue", Entry::Dir(&SYS_FS_MQUEUE)),
@@ -1000,6 +1000,19 @@ fn set_map_count(text: &[u8]) -> vfs::Result<()> {
         .and_then(|count| usize::try_from(count).ok())
         .ok_or(abi::Errno::EINVAL)?;
     mm::user::MAP_COUNT.store(count, Ordering::Relaxed);
+    Ok(())
+}
+
+fn signed(value: &AtomicI32) -> String {
+    format!("{}\n", value.load(Ordering::Relaxed))
+}
+
+fn set_signed(value: &AtomicI32, text: &[u8]) -> vfs::Result<()> {
+    let number = core::str::from_utf8(text.trim_ascii())
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(abi::Errno::EINVAL)?;
+    value.store(number, Ordering::Relaxed);
     Ok(())
 }
 

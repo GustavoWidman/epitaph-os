@@ -360,8 +360,7 @@ impl FileUsage {
             opens.breaker
         };
         if let Some(check) = breaker {
-            let modifying = write || flags.contains(OpenFlags::O_TRUNC);
-            check(path, modifying, flags.contains(OpenFlags::O_NONBLOCK))
+            check(path, write, flags.contains(OpenFlags::O_NONBLOCK))
                 .inspect_err(|_| self.close(write))?;
         }
         Ok(())
