@@ -16,6 +16,7 @@ extern crate alloc;
 
 pub mod device;
 pub mod map;
+pub mod skb;
 
 use alloc::{vec, vec::Vec};
 
