@@ -49,9 +49,13 @@ impl Peripheral {
         if self.gone.load(Ordering::Acquire) {
             return Err(Error::Removed);
         }
-        let transfer = self
-            .host
-            .submit(&mut pipe.ring, self.slot, dci, td, false)?;
+        let transfer = self.host.submit(
+            &mut pipe.ring,
+            self.slot,
+            dci,
+            td,
+            super::host::Notify::Wait,
+        )?;
         drop(active);
         let event = self.host.wait(
             &transfer,
@@ -175,9 +179,13 @@ impl Peripheral {
             pipe.packet,
         )
         .ok_or("invalid interrupt size")?;
-        let transfer = self
-            .host
-            .submit(&mut pipe.ring, self.slot, ep.dci(), &td, true)?;
+        let transfer = self.host.submit(
+            &mut pipe.ring,
+            self.slot,
+            ep.dci(),
+            &td,
+            super::host::Notify::Topology,
+        )?;
         Ok(Report {
             memory,
             transfer,

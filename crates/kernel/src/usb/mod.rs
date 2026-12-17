@@ -5,6 +5,7 @@ mod configure;
 mod host;
 mod input;
 mod storage;
+mod stream;
 mod topology;
 mod transfer;
 pub(crate) mod tree;

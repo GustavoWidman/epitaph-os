@@ -100,18 +100,34 @@ impl Ring {
 struct Events {
     cursor: Cursor,
     active: Vec<Arc<Transfer>>,
+    moderated: bool,
 }
+pub(super) enum Notify {
+    Wait,
+    Topology,
+    Stream(Arc<super::stream::Signal>),
+}
+
 pub struct Transfer {
     slot: u8,
     ep: u8,
     pending: Pending,
     count: usize,
-    asynchronous: bool,
+    notify: Notify,
     answer: IrqSpinLock<Option<Trb>>,
     short: IrqSpinLock<Option<usize>>,
     wake: WaitQueue,
 }
 impl Transfer {
+    fn notify(&self) {
+        match &self.notify {
+            Notify::Stream(signal) => signal.notify(),
+            Notify::Wait => {
+                self.wake.wake_all();
+            }
+            Notify::Topology => {}
+        }
+    }
     pub fn answer(&self) -> Option<Trb> {
         *self.answer.lock()
     }
@@ -309,6 +325,7 @@ impl Host {
             events: IrqSpinLock::new(Events {
                 cursor: Cursor::new(ENTRIES).unwrap(),
                 active: Vec::new(),
+                moderated: false,
             }),
             dead: AtomicBool::new(false),
             changed: AtomicBool::new(true),
@@ -345,7 +362,7 @@ impl Host {
     pub fn dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
     }
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         self.op.write(USBCMD, 0u32);
         self.function.disable_bus_master();
         // This path also runs in interrupt context. Quiesce DMA before
@@ -360,7 +377,7 @@ impl Host {
                 return true;
             }
             *transfer.answer.lock() = Some(Trb::default());
-            transfer.wake.wake_all();
+            transfer.notify();
             false
         });
     }
@@ -376,6 +393,7 @@ impl Host {
         self.op.write(USBSTS, INTERRUPT);
         self.irq.write(IMAN, ENABLE | PENDING);
         let mut changed = false;
+        let mut streaming = 0;
         for _ in 0..ENTRIES {
             let Some(event) = events.cursor.event(&self.event_ring) else {
                 break;
@@ -392,9 +410,17 @@ impl Host {
             {
                 let transfer = events.active.swap_remove(index);
                 *transfer.answer.lock() = Some(event);
-                transfer.wake.wake_all();
-                changed |= transfer.ep > xhci::EP0 && transfer.asynchronous;
+                transfer.notify();
+                changed |= matches!(transfer.notify, Notify::Topology);
+                streaming += usize::from(matches!(transfer.notify, Notify::Stream(_)));
             }
+        }
+        // IMOD counts 250 ns intervals. Bound a burst to one interrupt
+        // per 16 us, restoring immediate delivery for isolated requests.
+        let moderate = streaming >= 4;
+        if moderate != events.moderated {
+            self.irq.write(IMOD, if moderate { 64u32 } else { 0 });
+            events.moderated = moderate;
         }
         write64(
             &self.irq,
@@ -406,13 +432,13 @@ impl Host {
             super::changed();
         }
     }
-    pub fn submit(
+    pub(super) fn submit(
         &self,
         ring: &mut Ring,
         slot: u8,
         ep: u8,
         td: &[Trb],
-        asynchronous: bool,
+        notify: Notify,
     ) -> Result<Arc<Transfer>> {
         let mut events = self.events.lock();
         if self.dead() {
@@ -427,14 +453,19 @@ impl Host {
             ep,
             pending,
             count: td.len(),
-            asynchronous,
+            notify,
             answer: IrqSpinLock::new(None),
             short: IrqSpinLock::new(None),
             wake: WaitQueue::new(),
         });
         events.active.push(transfer.clone());
-        self.bells.write(usize::from(slot) * 4, u32::from(ep));
+        if !matches!(transfer.notify, Notify::Stream(_)) {
+            self.ring(slot, ep);
+        }
         Ok(transfer)
+    }
+    pub(super) fn ring(&self, slot: u8, ep: u8) {
+        self.bells.write(usize::from(slot) * 4, u32::from(ep));
     }
     pub fn wait(&self, transfer: &Transfer, timeout: Duration) -> Option<Trb> {
         if let Some(event) = transfer
@@ -449,7 +480,7 @@ impl Host {
     }
     pub fn command(&self, trb: Trb) -> Result<u8> {
         let mut ring = self.commands.lock();
-        let transfer = self.submit(&mut ring, 0, 0, &[trb], false)?;
+        let transfer = self.submit(&mut ring, 0, 0, &[trb], Notify::Wait)?;
         let Some(event) = self.wait(&transfer, COMMAND_TIMEOUT) else {
             self.stop();
             return Err(Error::Invalid("xHCI command timed out"));
