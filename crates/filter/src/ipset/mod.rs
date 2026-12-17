@@ -283,13 +283,22 @@ impl Drop for Set {
 }
 
 impl Set {
-    fn new(config: Config, secret: Secret, budget: Arc<Budget>, limit: usize) -> Result<Arc<Self>> {
+    fn new(
+        config: Config,
+        secret: Secret,
+        budget: Arc<Budget>,
+        limit: usize,
+        cpus: usize,
+    ) -> Result<Arc<Self>> {
         let parts = if config.list() {
             0
         } else {
-            (config.hashsize / 16).clamp(16, 1024) as usize
+            // Use the requested hash geometry to size the directory.
+            // Each part grows independently as its elements come in.
+            (config.hashsize / u32::from(config.bucketsize.next_power_of_two())).clamp(16, 1024)
+                as usize
         };
-        let cost = 2048 + parts * 64 + crate::lock::PerCpu::<u8>::default().iter().count() * 192;
+        let cost = 2048 + parts * 64 + cpus * 192;
         budget.change(0, cost, limit)?;
         if config.timeout.is_some() {
             budget.timed.fetch_add(1, Relaxed);
@@ -461,6 +470,7 @@ struct Local {
 /// A rule or a list holds a reference to a slot, even through a swap.
 pub(crate) struct Slot {
     local: PerCpu<Lock<Local>>,
+    dumps: AtomicUsize,
     index: u16,
 }
 

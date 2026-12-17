@@ -57,6 +57,8 @@ fn dumped_headers_and_socket_indices() {
         let Reply::Dump(mut dump) = world.ipset(&ipset(8, proto, b"two", |_| {})) else {
             panic!()
         };
+        let swap = ipset(6, 7, b"one", |o| o.string(3, b"two"));
+        assert_eq!(status(world.ipset(&swap)), -(abi::Errno::EBUSY as i32));
         let mut addresses = Vec::new();
         loop {
             let mut writer = Writer::new(1024);
@@ -144,6 +146,13 @@ fn network_exceptions_and_expiry() {
         });
         assert_eq!(status(world.ipset(&req)), 0);
     }
+    let absent = ipset(11, 7, b"n", |o| {
+        o.nested(0x8007, |d| {
+            ipset_addr(d, 1, 0x0a010000);
+            d.u8(3, 16);
+        })
+    });
+    assert_eq!(status(world.ipset(&absent)), -4103);
     assert_eq!(ip(&world, 11, b"n", 0x0a000012), -4103);
     assert_eq!(ip(&world, 11, b"n", 0x0aff0012), 0);
     world.machine.wait(Duration::from_secs(6));

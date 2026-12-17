@@ -252,11 +252,14 @@ impl Sets {
                     return Err(Errno::EEXIST as i32);
                 }
                 let word = || u64::from(host.random()) << 32 | u64::from(host.random());
+                let local = PerCpu::default();
+                let secret = Secret([word() ^ u64::from(c.initval), word()]);
                 let set = Set::new(
                     c,
-                    Secret([word(), word()]),
+                    secret,
                     self.budget.clone(),
                     limits.memory,
+                    local.iter().count(),
                 )?;
                 let mut slots = self.slots.lock();
                 let at = slots
@@ -267,7 +270,8 @@ impl Sets {
                     return Err(4099);
                 }
                 let slot = Arc::new(Slot {
-                    local: PerCpu::default(),
+                    local,
+                    dumps: AtomicUsize::new(0),
                     index: at as u16,
                 });
                 slot.publish(&set);
@@ -338,6 +342,9 @@ impl Sets {
                     || left.config.family != right.config.family
                 {
                     return Err(4102);
+                }
+                if from.dumps.load(Relaxed) != 0 || to.dumps.load(Relaxed) != 0 {
+                    return Err(Errno::EBUSY as i32);
                 }
                 from.publish(&right);
                 to.publish(&left);
