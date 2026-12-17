@@ -91,6 +91,9 @@ impl Default for Cursor {
 
 pub(super) struct Page {
     lines: VecDeque<Vec<Cell>>,
+    // Scrolling often clears many rows with the same attributes. Keep
+    // one row ready for a bulk copy into the recycled buffer.
+    blank_line: Vec<Cell>,
     pub cols: usize,
     pub rows: usize,
     pub capacity: usize,
@@ -109,9 +112,10 @@ fn split(line: &mut [Cell], at: usize, blank: Cell) {
 
 impl Page {
     pub fn new(cols: usize, rows: usize, capacity: usize) -> Self {
-        let blank = Cell::blank(Style::default());
+        let blank_line = vec![Cell::blank(Style::default()); cols];
         Self {
-            lines: (0..rows).map(|_| vec![blank; cols]).collect(),
+            lines: (0..rows).map(|_| blank_line.clone()).collect(),
+            blank_line,
             cols,
             rows,
             capacity,
@@ -149,6 +153,7 @@ impl Page {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let blank = Cell::blank(Style::default());
         if cols != self.cols {
+            self.blank_line.resize(cols, self.blank_line[0]);
             for line in &mut self.lines {
                 split(line, cols, blank);
                 line.resize(cols, blank);
@@ -175,6 +180,9 @@ impl Page {
     pub fn scroll(&mut self, top: usize, count: usize, down: bool, remember: bool) {
         let end = self.region.end;
         let blank = Cell::blank(self.cursor.style);
+        if self.blank_line[0] != blank {
+            self.blank_line.fill(blank);
+        }
         for _ in 0..count.min(end - top) {
             if !down && remember && top == 0 && end == self.rows {
                 if self.offset != 0 {
@@ -182,10 +190,10 @@ impl Page {
                 }
                 let line = if self.history() == self.capacity {
                     let mut line = self.lines.pop_front().unwrap();
-                    line.fill(blank);
+                    line.copy_from_slice(&self.blank_line);
                     line
                 } else {
-                    vec![blank; self.cols]
+                    self.blank_line.clone()
                 };
                 self.lines.push_back(line);
             } else {
@@ -193,7 +201,7 @@ impl Page {
                 let last = self.history() + end - 1;
                 let (from, to) = if down { (last, first) } else { (first, last) };
                 let mut line = self.lines.remove(from).unwrap();
-                line.fill(blank);
+                line.copy_from_slice(&self.blank_line);
                 self.lines.insert(to, line);
             }
         }
