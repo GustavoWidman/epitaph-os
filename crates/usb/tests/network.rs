@@ -102,6 +102,14 @@ fn packet_lengths_and_responses() {
             assert!(rndis::frames(&bad).is_none())
         }
     }
+    for at in [16, 28] {
+        let mut bad = msg.clone();
+        bad[at] = 36;
+        bad[at + 4] = 1;
+        assert!(rndis::frames(&bad).is_none());
+        bad[at..at + 4].fill(255);
+        assert!(rndis::frames(&bad).is_none());
+    }
     let mut answer: Vec<_> = [0x80000004u32, 28, 17, 0, 4, 16, 92]
         .into_iter()
         .flat_map(u32::to_le_bytes)
@@ -153,4 +161,55 @@ fn select_the_data_alternate_named_by_the_union() {
     }
     b[22] = 6;
     assert!(cdc::find(Configuration::parse(&b).unwrap()).is_none());
+}
+
+#[test]
+fn next_table_can_follow_but_never_alias_a_frame_or_another_table() {
+    for wide in [false, true] {
+        let p = Parameters::parse(&parameters(wide)).unwrap();
+        let mut block = vec![0; 256];
+        let width = if wide { 4 } else { 2 };
+        let put = |b: &mut [u8], at: usize, n: u32| {
+            b[at..at + width].copy_from_slice(&n.to_le_bytes()[..width])
+        };
+        block[..4].copy_from_slice(if wide { b"ncmh" } else { b"NCMH" });
+        block[4] = (8 + 2 * width) as u8;
+        put(&mut block, 8, 256);
+        put(&mut block, 8 + width, 128);
+        let next = if wide { 8 } else { 6 };
+        for (table, frame) in [(128, 22), (192, 78)] {
+            block[table..table + 4].copy_from_slice(if wide { b"ncm0" } else { b"NCM0" });
+            block[table + 4] = (8 * width) as u8;
+            put(&mut block, table + 4 * width, frame);
+            put(&mut block, table + 5 * width, 48);
+        }
+        put(&mut block, 128 + next, 192);
+        assert_eq!(p.input.frames(&block).unwrap(), [22..70, 78..126]);
+        for target in [24, 128, 132, 192, 252] {
+            put(&mut block, 192 + next, target);
+            assert!(p.input.frames(&block).is_none());
+        }
+    }
+}
+
+#[test]
+fn rndis_control_and_media_messages() {
+    let init = rndis::command(rndis::INITIALIZE, 1, 0, 0);
+    assert_eq!(init.len(), 24);
+    assert_eq!(init[20..], (rndis::RECEIVE as u32).to_le_bytes());
+    let filter = rndis::command(rndis::SET, 2, rndis::FILTER, 13);
+    assert_eq!(filter[20..24], 20u32.to_le_bytes());
+    assert_eq!(filter[28..], 13u32.to_le_bytes());
+    let mut status: Vec<_> = [7u32, 20, 0x4001000b, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    for n in 0..status.len() {
+        assert_eq!(rndis::indication(&status[..n]), None)
+    }
+    assert_eq!(rndis::indication(&status), Some(true));
+    status[8] = 12;
+    assert_eq!(rndis::indication(&status), Some(false));
+    status[12..16].fill(255);
+    assert_eq!(rndis::indication(&status), None);
 }

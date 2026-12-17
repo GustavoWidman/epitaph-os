@@ -120,7 +120,14 @@ impl<'a> Control<'a> {
     pub fn status(&mut self, b: &[u8], card: &Card) {
         if self.f.protocol == Protocol::Rndis {
             if b == [1, 0, 0, 0, 0, 0, 0, 0] || b == [0xa1, 1, 0, 0, self.f.control, 0, 0, 0] {
-                let _ = self.reply();
+                // A notification for a reply already consumed by command()
+                // must not generate another command and another notification.
+                if !self
+                    .reply()
+                    .is_ok_and(|bytes| rndis::indication(&bytes).is_some())
+                {
+                    return;
+                }
                 if let Some(rate) = self.query(rndis::SPEED) {
                     self.speed = rate / 10000;
                 }
