@@ -497,6 +497,12 @@ fn colliding_names_survive_replay_and_removal() -> Result<()> {
     assert_eq!(fs.list(ROOT)?.len(), 2);
     assert_eq!(fs.lookup(ROOT, a)?, first);
     assert_eq!(fs.lookup(ROOT, b)?, second);
+    fs.rename(ROOT, a, ROOT, b, RENAME_EXCHANGE)?;
+    fs.fsync(ROOT)?;
+    let mut fs = Volume::mount(fs.disk)?;
+    assert_eq!(fs.lookup(ROOT, a)?, second);
+    assert_eq!(fs.lookup(ROOT, b)?, first);
+    fs.rename(ROOT, b, ROOT, a, RENAME_EXCHANGE)?;
     fs.checkpoint()?;
     let mut fs = Volume::mount(fs.disk)?;
     fs.remove(ROOT, a)?;
@@ -583,5 +589,48 @@ fn sparse_volume_changes_two_index_branches() -> Result<()> {
     assert_eq!(pages, expected.map(|block| (first_sector(block), BLOCK)));
     let mut fs = Volume::mount(fs.disk)?;
     check(&mut fs, id, &data);
+    Ok(())
+}
+
+#[test]
+fn rename_and_exchange() -> Result<()> {
+    let mut fs = Volume::format(Disk::default())?;
+    let dir = fs.mkdir(ROOT, b"dir")?;
+    let sub = fs.mkdir(dir, b"sub")?;
+    let old = fs.file(ROOT, b"out", &[3; 65536])?;
+    let id = fs.file_with_mode(dir, b"tmp", &[7; BLOCK], true)?;
+    fs.checkpoint()?;
+    assert_eq!(
+        fs.rename(ROOT, b"dir", sub, b"nested", 0),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        fs.rename(dir, b"tmp", ROOT, b"dir", RENAME_EXCHANGE),
+        Err(Error::Invalid)
+    );
+    assert_eq!(fs.rename(dir, b"tmp", ROOT, b"dir", 0), Err(Error::Invalid));
+    assert_eq!(fs.rename(dir, b"tmp", ROOT, b"out", 3), Err(Error::Invalid));
+    assert_eq!(
+        fs.rename(dir, b"tmp", ROOT, b"out", RENAME_NOREPLACE),
+        Err(Error::Exists)
+    );
+    assert_eq!(
+        fs.rename(dir, b"tmp", ROOT, b"gone", RENAME_EXCHANGE),
+        Err(Error::Missing)
+    );
+    fs.rename(dir, b"tmp", dir, b"built", RENAME_NOREPLACE)?;
+    fs.rename(dir, b"built", ROOT, b"out", 0)?;
+    fs.fsync(id)?;
+    let mut fs = Volume::mount(fs.disk)?;
+    assert_eq!(fs.lookup(ROOT, b"out")?, id);
+    assert_eq!(fs.stat(old), Err(Error::Missing));
+    assert_eq!(fs.lookup(dir, b"built"), Err(Error::Missing));
+    assert!(fs.executable(id)?);
+    check(&mut fs, id, &[7; BLOCK]);
+    fs.rename(ROOT, b"out", dir, b"sub", RENAME_EXCHANGE)?;
+    fs.checkpoint()?;
+    let fs = Volume::mount(fs.disk)?;
+    assert_eq!(fs.lookup(ROOT, b"out")?, sub);
+    assert_eq!(fs.lookup(dir, b"sub")?, id);
     Ok(())
 }

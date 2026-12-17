@@ -16,6 +16,8 @@ mod tree;
 
 pub const BLOCK: usize = 4096;
 pub const ROOT: u64 = 1;
+pub const RENAME_NOREPLACE: u32 = 1;
+pub const RENAME_EXCHANGE: u32 = 2;
 pub const SECTOR: usize = 512;
 const SECTORS: u32 = (BLOCK / SECTOR) as u32;
 const LOG_START: u64 = 2 * SECTORS as u64;
