@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     device::{self, Device, What},
-    irq::{self, Handler},
+    irq::Handler,
     log,
     mm::PAGE_SIZE,
     pci::Function,
@@ -224,11 +224,10 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
         .len()
         .min(config.num_queues as usize)
         .min(depth)
-        .min(transport.function.msix_entries());
+        .min(transport.function.vectors());
     if count == 0 {
         return Err("no request queues");
     }
-    let requester_id = transport.function.requester_id();
     let host = Arc::new(Host {
         transport,
         event_index: features & virtio_pci::F_EVENT_IDX != 0,
@@ -242,8 +241,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
             (cpus[queue], handler)
         })
         .collect();
-    let messages = irq::allocate_msi(requester_id, targets)?;
-    host.transport.function.enable_msix(&messages)?;
+    host.transport.function.interrupt(targets)?;
     let queues = (0..count)
         .map(|index| {
             let queue = host.set_up_queue(index)?;

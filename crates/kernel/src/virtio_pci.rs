@@ -8,9 +8,8 @@ use core::{ops::RangeInclusive, ptr::NonNull};
 use virtio::{Layout, SplitQueue};
 
 use crate::{
-    arch::{CurrentArch, Platform},
     mm::{frame, PhysAddr},
-    mmio,
+    mmio::Registers,
     pci::{Function, CAP_VENDOR},
 };
 
@@ -75,11 +74,10 @@ const COMMON_LEN: usize = 0x38;
 /// A device's register windows.
 pub struct Transport {
     pub function: Function,
-    common: usize,
-    notify: usize,
-    notify_len: usize,
+    common: Registers,
+    notify: Registers,
     notify_multiplier: u32,
-    device: usize,
+    device: Config,
 }
 
 /// Where a vendor capability points: BAR, offset, length.
@@ -122,40 +120,39 @@ impl Transport {
         }
         function.enable();
         let map = |window: &Window| {
-            function.map_bar(window.bar, u64::from(window.offset), window.len as usize)
+            function.registers(window.bar, u64::from(window.offset), window.len as usize)
         };
         Ok(Transport {
             common: map(&common)?,
             notify: map(&notify)?,
-            notify_len: notify.len as usize,
             notify_multiplier,
-            device: map(&device)?,
+            device: Config(map(&device)?),
             function,
         })
     }
 
     fn read8(&self, offset: usize) -> u8 {
-        unsafe { mmio::read::<u8>(self.common + offset) }
+        self.common.read(offset)
     }
 
     fn write8(&self, offset: usize, value: u8) {
-        unsafe { mmio::write::<u8>(self.common + offset, value) }
+        self.common.write(offset, value);
     }
 
     fn read16(&self, offset: usize) -> u16 {
-        unsafe { mmio::read::<u16>(self.common + offset) }
+        self.common.read(offset)
     }
 
     fn write16(&self, offset: usize, value: u16) {
-        unsafe { mmio::write::<u16>(self.common + offset, value) }
+        self.common.write(offset, value);
     }
 
     fn read32(&self, offset: usize) -> u32 {
-        unsafe { mmio::read::<u32>(self.common + offset) }
+        self.common.read(offset)
     }
 
     fn write32(&self, offset: usize, value: u32) {
-        unsafe { mmio::write::<u32>(self.common + offset, value) }
+        self.common.write(offset, value);
     }
 
     fn write64(&self, offset: usize, value: u64) {
@@ -245,11 +242,9 @@ impl Transport {
             return Err("the device refused a queue's MSI-X vector");
         }
         let notify_off =
-            u64::from(self.read16(QUEUE_NOTIFY_OFF)) * u64::from(self.notify_multiplier);
-        if notify_off + 2 > self.notify_len as u64 {
-            frame::free_frames(memory, order);
-            return Err("a queue's doorbell lies past the notification structure");
-        }
+            usize::from(self.read16(QUEUE_NOTIFY_OFF)) * self.notify_multiplier as usize;
+        let doorbell = self.notify.window(notify_off, size_of::<u16>());
+        let doorbell = doorbell.inspect_err(|_| frame::free_frames(memory, order))?;
         let at = |offset: usize| NonNull::new((base as usize + offset) as *mut u8).unwrap();
         // SAFETY: the areas lie in frames this queue owns for good, sized
         // and aligned as the layout says.
@@ -260,7 +255,7 @@ impl Transport {
             ring,
             index,
             memory: (memory, order),
-            doorbell: self.notify + notify_off as usize,
+            doorbell,
         })
     }
 
@@ -274,10 +269,9 @@ impl Transport {
     /// retrying while the device changes them. `read` gets a reader that
     /// takes each field at its natural width.
     pub fn config<T>(&self, read: impl Fn(&Config) -> T) -> T {
-        let config = Config(self.device);
         loop {
             let before = self.read8(CONFIG_GENERATION);
-            let value = read(&config);
+            let value = read(&self.device);
             if self.read8(CONFIG_GENERATION) == before {
                 return value;
             }
@@ -286,19 +280,19 @@ impl Transport {
 }
 
 /// The device configuration structure, read a field at a time.
-pub struct Config(usize);
+pub struct Config(Registers);
 
 impl Config {
     pub fn u8(&self, offset: usize) -> u8 {
-        unsafe { mmio::read::<u8>(self.0 + offset) }
+        self.0.read(offset)
     }
 
     pub fn u16(&self, offset: usize) -> u16 {
-        unsafe { mmio::read::<u16>(self.0 + offset) }
+        self.0.read(offset)
     }
 
     pub fn u32(&self, offset: usize) -> u32 {
-        unsafe { mmio::read::<u32>(self.0 + offset) }
+        self.0.read(offset)
     }
 
     pub fn u64(&self, offset: usize) -> u64 {
@@ -312,7 +306,7 @@ pub struct Queue {
     pub index: u16,
     /// The frames of its areas, and their order.
     memory: (PhysAddr, usize),
-    doorbell: usize,
+    doorbell: Registers,
 }
 
 impl Queue {
@@ -330,10 +324,7 @@ impl Queue {
     /// to be told.
     pub fn kick(&mut self) {
         if self.ring.publish() {
-            CurrentArch::io_barrier();
-            // SAFETY: the doorbell lies in the mapped notification
-            // structure.
-            unsafe { mmio::write::<u16>(self.doorbell, self.index) };
+            self.doorbell.write(0, self.index);
         }
     }
 }
