@@ -12,7 +12,7 @@ use buffer::Buffer;
 use core::sync::atomic::{fence, Ordering};
 use intel_net::{
     descriptor::Receive,
-    registers::{rx, BUFFER, TAIL},
+    registers::{BUFFER, TAIL},
     Io, BYTES, COUNT, STRIDE,
 };
 use net::{vnet, Payload};
@@ -116,6 +116,7 @@ impl Net {
             self.irq.receive(&self.io, index, false);
         }
         if self.poll(pair, index) {
+            pair.scheduled.store(true, Ordering::Release);
             if let Some(task) = pair.worker.get() {
                 sched::wake(task);
             }
@@ -137,8 +138,10 @@ impl Net {
                 }
                 if taken != 0 {
                     fence(Ordering::Release);
-                    self.io
-                        .write(rx(index) + TAIL, ((ring.next + COUNT - 1) % COUNT) as u32);
+                    self.io.write(
+                        self.model.rx(index) + TAIL,
+                        ((ring.next + COUNT - 1) % COUNT) as u32,
+                    );
                 }
             }
         }
@@ -163,7 +166,8 @@ impl Net {
     pub(super) fn worker(&self, index: usize) {
         let pair = &self.pairs[index];
         loop {
-            sched::sleep_until_woken(None, || pair.polling.load(Ordering::Acquire));
+            sched::sleep_until_woken(None, || pair.scheduled.load(Ordering::Acquire));
+            pair.scheduled.store(false, Ordering::Release);
             while self.poll(pair, index) {
                 sched::yield_now();
             }

@@ -60,7 +60,7 @@ pub(super) struct Tx {
     io: Bar,
     irq: Interrupts,
     index: usize,
-    advanced: bool,
+    model: &'static intel_net::Model,
     descriptors: Shared,
     slots: Vec<Option<Box<Slot>>>,
     ring: Ring,
@@ -75,13 +75,13 @@ impl Tx {
         io: Bar,
         irq: Interrupts,
         index: usize,
-        advanced: bool,
+        model: &'static intel_net::Model,
     ) -> Result<Self, &'static str> {
         Ok(Self {
             io,
             irq,
             index,
-            advanced,
+            model,
             descriptors: Shared::new(BYTES)?,
             slots: (0..COUNT).map(|_| None).collect(),
             ring: Ring::default(),
@@ -217,7 +217,7 @@ impl transmit::Ring for Tx {
             let at = self.ring.push().expect("reserved context");
             self.store(
                 at,
-                ctx.encode(self.advanced, length)
+                ctx.encode(self.model.advanced(), length)
                     .expect("validated context"),
             );
         }
@@ -227,7 +227,7 @@ impl transmit::Ring for Tx {
             self.store(
                 last,
                 descriptor::data(
-                    self.advanced,
+                    self.model.advanced(),
                     slot.context,
                     length,
                     address,
@@ -247,7 +247,7 @@ impl transmit::Ring for Tx {
         if self.active {
             fence(Ordering::Release);
             self.io
-                .write(tx(self.index) + TAIL, self.ring.tail() as u32);
+                .write(self.model.tx(self.index) + TAIL, self.ring.tail() as u32);
             self.waiting = 0;
         }
     }

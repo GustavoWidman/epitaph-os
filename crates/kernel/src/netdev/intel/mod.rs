@@ -22,7 +22,7 @@ use crate::{
     percpu::{self, CpuSet},
     random,
     sched::{self, timer::TimerKey, Task},
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, Mutex},
     time,
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -30,7 +30,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
-use intel_net::{registers::*, Interrupts, Io, Layout, Model};
+use intel_net::{registers::*, Interrupts, Io, Model};
 use net::wire::ethernet::Mac;
 use spin::Once;
 
@@ -74,6 +74,7 @@ struct Pair {
     tx: IrqSpinLock<Transmit<Tx>>,
     worker: Once<Arc<Task>>,
     polling: AtomicBool,
+    scheduled: AtomicBool,
 }
 
 struct Net {
@@ -91,6 +92,27 @@ struct Net {
     changed: AtomicBool,
     running: AtomicBool,
     promiscuous: AtomicBool,
+    shutdown: Mutex<bool>,
+}
+static CARDS: Mutex<Vec<Arc<Net>>> = Mutex::new(Vec::new());
+
+/// Stop DMA before firmware can take over. Interrupts keep the queues
+/// allocated even if a device fails to acknowledge the drain.
+pub fn shut_down() {
+    for net in CARDS.lock().iter() {
+        let mut stopped = net.shutdown.lock();
+        if *stopped {
+            continue;
+        }
+        *stopped = true;
+        let flush = net.quiesce();
+        let stop = net.model.stop(&net.io, net.pairs.len());
+        if let Err(why) = flush.and(stop) {
+            log!(Warning, "Epitaph {} shutdown: {why}", net.function.address);
+        }
+        net.io.change(CTRL_EXT, DRIVER_LOADED, 0);
+        net.function.disable_bus_master();
+    }
 }
 
 pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<()> {
@@ -123,14 +145,10 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<()> {
         pairs.push(Pair {
             cpu,
             rx: IrqSpinLock::new(Rx::new()?),
-            tx: IrqSpinLock::new(Transmit::new(Tx::new(
-                io.clone(),
-                irq,
-                index,
-                model.advanced(),
-            )?)),
+            tx: IrqSpinLock::new(Transmit::new(Tx::new(io.clone(), irq, index, model)?)),
             worker: Once::new(),
             polling: AtomicBool::new(false),
+            scheduled: AtomicBool::new(false),
         });
     }
     let net = Arc::new(Net {
@@ -145,6 +163,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<()> {
         bell: Once::new(),
         running: AtomicBool::new(false),
         promiscuous: AtomicBool::new(false),
+        shutdown: Mutex::new(false),
         status: AtomicU32::new(0),
         monitor: Once::new(),
         changed: AtomicBool::new(false),
@@ -174,6 +193,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<()> {
     let interface = super::add_ethernet(net.clone(), mac, ETHERNET_MTU, model.mtu);
     net.port.call_once(|| interface.port.clone());
     net.start();
+    CARDS.lock().push(net.clone());
     kprintln!(
         "Epitaph {} {} {} {} mac={} queues={}",
         model.family.driver(),
@@ -325,6 +345,10 @@ impl Net {
             sched::sleep_until_woken(Some(time::now() + Duration::from_secs(1)), || {
                 self.changed.load(Ordering::Acquire)
             });
+            let stopped = self.shutdown.lock();
+            if *stopped {
+                return;
+            }
             if self.port.get().is_none() {
                 continue;
             }
@@ -358,18 +382,19 @@ impl Net {
             saturated = false;
             if let Err(err) = self.restart() {
                 log!(Error, "Epitaph {} reset: {err}", self.function.address);
+                drop(stopped);
                 sched::sleep(Duration::from_secs(5));
             }
         }
     }
 
-    fn restart(&self) -> Result<()> {
+    fn quiesce(&self) -> Result<()> {
         self.running.store(false, Ordering::Release);
         for pair in &self.pairs {
             pair.rx.lock().active = false;
             pair.tx.lock().ring.active = false;
         }
-        if self.model.layout == Layout::Sunrise {
+        if self.model.flush_required() {
             self.io.change(FEXTNVM11, 0, DISABLE_MULR_FIX);
             let flush = || self.function.read16(PCI_RING_STATUS) & FLUSH_REQUIRED != 0;
             if flush() {
@@ -388,6 +413,11 @@ impl Net {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn restart(&self) -> Result<()> {
+        self.quiesce()?;
         self.model.reset(&self.io)?;
         self.model.negotiate(&self.io)?;
         self.configure()?;
