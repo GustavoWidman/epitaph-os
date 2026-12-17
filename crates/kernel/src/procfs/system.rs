@@ -176,9 +176,57 @@ static SYS_NET: Table = Table {
     ],
 };
 
+fn set_discipline(text: &[u8]) -> vfs::Result<()> {
+    use queue::Kind;
+    if *Net::current() != Net::INITIAL {
+        return Err(abi::Errno::EACCES);
+    }
+    let kind = match text.trim_ascii() {
+        b"pfifo" => Kind::Pfifo,
+        b"bfifo" => Kind::Bfifo,
+        b"pfifo_fast" => Kind::PfifoFast,
+        b"codel" => Kind::Codel(Default::default()),
+        b"fq_codel" => Kind::FqCodel(Default::default()),
+        b"fq" => Kind::Fq(Default::default()),
+        b"prio" => Kind::Prio {
+            bands: 3,
+            map: queue::PRIOMAP,
+        },
+        _ => return Err(abi::Errno::ENOENT),
+    };
+    *netdev::qdisc::DEFAULT.lock() = kind;
+    Ok(())
+}
+fn set_network_limit(limit: &AtomicU32, text: &[u8]) -> vfs::Result<()> {
+    if *Net::current() != Net::INITIAL {
+        return Err(abi::Errno::EACCES);
+    }
+    set_within(limit, 1..=i32::MAX as u32, text)
+}
 static SYS_NET_CORE: Table = Table {
     id: 21,
     entries: &[
+        (
+            "default_qdisc",
+            Entry::Control(
+                || format!("{}\n", netdev::qdisc::DEFAULT.lock().name()),
+                set_discipline,
+            ),
+        ),
+        (
+            "netdev_max_backlog",
+            Entry::Control(
+                || limit(&netdev::qdisc::BACKLOG),
+                |text| set_network_limit(&netdev::qdisc::BACKLOG, text),
+            ),
+        ),
+        (
+            "dev_weight",
+            Entry::Control(
+                || limit(&netdev::qdisc::WEIGHT),
+                |text| set_network_limit(&netdev::qdisc::WEIGHT, text),
+            ),
+        ),
         (
             "rmem_max",
             Entry::Control(

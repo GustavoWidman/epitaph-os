@@ -382,6 +382,8 @@ impl Common {
 /// What a network namespace has of the sockets and between them.
 #[derive(Default)]
 pub struct Tables {
+    /// A loopback discipline needs to see even local TCP segments.
+    pub shaped: core::sync::atomic::AtomicBool,
     /// The TCP sockets by their ports, and the connections.
     pub tcp: ports::Ports<tcp::TcpSocket>,
     pub connections: tcp::Connections,
@@ -541,7 +543,7 @@ pub fn destination(dst: SocketAddr) -> SocketAddr {
 }
 
 /// A secret for sequence numbers and port choices, chosen at first use.
-fn secret() -> u64 {
+pub(crate) fn secret() -> u64 {
     static SECRET: Once<u64> = Once::new();
     *SECRET.call_once(|| {
         let mut bytes = [0u8; 8];
@@ -585,7 +587,10 @@ impl Net {
     /// itself.
     #[inline]
     pub fn watches_lo(&self) -> bool {
-        self.netfilter.sees_local() || self.packets.watched() || self.inet.raw.has_taps()
+        self.netfilter.sees_local()
+            || self.packets.watched()
+            || self.inet.raw.has_taps()
+            || self.inet.shaped.load(Ordering::Acquire)
     }
 
     /// Counts `length` bytes that went to a socket of this machine without the
@@ -1028,6 +1033,56 @@ fn loopback(
     let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_up()) else {
         return;
     };
+    if lo.interface.traffic.active() {
+        let header = Header::new(
+            Mac::ZERO,
+            Mac::ZERO,
+            netdev::ethernet::ethertype_of(&packet),
+        );
+        let context = netdev::qdisc::Local {
+            local,
+            direct,
+            meta: core::mem::take(meta),
+        };
+        return netdev::qdisc::send(
+            &lo.interface,
+            netdev::qdisc::Pending {
+                frame: netdev::Frame { header, packet },
+                local: Some(context),
+            },
+        );
+    }
+    loopback_input(config, lo, packet, local, direct, meta, out);
+}
+
+pub(crate) fn resume_loopback(net: &Net, packet: Packet, mut context: netdev::qdisc::Local) {
+    let config = net.config();
+    let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_up()) else {
+        return;
+    };
+    let mut out = Queue::new(net);
+    loopback_input(
+        &config,
+        lo,
+        packet,
+        context.local,
+        context.direct,
+        &mut context.meta,
+        &mut out,
+    );
+    out.flush();
+}
+
+#[inline]
+fn loopback_input(
+    config: &Config,
+    lo: &Link,
+    packet: Packet,
+    local: bool,
+    direct: bool,
+    meta: &mut Meta,
+    out: &mut Queue,
+) {
     if direct {
         // One record supplies both the interface and IP output totals.
         count_request(out.net, &packet, true);

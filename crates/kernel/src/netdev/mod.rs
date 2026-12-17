@@ -36,6 +36,7 @@ pub mod neighbor;
 pub mod netlink;
 pub mod packet;
 pub mod proc;
+pub mod qdisc;
 pub mod socket;
 pub mod tun;
 pub mod veth;
@@ -226,8 +227,13 @@ impl Frame {
 
 /// A network card's driver.
 pub trait Device: Send + Sync {
-    /// Sends `frame` on the calling CPU's queue, or drops it.
+    /// Sends `frame` on its selected queue, or drops it.
     fn transmit(&self, frame: Frame);
+
+    /// Visit the discipline under the lock of transmit ring `index` (zero based).
+    fn discipline(&self, _index: usize, _visit: &mut dyn FnMut(&mut qdisc::Discipline)) {}
+    /// Drain transmit ring `index` if `key` is its current pacing timer.
+    fn resume(&self, _index: usize, _key: crate::sched::timer::TimerKey) {}
 
     /// The receive and transmit queue pairs in use, as listed in sysfs.
     fn queue_pairs(&self) -> usize {
@@ -337,6 +343,8 @@ pub struct Place {
 /// What stays of a link whatever it is called and wherever it goes: its
 /// device, and what is counted on it.
 pub struct Port {
+    /// Software transmit queue and the handle of a multiqueue root.
+    pub traffic: qdisc::Traffic,
     pub kind: Kind,
     /// The largest MTU the device takes.
     pub max_mtu: usize,
@@ -406,6 +414,7 @@ impl Interface {
 impl Port {
     fn new(kind: Kind, max_mtu: usize, device: Option<Arc<dyn Device>>) -> Port {
         Port {
+            traffic: qdisc::Traffic::default(),
             kind,
             max_mtu,
             device,

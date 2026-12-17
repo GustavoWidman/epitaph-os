@@ -15,9 +15,6 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use super::{above, ethernet, Count, Frame, Port};
 use crate::{irq, percpu, sync::IrqSpinLock};
 
-/// The most frames a CPU has on the way, Linux's `netdev_max_backlog`.
-const ON_THE_WAY: usize = 1000;
-
 /// The part of the interrupt stack that a frame has to find free to go on at
 /// once: twice what the last hop and the socket after it take.
 const ROOM: usize = 20 << 10;
@@ -90,7 +87,7 @@ impl Backlog {
 
     fn push(&self, port: &Arc<Port>, frame: Frame, way: Way) {
         let mut hops = self.hops.lock();
-        if hops.len() == ON_THE_WAY {
+        if hops.len() >= super::qdisc::BACKLOG.load(Ordering::Relaxed) as usize {
             if matches!(way, Way::In { .. }) {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
