@@ -29,6 +29,12 @@ fn data(b: &[u8], offset: usize, length: usize, min: usize) -> Option<Range<usiz
     let end = at.checked_add(read(b, length)? as usize)?;
     (at >= min && end <= b.len()).then_some(at..end)
 }
+fn optional(m: &[u8], offset: usize, length: usize, min: usize) -> Option<Range<usize>> {
+    if read(m, length)? == 0 && read(m, offset)? == 0 {
+        return Some(0..0);
+    }
+    data(m, offset, length, min)
+}
 pub fn command(kind: u32, id: u32, oid: u32, value: u32) -> Vec<u8> {
     let mut words = alloc::vec![kind, 0, id];
     match kind {
@@ -46,7 +52,10 @@ pub fn response(b: &[u8], kind: u32, id: u32) -> Option<&[u8]> {
         return None;
     }
     match kind {
-        INITIALIZE if m.len() >= 52 && read(m, 28)? == 0 && read(m, 36)? >= 1558 => Some(m),
+        INITIALIZE if m.len() >= 52 && read(m, 28)? == 0 && read(m, 36)? >= 1558 => {
+            optional(m, 44, 48, 52)?;
+            Some(m)
+        }
         QUERY => m.get(data(m, 20, 16, 24)?),
         SET | KEEPALIVE => Some(m),
         _ => None,
@@ -54,9 +63,7 @@ pub fn response(b: &[u8], kind: u32, id: u32) -> Option<&[u8]> {
 }
 pub fn indication(b: &[u8]) -> Option<bool> {
     let m = message(b, 7)?;
-    if m.len() < 20 {
-        return None;
-    }
+    optional(m, 16, 12, 20)?;
     match read(m, 8)? {
         0x4001000b => Some(true),
         0x4001000c => Some(false),
@@ -83,6 +90,12 @@ pub fn frames(b: &[u8]) -> Option<Vec<Range<usize>>> {
         let m = message(rest, 1)?;
         let range = data(m, 8, 12, HEADER)?;
         if !(14..=1518).contains(&range.len()) || out.len() >= 64 {
+            return None;
+        }
+        let oob = optional(m, 16, 20, HEADER)?;
+        let info = optional(m, 28, 32, HEADER)?;
+        let overlap = |a: &Range<usize>, b: &Range<usize>| a.start < b.end && b.start < a.end;
+        if overlap(&range, &oob) || overlap(&range, &info) || overlap(&oob, &info) {
             return None;
         }
         out.push(pos + range.start..pos + range.end);
