@@ -7,3 +7,8 @@ extern crate alloc;
 
 mod font;
 pub use font::{Font, LARGE, SMALL};
+
+mod grid;
+mod terminal;
+pub use grid::{Cell, Color, Style};
+pub use terminal::{CursorShape, Terminal};

@@ -36,8 +36,8 @@ impl<'a> Font<'a> {
                 8,
             )
         } else {
-            let mut words = file.chunks_exact(4);
-            let mut word = || Some(u32::from_le_bytes(words.next()?.try_into().ok()?) as usize);
+            let mut words = file.as_chunks::<4>().0.iter();
+            let mut word = || Some(u32::from_le_bytes(*words.next()?) as usize);
             if word()? != 0x864ab572 || word()? != 0 {
                 return None;
             }
@@ -56,11 +56,11 @@ impl<'a> Font<'a> {
         let aliases = if table {
             let mut entries = Vec::new();
             if psf1 {
-                let mut words = rest.chunks_exact(2);
+                let mut words = rest.as_chunks::<2>().0.iter();
                 for index in 0..count {
                     let mut sequence = false;
                     loop {
-                        let value = u16::from_le_bytes(words.next()?.try_into().ok()?);
+                        let value = u16::from_le_bytes(*words.next()?);
                         match value {
                             0xffff => break,
                             0xfffe => sequence = true,
