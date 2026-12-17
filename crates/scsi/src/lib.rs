@@ -358,7 +358,26 @@ pub fn caching(data: &[u8]) -> Option<Caching> {
     let data = &data[..len.min(data.len())];
     let device = *data.get(3)?;
     let descriptors = usize::from(u16_at(data, 6)?);
-    let mut pages = data.get(8 + descriptors..).unwrap_or(&[]);
+    Some(cache_page(
+        device,
+        data.get(8 + descriptors..).unwrap_or(&[]),
+    ))
+}
+
+/// Reads write protection and the caching page from MODE SENSE(6).
+/// Its header and descriptor length differ from those of MODE SENSE(10).
+pub fn caching_6(data: &[u8]) -> Option<Caching> {
+    let len = usize::from(*data.first()?) + 1;
+    let data = &data[..len.min(data.len())];
+    let device = *data.get(2)?;
+    let descriptors = usize::from(*data.get(3)?);
+    Some(cache_page(
+        device,
+        data.get(4 + descriptors..).unwrap_or(&[]),
+    ))
+}
+
+fn cache_page(device: u8, mut pages: &[u8]) -> Caching {
     let mut write_cache = None;
     while let [first, second, ..] = *pages {
         let subpage = first & 0x40 != 0;
@@ -372,11 +391,11 @@ pub fn caching(data: &[u8]) -> Option<Caching> {
         }
         pages = pages.get(len..).unwrap_or(&[]);
     }
-    Some(Caching {
+    Caching {
         write_protected: device & 0x80 != 0,
         write_cache,
         fua: device & 0x10 != 0,
-    })
+    }
 }
 
 const STATUS_GOOD: u8 = 0x00;

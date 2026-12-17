@@ -2,8 +2,8 @@
 //! failures before that point may restart the port reset sequence.
 use super::topology::Attached;
 use super::{
-    delay, Bus, Endpoint, Error, Identity, Interface, Location, Mutex, Peripheral, Pipe, Result,
-    Ring, Setup, Shared,
+    delay, storage, Bus, Endpoint, Error, Identity, Interface, Location, Mutex, Peripheral, Pipe,
+    Result, Ring, Setup, Shared,
 };
 use crate::log;
 use ::usb::{
@@ -177,6 +177,18 @@ impl Bus {
             }
             delay(u64::from(info.power_ms).max(100));
         }
+        let mut storage = Vec::new();
+        for function in &functions {
+            let interface = function.interface;
+            if (interface.class, interface.subclass, interface.protocol)
+                == (class::STORAGE, class::SCSI, class::BULK_ONLY)
+            {
+                match storage::attach(dev, &self.on, function, loc.rate) {
+                    Ok(queue) => storage.push(queue),
+                    Err(why) => log!(Warning, "Epitaph USB storage: {why}"),
+                }
+            }
+        }
         let report = status.and_then(|ep| dev.interrupt(ep).ok());
         let attached = Attached {
             dev: dev.clone(),
@@ -184,6 +196,7 @@ impl Bus {
             hub,
             report,
             first_scan: true,
+            storage,
         };
         Ok(attached)
     }

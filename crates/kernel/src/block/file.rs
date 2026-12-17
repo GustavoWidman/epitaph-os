@@ -142,6 +142,11 @@ impl BlockFile {
     /// length, which must be whole logical blocks.
     /// Takes a descriptor open for writing.
     fn erase(&self, file: &OpenFile, op: Op, arg: u64) -> Result<(), Errno> {
+        // Linux rejects unsupported discard before checking access or
+        // touching the caller's range and the device cache.
+        if op == Op::Discard && !self.device.disk.features.discard {
+            return Err(Errno::EOPNOTSUPP);
+        }
         if !file.access().is_some_and(|access| access.writable()) {
             return Err(Errno::EBADF);
         }
