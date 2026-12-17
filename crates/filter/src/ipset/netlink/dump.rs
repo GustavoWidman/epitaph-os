@@ -9,6 +9,12 @@ struct Entry {
     references: u32,
 }
 
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.named.slot.dumps.fetch_sub(1, Relaxed);
+    }
+}
+
 pub struct Dump {
     pub header: Header,
     proto: u8,
@@ -43,7 +49,9 @@ impl Dump {
                     set.purge(now, false);
                 }
                 host.breathe();
-                let references = Arc::strong_count(&named.slot).saturating_sub(2) as u32;
+                // The directory and open dumps do not count as rule or list references.
+                let dumps = named.slot.dumps.fetch_add(1, Relaxed) + 1;
+                let references = Arc::strong_count(&named.slot).saturating_sub(dumps + 1) as u32;
                 Entry {
                     named,
                     set,

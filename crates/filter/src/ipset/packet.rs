@@ -239,15 +239,25 @@ impl Set {
                     return None;
                 }
             }
-            let accept = e.account(&self.config, options, size)
-                && (e.flags & NOMATCH != 0) == (options.flags & 128 != 0);
+            let negative = options.flags & 128 != 0 && self.config.fields().contains(&Net);
+            let accept =
+                e.account(&self.config, options, size) && (e.flags & NOMATCH != 0) == negative;
             Some(accept.then(|| e.extra.as_ref().map_or_else(Skb::default, |ext| ext.skb)))
         };
         if key.prefix == Prefix::default() {
             return find(key)?;
         }
-        // Only prefix pairs which actually have elements are candidates.
+        // TEST of a network asks about that exact network. A host (and
+        // every packet) tries just the prefix pairs which have elements.
+        let exact = key
+            .prefix
+            .0
+            .iter()
+            .any(|&bits| bits != 0 && bits != self.config.width() + 1);
         for (&prefix, _) in self.state.lock().prefixes.iter().rev() {
+            if exact && prefix.0 != key.prefix.0 {
+                continue;
+            }
             if let Some(answer) = find(key.masked(prefix, self.config.width())) {
                 return answer;
             }
