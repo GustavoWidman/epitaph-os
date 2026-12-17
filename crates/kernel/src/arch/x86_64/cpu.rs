@@ -95,6 +95,14 @@ pub(super) fn outw(port: u16, value: u16) {
     };
 }
 
+pub(super) fn inl(port: u16) -> u32 {
+    let value: u32;
+    unsafe {
+        asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags))
+    };
+    value
+}
+
 /// ECX of CPUID leaf 1.
 pub(super) fn feature_ecx() -> u32 {
     __cpuid(1).ecx

@@ -208,12 +208,16 @@ fn id() -> u32 {
 /// where the CPU can do that: that takes one write, which hypervisors are
 /// quick about, and no conversion between two clocks.
 pub(super) fn enable_timer() {
-    let takes_deadlines = cpu::feature_ecx() & CPUID_TSC_DEADLINE != 0;
+    let takes_deadlines = timer_can_take_deadlines();
     let mode = if takes_deadlines { LVT_TSC_DEADLINE } else { 0 };
     write(LVT_TIMER, mode | u32::from(TIMER_VECTOR));
     // A deadline written before the mode takes effect is lost.
     fence(Ordering::SeqCst);
     TIMER_TAKES_DEADLINES.store(takes_deadlines, Ordering::Relaxed);
+}
+
+pub(super) fn timer_can_take_deadlines() -> bool {
+    cpu::feature_ecx() & CPUID_TSC_DEADLINE != 0
 }
 
 pub(super) fn timer_takes_deadlines() -> bool {

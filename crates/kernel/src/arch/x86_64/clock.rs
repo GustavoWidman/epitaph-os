@@ -1,15 +1,18 @@
-//! The TSC as the clock, calibrated with the local APIC timer against PIT
-//! channel 2, and the CMOS real-time clock.
+//! The TSC as the clock, whose rate the hypervisor or the CPU tells or a timer
+//! of the machine is the measure for, and the CMOS real-time clock.
 
 use core::{
+    arch::x86_64::__cpuid,
     hint::spin_loop,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use super::{
     apic,
-    cpu::{has_rdtscp, inb, outb, read_tsc},
+    cpu::{has_rdtscp, inb, inl, outb, read_tsc},
+    kvm,
 };
+use crate::power;
 
 const PIT_HZ: u64 = 1_193_182;
 const CALIBRATION_MS: u64 = 20;
@@ -22,30 +25,108 @@ const SYSTEM_CONTROL: u16 = 0x61;
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static APIC_TIMER_HZ: AtomicU64 = AtomicU64::new(0);
 
+/// Finds out how fast the TSC and the timers of the local APICs count.
 pub(super) fn calibrate() {
     assert!(has_rdtscp(), "the CPU has no RDTSCP");
+    let told = kvm::tsc_hz().or_else(tsc_hz_of_cpu);
+    let rates = match told {
+        Some(tsc) if apic::timer_can_take_deadlines() => Rates { tsc, apic: 0 },
+        _ => measure_by_acpi_timer()
+            .or_else(measure_by_pit)
+            .expect("no timer to measure the CPU's clock with"),
+    };
+    TSC_HZ.store(told.unwrap_or(rates.tsc), Ordering::Relaxed);
+    APIC_TIMER_HZ.store(rates.apic, Ordering::Relaxed);
+}
+
+/// What Intel's CPUs say of their TSC, if they know their crystal.
+fn tsc_hz_of_cpu() -> Option<u64> {
+    const LEAF: u32 = 0x15;
+    if __cpuid(0).eax < LEAF {
+        return None;
+    }
+    let ratio = __cpuid(LEAF);
+    (u64::from(ratio.ecx) * u64::from(ratio.ebx))
+        .checked_div(u64::from(ratio.eax))
+        .filter(|&hz| hz != 0)
+}
+
+/// Counts a second.
+struct Rates {
+    tsc: u64,
+    apic: u64,
+}
+
+impl Rates {
+    /// From what was counted in `ticks` of a timer of `hz`. A machine may have
+    /// the ports of a timer and no timer behind them: a rate that no CPU has
+    /// does not count.
+    fn of(tsc: u64, apic: u64, ticks: u64, hz: u64) -> Option<Rates> {
+        let rate = |count: u64| (count * hz).checked_div(ticks);
+        let [tsc, apic] = [rate(tsc)?, rate(apic)?];
+        (SLOWEST_HZ..=FASTEST_HZ)
+            .contains(&tsc)
+            .then_some(Rates { tsc, apic })
+    }
+}
+
+const SLOWEST_HZ: u64 = 200_000_000;
+const FASTEST_HZ: u64 = 20_000_000_000;
+/// The TSC's ticks after which any CPU has waited longer than a calibration
+/// takes.
+const LONGEST: u64 = FASTEST_HZ * CALIBRATION_MS / 1000;
+
+fn apic_ticks() -> u64 {
+    u64::from(u32::MAX - apic::timer_count())
+}
+
+/// Measures by ACPI's timer, which counts up and has at least 24 bits.
+fn measure_by_acpi_timer() -> Option<Rates> {
+    const HZ: u64 = 3_579_545;
+    const BITS: u32 = 0xff_ffff;
+    let port = power::fadt().timer?;
+    // What each counted at one moment: the quickest of several looks, as
+    // something else may come between two of the reads.
+    let look = || {
+        let looks = (0..8).map(|_| {
+            let before = read_tsc();
+            let timer = inl(port);
+            let took = read_tsc() - before;
+            (took, before + took / 2, timer, apic_ticks())
+        });
+        looks.min_by_key(|&(took, ..)| took)
+    };
+    apic::start_masked_timer();
+    let (_, tsc, timer, apic) = look()?;
+    let passed = |now: u32| u64::from(now.wrapping_sub(timer) & BITS);
+    while passed(inl(port)) < HZ * CALIBRATION_MS / 1000 && read_tsc() - tsc < LONGEST {
+        spin_loop();
+    }
+    let (_, tsc_end, timer_end, apic_end) = look()?;
+    apic::stop_timer();
+    Rates::of(tsc_end - tsc, apic_end - apic, passed(timer_end), HZ)
+}
+
+/// Measures by the second channel of the 8254, which counts down to an output
+/// that rises.
+fn measure_by_pit() -> Option<Rates> {
     let count = PIT_HZ * CALIBRATION_MS / 1000;
     let control = inb(SYSTEM_CONTROL);
     outb(SYSTEM_CONTROL, (control & !0x02) | 0x01);
     // Channel 2, low then high byte, mode 0: the output rises at zero.
     outb(PIT_COMMAND, 0b1011_0000);
     outb(PIT_CHANNEL_2, count as u8);
-    outb(PIT_CHANNEL_2, (count >> 8) as u8);
     apic::start_masked_timer();
-    let tsc_start = read_tsc();
-    while inb(SYSTEM_CONTROL) & 0x20 == 0 {
+    outb(PIT_CHANNEL_2, (count >> 8) as u8);
+    let tsc = read_tsc();
+    while inb(SYSTEM_CONTROL) & 0x20 == 0 && read_tsc() - tsc < LONGEST {
         spin_loop();
     }
-    let tsc_end = read_tsc();
-    let apic_ticks = u64::from(u32::MAX - apic::timer_count());
+    let passed = read_tsc() - tsc;
+    let apic = apic_ticks();
     apic::stop_timer();
     outb(SYSTEM_CONTROL, control);
-
-    TSC_HZ.store(
-        (tsc_end - tsc_start) * 1000 / CALIBRATION_MS,
-        Ordering::Relaxed,
-    );
-    APIC_TIMER_HZ.store(apic_ticks * 1000 / CALIBRATION_MS, Ordering::Relaxed);
+    Rates::of(passed, apic, count, PIT_HZ)
 }
 
 pub(super) fn tsc_hz() -> u64 {
@@ -70,12 +151,18 @@ fn cmos(register: u8) -> u8 {
 
 /// Seconds, minutes, hours, day, month, year, century.
 fn cmos_time() -> [u8; 7] {
-    while cmos(0x0a) & CMOS_STATUS_A_UPDATING != 0 {
+    // An update takes 2 ms at most, and reading a port close to 1 us. Without
+    // a clock every bit reads as one.
+    for _ in 0..10_000 {
+        if cmos(0x0a) & CMOS_STATUS_A_UPDATING == 0 {
+            break;
+        }
         spin_loop();
     }
     [0x00, 0x02, 0x04, 0x07, 0x08, 0x09, 0x32].map(cmos)
 }
 
+/// The time of the CMOS clock, or 1970 without one.
 pub(super) fn rtc_unix_seconds() -> u64 {
     // Two equal reads in a row did not straddle an update.
     let mut time = cmos_time();
@@ -106,7 +193,11 @@ pub(super) fn rtc_unix_seconds() -> u64 {
         0 => 20,
         century => century,
     };
-    let days = days_from_civil(century * 100 + decode(year), decode(month), decode(day));
+    let (month, day) = (decode(month), decode(day));
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return 0;
+    }
+    let days = days_from_civil(century * 100 + decode(year), month, day);
     days * 86_400 + hour_value * 3600 + decode(minute) * 60 + decode(second)
 }
 

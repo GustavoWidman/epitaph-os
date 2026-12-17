@@ -12,6 +12,7 @@ static FADT: IrqSpinLock<Fadt> = IrqSpinLock::new(Fadt {
     soft_off: None,
     psci: None,
     reset: None,
+    timer: None,
 });
 
 /// Reads the power-off method out of the FADT. Without one, `power_off`
