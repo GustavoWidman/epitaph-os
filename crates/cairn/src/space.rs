@@ -27,7 +27,7 @@ impl Space {
             }
             maps.push(map);
         }
-        if end < BASE + 2 * MAP + 4 {
+        if end < BASE + 2 * MAP + tree::NODE_BLOCKS {
             return Err(Error::Full);
         }
         Ok(Self {
@@ -48,15 +48,25 @@ impl Space {
         self.maps[group][byte] & mask != 0
     }
 
+    pub fn validate(&self, block: u32, count: u32) -> Result<()> {
+        let offset = block.checked_sub(BASE).ok_or(Error::Corrupt)? % GROUP;
+        if offset < 2 * MAP
+            || count == 0
+            || count > GROUP - offset
+            || count > self.end.saturating_sub(block)
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
     pub fn claim(&mut self, block: u32, count: u32) -> Result<()> {
-        if block < BASE || block > self.end || count > self.end - block {
+        self.validate(block, count)?;
+        if (block..block + count).any(|b| !self.free(b)) {
             return Err(Error::Corrupt);
         }
         for i in block..block + count {
             let (group, byte, mask) = Self::location(i);
-            if self.maps[group][byte] & mask == 0 {
-                return Err(Error::Corrupt);
-            }
             self.maps[group][byte] &= !mask;
         }
         self.cursor = block + count;
@@ -78,8 +88,10 @@ impl Space {
         Err(Error::Full)
     }
 
-    pub fn retire(&mut self, block: u32, count: u32) {
+    pub fn retire(&mut self, block: u32, count: u32) -> Result<()> {
+        self.validate(block, count)?;
         self.retired.push((block, count));
+        Ok(())
     }
 
     pub fn save(&mut self, disk: &mut impl Device, slot: u32, header: &mut Vec<u8>) -> Result<()> {
@@ -99,7 +111,7 @@ impl Space {
     pub fn load(&mut self, disk: &mut impl Device, slot: u32, header: &mut &[u8]) -> Result<()> {
         for (i, map) in self.maps.iter_mut().enumerate() {
             disk.read(BASE + i as u32 * GROUP + slot * MAP, map)?;
-            if crc(map) != u32le(header)? {
+            if crc(map) != u32le(header)? || map[..(2 * MAP / 8) as usize].iter().any(|&b| b != 0) {
                 return Err(Error::Corrupt);
             }
         }

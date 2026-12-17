@@ -1,5 +1,7 @@
 use super::*;
 
+const EXECUTABLE: usize = 1 + 8 + 8; // kind, size, generation
+const EXTENT_HEADER: usize = 4 + 8; // block, birth generation
 const INLINE_LIMIT: usize = BLOCK - 1;
 const DIRECT: usize = 64 * 1024;
 const RUN: usize = 256 * BLOCK;
@@ -14,7 +16,7 @@ fn kind(tag: u8) -> Result<Kind> {
 }
 
 pub(super) fn inode(kind: Kind, size: usize, generation: u64, executable: bool) -> Vec<u8> {
-    let mut v = Vec::with_capacity(18);
+    let mut v = Vec::with_capacity(EXECUTABLE + 1);
     v.push(kind as u8);
     v.extend((size as u64).to_le_bytes());
     v.extend(generation.to_le_bytes());
@@ -136,7 +138,7 @@ impl<D: Device> Volume<D> {
     }
     pub fn executable(&self, id: u64) -> Result<bool> {
         let v = self.tree.get(Key(id, INODE, 0)).ok_or(Error::Missing)?;
-        Ok(*v.get(17).ok_or(Error::Corrupt)? != 0)
+        Ok(*v.get(EXECUTABLE).ok_or(Error::Corrupt)? != 0)
     }
 
     pub fn symlink(&mut self, parent: u64, name: &[u8], target: &[u8]) -> Result<u64> {
@@ -176,7 +178,7 @@ impl<D: Device> Volume<D> {
             (Key(id, PARENT, parent), Some(name.to_vec())),
             (
                 Key(id, INODE, 0),
-                Some(inode(kind, data.len(), self.generation + 1, executable)),
+                Some(inode(kind, data.len(), self.next_generation()?, executable)),
             ),
         ];
         if kind != Kind::Directory {
@@ -218,20 +220,20 @@ impl<D: Device> Volume<D> {
                     &padded
                 };
                 self.disk.write(block, bytes)?;
-                changes.push((Key(id, NEW, index), Some(self.descriptor(block, bytes))));
+                changes.push((Key(id, NEW, index), Some(self.descriptor(block, bytes)?)));
             }
         }
         Ok(())
     }
 
-    fn descriptor(&self, block: u32, data: &[u8]) -> Vec<u8> {
-        let mut v = Vec::with_capacity(12 + 4 * (data.len() / BLOCK));
+    fn descriptor(&self, block: u32, data: &[u8]) -> Result<Vec<u8>> {
+        let mut v = Vec::with_capacity(EXTENT_HEADER + 4 * (data.len() / BLOCK));
         v.extend(block.to_le_bytes());
-        v.extend((self.generation + 1).to_le_bytes());
+        v.extend((self.next_generation()?).to_le_bytes());
         for page in data.as_chunks::<BLOCK>().0 {
             v.extend(crc(page).to_le_bytes());
         }
-        v
+        Ok(v)
     }
 
     fn extent(&self, id: u64, index: usize) -> Result<(Key, Extent<'_>, usize)> {
@@ -243,6 +245,7 @@ impl<D: Device> Volume<D> {
             return Err(Error::Corrupt);
         }
         let e = Extent::parse(v)?;
+        self.space.validate(e.block, e.count() as u32)?;
         let pos = index - key.2 as usize;
         if pos >= e.count() {
             return Err(Error::Corrupt);
@@ -307,6 +310,9 @@ impl<D: Device> Volume<D> {
         let mut changes = Vec::new();
         let inline = Key(id, INLINE, 0);
         if let Some(old) = self.tree.get(inline) {
+            if old.len() != size {
+                return Err(Error::Corrupt);
+            }
             let mut v = old.to_vec();
             v.resize(end.max(size), 0);
             v[offset..end].copy_from_slice(data);
@@ -407,7 +413,7 @@ impl<D: Device> Volume<D> {
             Some(inode(
                 kind,
                 size.max(end),
-                self.generation + 1,
+                self.next_generation()?,
                 self.executable(id)?,
             )),
         ));
@@ -436,6 +442,7 @@ impl<D: Device> Volume<D> {
 
     pub(super) fn valid_data(&mut self, v: &[u8]) -> Result<bool> {
         let e = Extent::parse(v)?;
+        self.space.validate(e.block, e.count() as u32)?;
         let mut buf = vec![0; e.count() * BLOCK];
         self.disk.read(e.block, &mut buf)?;
         Ok(e.check(0, &buf))
@@ -459,9 +466,9 @@ impl<D: Device> Volume<D> {
                         self.space.claim(block, count as u32)?;
                     }
                     let run = self.cache_run(block, data, 4, replay);
-                    let v = self.descriptor(block, &run[4..]);
+                    let v = self.descriptor(block, &run[4..])?;
                     key.1 = EXTENT;
-                    self.tree.set(key, Some(v));
+                    self.tree.set(key, Some(v))?;
                     continue;
                 }
                 NEW => {
@@ -473,8 +480,8 @@ impl<D: Device> Volume<D> {
                 }
                 FREE => {
                     let count = u32le(&mut value.as_deref().ok_or(Error::Corrupt)?)?;
-                    let block = key.2 as u32;
-                    self.space.retire(block, count);
+                    let block = u32::try_from(key.2).map_err(|_| Error::Corrupt)?;
+                    self.space.retire(block, count)?;
                     for b in block..block + count {
                         self.pages.remove(&b);
                     }
@@ -490,17 +497,17 @@ impl<D: Device> Volume<D> {
                     let block = e.block + pos as u32;
                     let v = self.tree.edit(key)?;
                     for (i, page) in pages.iter().enumerate() {
-                        let at = 12 + 4 * (pos + i);
+                        let at = EXTENT_HEADER + 4 * (pos + i);
                         v[at..at + 4].copy_from_slice(&crc(page).to_le_bytes());
                     }
                     self.cache_run(block, data, 0, replay);
                     self.in_place = true;
                     continue;
                 }
-                INODE => self.next = self.next.max(key.0 + 1),
+                INODE => self.next = self.next.max(key.0.checked_add(1).ok_or(Error::Corrupt)?),
                 _ => {}
             }
-            self.tree.set(key, value);
+            self.tree.set(key, value)?;
         }
         Ok(())
     }

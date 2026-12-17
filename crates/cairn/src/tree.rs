@@ -3,10 +3,16 @@
 
 use super::*;
 
-const NODE: usize = 4 * BLOCK;
+pub(super) const NODE_BLOCKS: u32 = 4;
+pub(super) const MAX_DEPTH: u8 = 8;
+const NODE: usize = NODE_BLOCKS as usize * BLOCK;
+const KEY: usize = 8 + 1 + 8;
+const ITEM_HEADER: usize = KEY + 4;
+// The first split after the midpoint must leave both halves within a node.
+pub(super) const MAX_VALUE: usize = BLOCK;
 const HEADER: usize = 5; // level, length
 const POINTER: usize = 16; // block, checksum, generation
-const FANOUT: usize = (NODE - HEADER) / (17 + POINTER);
+const FANOUT: usize = (NODE - HEADER) / (KEY + POINTER);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) struct Key(pub u64, pub u8, pub u64);
@@ -103,7 +109,10 @@ impl Tree {
         Ok(value)
     }
 
-    pub fn set(&mut self, key: Key, value: Option<Vec<u8>>) {
+    pub fn set(&mut self, key: Key, value: Option<Vec<u8>>) -> Result<()> {
+        if value.as_ref().is_some_and(|v| v.len() > MAX_VALUE) {
+            return Err(Error::Corrupt);
+        }
         let low = self.lower(key);
         let leaf = self.leaves.entry(low).or_default();
         if let Some(ptr) = leaf.saved.take() {
@@ -112,10 +121,10 @@ impl Tree {
         if let Some(old) = leaf.items.remove(&key) {
             #[cfg(test)]
             self.replaced.push(key);
-            leaf.bytes -= 21 + old.len();
+            leaf.bytes -= ITEM_HEADER + old.len();
         }
         if let Some(v) = value {
-            leaf.bytes += 21 + v.len();
+            leaf.bytes += ITEM_HEADER + v.len();
             leaf.items.insert(key, v);
         }
         if leaf.items.is_empty() && low != Key::default() {
@@ -129,10 +138,10 @@ impl Tree {
                     if left >= leaf.bytes / 2 {
                         return true;
                     }
-                    left += 21 + v.len();
+                    left += ITEM_HEADER + v.len();
                     false
                 })
-                .unwrap();
+                .ok_or(Error::Corrupt)?;
             let right = Leaf {
                 items: leaf.items.split_off(&split),
                 bytes: leaf.bytes - left,
@@ -141,6 +150,7 @@ impl Tree {
             leaf.bytes = left;
             self.leaves.insert(split, right);
         }
+        Ok(())
     }
 
     pub fn save(
@@ -150,14 +160,14 @@ impl Tree {
         generation: u64,
     ) -> Result<Pointer> {
         for block in self.obsolete.drain(..) {
-            space.retire(block, 4);
+            space.retire(block, NODE_BLOCKS)?;
         }
         let mut save = |mut node: Vec<u8>, level: u8| -> Result<Pointer> {
             let size = node.len();
             node[0] = level;
             node[1..5].copy_from_slice(&(size as u32).to_le_bytes());
             node.resize(NODE, 0);
-            let block = space.allocate(4)?;
+            let block = space.allocate(NODE_BLOCKS)?;
             disk.write(block, &node)?;
             Ok(Pointer(block, crc(&node), generation))
         };
@@ -190,7 +200,7 @@ impl Tree {
             }
             entries = parents;
         }
-        Ok(entries[0].1)
+        entries.first().map(|e| e.1).ok_or(Error::Corrupt)
     }
 
     pub fn load(
@@ -218,10 +228,18 @@ impl Tree {
             while !items.is_empty() {
                 let k = Key::decode(&mut items)?;
                 let size = u32le(&mut items)? as usize;
+                if size > MAX_VALUE || k < low || leaf.items.contains_key(&k) {
+                    return Err(Error::Corrupt);
+                }
                 leaf.items.insert(k, take(&mut items, size)?.to_vec());
             }
-            self.leaves.insert(low, leaf);
+            if self.leaves.insert(low, leaf).is_some() {
+                return Err(Error::Corrupt);
+            }
         } else {
+            if items.is_empty() {
+                return Err(Error::Corrupt);
+            }
             self.obsolete.push(root.0);
             while !items.is_empty() {
                 let k = Key::decode(&mut items)?;
