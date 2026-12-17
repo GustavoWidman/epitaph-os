@@ -17,7 +17,7 @@ use core::{
 };
 
 use super::{
-    frame,
+    code, frame,
     tally::{self, Use},
     tlb::{self, Scope},
     PhysAddr, VirtAddr, KERNEL_DYNAMIC_END, KERNEL_DYNAMIC_START, PAGE_SIZE, USER_END,
@@ -95,6 +95,16 @@ pub(super) fn init() {
 /// table on aarch64.
 pub fn kernel_root() -> PhysAddr {
     PhysAddr::new(KERNEL_ROOT.load(Ordering::Relaxed))
+}
+
+/// The entry that maps the page in `frame`, which programs find as it is if
+/// they may run it.
+fn leaf_entry(frame: PhysAddr, flags: PageFlags) -> u64 {
+    let is_memory = !flags.contains(PageFlags::DEVICE) && !flags.contains(PageFlags::COMBINE);
+    if flags.contains(PageFlags::USER | PageFlags::EXECUTE) && is_memory {
+        code::will_run(frame);
+    }
+    CurrentArch::leaf_entry(frame, flags)
 }
 
 /// Maps the 4 KiB page at `virt` to `frame` in `root`, allocating missing
@@ -233,7 +243,7 @@ impl LeafTable {
         if free {
             // Another thread that gets to the page through the entry finds
             // what was written to it before.
-            entry.store(CurrentArch::leaf_entry(frame, flags), Ordering::Release);
+            entry.store(leaf_entry(frame, flags), Ordering::Release);
         }
         free
     }
@@ -304,7 +314,7 @@ pub fn query(root: PhysAddr, virt: VirtAddr) -> Option<(PhysAddr, PageFlags)> {
 /// [`tlb::flush_grant`].
 pub fn protect(root: PhysAddr, virt: VirtAddr, flags: PageFlags) -> Result<(), UnmapError> {
     let (place, entry) = leaf(root, virt)?;
-    let entry = CurrentArch::leaf_entry(CurrentArch::entry_address(entry), flags);
+    let entry = leaf_entry(CurrentArch::entry_address(entry), flags);
     place.store(entry, Ordering::Relaxed);
     Ok(())
 }
@@ -323,7 +333,7 @@ pub fn remap(
     let (place, entry) = leaf(scope.table(), virt)?;
     place.store(0, Ordering::Relaxed);
     tlb::flush_page(scope, virt);
-    place.store(CurrentArch::leaf_entry(frame, flags), Ordering::Release);
+    place.store(leaf_entry(frame, flags), Ordering::Release);
     CurrentArch::publish_entries();
     Ok(CurrentArch::entry_address(entry))
 }
@@ -346,7 +356,7 @@ impl Leaf<'_> {
 
     /// Changes the access rights of the page, like [`protect`].
     pub fn protect(&mut self, flags: PageFlags) {
-        self.entry = CurrentArch::leaf_entry(self.frame(), flags);
+        self.entry = leaf_entry(self.frame(), flags);
         self.place.store(self.entry, Ordering::Relaxed);
     }
 

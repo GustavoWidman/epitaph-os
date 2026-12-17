@@ -10,7 +10,10 @@ pub mod nsfs;
 pub mod text;
 
 use alloc::{format, sync::Arc};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use ::cgroup::memory::Kind;
 use abi::{AtFlags, Errno, Seals, Timespec, AT_FDCWD};
@@ -90,6 +93,10 @@ impl Host for Kernel {
     fn page_added(&self, page: &Page) {
         let frame = PhysAddr::from_direct(page.as_ptr() as u64);
         cgroup::memory::charge(frame, Kind::Shared);
+    }
+
+    fn page_written(&self, page: &Page, range: Range<usize>) {
+        mm::code::written(page, range);
     }
 
     fn free_pages(&self) -> u64 {

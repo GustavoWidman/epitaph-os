@@ -27,10 +27,23 @@ const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 const ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
 
+/// `CTR_EL0.DIC` and `CTR_EL0.IDC`: the instruction caches see every store,
+/// and the data caches need no cleaning for them.
+const CTR_DIC: u64 = 1 << 29;
+const CTR_IDC: u64 = 1 << 28;
+/// `CTR_EL0.L1Ip` for instruction caches that find a line by its physical
+/// address, whatever address it was read through.
+const CTR_PHYSICAL: u64 = 0b11 << 14;
+
 /// `TCR_EL1.AS`: `TTBR0_EL1` holds a tag of 16 bits and not 8.
 const TCR_WIDE_TAGS: u64 = 1 << 36;
 /// Where a tag goes in `TTBR0_EL1` and in what a TLB instruction takes.
 const TAG_SHIFT: u64 = 48;
+
+/// `CTR_EL0`, which describes the caches. A hypervisor may trap reads of the
+/// register. Until it is read, this stands for caches that need everything
+/// done, in steps of four bytes.
+static CTR: AtomicU64 = AtomicU64::new(0);
 
 /// The table `TTBR0_EL1` holds while no user address space is active.
 static EMPTY_USER_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -152,7 +165,44 @@ impl Paging for Aarch64 {
         after_flush(reach);
     }
 
+    fn code_follows_writes() -> bool {
+        CTR.load(Ordering::Relaxed) & (CTR_DIC | CTR_IDC) == CTR_DIC | CTR_IDC
+    }
+
+    fn sync_code(code: &[u8]) {
+        let ctr = CTR.load(Ordering::Relaxed);
+        let range = code.as_ptr_range();
+        let lines = |log2_words: u64| {
+            let line = 4usize << log2_words;
+            (range.start.addr() & !(line - 1)..range.end.addr()).step_by(line)
+        };
+        // SAFETY: cache maintenance on memory that `code` borrows.
+        unsafe {
+            if ctr & CTR_IDC == 0 {
+                for line in lines(ctr >> 16 & 0xf) {
+                    asm!("dc cvau, {}", in(reg) line, options(nostack, preserves_flags));
+                }
+            }
+            asm!("dsb ish", options(nostack, preserves_flags));
+            if ctr & CTR_DIC != 0 {
+                // They have seen it.
+            } else if ctr & CTR_PHYSICAL == CTR_PHYSICAL {
+                for line in lines(ctr & 0xf) {
+                    asm!("ic ivau, {}", in(reg) line, options(nostack, preserves_flags));
+                }
+            } else {
+                // The program's address may lead to another line.
+                asm!("ic ialluis", options(nostack, preserves_flags));
+            }
+            asm!("dsb ish", "isb", options(nostack, preserves_flags));
+        }
+    }
+
     fn init_kernel_address_space() {
+        let ctr: u64;
+        // SAFETY: the register only describes the caches.
+        unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+        CTR.store(ctr, Ordering::Relaxed);
         let empty = allocate_table().expect("no memory for the empty user table");
         EMPTY_USER_ROOT.store(empty.as_u64(), Ordering::Relaxed);
         let identity: u64;

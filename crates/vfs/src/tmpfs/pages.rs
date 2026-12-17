@@ -63,6 +63,14 @@ impl Pages {
         self.pages.insert(index, page);
     }
 
+    /// Zeroes the bytes of `range` in the page at `index`, if there is one.
+    pub fn zero(&self, index: u64, range: Range<usize>) {
+        if let Some(page) = self.pages.get(index) {
+            page.zero(range.clone());
+            self.fs.host.page_written(page, range);
+        }
+    }
+
     /// Takes the pages of `range` out of the file.
     pub fn remove(&mut self, range: Range<u64>) {
         let before = self.len();

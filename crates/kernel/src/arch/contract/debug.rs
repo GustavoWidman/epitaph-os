@@ -96,8 +96,4 @@ pub trait Debug: User {
 
     /// What `request`, which is none that both architectures have, asks.
     fn request(request: u64) -> Option<Request>;
-
-    /// Has every CPU run the instructions that the kernel wrote to `code`,
-    /// in its own map of memory.
-    fn sync_code(code: &[u8]);
 }

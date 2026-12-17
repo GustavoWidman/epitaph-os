@@ -500,10 +500,9 @@ impl Data {
         }
         // Within one page.
         let zero = |from: u64, to: u64| {
-            if let Some(page) = self.pages.get(from / page_size) {
-                let start = (from % page_size) as usize;
-                page.zero(start..start + (to - from) as usize);
-            }
+            let start = (from % page_size) as usize;
+            let range = start..start + (to - from) as usize;
+            self.pages.zero(from / page_size, range);
         };
         if whole.start > whole.end {
             zero(range.start, range.end);
@@ -518,9 +517,8 @@ impl Data {
             let page_size = PAGE_SIZE as u64;
             self.pages.remove(size.div_ceil(page_size)..u64::MAX);
             if !size.is_multiple_of(page_size) {
-                if let Some(page) = self.pages.get(size / page_size) {
-                    page.zero((size % page_size) as usize..PAGE_SIZE);
-                }
+                let range = (size % page_size) as usize..PAGE_SIZE;
+                self.pages.zero(size / page_size, range);
             }
         }
         self.size = size;
