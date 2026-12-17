@@ -139,7 +139,7 @@ zstd at level 1 in groups of 128 KiB halves the store. A higher level or larger 
 | --- | --- | --- |
 | New file of 1 KiB, made durable | 3.16 writes, 37,353 bytes and 2.11 flushes per file | one 1,536-byte log write and one flush per file, then its share of a node at checkpoint |
 | Append of 4 KiB, made durable | 3.04 writes, 26,166 bytes and 2.03 flushes per append | one 4,608-byte log write and one flush, then 4 KiB and a share of metadata at checkpoint |
-| Overwrite of 8 KiB in 1 GiB, durable every eighth | 8,192 bytes per overwrite, 8,194 including the final sync | 8,256 bytes in the log per overwrite, 16,313 including the checkpoint |
+| Overwrite of 8 KiB in 1 GiB, durable every eighth | 8,192 bytes per overwrite, 8,194 including the final sync | 8,256 bytes in the log per overwrite, 16,308 including the checkpoint |
 | Cold read of a small file whose directory is known | inode block, data block | one node, which its neighbours share |
 | Digest of a file of 1 GiB with one changed page | read 1 GiB | read 64 KiB |
 
@@ -210,8 +210,11 @@ NEW and LOGGED claim free blocks. FREE makes blocks reusable only after the next
 - The `cairn` crate has no `unsafe` code, no locks and no clock, and asks for blocks through a trait, like the `ext4` crate. The prototype uses a file or a simulated disk. A kernel implementation would use the disk's page cache.
 - The simulated disk cuts power before and after every write and at each flush. At each cut it tries losing all unflushed writes, retaining all in order and two random subsets in shuffled order. A torn request can lose any combination of 512-byte sectors. Each image must mount, and every name, size and byte read back must match one complete state of an independent model from the last completed barrier through the operation in flight.
 - The [power-cut tests](testing.md#cairn) mix creates from 0 to 135 KiB, appends, unaligned overwrites both in the log and in new blocks, removals, file barriers and checkpoints. The data areas have 600 or 2,048 blocks (about 2.4 or 8 MiB). One run splits a record across the end of the ring. Another resumes writing on the recovered volume. A smaller full volume forces reuse of retired blocks. The separate 20,000-write test checks the entire durable create and append loads and catches rewrites of flushed sectors.
+- The publish test moves a temporary file within a directory and into another, exchanges two names and replaces a file. Cuts during truncation cover growth, shrinkage, zero length and both directions across the inline boundary. The model compares the complete namespace and contents, including zeros in newly exposed ranges.
+- The read-only `cairn-check` library and command follow [the format](#the-format). They share the device interface with Cairn. They decode both superblocks, walk the live tree and the map index, verify checksums, bounds, generations, node levels, key order and item framing, and rebuild the allocation bitmap from all reachable nodes and extents. Each block has at most one owner. The checker matches names and kinds to inodes and parent entries, counts links, follows paths to the root and checks lengths, extent coverage and tail padding.
+- The checker independently replays the log, verifies the checksum chain and direct data, checks ownership and affected files after every record and verifies file data with logged pages overlaid. It reports an interrupted tail separately from errors in the recoverable prefix. The command fails on either. The cut tests require a clean prefix even when a record is torn. They reuse verified prefixes only in the append-only simulation. Hand-built images test each class of error, with enclosing checksums recomputed to expose structural faults.
 
-Stage 2 adds random corruption across the volume, fuzzing of node, log and superblock parsers, and an independent checker. The checker shares only the format description. It rebuilds free space, counts and digests from the items and compares them with the stored values.
+Random corruption and parser fuzzing remain separate work. The prototype stores no digests.
 
 ## The prototype
 
@@ -229,13 +232,17 @@ If the second does not hold, Cairn stays a filesystem for stores, which needs no
 ### Results against the four criteria
 
 1. **Durable small writes pass.** Each file and append costs one write and one flush, plus a single directory flush for all the files. Cairn issues 10,000 writes per load against ext4's 31,635 and 30,387. Subtracting one empty write per file or append from ext4 gives 21,635 and 20,387. Cairn uses 46.2 % and 49.1 % of those counts.
-2. **The database case is open.** Including writeback, Cairn writes 163,132,416 bytes against ext4's 81,936,384. That is 1.991×, only 740,352 bytes below the limit. Rounding the same records to 4 KiB logical sectors gives 167,612,416 bytes, or 2.046×, which fails. The wall medians are 317.932 and 326.177 ms. In round order the totals are 291, 318 and 338 ms for Cairn and 326, 346 and 319 ms for ext4. The ranges overlap and the order reverses. A separate three-run sample included an 11,071 ms Cairn total. Plain host `fsync` on macOS and Linux inside QEMU give different durability paths. Stage 3 needs repeated runs on the same device and kernel with the same barriers, including writeback.
-3. **The tests do not establish the CPU criterion.** A store entry costs 2.683 µs on the resident vector and 5.826 µs on the host file. Another three-run sample measured 2.872 and 4.618 µs, leaving only 4 % headroom on the vector. The vector omits the system call, path lookup, page cache and block layer. In stage 3 run the five loads through Epitaph's filesystem calls and charge user and kernel CPU time, including writeback workers through the final sync, per operation. The mean CPU time per operation in each load must stay below 3 µs. The 1 MiB writes that prepare the database are outside the five loads.
-4. **Store removal passes.** Removing the store path through a checkpoint takes 1.721 ms against 25.708 ms to unpack it. CPU time on the vector is 1.566 ms against 7.545 ms. Removal takes 4 writes and 86,016 bytes against 397 and 49,545,216, with two flushes each.
+2. **The database case is open.** Including writeback, Cairn writes 163,083,264 bytes against ext4's 81,936,384. That is 1.990×, only 789,504 bytes below the limit. Rounding the same records to 4 KiB logical sectors gives 167,563,264 bytes, or 2.045×, which fails. In the three index runs the totals are 276, 251 and 243 ms for Cairn and 581, 366 and 425 ms for ext4. A separate sample gave 291, 318 and 338 ms for Cairn and 326, 346 and 319 ms for ext4, with overlapping ranges. Another sample included an 11,071 ms Cairn total. Plain host `fsync` on macOS and Linux inside QEMU give different durability paths. Stage 3 needs repeated runs on the same device and kernel with the same barriers, including writeback.
+3. **The tests do not establish the CPU criterion.** A store entry costs 2.958 µs on the resident vector and 4.485 µs on the host file, leaving only 1.4 % headroom on the vector. The vector omits the system call, path lookup, page cache and block layer. In stage 3 run the five loads through Epitaph's filesystem calls and charge user and kernel CPU time, including writeback workers through the final sync, per operation. The mean CPU time per operation in each load must stay below 3 µs. The 1 MiB writes that prepare the database are outside the five loads.
+4. **Store removal passes.** Removing the store path through a checkpoint takes 1.899 ms against 19.032 ms to unpack it. CPU time on the vector is 1.714 ms against 8.319 ms. Removal takes 4 writes and 28,672 bytes against 397 and 49,487,872, with two flushes each.
 
 ### How to repeat it
 
 Run `nix develop -c cargo xtask bench cairn --arch aarch64 --rounds 3`. These are medians by column on an Apple M6, with three runs of Cairn on each backing device and three boots per Linux filesystem. Linux 7.3.9 runs under QEMU with HVF, four CPUs and 2 GiB of memory. Its only disk is a fresh 2 GiB virtio-blk device. The flake supplies e2fsprogs 1.47.4, xfsprogs 7.2.1 and btrfs-progs 7.3. The formatters use their defaults except for `mkfs.ext4 -E lazy_itable_init=0,lazy_journal_init=0`, which finishes inode table and journal initialization before timing. The [test instructions](testing.md#cairn) describe the logs and the power cuts.
+
+The tables retain a measurement unless the median of the three index runs differs by more than their full range (maximum minus minimum). Apply this per column, so a row may include measurements from different samples. The index changes checkpoint traffic on the two-group device. Two 32 KiB bitmap writes become one 4 KiB write per changed page and one for the index root. Unpack and store removal each write two pages, saving 57,344 bytes. Database writeback writes four, saving 49,152 bytes at the cost of two extra requests. Setup and full removal write ten, saving 24,576 bytes at the cost of eight extra requests. The durable creates and appends do no checkpoint I/O during measurement.
+
+Wall and CPU times vary even in the unchanged Linux guests. File-backed database setup spans 199 to 3,217 ms in these three runs. The timings cannot isolate the cost of the index. The new name and size operations are outside these loads.
 
 Both programs run the same Rust functions in `userspace/tests/cairn-loads`. Each table counts one operation per entry, append or overwrite, including the stated barriers in the time. Linux reads completed requests and sectors written from `/sys/block/vda/stat`, with 512 bytes per sector. Cairn counts each call to the device. Requests per operation include reads, writes and flushes. Verification and NAR decoding are outside the timings. After each load the host mounts the device afresh and compares every name, kind, executable bit, symlink target and byte. It also checks for extra entries.
 
@@ -249,7 +256,7 @@ A separate run of the vector example under macOS `sample` at 1 ms intervals show
 
 The prototype keeps the leaves in memory, splits them by byte count and packs the upper levels of the 16 KiB B+ tree at each checkpoint. The superblock selects the live copy of each bitmap page through the index. The 256 MiB ring holds records chained by CRC-32C, one per batch of changes through a file barrier. A record that crosses the end of the ring takes two requests. This format requires a device that accepts 512-byte writes. A device with 4 KiB logical sectors would need to round each record up to 4 KiB.
 
-Files below 4 KiB and symlink targets are inline. For writes below 64 KiB to new blocks, Cairn reserves the blocks and keeps the bytes in memory with the pending changes. A file barrier writes them together. Replay recovers the reservation and bytes from the record alone. A read sees the latest version of each block. A checkpoint writes adjacent blocks together, even across records. It can commit fresh blocks directly through the new root. Before overwriting existing blocks in place it writes and flushes the log that can repair them. Checkpoints run at one third full or on request. New extents hold up to 1 MiB each. The prototype has no background writeback, sparse files, full-volume reserve, compression or sharing. It accepts `fsync` on an issued object number after unlink. A failed device write, flush or checkpoint blocks further changes until remount. Names with the same directory hash share one item, limited to 4 KiB.
+Files below 4 KiB and symlink targets are inline. For writes below 64 KiB to new blocks, Cairn reserves the blocks and keeps the bytes in memory with the pending changes. A file barrier writes them together. Replay recovers the reservation and bytes from the record alone. A read sees the latest version of each block. A checkpoint writes adjacent blocks together, even across records. It can commit fresh blocks directly through the new root. Before overwriting existing blocks in place it writes and flushes the log that can repair them. Checkpoints run at one third full or on request. New extents hold up to 1 MiB each. Rename moves a name across directories, replaces a compatible destination or takes `RENAME_NOREPLACE` or `RENAME_EXCHANGE`. Truncate allocates zeros on extension and clears a retained partial block on shrink. The prototype has no background writeback, sparse files, full-volume reserve, compression or sharing. It accepts `fsync` on an issued object number after unlink. A failed device write, flush or checkpoint blocks further changes until remount. Names with the same directory hash share one item, limited to 4 KiB.
 
 The device holds at most 2³² − 1 blocks of 4 KiB, one block short of 16 TiB including the superblocks and log. Each group reserves two homes for each of eight bitmap pages and one index page. The superblock points at the root of a checksummed index with 512 children per page. A checkpoint writes each changed bitmap page and each ancestor once, to its other home. A page whose changes cancel costs no write.
 
@@ -259,11 +266,11 @@ The flake's `aarch64-linux.vim.out`, `/nix/store/m30vkipq8lhrmhrq2f5vmym58kqc3wj
 
 | Filesystem | Writes | Bytes written | Flushes | Requests/op | Wall ms | CPU ms | CPU µs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ext4 | 196 | 55,390,208 | 4 | 0.0736 | 38.023 | 13.020 | 4.630 |
+| ext4 | 185 | 55,390,208 | 4 | 0.0697 | 38.023 | 13.020 | 4.630 |
 | XFS | 228 | 52,900,864 | 3 | 0.0914 | 36.821 | 12.287 | 4.370 |
-| btrfs | 1,611 | 53,161,984 | 2 | 0.5736 | 275.997 | 31.201 | 11.096 |
-| Cairn, file | 397 | 49,545,216 | 2 | 0.1419 | 25.708 | 16.382 | 5.826 |
-| Cairn, vector | 397 | 49,545,216 | 2 | 0.1419 | 7.550 | 7.545 | 2.683 |
+| btrfs | 1,611 | 52,998,144 | 2 | 0.5736 | 275.997 | 27.261 | 9.694 |
+| Cairn, file | 397 | 49,487,872 | 2 | 0.1419 | 19.032 | 12.611 | 4.485 |
+| Cairn, vector | 397 | 49,487,872 | 2 | 0.1419 | 8.321 | 8.319 | 2.958 |
 
 ### Small durable files
 
@@ -271,9 +278,9 @@ Create 10,000 numbered 1 KiB files in one directory. Call `fsync` on each file a
 
 | Filesystem | Writes | Bytes written | Flushes | Requests/op | Wall ms | CPU ms | CPU µs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ext4 | 31,635 | 373,526,528 | 21,086 | 5.2721 | 1,881.440 | 156.232 | 15.623 |
-| XFS | 20,235 | 259,659,264 | 20,003 | 4.0238 | 1,374.611 | 176.147 | 17.615 |
-| btrfs | 86,888 | 1,136,607,232 | 20,012 | 10.6900 | 4,671.305 | 682.279 | 68.228 |
+| ext4 | 31,635 | 373,526,528 | 21,082 | 5.2711 | 1,881.440 | 156.232 | 15.623 |
+| XFS | 20,235 | 259,659,264 | 20,003 | 4.0238 | 2,090.567 | 236.148 | 23.615 |
+| btrfs | 86,908 | 1,136,934,912 | 20,012 | 10.6920 | 4,671.305 | 418.097 | 41.810 |
 | Cairn, file | 10,000 | 15,360,000 | 10,001 | 2.0001 | 229.325 | 114.287 | 11.429 |
 | Cairn, vector | 10,000 | 15,360,000 | 10,001 | 2.0001 | 6.446 | 6.443 | 0.644 |
 
@@ -284,10 +291,10 @@ Append 4 KiB to one file 10,000 times, each followed by `fdatasync`. Each genera
 | Filesystem | Writes | Bytes written | Flushes | Requests/op | Wall ms | CPU ms | CPU µs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | ext4 | 30,387 | 261,660,672 | 20,254 | 5.0641 | 1,652.545 | 94.533 | 9.453 |
-| XFS | 20,020 | 56,776,704 | 20,000 | 4.0020 | 1,310.180 | 86.977 | 8.698 |
-| btrfs | 117,951 | 1,522,540,544 | 20,018 | 13.7969 | 3,684.773 | 586.214 | 58.621 |
-| Cairn, file | 10,000 | 46,080,000 | 10,000 | 2.0000 | 334.625 | 156.031 | 15.603 |
-| Cairn, vector | 10,000 | 46,080,000 | 10,000 | 2.0000 | 10.016 | 10.004 | 1.000 |
+| XFS | 20,020 | 56,776,704 | 20,000 | 4.0020 | 1,310.180 | 113.381 | 11.338 |
+| btrfs | 117,879 | 1,521,360,896 | 20,018 | 13.7897 | 3,684.773 | 586.214 | 58.621 |
+| Cairn, file | 10,000 | 46,080,000 | 10,000 | 2.0000 | 275.004 | 156.031 | 15.603 |
+| Cairn, vector | 10,000 | 46,080,000 | 10,000 | 2.0000 | 11.398 | 11.371 | 1.137 |
 
 ### Database
 
@@ -300,22 +307,22 @@ The first five rows end at the last `fdatasync`. The next five include a volume 
 | ext4 | 11,250 | 81,920,000 | 1,250 | 1.2500 | 325.992 | 58.472 | 5.847 |
 | XFS | 11,250 | 81,920,000 | 1,250 | 1.2500 | 337.104 | 24.470 | 2.447 |
 | btrfs | 26,455 | 455,827,456 | 2,504 | 2.8959 | 801.544 | 197.916 | 19.792 |
-| Cairn, file | 1,250 | 82,560,000 | 1,250 | 0.2500 | 95.848 | 60.761 | 6.076 |
+| Cairn, file | 1,250 | 82,560,000 | 1,250 | 0.2500 | 76.557 | 60.761 | 6.076 |
 | Cairn, vector | 1,250 | 82,560,000 | 1,250 | 0.2500 | 17.099 | 17.080 | 1.708 |
 | ext4, with writeback | 11,253 | 81,936,384 | 1,252 | 1.2505 | 326.177 | 58.497 | 5.850 |
 | XFS, with writeback | 11,251 | 81,927,680 | 1,252 | 1.2503 | 337.220 | 24.488 | 2.449 |
 | btrfs, with writeback | 26,906 | 463,175,680 | 2,506 | 2.9412 | 818.430 | 208.119 | 20.812 |
-| Cairn, file, with writeback | 10,231 | 163,132,416 | 1,253 | 1.1484 | 317.932 | 146.913 | 14.691 |
-| Cairn, vector, with writeback | 10,231 | 163,132,416 | 1,253 | 1.1484 | 22.530 | 22.484 | 2.248 |
+| Cairn, file, with writeback | 10,233 | 163,083,264 | 1,253 | 1.1486 | 251.336 | 146.913 | 14.691 |
+| Cairn, vector, with writeback | 10,233 | 163,083,264 | 1,253 | 1.1486 | 22.530 | 22.484 | 2.248 |
 | ext4, setup | 268 | 1,073,909,760 | 4 | 0.2656 | 357.896 | 126.622 | 123.654 |
-| XFS, setup | 259 | 1,073,760,256 | 2 | 0.2549 | 400.908 | 106.804 | 104.301 |
-| btrfs, setup | 585 | 1,078,992,896 | 2 | 0.5781 | 562.953 | 136.396 | 133.199 |
-| Cairn, file, setup | 2,476 | 1,138,479,104 | 2 | 2.4199 | 7,501.873 | 236.483 | 230.940 |
-| Cairn, vector, setup | 2,476 | 1,138,479,104 | 2 | 2.4199 | 74.949 | 74.789 | 73.036 |
+| XFS, setup | 259 | 1,073,754,112 | 2 | 0.2549 | 311.353 | 106.804 | 104.301 |
+| btrfs, setup | 585 | 1,078,992,896 | 2 | 0.5781 | 361.233 | 118.874 | 116.088 |
+| Cairn, file, setup | 2,484 | 1,138,454,528 | 2 | 2.4277 | 282.815 | 162.863 | 159.046 |
+| Cairn, vector, setup | 2,484 | 1,138,454,528 | 2 | 2.4277 | 74.949 | 79.636 | 77.770 |
 
 Eight overwrites put 65,536 data bytes in one record. Each overwrite has a 21-byte key and length for the run and a 39-byte inode change. With 20 bytes for the length, generation and checksum chain, the overhead is 500 bytes. Rounding the record to 512-byte sectors adds 12 bytes, for 66,048 bytes per batch or 8,256 per overwrite. Rounding to a 4 KiB block instead would add 3,596 bytes, giving 8,704 per overwrite and costing another 4,480,000 bytes across 1,250 barriers.
 
-The 10,000 writes touch 9,589 different pages. The log takes 82,560,000 bytes. The checkpoint writes 78,553,088 bytes of data in place and 2,019,328 bytes of metadata. Its 8,981 writes and three flushes take a median 208.214 ms on the backing file.
+The 10,000 writes touch 9,589 different pages. The log takes 82,560,000 bytes. The checkpoint writes 78,553,088 bytes of data in place and 1,970,176 bytes of metadata. Its 8,983 writes and three flushes take a median 174.779 ms on the backing file.
 
 ### Removal
 
@@ -325,14 +332,14 @@ Remove all 12,815 entries and sync the volume. For the store criterion, unpack t
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | ext4 | 14 | 6,725,632 | 2 | 0.0012 | 41.471 | 38.406 | 2.997 |
 | XFS | 104 | 3,397,120 | 3 | 0.0083 | 79.451 | 27.210 | 2.123 |
-| btrfs | 27 | 401,408 | 2 | 0.0050 | 160.276 | 138.685 | 10.822 |
-| Cairn, file | 4 | 86,016 | 2 | 0.0005 | 9.486 | 9.416 | 0.735 |
-| Cairn, vector | 4 | 86,016 | 2 | 0.0005 | 9.458 | 9.409 | 0.734 |
+| btrfs | 27 | 401,408 | 2 | 0.0050 | 171.374 | 151.839 | 11.849 |
+| Cairn, file | 12 | 61,440 | 2 | 0.0011 | 10.626 | 10.259 | 0.801 |
+| Cairn, vector | 12 | 61,440 | 2 | 0.0011 | 9.458 | 9.409 | 0.734 |
 | ext4, store alone | 8 | 1,511,424 | 2 | 0.0036 | 8.848 | 7.890 | 2.806 |
 | XFS, store alone | 24 | 775,168 | 3 | 0.0096 | 13.858 | 4.895 | 1.741 |
-| btrfs, store alone | 27 | 401,408 | 2 | 0.0103 | 11.826 | 10.546 | 3.750 |
-| Cairn, file, store alone | 4 | 86,016 | 2 | 0.0021 | 1.721 | 1.649 | 0.586 |
-| Cairn, vector, store alone | 4 | 86,016 | 2 | 0.0021 | 1.566 | 1.566 | 0.557 |
+| btrfs, store alone | 23 | 335,872 | 2 | 0.0089 | 11.826 | 10.546 | 3.750 |
+| Cairn, file, store alone | 4 | 28,672 | 2 | 0.0021 | 1.721 | 1.845 | 0.656 |
+| Cairn, vector, store alone | 4 | 28,672 | 2 | 0.0021 | 1.716 | 1.714 | 0.610 |
 
 ## Stages
 

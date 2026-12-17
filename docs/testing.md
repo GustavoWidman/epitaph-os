@@ -60,19 +60,26 @@ A range that overlaps that of the other side is no difference. Linux guards syst
 ### Cairn
 
 ```sh
-nix develop -c cargo test --locked -p cairn --all-targets
+nix develop -c cargo test --locked -p cairn -p cairn-check --all-targets
+nix develop -c cargo run --locked -p cairn-check -- volume.img
 nix develop -c cargo xtask bench cairn --arch aarch64 --rounds 3
 ```
 
-The host test job runs the Cairn tests as part of the workspace. They check
+The host test job runs both crates as part of the workspace. The read-only
+checker reports every fault it finds with a block, sector, item or object
+number. It exits zero only for a clean image. Hand-built images exercise
+checksum, record chain, tree, allocation, size and namespace diagnostics.
+The Cairn tests run the checker on formatted images and at recovery,
+including every simulated cut. They check
 tree splits and removal, log wrap, a missing data write, loss of each sector
 of an append, fallback to the other superblock, and overwrites in place and
-in new blocks. They also check the size of a database batch and that adjacent
+in new blocks. A sparse device over 1 TiB checks the precise set of bitmap
+and index pages written at a checkpoint. The tests also check the size of a database batch and that adjacent
 appends go to their final blocks in one request. The power-cut test discards
 all writes since the last completed flush at each of the 20,000 writes and
 20,001 flushes of the small-file and append loads. It reads both superblocks
 and replays up to the cut. To avoid quadratic work it reuses the result for
-the identical log prefix. The simulated device checks that no flushed sector
+the identical log prefix in both the mount and the independent checker. The simulated device checks that no flushed sector
 changed. The test checks the new durable bytes and names, and tracks every item replaced or
 removed during replay to check that earlier changes survive. Every 2,048
 writes and after each load it mounts from scratch and checks the entire
@@ -80,7 +87,11 @@ durable prefix.
 
 A second simulator mounts each sampled disk image from scratch. It checks
 the complete directory and file contents against an in-memory model after
-reordering, dropping and tearing writes between flushes. The default run
+reordering, dropping and tearing writes between flushes. A separate sequence
+cuts power during rename, replacement, exchange and changes of length
+across the inline boundary. Only a torn tail or missing direct write may
+be discarded. The recovered prefix must pass every consistency check.
+The default run
 uses seed 7920 and 200 random operations in each of three setups. Run
 `nix develop -c cargo test --locked -p cairn power_cut_sweep -- --ignored`
 for 40 seeds and 300 operations per setup.
