@@ -282,6 +282,33 @@ mod tests {
     }
 
     #[test]
+    fn fused_nan_order_and_zero_signs() {
+        // Intel SDM volume 1, table 14-17 gives the product's
+        // arguments priority over the addend, even for negative FMA.
+        let format = Format::new(64);
+        let quiet = 0x7ff8_0000_0000_0171;
+        let signaling = 0xfff0_0000_0000_0222;
+        let one = 1f64.to_bits();
+        let inf = f64::INFINITY.to_bits();
+        for (args, result, flags) in [
+            ([quiet, signaling, signaling], quiet, 1),
+            ([one, signaling, quiet], signaling | 1 << 51, 1),
+            ([0, inf, quiet], quiet, 0),
+            ([0, inf, one], 0xfff8_0000_0000_0000, 1),
+            ([0, one, 0], 1 << 63, 0),
+        ] {
+            let mut status = Mxcsr::default();
+            assert_eq!(format.fused(args, true, true, &mut status), result);
+            assert_eq!(status.0 & 63, flags);
+        }
+        for mode in 0..4 {
+            let mut status = Mxcsr(0x1f80 | mode << 13);
+            let result = format.fused([one; 3], false, true, &mut status);
+            assert_eq!(result, u64::from(mode == 1) << 63);
+        }
+    }
+
+    #[test]
     fn fused_cancellation() {
         let format = Format::new(64);
         let tiny = f64::from_bits(1);
