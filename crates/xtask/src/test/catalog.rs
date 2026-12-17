@@ -498,8 +498,12 @@ impl Image {
                         .iter()
                         .filter(|case| expected.contains(&format!("swap::{case}")))
                         .map(|case| {
-                            let model = (*case == "model").then(swap_model).flatten();
-                            let args = model.unwrap_or_default();
+                            let args = match *case {
+                                "model" => swap_run("EPITAPH_SWAP_MODEL"),
+                                "stress" => swap_run("EPITAPH_SWAP_STRESS"),
+                                _ => None,
+                            };
+                            let args = args.unwrap_or_default();
                             format!("{case} /libexec/swap {case} {SWAP_DISK}{args}\n")
                         })
                         .collect(),
@@ -589,19 +593,45 @@ const SWAP_MEMORY_MIB: u32 = 256;
 pub(crate) const SWAP_DISK_MIB: u64 = 768;
 /// Where the swap boot finds its blank disk, after its root's.
 const SWAP_DISK: &str = "/dev/vdb";
-/// The seed and the number of steps of `swap::model` that
-/// `EPITAPH_SWAP_MODEL` gives as `<seed>` or `<seed>:<steps>`, as
-/// arguments of the case.
-fn swap_model() -> Option<String> {
-    let value = std::env::var("EPITAPH_SWAP_MODEL").ok()?;
+/// The swap boot's small disk, in MiB, which fails the writes of some of
+/// its pages and the reads of others.
+pub(crate) const SWAP_FAULTY_MIB: u64 = 4;
+/// The pages of the small disk whose writes fail, and those whose reads do:
+/// `FAILED_WRITES` and `FAILED_READS` of `/libexec/swap`.
+pub(crate) const SWAP_FAILED_WRITES: std::ops::Range<u64> = 1..257;
+pub(crate) const SWAP_FAILED_READS: std::ops::Range<u64> = 257..513;
+
+/// The seed and the number of steps of `swap::model` or `swap::stress`
+/// that `variable` gives as `<seed>` or `<seed>:<steps>`, as arguments of
+/// the case.
+fn swap_run(variable: &str) -> Option<String> {
+    let value = std::env::var(variable).ok()?;
     let (seed, steps) = value.split_once(':').unwrap_or((&value, ""));
     Some(format!(" {seed} {steps}").trim_end().to_string())
 }
 
 /// The cases of `/libexec/swap` that the swap boot runs, in order.
-const SWAP_TESTS: [&str; 13] = [
-    "tools", "touch", "fork", "advice", "remap", "lock", "peek", "off", "short", "priority",
-    "cgroup", "model", "timings",
+const SWAP_TESTS: [&str; 20] = [
+    "tools",
+    "touch",
+    "fork",
+    "advice",
+    "remap",
+    "lock",
+    "peek",
+    "off",
+    "short",
+    "priority",
+    "cgroup",
+    "model",
+    "small",
+    "reach",
+    "limited",
+    "on_loop",
+    "failing",
+    "racing_off",
+    "stress",
+    "timings",
 ];
 
 /// A crash test: `writer` runs `/libexec/crash` with `workload` on a copy

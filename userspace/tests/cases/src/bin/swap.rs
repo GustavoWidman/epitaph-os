@@ -12,17 +12,19 @@
 
 use std::ffi::c_int;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use cases::corefile::{self, CoreFile};
 use cases::groups::{spawn_in, Group};
 use cases::memory::{check, Region, MAP_ANONYMOUS, MAP_PRIVATE, PAGE, PROT_READ, PROT_RW};
 use cases::raw::{at, call, text, Sys};
-use cases::supervise::{close, end_with_parent};
+use cases::supervise::{close, end_with_parent, shared};
+use cases::turns::is_epitaph;
 use cases::{fail, sys};
 
 const MADV_WILLNEED: c_int = 3;
@@ -42,8 +44,11 @@ const EINTR: i32 = 4;
 const ENOMEM: i32 = 12;
 const EBUSY: i32 = 16;
 const EISDIR: i32 = 21;
+const EAGAIN: i32 = 11;
+const EFAULT: i32 = 14;
 const EINVAL: i32 = 22;
 const ETXTBSY: i32 = 26;
+const ETIMEDOUT: i32 = 110;
 
 const SWAP_FLAG_PREFER: u32 = 0x8000;
 const SIGKILL: c_int = 9;
@@ -62,6 +67,13 @@ const SWAPS_HEAD: &str = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
 const SWAP_FILE: &str = "/swapfile";
 /// Where `swap::peek` has a core dump written.
 const CORE: &str = "/tmp/swap-core";
+/// The swap boot's small disk that fails the writes of the pages in
+/// `FAILED_WRITES` and the reads of those in `FAILED_READS`.
+const FAULTY_DISK: &str = "/dev/vdc";
+const FAILED_WRITES: Range<u64> = 1..257;
+const FAILED_READS: Range<u64> = 257..513;
+/// The steps of each thread of `swap::stress` by default.
+const STRESS_STEPS: usize = 10000;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -77,13 +89,21 @@ fn main() {
                         .unwrap_or_else(|_| fail(format!("{text:?} is not a number")))
                 })
             };
-            run(case, disk, number(3, 0x5eed), number(4, 1500) as usize);
+            let steps = args.get(4).map(|_| number(4, 0) as usize);
+            run(case, disk, number(3, 0x5eed), steps);
         }
     }
 }
 
-/// Runs `case` on `disk`; the model takes `seed` and makes `steps` steps.
-fn run(case: &str, disk: &str, seed: u64, steps: usize) {
+/// Runs `case` on `disk`; the model and the stress take `seed` and make
+/// `steps` steps, or as many as they make by default.
+fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
+    if case != "hold-args" {
+        // What a case that failed left on.
+        for area in swaps() {
+            let _ = swapoff(&area.name);
+        }
+    }
     match case {
         "touch" => touch(disk),
         "fork" => forked(disk),
@@ -95,7 +115,16 @@ fn run(case: &str, disk: &str, seed: u64, steps: usize) {
         "short" => short(disk),
         "priority" => priority(disk),
         "cgroup" => cgroup(disk),
-        "model" => model(disk, seed, steps),
+        "model" => model(disk, seed, steps.unwrap_or(1500)),
+        "small" => small(disk),
+        "reach" => reach(disk),
+        "limited" => limited(disk),
+        "on_loop" => on_loop(disk),
+        "failing" => failing(disk),
+        "racing_off" => racing_off(disk),
+        "stress" => stress(disk, seed, steps.unwrap_or(STRESS_STEPS)),
+        // What `reach` runs in a program of its own.
+        "hold-args" => hold_args(),
         "tools" => tools(disk),
         "timings" => timings(disk),
         _ => fail(format!("no case {case}")),
@@ -154,6 +183,30 @@ fn expect(region: &Region, pages: Range<usize>, seed: Option<u64>, what: &str) {
         fail(format!(
             "{what}: word {at} of page {page} is {got:#x}, not {wanted:#x}"
         ));
+    }
+}
+
+/// Numbers that follow from a seed: splitmix64.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    /// A range of at most `most` pages of `pages`.
+    fn range(&mut self, pages: usize, most: usize) -> Range<usize> {
+        let start = self.below(pages);
+        let len = 1 + self.below(most.min(pages - start));
+        start..start + len
     }
 }
 
@@ -1044,6 +1097,40 @@ fn off(disk: &str) {
     check("the holder's VmSwap after swapoff", swapped_kib(holder), 0);
     close(stop);
     check("the holder", sys::exit_code(sys::wait(holder)), Some(0));
+
+    // How long swapoff takes with half the memory on the area.
+    let area = Area::on(disk, 0);
+    let pages = pages_of(memory() / 2);
+    let (ready, done) = sys::pipe_pair();
+    let (hold, stop) = sys::pipe_pair();
+    let holder = sys::spawn(|| {
+        end_with_parent();
+        close(ready);
+        close(stop);
+        let region = private(pages);
+        fill(&region, 0..pages, 52);
+        page_out(&region, 0..pages);
+        close(done);
+        let _ = sys::read_to_end(hold);
+        match wrong_at(region.at, 0..pages, Some(52)) {
+            Some(_) => 1,
+            None => 0,
+        }
+    });
+    close(done);
+    close(hold);
+    let _ = sys::read_to_end(ready);
+    close(ready);
+    let start = Instant::now();
+    area.off();
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+    cases::bench::report()(&format!("swap_off_{pages}_pages"), elapsed, "ms");
+    close(stop);
+    check(
+        "the larger holder",
+        sys::exit_code(sys::wait(holder)),
+        Some(0),
+    );
 }
 
 /// `swapoff` with less memory than the pages on the area need fails, and
@@ -1311,25 +1398,6 @@ fn model(disk: &str, seed: u64, steps: usize) {
         Data(u64),
         /// Given to `MADV_FREE`: the data or zeros until written.
         Either(u64),
-    }
-
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        }
-        fn below(&mut self, n: usize) -> usize {
-            (self.next() % n as u64) as usize
-        }
-        fn range(&mut self, pages: usize, most: usize) -> Range<usize> {
-            let start = self.below(pages);
-            let len = 1 + self.below(most.min(pages - start));
-            start..start + len
-        }
     }
 
     fn agrees(base: *const u8, page: usize, state: Page) -> bool {
@@ -1674,4 +1742,886 @@ fn timings(disk: &str) {
     }
     drop(region);
     area.off();
+}
+
+// What the review of swap's failure paths and races checks.
+
+/// An area of fewer slots than a reclaim looks at in one go: a group's
+/// `memory.reclaim` sends its pages there and they come back, and pages
+/// that do not fit stay in memory.
+fn small(disk: &str) {
+    let _ = swapoff(disk);
+    let pages: u64 = 2048;
+    mkswap(disk, pages, &[]);
+    swapon(disk, 0).unwrap_or_else(|errno| fail(format!("swapon {disk} failed with {errno}")));
+    let area = Area { path: disk.into() };
+    check("the size of a small area", swaps()[0].size, (pages - 1) * 4);
+    let group = Group::new("small", "+memory");
+    let (ready, done) = sys::pipe_pair();
+    let (hold, stop) = sys::pipe_pair();
+    let held = 1024;
+    let child = spawn_in(&group, move || {
+        close(ready);
+        close(stop);
+        let region = private(held);
+        fill(&region, 0..held, 93);
+        close(done);
+        let _ = sys::read_to_end(hold);
+        match wrong_at(region.at, 0..held, Some(93)) {
+            Some((page, at, got)) => {
+                eprintln!("word {at} of page {page} is {got:#x} after memory.reclaim");
+                1
+            }
+            None => 0,
+        }
+    });
+    close(done);
+    close(hold);
+    let _ = sys::read_to_end(ready);
+    close(ready);
+    match group.write("memory.reclaim", 2 * MIB) {
+        Ok(()) | Err(EAGAIN) => {}
+        Err(errno) => fail(format!("memory.reclaim failed with {errno}")),
+    }
+    if group.number("memory.swap.current", "") == 0 {
+        fail("memory.reclaim put nothing of the group on a small area");
+    }
+    close(stop);
+    check("the child", sys::exit_code(sys::wait(child)), Some(0));
+    drop(group);
+
+    let region = private(3000);
+    fill(&region, 0..3000, 94);
+    let _ = region.advise(0..3000, MADV_PAGEOUT);
+    let out = count_swapped(&region, 0..3000) as u64;
+    if out == 0 || out > pages - 1 {
+        fail(format!(
+            "{out} pages went to an area of {} slots",
+            pages - 1
+        ));
+    }
+    expect(&region, 0..3000, Some(94), "pages beyond a full small area");
+    drop(region);
+    area.off();
+}
+
+/// What a word on swap starts with, in the first four bytes of its page.
+const UNTOUCHED: u32 = 0x5a5a_5a5a;
+
+/// A page of its own, on swap, whose first four bytes hold `UNTOUCHED`.
+fn word_on_swap() -> Region {
+    let region = private(1);
+    fill(&region, 0..1, 95);
+    // SAFETY: the page is the region's.
+    unsafe { region.at.cast::<u32>().write_volatile(UNTOUCHED) };
+    page_out(&region, 0..1);
+    region
+}
+
+/// The first four bytes of `region`.
+fn first_word(region: &Region) -> u32 {
+    // SAFETY: the region has a page.
+    unsafe { region.at.cast::<u32>().read_volatile() }
+}
+
+/// What the kernel reads and writes of a program's memory for it reaches
+/// pages on swap: the word that `set_tid_address` names when the thread
+/// ends, which `pthread_join` waits on, the one `CLONE_CHILD_SETTID`
+/// names in a child, futex words, and the arguments and environment that
+/// `/proc/<pid>/cmdline` and `environ` show.
+fn reach(disk: &str) {
+    let area = Area::on(disk, 0);
+    cleared_at_exit();
+    set_in_child();
+    futex_words();
+    arguments();
+    area.off();
+}
+
+/// A thread whose `clear_child_tid` word is on swap ends: the word is 0.
+fn cleared_at_exit() {
+    let region = word_on_swap();
+    let address = region.at as u64;
+    let (tid_of, tid) = std::sync::mpsc::channel();
+    let _ = std::thread::spawn(move || {
+        let _ = tid_of.send(call(Sys::gettid, []).unwrap_or(0));
+        let _ = call(Sys::set_tid_address, [address]);
+        // Ends this thread alone, before the C library would.
+        let _ = call(Sys::exit, [0]);
+        unreachable!("exit returned");
+    });
+    let tid = tid
+        .recv()
+        .unwrap_or_else(|_| fail("the thread said no tid"));
+    // Without a look at the word, which would bring it back.
+    let start = Instant::now();
+    while fs::exists(format!("/proc/self/task/{tid}")).unwrap_or(false) {
+        if start.elapsed() > Duration::from_secs(10) {
+            fail("a thread that called exit goes on");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    check(
+        "the clear_child_tid word on swap of a thread that ended",
+        first_word(&region),
+        0,
+    );
+}
+
+/// A child of `clone` with `CLONE_CHILD_SETTID` finds its tid in the word,
+/// which was on swap.
+fn set_in_child() {
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+    const SIGCHLD: u64 = 17;
+    let region = word_on_swap();
+    let (flags, address) = (CLONE_CHILD_SETTID | SIGCHLD, region.at as u64);
+    let args = match cfg!(target_arch = "x86_64") {
+        true => [flags, 0, 0, address, 0],
+        false => [flags, 0, 0, 0, address],
+    };
+    match call(Sys::clone, args) {
+        Ok(0) => {
+            let tid = call(Sys::gettid, []).unwrap_or(0) as u32;
+            let status = if first_word(&region) == tid { 0 } else { 1 };
+            // SAFETY: the child ends here, as a child of fork would.
+            unsafe { sys::_exit(status) }
+        }
+        Ok(child) => check(
+            "the word on swap that CLONE_CHILD_SETTID names, in the child",
+            sys::exit_code(sys::wait(child as sys::Pid)),
+            Some(0),
+        ),
+        Err(errno) => fail(format!("clone failed with {errno}")),
+    }
+}
+
+/// `FUTEX_WAIT` and `FUTEX_CMP_REQUEUE` compare a word on swap.
+fn futex_words() {
+    const FUTEX_WAIT_PRIVATE: u64 = 128;
+    const FUTEX_CMP_REQUEUE_PRIVATE: u64 = 4 | 128;
+    let region = word_on_swap();
+    let address = region.at as u64;
+    let timeout = [0i64, 20_000_000];
+    let waited = call(
+        Sys::futex,
+        [
+            address,
+            FUTEX_WAIT_PRIVATE,
+            u64::from(UNTOUCHED),
+            timeout.as_ptr() as u64,
+            0,
+            0,
+        ],
+    );
+    check("FUTEX_WAIT on a word on swap", waited, Err(ETIMEDOUT));
+    page_out(&region, 0..1);
+    let requeued = call(
+        Sys::futex,
+        [
+            address,
+            FUTEX_CMP_REQUEUE_PRIVATE,
+            1,
+            1,
+            address + 4,
+            u64::from(UNTOUCHED),
+        ],
+    );
+    check("FUTEX_CMP_REQUEUE on a word on swap", requeued, Ok(0));
+}
+
+/// A program whose arguments and environment are on swap: `cmdline` and
+/// `environ` show them.
+fn arguments() {
+    let argument = "a".repeat(8 * PAGE);
+    let variable = "e".repeat(8 * PAGE);
+    let mut child = Command::new("/libexec/swap")
+        .args(["hold-args", &argument])
+        .env("SWAP_HELD", &variable)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|err| fail(format!("/libexec/swap hold-args: {err}")));
+    let mut line = String::new();
+    let out = child.stdout.take().expect("a pipe");
+    BufReader::new(out)
+        .read_line(&mut line)
+        .unwrap_or_else(|err| fail(format!("reading what hold-args says: {err}")));
+    if line != "ready\n" {
+        fail(format!("hold-args says {line:?}"));
+    }
+    let pid = child.id();
+    let read = |file: &str| {
+        fs::read(format!("/proc/{pid}/{file}"))
+            .unwrap_or_else(|err| fail(format!("/proc/{pid}/{file}: {err}")))
+    };
+    let wanted = format!("/libexec/swap\0hold-args\0{argument}\0");
+    let cmdline = read("cmdline");
+    if cmdline != wanted.as_bytes() {
+        fail(format!(
+            "cmdline of arguments on swap is {} bytes and not {}",
+            cmdline.len(),
+            wanted.len()
+        ));
+    }
+    let wanted = format!("SWAP_HELD={variable}\0");
+    let environ = read("environ");
+    if !environ
+        .windows(wanted.len())
+        .any(|place| place == wanted.as_bytes())
+    {
+        fail(format!(
+            "environ of an environment on swap, of {} bytes, leaves out SWAP_HELD",
+            environ.len()
+        ));
+    }
+    drop(child.stdin.take());
+    let status = child
+        .wait()
+        .unwrap_or_else(|err| fail(format!("waiting for hold-args: {err}")));
+    check("hold-args", status.code(), Some(0));
+}
+
+/// Pushes the pages that hold nothing but the arguments and environment of
+/// this program out, says `ready`, and waits for the end of its input.
+fn hold_args() {
+    let stat = fs::read_to_string("/proc/self/stat")
+        .unwrap_or_else(|err| fail(format!("/proc/self/stat: {err}")));
+    let after = &stat[stat.rfind(')').expect("a name") + 2..];
+    // The first is field 3; `arg_start` is 48 and `env_end` 51.
+    let fields: Vec<u64> = after
+        .split_whitespace()
+        .map(|field| field.parse().unwrap_or(0))
+        .collect();
+    let (start, end) = (fields[45], fields[48]);
+    let page = PAGE as u64;
+    let (first, last) = (start.div_ceil(page) * page, end / page * page);
+    if last <= first {
+        fail(format!(
+            "arguments from {start:#x} to {end:#x} fill no page"
+        ));
+    }
+    call(Sys::madvise, [first, last - first, MADV_PAGEOUT as u64])
+        .unwrap_or_else(|errno| fail(format!("MADV_PAGEOUT failed with {errno}")));
+    let entries = {
+        let file =
+            File::open("/proc/self/pagemap").unwrap_or_else(|err| fail(format!("pagemap: {err}")));
+        let mut bytes = vec![0u8; ((last - first) / page * 8) as usize];
+        file.read_exact_at(&mut bytes, first / page * 8)
+            .unwrap_or_else(|err| fail(format!("reading pagemap: {err}")));
+        bytes
+            .chunks(8)
+            .filter(|entry| u64::from_ne_bytes((*entry).try_into().unwrap()) & SWAPPED != 0)
+            .count()
+    };
+    if entries == 0 {
+        fail("no page of the arguments went to swap");
+    }
+    println!("ready");
+    let _ = std::io::stdout().flush();
+    let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+}
+
+/// A group that may put nothing on swap, at its limit over and over, and
+/// whose `memory.reclaim` fails, leaves swap to the others: a process of
+/// another group that reads into more memory than its limit, and needs
+/// swap for it, goes on.
+fn limited(disk: &str) {
+    let area = Area::on(disk, 0);
+    let stuck = Group::new("stuck", "+memory");
+    stuck.set("memory.max", 8 * MIB);
+    stuck.set("memory.swap.max", 0);
+    let needy = Group::new("needy", "+memory");
+    needy.set("memory.max", 32 * MIB);
+
+    // What the needy one reads, in memory before it does, so that those
+    // pages are not its group's to give back.
+    const SOURCE: &str = "/swap-source";
+    let source = private(256);
+    fill(&source, 0..256, 96);
+    // SAFETY: the region is 256 pages long.
+    let bytes = unsafe { std::slice::from_raw_parts(source.at, 256 * PAGE) };
+    fs::write(SOURCE, bytes).unwrap_or_else(|err| fail(format!("{SOURCE}: {err}")));
+    drop(source);
+    let _ = fs::read(SOURCE);
+
+    let done = shared::<1>();
+    let pressing = sys::spawn(|| {
+        end_with_parent();
+        let _held = spawn_in(&stuck, || {
+            let region = private(4 * MIB / PAGE);
+            fill(&region, 0..region.pages, 97);
+            loop {
+                // SAFETY: pause only waits.
+                unsafe { sys::pause() };
+            }
+        });
+        while done[0].load(Ordering::SeqCst) == 0 {
+            let _ = stuck.write("memory.reclaim", MIB);
+            let over = spawn_in(&stuck, || {
+                let region = private(16 * MIB / PAGE);
+                fill(&region, 0..region.pages, 98);
+                0
+            });
+            let _ = sys::wait(over);
+        }
+        0
+    });
+
+    let reader = spawn_in(&needy, || {
+        let file = File::open(SOURCE).unwrap_or_else(|err| fail(format!("{SOURCE}: {err}")));
+        let chunks = 64;
+        let region = private(chunks * 256);
+        for round in 0..3 {
+            for chunk in 0..chunks {
+                // SAFETY: the chunk lies in the region.
+                let into =
+                    unsafe { std::slice::from_raw_parts_mut(region.page(chunk * 256), 256 * PAGE) };
+                if let Err(err) = file.read_exact_at(into, 0) {
+                    eprintln!("reading chunk {chunk} of round {round}: {err}");
+                    return 1;
+                }
+            }
+            for chunk in 0..chunks {
+                let base = region.page(chunk * 256);
+                if let Some((page, at, got)) = wrong_at(base, 0..256, Some(96)) {
+                    eprintln!(
+                        "round {round}: word {at} of page {page} of chunk {chunk} is {got:#x}"
+                    );
+                    return 1;
+                }
+            }
+        }
+        0
+    });
+    let status = sys::wait(reader);
+    done[0].store(1, Ordering::SeqCst);
+    let _ = sys::wait(pressing);
+    let _ = fs::remove_file(SOURCE);
+    if sys::exit_code(status) != Some(0) {
+        fail(format!(
+            "a process that needed swap beside a group that may have none ended with {status:#x}"
+        ));
+    }
+    drop((stuck, needy));
+    area.off();
+}
+
+/// A swap file on an ext4 filesystem that a loop device holds is refused,
+/// as a loop device is: writing to it allocates memory. Linux takes it.
+fn on_loop(_disk: &str) {
+    const IMAGE: &str = "/swap-loop.img";
+    const MOUNT: &str = "/swap-loop";
+    const FILE: &str = "/swap-loop/swapfile";
+    let shell = |script: &str| {
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("PATH=/nix/profile/disk:/nix/profile/bin:/bin; {script}"),
+            ])
+            .status()
+            .unwrap_or_else(|err| fail(format!("{script}: {err}")));
+        if !status.success() {
+            fail(format!("{script}: {status}"));
+        }
+    };
+    shell(&format!(
+        "umount {MOUNT} 2>/dev/null; rm -f {IMAGE}; truncate -s 32M {IMAGE} && \
+         mkfs.ext4 -q -F -b 4096 {IMAGE} && mkdir -p {MOUNT} && \
+         mount -t ext4 -o loop {IMAGE} {MOUNT} && \
+         dd if=/dev/zero of={FILE} bs=1M count=8 conv=fsync status=none"
+    ));
+    mkswap(FILE, 2048, &[]);
+    let result = swapon(FILE, 0);
+    if result.is_ok() {
+        swapoff(FILE).unwrap_or_else(|errno| fail(format!("swapoff {FILE} failed with {errno}")));
+    }
+    let wanted = if is_epitaph() { Err(EINVAL) } else { Ok(()) };
+    check("swapon of a file on a loop device", result, wanted);
+    shell(&format!("umount {MOUNT} && rm -f {IMAGE} && rmdir {MOUNT}"));
+}
+
+/// The slots on swap of `pages` of `region` in process `pid`, as its
+/// pagemap says.
+fn slots_in(pid: sys::Pid, region: &Region, pages: Range<usize>) -> Vec<Option<u64>> {
+    let path = format!("/proc/{pid}/pagemap");
+    let file = File::open(&path).unwrap_or_else(|err| fail(format!("{path}: {err}")));
+    let mut bytes = vec![0u8; pages.len() * 8];
+    let first = region.page(pages.start) as u64 / PAGE as u64;
+    file.read_exact_at(&mut bytes, first * 8)
+        .unwrap_or_else(|err| fail(format!("reading {path}: {err}")));
+    bytes
+        .chunks(8)
+        .map(|entry| u64::from_ne_bytes(entry.try_into().unwrap()))
+        .map(|entry| (entry & SWAPPED != 0).then(|| slot_of(entry).1))
+        .collect()
+}
+
+/// `process_vm_readv` of `pages` of `region` in process `pid` into `local`.
+fn read_remote(
+    pid: sys::Pid,
+    local: &Region,
+    region: &Region,
+    pages: Range<usize>,
+) -> Result<u64, i32> {
+    let len = (pages.len() * PAGE) as u64;
+    let mine = [local.at as u64, len];
+    let theirs = [region.page(pages.start) as u64, len];
+    call(
+        Sys::process_vm_readv,
+        [
+            pid as u64,
+            mine.as_ptr() as u64,
+            1,
+            theirs.as_ptr() as u64,
+            1,
+            0,
+        ],
+    )
+}
+
+/// Turns on the small disk that fails some writes and reads, with `bad`
+/// pages that are never used.
+fn faulty_area(bad: &[u32]) -> Area {
+    let _ = swapoff(FAULTY_DISK);
+    mkswap(FAULTY_DISK, pages_in(FAULTY_DISK), bad);
+    swapon(FAULTY_DISK, 0)
+        .unwrap_or_else(|errno| fail(format!("swapon {FAULTY_DISK} failed with {errno}")));
+    Area {
+        path: FAULTY_DISK.into(),
+    }
+}
+
+/// A disk that fails some writes and reads. Pages whose writes failed stay
+/// in memory and hold what they did, and those whose reads fail cannot be
+/// read with `process_vm_readv`. Once nothing names them their slots are
+/// free and the group's swap is given back, also when the last entry goes
+/// while the write or the read is under way.
+fn failing(_disk: &str) {
+    let group = Group::new("failing", "+memory");
+
+    // Slots are given out from the first, whose writes fail.
+    let area = faulty_area(&[]);
+    let writer = spawn_in(&group, || {
+        let region = private(64);
+        fill(&region, 0..64, 101);
+        let _ = region.advise(0..64, MADV_PAGEOUT);
+        expect(&region, 0..64, Some(101), "pages whose writes failed");
+        drop(region);
+        // munmap while MADV_PAGEOUT writes.
+        for round in 0..24usize {
+            let region = private(8);
+            fill(&region, 0..8, 102);
+            let (at, len) = (region.at as u64, (8 * PAGE) as u64);
+            let started = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    started.store(true, Ordering::SeqCst);
+                    let _ = call(Sys::madvise, [at, len, MADV_PAGEOUT as u64]);
+                });
+                scope.spawn(|| {
+                    while !started.load(Ordering::SeqCst) {
+                        std::hint::spin_loop();
+                    }
+                    for _ in 0..(round % 8) * 2000 {
+                        std::hint::spin_loop();
+                    }
+                    let _ = call(Sys::munmap, [at, len]);
+                });
+            });
+            std::mem::forget(region);
+        }
+        0
+    });
+    check("the writer", sys::exit_code(sys::wait(writer)), Some(0));
+    all_given_back(&group, "after failed writes");
+    area.off();
+
+    // Past the slots whose writes fail, to those whose reads do: each
+    // round's child frees its pages while another process reads them.
+    let skipped: Vec<u32> = (FAILED_WRITES.start as u32..FAILED_WRITES.end as u32).collect();
+    let area = faulty_area(&skipped);
+    for round in 0..24usize {
+        let (ready, done) = sys::pipe_pair();
+        let (go, going) = sys::pipe_pair();
+        let pages = 8;
+        let region = private(pages);
+        let child = spawn_in(&group, || {
+            end_with_parent();
+            close(ready);
+            close(going);
+            fill(&region, 0..pages, 103);
+            let _ = region.advise(0..pages, MADV_PAGEOUT);
+            close(done);
+            let mut byte = [0u8];
+            // SAFETY: a read into a byte of this function.
+            unsafe { sys::read(go, byte.as_mut_ptr().cast(), 1) };
+            for _ in 0..(round % 8) * 1000 {
+                std::hint::spin_loop();
+            }
+            region.unmap(0..pages);
+            0
+        });
+        close(done);
+        close(go);
+        let _ = sys::read_to_end(ready);
+        close(ready);
+        let local = private(pages);
+        sys::write_all(going, b"g").unwrap_or_else(|err| fail(format!("go: {err}")));
+        let _ = read_remote(child, &local, &region, 0..pages);
+        close(going);
+        check(
+            "a child that freed pages being read",
+            sys::exit_code(sys::wait(child)),
+            Some(0),
+        );
+    }
+    all_given_back(&group, "after failed reads");
+
+    // Each page reads back as it was, unless its slot fails reads.
+    let (ready, done) = sys::pipe_pair();
+    let (hold, stop) = sys::pipe_pair();
+    let pages = 128;
+    let region = private(pages);
+    let child = spawn_in(&group, || {
+        end_with_parent();
+        close(ready);
+        close(stop);
+        fill(&region, 0..pages, 104);
+        let _ = region.advise(0..pages, MADV_PAGEOUT);
+        close(done);
+        let _ = sys::read_to_end(hold);
+        0
+    });
+    close(done);
+    close(hold);
+    let _ = sys::read_to_end(ready);
+    close(ready);
+    let slots = slots_in(child, &region, 0..pages);
+    let local = private(1);
+    let mut failed = 0;
+    for (page, slot) in slots.into_iter().enumerate() {
+        let read = read_remote(child, &local, &region, page..page + 1);
+        let fails = slot.is_some_and(|slot| FAILED_READS.contains(&slot));
+        match read {
+            Ok(_) => {
+                let base = local.at.wrapping_sub(page * PAGE);
+                if let Some((_, at, got)) = wrong_at(base, page..page + 1, Some(104)) {
+                    fail(format!("word {at} of page {page} read back as {got:#x}"));
+                }
+                // Linux may still have the page in memory.
+                if fails && is_epitaph() {
+                    fail(format!(
+                        "page {page} read back from slot {slot:?}, which fails"
+                    ));
+                }
+            }
+            Err(EFAULT) if fails => failed += 1,
+            Err(errno) => fail(format!(
+                "reading page {page} in slot {slot:?} failed with {errno}"
+            )),
+        }
+    }
+    if is_epitaph() && failed == 0 {
+        fail("no page went to a slot that fails reads");
+    }
+    close(stop);
+    check("the child", sys::exit_code(sys::wait(child)), Some(0));
+    all_given_back(&group, "at the end");
+    drop(group);
+    area.off();
+}
+
+/// Fails unless no slot of the only area is used, and `group`, whose
+/// processes ended, has nothing on swap. Linux frees the slots of pages
+/// that its swap cache still holds only when it takes those pages back,
+/// whenever that is.
+fn all_given_back(group: &Group, when: &str) {
+    if is_epitaph() {
+        check(&format!("swap used {when}"), swaps()[0].used, 0);
+        check(
+            &format!("the group's swap {when}"),
+            group.number("memory.swap.current", ""),
+            0,
+        );
+    }
+}
+
+/// `swapoff` and `swapon` over and over while a process pushes its pages
+/// out and writes them: each `swapoff` ends, and every page holds what was
+/// last written to it.
+fn racing_off(disk: &str) {
+    let area = Area::on(disk, 0);
+    let done = shared::<1>();
+    let pages = 4096;
+    let worker = sys::spawn(|| {
+        end_with_parent();
+        let region = private(pages);
+        let mut seeds = vec![0u64; pages];
+        let mut rng = Rng(0x0ff);
+        let mut version = 1;
+        let differs = |seeds: &[u64], range: Range<usize>| {
+            range.into_iter().find_map(|page| {
+                let seed = Some(seeds[page]).filter(|&seed| seed != 0);
+                wrong_at(region.at, page..page + 1, seed)
+            })
+        };
+        let mut steps = 0u64;
+        while done[0].load(Ordering::SeqCst) == 0 {
+            let range = rng.range(pages, 64);
+            match rng.below(3) {
+                0 => {
+                    version += 1;
+                    fill(&region, range.clone(), version);
+                    seeds[range].fill(version);
+                }
+                1 => {
+                    let _ = region.advise(range, MADV_PAGEOUT);
+                }
+                _ => {
+                    if let Some((page, at, got)) = differs(&seeds, range) {
+                        eprintln!("step {steps}: word {at} of page {page} is {got:#x}");
+                        return 1;
+                    }
+                }
+            }
+            steps += 1;
+        }
+        if let Some((page, at, got)) = differs(&seeds, 0..pages) {
+            eprintln!("at the end: word {at} of page {page} is {got:#x}");
+            return 1;
+        }
+        0
+    });
+    let mut longest = Duration::ZERO;
+    for round in 0..20 {
+        std::thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        swapoff(disk).unwrap_or_else(|errno| fail(format!("swapoff {round} failed with {errno}")));
+        longest = longest.max(start.elapsed());
+        swapon(disk, 0).unwrap_or_else(|errno| fail(format!("swapon {round} failed with {errno}")));
+    }
+    let longest = longest.as_secs_f64() * 1000.0;
+    cases::bench::report()("swap_racing_off_longest", longest, "ms");
+    done[0].store(1, Ordering::SeqCst);
+    check("the worker", sys::exit_code(sys::wait(worker)), Some(0));
+    area.off();
+}
+
+/// Threads of one process, and of a child it forks, write and check pages
+/// of a region that both together have no room for in memory, drop pieces
+/// of it with `MADV_DONTNEED` and `MADV_FREE` and rewrite them, and push
+/// pieces out with `MADV_PAGEOUT`, all at once. Each page has one thread
+/// that writes it, which checks every word of it against what it last
+/// wrote there, or zero where a drop came near it. From `seed`, `steps`
+/// steps of each thread.
+fn stress(disk: &str, seed: u64, steps: usize) {
+    println!("seed {seed}, {steps} steps");
+    let area = Area::on(disk, 0);
+    // More than the machine holds, so that pages go out while they change.
+    let pages = pages_of(memory() * 5 / 4);
+    let region = private(pages);
+    fill(&region, 0..pages, 1);
+    let child = sys::spawn(|| {
+        end_with_parent();
+        stress_process(&region, seed ^ 0xc41d, steps, "the child");
+        0
+    });
+    stress_process(&region, seed, steps, "the parent");
+    check(
+        "the forked child of the stress",
+        sys::exit_code(sys::wait(child)),
+        Some(0),
+    );
+    drop(region);
+    area.off();
+}
+
+/// The threads of `stress` that write pages, each its own part of them.
+const STRESS_WRITERS: usize = 3;
+
+/// The threads of one process of `stress` on `region`, all of whose pages
+/// hold what seed 1 writes.
+fn stress_process(region: &Region, seed: u64, steps: usize, who: &str) {
+    let pages = region.pages;
+    // How often a drop of each page began or ended: odd while one is on.
+    let drops: Vec<AtomicU32> = (0..pages).map(|_| AtomicU32::new(0)).collect();
+    let part = pages.div_ceil(STRESS_WRITERS);
+    std::thread::scope(|scope| {
+        for writer in 0..STRESS_WRITERS {
+            let drops = &drops;
+            scope.spawn(move || {
+                let own = writer * part..((writer + 1) * part).min(pages);
+                Owner::new(region, drops, own, seed, writer, who).run(steps);
+            });
+        }
+        scope.spawn(|| {
+            let mut rng = Rng(seed ^ 0x9a9e_0047);
+            for _ in 0..steps {
+                let range = rng.range(pages, 256);
+                let advice = match rng.below(8) {
+                    0 => MADV_COLD,
+                    _ => MADV_PAGEOUT,
+                };
+                if let Err(errno) = region.advise(range, advice) {
+                    fail(format!("{who}: madvise {advice} failed with {errno}"));
+                }
+            }
+        });
+    });
+}
+
+/// One thread of `stress` that writes pages: what it knows of them.
+struct Owner<'a> {
+    region: &'a Region,
+    drops: &'a [AtomicU32],
+    own: Range<usize>,
+    rng: Rng,
+    seed: u64,
+    writer: usize,
+    who: &'a str,
+    /// What each page of `own` was last written with.
+    seeds: Vec<u64>,
+    /// The count of drops of each page of `own` if none began or ended
+    /// while it was last written: the page holds all of what was written
+    /// while the count stays.
+    settled: Vec<Option<u32>>,
+    /// The seed of the next write, unique to the thread and the process.
+    next: u64,
+    step: usize,
+}
+
+impl<'a> Owner<'a> {
+    fn new(
+        region: &'a Region,
+        drops: &'a [AtomicU32],
+        own: Range<usize>,
+        seed: u64,
+        writer: usize,
+        who: &'a str,
+    ) -> Owner<'a> {
+        let len = own.len();
+        Owner {
+            region,
+            drops,
+            own,
+            rng: Rng(seed ^ (writer as u64 + 1) << 32),
+            seed,
+            writer,
+            who,
+            seeds: vec![1; len],
+            settled: vec![Some(0); len],
+            next: (seed & 0xff_ffff) << 32 | (writer as u64 + 1) << 28,
+            step: 0,
+        }
+    }
+
+    fn run(mut self, steps: usize) {
+        let pages = self.region.pages;
+        for step in 0..steps {
+            self.step = step;
+            match self.rng.below(20) {
+                0..10 => {
+                    let page = self.own.start + self.rng.below(self.own.len());
+                    self.check(page);
+                    self.write(page);
+                }
+                10..13 => {
+                    for page in self.own_range(16) {
+                        self.check(page);
+                    }
+                }
+                13..15 => {
+                    let range = self.own_range(32);
+                    self.drop_pages(range.clone());
+                    for page in range {
+                        self.check(page);
+                        self.write(page);
+                    }
+                }
+                15..18 => {
+                    let range = self.rng.range(pages, 32);
+                    self.drop_pages(range);
+                }
+                _ => {
+                    for page in self.own_range(32) {
+                        self.check(page);
+                        self.write(page);
+                    }
+                }
+            }
+        }
+        self.step = steps;
+        for page in self.own.clone() {
+            self.check(page);
+        }
+    }
+
+    /// A range of at most `most` of the thread's own pages.
+    fn own_range(&mut self, most: usize) -> Range<usize> {
+        let range = self.rng.range(self.own.len(), most);
+        self.own.start + range.start..self.own.start + range.end
+    }
+
+    /// `MADV_DONTNEED` or `MADV_FREE` of `range`, whose pages may be
+    /// others'.
+    fn drop_pages(&mut self, range: Range<usize>) {
+        let advice = match self.rng.below(2) {
+            0 => MADV_DONTNEED,
+            _ => MADV_FREE,
+        };
+        for page in range.clone() {
+            self.drops[page].fetch_add(1, Ordering::SeqCst);
+        }
+        if let Err(errno) = self.region.advise(range.clone(), advice) {
+            fail(format!(
+                "{}: madvise {advice} failed with {errno}",
+                self.who
+            ));
+        }
+        for page in range {
+            self.drops[page].fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn write(&mut self, page: usize) {
+        let index = page - self.own.start;
+        let before = self.drops[page].load(Ordering::SeqCst);
+        self.next += 1;
+        fill_at(self.region.at, page..page + 1, self.next);
+        let after = self.drops[page].load(Ordering::SeqCst);
+        self.seeds[index] = self.next;
+        self.settled[index] = (before == after && before.is_multiple_of(2)).then_some(after);
+    }
+
+    /// Fails unless every word of `page` holds what was last written there,
+    /// or 0 where a drop came near it since.
+    fn check(&self, page: usize) {
+        let index = page - self.own.start;
+        let before = self.drops[page].load(Ordering::SeqCst);
+        let words = self.region.page(page).cast::<u64>();
+        let mut zeros = 0;
+        for at in 0..WORDS {
+            // SAFETY: the page is the region's, and only this thread
+            // writes it.
+            let got = unsafe { words.add(at).read_volatile() };
+            let wanted = word(self.seeds[index], page, at);
+            if got == wanted {
+                continue;
+            }
+            if got != 0 {
+                fail(format!(
+                    "{}, seed {}, writer {}, step {}: word {at} of page {page} is {got:#x}, not {wanted:#x}",
+                    self.who, self.seed, self.writer, self.step
+                ));
+            }
+            zeros += 1;
+        }
+        let after = self.drops[page].load(Ordering::SeqCst);
+        if zeros > 0 && before == after && self.settled[index] == Some(before) {
+            fail(format!(
+                "{}, seed {}, writer {}, step {}: {zeros} words of page {page} are 0 with no drop near it",
+                self.who, self.seed, self.writer, self.step
+            ));
+        }
+    }
 }
