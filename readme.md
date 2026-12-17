@@ -134,8 +134,9 @@ cargo xtask run aarch64 --net --release --with python3,curl,git
 # the default, or on an emulated one
 cargo xtask run aarch64 --accel emulated
 
-# the boot disk on nvme, virtio-scsi or sata
+# the boot disk on nvme, virtio-scsi, sata or usb
 cargo xtask run x86_64 --disk nvme
+cargo xtask run aarch64 --disk usb
 
 # the aarch64 firmware reads a copy of the efi partition on virtio-mmio.
 # epitaph sees the boot disk and any --with disk on sata
@@ -335,6 +336,7 @@ add each kind of test.
 │   ├── scsi/          # scsi disk commands and the answers to them
 │   ├── ata/           # sata commands, identify data and ahci descriptors
 │   ├── nvme/          # nvme queue pairs, commands and identify data
+│   ├── usb/           # xHCI rings, USB descriptors, bulk storage and HID reports
 │   ├── uevent/        # the events that tell udev of devices, and the requests for one
 │   ├── net/           # tcp/ip as pure state machines, tested over simulated lossy links
 │   ├── filter/        # nftables, iptables' extensions, connection tracking and nat
