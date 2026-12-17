@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::commands::build::build_translator;
 use crate::disk::{write_disk, Size, MIB};
 use crate::initramfs::{add_tests, TestFile};
 use crate::nix_store::{self, closure};
@@ -99,6 +100,13 @@ pub(crate) fn build_disk(
     add_tests(&mut tree, system.suite(), deadline, tests)?;
     for (name, file) in programs {
         tree.insert(format!("{PROGRAMS}/{name}"), Node::file(0o755, read(file)?));
+    }
+    if profile.join("epitaph-translator").is_file() {
+        let translator = build_translator(target)?;
+        tree.insert(
+            format!("{PROGRAMS}/translator"),
+            Node::file(0o755, read(&translator)?),
+        );
     }
     for path in closure(&[profile])? {
         add_store_path(

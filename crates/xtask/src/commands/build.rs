@@ -87,6 +87,18 @@ pub(crate) fn build_service_manager(target: Target) -> Result<PathBuf, String> {
     Ok(file)
 }
 
+pub(crate) fn build_translator(target: Target) -> Result<PathBuf, String> {
+    let dir = workspace_root().join("userspace/translator");
+    run_command(
+        Command::new(dir.join("build")).arg(target.as_str()),
+        "build the translator",
+    )?;
+    Ok(dir
+        .join("target")
+        .join(target.linux_target())
+        .join("release/translator"))
+}
+
 pub(crate) fn build_loader(target: Target) -> Result<(), String> {
     let mut command = Command::new("cargo");
     command.current_dir(workspace_root());
