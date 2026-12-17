@@ -24,6 +24,7 @@ const HOSTFWD_DONE: &str = "/done";
 /// The servers of one boot, which stop when it is dropped.
 pub(super) struct Host {
     big_md5: String,
+    usb: bool,
     http: Server,
     dns: Server,
     /// The host port QEMU forwards to the guest's server.
@@ -31,9 +32,10 @@ pub(super) struct Host {
 }
 
 impl Host {
-    pub(super) fn start() -> Result<Self, String> {
+    pub(super) fn start(usb: bool) -> Result<Self, String> {
         Ok(Self {
             big_md5: net::md5(net::big())?,
+            usb,
             http: Server::start(net::serve_http)?,
             dns: Server::start(net::serve_dns)?,
             hostfwd: net::free_port()?,
@@ -52,7 +54,7 @@ impl Host {
     /// `/etc/test-net`: what the tests need to know, as `name=value` lines
     /// that a shell sources.
     pub(super) fn etc(&self) -> String {
-        format!(
+        let mut page = format!(
             "mac={mac}\nhost={host}\nhttp_port={http}\nbig_path={big_path}\nbig_md5={md5}\n\
              small_path={small_path}\nsmall='{small}'\ndns_server={dns}\ndns_name={name}\n\
              guest_port={guest}\nhostfwd_ready='{ready}'\nhostfwd_page={page}\n\
@@ -71,7 +73,14 @@ impl Host {
             page = HOSTFWD_PAGE,
             requests = HOSTFWD_REQUESTS,
             done = HOSTFWD_DONE,
-        )
+        );
+        if self.usb {
+            // The HTTP benchmark serves this shell file as a 1 KiB response.
+            page.push('#');
+            page.push_str(&" ".repeat(1023 - page.len()));
+            page.push('\n');
+        }
+        page
     }
 
     /// Once the guest's server is up, GETs its page through the forwarded

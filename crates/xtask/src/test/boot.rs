@@ -190,7 +190,10 @@ impl Session {
         };
         fs::create_dir_all(work_dir)
             .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
-        let host = image.card().map(|_| Host::start()).transpose()?;
+        let host = image
+            .card()
+            .map(|_| Host::start(image == Image::UsbNet))
+            .transpose()?;
         let mut disks = Vec::new();
         if image == Image::Ktest {
             disks = null_drive_args(boot.target);
@@ -496,7 +499,9 @@ impl Session {
                         fatal = Some((why, now));
                     }
                 }
-                if let Some(step) = usb::asked(line).filter(|_| image == Image::Usb) {
+                if let Some(step) =
+                    usb::asked(line).filter(|_| matches!(image, Image::Usb | Image::UsbNet))
+                {
                     if let Err(why) = usb::run(&self.monitor, step) {
                         fatal = Some((why, now));
                     }

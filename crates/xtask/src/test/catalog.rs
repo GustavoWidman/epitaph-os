@@ -79,6 +79,8 @@ pub(crate) enum Image {
     E1000e,
     /// Network device tests on QEMU's Intel 82576.
     Igb,
+    /// CDC Ethernet and hot removal on xHCI.
+    UsbNet,
     /// The disk image running the benchmarks of `userspace/tests/fsbench`
     /// against its ext4 root. Only runs when a filter names it, and is
     /// meant for `--release` kernels.
@@ -116,7 +118,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -130,6 +132,7 @@ impl Image {
         Self::Net,
         Self::E1000e,
         Self::Igb,
+        Self::UsbNet,
         Self::Bench,
         Self::Store,
         Self::Hello,
@@ -157,6 +160,7 @@ impl Image {
             Self::Net => "net",
             Self::E1000e => "e1000e",
             Self::Igb => "igb",
+            Self::UsbNet => "usbnet",
             Self::Bench => "fsbench",
             Self::Store => "store",
             Self::Hello => "hello",
@@ -187,7 +191,7 @@ impl Image {
             Self::Sata => Some("sata"),
             Self::Usb => Some("usb"),
             Self::Pressure => Some("pressure"),
-            Self::Net | Self::E1000e | Self::Igb => Some(self.as_str()),
+            Self::Net | Self::E1000e | Self::Igb | Self::UsbNet => Some(self.as_str()),
             Self::Bench => Some("fsbench"),
             Self::Store => Some("store"),
             Self::Hello => Some("hello"),
@@ -239,6 +243,7 @@ impl Image {
             | Self::Net
             | Self::E1000e
             | Self::Igb
+            | Self::UsbNet
             | Self::Bench
             | Self::Store
             | Self::Hello
@@ -315,6 +320,7 @@ impl Image {
             | Self::Net
             | Self::E1000e
             | Self::Igb
+            | Self::UsbNet
             | Self::Bench => Some(disk_image_path(target)),
             Self::Store | Self::Hello | Self::Apps | Self::Debug => {
                 Some(store_image_path(target, self.as_str()))
@@ -378,6 +384,7 @@ impl Image {
             Self::Net => &[super::net::HOSTFWD_TEST],
             Self::E1000e => &["e1000e::hostfwd_host"],
             Self::Igb => &["igb::hostfwd_host"],
+            Self::UsbNet => &["usbnet::hostfwd_host"],
             _ => &[],
         }
     }
@@ -389,7 +396,7 @@ impl Image {
     pub(crate) fn etc(self, expected: &[String]) -> Vec<(&'static str, String)> {
         let suite = self.as_str();
         match self {
-            Self::Bench | Self::Net | Self::E1000e | Self::Igb => {
+            Self::Bench | Self::Net | Self::E1000e | Self::Igb | Self::UsbNet => {
                 let mut scripts: Vec<&str> = expected
                     .iter()
                     .map(String::as_str)
@@ -404,9 +411,27 @@ impl Image {
                 let dir = self.scripts_dir();
                 let run: String = scripts
                     .iter()
-                    .map(|test| format!("{test} /bin/sh {dir}/{test}.sh\n"))
+                    .map(|test| match (self, *test) {
+                        (Self::UsbNet, "ethtool") => "ethtool /bin/sh /etc/driver.sh\n".into(),
+                        (Self::UsbNet, "dhcp") => "dhcp /bin/sh /etc/network.sh\n".into(),
+                        (Self::UsbNet, "traffic" | "unplug") => {
+                            format!("{test} /bin/sh /etc/{test}.sh\n")
+                        }
+                        _ => format!("{test} /bin/sh {dir}/{test}.sh\n"),
+                    })
                     .collect();
-                vec![("test-suite", format!("{suite}\n")), ("test-run", run)]
+                let mut etc = vec![("test-suite", format!("{suite}\n")), ("test-run", run)];
+                if self == Self::UsbNet {
+                    const DRIVER: &str = include_str!("../../../../userspace/tests/usb/driver.sh");
+                    const NETWORK: &str = include_str!("../../../../userspace/tests/usb/network.sh");
+                    const UNPLUG: &str = include_str!("../../../../userspace/tests/usb/unplug.sh");
+                    const TRAFFIC: &str = include_str!("../../../../userspace/tests/usb/traffic.sh");
+                    etc.push(("driver.sh", DRIVER.into()));
+                    etc.push(("network.sh", NETWORK.into()));
+                    etc.push(("unplug.sh", UNPLUG.into()));
+                    etc.push(("traffic.sh", TRAFFIC.into()));
+                }
+                etc
             }
             Self::Scsi | Self::Nvme | Self::Sata | Self::Usb => {
                 let mut run: String = DEVICE_TESTS
@@ -470,6 +495,7 @@ impl Image {
             Self::Net => Some(Model::Virtio),
             Self::E1000e => Some(Model::E1000e),
             Self::Igb => Some(Model::Igb),
+            Self::UsbNet => Some(Model::UsbNet),
             _ => None,
         }
     }
@@ -477,6 +503,7 @@ impl Image {
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
     fn own_tests(self) -> Vec<String> {
         match self {
+            Self::UsbNet => vec!["usbnet::traffic".into(), "usbnet::unplug".into()],
             Self::Pressure => [PRESSURE_TEST, LOOP_TEST, OUT_OF_MEMORY_TEST]
                 .iter()
                 .map(|test| format!("pressure::{test}"))
@@ -825,7 +852,7 @@ impl Suites {
             Image::Rust => &self.rust,
             Image::Nix => &self.nix,
             Image::Disk => &self.disk,
-            Image::Net | Image::E1000e | Image::Igb => &self.net,
+            Image::Net | Image::E1000e | Image::Igb | Image::UsbNet => &self.net,
             Image::Bench => &self.bench,
             Image::Store => &self.store,
             Image::Hello => &self.hello,
@@ -910,6 +937,8 @@ pub(crate) fn boots<'a>(
                 let mut expected: Vec<String> = suites
                     .of(image)
                     .iter()
+                    // usb-net has no cable switch. Its QMP test removes the adapter.
+                    .filter(|test| image != Image::UsbNet || test.name() != "link")
                     .map(|test| format!("{}::{}", image.as_str(), test.name()))
                     .collect();
                 if image == Image::Default && kernel == Kernel::Epitaph {

@@ -15,7 +15,7 @@ use crate::utils::{path_as_str, required_env};
 /// the network boot, which boots the same initramfs, the virtio network
 /// driver and the packet sockets DHCP uses; and for the store boot the
 /// interfaces and overlays of containers and tunnels, and what lists sockets.
-pub(crate) const DISK: [&str; 32] = [
+pub(crate) const DISK: [&str; 34] = [
     "sch_codel",
     "sch_fq",
     "sch_fq_codel",
@@ -30,6 +30,8 @@ pub(crate) const DISK: [&str; 32] = [
     "sr_mod",
     "xhci_pci",
     "usb_storage",
+    "cdc_ether",
+    "rndis_host",
     "usbhid",
     "hid_generic",
     "evdev",

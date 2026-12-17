@@ -50,6 +50,7 @@ pub(crate) enum Model {
     Virtio,
     E1000e,
     Igb,
+    UsbNet,
 }
 
 /// A network card on QEMU's user network, with host ports forwarded
@@ -87,13 +88,19 @@ impl Card {
             Model::Virtio => "virtio-net-pci,mq=on",
             Model::E1000e => "e1000e",
             Model::Igb => "igb",
+            Model::UsbNet => "usb-net,bus=netusb.0,port=1",
         };
-        vec![
+        let mut args = Vec::new();
+        if matches!(self.model, Model::UsbNet) {
+            args.extend(["-device".to_string(), "qemu-xhci,id=netusb".to_string()]);
+        }
+        args.extend([
             "-netdev".into(),
             netdev,
             "-device".into(),
             format!("{device},id=nic0,netdev=net0,mac={MAC}"),
-        ]
+        ]);
+        args
     }
 }
 

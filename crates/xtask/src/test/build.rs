@@ -70,6 +70,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Net
             | Image::E1000e
             | Image::Igb
+            | Image::UsbNet
             | Image::Bench
             | Image::Store
             | Image::Hello
