@@ -401,6 +401,7 @@ dependencies = [
  "overlay",
  "pids",
  "ptrace",
+ "queue",
  "random",
  "sched",
  "screen",

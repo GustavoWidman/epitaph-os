@@ -153,6 +153,15 @@ pub fn send_frame(
         Kind::Loopback => {
             let direction = Direction::Outgoing;
             packet::tap_from(Some(sender), interface, &header, &packet, direction);
+            if interface.traffic.active() {
+                return super::qdisc::send(
+                    interface,
+                    super::qdisc::Pending {
+                        frame: Frame { header, packet },
+                        local: None,
+                    },
+                );
+            }
             interface.count(Count::Received(packet.len()));
             input(config, link, Frame { header, packet }, false);
         }
@@ -208,10 +217,18 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
     let mut send = |frame: Frame| {
         let Frame { header, packet } = &frame;
         packet::tap_from(sender, interface, header, packet, Direction::Outgoing);
+        if interface.traffic.active() {
+            return super::qdisc::send(interface, super::qdisc::Pending { frame, local: None });
+        }
         interface.count(Count::Sent(interface.length_of(&frame)));
         device.transmit(frame);
     };
-    let offloads = device.offloads();
+    let mut offloads = device.offloads();
+    if interface.traffic.active() {
+        offloads.tso4 = false;
+        offloads.tso6 = false;
+        offloads.uso = false;
+    }
     let whole = offloads.checksum && cut(&frame, offloads).is_none();
     if whole || frame.packet.checksum != Checksum::Missing {
         return send(frame);

@@ -33,7 +33,7 @@
 //! small otherwise. The pieces stay where they are, unless there are more of
 //! them than a packet has room for.
 
-use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -51,6 +51,7 @@ use virtio::{fill_indirect, Descriptor, Segment};
 
 use super::{
     doorbell::{self, Bell},
+    qdisc::{self, Discipline, Pending},
     Count, Device, Frame, Offloads, Port, ETHERNET_MTU, MIN_MTU,
 };
 use crate::{
@@ -144,8 +145,9 @@ const LONGEST: usize = 65_535;
 const COPIED_PART: usize = 8;
 /// The frames a receive poll takes before it lets others run.
 pub const BUDGET: usize = 64;
-/// The frames that may wait for a full send ring.
-const BACKLOG: usize = 1024;
+fn budget() -> usize {
+    (qdisc::WEIGHT.load(Ordering::Relaxed) as usize).clamp(1, usize::from(QUEUE_SIZE))
+}
 /// How many frames the card is not told of while their sender holds its
 /// doorbell.
 const MOST_UNTOLD: u16 = 32;
@@ -247,8 +249,10 @@ struct Tx {
     queue: Queue,
     /// The frame of each chain in flight, by head.
     inflight: Vec<Option<Box<TxSlot>>>,
-    /// Frames that found the ring full.
-    backlog: VecDeque<Box<TxSlot>>,
+    discipline: Discipline,
+    limit: queue::ByteLimit,
+    /// A chain that needed more descriptors than the ring had free.
+    retry: Option<Box<TxSlot>>,
 }
 
 /// One receive and one send queue, and the thread that polls the former.
@@ -408,7 +412,9 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         let mut tx = Tx {
             inflight: (0..tx.ring.size()).map(|_| None).collect(),
             queue: tx,
-            backlog: VecDeque::new(),
+            discipline: Discipline::new(qdisc::default_queue(super::config::QUEUE_LEN)),
+            limit: queue::ByteLimit::default(),
+            retry: None,
         };
         tx.queue.ring.disable_interrupts();
         pairs.push(Pair {
@@ -645,7 +651,7 @@ impl Net {
                 return;
             }
         }
-        if self.poll(pair, BUDGET, false) {
+        if self.poll(pair, budget(), false) {
             pair.polling.store(true, Ordering::Release);
             if let Some(task) = pair.poller.get() {
                 sched::wake(task);
@@ -660,7 +666,7 @@ impl Net {
         let pair = &self.pairs()[index];
         loop {
             sched::sleep_until_woken(None, || pair.polling.load(Ordering::Acquire));
-            while self.poll(pair, BUDGET, true) {
+            while self.poll(pair, budget(), true) {
                 sched::yield_now();
             }
         }
@@ -668,45 +674,81 @@ impl Net {
 
     /// Takes the frames the device finished sending off `tx`.
     fn reclaim(tx: &mut Tx) {
+        let mut bytes = 0;
         while let Some((head, _)) = tx.queue.ring.pop_used() {
-            if let Some(slot) = tx.inflight.get_mut(usize::from(head)) {
-                slot.take();
+            if let Some(slot) = tx
+                .inflight
+                .get_mut(usize::from(head))
+                .and_then(Option::take)
+            {
+                bytes += slot.frame.len();
             }
+        }
+        if bytes != 0 {
+            tx.limit.completed(bytes, time::now().as_nanos());
         }
     }
 
-    /// Moves backlogged frames onto the ring while it has room. Returns
-    /// whether some still wait.
-    fn drain(&self, tx: &mut Tx) -> bool {
-        Self::reclaim(tx);
-        let mut added = false;
-        while let Some(slot) = tx.backlog.pop_front() {
-            match self.add(tx, slot) {
-                Ok(()) => added = true,
-                Err(slot) => {
-                    tx.backlog.push_front(slot);
+    /// Fill a ring until a byte or descriptor limit stops us, or the
+    /// discipline asks to wait for its clock. Check again after enabling
+    /// interrupts so a completion during the handoff cannot be lost.
+    fn drain(&self, tx: &mut Tx, index: usize) {
+        loop {
+            Self::reclaim(tx);
+            let mut blocked = false;
+            while tx.retry.is_some() || !tx.discipline.queue.empty() {
+                if !tx.limit.available() || tx.queue.ring.free() == 0 {
+                    blocked = true;
+                    break;
+                }
+                let slot = if let Some(slot) = tx.retry.take() {
+                    slot
+                } else {
+                    let queue = &mut tx.discipline.queue;
+                    let before = queue.stats.drops;
+                    let pending = queue.dequeue(time::now().as_nanos());
+                    for _ in before..queue.stats.drops {
+                        self.count(Count::SendDropped);
+                    }
+                    let Some(pending) = pending else {
+                        if let Some(port) = self.port.get() {
+                            tx.discipline.arm(port, index);
+                        }
+                        break;
+                    };
+                    let Some(slot) = self.prepare(pending.frame) else {
+                        self.count(Count::SendError);
+                        continue;
+                    };
+                    slot
+                };
+                if let Err(slot) = self.add(tx, slot) {
+                    if tx.queue.ring.free() == tx.queue.ring.size() {
+                        self.count(Count::SendError);
+                        continue;
+                    }
+                    tx.retry = Some(slot);
+                    blocked = true;
                     break;
                 }
             }
-        }
-        if added {
-            tx.queue.kick();
-        }
-        !tx.backlog.is_empty()
-    }
-
-    /// A send interrupt, asked for while frames wait: moves them on.
-    fn tx_interrupt(&self, index: usize) {
-        let Some(pair) = self.pairs().get(index) else {
-            return;
-        };
-        let mut tx = pair.tx.lock();
-        while self.drain(&mut tx) {
+            if tx.queue.ring.unpublished() != 0 {
+                tx.queue.kick();
+            }
+            if !blocked {
+                tx.queue.ring.disable_interrupts();
+                return;
+            }
             if !tx.queue.ring.enable_interrupts() {
                 return;
             }
         }
-        tx.queue.ring.disable_interrupts();
+    }
+
+    fn tx_interrupt(&self, index: usize) {
+        if let Some(pair) = self.pairs().get(index) {
+            self.drain(&mut pair.tx.lock(), index);
+        }
     }
 
     /// A configuration change: the link may have come or gone.
@@ -782,6 +824,7 @@ impl Net {
         };
         match head {
             Some(head) => {
+                tx.limit.sent(slot.frame.len());
                 tx.inflight[usize::from(head)] = Some(slot);
                 Ok(())
             }
@@ -817,6 +860,7 @@ impl Net {
         };
         match head {
             Some(head) => {
+                tx.limit.sent(slot.frame.len());
                 tx.inflight[usize::from(head)] = Some(slot);
                 Ok(())
             }
@@ -883,54 +927,62 @@ impl Device for Net {
         Some(&self.on)
     }
 
+    fn discipline(&self, index: usize, visit: &mut dyn FnMut(&mut Discipline)) {
+        if let Some(pair) = self.pairs().get(index) {
+            visit(&mut pair.tx.lock().discipline);
+        }
+    }
+    fn resume(&self, index: usize, key: crate::sched::timer::TimerKey) {
+        if let Some(pair) = self.pairs().get(index) {
+            let mut tx = pair.tx.lock();
+            if tx.discipline.expired(key) {
+                self.drain(&mut tx, index);
+            }
+        }
+    }
+
     fn transmit(&self, frame: Frame) {
         let pairs = self.pairs();
         if pairs.is_empty() {
             return self.count(Count::SendDropped);
         }
-        let selected = frame
-            .packet
-            .tx_queue
-            .map(usize::from)
-            .filter(|&at| at < pairs.len());
-        let Some(slot) = self.prepare(frame) else {
-            return self.count(Count::SendError);
-        };
         let own = percpu::this().id % pairs.len();
-        let at = selected.unwrap_or(own);
-        let pair = &pairs[at];
-        let mut tx = pair.tx.lock();
-        let slot = match tx.backlog.is_empty() {
-            true => {
-                Self::reclaim(&mut tx);
+        let index = frame.packet.tx_queue.map(usize::from).filter(|&i| i < pairs.len()).unwrap_or(own);
+        let mut tx = pairs[index].tx.lock();
+        let pending = Pending { frame, local: None };
+        if tx.retry.is_none() && tx.discipline.queue.bypass(&pending) {
+            Self::reclaim(&mut tx);
+            if tx.limit.available() && tx.queue.ring.free() != 0 {
+                let bytes = pending.frame.len() as u32;
+                let Some(slot) = self.prepare(pending.frame) else {
+                    return self.count(Count::SendError);
+                };
                 match self.add(&mut tx, slot) {
                     Ok(()) => {
-                        // The deferred doorbell rings only the local queue.
-                        let waits =
-                            || at == own && self.bell.get().is_some_and(|bell| bell.waits());
-                        match tx.queue.ring.unpublished() < MOST_UNTOLD && waits() {
-                            true => tx.queue.ring.expose(),
-                            false => tx.queue.kick(),
+                        tx.discipline.queue.stats.sent(bytes);
+                        // A deferred doorbell rings only the local queue.
+                        let waits = || index == own && self.bell.get().is_some_and(|bell| bell.waits());
+                        if tx.queue.ring.unpublished() < MOST_UNTOLD && waits() {
+                            tx.queue.ring.expose();
+                        } else {
+                            tx.queue.kick();
                         }
-                        return;
                     }
-                    Err(slot) => slot,
+                    Err(slot) => {
+                        tx.retry = Some(slot);
+                        self.drain(&mut tx, index);
+                    }
                 }
-            }
-            false => slot,
-        };
-        if tx.backlog.len() >= BACKLOG {
-            drop(tx);
-            return self.count(Count::SendDropped);
-        }
-        tx.backlog.push_back(slot);
-        // The interrupt drains the backlog once the device frees room.
-        while tx.queue.ring.enable_interrupts() {
-            if !self.drain(&mut tx) {
-                tx.queue.ring.disable_interrupts();
-                break;
+                return;
             }
         }
+        let queue = &mut tx.discipline.queue;
+        let before = queue.stats.drops;
+        queue.enqueue(pending, time::now().as_nanos());
+        for _ in before..queue.stats.drops {
+            self.count(Count::SendDropped);
+        }
+        self.drain(&mut tx, index);
     }
 
     fn ring(&self) {

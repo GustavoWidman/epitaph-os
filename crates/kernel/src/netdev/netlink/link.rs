@@ -207,12 +207,12 @@ fn describe(
         out.u32(ifla::GROUP, link.group);
         out.u32(ifla::PROMISCUITY, link.promiscuity);
         out.u32(ifla::ALLMULTI, link.all_multicast);
-        out.u32(ifla::NUM_TX_QUEUES, 1);
+        out.u32(ifla::NUM_TX_QUEUES, interface.tx_queues() as u32);
         out.u32(ifla::GSO_MAX_SEGS, MOST_SEGMENTS);
         out.u32(ifla::GSO_MAX_SIZE, LARGEST_SEGMENT);
-        out.u32(ifla::NUM_RX_QUEUES, 1);
+        out.u32(ifla::NUM_RX_QUEUES, interface.tx_queues() as u32);
         out.u8(ifla::CARRIER, interface.carrier().into());
-        out.string(ifla::QDISC, b"noqueue");
+        out.string(ifla::QDISC, interface.qdisc_name().as_bytes());
         if link.master != 0 {
             out.u32(ifla::MASTER, link.master);
         }
