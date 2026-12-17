@@ -509,9 +509,9 @@ clears the cache before each cold sample and primes it once per program
 for warm samples. The script starts with an empty directory, shares it
 among all 200 children and runs a second time with the same directory.
 
-The baseline on Arm hardware with four virtual CPUs had three-boot
-medians of 7.79 µs to native entry, 24.92 µs to translated entry and 14.15 ms
-to the end of x86 coreutils `true`. A separate diagnostic build with
+The published Arm baseline with four virtual CPUs had three-boot medians
+of 7.79 µs to native entry, 24.92 µs to translated entry and 14.15 ms to
+the end of x86 coreutils `true`. A separate diagnostic build with
 retained code buffers timed each miss, from instruction
 fetch through inserting and linking the unit. In that build `true`
 took 26.81 ms, including 25.78 ms generating and publishing 2,758 units
@@ -525,13 +525,17 @@ These timings use four virtual CPUs and the median of three boots.
 Arm runs on hardware with x86-64 programs. The reverse direction uses
 `--arch x86_64` under QEMU TCG with Arm programs. TCG also translates
 the x86 instructions installed from the cache, so these numbers
-describe the emulator as well as the guest runtime.
+describe the emulator as well as the guest runtime. Base uses the
+translator from `385e655c2` with the same two-architecture clock driver.
+Off uses the cache-capable translator with the variable unset.
 
 | Host | Cache | Native entry (µs) | Translated entry (µs) | Translated `true` (ms) | 200 commands (s) |
 | --- | --- | ---: | ---: | ---: | ---: |
+| Arm | base | 6.958 | 23.583 | 14.367 | — |
 | Arm | off | 7.416 | 27.750 | 11.013 | — |
 | Arm | cold | 7.833 | 32.416 | 11.884 | 1.557 |
 | Arm | warm | 8.208 | 31.916 | 2.858 | 1.433 |
+| x86 TCG | base | 165.145 | 647.999 | 447.158 | — |
 | x86 TCG | off | 106.083 | 478.988 | 357.001 | — |
 | x86 TCG | cold | 120.040 | 643.982 | 379.135 | 74.333 |
 | x86 TCG | warm | 119.002 | 570.983 | 277.483 | 72.290 |
@@ -541,18 +545,90 @@ Cold time includes saving the snapshot and was 0.87 ms above the same
 build with the cache off. The x86 virtual machine took 73.2% of cold
 time on a hit. Neither direction reached a fifth of cold time.
 A tiny static program has little translation to amortize the directory
-lookup and snapshot handling. In the cold script only the first
-invocation of each command starts without its preceding invocation's
-translations. The other 199 calls can reuse them in both runs.
+lookup and snapshot handling. In the cold script the first `true` can
+reuse library code from Bash. The other 199 calls can also reuse code
+from the first `true` in both runs.
 
 The concurrent `exits` workload runs 100,000 calls per worker on Arm
-and 10,000 on x86 while
-another thread executes 4,096 distinct functions. On a four-CPU Arm
-guest, median elapsed time relative to native execution was 18.48
+and 10,000 on x86 while another thread executes 4,096 distinct
+functions. On a four-CPU Arm guest, median elapsed time relative to
+native execution was 18.48
 with the dispatcher lock and 2.22 with epoch-protected lookup. Each
 ratio is the median of three boots with process startup subtracted.
 
-### Workload comparison
+### Workloads with persistent translations
+
+Each entry gives elapsed time divided by native time after subtracting
+startup, as a median and range across three complete four-CPU boots.
+Base runs the same fixed counts on `385e655c2`. Each workload ran in
+one or more selected groups, with three boots per build. Cold and warm
+ran in sequence on the same boot, each with its own native samples.
+Every output comparison passed. Compare ratios within a host. The
+counts differ between hosts, and instruction emulation changes both
+the native and translated costs on x86.
+
+#### Arm host
+
+| Workload | Count | Base | Cold | Warm |
+| --- | ---: | ---: | ---: | ---: |
+| sqlite | 1536 | 2.524 (2.502–2.547) | 2.419 (2.364–2.524) | 2.396 (2.374–2.504) |
+| zstd | 1280 | 1.755 (1.705–1.795) | 1.711 (1.686–1.741) | 1.665 (1.597–1.669) |
+| sha256sum | 2688 | 0.450 (0.443–0.486) | 0.540 (0.528–0.554) | 0.542 (0.537–0.554) |
+| bzip2 | 128 | 1.615 (1.443–1.628) | 1.426 (1.417–1.427) | 1.394 (1.383–1.427) |
+| dense | 1664 | 1.255 (1.213–1.297) | 1.206 (1.164–1.252) | 1.153 (1.149–1.224) |
+| gzip | 130 | 1.016 (1.006–1.084) | 1.031 (1.025–1.041) | 1.018 (1.017–1.024) |
+| links | 3328 | 0.978 (0.957–1.000) | 1.000 (0.994–1.002) | 0.997 (0.968–1.016) |
+| vm | 1664 | 1.545 (1.515–1.549) | 1.452 (1.444–1.453) | 1.450 (1.447–1.452) |
+| mandelbrot | 49152 | 1.785 (1.702–1.829) | 1.644 (1.639–1.644) | 1.635 (1.627–1.637) |
+| strings | 2304 | 1.791 (1.702–1.925) | 1.616 (1.607–1.744) | 1.625 (1.604–1.700) |
+| lua | 32768 | 3.620 (3.602–3.747) | 3.772 (3.677–3.773) | 3.767 (3.695–3.800) |
+| json | 5120 | 2.352 (2.200–2.391) | 2.311 (2.303–2.317) | 2.330 (2.305–2.331) |
+| aes-ctr | 2560 | 0.127 (0.106–0.131) | 0.115 (0.111–0.116) | 0.101 (0.100–0.104) |
+| sha256 | 3712 | 0.554 (0.531–0.644) | 0.650 (0.605–0.652) | 0.649 (0.647–0.650) |
+| exits | 100000 | 2.854 (2.168–2.951) | 2.302 (2.218–2.353) | 2.194 (2.089–2.444) |
+
+#### Emulated x86 host
+
+| Workload | Count | Base | Cold | Warm |
+| --- | ---: | ---: | ---: | ---: |
+| sqlite | 38 | 2.880 (2.609–3.099) | 2.818 (2.723–2.830) | 2.563 (2.395–2.825) |
+| zstd | 146 | 2.146 (1.725–2.527) | 3.390 (1.646–3.577) | 1.867 (1.628–2.493) |
+| sha256sum | 384 | 4.671 (4.621–5.040) | 4.763 (4.723–4.836) | 4.650 (4.621–4.679) |
+| bzip2 | 13 | 3.277 (2.745–3.462) | 3.165 (2.151–3.247) | 2.520 (2.087–2.722) |
+| dense | 128 | 6.923 (6.909–7.364) | 7.046 (6.898–7.566) | 6.998 (6.948–7.004) |
+| gzip | 21 | 4.463 (4.049–4.550) | 4.352 (4.346–4.397) | 4.496 (4.334–4.615) |
+| links | 1664 | 2.875 (2.576–2.897) | 2.693 (2.305–2.767) | 2.733 (2.214–2.800) |
+| vm | 512 | 3.218 (3.019–3.337) | 2.972 (2.803–3.215) | 2.922 (2.794–3.072) |
+| mandelbrot | 2816 | 23.056 (19.438–23.342) | 19.330 (18.771–19.371) | 19.046 (18.695–19.196) |
+| strings | 156 | 2.688 (2.681–2.715) | 2.719 (2.657–2.831) | 2.622 (2.514–2.674) |
+| lua | 896 | 4.751 (4.673–5.257) | 4.401 (4.310–4.630) | 4.450 (4.445–4.532) |
+| json | 174 | 3.494 (3.275–3.506) | 3.390 (3.288–3.494) | 3.352 (3.305–3.355) |
+| aes-ctr | 640 | 10.654 (9.760–11.848) | 10.033 (8.879–10.941) | 11.885 (9.249–12.537) |
+| sha256 | 768 | 12.003 (11.482–13.658) | 11.182 (11.068–12.773) | 12.628 (11.649–13.221) |
+| exits | 10000 | 63.266 (55.321–78.032) | 68.339 (67.530–96.951) | 68.236 (40.250–73.164) |
+
+#### Variation between boots
+
+Taking spread as the highest minus the lowest base ratio, the Arm
+medians for `sha256sum` and Lua exceeded the base median by more than
+one spread in both modes. On emulated x86 only cold zstd crossed that
+threshold. The ranges include changes in the native denominator. For
+example, on Arm the median native net time for `sha256sum` was 574 ms in
+the base group and 415 ms in the warm group. The corresponding translated
+times were 258 ms and 225 ms.
+
+A second comparison alternated the two builds in three pairs of boots,
+reversing the order in the middle pair. It used the same counts and
+sampling method. On Arm the `sha256sum` ratios were 0.548 base, 0.552 cold
+and 0.544 warm. OpenSSL SHA-256 measured 0.650, 0.655 and 0.633.
+The increases fit within the respective base spreads of 0.026 and
+0.017. Lua still measured 3.712 cold and 3.698 warm against
+3.577 on the base (3.541–3.602). On emulated x86 the paired zstd
+comparison measured 2.799 cold and 3.290 warm against 2.404 on the
+base (2.057–3.739). Only Lua remained more than a base spread above
+the median in the paired comparisons.
+
+### Linux and polling comparison
 
 The reference column uses the Linux translator with automatic ordering
 on Arm. The other two columns use Epitaph on Arm with the same workload
