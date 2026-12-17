@@ -1,6 +1,6 @@
 //! The host half of cargo xtask bench cairn.
 #![forbid(unsafe_code)]
-use cairn::{Device, Error, Kind, Result, Volume, BLOCK, ROOT};
+use cairn::{Device, Error, Kind, Result, Volume, BLOCK, ROOT, SECTOR};
 use cairn_loads::{offsets, pattern, Archive, Files, Node, Stage, Stats, COUNT, MIB, PAGE, SIZE};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -24,9 +24,9 @@ impl Device for Disk<'_> {
     fn blocks(&self) -> u32 {
         (CAPACITY / BLOCK) as u32
     }
-    fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
+    fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
         self.counts.reads += 1;
-        let at = block as usize * BLOCK;
+        let at = sector as usize * SECTOR;
         match &self.backing {
             Backing::File(_, file) => file.read_exact_at(data, at as u64).map_err(|_| Error::Io),
             Backing::Memory(bytes) => {
@@ -35,14 +35,13 @@ impl Device for Disk<'_> {
             }
         }
     }
-    fn write(&mut self, block: u32, data: &[u8]) -> Result<()> {
+    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
         assert!(
-            data.len().is_multiple_of(BLOCK)
-                && block as usize + data.len() / BLOCK <= self.blocks() as usize
+            data.len().is_multiple_of(SECTOR) && sector as usize * SECTOR + data.len() <= CAPACITY
         );
         self.counts.writes += 1;
         self.counts.bytes += data.len() as u64;
-        let at = block as usize * BLOCK;
+        let at = sector as usize * SECTOR;
         match &self.backing {
             Backing::File(_, file) => file.write_all_at(data, at as u64).map_err(|_| Error::Io),
             Backing::Memory(bytes) => {

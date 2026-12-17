@@ -1,4 +1,5 @@
-//! The host prototype of Cairn. A device addresses whole 4 KiB blocks.
+//! The host prototype of Cairn. The log addresses 512-byte sectors.
+//! Everything else addresses whole 4 KiB blocks.
 //! A failed write, flush or checkpoint requires a fresh mount.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -15,15 +16,25 @@ mod tree;
 
 pub const BLOCK: usize = 4096;
 pub const ROOT: u64 = 1;
-const LOG: u32 = 65536;
-const BASE: u32 = 2 + LOG;
-const MAGIC: &[u8; 8] = b"CAIRN001";
+pub const SECTOR: usize = 512;
+const SECTORS: u32 = (BLOCK / SECTOR) as u32;
+const LOG_START: u64 = 2 * SECTORS as u64;
+const LOG: u32 = 65536 * SECTORS;
+const BASE: u32 = 2 + LOG / SECTORS;
+const MAGIC: &[u8; 8] = b"CAIRN002";
 
 pub trait Device {
     fn blocks(&self) -> u32;
-    fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()>;
-    fn write(&mut self, block: u32, data: &[u8]) -> Result<()>;
+    fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()>;
+    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
+
+    fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
+        self.read_sectors(u64::from(block) * u64::from(SECTORS), data)
+    }
+    fn write(&mut self, block: u32, data: &[u8]) -> Result<()> {
+        self.write_sectors(u64::from(block) * u64::from(SECTORS), data)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -157,8 +168,8 @@ impl<D: Device> Volume<D> {
         Ok(fs)
     }
 
-    // A record starts at a block boundary. Several changes can share the
-    // record up to a durability barrier. Never rewrite a flushed tail block.
+    // A record starts at a sector boundary. Several changes can share the
+    // record up to a durability barrier. Never rewrite a flushed tail sector.
     fn record(&mut self, changes: Vec<Change>) -> Result<()> {
         for (key, value) in &changes {
             key.encode(&mut self.pending);
@@ -173,7 +184,7 @@ impl<D: Device> Volume<D> {
             }
         }
         self.apply(changes, false)?;
-        if self.used + (self.pending.len() + 20).div_ceil(BLOCK) as u32 >= LOG / 3 {
+        if self.used + (self.pending.len() + 20).div_ceil(SECTOR) as u32 >= LOG / 3 {
             self.checkpoint()?;
         }
         Ok(())
@@ -184,51 +195,54 @@ impl<D: Device> Volume<D> {
             return Ok(());
         }
         let size = self.pending.len() + 20;
-        let blocks = size.div_ceil(BLOCK) as u32;
-        if blocks > LOG - self.used {
+        let sectors = size.div_ceil(SECTOR) as u32;
+        if sectors > LOG - self.used {
             return Err(Error::Full);
         }
-        let mut record = Vec::with_capacity(blocks as usize * BLOCK);
+        let mut record = Vec::with_capacity(sectors as usize * SECTOR);
         record.extend((size as u32).to_le_bytes());
         record.extend((self.generation + 1).to_le_bytes());
         record.extend(self.chain.to_le_bytes());
         record.append(&mut self.pending);
         self.chain = crc(&record);
         record.extend(self.chain.to_le_bytes());
-        record.resize(blocks as usize * BLOCK, 0);
+        record.resize(sectors as usize * SECTOR, 0);
         let at = (self.head + self.used) % LOG;
-        let split = (LOG - at).min(blocks) as usize * BLOCK;
-        self.disk.write(2 + at, &record[..split])?;
+        let split = (LOG - at).min(sectors) as usize * SECTOR;
+        self.disk
+            .write_sectors(LOG_START + u64::from(at), &record[..split])?;
         if split < record.len() {
-            self.disk.write(2, &record[split..])?;
+            self.disk.write_sectors(LOG_START, &record[split..])?;
         }
         self.generation += 1;
-        self.used += blocks;
+        self.used += sectors;
         Ok(())
     }
 
     fn replay(&mut self) -> Result<()> {
-        let mut record = vec![0; BLOCK];
+        let mut record = vec![0; SECTOR];
         while self.used < LOG {
             let at = (self.head + self.used) % LOG;
-            self.disk.read(2 + at, &mut record[..BLOCK])?;
+            self.disk
+                .read_sectors(LOG_START + u64::from(at), &mut record[..SECTOR])?;
             let mut input = &record[..];
             let size = u32le(&mut input)? as usize;
             if size < 20
-                || size > (LOG - self.used) as usize * BLOCK
+                || size > (LOG - self.used) as usize * SECTOR
                 || u64le(&mut input)? != self.generation + 1
                 || u32le(&mut input)? != self.chain
             {
                 break;
             }
-            let blocks = size.div_ceil(BLOCK) as u32;
-            record.resize(blocks as usize * BLOCK, 0);
-            let split = (LOG - at).min(blocks) as usize * BLOCK;
-            if split > BLOCK {
-                self.disk.read(3 + at, &mut record[BLOCK..split])?;
+            let sectors = size.div_ceil(SECTOR) as u32;
+            record.resize(sectors as usize * SECTOR, 0);
+            let split = (LOG - at).min(sectors) as usize * SECTOR;
+            if split > SECTOR {
+                self.disk
+                    .read_sectors(LOG_START + u64::from(at) + 1, &mut record[SECTOR..split])?;
             }
             if split < record.len() {
-                self.disk.read(2, &mut record[split..])?;
+                self.disk.read_sectors(LOG_START, &mut record[split..])?;
             }
             let sum = crc(&record[..size - 4]);
             if sum != u32le(&mut &record[size - 4..])? {
@@ -250,7 +264,7 @@ impl<D: Device> Volume<D> {
                 changes.push((key, value));
             }
             self.apply(changes, true)?;
-            self.used += blocks;
+            self.used += sectors;
             self.chain = sum;
             self.generation += 1;
         }

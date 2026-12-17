@@ -4,16 +4,16 @@ use alloc::format;
 #[derive(Default, Clone)]
 struct Disk {
     capacity: Option<u32>,
-    blocks: BTreeMap<u32, Vec<u8>>,
-    writes: Vec<(u32, usize)>,
+    sectors: BTreeMap<u64, Vec<u8>>,
+    writes: Vec<(u64, usize)>,
 }
 impl Device for Disk {
     fn blocks(&self) -> u32 {
         self.capacity.unwrap_or(BASE + 32768)
     }
-    fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
-        for (i, buf) in data.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-            if let Some(page) = self.blocks.get(&(block + i as u32)) {
+    fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
+        for (i, buf) in data.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
+            if let Some(page) = self.sectors.get(&(sector + i as u64)) {
                 buf.copy_from_slice(page);
             } else {
                 buf.fill(0);
@@ -21,12 +21,12 @@ impl Device for Disk {
         }
         Ok(())
     }
-    fn write(&mut self, block: u32, data: &[u8]) -> Result<()> {
-        assert!(data.len().is_multiple_of(BLOCK));
-        assert!(block as usize + data.len() / BLOCK <= self.blocks() as usize);
-        self.writes.push((block, data.len()));
-        for (i, buf) in data.as_chunks::<BLOCK>().0.iter().enumerate() {
-            self.blocks.insert(block + i as u32, buf.to_vec());
+    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
+        assert!(data.len().is_multiple_of(SECTOR));
+        assert!(sector as usize + data.len() / SECTOR <= self.blocks() as usize * SECTORS as usize);
+        self.writes.push((sector, data.len()));
+        for (i, buf) in data.as_chunks::<SECTOR>().0.iter().enumerate() {
+            self.sectors.insert(sector + i as u64, buf.to_vec());
         }
         Ok(())
     }
@@ -109,13 +109,13 @@ fn broken_tail_and_alternate_root() -> Result<()> {
     fs.append(id, &[4; BLOCK])?;
     fs.fsync(id)?;
     let mut lost = fs.disk.clone();
-    lost.blocks.remove(&block_of(&fs, id, 0));
+    lost.sectors.remove(&first_sector(block_of(&fs, id, 0)));
     check(&mut Volume::mount(lost)?, id, b"hi");
     let mut torn = fs.disk.clone();
-    torn.blocks.get_mut(&3).unwrap()[38] ^= 1;
+    torn.sectors.get_mut(&(LOG_START + 1)).unwrap()[38] ^= 1;
     check(&mut Volume::mount(torn)?, id, b"hi");
     fs.checkpoint()?;
-    fs.disk.blocks.remove(&fs.slot);
+    fs.disk.sectors.remove(&first_sector(fs.slot));
     assert_eq!(Volume::mount(fs.disk)?.stat(id)?.1, BLOCK + 2);
     Ok(())
 }
@@ -132,6 +132,10 @@ fn record_wraps() -> Result<()> {
     Ok(())
 }
 
+fn first_sector(block: u32) -> u64 {
+    u64::from(block) * u64::from(SECTORS)
+}
+
 fn block_of(fs: &Volume<Disk>, id: u64, index: u64) -> u32 {
     let (_, mut v) = fs.tree.floor(Key(id, EXTENT, index)).unwrap();
     u32le(&mut v).unwrap()
@@ -141,7 +145,7 @@ fn block_of(fs: &Volume<Disk>, id: u64, index: u64) -> u32 {
 // power failed. Keep the writer going on a separate branch of the simulation.
 struct Power {
     recovered: Volume<Disk>,
-    pending: Vec<(u32, Vec<u8>)>,
+    pending: Vec<(u64, Vec<u8>)>,
     files: usize,
     appends: usize,
     cuts: usize,
@@ -196,21 +200,25 @@ impl Device for Power {
     fn blocks(&self) -> u32 {
         self.recovered.disk.blocks()
     }
-    fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
+    fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
         assert!(self.pending.is_empty());
-        self.recovered.disk.read(block, data)
+        self.recovered.disk.read_sectors(sector, data)
     }
-    fn write(&mut self, block: u32, data: &[u8]) -> Result<()> {
-        self.pending.push((block, data.to_vec()));
+    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
+        self.pending.push((sector, data.to_vec()));
         self.cuts += 1;
         self.cut()
     }
     fn flush(&mut self) -> Result<()> {
         let disk = &mut self.recovered.disk;
-        for (block, data) in self.pending.drain(..) {
-            for (i, page) in data.as_chunks::<BLOCK>().0.iter().enumerate() {
-                let old = disk.blocks.insert(block + i as u32, page.to_vec());
-                assert!(old.is_none() || (block == 2 && old.unwrap() == [0; BLOCK]));
+        for (sector, data) in self.pending.drain(..) {
+            for (i, page) in data.as_chunks::<SECTOR>().0.iter().enumerate() {
+                let old = disk.sectors.insert(sector + i as u64, page.to_vec());
+                assert!(
+                    old.is_none()
+                        || (sector + (i as u64) < LOG_START + u64::from(SECTORS)
+                            && old.unwrap() == [0; SECTOR])
+                );
             }
         }
         Ok(())
@@ -280,7 +288,7 @@ fn replay_repairs_an_interrupted_in_place_write() -> Result<()> {
     fs.checkpoint()?;
     let mut fs = Volume::mount(fs.disk)?;
     check(&mut fs, id, &expected);
-    fs.disk.blocks.get_mut(&(block + 2)).unwrap()[0] ^= 1;
+    fs.disk.sectors.get_mut(&first_sector(block + 2)).unwrap()[0] ^= 1;
     assert_eq!(fs.read(id, 2 * BLOCK, &mut [0]), Err(Error::Corrupt));
     Ok(())
 }
