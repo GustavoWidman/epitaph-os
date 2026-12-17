@@ -4,9 +4,14 @@ use crate::{GUEST, SP};
 use epitaph::translation::{AT_PROGRAM_ENTRY, AT_PROGRAM_STACK};
 use translate::{Arch, Features, State};
 
-const AT_SYSINFO_EHDR: u64 = 33;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
 const AT_HWCAP: u64 = 16;
+const AT_SECURE: u64 = 23;
 const AT_HWCAP2: u64 = 26;
+const AT_SYSINFO_EHDR: u64 = 33;
 
 pub struct Start {
     pub state: State,
@@ -69,8 +74,15 @@ pub fn read(sp: *mut u64) -> Start {
     let mut state = State::default();
     let mut host_vdso = 0;
     let mut caps = [0; 2];
+    let mut secure = false;
+    let (mut uid, mut euid, mut gid, mut egid) = (None, None, None, None);
 
     host.vector(|kind, value| match kind {
+        AT_UID => uid = Some(*value),
+        AT_EUID => euid = Some(*value),
+        AT_GID => gid = Some(*value),
+        AT_EGID => egid = Some(*value),
+        AT_SECURE => secure |= *value != 0,
         AT_SYSINFO_EHDR => host_vdso = *value,
         AT_PROGRAM_ENTRY => state.pc = *value,
         AT_PROGRAM_STACK => state.r[SP] = *value,
@@ -95,6 +107,7 @@ pub fn read(sp: *mut u64) -> Start {
             3 => images.headers = *value,     // AT_PHDR
             5 => images.count = *value,       // AT_PHNUM
             7 => images.interpreter = *value, // AT_BASE
+            AT_SECURE => secure |= *value != 0,
             _ => {}
         }
         if kind == AT_SYSINFO_EHDR {
@@ -107,6 +120,14 @@ pub fn read(sp: *mut u64) -> Start {
             };
         }
     });
+    let trusted = !secure
+        && matches!(
+            (uid, euid, gid, egid),
+            (Some(u), Some(eu), Some(g), Some(eg)) if u == eu && g == eg
+        );
+    if !trusted {
+        directory = None;
+    }
     let mut features = features(caps);
     features.signal = Some(crate::Thread::SIGNAL);
     features.private_memory = GUEST == Arch::X86;

@@ -135,13 +135,15 @@ pub fn initialize(
     directory: Option<Vec<u8>>,
 ) {
     features.relocatable = directory.is_some();
+    let archive = directory.and_then(|path| crate::archive::Archive::load(&path, features));
+    features.relocatable = archive.is_some();
     let start = system::map(CAPACITY, READ | WRITE | EXEC).unwrap();
     START.store(start, Ordering::Release);
     *CACHE.lock() = Some(Cache {
         threads: crate::thread::Pool::new(first),
         features,
         log,
-        archive: directory.map(|path| crate::archive::Archive::load(path, features)),
+        archive,
         maps: Maps::default(),
         images: Some(images),
         arena: Arena::new(start),

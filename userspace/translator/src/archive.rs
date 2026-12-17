@@ -7,124 +7,274 @@ use crate::{
     system::{self, number},
     ABI, GUEST, HOST,
 };
-use abi::{OpenFlags as Flags, Sysno, AT_FDCWD};
+use abi::{resolve::RESOLVE_NO_SYMLINKS, OpenFlags as Flags, OpenHow, Pod, Sysno, AT_FDCWD};
 use alloc::{vec, vec::Vec};
-use epitaph::call;
+use epitaph::{call, Error};
 use translate::{Features, Unit};
 mod format;
 
 const LIMIT: usize = 8 << 20;
 const BUCKETS: usize = 16384;
 const DIR: u64 = AT_FDCWD as u64;
-const NAME: &[u8] = if cfg!(target_arch = "aarch64") {
-    b"/units-arm\0"
+const STEM: &[u8] = if cfg!(target_arch = "aarch64") {
+    b"units-arm"
 } else {
-    b"/units-x86\0"
+    b"units-x86"
 };
+const NAME: &[u8] = if cfg!(target_arch = "aarch64") {
+    b"units-arm\0"
+} else {
+    b"units-x86\0"
+};
+
+#[cfg(target_arch = "aarch64")]
+type Stat = abi::aarch64::Stat;
+#[cfg(target_arch = "x86_64")]
+type Stat = abi::x86_64::Stat;
 
 unsafe extern "C" {
     static translator_build_id: [u8; 20];
 }
 
-/// The sole policy for finding the cache. Resolve relative names before
-/// the guest can change its working directory. Keep no guest descriptor.
+/// The sole policy for finding the cache. Returns the raw directory name
+/// without performing any filesystem I/O.
 pub fn directory(entry: &[u8]) -> Option<Vec<u8>> {
     let name = entry.strip_prefix(b"EPITAPH_TRANSLATOR_CACHE=")?;
     if name.is_empty() || name.len() > 4000 {
         return None;
     }
-    if name.starts_with(b"/") {
-        return Some(name.to_vec());
+    Some(name.to_vec())
+}
+
+fn euid() -> Option<u32> {
+    // SAFETY: geteuid takes no arguments and reads no user memory.
+    unsafe { call(number(Sysno::geteuid), [0; 6]) }
+        .ok()?
+        .try_into()
+        .ok()
+}
+
+fn fstat(fd: u64) -> Option<Stat> {
+    let mut stat = Stat::zeroed();
+    // SAFETY: stat is a valid writable buffer for the duration of fstat.
+    unsafe { call(number(Sysno::fstat), [fd, &raw mut stat as u64, 0, 0, 0, 0]) }.ok()?;
+    Some(stat)
+}
+
+fn write_hex(dst: &mut [u8], pos: &mut usize, value: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for shift in (0..64).step_by(4).rev() {
+        dst[*pos] = HEX[((value >> shift) & 0xf) as usize];
+        *pos += 1;
     }
-    let mut cwd = [0u8; 4096];
-    // SAFETY: getcwd has the full writable buffer for the duration of the call.
-    let len = unsafe {
-        call(
-            number(Sysno::getcwd),
-            [cwd.as_mut_ptr() as u64, 4096, 0, 0, 0, 0],
-        )
-    }
-    .ok()? as usize;
-    let mut path = cwd.get(..len.checked_sub(1)?)?.to_vec();
-    path.push(b'/');
-    path.extend_from_slice(name);
-    Some(path)
 }
 
 struct File(u64);
 
 impl Drop for File {
     fn drop(&mut self) {
-        // SAFETY: close takes only the descriptor returned by openat.
+        // SAFETY: close takes only the descriptor returned by openat/openat2.
         unsafe {
             let _ = call(number(Sysno::close), [self.0, 0, 0, 0, 0, 0]);
         }
     }
 }
 impl File {
-    fn open(path: &[u8], mode: Flags) -> Option<Self> {
+    fn open_at(dir: u64, name: &[u8], mode: Flags) -> epitaph::Result<Self> {
         let flags =
             (mode | Flags::O_CLOEXEC | Flags::O_NOFOLLOW | Flags::O_NONBLOCK).encode(system::HOST);
-        // SAFETY: both paths are built with a trailing NUL and live through openat.
+        let perm = if mode.contains(Flags::O_CREAT) {
+            0o600
+        } else {
+            0
+        };
+        // SAFETY: name is built with a trailing NUL and lives through openat.
         unsafe {
             call(
                 number(Sysno::openat),
-                [DIR, path.as_ptr() as u64, flags.into(), 0o600, 0, 0],
+                [dir, name.as_ptr() as u64, flags.into(), perm, 0, 0],
             )
         }
-        .ok()
         .map(Self)
     }
-    fn read(path: &[u8]) -> Option<Vec<u8>> {
-        let file = Self::open(path, Flags::O_RDONLY)?;
-        // SAFETY: lseek takes only a descriptor, offset and whence.
-        let size = unsafe { call(number(Sysno::lseek), [file.0, 0, 2, 0, 0, 0]) }.ok()? as usize;
+
+    fn walk_dir(path: &[u8], flags: Flags) -> Option<Self> {
+        let mut current: Option<Self> = if path.starts_with(b"/") {
+            Some(Self::open_at(DIR, b"/\0", flags).ok()?)
+        } else {
+            None
+        };
+        for part in path.split(|&b| b == b'/') {
+            if part.is_empty() {
+                continue;
+            }
+            if part.len() > 255 {
+                return None;
+            }
+            let mut name = [0u8; 256];
+            name[..part.len()].copy_from_slice(part);
+            let base = current.as_ref().map_or(DIR, |f| f.0);
+            current = Some(Self::open_at(base, &name, flags).ok()?);
+        }
+        match current {
+            Some(dir) => Some(dir),
+            None => Self::open_at(DIR, b".\0", flags).ok(),
+        }
+    }
+
+    fn open_dir(path: &[u8], uid: u32) -> Option<Self> {
+        if path.is_empty() || path.len() >= 4096 || path.contains(&0) {
+            return None;
+        }
+        let mut buf = [0u8; 4096];
+        buf[..path.len()].copy_from_slice(path);
+        let flags = Flags::O_RDONLY
+            | Flags::O_DIRECTORY
+            | Flags::O_NOFOLLOW
+            | Flags::O_CLOEXEC
+            | Flags::O_NONBLOCK;
+        let how = OpenHow {
+            flags: flags.encode(system::HOST).into(),
+            mode: 0,
+            resolve: RESOLVE_NO_SYMLINKS,
+        };
+        // SAFETY: buf is NUL-terminated and both buf and how live through openat2.
+        let dir = match unsafe {
+            call(
+                number(Sysno::openat2),
+                [
+                    DIR,
+                    buf.as_ptr() as u64,
+                    &raw const how as u64,
+                    size_of::<OpenHow>() as u64,
+                    0,
+                    0,
+                ],
+            )
+        } {
+            Ok(fd) => Self(fd),
+            Err(Error(38)) => Self::walk_dir(path, Flags::O_RDONLY | Flags::O_DIRECTORY)?,
+            Err(_) => return None,
+        };
+        let stat = fstat(dir.0)?;
+        if stat.st_mode & 0o170000 != 0o040000 || stat.st_uid != uid || stat.st_mode & 0o022 != 0 {
+            return None;
+        }
+        Some(dir)
+    }
+
+    fn read(dir: u64, uid: u32) -> Option<Vec<u8>> {
+        let file = Self::open_at(dir, NAME, Flags::O_RDONLY).ok()?;
+        let stat = fstat(file.0)?;
+        if stat.st_mode & 0o170000 != 0o100000
+            || stat.st_uid != uid
+            || stat.st_mode & 0o022 != 0
+            || stat.st_nlink != 1
+        {
+            return None;
+        }
+        let size = usize::try_from(stat.st_size).ok()?;
         if !(8..=LIMIT).contains(&size) {
             return None;
         }
         let mut bytes = Vec::<u8>::with_capacity(size);
+        let mut done = 0usize;
         // SAFETY: the allocation has room for size bytes, and only a
-        // complete pread makes any of them visible to Rust.
+        // complete pread loop makes any of them visible to Rust.
         unsafe {
-            let n = call(
-                number(Sysno::pread64),
-                [file.0, bytes.as_mut_ptr() as u64, size as u64, 0, 0, 0],
-            )
-            .ok()?;
-            if n != size as u64 {
-                return None;
+            while done < size {
+                match call(
+                    number(Sysno::pread64),
+                    [
+                        file.0,
+                        bytes.as_mut_ptr().add(done) as u64,
+                        (size - done) as u64,
+                        done as u64,
+                        0,
+                        0,
+                    ],
+                ) {
+                    Ok(0) => return None,
+                    Ok(n) => done += n as usize,
+                    Err(Error(4)) => continue,
+                    Err(_) => return None,
+                }
             }
             bytes.set_len(size);
         }
         Some(bytes)
     }
 
-    fn publish(path: &[u8], data: &[u8]) -> bool {
-        // Bounded temporary names. A concurrent writer or a killed writer
-        // can occupy a slot, but cannot truncate another writer's file.
-        let mut tmp = path[..path.len() - 1].to_vec();
-        tmp.extend_from_slice(b".tmp0\0");
-        for slot in b'0'..=b'3' {
-            tmp[path.len() + 3] = slot;
-            let Some(file) = Self::open(&tmp, Flags::O_WRONLY | Flags::O_CREAT | Flags::O_EXCL)
-            else {
-                continue;
-            };
-            // SAFETY: write reads exactly the supplied slice or reports a short write.
-            let n = unsafe {
+    fn write_all(&self, data: &[u8]) -> bool {
+        let mut done = 0usize;
+        while done < data.len() {
+            // SAFETY: write reads from the live subslice within data.
+            match unsafe {
                 call(
                     number(Sysno::write),
-                    [file.0, data.as_ptr() as u64, data.len() as u64, 0, 0, 0],
+                    [
+                        self.0,
+                        data.as_ptr().add(done) as u64,
+                        (data.len() - done) as u64,
+                        0,
+                        0,
+                        0,
+                    ],
+                )
+            } {
+                Ok(0) => return false,
+                Ok(n) => done += n as usize,
+                Err(Error(4)) => continue,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn publish(dir: u64, data: &[u8]) -> bool {
+        // SAFETY: getpid takes no arguments and reads no user memory.
+        let pid = unsafe { call(number(Sysno::getpid), [0; 6]) }.unwrap_or(0);
+        for _ in 0..16 {
+            let mut nonce = [0u8; 8];
+            // SAFETY: nonce is a valid writable 8-byte buffer through getrandom.
+            let got = unsafe {
+                call(
+                    number(Sysno::getrandom),
+                    [nonce.as_mut_ptr() as u64, nonce.len() as u64, 0, 0, 0, 0],
                 )
             };
+            if got != Ok(nonce.len() as u64) {
+                return false;
+            }
+            let mut tmp = [0u8; 64];
+            let mut pos = 0usize;
+            tmp[..STEM.len()].copy_from_slice(STEM);
+            pos += STEM.len();
+            tmp[pos..pos + 5].copy_from_slice(b".tmp.");
+            pos += 5;
+            write_hex(&mut tmp, &mut pos, pid);
+            tmp[pos] = b'.';
+            pos += 1;
+            write_hex(&mut tmp, &mut pos, u64::from_le_bytes(nonce));
+            tmp[pos] = 0;
+
+            let file =
+                match Self::open_at(dir, &tmp, Flags::O_WRONLY | Flags::O_CREAT | Flags::O_EXCL) {
+                    Ok(file) => file,
+                    Err(Error(17)) => continue,
+                    Err(_) => return false,
+                };
+            // SAFETY: fsync takes only the open file descriptor.
+            let ok = file.write_all(data)
+                && unsafe { call(number(Sysno::fsync), [file.0, 0, 0, 0, 0, 0]) }.is_ok();
             drop(file);
-            // SAFETY: both paths are live NUL-terminated strings. Only
-            // the creator of this temporary name can publish or unlink it.
+            // SAFETY: tmp and NAME are live NUL-terminated filenames resolved
+            // strictly relative to the pinned directory descriptor dir.
             unsafe {
-                if n == Ok(data.len() as u64)
+                if ok
                     && call(
                         number(Sysno::renameat),
-                        [DIR, tmp.as_ptr() as u64, DIR, path.as_ptr() as u64, 0, 0],
+                        [dir, tmp.as_ptr() as u64, dir, NAME.as_ptr() as u64, 0, 0],
                     )
                     .is_ok()
                 {
@@ -132,7 +282,7 @@ impl File {
                 }
                 let _ = call(
                     number(Sysno::unlinkat),
-                    [DIR, tmp.as_ptr() as u64, 0, 0, 0, 0],
+                    [dir, tmp.as_ptr() as u64, 0, 0, 0, 0],
                 );
             }
             return false;
@@ -162,7 +312,8 @@ fn word(bytes: &[u8], offset: usize) -> Option<u32> {
 pub type Observations = Vec<(u64, u64)>;
 
 pub struct Archive {
-    path: Vec<u8>,
+    dir: File,
+    uid: u32,
     bytes: Vec<u8>,
     header: usize,
     start: usize,
@@ -175,8 +326,9 @@ pub struct Archive {
 }
 
 impl Archive {
-    pub fn load(mut path: Vec<u8>, features: Features) -> Self {
-        path.extend_from_slice(NAME);
+    pub fn load(path: &[u8], features: Features) -> Option<Self> {
+        let uid = euid()?;
+        let dir = File::open_dir(path, uid)?;
         // SAFETY: the linker script names the descriptor of the allocated
         // GNU build-id note produced by --build-id=sha1.
         let build = unsafe { translator_build_id };
@@ -184,7 +336,8 @@ impl Archive {
         let mut cache = Self {
             header: header.len(),
             start: header.len(),
-            path,
+            dir,
+            uid,
             bytes: header,
             heads: vec![0; BUCKETS],
             chain: Vec::new(),
@@ -194,7 +347,7 @@ impl Archive {
             relocated: 0,
         };
         if let Some(data) =
-            File::read(&cache.path).and_then(|data| format::verify(data, &cache.bytes))
+            File::read(cache.dir.0, cache.uid).and_then(|data| format::verify(data, &cache.bytes))
         {
             if let Some(size) = word(&data, cache.header) {
                 if let Some(start) = cache
@@ -216,7 +369,7 @@ impl Archive {
                 cache.chain.clear();
             }
         }
-        cache
+        Some(cache)
     }
 
     fn index(&mut self, data: &[u8]) -> Option<()> {
@@ -367,9 +520,9 @@ impl Archive {
     }
 
     pub fn flush(&mut self, log: bool) {
-        if self.dirty {
+        if self.dirty && euid() == Some(self.uid) {
             format::seal(&mut self.bytes);
-            self.dirty = !File::publish(&self.path, &self.bytes);
+            self.dirty = !File::publish(self.dir.0, &self.bytes);
             self.bytes.truncate(self.bytes.len() - 8);
         }
         if log {
