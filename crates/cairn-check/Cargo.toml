@@ -1,0 +1,9 @@
+[package]
+name = "cairn-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cairn-device = { path = "../cairn-device" }
+crc32c = "0.6"
