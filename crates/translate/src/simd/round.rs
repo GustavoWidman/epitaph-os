@@ -2,6 +2,39 @@
 //! payloads even outside the range of the host integer conversions.
 use super::*;
 
+/// At the normal boundary, doubling the exact result lets the destination
+/// precision retain its last bit without clamping the exponent. The first
+/// non-tiny doubled encoding (or significand with the implicit bit) is 2^p.
+pub(crate) fn doubled_normal(precision: u32) -> u128 {
+    1u128 << precision
+}
+
+/// Test the exponent after precision rounding, before gradual underflow.
+/// Only a carry out of the binade immediately below normal can cross.
+pub(crate) fn tiny_after_rounding(
+    magnitude: u128,
+    precision: u32,
+    distance: u32,
+    nearest: bool,
+    away: bool,
+) -> bool {
+    if distance != 1 {
+        return distance > 1;
+    }
+    let drop = (magnitude.ilog2() + 1).saturating_sub(precision);
+    if drop == 0 {
+        return true;
+    }
+    let low = magnitude & ((1 << drop) - 1);
+    // The last significand in a binade is odd, so a tie rounds up.
+    let up = if nearest {
+        low >= 1 << (drop - 1)
+    } else {
+        away && low != 0
+    };
+    (magnitude >> drop) + u128::from(up) < doubled_normal(precision)
+}
+
 /// Modes follow MXCSR order (nearest even, down, up, toward zero),
 /// with 4 for Arm's nearest with ties away from zero.
 /// Return the bits and the invalid and inexact exceptions separately.

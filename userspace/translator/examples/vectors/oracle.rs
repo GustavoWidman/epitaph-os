@@ -200,6 +200,7 @@ pub(super) fn check_overflow(run: impl FnOnce()) {
 pub(super) fn boundaries() {
     let mut rng = super::Random(super::SEED ^ 0x7581);
     let mut cache = super::dispatch::Cache::default();
+    tiny_results(&mut cache);
     for rc in 0..4 {
         for flush in [0, 0x40, 0x8000, 0x8040] {
             for [a, b, c] in [
@@ -270,4 +271,102 @@ fn results() -> &'static HashMap<u64, u64> {
             })
             .collect()
     })
+}
+// The native CPU supplies both the rounded value and accrued flags.
+// Emulators can disagree on underflow and the x87 C1 bit, so both
+// host architectures replay these cases from the same recording.
+fn tiny_results(cache: &mut super::dispatch::Cache) {
+    let mut rng = super::Random(super::SEED ^ 0x8172);
+    for rc in 0..4 {
+        for (pc, precision) in [(0, 24), (2, 53), (3, 64)] {
+            let mut case = super::integer::sample(Arch::X86, &mut rng);
+            // FLDCW, FLD m80 twice, FMULP, FNSTSW, FSTP m80.
+            case.memory[0] = 0x7f | pc << 8 | rc << 10;
+            case.memory[1] = 1 << 63;
+            case.memory[2] = 1;
+            case.memory[3] = u64::MAX << (64 - precision);
+            case.memory[4] = 0x3ffe;
+            case.bytes.extend([
+                0xdb, 0xe3, 0xd9, 0x2e, 0xdb, 0x6e, 8, 0xdb, 0x6e, 24, 0xde, 0xc9, 0xdf, 0xe0,
+                0xdb, 0x7e, 40, 0xdb, 0xe3,
+            ]);
+            case.boundary(cache, true);
+        }
+        for flush in [0, 0x8000] {
+            for (double, min, one, sign) in [
+                (false, 1u64 << 23, 127u64 << 23, 1u64 << 31),
+                (true, 1 << 52, 1023 << 52, 1 << 63),
+            ] {
+                let prefix = if double { 0xf2 } else { 0xf3 };
+                let w = if double { 0x80 } else { 0 };
+                for (a, b, op) in [
+                    (one - 1, min, 0x59),
+                    (one - 2, min + 1, 0x59),
+                    (2 * min - 1, one + min, 0x5e),
+                    (min, one + 1, 0x5e),
+                ] {
+                    for negative in [0, sign] {
+                        let mut case = super::integer::sample(Arch::X86, &mut rng);
+                        case.before.mxcsr.0 = 0x1f80 | rc << 13 | flush;
+                        case.before.v[0] = [0; 2];
+                        case.before.v[1] = [a | negative, 0];
+                        case.before.v[2] = [b, 0];
+                        case.bytes = vec![prefix, 0x0f, op, 0xca];
+                        case.boundary(cache, false);
+                        case.bytes = vec![0xc5, if double { 0xf3 } else { 0xf2 }, op, 0xc2];
+                        case.boundary(cache, false);
+                        if op == 0x59 {
+                            case.bytes = vec![0xc4, 0xe2, 0x71 | w, 0xb9, 0xc2];
+                            case.boundary(cache, true);
+                        }
+                    }
+                }
+            }
+            for x in [0x380fffffe0000000, 0x380fffffffffffff] {
+                let mut case = super::integer::sample(Arch::X86, &mut rng);
+                case.before.mxcsr.0 = 0x1f80 | rc << 13 | flush;
+                case.before.v[1][0] = x;
+                case.bytes.extend([0xf2, 0x0f, 0x5a, 0xc1]);
+                case.boundary(cache, false);
+            }
+        }
+    }
+}
+
+impl Case {
+    fn boundary(&self, cache: &mut super::dispatch::Cache, dispatched: bool) {
+        if RECORD.load(Ordering::Relaxed) {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut input = self.clone();
+                if matches!(input.bytes.first(), Some(0xc4 | 0xc5)) {
+                    super::inventory::wrap_ymm(&mut input.bytes);
+                }
+                let (mut native, memory) = input.execute(true);
+                native.pc = self.bytes.len() as u64;
+                let key = self.key();
+                println!("{key:016x} {:016x}", image(key, &native, &memory));
+            }
+            return;
+        }
+        let (s, data) = if dispatched {
+            super::x87::translated(self, cache)
+        } else {
+            self.execute(false)
+        };
+        let key = self.key();
+        assert_eq!(
+            results().get(&key),
+            Some(&image(key, &s, &data)),
+            "boundary {:02x?} {:x?} {:x?} mxcsr {:x} -> {:x} v0 {:x} v1 {:x} ax {:x}",
+            self.bytes,
+            self.before.v[1],
+            self.before.v[2],
+            self.before.mxcsr.0,
+            s.mxcsr.0,
+            s.v[0][0],
+            s.v[1][0],
+            s.r[0]
+        );
+    }
 }

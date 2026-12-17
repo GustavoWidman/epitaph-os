@@ -178,34 +178,58 @@ impl Arm {
         self.bind(normal);
     }
 
-    // Arm detects tininess before rounding, SSE after rounding. Only
-    // the least normal magnitude can cross this boundary. X5 holds the
-    // prior sticky flags, which must survive a correction to UFC.
-    fn rounded_tininess(&mut self, bits: u8) {
+    // Only the least normal result can straddle the boundary. Repeat
+    // that operation with twice the numerator, avoiding exponent clamping
+    // without changing the destination precision or rounding mode. At
+    // this boundary even a minimum subnormal multiplier leaves enough
+    // headroom to double the other factor exactly.
+    fn rounded_tininess(&mut self, bits: u8, scaled: impl FnOnce(&mut Self)) {
+        let precision = if bits == 64 { 53 } else { 24 };
+        let limit = crate::simd::round::doubled_normal(precision) as u64;
         self.float_to_integer_reg(bits, 3, 0);
         self.extract(3, 3, 0, u32::from(bits) - 1);
-        self.alu(
-            super::Xor,
-            3,
-            3,
-            Place::Immediate(if bits == 64 { 1 << 52 } else { 1 << 23 }),
-        );
+        self.alu(super::Xor, 3, 3, Place::Immediate(limit >> 1));
         let other = self.branch_zero(3, false);
         self.word(MRS_FPSR | 4);
+        scaled(self);
+        self.float_to_integer_reg(bits, 3, 6);
+        self.alu(super::And, 3, 3, Place::Immediate(limit));
+        let tiny = self.branch_zero(3, true);
+        // Remove this operation's UFC, retaining earlier sticky flags.
         self.alu(super::And, 4, 4, Place::Immediate(!8));
         self.logical(Or, 32, 4, 4, 5);
+        let done = self.jump(false);
+        self.bind(tiny);
+        self.raw_memory(true, 3, Place::State(MXCSR));
+        self.extract(3, 3, 15, 1);
+        let gradual = self.branch_zero(3, true);
+        self.float_to_integer_reg(bits, 3, 0);
+        self.alu(super::And, 3, 3, Place::Immediate(1 << (bits - 1)));
+        self.move_to_float(bits, 0, 3);
+        self.bind(gradual);
+        self.bind(done);
         self.word(MSR_FPSR | 4);
         self.bind(other);
     }
 
-    pub(in crate::emit::arm) fn sse_arithmetic(&mut self, op: Float, bits: u8, x: u32, y: u32) {
-        let rounds = matches!(op, Float::Mul | Float::Div);
-        if rounds {
-            self.word(MRS_FPSR | 5);
+    fn save_numerator(&mut self, bits: u8, x: u32) -> u32 {
+        self.word(MRS_FPSR | 5);
+        if x != 0 {
+            return x;
         }
+        // FMOV S6,S0 or FMOV D6,D0 before V0 receives the result.
+        self.word(0x1e204006 | (u32::from(bits == 64) << 22));
+        6
+    }
+
+    pub(in crate::emit::arm) fn sse_arithmetic(&mut self, op: Float, bits: u8, x: u32, y: u32) {
+        let numerator = matches!(op, Float::Mul | Float::Div).then(|| self.save_numerator(bits, x));
         self.scalar_fp(op, bits, x, y);
-        if rounds {
-            self.rounded_tininess(bits);
+        if let Some(n) = numerator {
+            self.rounded_tininess(bits, |a| {
+                a.scalar_result(6, Float::Add, bits, n, n);
+                a.scalar_result(6, op, bits, 6, y);
+            });
         }
     }
 
@@ -302,11 +326,14 @@ impl Arm {
                     self.lane(bits, 0, 0, false, Denormal::Report);
                 }
                 if self.sse && bits == 64 {
-                    self.word(MRS_FPSR | 5);
+                    self.save_numerator(64, 0);
                 }
                 self.word(if bits == 32 { FCVT_D_S } else { FCVT_S_D });
                 if self.sse && bits == 64 {
-                    self.rounded_tininess(32);
+                    self.rounded_tininess(32, |a| {
+                        a.scalar_result(6, Float::Add, 64, 6, 6);
+                        a.word(FCVT_S_D | 6 << 5 | 6);
+                    });
                 }
                 let to = 96 - bits;
                 if self.sse {

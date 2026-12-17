@@ -299,7 +299,16 @@ impl Format {
             };
             (kept + u64::from(up), low != 0)
         };
-        if exponent <= 0 && (arm || mantissa < 1 << self.fraction) {
+        if exponent <= 0
+            && (arm
+                || super::round::tiny_after_rounding(
+                    sum,
+                    self.fraction + 1,
+                    (1 - exponent) as u32,
+                    mode == 0,
+                    away,
+                ))
+        {
             if status.0 & 0x8000 != 0 {
                 status.0 |= if arm { 0x10 } else { 0x30 };
                 return sign;
@@ -331,6 +340,18 @@ impl Format {
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn halfway_product_is_tiny_at_full_precision() {
+        for (bits, one, min) in [(32, 0x3f800000, 1 << 23), (64, 0x3ff0000000000000, 1 << 52)] {
+            for flush in [0, 0x8000] {
+                let mut status = Mxcsr(0x1f80 | flush);
+                let value = Format::new(bits).fused([one - 1, min, 0], false, false, &mut status);
+                assert_eq!(status.0 & 63, 0x30);
+                assert_eq!(value, if flush == 0 { min } else { 0 });
+            }
+        }
+    }
 
     #[test]
     fn fused_rounding() {

@@ -226,7 +226,15 @@ impl Number {
         let tiny = (1 - fmt.maximum - exponent).max(0) as u32;
         let drop = POINT + 1 - fmt.precision + tiny;
         let (rounded, mut status) = mode.round(negative, mag, drop);
-        if tiny > 0 && rounded < 1 << (fmt.precision - 1) && status & INEXACT != 0 {
+        if status & INEXACT != 0
+            && crate::simd::round::tiny_after_rounding(
+                mag,
+                fmt.precision,
+                tiny,
+                mode == Rounding::Nearest,
+                mode.increment(negative),
+            )
+        {
             status |= UNDERFLOW;
         }
         if rounded == 0 {
