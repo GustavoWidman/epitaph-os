@@ -339,7 +339,7 @@ fn compile(pc: u64) -> Result<(), i32> {
         cache.maps.sources.begin(pc);
         let mut features = cache.features;
         if let Some(archive) = &mut cache.archive {
-            if let Some((unit, observed)) =
+            if let Some((unit, observed, moved)) =
                 archive.lookup(&mut cache.maps, pc, base, features.private_memory, hot)
             {
                 if observed.iter().all(|&(offset, count)| {
@@ -348,7 +348,7 @@ fn compile(pc: u64) -> Result<(), i32> {
                         .map_or(0, |text| text.unit.visits())
                         == count
                 }) {
-                    cache.archive.as_mut().unwrap().hit();
+                    cache.archive.as_mut().unwrap().hit(moved);
                     cache.install(pc, unit, storage);
                     return Ok(());
                 }

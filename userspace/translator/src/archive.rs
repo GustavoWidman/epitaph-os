@@ -181,6 +181,7 @@ pub struct Archive {
     dirty: bool,
     generated: usize,
     restored: usize,
+    relocated: usize,
 }
 
 impl Archive {
@@ -200,6 +201,7 @@ impl Archive {
             dirty: false,
             generated: 0,
             restored: 0,
+            relocated: 0,
         };
         if let Some(data) =
             File::read(&cache.path).and_then(|data| format::verify(data, &cache.bytes))
@@ -244,7 +246,7 @@ impl Archive {
         base: usize,
         private: bool,
         hot: bool,
-    ) -> Option<(Unit, Observations)> {
+    ) -> Option<(Unit, Observations, bool)> {
         if self.chain.is_empty() || !maps.cacheable(pc) {
             return None;
         }
@@ -281,18 +283,20 @@ impl Archive {
             unit.text.code.reserve_exact(prefix.len() + bytes.len() - n);
             unit.text.code.extend_from_slice(prefix);
             unit.text.code.extend_from_slice(&bytes[n..]);
+            let moved = unit.sources.first()?.0 != pc;
             if unit.guest == GUEST
                 && unit.relocate(HOST, pc, base).is_some()
                 && maps.validate(pc, &unit.sources)
             {
-                return Some((unit, observed));
+                return Some((unit, observed, moved));
             }
         }
         None
     }
 
-    pub fn hit(&mut self) {
+    pub fn hit(&mut self, moved: bool) {
         self.restored += 1;
+        self.relocated += usize::from(moved);
     }
 
     pub fn record(
@@ -364,8 +368,8 @@ impl Archive {
         }
         if log {
             system::log(format_args!(
-                "translator: generated={} restored={} dirty={}\n",
-                self.generated, self.restored, self.dirty
+                "translator: generated={} restored={} relocated={} dirty={}\n",
+                self.generated, self.restored, self.relocated, self.dirty
             ));
         }
     }
