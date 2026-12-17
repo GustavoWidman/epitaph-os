@@ -1,0 +1,54 @@
+# Two hosts joined by a bridge in a third namespace.
+. /libexec/store/setup.sh
+mkdir -p /var/run
+cd $(mktemp -d)
+trap 'for name in fabric west east; do ip netns delete $name 2>/dev/null || true; done' EXIT
+for name in fabric west east; do
+    ip netns add $name
+    ip -n $name link set lo up
+done
+fabric="ip netns exec fabric"
+west="ip netns exec west"
+ip -n fabric link add br0 type bridge
+ip -n fabric address add 10.84.0.1/24 dev br0
+ip -n fabric link set br0 up
+attach() {
+    ip -n fabric link add port-$1 type veth peer name eth0 netns $1
+    ip -n fabric link set port-$1 master br0 up
+    ip -n $1 address add 10.84.0.$2/24 dev eth0
+    ip -n $1 link set eth0 up
+}
+attach west 2
+attach east 3
+crosses() { $west ping -c 1 -W 1 10.84.0.3 >/dev/null; }
+crosses || fail "no way across the bridge"
+
+cat > rules <<'RULES'
+table bridge guard {
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		iifname "port-west" meta ibrname "br0" oifname "port-east" ip daddr 10.84.0.3 counter drop
+	}
+}
+RULES
+$fabric nft -f rules
+is "bridge listing" "$($fabric nft -s list ruleset)" "$(cat rules)"
+! crosses || fail "bridge forward let a ping through"
+$fabric nft list chain bridge guard forward | grep -q 'packets 1 ' || fail "no bridge count"
+$fabric nft flush ruleset
+crosses || fail "bridge rule survived a flush"
+
+$fabric nft add table netdev ports
+$fabric nft 'add chain netdev ports in { type filter hook ingress device "port-west" priority 0; }'
+$fabric nft add rule netdev ports in ip daddr 10.84.0.3 drop
+! crosses || fail "ingress let a ping through"
+$fabric nft flush ruleset
+crosses || fail "ingress rule survived a flush"
+
+$fabric nft add table arp hosts
+$fabric nft 'add chain arp hosts in { type filter hook input priority 0; }'
+$fabric nft add rule arp hosts in arp operation request counter drop
+! $west ping -c 1 -W 1 10.84.0.1 >/dev/null || fail "ARP request got through"
+$fabric nft list chain arp hosts in | grep -Eq 'packets [1-9]' || fail "no ARP count"
+$fabric nft flush ruleset
+$west ping -c 1 -W 5 10.84.0.1 >/dev/null || fail "no way to the bridge"

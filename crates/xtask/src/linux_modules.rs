@@ -68,7 +68,12 @@ pub(crate) const FILTER: [&str; 16] = [
     "nft_socket",
 ];
 /// What the disk boots load on top for the matches and targets of iptables.
-pub(crate) const XTABLES: [&str; 43] = [
+pub(crate) const XTABLES: [&str; 48] = [
+    "nf_conntrack_bridge",
+    "nft_meta_bridge",
+    "nft_reject_bridge",
+    "nft_dup_netdev",
+    "nft_fwd_netdev",
     "nft_compat",
     "ipt_REJECT",
     "ip6t_REJECT",
