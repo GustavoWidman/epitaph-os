@@ -730,8 +730,8 @@ fn an_open_and_a_lease_cannot_pass_each_other() {
             let (send, counted) = mpsc::channel();
             *COUNTED.lock().unwrap() = Some(send);
             let mut held = HELD.lock().unwrap();
-            // Install the check that pauses the opener. For grant-first
-            // this also starts the grant, paused until we publish it below.
+            // Install the hook while holding the mock lease lock. Once
+            // counted, the opener must take that lock to inspect HELD.
             vfs::FileUsage::check_lease(inode, true, check).unwrap();
             let opening = scope.spawn(|| world.open(name, WRONLY, 0));
             counted.recv_timeout(Duration::from_secs(10)).unwrap();
