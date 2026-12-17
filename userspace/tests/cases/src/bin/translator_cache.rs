@@ -278,17 +278,59 @@ fn trust_and_lifecycle() {
     assert_eq!(counts(&small, &[ARG]).1, 0, "nlink=2 snapshot loaded");
     fs::remove_file(&extra).unwrap();
 
-    // Planted temporary files do not block publication.
+    // Planted temporary files do not block publication. Stale ones (>1h old)
+    // are removed before publishing while fresh ones remain.
     make_dir(DIR, 0o700);
     for slot in ["tmp0", "tmp1", "tmp2", "tmp3", "tmp.0.0"] {
         fs::write(format!("{DIR}/{STEM}.{slot}"), b"planted").unwrap();
     }
+    let old_tmp = format!("{DIR}/{STEM}.tmp.0000000000000001.0000000000000001");
+    let fresh_tmp = format!("{DIR}/{STEM}.tmp.0000000000000002.0000000000000002");
+    fs::write(&old_tmp, b"stale").unwrap();
+    fs::write(&fresh_tmp, b"fresh").unwrap();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&old_tmp)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
     assert_eq!(counts(&small, &[ARG]).1, 0);
     assert!(Path::new(&snapshot).exists());
+    assert!(
+        !Path::new(&old_tmp).exists(),
+        "stale temp file was not reaped"
+    );
+    assert!(Path::new(&fresh_tmp).exists(), "fresh temp file was reaped");
     assert!(counts(&small, &[ARG]).1 > cold_small.0 * 9 / 10);
 
-    // Changing effective uid before exit skips publication.
+    // No directory descriptor stays open across guest execution.
     let threads = format!("/bin/threads-{FOREIGN}");
+    make_dir(DIR, 0o700);
+    counts(&threads, &["f"]);
+
+    // Replacing the cache directory before flush skips publication (dev/ino mismatch).
+    make_dir(DIR, 0o700);
+    let backup = "/tmp/translations-old";
+    let _ = fs::remove_dir_all(backup);
+    let replaced = Command::new(&threads)
+        .args(["r", DIR, backup])
+        .env(CACHE, DIR)
+        .env(LOG, "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&replaced.stderr);
+    assert!(
+        replaced.status.success(),
+        "replace dir: {} {log}",
+        replaced.status
+    );
+    assert!(log.contains("dirty=true"), "replace dir: {log:?}");
+    assert!(!Path::new(&snapshot).exists());
+    assert!(!Path::new(&format!("{backup}/{STEM}")).exists());
+    fs::remove_dir_all(backup).unwrap();
+
+    // Changing effective uid before exit skips publication even when fsuid stays 0.
     make_dir(DIR, 0o700);
     let dropped = Command::new(&threads)
         .arg("u")
@@ -308,27 +350,43 @@ fn trust_and_lifecycle() {
     );
     assert!(!Path::new(&snapshot).exists());
 
-    // Thread exits do not publish; only process exit publishes once.
-    make_dir(DIR, 0o700);
-    let threaded = Command::new(&threads)
-        .arg(&snapshot)
-        .env(CACHE, DIR)
-        .env(LOG, "1")
-        .output()
-        .unwrap();
-    let log = String::from_utf8_lossy(&threaded.stderr);
-    assert!(
-        threaded.status.success(),
-        "threads: {} {log}",
-        threaded.status
-    );
-    let flushes = log
-        .lines()
-        .filter(|line| line.starts_with("translator: generated="))
-        .count();
-    assert_eq!(flushes, 1, "expected 1 flush on process exit, got {log:?}");
-    assert!(log.contains("dirty=false"), "threads: {log:?}");
-    assert!(Path::new(&snapshot).exists());
+    // Thread exits do not publish; exit_group and last-thread plain exit each
+    // publish exactly once. For cancel_exit, the worker's SYS_exit is rejected
+    // by seccomp, so cancel_exit clears its exiting flag and the unfiltered main
+    // thread's subsequent plain exit sees the worker still alive and skips flushing.
+    for (label, args, expect_flush) in [
+        ("exit_group", vec![snapshot.as_str()], true),
+        ("last_thread_exit", vec!["e", snapshot.as_str()], true),
+        ("cancel_exit", vec!["c", snapshot.as_str()], false),
+    ] {
+        make_dir(DIR, 0o700);
+        let threaded = Command::new(&threads)
+            .args(&args)
+            .env(CACHE, DIR)
+            .env(LOG, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&threaded.stderr);
+        assert!(
+            threaded.status.success(),
+            "{label}: {} {log}",
+            threaded.status
+        );
+        let flushes = log
+            .lines()
+            .filter(|line| line.starts_with("translator: generated="))
+            .count();
+        let expected = usize::from(expect_flush);
+        assert_eq!(flushes, expected, "{label}: got {log:?}");
+        assert_eq!(
+            Path::new(&snapshot).exists(),
+            expect_flush,
+            "{label}: unexpected snapshot state"
+        );
+        if expect_flush {
+            assert!(log.contains("dirty=false"), "{label}: {log:?}");
+        }
+    }
 }
 
 fn main() {
