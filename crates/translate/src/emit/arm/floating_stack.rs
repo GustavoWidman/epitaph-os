@@ -17,7 +17,7 @@ impl Arm {
             Inline::Mmx(dst) => {
                 // With TOP=0 and no empty tags the physical registers
                 // already coincide with their logical stack slots.
-                self.constant(2, 0xff38_0000_00);
+                self.constant(2, 0x00ff_3800_0000);
                 self.logical(And, 64, 2, 1, 2);
                 slow.push(self.branch_zero(2, false));
                 if let Some(r) = dst {
