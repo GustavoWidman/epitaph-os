@@ -223,7 +223,9 @@ impl Bus {
         attached.bind_drivers(&functions);
         if let Some(f) = network {
             let interface = |number| {
-                attached.interfaces.iter().find(|entry|matches!(&entry.what,crate::device::What::UsbInterface(i) if i.number==number))
+                attached.interfaces.iter().find(|entry| {
+                    matches!(&entry.what, crate::device::What::UsbInterface(i) if i.number == number)
+                })
             };
             if let (Some(control), Some(data)) = (interface(f.control), interface(f.data.number)) {
                 match super::network::attach(dev, control, f) {
@@ -320,6 +322,13 @@ fn read_and_select_configuration(dev: &Peripheral) -> Result<Descriptors> {
         };
         let network = cdc::find(config);
         let functions = interfaces(config, network);
+        let mut seen = [false; 256];
+        if functions
+            .iter()
+            .any(|f| core::mem::replace(&mut seen[usize::from(f.interface.number)], true))
+        {
+            continue;
+        }
         // A duplicate endpoint must never be claimed by two drivers.
         if let Some(f) = network {
             let owns = |number, ep: Endpoint| {

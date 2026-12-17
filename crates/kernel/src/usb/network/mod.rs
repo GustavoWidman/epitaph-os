@@ -225,6 +225,15 @@ impl Card {
                     port.count(Count::ReceiveError);
                     continue;
                 };
+                // A small reply can reuse even a large aggregate's allocation.
+                if ranges.iter().all(|range| range.len() < 256) {
+                    for range in ranges {
+                        frames.push_back(Bytes::copy_from(&b[range]));
+                    }
+                    b.resize(size, 0);
+                    post(&mut rx, b)?;
+                    continue;
+                }
                 let data = Bytes::from_vec(b);
                 for range in ranges {
                     frames.push_back(if range.len() < 256 {
