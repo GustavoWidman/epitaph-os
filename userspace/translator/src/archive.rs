@@ -512,34 +512,56 @@ impl Archive {
             let (at, next) = self.chain[index as usize - 1];
             index = next;
             let at = at as usize;
-            if word(&self.bytes, at + 4)? != tag {
+            let Some(record_tag) = word(&self.bytes, at + 4) else {
+                continue;
+            };
+            if record_tag != tag {
                 continue;
             }
-            let end = at + word(&self.bytes, at)? as usize;
-            let prefix = match self.bytes[at + 8] {
+            let Some(len) = word(&self.bytes, at) else {
+                continue;
+            };
+            let Some(end) = at.checked_add(len as usize) else {
+                continue;
+            };
+            let Some(kind) = self.bytes.get(at + 8).copied() else {
+                continue;
+            };
+            let prefix = match kind {
                 0 => &[][..],
                 1 => &self.bytes[self.header + 4..self.start],
-                _ => return None,
+                _ => continue,
             };
-            let mut bytes = &self.bytes[at + 9..end];
+            let Some(mut bytes) = self.bytes.get(at + 9..end) else {
+                continue;
+            };
             let mut observed = Vec::new();
             if hot {
-                let (counts, size) = format::decode_observations(bytes)?;
+                let Some((counts, size)) = format::decode_observations(bytes) else {
+                    continue;
+                };
                 observed = counts;
                 bytes = &bytes[size..];
             }
-            let (mut unit, n) = Unit::decode(bytes, LIMIT)?;
+            let Some((mut unit, n)) = Unit::decode(bytes, LIMIT) else {
+                continue;
+            };
             if !unit.text.code.is_empty() || n == bytes.len() {
-                return None;
+                continue;
             }
-            let total = prefix.len().checked_add(bytes.len() - n)?;
+            let Some(total) = prefix.len().checked_add(bytes.len() - n) else {
+                continue;
+            };
             if total > LIMIT {
-                return None;
+                continue;
             }
             unit.text.code.reserve_exact(total);
             unit.text.code.extend_from_slice(prefix);
             unit.text.code.extend_from_slice(&bytes[n..]);
-            let moved = unit.sources.first()?.0 != pc;
+            let Some(&(first_pc, _)) = unit.sources.first() else {
+                continue;
+            };
+            let moved = first_pc != pc;
             if unit.guest == GUEST
                 && unit.targets_in_range(epitaph::translation::START)
                 && unit.relocate(HOST, pc, base).is_some()

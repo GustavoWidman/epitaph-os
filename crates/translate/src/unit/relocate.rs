@@ -81,13 +81,17 @@ impl Unit {
         Some(())
     }
 
-    /// Check that every source span and direct branch/call target stays below
-    /// `limit` without wrapping around `u64`.
+    /// Check that every source span, `Fixup::Guest`, and direct branch/call
+    /// target stays below `limit` without wrapping around `u64`.
     pub fn targets_in_range(&self, limit: u64) -> bool {
         self.sources.iter().all(|(pc, bytes)| {
             pc.checked_add(bytes.len() as u64)
                 .is_some_and(|end| end <= limit)
-        }) && self.links.iter().all(|link| link.target < limit)
+        }) && self
+            .fixups
+            .iter()
+            .all(|&(_, kind)| !matches!(kind, Fixup::Guest(target) if target >= limit))
+            && self.links.iter().all(|link| link.target < limit)
             && self.text.exit.in_range(limit)
             && self.stops.iter().all(|exit| exit.in_range(limit))
     }
@@ -109,6 +113,10 @@ impl Unit {
                         .checked_add(bytes.len() as u64)
                         .is_some()
             }) || !self.links.iter().all(|link| ok(link.target))
+                || !self
+                    .fixups
+                    .iter()
+                    .all(|&(_, kind)| !matches!(kind, Fixup::Guest(target) if !ok(target)))
                 || !self.text.exit.preserves_order(root, pc, delta)
                 || !self
                     .stops

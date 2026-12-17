@@ -508,10 +508,32 @@ impl Unit {
         if !self.links.iter().all(|link| valid_link(link.offset)) {
             return false;
         }
-        if !self.alignment.iter().all(|&(offset, _)| offset < len) {
+        if !self.alignment.iter().all(|&(offset, _)| offset < len)
+            || !self.alignment.is_sorted_by_key(|a| a.0)
+        {
+            return false;
+        }
+        let fixup_width = if host == Arch::X86 { 8 } else { 16 };
+        if !self.fixups.iter().all(|&(offset, kind)| {
+            let in_bounds = offset
+                .checked_add(fixup_width)
+                .is_some_and(|end| end <= len)
+                && (host == Arch::X86 || offset.is_multiple_of(4));
+            if !in_bounds {
+                return false;
+            }
+            match kind {
+                Fixup::Guest(_) => true,
+                Fixup::Counter => self.remaining.is_some(),
+                Fixup::Token(i) => (1..=self.stops.len()).contains(&i),
+            }
+        }) {
             return false;
         }
         if !self.locals.iter().all(|local| local.is_none_or(|r| r < 32)) {
+            return false;
+        }
+        if !self.text.sites.is_sorted_by_key(|s| s.offset) {
             return false;
         }
         let arm_x86 = host == Arch::Arm && self.guest == Arch::X86;
