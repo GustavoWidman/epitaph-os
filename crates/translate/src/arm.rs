@@ -2,6 +2,7 @@
 //! the encoding names it. Elsewhere a read gives zero and a write vanishes.
 
 mod elements;
+mod floating;
 mod integer;
 mod memory;
 mod vector;
