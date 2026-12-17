@@ -2,11 +2,19 @@
 
 use super::{elements::*, floating::*, *};
 
+use crate::{
+    simd::{Float, Lane},
+    VECTOR,
+};
+
+// Do not evaluate the inactive half. Floating-point operations on its
+// contents could contribute spurious exceptions to FPSR.
+fn halves(b: &Builder, dst: u8, full: bool, mut compute: impl FnMut(u8) -> Value) {
+    b.write(dst, compute(0));
+    b.write(dst + 1, if full { compute(1) } else { Imm(0) });
+}
+
 pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
-    use crate::{
-        simd::{Float, Lane},
-        VECTOR,
-    };
     let w = i.0;
     let (d, n, m) = (i.r(0), i.r(5), i.r(16));
     let (dst, x, y) = (VECTOR + d * 2, VECTOR + n * 2, VECTOR + m * 2);
@@ -33,14 +41,9 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             if width == 64 && !i.bit(30) {
                 return None;
             }
-            for half in 0..2 {
-                let v = if half == 0 || i.bit(30) && !i.bit(28) {
-                    b.packed(Sub, width, Imm(0), Reg(x + half))
-                } else {
-                    Imm(0)
-                };
-                b.write(dst + half, v);
-            }
+            halves(b, dst, i.bit(30) && !i.bit(28), |half| {
+                b.packed(Sub, width, Imm(0), Reg(x + half))
+            });
         }
         _ if w & 0xdfe0f400 == 0x5ee03400 => {
             // CMGT, CMHI and their inclusive forms CMGE and CMHS.
@@ -65,14 +68,13 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             } else {
                 0x8000000080000000
             };
-            for half in 0..2 {
-                let v = if i.bit(29) {
+            halves(b, dst, i.bit(30), |half| {
+                if i.bit(29) {
                     b.alu(Xor, Reg(x + half), Imm(sign))
                 } else {
                     b.alu(And, Reg(x + half), Imm(!sign))
-                };
-                b.write(dst + half, if half == 0 || i.bit(30) { v } else { Imm(0) });
-            }
+                }
+            });
         }
         _ if w & 0x9f3fbc00 == 0x0e202800 => pairwise_long(b, i, dst, x)?,
         _ if w & 0xffa00c00 == 0x1e200c00 => {
@@ -113,14 +115,9 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 0x2e20dc00 => Float::Mul,
                 _ => Float::Div,
             };
-            for half in 0..2 {
-                let value = if half == 0 || i.bit(30) {
-                    b.packed_float(op, bits, Reg(x + half), Reg(y + half))
-                } else {
-                    Imm(0)
-                };
-                b.write(dst + half, value)
-            }
+            halves(b, dst, i.bit(30), |half| {
+                b.packed_float(op, bits, Reg(x + half), Reg(y + half))
+            });
         }
         _ if matches!(w & 0xffe0fc00, 0x5ee08400 | 0x7ee08400 | 0x7ee08c00) => {
             let value = if i.bit(11) {
@@ -169,16 +166,11 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 mask(width) ^ low(width - count)
             };
             let keep = Imm(keep * (u64::MAX / mask(width)));
-            for half in 0..2 {
-                let v = if half == 0 || i.bit(30) {
-                    let shifted =
-                        b.shift_lanes(if left { Shl } else { Shr }, width, Reg(x + half), count);
-                    b.alu(Or, shifted, b.alu(And, Reg(dst + half), keep))
-                } else {
-                    Imm(0)
-                };
-                b.write(dst + half, v)
-            }
+            halves(b, dst, i.bit(30), |half| {
+                let shifted =
+                    b.shift_lanes(if left { Shl } else { Shr }, width, Reg(x + half), count);
+                b.alu(Or, shifted, b.alu(And, Reg(dst + half), keep))
+            });
         }
         _ if w & 0xff20fc00 == 0x7e202c00 => {
             let width = 8 << i.field(22, 2);
@@ -192,6 +184,26 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 b.alu(Or, Reg(crate::FPSR), b.alu(Shl, borrow, Imm(27))),
             );
         }
+        _ => return conversions_and_comparisons(b, i, [dst, x, y], bits, [a, c]),
+    }
+    Some(())
+}
+
+fn conversions_and_comparisons(
+    b: &Builder,
+    i: &Word,
+    [dst, x, y]: [u8; 3],
+    bits: u8,
+    [a, c]: [Value; 2],
+) -> Option<()> {
+    let w = i.0;
+    let (d, n, m) = (i.r(0), i.r(5), i.r(16));
+    let scalar = |v| {
+        b.write(dst, b.low(v, bits));
+        b.write(dst + 1, Imm(0))
+    };
+
+    match w {
         // FCVT[NPMZ]S/U. Round in the source format before saturation.
         _ if w & 0x7fa6fc00 == 0x1e200000 || w & 0x7fbefc00 == 0x1e240000 => {
             convert_integer(b, i, d, bits, a)
@@ -233,18 +245,15 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 status = b.alu(Or, status, b.alu(Shl, lost, Imm(4)));
                 b.int_float(bits, v, bits, i.bit(29))
             };
-            for half in 0..2 {
+            halves(b, dst, !scalar && i.bit(30), |half| {
                 let v = Reg(x + half);
-                let result = if half == 1 && (scalar || !i.bit(30)) {
-                    Imm(0)
-                } else if scalar || bits == 64 {
+                if scalar || bits == 64 {
                     convert(v)
                 } else {
                     let high = convert(b.alu(Shr, v, Imm(32)));
                     b.alu(Or, convert(v), b.alu(Shl, high, Imm(32)))
-                };
-                b.write(dst + half, result);
-            }
+                }
+            });
             b.write(crate::FPSR, status);
         }
         _ if w & 0x7fbefc00 == 0x1e220000 => scalar(b.int_float(bits, reg(n), i.bits(), i.bit(16))),
@@ -263,15 +272,10 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             if bits == 64 && !i.bit(30) {
                 return None;
             }
-            for half in 0..2 {
+            halves(b, dst, i.bit(30), |half| {
                 let value = Reg(x + half);
-                let result = if half == 0 || i.bit(30) {
-                    b.packed_float(Float::Sqrt, bits, value, value)
-                } else {
-                    Imm(0)
-                };
-                b.write(dst + half, result);
-            }
+                b.packed_float(Float::Sqrt, bits, value, value)
+            });
         }
         _ if w & 0xffbffc00 == 0x1e204000 => scalar(a),
         _ if w & 0xffa0fc07 == 0x1e202000 => {
@@ -292,6 +296,20 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ if w & 0xfffffc00 == 0x9eaf0000 => b.write(dst + 1, reg(n)),
         _ if w & 0x7fbffc00 == 0x1e260000 && i.bit(31) == i.bit(22) => put(b, d, a),
         _ if w & 0x7fbffc00 == 0x1e270000 && i.bit(31) == i.bit(22) => scalar(reg(n)),
+        _ => return permutations_and_reductions(b, i, [dst, x, y], bits),
+    }
+    Some(())
+}
+
+fn permutations_and_reductions(
+    b: &Builder,
+    i: &Word,
+    [dst, x, y]: [u8; 3],
+    bits: u8,
+) -> Option<()> {
+    let w = i.0;
+    let n = i.r(5);
+    match w {
         _ if matches!(w & 0x9f80fc00, 0x0f000400 | 0x0f001400 | 0x0f005400)
             && i.field(19, 4) != 0
             || matches!(w & 0xdf80fc00, 0x5f000400 | 0x5f001400 | 0x5f005400) =>
@@ -301,31 +319,29 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ if w & 0x9ff80c00 == 0x0f000400 => modified_immediate(b, i, dst)?,
         _ if w & 0xbfe08c00 == 0x0e000000 => {
             let words = (i.field(13, 2) + 1) * 2;
-            for half in 0..2 {
+            halves(b, dst, i.bit(30), |half| {
                 let mut result = Imm(0);
-                if half == 0 || i.bit(30) {
-                    for bit in (0..64).step_by(8) {
-                        let index = b.low(b.alu(Shr, Reg(y + half), Imm(bit)), 8);
-                        let mut word = Reg(x);
-                        for part in 1..words {
-                            let slot = VECTOR + (2 * n + part as u8) % 64;
-                            let selected = b.alu(Eq, b.alu(Shr, index, Imm(3)), Imm(part.into()));
-                            word = b.select(selected, Reg(slot), word)
-                        }
-                        // The scalar shift masks its count to six bits.
-                        let byte = b.alu(Shr, word, b.alu(Shl, index, Imm(3)));
-                        let fallback = if i.bit(12) {
-                            b.alu(Shr, Reg(dst + half), Imm(bit))
-                        } else {
-                            Imm(0)
-                        };
-                        let valid = b.alu(Less, index, Imm(u64::from(words * 8)));
-                        let lane = b.low(b.select(valid, byte, fallback), 8);
-                        result = b.alu(Or, result, b.alu(Shl, lane, Imm(bit)))
+                for bit in (0..64).step_by(8) {
+                    let index = b.low(b.alu(Shr, Reg(y + half), Imm(bit)), 8);
+                    let mut word = Reg(x);
+                    for part in 1..words {
+                        let slot = VECTOR + (2 * n + part as u8) % 64;
+                        let selected = b.alu(Eq, b.alu(Shr, index, Imm(3)), Imm(part.into()));
+                        word = b.select(selected, Reg(slot), word)
                     }
+                    // The scalar shift masks its count to six bits.
+                    let byte = b.alu(Shr, word, b.alu(Shl, index, Imm(3)));
+                    let fallback = if i.bit(12) {
+                        b.alu(Shr, Reg(dst + half), Imm(bit))
+                    } else {
+                        Imm(0)
+                    };
+                    let valid = b.alu(Less, index, Imm(u64::from(words * 8)));
+                    let lane = b.low(b.select(valid, byte, fallback), 8);
+                    result = b.alu(Or, result, b.alu(Shl, lane, Imm(bit)))
                 }
-                b.write(dst + half, result)
-            }
+                result
+            });
         }
         _ if matches!(w & 0xbf20bc00, 0x0e001800 | 0x0e002800 | 0x0e003800) => {
             permute(b, i, dst, x, y)?
@@ -392,6 +408,15 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ if w & 0xbf80f400 == 0x0f809000 || w & 0xff80f400 == 0x5f809000 => {
             multiply_element(b, i, dst, x, y, bits)?;
         }
+        _ => return unary_and_extract(b, i, [dst, x, y]),
+    }
+    Some(())
+}
+
+fn unary_and_extract(b: &Builder, i: &Word, [dst, x, y]: [u8; 3]) -> Option<()> {
+    let w = i.0;
+
+    match w {
         _ if matches!(
             w & 0xbf3ffc00,
             0x0e209800 | 0x0e208800 | 0x2e208800 | 0x2e209800 | 0x0e20a800
@@ -401,36 +426,26 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             if width == 64 && !i.bit(30) {
                 return None;
             }
-            for half in 0..2 {
+            halves(b, dst, i.bit(30), |half| {
                 let source = Reg(x + half);
-                let value = if half == 1 && !i.bit(30) {
-                    Imm(0)
-                } else {
-                    let greater = |v, t| b.lanes(Lane::Greater(true), width, v, t);
-                    match w & 0xbf3ffc00 {
-                        0x0e209800 => b.packed(Eq, width, source, Imm(0)),
-                        0x0e208800 => greater(source, Imm(0)),
-                        0x2e208800 => b.alu(Xor, greater(Imm(0), source), Imm(u64::MAX)),
-                        0x2e209800 => b.alu(Xor, greater(source, Imm(0)), Imm(u64::MAX)),
-                        _ => greater(Imm(0), source),
-                    }
-                };
-                b.write(dst + half, value)
-            }
+                let greater = |v, t| b.lanes(Lane::Greater(true), width, v, t);
+                match w & 0xbf3ffc00 {
+                    0x0e209800 => b.packed(Eq, width, source, Imm(0)),
+                    0x0e208800 => greater(source, Imm(0)),
+                    0x2e208800 => b.alu(Xor, greater(Imm(0), source), Imm(u64::MAX)),
+                    0x2e209800 => b.alu(Xor, greater(source, Imm(0)), Imm(u64::MAX)),
+                    _ => greater(Imm(0), source),
+                }
+            });
         }
         _ if w & 0xbf3ffc00 == 0x2e204800 => {
             let width = 8 << i.field(22, 2);
             if width == 64 {
                 return None;
             }
-            for half in 0..2 {
-                let v = if half == 0 || i.bit(30) {
-                    b.lanes(Lane::LeadingZeros, width, Reg(x + half), Imm(0))
-                } else {
-                    Imm(0)
-                };
-                b.write(dst + half, v)
-            }
+            halves(b, dst, i.bit(30), |half| {
+                b.lanes(Lane::LeadingZeros, width, Reg(x + half), Imm(0))
+            });
         }
         _ if matches!(w & 0xbf3ffc00, 0x0e200800 | 0x2e200800 | 0x0e201800) => {
             // REV16/32/64 exchange progressively larger groups of lanes.
@@ -485,123 +500,127 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 b.write(dst + half as u8, value)
             }
         }
-        _ => {
-            let logic = w & 0xbfe0fc00;
-            let packed = w & 0xbf20fc00;
-            if i.bit(30) {
-                use crate::simd::Packed as P;
-                let bits = 8 << i.field(22, 2);
-                let op = match logic {
-                    0x0e201c00 => Some(P::And),
-                    0x0ea01c00 => Some(P::Or),
-                    0x2e201c00 => Some(P::Xor),
-                    0x0e601c00 => Some(P::Bic),
-                    0x2e206c00 | 0x0e606c00 => Some(P::Min(!i.bit(29))),
-                    0x2e206400 | 0x0e606400 => Some(P::Max(!i.bit(29))),
-                    _ => match packed {
-                        0x0e208400 => Some(P::Add),
-                        0x2e208400 => Some(P::Sub),
-                        0x2e208c00 if bits < 64 => Some(P::Equal),
-                        0x0e203400 if bits < 64 => Some(P::Greater),
-                        0x0e209c00 if bits == 16 => Some(P::Mul),
-                        _ => None,
-                    },
+        _ => return binary_lanes(b, i, [dst, x, y]),
+    }
+    Some(())
+}
+
+fn binary_lanes(b: &Builder, i: &Word, [dst, x, y]: [u8; 3]) -> Option<()> {
+    let w = i.0;
+    let logic = w & 0xbfe0fc00;
+    let packed = w & 0xbf20fc00;
+    if i.bit(30) {
+        use crate::simd::Packed as P;
+        let bits = 8 << i.field(22, 2);
+        let op = match logic {
+            0x0e201c00 => Some(P::And),
+            0x0ea01c00 => Some(P::Or),
+            0x2e201c00 => Some(P::Xor),
+            0x0e601c00 => Some(P::Bic),
+            0x2e206c00 | 0x0e606c00 => Some(P::Min(!i.bit(29))),
+            0x2e206400 | 0x0e606400 => Some(P::Max(!i.bit(29))),
+            _ => match packed {
+                0x0e208400 => Some(P::Add),
+                0x2e208400 => Some(P::Sub),
+                0x2e208c00 if bits < 64 => Some(P::Equal),
+                0x0e203400 if bits < 64 => Some(P::Greater),
+                0x0e209c00 if bits == 16 => Some(P::Mul),
+                _ => None,
+            },
+        };
+        if let Some(op) = op {
+            b.vector.set(Some(crate::simd::Vector {
+                dst,
+                x,
+                y,
+                op,
+                bits,
+            }));
+        }
+    }
+    for half in 0..2 {
+        let (a, c) = (Reg(x + half), Reg(y + half));
+        let value = match logic {
+            0x0e201c00 => b.alu(And, a, c),
+            0x2e601c00 | 0x2ea01c00 | 0x2ee01c00 => {
+                let old = Reg(dst + half);
+                let (mask, yes, no) = match logic {
+                    0x2e601c00 => (old, a, c),
+                    0x2ea01c00 => (c, a, old),
+                    _ => (c, old, a),
                 };
-                if let Some(op) = op {
-                    b.vector.set(Some(crate::simd::Vector {
-                        dst,
-                        x,
-                        y,
-                        op,
-                        bits,
-                    }));
+                b.alu(Xor, no, b.alu(And, mask, b.alu(Xor, yes, no)))
+            }
+            _ if matches!(packed & !0x20000000, 0x0e204400 | 0x0e203c00)
+                || packed == 0x0e208c00 =>
+            {
+                let width = 8 << i.field(22, 2);
+                if width == 64 && !i.bit(30) {
+                    return None;
+                }
+                if packed == 0x0e208c00 {
+                    b.lanes(Lane::Test, width, a, c)
+                } else if i.bit(11) {
+                    b.alu(
+                        Xor,
+                        b.lanes(Lane::Greater(!i.bit(29)), width, c, a),
+                        Imm(u64::MAX),
+                    )
+                } else {
+                    b.lanes(Lane::Shift(!i.bit(29)), width, a, c)
                 }
             }
-            for half in 0..2 {
-                let (a, c) = (Reg(x + half), Reg(y + half));
-                let value = match logic {
-                    0x0e201c00 => b.alu(And, a, c),
-                    0x2e601c00 | 0x2ea01c00 | 0x2ee01c00 => {
-                        let old = Reg(dst + half);
-                        let (mask, yes, no) = match logic {
-                            0x2e601c00 => (old, a, c),
-                            0x2ea01c00 => (c, a, old),
-                            _ => (c, old, a),
-                        };
-                        b.alu(Xor, no, b.alu(And, mask, b.alu(Xor, yes, no)))
-                    }
-                    _ if matches!(packed & !0x20000000, 0x0e204400 | 0x0e203c00)
-                        || packed == 0x0e208c00 =>
-                    {
-                        let width = 8 << i.field(22, 2);
-                        if width == 64 && !i.bit(30) {
-                            return None;
-                        }
-                        if packed == 0x0e208c00 {
-                            b.lanes(Lane::Test, width, a, c)
-                        } else if i.bit(11) {
-                            b.alu(
-                                Xor,
-                                b.lanes(Lane::Greater(!i.bit(29)), width, c, a),
-                                Imm(u64::MAX),
-                            )
-                        } else {
-                            b.lanes(Lane::Shift(!i.bit(29)), width, a, c)
-                        }
-                    }
-                    _ if packed & !0x20000000 == 0x0e209400 => {
-                        let width = 8 << i.field(22, 2);
-                        if width == 64 {
-                            return None;
-                        }
-                        let product = b.packed(Mul, width, a, c);
-                        b.packed(
-                            if i.bit(29) { Sub } else { Add },
-                            width,
-                            Reg(dst + half),
-                            product,
-                        )
-                    }
-                    0x0ea01c00 => b.alu(Or, a, c),
-                    0x0ee01c00 => b.alu(Or, a, b.alu(Xor, c, Imm(u64::MAX))),
-                    0x2e201c00 => b.alu(Xor, a, c),
-                    0x0e601c00 => b.alu(And, a, b.alu(Xor, c, Imm(u64::MAX))),
-                    _ if matches!(packed & !0x20000000, 0x0e203400 | 0x0e206400 | 0x0e206c00) => {
-                        let signed = !i.bit(29);
-                        let width = 8 << i.field(22, 2);
-                        let how = match packed & !0x20000000 {
-                            0x0e203400 if width != 64 || i.bit(30) => Lane::Greater(signed),
-                            0x0e206400 if width != 64 => Lane::Max(signed),
-                            0x0e206c00 if width != 64 => Lane::Min(signed),
-                            _ => return None,
-                        };
-                        b.lanes(how, width, a, c)
-                    }
-                    _ => {
-                        let op = match packed {
-                            0x0e208400 => Add,
-                            0x2e208400 => Sub,
-                            0x2e208c00 => Eq,
-                            0x0e209c00 if i.field(22, 2) != 3 => Mul,
-                            _ => return None,
-                        };
-                        let width = 8 << i.field(22, 2);
-                        if width == 64 && !i.bit(30) {
-                            return None;
-                        }
-                        b.packed(op, width, a, c)
-                    }
-                };
-                b.write(
-                    dst + half,
-                    if half == 1 && !i.bit(30) {
-                        Imm(0)
-                    } else {
-                        value
-                    },
+            _ if packed & !0x20000000 == 0x0e209400 => {
+                let width = 8 << i.field(22, 2);
+                if width == 64 {
+                    return None;
+                }
+                let product = b.packed(Mul, width, a, c);
+                b.packed(
+                    if i.bit(29) { Sub } else { Add },
+                    width,
+                    Reg(dst + half),
+                    product,
                 )
             }
-        }
+            0x0ea01c00 => b.alu(Or, a, c),
+            0x0ee01c00 => b.alu(Or, a, b.alu(Xor, c, Imm(u64::MAX))),
+            0x2e201c00 => b.alu(Xor, a, c),
+            0x0e601c00 => b.alu(And, a, b.alu(Xor, c, Imm(u64::MAX))),
+            _ if matches!(packed & !0x20000000, 0x0e203400 | 0x0e206400 | 0x0e206c00) => {
+                let signed = !i.bit(29);
+                let width = 8 << i.field(22, 2);
+                let how = match packed & !0x20000000 {
+                    0x0e203400 if width != 64 || i.bit(30) => Lane::Greater(signed),
+                    0x0e206400 if width != 64 => Lane::Max(signed),
+                    0x0e206c00 if width != 64 => Lane::Min(signed),
+                    _ => return None,
+                };
+                b.lanes(how, width, a, c)
+            }
+            _ => {
+                let op = match packed {
+                    0x0e208400 => Add,
+                    0x2e208400 => Sub,
+                    0x2e208c00 => Eq,
+                    0x0e209c00 if i.field(22, 2) != 3 => Mul,
+                    _ => return None,
+                };
+                let width = 8 << i.field(22, 2);
+                if width == 64 && !i.bit(30) {
+                    return None;
+                }
+                b.packed(op, width, a, c)
+            }
+        };
+        b.write(
+            dst + half,
+            if half == 1 && !i.bit(30) {
+                Imm(0)
+            } else {
+                value
+            },
+        )
     }
     Some(())
 }
