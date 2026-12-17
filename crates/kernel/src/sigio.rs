@@ -37,18 +37,19 @@ pub enum Owner {
 
 /// The thread that chose the owner, and its process, whose threads no
 /// Landlock domain keeps from each other.
-#[derive(Clone)]
 struct By {
-    cred: Arc<Cred>,
+    cred: process::work::DropInTask<Arc<Cred>>,
     process: Weak<Process>,
 }
 
 impl By {
     fn may_signal(&self, process: &Arc<Process>) -> bool {
-        match core::ptr::eq(self.process.as_ptr(), &**process) {
-            true => self.cred.may_signal_within(&process.cred()),
-            false => self.cred.may_signal(&process.cred()),
-        }
+        process.with_cred(
+            |target| match core::ptr::eq(self.process.as_ptr(), &**process) {
+                true => self.cred.may_signal_within(target),
+                false => self.cred.may_signal(target),
+            },
+        )
     }
 }
 
@@ -61,7 +62,7 @@ pub(crate) struct Notice {
     fd: AtomicI32,
     /// The owner, and who made it the owner: a signal goes only where they
     /// may send one.
-    owner: IrqSpinLock<(Owner, Option<By>)>,
+    owner: IrqSpinLock<(Owner, Option<Arc<By>>)>,
     /// The head the notice watches while the file is asynchronous.
     watched: IrqSpinLock<Option<Arc<dyn PollHead>>>,
 }
@@ -199,10 +200,10 @@ pub fn owner(file: &OpenFile) -> Owner {
 
 /// `F_SETOWN`: makes `owner` hear of `file`, in the name of the caller.
 pub fn set_owner(file: &OpenFile, owner: Owner) {
-    let by = By {
-        cred: process::cred(),
+    let by = Arc::new(By {
+        cred: process::cred().into(),
         process: Arc::downgrade(process::current().process()),
-    };
+    });
     let notice = Notice::of(file);
     *notice.owner.lock() = (owner, Some(by));
     if let Some(tcp) = file.ops_as::<crate::inet::tcp::TcpSocket>() {

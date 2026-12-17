@@ -387,10 +387,11 @@ impl Message {
             return (self, forced);
         }
         let (mut pid, mut uid) = (info._sifields[0] as Pid, (info._sifields[0] >> 32) as u32);
-        let names = target.cred.user_ns();
-        if !names.is_initial() {
-            uid = names.shown_uid(uid);
-        }
+        target.with_cred(|cred| {
+            if !cred.user_ns.is_initial() {
+                uid = cred.user_ns.shown_uid(uid);
+            }
+        });
         let ns = target.pid_ns();
         if !ns.is_initial() {
             let sender = match self.claimed {
@@ -893,7 +894,7 @@ pub fn discard(process: &Process, signals: u64) {
 /// `wait4`.
 fn notify_parent_of_stop(child: &Process, code: i32, signal: Signal) {
     let tracer = child.tracer();
-    let ids = (child.pid(), child.cred().uid);
+    let ids = (child.pid(), child.with_cred(|cred| cred.uid));
     if let Some(parent) = child.parent() {
         // A parent that traces the child hears of the stop from the thread
         // that makes it.

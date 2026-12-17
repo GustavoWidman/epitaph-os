@@ -328,6 +328,12 @@ impl Process {
         self.cred.get()
     }
 
+    /// Reads the credentials under their IRQ lock. Signal delivery can
+    /// race a replacement and must not drop the old credentials itself.
+    pub(crate) fn with_cred<T>(&self, read: impl FnOnce(&Cred) -> T) -> T {
+        read(&self.cred.held.lock().acting)
+    }
+
     /// Whether others of the process's user may look into it.
     pub fn dumpable(&self) -> bool {
         self.controls.core.dumpable() == Dumpable::ToUser

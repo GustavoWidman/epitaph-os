@@ -456,8 +456,10 @@ pub struct Process {
     pub started: Instant,
     /// The parent receives neither a zombie nor a signal when this process exits.
     autoreap: bool,
-    /// Its numbers in the pid namespaces that can name it.
-    identity: Identity,
+    /// Its numbers in the pid namespaces that can name it. A timer or
+    /// signal may let go of the last reference after reap. The namespaces
+    /// return quota, and credentials may also release Landlock's inodes.
+    identity: work::DropInTask<Identity>,
     /// The process holds its numbers and those of its group and session.
     /// Written under the lock of `group`.
     holds_numbers: AtomicBool,
@@ -472,10 +474,10 @@ pub struct Process {
     mother: IrqSpinLock<Weak<Task>>,
     group: IrqSpinLock<Group>,
     /// The first thread's credentials.
-    cred: cred::Slot,
+    cred: work::DropInTask<cred::Slot>,
     /// The user namespace its program was started in, which guards the
     /// program's memory once it may not be dumped.
-    program_ns: IrqSpinLock<UserNs>,
+    program_ns: work::DropInTask<IrqSpinLock<UserNs>>,
     /// Where its personality is in [`Personality::ALL`]. Every call of every
     /// thread looks at it.
     personality: AtomicU8,
@@ -605,7 +607,7 @@ impl Process {
             own_ppid: AtomicI32::new(parent.upgrade().map_or(0, shown)),
             holds_numbers: AtomicBool::new(false),
             spared: AtomicBool::new(identity.own() == pids::REAPER),
-            identity,
+            identity: identity.into(),
             family: IrqSpinLock::new(Family {
                 parent,
                 exit_signal,
@@ -615,8 +617,8 @@ impl Process {
             }),
             mother: IrqSpinLock::new(mother),
             group: IrqSpinLock::new(group),
-            cred: cred::Slot::new(cred),
-            program_ns: IrqSpinLock::new(program_ns),
+            cred: cred::Slot::new(cred).into(),
+            program_ns: IrqSpinLock::new(program_ns).into(),
             personality: AtomicU8::new(personality as u8),
             is_native: AtomicBool::new(is_native),
             rlimits: Limits::new(rlimits),
@@ -1319,7 +1321,7 @@ pub struct Thread {
     /// `execve` gives the process's id to the thread that calls it.
     tid: AtomicI32,
     process: Arc<Process>,
-    cred: cred::Slot,
+    cred: work::DropInTask<cred::Slot>,
     no_new_privs: AtomicBool,
     keyrings: SpinLock<keys::Held>,
     seccomp: Seccomp,
@@ -1416,7 +1418,7 @@ impl Thread {
                 time::now()
             },
             process,
-            cred: cred::Slot::new(cred),
+            cred: cred::Slot::new(cred).into(),
             no_new_privs: AtomicBool::new(false),
             keyrings: SpinLock::new(keys::Held::default()),
             seccomp: Seccomp::new(),
