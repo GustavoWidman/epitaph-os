@@ -2,7 +2,7 @@
 //! resolves pointers to constant offsets, map numbers and context fields.
 //! No kernel address enters the register file.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     fmt,
     net::IpAddr,
@@ -106,6 +106,7 @@ enum Op {
     Store(usize, usize),
     StoreImmediate(usize, [u8; 4]),
     LoadBytes(u32, Range<usize>),
+    Probe(u32, Range<usize>, Box<Probe>),
     Lookup(usize, Range<usize>),
     Add(usize, usize),
     Branch {
@@ -116,6 +117,37 @@ enum Op {
     },
     Jump(usize),
     Exit,
+}
+
+#[derive(Debug)]
+struct Probe {
+    slot: usize,
+    prefix: [u8; 4],
+    next: usize,
+}
+
+/// Fold a byte load, the prefix length store and a lookup. The intervening
+/// operations remain available to branches that enter partway through.
+fn fold_probes(ops: &mut [Op]) {
+    for pc in 0..ops.len() {
+        let Op::LoadBytes(start, ref range) = ops[pc] else {
+            continue;
+        };
+        let Some(at) = (pc + 1..ops.len()).find(|&i| !matches!(ops[i], Op::Skip)) else {
+            continue;
+        };
+        let [Op::StoreImmediate(offset, prefix), Op::Lookup(slot, key), ..] = &ops[at..] else {
+            continue;
+        };
+        if *offset == key.start && key.start + 4 == range.start && key.end == range.end {
+            let probe = Probe {
+                slot: *slot,
+                prefix: *prefix,
+                next: at + 2,
+            };
+            ops[pc] = Op::Probe(start, range.clone(), Box::new(probe));
+        }
+    }
 }
 
 /// A constant-key addition to a permanent array entry. An update either
@@ -370,6 +402,7 @@ impl Program {
             };
             ops.push(op);
         }
+        fold_probes(&mut ops);
         let accounting = specialize(&ops, &maps, None).filter(Action::accepts);
         Ok(Self {
             raw,
@@ -425,6 +458,16 @@ impl Program {
                         into.fill(0);
                         (-14i64) as u64
                     };
+                }
+                Op::Probe(start, ref range, ref probe) => {
+                    if !packet.load(start, &mut stack[range.clone()]) {
+                        stack[range.clone()].fill(0);
+                    }
+                    let key = &mut stack[range.start - 4..range.end];
+                    key[..4].copy_from_slice(&probe.prefix);
+                    entry = self.maps[probe.slot].lookup(key);
+                    registers[0] = u64::from(entry.is_some());
+                    pc = probe.next;
                 }
                 Op::Lookup(slot, ref range) => {
                     entry = self.maps[slot].lookup(&stack[range.clone()]);
@@ -561,7 +604,7 @@ fn specialize(ops: &[Op], maps: &[Arc<dyn Map>], flow: Option<(IpAddr, IpAddr)>)
             Op::Store(start, from) => stack[start..start + 4]
                 .copy_from_slice(&(registers[from].known()? as u32).to_ne_bytes()),
             Op::StoreImmediate(start, value) => stack[start..start + 4].copy_from_slice(&value),
-            Op::LoadBytes(start, ref range) => {
+            Op::LoadBytes(start, ref range) | Op::Probe(start, ref range, _) => {
                 load_address(flow?, start, &mut stack[range.clone()])?;
                 registers[0] = Constant(0);
             }

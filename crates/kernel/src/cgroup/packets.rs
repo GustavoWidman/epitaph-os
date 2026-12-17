@@ -294,6 +294,10 @@ impl skb::Packet for Data<'_> {
         if skip + into.len() > self.1 {
             return false;
         }
+        if let Some(bytes) = self.0.front().get(skip..skip + into.len()) {
+            into.copy_from_slice(bytes);
+            return true;
+        }
         for piece in core::iter::once(self.0.head())
             .chain(self.0.payload.pieces().iter().map(Bytes::as_slice))
         {

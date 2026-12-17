@@ -100,6 +100,13 @@ impl Map for Table {
             Data::Trie(trie, _) => {
                 let (ip, bits) = address(key)?;
                 let trie = trie.lock();
+                // A single prefix needs only a masked comparison.
+                if trie.entries.len() == 1 {
+                    let (&p, (_, value)) = trie.entries.first_key_value()?;
+                    let (_, Reverse(length)) = p;
+                    return (length <= bits && prefix(ip, length) == p)
+                        .then(|| Value::Entry(value.clone()));
+                }
                 for (&Reverse(length), _) in trie.lengths.range(Reverse(bits)..) {
                     if let Some((_, value)) = trie.entries.get(&prefix(ip, length)) {
                         return Some(Value::Entry(value.clone()));
