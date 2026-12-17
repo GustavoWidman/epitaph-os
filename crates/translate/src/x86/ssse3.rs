@@ -75,15 +75,7 @@ impl Builder {
         };
         let lane =
             |word, i: u8, bits: u8| self.low(self.alu(Shr, word, Imm(u64::from(i * bits))), bits);
-        let clamp = |v| {
-            let biased = self.alu(Add, v, Imm(0x8000));
-            let clipped = self.select(
-                self.bit(biased, 63),
-                Imm(0),
-                self.select(self.alu(Less, Imm(0xffff), biased), Imm(0xffff), biased),
-            );
-            self.alu(Xor, clipped, Imm(0x8000))
-        };
+        let clamp = |v| self.saturate(v, 16, true);
         let mut result = Imm(0);
         for i in 0..64 / width {
             let a = lane(x[h], i, width);

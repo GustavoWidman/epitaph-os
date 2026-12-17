@@ -25,11 +25,7 @@ impl Reader<'_> {
                 return Some(());
             }
         };
-        result[0] = b.alu(
-            Or,
-            b.alu(And, result[0], Imm(!mask(bits))),
-            b.low(scalar, bits),
-        );
+        result[0] = b.merge_scalar(result[0], scalar, bits);
         b.write_xmm(dst, result);
         Some(())
     }
