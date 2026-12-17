@@ -79,10 +79,28 @@ impl Tree {
 
     pub fn get(&self, key: Key) -> Option<&[u8]> {
         self.leaves
-            .get(&self.lower(key))?
+            .range(..=key)
+            .next_back()?
+            .1
             .items
             .get(&key)
             .map(Vec::as_slice)
+    }
+
+    // A checksum update changes neither the key nor the length of the item.
+    pub fn edit(&mut self, key: Key) -> Result<&mut [u8]> {
+        let (_, leaf) = self
+            .leaves
+            .range_mut(..=key)
+            .next_back()
+            .ok_or(Error::Corrupt)?;
+        let value = leaf.items.get_mut(&key).ok_or(Error::Corrupt)?;
+        if let Some(ptr) = leaf.saved.take() {
+            self.obsolete.push(ptr.0);
+        }
+        #[cfg(test)]
+        self.replaced.push(key);
+        Ok(value)
     }
 
     pub fn set(&mut self, key: Key, value: Option<Vec<u8>>) {

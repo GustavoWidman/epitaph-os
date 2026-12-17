@@ -100,6 +100,7 @@ pub struct Volume<D> {
     used: u32,
     chain: u32,
     pending: Vec<u8>,
+    in_place: bool,
 }
 
 impl<D: Device> Volume<D> {
@@ -116,7 +117,8 @@ impl<D: Device> Volume<D> {
             head: 0,
             used: 0,
             chain: 0,
-            pending: Vec::new(),
+            pending: vec![0; 16],
+            in_place: false,
         })
     }
 
@@ -191,27 +193,26 @@ impl<D: Device> Volume<D> {
             }
         }
         self.apply(changes, false)?;
-        if self.used + (self.pending.len() + 20).div_ceil(SECTOR) as u32 >= LOG / 3 {
+        if self.used + (self.pending.len() + 4).div_ceil(SECTOR) as u32 >= LOG / 3 {
             self.checkpoint()?;
         }
         Ok(())
     }
 
     fn write_log(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
+        if self.pending.len() == 16 {
             return Ok(());
         }
-        let size = self.pending.len() + 20;
+        let size = self.pending.len() + 4;
         let sectors = size.div_ceil(SECTOR) as u32;
         if sectors > LOG - self.used {
             return Err(Error::Full);
         }
-        let mut record = Vec::with_capacity(sectors as usize * SECTOR);
-        record.extend((size as u32).to_le_bytes());
-        record.extend((self.generation + 1).to_le_bytes());
-        record.extend(self.chain.to_le_bytes());
-        record.append(&mut self.pending);
-        self.chain = crc(&record);
+        let record = &mut self.pending;
+        record[..4].copy_from_slice(&(size as u32).to_le_bytes());
+        record[4..12].copy_from_slice(&(self.generation + 1).to_le_bytes());
+        record[12..16].copy_from_slice(&self.chain.to_le_bytes());
+        self.chain = crc(record);
         record.extend(self.chain.to_le_bytes());
         record.resize(sectors as usize * SECTOR, 0);
         let at = (self.head + self.used) % LOG;
@@ -221,6 +222,7 @@ impl<D: Device> Volume<D> {
         if split < record.len() {
             self.disk.write_sectors(LOG_START, &record[split..])?;
         }
+        record.truncate(16);
         self.generation += 1;
         self.used += sectors;
         Ok(())
@@ -287,10 +289,16 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn checkpoint(&mut self) -> Result<()> {
-        self.write_log()?;
-        // In-place writes must never get ahead of the log that repairs them.
-        if !self.pages.is_empty() {
+        // A new root can commit fresh blocks directly. Only in-place
+        // writes need a durable log to repair the old root after a cut.
+        if self.in_place {
+            self.write_log()?;
             self.disk.flush()?;
+            self.in_place = false;
+        } else {
+            self.pending.truncate(16);
+        }
+        if !self.pages.is_empty() {
             let mut pages = core::mem::take(&mut self.pages).into_iter().peekable();
             while let Some((block, mut run)) = pages.next() {
                 while pages

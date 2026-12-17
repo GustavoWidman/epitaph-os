@@ -14,7 +14,8 @@ fn kind(tag: u8) -> Result<Kind> {
 }
 
 pub(super) fn inode(kind: Kind, size: usize, generation: u64, executable: bool) -> Vec<u8> {
-    let mut v = vec![kind as u8];
+    let mut v = Vec::with_capacity(18);
+    v.push(kind as u8);
     v.extend((size as u64).to_le_bytes());
     v.extend(generation.to_le_bytes());
     v.push(u8::from(executable));
@@ -95,15 +96,16 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn lookup(&self, parent: u64, name: &[u8]) -> Result<u64> {
-        let e = entry(
-            self.tree
-                .get(name_key(parent, name))
-                .ok_or(Error::Missing)?,
-        )?;
-        if e.name != name {
+        let mut bytes = self
+            .tree
+            .get(name_key(parent, name))
+            .ok_or(Error::Missing)?;
+        let id = u64le(&mut bytes)?;
+        kind(take(&mut bytes, 1)?[0])?;
+        if bytes != name {
             return Err(Error::Missing);
         }
-        Ok(e.id)
+        Ok(id)
     }
 
     pub fn list(&self, parent: u64) -> Result<Vec<Entry>> {
@@ -339,14 +341,20 @@ impl<D: Device> Volume<D> {
                     index += e.count() - pos;
                 }
             }
-            let mut buf = vec![0; (last - start) * BLOCK];
-            if !offset.is_multiple_of(BLOCK) {
-                buf[..BLOCK].copy_from_slice(&self.page(id, start)?);
-            }
-            if !end.is_multiple_of(BLOCK) && end < size {
-                buf[(last - start - 1) * BLOCK..].copy_from_slice(&self.page(id, last - 1)?);
-            }
-            buf[offset % BLOCK..][..data.len()].copy_from_slice(data);
+            let mut padded;
+            let buf = if offset.is_multiple_of(BLOCK) && end.is_multiple_of(BLOCK) {
+                data
+            } else {
+                padded = vec![0; (last - start) * BLOCK];
+                if !offset.is_multiple_of(BLOCK) {
+                    padded[..BLOCK].copy_from_slice(&self.page(id, start)?);
+                }
+                if !end.is_multiple_of(BLOCK) && end < size {
+                    padded[(last - start - 1) * BLOCK..].copy_from_slice(&self.page(id, last - 1)?);
+                }
+                padded[offset % BLOCK..][..data.len()].copy_from_slice(data);
+                &padded
+            };
             let mut index = start;
             while index < old_end {
                 let (key, e, pos) = self.extent(id, index)?;
@@ -377,12 +385,10 @@ impl<D: Device> Volume<D> {
                         &mut changes,
                     )?;
                 } else {
-                    for i in index..index + count {
-                        changes.push((
-                            Key(id, PAGE, i as u64),
-                            Some(buf[(i - start) * BLOCK..][..BLOCK].to_vec()),
-                        ));
-                    }
+                    changes.push((
+                        Key(id, PAGE, index as u64),
+                        Some(buf[(index - start) * BLOCK..][..count * BLOCK].to_vec()),
+                    ));
                 }
                 index += count;
             }
@@ -479,15 +485,20 @@ impl<D: Device> Volume<D> {
                     continue;
                 }
                 PAGE => {
-                    let page = value.ok_or(Error::Corrupt)?;
-                    if page.len() != BLOCK {
+                    let data = value.ok_or(Error::Corrupt)?;
+                    let (key, e, pos) = self.extent(key.0, key.2 as usize)?;
+                    let (pages, tail) = data.as_chunks::<BLOCK>();
+                    if pages.is_empty() || !tail.is_empty() || pos + pages.len() > e.count() {
                         return Err(Error::Corrupt);
                     }
-                    let (key, e, pos) = self.extent(key.0, key.2 as usize)?;
-                    let mut v = e.slice(0, e.count());
-                    v[12 + 4 * pos..16 + 4 * pos].copy_from_slice(&crc(&page).to_le_bytes());
-                    self.pages.insert(e.block + pos as u32, page);
-                    self.tree.set(key, Some(v));
+                    let block = e.block + pos as u32;
+                    let v = self.tree.edit(key)?;
+                    for (i, page) in pages.iter().enumerate() {
+                        let at = 12 + 4 * (pos + i);
+                        v[at..at + 4].copy_from_slice(&crc(page).to_le_bytes());
+                        self.pages.insert(block + i as u32, page.to_vec());
+                    }
+                    self.in_place = true;
                     continue;
                 }
                 INODE => self.next = self.next.max(key.0 + 1),
