@@ -33,7 +33,9 @@ dir=$(mktemp -d)
 chmod 755 $dir
 mkdir -p $dir/root/bin $dir/root/etc $dir/root/tmp
 chmod 1777 $dir/root/tmp
-cp /bin/busybox $dir/root/bin
+busybox=/bin/busybox
+if test -x /libexec/apps/busybox; then busybox=/libexec/apps/busybox; fi
+cp "$busybox" $dir/root/bin
 for name in cat grep hostname httpd id ls mkdir mv readlink rm sh sleep stat touch wget; do
     ln -s busybox $dir/root/bin/$name
 done
