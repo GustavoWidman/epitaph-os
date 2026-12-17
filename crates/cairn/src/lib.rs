@@ -1,0 +1,319 @@
+//! The host prototype of Cairn. A device addresses whole 4 KiB blocks.
+//! A failed write, flush or checkpoint requires a fresh mount.
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+use alloc::{collections::BTreeMap, vec, vec::Vec};
+use space::Space;
+use tree::{Key, Pointer, Tree};
+
+mod files;
+pub use files::Entry;
+mod space;
+mod tree;
+
+pub const BLOCK: usize = 4096;
+pub const ROOT: u64 = 1;
+const LOG: u32 = 65536;
+const BASE: u32 = 2 + LOG;
+const MAGIC: &[u8; 8] = b"CAIRN001";
+
+pub trait Device {
+    fn blocks(&self) -> u32;
+    fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()>;
+    fn write(&mut self, block: u32, data: &[u8]) -> Result<()>;
+    fn flush(&mut self) -> Result<()>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Io,
+    Full,
+    Corrupt,
+    Missing,
+    Exists,
+    Invalid,
+    NotEmpty,
+}
+pub type Result<T> = core::result::Result<T, Error>;
+
+fn crc(bytes: &[u8]) -> u32 {
+    const CRC: crc::Crc<u32, crc::Table<16>> =
+        crc::Crc::<u32, crc::Table<16>>::new(&crc::CRC_32_ISCSI);
+    CRC.checksum(bytes)
+}
+
+fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    let (value, rest) = bytes.split_at_checked(n).ok_or(Error::Corrupt)?;
+    *bytes = rest;
+    Ok(value)
+}
+fn u32le(bytes: &mut &[u8]) -> Result<u32> {
+    Ok(u32::from_le_bytes(take(bytes, 4)?.try_into().unwrap()))
+}
+fn u64le(bytes: &mut &[u8]) -> Result<u64> {
+    Ok(u64::from_le_bytes(take(bytes, 8)?.try_into().unwrap()))
+}
+
+// The log holds ordinary item replacements and deletions, plus three
+// operations on data. NEW installs a freshly allocated extent, FREE retires
+// part of one, and PAGE replaces a single block in place at checkpoint.
+const INODE: u8 = 1;
+const NAME: u8 = 2;
+const INLINE: u8 = 3;
+const EXTENT: u8 = 4;
+const PARENT: u8 = 5;
+const NEW: u8 = 6;
+const FREE: u8 = 7;
+const PAGE: u8 = 8;
+type Change = (Key, Option<Vec<u8>>);
+
+pub struct Volume<D> {
+    disk: D,
+    tree: Tree,
+    space: Space,
+    pages: BTreeMap<u32, Vec<u8>>,
+    slot: u32,
+    generation: u64,
+    checkpoint_generation: u64,
+    next: u64,
+    head: u32,
+    used: u32,
+    chain: u32,
+    pending: Vec<u8>,
+}
+
+impl<D: Device> Volume<D> {
+    fn empty(disk: D) -> Result<Self> {
+        Ok(Self {
+            space: Space::new(disk.blocks())?,
+            disk,
+            tree: Tree::default(),
+            pages: BTreeMap::new(),
+            slot: 1,
+            generation: 0,
+            checkpoint_generation: 0,
+            next: ROOT + 1,
+            head: 0,
+            used: 0,
+            chain: 0,
+            pending: Vec::new(),
+        })
+    }
+
+    /// Format a blank device. Both old roots and the start of the log are cleared.
+    pub fn format(disk: D) -> Result<Self> {
+        let mut fs = Self::empty(disk)?;
+        fs.disk.write(0, &[0; 3 * BLOCK])?;
+        fs.tree.set(
+            Key(ROOT, INODE, 0),
+            Some(files::inode(Kind::Directory, 0, 0)),
+        );
+        fs.checkpoint()?;
+        Ok(fs)
+    }
+
+    pub fn into_device(self) -> D {
+        self.disk
+    }
+    pub fn device(&self) -> &D {
+        &self.disk
+    }
+
+    pub fn mount(mut disk: D) -> Result<Self> {
+        let mut best = None;
+        for slot in 0..2 {
+            let mut buf = vec![0; BLOCK];
+            disk.read(slot, &mut buf)?;
+            let (mut bytes, mut sum) = buf.split_at(BLOCK - 4);
+            if take(&mut bytes, 8)? != MAGIC || crc(&buf[..BLOCK - 4]) != u32le(&mut sum)? {
+                continue;
+            }
+            let generation = u64le(&mut bytes)?;
+            if best.as_ref().is_none_or(|(g, _, _)| generation > *g) {
+                best = Some((generation, slot, buf));
+            }
+        }
+        let (generation, slot, buf) = best.ok_or(Error::Corrupt)?;
+        let mut fs = Self::empty(disk)?;
+        let mut bytes = &buf[16..BLOCK - 4];
+        fs.generation = generation;
+        fs.checkpoint_generation = generation;
+        fs.slot = slot;
+        fs.next = u64le(&mut bytes)?;
+        fs.head = u32le(&mut bytes)?;
+        if fs.head >= LOG || u32le(&mut bytes)? != fs.disk.blocks() {
+            return Err(Error::Corrupt);
+        }
+        let root = Pointer::decode(&mut bytes)?;
+        fs.space.load(&mut fs.disk, slot, &mut bytes)?;
+        fs.tree.load(&mut fs.disk, root, Key::default(), 8)?;
+        fs.replay()?;
+        Ok(fs)
+    }
+
+    // A record starts at a block boundary. Several changes can share the
+    // record up to a durability barrier. Never rewrite a flushed tail block.
+    fn record(&mut self, changes: Vec<Change>) -> Result<()> {
+        for (key, value) in &changes {
+            key.encode(&mut self.pending);
+            self.pending.extend(
+                value
+                    .as_ref()
+                    .map_or(u32::MAX, |v| v.len() as u32)
+                    .to_le_bytes(),
+            );
+            if let Some(v) = value {
+                self.pending.extend(v);
+            }
+        }
+        self.apply(changes, false)?;
+        if self.used + (self.pending.len() + 20).div_ceil(BLOCK) as u32 >= LOG / 3 {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    fn write_log(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let size = self.pending.len() + 20;
+        let blocks = size.div_ceil(BLOCK) as u32;
+        if blocks > LOG - self.used {
+            return Err(Error::Full);
+        }
+        let mut record = Vec::with_capacity(blocks as usize * BLOCK);
+        record.extend((size as u32).to_le_bytes());
+        record.extend((self.generation + 1).to_le_bytes());
+        record.extend(self.chain.to_le_bytes());
+        record.append(&mut self.pending);
+        self.chain = crc(&record);
+        record.extend(self.chain.to_le_bytes());
+        record.resize(blocks as usize * BLOCK, 0);
+        let at = (self.head + self.used) % LOG;
+        let split = (LOG - at).min(blocks) as usize * BLOCK;
+        self.disk.write(2 + at, &record[..split])?;
+        if split < record.len() {
+            self.disk.write(2, &record[split..])?;
+        }
+        self.generation += 1;
+        self.used += blocks;
+        Ok(())
+    }
+
+    fn replay(&mut self) -> Result<()> {
+        let mut record = vec![0; BLOCK];
+        while self.used < LOG {
+            let at = (self.head + self.used) % LOG;
+            self.disk.read(2 + at, &mut record[..BLOCK])?;
+            let mut input = &record[..];
+            let size = u32le(&mut input)? as usize;
+            if size < 20
+                || size > (LOG - self.used) as usize * BLOCK
+                || u64le(&mut input)? != self.generation + 1
+                || u32le(&mut input)? != self.chain
+            {
+                break;
+            }
+            let blocks = size.div_ceil(BLOCK) as u32;
+            record.resize(blocks as usize * BLOCK, 0);
+            let split = (LOG - at).min(blocks) as usize * BLOCK;
+            if split > BLOCK {
+                self.disk.read(3 + at, &mut record[BLOCK..split])?;
+            }
+            if split < record.len() {
+                self.disk.read(2, &mut record[split..])?;
+            }
+            let sum = crc(&record[..size - 4]);
+            if sum != u32le(&mut &record[size - 4..])? {
+                break;
+            }
+            let mut body = &record[16..size - 4];
+            let mut changes = Vec::new();
+            while !body.is_empty() {
+                let key = Key::decode(&mut body)?;
+                let n = u32le(&mut body)?;
+                let value = if n == u32::MAX {
+                    None
+                } else {
+                    Some(take(&mut body, n as usize)?.to_vec())
+                };
+                if key.1 == NEW && !self.valid_data(value.as_deref().ok_or(Error::Corrupt)?)? {
+                    return Ok(());
+                }
+                changes.push((key, value));
+            }
+            self.apply(changes, true)?;
+            self.used += blocks;
+            self.chain = sum;
+            self.generation += 1;
+        }
+        Ok(())
+    }
+
+    /// The log is ordered, so making one object durable also covers its
+    /// directory entry and everything before it.
+    pub fn fsync(&mut self, id: u64) -> Result<()> {
+        self.stat(id)?;
+        self.write_log()?;
+        self.disk.flush()
+    }
+
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.write_log()?;
+        // In-place writes must never get ahead of the log that repairs them.
+        if !self.pages.is_empty() {
+            self.disk.flush()?;
+            let mut pages = core::mem::take(&mut self.pages).into_iter().peekable();
+            while let Some((block, mut run)) = pages.next() {
+                while pages
+                    .peek()
+                    .is_some_and(|(b, _)| *b == block + (run.len() / BLOCK) as u32)
+                {
+                    run.append(&mut pages.next().unwrap().1);
+                }
+                self.disk.write(block, &run)?;
+            }
+        }
+        let slot = 1 - self.slot;
+        let generation = self.generation + 1;
+        let root = self
+            .tree
+            .save(&mut self.disk, &mut self.space, generation)?;
+        let head = (self.head + self.used) % LOG;
+        let mut header = MAGIC.to_vec();
+        header.extend(generation.to_le_bytes());
+        header.extend(self.next.to_le_bytes());
+        header.extend(head.to_le_bytes());
+        header.extend(self.disk.blocks().to_le_bytes());
+        root.encode(&mut header);
+        self.space.save(&mut self.disk, slot, &mut header)?;
+        if header.len() > BLOCK - 4 {
+            return Err(Error::Full);
+        }
+        header.resize(BLOCK - 4, 0);
+        header.extend(crc(&header).to_le_bytes());
+        self.disk.flush()?;
+        self.disk.write(slot, &header)?;
+        self.disk.flush()?;
+        self.slot = slot;
+        self.generation = generation;
+        self.checkpoint_generation = generation;
+        self.head = head;
+        self.chain = 0;
+        self.used = 0;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Directory,
+    File,
+    Symlink,
+}
+
+#[cfg(test)]
+mod tests;

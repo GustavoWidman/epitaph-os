@@ -6,6 +6,7 @@ members = [
   "crates/boot",
   "crates/bpf",
   "crates/buffer",
+  "crates/cairn",
   "crates/cgroup",
   "crates/clock",
   "crates/coredump",
