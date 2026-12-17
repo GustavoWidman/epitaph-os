@@ -150,6 +150,8 @@ pub struct Fadt {
     pub psci: Option<PsciConduit>,
     /// The I/O port and value of the reset register.
     pub reset: Option<(u16, u8)>,
+    /// The I/O port of the power management timer.
+    pub timer: Option<u16>,
 }
 
 /// Entering the S5 (soft off) sleep state through the PM1 control
@@ -190,6 +192,7 @@ impl Fadt {
             soft_off: soft_off(fadt),
             psci,
             reset: reset_register(fadt),
+            timer: io_port(fadt, 208, 76),
         })
     }
 }

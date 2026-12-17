@@ -7,6 +7,7 @@ use core::{
 
 use super::cpu::{feature_ecx, write_msr};
 use crate::{
+    dma::Shared,
     mm::{frame, PhysAddr, PAGE_SIZE},
     percpu::{self, MAX_CPUS},
 };
@@ -16,6 +17,9 @@ const CPUID_HYPERVISOR: u32 = 1 << 31;
 /// several that a machine looks like are.
 const LEAVES: core::ops::Range<u32> = 0x4000_0000..0x4001_0000;
 const LEAVES_APART: usize = 0x100;
+const FEATURE_CLOCK: u32 = 1 << 3;
+const MSR_CLOCK: u32 = 0x4b56_4d01;
+const CLOCK_ENABLE: u64 = 1 << 0;
 const FEATURE_PV_EOI: u32 = 1 << 6;
 const MSR_PV_EOI: u32 = 0x4b56_4d04;
 const PV_EOI_ENABLE: u64 = 1 << 0;
@@ -37,6 +41,31 @@ fn features() -> u32 {
     };
     let found = LEAVES.step_by(LEAVES_APART).find(is_kvm);
     found.map_or(0, |leaf| __cpuid(leaf + 1).eax)
+}
+
+/// How many times a second the TSC counts, from what KVM tells clocks that
+/// follow it: a count of the TSC, shifted left by `shift` and multiplied with
+/// `scale / 2^32`, is nanoseconds.
+pub(super) fn tsc_hz() -> Option<u64> {
+    const LEN: usize = 32;
+    const SCALE: usize = 24;
+    const SHIFT: usize = 28;
+    if features() & FEATURE_CLOCK == 0 {
+        return None;
+    }
+    let clock = Shared::new(LEN).ok()?;
+    // KVM writes it before the CPU runs on, and no more once it is off.
+    write_msr(MSR_CLOCK, clock.address(0) | CLOCK_ENABLE);
+    let scale = u64::from(clock.load::<u32>(SCALE));
+    let mut shift = [0];
+    clock.read(SHIFT, &mut shift);
+    write_msr(MSR_CLOCK, 0);
+
+    let hz = (1_000_000_000u64 << 32).checked_div(scale)?;
+    match i8::from_ne_bytes(shift) {
+        shift @ ..0 => hz.checked_shl(u32::from(shift.unsigned_abs())),
+        shift => hz.checked_shr(u32::from(shift.unsigned_abs())),
+    }
 }
 
 /// Shares a word of memory with KVM for this CPU, in which the CPU can
