@@ -80,6 +80,9 @@ unsafe extern "sysv64" {
     fn loader_enter_kernel(boot_info: u64, entry: u64, root: u64) -> !;
 }
 
+/// The instruction caches see every store.
+pub(crate) fn sync_code(_code: &[u8]) {}
+
 pub(crate) fn enter_kernel(entry: u64, boot_info: u64, kernel_root: u64, _identity_root: u64) -> ! {
     unsafe {
         asm!("cli", options(nomem, nostack));
