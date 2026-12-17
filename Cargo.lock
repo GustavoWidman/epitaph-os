@@ -395,6 +395,7 @@ dependencies = [
  "ext4",
  "filter",
  "gpt 0.121.0",
+ "intel-net",
  "ipc",
  "keymap",
  "keys",

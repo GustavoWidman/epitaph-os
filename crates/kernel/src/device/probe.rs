@@ -6,7 +6,7 @@ use super::{add, Device, What};
 use crate::{
     block::{ahci, nvme, virtio_blk, virtio_scsi},
     log,
-    netdev::virtio_net,
+    netdev::{intel, virtio_net},
     pci::{self, Function},
     random::virtio_rng,
     virtio_pci,
@@ -25,6 +25,8 @@ enum Takes {
     Virtio(u32),
     /// PCI functions of a class.
     Class(u32),
+    /// Copper Ethernet functions in one Intel driver family.
+    Intel(intel_net::Family),
 }
 
 impl Takes {
@@ -32,6 +34,9 @@ impl Takes {
         match (self, &device.what) {
             (Takes::Virtio(wanted), What::Virtio(id)) => id == wanted,
             (Takes::Class(wanted), What::Pci(function)) => function.class() == *wanted,
+            (Takes::Intel(family), What::Pci(f)) => {
+                intel_net::model(f.vendor, f.device).is_some_and(|m| m.family == *family)
+            }
             _ => false,
         }
     }
@@ -39,7 +44,7 @@ impl Takes {
 
 /// Each with the devices it takes, in the order the drivers start: the one
 /// that brings random numbers is first, and the disks come before the cards.
-const DRIVERS: [Driver; 7] = [
+const DRIVERS: [Driver; 10] = [
     Driver {
         name: "virtio_rng",
         takes: Takes::Virtio(virtio_pci::ENTROPY),
@@ -74,6 +79,21 @@ const DRIVERS: [Driver; 7] = [
         name: "virtio_net",
         takes: Takes::Virtio(virtio_pci::NETWORK),
         probe: virtio_net::probe,
+    },
+    Driver {
+        name: "e1000e",
+        takes: Takes::Intel(intel_net::Family::E1000e),
+        probe: intel::probe,
+    },
+    Driver {
+        name: "igb",
+        takes: Takes::Intel(intel_net::Family::Igb),
+        probe: intel::probe,
+    },
+    Driver {
+        name: "igc",
+        takes: Takes::Intel(intel_net::Family::Igc),
+        probe: intel::probe,
     },
 ];
 

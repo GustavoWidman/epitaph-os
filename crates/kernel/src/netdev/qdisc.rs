@@ -52,6 +52,7 @@ pub struct Outgoing {
 pub enum Pending {
     Software(Box<Outgoing>),
     Virtio(Box<super::virtio_net::TxSlot>),
+    Intel(Box<super::intel::Slot>),
 }
 
 impl Pending {
@@ -59,6 +60,7 @@ impl Pending {
         match self {
             Self::Software(out) => &out.frame,
             Self::Virtio(slot) => &slot.frame,
+            Self::Intel(slot) => &slot.frame,
         }
     }
 }
@@ -71,6 +73,7 @@ impl Packet for Pending {
         let storage = match self {
             Self::Software(out) => core::mem::size_of_val(&**out),
             Self::Virtio(slot) => core::mem::size_of_val(&**slot),
+            Self::Intel(slot) => core::mem::size_of_val(&**slot),
         };
         self.bytes() + (size_of::<Self>() + storage) as u32
     }
@@ -93,6 +96,7 @@ impl Packet for Pending {
         match self {
             Self::Software(out) => out.frame.mark_ce(),
             Self::Virtio(slot) => slot.frame.mark_ce(),
+            Self::Intel(slot) => slot.frame.mark_ce(),
         }
     }
 }

@@ -60,7 +60,8 @@ pub const RSS_FIELDS: u32 = 0x3f << 16;
 pub const RSS_UDP: u32 = 3 << 22;
 pub const EXTENDED_RX: u32 = 1 << 15;
 pub const DISABLE_STORAGE: u32 = 1 | (1 << 6) | (1 << 7);
-pub const BUFFER: usize = 2048;
+pub const BUFFER: usize = 4096;
+pub const SIZE_4096: u32 = (1 << 25) | (3 << 16);
 
 pub const fn rx(i: usize) -> usize {
     if i < 4 {

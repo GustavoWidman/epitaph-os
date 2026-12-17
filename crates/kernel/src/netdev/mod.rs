@@ -29,6 +29,7 @@ pub mod config;
 pub mod doorbell;
 pub mod dummy;
 pub mod ethernet;
+pub mod intel;
 pub mod ioctl;
 pub mod links;
 pub mod macvlan;
@@ -247,6 +248,11 @@ pub trait Device: Send + Sync {
     /// Tells the device of the frames of the calling CPU that it was not told
     /// of, as their sender held its [`doorbell`].
     fn ring(&self) {}
+
+    /// Negotiated megabits per second and full duplex when known.
+    fn speed_duplex(&self) -> Option<(u32, bool)> {
+        None
+    }
 
     fn offloads(&self) -> Offloads;
 

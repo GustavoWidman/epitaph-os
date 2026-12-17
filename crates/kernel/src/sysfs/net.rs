@@ -201,7 +201,19 @@ fn pace(link: &Link) -> Result<(&'static str, &'static str)> {
     }
     match link.interface.what() {
         What::Veth | What::Tun(_) => Ok(("10000\n", "full\n")),
-        What::Card if link.interface.kind == Kind::Ethernet => Ok(("-1\n", "unknown\n")),
+        What::Card if link.interface.kind == Kind::Ethernet => {
+            let Some((speed, full)) = link.interface.device().and_then(|d| d.speed_duplex()) else {
+                return Ok(("-1\n", "unknown\n"));
+            };
+            let rate = match speed {
+                10 => "10\n",
+                100 => "100\n",
+                1000 => "1000\n",
+                2500 => "2500\n",
+                _ => "-1\n",
+            };
+            Ok((rate, if full { "full\n" } else { "half\n" }))
+        }
         What::Bridge(_) => Ok(("-1\n", "unknown\n")),
         _ => Err(Errno::EINVAL),
     }

@@ -55,7 +55,7 @@ fn only_the_oldest_chain_can_release_buffers() {
 #[test]
 fn hostile_receive() {
     assert!(Receive::read(0, 64, BUFFER).is_none());
-    for n in [0, 2049, 65535] {
+    for n in [0, 4097, 65535] {
         assert!(!Receive::read(3, n, BUFFER).unwrap().valid);
     }
     assert!(!Receive::read(3 | (1 << 31), 100, BUFFER).unwrap().valid);
@@ -117,6 +117,7 @@ fn checksum_and_reset() {
     let irq = Interrupts::new(m, 4, 5);
     irq.enable(&io);
     assert_eq!(io.read(IVAR_74), 0x800cba98);
+    assert_eq!(io.read(EIAC_74), (RXQ | TXQ) * 3);
 }
 
 #[test]
