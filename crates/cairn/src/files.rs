@@ -1,0 +1,422 @@
+use super::*;
+
+const INLINE_LIMIT: usize = BLOCK - 1;
+const RUN: usize = 256 * BLOCK;
+
+fn kind(tag: u8) -> Result<Kind> {
+    match tag {
+        0 => Ok(Kind::Directory),
+        1 => Ok(Kind::File),
+        2 => Ok(Kind::Symlink),
+        _ => Err(Error::Corrupt),
+    }
+}
+
+pub(super) fn inode(kind: Kind, size: usize, generation: u64) -> Vec<u8> {
+    let mut v = vec![kind as u8];
+    v.extend((size as u64).to_le_bytes());
+    v.extend(generation.to_le_bytes());
+    v
+}
+
+fn name_key(parent: u64, name: &[u8]) -> Key {
+    let hash = name.iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    });
+    Key(parent, NAME, hash)
+}
+
+pub struct Entry {
+    pub name: Vec<u8>,
+    pub id: u64,
+    pub kind: Kind,
+}
+
+fn entry(mut v: &[u8]) -> Result<Entry> {
+    let id = u64le(&mut v)?;
+    let kind = kind(take(&mut v, 1)?[0])?;
+    Ok(Entry {
+        name: v.to_vec(),
+        id,
+        kind,
+    })
+}
+
+// One CRC per block. The birth generation tells whether replay still needs
+// the original data to validate a NEW record.
+struct Extent<'a> {
+    block: u32,
+    birth: u64,
+    sums: &'a [u8],
+}
+
+impl<'a> Extent<'a> {
+    fn parse(mut v: &'a [u8]) -> Result<Self> {
+        let block = u32le(&mut v)?;
+        let birth = u64le(&mut v)?;
+        if v.is_empty() || !v.len().is_multiple_of(4) || v.len() > RUN / BLOCK * 4 {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            block,
+            birth,
+            sums: v,
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.sums.len() / 4
+    }
+
+    fn slice(&self, start: usize, end: usize) -> Vec<u8> {
+        let mut v = (self.block + start as u32).to_le_bytes().to_vec();
+        v.extend(self.birth.to_le_bytes());
+        v.extend(&self.sums[4 * start..4 * end]);
+        v
+    }
+
+    fn check(&self, offset: usize, data: &[u8]) -> bool {
+        self.sums
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .skip(offset)
+            .zip(data.as_chunks::<BLOCK>().0.iter())
+            .all(|(sum, page)| *sum == crc(page).to_le_bytes())
+    }
+}
+
+impl<D: Device> Volume<D> {
+    pub fn stat(&self, id: u64) -> Result<(Kind, usize)> {
+        let mut v = self.tree.get(Key(id, INODE, 0)).ok_or(Error::Missing)?;
+        Ok((kind(take(&mut v, 1)?[0])?, u64le(&mut v)? as usize))
+    }
+
+    pub fn lookup(&self, parent: u64, name: &[u8]) -> Result<u64> {
+        let e = entry(
+            self.tree
+                .get(name_key(parent, name))
+                .ok_or(Error::Missing)?,
+        )?;
+        if e.name != name {
+            return Err(Error::Missing);
+        }
+        Ok(e.id)
+    }
+
+    pub fn list(&self, parent: u64) -> Result<Vec<Entry>> {
+        if self.stat(parent)?.0 != Kind::Directory {
+            return Err(Error::Invalid);
+        }
+        self.tree
+            .range(Key(parent, NAME, 0), Key(parent, NAME, u64::MAX))
+            .map(|(_, v)| entry(v))
+            .collect()
+    }
+
+    pub fn mkdir(&mut self, parent: u64, name: &[u8]) -> Result<u64> {
+        self.create(parent, name, Kind::Directory, &[])
+    }
+
+    pub fn file(&mut self, parent: u64, name: &[u8], data: &[u8]) -> Result<u64> {
+        self.create(parent, name, Kind::File, data)
+    }
+
+    pub fn symlink(&mut self, parent: u64, name: &[u8], target: &[u8]) -> Result<u64> {
+        if target.len() > INLINE_LIMIT {
+            return Err(Error::Invalid);
+        }
+        self.create(parent, name, Kind::Symlink, target)
+    }
+
+    fn create(&mut self, parent: u64, name: &[u8], kind: Kind, data: &[u8]) -> Result<u64> {
+        if self.stat(parent)?.0 != Kind::Directory
+            || name.is_empty()
+            || name.len() > 255
+            || matches!(name, b"." | b"..")
+            || name.contains(&b'/')
+            || name.contains(&0)
+        {
+            return Err(Error::Invalid);
+        }
+        let key = name_key(parent, name);
+        if self.tree.get(key).is_some() {
+            return Err(Error::Exists);
+        }
+        let id = self.next;
+        let mut v = id.to_le_bytes().to_vec();
+        v.push(kind as u8);
+        v.extend(name);
+        let mut changes = vec![
+            (key, Some(v)),
+            (Key(id, PARENT, parent), Some(name.to_vec())),
+            (
+                Key(id, INODE, 0),
+                Some(inode(kind, data.len(), self.generation + 1)),
+            ),
+        ];
+        if kind != Kind::Directory {
+            if data.len() <= INLINE_LIMIT {
+                changes.push((Key(id, INLINE, 0), Some(data.to_vec())));
+            } else {
+                self.allocate(id, 0, data, &mut changes)?;
+            }
+        }
+        self.record(changes)?;
+        Ok(id)
+    }
+
+    fn allocate(
+        &mut self,
+        id: u64,
+        start: usize,
+        data: &[u8],
+        changes: &mut Vec<Change>,
+    ) -> Result<()> {
+        for (i, bytes) in data.chunks(RUN).enumerate() {
+            let mut padded;
+            let bytes = if bytes.len().is_multiple_of(BLOCK) {
+                bytes
+            } else {
+                padded = bytes.to_vec();
+                padded.resize(bytes.len().next_multiple_of(BLOCK), 0);
+                &padded
+            };
+            let block = self.space.allocate((bytes.len() / BLOCK) as u32)?;
+            self.disk.write(block, bytes)?;
+            let mut v = block.to_le_bytes().to_vec();
+            v.extend((self.generation + 1).to_le_bytes());
+            for page in bytes.as_chunks::<BLOCK>().0.iter() {
+                v.extend(crc(page).to_le_bytes());
+            }
+            changes.push((Key(id, NEW, (start + i * (RUN / BLOCK)) as u64), Some(v)));
+        }
+        Ok(())
+    }
+
+    fn extent(&self, id: u64, index: usize) -> Result<(Key, Extent<'_>, usize)> {
+        let (key, v) = self
+            .tree
+            .floor(Key(id, EXTENT, index as u64))
+            .ok_or(Error::Corrupt)?;
+        if key.0 != id || key.1 != EXTENT {
+            return Err(Error::Corrupt);
+        }
+        let e = Extent::parse(v)?;
+        let pos = index - key.2 as usize;
+        if pos >= e.count() {
+            return Err(Error::Corrupt);
+        }
+        Ok((key, e, pos))
+    }
+
+    fn page(&mut self, id: u64, index: usize) -> Result<Vec<u8>> {
+        let (_, e, pos) = self.extent(id, index)?;
+        let block = e.block + pos as u32;
+        let sum: [u8; 4] = e.sums[pos * 4..pos * 4 + 4].try_into().unwrap();
+        let mut data = vec![0; BLOCK];
+        if let Some(page) = self.pages.get(&block) {
+            return Ok(page.clone());
+        }
+        self.disk.read(block, &mut data)?;
+        if crc(&data).to_le_bytes() != sum {
+            return Err(Error::Corrupt);
+        }
+        Ok(data)
+    }
+
+    pub fn read(&mut self, id: u64, offset: usize, out: &mut [u8]) -> Result<usize> {
+        let (kind, size) = self.stat(id)?;
+        if kind == Kind::Directory {
+            return Err(Error::Invalid);
+        }
+        let n = out.len().min(size.saturating_sub(offset));
+        if n == 0 {
+            return Ok(0);
+        }
+        if let Some(data) = self.tree.get(Key(id, INLINE, 0)) {
+            out[..n].copy_from_slice(data.get(offset..offset + n).ok_or(Error::Corrupt)?);
+            return Ok(n);
+        }
+        let mut done = 0;
+        while done < n {
+            let at = offset + done;
+            let page = self.page(id, at / BLOCK)?;
+            let len = (n - done).min(BLOCK - at % BLOCK);
+            out[done..done + len].copy_from_slice(&page[at % BLOCK..][..len]);
+            done += len;
+        }
+        Ok(n)
+    }
+
+    pub fn append(&mut self, id: u64, data: &[u8]) -> Result<()> {
+        self.write(id, self.stat(id)?.1, data)
+    }
+
+    /// Writes may extend the file. The prototype has no sparse files.
+    pub fn write(&mut self, id: u64, offset: usize, data: &[u8]) -> Result<()> {
+        let (kind, size) = self.stat(id)?;
+        if kind != Kind::File || offset > size {
+            return Err(Error::Invalid);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = offset.checked_add(data.len()).ok_or(Error::Invalid)?;
+        let mut changes = Vec::new();
+        let inline = Key(id, INLINE, 0);
+        if let Some(old) = self.tree.get(inline) {
+            let mut v = old.to_vec();
+            v.resize(end.max(size), 0);
+            v[offset..end].copy_from_slice(data);
+            if v.len() <= INLINE_LIMIT {
+                changes.push((inline, Some(v)));
+            } else {
+                changes.push((inline, None));
+                self.allocate(id, 0, &v, &mut changes)?;
+            }
+        } else if offset == size && offset.is_multiple_of(BLOCK) {
+            self.allocate(id, offset / BLOCK, data, &mut changes)?;
+        } else {
+            let start = offset / BLOCK;
+            let last = end.div_ceil(BLOCK);
+            let old_end = last.min(size.div_ceil(BLOCK));
+            // Replay must still be able to verify the original allocation if
+            // a checkpoint stops half way through writing pages in place.
+            if data.len() < 65536 {
+                let mut index = start;
+                while index < old_end {
+                    let (_, e, pos) = self.extent(id, index)?;
+                    let whole = pos == 0
+                        && offset <= index * BLOCK
+                        && end >= size.min((index + e.count()) * BLOCK);
+                    if !whole && e.birth > self.checkpoint_generation {
+                        self.checkpoint()?;
+                        break;
+                    }
+                    index += e.count() - pos;
+                }
+            }
+            let mut buf = vec![0; (last - start) * BLOCK];
+            if !offset.is_multiple_of(BLOCK) {
+                buf[..BLOCK].copy_from_slice(&self.page(id, start)?);
+            }
+            if !end.is_multiple_of(BLOCK) && end < size {
+                buf[(last - start - 1) * BLOCK..].copy_from_slice(&self.page(id, last - 1)?);
+            }
+            buf[offset % BLOCK..][..data.len()].copy_from_slice(data);
+            let mut index = start;
+            while index < old_end {
+                let (key, e, pos) = self.extent(id, index)?;
+                let count = (old_end - index).min(e.count() - pos);
+                let complete = pos == 0
+                    && offset <= index * BLOCK
+                    && end >= size.min((index + e.count()) * BLOCK);
+                if complete || data.len() >= 65536 {
+                    changes.push((key, None));
+                    if pos != 0 {
+                        changes.push((key, Some(e.slice(0, pos))));
+                    }
+                    if pos + count < e.count() {
+                        changes.push((
+                            Key(id, EXTENT, (index + count) as u64),
+                            Some(e.slice(pos + count, e.count())),
+                        ));
+                    }
+                    changes.push((
+                        Key(0, FREE, (e.block + pos as u32) as u64),
+                        Some((count as u32).to_le_bytes().to_vec()),
+                    ));
+                    self.allocate(
+                        id,
+                        index,
+                        &buf[(index - start) * BLOCK..][..count * BLOCK],
+                        &mut changes,
+                    )?;
+                } else {
+                    for i in index..index + count {
+                        changes.push((
+                            Key(id, PAGE, i as u64),
+                            Some(buf[(i - start) * BLOCK..][..BLOCK].to_vec()),
+                        ));
+                    }
+                }
+                index += count;
+            }
+            if last > old_end {
+                self.allocate(id, old_end, &buf[(old_end - start) * BLOCK..], &mut changes)?;
+            }
+        }
+        changes.push((
+            Key(id, INODE, 0),
+            Some(inode(kind, size.max(end), self.generation + 1)),
+        ));
+        self.record(changes)
+    }
+
+    pub fn remove(&mut self, parent: u64, name: &[u8]) -> Result<()> {
+        let id = self.lookup(parent, name)?;
+        let mut changes = vec![(name_key(parent, name), None)];
+        for (&k, v) in self.tree.range(Key(id, 0, 0), Key(id, u8::MAX, u64::MAX)) {
+            match k.1 {
+                NAME => return Err(Error::NotEmpty),
+                EXTENT => {
+                    let e = Extent::parse(v)?;
+                    changes.push((
+                        Key(0, FREE, e.block as u64),
+                        Some((e.count() as u32).to_le_bytes().to_vec()),
+                    ));
+                }
+                _ => {}
+            }
+            changes.push((k, None));
+        }
+        self.record(changes)
+    }
+
+    pub(super) fn valid_data(&mut self, v: &[u8]) -> Result<bool> {
+        let e = Extent::parse(v)?;
+        let mut buf = vec![0; e.count() * BLOCK];
+        self.disk.read(e.block, &mut buf)?;
+        Ok(e.check(0, &buf))
+    }
+
+    pub(super) fn apply(&mut self, changes: Vec<Change>, replay: bool) -> Result<()> {
+        for (mut key, value) in changes {
+            match key.1 {
+                NEW => {
+                    let e = Extent::parse(value.as_deref().ok_or(Error::Corrupt)?)?;
+                    if replay {
+                        self.space.claim(e.block, e.count() as u32)?;
+                    }
+                    key.1 = EXTENT;
+                }
+                FREE => {
+                    let count = u32le(&mut value.as_deref().ok_or(Error::Corrupt)?)?;
+                    let block = key.2 as u32;
+                    self.space.retire(block, count);
+                    for b in block..block + count {
+                        self.pages.remove(&b);
+                    }
+                    continue;
+                }
+                PAGE => {
+                    let page = value.ok_or(Error::Corrupt)?;
+                    if page.len() != BLOCK {
+                        return Err(Error::Corrupt);
+                    }
+                    let (key, e, pos) = self.extent(key.0, key.2 as usize)?;
+                    let mut v = e.slice(0, e.count());
+                    v[12 + 4 * pos..16 + 4 * pos].copy_from_slice(&crc(&page).to_le_bytes());
+                    self.pages.insert(e.block + pos as u32, page);
+                    self.tree.set(key, Some(v));
+                    continue;
+                }
+                INODE => self.next = self.next.max(key.0 + 1),
+                _ => {}
+            }
+            self.tree.set(key, value);
+        }
+        Ok(())
+    }
+}
