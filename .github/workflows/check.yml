@@ -120,14 +120,38 @@ jobs:
             build/test-logs/
             build/test-results.json
           if-no-files-found: ignore
-      - name: Run foreign bash and coreutils from a native shell
-        if: matrix.root == 'disk' && matrix.arch == 'x86_64'
-        env:
-          EPITAPH_TRANSLATE_APPS: '1'
-        run: cargo xtask test apps::commands --arch x86_64 --kernel epitaph --jobs 2
       - uses: ./.github/actions/save
         with:
           cache: ${{ matrix.arch }}-${{ matrix.root }}
+
+  translated-commands:
+    name: Translated shell commands on x86_64
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: translated-commands
+      - name: Run foreign bash and coreutils from a native shell
+        timeout-minutes: 11
+        env:
+          EPITAPH_TRANSLATE_APPS: "1"
+          EPITAPH_TIMEOUT_SCALE: "2"
+          EPITAPH_SHARED_HOST: "1"
+        run: cargo xtask test apps::commands --arch x86_64 --kernel epitaph --jobs 2
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-translated-commands
+          path: build/test-logs/
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save
+        if: always()
+        with:
+          cache: translated-commands
 
   # Build both standard libraries once, alongside the other boots.
   rust:
@@ -172,10 +196,10 @@ jobs:
 
   qemu:
     name: qemu tests
-    needs: [boot, rust]
+    needs: [boot, rust, translated-commands]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - shell: bash
-        run: test '${{ needs.boot.result }} ${{ needs.rust.result }}' = 'success success'
+        run: test '${{ needs.boot.result }} ${{ needs.rust.result }} ${{ needs.translated-commands.result }}' = 'success success success'
