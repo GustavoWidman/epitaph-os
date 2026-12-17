@@ -3,7 +3,11 @@
 //! No kernel address enters the register file.
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::{fmt, ops::Range, sync::atomic::Ordering};
+use core::{
+    fmt,
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::{
     device::{Instruction, MAX_INSTRUCTIONS},
@@ -116,8 +120,7 @@ enum Op {
 /// A constant-key addition to a permanent array entry. An update either
 /// counts a fixed amount per packet or adds the packet length.
 struct Counter {
-    map: usize,
-    key: [u8; 4],
+    words: Arc<Vec<AtomicU64>>,
     word: usize,
     amount: Option<u64>,
 }
@@ -385,15 +388,10 @@ impl Program {
             return;
         };
         for counter in counters {
-            let Some(entry) = self.maps[counter.map].lookup(&counter.key) else {
-                continue;
-            };
-            if let Some(word) = entry.words().get(counter.word) {
-                let n = counter
-                    .amount
-                    .map_or(bytes, |amount| packets.wrapping_mul(amount));
-                word.fetch_add(n, Ordering::Relaxed);
-            }
+            let n = counter
+                .amount
+                .map_or(bytes, |amount| packets.wrapping_mul(amount));
+            counter.words[counter.word].fetch_add(n, Ordering::Relaxed);
         }
     }
 
@@ -495,23 +493,22 @@ fn accounting(ops: &[Op], maps: &[Arc<dyn Map>]) -> Option<Vec<Counter>> {
             Op::LoadBytes(..) => return None,
             Op::Lookup(map, ref range) => {
                 let key: [u8; 4] = stack[range.clone()].try_into().ok()?;
-                let crate::map::Value::Array(_) = maps[map].lookup(&key)? else {
+                let crate::map::Value::Array(words, range) = maps[map].lookup(&key)? else {
                     return None;
                 };
-                entry = Some((map, key));
+                entry = Some((words, range.start));
                 registers[0] = Constant(1);
             }
             Op::Add(word, from) => {
-                let (map, key) = entry?;
+                let (words, start) = entry?;
                 let amount = match registers[from] {
                     Constant(n) => Some(n),
                     Length => None,
                     Unknown => return None,
                 };
                 counters.push(Counter {
-                    map,
-                    key,
-                    word,
+                    words: words.clone(),
+                    word: start + word,
                     amount,
                 });
             }

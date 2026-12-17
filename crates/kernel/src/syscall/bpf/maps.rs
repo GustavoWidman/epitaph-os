@@ -33,7 +33,7 @@ pub(super) struct Table {
 }
 
 enum Data {
-    Array(Vec<AtomicU64>),
+    Array(Arc<Vec<AtomicU64>>),
     Trie(IrqSpinLock<Trie>),
 }
 
@@ -87,7 +87,8 @@ impl Map for Table {
             Data::Array(words) => {
                 let stride = self.value.div_ceil(8);
                 let start = index(key)? as usize * stride;
-                Some(Value::Array(words.get(start..start + stride)?))
+                (start + stride <= words.len())
+                    .then_some(Value::Array(words, start..start + stride))
             }
             Data::Trie(trie) => {
                 let (ip, bits) = address(key)?;
@@ -264,7 +265,7 @@ pub(super) fn create(attr: &Attributes) -> Result {
             let mut words = Vec::new();
             words.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
             words.resize_with(count, AtomicU64::default);
-            Data::Array(words)
+            Data::Array(Arc::new(words))
         }
         (LPM_TRIE, NO_PREALLOC) if (5..=20).contains(&key) && value <= 65536 => {
             Data::Trie(IrqSpinLock::default())

@@ -10,7 +10,13 @@ use std::sync::{
     Arc,
 };
 
-struct Array(AtomicU64);
+struct Array(Arc<Vec<AtomicU64>>);
+impl Array {
+    fn new(n: u64) -> Self {
+        Self(Arc::new(vec![AtomicU64::new(n)]))
+    }
+}
+
 impl Map for Array {
     fn id(&self) -> u32 {
         1
@@ -22,7 +28,7 @@ impl Map for Array {
         8
     }
     fn lookup(&self, key: &[u8]) -> Option<Value<'_>> {
-        (key == [0; 4]).then(|| Value::Array(std::slice::from_ref(&self.0)))
+        (key == [0; 4]).then_some(Value::Array(&self.0, 0..1))
     }
 }
 
@@ -68,7 +74,7 @@ fn increment() -> Vec<Instruction> {
 
 #[test]
 fn joins_keep_only_writes_on_every_path() {
-    let array = Arc::new(Array(AtomicU64::new(0)));
+    let array = Arc::new(Array::new(0));
     let check = |raw| Program::check(raw, |_| Some(array.clone()));
     let mut raw = increment();
     raw.splice(0..0, [i(0x61, 3, 1, 0, 0), i(0x15, 3, 0, 1, 0)]);
@@ -86,7 +92,7 @@ fn joins_keep_only_writes_on_every_path() {
 
 #[test]
 fn failed_packet_load_clears_every_destination_byte() {
-    let array = Arc::new(Array(AtomicU64::new(0)));
+    let array = Arc::new(Array::new(0));
     let mut raw = increment();
     raw.splice(
         0..1,
@@ -101,21 +107,21 @@ fn failed_packet_load_clears_every_destination_byte() {
     let p = Program::check(raw, |_| Some(array.clone())).unwrap();
     assert!(!p.only_counts());
     assert!(p.allows(&Short));
-    assert_eq!(array.0.load(Ordering::Relaxed), 1);
+    assert_eq!(array.0[0].load(Ordering::Relaxed), 1);
 }
 
 #[test]
 fn only_unconditional_additions_can_be_combined() {
-    let array = Arc::new(Array(AtomicU64::new(u64::MAX)));
+    let array = Arc::new(Array::new(u64::MAX));
     let check = |raw| Program::check(raw, |_| Some(array.clone())).unwrap();
     let p = check(increment());
     assert!(p.only_counts());
     p.count(4, 200);
-    assert_eq!(array.0.load(Ordering::Relaxed), 3);
+    assert_eq!(array.0[0].load(Ordering::Relaxed), 3);
     let mut raw = increment();
     raw[9].value = 0;
     let p = check(raw);
     assert!(!p.only_counts());
     assert!(!p.allows(&Short));
-    assert_eq!(array.0.load(Ordering::Relaxed), 4);
+    assert_eq!(array.0[0].load(Ordering::Relaxed), 4);
 }

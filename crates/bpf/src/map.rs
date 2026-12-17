@@ -1,7 +1,7 @@
 //! What an extended program can see of a map.
 
-use alloc::sync::Arc;
-use core::sync::atomic::AtomicU64;
+use alloc::{sync::Arc, vec::Vec};
+use core::{ops::Range, sync::atomic::AtomicU64};
 
 pub trait Map: Send + Sync {
     fn id(&self) -> u32;
@@ -13,14 +13,14 @@ pub trait Map: Send + Sync {
 /// Array entries live as long as the array. A trie entry may disappear
 /// between lookup and use, so the lookup takes a reference of its own.
 pub enum Value<'a> {
-    Array(&'a [AtomicU64]),
+    Array(&'a Arc<Vec<AtomicU64>>, Range<usize>),
     Entry(Arc<[AtomicU64]>),
 }
 
 impl Value<'_> {
     pub fn words(&self) -> &[AtomicU64] {
         match self {
-            Self::Array(words) => words,
+            Self::Array(words, range) => &words[range.clone()],
             Self::Entry(words) => words,
         }
     }
