@@ -77,9 +77,22 @@ impl Device for Image {
 
 fn state(fs: &mut Volume<impl Device>) -> Result<State> {
     let mut files = State::new();
-    for e in fs.list(ROOT)? {
+    let mut entries = fs.list(ROOT)?;
+    if let Some(i) = entries.iter().position(|e| e.name == b"store") {
+        let dir = entries.remove(i);
+        files.insert(b'/', Vec::new());
+        assert_eq!(dir.kind, Kind::Directory);
+        assert_eq!(fs.lookup(ROOT, b"store")?, dir.id);
+        for e in fs.list(dir.id)? {
+            assert!(e.name[0].is_ascii_uppercase());
+            assert_eq!(fs.lookup(dir.id, &e.name)?, e.id);
+            entries.push(e);
+        }
+    }
+    for e in entries {
         assert_eq!(e.name.len(), 1);
-        assert_eq!(fs.lookup(ROOT, &e.name)?, e.id);
+        let parent = parent(fs, e.name[0])?;
+        assert_eq!(fs.lookup(parent, &e.name)?, e.id);
         let (kind, size) = fs.stat(e.id)?;
         assert_eq!(kind, Kind::File);
         let mut data = vec![0; size];
@@ -178,10 +191,22 @@ impl Device for Sim {
     }
 }
 
+// Upper-case names live in a second directory.
+fn parent(fs: &Volume<impl Device>, name: u8) -> Result<u64> {
+    if name.is_ascii_uppercase() {
+        fs.lookup(ROOT, b"store")
+    } else {
+        Ok(ROOT)
+    }
+}
+
 enum Op {
+    Store,
     Create(Vec<u8>),
     Append(Vec<u8>),
     Write(usize, Vec<u8>),
+    Rename(u8, u32),
+    Truncate(usize),
     Remove,
     Sync,
     Checkpoint,
@@ -190,6 +215,9 @@ enum Op {
 fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
     let mut next = fs.disk.states.last().unwrap().clone();
     match &op {
+        Op::Store => {
+            assert!(next.insert(b'/', Vec::new()).is_none());
+        }
         Op::Create(data) => {
             assert!(next.insert(name, data.clone()).is_none());
         }
@@ -199,20 +227,36 @@ fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
             file.resize(file.len().max(at + data.len()), 0);
             file[*at..at + data.len()].copy_from_slice(data);
         }
+        Op::Rename(dest, flags) => {
+            let data = next.remove(&name).unwrap();
+            let target = next.insert(*dest, data);
+            if *flags == RENAME_EXCHANGE {
+                next.insert(name, target.unwrap());
+            } else if *flags == RENAME_NOREPLACE {
+                assert!(target.is_none());
+            }
+        }
+        Op::Truncate(size) => next.get_mut(&name).unwrap().resize(*size, 0),
         Op::Remove => {
             assert!(next.remove(&name).is_some());
         }
         Op::Sync | Op::Checkpoint => {}
     }
     fs.disk.states.push(next);
-    let id = || fs.lookup(ROOT, &[name]);
+    let dir = parent(fs, name)?;
+    let id = || fs.lookup(dir, &[name]);
     match op {
+        Op::Store => {
+            fs.mkdir(ROOT, b"store")?;
+        }
         Op::Create(data) => {
-            fs.file(ROOT, &[name], &data)?;
+            fs.file(dir, &[name], &data)?;
         }
         Op::Append(data) => fs.append(id()?, &data)?,
         Op::Write(at, data) => fs.write(id()?, at, &data)?,
-        Op::Remove => fs.remove(ROOT, &[name])?,
+        Op::Rename(dest, flags) => fs.rename(dir, &[name], parent(fs, dest)?, &[dest], flags)?,
+        Op::Truncate(size) => fs.truncate(id()?, size)?,
+        Op::Remove => fs.remove(dir, &[name])?,
         Op::Sync | Op::Checkpoint => {
             if matches!(op, Op::Sync) {
                 fs.fsync(ROOT)?;
@@ -298,6 +342,34 @@ fn simulated_power_cuts() -> Result<()> {
         (2048, false, true),
     ] {
         run(7920, blocks, wrap, resume, 200)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn publish_and_resize_under_power_cuts() -> Result<()> {
+    let mut fs = volume(912, 600, true)?;
+    for (name, op) in [
+        (b'/', Op::Store),
+        (b'a', Op::Create(vec![1; 65537])),
+        (b'a', Op::Sync),
+        (b'a', Op::Rename(b'b', RENAME_NOREPLACE)),
+        (b'b', Op::Sync),
+        (b'b', Op::Rename(b'B', 0)),
+        (b'B', Op::Checkpoint),
+        (b'c', Op::Create(vec![7; 3 * BLOCK])),
+        (b'c', Op::Sync),
+        (b'c', Op::Rename(b'B', RENAME_EXCHANGE)),
+        (b'B', Op::Sync),
+        (b'c', Op::Rename(b'B', 0)),
+        (b'B', Op::Sync),
+    ] {
+        step(&mut fs, name, op)?;
+    }
+    for size in [8193, 8192, 4095, 4096, 0, 17, 131073, 5500, 64000] {
+        step(&mut fs, b'B', Op::Truncate(size))?;
+        step(&mut fs, b'B', Op::Sync)?;
+        step(&mut fs, b'B', Op::Checkpoint)?;
     }
     Ok(())
 }
