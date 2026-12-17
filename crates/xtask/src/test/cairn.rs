@@ -79,7 +79,7 @@ fn image(target: Target, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-const SIDES: [&str; 4] = ["ext4", "xfs", "btrfs", "cairn"];
+const SIDES: [&str; 5] = ["ext4", "xfs", "btrfs", "cairn", "memory"];
 const LOADS: [&str; 8] = [
     "store",
     "small",
@@ -93,9 +93,13 @@ const LOADS: [&str; 8] = [
 
 fn sample(machine: Machine, dir: &Path, side: &str, round: usize) -> Result<String, String> {
     let disk = dir.join("disk.raw");
-    let mut command = if side == "cairn" {
+    let host = matches!(side, "cairn" | "memory");
+    let mut command = if host {
         let mut c = Command::new(workspace_root().join("target/release/examples/cairn"));
-        c.arg(dir.join("store.nar")).arg(&disk);
+        c.arg(dir.join("store.nar"));
+        if side == "cairn" {
+            c.arg(&disk);
+        }
         c
     } else {
         File::create(&disk)
@@ -123,11 +127,13 @@ fn sample(machine: Machine, dir: &Path, side: &str, round: usize) -> Result<Stri
         .stderr(Stdio::inherit())
         .output()
         .map_err(|e| e.to_string())?;
-    fs::remove_file(disk).map_err(|e| e.to_string())?;
+    if side != "memory" {
+        fs::remove_file(disk).map_err(|e| e.to_string())?;
+    }
     fs::write(&log, &out.stdout).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout);
     if !out.status.success()
-        || (side != "cairn" && !text.contains("EPT suite cairn end pass=1 fail=0 skip=0"))
+        || (!host && !text.contains("EPT suite cairn end pass=1 fail=0 skip=0"))
     {
         return Err(format!("{side} failed, see {}\n{text}", log.display()));
     }
@@ -150,7 +156,7 @@ pub(super) fn run(target: Target, accel: Accel, cpus: u32, rounds: u32) -> Resul
         ]),
         "build the Cairn host benchmark",
     )?;
-    let mut samples: BTreeMap<_, Vec<[u64; 6]>> = BTreeMap::new();
+    let mut samples: BTreeMap<_, Vec<[u64; 7]>> = BTreeMap::new();
     for round in 0..rounds as usize {
         for i in 0..SIDES.len() {
             let side = SIDES[(i + round) % SIDES.len()];
@@ -163,7 +169,7 @@ pub(super) fn run(target: Target, accel: Accel, cpus: u32, rounds: u32) -> Resul
                 memory_is_ready: true,
             };
             let log = sample(machine, &dir, side, round + 1)?;
-            let mut total = [0; 6];
+            let mut total = [0; 7];
             for load in LOADS {
                 let prefix = format!("cairn {load} ");
                 let row = log
@@ -175,7 +181,7 @@ pub(super) fn run(target: Target, accel: Accel, cpus: u32, rounds: u32) -> Resul
                     .map(str::parse)
                     .collect::<Result<_, _>>()
                     .map_err(|_| format!("invalid measurement: {row}"))?;
-                let values: [u64; 6] = values
+                let values: [u64; 7] = values
                     .try_into()
                     .map_err(|_| format!("short measurement: {row}"))?;
                 // Add writeback within the same boot before taking medians.
@@ -185,7 +191,7 @@ pub(super) fn run(target: Target, accel: Accel, cpus: u32, rounds: u32) -> Resul
                     if values[0] != total[0] {
                         return Err("database and drain operation counts differ".into());
                     }
-                    for i in 1..6 {
+                    for i in 1..7 {
                         total[i] += values[i];
                     }
                 }
@@ -197,7 +203,7 @@ pub(super) fn run(target: Target, accel: Accel, cpus: u32, rounds: u32) -> Resul
                 .push(total);
         }
     }
-    println!("load filesystem operations writes bytes flushes wall_ms cpu_ms cpu_us/op");
+    println!("load filesystem operations writes bytes flushes wall_ms cpu_ms cpu_us/op reads requests/op");
     for load in LOADS.into_iter().chain(["with_writeback"]) {
         for side in SIDES {
             let rows = &samples[&(load, side)];
@@ -207,12 +213,13 @@ pub(super) fn run(target: Target, accel: Accel, cpus: u32, rounds: u32) -> Resul
                 let mid = column.len() / 2;
                 column[mid].midpoint(column[(column.len() - 1) / 2])
             };
-            let [ops, writes, bytes, flushes, wall, cpu] = std::array::from_fn(median);
+            let [ops, writes, bytes, flushes, wall, cpu, reads] = std::array::from_fn(median);
             println!(
-                "{load} {side} {ops} {writes} {bytes} {flushes} {:.3} {:.3} {:.3}",
+                "{load} {side} {ops} {writes} {bytes} {flushes} {:.3} {:.3} {:.3} {reads} {:.4}",
                 wall as f64 / 1e6,
                 cpu as f64 / 1e6,
-                cpu as f64 / 1e3 / ops as f64
+                cpu as f64 / 1e3 / ops as f64,
+                (reads + writes + flushes) as f64 / ops as f64
             );
         }
     }

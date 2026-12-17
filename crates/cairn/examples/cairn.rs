@@ -2,24 +2,38 @@
 #![forbid(unsafe_code)]
 use cairn::{Device, Error, Kind, Result, Volume, BLOCK, ROOT};
 use cairn_loads::{offsets, pattern, Archive, Files, Node, Stage, Stats, COUNT, MIB, PAGE, SIZE};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::Path;
 
-struct Disk {
-    file: File,
+const CAPACITY: usize = 2 << 30;
+
+enum Backing<'a> {
+    File(&'a Path, File),
+    Memory(&'a RefCell<Vec<u8>>),
+}
+
+struct Disk<'a> {
+    backing: Backing<'a>,
     counts: Stats,
 }
 
-impl Device for Disk {
+impl Device for Disk<'_> {
     fn blocks(&self) -> u32 {
-        (2u32 << 30) / BLOCK as u32
+        (CAPACITY / BLOCK) as u32
     }
     fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
-        self.file
-            .read_exact_at(data, u64::from(block) * BLOCK as u64)
-            .map_err(|_| Error::Io)
+        self.counts.reads += 1;
+        let at = block as usize * BLOCK;
+        match &self.backing {
+            Backing::File(_, file) => file.read_exact_at(data, at as u64).map_err(|_| Error::Io),
+            Backing::Memory(bytes) => {
+                data.copy_from_slice(&bytes.borrow()[at..at + data.len()]);
+                Ok(())
+            }
+        }
     }
     fn write(&mut self, block: u32, data: &[u8]) -> Result<()> {
         assert!(
@@ -28,24 +42,31 @@ impl Device for Disk {
         );
         self.counts.writes += 1;
         self.counts.bytes += data.len() as u64;
-        self.file
-            .write_all_at(data, u64::from(block) * BLOCK as u64)
-            .map_err(|_| Error::Io)
+        let at = block as usize * BLOCK;
+        match &self.backing {
+            Backing::File(_, file) => file.write_all_at(data, at as u64).map_err(|_| Error::Io),
+            Backing::Memory(bytes) => {
+                bytes.borrow_mut()[at..at + data.len()].copy_from_slice(data);
+                Ok(())
+            }
+        }
     }
     fn flush(&mut self) -> Result<()> {
         self.counts.flushes += 1;
         // Use the POSIX file barrier. File::sync_all requests the much
         // stronger F_FULLFSYNC on Darwin.
-        rustix::fs::fsync(&self.file).map_err(|_| Error::Io)
+        match &self.backing {
+            Backing::File(_, file) => rustix::fs::fsync(file).map_err(|_| Error::Io),
+            Backing::Memory(_) => Ok(()),
+        }
     }
 }
 
-struct Host {
-    path: PathBuf,
-    fs: Volume<Disk>,
+struct Host<'a> {
+    fs: Volume<Disk<'a>>,
 }
 
-impl Host {
+impl Host<'_> {
     fn parent<'a>(&self, path: &'a str) -> (u64, &'a [u8]) {
         let mut parent = ROOT;
         let mut parts = path.split('/');
@@ -93,7 +114,7 @@ impl Host {
     }
 }
 
-impl Files for Host {
+impl Files for Host<'_> {
     type Handle = u64;
     fn stats(&self) -> Stats {
         self.fs.device().counts
@@ -133,11 +154,17 @@ impl Files for Host {
 
     fn verify(&mut self, stage: Stage, archive: &Archive<'_>) {
         let disk = Disk {
-            file: OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.path)
-                .unwrap(),
+            backing: match &self.fs.device().backing {
+                Backing::File(path, _) => Backing::File(
+                    path,
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(path)
+                        .unwrap(),
+                ),
+                Backing::Memory(bytes) => Backing::Memory(bytes),
+            },
             counts: self.stats(),
         };
         self.fs = Volume::mount(disk).unwrap();
@@ -193,20 +220,28 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let nar = std::fs::read(args.next().unwrap()).unwrap();
     let archive = cairn_loads::unpack(&nar);
-    let path = PathBuf::from(args.next().unwrap());
-    let file = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    file.set_len(2 << 30).unwrap();
+    let path = args.next();
+    let memory;
+    let backing = if let Some(path) = path.as_deref() {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        file.set_len(CAPACITY as u64).unwrap();
+        Backing::File(Path::new(path), file)
+    } else {
+        // Fault in the device before charging any operation for its writes.
+        memory = RefCell::new(vec![0xff; CAPACITY]);
+        Backing::Memory(&memory)
+    };
     let fs = Volume::format(Disk {
-        file,
+        backing,
         counts: Stats::default(),
     })
     .unwrap();
-    let mut host = Host { path, fs };
+    let mut host = Host { fs };
     for line in cairn_loads::run(&mut host, &archive) {
         println!("{line}");
     }

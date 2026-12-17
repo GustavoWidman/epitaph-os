@@ -73,6 +73,7 @@ pub fn unpack(mut nar: &[u8]) -> Archive<'_> {
 
 #[derive(Default, Clone, Copy)]
 pub struct Stats {
+    pub reads: u64,
     pub writes: u64,
     pub bytes: u64,
     pub flushes: u64,
@@ -116,10 +117,11 @@ fn measure<F: Files>(fs: &mut F, name: &str, count: usize, op: impl FnOnce(&mut 
     let wall = start.elapsed().as_nanos();
     let after = fs.stats();
     format!(
-        "cairn {name} {count} {} {} {} {wall} {cpu}",
+        "cairn {name} {count} {} {} {} {wall} {cpu} {}",
         after.writes - before.writes,
         after.bytes - before.bytes,
-        after.flushes - before.flushes
+        after.flushes - before.flushes,
+        after.reads - before.reads
     )
 }
 
