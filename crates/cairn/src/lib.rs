@@ -108,7 +108,7 @@ impl<D: Device> Volume<D> {
         fs.disk.write(0, &[0; 3 * BLOCK])?;
         fs.tree.set(
             Key(ROOT, INODE, 0),
-            Some(files::inode(Kind::Directory, 0, 0)),
+            Some(files::inode(Kind::Directory, 0, 0, false)),
         );
         fs.checkpoint()?;
         Ok(fs)
@@ -121,7 +121,7 @@ impl<D: Device> Volume<D> {
         &self.disk
     }
 
-    pub fn mount(mut disk: D) -> Result<Self> {
+    fn superblock(disk: &mut D) -> Result<(u64, u32, Vec<u8>)> {
         let mut best = None;
         for slot in 0..2 {
             let mut buf = vec![0; BLOCK];
@@ -135,7 +135,11 @@ impl<D: Device> Volume<D> {
                 best = Some((generation, slot, buf));
             }
         }
-        let (generation, slot, buf) = best.ok_or(Error::Corrupt)?;
+        best.ok_or(Error::Corrupt)
+    }
+
+    pub fn mount(mut disk: D) -> Result<Self> {
+        let (generation, slot, buf) = Self::superblock(&mut disk)?;
         let mut fs = Self::empty(disk)?;
         let mut bytes = &buf[16..BLOCK - 4];
         fs.generation = generation;

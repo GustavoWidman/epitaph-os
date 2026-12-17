@@ -1,0 +1,213 @@
+//! The host half of cargo xtask bench cairn.
+#![forbid(unsafe_code)]
+use cairn::{Device, Error, Kind, Result, Volume, BLOCK, ROOT};
+use cairn_loads::{offsets, pattern, Archive, Files, Node, Stage, Stats, COUNT, MIB, PAGE, SIZE};
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+
+struct Disk {
+    file: File,
+    counts: Stats,
+}
+
+impl Device for Disk {
+    fn blocks(&self) -> u32 {
+        (2u32 << 30) / BLOCK as u32
+    }
+    fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
+        self.file
+            .read_exact_at(data, u64::from(block) * BLOCK as u64)
+            .map_err(|_| Error::Io)
+    }
+    fn write(&mut self, block: u32, data: &[u8]) -> Result<()> {
+        assert!(
+            data.len().is_multiple_of(BLOCK)
+                && block as usize + data.len() / BLOCK <= self.blocks() as usize
+        );
+        self.counts.writes += 1;
+        self.counts.bytes += data.len() as u64;
+        self.file
+            .write_all_at(data, u64::from(block) * BLOCK as u64)
+            .map_err(|_| Error::Io)
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.counts.flushes += 1;
+        // Use the POSIX file barrier. File::sync_all requests the much
+        // stronger F_FULLFSYNC on Darwin.
+        rustix::fs::fsync(&self.file).map_err(|_| Error::Io)
+    }
+}
+
+struct Host {
+    path: PathBuf,
+    fs: Volume<Disk>,
+}
+
+impl Host {
+    fn parent<'a>(&self, path: &'a str) -> (u64, &'a [u8]) {
+        let mut parent = ROOT;
+        let mut parts = path.split('/');
+        let name = parts.next_back().unwrap();
+        for part in parts {
+            parent = self.fs.lookup(parent, part.as_bytes()).unwrap();
+        }
+        (parent, name.as_bytes())
+    }
+
+    fn walk(&self, dir: u64, prefix: &str, all: &mut BTreeMap<String, (Kind, u64)>) {
+        for e in self.fs.list(dir).unwrap() {
+            let path = format!("{prefix}{}", String::from_utf8(e.name).unwrap());
+            assert_eq!(self.fs.stat(e.id).unwrap().0, e.kind);
+            if e.kind == Kind::Directory {
+                self.walk(e.id, &format!("{path}/"), all);
+            }
+            assert!(all.insert(path, (e.kind, e.id)).is_none());
+        }
+    }
+
+    fn check(&mut self, id: u64, offset: usize, data: &[u8]) {
+        let mut buf = vec![0; data.len()];
+        assert_eq!(self.fs.read(id, offset, &mut buf).unwrap(), data.len());
+        assert!(buf == data, "object {id}, offset {offset}");
+    }
+
+    fn database(&mut self, id: u64) {
+        assert_eq!(self.fs.stat(id).unwrap(), (Kind::File, SIZE));
+        let mut last = vec![None; SIZE / PAGE];
+        for (i, offset) in offsets().enumerate() {
+            last[offset / PAGE] = Some(i);
+        }
+        let mut chunk = vec![0; MIB];
+        for i in 0..SIZE / MIB {
+            chunk.fill(i as u8);
+            chunk[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            for (j, page) in chunk.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
+                if let Some(n) = last[i * (MIB / PAGE) + j] {
+                    *page = pattern(n + COUNT);
+                }
+            }
+            self.check(id, i * MIB, &chunk);
+        }
+    }
+}
+
+impl Files for Host {
+    type Handle = u64;
+    fn stats(&self) -> Stats {
+        self.fs.device().counts
+    }
+    fn mkdir(&mut self, path: &str) {
+        let (p, name) = self.parent(path);
+        self.fs.mkdir(p, name).unwrap();
+    }
+    fn file(&mut self, path: &str, data: &[u8], exec: bool) -> u64 {
+        let (p, name) = self.parent(path);
+        self.fs.file_with_mode(p, name, data, exec).unwrap()
+    }
+    fn symlink(&mut self, path: &str, target: &str) {
+        let (p, name) = self.parent(path);
+        self.fs.symlink(p, name, target.as_bytes()).unwrap();
+    }
+    fn append(&mut self, id: &mut u64, data: &[u8]) {
+        self.fs.append(*id, data).unwrap();
+    }
+    fn overwrite(&mut self, id: &u64, offset: usize, data: &[u8]) {
+        self.fs.write(*id, offset, data).unwrap();
+    }
+    fn sync(&mut self, id: &u64, _: bool) {
+        self.fs.fsync(*id).unwrap();
+    }
+    fn sync_directory(&mut self, path: &str) {
+        let (p, name) = self.parent(path);
+        self.fs.fsync(self.fs.lookup(p, name).unwrap()).unwrap();
+    }
+    fn checkpoint(&mut self) {
+        self.fs.checkpoint().unwrap();
+    }
+    fn remove(&mut self, path: &str, _: bool) {
+        let (p, name) = self.parent(path);
+        self.fs.remove(p, name).unwrap();
+    }
+
+    fn verify(&mut self, stage: Stage, archive: &Archive<'_>) {
+        let disk = Disk {
+            file: OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.path)
+                .unwrap(),
+            counts: self.stats(),
+        };
+        self.fs = Volume::mount(disk).unwrap();
+        let mut all = BTreeMap::new();
+        self.walk(ROOT, "", &mut all);
+        if stage == Stage::Empty {
+            assert!(all.is_empty());
+            return;
+        }
+        for (path, node) in archive {
+            let (kind, id) = all.remove(path).unwrap();
+            let bytes = match node {
+                Node::Directory => {
+                    assert_eq!(kind, Kind::Directory);
+                    continue;
+                }
+                Node::File(bytes, exec) => {
+                    assert_eq!(kind, Kind::File);
+                    assert_eq!(self.fs.executable(id).unwrap(), *exec);
+                    *bytes
+                }
+                Node::Link(target) => {
+                    assert_eq!(kind, Kind::Symlink);
+                    target.as_bytes()
+                }
+            };
+            assert_eq!(self.fs.stat(id).unwrap().1, bytes.len());
+            self.check(id, 0, bytes);
+        }
+        if stage >= Stage::Small {
+            assert_eq!(all.remove("small").unwrap().0, Kind::Directory);
+            for i in 0..COUNT {
+                let (_, id) = all.remove(&format!("small/{i}")).unwrap();
+                assert_eq!(self.fs.stat(id).unwrap(), (Kind::File, 1024));
+                self.check(id, 0, &pattern::<1024>(i));
+            }
+        }
+        if stage >= Stage::Append {
+            let (_, id) = all.remove("append").unwrap();
+            assert_eq!(self.fs.stat(id).unwrap(), (Kind::File, COUNT * BLOCK));
+            for i in 0..COUNT {
+                self.check(id, i * BLOCK, &pattern::<BLOCK>(i));
+            }
+        }
+        if stage == Stage::Database {
+            self.database(all.remove("db").unwrap().1);
+        }
+        assert!(all.is_empty());
+    }
+}
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let nar = std::fs::read(args.next().unwrap()).unwrap();
+    let archive = cairn_loads::unpack(&nar);
+    let path = PathBuf::from(args.next().unwrap());
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(2 << 30).unwrap();
+    let fs = Volume::format(Disk {
+        file,
+        counts: Stats::default(),
+    })
+    .unwrap();
+    let mut host = Host { path, fs };
+    for line in cairn_loads::run(&mut host, &archive) {
+        println!("{line}");
+    }
+}

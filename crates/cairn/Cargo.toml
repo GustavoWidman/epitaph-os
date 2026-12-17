@@ -6,3 +6,7 @@ license.workspace = true
 
 [dependencies]
 crc = "3.4"
+
+[dev-dependencies]
+cairn-loads = { path = "../../userspace/tests/cairn-loads" }
+rustix = { version = "1.1", features = ["fs"] }
