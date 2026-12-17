@@ -39,6 +39,10 @@ Two things are lost on a host that is not Linux. Checks that need a Linux progra
 
 The disk carries no kernel. Epitaph starts from its EFI system partition and Linux by QEMU's `-kernel`, both with the disk boot's initramfs, which mounts the partition `root=` names and runs `switch_root` to `/init`. NixOS's stage 2 then activates the system and starts the service manager.
 
+With `nixos/epitaph.nix`, xtask puts the machine's [translator](translators.md) at `/usr/lib/epitaph/translator` beside the manager. On Epitaph the manager registers it before starting services, so an aarch64 machine can run x86_64 programs and an x86_64 machine can run aarch64 programs. Dynamically linked programs still need their own loader and libraries. On Linux the manager skips registration.
+
+Set `boot.epitaph.translator.enable = false;` in the machine's configuration and rebuild the image to omit the translator. The [persistent translation cache](translation.md#reusing-units-across-exec) stays off unless a program's environment sets `EPITAPH_TRANSLATOR_CACHE`.
+
 ## Booting and measuring
 
 ```sh
@@ -46,6 +50,8 @@ nix develop -c cargo xtask test nixos                       # Epitaph and Linux,
 nix develop -c cargo xtask test nixos nixos-systemd --release  # with systemd beside it
 nix build .#nixos-aarch64                                   # the system alone
 ```
+
+`nixos::translator` checks that the native and translated copies of `uname -m` from nixpkgs report opposite architectures. It skips on Linux and under systemd.
 
 `nixos::nginx` prints `bench nixos_nginx_listening`, the time from the start of the kernel until nginx takes connections, which the `listening` service of the configuration notes. The `nixos-systemd` boot runs the same configuration and tests under systemd, on both kernels, and runs only when a filter names it. So does the `server` boot, which adds `nixos/server.nix` to the same configuration; [testing.md](testing.md#a-server-test) says what it checks.
 
