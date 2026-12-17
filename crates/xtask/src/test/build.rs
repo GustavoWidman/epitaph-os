@@ -283,9 +283,12 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                         let bench = user_tests.iter().any(|t| t.name() == "translator_bench");
                         translator::programs(target, &mut tests, bench)?;
                     }
-                    let dynamic = user_tests
-                        .iter()
-                        .any(|t| matches!(t.name(), "translator_dynamic" | "translator_bench"));
+                    let dynamic = user_tests.iter().any(|t| {
+                        matches!(
+                            t.name(),
+                            "translator_dynamic" | "translator_cache" | "translator_bench"
+                        )
+                    });
                     let store = dynamic.then(|| translator::commands(target)).transpose()?;
                     build_test_initramfs(
                         target,

@@ -8,7 +8,23 @@ pub const FOREIGN: &str = if cfg!(target_arch = "aarch64") {
     "aarch64"
 };
 
-pub fn installed(test: impl FnOnce()) {
+pub fn installed(test: impl Fn()) {
+    installed_once(|| {
+        const CACHE: &str = "EPITAPH_TRANSLATOR_CACHE";
+        const DIR: &str = "/tmp/translator-suite";
+        // These test drivers are single-threaded. Each command inherits
+        // the same environment, including its fork and exec descendants.
+        std::env::remove_var(CACHE);
+        test();
+        std::fs::create_dir(DIR).unwrap();
+        std::env::set_var(CACHE, DIR);
+        test();
+        test();
+        std::fs::remove_dir_all(DIR).unwrap();
+    });
+}
+
+pub fn installed_once(test: impl FnOnce()) {
     if !crate::turns::is_epitaph() {
         crate::skip("requires Epitaph translation");
     }
