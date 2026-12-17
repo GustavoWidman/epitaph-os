@@ -10,6 +10,7 @@ pub mod promise;
 mod row;
 mod scattered;
 pub mod stack;
+pub mod swap;
 pub mod tally;
 pub mod tlb;
 pub mod user;

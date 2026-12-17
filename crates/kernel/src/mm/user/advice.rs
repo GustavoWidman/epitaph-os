@@ -12,7 +12,8 @@ use super::{
     Sharing, Traits, Vma,
 };
 use crate::mm::{
-    paging::{self, LeafTable, PageFlags},
+    paging::{self, Entry as Place, LeafTable, PageFlags},
+    swap,
     tlb::{Batch, Scope},
     VirtAddr, PAGE_SIZE,
 };
@@ -31,8 +32,10 @@ pub enum Advice {
     },
     /// The contents may go at any time until the next store.
     Free,
-    /// The pages will not be needed soon.
+    /// The pages will not be needed soon: they go to swap before others.
     Cold,
+    /// The pages go to swap now.
+    PageOut,
     /// No access is allowed until [`Advice::Unguard`], which costs no
     /// mapping of its own, unlike a change of protection.
     Guard,
@@ -112,8 +115,9 @@ impl AddressSpace {
                 self.change_traits(range, add, remove);
             }
             Advice::Unguard => self.unguard(range),
-            Advice::Cold if locked => return Err(Errno::EINVAL),
-            Advice::Cold => {}
+            Advice::Cold | Advice::PageOut if locked => return Err(Errno::EINVAL),
+            Advice::Cold => self.push(range, false),
+            Advice::PageOut => self.push(range, true),
             Advice::Discard { .. } | Advice::Free => {
                 vma.may_lose_contents(advice)?;
                 self.discard(range);
@@ -147,10 +151,12 @@ impl AddressSpace {
             // gets to the old one by. That ends before this returns, and the
             // old one is nobody else's until then.
             let mut batch = Batch::new(Scope::User(&space.root));
-            paging::leaves_beside(space.root.table(), start, end, |leaf| {
-                if !is_guard(leaf.frame()) {
+            paging::entries_beside(space.root.table(), start, end, |place| match place {
+                Place::Page(leaf) if !is_guard(leaf.frame()) => {
                     take_out(leaf, &mut batch, &mut outcome.gone);
                 }
+                Place::Page(_) => {}
+                Place::Swapped(swapped) => swap::free(swapped.clear()),
             });
             Ok(())
         }))
@@ -194,6 +200,7 @@ impl AddressSpace {
     fn discard(&mut self, range: Range<u64>) {
         let (start, end) = (VirtAddr::new(range.start), VirtAddr::new(range.end));
         self.unmap_where(start, end, |frame| !is_guard(frame));
+        self.forget_swapped(start, end);
     }
 
     fn unguard(&mut self, range: Range<u64>) {
@@ -311,6 +318,13 @@ impl AddressSpace {
     pub fn dumpable_pages(&self, range: Range<u64>, pages: &mut Vec<u8>) {
         let first = pages.len();
         self.in_memory(range.clone(), pages);
+        let (start, end) = (VirtAddr::new(range.start), VirtAddr::new(range.end));
+        paging::entries(self.root.table(), start, end, |place| {
+            if let Place::Swapped(swapped) = place {
+                let page = (swapped.virt.as_u64() - range.start) / PAGE_SIZE as u64;
+                pages[first + page as usize] = 1;
+            }
+        });
         let object = self.object_pages(&range);
         if object.is_some_and(|(object, _)| object.file().is_some()) {
             pages[first..].fill(1);

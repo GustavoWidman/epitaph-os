@@ -1078,6 +1078,15 @@ impl Mm {
         // counted, which has to be before some go.
         let has_grown =
             self.has_grown.load(Ordering::Relaxed) && self.has_grown.swap(false, Ordering::Relaxed);
+        if advice == Advice::PageOut {
+            let (advised, pushed) = {
+                let mut space = self.alone();
+                let advised = space.advise(range, advice);
+                (advised, space.take_pushed())
+            };
+            crate::mm::swap::write(pushed);
+            return advised;
+        }
         let shared = (!has_grown).then(|| self.space.share()).flatten();
         if let Some(space) = shared {
             let mut outcome = Outcome::default();

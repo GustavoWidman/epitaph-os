@@ -29,7 +29,7 @@ use core::{
 
 use abi::{Errno, Signal};
 use cgroup::{
-    memory::{Event, Kind, BATCH, NO_LIMIT},
+    memory::{Event, Kind, SwapEvent, BATCH, NO_LIMIT},
     Id,
 };
 
@@ -37,7 +37,7 @@ use super::with_tree;
 use crate::{
     fs::ext4,
     log,
-    mm::{frame, PhysAddr, PAGE_SIZE},
+    mm::{frame, swap, PhysAddr, PAGE_SIZE},
     percpu,
     process::{
         self,
@@ -434,6 +434,57 @@ pub fn uncharge(note: u32) {
     give_back(cpu.stock.put_back(number));
 }
 
+/// Charges a page of swap to whom the page of a program at `frame` is
+/// charged to, as it goes there. Returns the number of the account, 0 for
+/// nobody, by which [`uncharge_swap`] and [`charge_back`] know it; `None`
+/// if `memory.swap.max` of it or above it is in the way.
+pub fn charge_swap(frame: PhysAddr) -> Option<u32> {
+    match number_in(frame::page_info(frame).note()) {
+        0 => Some(0),
+        number => {
+            let account = held(number);
+            match account.try_charge_swap() {
+                Ok(()) => Some(number),
+                Err(_) => {
+                    account.count_swap(SwapEvent::Fail);
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Gives back the page of swap that [`charge_swap`] charged to `number`.
+pub fn uncharge_swap(number: u32) {
+    if number != 0 {
+        held(number).uncharge_swap(forget);
+    }
+}
+
+/// Notes that the new page at `frame` holds again what was in swap, and
+/// charges it to account `number` as that was, whatever the limits: the
+/// page of swap keeps the account until the caller gives it back.
+pub fn charge_back(frame: PhysAddr, number: u32) {
+    begin(frame, Kind::Private);
+    if number != 0 {
+        let account = held(number);
+        account.charge(1);
+        account.add(percpu::this().id, Kind::Private, 1);
+        frame::page_info(frame).set_note(note(number, Kind::Private));
+    }
+}
+
+/// Whether the account of the page at `frame` is `account` or below it,
+/// for a page that is charged by number `number`.
+pub fn is_number_within(number: u32, account: &Account) -> bool {
+    number != 0 && held(number).is_within(account)
+}
+
+/// The number of the account that the page at `frame` is charged to.
+pub fn number_of(frame: PhysAddr) -> u32 {
+    number_in(frame::page_info(frame).note())
+}
+
 /// The accounts that the pages of one file were ever charged to, in short:
 /// none, one, or any.
 #[derive(Default)]
@@ -783,6 +834,18 @@ fn make_room(short: Short, pages: u64, busy: bool) -> Room {
     if busy && files > spared {
         return Room::Soon;
     }
+    // Then pages of programs go to swap, if there is room for them. A caller
+    // that may hold what the writer needs leaves the work to it.
+    if busy && swap::may_take(short.account()) {
+        swap::wake_writer();
+        return Room::Soon;
+    }
+    if !busy && swap::reclaim(short.account(), short.excess(pages) + ahead) > 0 {
+        if let Some(account) = short.account() {
+            empty_stocks(account);
+        }
+        return Room::Made;
+    }
     static ENDING: Mutex<()> = Mutex::new(());
     let _ending = ENDING.lock();
     short.empty_stocks();
@@ -839,12 +902,24 @@ fn reclaim(short: Short, pages: u64, spared: u64, busy: bool) -> u64 {
     taken
 }
 
-/// Takes `pages` back for `memory.reclaim`: `EAGAIN` if there are fewer
-/// that could go.
+/// Takes up to `pages` of files back for the machine, down to those that the
+/// processes run, and returns how many went: what the swap writer frees
+/// first.
+pub fn reclaim_files(pages: u64) -> u64 {
+    reclaim(Short::Machine, pages, Short::Machine.spared(), false)
+}
+
+/// Takes `pages` back for `memory.reclaim`, of files and then to swap:
+/// `EAGAIN` if there are fewer that could go.
 pub fn reclaim_asked(account: &Account, pages: u64) -> Result<(), Errno> {
     let mut taken = 0;
     while taken < pages {
-        match reclaim(Short::Group(account), pages - taken, 0, false) {
+        let files = reclaim(Short::Group(account), pages - taken, 0, false);
+        let taken_now = match files {
+            0 => swap::reclaim(Some(account), pages - taken),
+            some => some,
+        };
+        match taken_now {
             0 => return Err(Errno::EAGAIN),
             some => taken += some,
         }
@@ -940,7 +1015,7 @@ impl Preference {
 fn badness(process: &Process, total: u64) -> Option<i64> {
     let preference = process.oom.get();
     let mm = memory_of(process).filter(|_| preference != SPARED)?;
-    let pages = mm.with(|space| space.resident().total()) as i64;
+    let pages = mm.with(|space| space.resident().total() + space.swapped()) as i64;
     Some(pages + i64::from(preference) * total as i64 / 1000)
 }
 

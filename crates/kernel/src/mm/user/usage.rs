@@ -167,6 +167,10 @@ pub struct Usage {
     pub dirty: Share,
     /// What `mlock` keeps in memory.
     pub locked: Share,
+    /// Pages in swap, and the bytes they come to when each is divided among
+    /// the entries that name it.
+    pub swap: u64,
+    pub swap_pss: u64,
 }
 
 /// Pages, and what they come to when each is divided among the mappings
@@ -210,6 +214,8 @@ impl AddAssign for Usage {
         self.shared += other.shared;
         self.dirty += other.dirty;
         self.locked += other.locked;
+        self.swap += other.swap;
+        self.swap_pss += other.swap_pss;
     }
 }
 
@@ -293,6 +299,7 @@ impl AddressSpace {
                 usage.locked.add(mappings);
             }
         });
+        (usage.swap, usage.swap_pss) = self.swapped_in(vma);
         usage
     }
 }
@@ -317,7 +324,15 @@ impl AddressSpace {
     pub fn page_map(&self, start: VirtAddr, shows_frames: bool, entries: &mut [u64]) {
         entries.fill(0);
         let end = VirtAddr::new(start.as_u64() + (entries.len() * PAGE_SIZE) as u64);
-        paging::leaves(self.root().table(), start, end, |leaf| {
+        paging::entries(self.root().table(), start, end, |place| {
+            let leaf = match place {
+                paging::Entry::Page(leaf) => leaf,
+                paging::Entry::Swapped(swapped) => {
+                    let index = (swapped.virt.as_u64() - start.as_u64()) / PAGE_SIZE as u64;
+                    entries[index as usize] = swapped_entry(swapped.entry, shows_frames);
+                    return;
+                }
+            };
             // A translator is no part of its program.
             if self.layout().is_of_translator(leaf.virt.as_u64()) {
                 return;
@@ -343,6 +358,19 @@ impl AddressSpace {
     }
 }
 
+/// What `/proc/<pid>/pagemap` says of a page in swap at `entry`: its area
+/// in the lowest 5 bits and its slot above them, as Linux has them, for who
+/// may see where pages are.
+fn swapped_entry(entry: ::swap::Entry, shows_where: bool) -> u64 {
+    let place = (entry.area() as u64) | (u64::from(entry.slot()) << 5);
+    let place = if shows_where { place } else { 0 };
+    let exclusive = match crate::mm::swap::count(entry) {
+        1 => page_map::EXCLUSIVE,
+        _ => 0,
+    };
+    page_map::SWAPPED | exclusive | place
+}
+
 /// How many mappings have the page of memory in `frame`.
 fn mappings(frame: PhysAddr, kind: Option<Kind>) -> u64 {
     let owners = u64::from(frame::page_info(frame).refcount());
@@ -356,6 +384,6 @@ fn mappings(frame: PhysAddr, kind: Option<Kind>) -> u64 {
 
 /// Whether a mapped frame is memory that the mapping takes up, and not one
 /// that stands for a page which has none.
-fn is_memory(frame: PhysAddr) -> bool {
+pub(super) fn is_memory(frame: PhysAddr) -> bool {
     frame != zero_page() && !is_guard(frame)
 }
