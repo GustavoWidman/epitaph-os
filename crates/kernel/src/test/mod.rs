@@ -106,39 +106,22 @@ pub(crate) fn run() -> ! {
     power::power_off()
 }
 
-/// The panic path: fails the running test with the panic, aborts the suite
-/// and powers off.
-pub(crate) fn abort_on_panic(panic: &dyn Display) -> ! {
-    abort("panic", &|| {
-        print_unlocked(format_args!("panic: {}", OneLine(panic)))
-    })
-}
-
-/// The fatal exception path: like `abort_on_panic`, with the reason that
-/// `write_report` writes to the console without a line break.
-pub(crate) fn abort_on_exception(write_report: &dyn Fn()) -> ! {
-    abort("exception", write_report)
-}
-
-/// Runs with the console held. Clearing `RUNNING` first keeps a fault in here
-/// from reporting twice.
-fn abort(cause: &str, write_reason: &dyn Fn()) -> ! {
+/// The end of a kernel that stopped for `cause`: fails the running test with
+/// `reason`, aborts the suite and powers off. The caller holds the console.
+pub(crate) fn abort(cause: &str, reason: &dyn Display) -> ! {
+    // Cleared first, so that a fault in here does not report twice.
     if RUNNING.swap(false, Ordering::AcqRel) {
+        let reason = OneLine(reason);
         let current = CURRENT.load(Ordering::Acquire).checked_sub(1);
         match current.and_then(|index| tests().nth(index)) {
             Some((name, _)) => {
                 let ms = millis_since(CURRENT_SINCE.load(Ordering::Relaxed));
-                print_unlocked(format_args!("{RECORD}test {name} fail ms={ms} reason="));
-                write_reason();
                 print_unlocked(format_args!(
-                    "\n{RECORD}suite ktest abort reason={cause} in {name}\n"
+                    "{RECORD}test {name} fail ms={ms} reason={reason}\n\
+                     {RECORD}suite ktest abort reason={cause} in {name}\n"
                 ));
             }
-            None => {
-                print_unlocked(format_args!("{RECORD}suite ktest abort reason="));
-                write_reason();
-                print_unlocked(format_args!("\n"));
-            }
+            None => print_unlocked(format_args!("{RECORD}suite ktest abort reason={reason}\n")),
         }
     }
     power::power_off()

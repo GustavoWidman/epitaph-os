@@ -27,10 +27,4 @@ pub trait Serial {
 
     /// What was received next, if anything is waiting.
     fn read(&self) -> Option<Input>;
-
-    fn write_str(&self, message: &str) {
-        for byte in message.bytes() {
-            self.write_byte(byte);
-        }
-    }
 }

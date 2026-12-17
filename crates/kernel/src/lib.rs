@@ -167,7 +167,7 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
         console::print_unlocked(format_args!("Epitaph panic: {panic}\n"));
         calls::Stop::here().print();
         #[cfg(feature = "ktest")]
-        test::abort_on_panic(&panic);
+        test::abort("panic", &format_args!("panic: {panic}"));
     }
     #[cfg(not(feature = "ktest"))]
     fatal::end()

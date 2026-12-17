@@ -3,13 +3,11 @@ core::arch::global_asm!(include_str!("../../asm/aarch64_exception.S"));
 #[cfg(all(not(test), feature = "ktest"))]
 core::arch::global_asm!(include_str!("../../asm/aarch64_gdbstub_exception_test.S"));
 
-use core::arch::asm;
+use core::{arch::asm, fmt};
 
 use super::uaccess::{self, KernelFrame};
-use crate::arch::{contract::exception as contract, Arch};
-use crate::exception::{
-    write_u64_hex, ExceptionContext, ExceptionKind, RawExceptionMetadata, SerialExceptionSink,
-};
+use crate::arch::contract::exception as contract;
+use crate::exception::{self, ExceptionContext, ExceptionKind};
 
 const UNKNOWN_REASON_EXCEPTION_CLASS: u8 = 0b000000;
 const BREAKPOINT_EXCEPTION_CLASS: u8 = 0b111100;
@@ -27,14 +25,15 @@ struct Aarch64ExceptionMetadata {
     esr_el1: u64,
 }
 
-impl RawExceptionMetadata for Aarch64ExceptionMetadata {
-    fn write_raw(&self) {
-        crate::arch::CurrentArch::serial().write_str(" aarch64_esr_el1=0x");
-        write_u64_hex(self.esr_el1, 16);
-        crate::arch::CurrentArch::serial().write_str(" aarch64_ec=0x");
-        write_u64_hex(u64::from(self.exception_class()), 2);
-        crate::arch::CurrentArch::serial().write_str(" aarch64_iss=0x");
-        write_u64_hex(self.iss(), 7);
+impl fmt::Display for Aarch64ExceptionMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "aarch64_esr_el1={:#018x} aarch64_ec={:#04x} aarch64_iss={:#09x}",
+            self.esr_el1,
+            self.exception_class(),
+            self.iss()
+        )
     }
 }
 
@@ -114,7 +113,7 @@ extern "C" fn aarch64_kernel_sync_entry(frame: &mut KernelFrame) {
         stack_pointer: Some(stack_pointer),
         link_register: Some(frame.lr as usize),
     };
-    handle_exception(context, metadata)
+    exception::report(&context, &metadata)
 }
 
 /// A synchronous exception at EL1 whose stack has no room for a frame,
@@ -129,7 +128,7 @@ extern "C" fn aarch64_stack_overflow_entry(sp: usize, link: usize, elr: usize) -
         stack_pointer: Some(sp),
         link_register: Some(link),
     };
-    handle_exception(context, metadata)
+    exception::report(&context, &metadata)
 }
 
 /// What the last synchronous exception was, and its address.
@@ -156,7 +155,7 @@ extern "C" fn aarch64_current_el_sync_entry(esr_el1: u64, elr_el1: u64, far_el1:
     if far_is_valid(exception_class) {
         context.faulting_address = Some(far_el1 as usize);
     }
-    handle_exception(context, metadata)
+    exception::report(&context, &metadata)
 }
 
 #[unsafe(no_mangle)]
@@ -168,15 +167,15 @@ extern "C" fn aarch64_unhandled_exception_entry(
 ) -> ! {
     let metadata = Aarch64ExceptionMetadata { esr_el1 };
     let exception_class = metadata.exception_class();
-    handle_exception(
-        ExceptionContext {
+    exception::report(
+        &ExceptionContext {
             kind: ExceptionKind::Unknown,
             faulting_address: far_is_valid(exception_class).then_some(far_el1 as usize),
             instruction_pointer: Some(elr_el1 as usize),
             stack_pointer: None,
             link_register: None,
         },
-        metadata,
+        &metadata,
     )
 }
 
@@ -188,8 +187,4 @@ fn far_is_valid(exception_class: u8) -> bool {
             | DATA_ABORT_LOWER_EL_EXCEPTION_CLASS
             | DATA_ABORT_CURRENT_EL_EXCEPTION_CLASS
     )
-}
-
-fn handle_exception(context: ExceptionContext, metadata: impl RawExceptionMetadata) -> ! {
-    SerialExceptionSink::new().handle_with_metadata(&context, &metadata)
 }

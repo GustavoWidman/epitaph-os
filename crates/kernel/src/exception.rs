@@ -1,8 +1,6 @@
-use crate::{
-    arch::{Arch, CurrentArch},
-    calls::Stop,
-    console, fatal,
-};
+use core::fmt;
+
+use crate::{calls::Stop, console, fatal};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExceptionKind {
@@ -52,89 +50,44 @@ impl ExceptionContext {
     }
 }
 
-pub trait ExceptionSink {
-    fn handle(&self, context: &ExceptionContext) -> !;
-}
-
-pub trait RawExceptionMetadata {
-    fn write_raw(&self);
-}
-
-impl RawExceptionMetadata for () {
-    fn write_raw(&self) {}
-}
-
-pub struct SerialExceptionSink;
-
-impl SerialExceptionSink {
-    pub const fn new() -> Self {
-        Self
-    }
-
-    pub fn handle_with_metadata(
-        &self,
-        context: &ExceptionContext,
-        metadata: &impl RawExceptionMetadata,
-    ) -> ! {
-        let write_report = || {
-            CurrentArch::serial().write_str("exception kind=");
-            CurrentArch::serial().write_str(context.kind.as_str());
-            if let Some(address) = context.faulting_address {
-                CurrentArch::serial().write_str(" fault_addr=");
-                write_usize_hex(address);
-            }
-            if let Some(address) = context.instruction_pointer {
-                CurrentArch::serial().write_str(" ip=");
-                write_usize_hex(address);
-            }
-            metadata.write_raw();
-        };
-        fatal::stop_others();
-        {
-            let _console = console::hold();
-            CurrentArch::serial().write_str("Epitaph ");
-            write_report();
-            CurrentArch::serial().write_str("\r\n");
-            if let Some(stack_pointer) = context.stack_pointer {
-                let stop = Stop {
-                    at: context.instruction_pointer,
-                    link: context.link_register,
-                    stack_pointer,
-                };
-                stop.print();
-            }
-            #[cfg(feature = "ktest")]
-            if !crate::test::probes() {
-                crate::test::abort_on_exception(&write_report);
-            }
+/// The end of a kernel that raised an exception it has no answer to. `raw` is
+/// what the CPU says of it.
+pub(crate) fn report(context: &ExceptionContext, raw: &dyn fmt::Display) -> ! {
+    let report = Report { context, raw };
+    fatal::stop_others();
+    {
+        let _console = console::hold();
+        console::print_unlocked(format_args!("Epitaph {report}\n"));
+        if let Some(stack_pointer) = context.stack_pointer {
+            let stop = Stop {
+                at: context.instruction_pointer,
+                link: context.link_register,
+                stack_pointer,
+            };
+            stop.print();
         }
-        fatal::end()
+        #[cfg(feature = "ktest")]
+        if !crate::test::probes() {
+            crate::test::abort("exception", &report);
+        }
     }
+    fatal::end()
 }
 
-impl Default for SerialExceptionSink {
-    fn default() -> Self {
-        Self::new()
-    }
+struct Report<'a> {
+    context: &'a ExceptionContext,
+    raw: &'a dyn fmt::Display,
 }
 
-impl ExceptionSink for SerialExceptionSink {
-    fn handle(&self, context: &ExceptionContext) -> ! {
-        self.handle_with_metadata(context, &())
-    }
-}
-
-pub(crate) fn write_usize_hex(value: usize) {
-    CurrentArch::serial().write_str("0x");
-    write_u64_hex(value as u64, 16);
-}
-
-pub(crate) fn write_u64_hex(value: u64, digits: usize) {
-    for index in (0..digits).rev() {
-        let digit = ((value >> (index * 4)) & 0xf) as u8;
-        CurrentArch::serial().write_byte(match digit {
-            0..=9 => b'0' + digit,
-            _ => b'a' + (digit - 10),
-        });
+impl fmt::Display for Report<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "exception kind={}", self.context.kind.as_str())?;
+        if let Some(address) = self.context.faulting_address {
+            write!(f, " fault_addr={address:#018x}")?;
+        }
+        if let Some(address) = self.context.instruction_pointer {
+            write!(f, " ip={address:#018x}")?;
+        }
+        write!(f, " {}", self.raw)
     }
 }
