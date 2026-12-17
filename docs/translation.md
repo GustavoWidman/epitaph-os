@@ -123,17 +123,19 @@ On a baseline Arm host, x86 loads have a trailing DMB ISH and stores a
 leading DMB ISH. With RCpc, units use LDAPR and STLR at the operand
 width. RCpc2 also allows LDAPUR and STLUR with a signed nine-bit
 displacement. A synchronous BUS_ADRALN at a recorded ordered instruction
-replaces it with a branch to an ordinary access and barrier, then
-retries. The fallback has its own PC record. The standalone block API
+resumes at an ordinary access and barrier without changing the
+instruction other threads execute. The fallback has its own PC record. The standalone block API
 has no signal handler and checks alignment before an ordered access.
 
 The library assumes shared memory unless the caller proves otherwise.
 `Features::tso` requires hardware ordering. `Features::private_memory`
 allows ordinary accesses and grouping of adjacent operations.
 
-The dispatcher starts with one thread and private memory. The host's
-capabilities come from its own auxiliary vector or CPUID. The decoder
-and the program's auxiliary vector agree on the guest's capabilities.
+The dispatcher starts with one thread and private memory. It drops
+those units before a clone sharing memory, except for vfork, where
+the parent waits. MAP_SHARED, shmat, io_setup and io_uring_setup with
+IORING_SETUP_NO_MMAP also end private execution. A private file mapping
+does not. The transition is permanent, even if the call fails.
 
 Arm pairs adjacent private word loads, stores, pushes or pops only
 after a check that all accesses lie in one page. Grouped string copies also
@@ -149,8 +151,8 @@ The Arm guest exclusive monitor saves address, width and value. A
 conditional store checks the reservation and compares the saved value
 atomically. An intervening guest store, trap or CLREX clears the
 reservation. This cannot detect another writer changing a value and
-changing it back. It is sufficient only for private guest memory in this
-single-threaded runtime. Misaligned locked x86 operations can fault on
+changing it back. A shared Arm guest that relies on such a store
+failing can observe this limitation. Misaligned locked x86 operations can fault on
 Arm. A gather expands the sign bits of its mask, then commits each
 loaded element and clears its mask entry before the next access. On a
 fault the guest can restart at the same PC.
@@ -207,7 +209,16 @@ successors, preferring the busier arm of each branch. It redirects
 the old entry to the new one when within branch range. The old code
 and its fault map remain valid until the next flush.
 
-The dispatcher patches direct jumps while the guest is stopped. A target
+The dispatcher serializes translation and linking under a futex lock.
+The lock spans fork so the child inherits a consistent cache and heap.
+A thread or vfork child runs on its own block. The pool can reuse the
+block after the kernel publishes GONE.
+
+New code becomes reachable only after cache maintenance. A cold entry
+starts with a fallthrough jump reserved for promotion. The dispatcher
+publishes a complete B instruction on Arm or the naturally aligned
+displacement of E9 on x86. Concurrent decrements can lose visits. The
+counter saturates at zero so a later entrant still sees a hot unit. A target
 out of reach retains the dispatcher stub. Restoring the original jump
 unlinks an edge. Indirect transfers probe a 4096-entry table indexed
 by bits 2 through 13 of the PC and compare the full tag before jumping.
@@ -217,6 +228,13 @@ matching guest return can use the host return instruction. On a
 mismatch, or after 256 outstanding calls, generated code drops the
 predictions. The guest stack always determines control flow.
 
+The host test `ordering::litmus::x86_ordering` runs store buffering,
+message passing, load buffering and independent reads with plain
+accesses, MFENCE and a locked add. With `EPITAPH_LITMUS_ROUNDS=2000000`
+on Arm, all twelve variants completed without an outcome forbidden on
+x86. Both loads saw zero in 122,256 plain store-buffering rounds and
+in none of the fenced or locked rounds.
+
 ## Signal delivery and recovery
 
 A jump to an earlier instruction or itself enters a label that polls the
@@ -225,6 +243,12 @@ memory CMP and JNE. Other paths to that label can share the poll. The
 liveness pass treats the entire guest state as observable at the label.
 On an indirect jump the same check leads to the table miss path. Calls
 and returns leave notification to the next jump or dispatcher entry.
+
+On an Arm host, `cargo test --release --example vectors poll_cost --
+--ignored --nocapture` in the translator workspace times a translated
+x86 SUB and JNZ loop. Alternating the two versions, the median of eleven
+runs of 100 million iterations was 22.503 ms without the poll and
+22.538 ms with it. That 0.16% difference is specific to this loop.
 
 [Signal delivery](../userspace/translator/src/signal.rs) writes a Linux
 frame to the selected program stack. An interrupted syscall may have to

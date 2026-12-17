@@ -69,7 +69,7 @@ impl Code {
         // SAFETY: The copy fits in a fresh private mapping. It has no
         // other users until after the protection change.
         unsafe {
-            let address = mmap(ptr::null_mut(), size, 3, 0x22, -1, 0) as usize;
+            let address = mmap(ptr::null_mut(), size, 3, memory::ANON | 2, -1, 0) as usize;
             assert_ne!(address, usize::MAX);
             ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, size);
             #[cfg(target_arch = "aarch64")]

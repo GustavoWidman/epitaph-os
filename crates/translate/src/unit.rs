@@ -3,7 +3,7 @@
 
 use crate::{decode_for, emit, ir, Arch, Block, Exit, Features, Illegal, Instruction, Value, PC};
 use alloc::{boxed::Box, vec, vec::Vec};
-use core::cell::Cell;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const THRESHOLD: u64 = 32;
 
@@ -18,12 +18,14 @@ pub enum Tier<'a> {
 
 impl Unit {
     pub fn visits(&self) -> u64 {
-        self.remaining
-            .as_ref()
-            .map_or(THRESHOLD, |c| THRESHOLD.saturating_sub(c.get()))
+        self.remaining.as_ref().map_or(THRESHOLD, |c| {
+            THRESHOLD.saturating_sub(c.load(Ordering::Relaxed))
+        })
     }
     pub fn promote(&self) -> bool {
-        self.remaining.as_ref().is_some_and(|c| c.get() == 0)
+        self.remaining
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed) == 0)
     }
 }
 
@@ -44,8 +46,9 @@ pub struct Link {
 #[derive(Debug)]
 pub struct Unit {
     // The address is embedded in code, so the allocation must outlive
-    // all links. Only one guest thread can enter a cache.
-    pub(crate) remaining: Option<Box<Cell<u64>>>,
+    // all links. The emitted load and store are individually aligned.
+    // A lost decrement can delay promotion and has no other effect.
+    pub(crate) remaining: Option<Box<AtomicU64>>,
     /// Code and sites. The exit describes the entry basic block only.
     pub text: Block,
     /// Offset of the entry after the C ABI prologue.
@@ -310,7 +313,7 @@ pub fn tiered_unit<B: AsRef<[u8]>>(
             }
         }
     }
-    let remaining = matches!(tier, Tier::Cold).then(|| Box::new(Cell::new(THRESHOLD)));
+    let remaining = matches!(tier, Tier::Cold).then(|| Box::new(AtomicU64::new(THRESHOLD)));
     Ok(emit::unit(guest, host, features, base, &nodes, remaining))
 }
 

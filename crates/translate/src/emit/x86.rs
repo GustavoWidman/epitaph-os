@@ -287,12 +287,25 @@ impl Machine for X86 {
             self.sse_environment(enter);
         }
     }
+    fn link(&mut self) -> usize {
+        // E9 has a one-byte opcode. Align its four-byte displacement so
+        // the runtime can replace that field with a single aligned store.
+        while !(self.0.len() + 1).is_multiple_of(4) {
+            self.0.push(0x90);
+        }
+        self.jump(false)
+    }
     fn countdown(&mut self, address: u64, pc: u64) {
         // Linked x86 hosts keep guest flags in their state slots.
-        const DEC_QWORD_RAX: [u8; 3] = [0x48, 0xff, 0x08];
         self.read(false, Place::Immediate(address));
-        self.0.extend(DEC_QWORD_RAX);
+        // Sample zero before decrementing. Use a register copy for the
+        // update so two simultaneous visitors can lose a count but cannot
+        // decrement zero, even if promotion has yet to redirect this entry.
+        self.load_count();
+        let hot = self.jump_equal(true);
+        self.store_decremented_count();
         let cold = self.jump_equal(false);
+        self.bind_short(hot);
         self.read(false, Place::Immediate(pc));
         self.write(Place::State(crate::PC));
         self.leave(0);
