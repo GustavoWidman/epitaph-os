@@ -106,6 +106,14 @@ impl Body {
         }
     }
 
+    fn track(&self, usage: &FileUsage) {
+        let lower = self.upper.is_none() || !self.whole;
+        usage.set_backing(
+            self.data().ok().filter(|_| lower).map(|file| &file.inode),
+            self.upper.as_ref().map(|file| &file.inode),
+        );
+    }
+
     /// Whether more than one layer has a say in what is in the directory.
     pub fn is_merged(&self) -> bool {
         self.upper.is_some() && !self.lower.is_empty() || self.lower.len() > 1
@@ -171,9 +179,7 @@ impl Node {
         let file_type = body.top().metadata().file_type;
         let usage = FileUsage::default();
         if file_type == FileType::Regular {
-            if let Ok(data) = body.data() {
-                usage.set_backing(&data.inode);
-            }
+            body.track(&usage);
         }
         Arc::new_cyclic(|me| Node {
             me: me.clone(),
@@ -203,13 +209,23 @@ impl Node {
     pub fn update(&self, change: impl FnOnce(&mut Body)) {
         let mut new = Body::clone(&self.body());
         change(&mut new);
+        let new = Arc::new(new);
+        let mut body = self.body.write();
         if self.file_type == FileType::Regular {
-            if let Ok(data) = new.data() {
-                self.usage.set_backing(&data.inode);
-            }
+            new.track(&self.usage);
         }
-        let old = core::mem::replace(&mut *self.body.write(), Arc::new(new));
+        let old = core::mem::replace(&mut *body, new);
+        drop(body);
         drop(old);
+    }
+
+    /// Attach the counts and lease hooks before the first link makes
+    /// the copy visible to direct opens. On failure keep only the lower.
+    pub fn publish(&self, copy: &Real, install: impl FnOnce() -> Result<()>) -> Result<()> {
+        let body = self.body();
+        self.usage
+            .set_backing(Some(&body.data()?.inode), Some(&copy.inode));
+        install().inspect_err(|_| body.track(&self.usage))
     }
 
     /// Whether `other`, found by one of the files of this node, is the same

@@ -14,7 +14,7 @@ use core::{
 
 use abi::{Errno, LockType, OpenFlags};
 use cred::Capability;
-use vfs::{AccessMode, Dev, FileType, Inode, OpenFile, Path, Result};
+use vfs::{AccessMode, FileType, Inode, OpenFile, Path, Result};
 
 use super::{description_released, shown_owner, Entry, FileLocks, Owner};
 use crate::{
@@ -38,8 +38,6 @@ pub(super) struct Leases {
 
 struct Lease {
     owner: Owner,
-    /// The name the holder opened, which may be on an overlay.
-    id: (Dev, u64),
     notice: Arc<Notice>,
     kind: LockType,
     // A writer may request release while a reader is already waiting for
@@ -145,9 +143,8 @@ impl Leases {
 
     pub(super) fn list(&mut self, locks: &FileLocks, out: &mut String, number: &mut usize) {
         self.expire(locks);
-
+        let (dev, ino) = locks.id;
         for (index, lease) in self.held.iter().enumerate() {
-            let (dev, ino) = lease.id;
             let pid = shown_owner(lease.owner.pid);
             if pid == 0 {
                 continue;
@@ -183,31 +180,10 @@ impl Leases {
     }
 }
 
-/// An overlay and all other views of the same data share a lease table.
-/// Advisory locks keep using the original inode.
-fn inode(file: &OpenFile) -> Option<Arc<dyn Inode>> {
-    vfs::FileUsage::lease_inode(file.path()?.inode())
-}
-
-fn existing(file: &OpenFile) -> Option<Entry> {
-    Entry::by_key(Arc::as_ptr(&inode(file)?).addr())
-}
-
-pub(super) fn released(file: &OpenFile) {
-    if let Some(entry) = existing(file) {
-        let locks = entry.locks();
-        let _ = locks
-            .state
-            .lock()
-            .leases
-            .release(locks, Owner::description(file));
-    }
-}
-
 /// The requested type while a break is pending. A pending unlock still
 /// owns a lease and therefore still supplies O_ASYNC.
 fn target(file: &OpenFile) -> Option<LockType> {
-    let entry = existing(file)?;
+    let entry = Entry::existing(file)?;
     let locks = entry.locks();
     let mut state = locks.state.lock();
     state.leases.expire(locks);
@@ -257,20 +233,19 @@ pub fn set(file: &OpenFile, fd: i32, arg: i32) -> Result<u64> {
         return Err(Errno::EINVAL);
     }
     let cred = process::cred();
-    let stat = file.stat();
-    if stat.uid != cred.fsuid && !cred.capable(Capability::Lease) {
+    if file.stat().uid != cred.fsuid && !cred.capable(Capability::Lease) {
         return Err(Errno::EACCES);
     }
-    if FileType::from_mode(stat.mode) != Some(FileType::Regular) {
-        return Err(Errno::EINVAL);
-    }
-    let real = inode(file).ok_or(Errno::EINVAL)?;
-    let usage = real.usage().ok_or(Errno::EINVAL)?;
+    let path = file
+        .path()
+        .filter(|path| path.file_type() == FileType::Regular)
+        .ok_or(Errno::EINVAL)?;
+    path.inode().usage().ok_or(Errno::EINVAL)?;
     let owner = Owner {
         pid: current().process().pid(),
         ..Owner::description(file)
     };
-    let entry = Entry::for_key(Arc::as_ptr(&real).addr());
+    let entry = Entry::of(file)?;
     let locks = entry.locks();
     let mut state = locks.state.lock();
     let leases = &mut state.leases;
@@ -283,11 +258,7 @@ pub fn set(file: &OpenFile, fd: i32, arg: i32) -> Result<u64> {
     if !exclusive && access != AccessMode::Read {
         return Err(Errno::EAGAIN);
     }
-    usage.check_lease(exclusive, break_leases)?;
-    // A copy-up may have completed while we took the state lock.
-    if !inode(file).is_some_and(|now| Arc::ptr_eq(&real, &now)) {
-        return Err(Errno::EAGAIN);
-    }
+    vfs::FileUsage::check_lease(path.inode(), exclusive, break_leases)?;
     if let Some(lease) = leases.held.iter_mut().find(|lease| lease.owner == owner) {
         if lease.breaking() && (exclusive || lease.kind == LockType::F_RDLCK) {
             return Err(Errno::EAGAIN);
@@ -306,7 +277,6 @@ pub fn set(file: &OpenFile, fd: i32, arg: i32) -> Result<u64> {
         file.unlock_on_release(description_released);
         leases.held.push(Lease {
             owner,
-            id: (Dev::decode(stat.dev), stat.ino),
             notice: Notice::lease(file, fd),
             kind,
             downgrade: None,

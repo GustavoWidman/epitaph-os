@@ -9,8 +9,8 @@
 use alloc::vec::Vec;
 
 use vfs::{
-    AclKind, Acls, Errno, FileType, FileUsage, Inode, Metadata, NewNode, NodeKind, RenameMode,
-    Result, SetAttr, TimeSet, WriteAt,
+    AclKind, Acls, Errno, FileType, Inode, Metadata, NewNode, NodeKind, RenameMode, Result,
+    SetAttr, TimeSet, WriteAt,
 };
 
 use crate::{
@@ -83,20 +83,10 @@ impl Node {
         if self.raised(want).is_some() {
             return Ok(());
         }
-        // No lease may remain on the old data when existing descriptions
-        // switch to the upper inode. A normal writing open has already
-        // waited for conflicting leases before reaching this lock.
-        if self.file_type == FileType::Regular {
-            return FileUsage::while_copying(&self.body().data()?.inode, || self.copy(want));
-        }
-        self.copy(want)
-    }
-
-    fn copy(&self, want: Want) -> Result<()> {
         let shared = &self.shared;
         let body = self.body();
         if let Some(upper) = &body.upper {
-            return FileUsage::while_copying(&upper.inode, || self.fill(upper, want));
+            return self.fill(upper, want);
         }
         let below = &body.lower[0];
         let meta = below.metadata();
@@ -146,7 +136,7 @@ impl Node {
                 (Some(name), copy)
             }
         };
-        let install = || {
+        let raised = (|| {
             let size = match want {
                 Want::Nothing => 0,
                 _ => meta.size,
@@ -189,14 +179,7 @@ impl Node {
                     });
                 },
             )
-        };
-        // Once linked the upper file can be opened directly, before
-        // update() has moved all the overlay's open counts to it.
-        let raised = if regular {
-            FileUsage::while_copying(&copy.inode, install)
-        } else {
-            install()
-        };
+        })();
         if let (Some(name), true) = (&temporary, self.body().upper.is_none()) {
             shared.clean(name);
         }
@@ -220,7 +203,7 @@ impl Node {
         let _changes = shared.changes.lock();
         let work = shared.writable()?;
         let name_in = |dir: &Real, name: &[u8]| match temporary {
-            None => dir.inode.link(name, &copy.inode),
+            None => self.publish(copy, || dir.inode.link(name, &copy.inode)),
             Some(temporary) => {
                 let mode = RenameMode::NoReplace;
                 work.inode.rename(temporary, &dir.inode, name, mode)

@@ -185,7 +185,7 @@ impl Path {
                 return change();
             };
             let write = flags & OpenFlags::O_ACCMODE != OpenFlags::O_RDONLY;
-            usage.open(self.inode(), write, flags)?;
+            usage.open(write, flags)?;
             let result = change();
             usage.close(write);
             result
