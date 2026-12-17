@@ -98,6 +98,14 @@ lanes to be zero. Other inputs use per-operation checks.
 SSE arithmetic on an x86 host retains the CPU's NaN choice. On Arm it
 follows the first-NaN rule in Intel SDM volume 1, table 4-8.
 
+x86 tests tininess after rounding the significand at the destination
+precision with an unbounded exponent. At the smallest normal result,
+the Arm emitter repeats a multiply, divide or narrowing conversion with
+twice the first operand. That puts the exact result in the normal range
+and exposes the bit that gradual underflow would discard. Software FMA
+and x87 test for the same carry before clamping the exponent. The x87
+precision control selects 24, 53 or 64 significand bits for arithmetic.
+
 For Arm guests each instruction that uses host floating-point arithmetic
 installs the current guest rounding mode, accumulates exceptions in FPSR
 and restores the caller's environment. The IR also applies FPCR to
@@ -106,6 +114,11 @@ selection. Input flushing records IDC. A flushed output under Arm FZ
 raises UFC without the inexact flag that accompanies an x86 FTZ result.
 On x86, SSE handles common packed arithmetic and permutations. The
 ordinary lane operations handle exceptional values and missing features.
+Arm detects tininess before rounding. When a product, quotient or
+narrowing conversion rounds to the smallest normal magnitude, a second
+SSE operation toward zero distinguishes an exact tiny result from a
+normal one. Each lane retains its own exception flags until the runtime
+has applied the guest flush rule.
 
 The x87 stack uses software extended precision in logical stack order.
 Arm units can continue past MMX operations when TOP and the tags already
@@ -234,8 +247,8 @@ A generation lock serializes cache misses. The cache lock protects
 source reads, map changes, reclamation and publication. The decoder and
 emitters run outside that lock. Invalidating a source of the unit being
 built or changing the memory mode discards the translation.
-Unrelated invalidations leave the compiler running. Fork takes both locks in generation order so
-the child inherits a consistent cache and heap.
+Unrelated invalidations leave the compiler running. Fork takes both
+locks in generation order so the child inherits a consistent cache and heap.
 A thread or vfork child runs on its own block. A direct vfork gives
 the translator no way to pass a separate host stack. The runtime uses
 clone with CLONE_VM, CLONE_VFORK and SIGCHLD, so a syscall filter sees
@@ -363,6 +376,16 @@ The [bit operation table](../tests/translate/bmi.rs) supplies another
 compare them with independent integer operations and with the CPU when
 available. The inventory excludes the XSAVE family and XGETBV, which
 would also be needed to advertise AVX to programs.
+
+The [Arm inputs](../tests/translate/arm-host/src/lib.rs) include
+positive and negative cases at the normal boundary in both precisions
+and every rounding and flush mode. The hardware test records these
+alongside the random inputs. The vectors program replays them through
+both standalone blocks and linked units on each host. The
+[x86 results](../tests/translate/native.txt) include SSE, VEX, FMA and
+x87 boundary cases. For integer divide errors the recording checks
+SIGFPE, the fault address relative to the instruction and the register
+image before either result register changes.
 
 ## Applications
 
