@@ -4,6 +4,8 @@ use alloc::format;
 #[derive(Default, Clone)]
 struct Disk {
     capacity: Option<u32>,
+    fail_write: bool,
+    fail_flush: bool,
     sectors: BTreeMap<u64, Vec<u8>>,
     writes: Vec<(u64, usize)>,
 }
@@ -22,6 +24,9 @@ impl Device for Disk {
         Ok(())
     }
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
+        if core::mem::take(&mut self.fail_write) {
+            return Err(Error::Io);
+        }
         assert!(data.len().is_multiple_of(SECTOR));
         assert!(sector as usize + data.len() / SECTOR <= self.blocks() as usize * SECTORS as usize);
         self.writes.push((sector, data.len()));
@@ -31,6 +36,9 @@ impl Device for Disk {
         Ok(())
     }
     fn flush(&mut self) -> Result<()> {
+        if core::mem::take(&mut self.fail_flush) {
+            return Err(Error::Io);
+        }
         Ok(())
     }
 }
@@ -410,5 +418,65 @@ fn invalid_checksummed_records() -> Result<()> {
         fs.fsync(ROOT)?;
         assert!(matches!(Volume::mount(fs.disk), Err(Error::Corrupt)));
     }
+    Ok(())
+}
+
+#[test]
+fn failed_commit_requires_remount() -> Result<()> {
+    for failure in 0..4 {
+        let mut fs = Volume::format(Disk::default())?;
+        let id = fs.file(ROOT, b"x", b"pending")?;
+        fs.disk.fail_write = failure != 2;
+        fs.disk.fail_flush = failure == 2;
+        let result = match failure {
+            0 => fs.append(id, &[0; 65536]),
+            1 | 2 => fs.fsync(id),
+            _ => fs.checkpoint(),
+        };
+        assert_eq!(result, Err(Error::Io));
+        let writes = fs.disk.writes.len();
+        assert_eq!(fs.file(ROOT, b"y", b""), Err(Error::Io));
+        assert_eq!(fs.append(id, b"z"), Err(Error::Io));
+        assert_eq!(fs.remove(ROOT, b"x"), Err(Error::Io));
+        assert_eq!(fs.fsync(ROOT), Err(Error::Io));
+        assert_eq!(fs.checkpoint(), Err(Error::Io));
+        assert_eq!(fs.disk.writes.len(), writes);
+        let mut fs = Volume::mount(fs.disk)?;
+        fs.file(ROOT, b"y", b"")?;
+        fs.checkpoint()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn full_during_allocation_returns_every_run() -> Result<()> {
+    let mut fs = Volume::format(Disk {
+        capacity: Some(BASE + 300),
+        ..Disk::default()
+    })?;
+    assert_eq!(
+        fs.file(ROOT, b"big", &vec![7; 512 * BLOCK]),
+        Err(Error::Full)
+    );
+    assert_eq!(fs.lookup(ROOT, b"big"), Err(Error::Missing));
+    let bytes = vec![3; 256 * BLOCK];
+    let id = fs.file(ROOT, b"fits", &bytes)?;
+    fs.checkpoint()?;
+    check(&mut Volume::mount(fs.disk)?, id, &bytes);
+    Ok(())
+}
+
+#[test]
+fn sync_after_unlink() -> Result<()> {
+    let mut fs = Volume::format(Disk::default())?;
+    let id = fs.file(ROOT, b"x", b"data")?;
+    fs.fsync(id)?;
+    fs.remove(ROOT, b"x")?;
+    fs.fsync(id)?;
+    assert_eq!(fs.fsync(id + 1), Err(Error::Missing));
+    assert_eq!(
+        Volume::mount(fs.disk)?.lookup(ROOT, b"x"),
+        Err(Error::Missing)
+    );
     Ok(())
 }
