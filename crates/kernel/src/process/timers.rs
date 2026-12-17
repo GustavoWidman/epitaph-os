@@ -32,7 +32,7 @@ use clock::Timer;
 
 use super::{
     cputime::CpuClock,
-    limits::{Counted, RLIMIT_SIGPENDING, TIMERS},
+    limits::Counted,
     signal::{self, Fate, SI_TIMER},
     Pid, Process,
 };
@@ -403,8 +403,7 @@ impl Process {
         clock_id: i32,
         notify: Notify,
     ) -> Result<i32, Errno> {
-        let limit = self.soft_limit(RLIMIT_SIGPENDING);
-        let counted = TIMERS.count(self.cred().uid, limit).ok_or(Errno::EAGAIN)?;
+        let counted = self.count_signal().ok_or(Errno::EAGAIN)?;
         let mut table = self.timers.0.lock();
         let mut id = table.next;
         while table.timers.contains_key(&id) {

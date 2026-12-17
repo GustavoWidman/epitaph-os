@@ -783,6 +783,7 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
     let (ignored, caught) = (handlers.ignored(), handlers.caught());
     let tracer = thread.map_or(0, |thread| thread.trace().tracer_pid(view));
     let (pending, shared) = thread.map_or((0, 0), Thread::pending_sets);
+    let (queued, queue_limit) = process.signal_queue();
     let numbers = |pid: Pid| {
         let numbers = process.pid_ns().numbers_from(view, pid).into_iter();
         let numbers: Vec<String> = numbers.map(|number| format!("{number}")).collect();
@@ -821,7 +822,7 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
          {memory}\
          CoreDumping:\t{}\n\
          Threads:\t{threads}\n\
-         SigQ:\t0/0\n\
+         SigQ:\t{queued}/{queue_limit}\n\
          SigPnd:\t{pending:016x}\n\
          ShdPnd:\t{shared:016x}\n\
          SigBlk:\t{blocked:016x}\n\
