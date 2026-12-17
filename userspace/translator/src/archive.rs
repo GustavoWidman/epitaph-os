@@ -436,7 +436,9 @@ impl Archive {
             unit.text.code.extend_from_slice(&bytes[n..]);
             let moved = unit.sources.first()?.0 != pc;
             if unit.guest == GUEST
+                && unit.targets_in_range(epitaph::translation::START)
                 && unit.relocate(HOST, pc, base).is_some()
+                && unit.targets_in_range(epitaph::translation::START)
                 && maps.validate(pc, &unit.sources)
             {
                 return Some((unit, observed, moved));
@@ -461,6 +463,7 @@ impl Archive {
         self.generated += 1;
         if !maps.eligible(&unit.sources)
             || !unit.validate(HOST)
+            || !unit.targets_in_range(epitaph::translation::START)
             || observed.is_some_and(|counts| counts.len() > format::MAX_OBSERVATIONS)
         {
             return;
