@@ -6,6 +6,10 @@
 //! on a file when it closes any descriptor of that file. The locks of
 //! `flock` and those of `fcntl` do not see each other.
 //!
+//! An open description also owns a lease until its last close. Conflicting
+//! opens and truncates request a break and wait on the data inode's queue
+//! until every conflicting holder downgrades, unlocks or times out.
+//!
 //! A file has an entry here while something holds or awaits a lock on it.
 //! Whoever does keeps the file open, so its inode's address names it.
 
