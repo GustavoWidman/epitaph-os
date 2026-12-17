@@ -374,11 +374,9 @@ impl X86 {
     }
 }
 
-pub(crate) fn direct(from: usize, to: Option<usize>) -> Option<Vec<u8>> {
+pub(crate) fn direct(from: usize, to: Option<usize>) -> Option<[u8; 4]> {
     let disp = i32::try_from(to.map_or(0, |addr| addr as i128 - from as i128 - 5)).ok()?;
-    let mut code = Vec::from([0xe9]);
-    code.extend(disp.to_le_bytes());
-    Some(code)
+    Some(disp.to_le_bytes())
 }
 
 impl X86 {

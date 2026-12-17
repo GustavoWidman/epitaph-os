@@ -7,6 +7,8 @@ use epitaph::translation::START;
 
 unsafe extern "C" {
     fn copy_bytes(dst: *mut u8, src: *const u8, count: usize) -> usize;
+    #[cfg(target_arch = "aarch64")]
+    fn fetch_bytes(dst: *mut u8, src: *const u8, count: usize) -> usize;
     fn copy_begin();
     fn copy_end();
     fn copy_error();
@@ -18,9 +20,13 @@ unsafe extern "C" {
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
     ".global copy_bytes, copy_begin, copy_end, copy_error, fault_entry",
+    ".global fetch_bytes",
+    "fetch_bytes:", "cmp x2, #16", "b.lo copy_bytes",
+    "copy_begin:", "ldp x3,x4,[x1],#16", "stp x3,x4,[x0],#16",
+    "sub x2,x2,#16", "cmp x2,#16", "b.hs copy_begin",
     "copy_bytes:", "cbz x2, copy_end",
-    "copy_begin:", "ldrb w3, [x1], #1","strb w3, [x0], #1",
-    "sub x2, x2, #1", "cbnz x2, copy_begin",
+    "2:", "ldrb w3, [x1], #1","strb w3, [x0], #1",
+    "sub x2, x2, #1", "cbnz x2, 2b",
     "copy_end:", "copy_error:", "mov x0, x2","ret",
     "fault_entry:","b {fault}",fault=sym fault
 );
@@ -66,6 +72,20 @@ pub fn read(address: u64, dst: &mut [u8]) -> usize {
     // checks the source through the page tables and returns on a fault.
     len - unsafe { copy_bytes(dst.as_mut_ptr(), address as *const u8, len) }
 }
+/// Instruction fetch never crosses a page in one call. A fault in a
+/// wide transfer cannot hide a readable prefix on the preceding page.
+pub fn fetch(address: u64, dst: &mut [u8]) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let len = dst.len().min(START.saturating_sub(address) as usize);
+        // SAFETY: the same fault fixup covers both loops. Only the
+        // borrowed destination is written, in complete pairs and a tail.
+        len - unsafe { fetch_bytes(dst.as_mut_ptr(), address as *const u8, len) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    read(address, dst)
+}
+
 pub fn value<T: Pod>(address: u64) -> Option<T> {
     let mut out = T::zeroed();
     // SAFETY: Pod has no padding and accepts every bit pattern.

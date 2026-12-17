@@ -645,6 +645,17 @@ impl Link {
     /// destination restores the dispatcher stub. Out-of-range jumps
     /// cannot be installed.
     pub fn encoding(self, host: Arch, from: usize, to: Option<usize>) -> Option<Vec<u8>> {
+        let bytes = self.field(host, from, to)?;
+        let mut code = Vec::with_capacity(5);
+        if host == Arch::X86 {
+            code.push(0xe9);
+        }
+        code.extend(bytes);
+        Some(code)
+    }
+
+    /// The aligned four-byte field that changes when linking a published unit.
+    pub fn field(self, host: Arch, from: usize, to: Option<usize>) -> Option<[u8; 4]> {
         match host {
             Arch::Arm => arm::direct(from, to),
             Arch::X86 => x86::direct(from, to),

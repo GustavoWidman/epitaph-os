@@ -278,7 +278,7 @@ impl<'a> Fetch<'a> {
             }
             let n = (bytes.len() - done).min((p + SIZE - address) as usize);
             let chunk = &mut bytes[done..done + n];
-            let read = access::read(address, chunk);
+            let read = access::fetch(address, chunk);
             if read == 0 {
                 break;
             }

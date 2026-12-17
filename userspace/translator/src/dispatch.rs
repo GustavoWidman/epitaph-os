@@ -55,10 +55,14 @@ fn wait_output(sequence: u32) {
 static GENERATE: Lock<()> = Lock::new(());
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 const BUCKETS: usize = 16384;
+const EDGES: usize = 2048;
 static ROOTS: [AtomicPtr<Text>; BUCKETS] = [const { AtomicPtr::new(ptr::null_mut()) }; BUCKETS];
 
+fn slot(pc: u64) -> usize {
+    (pc.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - BUCKETS.ilog2())) as usize
+}
 fn bucket(pc: u64) -> &'static AtomicPtr<Text> {
-    &ROOTS[(pc.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - BUCKETS.ilog2())) as usize]
+    &ROOTS[slot(pc)]
 }
 
 // Exit tokens are the allocation address plus a one-based stop index.
@@ -79,13 +83,14 @@ impl Text {
     }
     fn patch(&self, link: Link, target: Option<usize>) {
         let from = self.address + link.offset;
-        let bytes = link.encoding(HOST, from, target).unwrap();
-        assert!(link.offset + bytes.len() <= self.len);
+        let bytes = link.field(HOST, from, target).unwrap();
+        let displacement = usize::from(HOST == Arch::X86);
+        assert!(link.offset + displacement + bytes.len() <= self.len);
         // Only the displacement of an x86 E9 changes. Its opcode was
         // installed before publication. On Arm replace one complete B.
-        let field = from + bytes.len() - size_of::<u32>();
+        let field = from + displacement;
         assert!(field.is_multiple_of(4));
-        let word = u32::from_le_bytes(bytes.last_chunk().copied().unwrap());
+        let word = u32::from_le_bytes(bytes);
         // SAFETY: link fields are aligned inside the private, executable
         // mapping. Release orders all target writes before this transfer.
         // An observer of the old value may execute the old target until
@@ -109,8 +114,7 @@ struct Cache {
     images: Option<Images>,
     arena: Arena,
     retired: VecDeque<(u64, usize)>,
-    index: BTreeMap<u64, usize>,
-    incoming: BTreeMap<u64, Vec<(usize, Link)>>,
+    incoming: Vec<Vec<(usize, Link)>>,
     text: BTreeMap<usize, Arc<Text>>,
 }
 
@@ -133,8 +137,7 @@ pub fn initialize(
         images: Some(images),
         arena: Arena::new(start),
         retired: VecDeque::new(),
-        index: BTreeMap::new(),
-        incoming: BTreeMap::new(),
+        incoming: alloc::vec![Vec::new(); EDGES],
         text: BTreeMap::new(),
     });
 }
@@ -147,6 +150,21 @@ pub fn initial() {
 }
 
 impl Cache {
+    // Writers can use the same bucket chains as epoch readers. Holding
+    // CACHE excludes both unlink and reclamation for the entire borrow.
+    fn find(&self, pc: u64) -> Option<&Text> {
+        let mut node = bucket(pc).load(Ordering::Relaxed);
+        while !node.is_null() {
+            // SAFETY: self.text owns every reachable allocation under CACHE.
+            let text = unsafe { &*node };
+            if text.pc == pc {
+                return Some(text);
+            }
+            node = text.next.load(Ordering::Relaxed);
+        }
+        None
+    }
+
     fn unlink(&self, pc: u64, address: usize) {
         let target = &self.text[&address];
         target.live.store(false, Ordering::SeqCst);
@@ -188,15 +206,15 @@ impl Cache {
             // A CPU which has sampled an old target still owns its epoch.
             let mut dead = Vec::new();
             for pc in victims {
-                if let Some(address) = self.index.remove(&pc) {
-                    dead.push((pc, address));
+                if let Some(text) = self.find(pc) {
+                    dead.push((pc, text.address));
                 }
             }
             for &(pc, address) in &dead {
                 self.unlink(pc, address);
                 self.threads.clear(pc);
-                if let Some(edges) = self.incoming.get(&pc) {
-                    for &(from, link) in edges {
+                for &(from, link) in &self.incoming[slot(pc) % EDGES] {
+                    if link.target == pc {
                         self.text[&from].patch(link, None);
                     }
                 }
@@ -215,12 +233,9 @@ impl Cache {
                         );
                     }
                     for link in &text.unit.links {
-                        let edges = self.incoming.get_mut(&link.target).unwrap();
+                        let edges = &mut self.incoming[slot(link.target) % EDGES];
                         edges
                             .retain(|&(source, edge)| source != from || edge.offset != link.offset);
-                        if edges.is_empty() {
-                            self.incoming.remove(&link.target);
-                        }
                         // A suspended old caller must miss even if a successor
                         // is removed and reused in a later generation.
                         text.patch(*link, None);
@@ -262,7 +277,7 @@ impl Cache {
         // their bounds and the per-instruction metadata.
         unit.text.code = Vec::new();
         unit.discard_inputs();
-        let older = self.index.insert(pc, address);
+        let older = self.find(pc).map(|text| text.address);
         if let Some(old) = older {
             self.unlink(pc, old);
         }
@@ -278,9 +293,9 @@ impl Cache {
         });
         // SAFETY: the unique allocation was initialized above. The cache
         // owns it until the retirement epoch has passed.
-        self.text.insert(address, unsafe { storage.assume_init() });
-        let text = &self.text[&address];
-        bucket(pc).store(Arc::as_ptr(text).cast_mut(), Ordering::Release);
+        let text = unsafe { storage.assume_init() };
+        self.text.insert(address, Arc::clone(&text));
+        bucket(pc).store(Arc::as_ptr(&text).cast_mut(), Ordering::Release);
         if let Some(old) = older {
             let old = &self.text[&old];
             old.patch(
@@ -291,18 +306,15 @@ impl Cache {
                 Some(text.entry()),
             );
         }
-        if let Some(edges) = self.incoming.get(&pc) {
-            for &(from, link) in edges {
+        for &(from, link) in &self.incoming[slot(pc) % EDGES] {
+            if link.target == pc {
                 self.text[&from].patch(link, Some(text.entry()));
             }
         }
         for &link in &text.unit.links {
-            self.incoming
-                .entry(link.target)
-                .or_default()
-                .push((address, link));
-            if let Some(target) = self.index.get(&link.target) {
-                text.patch(link, Some(self.text[target].entry()));
+            self.incoming[slot(link.target) % EDGES].push((address, link));
+            if let Some(target) = self.find(link.target) {
+                text.patch(link, Some(target.entry()));
             }
         }
         Some(address)
@@ -319,8 +331,8 @@ fn compile(pc: u64) -> Result<(), i32> {
         let mut guard = CACHE.lock();
         let cache = guard.as_mut().unwrap();
         cache.collect();
-        let hot = match cache.index.get(&pc) {
-            Some(&n) if !cache.text[&n].unit.promote() => return Ok(()),
+        let hot = match cache.find(pc) {
+            Some(text) if !text.unit.promote() => return Ok(()),
             Some(_) => true,
             None => false,
         };
@@ -340,10 +352,7 @@ fn compile(pc: u64) -> Result<(), i32> {
     let hits = |target| {
         let guard = CACHE.lock();
         let cache = guard.as_ref().unwrap();
-        cache
-            .index
-            .get(&target)
-            .map_or(0, |&i| cache.text[&i].unit.visits())
+        cache.find(target).map_or(0, |text| text.unit.visits())
     };
     let tier = if hot { Tier::Hot(&hits) } else { Tier::Cold };
     let blocked = core::cell::Cell::new(None);
