@@ -509,7 +509,7 @@ Only disks that report an enabled write cache get flushes. An illegal request in
 
 Boot keyboards use the fixed eight-byte report. The HID report parser also handles report IDs, key arrays, bitmaps, mouse buttons, axes and LED output fields. Each open of `/dev/input/eventN` has its own queue and clock. Events end with `SYN_REPORT`, and overflow reports `SYN_DROPPED`. The console hook consumes no keys. USB devices and interfaces appear under `/sys/bus/usb/devices` and send device events. Their cached descriptors can also be read through `/dev/bus/usb/BBB/DDD`. There is no userspace transfer or interface-claim API.
 
-The driver selects the first configuration and the default alternate settings, except for multi-TT hubs. It leaves out EHCI, OHCI, UHCI, isochronous transfers, streams, UAS, runtime power management and HID devices outside the keyboard and pointer usages. The machines tested use QEMU's xHCI model.
+Descriptors with a wrong count of interfaces or endpoints are taken for what they hold, as many devices have them. An endpoint that makes no sense is left out. The driver selects the first configuration and the default alternate settings, except for multi-TT hubs. It leaves out EHCI, OHCI, UHCI, isochronous transfers, streams, UAS, runtime power management and HID devices outside the keyboard and pointer usages. The machines tested use QEMU's xHCI model.
 
 ## Block devices
 

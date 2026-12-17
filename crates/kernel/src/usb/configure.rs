@@ -23,6 +23,7 @@ pub(super) struct FunctionDriver {
 fn interfaces(config: Configuration<'_>) -> Vec<FunctionDriver> {
     let mut list = Vec::new();
     let mut current = None;
+    let mut taken = 0u32;
     for item in config.items {
         match item {
             Descriptor::Interface(interface) => {
@@ -47,8 +48,10 @@ fn interfaces(config: Configuration<'_>) -> Vec<FunctionDriver> {
                         .filter(|number| *number <= 4096);
                 }
             }
-            Descriptor::Endpoint(ep) => {
+            // Some devices list an endpoint twice. The first one has it.
+            Descriptor::Endpoint(ep) if taken & 1 << ep.dci() == 0 => {
                 if let Some(function) = &mut current {
+                    taken |= 1 << ep.dci();
                     function.endpoints.push(ep)
                 }
             }
