@@ -1,17 +1,41 @@
 //! Reuse translations across exec, including the interpreter and libc.
-use cases::translator::{installed_once, FOREIGN};
-use std::{fs, io::Write, process::Command};
+use cases::{
+    raw::{self, Sys},
+    translator::{installed_once, FOREIGN},
+};
+use std::{
+    fs,
+    io::Write,
+    os::unix::{
+        fs::{chown, symlink, DirBuilderExt, PermissionsExt},
+        process::CommandExt,
+    },
+    path::Path,
+    process::Command,
+};
 epitaph::native!();
 
 const DIR: &str = "/tmp/translations";
 const CACHE: &str = "EPITAPH_TRANSLATOR_CACHE";
+const LOG: &str = "EPITAPH_TRANSLATE_LOG";
 const TRUE: &str = "/nix/profile/bin/true";
+const STEM: &str = if cfg!(target_arch = "aarch64") {
+    "units-arm"
+} else {
+    "units-x86"
+};
 
-fn counts(path: &str, args: &[&str]) -> (usize, usize, usize) {
+fn make_dir(path: &str, mode: u32) {
+    let _ = fs::remove_dir_all(path);
+    fs::DirBuilder::new().mode(mode).create(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn counts_in(dir: &str, path: &str, args: &[&str]) -> (usize, usize, usize) {
     let output = Command::new(path)
         .args(args)
-        .env(CACHE, DIR)
-        .env("EPITAPH_TRANSLATE_LOG", "1")
+        .env(CACHE, dir)
+        .env(LOG, "1")
         .output()
         .unwrap();
     let log = String::from_utf8_lossy(&output.stderr);
@@ -28,6 +52,10 @@ fn counts(path: &str, args: &[&str]) -> (usize, usize, usize) {
     };
     assert!(log.contains("dirty=false"), "{path} {args:?} {log:?}");
     (field("generated="), field("restored="), field("relocated="))
+}
+
+fn counts(path: &str, args: &[&str]) -> (usize, usize, usize) {
+    counts_in(DIR, path, args)
 }
 
 fn image(result: u32) -> Vec<u8> {
@@ -103,13 +131,200 @@ fn library() {
         before.modified().unwrap()
     );
     drop(file);
-    counts(&program, &["b", "2"]);
+    let rewritten = counts(&program, &["b", "2"]);
+    assert!(
+        rewritten.1 > 0 && rewritten.0 >= 1,
+        "rewritten {rewritten:?}"
+    );
     fs::write("/tmp/new.text", image(3)).unwrap();
     fs::rename("/tmp/new.text", PATH).unwrap();
-    counts(&program, &["a", "3"]);
+    let renamed = counts(&program, &["a", "3"]);
+    assert!(renamed.1 > 0 && renamed.0 >= 1, "renamed {renamed:?}");
     fs::write(PATH, &image(4)[..4104]).unwrap();
-    counts(&program, &["b", "4"]);
+    let truncated = counts(&program, &["b", "4"]);
+    assert!(
+        truncated.1 > 0 && truncated.0 >= 1,
+        "truncated {truncated:?}"
+    );
     fs::remove_file(PATH).unwrap();
+}
+
+fn trust_and_lifecycle(expected_cold: usize) {
+    let snapshot = format!("{DIR}/{STEM}");
+    let assert_cache_off = |mut cmd: Command, label: &str| {
+        let output = cmd.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{label}: {} {log}", output.status);
+        assert!(log.is_empty(), "{label}: expected cache off, got {log:?}");
+    };
+
+    // Differing real and effective uid/gid disable the cache without writing.
+    make_dir(DIR, 0o700);
+    for (label, sys, ids) in [
+        ("uid!=euid", Sys::setresuid, [1000u64, 0, 0]),
+        ("gid!=egid", Sys::setresgid, [1000u64, 0, 0]),
+    ] {
+        let mut cmd = Command::new(TRUE);
+        cmd.env(CACHE, DIR).env(LOG, "1");
+        // SAFETY: pre_exec runs a single async-signal-safe raw syscall before exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                raw::call(sys, ids)
+                    .map(|_| ())
+                    .map_err(|e| std::io::Error::from_raw_os_error(e))
+            });
+        }
+        assert_cache_off(cmd, label);
+        assert!(!Path::new(&snapshot).exists(), "{label} wrote snapshot");
+    }
+
+    // Setuid execution sets AT_SECURE and disables the cache.
+    let suid = "/tmp/suid-true";
+    fs::copy(TRUE, suid).unwrap();
+    chown(suid, Some(0), Some(0)).unwrap();
+    fs::set_permissions(suid, fs::Permissions::from_mode(0o4755)).unwrap();
+    {
+        let mut cmd = Command::new(suid);
+        cmd.env(CACHE, DIR).env(LOG, "1");
+        // SAFETY: pre_exec calls raw setresgid/setresuid before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                raw::call(Sys::setresgid, [1000, 1000, 1000])
+                    .and_then(|_| raw::call(Sys::setresuid, [1000, 1000, 1000]))
+                    .map(|_| ())
+                    .map_err(std::io::Error::from_raw_os_error)
+            });
+        }
+        assert_cache_off(cmd, "AT_SECURE setuid");
+        assert!(!Path::new(&snapshot).exists(), "AT_SECURE wrote snapshot");
+    }
+    fs::remove_file(suid).unwrap();
+
+    // Group-writable, world-writable, and foreign-owned directories turn the cache off.
+    for mode in [0o720, 0o702, 0o777] {
+        make_dir(DIR, mode);
+        let mut cmd = Command::new(TRUE);
+        cmd.env(CACHE, DIR).env(LOG, "1");
+        assert_cache_off(cmd, &format!("dir mode {mode:o}"));
+        assert!(!Path::new(&snapshot).exists());
+    }
+    make_dir(DIR, 0o700);
+    chown(DIR, Some(1000), Some(0)).unwrap();
+    {
+        let mut cmd = Command::new(TRUE);
+        cmd.env(CACHE, DIR).env(LOG, "1");
+        assert_cache_off(cmd, "dir owned by other user");
+        assert!(!Path::new(&snapshot).exists());
+    }
+
+    // Symlink in final or intermediate component turns the cache off.
+    make_dir(DIR, 0o700);
+    let sym_leaf = "/tmp/translations-leaf-link";
+    let sym_parent = "/tmp/translations-parent-link";
+    let _ = fs::remove_file(sym_leaf);
+    let _ = fs::remove_file(sym_parent);
+    symlink(DIR, sym_leaf).unwrap();
+    symlink("/tmp", sym_parent).unwrap();
+    for path in [sym_leaf.to_string(), format!("{sym_parent}/translations")] {
+        let mut cmd = Command::new(TRUE);
+        cmd.env(CACHE, &path).env(LOG, "1");
+        assert_cache_off(cmd, &format!("symlink dir {path}"));
+        assert!(!Path::new(&snapshot).exists());
+    }
+    fs::remove_file(sym_leaf).unwrap();
+    fs::remove_file(sym_parent).unwrap();
+
+    // First EPITAPH_TRANSLATOR_CACHE entry wins even when empty.
+    make_dir(DIR, 0o700);
+    {
+        let prog = raw::text(TRUE);
+        let arg0 = raw::text("true");
+        let env0 = raw::text("EPITAPH_TRANSLATOR_CACHE=");
+        let env1 = raw::text(&format!("EPITAPH_TRANSLATOR_CACHE={DIR}"));
+        let env2 = raw::text("EPITAPH_TRANSLATE_LOG=1");
+        let argv = [raw::at(&arg0), 0];
+        let envp = [raw::at(&env0), raw::at(&env1), raw::at(&env2), 0];
+        let mut cmd = Command::new(TRUE);
+        // SAFETY: prog, argv and envp point to live NUL-terminated strings until execve.
+        unsafe {
+            cmd.pre_exec(move || {
+                let res = raw::call(
+                    Sys::execve,
+                    [raw::at(&prog), argv.as_ptr() as u64, envp.as_ptr() as u64],
+                );
+                let _ = (&arg0, &env0, &env1, &env2);
+                res.map(|_| ()).map_err(std::io::Error::from_raw_os_error)
+            });
+        }
+        assert_cache_off(cmd, "empty first env entry");
+        assert!(!Path::new(&snapshot).exists());
+    }
+
+    // Snapshot file owned by another user, writable by group/other, or hard-linked is ignored.
+    make_dir(DIR, 0o700);
+    counts(TRUE, &[]);
+    chown(&snapshot, Some(1000), Some(0)).unwrap();
+    assert_eq!(counts(TRUE, &[]).1, 0, "foreign-owned snapshot loaded");
+    for mode in [0o620, 0o602] {
+        fs::set_permissions(&snapshot, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(counts(TRUE, &[]).1, 0, "mode {mode:o} snapshot loaded");
+    }
+    let extra = format!("{DIR}/extra-link");
+    fs::hard_link(&snapshot, &extra).unwrap();
+    assert_eq!(counts(TRUE, &[]).1, 0, "nlink=2 snapshot loaded");
+    fs::remove_file(&extra).unwrap();
+
+    // Planted temporary files do not block publication.
+    make_dir(DIR, 0o700);
+    for slot in ["tmp0", "tmp1", "tmp2", "tmp3", "tmp.0.0"] {
+        fs::write(format!("{DIR}/{STEM}.{slot}"), b"planted").unwrap();
+    }
+    assert_eq!(counts(TRUE, &[]).1, 0);
+    assert!(Path::new(&snapshot).exists());
+    assert!(counts(TRUE, &[]).1 > expected_cold * 9 / 10);
+
+    // Changing effective uid before exit skips publication.
+    let threads = format!("/bin/threads-{FOREIGN}");
+    make_dir(DIR, 0o700);
+    let dropped = Command::new(&threads)
+        .arg("u")
+        .env(CACHE, DIR)
+        .env(LOG, "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&dropped.stderr);
+    assert!(
+        dropped.status.success(),
+        "euid drop: {} {log}",
+        dropped.status
+    );
+    assert!(
+        log.contains("dirty=true"),
+        "expected skipped publish, got {log:?}"
+    );
+    assert!(!Path::new(&snapshot).exists());
+
+    // Thread exits do not publish; only process exit publishes once.
+    make_dir(DIR, 0o700);
+    let threaded = Command::new(&threads)
+        .arg(&snapshot)
+        .env(CACHE, DIR)
+        .env(LOG, "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&threaded.stderr);
+    assert!(
+        threaded.status.success(),
+        "threads: {} {log}",
+        threaded.status
+    );
+    let flushes = log
+        .lines()
+        .filter(|line| line.starts_with("translator: generated="))
+        .count();
+    assert_eq!(flushes, 1, "expected 1 flush on process exit, got {log:?}");
+    assert!(log.contains("dirty=false"), "threads: {log:?}");
+    assert!(Path::new(&snapshot).exists());
 }
 
 fn main() {
@@ -168,6 +383,7 @@ fn main() {
         );
         fs::remove_file(&file).unwrap();
         library();
+        trust_and_lifecycle(cold.0);
         fs::remove_dir_all(DIR).unwrap();
     });
 }
