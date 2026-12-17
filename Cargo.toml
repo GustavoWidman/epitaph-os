@@ -62,6 +62,7 @@ landlock = { path = "crates/landlock" }
 overlay = { path = "crates/overlay" }
 ptrace = { path = "crates/ptrace" }
 sched = { path = "crates/sched" }
+screen = { path = "crates/screen" }
 uevent = { path = "crates/uevent" }
 vfs = { path = "crates/vfs" }
 

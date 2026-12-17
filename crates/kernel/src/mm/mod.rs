@@ -166,7 +166,8 @@ pub fn settled_stats() -> MemoryStats {
     frame::stats()
 }
 
-fn memory_map(boot_info: &BootInfo) -> impl Iterator<Item = EfiMemoryDescriptor> + Clone {
+/// What the firmware says of the machine's memory.
+pub fn memory_map(boot_info: &BootInfo) -> impl Iterator<Item = EfiMemoryDescriptor> + Clone {
     let base = PhysAddr::new(boot_info.memory_map_phys).to_virt().as_u64();
     let stride = boot_info.memory_map_desc_size;
     let count = boot_info.memory_map_len / stride;

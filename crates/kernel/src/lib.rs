@@ -17,6 +17,7 @@ pub mod cmdline;
 pub mod console;
 pub mod dev;
 pub mod device;
+pub mod display;
 pub mod dma;
 pub mod epoll;
 pub mod eventfd;
@@ -101,6 +102,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     fatal::init();
     CurrentArch::serial().init();
     CurrentArch::init_kernel_address_space();
+    display::init(boot_info);
 
     let stats = mm::stats();
     kprintln!(
