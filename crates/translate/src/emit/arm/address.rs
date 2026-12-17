@@ -83,3 +83,37 @@ pub(crate) fn addresses(i: &mut crate::ir::Instruction, features: crate::Feature
         ir::liveness(core::slice::from_mut(i), ir::ALL, true);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{unit, Arch, Features};
+
+    #[test]
+    fn private_accesses_fit_one_instruction_only_at_encodable_offsets() {
+        for (bytes, words) in [
+            (&[0x8b, 0x0c, 0x8e][..], 1), // MOV ECX,[RSI+RCX*4]
+            (&[0x8b, 0x0c, 0xce], 2),     // scale eight on a word
+            (&[0x48, 0x8b, 0x86, 0xf8, 0x7f, 0, 0], 1),
+            (&[0x48, 0x89, 0x86, 0xf8, 0x7f, 0, 0], 1),
+            (&[0x48, 0x8b, 0x86, 0, 0x80, 0, 0], 3),
+            (&[0x48, 0x89, 0x86, 1, 1, 0, 0], 2),
+        ] {
+            let features = Features {
+                tso: true,
+                rcpc2: true,
+                ..Features::default()
+            };
+            let code = [bytes, &[0x0f, 0x05]].concat();
+            let u = unit(Arch::X86, Arch::Arm, features, 0, 0, |pc| {
+                code.get(pc as usize..)
+            })
+            .unwrap();
+            assert!(u.alignment.is_empty());
+            assert_eq!(
+                u.text.sites[1].offset - u.text.sites[0].offset,
+                4 * words,
+                "{bytes:x?}"
+            );
+        }
+    }
+}

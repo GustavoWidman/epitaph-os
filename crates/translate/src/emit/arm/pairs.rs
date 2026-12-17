@@ -135,3 +135,44 @@ impl Arm {
         }
     }
 }
+
+#[test]
+fn paired_accesses_require_private_memory_and_distinct_load_destinations() {
+    use crate::{
+        unit,
+        Arch::{Arm, X86},
+        Features,
+    };
+    for (op, dup, private, paired) in [
+        (0x8b, false, true, true),
+        (0x89, true, true, true),
+        (0x8b, true, true, false),
+        (0x89, false, false, false),
+    ] {
+        let mut code = Vec::new();
+        for n in 0..8 {
+            let r = if dup { 0 } else { n % 4 };
+            code.extend([0x48, op, 0x46 | r << 3, n * 8]);
+        }
+        code.extend([0x0f, 0x05]);
+        let u = unit(
+            X86,
+            Arm,
+            Features {
+                private_memory: private,
+                tso: true,
+                ..Default::default()
+            },
+            0,
+            0,
+            |pc| code.get(pc as usize..),
+        )
+        .unwrap();
+        // A guarded run retains both the ordinary and paired sites.
+        let sites = &u.text.sites;
+        assert_eq!(sites.len(), if paired { 17 } else { 9 });
+        if paired {
+            assert_eq!(sites[16].offset - sites[8].offset, 16);
+        }
+    }
+}

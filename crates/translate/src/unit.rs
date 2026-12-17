@@ -1,9 +1,34 @@
-//! Code and metadata shared by both emitters.
-#[cfg(feature = "profile")]
-use crate::emit;
-use crate::{Arch, Block, Exit, Instruction};
-use alloc::{boxed::Box, vec::Vec};
+//! A bounded graph of direct successors. A speculative fetch never
+//! faults the guest: an unreadable target remains a dispatcher exit.
+
+use crate::{decode_for, emit, ir, Arch, Block, Exit, Features, Illegal, Instruction, Value, PC};
+use alloc::{boxed::Box, vec, vec::Vec};
 use core::cell::Cell;
+
+const THRESHOLD: u64 = 32;
+
+/// Cold entries count visits before loading local registers. A promoted
+/// graph follows the most frequently entered successors first.
+#[derive(Clone, Copy)]
+pub enum Tier<'a> {
+    Eager,
+    Cold,
+    Hot(&'a dyn Fn(u64) -> u64),
+}
+
+impl Unit {
+    pub fn visits(&self) -> u64 {
+        self.remaining
+            .as_ref()
+            .map_or(THRESHOLD, |c| THRESHOLD.saturating_sub(c.get()))
+    }
+    pub fn promote(&self) -> bool {
+        self.remaining.as_ref().is_some_and(|c| c.get() == 0)
+    }
+}
+
+const MAX_NODES: usize = 16;
+const BUDGET: usize = 192;
 
 /// An external direct edge. The original bytes fall through to a stub
 /// which writes the destination PC and returns to the dispatcher.
@@ -48,4 +73,489 @@ pub(super) struct Node {
     pub instructions: Vec<Instruction>,
     pub exit: Exit,
     pub targets: Vec<u64>,
+}
+
+fn graph<'a>(
+    guest: Arch,
+    host: Arch,
+    features: Features,
+    start: u64,
+    tier: Tier<'_>,
+    fetch: impl Fn(u64) -> Option<&'a [u8]>,
+) -> Result<Vec<Node>, Illegal> {
+    let mut nodes = Vec::new();
+    let mut queue = vec![start];
+    let mut count = 0;
+    let mut cursor = 0;
+    let limit = if matches!(tier, Tier::Cold) {
+        1
+    } else {
+        MAX_NODES
+    };
+    while cursor < queue.len() && nodes.len() < limit && count < BUDGET {
+        let pc = queue[cursor];
+        cursor += 1;
+        let Some((mut instructions, exit)) =
+            fetch(pc).and_then(|b| decode_for(guest, host, features, pc, b).ok())
+        else {
+            if pc == start {
+                return Err(Illegal { pc });
+            }
+            continue;
+        };
+        count += instructions.len();
+        let last = instructions.last_mut().unwrap();
+        let mut targets = Vec::new();
+        match exit {
+            Exit::Direct(target) => targets.push(target),
+            Exit::Divide(div) => targets.push(div.next),
+            Exit::Branch(yes, no) => targets.extend([no, yes]),
+            Exit::Call(_) => {
+                if let Some(&(_, Value::Imm(target))) = last.writes.iter().find(|w| w.0 == PC) {
+                    targets.push(target);
+                }
+            }
+            _ => {}
+        }
+        if !targets.is_empty() {
+            // Keep the decision as a live result but avoid materializing
+            // either address along an internal edge.
+            last.writes.retain(|w| w.0 != PC);
+            if matches!(exit, Exit::Divide(_)) {
+                // Pass the fetched divisor in the branch operand register.
+                // Only the slow path needs its memory home.
+                debug_assert_eq!(last.writes[0].0, crate::DIVISOR);
+                last.writes[0].0 = PC;
+            }
+            if let Some(cond) = last.predicate {
+                last.writes.push((PC, cond));
+            }
+            if !matches!(exit, Exit::Call(_)) {
+                let mut next = cursor;
+                for &target in &targets {
+                    if queue.contains(&target) {
+                        continue;
+                    }
+                    if let Tier::Hot(visits) = tier {
+                        let hits = visits(target);
+                        if hits == 0 {
+                            continue;
+                        }
+                        if next > cursor && hits > visits(queue[cursor]) {
+                            queue.insert(cursor, target);
+                        } else {
+                            queue.insert(next, target);
+                        }
+                        next += 1;
+                    } else if matches!(tier, Tier::Eager) {
+                        queue.push(target);
+                    }
+                }
+            }
+        }
+        nodes.push(Node {
+            pc,
+            instructions,
+            exit,
+            targets,
+        });
+    }
+    let mut inputs = vec![0; nodes.len()];
+    let mut outputs = vec![0; nodes.len()];
+    let pcs: Vec<_> = nodes.iter().map(|n| n.pc).collect();
+    loop {
+        let mut changed = false;
+        for (idx, node) in nodes.iter_mut().enumerate().rev() {
+            let mut live = if node.targets.is_empty() || matches!(node.exit, Exit::Divide(_)) {
+                ir::ALL
+            } else {
+                1 << PC
+            };
+            for target in &node.targets {
+                live |= pcs
+                    .iter()
+                    .position(|p| p == target)
+                    .map_or(ir::ALL, |n| inputs[n]);
+            }
+            outputs[idx] = live;
+            let input = ir::liveness(&mut node.instructions, live, false);
+            changed |= inputs[idx] != input;
+            inputs[idx] = input;
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (node, live) in nodes.iter_mut().zip(outputs) {
+        ir::liveness(&mut node.instructions, live, true);
+        if guest == Arch::X86 {
+            float_branch(&mut node.instructions, live);
+        }
+    }
+    Ok(nodes)
+}
+
+/// FCMP makes LT true for less or unordered, and GT true only for
+/// ordered greater. Select the corresponding signed branch condition
+/// if neither successor observes the x86 flags, even at a fault.
+fn float_branch(block: &mut [Instruction], live: u128) {
+    if (crate::C..=crate::A).any(|f| live & (1 << f) != 0) {
+        return;
+    }
+    let [.., cmp, jump] = block else { return };
+    let (Some(c), Some(code)) = (&mut cmp.comparison, jump.condition) else {
+        return;
+    };
+    jump.condition = Some(match code {
+        2 | 3 => 12 | (code & 1), // JB/JAE use LT/GE
+        6 | 7 => 14 | (code & 1), // JBE/JA use LE/GT
+        _ => return,
+    });
+    c.branch_only = true;
+}
+
+/// Translate a graph rooted at `pc`. Fetch returns a slice beginning at
+/// the requested address, or None outside executable file contents.
+/// The function returns zero for a dispatch, or a one-based index into
+/// the caller's exit table, which must append `stops` at `base`.
+pub fn unit<'a>(
+    guest: Arch,
+    host: Arch,
+    features: Features,
+    pc: u64,
+    base: usize,
+    fetch: impl Fn(u64) -> Option<&'a [u8]>,
+) -> Result<Unit, Illegal> {
+    tiered_unit(guest, host, features, pc, base, Tier::Eager, fetch)
+}
+
+/// Translate with an entry countdown or a snapshot of successor counts.
+/// When a countdown reaches zero, execution returns before the first
+/// instruction, with the PC identifying the unit to replace.
+pub fn tiered_unit<'a>(
+    guest: Arch,
+    host: Arch,
+    mut features: Features,
+    pc: u64,
+    base: usize,
+    tier: Tier<'_>,
+    fetch: impl Fn(u64) -> Option<&'a [u8]>,
+) -> Result<Unit, Illegal> {
+    let mut nodes = graph(guest, host, features, pc, tier, fetch)?;
+    let native = guest == Arch::X86 && host == Arch::Arm;
+    features.tso |= features.private_memory || guest == Arch::Arm;
+    for node in &mut nodes {
+        if guest == Arch::Arm && host == Arch::X86 {
+            schedule_compare(&mut node.instructions);
+        }
+        let mut previous = None;
+        for i in &mut node.instructions {
+            if i.vector.is_some_and(|v| match v.op {
+                crate::simd::Packed::Carryless(_) => !features.carryless,
+                crate::simd::Packed::Aes(_) => !features.aes,
+                crate::simd::Packed::Sha(kind) => {
+                    !features.sha || host == Arch::Arm && matches!(kind, crate::simd::Sha::Next)
+                }
+                _ => false,
+            }) {
+                i.vector = None;
+            }
+            if guest == host {
+                i.condition = None;
+                continue;
+            }
+            if !native {
+                // x86 arithmetic can clobber host flags. Fuse only the
+                // immediate consumer and materialize the other uses.
+                i.condition = i
+                    .condition
+                    .and_then(|code| emit::arm_condition(previous?, code));
+            }
+            previous = i.arithmetic.map(|a| a.op);
+            ir::native_flags(i);
+            if !native {
+                if let Some(ir::ArmForm::Test { bit, nonzero, .. }) = i.arm {
+                    // BT sets CF to the selected bit. CMP with zero sets
+                    // ZF for a zero input. Flip the low bit for JNC/JNZ.
+                    i.condition = Some(if bit.is_some() {
+                        2 + u8::from(!nonzero)
+                    } else {
+                        4 + u8::from(nonzero)
+                    });
+                }
+            }
+            if native {
+                emit::addresses(i, features)
+            }
+        }
+    }
+    let remaining = matches!(tier, Tier::Cold).then(|| Box::new(Cell::new(THRESHOLD)));
+    Ok(emit::unit(guest, host, features, base, &nodes, remaining))
+}
+
+/// Put an independent comparison next to its branch so x86 can
+/// consume RFLAGS even when the guest scheduled other ALU work between
+/// them. Never move it across a fault or a use of the guest flags.
+fn schedule_compare(block: &mut [Instruction]) {
+    use ir::{Alu, Op};
+    let Some((branch, body)) = block.split_last_mut() else {
+        return;
+    };
+    if branch.condition.is_none() {
+        return;
+    }
+    let Some(at) = body.iter().rposition(|i| i.arithmetic.is_some()) else {
+        return;
+    };
+    let cmp = body[at].arithmetic.unwrap();
+    if at + 1 == body.len()
+        || cmp.op != Alu::Sub
+        || cmp.dst.is_some()
+        || cmp.args.iter().any(|arg| matches!(arg, Value::Temp(_)))
+    {
+        return;
+    }
+    for i in &body[at + 1..] {
+        if i.writes.iter().any(|&(r, v)| {
+            r >= 32
+                || cmp.args.contains(&Value::Reg(r))
+                || matches!(v, Value::Reg(crate::C..=crate::V))
+        }) || i.steps.iter().filter(|s| s.live).any(|s| {
+            !matches!(s.op, Op::Compute(_))
+                || s.args
+                    .iter()
+                    .any(|v| matches!(v, Value::Reg(crate::C..=crate::V)))
+        }) {
+            return;
+        }
+    }
+    body[at..].rotate_left(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Arch::*, C, Z};
+
+    #[test]
+    fn decrement_loop_recovers_subtraction_flags_only_after_the_first_iteration() {
+        let bytes = [0xb86358c2u32, 0xf1000421, 0x54ffffc1]
+            .map(u32::to_le_bytes)
+            .concat();
+        let text = unit(Arm, X86, Features::default(), 0, 0, |p| {
+            bytes.get(p as usize..)
+        })
+        .unwrap()
+        .text;
+        let flags: Vec<_> = text
+            .sites
+            .iter()
+            .filter(|s| s.pc == 0)
+            .map(|s| s.flags)
+            .collect();
+        assert_eq!(
+            flags,
+            [crate::FlagSource::Inverted, crate::FlagSource::ArmCompare]
+        );
+    }
+
+    #[test]
+    fn loop_load_faults_distinguish_first_and_later_iterations() {
+        let bytes = [0xb86168c2u32, 0x91001021, 0xf101003f, 0x54ffffa1]
+            .map(u32::to_le_bytes)
+            .concat();
+        let text = unit(Arm, X86, Features::default(), 0, 0, |p| {
+            bytes.get(p as usize..)
+        })
+        .unwrap()
+        .text;
+        let mut loads = text.sites.iter().filter(|s| s.pc == 0);
+        let first = loads.next().unwrap();
+        let next = loads.next().unwrap();
+        assert!(first.offset < next.offset);
+        assert_eq!(first.flags.arm_flags(0), None);
+        for mask in 0..16 {
+            let [c, z, n, v] = [0, 1, 2, 3].map(|b| (mask >> b) & 1u64);
+            let eflags = (c ^ 1) | (z << 6) | (n << 7) | (v << 11);
+            assert_eq!(next.flags.arm_flags(eflags), Some([c, z, n, v]));
+        }
+    }
+
+    #[test]
+    fn float_branches_preserve_status_before_a_fault() {
+        for fault in [false, true] {
+            // UCOMISD XMM0,XMM1; JA next; [MOV EAX,[RSI]]; CMP EAX,EDX
+            let mut bytes = vec![0x66, 0x0f, 0x2e, 0xc1, 0x77, 0];
+            if fault {
+                bytes.extend([0x8b, 0x06]);
+            }
+            bytes.extend([0x39, 0xd0, 0x0f, 0x05]);
+            let code = unit(X86, Arm, Features::default(), 0, 0, |p| {
+                bytes.get(p as usize..)
+            })
+            .unwrap()
+            .text;
+            let at = |pc| code.sites.iter().find(|s| s.pc == pc).unwrap().offset;
+            assert_eq!(at(4) - at(0) == 4, !fault);
+        }
+    }
+
+    #[test]
+    fn self_test_and_branch_use_two_instructions_when_flags_die() {
+        // TEST EAX,EAX; JZ next; ADD EAX,1; SYSCALL
+        let bytes = [0x85, 0xc0, 0x74, 0, 0x83, 0xc0, 1, 0x0f, 0x05];
+        let code = unit(X86, Arm, Features::default(), 0, 0, |p| {
+            bytes.get(p as usize..)
+        })
+        .unwrap()
+        .text;
+        let at = |pc| code.sites.iter().find(|s| s.pc == pc).unwrap().offset;
+        assert_eq!(at(2) - at(0), 4);
+        assert_eq!(at(4) - at(2), 4);
+    }
+
+    #[test]
+    fn compare_scheduling_respects_sources_and_faults() {
+        for (middle, moves) in [
+            (0x910005efu32, true),
+            (0x910005ce, false),
+            (0xf94001ef, false),
+            (0x9a810000, false),
+        ] {
+            // CMP X14,#384; independent ADD, dependent ADD, LDR or CSEL; B.NE
+            let bytes = [0xf10601df, middle, 0x54ffffc1]
+                .map(u32::to_le_bytes)
+                .concat();
+            let mut nodes = graph(Arm, X86, Features::default(), 0, Tier::Eager, |pc| {
+                bytes.get(pc as usize..)
+            })
+            .unwrap();
+            let insns = &mut nodes[0].instructions;
+            schedule_compare(insns);
+            assert_eq!(insns[1].pc == 0, moves, "{middle:08x}");
+        }
+    }
+
+    #[test]
+    fn branch_liveness_crosses_a_back_edge() {
+        // CMP EAX,EBX; JNE start; XOR ECX,ECX; SYSCALL
+        let bytes = [0x39, 0xd8, 0x75, 0xfc, 0x31, 0xc9, 0x0f, 0x05];
+        let nodes = graph(X86, Arm, Features::default(), 0, Tier::Eager, |p| {
+            bytes.get(p as usize..)
+        })
+        .unwrap();
+        assert_eq!(nodes.len(), 2);
+        let cmp = &nodes[0].instructions[0];
+        assert_eq!(cmp.writes.len(), 1);
+        assert_eq!(cmp.writes[0].0, Z);
+        assert_eq!(nodes[0].targets, [4, 0]);
+    }
+
+    #[test]
+    fn shift_recovery_requires_the_original_count() {
+        for change_count in [false, true] {
+            // SHR EAX,CL; MOV ECX or EBX,EDX; MOV EBX,[RSI]; CMP EAX,EDX
+            let dst = if change_count { 0xd1 } else { 0xd3 };
+            let bytes = [0xd3, 0xe8, 0x89, dst, 0x8b, 0x1e, 0x39, 0xd0, 0x0f, 0x05];
+            let code = unit(X86, Arm, Features::default(), 0, 0, |p| {
+                bytes.get(p as usize..)
+            })
+            .unwrap()
+            .text;
+            let load = code.sites.iter().find(|s| s.pc == 4).unwrap();
+            assert_eq!(
+                matches!(load.flags, crate::FlagSource::Shift(_)),
+                !change_count
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_flags_cover_faults_and_alignment_stubs() {
+        use crate::FlagSource::*;
+        // IMUL EAX,ECX; MOV EBX,[RSI]; ADD EAX,EDX; MOV EBX,[RSI];
+        // CMP EAX,ECX; SYSCALL
+        let bytes = [
+            0x0f, 0xaf, 0xc1, 0x8b, 0x1e, 0x01, 0xd0, 0x8b, 0x1e, 0x39, 0xc8, 0x0f, 0x05,
+        ];
+        let u = unit(
+            X86,
+            Arm,
+            Features {
+                rcpc: true,
+                ..Features::default()
+            },
+            0,
+            0,
+            |pc| bytes.get(pc as usize..),
+        )
+        .unwrap();
+        for (pc, source) in [(3, Product), (7, Direct), (11, Inverted)] {
+            let sites: Vec<_> = u.text.sites.iter().filter(|s| s.pc == pc).collect();
+            assert_eq!(sites.len(), if pc == 11 { 1 } else { 2 });
+            for s in sites {
+                assert_eq!(u.text.site(s.offset).unwrap().flags, source);
+            }
+        }
+        let mut regs = [0; 31];
+        regs[27] = 0b101;
+        regs[28] = 16;
+        for product in [
+            i64::MIN,
+            -2147483649,
+            -2147483648,
+            0,
+            2147483647,
+            2147483648,
+            i64::MAX,
+        ] {
+            regs[4] = product as u64;
+            let overflow = u64::from(product as i32 as i64 != product);
+            assert_eq!(
+                Product.recover(1 << 30, &regs),
+                [overflow, 1, 0, overflow, 1, 1]
+            );
+        }
+        assert_eq!(Direct.recover(1 << 29, &regs)[0], 1);
+        assert_eq!(Inverted.recover(1 << 29, &regs)[0], 0);
+    }
+
+    #[test]
+    fn unit_locals_never_alias_fixed_registers() {
+        // ADD X4,X4,X5; ADD X5,X4,X5; ADD X0,X0,X4; SVC #0.
+        let bytes = [0x8b050084u32, 0x8b050085, 0x8b040000, 0xd4000001]
+            .map(u32::to_le_bytes)
+            .concat();
+        let u = unit(Arm, X86, Features::default(), 0, 0, |pc| {
+            bytes.get(pc as usize..)
+        })
+        .unwrap();
+        assert!(u.locals.contains(&Some(4)));
+        for &(g, h) in crate::registers(X86) {
+            assert!(!u.locals.contains(&Some(g)));
+            assert!(!matches!(h, 10 | 11));
+        }
+        assert!(u.entry < u.text.sites[0].offset);
+    }
+
+    #[test]
+    fn a_faulting_successor_observes_all_flags() {
+        // CMP EAX,EBX; JNE start; MOV EAX,[RCX]; XOR ECX,ECX
+        let bytes = [0x39, 0xd8, 0x75, 0xfc, 0x8b, 0x01, 0x31, 0xc9];
+        let nodes = graph(X86, Arm, Features::default(), 0, Tier::Eager, |p| {
+            bytes.get(p as usize..)
+        })
+        .unwrap();
+        assert!(nodes[0].instructions[0].writes.iter().any(|w| w.0 == C));
+        for host in [Arm, X86] {
+            let u = unit(X86, host, Features::default(), 0, 0, |p| {
+                bytes.get(p as usize..)
+            })
+            .unwrap();
+            let site = u.text.sites.iter().find(|s| s.pc == 4).unwrap();
+            assert_eq!(u.text.guest_pc(site.offset), Some(4));
+            assert_eq!(u.links.len(), 1);
+            assert_eq!(u.links[0].target, 8);
+        }
+    }
 }

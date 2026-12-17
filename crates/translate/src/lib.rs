@@ -1,4 +1,8 @@
-//! Translate an independent block with the C ABI and a map for synchronous fault recovery.
+//! Translate x86_64 and Arm instructions into relocatable host code.
+//! [translate] produces an independent block with the C ABI. [unit]
+//! follows direct edges, keeps guest registers live between blocks and
+//! records where another unit can be linked. Both APIs use guest virtual
+//! addresses directly and return a map for synchronous fault recovery.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -13,7 +17,7 @@ mod ir;
 mod simd;
 mod unit;
 mod x86;
-pub use unit::{Link, Unit};
+pub use unit::{tiered_unit, unit, Link, Tier, Unit};
 
 pub use x86::{Division, FloatingStack, Fma, X87};
 
