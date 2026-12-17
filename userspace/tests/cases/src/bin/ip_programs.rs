@@ -296,6 +296,26 @@ fn live() {
     send();
     assert_eq!(counters(accepted), [3, 29]);
 
+    let sources = localhost();
+    let received = map(ARRAY, 4, 2).unwrap();
+    let input = load(&firewall(true, Some(sources), received)).unwrap();
+    change(8, &top, input, IN, MULTI).unwrap();
+    send();
+    element(3, sources[0], &[8, 127], 0, 0).unwrap();
+    udp.send(b"y").unwrap();
+    assert_eq!(
+        cases::net::poll_one(&udp, cases::net::POLLIN, 10).unwrap(),
+        0
+    );
+    assert_eq!(counters(received), [1, 29]);
+    element(2, sources[0], &[8, 127], 1, 0).unwrap();
+    send();
+    assert_eq!(counters(received), [2, 58]);
+    change(9, &top, input, IN, 0).unwrap();
+    for fd in [input, received, sources[0], sources[1]] {
+        close(fd);
+    }
+
     // Only the client belongs to the child. The server's ACKs therefore
     // do not contribute to the client's egress totals.
     child.set("cgroup.procs", 0);
