@@ -79,6 +79,10 @@ impl Format {
     pub fn size(self) -> usize {
         self.limit
     }
+    /// The most datagrams one block may carry.
+    pub fn count(self) -> usize {
+        self.count
+    }
     pub fn wide(self) -> bool {
         self.width == 4
     }

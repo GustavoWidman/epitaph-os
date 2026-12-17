@@ -38,7 +38,7 @@ use core::{
 };
 use net::{vnet, wire::ethernet::Mac, Payload};
 use spin::Once;
-use tx::{Output, Tx};
+use tx::{Output, Refused, Tx};
 
 pub(super) struct Card {
     on: Arc<device::Device>,
@@ -132,6 +132,18 @@ impl Card {
         }
     }
 
+    /// Gives back the ring slots and queued bytes of frames done with.
+    fn retire(&self, count: usize, bytes: usize) {
+        if count != 0 {
+            {
+                let mut tx = self.tx.lock();
+                tx.ring.busy -= count;
+                tx.ring.completed += bytes;
+            }
+            transmit::interrupt(self, 0);
+        }
+    }
+
     fn run(&self, control: &mut Control<'_>, port: &Arc<Port>) -> Result<()> {
         let dev = control.dev;
         let f = control.f;
@@ -188,28 +200,30 @@ impl Card {
                     port.count(Count::SendError)
                 }
             }
-            if count != 0 {
-                {
-                    let mut tx = self.tx.lock();
-                    tx.ring.busy -= count;
-                    tx.ring.completed += bytes;
-                }
-                transmit::interrupt(self, 0);
-            }
+            self.retire(count, bytes);
             pending.append(&mut self.tx.lock().ring.pending);
+            let mut refused = Refused::default();
             while !pending.is_empty() && tx.room() >= 24 {
                 let output = if self.realtek {
-                    Output::realtek(&mut pending)?
+                    Output::realtek(&mut pending, &mut refused)
                 } else if let Some(params) = control.ncm {
-                    let block = Output::block(&mut pending, params.output, seq)?;
+                    let block = Output::block(&mut pending, params.output, seq, &mut refused);
                     seq = seq.wrapping_add(1);
                     block
                 } else {
-                    Output::single(pending.pop_front().unwrap(), f.protocol == Protocol::Rndis)
+                    pending
+                        .pop_front()
+                        .map(|slot| Output::single(slot, f.protocol == Protocol::Rndis))
                 };
-                output.submit(&mut tx, usize::from(f.output.packet))?;
+                if let Some(output) = output {
+                    output.submit(&mut tx, usize::from(f.output.packet))?;
+                }
             }
             tx.kick();
+            for _ in 0..refused.count {
+                port.count(Count::SendDropped)
+            }
+            self.retire(refused.count, refused.bytes);
 
             let budget = qdisc::budget(64);
             let mut taken = 0;
