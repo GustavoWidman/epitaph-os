@@ -36,7 +36,7 @@ use spin::Once;
 
 type Result<T> = core::result::Result<T, &'static str>;
 #[derive(Clone)]
-struct Bar(Registers);
+struct Bar(Registers, Function);
 impl Io for Bar {
     fn read(&self, reg: usize) -> u32 {
         self.0.read(reg)
@@ -44,6 +44,18 @@ impl Io for Bar {
 
     fn write(&self, reg: usize, v: u32) {
         self.0.write(reg, v);
+    }
+
+    fn pci_read(&self, offset: u16) -> u16 {
+        self.1.read16(offset)
+    }
+
+    fn pci_write(&self, offset: u16, value: u16) {
+        self.1.write16(offset, value);
+    }
+
+    fn warning(&self, message: &'static str) {
+        log!(Warning, "Epitaph {}: {message}", self.1.address);
     }
 
     fn delay(&self, micros: u32) {
@@ -75,6 +87,8 @@ struct Net {
     port: Once<Arc<Port>>,
     bell: Once<Bell>,
     status: AtomicU32,
+    monitor: Once<Arc<Task>>,
+    changed: AtomicBool,
     running: AtomicBool,
     promiscuous: AtomicBool,
 }
@@ -87,7 +101,19 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<()> {
         return Err("no interrupt target");
     }
     let irq = Interrupts::new(model, cpus.len(), function.msix_entries());
-    let io = Bar(function.registers(0, 0, WINDOW)?);
+    if model.layout == intel_net::Layout::Desktop {
+        // The 82574 can stop responding in either PCIe low-power state.
+        if let Some(device::What::Pci(bridge)) = on.parent.as_ref().map(|p| &p.what) {
+            bridge.disable_aspm();
+        }
+        function.disable_aspm();
+    }
+    let window = if model.layout == intel_net::Layout::SinglePort {
+        SINGLE_PORT_WINDOW
+    } else {
+        WINDOW
+    };
+    let io = Bar(function.registers(0, 0, window)?, function.clone());
     function.enable();
     model.reset(&io)?;
     let mac = Mac(model.address(&io)?);
@@ -120,6 +146,8 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<()> {
         running: AtomicBool::new(false),
         promiscuous: AtomicBool::new(false),
         status: AtomicU32::new(0),
+        monitor: Once::new(),
+        changed: AtomicBool::new(false),
     });
     net.interrupts()?;
     for (index, pair) in net.pairs.iter().enumerate() {
@@ -137,7 +165,9 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<()> {
         return Err(err);
     }
     let monitor = net.clone();
-    sched::spawn("intel-link", move || monitor.watch()).map_err(|_| "cannot start link thread")?;
+    let task = sched::spawn("intel-link", move || monitor.watch())
+        .map_err(|_| "cannot start link thread")?;
+    net.monitor.call_once(|| task);
     if let Some(bell) = Bell::of(net.clone()) {
         net.bell.call_once(|| bell);
     }
@@ -193,7 +223,7 @@ impl Net {
             .start(&self.io, self.promiscuous.load(Ordering::Relaxed));
         self.running.store(true, Ordering::Release);
         self.irq.enable(&self.io);
-        self.link();
+        self.signal_link();
         for index in 0..self.pairs.len() {
             transmit::interrupt(self, index);
             self.receive(index);
@@ -207,10 +237,13 @@ impl Net {
             targets.push((
                 pair.cpu,
                 Box::new(move || {
+                    if !net.running.load(Ordering::Acquire) {
+                        return;
+                    }
                     if !net.irq.msix {
                         let cause = net.io.read(ICR);
                         if cause & LSC != 0 {
-                            net.link();
+                            net.signal_link();
                         }
                         if cause & TX_WRITEBACK != 0 {
                             transmit::interrupt(&*net, index);
@@ -241,39 +274,66 @@ impl Net {
             targets.push((
                 self.pairs[0].cpu,
                 Box::new(move || {
-                    net.irq.link(&net.io);
-                    net.link();
+                    if net.running.load(Ordering::Acquire) {
+                        net.irq.link(&net.io);
+                        net.signal_link();
+                    }
                 }),
             ));
         }
         self.function.interrupt(targets)
     }
+    // PHY access may sleep waiting for firmware. Only the monitor samples
+    // the link, so the interrupt and watchdog cannot publish it out of order.
+    fn signal_link(&self) {
+        self.changed.store(true, Ordering::Release);
+        if let Some(task) = self.monitor.get() {
+            sched::wake(task);
+        }
+    }
 
-    fn link(&self) {
+    fn link(&self, signalled: bool, retry: &mut bool) -> bool {
         let status = self.io.read(STATUS);
         let before = self.status.swap(status, Ordering::Relaxed);
         let link = self.model.link(status);
-        if self.model.link(before) != link {
-            self.model.latency(&self.io, link.is_some());
+        let changed = signalled || self.model.link(before) != link;
+        if changed {
+            if link.is_some() {
+                // Time without carrier does not count against a busy ring.
+                for pair in &self.pairs {
+                    pair.tx.lock().ring.progress = time::now();
+                }
+            }
             if let Some(port) = self.port.get() {
                 port.set_carrier(link.is_some());
             }
         }
+        if changed || *retry {
+            let result = self.model.update_link(&self.io, link);
+            *retry = result.is_err();
+            if let Err(why) = result {
+                log!(Warning, "Epitaph {} link: {why}", self.function.address);
+            }
+        }
+        link.is_some()
     }
 
     fn watch(&self) {
+        let mut retry = false;
+        let mut saturated = false;
         loop {
-            sched::sleep(Duration::from_secs(1));
+            sched::sleep_until_woken(Some(time::now() + Duration::from_secs(1)), || {
+                self.changed.load(Ordering::Acquire)
+            });
             if self.port.get().is_none() {
                 continue;
             }
-            if self.running.load(Ordering::Acquire) {
-                self.link();
-                if self
-                    .model
-                    .link(self.status.load(Ordering::Relaxed))
-                    .is_none()
-                {
+            if self.running.load(Ordering::Acquire) && self.model.phy_hung(&self.io, &mut saturated)
+            {
+                log!(Warning, "Epitaph {} PHY stalled", self.function.address);
+            } else if self.running.load(Ordering::Acquire) {
+                let changed = self.changed.swap(false, Ordering::AcqRel);
+                if !self.link(changed, &mut retry) {
                     continue;
                 }
                 let mut stalled = false;
@@ -295,6 +355,7 @@ impl Net {
                     continue;
                 }
             }
+            saturated = false;
             if let Err(err) = self.restart() {
                 log!(Error, "Epitaph {} reset: {err}", self.function.address);
                 sched::sleep(Duration::from_secs(5));
