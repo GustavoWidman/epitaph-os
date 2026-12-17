@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+cairn-device = { path = "../cairn-device" }
+
 [target.'cfg(not(target_os = "none"))'.dependencies]
 crc32c = "0.6"
 
