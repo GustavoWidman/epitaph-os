@@ -1,3 +1,4 @@
+# Native x86_64 Linux, AuthenticAMD AMD Ryzen 7 5800U with Radeon Graphics
 VEX_Vmovups_xmm_xmmm128 c4e17810c1 c4e1781006 fdae4c6769643a2b
 VEX_Vmovups_ymm_ymmm256 c4e17c10c1 c4e17c1006 a2cfbd4ba137e389
 VEX_Vmovupd_xmm_xmmm128 c4e17910c1 c4e1791006 3253808d646a9554

@@ -31,7 +31,9 @@ pub(super) fn check() {
 
 fn compare(case: &Case) {
     let result = case.execute(false);
-    if HOST == case.arch {
+    if case.arch == Arch::X86 {
+        case.verify(&result);
+    } else if HOST == case.arch {
         assert_eq!(result, case.execute(true), "{:02x?}", case.bytes)
     }
 }
@@ -152,16 +154,8 @@ fn bit_strings(rng: &mut Random) {
                 if immediate {
                     x.bytes.push(rng.next() as u8)
                 }
-                let mut actual = x.execute(false);
-                if HOST == Arch::X86 {
-                    let mut expected = x.execute(true);
-                    // OF, SF, AF and PF are undefined. ZF and DF are preserved.
-                    for j in [2, 3, 4, 5] {
-                        actual.0.flags[j] = 0;
-                        expected.0.flags[j] = 0;
-                    }
-                    assert_eq!(actual, expected, "{:02x?}", x.bytes)
-                }
+                // BT defines carry and preserves ZF and DF.
+                x.verify_flags(&x.execute(false), &[2, 3, 4, 5]);
             }
         }
     }

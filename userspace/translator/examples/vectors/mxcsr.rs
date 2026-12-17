@@ -3,6 +3,7 @@
 use super::{integer::sample, Arch, Random, HOST, SEED};
 
 pub(super) fn check() {
+    super::oracle::boundaries();
     let mut rng = Random(SEED ^ 0x1f80);
     arithmetic_runs(&mut rng);
     arithmetic_branches();
@@ -43,9 +44,7 @@ pub(super) fn check() {
                 if x == 1f32.to_bits() && op == 0x58 {
                     assert_eq!(actual.0.v[0][0], u64::from(x) + u64::from(mode == 2));
                 }
-                if HOST == Arch::X86 {
-                    assert_eq!(actual, c.execute(true));
-                }
+                c.verify(&actual);
             }
         }
     }
@@ -95,9 +94,7 @@ fn conversions(rng: &mut Random) {
             };
             c.bytes.extend([0x0f, op, source | (reg << 3)]);
             let actual = c.execute(false);
-            if HOST == Arch::X86 {
-                assert_eq!(actual, c.execute(true), "{:02x?}", c.bytes);
-            }
+            c.verify(&actual);
         }
     }
 }
@@ -124,9 +121,7 @@ fn round_and_dot(rng: &mut Random) {
                 };
             }
             let actual = c.execute(false);
-            if HOST == Arch::X86 {
-                assert_eq!(actual, c.execute(true), "{:02x?}", c.bytes);
-            }
+            c.verify(&actual);
         }
     }
 }
@@ -157,6 +152,10 @@ fn estimates(rng: &mut Random) {
                 assert_eq!(direct.0.mxcsr, c.before.mxcsr);
                 direct.0.mxcsr = saved;
                 assert_eq!(actual, direct);
+            }
+            if scalar {
+                assert_eq!(actual.0.v[0][0] >> 32, c.before.v[0][0] >> 32);
+                assert_eq!(actual.0.v[0][1], c.before.v[0][1]);
             }
             let lane =
                 |pair: [u64; 2], i: usize| f32::from_bits((pair[i / 2] >> (32 * (i % 2))) as u32);
@@ -217,9 +216,7 @@ fn arithmetic_runs(rng: &mut Random) {
             0x66, 0x0f, 0x2e, 0xc1, 0x77, 5, 0xb8, 1, 0, 0, 0, 0x39, 0xc9,
         ]);
         let actual = c.linked();
-        if HOST == Arch::X86 {
-            assert_eq!(actual, c.execute(true));
-        }
+        c.verify(&actual);
         if x <= y {
             expected.r[0] = 1;
         }
@@ -261,9 +258,7 @@ fn arithmetic_runs(rng: &mut Random) {
             c.bytes.extend([0xf2, 0x0f, op, rm]);
         }
         let actual = c.execute(false);
-        if HOST == Arch::X86 {
-            assert_eq!(actual, c.execute(true));
-        }
+        c.verify(&actual);
     }
 }
 
@@ -384,9 +379,7 @@ fn arithmetic_branches() {
         expected.pc = c.bytes.len() as u64;
         let actual = c.linked();
         assert_eq!(actual, (expected, c.memory), "{n}");
-        if HOST == Arch::X86 {
-            assert_eq!(actual, c.execute(true));
-        }
+        c.verify(&actual);
     }
 }
 

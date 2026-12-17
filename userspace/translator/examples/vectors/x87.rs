@@ -33,6 +33,7 @@ pub(super) fn translated(case: &Case, cache: &mut Cache) -> (State, [u64; MEMORY
 
 fn compare(case: &Case, cache: &mut Cache) {
     let (state, data) = translated(case, cache);
+    case.verify(&(state.clone(), data));
     if HOST == Arch::X86 {
         let (mut reference, output) = case.execute(true);
         assert_eq!(
@@ -407,6 +408,7 @@ fn conversions(rng: &mut Random, cache: &mut Cache) {
             }
             c.bytes.extend([0x0f, 0x77]);
             let (state, data) = translated(&c, cache);
+            c.verify(&(state.clone(), data));
             if HOST == Arch::X86 {
                 let (expected, memory) = c.execute(true);
                 assert_eq!(state.v, expected.v);
@@ -444,6 +446,7 @@ fn mmx_lanes(rng: &mut Random, cache: &mut Cache) {
             }
             c.bytes.extend([0x0f, 0x7f, 0x46, 16, 0x0f, 0x77]);
             let (state, data) = translated(&c, cache);
+            c.verify(&(state.clone(), data));
             if HOST == Arch::X86 {
                 let (expected, memory) = c.execute(true);
                 assert_eq!(state.r, expected.r);
@@ -512,6 +515,7 @@ fn fx_state(rng: &mut Random, cache: &mut Cache) {
         c.bytes
             .extend([0x0f, 0xae, 0x5e, 16, 0xdf, 0x7e, 24, 0xdb, 0xe3]);
         let (state, data) = translated(&c, cache);
+        c.verify(&(state.clone(), data));
         assert_eq!(state.v, c.before.v);
         assert_eq!(data[2] as u32, c.memory[0] as u32);
         assert_eq!(data[3], c.memory[1]);

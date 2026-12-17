@@ -1,16 +1,6 @@
 //! Publish new A64 instructions to the executing core.
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-pub(crate) fn publish(write: usize, execute: usize, len: usize) {
-    debug_assert_eq!(write, execute);
-    unsafe extern "C" {
-        fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
-    }
-    // SAFETY: The text owner has exclusive access to this range.
-    unsafe { sys_icache_invalidate(execute as *mut _, len) }
-}
-
-#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn publish(write: usize, execute: usize, len: usize) {
     use core::arch::asm;
     // SAFETY: Cache maintenance covers only the new mapping. CTR_EL0

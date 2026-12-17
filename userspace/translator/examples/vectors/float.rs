@@ -44,9 +44,7 @@ pub(super) fn selection() {
                 *source = n;
             }
             let actual = case.execute(false);
-            if HOST == Arch::X86 {
-                assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
-            }
+            case.verify(&actual);
         }
     }
     for form in [0x5e21d800u32, 0x0e21d800, 0x4e21d800] {
@@ -194,9 +192,7 @@ pub(super) fn selection() {
                 }
             }
             let actual = case.execute(false);
-            if HOST == Arch::X86 {
-                assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
-            }
+            case.verify(&actual);
         }
     }
     for prefix in [0, 0x66, 0xf2, 0xf3] {
@@ -235,9 +231,7 @@ pub(super) fn selection() {
                     }
                 }
                 let actual = case.execute(false);
-                if HOST == Arch::X86 {
-                    assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
-                }
+                case.verify(&actual);
             }
         }
     }
@@ -264,9 +258,7 @@ fn scalar_flags() {
             case.bytes
                 .extend([0x48, if n & 1 == 0 { 0x11 } else { 0x01 }, 0xc8]);
             let actual = case.execute(false);
-            if HOST == Arch::X86 {
-                assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
-            }
+            case.verify(&actual);
         }
     }
 }
