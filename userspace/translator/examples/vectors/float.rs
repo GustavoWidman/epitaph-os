@@ -104,7 +104,12 @@ pub(super) fn selection() {
             let actual = case.execute(false);
             assert_eq!(actual.0.r[2], case.before.r[1] & 0x0fff_ffff);
             if HOST == Arch::Arm {
-                assert_eq!(actual, case.execute(true), "{reg:08x}");
+                // FPSR bits 31:28 keep AArch32's flags on a CPU with AArch32
+                // at EL0 and read as zero on one without, which the
+                // translation models.
+                let mut native = case.execute(true);
+                native.0.r[2] &= 0x0fff_ffff;
+                assert_eq!(actual, native, "{reg:08x}");
             }
         }
     }
