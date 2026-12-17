@@ -118,6 +118,9 @@ impl DatagramCache {
     }
 }
 
+/// At least one program needs a real packet or refuses this flow.
+pub struct NeedsSegments;
+
 /// Tied to a single connected pair. A negative result means the ordinary
 /// TCP path has to build segments and run the programs there.
 pub struct Direct {
@@ -200,7 +203,7 @@ impl PacketFilters {
         cache: &'a mut Option<Box<Direct>>,
         src: IpAddr,
         dst: IpAddr,
-    ) -> Result<Option<&'a Direct>, ()> {
+    ) -> Result<Option<&'a Direct>, NeedsSegments> {
         let stamps = self.stamps(peer);
         if stamps.iter().all(|s| s & 1 == 0) {
             return Ok(None);
@@ -208,7 +211,11 @@ impl PacketFilters {
         if cache.as_ref().is_none_or(|d| !d.valid(stamps)) {
             *cache = self.resolve(peer, stamps, src, dst);
         }
-        cache.as_deref().filter(|d| d.accepts()).map(Some).ok_or(())
+        cache
+            .as_deref()
+            .filter(|d| d.accepts())
+            .map(Some)
+            .ok_or(NeedsSegments)
     }
 
     #[cold]
