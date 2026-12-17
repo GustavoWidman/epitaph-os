@@ -141,6 +141,7 @@ numbers! {
     membarrier 324 283
     memfd_create 319 279
     migrate_pages 256 238
+    mlock 149 228
     mkdirat 258 34
     mknodat 259 33
     mmap 9 222
@@ -161,6 +162,7 @@ numbers! {
     msgget 68 186
     msgrcv 70 188
     msgsnd 69 189
+    munlock 150 229
     munmap 11 215
     name_to_handle_at 303 264
     nanosleep 35 101
@@ -266,6 +268,8 @@ numbers! {
     statfs 137 43
     statmount 457 457
     statx 332 291
+    swapoff 168 225
+    swapon 167 224
     symlinkat 266 36
     syslog 103 116
     tee 276 77

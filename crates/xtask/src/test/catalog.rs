@@ -70,6 +70,10 @@ pub(crate) enum Image {
     /// its memory and then writes and reads back a file larger than what is
     /// left, and `/libexec/out_of_memory` takes more than there is.
     Pressure,
+    /// The disk image on a small machine with a blank disk beside it, which
+    /// each case of `/libexec/swap` makes a swap area of, to run with more
+    /// memory than the machine has.
+    Swap,
     /// The disk image with a network card on QEMU's user network, whose
     /// tests under `userspace/tests/net` lease an address over DHCP and
     /// reach the host's HTTP and DNS servers, and a server of their own
@@ -118,7 +122,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -129,6 +133,7 @@ impl Image {
         Self::Sata,
         Self::Usb,
         Self::Pressure,
+        Self::Swap,
         Self::Net,
         Self::E1000e,
         Self::Igb,
@@ -157,6 +162,7 @@ impl Image {
             Self::Sata => "sata",
             Self::Usb => "usb",
             Self::Pressure => "pressure",
+            Self::Swap => "swap",
             Self::Net => "net",
             Self::E1000e => "e1000e",
             Self::Igb => "igb",
@@ -191,6 +197,7 @@ impl Image {
             Self::Sata => Some("sata"),
             Self::Usb => Some("usb"),
             Self::Pressure => Some("pressure"),
+            Self::Swap => Some("swap"),
             Self::Net | Self::E1000e | Self::Igb | Self::UsbNet => Some(self.as_str()),
             Self::Bench => Some("fsbench"),
             Self::Store => Some("store"),
@@ -254,6 +261,7 @@ impl Image {
             Self::User => "1G".to_string(),
             Self::Server => "3G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
+            Self::Swap => format!("{SWAP_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
         }
     }
@@ -267,7 +275,7 @@ impl Image {
                 Duration::from_secs(120)
             }
             Self::Hello => Duration::from_secs(660),
-            Self::Apps | Self::Server => Duration::from_secs(300),
+            Self::Apps | Self::Server | Self::Swap => Duration::from_secs(300),
             _ => Duration::from_secs(60),
         }
     }
@@ -281,6 +289,7 @@ impl Image {
         match self {
             Self::Store => Duration::from_secs(20),
             Self::Pressure => Duration::from_secs(30),
+            Self::Swap => Duration::from_secs(60),
             Self::Hello => Duration::from_secs(600),
             Self::Apps | Self::Server => Duration::from_secs(60),
             _ => Duration::from_secs(10),
@@ -317,6 +326,7 @@ impl Image {
             | Self::Sata
             | Self::Usb
             | Self::Pressure
+            | Self::Swap
             | Self::Net
             | Self::E1000e
             | Self::Igb
@@ -365,6 +375,7 @@ impl Image {
             Self::Sata => &["sata::fsck", "sata::written"],
             Self::Usb => &["usb::fsck", "usb::written"],
             Self::Pressure => &["pressure::fsck"],
+            Self::Swap => &["swap::fsck"],
             Self::Bench => &["fsbench::fsck"],
             Self::Store => &["store::fsck"],
             Self::Hello => &["hello::fsck"],
@@ -475,6 +486,25 @@ impl Image {
                     ),
                 ),
             ],
+            Self::Swap => vec![
+                ("test-suite", "swap\n".to_string()),
+                (
+                    "test-deadline-ms",
+                    format!("{}\n", scaled(self.test_deadline()).as_millis()),
+                ),
+                (
+                    "test-run",
+                    SWAP_TESTS
+                        .iter()
+                        .filter(|case| expected.contains(&format!("swap::{case}")))
+                        .map(|case| {
+                            let model = (*case == "model").then(swap_model).flatten();
+                            let args = model.unwrap_or_default();
+                            format!("{case} /libexec/swap {case} {SWAP_DISK}{args}\n")
+                        })
+                        .collect(),
+                ),
+            ],
             _ => Vec::new(),
         }
     }
@@ -509,6 +539,10 @@ impl Image {
             Self::Pressure => [PRESSURE_TEST, LOOP_TEST, OUT_OF_MEMORY_TEST]
                 .iter()
                 .map(|test| format!("pressure::{test}"))
+                .collect(),
+            Self::Swap => SWAP_TESTS
+                .iter()
+                .map(|case| format!("swap::{case}"))
                 .collect(),
             Self::Scsi | Self::Nvme | Self::Sata | Self::Usb => DEVICE_TESTS
                 .iter()
@@ -548,6 +582,27 @@ const LOOP_TEST: &str = "loop";
 const PRESSURE_TEST: &str = "write_beyond_memory";
 /// The boot's other test, which runs the machine out of memory.
 const OUT_OF_MEMORY_TEST: &str = "out_of_memory";
+
+/// The swap boot's memory and the size of its blank disk, in MiB: the
+/// disk holds what `swap::timings` writes beyond three times the memory.
+const SWAP_MEMORY_MIB: u32 = 256;
+pub(crate) const SWAP_DISK_MIB: u64 = 768;
+/// Where the swap boot finds its blank disk, after its root's.
+const SWAP_DISK: &str = "/dev/vdb";
+/// The seed and the number of steps of `swap::model` that
+/// `EPITAPH_SWAP_MODEL` gives as `<seed>` or `<seed>:<steps>`, as
+/// arguments of the case.
+fn swap_model() -> Option<String> {
+    let value = std::env::var("EPITAPH_SWAP_MODEL").ok()?;
+    let (seed, steps) = value.split_once(':').unwrap_or((&value, ""));
+    Some(format!(" {seed} {steps}").trim_end().to_string())
+}
+
+/// The cases of `/libexec/swap` that the swap boot runs, in order.
+const SWAP_TESTS: [&str; 13] = [
+    "tools", "touch", "fork", "advice", "remap", "lock", "peek", "off", "short", "priority",
+    "cgroup", "model", "timings",
+];
 
 /// A crash test: `writer` runs `/libexec/crash` with `workload` on a copy
 /// of the disk until the host kills the machine at a point `seed` picks;
@@ -869,6 +924,7 @@ impl Suites {
             | Image::Sata
             | Image::Usb
             | Image::Pressure
+            | Image::Swap
             | Image::Default => &[],
         }
     }

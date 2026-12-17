@@ -422,9 +422,10 @@ const PAIRS: [[&str; 2]; 5] = [
     ["console::console_input", "ktest::console::echo"],
 ];
 
-/// Measurements and boots that need the monitor to drive a local console.
-/// Run these only when a filter names them.
-const OPT_IN: [&str; 7] = [
+/// Measurements that judge nothing and take long, and boots that need the
+/// monitor to drive a local console. Run these only when a filter names
+/// them.
+const OPT_IN: [&str; 8] = [
     "bench_ip_programs",
     "screen_panic",
     "vt_login",
@@ -432,6 +433,7 @@ const OPT_IN: [&str; 7] = [
     "bench_memory",
     "memory_bench",
     "memory_idle",
+    "swap::timings",
 ];
 
 /// Exercise both DMA directions, carrier and the driver's public settings.
