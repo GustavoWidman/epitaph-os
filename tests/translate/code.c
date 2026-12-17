@@ -90,6 +90,29 @@ static int stress(void){
     return 0;
 }
 
+// Both calls can consume their input before copying the result. Use a
+// nonblocking receive so a second attempt cannot hang on an empty queue.
+static int consume(function run) {
+#ifdef __aarch64__
+    enum { MSGGET=186, MSGCTL=187, MSGRCV=188, MSGSND=189 };
+#else
+    enum { MSGGET=68, MSGCTL=71, MSGRCV=70, MSGSND=69 };
+#endif
+    int errors=0;
+    int child=fork();
+    if (!child) _exit(37);
+    if (child<0 || waitpid(child,(int *)(code+8),0)!=child || code[8]!=(37<<8))
+        errors|=32;
+    if (run()!=19) return 26;
+    long q=syscall(MSGGET,0,0600);
+    if (q<0) return 27;
+    word msg[]={1,0x5511};
+    if (syscall(MSGSND,q,msg,8,0) || syscall(MSGRCV,q,code+8,8,0,04000)!=8 ||
+        code[8]!=1 || code[10]!=0x5511) errors|=64;
+    if (syscall(MSGCTL,q,0,0)) return 28;
+    return errors;
+}
+
 // Give the invalidator a supply of translated pages so it need not
 // acquire the compiler lock to refill the cache while a unit is built.
 enum { PAGES=512, FRESH=32 };
@@ -171,6 +194,9 @@ int main(void){
     if (run()!=19) return 20;
     int advanced=progress();
     if (advanced) return advanced;
+    int consumed=consume(run);
+    if (consumed) return consumed;
+    if (run()!=19) return 29;
     // Force a kernel copy to the same page through the EFAULT retry path.
 #ifdef __aarch64__
     enum { CLOCK_GETTIME = 113 };

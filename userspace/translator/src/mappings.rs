@@ -42,6 +42,7 @@ pub struct Images {
 pub struct Maps {
     boundaries: BTreeMap<u64, u64>,
     protected: BTreeSet<u64>,
+    pub outputs: BTreeMap<usize, Vec<Range<u64>>>,
     // One root may cover many pages, including speculative successors.
     pub sources: crate::sources::Sources,
 }
@@ -170,6 +171,7 @@ impl Maps {
 pub struct Fetch<'a> {
     maps: RefCell<&'a mut Maps>,
     root: u64,
+    blocked: core::cell::Cell<bool>,
     check: RefCell<Vec<(u64, Vec<u8>)>>,
 }
 impl<'a> Fetch<'a> {
@@ -177,6 +179,7 @@ impl<'a> Fetch<'a> {
         Self {
             maps: RefCell::new(maps),
             root,
+            blocked: core::cell::Cell::new(false),
             check: RefCell::new(Vec::new()),
         }
     }
@@ -195,6 +198,18 @@ impl<'a> Fetch<'a> {
                 break;
             }
             let writable = prot & WRITE != 0;
+            if writable
+                && maps
+                    .outputs
+                    .values()
+                    .flatten()
+                    .any(|range| range.contains(&p))
+            {
+                // A speculative successor can end the graph. Retry a
+                // blocked root after releasing the generation lock.
+                self.blocked.set(pc == self.root && done < 15);
+                break;
+            }
             if writable && !maps.protected.contains(&p) && !maps.protect(p, true) {
                 break;
             }
@@ -220,9 +235,10 @@ impl<'a> Fetch<'a> {
     }
     pub fn stable(&self) -> bool {
         let mut scratch = [0; PAGE];
-        self.check.borrow().iter().all(|(addr, bytes)| {
-            let dst = &mut scratch[..bytes.len()];
-            access::read(*addr, dst) == bytes.len() && dst == bytes
-        })
+        !self.blocked.get()
+            && self.check.borrow().iter().all(|(addr, bytes)| {
+                let dst = &mut scratch[..bytes.len()];
+                access::read(*addr, dst) == bytes.len() && dst == bytes
+            })
     }
 }
