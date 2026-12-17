@@ -272,7 +272,8 @@ fn expand(bits: u8, fg: u32, bg: u32, out: &mut [u32]) {
 
 /// Clear the display and draw white text on dark blue without using the
 /// allocator or terminal state. The small built-in PSF starts with ASCII in
-/// codepoint order. Unknown glyphs use '?'. Long lines wrap and excess rows clip.
+/// codepoint order. Unknown glyphs use '?'. Long lines wrap. Of more rows than
+/// fit, the last ones show.
 pub fn panic_screen(
     surface: &mut impl Surface,
     format: PixelFormat,
@@ -288,35 +289,16 @@ pub fn panic_screen(
             surface.row(y, x, &pixels[..(width - x).min(pixels.len())]);
         }
     }
-    let cols = width / 8;
+    let (cols, rows) = (width / 8, height / 16);
     if cols == 0 {
         return;
     }
-    let (mut x, mut y) = (0, 0);
-    for ch in text.chars() {
-        match ch {
-            '\r' => {
-                x = 0;
-                continue;
-            }
-            '\n' => {
-                x = 0;
-                y += 1;
-                continue;
-            }
-            '\t' => {
-                x = (x / 8 + 1) * 8;
-                continue;
-            }
-            _ => (),
-        }
-        if x >= cols {
-            x = 0;
-            y += 1;
-        }
-        if y >= height / 16 {
-            break;
-        }
+    let last = lay_out(text, cols, |_, _, _| ());
+    let hidden = (last + 1).saturating_sub(rows);
+    lay_out(text, cols, |ch, x, y| {
+        let Some(y) = y.checked_sub(hidden).filter(|&y| y < rows) else {
+            return;
+        };
         let ascii = if (' '..='~').contains(&ch) {
             ch as usize
         } else {
@@ -327,6 +309,25 @@ pub fn panic_screen(
             expand(bits, fg, bg, &mut pixels[..8]);
             surface.row(y * 16 + scan, x * 8, &pixels[..8]);
         }
-        x += 1;
+    });
+}
+
+/// Tell `place` the column and row of each character, and return the last row.
+fn lay_out(text: &str, cols: usize, mut place: impl FnMut(char, usize, usize)) -> usize {
+    let (mut x, mut y) = (0, 0);
+    for ch in text.trim_end().chars() {
+        match ch {
+            '\r' => x = 0,
+            '\n' => (x, y) = (0, y + 1),
+            '\t' => x = (x / 8 + 1) * 8,
+            _ => {
+                if x >= cols {
+                    (x, y) = (0, y + 1);
+                }
+                place(ch, x, y);
+                x += 1;
+            }
+        }
     }
+    y
 }
