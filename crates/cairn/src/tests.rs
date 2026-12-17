@@ -784,3 +784,52 @@ fn nonzero_log_padding_ignored() -> Result<()> {
     check(&mut mounted, id, b"hi");
     Ok(())
 }
+
+#[test]
+fn bitmap_reserved_and_out_of_range_bits_rejected() -> Result<()> {
+    // Minimized 22-byte map_index fuzz input whose sparse write at bytes 17..22
+    // sets reserved bits (bits 1, 4 and 16) in bitmap page 0 (slot 0).
+    const FUZZ_INPUT: [u8; 22] = [
+        0x7b, 0x22, 0x12, 0x00, 0x09, 0x00, 0x99, 0xef, 0x5d, 0xda, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x05, 0x01, 0x12, 0x00, 0x09, 0x5d, 0xda,
+    ];
+    let slot = u16::from_le_bytes([FUZZ_INPUT[13], FUZZ_INPUT[14]]);
+    let payload = &FUZZ_INPUT[17..];
+    assert_eq!(slot, 0);
+
+    let capacity = BASE + 24;
+    for case in 0..3 {
+        let mut disk = format_disk(Disk {
+            capacity: Some(capacity),
+            ..Disk::default()
+        })?
+        .disk;
+        let mut map = [0u8; BLOCK];
+        disk.read(BASE + u32::from(slot), &mut map)?;
+        match case {
+            0 => {
+                map.fill(0);
+                map[..payload.len()].copy_from_slice(payload);
+            }
+            1 => map[0] |= 1, // reserved bit 0
+            _ => map[3] |= 1, // out-of-range bit 24 on a 24-block group
+        }
+        disk.write(BASE + u32::from(slot), &map)?;
+
+        let mut index = [0u8; BLOCK];
+        disk.read(BASE + 16, &mut index)?;
+        index[4..8].copy_from_slice(&crc(&map).to_le_bytes());
+        disk.write(BASE + 16, &index)?;
+
+        let mut sb = [0u8; BLOCK];
+        disk.read(0, &mut sb)?;
+        sb[52..56].copy_from_slice(&crc(&index).to_le_bytes());
+        let sum = crc(&sb[..SUPER_SIZE]);
+        sb[56..60].copy_from_slice(&sum.to_le_bytes());
+        disk.write(0, &sb)?;
+
+        assert!(!cairn_check::check(&mut disk).is_clean());
+        assert!(matches!(Volume::mount(disk), Err(Error::Corrupt)));
+    }
+    Ok(())
+}
