@@ -28,10 +28,17 @@
       # The machine of the `nixos` boot, under Epitaph's service manager and,
       # to compare it with, under systemd.
       tested = system: arch: modules:
+        let
+          foreign = if arch == "aarch64" then "x86_64-linux" else "aarch64-linux";
+        in
         (nixos {
           inherit system;
           target = "${arch}-linux";
-          modules = [ ./nixos/configuration.nix ./nixos/tests.nix ] ++ modules;
+          modules = [
+            ./nixos/configuration.nix
+            ./nixos/tests.nix
+            { _module.args.foreignPkgs = nixpkgs.legacyPackages.${foreign}; }
+          ] ++ modules;
         }).config.system.build.toplevel;
     in
     { lib = { inherit nixos; }; } //
