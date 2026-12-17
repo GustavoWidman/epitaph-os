@@ -716,7 +716,7 @@ pub(crate) fn open_pipe(flags: OpenFlags) -> Result<(Arc<OpenFile>, Arc<OpenFile
         return Err(Errno::EINVAL);
     }
     let status = OpenFlags(flags.0 & OpenFlags::O_NONBLOCK.0);
-    let (reader, writer) = crate::pipe::new();
+    let (reader, writer) = crate::pipe::new()?;
     Ok((
         OpenFile::anonymous(reader, status | OpenFlags::O_RDONLY)?,
         OpenFile::anonymous(writer, status | OpenFlags::O_WRONLY)?,

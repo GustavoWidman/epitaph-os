@@ -28,6 +28,7 @@ use crate::{
     process::{
         self, current,
         signal::{self, Restart, SI_USER},
+        Counted, PIPE_PAGES,
     },
     sync::IrqSpinLock,
     uaccess,
@@ -35,9 +36,29 @@ use crate::{
 
 /// 16 pages, Linux's default pipe size.
 pub const CAPACITY: usize = 16 * 4096;
+/// The size of a new pipe of a user whose pipes have all the pages they may.
+const LEAST_CAPACITY: usize = 2 * 4096;
 /// The most `F_SETPIPE_SZ` gives a process without privilege, Linux's
 /// default `/proc/sys/fs/pipe-max-size`.
 pub static MAX_SIZE: AtomicU32 = AtomicU32::new(1 << 20);
+/// How many pages the pipes of a user without privilege may have before new
+/// ones are small and none may grow: `/proc/sys/fs/pipe-user-pages-soft`. 0
+/// is no limit.
+pub static USER_PAGES_SOFT: AtomicU32 = AtomicU32::new(16 << 10);
+/// How many they may have at all: `/proc/sys/fs/pipe-user-pages-hard`.
+pub static USER_PAGES_HARD: AtomicU32 = AtomicU32::new(0);
+
+/// What [`USER_PAGES_SOFT`] and [`USER_PAGES_HARD`] say for the caller.
+fn page_limits() -> (u64, u64) {
+    if process::capable(Capability::SysResource) || process::capable(Capability::SysAdmin) {
+        return (u64::MAX, u64::MAX);
+    }
+    let of = |limit: &AtomicU32| match limit.load(Ordering::Relaxed) {
+        0 => u64::MAX,
+        pages => pages.into(),
+    };
+    (of(&USER_PAGES_SOFT), of(&USER_PAGES_HARD))
+}
 
 pub fn capacity_for(size: u32) -> Result<u32, Errno> {
     size.max(4096)
@@ -176,6 +197,8 @@ fn add_pages(pages: &mut Vec<Box<[u8; PAGE_SIZE]>>, count: usize) -> Result<(), 
 
 struct Pipe {
     ring: IrqSpinLock<Ring>,
+    /// Its part of the pages the pipes of its maker have.
+    counted: IrqSpinLock<Counted>,
     /// Of a pipe without a name. What a FIFO's own inode says counts.
     inode: OwnedInode,
     /// Readers watch for `IN`, writers for `OUT`.
@@ -192,9 +215,19 @@ impl Pipe {
         }
     }
 
-    /// One with no end open.
-    fn new(capacity: usize) -> Arc<Pipe> {
-        Arc::new(Pipe {
+    /// One of the caller, with no end open. `ENFILE` if its user may have no
+    /// more pages in pipes.
+    fn new() -> Result<Arc<Pipe>, Errno> {
+        let uid = process::with_cred(|cred| cred.uid);
+        let (soft, hard) = page_limits();
+        let pages = |capacity: usize| (capacity / PAGE_SIZE) as u64;
+        let mut capacity = Pipe::initial_capacity();
+        if soft != u64::MAX && PIPE_PAGES.of(uid) + pages(capacity) > soft {
+            capacity = LEAST_CAPACITY;
+        }
+        let counted = PIPE_PAGES.add(uid, pages(capacity), hard);
+        Ok(Arc::new(Pipe {
+            counted: IrqSpinLock::new(counted.ok_or(Errno::ENFILE)?),
             inode: pipe_inode(0o600),
             ring: IrqSpinLock::new(Ring {
                 pages: Vec::new(),
@@ -208,7 +241,7 @@ impl Pipe {
                 readers_ever: 0,
             }),
             head: Arc::new(Head::new()),
-        })
+        }))
     }
 
     /// Another end of it.
@@ -249,14 +282,17 @@ struct End {
     alone_since: Option<u64>,
 }
 
-/// A new pipe, the caller's: its read end and its write end.
-pub fn new() -> (Arc<dyn FileOps>, Arc<dyn FileOps>) {
+/// The read end and the write end of a pipe.
+pub type Ends = (Arc<dyn FileOps>, Arc<dyn FileOps>);
+
+/// A new pipe, the caller's. `ENFILE` if the caller's user may have no more.
+pub fn new() -> Result<Ends, Errno> {
     let cred = process::cred();
-    let pipe = Pipe::new(Pipe::initial_capacity());
+    let pipe = Pipe::new()?;
     pipe.inode.set_owner(cred.fsuid, cred.fsgid);
     let reader = pipe.end(AccessMode::Read);
     let writer = pipe.end(AccessMode::Write);
-    (Arc::new(reader), Arc::new(writer))
+    Ok((Arc::new(reader), Arc::new(writer)))
 }
 
 /// The pipe of each FIFO that is open, by the address of its inode, which
@@ -277,17 +313,18 @@ pub fn open_fifo(fifo: &Path, flags: OpenFlags) -> Result<Arc<dyn FileOps>, Errn
         reopened.alone_since = None;
         return Ok(Arc::new(reopened));
     }
-    let capacity = Pipe::initial_capacity();
     let pipe = {
         let mut fifos = FIFOS.lock();
         fifos.retain(|_, pipe| pipe.strong_count() > 0);
         let address = Arc::as_ptr(fifo.inode()).cast::<u8>() as usize;
-        let open = fifos.get(&address).and_then(Weak::upgrade);
-        open.unwrap_or_else(|| {
-            let pipe = Pipe::new(capacity);
-            fifos.insert(address, Arc::downgrade(&pipe));
-            pipe
-        })
+        match fifos.get(&address).and_then(Weak::upgrade) {
+            Some(open) => open,
+            None => {
+                let pipe = Pipe::new().map_err(|_| Errno::ENOMEM)?;
+                fifos.insert(address, Arc::downgrade(&pipe));
+                pipe
+            }
+        }
     };
     let nonblocking = flags.contains(OpenFlags::O_NONBLOCK);
     if access == AccessMode::Write && nonblocking && pipe.ring.lock().readers == 0 {
@@ -492,8 +529,10 @@ pub fn size(file: &OpenFile) -> Result<usize, Errno> {
 
 /// `F_SETPIPE_SZ`: gives the pipe behind `file` room for at least `size`
 /// bytes, rounded up to a power-of-two number of pages, and returns the
-/// new capacity. `EBUSY` if the pipe holds more than that, and `EINVAL` for
-/// a size that 32 bits cannot hold once it is rounded up.
+/// new capacity. `EBUSY` if the pipe holds more than that, `EINVAL` for a
+/// size that 32 bits cannot hold once it is rounded up, and `EPERM` if the
+/// pipe or those of its maker together would have more than the caller may
+/// give them.
 pub fn set_size(file: &OpenFile, size: u32, privileged: bool) -> Result<usize, Errno> {
     let end = end(file).ok_or(Errno::EBADF)?;
     let size = capacity_for(size)? as usize;
@@ -509,13 +548,26 @@ pub fn set_size(file: &OpenFile, size: u32, privileged: bool) -> Result<usize, E
     if !privileged && size > ring.size && size > maximum {
         return Err(Errno::EPERM);
     }
-    if ring.len > size {
-        return Err(Errno::EBUSY);
+    let limit = match page_limits() {
+        (soft, hard) if size > ring.size => soft.min(hard),
+        _ => u64::MAX,
+    };
+    let pages = |size: usize| (size / PAGE_SIZE) as u64;
+    let mut counted = end.pipe.counted.lock();
+    if !counted.change(pages(size), limit) {
+        return Err(Errno::EPERM);
     }
-    if ring.size != size {
-        ring.resize(size)?;
+    let resized = match ring.size == size {
+        true => Ok(()),
+        false if ring.len > size => Err(Errno::EBUSY),
+        false => ring.resize(size),
+    };
+    if resized.is_err() {
+        counted.change(pages(ring.size), u64::MAX);
     }
+    drop(counted);
     drop(ring);
+    resized?;
     end.pipe.head.notify(DRAINED);
     Ok(size)
 }

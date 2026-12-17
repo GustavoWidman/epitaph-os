@@ -517,7 +517,7 @@ fn start_program(
     arguments: Vec<Vec<u8>>,
     target: Option<(&Arc<Process>, &Siginfo)>,
 ) -> Option<Arc<OpenFile>> {
-    let (reader, writer) = pipe::new();
+    let (reader, writer) = pipe::new().ok()?;
     let reader = OpenFile::anonymous(reader, OpenFlags::O_RDONLY).ok()?;
     let writer = OpenFile::anonymous(writer, OpenFlags::O_WRONLY).ok()?;
     let files = Arc::new(FdTable::new(vfs::DEFAULT_NOFILE));

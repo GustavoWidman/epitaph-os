@@ -412,6 +412,20 @@ static SYS_FS: Table = Table {
             ),
         ),
         (
+            "pipe-user-pages-hard",
+            Entry::Control(
+                || limit(&crate::pipe::USER_PAGES_HARD),
+                |text| set_limit(&crate::pipe::USER_PAGES_HARD, text),
+            ),
+        ),
+        (
+            "pipe-user-pages-soft",
+            Entry::Control(
+                || limit(&crate::pipe::USER_PAGES_SOFT),
+                |text| set_limit(&crate::pipe::USER_PAGES_SOFT, text),
+            ),
+        ),
+        (
             "protected_fifos",
             Entry::Control(
                 || limit(&vfs::PROTECTED_FIFOS),

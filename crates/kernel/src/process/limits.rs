@@ -98,6 +98,8 @@ pub(super) static THREADS: Census = Census::new();
 pub(super) static SIGNALS: Census = Census::new();
 /// The bytes POSIX message queues have room for.
 pub static QUEUE_BYTES: Census = Census::new();
+/// The pages pipes have room for.
+pub static PIPE_PAGES: Census = Census::new();
 
 /// Part of the count of its real user.
 pub struct Counted {
@@ -130,7 +132,8 @@ impl Census {
         })
     }
 
-    fn of(&self, uid: u32) -> u64 {
+    /// How many `uid` has.
+    pub fn of(&self, uid: u32) -> u64 {
         self.0.lock().get(&uid).copied().unwrap_or(0)
     }
 }
@@ -140,6 +143,20 @@ impl Counted {
     pub(super) fn thread(uid: u32) -> Counted {
         let counted = THREADS.count(uid, u64::MAX);
         counted.expect("there are fewer threads than numbers")
+    }
+
+    /// Makes it `amount`. Returns `false`, and leaves it, if that gives its
+    /// user more than `limit`.
+    pub fn change(&mut self, amount: u64, limit: u64) -> bool {
+        let mut users = self.census.0.lock();
+        let held = users.get_mut(&self.uid).expect("the user has this part");
+        let total = *held - self.amount + amount;
+        let fits = total <= limit;
+        if fits {
+            *held = total;
+            self.amount = amount;
+        }
+        fits
     }
 }
 
