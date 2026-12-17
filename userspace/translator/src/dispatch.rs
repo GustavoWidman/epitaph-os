@@ -513,6 +513,21 @@ pub fn execute(state: &mut State, table: &Table, epoch: &AtomicU64) -> Result<Ex
     Ok(result)
 }
 
+pub fn exit_thread() {
+    let last = {
+        let guard = CACHE.lock();
+        guard.as_ref().unwrap().threads.exit(Thread::current())
+    };
+    if last {
+        flush();
+    }
+}
+
+pub fn cancel_exit() {
+    let _guard = CACHE.lock();
+    crate::thread::Pool::cancel_exit(Thread::current());
+}
+
 pub fn flush() {
     let _generator = GENERATE.lock();
     let mut guard = CACHE.lock();
