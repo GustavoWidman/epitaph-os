@@ -162,6 +162,8 @@ pub trait Host {
     fn breathe(&self) {}
     /// Writes a line of the kernel's log.
     fn log(&self, level: u8, line: &[u8]);
+    /// Sends a packet record to the listener of an NFLOG group.
+    fn nflog(&self, _context: &Context, _group: u16, _prefix: &[u8], _length: Option<u32>) {}
     /// Sends a copy of the frame as it stands at this expression.
     fn transmit(&self, _device: u32, _context: &Context, _next: Option<IpAddr>) {}
 }
@@ -228,6 +230,8 @@ pub enum Reject {
 /// The bridge of a port and, when filtering VLANs, its PVID and protocol.
 #[derive(Clone, Copy)]
 pub struct Bridge {
+    /// Interface index of the bridge in this namespace.
+    pub index: u32,
     /// Bridge name padded to 16 bytes with zeros.
     pub name: [u8; 16],
     /// Ethernet address of the bridge.
@@ -262,6 +266,20 @@ pub struct Context<'a> {
 }
 
 impl Context<'_> {
+    /// Name of the physical bridge port, while the port still exists.
+    pub fn physical(&self, input: bool) -> Option<[u8; 16]> {
+        let index = if input {
+            self.meta.physical_in
+        } else {
+            self.meta.physical_out
+        };
+        if index == 0 {
+            return None;
+        }
+        let name = self.host.device_name(index);
+        (name[0] != 0).then_some(name)
+    }
+
     pub fn is_v4(&self) -> bool {
         self.ethertype == ethertype::IPV4
     }

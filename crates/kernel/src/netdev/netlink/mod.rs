@@ -70,7 +70,7 @@ use crate::{
 };
 pub use address::group_changed;
 pub use bridge::station_changed;
-pub use netfilter::filter_event;
+pub use netfilter::{filter_event, filter_log};
 use request::{Answer, Asker, Dump, Refused};
 
 /// Whose privileges a request has: the caller's, and of one that names no
@@ -420,7 +420,7 @@ impl NetlinkSocket {
         };
         self.room.notify(WRITABLE);
         match self.protocol {
-            Protocol::Netfilter => netfilter::closed(&self.net, port),
+            Protocol::Netfilter => netfilter::closed(self, port),
             Protocol::Uevent => uevent::closed(self),
             _ => {}
         }
@@ -557,7 +557,7 @@ impl NetlinkSocket {
         let answer = match self.protocol {
             Protocol::Route => request::request(&self.net, &asker, message),
             Protocol::Diag => diag::request(&self.net, &asker, message),
-            Protocol::Netfilter => netfilter::request(&self.net, port, message),
+            Protocol::Netfilter => netfilter::request(self, port, message),
             Protocol::Generic => generic::request(&self.net, &asker, message),
             Protocol::Uevent => uevent::request(&self.net, &asker, message),
             Protocol::User => Err(Errno::EOPNOTSUPP.into()),

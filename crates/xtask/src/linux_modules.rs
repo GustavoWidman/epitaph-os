@@ -68,7 +68,9 @@ pub(crate) const FILTER: [&str; 16] = [
     "nft_socket",
 ];
 /// What the disk boots load on top for the matches and targets of iptables.
-pub(crate) const XTABLES: [&str; 49] = [
+pub(crate) const XTABLES: [&str; 51] = [
+    "nfnetlink_log",
+    "xt_NFLOG",
     "br_netfilter",
     "nf_conntrack_bridge",
     "nft_meta_bridge",

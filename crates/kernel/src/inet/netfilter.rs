@@ -100,6 +100,8 @@ pub struct Netfilter {
     writer: Mutex<()>,
     /// Namespace switches under `/proc/sys/net/bridge`.
     pub bridge: bridge::Settings,
+    /// NFLOG subscriptions indexed by the 16-bit group number.
+    pub logs: filter::nflog::Groups<netlink::NetlinkSocket>,
     pub space: Space,
     pub ipsets: filter::ipset::Sets,
     /// The timer that takes away what timed out runs.
@@ -438,6 +440,17 @@ impl context::Host for Machine<'_> {
         })
     }
 
+    fn nflog(&self, context: &Context, group: u16, prefix: &[u8], length: Option<u32>) {
+        if let Some((socket, message)) = self
+            .net
+            .netfilter
+            .logs
+            .record(context, group, prefix, length)
+        {
+            netlink::filter_log(&socket, message);
+        }
+    }
+
     fn transmit(&self, device: u32, context: &Context, next: Option<IpAddr>) {
         frame::transmit(self.config, device, context, next);
     }
@@ -541,7 +554,12 @@ impl Queue<'_> {
             },
             datagram,
             ethernet,
-            bridge: None,
+            bridge: config.link(meta.bridge_input).map(|link| context::Bridge {
+                index: link.index(),
+                name: link.name(),
+                mac: link.interface.mac.0,
+                vlan: None,
+            }),
             packet_type: None,
             iif: crossing.iif.map(|link| link as &dyn Device),
             oif: crossing.oif.map(|link| link as &dyn Device),

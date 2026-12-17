@@ -43,6 +43,7 @@ fn frame(world: &World, family: u8, hook: Hook, link: &Link) -> Outcome {
         datagram: &mut packet,
         ethernet: Some(&mut header),
         bridge: Some(Bridge {
+            index: 11,
             name: common::padded("br0"),
             mac: [0; 6],
             vlan: Some((42, 0x8100)),
@@ -212,4 +213,87 @@ fn priorities_cross_families_at_ingress() {
         frame(&world, family::NETDEV, Hook::Ingress, &Link(2, "port")),
         Outcome::Accept
     );
+}
+
+#[test]
+fn log_records_distinguish_ports_from_the_bridge() {
+    use filter::{
+        nflog,
+        wire::{Attrs, Generic},
+    };
+    use net::netlink::{messages, Header, Writer};
+    let groups = nflog::Groups::default();
+    let listener = std::sync::Arc::new(12);
+    let mut writer = Writer::new(usize::MAX);
+    let body = Generic {
+        resource: 17,
+        ..Generic::default()
+    };
+    writer.message(
+        Header {
+            kind: 0x401,
+            ..Header::default()
+        },
+        &body,
+        |out| out.u8(1, 1),
+    );
+    let request = writer.into_bytes();
+    let message = messages(&request).next().unwrap();
+    groups.configure(&listener, &message).unwrap();
+    assert!(groups
+        .configure(&std::sync::Arc::new(13), &message)
+        .is_err());
+    let world = World::new();
+    let br = Link(11, "br0");
+    let mut packet = datagram(udp(
+        ([10, 0, 0, 1].into(), 11),
+        ([10, 0, 0, 2].into(), 12),
+        b"",
+    ));
+    let mut meta = Meta {
+        physical_in: 2,
+        physical_out: 3,
+        bridge_input: 11,
+        ..Meta::default()
+    };
+    let context = Context {
+        hook: Hook::Forward,
+        ethertype: 0x800,
+        datagram: &mut packet,
+        ethernet: None,
+        bridge: None,
+        packet_type: None,
+        iif: Some(&br),
+        oif: Some(&br),
+        meta: &mut meta,
+        owner: None,
+        host: &world.machine,
+        space: &world.space,
+        nfproto: family::IPV4,
+        reject: None,
+    };
+    let line = filter::log::line(&context, b"", 0);
+    assert!(line.starts_with("IN=br0 OUT=br0 PHYSIN=in0 PHYSOUT=out0 "));
+    let (port, bytes) = groups.record(&context, 17, b"test", Some(8)).unwrap();
+    assert_eq!(*port, 12);
+    assert!(std::sync::Arc::ptr_eq(&listener, &port));
+    let record = messages(&bytes).next().unwrap();
+    let (generic, rest) = record.parse::<Generic>().unwrap();
+    assert_eq!(generic.resource, 17);
+    let attrs = Attrs::new(rest);
+    for (attr, index) in [(4, 11), (5, 11), (6, 2), (7, 3)] {
+        assert_eq!(attrs.need32(attr).unwrap(), index);
+    }
+    assert_eq!(attrs.get(9).unwrap().len(), 8);
+    groups.closed(&listener);
+    assert!(groups.record(&context, 17, b"", None).is_none());
+    let reused = std::sync::Arc::new(12);
+    groups.configure(&reused, &message).unwrap();
+    groups.closed(&listener);
+    assert!(std::sync::Arc::ptr_eq(
+        &groups.record(&context, 17, b"", None).unwrap().0,
+        &reused
+    ));
+    drop(reused);
+    assert!(groups.record(&context, 17, b"", None).is_none());
 }

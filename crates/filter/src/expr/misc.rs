@@ -224,9 +224,12 @@ impl Expression for Numgen {
     }
 }
 
-/// Writes the packet to the kernel's log.
+/// Writes a kernel log line or sends a packet to an NFLOG group.
 pub struct Log {
     prefix: Box<[u8]>,
+    group: Option<u16>,
+    length: Option<u32>,
+    threshold: Option<u16>,
     level: u8,
     flags: u32,
 }
@@ -234,20 +237,20 @@ pub struct Log {
 impl Log {
     const GROUP: u16 = 1;
     const PREFIX: u16 = 2;
+    const SNAPLEN: u16 = 3;
+    const QTHRESHOLD: u16 = 4;
     const LEVEL: u16 = 5;
     const FLAGS: u16 = 6;
     /// `NF_LOG_PREFIXLEN`
     const LONGEST: usize = 128;
     const WARNING: u32 = 4;
 
+    /// Reads the destination, prefix and optional limits in bytes and packets.
     pub fn parse(attrs: &Attrs) -> Result<Log> {
         let level = attrs.be32(Self::LEVEL)?;
-        if attrs.has(Self::GROUP) {
-            if level.is_some() {
-                return Err(Errno::EINVAL.into());
-            }
-            // Nobody to send packets to, as on Linux without `nfnetlink_log`.
-            return Err(Errno::ENOENT.into());
+        let group = attrs.be16(Self::GROUP)?;
+        if group.is_some() && (level.is_some() || attrs.has(Self::FLAGS)) {
+            return Err(Errno::EINVAL.into());
         }
         let level = level.unwrap_or(Self::WARNING);
         let flags = attrs.be32(Self::FLAGS)?.unwrap_or(0);
@@ -255,6 +258,9 @@ impl Log {
             return Err(Errno::EINVAL.into());
         }
         Ok(Log {
+            group,
+            length: attrs.be32(Self::SNAPLEN)?,
+            threshold: attrs.be16(Self::QTHRESHOLD)?,
             prefix: attrs
                 .string(Self::PREFIX, Self::LONGEST)?
                 .unwrap_or_default()
@@ -274,6 +280,16 @@ impl Expression for Log {
         if !self.prefix.is_empty() {
             out.string(Self::PREFIX, &self.prefix);
         }
+        if let Some(group) = self.group {
+            out.be16(Self::GROUP, group);
+            if let Some(length) = self.length {
+                out.be32(Self::SNAPLEN, length);
+            }
+            if let Some(threshold) = self.threshold {
+                out.be16(Self::QTHRESHOLD, threshold);
+            }
+            return;
+        }
         out.be32(Self::LEVEL, self.level.into());
         if self.flags != 0 {
             out.be32(Self::FLAGS, self.flags);
@@ -281,6 +297,12 @@ impl Expression for Log {
     }
 
     fn run(&self, _: &mut Registers, context: &mut Context, _: &Table) -> Verdict {
+        if let Some(group) = self.group {
+            context
+                .host
+                .nflog(context, group, &self.prefix, self.length);
+            return Verdict::Continue;
+        }
         let line = log::line(context, &self.prefix, self.flags);
         context.host.log(self.level, line.as_bytes());
         Verdict::Continue

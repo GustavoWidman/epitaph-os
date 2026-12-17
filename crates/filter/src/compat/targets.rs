@@ -33,6 +33,7 @@ pub static KNOWN: &[Known] = &[
     },
     known("DNAT", &[(0, V4_RANGE), (1, RANGE), (2, 44)]),
     known("LOG", &[(0, 32)]),
+    known("NFLOG", &[(0, 76)]),
     known("MARK", &[(2, 8)]),
     known("MASQUERADE", &[(0, V4_RANGE)]),
     known("NETMAP", &[(0, V4_RANGE)]),
@@ -72,6 +73,7 @@ impl Target {
         let fits = match info.name {
             "DNAT" | "SNAT" if info.revision == 0 => !v6 && fields.u32(0) == 1,
             "MASQUERADE" | "NETMAP" | "REDIRECT" if !v6 => fields.u32(0) == 1,
+            "NFLOG" => fields.u16(8) & !1 == 0 && info.bytes[12..76].contains(&0),
             "LOG" => fields.u8(0) < 8 && info.bytes[2..32].contains(&0),
             "CT" => {
                 // Only to leave packets alone: there are no helpers, and no
@@ -214,6 +216,14 @@ impl Expression for Target {
                 let mut range = self.range(context.is_v6());
                 range.flags |= flag::ADDRESSES | flag::NETMAP;
                 return ended(context.space.translate(context, &range, end));
+            }
+            "NFLOG" => {
+                let prefix = self.info.bytes[12..76]
+                    .split(|&byte| byte == 0)
+                    .next()
+                    .unwrap_or_default();
+                let length = (fields.u16(8) & 1 != 0).then(|| fields.u32(0));
+                context.host.nflog(context, fields.u16(4), prefix, length);
             }
             "LOG" => {
                 let prefix = &self.info.bytes[2..32];

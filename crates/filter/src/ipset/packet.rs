@@ -149,8 +149,13 @@ impl Slot {
                     }
                 }
                 Iface => {
-                    let device = if source { ctx.iif } else { ctx.oif }?;
-                    key.ip[1] = u128::from_be_bytes(device.name());
+                    let name = if options.flags & PHYSDEV != 0 {
+                        key.mark = PHYSDEV;
+                        ctx.physical(source)?
+                    } else {
+                        if source { ctx.iif } else { ctx.oif }?.name()
+                    };
+                    key.ip[1] = u128::from_be_bytes(name);
                     key.prefix.1 = 128;
                 }
                 Name => return None,
