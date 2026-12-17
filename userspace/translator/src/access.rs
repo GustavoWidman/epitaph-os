@@ -72,8 +72,8 @@ pub fn read(address: u64, dst: &mut [u8]) -> usize {
     // checks the source through the page tables and returns on a fault.
     len - unsafe { copy_bytes(dst.as_mut_ptr(), address as *const u8, len) }
 }
-/// Instruction fetch never crosses a page in one call. A fault in a
-/// wide transfer cannot hide a readable prefix on the preceding page.
+/// Wide copies can stop before the end of a readable page on fault.
+/// Decoding requests one page at a time. Validation needs the full span.
 pub fn fetch(address: u64, dst: &mut [u8]) -> usize {
     #[cfg(target_arch = "aarch64")]
     {
