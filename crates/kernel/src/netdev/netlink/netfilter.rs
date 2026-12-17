@@ -168,18 +168,20 @@ pub(super) fn request(net: &Net, port: u32, message: &Message) -> Result<Answer>
             let _writer = filter.writer();
             let config = net.config();
             let machine = Machine::of(net, &config);
-            return Ok(
-                match filter.ipsets.request(port, message, &machine, limits(net)) {
-                    ipset::Reply::Done => Answer::Done,
-                    ipset::Reply::Message(data) => Answer::Reply(data),
-                    ipset::Reply::Error(data) => Answer::Error(data),
-                    ipset::Reply::Dump(mut dump) => {
-                        Answer::Dump(Dump::streaming(dump.header, move |writer, _| {
-                            dump.fill(writer)
-                        }))
-                    }
-                },
-            );
+            let reply = filter.ipsets.request(port, message, &machine, limits(net));
+            if filter.ipsets.timed() {
+                filter.sweep(net);
+            }
+            return Ok(match reply {
+                ipset::Reply::Done => Answer::Done,
+                ipset::Reply::Message(data) => Answer::Reply(data),
+                ipset::Reply::Error(data) => Answer::Error(data),
+                ipset::Reply::Dump(mut dump) => {
+                    Answer::Dump(Dump::streaming(dump.header, move |writer, _| {
+                        dump.fill(writer)
+                    }))
+                }
+            });
         }
         _ => Err(Errno::EINVAL.into()),
     };
