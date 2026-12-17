@@ -4,6 +4,9 @@ pub trait Io {
     fn read(&self, register: usize) -> u32;
     fn write(&self, register: usize, value: u32);
     fn delay(&self, micros: u32);
+    fn pci_read(&self, offset: u16) -> u16;
+    fn pci_write(&self, offset: u16, value: u16);
+    fn warning(&self, message: &'static str);
     fn change(&self, register: usize, clear: u32, set: u32) {
         self.write(register, (self.read(register) & !clear) | set);
     }
@@ -22,7 +25,7 @@ pub trait Io {
         self.read(STATUS);
     }
 }
-type Result<T> = core::result::Result<T, &'static str>;
+pub(crate) type Result<T> = core::result::Result<T, &'static str>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Link {
@@ -31,6 +34,7 @@ pub struct Link {
 }
 
 impl Model {
+    /// Decode speed and duplex only while STATUS reports carrier.
     pub fn link(&self, status: u32) -> Option<Link> {
         if status == u32::MAX || status & UP == 0 {
             return None;
@@ -52,15 +56,24 @@ impl Model {
         })
     }
 
+    /// Mask interrupts, stop all active queues and check for outstanding DMA.
     pub fn stop(&self, io: &impl Io, queues: usize) -> Result<()> {
+        let mut result = Ok(());
         io.write(IMC, u32::MAX);
         if self.advanced() {
             io.write(EIMC, u32::MAX);
             for q in 0..queues {
-                for base in [rx(q), tx(q)] {
-                    io.write(base + DCTL, 0);
+                for base in [self.rx(q), self.tx(q)] {
+                    io.write(
+                        base + DCTL,
+                        if base == self.tx(q) && self.family == Family::Igc {
+                            SOFTWARE_FLUSH
+                        } else {
+                            0
+                        },
+                    );
                     if !io.wait(base + DCTL, QUEUE_ENABLE, 0, 100, 100) {
-                        return Err("queue did not stop");
+                        result = Err("queue did not stop");
                     }
                 }
             }
@@ -73,132 +86,154 @@ impl Model {
         if !io.wait(STATUS, MASTER_ACTIVE, 0, 800, 100) {
             return Err("PCIe master did not drain");
         }
-        Ok(())
+        result
     }
 
+    /// Reset even when a wedged queue will not stop. No ring storage can
+    /// be released until the controller acknowledges the reset.
     pub fn reset(&self, io: &impl Io) -> Result<()> {
-        self.stop(io, self.queues)?;
-        self.owned(io, || {
-            io.change(CTRL, 0, RESET);
-            io.flush();
-            io.delay(if self.integrated() { 20_000 } else { 5_000 });
+        if let Err(why) = self.stop(io, self.queues) {
+            io.warning(why);
+        }
+        self.partition(io);
+        let pch = self.integrated();
+        let reset_phy = pch && io.wait(FWSM, RESET_ALLOWED, RESET_ALLOWED, 31, 10_000);
+        let gate = reset_phy && self.layout == Layout::Lewisville && io.read(FWSM) & FW_VALID == 0;
+        if gate {
+            io.change(EXTCNF, 0, GATE_CONFIG);
+        }
+        let reset = || {
+            io.change(
+                CTRL,
+                PHY_RESET,
+                RESET | if reset_phy { PHY_RESET } else { 0 },
+            );
+            // Even a posted-write flush can hang the chipset in this window.
+            io.delay(if pch { 20_000 } else { 5_000 });
             if !io.wait(CTRL, RESET, 0, 100, 100) {
                 return Err("controller reset timed out");
             }
             Ok(())
-        })?;
-        // 82576 emulation leaves AUTO_RD clear. Require a valid, checksummed
-        // EEPROM there before accepting a missing auto-read indication.
-        if !self.integrated()
-            && !io.wait(EECD, AUTO_READ, AUTO_READ, 10, 1000)
-            && !(self.layout == Layout::DualPort && eeprom(io).is_ok())
-        {
-            return Err("NVM auto-read timed out");
+        };
+        let result = if self.advanced() {
+            reset()
+        } else {
+            self.owned(io, false, reset)
+        };
+        if reset_phy && result.is_ok() {
+            if self.layout == Layout::Lewisville {
+                io.change(FEXTNVM3, PHY_COUNTER, PHY_50MS);
+            }
+            if !io.wait(STATUS, LAN_INIT, LAN_INIT, 1500, 100) {
+                io.warning("LAN initialization did not complete");
+            }
+            io.change(STATUS, LAN_INIT, 0);
+            io.delay(10_000);
+        }
+        if gate {
+            io.change(EXTCNF, GATE_CONFIG, 0);
+        }
+        result?;
+        if !pch && !io.wait(EECD, AUTO_READ, AUTO_READ, 10, 1000) {
+            // Flashless boards may never set AUTO_RD. Validate RAR0 or the
+            // EEPROM contents before registering an interface.
+            io.warning("NVM auto-read timed out");
         }
         io.write(IMC, u32::MAX);
         io.read(ICR);
         io.change(CTRL_EXT, 0, DRIVER_LOADED);
         io.change(
             CTRL,
-            MASTER_DISABLE | VLAN_STRIP | FORCE_SPEED_DUPLEX,
+            MASTER_DISABLE | VLAN_STRIP | FORCE_SPEED_DUPLEX | PHY_RESET,
             AUTO_SPEED | LINK_UP,
         );
-        if self.layout == Layout::Sunrise {
-            // Two outstanding transactions avoid the SPT/KBL transmit hang.
-            io.change(TARC, REQUEST_MASK, TWO_REQUESTS);
+        if !self.advanced() {
+            self.legacy_bits(io);
+        } else {
+            io.change(RFCTL, 0, IPV6_EX_DISABLE);
         }
+        self.flow_control(io);
         Ok(())
     }
 
+    /// Reserve room for two jumbo transmits on 82574. The split takes
+    /// effect at reset and stays fixed across changes of interface MTU.
+    fn partition(&self, io: &impl Io) {
+        match self.layout {
+            Layout::Desktop => {
+                io.write(PBA, 32);
+                let space = io.read(PBA);
+                let needed = ((self.mtu + 18 + 16) * 2).div_ceil(1024) as u32;
+                let rx = (space & 65535).saturating_sub(needed.saturating_sub(space >> 16));
+                io.write(PBA, rx.max((self.mtu as u32 + 22).div_ceil(1024)));
+            }
+            Layout::SinglePort | Layout::MultiGig => {
+                io.write(RXPBS, RX_34K);
+                io.write(TXPBS, TX_20K);
+            }
+            _ if self.integrated() => io.write(PBA, 26),
+            _ => {}
+        }
+    }
+
+    /// Set pause thresholds below the space a frame already on the wire
+    /// can consume. Link negotiation decides which directions use pause.
+    fn flow_control(&self, io: &impl Io) {
+        let frame = self.mtu as u32 + 22;
+        let (low, high) = if self.integrated() {
+            io.write(REFRESH, 65535);
+            (PCH_LOW, PCH_HIGH)
+        } else if self.advanced() {
+            let kib = match self.layout {
+                Layout::DualPort => io.read(RXPBS) & 127,
+                Layout::Server | Layout::I350 => RX_82580_KIB
+                    .get(io.read(RXPBS) as usize)
+                    .copied()
+                    .unwrap_or(0),
+                _ => 34,
+            };
+            let high = (kib * 1024).saturating_sub(frame + MAX_JUMBO) & !15;
+            (high.saturating_sub(16), high)
+        } else {
+            let bytes = (io.read(PBA) & 65535) * 1024;
+            let high = (bytes * 9 / 10).min(bytes.saturating_sub(frame)) & !7;
+            (high.saturating_sub(8), high)
+        };
+        if !self.integrated() {
+            io.write(FCAL, PAUSE_LOW);
+            io.write(FCAH, PAUSE_HIGH);
+            io.write(FCT, PAUSE_TYPE);
+        }
+        io.write(FCTTV, 65535);
+        io.write(FCRTL, if low > 0 { low | XON } else { 0 });
+        io.write(FCRTH, high);
+    }
+
+    /// Prefer the first receive address, including firmware port overrides.
     pub fn address(&self, io: &impl Io) -> Result<[u8; 6]> {
         // RAR0 includes the port number and any alternate address loaded by
         // firmware. PCH flash and flashless parts have no standard EERD.
-        self.owned(io, || {
-            let high = io.read(RAH);
-            let low = io.read(RAL).to_le_bytes();
-            let loaded = [
-                low[0],
-                low[1],
-                low[2],
-                low[3],
-                high as u8,
-                (high >> 8) as u8,
-            ];
-            if high & ADDRESS_VALID != 0 && unicast(loaded) {
-                return Ok(loaded);
-            }
-            if self.integrated() {
-                return Err("no address loaded from chipset flash");
-            }
-            eeprom(io)
-        })
+
+        let high = io.read(RAH);
+        let low = io.read(RAL).to_le_bytes();
+        let loaded = [
+            low[0],
+            low[1],
+            low[2],
+            low[3],
+            high as u8,
+            (high >> 8) as u8,
+        ];
+        if high & ADDRESS_VALID != 0 && unicast(loaded) {
+            return Ok(loaded);
+        }
+        if self.integrated() {
+            return Err("no address loaded from chipset flash");
+        }
+        self.owned(io, true, || eeprom(io))
     }
 
-    fn owned<T>(&self, io: &impl Io, operation: impl FnOnce() -> Result<T>) -> Result<T> {
-        if !self.integrated() {
-            return operation();
-        }
-        if !io.wait(EXTCNF, SWFLAG, 0, 100, 1000) {
-            return Err("firmware owns PHY");
-        }
-        io.change(EXTCNF, 0, SWFLAG);
-        if !io.wait(EXTCNF, SWFLAG, SWFLAG, 100, 1000) {
-            return Err("PHY semaphore denied");
-        }
-        let result = operation();
-        io.change(EXTCNF, SWFLAG, 0);
-        result
-    }
-
-    pub fn negotiate(&self, io: &impl Io) -> Result<()> {
-        let integrated = self.integrated();
-        let managed = integrated && io.read(FWSM) & FW_VALID != 0;
-        let ulp = matches!(self.layout, Layout::Sunrise) || self.name == "I218";
-        if managed && ulp {
-            io.change(H2ME, ULP, ENFORCE);
-            let awake = io.wait(FWSM, ULP_DONE, 0, 250, 10_000);
-            io.change(H2ME, ENFORCE, 0);
-            if !awake {
-                return Err("management engine did not exit ULP");
-            }
-        }
-        // The management engine owns negotiation on managed ports.
-        if managed {
-            return Ok(());
-        }
-        self.owned(io, || {
-            if ulp {
-                let result = exit_ulp(io);
-                let restored = mdio(io, 1, PHY_PAGE, Some(0));
-                result?;
-                restored?;
-            }
-            let phy = if integrated { 2 } else { 1 };
-            let mode = mdio(io, phy, PHY_CONTROL, None)?;
-            if mode == u16::MAX {
-                return Err("no copper PHY");
-            }
-            if mode & (POWER_DOWN | ISOLATE | NEGOTIATE) != NEGOTIATE || io.read(STATUS) & UP == 0 {
-                mdio(
-                    io,
-                    phy,
-                    PHY_CONTROL,
-                    Some((mode & !(POWER_DOWN | ISOLATE)) | NEGOTIATE | RESTART),
-                )?;
-            }
-            Ok(())
-        })
-    }
-
-    pub fn latency(&self, io: &impl Io, up: bool) {
-        if self.layout == Layout::Sunrise {
-            // Ask for minimum service latency while linked. Withdraw both
-            // snooped and non-snooped requests when the cable goes away.
-            let request = if up { LTR_REQUEST } else { 0 };
-            io.write(LTRV, SEND_LTR | request | (request << 16));
-        }
-    }
-
+    /// Set address filters, checksum reporting and RSS before enabling queues.
     pub fn configure(&self, io: &impl Io, mac: [u8; 6], queues: usize, key: &[u32; 10]) {
         io.write(RAL, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]));
         io.write(
@@ -207,6 +242,20 @@ impl Model {
         );
         io.write(RXCSUM, CHECKSUM);
         if self.advanced() {
+            if self.layout == Layout::MultiGig && io.read(MANC) & RECEIVE_TCO != 0 {
+                // Discard stale management traffic before any RX queue owns
+                // buffers. Reject all lengths while pulsing the receiver.
+                let filter = io.read(RFCTL);
+                io.write(RFCTL, filter & !LENGTH_ERROR_FILTER);
+                io.write(RLPML, 0);
+                io.write(RCTL, LONG_PACKET);
+                io.write(RCTL, LONG_PACKET | ENABLE);
+                io.flush();
+                io.delay(2000);
+                io.write(RCTL, 0);
+                io.flush();
+                io.write(RFCTL, filter);
+            }
             io.write(RLPML, (self.mtu + 22) as u32);
         } else {
             io.change(RFCTL, 0, EXTENDED_RX | DISABLE_STORAGE);
@@ -230,10 +279,11 @@ impl Model {
         io.write(TIPG, COPPER_GAP);
     }
 
+    /// Program a queue pair and publish the first receive buffers.
     pub fn queue(&self, io: &impl Io, index: usize, receive: u64, send: u64) -> Result<()> {
         for (base, address, thresholds) in [
-            (tx(index), send, TX_THRESHOLDS),
-            (rx(index), receive, RX_THRESHOLDS),
+            (self.tx(index), send, TX_THRESHOLDS),
+            (self.rx(index), receive, RX_THRESHOLDS),
         ] {
             io.write(base, address as u32);
             io.write(base + BASE_HIGH, (address >> 32) as u32);
@@ -241,7 +291,7 @@ impl Model {
             io.write(base + HEAD, 0);
             io.write(base + TAIL, 0);
             if self.advanced() {
-                if base == rx(index) {
+                if base == self.rx(index) {
                     io.write(
                         base + SPLIT,
                         ONE_BUFFER | DROP_FULL | (BUFFER / 1024) as u32,
@@ -252,13 +302,19 @@ impl Model {
                     return Err("queue did not enable");
                 }
             } else {
-                io.write(base + DCTL, thresholds | DESCRIPTOR_UNITS);
+                let count = if base == self.tx(index) {
+                    TX_COUNT_DESCRIPTORS
+                } else {
+                    0
+                };
+                io.write(base + DCTL, thresholds | DESCRIPTOR_UNITS | count);
             }
         }
-        io.write(rx(index) + TAIL, (COUNT - 1) as u32);
+        io.write(self.rx(index) + TAIL, (COUNT - 1) as u32);
         Ok(())
     }
 
+    /// Enable transmission and reception with the requested unicast filter.
     pub fn start(&self, io: &impl Io, promiscuous: bool) {
         io.write(
             TCTL,
@@ -277,39 +333,6 @@ impl Model {
         io.write(RCTL, control);
         io.flush();
     }
-}
-
-fn mdio(io: &impl Io, phy: u32, reg: u16, write: Option<u16>) -> Result<u16> {
-    let command = write.map_or(PHY_READ, |value| PHY_WRITE | u32::from(value));
-    io.write(MDIC, command | (phy << 21) | (u32::from(reg) << 16));
-    if !io.wait(MDIC, PHY_READY, PHY_READY, 640, 50) {
-        return Err("MDIO timed out");
-    }
-    let reply = io.read(MDIC);
-    if reply & PHY_ERROR != 0 || (reply >> 16) & 31 != u32::from(reg) {
-        return Err("MDIO failed");
-    }
-    Ok(reply as u16)
-}
-
-fn exit_ulp(io: &impl Io) -> Result<()> {
-    for ((page, reg), clear, set) in [
-        (SMB_CONTROL, SMB_FORCE, 0),
-        (POWER_CONTROL, 0, K1),
-        (ULP_CONTROL, ULP_OPTIONS, 0),
-    ] {
-        mdio(io, 1, PHY_PAGE, Some(page << 5))?;
-        let value = (mdio(io, 1, reg, None)? & !clear) | set;
-        mdio(io, 1, reg, Some(value))?;
-        if page == SMB_CONTROL.0 {
-            io.change(CTRL_EXT, FORCE_SMBUS, 0);
-        }
-        if page == ULP_CONTROL.0 {
-            mdio(io, 1, reg, Some(value | ULP_START))?;
-        }
-    }
-    io.change(FEXTNVM7, SMB_PERST, 0);
-    Ok(())
 }
 
 fn unicast(mac: [u8; 6]) -> bool {

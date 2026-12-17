@@ -43,6 +43,8 @@ const HEADER_BRIDGE: u8 = 0x01;
 const CAP_MSI: u8 = 0x05;
 pub const CAP_VENDOR: u8 = 0x09;
 const CAP_EXPRESS: u8 = 0x10;
+const LINK_CONTROL: u16 = 0x10;
+const ASPM: u16 = 3;
 const CAP_MSIX: u8 = 0x11;
 /// The bytes of configuration space a function has, and one of PCI Express.
 const CONFIG_SMALL: usize = 256;
@@ -156,6 +158,18 @@ impl Function {
             COMMAND,
             command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
         );
+    }
+
+    /// Clear L0s and L1 on this end of a PCI Express link.
+    pub fn disable_aspm(&self) {
+        if let Some((_, cap)) = self
+            .capabilities()
+            .into_iter()
+            .find(|&(id, _)| id == CAP_EXPRESS)
+        {
+            let link = cap + LINK_CONTROL;
+            self.write16(link, self.read16(link) & !ASPM);
+        }
     }
 
     pub fn is_enabled(&self) -> bool {
