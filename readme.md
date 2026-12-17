@@ -90,7 +90,7 @@ behind that sit the pieces a linux program expects to find:
   fetches through it.
 - **a vdso**, so glibc and musl read the clock without entering the kernel.
 - **hardware** means every cpu, with per-cpu run queues and tlb shootdown, pci with msi-x,
-  virtio-blk, virtio-scsi and nvme disks and virtio-net cards with a queue per cpu when the device
+  virtio-blk, virtio-scsi, sata and nvme disks and virtio-net cards with a queue per cpu when the device
   offers several, gpt partitions, and a 16550 or pl011 serial console. `/sys` lays it all out as linux
   does and the kernel announces each device, so the stock udev names disks and network cards as usual.
 
@@ -134,7 +134,7 @@ cargo xtask run aarch64 --net --release --with python3,curl,git
 # the default, or on an emulated one
 cargo xtask run aarch64 --accel emulated
 
-# the boot disk on nvme, or on virtio-scsi
+# the boot disk on nvme, virtio-scsi or sata
 cargo xtask run x86_64 --disk nvme
 
 # just the image, to boot somewhere else
@@ -244,7 +244,7 @@ build of the kernel. the userspace tests, busybox scripts and rust programs in `
 run under a small runner that is `/init` of their image and powers the machine off when it's done.
 the `nix` image adds the glibc bash, coreutils, python3 and openssh closure, and the `disk` image
 puts that closure on an ext4 partition of a virtio disk, switches root into it read-write, and has
-`e2fsck` look at what's left once the machine is off. the `scsi` and `nvme` boots do it again on
+`e2fsck` look at what's left once the machine is off. the `scsi`, `sata` and `nvme` boots do it again on
 those disks, beside one with sectors that fail on purpose. the `store` boot gives nix a disk of its
 own and has it build things. the `services` boot puts epitaph's service manager through its units,
 and the `nixos` boot has it run a whole nixos. the `net` boot has a virtio network card, leases an
@@ -329,6 +329,7 @@ add each kind of test.
 │   ├── gpt/           # gpt partition tables
 │   ├── virtio/        # virtqueues
 │   ├── scsi/          # scsi disk commands and the answers to them
+│   ├── ata/           # sata commands, identify data and ahci descriptors
 │   ├── nvme/          # nvme queue pairs, commands and identify data
 │   ├── uevent/        # the events that tell udev of devices, and the requests for one
 │   ├── net/           # tcp/ip as pure state machines, tested over simulated lossy links
