@@ -595,3 +595,54 @@ fn arm_zeroes_only_the_block_containing_the_address() {
     assert_eq!(cpu.memory[64..128], [0; 64]);
     assert_eq!(cpu.memory[128..], [0xff; 128]);
 }
+
+#[test]
+fn arm_hints_system_and_memory_inventory() {
+    for word in (0..128).map(|n| 0xd503201fu32 | (n << 5)).chain([
+        0xd50330ff, 0xd4000021, 0xd41fffe1, 0xdac01420, 0xf8bfc020, 0xc81f7c20, 0xc8bf7c20,
+        0xf8400820, 0xf8000820, 0x5c000040, 0x9c000040, 0x1c000040, 0x4e20cc00, 0x4ea0cc00,
+        0x4f801000, 0x5f801000, 0x4f805000,
+    ]) {
+        for host in [Arm, X86] {
+            translate(Arm, host, Default::default(), 0, &word.to_le_bytes())
+                .unwrap_or_else(|_| panic!("{word:08x}"));
+        }
+    }
+    let mut cpu = Cpu::new();
+    cpu.slots[31] = 123;
+    cpu.slots[0] = 7;
+    cpu.slots[1] = 32;
+    cpu.run(Arm, &0xc8bf7c20u32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.memory[32], 7);
+    cpu.run(Arm, &0xc81f7c20u32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[31], 123);
+    cpu.run(Arm, &0xf8400820u32.to_le_bytes()).unwrap();
+    assert_eq!(&cpu.slots[..2], &[7, 32]);
+    cpu.run(Arm, &0xd53b0020u32.to_le_bytes()).unwrap();
+    assert_ne!(cpu.slots[0] & (1 << 31), 0);
+}
+
+#[test]
+fn arm_barriers_on_tso() {
+    for (word, count) in [
+        (0xd5033bbfu32, 1),
+        (0xd50339bf, 0),
+        (0xd5033abf, 0),
+        (0xd5033fdf, 0),
+        (0xd50b7b20, 0),
+        (0xc8dffc20, 0),
+        (0xc89ffc20, 1),
+        (0xc85ffc20, 0),
+    ] {
+        let block = translate(Arm, X86, Default::default(), 0, &word.to_le_bytes()).unwrap();
+        assert_eq!(
+            block
+                .code
+                .windows(3)
+                .filter(|w| *w == [0x0f, 0xae, 0xf0])
+                .count(),
+            count,
+            "{word:x}"
+        );
+    }
+}

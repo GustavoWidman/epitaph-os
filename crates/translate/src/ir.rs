@@ -120,7 +120,9 @@ pub(super) enum Op {
     /// Store two computed words with one 128-bit transfer. The
     /// operands are the address, low word and this high word.
     StoreQuad(Value),
-    Fence,
+    Fence {
+        full: bool,
+    },
     Sse(crate::simd::Sse, u8),
     ReadMxcsr,
     WriteMxcsr,
@@ -360,7 +362,11 @@ impl Builder {
         self.alu(Xor, no, self.alu(And, m, self.alu(Xor, yes, no)))
     }
     pub(super) fn fence(&self) {
-        self.step(Op::Fence, Imm(0), Imm(0));
+        self.step(Op::Fence { full: true }, Imm(0), Imm(0));
+    }
+    /// An ordering constraint already satisfied by x86 TSO.
+    pub(super) fn ordered(&self) {
+        self.step(Op::Fence { full: false }, Imm(0), Imm(0));
     }
     pub(super) fn atomic(&self, op: Atomic, bits: u8, address: Value, source: Value) -> Value {
         self.step(Op::Atomic(bits, op), address, source)
@@ -583,7 +589,7 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
                     | Op::Crc { .. }
                     | Op::Population
             );
-            fault |= effect;
+            fault |= effect && !matches!(step.op, Op::Fence { .. });
             // An unused arithmetic result can still raise an exception.
             step.live |=
                 effect || matches!(step.op, Op::Sse(..) | Op::Float(..) | Op::SignedFloat(_));

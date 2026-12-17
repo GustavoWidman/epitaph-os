@@ -21,7 +21,6 @@ use crate::{Exit, TLS};
 
 const SP: u8 = 31;
 const LR: u8 = 30;
-const XPACLRI: u32 = 0xd50320ff;
 const NOP: u32 = 0xd503201f;
 const CNTFRQ_EL0: u32 = 0xd53be000;
 const CNTVCT_EL0: u32 = 0xd53be040;
@@ -80,11 +79,10 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
     let bits = i.bits();
     let next = pc.wrapping_add(4);
     match w {
-        // Without branch protection or pointer authentication these
-        // landing pads and stack signing instructions are architectural hints.
-        NOP | XPACLRI | 0xd503251f /* CHKFEAT */ | 0xd503233f | 0xd503237f | 0xd50323bf | 0xd50323ff => {}
-        _ if w & 0xffffff3f == 0xd503241f => {}
-        ISB => b.fence(),
+        // HINT includes YIELD, event hints, disabled extensions and
+        // unallocated encodings. None needs a guest state change.
+        _ if w & 0xfffff01f == NOP => {}
+        ISB | 0xd50330ff /* SB */ => b.ordered(),
         // FMADD, FMSUB, FNMADD and FNMSUB share the single-rounding
         // implementation with x86. FMSUB subtracts the product.
         _ if w & 0xff800000 == 0x1f000000 => {
@@ -121,11 +119,11 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         }
         // DC CVAU and IC IVAU. Executable writes already detach the
         // translations. Preserve ordering with respect to publication.
-        _ if matches!(w & !31,0xd50b7b20|0xd50b7520) => b.fence(),
+        _ if matches!(w & !31,0xd50b7b20|0xd50b7520) => b.ordered(),
         _ if w & !31 == CNTFRQ_EL0 => put(b, d, Imm(1_000_000_000)),
         _ if w & !31 == CNTVCT_EL0 => b.exit.set(Some(Exit::Counter(Some(d)))),
         // 64-byte lines. Stores to translated pages invalidate the code.
-        _ if w & !31 == CTR_EL0 => put(b, d, Imm((3 << 28) | (4 << 16) | 4)),
+        _ if w & !31 == CTR_EL0 => put(b, d, Imm((1 << 31) | (3 << 28) | (4 << 16) | 4)),
         // Prefetch hints need no guest access and cannot fault.
         _ if matches!(w & 0xffc00000, 0xf9800000)
             || w & 0xffe04c00 == 0xf8a04800
@@ -225,7 +223,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 },
             )
         }
-        SVC => b.exit.set(Some(Exit::Trap)),
+        _ if w & 0xffe0001f == SVC => b.exit.set(Some(Exit::Trap)),
         _ if w & 0xffdfffe0 == 0xd51b4200 => {
             let mut packed = Imm(0);
             for (flag, shift) in [
@@ -430,6 +428,11 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             };
             put(b, d, b.low(value, bits))
         }
+        _ if w & 0x7ffffc00 == 0x5ac01400 => {
+            let sign=b.alu(Sar,b.signed(reg(n),bits),Imm(63));
+            let changes=b.low(b.alu(Xor,reg(n),sign),bits);
+            put(b,d,b.alu(Sub,b.alu(Clz,changes,Imm(0)),Imm((65-bits).into())))
+        }
         _ if w & 0x7ffffc00 == 0x5ac01000 => {
             let zeros = b.alu(Clz, b.low(reg(n), bits), Imm(0));
             put(b, d, b.alu(Sub, zeros, Imm((64 - bits).into())))
@@ -478,6 +481,10 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         }
         _ if w & 0xbf000000 == 0x0d000000 => elements::single_structure(b, &i)?,
         _ if w & 0xbf200000 == 0x0c000000 => structures(b, &i)?,
+        _ if w & 0x3f000000 == 0x1c000000 && i.field(30,2)<3 => {
+            let addr=Imm(pc.wrapping_add(i.offset(5,19,2)));
+            memory::transfer(b,addr,d,32<<i.field(30,2),true,true);
+        }
         _ if w & 0x3b000000 == 0x18000000 && !i.bit(26) => {
             let addr = Imm(pc.wrapping_add(i.offset(5, 19, 2)));
             let value = match i.field(30, 2) {
@@ -503,27 +510,33 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 b.write(crate::EXPECTED, value);
                 put(b, d, value);
                 if i.bit(15) {
-                    b.fence()
+                    b.ordered()
                 }
             } else {
-                if m == SP || m == d || m == n {
+                if m != SP && (m == d || m == n) {
                     return None;
                 }
                 let held = b.alu(Eq, Reg(crate::RESERVATION), tag);
                 b.step(crate::ir::Op::SkipZero(Some(m)), held, Imm(next));
                 let old = b.atomic(Atomic::Compare(crate::EXPECTED), width, addr, reg(d));
-                b.write(m, b.invert(b.alu(Eq, old, Reg(crate::EXPECTED))));
+                put(b,m, b.invert(b.alu(Eq, old, Reg(crate::EXPECTED))));
                 b.jump(Imm(next), Exit::Direct(next))
             }
         }
-        _ if w & 0xfffff0ff == 0xd50330bf || w & 0xfffff0ff == 0xd503309f => b.fence(),
+        _ if w & 0xfffff0ff == 0xd50330bf || w & 0xfffff0ff == 0xd503309f => {
+            if matches!(i.field(8,2),1|2) { b.ordered() } else { b.fence() }
+        }
+        _ if w & 0x3ffffc00 == 0x38bfc000 => {
+            put(b,d,b.load(Reg(n),8 << i.field(30,2)));
+            b.ordered();
+        }
         _ if w & 0x3fbffc00 == 0x089ffc00 => {
             let width = 8 << i.field(30, 2);
             if i.bit(22) {
                 put(b, d, b.load(Reg(n), width));
-                b.fence()
+                b.ordered()
             } else {
-                b.fence();
+                b.ordered();
                 b.store(Reg(n), width, reg(d));
                 b.fence()
             }
@@ -545,7 +558,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             };
             put(b, d, b.atomic(kind, width, Reg(n), source))
         }
-        _ if w & 0x3fa07c00 == 0x08a07c00 && m != SP => {
+        _ if w & 0x3fa07c00 == 0x08a07c00 => {
             let width = 8 << i.field(30, 2);
             put(b, m, b.atomic(Atomic::Compare(m), width, Reg(n), reg(d)))
         }
@@ -585,10 +598,10 @@ fn exclusive_pair(b: &Builder, i: &Word, next: u64) -> Option<()> {
             put(b, second, high);
         }
         if i.bit(15) {
-            b.fence()
+            b.ordered()
         }
     } else {
-        if status == SP || [first, second, base].contains(&status) {
+        if status != SP && [first, second, base].contains(&status) {
             return None;
         }
         let held = b.alu(Eq, Reg(crate::RESERVATION), tag);

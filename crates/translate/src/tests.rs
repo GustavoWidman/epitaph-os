@@ -36,7 +36,9 @@ impl Cpu {
             temps[id] = match s.op {
                 Op::SkipZero(status) if x == 0 => {
                     if let Some(r) = status {
-                        self.slots[r as usize] = 1;
+                        if r != 31 {
+                            self.slots[r as usize] = 1;
+                        }
                         self.slots[RESERVATION as usize] = 0;
                     }
                     self.slots[PC as usize] = y;
@@ -78,7 +80,7 @@ impl Cpu {
                     }
                     0
                 }
-                Op::Fence => 0,
+                Op::Fence { .. } => 0,
                 Op::Sse(crate::simd::Sse::Compare(_), _) => 0,
                 Op::Sse(_, _) => unreachable!("conversion tests execute emitted code"),
                 Op::ReadMxcsr => self.slots[MXCSR as usize],
@@ -153,7 +155,9 @@ impl Cpu {
                         ir::Atomic::Xor => old ^ y,
                         ir::Atomic::Swap => y,
                         ir::Atomic::Compare(r)
-                            if old == self.slots[r as usize] & ir::mask(bits) =>
+                            if old
+                                == (if r == 31 { 0 } else { self.slots[r as usize] })
+                                    & ir::mask(bits) =>
                         {
                             y
                         }
