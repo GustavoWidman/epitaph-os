@@ -12,6 +12,8 @@ struct stack { void *base; int flags; word size; };
 extern int sigaction(int, const struct action *, struct action *);
 extern int sigaltstack(const struct stack *, struct stack *);
 extern int raise(int);
+extern long syscall(long,...);
+extern int fork(void),waitpid(int,int *,int);
 extern int setitimer(int, const long *, long *);
 extern int pipe(int *);
 extern long read(int, void *, word);
@@ -66,6 +68,24 @@ int main(void) {
     if (sigaltstack(&stack, 0) || sigaction(ILL, &action, 0) ||
         sigaction(SEGV, &action, 0) || sigaction(ALRM, &action, 0) ||
         sigaction(USR1, &action, 0)) return 1;
+    int child = fork(), status;
+    if (child == 0) {
+        action.flags = SIGINFO;
+        if (sigaction(SEGV, &action, 0)) _exit(26);
+#ifdef __x86_64__
+        __asm__ volatile("xor %%esp,%%esp; mov (%%rsp),%%rax" ::: "memory");
+#else
+        __asm__ volatile("mov x0,#0; mov sp,x0; ldr x0,[sp]" ::: "memory");
+#endif
+        __builtin_unreachable();
+    }
+    if (child < 0 || waitpid(child,&status,0) != child || (status & 127) != SEGV) return 27;
+#ifdef __x86_64__
+    word gs, magic = 0x12345678, readback;
+    if (syscall(158,0x1001,&magic) || syscall(158,0x1004,&gs) || gs != (word)&magic) return 28;
+    __asm__ volatile("mov %%gs:0,%0" : "=r"(readback) :: "memory");
+    if (readback != magic || syscall(158,0x1001,0)) return 29;
+#endif
     if (raise(USR1) || count != 1) return 2;
     word value, vector;
 #ifdef __x86_64__

@@ -25,6 +25,37 @@ pub const fn number(op: Sysno) -> u64 {
     HOST.syscall_number(op).unwrap() as u64
 }
 
+// A failed guest frame must terminate with the signal's wait status.
+// Forced synchronous faults also reset a blocked signal to SIG_DFL.
+pub fn fatal(signo: i32, address: u64) -> ! {
+    let action = [0u64; 4];
+    let mask = 1u64 << (signo - 1);
+    // SAFETY: the action and signal set live through the calls. The
+    // remaining calls take only kernel identifiers and signal numbers.
+    unsafe {
+        let _ = call(
+            number(Sysno::rt_sigaction),
+            [signo as u64, action.as_ptr() as u64, 0, 8, 0, 0],
+        );
+        if signo == 6 {
+            let _ = call(
+                number(Sysno::rt_sigprocmask),
+                [1, &raw const mask as u64, 0, 8, 0, 0],
+            );
+            if let (Ok(pid), Ok(tid)) = (
+                call(number(Sysno::getpid), [0; 6]),
+                call(number(Sysno::gettid), [0; 6]),
+            ) {
+                let _ = call(number(Sysno::tgkill), [pid, tid, 6, 0, 0, 0]);
+            }
+        }
+    }
+    // A filter may prohibit tgkill. A forced fault still goes through
+    // signal selection, including tracing and core dump policy.
+    let _ = epitaph::translation::signal(Some(&crate::signal::fault(11, address)), 0);
+    exit(128 + signo as u64)
+}
+
 pub fn exit(status: u64) -> ! {
     // SAFETY: exit_group takes a status and terminates the process.
     unsafe {

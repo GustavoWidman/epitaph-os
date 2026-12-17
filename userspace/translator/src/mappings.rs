@@ -119,8 +119,8 @@ impl Maps {
         self.at(address) & (WRITE | EXEC) == WRITE | EXEC
     }
 
-    pub fn frozen(&self, r: Range<u64>) -> bool {
-        self.protected.range(r).next().is_some()
+    pub fn first_frozen(&self, r: Range<u64>) -> Option<u64> {
+        self.protected.range(r).next().copied()
     }
 
     /// Return each affected guest root once. A stale reverse association

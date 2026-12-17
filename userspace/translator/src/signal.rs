@@ -45,7 +45,7 @@ pub fn deliver(s: &mut State, raised: Option<&Siginfo>) {
     }
     if has && frame::push(s, &d).is_none() {
         if d.info.si_signo == 11 {
-            crate::system::exit(139)
+            crate::system::fatal(11, s.r[SP])
         }
         deliver(s, Some(&fault(11, s.r[SP])));
     }

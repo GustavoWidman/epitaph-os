@@ -163,10 +163,19 @@ pub fn handle(s: &mut State) -> bool {
                 (Arch::X86, 4) => Sysno::getcpu,
                 _ => Sysno::getrandom,
             };
-            // SAFETY: the selected calls take the program's own pointers.
-            unsafe { program_call(ABI.syscall_number(op).unwrap().into(), args) }
-                .map(|v| v as i64)
-                .map_err(|e| -i64::from(e.0))
+            // The fifth argument selects the opaque-state query. A
+            // successful zero-byte read would leave its output uninitialized.
+            if op == Sysno::getrandom && a == 0 && args[4] == u64::MAX {
+                Err(-38)
+            } else {
+                if op == Sysno::getrandom {
+                    crate::dispatch::unprotect(a, b);
+                }
+                // SAFETY: the selected calls take the program's own pointers.
+                unsafe { program_call(ABI.syscall_number(op).unwrap().into(), args) }
+                    .map(|v| v as i64)
+                    .map_err(|e| -i64::from(e.0))
+            }
         }
     };
     s.r[0] = result.unwrap_or_else(|e| e) as u64;

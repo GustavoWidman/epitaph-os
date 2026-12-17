@@ -52,7 +52,7 @@ struct Reader<'a> {
     pos: usize,
     rex: u8,
     word: bool,
-    fs: bool,
+    segment: Option<u8>,
     short_addr: bool,
     repeat: u8,
     lock: bool,
@@ -66,7 +66,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         pos: 0,
         rex: 0,
         word: false,
-        fs: false,
+        segment: None,
         short_addr: false,
         repeat: 0,
         lock: false,
@@ -81,8 +81,9 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             0xf0 => r.lock = true,
             0x66 => r.word = true,
             0x67 => r.short_addr = true,
-            0x64 => r.fs = true,
-            0x2e | 0x3e | 0x26 | 0x36 => r.fs = false,
+            0x64 => r.segment = Some(TLS),
+            0x65 => r.segment = Some(crate::X86_GS),
+            0x2e | 0x3e | 0x26 | 0x36 => r.segment = None,
             0xf2 | 0xf3 => r.repeat = byte,
             _ => break byte,
         }
@@ -193,8 +194,8 @@ impl Reader<'_> {
         if self.short_addr {
             addr = self.b.low(addr, 32)
         }
-        if segment && self.fs {
-            addr = self.b.alu(Add, addr, Reg(TLS))
+        if let Some(base) = self.segment.filter(|_| segment) {
+            addr = self.b.alu(Add, addr, Reg(base))
         }
         Some(addr)
     }

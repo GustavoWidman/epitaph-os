@@ -47,7 +47,7 @@ const SP: usize = match GUEST {
 #[panic_handler]
 fn panic(message: &core::panic::PanicInfo<'_>) -> ! {
     system::log(format_args!("translator: {message}\n"));
-    system::exit(127)
+    system::fatal(6, 0)
 }
 
 // SAFETY: _start has no caller. Pass the untouched kernel stack as

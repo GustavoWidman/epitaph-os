@@ -55,7 +55,7 @@ impl Reader<'_> {
             long: control & 4 != 0,
         };
         // VEX.LIG scalar forms always use one 128-bit register.
-        if matches!((map,v.prefix,v.op),(1,2|3,0x10|0x11|0x2a|0x2c|0x2d|0x51..=0x53|0x58..=0x5f|0xc2)|(1,0|1,0x2e|0x2f)|(3,1,0xa|0xb))
+        if matches!((map,v.prefix,v.op),(1,2|3,0x10|0x11|0x2a|0x2c|0x2d|0x51..=0x53|0x58..=0x5a|0x5c..=0x5f|0xc2)|(1,0|1,0x2e|0x2f)|(3,1,0xa|0xb))
         {
             v.long = false;
         }
@@ -344,7 +344,7 @@ impl Vex {
             rex: 0,
             word: self.prefix == 1,
             repeat: [0, 0, 0xf3, 0xf2][self.prefix as usize],
-            fs: false,
+            segment: None,
             short_addr: false,
             lock: false,
         };
