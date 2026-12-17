@@ -7,7 +7,9 @@ use crate::{
     system::{self, number},
     ABI, GUEST, HOST,
 };
-use abi::{resolve::RESOLVE_NO_SYMLINKS, OpenFlags as Flags, OpenHow, Pod, Sysno, AT_FDCWD};
+use abi::{
+    resolve::RESOLVE_NO_SYMLINKS, AtFlags, OpenFlags as Flags, OpenHow, Pod, Sysno, AT_FDCWD,
+};
 use alloc::{vec, vec::Vec};
 use epitaph::{call, Error};
 use translate::{Features, Unit};
@@ -234,7 +236,102 @@ impl File {
         true
     }
 
-    fn publish(dir: u64, data: &[u8]) -> bool {
+    fn reap_stale_temps(dir: u64, uid: u32) {
+        fn is_hex16(slice: &[u8]) -> bool {
+            slice.len() == 16 && slice.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        let mut ts = [0i64; 2];
+        // SAFETY: ts is a writable 16-byte timespec for CLOCK_REALTIME (0).
+        if unsafe {
+            call(
+                number(Sysno::clock_gettime),
+                [0, ts.as_mut_ptr() as u64, 0, 0, 0, 0],
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let now = ts[0];
+        let mut buf = [0u8; 4096];
+        let mut stale = Vec::<[u8; 48]>::new();
+        loop {
+            // SAFETY: buf is a writable 4096-byte buffer for getdents64.
+            let n = match unsafe {
+                call(
+                    number(Sysno::getdents64),
+                    [dir, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0],
+                )
+            } {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n as usize,
+            };
+            let mut pos = 0usize;
+            while pos + 19 < n && pos < buf.len() {
+                let reclen = u16::from_le_bytes([buf[pos + 16], buf[pos + 17]]) as usize;
+                if reclen < 20 || pos + reclen > n {
+                    break;
+                }
+                let raw = &buf[pos + 19..pos + reclen];
+                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                let name = &raw[..end];
+                if let Some(rest) = name
+                    .strip_prefix(b"units-arm.tmp.")
+                    .or_else(|| name.strip_prefix(b"units-x86.tmp."))
+                {
+                    if rest.len() == 33
+                        && rest[16] == b'.'
+                        && is_hex16(&rest[..16])
+                        && is_hex16(&rest[17..])
+                        && name.len() == 47
+                        && stale.len() < 64
+                    {
+                        let mut entry = [0u8; 48];
+                        entry[..47].copy_from_slice(name);
+                        let mut stat = Stat::zeroed();
+                        // SAFETY: entry is NUL-terminated and stat is writable through newfstatat.
+                        let ok = unsafe {
+                            call(
+                                number(Sysno::newfstatat),
+                                [
+                                    dir,
+                                    entry.as_ptr() as u64,
+                                    &raw mut stat as u64,
+                                    AtFlags::AT_SYMLINK_NOFOLLOW.0.into(),
+                                    0,
+                                    0,
+                                ],
+                            )
+                        }
+                        .is_ok();
+                        if ok
+                            && stat.st_mode & 0o170000 == 0o100000
+                            && stat.st_uid == uid
+                            && now.saturating_sub(stat.st_mtime as i64) > 3600
+                        {
+                            stale.push(entry);
+                        }
+                    }
+                }
+                pos += reclen;
+            }
+            if stale.len() >= 64 {
+                break;
+            }
+        }
+        for entry in stale {
+            // SAFETY: entry is a NUL-terminated filename resolved relative to dir.
+            unsafe {
+                let _ = call(
+                    number(Sysno::unlinkat),
+                    [dir, entry.as_ptr() as u64, 0, 0, 0, 0],
+                );
+            }
+        }
+    }
+
+    fn publish(dir: u64, uid: u32, data: &[u8]) -> bool {
+        Self::reap_stale_temps(dir, uid);
         // SAFETY: getpid takes no arguments and reads no user memory.
         let pid = unsafe { call(number(Sysno::getpid), [0; 6]) }.unwrap_or(0);
         for _ in 0..16 {
@@ -536,7 +633,7 @@ impl Archive {
             if let Some((dir, stat)) = File::open_dir(&self.path, self.uid) {
                 if stat.st_dev == self.dev && stat.st_ino == self.ino {
                     format::seal(&mut self.bytes);
-                    self.dirty = !File::publish(dir.0, &self.bytes);
+                    self.dirty = !File::publish(dir.0, self.uid, &self.bytes);
                     self.bytes.truncate(self.bytes.len() - 8);
                 }
             }
