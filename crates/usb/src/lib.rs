@@ -3,8 +3,11 @@
 #![forbid(unsafe_code)]
 extern crate alloc;
 pub mod bulk;
+pub mod cdc;
 pub mod descriptor;
 pub mod hid;
+pub mod ncm;
+pub mod rndis;
 pub mod xhci;
 
 /// The eight bytes of the setup stage, in bus order.
