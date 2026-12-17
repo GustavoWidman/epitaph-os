@@ -1,8 +1,10 @@
-//! Linux keyboard table lookups, composition and scan codes without device I/O.
+//! Keyboards without device I/O: Linux keyboard table lookups, composition and
+//! scan codes, and the protocol of the PC's keyboard controller.
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;
 
+pub mod i8042;
 mod us;
 use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 
