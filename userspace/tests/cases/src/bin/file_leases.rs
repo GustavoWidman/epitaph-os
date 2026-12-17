@@ -489,6 +489,108 @@ fn special_files() {
     });
 }
 
+fn overlay() {
+    namespaces::inside(0, || {
+        let layers = cases::overlays::Layers::new("/tmp/lease-overlay");
+        layers.put("upper/file", "data");
+        layers.put("low1/copy", "lower");
+        layers.mount("");
+        let read = |name: &str| must(File::open(layers.at(name)), name);
+        let write = |name: &str| {
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(O_NONBLOCK)
+                .open(layers.at(name))
+                .map_err(|error| error.raw_os_error().unwrap())
+        };
+        let refused = |file: &File, kind| {
+            expect(
+                fcntl(file, F_SETLEASE, kind),
+                Err(EAGAIN),
+                "other view open",
+            );
+        };
+        let direct = read("upper/file");
+        let other = read("merged/file");
+        refused(&direct, WRITE);
+        drop(other);
+        let other = must(write("merged/file"), "overlay writer");
+        refused(&direct, READ);
+        refused(&direct, WRITE);
+        drop(other);
+        set(&direct, READ);
+        expect(
+            write("merged/file").map(drop),
+            Err(EAGAIN),
+            "break through overlay",
+        );
+        signals::take(SIGIO);
+        check(&direct, UNLOCK);
+        set(&direct, UNLOCK);
+        drop(direct);
+
+        let merged = read("merged/file");
+        let other = must(write("upper/file"), "direct writer");
+        // Linux opens the real inode for the overlay but checks a lease
+        // taken through the overlay only against opens on that mount.
+        // Epitaph also protects the reverse direction.
+        if cases::turns::is_epitaph() {
+            refused(&merged, READ);
+            refused(&merged, WRITE);
+            drop(other);
+            set(&merged, WRITE);
+            listed(&merged, "ACTIVE", "WRITE");
+            expect(
+                write("upper/file").map(drop),
+                Err(EAGAIN),
+                "break through upper",
+            );
+            signals::take(SIGIO);
+            check(&merged, UNLOCK);
+            set(&merged, UNLOCK);
+
+            let second = layers.at("second");
+            must(fs::create_dir(&second), "second mount point");
+            must(fs::create_dir(layers.at("work2")), "second work directory");
+            let options = layers.options(",index=off").replace("/work,", "/work2,");
+            must(cases::overlays::mount(&second, &options), "share upper");
+            let writer = must(write("second/file"), "second overlay writer");
+            refused(&merged, READ);
+            refused(&merged, WRITE);
+            drop(writer);
+            set(&merged, READ);
+            expect(
+                write("second/file").map(drop),
+                Err(EAGAIN),
+                "break across mounts",
+            );
+            signals::take(SIGIO);
+            set(&merged, UNLOCK);
+            must(namespaces::umount(&second, 0), "unmount second overlay");
+
+            let before = read("merged/copy");
+            drop(must(write("merged/copy"), "copy up"));
+            let after = read("upper/copy");
+            refused(&after, WRITE);
+            drop(before);
+            set(&after, WRITE);
+            set(&after, UNLOCK);
+        } else {
+            set(&merged, WRITE);
+            drop(other);
+            drop(must(
+                write("upper/file"),
+                "direct open bypasses overlay lease",
+            ));
+            check(&merged, WRITE);
+            set(&merged, UNLOCK);
+        }
+        drop(merged);
+        layers.unmount();
+        must(fs::remove_dir_all(&layers.0), "remove layers");
+    });
+}
+
 fn limits() {
     let file = reader();
     let enabled = must(fs::read_to_string(ENABLE), "read leases-enable");
@@ -570,6 +672,7 @@ fn main() {
     holder_dies();
     chosen_signals();
     special_files();
+    overlay();
     racing_opens();
     limits();
     must(fs::remove_file(LINK), "unlink");
