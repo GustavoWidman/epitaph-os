@@ -133,7 +133,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             b.flags(op, x, y, b.low(b.alu(op, x, y), bits), bits);
             condition_flags(b, &i, cond)
         }
-        _ if matches!(w & 0xbfe0fc00, 0x0e003c00 | 0x0e001c00)
+        _ if matches!(w & 0xbfe0fc00, 0x0e003c00 | 0x0e002c00 | 0x0e001c00)
             || w & 0xffe08400 == 0x6e000400 => {
             let imm = i.field(16, 5);
             let size = imm.trailing_zeros();
@@ -145,11 +145,15 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             let at = Imm(u64::from(bit % 64));
             let half = (bit / 64) as u8;
             if !i.bit(29) && i.bit(13) {
-                if (width == 64) != i.bit(30) {
-                    return None;
-                }
                 let lane = Reg(crate::VECTOR + 2 * n + half);
-                put(b, d, b.low(b.alu(Shr, lane, at), width))
+                let value = b.alu(Shr,lane,at);
+                let output=if i.bit(30) {64} else {32};
+                let value=if !i.bit(12) && width<output {
+                    b.low(b.signed(value,width),output)
+                }else if i.bit(12) && (width==64)==i.bit(30) {
+                    b.low(value,width)
+                }else {return None;};
+                put(b,d,value)
             } else {
                 if !i.bit(30) {
                     return None;

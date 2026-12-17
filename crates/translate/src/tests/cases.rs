@@ -700,3 +700,22 @@ fn arm_move_lane_and_multiply_long() {
     cpu.run(Arm, &0x2e7ec19eu32.to_le_bytes()).unwrap();
     assert_eq!(cpu.slots[vector + 61], 0x00ffff00_00000000);
 }
+
+#[test]
+fn arm_vector_reductions_and_conversions() {
+    let mut cpu = Cpu::new();
+    let v = crate::VECTOR as usize;
+    cpu.slots[v] = u64::MAX;
+    // UADDLV H0,V0.8B
+    cpu.run(Arm, &0x2e303800u32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[v], 8 * 255);
+    cpu.slots[v + 62] = 1;
+    cpu.slots[v + 63] = 2;
+    // ADDP D30,V31.2D
+    cpu.run(Arm, &0x5ef1bbfeu32.to_le_bytes()).unwrap();
+    assert_eq!(&cpu.slots[v + 60..v + 62], &[3, 0]);
+    cpu.slots[v] = (-2.75f64).to_bits();
+    // FCVTZS D31,D0
+    cpu.run(Arm, &0x5ee1b81fu32.to_le_bytes()).unwrap();
+    assert_eq!(&cpu.slots[v + 62..v + 64], &[(-2i64) as u64, 0]);
+}

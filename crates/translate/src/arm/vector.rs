@@ -21,6 +21,21 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ if matches!(w & 0x9f20fc00, 0x0e20c000 | 0x0e208000 | 0x0e20a000) => {
             multiply_long(b, i, dst, x, y)?
         }
+        _ if w & 0xbf3ffc00 == 0x2e20b800 || w & 0xfffffc00 == 0x7ee0b800 => {
+            // NEG, vector or scalar doubleword.
+            let width = 8 << i.field(22, 2);
+            if width == 64 && !i.bit(30) {
+                return None;
+            }
+            for half in 0..2 {
+                let v = if half == 0 || i.bit(30) && !i.bit(28) {
+                    b.packed(Sub, width, Imm(0), Reg(x + half))
+                } else {
+                    Imm(0)
+                };
+                b.write(dst + half, v);
+            }
+        }
         _ if w & 0xfffffc00 == 0x7ee08800 => {
             // CMGE Dd,Dn,#0
             b.write(dst, b.alu(Sub, b.bit(Reg(x), 63), Imm(1)));
@@ -119,7 +134,7 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         }
         _ if w & 0xbf3ffc00 == 0x2e213800
             || (w & 0x9fc0fc00 == 0x0f00a400 && i.field(19, 4) != 0)
-            || w & 0x9f20dc00 == 0x0e201000 =>
+            || w & 0x9f20cc00 == 0x0e200000 =>
         {
             widen(b, i, dst, x, y)?
         }
@@ -244,9 +259,29 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             }));
             scalar(b.float(op, bits, a, c))
         }
-        _ if w & 0xffbe7c00 == 0x1e244000 => {
-            let mode = [0, 2, 1, 3][i.field(15, 2) as usize];
-            let (result, invalid, _) = crate::simd::round::integral(b, a, bits, Imm(mode));
+        _ if w & 0xffa0fc00 == 0x1e208800 => {
+            // FNMUL
+            let product = b.float(Float::Mul, bits, a, c);
+            scalar(b.alu(Xor, product, Imm(1 << (bits - 1))));
+        }
+        _ if w & 0xffa0fc00 == 0x7ea0d400 => {
+            scalar(b.low(b.float(Float::Sub, bits, a, c), bits - 1));
+        }
+        _ if w & 0xffbe7c00 == 0x1e244000 || matches!(w & 0xffbffc00, 0x1e264000 | 0x1e27c000) => {
+            let mode = if !i.bit(17) {
+                Imm([0, 2, 1, 3][i.field(15, 2) as usize])
+            } else if i.bit(16) {
+                // FRINTI takes the rounding direction from FPCR.
+                let control = Reg(crate::FPCR);
+                b.alu(
+                    Or,
+                    b.alu(Shl, b.bit(control, 22), Imm(1)),
+                    b.bit(control, 23),
+                )
+            } else {
+                Imm(4) // FRINTA, nearest with ties away from zero
+            };
+            let (result, invalid, _) = crate::simd::round::integral(b, a, bits, mode);
             b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), invalid));
             scalar(result)
         }
@@ -377,38 +412,22 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             b.write(dst, result[0]);
             b.write(dst + 1, result[1])
         }
-        _ if w & 0x9f3efc00 == 0x0e30a800 || w & 0xbf3ffc00 == 0x0e31b800 => {
-            let width = 8 << i.field(22, 2);
-            if width == 64 || (width == 32 && !i.bit(30)) {
-                return None;
-            }
-            let key = |v| {
-                if i.bit(29) {
-                    v
-                } else {
-                    b.alu(Xor, v, Imm(1 << (width - 1)))
-                }
-            };
-            let mut result = b.low(Reg(x), width);
-            let count = if i.bit(30) { 128 } else { 64 };
-            for bit in (width..count).step_by(width as usize) {
-                let v = b.low(
-                    b.alu(Shr, Reg(x + bit / 64), Imm(u64::from(bit % 64))),
-                    width,
-                );
-                result = if i.bit(12) {
-                    b.alu(Add, result, v)
-                } else {
-                    let less = b.alu(Less, key(v), key(result));
-                    if i.bit(16) {
-                        b.select(less, v, result)
-                    } else {
-                        b.select(less, result, v)
-                    }
-                }
-            }
-            b.write(dst, b.low(result, width));
-            b.write(dst + 1, Imm(0))
+        _ if w & 0x9f3efc00 == 0x0e30a800
+            || w & 0xbf3ffc00 == 0x0e31b800
+            || w & 0x9f3ffc00 == 0x0e303800 =>
+        {
+            reduce(b, i, dst, x)?
+        }
+        _ if w & 0xfffffc00 == 0x5ef1b800 => {
+            // ADDP Dd,Vn.2D
+            b.write(dst, b.alu(Add, Reg(x), Reg(x + 1)));
+            b.write(dst + 1, Imm(0));
+        }
+        _ if w & 0x9fbffc00 == 0x0ea1b800 || w & 0xdfbffc00 == 0x5ea1b800 => {
+            truncate_lanes(b, i, dst, x, bits)?;
+        }
+        _ if w & 0xbf80f400 == 0x0f809000 || w & 0xff80f400 == 0x5f809000 => {
+            multiply_element(b, i, dst, x, y, bits)?;
         }
         _ if matches!(
             w & 0xbf3ffc00,
@@ -567,7 +586,21 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                             b.lanes(Lane::Shift(!i.bit(29)), width, a, c)
                         }
                     }
+                    _ if packed & !0x20000000 == 0x0e209400 => {
+                        let width = 8 << i.field(22, 2);
+                        if width == 64 {
+                            return None;
+                        }
+                        let product = b.packed(Mul, width, a, c);
+                        b.packed(
+                            if i.bit(29) { Sub } else { Add },
+                            width,
+                            Reg(dst + half),
+                            product,
+                        )
+                    }
                     0x0ea01c00 => b.alu(Or, a, c),
+                    0x0ee01c00 => b.alu(Or, a, b.alu(Xor, c, Imm(u64::MAX))),
                     0x2e201c00 => b.alu(Xor, a, c),
                     0x0e601c00 => b.alu(And, a, b.alu(Xor, c, Imm(u64::MAX))),
                     _ if matches!(packed & !0x20000000, 0x0e203400 | 0x0e206400 | 0x0e206c00) => {
