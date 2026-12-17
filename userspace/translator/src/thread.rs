@@ -2,7 +2,7 @@
 //! paged. The first entry to the dispatcher touches none of their trailing pages.
 use crate::system::{map, READ, WRITE};
 use abi::Pod;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use epitaph::translation::{set_area, Area};
 use translate::State;
 
@@ -17,6 +17,7 @@ pub struct Thread {
     pub raised: abi::Siginfo,
     pub lookup: Table,
     pub epoch: AtomicU64,
+    exiting: AtomicBool,
 }
 
 // The stacks are outside the Rust borrow of the thread. Both the
@@ -121,6 +122,7 @@ impl Pool {
                 // pool. The lock prevents a second reservation.
                 unsafe {
                     (*ptr).epoch.store(0, Ordering::SeqCst);
+                    (*ptr).exiting.store(false, Ordering::Release);
                     (&raw mut (*ptr).state).write(state);
                     (&raw mut (*ptr).raised).write(abi::Siginfo::zeroed());
                     (&raw mut (*ptr).area.state).write(0);
@@ -141,6 +143,24 @@ impl Pool {
             }
         }
     }
+    pub fn exit(&self, current: *mut Thread) -> bool {
+        // SAFETY: current stays mapped in the pool until GONE.
+        unsafe { (*current).exiting.store(true, Ordering::Release) };
+        self.blocks.iter().all(|&address| {
+            let ptr = address as *mut Thread;
+            if ptr == current || Thread::gone(ptr) {
+                return true;
+            }
+            // SAFETY: pool mappings stay mapped and exiting is atomic.
+            unsafe { (*ptr).exiting.load(Ordering::Acquire) }
+        })
+    }
+
+    pub fn cancel_exit(current: *mut Thread) {
+        // SAFETY: current is the live calling thread.
+        unsafe { (*current).exiting.store(false, Ordering::Release) };
+    }
+
     pub fn release(ptr: *mut Thread) {
         // SAFETY: a failed clone never started. A fork child has private
         // copies of every other block and no kernel thread using them.

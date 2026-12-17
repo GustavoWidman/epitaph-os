@@ -26,11 +26,10 @@ pub fn handle(s: &mut State) {
     if shares {
         crate::dispatch::share();
     }
-    if matches!(
-        op,
-        Some(Sysno::exit_group | Sysno::exit | Sysno::execve | Sysno::execveat)
-    ) {
-        crate::dispatch::flush();
+    match op {
+        Some(Sysno::exit_group | Sysno::execve | Sysno::execveat) => crate::dispatch::flush(),
+        Some(Sysno::exit) => crate::dispatch::exit_thread(),
+        _ => {}
     }
     let result = match op {
         Some(Sysno::rt_sigreturn) => return crate::signal::restore(s),
@@ -116,6 +115,9 @@ pub fn handle(s: &mut State) {
             }
         }
     };
+    if op == Some(Sysno::exit) {
+        crate::dispatch::cancel_exit();
+    }
     if result == Err(Error(epitaph::translation::INTERRUPTED)) {
         return crate::signal::deliver(s, None);
     }
