@@ -2384,13 +2384,17 @@ fn claim(disk: &str) {
         let go = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                while !go.load(Ordering::Acquire) {}
+                while !go.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
                 for page in 0..PAGES {
                     first(page).store(MARK, Ordering::Relaxed);
                 }
             });
             scope.spawn(|| {
-                while !go.load(Ordering::Acquire) {}
+                while !go.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
                 for page in 0..PAGES {
                     if let Err(errno) = region.advise(page..page + 1, MADV_DONTNEED) {
                         fail(format!("MADV_DONTNEED failed with {errno}"));
