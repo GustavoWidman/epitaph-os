@@ -212,6 +212,17 @@ impl Session {
                 ),
             ]);
         }
+        if image == Image::Store && boot.expected.iter().any(|test| test == "store::usb_tools") {
+            disks.extend(
+                [
+                    "-device",
+                    "qemu-xhci,id=input",
+                    "-device",
+                    "usb-kbd,bus=input.0,port=1",
+                ]
+                .map(str::to_string),
+            );
+        }
         let card = match image {
             // For udev to name. What its services ask of the world would
             // leave the host otherwise.
