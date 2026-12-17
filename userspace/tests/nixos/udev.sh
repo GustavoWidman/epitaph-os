@@ -1,6 +1,9 @@
 # udev has gone through every device the kernel told it of, failed at none,
 # and has named the disk of the root and the network card.
 read -r deadline_ms < /etc/test-deadline-ms
+# The initramfs told udev of the disk already. The other devices it hears of
+# from this unit.
+systemctl start systemd-udev-trigger.service
 udevadm wait --settle --timeout=$((deadline_ms / 1250)) /dev/disk/by-label/epitaph-root || {
     udevadm settle --timeout=0 || echo "udev has events to go through"
     udevadm info --query=all --name="$(findmnt -no SOURCE / || echo /dev/vda1)"
