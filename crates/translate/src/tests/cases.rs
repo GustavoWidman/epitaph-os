@@ -51,6 +51,35 @@ fn exclusive_store_checks_the_reservation() {
 }
 
 #[test]
+fn exclusive_status_can_replace_the_base() {
+    // A JIT can reuse the address register once the store consumes it.
+    let load = 0xc85f7d0au32.to_le_bytes(); // LDXR X10,[X8]
+    let store = 0xc8087d0bu32.to_le_bytes(); // STXR W8,X11,[X8]
+    for (reserved, changed, status, want) in [
+        (false, false, 1, 7),
+        (true, false, 0, 99),
+        (true, true, 1, 8),
+    ] {
+        let mut cpu = Cpu::new();
+        cpu.slots[8] = 32;
+        cpu.slots[11] = 99;
+        cpu.memory[32] = 7;
+        if reserved {
+            cpu.run(Arm, &load).unwrap();
+        }
+        if changed {
+            cpu.memory[32] = 8;
+        }
+        cpu.run(Arm, &store).unwrap();
+        assert_eq!((cpu.slots[8], cpu.memory[32]), (status, want));
+        assert_eq!(cpu.slots[11], 99);
+    }
+    for host in [Arm, X86] {
+        translate(Arm, host, Features::default(), 0, &[load, store].concat()).unwrap();
+    }
+}
+
+#[test]
 fn bit_string_extends_before_its_base() {
     let mut cpu = Cpu::new();
     cpu.slots[1] = 64;
