@@ -56,6 +56,13 @@ fn aggregate_and_validate_both_formats() {
         let width = if wide { 4 } else { 2 };
         let table = block.len() - 12 * width;
         let entry = table + 4 * width;
+        let mut odd = block.clone();
+        let last = ranges[2].start + 1..ranges[2].end;
+        odd[entry + 4 * width..entry + 5 * width]
+            .copy_from_slice(&last.start.to_le_bytes()[..width]);
+        odd[entry + 5 * width..entry + 6 * width]
+            .copy_from_slice(&last.len().to_le_bytes()[..width]);
+        assert_eq!(p.input.frames(&odd).unwrap()[2], last);
         let next = table + if wide { 8 } else { 6 };
         for (pos, value) in [
             (8, 0),
