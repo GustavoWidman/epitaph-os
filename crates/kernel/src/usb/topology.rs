@@ -37,6 +37,7 @@ pub(super) struct Attached {
     pub(super) first_scan: bool,
     pub(super) storage: Vec<Arc<storage::Queue>>,
     pub(super) hid: Vec<input::Hid>,
+    pub(super) network: Option<Arc<super::network::Card>>,
 }
 pub(super) struct Bus {
     pub(super) roots: Vec<tree::Root>,
@@ -78,6 +79,9 @@ impl Bus {
 
     pub(super) fn remove(device: Attached) {
         device.dev.disconnect();
+        if let Some(card) = device.network {
+            card.remove();
+        }
         for hid in device.hid {
             hid.remove();
         }
