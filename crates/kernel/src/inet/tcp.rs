@@ -506,7 +506,10 @@ impl TcpSocket {
         let Some(pair) = &state.pair else {
             return false;
         };
-        connection.is_up_to_date()
+        // Direct delivery acknowledges even the bytes that fill the
+        // sender's buffer. A user timeout needs the peer's actual window.
+        connection.config.user_timeout.is_zero()
+            && connection.is_up_to_date()
             && pair.is_open()
             && !self.net.watches_lo()
             && state.local_path == Some(self.net.generation())

@@ -119,7 +119,8 @@ pub struct Connection {
     retries: u32,
 
     rto_at: Option<Instant>,
-    /// When data was first out with no acknowledgment since.
+    /// When data first waited for an acknowledgment or for a closed
+    /// window to reopen. A probe reply alone makes no progress.
     unacked_since: Option<Instant>,
     ack_at: Option<Instant>,
     persist_at: Option<Instant>,
@@ -1121,7 +1122,9 @@ impl Connection {
             self.snd_wl1 = seq;
             self.snd_wl2 = ack;
             if window > 0 && opened {
-                self.persist_at = None;
+                if self.persist_at.take().is_some() {
+                    self.unacked_since = None;
+                }
                 self.persist_probes = 0;
             }
         }
@@ -1592,6 +1595,7 @@ impl Connection {
             && self.snd_max == self.snd_una
             && self.persist_at.is_none()
         {
+            self.unacked_since.get_or_insert(now);
             self.persist_at = Some(now + self.rto());
         }
     }

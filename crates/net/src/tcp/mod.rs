@@ -59,8 +59,8 @@ pub struct Config {
     /// Retransmissions of a SYN before connecting fails, Linux's
     /// `tcp_syn_retries`.
     pub syn_retries: u32,
-    /// How long data may go without any acknowledgment before the connection
-    /// fails, zero for as long as retransmissions last.
+    /// How long data may wait for an acknowledgment or an open window
+    /// before the connection fails, zero for no user limit.
     pub user_timeout: Duration,
     /// The first segments are acknowledged at once.
     pub quick_ack: bool,
