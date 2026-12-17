@@ -733,3 +733,40 @@ fn failed_growth_keeps_contents_and_returns_reservations() -> Result<()> {
     check(&mut fs, id, &expected);
     Ok(())
 }
+
+#[test]
+fn missing_or_duplicate_superblock_rejected() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    // Swapping slot 0 and blank slot 1 after format leaves slot 0 missing.
+    let mut swapped = fs.disk.clone();
+    let s0 = swapped.sectors.remove(&0).unwrap();
+    swapped.sectors.insert(first_sector(1), s0.clone());
+    assert!(!cairn_check::check(&mut swapped).is_clean());
+    assert!(matches!(Volume::mount(swapped), Err(Error::Corrupt)));
+
+    // Copying slot 0 into slot 1 produces a duplicate generation.
+    let mut dup = fs.disk.clone();
+    dup.sectors.insert(first_sector(1), s0);
+    assert!(!cairn_check::check(&mut dup).is_clean());
+    assert!(matches!(Volume::mount(dup), Err(Error::Corrupt)));
+
+    // After two checkpoints, slot 0 holds generation 3 and slot 1 holds generation 2.
+    fs.file(ROOT, b"a", b"one")?;
+    fs.checkpoint()?;
+    fs.file(ROOT, b"b", b"two")?;
+    fs.checkpoint()?;
+    clean(&mut fs.disk);
+
+    // Zeroing slot 0 must fail rather than roll back to slot 1.
+    let mut missing0 = fs.disk.clone();
+    missing0.sectors.remove(&0);
+    assert!(!cairn_check::check(&mut missing0).is_clean());
+    assert!(matches!(Volume::mount(missing0), Err(Error::Corrupt)));
+
+    // Zeroing slot 1 when slot 0 is past generation 1 must fail.
+    let mut missing1 = fs.disk.clone();
+    missing1.sectors.remove(&first_sector(1));
+    assert!(!cairn_check::check(&mut missing1).is_clean());
+    assert!(matches!(Volume::mount(missing1), Err(Error::Corrupt)));
+    Ok(())
+}

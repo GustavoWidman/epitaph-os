@@ -229,19 +229,31 @@ impl<D: Device> Volume<D> {
         if disk.blocks() < BASE + 2 * space::MAP + tree::NODE_BLOCKS {
             return Err(Error::Corrupt);
         }
-        let mut best = None;
+        let mut blank = None;
+        let mut best: Option<(u64, u32, Super)> = None;
         for slot in 0..2 {
             let mut buf = [0; BLOCK];
             disk.read(slot, &mut buf)?;
             if buf == [0; BLOCK] {
+                blank = Some(slot);
                 continue;
             }
             let header = Super::parse(&buf, disk.blocks())?;
+            if best
+                .as_ref()
+                .is_some_and(|(g, _, _)| header.generation == *g)
+            {
+                return Err(Error::Corrupt);
+            }
             if best.as_ref().is_none_or(|(g, _, _)| header.generation > *g) {
                 best = Some((header.generation, slot, header));
             }
         }
-        best.ok_or(Error::Corrupt)
+        let best = best.ok_or(Error::Corrupt)?;
+        if blank.is_some_and(|slot| slot != 1 || best.0 != 1) {
+            return Err(Error::Corrupt);
+        }
+        Ok(best)
     }
 
     pub fn mount(mut disk: D) -> Result<Self> {
