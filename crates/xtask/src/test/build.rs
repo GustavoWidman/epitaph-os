@@ -248,7 +248,11 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             if user {
                 let tests = files(&user_tests, &binaries);
                 if needs(Initramfs::User, Some(Kernel::Linux)) {
-                    let modules = linux_modules::modules(target, &[&USER[..], &FILTER].concat())?;
+                    let mut wanted = [&USER[..], &FILTER].concat();
+                    if target == Target::X86_64 {
+                        wanted.extend(["i8042", "atkbd", "psmouse"]);
+                    }
+                    let modules = linux_modules::modules(target, &wanted)?;
                     build_test_initramfs(
                         target,
                         "user",

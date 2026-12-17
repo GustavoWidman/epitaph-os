@@ -1,5 +1,5 @@
 //! Interrupt numbers common to the two architectures. The first three
-//! identify local sources, the rest name the slots of PCI messages.
+//! identify local sources, the rest name the slots of devices.
 
 use crate::percpu::{self, MAX_CPUS};
 use alloc::{string::String, vec::Vec};
@@ -38,7 +38,7 @@ pub fn kick() {
 pub fn console() {
     hard(2);
 }
-pub(super) fn message(slot: usize) {
+pub(super) fn of_device(slot: usize) {
     hard(LOCAL.len() + slot);
 }
 
@@ -89,7 +89,9 @@ fn heading(width: usize) -> String {
 pub fn interrupts() -> String {
     let mut out = heading(4);
     for i in 0..HARD {
-        if i >= LOCAL.len() && super::HANDLERS[i - LOCAL.len()].get().is_none() {
+        let slot = i.checked_sub(LOCAL.len());
+        let served = slot.and_then(|slot| super::HANDLERS[slot].get());
+        if slot.is_some() && served.is_none() {
             continue;
         }
         let _ = write!(out, "{i:4}:");
@@ -99,7 +101,11 @@ pub fn interrupts() -> String {
         if let Some(name) = LOCAL.get(i) {
             let _ = writeln!(out, "  local  {name}");
         } else {
-            let _ = writeln!(out, "  PCI-MSI  msi-{}", i - LOCAL.len());
+            let slot = i - LOCAL.len();
+            let _ = match served.and_then(|served| served.line_of) {
+                Some(device) => writeln!(out, "  IO-APIC  {device}"),
+                None => writeln!(out, "  PCI-MSI  msi-{slot}"),
+            };
         }
     }
     out

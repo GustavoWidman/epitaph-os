@@ -248,7 +248,12 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     }
     command.args(RNG_ARGS);
     if options.screen && target == Target::Aarch64 {
-        command.args(["-device","qemu-xhci,id=input","-device","usb-kbd,bus=input.0,port=1"]);
+        command.args([
+            "-device",
+            "qemu-xhci,id=input",
+            "-device",
+            "usb-kbd,bus=input.0,port=1",
+        ]);
     }
     match options.screen {
         true => command.args(screen_args(target)),

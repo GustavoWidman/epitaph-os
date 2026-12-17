@@ -1,5 +1,5 @@
-//! Interrupts that devices raise by writing a message, MSI-X, and the stack
-//! every interrupt is served on.
+//! Interrupts of devices, which raise them by writing a message or by a line
+//! of their own, and the stack every interrupt is served on.
 //!
 //! The architecture turns each message into an interrupt number of its own,
 //! a local APIC vector or a GIC LPI, and names it by a slot in one table of
@@ -24,7 +24,13 @@ pub type Handler = Box<dyn Fn() + Send + Sync>;
 /// How many message-signalled interrupts the kernel hands out.
 pub const SLOTS: usize = 256;
 
-static HANDLERS: [Once<Handler>; SLOTS] = [const { Once::new() }; SLOTS];
+static HANDLERS: [Once<Served>; SLOTS] = [const { Once::new() }; SLOTS];
+
+struct Served {
+    handler: Handler,
+    /// The device, where the interrupt is a line of it.
+    line_of: Option<&'static str>,
+}
 
 /// What a device writes to raise one interrupt: `data` to `address`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,16 +49,35 @@ pub fn allocate_msi(
     let cpus: Vec<usize> = targets.iter().map(|&(cpu, _)| cpu).collect();
     let vectors = CurrentArch::allocate_msi(requester_id, &cpus)?;
     for (&(_, slot), (_, handler)) in vectors.iter().zip(targets) {
-        HANDLERS[slot].call_once(|| handler);
+        HANDLERS[slot].call_once(|| Served {
+            handler,
+            line_of: None,
+        });
     }
     Ok(vectors.into_iter().map(|(msi, _)| msi).collect())
 }
 
+/// Has `handler` run for the interrupt `slot`, which is a line of `device`.
+pub fn serve(slot: usize, device: &'static str, handler: Handler) -> Result<(), &'static str> {
+    let mut taken = true;
+    HANDLERS[slot].call_once(|| {
+        taken = false;
+        Served {
+            handler,
+            line_of: Some(device),
+        }
+    });
+    match taken {
+        true => Err("the line has a handler"),
+        false => Ok(()),
+    }
+}
+
 /// Runs the handler of `slot`, from the architecture's interrupt entry.
 pub fn dispatch(slot: usize) {
-    if let Some(handler) = HANDLERS.get(slot).and_then(Once::get) {
-        count::message(slot);
-        handler();
+    if let Some(served) = HANDLERS.get(slot).and_then(Once::get) {
+        count::of_device(slot);
+        (served.handler)();
     }
 }
 

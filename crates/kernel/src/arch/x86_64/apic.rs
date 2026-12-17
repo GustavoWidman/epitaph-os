@@ -11,13 +11,16 @@ use core::{
     sync::atomic::{fence, AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 
+use spin::Once;
+
 use super::{
     cpu::{self, outb, read_msr, write_msr},
     kvm,
 };
 use crate::{
-    acpi::{IoApic, Madt},
-    irq::Msi,
+    acpi::{IoApic, IsaOverride, Madt},
+    irq::{self, Handler, Msi},
+    log,
     mm::{paging::map_mmio, PhysAddr},
     mmio, percpu,
 };
@@ -77,13 +80,23 @@ static XAPIC_BASE: AtomicUsize = AtomicUsize::new(0);
 /// Whether the timers wait for a value of the TSC and not for a count.
 static TIMER_TAKES_DEADLINES: AtomicBool = AtomicBool::new(false);
 static CONSOLE_VECTOR: AtomicU8 = AtomicU8::new(0);
+static LINES: Once<Lines> = Once::new();
 static NEXT_MSI_VECTOR: AtomicU8 = AtomicU8::new(MSI_VECTORS.start);
 
 pub(super) fn init(madt: &Madt) {
     mask_pic();
     init_local_apic();
-    let io_apics: Vec<MappedIoApic> = madt.io_apics.iter().map(MappedIoApic::new).collect();
-    route_console(madt, &io_apics);
+    LINES.call_once(|| Lines {
+        io_apics: madt.io_apics.iter().map(MappedIoApic::new).collect(),
+        overrides: madt.isa_overrides.clone(),
+    });
+    route_console();
+}
+
+/// What the lines of old devices go through.
+struct Lines {
+    io_apics: Vec<MappedIoApic>,
+    overrides: Vec<IsaOverride>,
 }
 
 /// An I/O APIC with every input masked until something routes it.
@@ -142,31 +155,83 @@ pub(super) fn init_local_apic() {
     write(SPURIOUS, SOFTWARE_ENABLE | u32::from(SPURIOUS_VECTOR));
 }
 
-/// Sends the console's ISA IRQ, through any MADT override, to this CPU.
-fn route_console(madt: &Madt, io_apics: &[MappedIoApic]) {
-    let (gsi, flags) = madt
-        .isa_overrides
+/// Has `handler` run on this CPU for each interrupt of `device`, whose line is
+/// `isa_irq` on a PC. The handler quiets the device, if the line says so by
+/// its level.
+pub(super) fn serve_line(
+    isa_irq: u8,
+    device: &'static str,
+    handler: Handler,
+) -> Result<(), &'static str> {
+    let (input, vector) = find_line(isa_irq)?;
+    irq::serve(usize::from(vector), device, handler)?;
+    input.lead_to(vector);
+    Ok(())
+}
+
+/// An input of an I/O APIC, and how the line at it speaks.
+struct Input {
+    mmio: usize,
+    number: u32,
+    signal: u32,
+}
+
+impl Input {
+    /// Sends what comes in to this CPU.
+    fn lead_to(&self, vector: u8) {
+        let entry = IOREDTBL + 2 * self.number;
+        io_apic_write(self.mmio, entry + 1, id() << 24);
+        io_apic_write(self.mmio, entry, u32::from(vector) | self.signal);
+    }
+}
+
+/// Where the line `isa_irq` of a PC ends, which the firmware may have moved,
+/// and the vector for it.
+fn find_line(isa_irq: u8) -> Result<(Input, u8), &'static str> {
+    let Lines {
+        io_apics,
+        overrides,
+    } = LINES.get().ok_or("no I/O APIC yet")?;
+    let (gsi, flags) = overrides
         .iter()
-        .find(|o| o.source == COM1_ISA_IRQ)
-        .map_or((u32::from(COM1_ISA_IRQ), 0), |o| (o.gsi, o.flags));
+        .find(|o| o.source == isa_irq)
+        .map_or((u32::from(isa_irq), 0), |o| (o.gsi, o.flags));
     let io_apic = io_apics
         .iter()
         .find(|io_apic| (io_apic.gsi_base..io_apic.gsi_base + io_apic.inputs).contains(&gsi))
-        .expect("no I/O APIC serves the console IRQ");
-    let (mmio, input) = (io_apic.mmio, gsi - io_apic.gsi_base);
+        .ok_or("no I/O APIC serves the line")?;
+    let vector = u8::try_from(gsi)
+        .ok()
+        .and_then(|gsi| gsi.checked_add(GSI_VECTOR_BASE))
+        .filter(|&vector| vector < MSI_VECTORS.start)
+        .ok_or("no vector for the line")?;
 
     // MPS INTI flags: polarity 0b11 is active low and trigger 0b11 is
     // level; anything else keeps the ISA default, active high and edge.
-    let mut low = u32::from(GSI_VECTOR_BASE) + gsi;
+    let mut signal = 0;
     if flags & 0b11 == 0b11 {
-        low |= REDIRECT_ACTIVE_LOW;
+        signal |= REDIRECT_ACTIVE_LOW;
     }
     if (flags >> 2) & 0b11 == 0b11 {
-        low |= REDIRECT_LEVEL;
+        signal |= REDIRECT_LEVEL;
     }
-    io_apic_write(mmio, IOREDTBL + 2 * input + 1, id() << 24);
-    io_apic_write(mmio, IOREDTBL + 2 * input, low);
-    CONSOLE_VECTOR.store(low as u8, Ordering::Relaxed);
+    let input = Input {
+        mmio: io_apic.mmio,
+        number: gsi - io_apic.gsi_base,
+        signal,
+    };
+    Ok((input, vector))
+}
+
+/// Sends the console's interrupts to this CPU.
+fn route_console() {
+    match find_line(COM1_ISA_IRQ) {
+        Ok((input, vector)) => {
+            CONSOLE_VECTOR.store(vector, Ordering::Relaxed);
+            input.lead_to(vector);
+        }
+        Err(why) => log!(Warning, "Epitaph serial input: {why}"),
+    }
 }
 
 fn io_apic_read(mmio: usize, register: u32) -> u32 {
@@ -265,8 +330,8 @@ pub(super) fn handle_irq(vector: u8, user: bool) {
         return;
     } else if vector == CONSOLE_VECTOR.load(Ordering::Relaxed) {
         crate::console::on_input_interrupt();
-    } else if MSI_VECTORS.contains(&vector) {
-        crate::irq::dispatch(usize::from(vector));
+    } else {
+        irq::dispatch(usize::from(vector));
     }
     acknowledge();
 }

@@ -13,6 +13,7 @@ mod debug;
 mod exception;
 mod fpu;
 mod gdt;
+pub(crate) mod i8042;
 mod idt;
 mod kvm;
 mod paging;
