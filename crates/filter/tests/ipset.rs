@@ -215,3 +215,67 @@ fn released_memory_can_be_reused() {
     assert_eq!(status(world.ipset(&ipset(4, 7, b"", |_| {}))), 0);
     world.load(&table);
 }
+
+#[test]
+fn counter_comparisons_see_the_current_packet_unless_updates_are_disabled() {
+    for revision in [3, 4] {
+        for (flags, wanted, second) in [(0u32, 1u64, Outcome::Drop), (8, 0, Outcome::Accept)] {
+            let mut world = World::new();
+            create(&world, b"s", b"hash:ip", 8);
+            assert_eq!(ip(&world, 9, b"s", 0x0a000005), 0);
+            let mut info = [0; 48];
+            info[2] = 1;
+            info[3] = 2;
+            let (op, value) = if revision == 3 { (8, 16) } else { (16, 8) };
+            info[op] = 1;
+            info[value..value + 8].copy_from_slice(&wanted.to_ne_bytes());
+            info[40..44].copy_from_slice(&flags.to_ne_bytes());
+            world.load(
+                &Batch::new(2)
+                    .table()
+                    .base("f", "filter", (hook::FORWARD, 0), DROP)
+                    .rule(
+                        "f",
+                        &[
+                            extension("match", "set", revision, &info),
+                            verdict(ACCEPT, None),
+                        ],
+                    )
+                    .end(),
+            );
+            assert_eq!(fate(&world), Outcome::Accept);
+            assert_eq!(fate(&world), second);
+        }
+    }
+}
+
+#[test]
+fn target_revisions_add_the_source_and_delete_the_destination() {
+    for revision in 0..=3 {
+        let mut world = World::new();
+        create(&world, b"s", b"hash:ip", 0);
+        assert_eq!(ip(&world, 9, b"s", 0xc0000205), 0);
+        let mut info = vec![0; [64, 8, 16, 24][revision as usize]];
+        if revision == 0 {
+            info[4] = 1;
+            info[36] = 2;
+        } else {
+            info[2] = 1;
+            info[3] = 2;
+            info[6] = 1;
+        }
+        if revision == 3 {
+            info[8..10].fill(0xff);
+        }
+        world.load(
+            &Batch::new(2)
+                .table()
+                .base("f", "filter", (hook::FORWARD, 0), ACCEPT)
+                .rule("f", &[extension("target", "SET", revision, &info)])
+                .end(),
+        );
+        assert_eq!(fate(&world), Outcome::Accept);
+        assert_eq!(ip(&world, 11, b"s", 0x0a000005), 0);
+        assert_eq!(ip(&world, 11, b"s", 0xc0000205), -4103);
+    }
+}
