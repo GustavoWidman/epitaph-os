@@ -16,6 +16,7 @@ mod mappings;
 mod process;
 mod recover;
 mod signal;
+mod sources;
 mod start;
 mod system;
 mod thread;

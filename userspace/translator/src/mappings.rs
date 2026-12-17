@@ -43,7 +43,7 @@ pub struct Maps {
     boundaries: BTreeMap<u64, u64>,
     protected: BTreeSet<u64>,
     // One root may cover many pages, including speculative successors.
-    sources: BTreeMap<u64, BTreeSet<u64>>,
+    pub sources: crate::sources::Sources,
 }
 impl Maps {
     fn at(&self, address: u64) -> u64 {
@@ -121,16 +121,6 @@ impl Maps {
 
     pub fn first_frozen(&self, r: Range<u64>) -> Option<u64> {
         self.protected.range(r).next().copied()
-    }
-
-    /// Return each affected guest root once. A stale reverse association
-    /// can only cause extra invalidation, never a missed write.
-    pub fn take(&mut self, r: Range<u64>) -> BTreeSet<u64> {
-        let mut victims = BTreeSet::new();
-        while let Some((&key, _)) = self.sources.range(r.clone()).next() {
-            victims.append(&mut self.sources.remove(&key).unwrap());
-        }
-        victims
     }
 
     pub fn thaw(&mut self, r: Range<u64>) {
@@ -214,7 +204,7 @@ impl<'a> Fetch<'a> {
             if read == 0 {
                 break;
             }
-            maps.sources.entry(p).or_default().insert(self.root);
+            maps.sources.record(p, self.root);
             if writable {
                 self.check
                     .borrow_mut()
