@@ -646,3 +646,73 @@ fn arm_barriers_on_tso() {
         );
     }
 }
+
+#[test]
+fn x86_register_and_locked_forms() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = 0xdead_3412;
+    cpu.run(X86, &[0x86, 0xe0]).unwrap();
+    assert_eq!(cpu.slots[0], 0xdead_1234);
+    cpu.run(X86, &[0x0f, 0xc0, 0xe0]).unwrap();
+    assert_eq!(cpu.slots[0], 0xdead_3446);
+    cpu.run(X86, &[0x0f, 0xb0, 0xcc]).unwrap();
+    assert_eq!(cpu.slots[0], 0xdead_3434);
+    cpu.slots[1] = 32;
+    cpu.slots[2] = 7;
+    cpu.memory[32] = 0xff;
+    cpu.slots[C as usize] = 1;
+    for (bytes, want) in [
+        ([0xf0, 0x10, 0x11], 7),
+        ([0xf0, 0x18, 0x11], 255),
+        ([0xf0, 0xf6, 0x19], 1),
+        ([0xf0, 0xf6, 0x11], 254),
+    ] {
+        cpu.run(X86, &bytes).unwrap();
+        assert_eq!(cpu.memory[32], want);
+        for host in [X86, Arm] {
+            translate(
+                X86,
+                host,
+                Features {
+                    lse: true,
+                    ..Default::default()
+                },
+                0,
+                &bytes,
+            )
+            .unwrap();
+        }
+    }
+    assert!(cpu.run(X86, &[0xf0, 0x0f, 0xc1, 0xc8]).is_err());
+    assert!(cpu.run(X86, &[0xf0, 0x90]).is_err());
+    assert!(cpu.run(X86, &[0x8d, 0xc1]).is_err());
+}
+
+#[test]
+fn x86_hints_wait_enter_and_scalar_vex() {
+    let mut cpu = Cpu::new();
+    cpu.slots[4] = 128;
+    cpu.slots[5] = 192;
+    cpu.run(X86, &[0xc8, 16, 0, 0]).unwrap();
+    assert_eq!(&cpu.slots[4..6], &[104, 120]);
+    cpu.run(X86, &[0xc9]).unwrap();
+    assert_eq!(&cpu.slots[4..6], &[128, 192]);
+    cpu.run(X86, &[0x9b, 0xd9, 0xd0]).unwrap();
+    for op in 0x18..=0x1e {
+        cpu.run(X86, &[0x0f, op, 0xa4, 0x24, 0, 0, 0, 1]).unwrap();
+        assert_eq!(cpu.slots[PC as usize], 8);
+    }
+    cpu.slots[1] = u64::MAX;
+    cpu.run(X86, &[0x63, 0xc1]).unwrap();
+    assert_eq!(cpu.slots[0], 0xffff_ffff);
+    cpu.run(X86, &[0xf6, 0xc8, 1]).unwrap();
+    assert_eq!(cpu.slots[Z as usize], 0);
+    for host in [X86, Arm] {
+        let run = |v| {
+            translate(X86, host, Default::default(), 0, &[0xc5, v, 0x58, 0xc1])
+                .unwrap()
+                .code
+        };
+        assert_eq!(run(0xfe), run(0xfa));
+    }
+}

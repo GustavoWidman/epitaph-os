@@ -215,6 +215,27 @@ impl Reader<'_> {
             Operand::Memory(..) => b.store(self.addr(operand, true).unwrap(), bits, b.low(v, bits)),
         }
     }
+    // Two byte destinations may name different halves of one register.
+    // For identical operands (XADD EAX,EAX) the second write wins.
+    fn pair_write(&self, bits: u8, (left, x): (Operand, Value), (right, y): (Operand, Value)) {
+        let part = |operand| match operand {
+            Operand::Register(r) => (r, 0),
+            Operand::High(r) => (r, 8),
+            _ => unreachable!(),
+        };
+        let (a, lo) = part(left);
+        let (b, hi) = part(right);
+        if a != b {
+            self.put(left, bits, x);
+            self.put(right, bits, y);
+        } else if lo == hi {
+            self.put(right, bits, y);
+        } else {
+            let partial = self.b.alu(Insert { at: lo, bits }, Reg(a), x);
+            self.b
+                .write(a, self.b.alu(Insert { at: hi, bits }, partial, y));
+        }
+    }
     fn push(&self, value: Value) {
         if let Reg(r) = value {
             self.b.stack.set(Some(crate::ir::Stack::Push(r)));
@@ -355,9 +376,10 @@ impl Reader<'_> {
                     b.write(RSP, next);
                 }
             }
-            0x63 if width == 64 => {
-                let (r, rm) = self.modrm(32)?;
-                b.write(r, b.signed(self.get(rm, 32), 32))
+            0x63 => {
+                let bits = width.min(32);
+                let (r, rm) = self.modrm(bits)?;
+                self.put(Register(r), width, b.signed(self.get(rm, bits), bits))
             }
             0x68 | 0x6a if !self.word => {
                 let value = self.signed(if op == 0x68 { 32 } else { 8 })?;
@@ -384,11 +406,11 @@ impl Reader<'_> {
                             let old = b.atomic(Atomic::Swap, bits, addr, self.get(reg, bits));
                             self.put(reg, bits, old)
                         } else {
-                            if bits == 8 {
-                                return None;
-                            }
-                            self.put(rm, bits, self.get(reg, bits));
-                            self.put(reg, bits, self.get(rm, bits))
+                            self.pair_write(
+                                bits,
+                                (reg, self.get(rm, bits)),
+                                (rm, self.get(reg, bits)),
+                            )
                         }
                     }
                     0x88 | 0x89 => self.put(rm, bits, self.get(reg, bits)),
@@ -405,6 +427,7 @@ impl Reader<'_> {
                 self.put(Register(RAX), width, Reg(r));
                 self.put(Register(r), width, Reg(RAX));
             }
+            0x9b => {} // FWAIT, exceptions are masked.
             0x9c if !self.word => self.push(self.packed_flags()),
             0x9d => {
                 let bits = if self.word { 16 } else { 64 };
@@ -468,6 +491,27 @@ impl Reader<'_> {
                 let imm = self.signed(bits.min(32))?;
                 self.put(rm, bits, Imm(imm))
             }
+            0xc8 => {
+                let size = self.imm(16)?;
+                let level = self.byte()? & 31;
+                let bits = if self.word { 16 } else { 64 };
+                let stride = Imm(u64::from(bits / 8));
+                let frame = b.alu(Sub, Reg(RSP), stride);
+                b.store(frame, bits, Reg(RBP));
+                let mut sp = frame;
+                let mut parent = Reg(RBP);
+                for _ in 1..level {
+                    parent = b.alu(Sub, parent, stride);
+                    sp = b.alu(Sub, sp, stride);
+                    b.store(sp, bits, b.load(parent, bits));
+                }
+                if level != 0 {
+                    sp = b.alu(Sub, sp, stride);
+                    b.store(sp, bits, frame);
+                }
+                self.put(Register(RBP), bits, frame);
+                b.write(RSP, b.alu(Sub, sp, Imm(size)));
+            }
             0xc9 if !self.word => {
                 b.write(RBP, b.load(Reg(RBP), 64));
                 b.write(RSP, b.alu(Add, Reg(RBP), Imm(8)))
@@ -496,7 +540,7 @@ impl Reader<'_> {
             0xf6 | 0xf7 => {
                 let (g, rm) = self.modrm(bits)?;
                 match g & 7 {
-                    0 => {
+                    0 | 1 => {
                         let imm = self.signed(bits.min(32))? & mask(bits);
                         self.arithmetic(8, rm, Imm(imm), bits)?
                     }
@@ -518,7 +562,7 @@ impl Reader<'_> {
                             }),
                         );
                     }
-                    _ => return None,
+                    _ => unreachable!(),
                 }
             }
             0xf5 => b.write(C, b.invert(Reg(C))),

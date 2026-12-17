@@ -27,7 +27,10 @@ impl X86 {
         self.set_condition(crate::Z, 4);
     }
     pub(super) fn atomic(&mut self, kind: Atomic, bits: u8) {
-        if matches!(kind, Atomic::And | Atomic::Or | Atomic::Xor) {
+        if matches!(
+            kind,
+            Atomic::And | Atomic::Or | Atomic::Xor | Atomic::Negate
+        ) {
             self.logic(kind, bits);
             return;
         }

@@ -151,7 +151,7 @@ impl super::FloatingStack {
 
     pub(super) fn load_environment(&mut self, header: u64) {
         let old_top = self.top();
-        self.control = header as u16;
+        self.control = (header as u16 & 0x1f3f) | 0x40;
         self.status = (header >> 16) as u16;
         // An environment load changes TOP without loading the physical registers.
         let delta = usize::from(self.top().wrapping_sub(old_top) & 7);
@@ -165,4 +165,13 @@ impl super::FloatingStack {
             }
         }
     }
+}
+
+#[test]
+fn environment_masks_reserved_control_bits() {
+    let mut stack = super::FloatingStack::default();
+    stack.load_environment(0xffff);
+    assert_eq!(stack.control, 0x1f7f);
+    stack.load_environment(0);
+    assert_eq!(stack.control, 0x40);
 }

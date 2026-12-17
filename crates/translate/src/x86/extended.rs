@@ -191,11 +191,11 @@ impl Reader<'_> {
                 b.write(RCX, Imm(self.next()));
                 b.exit.set(Some(Exit::Trap))
             }
-            // ENDBR and RDSSP are hints without CET.
-            0x1e if self.repeat == 0xf3 && matches!(self.byte()?, 0xfa | 0xc8..=0xcf) => {}
-            0x18 => {
-                let (hint, addr) = self.modrm(bits)?;
-                if hint & 7 > 3 || !matches!(addr, Operand::Memory(..)) {
+            // Reserved hint NOPs and disabled CET instructions consume
+            // the entire addressing form without touching its memory.
+            0x18..=0x1e => {
+                let (hint, rm) = self.modrm(bits)?;
+                if op == 0x18 && hint & 7 < 4 && !matches!(rm, Operand::Memory(..)) {
                     return None;
                 }
             }
@@ -350,7 +350,18 @@ impl Reader<'_> {
         }
         let (g, rm) = self.modrm(bits)?;
         let group = match op {
-            0x00 | 0x01 | 0x08 | 0x09 | 0x20 | 0x21 | 0x28 | 0x29 | 0x30 | 0x31 => op >> 3,
+            0xf6 | 0xf7 if matches!(g & 7, 2 | 3) => {
+                let addr = self.addr(rm, true)?;
+                if g & 7 == 2 {
+                    b.atomic(Atomic::Xor, bits, addr, Imm(mask(bits)));
+                } else {
+                    let old = b.atomic(Atomic::Negate, bits, addr, Imm(0));
+                    b.flags(Sub, Imm(0), old, b.low(b.alu(Sub, Imm(0), old), bits), bits);
+                }
+                return Some(());
+            }
+            0x00 | 0x01 | 0x08 | 0x09 | 0x10 | 0x11 | 0x18 | 0x19 | 0x20 | 0x21 | 0x28 | 0x29
+            | 0x30 | 0x31 => op >> 3,
             0x80 | 0x81 | 0x83 => g & 7,
             0xfe | 0xff if g & 7 <= 1 => {
                 if g & 1 == 0 {
@@ -379,6 +390,18 @@ impl Reader<'_> {
             _ => self.get(self.register(g, bits), bits),
         };
         let addr = self.addr(rm, true)?;
+        if matches!(group, 2 | 3) {
+            let op = if group == 2 { Add } else { Sub };
+            let total = b.alu(Add, arg, Reg(crate::C));
+            let delta = if group == 2 {
+                total
+            } else {
+                b.alu(Sub, Imm(0), total)
+            };
+            let old = b.atomic(Atomic::Add, bits, addr, delta);
+            b.with_carry(op, old, arg, bits, true);
+            return Some(());
+        }
         let (how, kind, source) = match group {
             0 => (Add, Atomic::Add, arg),
             1 => (Or, Atomic::Or, arg),
@@ -398,6 +421,44 @@ impl Reader<'_> {
         let b = self.b;
         let bits = if op & 1 != 0 { self.bits() } else { 8 };
         let (r, rm) = self.modrm(bits)?;
+        if !matches!(rm, Operand::Memory(..)) {
+            if self.lock {
+                return None;
+            }
+            let reg = self.register(r, bits);
+            let old = self.get(rm, bits);
+            let value = self.get(reg, bits);
+            match op {
+                0xb0 | 0xb1 => {
+                    let acc = b.low(Reg(RAX), bits);
+                    let difference = b.low(b.alu(Sub, acc, old), bits);
+                    b.flags(Sub, acc, old, difference, bits);
+                    let equal = b.alu(Eq, difference, Imm(0));
+                    if matches!(rm, Operand::Register(RAX)) {
+                        self.put(rm, bits, value);
+                    } else if bits == 32 {
+                        let Operand::Register(dst) = rm else {
+                            unreachable!()
+                        };
+                        b.write(RAX, b.select(equal, Reg(RAX), old));
+                        b.write(dst, b.select(equal, value, Reg(dst)));
+                    } else {
+                        self.pair_write(
+                            bits,
+                            (Operand::Register(RAX), b.select(equal, acc, old)),
+                            (rm, b.select(equal, value, old)),
+                        );
+                    }
+                }
+                0xc0 | 0xc1 => {
+                    let sum = b.low(b.alu(Add, old, value), bits);
+                    b.flags(Add, old, value, sum, bits);
+                    self.pair_write(bits, (reg, old), (rm, sum));
+                }
+                _ => return None,
+            }
+            return Some(());
+        }
         let addr = self.addr(rm, true)?;
         if op == 0xc7 {
             if r & 7 != 1 || self.repeat != 0 {

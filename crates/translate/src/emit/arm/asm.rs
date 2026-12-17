@@ -372,6 +372,7 @@ impl Arm {
     }
     pub(super) fn lse(&mut self, kind: Atomic, bits: u8) {
         let op = match kind {
+            Atomic::Negate => unreachable!(),
             Atomic::Add => 0x38e20023,
             Atomic::And => 0x38e21023,
             Atomic::Or => 0x38e23023,

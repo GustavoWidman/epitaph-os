@@ -75,6 +75,7 @@ impl Alu {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Atomic {
+    Negate,
     Add,
     Or,
     And,

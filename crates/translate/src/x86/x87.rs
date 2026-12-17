@@ -391,6 +391,7 @@ impl Reader<'_> {
                 (0xdb, 4, 2) => Clear,
                 (0xd9, 0, _) => Load(src),
                 (0xd9, 1, _) => Exchange(r),
+                (0xd9, 2, 0) => return Some(()), // FNOP
                 (0xd9, 4, 0 | 1) => Sign(r == 1),
                 (0xd9, 4, 4) => Compare {
                     src: Zero,
