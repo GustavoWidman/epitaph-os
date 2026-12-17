@@ -190,7 +190,7 @@ impl Session {
         };
         fs::create_dir_all(work_dir)
             .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
-        let host = (image == Image::Net).then(Host::start).transpose()?;
+        let host = image.card().map(|_| Host::start()).transpose()?;
         let mut disks = Vec::new();
         if image == Image::Ktest {
             disks = null_drive_args(boot.target);
@@ -266,7 +266,9 @@ impl Session {
                 isolated: true,
                 ..Card::default()
             }),
-            _ => host.as_ref().map(Host::card),
+            _ => host
+                .as_ref()
+                .map(|host| host.card(image.card().expect("network image"))),
         };
         let mut session = Self::spawn(
             boot.kernel,
@@ -276,7 +278,15 @@ impl Session {
             &image.memory(),
             work_dir,
         )?;
-        session.hooks = host.as_ref().map(Host::hooks).unwrap_or_default();
+        session.hooks = host
+            .as_ref()
+            .filter(|_| {
+                boot.expected
+                    .iter()
+                    .any(|name| name == image.host_tests()[0])
+            })
+            .map(|host| host.hooks(image.host_tests()[0]))
+            .unwrap_or_default();
         session._host = host;
         Ok(session)
     }
@@ -489,6 +499,19 @@ impl Session {
                 if let Some(step) = usb::asked(line).filter(|_| image == Image::Usb) {
                     if let Err(why) = usb::run(&self.monitor, step) {
                         fatal = Some((why, now));
+                    }
+                }
+                if image.card().is_some() {
+                    if let Some(state) = line.strip_prefix("net: set_link ") {
+                        if matches!(state, "up" | "down") {
+                            let up = state == "up";
+                            let cmd = format!(
+                                r#"{{"execute":"set_link","arguments":{{"name":"nic0","up":{up}}}}}"#
+                            );
+                            if let Err(err) = self.monitor.connect().and_then(|mut m| m.run(&cmd)) {
+                                fatal = Some((err, now));
+                            }
+                        }
                     }
                 }
                 if let Some(name) = touched::asked(line) {

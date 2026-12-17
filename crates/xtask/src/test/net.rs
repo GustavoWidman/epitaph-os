@@ -40,8 +40,9 @@ impl Host {
         })
     }
 
-    pub(super) fn card(&self) -> Card {
+    pub(super) fn card(&self, model: net::Model) -> Card {
         Card {
+            model,
             hostfwd: Some((self.hostfwd, net::GUEST_PORT)),
             dns: Some(self.dns.port()),
             ..Card::default()
@@ -76,10 +77,10 @@ impl Host {
     /// Once the guest's server is up, GETs its page through the forwarded
     /// port, which must be `/etc/test-net` as [`Host::etc`] wrote it, and
     /// reports the rate as `bench hostfwd_get <requests/s> req/s`.
-    pub(super) fn hooks(&self) -> Vec<Hook> {
+    pub(super) fn hooks(&self, name: &'static str) -> Vec<Hook> {
         let (port, page) = (self.hostfwd, self.etc());
         vec![Hook {
-            name: HOSTFWD_TEST,
+            name,
             line: HOSTFWD_READY,
             action: Box::new(move || {
                 let start = Instant::now();

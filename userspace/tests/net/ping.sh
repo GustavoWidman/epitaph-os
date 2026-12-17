@@ -6,3 +6,4 @@ case "$out" in
 *"1 packets received"*) ;;
 *) echo "ping -c 1 -W 2 $host printed:" $out >&2; exit 1 ;;
 esac
+echo "$out" | awk -F '[=/]' '/min\/avg\/max/ {print "bench idle_ping", $(NF-1), "ms"}' >/dev/console
