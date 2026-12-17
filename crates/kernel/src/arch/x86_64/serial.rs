@@ -19,6 +19,9 @@ const MODEM_DTR_RTS_OUT2: u8 = 0x0b;
 const LINE_DATA_READY: u8 = 0x01;
 const LINE_BREAK: u8 = 0x10;
 const LINE_TRANSMIT_EMPTY: u8 = 0x20;
+/// What every register of a port that the machine does not have reads as. It
+/// takes all that is written.
+const ABSENT: u8 = 0xff;
 
 static SERIAL: SerialPort = SerialPort;
 
@@ -56,7 +59,7 @@ impl serial::Serial for SerialPort {
 
     fn read(&self) -> Option<Input> {
         let status = inb(LINE_STATUS);
-        if status & LINE_DATA_READY == 0 {
+        if status & LINE_DATA_READY == 0 || status == ABSENT {
             return None;
         }
         // A break comes with a byte of zeros.
