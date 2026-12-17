@@ -57,6 +57,46 @@ It boots Linux, Epitaph and each kernel named with `--against` in turn for `--ro
 
 A range that overlaps that of the other side is no difference. Linux guards system calls and switches against the side channels of CPUs, which costs it time and which Epitaph does not do: `--linux-options mitigations=off` compares like with like.
 
+### Cairn
+
+```sh
+nix develop -c cargo test --locked -p cairn
+nix develop -c cargo xtask bench cairn --arch aarch64 --rounds 3
+```
+
+The host test job runs the Cairn tests as part of the workspace. It checks tree splits and removal,
+log wrap, a missing data write, a damaged log tail, fallback to the other
+superblock, and overwrites in place and in new blocks. The power-cut test
+discards all writes since the last flush at each of the 30,000 requests of
+the small-file and append loads. It reads both superblocks and replays up to
+the cut. To avoid quadratic work it reuses the result for the identical log
+prefix. The simulated device checks that no flushed block changed. The test
+checks the new durable bytes and names, and tracks every item replaced or
+removed during replay to check that earlier changes survive. Every 2,048
+requests and after each load it mounts from scratch and checks the entire
+durable prefix.
+
+The second command runs only on request. Choose a native guest for timings.
+It defaults to the host architecture, four CPUs and three rounds. Each round
+runs the release host example and three Linux boots, one at a time, rotating
+the order. The initramfs contains the runner, filesystem modules, the flake's
+formatters and a NAR of `aarch64-linux.vim.out`. The guest formats its only
+disk with `mkfs.ext4`, `mkfs.xfs` or `mkfs.btrfs` and mounts it with defaults.
+Each sample starts with a fresh 2 GiB file. QEMU forwards virtio-blk flushes.
+The comparison requires room for the initramfs, the NAR and one test disk.
+
+`userspace/tests/cairn-loads` supplies the operations and inputs to both
+programs. The host reopens its file after each load, mounts it and checks
+the whole namespace against the NAR and generated data. Verification and
+decoding the NAR are outside the timings. The rows `prepare`, `drain` and
+`unlink_store` separate database setup, its final checkpoint and removal
+of a second copy of the store path from the five loads. The console logs
+in `build/<arch>/cairn/<filesystem>-<round>.log` give operation counts,
+writes, bytes, flushes and wall and process CPU nanoseconds in that order.
+The summary adds `database` and `drain` within each round to give
+`with_writeback`, then takes the median of each column. See [Cairn](cairn.md#the-prototype)
+for the inputs, accounting and results.
+
 ## What runs
 
 Every test runs in a boot. A boot is one QEMU instance of one image on one kernel, arch and CPU count.
