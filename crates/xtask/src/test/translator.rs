@@ -107,9 +107,9 @@ fn benchmark(target: Target, files: &mut Vec<TestFile>) -> Result<(), String> {
         && (workloads.trim().is_empty()
             || workloads
                 .split_whitespace()
-                .any(|w| !ALL.split_whitespace().any(|name| name == w)))
+                .any(|w| w != "exits" && !ALL.split_whitespace().any(|name| name == w)))
     {
-        return Err(format!("choose workloads from {ALL}"));
+        return Err(format!("choose workloads from {ALL} exits"));
     }
     let config = dir.join("workloads");
     fs::write(&config, &workloads).map_err(|e| e.to_string())?;

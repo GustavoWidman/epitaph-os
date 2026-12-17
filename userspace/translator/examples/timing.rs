@@ -176,6 +176,7 @@ impl Work<'_> {
 /// Counts are for Arm hardware and an x86 VM under TCG, respectively.
 fn fixed_count(name: &str) -> Option<usize> {
     let (arm, x86) = match name {
+        "exits" => (100000, 10000),
         "json" => (5120, 174),
         "lua" => (32768, 896),
         "aes-ctr" => (2560, 640),
