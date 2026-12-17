@@ -8,7 +8,7 @@ use std::{
 
 use abi::Errno;
 
-use super::{amount, limit, line, Account, Kind, Settings, Stock, BATCH, NO_LIMIT};
+use super::{amount, limit, line, Account, Kind, Settings, Stock, SwapEvent, BATCH, NO_LIMIT};
 
 fn account(
     name: &'static str,
@@ -21,6 +21,7 @@ fn limited(max: u64, high: u64) -> Settings {
     Settings {
         max,
         high,
+        swap_max: NO_LIMIT,
         whole: false,
     }
 }
@@ -245,4 +246,29 @@ fn stocked_pages_are_not_lost() {
     });
     give(stock.empty(|_| true));
     assert_eq!(*group.lock().unwrap(), 0);
+}
+
+#[test]
+fn swap_is_charged_apart_from_memory_and_keeps_the_account() {
+    let top = account("top", None);
+    let low = account("low", Some(&top));
+    top.configure(Settings {
+        swap_max: 2,
+        ..limited(NO_LIMIT, NO_LIMIT)
+    });
+    low.charge(3);
+    assert!(low.try_charge_swap().is_ok());
+    assert!(low.try_charge_swap().is_ok());
+    let refused = low.try_charge_swap().err().map(|account| account.owner);
+    assert_eq!(refused, Some("top"));
+    assert_eq!(top.swap_events(SwapEvent::Max), 1);
+    assert_eq!((low.pages(), low.swap(), top.swap()), (3, 2, 2));
+    assert_eq!(top.swap_peak(), 2);
+    let gone = Mutex::new(Vec::new());
+    low.uncharge(3, |account| gone.lock().unwrap().push(account.owner));
+    assert!(!low.retire());
+    low.uncharge_swap(|account| gone.lock().unwrap().push(account.owner));
+    low.uncharge_swap(|account| gone.lock().unwrap().push(account.owner));
+    assert_eq!(*gone.lock().unwrap(), ["low"]);
+    assert_eq!((low.pages(), low.swap()), (0, 0));
 }

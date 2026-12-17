@@ -19,7 +19,10 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
 use abi::{Errno, Signal};
-use cgroup::{memory::Tally, Controllers, Effect, File, Start};
+use cgroup::{
+    memory::{SwapEvent, Tally},
+    Controllers, Effect, File, Start,
+};
 use cred::Cred;
 use spin::Once;
 use vfs::{Access, OpenFile};
@@ -125,7 +128,12 @@ fn read(id: Id, file: File) -> Result<String, Errno> {
     let text = with_tree(|tree| tree.read(id, file))?;
     Ok(text.unwrap_or_else(|| match file {
         File::CpuStat => cpu_stat(id),
-        File::MemoryCurrent | File::MemoryPeak | File::MemoryStat => memory_use(id, file),
+        File::MemoryCurrent
+        | File::MemoryPeak
+        | File::MemoryStat
+        | File::MemorySwapCurrent
+        | File::MemorySwapEvents
+        | File::MemorySwapPeak => memory_use(id, file),
         _ => members(id, file == File::Threads),
     }))
 }
@@ -175,10 +183,22 @@ fn memory_use(id: Id, file: File) -> String {
     match (account, file) {
         (Some(account), File::MemoryCurrent) => bytes_line(memory::used(&account)),
         (Some(account), File::MemoryPeak) => bytes_line(account.peak()),
+        (Some(account), File::MemorySwapCurrent) => bytes_line(account.swap()),
+        (Some(account), File::MemorySwapPeak) => bytes_line(account.swap_peak()),
+        (Some(account), File::MemorySwapEvents) => swap_events(&account),
         (Some(account), _) => account.tally().text(),
         (None, File::MemoryStat) => Tally::default().text(),
+        (None, File::MemorySwapEvents) => "high 0\nmax 0\nfail 0\n".into(),
         (None, _) => bytes_line(0),
     }
+}
+
+/// `memory.swap.events`: how often a page of the group could not go to
+/// swap for `memory.swap.max`, and at all. `memory.swap.high` is not kept.
+fn swap_events(account: &memory::Account) -> String {
+    let max = account.swap_events(SwapEvent::Max);
+    let fail = account.swap_events(SwapEvent::Fail);
+    format!("high 0\nmax {max}\nfail {fail}\n")
 }
 
 /// The line that gives `pages` in bytes.

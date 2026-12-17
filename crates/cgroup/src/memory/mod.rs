@@ -11,7 +11,7 @@ use core::fmt::Write;
 
 use abi::Errno;
 
-pub use self::account::{Account, Kind, Tally};
+pub use self::account::{Account, Kind, SwapEvent, Tally, MOST_SWAP};
 pub use self::stock::Stock;
 use super::Result;
 
@@ -31,6 +31,8 @@ pub struct Settings {
     pub max: u64,
     /// Past this much the group is slowed down.
     pub high: u64,
+    /// Past this much in swap, no page of the group goes there.
+    pub swap_max: u64,
     /// Whether the group ends as a whole when it has to give memory back.
     pub whole: bool,
 }
@@ -39,6 +41,7 @@ impl Settings {
     pub const DEFAULT: Settings = Settings {
         max: NO_LIMIT,
         high: NO_LIMIT,
+        swap_max: NO_LIMIT,
         whole: false,
     };
 }

@@ -41,6 +41,10 @@ pub enum File {
     MemoryPeak,
     MemoryReclaim,
     MemoryStat,
+    MemorySwapCurrent,
+    MemorySwapEvents,
+    MemorySwapMax,
+    MemorySwapPeak,
     PidsCurrent,
     PidsEvents,
     PidsEventsLocal,
@@ -51,7 +55,7 @@ pub enum File {
 impl File {
     /// Each with its name, by which they are in order, and its permission
     /// bits.
-    const NAMED: [(File, &'static str, u32); 29] = [
+    const NAMED: [(File, &'static str, u32); 33] = [
         (File::Controllers, "cgroup.controllers", 0o444),
         (File::Events, "cgroup.events", 0o444),
         (File::Freeze, "cgroup.freeze", 0o644),
@@ -76,6 +80,10 @@ impl File {
         (File::MemoryPeak, "memory.peak", 0o644),
         (File::MemoryReclaim, "memory.reclaim", 0o200),
         (File::MemoryStat, "memory.stat", 0o444),
+        (File::MemorySwapCurrent, "memory.swap.current", 0o444),
+        (File::MemorySwapEvents, "memory.swap.events", 0o444),
+        (File::MemorySwapMax, "memory.swap.max", 0o644),
+        (File::MemorySwapPeak, "memory.swap.peak", 0o644),
         (File::PidsCurrent, "pids.current", 0o444),
         (File::PidsEvents, "pids.events", 0o444),
         (File::PidsEventsLocal, "pids.events.local", 0o444),
@@ -114,7 +122,11 @@ impl File {
             | File::MemoryOomGroup
             | File::MemoryPeak
             | File::MemoryReclaim
-            | File::MemoryStat => Controllers::MEMORY,
+            | File::MemoryStat
+            | File::MemorySwapCurrent
+            | File::MemorySwapEvents
+            | File::MemorySwapMax
+            | File::MemorySwapPeak => Controllers::MEMORY,
             File::PidsCurrent
             | File::PidsEvents
             | File::PidsEventsLocal
@@ -201,7 +213,10 @@ impl<T: Clone> Tree<T> {
             | File::CpuStat
             | File::MemoryCurrent
             | File::MemoryPeak
-            | File::MemoryStat => return Ok(None),
+            | File::MemoryStat
+            | File::MemorySwapCurrent
+            | File::MemorySwapEvents
+            | File::MemorySwapPeak => return Ok(None),
             File::Stat => self.stat(id),
             File::SubtreeControl => group.subtree_control.line(),
             File::Type => self.kind(id).into(),
@@ -212,6 +227,7 @@ impl<T: Clone> Tree<T> {
             File::MemoryEventsLocal => group.memory.local_events.text(),
             File::MemoryHigh => memory::line(group.memory.settings.high),
             File::MemoryMax => memory::line(group.memory.settings.max),
+            File::MemorySwapMax => memory::line(group.memory.settings.swap_max),
             File::MemoryOomGroup => format!("{}\n", u8::from(group.memory.settings.whole)),
             File::PidsCurrent => format!("{}\n", group.pids.current),
             File::PidsEvents => format!("max {}\n", group.pids.events),
@@ -296,6 +312,10 @@ impl<T: Clone> Tree<T> {
                 self.group_mut(id).memory.settings.max = memory::limit(text)?;
                 return Ok(Effect::Memory);
             }
+            File::MemorySwapMax => {
+                self.group_mut(id).memory.settings.swap_max = memory::limit(text)?;
+                return Ok(Effect::Memory);
+            }
             File::MemoryOomGroup => {
                 self.group_mut(id).memory.settings.whole = match int(text)? {
                     0 => false,
@@ -304,7 +324,7 @@ impl<T: Clone> Tree<T> {
                 };
             }
             // What it says changes for who writes to it alone.
-            File::MemoryPeak => {}
+            File::MemoryPeak | File::MemorySwapPeak => {}
             File::MemoryReclaim => return Ok(Effect::Reclaim(memory::amount(text)?)),
             // Groups of threads are the one other type there is.
             File::Type if text == "threaded" => return Err(Errno::EOPNOTSUPP),
