@@ -42,6 +42,12 @@ pub mod kind {
     pub const NEW_RULE: u16 = 32;
     pub const DEL_RULE: u16 = 33;
     pub const GET_RULE: u16 = 34;
+    pub const NEW_QDISC: u16 = 36;
+    pub const DEL_QDISC: u16 = 37;
+    pub const GET_QDISC: u16 = 38;
+    pub const NEW_CLASS: u16 = 40;
+    pub const DEL_CLASS: u16 = 41;
+    pub const GET_CLASS: u16 = 42;
     pub const NEW_STATS: u16 = 92;
     pub const GET_STATS: u16 = 94;
     /// `RTM_MAX`: the last type `NETLINK_ROUTE` gives a meaning.
@@ -532,6 +538,34 @@ pub trait Body: Sized {
     fn parse(bytes: &[u8]) -> Self;
     /// Appends the body to `out`.
     fn emit(&self, out: &mut Vec<u8>);
+}
+
+/// `struct tcmsg`, for disciplines and their classes.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TrafficBody {
+    pub family: u8,
+    pub index: i32,
+    pub handle: u32,
+    pub parent: u32,
+    pub info: u32,
+}
+impl Body for TrafficBody {
+    const LEN: usize = 20;
+    fn parse(bytes: &[u8]) -> Self {
+        Self {
+            family: bytes[0],
+            index: word(bytes, 4) as i32,
+            handle: word(bytes, 8),
+            parent: word(bytes, 12),
+            info: word(bytes, 16),
+        }
+    }
+    fn emit(&self, out: &mut Vec<u8>) {
+        out.extend([self.family, 0, 0, 0]);
+        for value in [self.index as u32, self.handle, self.parent, self.info] {
+            out.extend(value.to_ne_bytes());
+        }
+    }
 }
 
 /// `struct ifinfomsg`.
