@@ -410,7 +410,7 @@ impl Vfs {
     ) -> Result<OpenFile> {
         match change.filter(|_| target.inode().backing().is_some()) {
             // A program that runs is not touched.
-            Some(change) => target.while_writing(|| {
+            Some(change) => target.while_writing(flags, || {
                 target.inode().ready_change(change)?;
                 OpenFile::open_inode(target.clone(), access, flags)
             }),

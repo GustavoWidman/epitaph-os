@@ -659,3 +659,39 @@ fn an_unnamed_file_takes_seals_and_keeps_them() {
     assert_eq!(plain.seals(), Ok(Seals::F_SEAL_SEAL));
     assert_eq!(plain.add_seals(Seals::F_SEAL_GROW), Err(Errno::EPERM));
 }
+
+#[test]
+fn a_lease_sees_opens_in_progress_and_forgets_failed_ones() {
+    fn refuse(path: &vfs::Path, write: bool, nonblocking: bool) -> vfs::Result<()> {
+        let usage = path.inode().usage().unwrap();
+        assert_eq!(usage.check_lease(true, refuse), Err(Errno::EAGAIN));
+        if write {
+            assert_eq!(usage.check_lease(false, refuse), Err(Errno::EAGAIN));
+        }
+        Err(if nonblocking {
+            Errno::EAGAIN
+        } else {
+            Errno::EINTR
+        })
+    }
+
+    let world = World::new();
+    world.write_file("/f", b"data");
+    let path = world.lookup("/f").unwrap();
+    let usage = path.inode().usage().unwrap();
+    let fd = world.open("/f", RDONLY, 0).unwrap();
+    let file = world.file(fd);
+    world.files.close(fd).unwrap();
+    usage.check_lease(true, refuse).unwrap();
+    assert_eq!(world.open("/f", RDONLY, 0), Err(Errno::EINTR));
+    assert_eq!(
+        world.open("/f", WRONLY | OpenFlags::O_NONBLOCK, 0),
+        Err(Errno::EAGAIN)
+    );
+    assert_eq!(path.truncate(&world.cred, 0), Err(Errno::EINTR));
+    assert_eq!(path.stat().size, 4);
+    usage.check_lease(true, refuse).unwrap();
+    usage.check_lease(false, refuse).unwrap();
+    drop(file);
+    path.run().unwrap();
+}
