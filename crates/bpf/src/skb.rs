@@ -5,6 +5,7 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     fmt,
+    net::IpAddr,
     ops::Range,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -126,7 +127,7 @@ struct Counter {
 }
 
 pub struct Program {
-    accounting: Option<Vec<Counter>>,
+    accounting: Option<Action>,
     raw: Vec<Instruction>,
     ops: Vec<Op>,
     maps: Vec<Arc<dyn Map>>,
@@ -369,7 +370,7 @@ impl Program {
             };
             ops.push(op);
         }
-        let accounting = accounting(&ops, &maps);
+        let accounting = specialize(&ops, &maps, None).filter(Action::accepts);
         Ok(Self {
             raw,
             ops,
@@ -384,15 +385,14 @@ impl Program {
 
     /// A local TCP write can account for several segments together.
     pub fn count(&self, packets: u64, bytes: u64) {
-        let Some(counters) = &self.accounting else {
-            return;
-        };
-        for counter in counters {
-            let n = counter
-                .amount
-                .map_or(bytes, |amount| packets.wrapping_mul(amount));
-            counter.words[counter.word].fetch_add(n, Ordering::Relaxed);
+        if let Some(action) = &self.accounting {
+            action.count(packets, bytes);
         }
+    }
+
+    /// Fold only reads that are invariant for the given IP endpoints.
+    pub fn for_flow(&self, src: IpAddr, dst: IpAddr) -> Option<Action> {
+        specialize(&self.ops, &self.maps, Some((src, dst)))
     }
 
     pub fn allows(&self, packet: &impl Packet) -> bool {
@@ -454,10 +454,75 @@ impl Program {
     }
 }
 
-/// Evaluate the checked operations once with unknown context fields. If
-/// every branch is constant, the program accepts, and the only effects are
-/// array additions, those additions alone suffice on the packet path.
-fn accounting(ops: &[Op], maps: &[Arc<dyn Map>]) -> Option<Vec<Counter>> {
+/// A verdict and its side effects. Evaluating a flow never executes
+/// additions. Delivery or the ordinary packet path does that, once.
+pub struct Action {
+    allow: bool,
+    counters: Vec<Counter>,
+    revisions: Vec<(Arc<AtomicU64>, u64)>,
+}
+
+impl Action {
+    pub fn accept() -> Self {
+        Self {
+            allow: true,
+            counters: Vec::new(),
+            revisions: Vec::new(),
+        }
+    }
+
+    pub fn append(&mut self, other: Self) {
+        self.allow &= other.allow;
+        self.counters.extend(other.counters);
+        self.revisions.extend(other.revisions);
+    }
+
+    pub fn accepts(&self) -> bool {
+        self.allow
+    }
+
+    #[inline]
+    pub fn valid(&self) -> bool {
+        self.revisions
+            .iter()
+            .all(|(revision, seen)| revision.load(Ordering::Acquire) == *seen)
+    }
+
+    #[inline]
+    pub fn count(&self, packets: u64, bytes: u64) {
+        for counter in &self.counters {
+            let n = counter
+                .amount
+                .map_or(bytes, |amount| packets.wrapping_mul(amount));
+            counter.words[counter.word].fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+fn load_address((src, dst): (IpAddr, IpAddr), start: u32, into: &mut [u8]) -> Option<()> {
+    // Only the contiguous source and destination fields are invariant.
+    let mut bytes = [0; 32];
+    let (base, addresses) = match (src, dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            bytes[..4].copy_from_slice(&src.octets());
+            bytes[4..8].copy_from_slice(&dst.octets());
+            (12, &bytes[..8])
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            bytes[..16].copy_from_slice(&src.octets());
+            bytes[16..].copy_from_slice(&dst.octets());
+            (8, &bytes[..])
+        }
+        _ => return None,
+    };
+    let offset = (start as usize).checked_sub(base)?;
+    into.copy_from_slice(addresses.get(offset..offset + into.len())?);
+    Some(())
+}
+
+/// Evaluate the checked operations with unknown length and, at program
+/// load, unknown endpoints. Only fixed array additions may survive.
+fn specialize(ops: &[Op], maps: &[Arc<dyn Map>], flow: Option<(IpAddr, IpAddr)>) -> Option<Action> {
     #[derive(Clone, Copy)]
     enum Scalar {
         Constant(u64),
@@ -476,7 +541,7 @@ fn accounting(ops: &[Op], maps: &[Arc<dyn Map>]) -> Option<Vec<Counter>> {
     let mut registers = [Unknown; 11];
     let mut stack = [0; STACK];
     let mut entry = None;
-    let mut counters = Vec::new();
+    let mut action = Action::accept();
     let mut pc = 0;
     while let Some(op) = ops.get(pc) {
         pc += 1;
@@ -486,18 +551,38 @@ fn accounting(ops: &[Op], maps: &[Arc<dyn Map>]) -> Option<Vec<Counter>> {
             Op::Copy(to, from) => registers[to] = registers[from],
             Op::Or(to, n) => registers[to] = Constant(u64::from(registers[to].known()? as u32 | n)),
             Op::Length(to) => registers[to] = Length,
-            Op::Protocol(to) => registers[to] = Unknown,
+            Op::Protocol(to) => {
+                registers[to] = match flow {
+                    Some((IpAddr::V4(_), _)) => Constant(0x0800u16.to_be().into()),
+                    Some((IpAddr::V6(_), _)) => Constant(0x86ddu16.to_be().into()),
+                    None => Unknown,
+                }
+            }
             Op::Store(start, from) => stack[start..start + 4]
                 .copy_from_slice(&(registers[from].known()? as u32).to_ne_bytes()),
             Op::StoreImmediate(start, value) => stack[start..start + 4].copy_from_slice(&value),
-            Op::LoadBytes(..) => return None,
+            Op::LoadBytes(start, ref range) => {
+                load_address(flow?, start, &mut stack[range.clone()])?;
+                registers[0] = Constant(0);
+            }
             Op::Lookup(map, ref range) => {
-                let key: [u8; 4] = stack[range.clone()].try_into().ok()?;
-                let crate::map::Value::Array(words, range) = maps[map].lookup(&key)? else {
-                    return None;
-                };
-                entry = Some((words, range.start));
-                registers[0] = Constant(1);
+                let map = &maps[map];
+                let key = &stack[range.clone()];
+                if let Some(revision) = map.revision() {
+                    flow?;
+                    // Sample before lookup, including misses. A concurrent
+                    // change invalidates this action even on its first use.
+                    let seen = revision.load(Ordering::Acquire);
+                    action.revisions.push((revision.clone(), seen));
+                    registers[0] = Constant(u64::from(map.lookup(key).is_some()));
+                    entry = None;
+                } else {
+                    let crate::map::Value::Array(words, range) = map.lookup(key)? else {
+                        return None;
+                    };
+                    entry = Some((words, range.start));
+                    registers[0] = Constant(1);
+                }
             }
             Op::Add(word, from) => {
                 let (words, start) = entry?;
@@ -506,7 +591,7 @@ fn accounting(ops: &[Op], maps: &[Arc<dyn Map>]) -> Option<Vec<Counter>> {
                     Length => None,
                     Unknown => return None,
                 };
-                counters.push(Counter {
+                action.counters.push(Counter {
                     words: words.clone(),
                     word: start + word,
                     amount,
@@ -523,7 +608,10 @@ fn accounting(ops: &[Op], maps: &[Arc<dyn Map>]) -> Option<Vec<Counter>> {
                 }
             }
             Op::Jump(target) => pc = target,
-            Op::Exit => return (registers[0].known()? == 1).then_some(counters),
+            Op::Exit => {
+                action.allow = registers[0].known()? == 1;
+                return Some(action);
+            }
         }
     }
     None

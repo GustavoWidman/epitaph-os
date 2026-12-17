@@ -105,7 +105,13 @@ impl TcpSocket {
     fn room_there(&self, len: usize) -> Option<Buffer> {
         let mut state = self.state.lock();
         self.renew_path(&mut state);
-        let is_straight = self.goes_straight(&state);
+        let is_straight = self.goes_straight(&state)
+            && !state.group.active()
+            && state
+                .pair
+                .as_ref()
+                .and_then(|pair| pair.peer_group())
+                .is_some_and(|group| !group.active());
         drop(state);
         is_straight.then(|| self.destination.buffer(len)).flatten()
     }

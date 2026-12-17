@@ -7,6 +7,11 @@ pub trait Map: Send + Sync {
     fn id(&self) -> u32;
     fn key_size(&self) -> usize;
     fn value_size(&self) -> usize;
+    /// Incremented after changing which keys are present. Permanent
+    /// arrays have no such dependency, even when a word is reset.
+    fn revision(&self) -> Option<&Arc<AtomicU64>> {
+        None
+    }
     fn lookup(&self, key: &[u8]) -> Option<Value<'_>>;
 }
 

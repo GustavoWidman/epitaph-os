@@ -271,6 +271,9 @@ struct State {
     filter: Filter,
     /// The connection is with another socket of this machine.
     pair: Option<Arc<End>>,
+    direct: Option<Box<crate::cgroup::Direct>>,
+    /// Data read from the peer at the last direct write.
+    last_read: Option<Seq>,
 }
 
 impl State {
@@ -480,6 +483,8 @@ impl TcpSocket {
                 hold: None,
                 filter: Filter::default(),
                 pair: None,
+                direct: None,
+                last_read: None,
             }),
             head: Arc::new(Head::new()),
             offer: IrqSpinLock::new(None),
@@ -546,7 +551,6 @@ impl TcpSocket {
         // sender's buffer. A user timeout needs the peer's actual window.
         connection.config.user_timeout.is_zero()
             && connection.is_up_to_date()
-            && !state.group.needs_segments()
             && pair.is_open()
             && !self.net.watches_lo()
             && state.local_path == Some(self.net.generation())
@@ -715,6 +719,8 @@ impl TcpSocket {
         let path = state.options.common.path(&self.net, flow)?;
         state.local_path = path.local;
         state.pair = None;
+        state.direct = None;
+        state.last_read = None;
         let tables = &self.net.inet;
         if let Some(key) = state.hashed.take() {
             tables.connections.remove(key, self);
@@ -1062,7 +1068,15 @@ impl TcpSocket {
             return Err(bytes);
         };
         let taken = bytes.len();
-        let Some(count) = pair.peer_group().and_then(|peer| state.group.direct(peer)) else {
+        let Some(peer) = pair.peer_group() else {
+            return Err(bytes);
+        };
+        let Ok(direct) = state.group.direct(
+            peer,
+            &mut state.direct,
+            connection.local().ip(),
+            connection.remote().ip(),
+        ) else {
             return Err(bytes);
         };
         if let Some(tell) = pair.give(bytes)? {
@@ -1072,7 +1086,19 @@ impl TcpSocket {
         let (packets, bytes) =
             self.net
                 .count_straight(connection.remote(), taken, connection.mss());
-        count(packets, bytes);
+        if let Some(direct) = direct {
+            // A reply carries the acknowledgment with its data. For a
+            // one-way transfer count a separate ACK for each pair of
+            // segments, including a final short segment.
+            let read = connection.read_to();
+            let replied = state
+                .last_read
+                .replace(read)
+                .unwrap_or(connection.begins().1 + 1)
+                != read;
+            let acks = packets.div_ceil(2).saturating_sub(usize::from(replied));
+            direct.count(packets, bytes, acks, (bytes - taken) / packets);
+        }
         Ok(())
     }
 

@@ -125,3 +125,49 @@ fn only_unconditional_additions_can_be_combined() {
     assert!(!p.allows(&Short));
     assert_eq!(array.0[0].load(Ordering::Relaxed), 4);
 }
+
+#[test]
+fn flow_folding_is_limited_to_invariant_header_bytes() {
+    let array = Arc::new(Array::new(0));
+    let program = |offset| {
+        let mut raw = increment();
+        raw.splice(
+            0..1,
+            [
+                i(0xb4, 2, 0, 0, offset),
+                i(0xbf, 3, 10, 0, 0),
+                i(0x07, 3, 0, 0, -4),
+                i(0xb4, 4, 0, 0, 4),
+                i(0x85, 0, 0, 0, 26),
+            ],
+        );
+        Program::check(raw, |_| Some(array.clone())).unwrap()
+    };
+    let zero = "0.0.0.0".parse().unwrap();
+    let peer = "127.0.0.1".parse().unwrap();
+    let src = program(12).for_flow(zero, peer).unwrap();
+    let dst = program(16).for_flow(peer, zero).unwrap();
+    assert_eq!(array.0[0].load(Ordering::Relaxed), 0);
+    src.count(2, 200);
+    dst.count(1, 20);
+    assert_eq!(array.0[0].load(Ordering::Relaxed), 3);
+    for offset in [0, 11, 17, 20, 100] {
+        assert!(program(offset).for_flow(zero, zero).is_none());
+    }
+    let v6 = "::".parse().unwrap();
+    assert!(program(36).for_flow(v6, v6).is_some());
+    assert!(program(37).for_flow(v6, v6).is_none());
+    let by_length = Program::check(
+        vec![
+            i(0x61, 2, 1, 0, 0),
+            i(0xb7, 0, 0, 0, 0),
+            i(0x15, 2, 0, 1, 3),
+            i(0xb7, 0, 0, 0, 1),
+            i(0x95, 0, 0, 0, 0),
+        ],
+        |_| None,
+    )
+    .unwrap();
+    assert!(by_length.for_flow(zero, peer).is_none());
+    assert!(!by_length.allows(&Short));
+}

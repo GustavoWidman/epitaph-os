@@ -207,11 +207,7 @@ impl End {
     #[inline]
     pub fn is_open(&self) -> bool {
         let reader = &self.outward().reader.0;
-        !reader.wants_segments.load(Ordering::Acquire)
-            && reader
-                .place
-                .get()
-                .is_some_and(|place| !place.group.needs_segments())
+        !reader.wants_segments.load(Ordering::Acquire) && reader.place.get().is_some()
     }
 
     pub fn peer_group(&self) -> Option<&crate::cgroup::PacketFilters> {

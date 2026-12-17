@@ -34,7 +34,7 @@ pub(super) struct Table {
 
 enum Data {
     Array(Arc<Vec<AtomicU64>>),
-    Trie(IrqSpinLock<Trie>),
+    Trie(IrqSpinLock<Trie>, Arc<AtomicU64>),
 }
 
 /// The last address in a prefix sorts after every address in its left
@@ -82,6 +82,13 @@ impl Map for Table {
         self.value
     }
 
+    fn revision(&self) -> Option<&Arc<AtomicU64>> {
+        match &self.data {
+            Data::Array(_) => None,
+            Data::Trie(_, revision) => Some(revision),
+        }
+    }
+
     fn lookup(&self, key: &[u8]) -> Option<Value<'_>> {
         match &self.data {
             Data::Array(words) => {
@@ -90,7 +97,7 @@ impl Map for Table {
                 (start + stride <= words.len())
                     .then_some(Value::Array(words, start..start + stride))
             }
-            Data::Trie(trie) => {
+            Data::Trie(trie, _) => {
                 let (ip, bits) = address(key)?;
                 let trie = trie.lock();
                 for (&Reverse(length), _) in trie.lengths.range(Reverse(bits)..) {
@@ -124,7 +131,7 @@ impl Table {
                     word.store(new, Ordering::Relaxed);
                 }
             }
-            Data::Trie(trie) => {
+            Data::Trie(trie, revision) => {
                 let (ip, bits) = address(key).ok_or(Errno::EINVAL)?;
                 let p = prefix(ip, bits);
                 let value = words.map(AtomicU64::new).collect();
@@ -143,19 +150,21 @@ impl Table {
                     *trie.lengths.entry(p.1).or_default() += 1;
                 }
                 trie.entries.insert(p, (ip, value));
+                revision.fetch_add(1, Ordering::Release);
             }
         }
         Ok(0)
     }
 
     fn delete(&self, key: &[u8]) -> Result {
-        let Data::Trie(trie) = &self.data else {
+        let Data::Trie(trie, revision) = &self.data else {
             return Err(Errno::EINVAL);
         };
         let (ip, bits) = address(key).ok_or(Errno::EINVAL)?;
         let p = prefix(ip, bits);
         let mut trie = trie.lock();
         trie.entries.remove(&p).ok_or(Errno::ENOENT)?;
+        revision.fetch_add(1, Ordering::Release);
         if let Some(count) = trie.lengths.get_mut(&p.1) {
             *count -= 1;
             if *count == 0 {
@@ -177,7 +186,7 @@ impl Table {
                 }
                 Ok(next.to_ne_bytes().to_vec())
             }
-            Data::Trie(trie) => {
+            Data::Trie(trie, _) => {
                 let trie = trie.lock();
                 let after = key
                     .and_then(address)
@@ -199,7 +208,7 @@ impl Table {
     fn kind(&self) -> u32 {
         match self.data {
             Data::Array(_) => ARRAY,
-            Data::Trie(_) => LPM_TRIE,
+            Data::Trie(..) => LPM_TRIE,
         }
     }
 
@@ -268,7 +277,7 @@ pub(super) fn create(attr: &Attributes) -> Result {
             Data::Array(Arc::new(words))
         }
         (LPM_TRIE, NO_PREALLOC) if (5..=20).contains(&key) && value <= 65536 => {
-            Data::Trie(IrqSpinLock::default())
+            Data::Trie(IrqSpinLock::default(), Arc::default())
         }
         _ => return Err(Errno::EINVAL),
     };
