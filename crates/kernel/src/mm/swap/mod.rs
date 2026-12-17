@@ -105,6 +105,13 @@ pub fn for_each_area(f: impl FnMut(&Arc<Area>)) {
     areas.iter().flatten().for_each(f);
 }
 
+/// Calls `f` on every area, in the order of their places, which is how
+/// `/proc/swaps` lists them.
+pub fn for_each_area_in_place(f: impl FnMut(&Arc<Area>)) {
+    let areas = TABLE.lock().areas.clone();
+    areas.iter().flatten().for_each(f);
+}
+
 fn area(index: usize) -> Option<Arc<Area>> {
     TABLE.lock().areas.get(index)?.clone()
 }
