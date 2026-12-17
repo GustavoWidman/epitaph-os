@@ -2,7 +2,7 @@ use super::*;
 use items::{extent, last_byte};
 
 impl Prefix {
-    pub(super) fn log(&mut self, scan: &mut Scan<impl Device>) {
+    pub(super) fn log(&mut self, scan: &mut Scan<'_>) {
         let mut buf = vec![0; 512];
         while self.sectors < RING {
             let offset = (self.head + self.sectors) % RING;
@@ -99,7 +99,7 @@ impl Prefix {
 }
 
 impl State {
-    fn direct(&self, scan: &mut Scan<impl Device>, v: &[u8], at: &str) -> bool {
+    fn direct(&self, scan: &mut Scan<'_>, v: &[u8], at: &str) -> bool {
         let Some((start, n)) = extent(v) else {
             return true;
         };

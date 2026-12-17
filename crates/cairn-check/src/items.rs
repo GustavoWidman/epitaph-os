@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(PartialEq)]
 pub(super) struct Link {
+    child: u64,
     parent: u64,
     kind: u8,
     name: Vec<u8>,
@@ -43,6 +44,7 @@ fn names(parent: u64, hash: u64, mut b: &[u8]) -> Option<Vec<Link>> {
             return None;
         }
         names.push(Link {
+            child: long(b),
             parent,
             kind: b[8],
             name: name.to_vec(),
@@ -68,10 +70,8 @@ impl State {
         let Some(entries) = names(k.0, k.2, value) else {
             return false;
         };
-        let mut pos = 0;
         for entry in entries {
-            let id = long(&value[pos..]);
-            pos += 10 + entry.name.len();
+            let id = entry.child;
             self.changed.insert(id);
             let links = self.incoming.entry(id).or_default();
             if insert {
@@ -364,7 +364,7 @@ impl State {
         }
     }
 
-    pub(super) fn verify_data(&mut self, scan: &mut Scan<impl Device>) {
+    pub(super) fn verify_data(&mut self, scan: &mut Scan<'_>) {
         let mut data = [0; BLOCK];
         for block in self.unread.drain(..) {
             let a = self.blocks.get_mut(&block).unwrap();
