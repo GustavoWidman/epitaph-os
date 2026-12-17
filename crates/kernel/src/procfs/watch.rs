@@ -13,6 +13,8 @@ pub(super) struct Watchers(Once<Arc<Head>>);
 
 /// Of the tables of mounts.
 pub(super) static MOUNTS: Watchers = Watchers(Once::new());
+/// Of `/proc/swaps`.
+pub(super) static SWAPS: Watchers = Watchers(Once::new());
 /// Of the host and domain names.
 pub(super) static NAMES: Watchers = Watchers(Once::new());
 /// Of what changes without a word.
@@ -33,6 +35,11 @@ impl Watchers {
 /// The mounts of some namespace changed.
 pub fn mounts_changed() {
     MOUNTS.tell();
+}
+
+/// A swap area came or went.
+pub fn swaps_changed() {
+    SWAPS.tell();
 }
 
 /// The host or domain name of some namespace changed.

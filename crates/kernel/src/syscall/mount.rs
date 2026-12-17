@@ -940,6 +940,7 @@ pub fn swapon(path: u64, flags: u32) -> Result {
     let path = read_path(path)?;
     let at = named(AT_FDCWD, &path, AtFlags::empty())?;
     crate::mm::swap::swapon(at, flags)?;
+    procfs::swaps_changed();
     Ok(0)
 }
 
@@ -950,5 +951,6 @@ pub fn swapoff(path: u64) -> Result {
     let path = read_path(path)?;
     let at = named(AT_FDCWD, &path, AtFlags::empty())?;
     crate::mm::swap::swapoff(at)?;
+    procfs::swaps_changed();
     Ok(0)
 }

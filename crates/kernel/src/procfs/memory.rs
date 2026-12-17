@@ -260,11 +260,11 @@ fn write_usage(out: &mut String, usage: &Usage, whole: bool) {
         "FilePmdMapped:",
         "Shared_Hugetlb:",
         "Private_Hugetlb:",
-        "Swap:",
-        "SwapPss:",
     ] {
         field(none, 0);
     }
+    field("Swap:", kib(usage.swap));
+    field("SwapPss:", usage.swap_pss / 1024);
     field("Locked:", usage.locked.kib());
 }
 
@@ -326,6 +326,7 @@ pub(super) struct Sizes {
     code: u64,
     libraries: u64,
     tables: u64,
+    swapped: u64,
 }
 
 impl Sizes {
@@ -342,6 +343,7 @@ impl Sizes {
                 code: 0,
                 libraries: 0,
                 tables: space.table_pages(),
+                swapped: space.swapped(),
             };
             let program = space.image().exe.as_deref();
             for vma in space.vmas() {
@@ -403,7 +405,7 @@ impl Sizes {
             ("VmExe:", self.code),
             ("VmLib:", self.libraries),
             ("VmPTE:", self.tables),
-            ("VmSwap:", 0),
+            ("VmSwap:", self.swapped),
             ("HugetlbPages:", 0),
         ] {
             let _ = writeln!(out, "{name}\t{:8} kB", kib(pages));
