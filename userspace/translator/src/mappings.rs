@@ -148,7 +148,7 @@ impl Maps {
         if !self.eligible(sources)
             || !sources.iter().all(|(pc, bytes)| {
                 let dst = &mut scratch[..bytes.len()];
-                access::read(*pc, dst) == bytes.len() && dst == bytes
+                access::fetch(*pc, dst) == bytes.len() && dst == bytes
             })
         {
             return false;

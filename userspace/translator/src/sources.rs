@@ -1,11 +1,12 @@
 //! The reverse index includes speculative reads of the unit being built.
 extern crate alloc;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 use core::ops::Range;
 
 #[derive(Default)]
 pub struct Sources {
-    pages: BTreeMap<u64, BTreeSet<u64>>,
+    pages: BTreeMap<u64, Vec<u64>>,
     compiling: Option<u64>,
 }
 
@@ -15,7 +16,12 @@ impl Sources {
     }
 
     pub fn record(&mut self, page: u64, root: u64) {
-        self.pages.entry(page).or_default().insert(root);
+        // Keep the short per-page lists contiguous. Build the union only
+        // on invalidation, when roots can occur on several source pages.
+        let roots = self.pages.entry(page).or_default();
+        if let Err(i) = roots.binary_search(&root) {
+            roots.insert(i, root);
+        }
     }
 
     pub fn valid(&self) -> bool {
@@ -25,7 +31,7 @@ impl Sources {
     pub fn take(&mut self, r: Range<u64>) -> BTreeSet<u64> {
         let mut victims = BTreeSet::new();
         while let Some((&key, _)) = self.pages.range(r.clone()).next() {
-            victims.append(&mut self.pages.remove(&key).unwrap());
+            victims.extend(self.pages.remove(&key).unwrap());
         }
         // A later read of the same page cannot repair an earlier stale read.
         if self.compiling.is_some_and(|pc| victims.contains(&pc)) {
