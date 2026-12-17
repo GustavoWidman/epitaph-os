@@ -12,8 +12,9 @@ use ::usb::{
     endpoint, port, request, speed,
     xhci::{self, trb, Trb},
 };
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicBool;
+use spin::Once;
 
 pub(super) struct FunctionDriver {
     pub(super) interface: Interface,
@@ -98,10 +99,9 @@ impl Bus {
 
     fn allocate(&self, loc: Location) -> Result<Arc<Peripheral>> {
         let host = &self.host;
-        let output = Shared::new(host.layout.offset(32))?;
+        let output = Shared::new(host.layout.offset(xhci::CONTEXTS))?;
         let pipe = Pipe {
             ring: Ring::new(false)?,
-            dci: xhci::EP0,
             packet: match loc.rate {
                 speed::LOW_KBPS | speed::FULL_KBPS => 8,
                 speed::HIGH_KBPS => 64,
@@ -122,31 +122,32 @@ impl Bus {
             host: host.clone(),
             slot,
             output,
-            pipes: Mutex::new(vec![pipe]),
+            pipes: [const { Once::new() }; xhci::CONTEXTS],
             gone: AtomicBool::new(false),
             lifecycle: Mutex::new(()),
         });
+        dev.add_pipe(xhci::EP0, pipe);
         Ok(dev)
     }
 
     fn address(&self, dev: &Peripheral, loc: Location) -> Result<()> {
         let host = &self.host;
-        let input = Shared::new(host.layout.offset(33))?;
+        let input = Shared::new(host.layout.offset(xhci::CONTEXTS + 1))?;
         let write = |index, words: &[u32]| host.layout.write(&input, index, words);
         let command = |kind| host.command(Trb::command(kind, dev.slot, 0, input.address(0)));
         write(0, &[0, xhci::SLOT_FLAG | xhci::EP0_FLAG]);
         write(1, &loc.slot.words(xhci::EP0));
         {
-            let pipes = dev.pipes.lock();
+            let pipe = dev.pipe(xhci::EP0)?.lock();
             write(
                 2,
                 &xhci::endpoint(
                     xhci::CONTROL_ENDPOINT,
-                    pipes[0].packet,
+                    pipe.packet,
                     0,
                     0,
                     0,
-                    pipes[0].ring.dequeue(),
+                    pipe.ring.dequeue(),
                 ),
             );
         }
@@ -165,7 +166,7 @@ impl Bus {
                 write(0, &[0, xhci::EP0_FLAG]);
                 write(2, &[0, u32::from(packet) << 16]);
                 command(trb::EVALUATE_CONTEXT)?;
-                dev.pipes.lock()[0].packet = packet.into();
+                dev.pipe(xhci::EP0)?.lock().packet = packet.into();
             }
         }
         Ok(())
@@ -224,7 +225,7 @@ impl Bus {
         functions: &[FunctionDriver],
     ) -> Result<()> {
         let host = &self.host;
-        let input = Shared::new(host.layout.offset(33))?;
+        let input = Shared::new(host.layout.offset(xhci::CONTEXTS + 1))?;
         let write = |index, words: &[u32]| host.layout.write(&input, index, words);
         let mut flags = xhci::SLOT_FLAG;
         let mut entries = xhci::EP0;
@@ -262,11 +263,8 @@ impl Bus {
                 usize::from(dci) + 1,
                 &xhci::endpoint(kind, ep.packet, interval, burst, payload, ring.dequeue()),
             );
-            dev.pipes.lock().push(Pipe {
-                ring,
-                dci,
-                packet: ep.packet,
-            });
+            let packet = ep.packet;
+            dev.add_pipe(dci, Pipe { ring, packet });
         }
         write(0, &[0, flags]);
         write(1, &loc.slot.words(entries));

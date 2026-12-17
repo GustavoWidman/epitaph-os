@@ -42,6 +42,8 @@ pub const BULK_ENTRIES: usize = 512;
 pub const CONTROL_ENDPOINT: u8 = 4;
 pub const IN_ENDPOINT: u8 = 4;
 pub const EP0: u8 = 1;
+/// How many contexts a device has: its slot's and one for each endpoint.
+pub const CONTEXTS: usize = 32;
 pub const SLOT_FLAG: u32 = 1;
 pub const EP0_FLAG: u32 = 1 << EP0;
 pub const EVENT_DATA: u32 = 1 << 2;

@@ -1,5 +1,7 @@
-//! A pipe serializes transfers with recovery. Disable Slot can still
-//! cancel a transfer while its submitter sleeps.
+//! A pipe carries one transfer at a time, recovery included. The pipes of a
+//! device do not wait for each other, so a keyboard goes on while a disk in
+//! the same device is busy. Disable Slot can cancel a transfer while its
+//! submitter sleeps.
 use super::{delay, Endpoint, Error, Host, Mutex, Result, Ring, Setup, Shared, Transfer};
 use ::usb::{
     descriptor::kind,
@@ -11,17 +13,18 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+use spin::Once;
 
 pub(super) struct Pipe {
     pub(super) ring: Ring,
-    pub(super) dci: u8,
     pub(super) packet: u16,
 }
 pub(super) struct Peripheral {
     pub(super) host: Arc<Host>,
     pub(super) slot: u8,
     pub(super) output: Shared,
-    pub(super) pipes: Mutex<Vec<Pipe>>,
+    /// By device context index. Enumeration sets them up.
+    pub(super) pipes: [Once<Mutex<Pipe>>; xhci::CONTEXTS],
     pub(super) gone: AtomicBool,
     // Serialize submission and recovery with Disable Slot. A waiter never
     // holds this lock, so unplug can terminate a transfer that has no reply.
@@ -29,16 +32,23 @@ pub(super) struct Peripheral {
 }
 
 impl Peripheral {
+    pub(super) fn pipe(&self, dci: u8) -> Result<&Mutex<Pipe>> {
+        Ok(self
+            .pipes
+            .get(usize::from(dci))
+            .and_then(Once::get)
+            .ok_or("missing USB endpoint")?)
+    }
+    /// Enumeration adds each pipe once, before anybody uses the device.
+    pub(super) fn add_pipe(&self, dci: u8, pipe: Pipe) {
+        self.pipes[usize::from(dci)].call_once(|| Mutex::new(pipe));
+    }
     pub(super) fn run(&self, dci: u8, td: &[Trb]) -> Result<usize> {
-        let mut pipes = self.pipes.lock();
+        let mut pipe = self.pipe(dci)?.lock();
         let active = self.lifecycle.lock();
         if self.gone.load(Ordering::Acquire) {
             return Err(Error::Removed);
         }
-        let pipe = pipes
-            .iter_mut()
-            .find(|pipe| pipe.dci == dci)
-            .ok_or("missing USB endpoint")?;
         let transfer = self
             .host
             .submit(&mut pipe.ring, self.slot, dci, td, false)?;
@@ -73,17 +83,13 @@ impl Peripheral {
         }
     }
     pub(super) fn reset_toggle(&self, dci: u8) -> Result<()> {
-        let pipes = self.pipes.lock();
+        let pipe = self.pipe(dci)?.lock();
         let _active = self.lifecycle.lock();
         if self.gone.load(Ordering::Acquire) {
             return Err(Error::Removed);
         }
-        let pipe = pipes
-            .iter()
-            .find(|pipe| pipe.dci == dci)
-            .ok_or("missing USB endpoint")?;
         let layout = self.host.layout;
-        let input = Shared::new(layout.offset(33))?;
+        let input = Shared::new(layout.offset(xhci::CONTEXTS + 1))?;
         let command = layout.reset_toggle(
             &input,
             &self.output,
@@ -161,11 +167,7 @@ impl Peripheral {
         self.host.disable(self.slot);
     }
     pub(super) fn interrupt(&self, ep: Endpoint) -> Result<Report> {
-        let mut pipes = self.pipes.lock();
-        let pipe = pipes
-            .iter_mut()
-            .find(|pipe| pipe.dci == ep.dci())
-            .ok_or("missing interrupt endpoint")?;
+        let mut pipe = self.pipe(ep.dci())?.lock();
         let memory = Shared::new(usize::from(pipe.packet))?;
         let td = xhci::normal(
             [(memory.address(0), u32::from(pipe.packet))].into_iter(),
@@ -175,7 +177,7 @@ impl Peripheral {
         .ok_or("invalid interrupt size")?;
         let transfer = self
             .host
-            .submit(&mut pipe.ring, self.slot, pipe.dci, &td, true)?;
+            .submit(&mut pipe.ring, self.slot, ep.dci(), &td, true)?;
         Ok(Report {
             memory,
             transfer,
@@ -198,15 +200,16 @@ impl Report {
                 data.resize(received, 0);
                 self.memory.read(0, &mut data);
             }
-        } else if let Some(pipe) = dev
-            .pipes
-            .lock()
-            .iter()
-            .find(|pipe| pipe.dci == self.ep.dci())
-        {
-            let _ = dev
-                .host
-                .recover(dev.slot, pipe.dci, false, pipe.ring.dequeue(), &dev.output);
+        } else {
+            let dci = self.ep.dci();
+            if let Ok(pipe) = dev.pipe(dci) {
+                let dequeue = pipe.lock().ring.dequeue();
+                let _ = dev.host.recover(dev.slot, dci, false, dequeue, &dev.output);
+            }
+            if event.code() == completion::STALL {
+                // The device goes on stalling until it is told to stop.
+                let _ = dev.control(Setup::clear_halt(self.ep.address), &mut []);
+            }
         }
         Some(data)
     }
