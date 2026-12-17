@@ -179,7 +179,7 @@ fn trust_and_lifecycle(expected_cold: usize) {
     }
 
     // Setuid execution sets AT_SECURE and disables the cache.
-    let suid = "/tmp/suid-true";
+    let suid = "/tmp/true";
     fs::copy(TRUE, suid).unwrap();
     chown(suid, Some(0), Some(0)).unwrap();
     fs::set_permissions(suid, fs::Permissions::from_mode(0o4755)).unwrap();
