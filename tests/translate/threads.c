@@ -5,6 +5,8 @@ extern int pthread_create(thread *, const void *, void *(*)(void *), void *);
 extern int pthread_join(thread, void **);
 extern int fork(void), vfork(void), waitpid(int, int *, int);
 extern int execl(const char *, const char *, ...);
+extern int open(const char *, int, ...);
+extern int setresuid(unsigned, unsigned, unsigned);
 extern void _exit(int);
 static _Thread_local unsigned long local = 3;
 static unsigned long counter;
@@ -21,7 +23,18 @@ static int reap(int child, int expected) {
     int status=0;
     return child<0 || waitpid(child,&status,0)!=child || status!=expected<<8;
 }
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && argv[1][0] == 'u') {
+        return setresuid((unsigned)-1, 1000, (unsigned)-1) ? 7 : 0;
+    }
+    if (argc > 1) {
+        thread threads[4];
+        for (unsigned long i=0;i<4;i++)
+            if (pthread_create(threads+i,0,worker,(void *)(i+10))) return 1;
+        for (unsigned long i=0;i<4;i++)
+            if (pthread_join(threads[i],0)) return 3;
+        return open(argv[1], 0) >= 0 ? 6 : 0;
+    }
     local=91;
     for (int group=0;group<3;group++) {
         thread threads[4];
