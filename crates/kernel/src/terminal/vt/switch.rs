@@ -1,5 +1,6 @@
 //! Switching is serialized separately from output. A signal is always sent
 //! without the tty lock, and a weak reference cannot follow a reused PID.
+use super::command::*;
 use super::{active, changed, get, Terminal, ACTIVE, LAST, SWITCHES, TERMINALS};
 use crate::{
     poll::Head,
@@ -25,10 +26,50 @@ static CONTROLLED: AtomicU64 = AtomicU64::new(0);
 pub(super) static GENERATION: AtomicU32 = AtomicU32::new(0);
 static EVENTS: IrqSpinLock<[[u32; 4]; 4]> = IrqSpinLock::new([[0; 4]; 4]);
 
-/// Linux vt_mode, the process that installed it and a release awaiting reply.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+enum Control {
+    #[default]
+    Automatic = 0,
+    Process = 1,
+}
+
+/// Linux vt_mode. The unused forced-release signal reads back as zero.
+#[derive(Default, Clone, Copy)]
+struct VtMode {
+    control: Control,
+    wait: u8,
+    release: u16,
+    acquire: u16,
+}
+
+impl VtMode {
+    fn read(arg: u64) -> Result<Self> {
+        let [flags, release, acquire, _] = uaccess::read::<[u16; 4]>(arg)?;
+        let [mode, wait] = flags.to_ne_bytes();
+        let control = match mode {
+            0 => Control::Automatic,
+            1 => Control::Process,
+            _ => return Err(Errno::EINVAL),
+        };
+        Ok(Self {
+            control,
+            wait,
+            release,
+            acquire,
+        })
+    }
+
+    fn write(self, arg: u64) -> Result<()> {
+        let flags = u16::from_ne_bytes([self.control as u8, self.wait]);
+        uaccess::write_all(arg, &[flags, self.release, self.acquire, 0])
+    }
+}
+
+/// Switching policy, the process that installed it and a pending destination.
 #[derive(Default, Clone)]
 pub(super) struct Mode {
-    bytes: [u8; 8],
+    settings: VtMode,
     owner: Weak<Process>,
     pending: Option<u32>,
 }
@@ -49,7 +90,7 @@ pub(super) fn event(kind: u32, old: u32, new: u32) {
 
 fn wait_event(arg: u64) -> Result<()> {
     let mask: u32 = uaccess::read(arg)?;
-    if mask & !15 != 0 {
+    if mask & !(VT_EVENT_SWITCH | VT_EVENT_BLANK | VT_EVENT_UNBLANK | VT_EVENT_RESIZE) != 0 {
         return Err(Errno::EINVAL);
     }
     let before = *EVENTS.lock();
@@ -68,20 +109,15 @@ fn wait_event(arg: u64) -> Result<()> {
 }
 
 fn install(terminal: &Terminal, arg: u64) -> Result<()> {
-    let mut bytes = [0; 8];
-    uaccess::copy_from_user(arg, &mut bytes)?;
-    if bytes[0] > 1 {
-        return Err(Errno::EINVAL);
-    }
-    bytes[6..].fill(0);
+    let settings = VtMode::read(arg)?;
     let mode = Mode {
-        bytes,
+        settings,
         owner: Arc::downgrade(process::current().process()),
         pending: None,
     };
     let _guard = SERIALIZE.lock();
     let bit = 1 << terminal.dev.minor;
-    if bytes[0] == 1 {
+    if settings.control == Control::Process {
         CONTROLLED.fetch_or(bit, Ordering::Release);
     } else {
         CONTROLLED.fetch_and(!bit, Ordering::Release);
@@ -90,14 +126,14 @@ fn install(terminal: &Terminal, arg: u64) -> Result<()> {
     Ok(())
 }
 
-fn notify(mode: &Mode, offset: usize) -> bool {
+fn notify(mode: &Mode, number: u16) -> bool {
     let Some(owner) = mode.owner.upgrade() else {
         return false;
     };
     if !matches!(owner.life(), Life::Running | Life::Stopped(_)) {
         return false;
     }
-    let number = u16::from_ne_bytes([mode.bytes[offset], mode.bytes[offset + 1]]) as u32;
+    let number = u32::from(number);
     signal::valid(number)
         && signal::send_process(&owner, signal::info(Signal(number), SI_KERNEL)).is_ok()
 }
@@ -106,7 +142,7 @@ fn finish(to: u32) -> Result<()> {
     let target = get(to)?;
     let from = ACTIVE.swap(to, Ordering::AcqRel);
     let mode = target.state.lock().screen.as_ref().unwrap().mode.clone();
-    if mode.bytes[0] == 1 && !notify(&mode, 4) {
+    if mode.settings.control == Control::Process && !notify(&mode, mode.settings.acquire) {
         reset(&target);
     }
     GENERATION.fetch_add(1, Ordering::Release);
@@ -115,7 +151,7 @@ fn finish(to: u32) -> Result<()> {
     }
     super::keyboard::update_leds(&target);
     changed(to);
-    event(1, from, to);
+    event(VT_EVENT_SWITCH, from, to);
     Ok(())
 }
 
@@ -140,7 +176,7 @@ pub(super) fn activate(to: u32) -> Result<()> {
     let mode = {
         let mut state = old.state.lock();
         let screen = state.screen.as_mut().unwrap();
-        if screen.mode.bytes[0] == 1 {
+        if screen.mode.settings.control == Control::Process {
             screen.mode.pending = Some(to);
             Some(screen.mode.clone())
         } else if screen.graphics {
@@ -150,7 +186,7 @@ pub(super) fn activate(to: u32) -> Result<()> {
         }
     };
     if let Some(mode) = mode {
-        if notify(&mode, 2) {
+        if notify(&mode, mode.settings.release) {
             return Ok(());
         }
         reset(&old);
@@ -163,7 +199,7 @@ fn release(terminal: &Terminal, answer: u64) -> Result<()> {
     let to = {
         let mut state = terminal.state.lock();
         let mode = &mut state.screen.as_mut().unwrap().mode;
-        if mode.bytes[0] != 1 {
+        if mode.settings.control != Control::Process {
             return Err(Errno::EINVAL);
         }
         mode.pending.take()
@@ -191,7 +227,7 @@ pub(crate) fn departed(owner: &Arc<Process>) {
             continue;
         };
         let mode = tty.state.lock().screen.as_ref().unwrap().mode.clone();
-        if mode.bytes[0] == 1 && mode.owner.ptr_eq(&Arc::downgrade(owner)) {
+        if mode.settings.control == Control::Process && mode.owner.ptr_eq(&Arc::downgrade(owner)) {
             reset(tty);
             changed(tty.dev.minor);
             if let Some(to) = mode.pending {
@@ -212,24 +248,24 @@ pub(crate) fn hung_up(terminal: &Terminal) {
     }
 }
 
-fn valid(n: u32) -> Result<()> {
-    if (1..=LAST).contains(&n) {
+fn valid(requested: u32) -> Result<()> {
+    if (1..=LAST).contains(&requested) {
         Ok(())
     } else {
         Err(Errno::ENXIO)
     }
 }
 
-fn busy(n: u32) -> bool {
+fn busy(requested: u32) -> bool {
     TERMINALS
         .lock()
-        .get(n as usize)
+        .get(requested as usize)
         .and_then(Option::as_ref)
         .is_some_and(|tty| tty.state.lock().ends.in_use())
 }
 
-fn deallocate(n: u32) -> Result<()> {
-    if n > LAST {
+fn deallocate(requested: u32) -> Result<()> {
+    if requested > LAST {
         return Err(Errno::ENXIO);
     }
     let _guard = SERIALIZE.lock();
@@ -238,11 +274,11 @@ fn deallocate(n: u32) -> Result<()> {
     let mut terminals = TERMINALS.lock();
     for (index, entry) in terminals.iter_mut().enumerate().skip(1) {
         let number = index as u32;
-        if n != 0 && n != number {
+        if requested != 0 && requested != number {
             continue;
         }
         if number == active() || entry.as_ref().is_some_and(|tty| Arc::strong_count(tty) > 1) {
-            if n != 0 {
+            if requested != 0 {
                 return Err(Errno::EBUSY);
             }
         } else if number != 1 && entry.is_some() {
@@ -256,62 +292,96 @@ fn deallocate(n: u32) -> Result<()> {
     Ok(())
 }
 
+// VT_RESIZEX may specify either grid dimensions or the pixel geometry
+// from which to derive them. A nonzero count must agree with the latter.
+fn dimension(count: u16, pixels: u16, cell: u16) -> Result<u16> {
+    if cell == 0 || pixels == 0 {
+        return Ok(count);
+    }
+    let derived = pixels / cell;
+    if derived == 0 || (count != 0 && count != derived) {
+        return Err(Errno::EINVAL);
+    }
+    Ok(derived)
+}
+
+fn geometry(cmd: u32, arg: u64) -> Result<[u16; 2]> {
+    if cmd == VT_RESIZE {
+        return uaccess::read(arg);
+    }
+    let [rows, cols, height, cell_height, width, cell_width] = uaccess::read::<[u16; 6]>(arg)?;
+    if cell_height > 32 {
+        return Err(Errno::EINVAL);
+    }
+    Ok([
+        dimension(rows, height, cell_height)?,
+        dimension(cols, width, cell_width)?,
+    ])
+}
+
 /// Terminal switching and process control requests.
 pub(super) fn ioctl(terminal: &Terminal, cmd: u32, arg: u64) -> Result<u64> {
     let number = arg as u32;
     match cmd {
-        0x5600 => {
-            let free = (1..=LAST).find(|&n| !busy(n)).map_or(-1, |n| n as i32);
+        VT_OPENQRY => {
+            let free = (1..=LAST)
+                .find(|&requested| !busy(requested))
+                .map_or(-1, |requested| requested as i32);
             uaccess::write(arg, &free)?;
         }
-        0x5601 => {
-            let mode = terminal.state.lock().screen.as_ref().unwrap().mode.bytes;
-            uaccess::copy_to_user(arg, &mode)?;
+        VT_GETMODE => {
+            let mode = terminal.state.lock().screen.as_ref().unwrap().mode.settings;
+            mode.write(arg)?;
         }
-        0x5602 => install(terminal, arg)?,
-        0x5603 => {
+        VT_SETMODE => install(terminal, arg)?,
+        VT_GETSTATE => {
             let mut mask = 1u16;
-            for n in 1..16 {
-                if busy(n) {
-                    mask |= 1 << n
+            for requested in 1..16 {
+                if busy(requested) {
+                    mask |= 1 << requested
                 }
             }
             uaccess::write_all(arg, &[active() as u16, 0, mask])?;
         }
-        0x5605 => release(terminal, arg)?,
-        0x5606 => activate(number)?,
-        0x5607 => {
+        VT_RELDISP => release(terminal, arg)?,
+        VT_ACTIVATE => activate(number)?,
+        VT_WAITACTIVE => {
             valid(number)?;
             head().wait(PollEvents::IN, None, Restart::Sys, || {
                 (active() == number).then_some(())
             })?;
         }
-        0x5608 => deallocate(number)?,
-        0x5609 | 0x560a => {
-            let [rows, cols] = uaccess::read::<[u16; 2]>(arg)?;
+        VT_DISALLOCATE => deallocate(number)?,
+        VT_RESIZE | VT_RESIZEX => {
+            let [rows, cols] = geometry(cmd, arg)?;
             let terminals = TERMINALS.lock().clone();
             for tty in terminals.iter().flatten() {
                 super::font::resize(tty, rows, cols, None)?;
             }
         }
-        0x560b | 0x560c => {
+        VT_LOCKSWITCH | VT_UNLOCKSWITCH => {
             process::require(cred::Capability::SysTtyConfig)?;
-            LOCKED.store(cmd == 0x560b, Ordering::Release);
+            LOCKED.store(cmd == VT_LOCKSWITCH, Ordering::Release);
         }
-        0x560d => uaccess::write(arg, &0u16)?,
-        0x560e => wait_event(arg)?,
-        0x560f => {
+        VT_GETHIFONTMASK => uaccess::write(arg, &0u16)?,
+        VT_WAITEVENT => wait_event(arg)?,
+        VT_SETACTIVATE => {
             let to = uaccess::read::<u32>(arg)?;
             valid(to)?;
             install(get(to)?.as_ref(), arg + 4)?;
             activate(to)?;
         }
-        0x80085610 => {
+        VT_GETCONSIZECSRPOS => {
             let result = {
                 let state = terminal.state.lock();
                 let cells = &state.screen.as_ref().unwrap().cells;
-                let (x, y, _) = cells.cursor();
-                [cells.rows() as u16, cells.cols() as u16, y as u16, x as u16]
+                let (column, row, _) = cells.cursor();
+                [
+                    cells.rows() as u16,
+                    cells.cols() as u16,
+                    row as u16,
+                    column as u16,
+                ]
             };
             uaccess::write_all(arg, &result)?;
         }

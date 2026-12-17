@@ -1,5 +1,6 @@
 //! Font ioctls use whole bytes per row and, unless requested otherwise,
 //! 32 rows per character. The renderer needs just the rows in use.
+use super::command::*;
 use super::{changed, switch, Terminal};
 use crate::{display, uaccess};
 use abi::{Errno, Winsize};
@@ -10,7 +11,9 @@ use vfs::Result;
 /// An immutable renderer snapshot, shared until the console changes font.
 #[derive(Clone)]
 pub(super) struct Face {
+    /// Pixels per glyph across the row.
     pub(super) width: usize,
+    /// Scanlines per glyph.
     pub(super) height: usize,
     data: Vec<u8>,
     map: Vec<[u16; 2]>,
@@ -80,7 +83,7 @@ pub(super) fn resize(tty: &Terminal, rows: u16, cols: u16, face: Option<Arc<Face
     };
     if let Some(signal) = signal {
         super::super::signal_group(group, signal);
-        switch::event(8, tty.dev.minor, tty.dev.minor);
+        switch::event(VT_EVENT_RESIZE, tty.dev.minor, tty.dev.minor);
     }
     changed(tty.dev.minor);
     Ok(())
@@ -88,12 +91,12 @@ pub(super) fn resize(tty: &Terminal, rows: u16, cols: u16, face: Option<Arc<Face
 
 fn operation(tty: &Terminal, arg: u64, face: Arc<Face>, permit: bool) -> Result<()> {
     let [op, flags, width, height, count] = uaccess::read::<[u32; 5]>(arg)?;
-    if !permit && !matches!(op, 1 | 5) {
+    if !permit && !matches!(op, KD_FONT_OP_GET | KD_FONT_OP_GET_TALL) {
         return Err(Errno::EPERM);
     }
     let ptr = uaccess::read::<u64>(arg + 24)?;
     match op {
-        0 | 4 => {
+        KD_FONT_OP_SET | KD_FONT_OP_SET_TALL => {
             let height = height as usize;
             let width = width as usize;
             if !(1..=32).contains(&width)
@@ -103,7 +106,12 @@ fn operation(tty: &Terminal, arg: u64, face: Arc<Face>, permit: bool) -> Result<
                 return Err(Errno::EINVAL);
             }
             let row = width.div_ceil(8);
-            let stride = row * if op == 4 { height } else { 32 };
+            let stride = row
+                * if op == KD_FONT_OP_SET_TALL {
+                    height
+                } else {
+                    32
+                };
             let bytes = uaccess::read_vec(ptr, stride * count as usize)?;
             let data = bytes
                 .chunks_exact(stride)
@@ -117,7 +125,7 @@ fn operation(tty: &Terminal, arg: u64, face: Arc<Face>, permit: bool) -> Result<
             });
             resize(tty, 0, 0, Some(font))
         }
-        1 | 5 => {
+        KD_FONT_OP_GET | KD_FONT_OP_GET_TALL => {
             if ptr != 0 {
                 if width < face.width as u32
                     || height < face.height as u32
@@ -125,7 +133,12 @@ fn operation(tty: &Terminal, arg: u64, face: Arc<Face>, permit: bool) -> Result<
                 {
                     return Err(Errno::ENOSPC);
                 }
-                let stride = face.width.div_ceil(8) * if op == 5 { face.height } else { 32 };
+                let stride = face.width.div_ceil(8)
+                    * if op == KD_FONT_OP_GET_TALL {
+                        face.height
+                    } else {
+                        32
+                    };
                 let mut expanded = vec![0; stride * face.count()];
                 for (out, glyph) in expanded
                     .chunks_exact_mut(stride)
@@ -146,7 +159,7 @@ fn operation(tty: &Terminal, arg: u64, face: Arc<Face>, permit: bool) -> Result<
                 ],
             )
         }
-        2 => resize(tty, 0, 0, Some(Face::builtin())),
+        KD_FONT_OP_SET_DEFAULT => resize(tty, 0, 0, Some(Face::builtin())),
         _ => Err(Errno::EINVAL),
     }
 }
@@ -155,9 +168,9 @@ fn operation(tty: &Terminal, arg: u64, face: Arc<Face>, permit: bool) -> Result<
 pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64, permit: bool) -> Result<()> {
     let mut face = tty.state.lock().screen.as_ref().unwrap().face.clone();
     match cmd {
-        0x4b72 => return operation(tty, arg, face, permit),
-        0x4b6d => return resize(tty, 0, 0, Some(Face::builtin())),
-        0x4b66 => {
+        KDFONTOP => return operation(tty, arg, face, permit),
+        PIO_FONTRESET => return resize(tty, 0, 0, Some(Face::builtin())),
+        GIO_UNIMAP => {
             let capacity = uaccess::read::<u16>(arg)? as usize;
             let pairs: Vec<_> = face
                 .map
@@ -171,7 +184,7 @@ pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64, permit: bool) -> Result<
             }
             return uaccess::write_all(uaccess::read(arg + 8)?, &pairs);
         }
-        0x4b67 => {
+        PIO_UNIMAP => {
             let count = uaccess::read::<u16>(arg)? as usize;
             let mut pairs = vec![[0u16; 2]; count];
             uaccess::read_all(uaccess::read(arg + 8)?, &mut pairs)?;
@@ -181,12 +194,12 @@ pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64, permit: bool) -> Result<
             pairs.dedup_by_key(|pair| pair[0]);
             *map = pairs;
         }
-        0x4b68 => Arc::make_mut(&mut face).map.clear(),
-        0x4b70 => {
+        PIO_UNIMAPCLR => Arc::make_mut(&mut face).map.clear(),
+        GIO_CMAP => {
             let palette = tty.state.lock().screen.as_ref().unwrap().cells.palette();
             return uaccess::copy_to_user(arg, &palette);
         }
-        0x4b71 => {
+        PIO_CMAP => {
             let palette = uaccess::read::<[u8; 48]>(arg)?;
             let terminals = super::TERMINALS.lock().clone();
             for terminal in terminals.iter().flatten() {
