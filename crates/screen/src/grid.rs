@@ -130,6 +130,17 @@ impl Page {
         &self.lines[self.history() - self.offset + y]
     }
 
+    pub fn align(&mut self) {
+        let cell = Cell {
+            ch: 'E',
+            width: 1,
+            style: self.cursor.style,
+        };
+        for line in self.lines.iter_mut().rev().take(self.rows) {
+            line.fill(cell);
+        }
+    }
+
     pub fn clear_history(&mut self) {
         self.lines.drain(..self.history());
         self.offset = 0;

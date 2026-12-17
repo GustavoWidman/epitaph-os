@@ -47,8 +47,10 @@ fn channel(value: u8, mut mask: u32) -> u32 {
 }
 
 fn rgb(color: Color, term: &Terminal, bright: bool) -> u32 {
-    match color {
-        Color::Indexed(i @ 0..=15) => term.colors[usize::from(if bright { i | 8 } else { i })],
+    let rgb = match color {
+        Color::Indexed(i @ 0..=15) => {
+            return term.colors[usize::from(if bright { i | 8 } else { i })]
+        }
         Color::Indexed(i @ 16..=231) => {
             let levels = [0, 95, 135, 175, 215, 255];
             let n = usize::from(i - 16);
@@ -56,6 +58,19 @@ fn rgb(color: Color, term: &Terminal, bright: bool) -> u32 {
         }
         Color::Indexed(i) => u32::from(i - 232) * 0x0a0a0a + 0x080808,
         Color::Rgb(r, g, b) => u32::from_le_bytes([b, g, r, 0]),
+    };
+    // The VGA bright palette adds one third of full intensity. Saturate
+    // individual channels for colours outside that palette.
+    if bright {
+        let [b, g, r, _] = rgb.to_le_bytes();
+        u32::from_le_bytes([
+            b.saturating_add(85),
+            g.saturating_add(85),
+            r.saturating_add(85),
+            0,
+        ])
+    } else {
+        rgb
     }
 }
 
