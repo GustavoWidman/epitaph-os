@@ -48,7 +48,7 @@ fn frame(world: &World, family: u8, hook: Hook, link: &Link) -> Outcome {
             mac: [0; 6],
             vlan: Some((42, 0x8100)),
         }),
-        packet_type: Some(3),
+        packet_type: Some(filter::context::packet_type::OTHERHOST),
         iif: Some(link),
         oif: None,
         meta: &mut Meta::default(),
@@ -296,4 +296,122 @@ fn log_records_distinguish_ports_from_the_bridge() {
     ));
     drop(reused);
     assert!(groups.record(&context, 17, b"", None).is_none());
+}
+
+#[test]
+fn malformed_ethernet_extensions_are_rejected_before_publication() {
+    let mut world = World::new();
+    let mut among = vec![0u8; 12 + 1032];
+    among[..4].copy_from_slice(&12u32.to_ne_bytes());
+    among[12..16].copy_from_slice(&u32::MAX.to_ne_bytes());
+    for (name, bytes) in [
+        ("among", among),
+        ("among", vec![0xff; 12]),
+        ("ip", vec![0; 12]),
+        ("ip6", vec![0xff; 76]),
+        ("stp", vec![0; 72]),
+        ("limit", vec![0xff; 32]),
+        ("vlan", vec![0xff; 8]),
+        ("mark_m", vec![0; 24]),
+    ] {
+        let batch = Batch::new(family::BRIDGE)
+            .table()
+            .base("f", "filter", (2, 0), ACCEPT)
+            .rule("f", &[common::extension("match", name, 0, &bytes)])
+            .end();
+        assert!(
+            world
+                .run(&batch)
+                .iter()
+                .any(|ack| ack.error == Some(Errno::EINVAL)),
+            "{name}"
+        );
+        assert!(world.ruleset.hooks.is_empty());
+    }
+}
+
+#[test]
+fn ethernet_dnat_reclassifies_the_destination_before_the_next_rule() {
+    use filter::context::packet_type::{BROADCAST, HOST, MULTICAST, OTHERHOST};
+    for (destination, kind) in [
+        ([0; 6], HOST),
+        ([0xff; 6], BROADCAST),
+        ([1, 0, 94, 1, 2, 3], MULTICAST),
+        ([2, 0, 0, 0, 0, 1], OTHERHOST),
+    ] {
+        let mut world = World::new();
+        let mut dnat = [0; 12];
+        dnat[..6].copy_from_slice(&destination);
+        dnat[8..].copy_from_slice(&(-3i32).to_ne_bytes());
+        world.load(
+            &Batch::new(family::BRIDGE)
+                .table()
+                .base("pre", "filter", (0, -300), ACCEPT)
+                .rule("pre", &[common::extension("target", "dnat", 0, &dnat)])
+                .rule(
+                    "pre",
+                    &[
+                        meta(19),
+                        equals(&[kind]),
+                        payload(0, 0, 6),
+                        equals(&destination),
+                        verdict(DROP, None),
+                    ],
+                )
+                .end(),
+        );
+        assert_eq!(
+            frame(&world, family::BRIDGE, Hook::Prerouting, &Link(2, "in")),
+            Outcome::Drop
+        );
+    }
+}
+
+#[test]
+fn ethernet_nflog_leaves_the_copy_limit_to_the_listener() {
+    let mut world = World::new();
+    let mut info = [0; 76];
+    info[..4].copy_from_slice(&1u32.to_ne_bytes());
+    info[4..6].copy_from_slice(&17u16.to_ne_bytes());
+    world.load(
+        &Batch::new(family::BRIDGE)
+            .table()
+            .base("forward", "filter", (2, 0), ACCEPT)
+            .rule("forward", &[common::extension("target", "nflog", 0, &info)])
+            .end(),
+    );
+    assert_eq!(
+        frame(&world, family::BRIDGE, Hook::Forward, &Link(2, "in")),
+        Outcome::Accept
+    );
+    assert_eq!(&*world.machine.copies.borrow(), &[(17, None)]);
+}
+
+#[test]
+fn ethernet_address_and_ip_port_must_both_match() {
+    let mut world = World::new();
+    let mut ip = [0u8; 28];
+    ip[17] = 17;
+    ip[18] = 8 | 32;
+    ip[24..26].copy_from_slice(&12u16.to_ne_bytes());
+    ip[26..28].copy_from_slice(&12u16.to_ne_bytes());
+    world.load(
+        &Batch::new(family::BRIDGE)
+            .table()
+            .base("f", "filter", (2, 0), ACCEPT)
+            .rule(
+                "f",
+                &[
+                    payload(0, 0, 6),
+                    equals(&[0; 6]),
+                    common::extension("match", "ip", 0, &ip),
+                    verdict(DROP, None),
+                ],
+            )
+            .end(),
+    );
+    assert_eq!(
+        frame(&world, family::BRIDGE, Hook::Forward, &Link(2, "in")),
+        Outcome::Drop
+    );
 }

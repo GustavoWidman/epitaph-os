@@ -68,7 +68,24 @@ pub(crate) const FILTER: [&str; 16] = [
     "nft_socket",
 ];
 /// What the disk boots load on top for the matches and targets of iptables.
-pub(crate) const XTABLES: [&str; 51] = [
+pub(crate) const XTABLES: [&str; 68] = [
+    "arpt_mangle",
+    "ebt_802_3",
+    "ebt_among",
+    "ebt_arp",
+    "ebt_arpreply",
+    "ebt_dnat",
+    "ebt_ip",
+    "ebt_ip6",
+    "ebt_limit",
+    "ebt_mark",
+    "ebt_mark_m",
+    "ebt_nflog",
+    "ebt_pkttype",
+    "ebt_redirect",
+    "ebt_snat",
+    "ebt_stp",
+    "ebt_vlan",
     "nfnetlink_log",
     "xt_NFLOG",
     "br_netfilter",
