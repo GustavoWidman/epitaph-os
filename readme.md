@@ -92,8 +92,9 @@ behind that sit the pieces a linux program expects to find:
 - **a vdso**, so glibc and musl read the clock without entering the kernel.
 - **hardware** means every cpu, with per-cpu run queues and tlb shootdown, pci with msi-x,
   virtio-blk, virtio-scsi, sata and nvme disks and network cards with a queue per cpu when the device
-  offers several, usb ethernet (cdc ecm, ncm and rndis) on xhci, gpt partitions, and a 16550 or
-  pl011 serial console. `/sys` lays it all out as linux does and the kernel announces each device, so
+  offers several, gpt partitions, and a 16550 or pl011 serial console. usb ethernet on xhci covers
+  cdc ecm, ncm and rndis. the experimental rtl8152, rtl8153 and rtl8156 driver has only host tests.
+  `/sys` lays it all out as linux does and the kernel announces each device, so
   the stock udev names disks and network cards as usual.
 
 how fast is it? these are both kernels as guests on the same apple m6 core, release builds, the same
