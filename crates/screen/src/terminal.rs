@@ -59,6 +59,14 @@ pub struct Terminal {
     wrap: bool,
     origin: bool,
     visible: bool,
+    /// Application mode for the numeric keypad.
+    pub keypad: bool,
+    /// Application mode for the arrow keys.
+    pub application_cursor: bool,
+    /// DEC mouse reporting requested by the application.
+    pub mouse: bool,
+    /// Bracketed paste requested by the application.
+    pub bracketed: bool,
     shape: CursorShape,
     tabs: Vec<bool>,
     replies: Vec<u8>,
@@ -91,6 +99,10 @@ impl Terminal {
             wrap: true,
             origin: false,
             visible: true,
+            keypad: false,
+            application_cursor: false,
+            mouse: false,
+            bracketed: false,
             shape: CursorShape::Underline,
             tabs: (0..cols).map(|i| i % 8 == 0).collect(),
             replies: Vec::new(),
@@ -385,6 +397,8 @@ impl Terminal {
     fn escape(&mut self, b: u8) {
         self.state = State::Text;
         match b {
+            b'=' => self.keypad = true,
+            b'>' => self.keypad = false,
             b'[' => self.start_csi(),
             b']' => self.state = State::Osc,
             b'P' | b'_' | b'^' => self.state = State::String,

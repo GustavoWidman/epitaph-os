@@ -1,7 +1,7 @@
 //! The numbered Linux consoles. Writers work on a terminal's cells. Only
 //! the display worker sees pixels, from a snapshot taken between writes.
 mod font;
-mod keyboard;
+pub(crate) mod keyboard;
 pub(super) mod switch;
 use super::{Line, News, State, Terminal, TerminalFile};
 use crate::{
@@ -32,7 +32,7 @@ pub(super) struct Screen {
     face: Arc<font::Face>,
     mode: switch::Mode,
     graphics: bool,
-    keyboard: keyboard::Keyboard,
+    keyboard: keymap::Keyboard,
 }
 
 /// Register names without allocating any of their cell buffers.
@@ -90,7 +90,7 @@ fn create(display: Display, number: u32) -> Arc<Terminal> {
         face: font::Face::builtin(),
         mode: switch::Mode::default(),
         graphics: false,
-        keyboard: keyboard::Keyboard::new(),
+        keyboard: keymap::Keyboard::default(),
     }));
     Arc::new(terminal)
 }
@@ -298,7 +298,20 @@ fn linux(arg: u64, permit: bool) -> vfs::Result<u64> {
             changed(active());
             switch::event(if command == 14 { 2 } else { 4 }, active(), active());
         }
-        6 | 7 | 18 => uaccess::write(arg, &0u8)?,
+        6 => uaccess::write(arg, &keyboard::modifiers())?,
+        7 | 18 => {
+            let report = {
+                let terminal = get(0)?;
+                let state = terminal.state.lock();
+                let cells = &state.screen.as_ref().unwrap().cells;
+                if command == 7 {
+                    cells.mouse
+                } else {
+                    cells.bracketed
+                }
+            };
+            uaccess::write(arg, &u8::from(report))?;
+        }
         10 if permit => {}
         11 => {
             crate::process::require(cred::Capability::SysAdmin)?;

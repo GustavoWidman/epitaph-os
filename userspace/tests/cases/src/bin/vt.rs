@@ -17,6 +17,8 @@ fn main() {
     expect_data(other, b"\x1b[2;3R", "cursor report");
     set_termios(other, saved).unwrap();
     switching(front, other);
+    #[cfg(target_arch = "aarch64")]
+    keyboard(front);
     close(other);
     close(front);
 }
@@ -61,4 +63,28 @@ fn switching(front: i32, other: i32) {
     assert_eq!(active(), 1);
     set_mode(front, 0);
     assert_eq!(sys::wait(child), 0);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn keyboard(front: i32) {
+    let keyboard_ready = || {
+        (0..8).any(|n| {
+            let Ok(fd) = open(&format!("/dev/input/event{n}"), O_NOCTTY) else {
+                return false;
+            };
+            let mut id = [0u16; 4];
+            let got = control(fd, 0x80084502, id.as_mut_ptr() as u64);
+            close(fd);
+            got.is_ok() && id[0] == 3 && id[1] == 0x627
+        })
+    };
+    expect_soon(keyboard_ready, true, "USB keyboard");
+    let saved = termios(front);
+    make_raw(front);
+    let console = open("/dev/console", O_WRONLY | O_NOCTTY).unwrap();
+    write(console, b"vt-test key\n").unwrap();
+    close(console);
+    expect_soon(|| poll(front, 0) & POLLIN, POLLIN, "keyboard readable");
+    expect_data(front, b"a", "QEMU keyboard");
+    set_termios(front, saved).unwrap();
 }

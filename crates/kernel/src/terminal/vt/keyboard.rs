@@ -3,45 +3,32 @@
 use super::Terminal;
 use crate::{input, sync::Mutex, uaccess};
 use abi::Errno;
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
+use keymap::{Action, Mode, Modifiers, Tables, META_BIT, META_ESCAPE};
 use vfs::Result;
 
-pub(super) struct Keyboard {
-    pub(super) mode: u32,
-    meta: u32,
-    flags: u8,
-    lamps: Option<u8>,
+fn layout() -> &'static Mutex<Tables> {
+    static TABLES: spin::Once<Mutex<Tables>> = spin::Once::new();
+    TABLES.call_once(|| Mutex::new(Tables::us()))
 }
-
-impl Keyboard {
-    pub(super) fn new() -> Self {
-        Self {
-            mode: 3,
-            meta: 4,
-            flags: 0,
-            lamps: None,
-        }
-    }
-
-    fn leds(&self) -> u8 {
-        self.lamps.unwrap_or(self.flags & 7)
-    }
-}
-
-static KEYS: Mutex<BTreeMap<[u8; 2], u16>> = Mutex::new(BTreeMap::new());
-static FUNCTIONS: Mutex<BTreeMap<u8, Vec<u8>>> = Mutex::new(BTreeMap::new());
-static ACCENTS: Mutex<Vec<[u32; 3]>> = Mutex::new(Vec::new());
+static MODIFIERS: Mutex<Modifiers> = Mutex::new(Modifiers::new());
+static REBOOT: AtomicBool = AtomicBool::new(true);
 static REPEAT: Mutex<[u32; 2]> = Mutex::new([250, 33]);
 
 fn accents(cmd: u32, arg: u64) -> Result<()> {
     let unicode = cmd >= 0x4bfa;
     if cmd & 1 == 0 {
-        let entries = ACCENTS.lock().clone();
+        let entries = layout().lock().accents.clone();
         uaccess::write(arg, &(entries.len() as u32))?;
         if unicode {
             uaccess::write_all(arg + 4, &entries)?;
         } else {
-            let bytes: Vec<u8> = entries.into_iter().flatten().map(|c| c as u8).collect();
+            let bytes: Vec<u8> = entries
+                .into_iter()
+                .flatten()
+                .map(|scalar| scalar as u8)
+                .collect();
             uaccess::copy_to_user(arg + 4, &bytes)?;
         }
     } else {
@@ -58,7 +45,7 @@ fn accents(cmd: u32, arg: u64) -> Result<()> {
                 *out = bytes.map(u32::from);
             }
         }
-        *ACCENTS.lock() = entries;
+        layout().lock().accents = entries;
     }
     Ok(())
 }
@@ -68,29 +55,33 @@ fn tables(cmd: u32, arg: u64) -> Result<()> {
         0x4b46 | 0x4b47 => {
             let index = uaccess::read::<[u8; 2]>(arg)?;
             if cmd == 0x4b46 {
-                let value = KEYS
-                    .lock()
-                    .get(&index)
-                    .copied()
-                    .unwrap_or(if index[1] == 0 { 0x27f } else { 0x200 });
+                let value = layout().lock().get(index);
                 uaccess::write(arg + 2, &value)?;
             } else {
                 let value = uaccess::read::<u16>(arg + 2)?;
-                KEYS.lock().insert(index, value);
+                layout().lock().set(index, value);
             }
         }
         0x4b48 => {
             let key = uaccess::read::<u8>(arg)?;
-            let mut string = FUNCTIONS.lock().get(&key).cloned().unwrap_or_default();
+            let mut string = layout()
+                .lock()
+                .functions
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
             string.push(0);
             uaccess::copy_to_user(arg + 1, &string)?;
         }
         0x4b49 => {
             let key = uaccess::read::<u8>(arg)?;
             let mut string = uaccess::read_vec(arg + 1, 512)?;
-            let len = string.iter().position(|&b| b == 0).ok_or(Errno::EINVAL)?;
+            let len = string
+                .iter()
+                .position(|&byte| byte == 0)
+                .ok_or(Errno::EINVAL)?;
             string.truncate(len);
-            FUNCTIONS.lock().insert(key, string);
+            layout().lock().functions.insert(key, string);
         }
         0x4b4a | 0x4b4b | 0x4bfa | 0x4bfb => accents(cmd, arg)?,
         0x4b52 => {
@@ -117,7 +108,7 @@ pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64) -> Result<()> {
     let value = match cmd {
         0x4b31 => u32::from(kb.leds()),
         0x4b33 => 2,
-        0x4b44 => kb.mode,
+        0x4b44 => kb.mode as u32,
         0x4b62 => kb.meta,
         0x4b64 => u32::from(kb.flags),
         0x4b32 | 0x4b65 => {
@@ -135,15 +126,17 @@ pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64) -> Result<()> {
             }
             return Ok(());
         }
-        0x4b45 if arg <= 4 => {
-            kb.mode = arg as u32;
+        0x4b45 => {
+            kb.mode = Mode::decode(arg).ok_or(Errno::EINVAL)?;
             return state.tty.flush(abi::FlushQueue::TCIFLUSH);
         }
-        0x4b63 if matches!(arg, 3 | 4) => {
-            kb.meta = arg as u32;
+        0x4b63 => {
+            kb.meta = u32::try_from(arg)
+                .ok()
+                .filter(|value| matches!(*value, META_BIT | META_ESCAPE))
+                .ok_or(Errno::EINVAL)?;
             return Ok(());
         }
-        0x4b45 | 0x4b63 => return Err(Errno::EINVAL),
         _ => {
             drop(state);
             return tables(cmd, arg);
@@ -153,5 +146,91 @@ pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64) -> Result<()> {
     match cmd {
         0x4b31 | 0x4b33 | 0x4b64 => uaccess::write(arg, &(value as u8)),
         _ => uaccess::write(arg, &value),
+    }
+}
+
+/// The initial PID namespace's reboot policy.
+pub(crate) fn set_reboot(reboot: bool) {
+    REBOOT.store(reboot, Ordering::Release);
+}
+
+/// Physical modifiers held, including across a switch.
+pub(super) fn modifiers() -> u8 {
+    MODIFIERS.lock().mask()
+}
+
+/// Update every attached keyboard on a console switch.
+pub(super) fn update_leds(tty: &Terminal) {
+    let leds = tty.state.lock().screen.as_ref().unwrap().keyboard.leds();
+    input::configure(Some(leds), None);
+}
+
+/// Handle a Linux key code and value (0 release, 1 press, 2 repeat) in driver context.
+pub(crate) fn key(code: u8, value: i32) {
+    let Ok(terminal) = super::get(0) else { return };
+    let (action, leds, flags) = {
+        let tables = layout().lock();
+        let mut modifiers = MODIFIERS.lock();
+        let mut state = terminal.state.lock();
+        let screen = state.screen.as_mut().unwrap();
+        let kb = &mut screen.keyboard;
+        kb.keypad = screen.cells.keypad;
+        kb.cursor = screen.cells.application_cursor;
+        let old = kb.leds();
+        let action = modifiers.event(&tables, kb, code, value);
+        (action, (old != kb.leds()).then_some(kb.leds()), kb.flags)
+    };
+    if leds.is_some() {
+        input::configure(leds, None)
+    }
+    match action {
+        Action::None => {}
+        Action::Input(bytes) => {
+            let mut keys = bytes.into_iter();
+            terminal.receive(|_| keys.next());
+        }
+        Action::Switch(to) => {
+            let _ = super::switch::activate(to.into());
+        }
+        Action::Adjacent(direction) => {
+            let current = super::active() as i32;
+            let next = {
+                let terminals = super::TERMINALS.lock();
+                (1..=63)
+                    .map(|step| (current - 1 + direction * step).rem_euclid(63) as usize + 1)
+                    .find(|&index| terminals.get(index).is_some_and(Option::is_some))
+            };
+            if let Some(to) = next {
+                let _ = super::switch::activate(to as u32);
+            }
+        }
+        Action::Scroll(direction) => {
+            let mut state = terminal.state.lock();
+            let cells = &mut state.screen.as_mut().unwrap().cells;
+            cells.scroll(direction * (cells.rows() as i32 / 2));
+            drop(state);
+            super::changed(terminal.dev.minor);
+        }
+        Action::Hold => {
+            let flow = if flags & 1 == 0 {
+                abi::Flow::TCOON
+            } else {
+                abi::Flow::TCOOFF
+            };
+            let _ = terminal.change(|state, _| state.tty.flow(flow));
+        }
+        Action::SysRq(key) => crate::sysrq::run_typed(key),
+        Action::Reboot => {
+            use crate::process::{self, signal};
+            if REBOOT.load(Ordering::Acquire) {
+                crate::power::reset()
+            }
+            if let Some(init) = process::find(1) {
+                let _ = signal::send_process(
+                    &init,
+                    signal::info(abi::Signal::SIGINT, signal::SI_KERNEL),
+                );
+            }
+        }
     }
 }

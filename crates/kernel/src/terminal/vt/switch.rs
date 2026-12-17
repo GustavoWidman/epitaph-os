@@ -102,6 +102,7 @@ fn finish(to: u32) -> Result<()> {
     if let Some(watchers) = SWITCHES.get() {
         watchers.notify(PollEvents::PRI | PollEvents::ERR);
     }
+    super::keyboard::update_leds(&target);
     changed(to);
     event(1, from, to);
     Ok(())
@@ -112,7 +113,7 @@ fn reset(terminal: &Terminal) {
     let screen = state.screen.as_mut().unwrap();
     screen.mode = Mode::default();
     screen.graphics = false;
-    screen.keyboard.mode = 3;
+    screen.keyboard.mode = keymap::Mode::Unicode;
 }
 
 /// Request the foreground, leaving it to the owner to release the screen.
