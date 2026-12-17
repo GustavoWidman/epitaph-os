@@ -33,7 +33,7 @@ use crate::{
     poll::BY_RING,
     process::{
         acting_as, current,
-        work::{By, Expected, Work},
+        work::{By, DropInTask, Expected, Work},
         workers::{Class, Identity, Job, Withdrawal},
     },
     sched::{
@@ -144,7 +144,7 @@ pub struct Request {
     op: Op,
     flags: u8,
     user_data: AtomicU64,
-    cred: Option<Arc<Cred>>,
+    cred: Option<DropInTask<Arc<Cred>>>,
     /// Where its open file lies, which tells it from every other.
     file: Option<usize>,
     on_ring: bool,
@@ -240,7 +240,7 @@ impl Request {
             op: name.op,
             flags: name.flags,
             user_data: AtomicU64::new(name.user_data),
-            cred,
+            cred: cred.map(Into::into),
             file: file.map(|file| file.id()),
             on_ring: file.is_some_and(|file| super::is_ring(file)),
             place: AtomicU32::new(0),
@@ -425,7 +425,7 @@ impl Request {
         // A timeout outlives its thread, and needs nobody's credentials.
         let cred = self
             .cred
-            .as_ref()
+            .as_deref()
             .filter(|_| !matches!(action, Action::Timeout(_)));
         let flow = acting_as(cred, || match stage {
             Stage::Worker => action.run(&context),
@@ -492,14 +492,14 @@ impl Request {
 
     fn finish_direct(&self, body: &mut Body, direct: Direct) -> Outcome {
         let file = body.file.as_ref().expect("a transfer has a file");
-        acting_as(self.cred.as_ref(), || body.action.finish(file, direct))
+        acting_as(self.cred.as_deref(), || body.action.finish(file, direct))
     }
 
     fn hand_in(self: &Arc<Self>, body: Body, class: Class) {
         *self.body.lock() = Some(body);
         self.set_waits(Waits::Worker);
         let mut identity = Identity::own();
-        if let Some(cred) = &self.cred {
+        if let Some(cred) = self.cred.as_deref() {
             identity.cred = cred.clone();
         }
         let current = current();

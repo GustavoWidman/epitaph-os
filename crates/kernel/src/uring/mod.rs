@@ -151,6 +151,8 @@ struct Left {
     is_closed: bool,
 }
 
+type Personalities = BTreeMap<u16, (Arc<Cred>, Room)>;
+
 pub struct Ring {
     layout: Layout,
     /// Both rings' indexes, the completion entries and the index array.
@@ -183,14 +185,15 @@ pub struct Ring {
     is_restricted: AtomicBool,
     /// What its requests go by: a translator's are not those of the program.
     abi: Personality,
-    personalities: IrqSpinLock<BTreeMap<u16, (Arc<Cred>, Room)>>,
+    /// A timeout can be the last to let go after a concurrent completion.
+    personalities: work::DropInTask<IrqSpinLock<Personalities>>,
     /// The thread that `IORING_SETUP_SINGLE_ISSUER` says is the only one to
     /// submit.
     issuer: IrqSpinLock<Weak<Task>>,
     poller: Option<Arc<Poller>>,
     /// Whom its requests are made as if not as the thread that submits them:
     /// that may be the poller of another ring.
-    cred: Option<Arc<Cred>>,
+    cred: Option<work::DropInTask<Arc<Cred>>>,
     is_closed: AtomicBool,
     _room: Room,
 }

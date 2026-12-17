@@ -136,10 +136,10 @@ impl Ring {
             counted: IrqSpinLock::new(Default::default()),
             is_enabled: AtomicBool::new(is_enabled),
             is_restricted: AtomicBool::new(false),
-            personalities: IrqSpinLock::new(BTreeMap::new()),
+            personalities: IrqSpinLock::new(BTreeMap::new()).into(),
             issuer: IrqSpinLock::new(issuer),
             poller,
-            cred,
+            cred: cred.map(Into::into),
             is_closed: AtomicBool::new(false),
             _room: room,
         });
