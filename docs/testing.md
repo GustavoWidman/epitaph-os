@@ -449,6 +449,21 @@ expect ^hello-42$
 
 Lines starting with `#` are comments. The regex is multi-line, so `^` and `$` match at line breaks and `$` also at the end of output, which matches a prompt; carriage returns are dropped first. `send` and `sendraw` understand `\n`, `\r`, `\t`, `\\` and `\xNN`. An `expect` waits from the moment the step before it ended, so the first one of a boot includes firmware and kernel start. All scripts for one boot run in that boot, in name order but for the one that ends in `reset`, which is last, and each one starts reading where the previous one stopped. The kernel may panic in a script that ends in `reset` and in no other. A script that fails hands the console to the next one.
 
+### The local console
+
+```sh
+cargo test -p keymap -p screen
+cargo xtask test user::vt store::kbd --jobs 2
+cargo xtask test nixos::vt_login console::screen_panic --kernel epitaph --jobs 2
+cargo xtask test user::console_throughput console::shell --arch aarch64 --jobs 1
+```
+
+`user::vt` checks cursor replies, screen dumps, keyboard modes and a switch between two processes that signal each other through the kernel. QEMU sends a key over PS/2 on x86_64 and USB on aarch64. `store::kbd` runs `dumpkeys`, `loadkeys`, `chvt`, `openvt` and `setfont`. The Linux aarch64 guest has virtual consoles with `ramfb` but cannot load a console font. The Linux x86_64 guest and both Epitaph guests load and save one.
+
+Name the two picture tests explicitly. `nixos::vt_login` checks the gettys on tty1 through tty6, gives the test user a password in the disposable guest, and types at tty1 through QEMU. It reads the login prompt, the output of `tty` and the tty2 prompt after Alt+F2 from pictures, then switches back. `console::screen_panic` selects only `console=tty0`, reads the kernel's messages and shell prompt off the display, sends Alt+Print+C and reads the panic there too.
+
+`user::console_throughput` times `cat` of 100,000,000 printable bytes to `/dev/tty0`, excluding file creation. In three four-CPU aarch64 boots with hardware virtualization, the median was 112 ms with an Epitaph development kernel and 1,009 ms with Linux. This measures the writer, including the terminal emulator. The Linux console need not paint a framebuffer. The median headless `boot::default` with `console::shell` took 246 ms on Epitaph. Three headless `console::memory_idle` boots with 512 MiB gave medians of 510,084 KiB free and 72,424 KiB touched.
+
 ### An exception test
 
 Exception tests sit in `crates/xtask/src/commands/qemu/exception.rs` and `crates/xtask/src/platform/exception.rs`: add an `ExceptionKind` to `ALL`, the bytes to patch in per arch, and the report the kernel must print.
