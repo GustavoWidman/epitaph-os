@@ -111,10 +111,7 @@ readdir21
 preadv203_64
 
 # Epitaph on aarch64.
-# Several EPOLLEXCLUSIVE waiters wake on the first edge, then the case times
-# out.
-epoll_wait16
-# No /proc/self/pagemap.
+# No /proc/kpageflags.
 msync04
 # No swap support.
 swapon03
@@ -128,8 +125,6 @@ swapoff01 swapoff02 swapon01 swapon02
 swapon04
 # MCAST_JOIN_GROUP returns ENOPROTOOPT.
 accept02
-# Adding a key beyond the byte quota succeeds.
-add_key05
 # BPF_MAP_CREATE returns EINVAL.
 bpf_map01 bpf_prog01 bpf_prog02 bpf_prog03 bpf_prog04
 # No hugetlbfs or usable huge page size.
@@ -147,44 +142,14 @@ fanotify16 fanotify17 fanotify18 fanotify19 fanotify20 fanotify21 fanotify22
 fanotify24 fanotify25
 # F_SETLEASE returns EINVAL.
 fcntl23 fcntl23_64 fcntl27 fcntl27_64
-# Shared futex wake and requeue accept inaccessible addresses.
-futex_cmp_requeue03 futex_wake05
-# Failed key lookup leaves an empty keyring.
-keyctl07
-# KEYCTL_GET_SECURITY without view rights returns EACCES.
-keyctl17
-# Merge and unmerge advice succeeds without a KSM sysfs entry.
-madvise02
 # MADV_HWPOISON returns EINVAL.
 madvise07
-# Pages locked by a child appear nonresident.
+# A locked hole of a file takes no page, so it counts as nonresident.
 mincore04
-# Mapping a closed descriptor returns EINVAL.
-mmap08
-# Opening pagemap returns ENOENT.
-mmap12
-# Shared mapping of /dev/zero fails before mprotect.
-mprotect01
-# Moving a sealed mapping returns EFAULT.
-mseal01
-# A mapping can split at the map count limit.
-munmap04
 # perf_event_open is unavailable.
 perf_event_open01
-# No /proc/sys/fs/pipe-user-pages-soft.
-pipe15
-# remap_file_pages returns ENOSYS.
-remap_file_pages01 remap_file_pages02
-# request_key with a forbidden destination returns ENOKEY.
-request_key04
 # SCHED_DEADLINE returns EINVAL.
 sched_getattr01 sched_setattr01
-# Setting immutable returns ENOTTY before setxattr.
-setxattr03
-# TCP SIOCATMARK returns ENOTTY.
-sockioctl01
-# A real-time signal exceeds RLIMIT_SIGPENDING.
-tgkill02
 # userfaultfd returns ENOSYS.
 userfaultfd01 userfaultfd02 userfaultfd03 userfaultfd04 userfaultfd05
 userfaultfd06 userfaultfd07
@@ -196,7 +161,7 @@ acct01 acct02
 ioctl_pidfd06
 # KEYCTL_DH_COMPUTE returns EOPNOTSUPP.
 keyctl25 keyctl26 keyctl27 keyctl28
-# MREMAP_DONTUNMAP returns EINVAL.
+# userfaultfd returns ENOSYS.
 mremap07
 # PACKET_VERSION and PACKET_VNET_HDR return ENOPROTOOPT.
 sendto03 setsockopt02 setsockopt09

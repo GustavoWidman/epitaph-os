@@ -102,7 +102,10 @@ fn main() {
         let error = odd(at, len).expect_err("an odd read").raw_os_error();
         expect(error, Some(EINVAL), "a part of a number");
     }
-    expect(map.read_at(&mut bytes, 1 << 45).ok(), Some(0), "the end");
+    // The last page below 2^56, past the end of x86_64's five levels of
+    // tables. aarch64 ignores the byte above it.
+    let past = ((1u64 << 56) / PAGE as u64 - 1) * 8;
+    expect(map.read_at(&mut bytes, past).ok(), Some(0), "the end");
 
     isolated(|| {
         become_user(1000, 1000, &[]);
