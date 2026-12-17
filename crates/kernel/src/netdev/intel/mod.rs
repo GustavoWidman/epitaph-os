@@ -383,6 +383,14 @@ impl Device for Net {
         transmit::ring(self);
     }
 
+    fn rss(&self) -> bool {
+        self.pairs.len() > 1
+    }
+
+    fn rx_checksum(&self) -> bool {
+        true
+    }
+
     fn offloads(&self) -> Offloads {
         Offloads {
             checksum: true,

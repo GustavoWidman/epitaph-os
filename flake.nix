@@ -66,7 +66,7 @@
         # does not download them, `cargo xtask` substitutes them when it
         # builds that image.
         nixPrograms = system:
-          storePaths (p: [ p.bash p.coreutils p.python3 p.openssh p.curl p.cacert ]) system;
+          storePaths (p: [ p.bash p.coreutils p.python3 p.openssh p.curl p.ethtool p.cacert ]) system;
         # Tools for mounting and checking images in the disk boot.
         diskTools = storePaths (p: [ p.util-linux p.e2fsprogs ]);
         # What the store image's disk holds, likewise: nix, what its tests

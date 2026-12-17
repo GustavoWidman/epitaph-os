@@ -1,6 +1,7 @@
 //! Generic netlink. The controller resolves family names and numbers and
 //! lists the requests each family understands.
 
+mod ethtool;
 use abi::{Errno, Pod, Taskstats};
 use cred::Capability;
 use net::netlink::{flags as nlm, AttributeWriter, Attributes, Body, Header, Message, Writer};
@@ -67,7 +68,7 @@ impl Body for GenericBody {
     }
 }
 
-/// Describes the family `id` with its one request.
+/// Describes the family `id` and its requests.
 fn family(writer: &mut Writer, header: Header, id: &u16) -> bool {
     let (name, version, max, command, flags) = if *id == TASKSTATS {
         let flags = ADMIN_ONLY | CAN_DO;
@@ -78,6 +79,8 @@ fn family(writer: &mut Writer, header: Header, id: &u16) -> bool {
             GET_TASK,
             flags,
         )
+    } else if *id == ethtool::ID {
+        (ethtool::NAME, ethtool::VERSION, 0, 0, CAN_DO)
     } else {
         let flags = CAN_DO | CAN_DUMP;
         (NAME, VERSION, LAST_ATTRIBUTE, GET_FAMILY, flags)
@@ -93,10 +96,17 @@ fn family(writer: &mut Writer, header: Header, id: &u16) -> bool {
         out.u32(HEADER_SIZE, 0);
         out.u32(MOST_ATTRIBUTES, max);
         out.nested(OPERATIONS, |out| {
-            out.nested(1, |out| {
-                out.u32(OPERATION_ID, command.into());
-                out.u32(OPERATION_FLAGS, flags);
-            });
+            let commands = if *id == ethtool::ID {
+                &ethtool::COMMANDS[..]
+            } else {
+                core::slice::from_ref(&command)
+            };
+            for (index, &cmd) in commands.iter().enumerate() {
+                out.nested(index as u16 + 1, |out| {
+                    out.u32(OPERATION_ID, cmd.into());
+                    out.u32(OPERATION_FLAGS, flags);
+                });
+            }
         });
         if *id == CONTROLLER {
             out.nested(GROUPS, |out| {
@@ -109,8 +119,15 @@ fn family(writer: &mut Writer, header: Header, id: &u16) -> bool {
     })
 }
 
-pub(super) fn request(asker: &Asker, request: &Message) -> Result<Answer> {
+pub(super) fn request(
+    net: &crate::namespace::Net,
+    asker: &Asker,
+    request: &Message,
+) -> Result<Answer> {
     let header = request.header;
+    if header.kind == ethtool::ID {
+        return ethtool::request(net, asker, request);
+    }
     if header.kind == TASKSTATS {
         return taskstats(asker, request);
     }
@@ -131,7 +148,7 @@ pub(super) fn request(asker: &Asker, request: &Message) -> Result<Answer> {
     if dump {
         return Ok(Answer::Dump(Dump::new(
             reply,
-            alloc::vec![CONTROLLER, TASKSTATS],
+            alloc::vec![CONTROLLER, TASKSTATS, ethtool::ID],
             family,
         )));
     }
@@ -140,7 +157,8 @@ pub(super) fn request(asker: &Asker, request: &Message) -> Result<Answer> {
         (None, None) => return refuse(Errno::EINVAL, "Missing family id or name"),
         (_, Some(NAME)) => CONTROLLER,
         (_, Some(TASK_NAME)) => TASKSTATS,
-        (Some(id @ (CONTROLLER | TASKSTATS)), None) => id,
+        (_, Some(ethtool::NAME)) => ethtool::ID,
+        (Some(id @ (CONTROLLER | TASKSTATS | ethtool::ID)), None) => id,
         _ => return Err(Errno::ENOENT.into()),
     };
     let mut writer = Writer::new(usize::MAX);

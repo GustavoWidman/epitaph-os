@@ -749,6 +749,9 @@ impl Device for Net {
         transmit::ring(self);
     }
 
+    fn rx_checksum(&self) -> bool {
+        self.features & F_GUEST_CSUM != 0
+    }
     fn offloads(&self) -> Offloads {
         self.offloads
     }
