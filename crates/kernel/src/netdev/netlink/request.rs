@@ -26,6 +26,8 @@ pub enum Answer {
     Done,
     /// One message, then that.
     Reply(Vec<u8>),
+    /// A subsystem-specific NLMSG_ERROR, already an acknowledgment.
+    Error(Vec<u8>),
     /// A dump, which ends with a message of its own.
     Dump(Dump),
 }
@@ -224,6 +226,17 @@ pub struct Dump {
 }
 
 impl Dump {
+    /// A multipart answer whose sender keeps a cursor into a large table.
+    pub(super) fn streaming(
+        header: Header,
+        fill: impl FnMut(&mut Writer, Header) -> bool + Send + 'static,
+    ) -> Dump {
+        Dump {
+            header,
+            fill: Box::new(fill),
+        }
+    }
+
     /// A dump of `items`, with a message `write` makes of each. Its header
     /// has no type yet.
     pub fn new<T: Send + 'static>(

@@ -562,6 +562,10 @@ impl NetlinkSocket {
         };
         match answer? {
             Answer::Done => Ok(true),
+            Answer::Error(data) => {
+                self.answer(data);
+                Ok(false)
+            }
             Answer::Reply(data) => {
                 self.answer(data);
                 Ok(true)

@@ -96,6 +96,7 @@ pub struct Netfilter {
     /// Held by who changes the ruleset.
     writer: Mutex<()>,
     pub space: Space,
+    pub ipsets: filter::ipset::Sets,
     /// The timer that takes away what timed out runs.
     sweeping: AtomicBool,
     /// The namespace went.
@@ -163,6 +164,7 @@ impl Netfilter {
             self.published.lock().publish(Arc::new(Ruleset::new()));
         }
         drop(last);
+        self.ipsets.clear();
         self.space.listen(0);
         self.space.forget(now(), |_| true);
     }
@@ -330,6 +332,10 @@ impl<'a> Machine<'a> {
 }
 
 impl context::Host for Machine<'_> {
+    fn ipsets(&self) -> Option<&filter::ipset::Sets> {
+        Some(&self.net.netfilter.ipsets)
+    }
+
     fn now(&self) -> net::Instant {
         now()
     }
