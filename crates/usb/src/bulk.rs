@@ -5,8 +5,9 @@
 pub enum Status {
     /// The command succeeded with this many bytes of data.
     Passed(u32),
-    /// The device has sense data for this command.
-    Failed,
+    /// The device has sense data for this command, which moved this many
+    /// bytes.
+    Failed(u32),
     /// The command and status wrappers are out of sync.
     Reset,
 }
@@ -43,7 +44,8 @@ fn decode(bytes: &[u8], tag: u32, len: u32, ignore: bool) -> Status {
     match bytes[12] {
         0 if ignore => Status::Passed(len),
         0 if residue <= len => Status::Passed(len - residue),
-        1 => Status::Failed,
+        1 if ignore => Status::Failed(len),
+        1 => Status::Failed(len.saturating_sub(residue)),
         _ => Status::Reset,
     }
 }
@@ -77,6 +79,7 @@ impl Residue {
         }
         match decode(bytes, tag, requested, self.ignore) {
             Status::Passed(count) => Status::Passed(count.min(actual)),
+            Status::Failed(count) => Status::Failed(count.min(actual)),
             other => other,
         }
     }
@@ -89,10 +92,16 @@ pub fn needs_flush(page: Option<scsi::Caching>) -> bool {
 
 /// Some disks reject even a flush of a clean cache. An illegal request
 /// ends that flush successfully, but a deferred write error must surface.
+/// A failure that the device then has no reason for stays a failure.
 pub fn outcome(command: scsi::Cdb, sense: &[u8]) -> scsi::Outcome {
     const CHECK_CONDITION: u8 = 2;
     match scsi::outcome(CHECK_CONDITION, sense) {
         scsi::Outcome::Unsupported if command == scsi::synchronize_cache() => scsi::Outcome::Done,
+        scsi::Outcome::Done
+            if scsi::sense(sense).is_some_and(|sense| sense.key == scsi::KEY_NO_SENSE) =>
+        {
+            scsi::Outcome::Retry
+        }
         result => result,
     }
 }
@@ -114,7 +123,8 @@ mod tests {
             assert_eq!(status(&bytes[..n], 4, 512), Status::Reset);
         }
         bytes[12] = 1;
-        assert_eq!(status(&bytes, 4, 512), Status::Failed);
+        assert_eq!(status(&bytes, 4, 512), Status::Failed(511));
+        assert_eq!(status(&bytes, 4, 0), Status::Failed(0));
         bytes[12] = 2;
         assert_eq!(status(&bytes, 4, 512), Status::Reset);
     }
@@ -150,6 +160,9 @@ mod tests {
             outcome(scsi::synchronize_cache(), &[0x72, 3]),
             scsi::Outcome::Failed
         );
+        let read = scsi::read(scsi::Addressing::Ten, 0, 1);
+        assert_eq!(outcome(read, &[0x72, 1]), scsi::Outcome::Done);
+        assert_eq!(outcome(read, &[0x72, 0]), scsi::Outcome::Retry);
     }
 
     #[test]
@@ -163,7 +176,10 @@ mod tests {
         );
         assert_eq!(residue.check(&reply, 3, inquiry, 36, 36), Status::Reset);
         reply[12] = 1;
-        assert_eq!(residue.check(&reply, 4, inquiry, 36, 36), Status::Failed);
+        assert_eq!(
+            residue.check(&reply, 4, inquiry, 36, 20),
+            Status::Failed(20)
+        );
         reply[12] = 0;
         let read = scsi::read(scsi::Addressing::Ten, 0, 1);
         assert_eq!(
