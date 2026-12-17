@@ -1563,9 +1563,24 @@ fn timings(disk: &str) {
         let (pswpin, pswpout) = (vmstat("pswpin"), vmstat("pswpout"));
         let start = Instant::now();
         in_child("touching memory", || {
+            // The longest that 256 KiB of it took, written or read: how
+            // long a program may stand still on the way.
+            let mut longest = 0f64;
+            let mut step = |each: &mut dyn FnMut(Range<usize>)| {
+                for first in (0..pages).step_by(64) {
+                    let start = Instant::now();
+                    each(first..(first + 64).min(pages));
+                    longest = longest.max(start.elapsed().as_secs_f64());
+                }
+            };
             let region = private(pages);
-            fill(&region, 0..pages, 91);
-            expect(&region, 0..pages, Some(91), "memory that went to swap");
+            step(&mut |part| fill(&region, part, 91));
+            step(&mut |part| expect(&region, part, Some(91), "memory that went to swap"));
+            cases::bench::report()(
+                &format!("swap_touch_{name}_longest"),
+                longest * 1000.0,
+                "ms",
+            );
             0
         });
         let elapsed = start.elapsed();
