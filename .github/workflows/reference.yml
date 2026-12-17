@@ -39,8 +39,13 @@ jobs:
         include:
           - root: initramfs
           - root: disk
-            suffix: " (except swap)"
-            filters: --skip boot::swap
+            suffix: " (other boots)"
+            filters: --skip boot::swap --skip boot::store --skip boot::disk
+            artifact: -other
+          - root: disk
+            suffix: " (store and disk)"
+            filters: store disk
+            artifact: -store-and-disk
           # The swap boot needs the runner's CPUs to itself under emulation.
           - root: disk
             suffix: " (swap)"
