@@ -146,6 +146,41 @@ static int progress(void) {
     return munmap(p,(PAGES+FRESH)*PAGE)!=0;
 }
 
+// A pipe read can sleep after thawing its destination. A simultaneous
+// fetch must not make the kernel's eventual write fault. Keep the
+// writer on an independent thread so the fetch may wait for the read.
+extern int usleep(unsigned);
+static int channel[2];
+static uint reading;
+static void *blocked_read(void *unused) {
+    (void)unused;
+    __atomic_store_n(&reading,1,__ATOMIC_RELEASE);
+    return (void *)(word)(read(channel[0],code+8,4)!=4);
+}
+static void *fetch(void *unused) {
+    (void)unused;
+    while (!__atomic_load_n(&reading,__ATOMIC_ACQUIRE)) {}
+    while (__atomic_load_n(&reading,__ATOMIC_ACQUIRE)==1)
+        if (((function)code)()!=19) return (void *)1;
+    return 0;
+}
+static int during_read(void) {
+    word reader, executor;
+    if (pipe(channel) || pthread_create(&executor,0,fetch,0) ||
+        pthread_create(&reader,0,blocked_read,0)) return 45;
+    while (!__atomic_load_n(&reading,__ATOMIC_ACQUIRE)) {}
+    usleep(20000);
+    uint data=0x5678;
+    if (write(channel[1],&data,4)!=4) return 46;
+    void *error;
+    if (pthread_join(reader,&error) || error || code[8]!=data) return 47;
+    __atomic_store_n(&reading,2,__ATOMIC_RELEASE);
+    if (pthread_join(executor,&error) || error) return 48;
+    close(channel[0]);
+    close(channel[1]);
+    return 0;
+}
+
 int main(void){
     code=mmap(0,PAGE,RWX,PRIVATE_ANON,-1,0);
     if (code==(void *)-1) return 1;
@@ -197,6 +232,9 @@ int main(void){
     int consumed=consume(run);
     if (consumed) return consumed;
     if (run()!=19) return 29;
+    int copied=during_read();
+    if (copied) return copied;
+    if (run()!=19) return 49;
     // Force a kernel copy to the same page through the EFAULT retry path.
 #ifdef __aarch64__
     enum { CLOCK_GETTIME = 113 };
