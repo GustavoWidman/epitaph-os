@@ -459,7 +459,7 @@ Under systemd, `nixos-systemd::boot_waits` checks how long PID 1 takes to get to
 
 ### Control group IP programs
 
-`user::ip_programs` loads the instructions of systemd 262.2, exercises the array and longest-prefix map commands, checks refusals and moves a process away from its sockets. It sends TCP, UDP and raw IP over both loopback families. `user::veth` counts an exchange between network namespaces. Under systemd, `server::ip_accounting` gives a transient unit `IPAddressDeny=any`, `IPAddressAllow=localhost` and `IPAccounting=yes`. It checks the error on a connected UDP socket and all four counters for one byte echoed on loopback.
+`user::ip_programs` loads the instructions of systemd 262.2, exercises the array and longest-prefix map commands, checks refusals and moves a process away from its sockets. It sends TCP, UDP and raw IP over both loopback families. On open sockets it changes parent attachments, deletes and restores a prefix, and resets a counter. Separate programs count attempts and accepted packets, including the retransmission after a TCP refusal. `user::veth` counts an exchange between network namespaces. Under systemd, `server::ip_accounting` gives a transient unit `IPAddressDeny=any`, `IPAddressAllow=localhost` and `IPAccounting=yes`. It checks the error on a connected UDP socket and all four counters for one byte echoed on loopback.
 
 ```sh
 cargo xtask test user::ip_programs user::veth --arch aarch64 --kernel both --release --jobs 3
@@ -467,7 +467,7 @@ cargo xtask test server::ip_accounting --arch aarch64 --kernel both --root disk 
 cargo xtask bench user::bench_ip_programs --arch aarch64 --rounds 5
 ```
 
-The timing test runs only when named. It puts both endpoints in one group. Each sample sends and receives 8,000 connected 32-byte UDP datagrams and transfers 32 MiB of TCP in 16 KiB writes, each read before the next. The three settings take turns going first over nine samples. Each boot reports median rates, nanoseconds per transfer and the median of the differences from the bare group within each sample. The egress program's machine code size shows whether Linux compiled it. Run on an idle host.
+The timing test runs only when named. It puts both endpoints in one group. Each sample sends and receives 8,000 32-byte datagrams on a connected socket (`udp`) and as many on an unconnected one (`send_to`). It transfers 32 MiB of TCP in 16 KiB writes, each read before the next. The three settings take turns going first over nine samples. Each boot reports median rates, nanoseconds per transfer and the median of the differences from the bare group within each sample. Separate loops report the packet and byte deltas of both hooks for UDP, one-way TCP and TCP request and reply, excluding TCP setup and close. The egress program's machine code size shows whether Linux compiled it. Run on an idle host.
 
 ### A server test
 
