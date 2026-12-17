@@ -548,6 +548,7 @@ pub fn end(net: &Net) {
         connection.abort();
     }
     net.netfilter.end();
+    net.inet.groups.end();
 }
 
 /// The stack's clock.

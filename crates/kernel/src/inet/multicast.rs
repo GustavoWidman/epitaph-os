@@ -204,6 +204,11 @@ impl Memberships {
         self.reports.lock().forget(index);
     }
 
+    /// Cancels the reports of a namespace that ends.
+    pub fn end(&self) {
+        self.reports.lock().end();
+    }
+
     pub fn querier(&self, index: u32) -> u8 {
         use net::wire::multicast::Version;
         match self.reports.lock().version(index, false) {

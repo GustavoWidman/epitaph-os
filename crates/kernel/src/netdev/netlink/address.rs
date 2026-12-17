@@ -5,7 +5,7 @@ use core::{net::IpAddr, time::Duration};
 
 use abi::Errno;
 use net::{
-    netlink::{flags as nlm, ifa, kind, AddressBody, Attributes, Header, Message, Writer},
+    netlink::{flags as nlm, group, ifa, kind, AddressBody, Attributes, Header, Message, Writer},
     Instant,
 };
 
@@ -95,6 +95,7 @@ pub(super) fn dump(
     }))
 }
 
+/// Answers `RTM_GETMULTICAST`.
 pub(super) fn multicast(
     net: &Net,
     strict: bool,
@@ -147,7 +148,7 @@ fn group_message(
     let body = AddressBody {
         family: family_of(group),
         prefix_len: width(group.is_ipv6()),
-        flags: 128,
+        flags: address_flags::PERMANENT as u8,
         scope: 0,
         index,
     };
@@ -158,6 +159,8 @@ fn group_message(
     })
 }
 
+/// Tells who listens that link `index` takes the traffic of `group`, or no
+/// longer does.
 pub fn group_changed(net: &Net, index: u32, group: IpAddr, joined: bool) {
     let mut writer = Writer::new(256);
     let kind = if joined {
@@ -167,8 +170,11 @@ pub fn group_changed(net: &Net, index: u32, group: IpAddr, joined: bool) {
     };
     let header = with(Header::default(), kind);
     group_message(&mut writer, header, index, group, usize::from(joined));
-    let number = if group.is_ipv6() { 38 } else { 37 };
-    super::tell(net, writer.into_bytes(), number);
+    let listeners = match group.is_ipv6() {
+        true => group::IPV6_MULTICAST,
+        false => group::IPV4_MULTICAST,
+    };
+    super::tell(net, writer.into_bytes(), listeners);
 }
 
 /// The lifetimes of an `IFA_CACHEINFO`: when the address is deprecated and

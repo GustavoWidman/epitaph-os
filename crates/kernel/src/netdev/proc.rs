@@ -351,7 +351,8 @@ pub fn fib_triestat(net: &Net) -> String {
     out
 }
 
-/// The multicast groups of `link` whose packets this machine takes.
+/// The multicast groups of `link` whose packets this machine takes, and how
+/// many ask for each.
 pub(super) fn groups(net: &Net, config: &Config, link: &Link) -> BTreeMap<IpAddr, usize> {
     const ALL_SYSTEMS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
     let v4 = link.is_up().then_some(IpAddr::V4(ALL_SYSTEMS));
@@ -380,7 +381,8 @@ pub(super) fn groups(net: &Net, config: &Config, link: &Link) -> BTreeMap<IpAddr
     groups
 }
 
-/// Multiple IP groups can map to the same link-layer address.
+/// The multicast addresses `link` takes, and how many ask for each. Several
+/// IP groups can have the same one.
 pub(super) fn hardware_groups(net: &Net, config: &Config, link: &Link) -> BTreeMap<Mac, u32> {
     let mut addresses: BTreeMap<_, _> = link.multicast.iter().copied().collect();
     for group in groups(net, config, link).into_keys() {
@@ -472,9 +474,12 @@ pub fn igmp6(net: &Net) -> String {
     out
 }
 
+/// `/proc/net/mcfilter`: the sources that sockets want or refuse.
 pub fn mcfilter(net: &Net) -> String {
     sources(net, false)
 }
+
+/// `/proc/net/mcfilter6`
 pub fn mcfilter6(net: &Net) -> String {
     sources(net, true)
 }
