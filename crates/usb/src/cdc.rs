@@ -9,12 +9,14 @@ use crate::{
 pub enum Protocol {
     Rndis,
     Ecm,
+    Realtek,
     Ncm,
 }
 
 impl Protocol {
     pub fn driver(self) -> &'static str {
         match self {
+            Self::Realtek => "r8152",
             Self::Ecm => "cdc_ether",
             Self::Ncm => "cdc_ncm",
             Self::Rndis => "rndis_host",

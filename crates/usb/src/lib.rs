@@ -8,6 +8,7 @@ pub mod descriptor;
 pub mod hid;
 pub mod ncm;
 pub mod rndis;
+pub mod rtl;
 pub mod xhci;
 
 /// The eight bytes of the setup stage, in bus order.
