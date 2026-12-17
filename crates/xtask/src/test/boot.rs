@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::build::{image_path, initramfs_path, kernel_path};
-use super::catalog::{Boot, BootKind, Image, Kernel, SCREEN_PANIC, SHUTDOWN_TEST};
+use super::catalog::{Boot, BootKind, Image, Kernel, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB};
 use super::expect::{Script, Step};
 use super::hang;
 use super::net::Host;
@@ -228,6 +228,17 @@ impl Session {
                 flushes: image == Image::Bench,
                 ..data_drive(&disk)
             });
+            let swap = work_dir.join("swap.img");
+            if image == Image::Swap {
+                blank_file(&swap, SWAP_DISK_MIB << 20)?;
+                drives.push(Drive {
+                    id: "swap",
+                    image: &swap,
+                    faults: None,
+                    boots: false,
+                    flushes: false,
+                });
+            }
             disks = drive_args(boot.target, boot.disk, &drives)?;
             if image == Image::Usb && boot.target == crate::platform::Target::X86_64 {
                 // The spare stays on the root hub. Exercise the route string
@@ -818,6 +829,15 @@ pub(super) fn data_drive(image: &Path) -> Drive<'_> {
         boots: false,
         flushes: false,
     }
+}
+
+/// A new file at `path` of `bytes` zeros, which take no room on the host
+/// until written.
+fn blank_file(path: &Path, bytes: u64) -> Result<(), String> {
+    let _ = fs::remove_file(path);
+    fs::File::create(path)
+        .and_then(|file| file.set_len(bytes))
+        .map_err(|err| format!("failed to make {}: {err}", path.display()))
 }
 
 /// A copy of the disk image `from` in `work_dir`, for `boot` alone to write.

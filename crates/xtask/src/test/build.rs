@@ -69,6 +69,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Sata
             | Image::Usb
             | Image::Pressure
+            | Image::Swap
             | Image::Net
             | Image::E1000e
             | Image::Igb
@@ -531,12 +532,13 @@ fn liburing_tests(target: Target) -> Result<PathBuf, String> {
 /// giving one to the service manager, whose release build has one codegen unit.
 const PARALLEL_JOBS: usize = 4;
 
-const DISK_PROGRAMS: [&str; 5] = [
+const DISK_PROGRAMS: [&str; 6] = [
     "crash",
     "pressure",
     "out_of_memory",
     "fsync_append",
     "direct_reads",
+    "swap",
 ];
 
 /// Up to this many tests build faster one by one than with all others.
