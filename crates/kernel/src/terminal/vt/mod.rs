@@ -12,6 +12,7 @@ use super::{Line, News, State, Terminal, TerminalFile};
 use crate::{
     device::{self, What},
     display::{self, Display},
+    fs::text::Text,
     sched,
     sync::{IrqSpinLock, Mutex},
 };
@@ -244,13 +245,19 @@ fn drain_log(cursor: &mut klog::Cursor, terminal: &Terminal) -> bool {
 
 static SWITCHES: spin::Once<Arc<crate::poll::Head>> = spin::Once::new();
 
-/// One opening of tty0/active. A read acknowledges the last switch.
-pub(crate) struct Foreground(AtomicU32);
+/// One opening of tty0/active. A fresh reading acknowledges the last switch.
+pub(crate) struct Foreground {
+    seen: AtomicU32,
+    text: Text,
+}
 
 impl Foreground {
     /// Subscribe at the current console.
     pub(crate) fn open() -> Self {
-        Self(AtomicU32::new(switch::GENERATION.load(Ordering::Acquire)))
+        Self {
+            seen: AtomicU32::new(switch::GENERATION.load(Ordering::Acquire)),
+            text: Text::default(),
+        }
     }
 }
 
@@ -264,14 +271,12 @@ impl vfs::FileOps for Foreground {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> vfs::Result<usize> {
-        let generation = switch::GENERATION.load(Ordering::Acquire);
-        let number = active();
-        let text = format!("tty{number}\n");
-        let bytes = text.as_bytes().get(offset as usize..).unwrap_or_default();
-        let len = bytes.len().min(buf.len());
-        buf[..len].copy_from_slice(&bytes[..len]);
-        self.0.store(generation, Ordering::Release);
-        Ok(len)
+        self.text.read_at(offset, buf, || {
+            let generation = switch::GENERATION.load(Ordering::Acquire);
+            let number = active();
+            self.seen.store(generation, Ordering::Release);
+            Ok(format!("tty{number}\n").into_bytes())
+        })
     }
 
     fn write(&self, _: &vfs::OpenFile, _: &[u8]) -> vfs::Result<usize> {
@@ -289,7 +294,7 @@ impl vfs::FileOps for Foreground {
     fn poll(&self, _: &vfs::OpenFile) -> vfs::PollEvents {
         use vfs::PollEvents as Events;
         let ready = Events::IN | Events::OUT | Events::RDNORM | Events::WRNORM;
-        if switch::GENERATION.load(Ordering::Acquire) == self.0.load(Ordering::Acquire) {
+        if switch::GENERATION.load(Ordering::Acquire) == self.seen.load(Ordering::Acquire) {
             ready
         } else {
             ready | Events::PRI | Events::ERR

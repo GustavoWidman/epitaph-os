@@ -11,24 +11,22 @@ use crate::sync::Mutex;
 /// last one ended gets the rest of the same text, so whoever reads a file
 /// in pieces reads what it said at one moment, and the kernel writes it
 /// once. Any other read has it written anew.
+#[derive(Default)]
 pub struct Text(Mutex<Last>);
 
+#[derive(Default)]
 struct Last {
     text: Vec<u8>,
     /// Where the last read ended.
     end: u64,
 }
 
-impl Default for Text {
-    fn default() -> Text {
-        Text(Mutex::new(Last {
-            text: Vec::new(),
-            end: 0,
-        }))
-    }
-}
-
 impl Text {
+    /// A write through this opening ends its current reading.
+    pub fn invalidate(&self) {
+        *self.0.lock() = Last::default();
+    }
+
     /// Reads at `offset` into `buf`, from what `write` returns if the text
     /// has to be written.
     pub fn read_at(
