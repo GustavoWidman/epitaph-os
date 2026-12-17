@@ -47,22 +47,21 @@ fn patch(code: &mut [u8], host: Arch, value: u64) -> Option<()> {
 impl Unit {
     /// Remove process pointers from a copy of the code suffix. The
     /// shared C prologue contains no address fields.
-    pub fn clear_bindings(&self, host: Arch, start: usize, suffix: &mut [u8]) {
+    pub fn clear_bindings(&self, host: Arch, start: usize, suffix: &mut [u8]) -> Option<()> {
         for &(offset, kind) in &self.fixups {
             if matches!(kind, Fixup::Token(_) | Fixup::Counter) {
-                patch(&mut suffix[offset - start..], host, 0).unwrap();
+                let at = offset.checked_sub(start)?;
+                patch(suffix.get_mut(at..)?, host, 0)?;
             }
         }
+        Some(())
     }
 
     /// Patch an unlinked unit for a page-aligned slide and a fresh exit
     /// table. The caller must validate every rebased source before use.
     pub fn relocate(&mut self, host: Arch, pc: u64, base: usize) -> Option<()> {
         let delta = pc.wrapping_sub(self.sources.first()?.0);
-        if delta & 4095 != 0
-            || self.entry >= self.text.code.len()
-            || self.stops.len() > super::MAX_NODES
-        {
+        if delta & 4095 != 0 || !self.validate(host) {
             return None;
         }
         let counter = self.remaining.as_ref().map(|n| {
@@ -110,7 +109,7 @@ impl Unit {
     }
 }
 
-#[cfg(all(test, feature = "persist"))]
+#[cfg(test)]
 mod tests {
     use crate::{tiered_unit, Arch::*, Features, Tier, Unit};
 
@@ -150,10 +149,10 @@ mod tests {
                     .unwrap()
                 };
                 let old = compile(4096, 0x10000);
-                let config = bincode::config::standard();
-                let saved = bincode::encode_to_vec(&old, config).unwrap();
-                let (mut restored, _): (Unit, _) =
-                    bincode::decode_from_slice(&saved, config).unwrap();
+                let mut saved = alloc::vec::Vec::new();
+                old.encode(&mut saved);
+                let (mut restored, consumed) = Unit::decode(&saved, 1 << 20).unwrap();
+                assert_eq!(consumed, saved.len());
                 let pc = 0x7000_1234_0000;
                 let mut fresh = compile(pc, 0x20000);
                 // Give both templates the same counter address for the byte comparison.

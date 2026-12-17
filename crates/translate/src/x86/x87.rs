@@ -52,7 +52,6 @@ impl Default for FloatingStack {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 enum Binary {
     Add,
     Mul,
@@ -61,7 +60,6 @@ enum Binary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 enum Input {
     Float(u8),
     Integer(u8),
@@ -71,7 +69,6 @@ enum Input {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 enum Store {
     Float(u8),
     Integer(u8),
@@ -79,7 +76,6 @@ enum Store {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 enum Action {
     Initialize,
     Examine,
@@ -128,7 +124,6 @@ enum Action {
 /// The register operation that remains after the memory access has
 /// succeeded. Complete it before dispatching the next guest instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct X87(Action);
 
 impl FloatingStack {
@@ -216,6 +211,261 @@ pub(crate) enum Inline {
 }
 
 impl X87 {
+    pub(crate) fn encode(self, w: &mut crate::codec::Writer<'_>) {
+        fn put_binary(w: &mut crate::codec::Writer<'_>, b: Binary) {
+            w.put_u8(match b {
+                Binary::Add => 0,
+                Binary::Mul => 1,
+                Binary::Sub => 2,
+                Binary::Div => 3,
+            });
+        }
+        fn put_input(w: &mut crate::codec::Writer<'_>, i: Input) {
+            match i {
+                Input::Float(bits) => {
+                    w.put_u8(0);
+                    w.put_u8(bits);
+                }
+                Input::Integer(bits) => {
+                    w.put_u8(1);
+                    w.put_u8(bits);
+                }
+                Input::Register(r) => {
+                    w.put_u8(2);
+                    w.put_u8(r);
+                }
+                Input::Zero => w.put_u8(3),
+                Input::One => w.put_u8(4),
+            }
+        }
+        fn put_store(w: &mut crate::codec::Writer<'_>, s: Store) {
+            match s {
+                Store::Float(bits) => {
+                    w.put_u8(0);
+                    w.put_u8(bits);
+                }
+                Store::Integer(bits) => {
+                    w.put_u8(1);
+                    w.put_u8(bits);
+                }
+                Store::Truncate(bits) => {
+                    w.put_u8(2);
+                    w.put_u8(bits);
+                }
+            }
+        }
+        match self.0 {
+            Action::Initialize => w.put_u8(0),
+            Action::Examine => w.put_u8(1),
+            Action::Free(i) => {
+                w.put_u8(2);
+                w.put_u8(i);
+            }
+            Action::Rotate(inc) => {
+                w.put_u8(3);
+                w.put_bool(inc);
+            }
+            Action::Constant(i) => {
+                w.put_u8(4);
+                w.put_u8(i);
+            }
+            Action::Extract => w.put_u8(5),
+            Action::Scale => w.put_u8(6),
+            Action::LoadDecimal => w.put_u8(7),
+            Action::StoreDecimal => w.put_u8(8),
+            Action::RestoreImage => w.put_u8(9),
+            Action::Restore => w.put_u8(10),
+            Action::Environment => w.put_u8(11),
+            Action::Empty => w.put_u8(12),
+            Action::Mmx(dst) => {
+                w.put_u8(13);
+                w.put_opt(dst, crate::codec::Writer::put_u8);
+            }
+            Action::Clear => w.put_u8(14),
+            Action::Control => w.put_u8(15),
+            Action::Load(src) => {
+                w.put_u8(16);
+                put_input(w, src);
+            }
+            Action::Save(dst, pop) => {
+                w.put_u8(17);
+                put_store(w, dst);
+                w.put_bool(pop);
+            }
+            Action::SaveRegister(r, pop) => {
+                w.put_u8(18);
+                w.put_u8(r);
+                w.put_bool(pop);
+            }
+            Action::Exchange(r) => {
+                w.put_u8(19);
+                w.put_u8(r);
+            }
+            Action::Conditional {
+                src,
+                condition,
+                invert,
+            } => {
+                w.put_u8(20);
+                w.put_u8(src);
+                w.put_u8(condition);
+                w.put_bool(invert);
+            }
+            Action::Sign(abs) => {
+                w.put_u8(21);
+                w.put_bool(abs);
+            }
+            Action::Remainder(nearest) => {
+                w.put_u8(22);
+                w.put_bool(nearest);
+            }
+            Action::Integral => w.put_u8(23),
+            Action::Sqrt => w.put_u8(24),
+            Action::Calculate {
+                kind,
+                src,
+                dst,
+                reverse,
+                pop,
+            } => {
+                w.put_u8(25);
+                put_binary(w, kind);
+                put_input(w, src);
+                w.put_u8(dst);
+                w.put_bool(reverse);
+                w.put_bool(pop);
+            }
+            Action::Compare {
+                src,
+                quiet,
+                pop,
+                flags,
+            } => {
+                w.put_u8(26);
+                put_input(w, src);
+                w.put_bool(quiet);
+                w.put_u8(pop);
+                w.put_bool(flags);
+            }
+        }
+    }
+
+    pub(crate) fn decode(r: &mut crate::codec::Reader<'_>) -> Option<Self> {
+        fn get_slot(r: &mut crate::codec::Reader<'_>) -> Option<u8> {
+            let v = r.get_u8()?;
+            (v < 8).then_some(v)
+        }
+        fn get_binary(r: &mut crate::codec::Reader<'_>) -> Option<Binary> {
+            match r.get_u8()? {
+                0 => Some(Binary::Add),
+                1 => Some(Binary::Mul),
+                2 => Some(Binary::Sub),
+                3 => Some(Binary::Div),
+                _ => None,
+            }
+        }
+        fn get_input(r: &mut crate::codec::Reader<'_>) -> Option<Input> {
+            match r.get_u8()? {
+                0 => {
+                    let bits = r.get_u8()?;
+                    matches!(bits, 32 | 64 | 80).then_some(Input::Float(bits))
+                }
+                1 => {
+                    let bits = r.get_u8()?;
+                    matches!(bits, 16 | 32 | 64).then_some(Input::Integer(bits))
+                }
+                2 => Some(Input::Register(get_slot(r)?)),
+                3 => Some(Input::Zero),
+                4 => Some(Input::One),
+                _ => None,
+            }
+        }
+        fn get_store(r: &mut crate::codec::Reader<'_>) -> Option<Store> {
+            match r.get_u8()? {
+                0 => {
+                    let bits = r.get_u8()?;
+                    matches!(bits, 32 | 64 | 80).then_some(Store::Float(bits))
+                }
+                1 => {
+                    let bits = r.get_u8()?;
+                    matches!(bits, 16 | 32 | 64).then_some(Store::Integer(bits))
+                }
+                2 => {
+                    let bits = r.get_u8()?;
+                    matches!(bits, 16 | 32 | 64).then_some(Store::Truncate(bits))
+                }
+                _ => None,
+            }
+        }
+        let action = match r.get_u8()? {
+            0 => Action::Initialize,
+            1 => Action::Examine,
+            2 => Action::Free(get_slot(r)?),
+            3 => Action::Rotate(r.get_bool()?),
+            4 => {
+                let i = r.get_u8()?;
+                if !(1..=5).contains(&i) {
+                    return None;
+                }
+                Action::Constant(i)
+            }
+            5 => Action::Extract,
+            6 => Action::Scale,
+            7 => Action::LoadDecimal,
+            8 => Action::StoreDecimal,
+            9 => Action::RestoreImage,
+            10 => Action::Restore,
+            11 => Action::Environment,
+            12 => Action::Empty,
+            13 => Action::Mmx(r.get_opt(get_slot)?),
+            14 => Action::Clear,
+            15 => Action::Control,
+            16 => Action::Load(get_input(r)?),
+            17 => Action::Save(get_store(r)?, r.get_bool()?),
+            18 => Action::SaveRegister(get_slot(r)?, r.get_bool()?),
+            19 => Action::Exchange(get_slot(r)?),
+            20 => {
+                let src = get_slot(r)?;
+                let condition = r.get_u8()?;
+                if condition >= 4 {
+                    return None;
+                }
+                Action::Conditional {
+                    src,
+                    condition,
+                    invert: r.get_bool()?,
+                }
+            }
+            21 => Action::Sign(r.get_bool()?),
+            22 => Action::Remainder(r.get_bool()?),
+            23 => Action::Integral,
+            24 => Action::Sqrt,
+            25 => Action::Calculate {
+                kind: get_binary(r)?,
+                src: get_input(r)?,
+                dst: get_slot(r)?,
+                reverse: r.get_bool()?,
+                pop: r.get_bool()?,
+            },
+            26 => {
+                let src = get_input(r)?;
+                let quiet = r.get_bool()?;
+                let pop = r.get_u8()?;
+                if pop > 2 {
+                    return None;
+                }
+                Action::Compare {
+                    src,
+                    quiet,
+                    pop,
+                    flags: r.get_bool()?,
+                }
+            }
+            _ => return None,
+        };
+        Some(Self(action))
+    }
+
     // Updating ST(0) also requires the prepared store conversions.
     pub(crate) fn inline(self) -> Option<Inline> {
         match self.0 {

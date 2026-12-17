@@ -9,7 +9,6 @@ use crate::{
 };
 use abi::{OpenFlags as Flags, Sysno, AT_FDCWD};
 use alloc::{vec, vec::Vec};
-use bincode::{config, enc::write::Writer, error::EncodeError};
 use epitaph::call;
 use translate::{Features, Unit};
 mod format;
@@ -142,14 +141,6 @@ impl File {
     }
 }
 
-struct Append<'a>(&'a mut Vec<u8>);
-impl Writer for Append<'_> {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), EncodeError> {
-        self.0.extend_from_slice(bytes);
-        Ok(())
-    }
-}
-
 // Each record starts with its length and a lookup hint. The page offset
 // preserves ADRP semantics. Neither this hint nor file metadata proves a hit.
 fn key(pc: u64, first: u8, private: bool, hot: bool) -> u32 {
@@ -162,9 +153,8 @@ fn bucket(key: u32) -> usize {
     (key.wrapping_mul(0x9e3779b9) >> (32 - BUCKETS.ilog2())) as usize
 }
 fn word(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+    let end = offset.checked_add(4)?;
+    Some(u32::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
 }
 
 // A promoted graph depends on the current process's successor counts.
@@ -207,7 +197,13 @@ impl Archive {
             File::read(&cache.path).and_then(|data| format::verify(data, &cache.bytes))
         {
             if let Some(size) = word(&data, cache.header) {
-                cache.start = cache.header + 4 + size as usize;
+                if let Some(start) = cache
+                    .header
+                    .checked_add(4)
+                    .and_then(|h| h.checked_add(size as usize))
+                {
+                    cache.start = start;
+                }
             }
             if cache.start > cache.header
                 && cache.start <= data.len()
@@ -269,18 +265,19 @@ impl Archive {
             let mut bytes = &self.bytes[at + 9..end];
             let mut observed = Vec::new();
             if hot {
-                let (counts, size) =
-                    bincode::decode_from_slice(bytes, config::standard().with_limit::<4096>())
-                        .ok()?;
+                let (counts, size) = format::decode_observations(bytes)?;
                 observed = counts;
                 bytes = &bytes[size..];
             }
-            let (mut unit, n): (Unit, _) =
-                bincode::decode_from_slice(bytes, config::standard().with_limit::<LIMIT>()).ok()?;
+            let (mut unit, n) = Unit::decode(bytes, LIMIT)?;
             if !unit.text.code.is_empty() || n == bytes.len() {
                 return None;
             }
-            unit.text.code.reserve_exact(prefix.len() + bytes.len() - n);
+            let total = prefix.len().checked_add(bytes.len() - n)?;
+            if total > LIMIT {
+                return None;
+            }
+            unit.text.code.reserve_exact(total);
             unit.text.code.extend_from_slice(prefix);
             unit.text.code.extend_from_slice(&bytes[n..]);
             let moved = unit.sources.first()?.0 != pc;
@@ -308,7 +305,10 @@ impl Archive {
     ) {
         let hot = observed.is_some();
         self.generated += 1;
-        if !maps.eligible(&unit.sources) {
+        if !maps.eligible(&unit.sources)
+            || !unit.validate(HOST)
+            || observed.is_some_and(|counts| counts.len() > format::MAX_OBSERVATIONS)
+        {
             return;
         }
         let (pc, source) = &unit.sources[0];
@@ -333,13 +333,19 @@ impl Archive {
             .extend_from_slice(&key(*pc, source[0], private, hot).to_le_bytes());
         self.bytes.push(u8::from(shared));
         if let Some(counts) = observed {
-            bincode::encode_into_writer(counts, Append(&mut self.bytes), config::standard())
-                .unwrap();
+            format::encode_observations(counts, &mut self.bytes);
         }
-        bincode::encode_into_writer(&*unit, Append(&mut self.bytes), config::standard()).unwrap();
+        unit.encode(&mut self.bytes);
         let body = self.bytes.len();
         self.bytes.extend_from_slice(&code[skip..]);
-        unit.clear_bindings(HOST, skip, &mut self.bytes[body..]);
+        if unit
+            .clear_bindings(HOST, skip, &mut self.bytes[body..])
+            .is_none()
+        {
+            self.bytes.truncate(at);
+            unit.text.code = code;
+            return;
+        }
         unit.text.code = code;
         let len = (self.bytes.len() - at) as u32;
         self.bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());

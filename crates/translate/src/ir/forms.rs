@@ -33,7 +33,6 @@ pub(crate) struct Shifted {
 /// Register shifts keep the encoded count for native selection. The
 /// ordinary IR still specifies flags including the zero-count case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub(crate) struct Shift {
     pub kind: ShiftKind,
     pub bits: u8,
@@ -43,7 +42,6 @@ pub(crate) struct Shift {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub(crate) enum ShiftKind {
     Left,
     Right,

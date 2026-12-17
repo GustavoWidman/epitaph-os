@@ -10,9 +10,5 @@ iced-x86 = { version = "1.21", default-features = false, features = ["std", "dec
 yaxpeax-arm = { version = "0.4", default-features = false }
 yaxpeax-arch = { version = "0.3", default-features = false }
 
-[dependencies]
-bincode = { version = "=2.0.1", default-features = false, features = ["alloc", "derive"], optional = true }
-
 [features]
-persist = ["dep:bincode"]
 profile = []

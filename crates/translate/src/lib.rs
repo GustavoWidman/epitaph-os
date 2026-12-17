@@ -10,6 +10,7 @@
 extern crate alloc;
 
 mod arm;
+mod codec;
 mod emit;
 #[cfg(feature = "profile")]
 pub use emit::profile;
@@ -33,7 +34,6 @@ use ir::{Builder, Instruction, Value};
 
 /// Instruction set of either end of a translation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub enum Arch {
     /// Long mode.
     X86,
@@ -43,7 +43,6 @@ pub enum Arch {
 
 /// Host properties the caller knows when it makes the code.
 #[derive(Default, Clone, Copy, Debug)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct Features {
     /// Retain decoded inputs and emit patchable addresses for a saved unit.
     pub relocatable: bool,
@@ -84,7 +83,6 @@ pub struct Features {
 /// Where control goes after a block. The state holds the chosen address,
 /// including the address just after a trap instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub enum Exit {
     /// Fall through or jump to a known address.
     Direct(u64),
@@ -114,7 +112,6 @@ pub enum Exit {
 /// The instruction that produced the last result. X4 retains its
 /// input and a variable count remains available in the pinned RCX.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct ShiftRecovery(crate::ir::Shift);
 
 impl ShiftRecovery {
@@ -157,7 +154,6 @@ impl ShiftRecovery {
 /// Arm hosts use inverted carry at links. On x86 hosts the normal
 /// source at a link is the flag homes in State.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub enum FlagSource {
     /// NZCV contains SF, ZF, inverted CF and OF.
     Inverted,
@@ -223,7 +219,6 @@ impl FlagSource {
 /// The first host byte of an instruction. At a memory access, all guest
 /// registers still have their values on entry to this instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct Site {
     /// Recovery rule at a synchronous fault.
     pub flags: FlagSource,
@@ -235,7 +230,6 @@ pub struct Site {
 
 /// Host text and its two-way address map, in guest program order.
 #[derive(Debug)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct Block {
     /// Machine code with the signature `extern "C" fn(*mut State)`.
     pub code: Vec<u8>,

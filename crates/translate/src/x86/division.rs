@@ -8,7 +8,6 @@ use crate::State;
 /// A pending x86 division. Generated code has fetched the divisor,
 /// including any memory faults, but has left PC on the instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct Division {
     pub(crate) bits: u8,
     pub(crate) signed: bool,
