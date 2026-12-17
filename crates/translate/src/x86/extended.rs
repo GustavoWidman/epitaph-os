@@ -39,7 +39,9 @@ impl Reader<'_> {
         let extended = b.alu(Eq, leaf, Imm(0x8000_0000));
         let features = b.alu(Eq, leaf, Imm(0x8000_0001));
         // glibc skips even leaf 1 for an unrecognized vendor. Use its
-        // generic Intel path (family/model zero, no model-specific tuning).
+        // generic Intel path. HotSpot skips the feature bits on family 4
+        // and below. Leave the model unspecified to avoid special tuning.
+        const FAMILY: u64 = 6 << 8;
         let vendor = |name| Imm(u32::from_le_bytes(name).into());
 
         // ECX. SSE3, SSSE3, CX16, SSE4.1, SSE4.2 and POPCNT.
@@ -55,7 +57,15 @@ impl Reader<'_> {
         b.fence();
         b.write(
             RAX,
-            b.select(basic, Imm(7), b.select(extended, Imm(0x8000_0001), Imm(0))),
+            b.select(
+                basic,
+                Imm(7),
+                b.select(
+                    extended,
+                    Imm(0x8000_0001),
+                    b.select(version, Imm(FAMILY), Imm(0)),
+                ),
+            ),
         );
         b.write(
             RBX,

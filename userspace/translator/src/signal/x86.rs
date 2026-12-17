@@ -44,7 +44,7 @@ pub(super) fn push(s: &mut State, d: &Delivery) -> Option<()> {
         m.r13, m.r14, m.r15,
     ] = s.r[..16].try_into().ok()?;
     m.rip = s.pc;
-    m.eflags = 0x202 | (s.r[translate::X86_ID as usize] << 21);
+    m.eflags = 0x202 | s.r[translate::X86_EXTRA_FLAGS as usize];
     for (value, bit) in s.flags.into_iter().zip(FLAGS) {
         m.eflags |= value << bit;
     }
@@ -99,7 +99,7 @@ pub(super) fn pop(s: &mut State) -> Option<()> {
         m.r13, m.r14, m.r15,
     ]);
     s.pc = m.rip;
-    s.r[translate::X86_ID as usize] = (m.eflags >> 21) & 1;
+    s.r[translate::X86_EXTRA_FLAGS as usize] = m.eflags & translate::X86_AC_ID;
     s.flags = FLAGS.map(|bit| (m.eflags >> bit) & 1);
     translation::restore(u.uc_sigmask, &u.uc_stack, m.rsp).ok()
 }

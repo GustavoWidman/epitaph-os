@@ -270,7 +270,7 @@ impl Mxcsr {
 #[repr(C)]
 pub struct State {
     /// General registers. On x86 only the first sixteen are addressable.
-    /// The next slot holds the writable CPUID detection flag (RFLAGS.ID).
+    /// The next slot holds the RFLAGS.AC and RFLAGS.ID bits.
     pub r: [u64; 32],
     /// Address of the next instruction.
     pub pc: u64,
@@ -442,8 +442,10 @@ pub const fn registers(host: Arch) -> &'static [(u8, u8)] {
 /// The next fifteen registers hold vectors one through fifteen.
 pub const ARM_VECTOR_BASE: u8 = 16;
 
-/// Slot in State.r for the x86 CPUID detection flag.
-pub const X86_ID: u8 = 16;
+/// Slot in State.r for writable high bits of RFLAGS.
+pub const X86_EXTRA_FLAGS: u8 = 16;
+/// Processor probes toggle AC to identify a 486 or newer and ID for CPUID.
+pub const X86_AC_ID: u64 = (1 << 18) | (1 << 21);
 
 /// CPUID leaf one EDX and AT_HWCAP. FPU, TSC, CX8, CMOV, CLFSH, MMX, FXSR, SSE and SSE2.
 pub const X86_HWCAP: u64 =
