@@ -188,6 +188,7 @@ fn char_location(device: &crate::device::Device, create: bool) -> Option<(Arc<dy
         crate::device::What::Input(_)
             | crate::device::What::Usb(_)
             | crate::device::What::Virtual(_)
+            | crate::device::What::Vcs(_)
     ) {
         return None;
     }

@@ -215,6 +215,7 @@ fn deallocate(n: u32) -> Result<()> {
         return Err(Errno::ENXIO);
     }
     let _guard = SERIALIZE.lock();
+    let mut removed = alloc::vec::Vec::new();
     let mut terminals = TERMINALS.lock();
     for (index, entry) in terminals.iter_mut().enumerate().skip(1) {
         let number = index as u32;
@@ -227,8 +228,11 @@ fn deallocate(n: u32) -> Result<()> {
             }
         } else if number != 1 {
             *entry = None;
+            removed.push(number);
         }
     }
+    drop(terminals);
+    super::vcs::withdraw(&removed);
     Ok(())
 }
 

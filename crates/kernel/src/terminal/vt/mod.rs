@@ -3,6 +3,7 @@
 mod font;
 pub(crate) mod keyboard;
 pub(super) mod switch;
+pub(crate) mod vcs;
 use super::{Line, News, State, Terminal, TerminalFile};
 use crate::{
     device::{self, What},
@@ -40,6 +41,8 @@ pub(crate) fn start() {
     let Some(display) = display::get() else {
         return;
     };
+    vcs::publish(0);
+    vcs::publish(1);
     for n in 0..=LAST {
         device::add(None, format!("tty{n}"), What::Virtual(n));
     }
@@ -68,9 +71,16 @@ pub(super) fn get(number: u32) -> Result<Arc<Terminal>, Errno> {
     if terminals.len() <= index {
         terminals.resize(index + 1, None);
     }
-    Ok(terminals[index]
-        .get_or_insert_with(|| create(display, number))
-        .clone())
+    if let Some(tty) = &terminals[index] {
+        return Ok(tty.clone());
+    }
+    let tty = create(display, number);
+    terminals[index] = Some(tty.clone());
+    drop(terminals);
+    if number != 1 {
+        vcs::publish(number);
+    }
+    Ok(tty)
 }
 
 fn create(display: Display, number: u32) -> Arc<Terminal> {
@@ -114,7 +124,12 @@ pub(super) fn transmit(state: &mut State, news: &mut News) {
 
 /// Coalesce writes until the next frame.
 pub(super) fn changed(number: u32) {
-    if number == active() && !DIRTY.swap(true, Ordering::AcqRel) {
+    vcs::update(number);
+    if number != active() {
+        return;
+    }
+    vcs::update(0);
+    if !DIRTY.swap(true, Ordering::AcqRel) {
         WORK.wake_one();
     }
 }

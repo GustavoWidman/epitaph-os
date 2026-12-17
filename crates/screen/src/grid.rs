@@ -138,6 +138,10 @@ impl Page {
         }
     }
 
+    pub fn current(&self, y: usize) -> &[Cell] {
+        self.line(self.history() + y)
+    }
+
     fn prepare(&mut self) {
         if self.lines.is_empty() {
             self.lines.resize_with(self.rows, Vec::new);
@@ -303,6 +307,41 @@ impl Page {
         split(line, x, blank);
         split(line, end, blank);
         &mut line[x..end]
+    }
+}
+
+/// Translate between ANSI and VGA order by exchanging red and blue.
+fn vga(n: u8) -> u8 {
+    n & 10 | (n & 1) << 2 | (n & 4) >> 2
+}
+
+impl Cell {
+    /// The color attribute byte used in /dev/vcsa.
+    pub fn attribute(self) -> u8 {
+        let index = |color, default| match color {
+            Color::Indexed(n) => vga(n),
+            _ => default,
+        };
+        let mut fg = index(self.style.fg, 7);
+        let mut bg = index(self.style.bg, 0);
+        if self.style.has(Style::REVERSE) {
+            core::mem::swap(&mut fg, &mut bg)
+        }
+        if self.style.has(Style::BOLD) {
+            fg |= 8
+        }
+        if self.style.has(Style::BLINK) {
+            bg |= 8
+        }
+        fg | bg << 4
+    }
+
+    pub(super) fn set_attribute(&mut self, attr: u8) {
+        self.style = Style {
+            fg: Color::Indexed(vga(attr)),
+            bg: Color::Indexed(vga(attr >> 4)),
+            flags: 0,
+        };
     }
 }
 

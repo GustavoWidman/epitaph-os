@@ -16,6 +16,7 @@ fn main() {
     write(other, b"\x1b[2;3H\x1b[6n").unwrap();
     expect_data(other, b"\x1b[2;3R", "cursor report");
     set_termios(other, saved).unwrap();
+    screen_dump(other);
     switching(front, other);
     keyboard(front);
     close(other);
@@ -90,4 +91,28 @@ fn keyboard(front: i32) {
     expect_soon(|| poll(front, 0) & POLLIN, POLLIN, "keyboard readable");
     expect_data(front, b"a", "QEMU keyboard");
     set_termios(front, saved).unwrap();
+}
+
+fn screen_dump(other: i32) {
+    use std::{fs::File, io::Read};
+    write(other, b"\x1b[Hconsole").unwrap();
+    let mut text = [0; 7];
+    File::open("/dev/vcs63")
+        .unwrap()
+        .read_exact(&mut text)
+        .unwrap();
+    assert_eq!(&text, b"console");
+    let mut header = [0; 6];
+    File::open("/dev/vcsa63")
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    let (rows, cols) = size(other);
+    assert_eq!(&header[..5], &[rows as u8, cols as u8, 7, 0, b'c']);
+    let mut unicode = [0; 4];
+    File::open("/dev/vcsu63")
+        .unwrap()
+        .read_exact(&mut unicode)
+        .unwrap();
+    assert_eq!(u32::from_ne_bytes(unicode), u32::from(b'c'));
 }

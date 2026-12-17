@@ -175,6 +175,7 @@ impl SpecialFiles for Devices {
                 major: 4,
                 minor: minor @ 0..=63,
             } => Arc::new(vt::open(minor, flags)?),
+            Dev { major: 7, minor } => vt::vcs::open(minor)?,
             pty::PTMX => Arc::new(pty::open_master(node)?),
             Dev {
                 major: pty::MAJOR, ..
