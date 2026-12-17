@@ -176,7 +176,8 @@ impl Drop for Server {
 
 /// Answers HTTP GETs of [`BIG_PATH`] and [`SMALL_PATH`] with a
 /// `Content-Length`, keeping an HTTP/1.1 connection open between requests
-/// unless the client says `Connection: close`.
+/// unless the client says `Connection: close`. A PUT of the same size as
+/// the big file exercises the guest's transmit ring.
 pub(crate) fn serve_http(stream: TcpStream) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -186,6 +187,7 @@ pub(crate) fn serve_http(stream: TcpStream) -> io::Result<()> {
             return Ok(());
         }
         let words: Vec<&str> = request.split_whitespace().collect();
+        let mut length = None;
         let mut close = words.get(2) != Some(&"HTTP/1.1");
         loop {
             let mut header = String::new();
@@ -197,12 +199,21 @@ pub(crate) fn serve_http(stream: TcpStream) -> io::Result<()> {
                 break;
             }
             if let Some((name, value)) = header.split_once(':') {
-                if name.eq_ignore_ascii_case("connection") {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse::<usize>().ok();
+                } else if name.eq_ignore_ascii_case("connection") {
                     close = !value.trim().eq_ignore_ascii_case("keep-alive");
                 }
             }
         }
         let (status, body): (&str, &[u8]) = match words[..] {
+            ["PUT", BIG_PATH, _] if length == Some(BIG_BYTES) => {
+                let mut upload = reader.by_ref().take(BIG_BYTES as u64);
+                if io::copy(&mut upload, &mut io::sink())? != BIG_BYTES as u64 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                ("200 OK", b"")
+            }
             ["GET", BIG_PATH, _] => ("200 OK", big()),
             ["GET", SMALL_PATH, _] => ("200 OK", SMALL),
             ["GET", _, _] => ("404 Not Found", b"not found\n"),
