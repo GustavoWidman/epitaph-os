@@ -16,6 +16,7 @@ pub struct Thread {
     pub area: Area,
     pub raised: abi::Siginfo,
     pub lookup: Table,
+    pub epoch: AtomicU64,
 }
 
 // The stacks are outside the Rust borrow of the thread. Both the
@@ -119,6 +120,7 @@ impl Pool {
                 // SAFETY: GONE transfers both stacks and all state to the
                 // pool. The lock prevents a second reservation.
                 unsafe {
+                    (*ptr).epoch.store(0, Ordering::SeqCst);
                     (&raw mut (*ptr).state).write(state);
                     (&raw mut (*ptr).raised).write(abi::Siginfo::zeroed());
                     (&raw mut (*ptr).area.state).write(0);
@@ -146,17 +148,49 @@ impl Pool {
             (&raw mut (*ptr).area.state).write(epitaph::translation::GONE);
         }
     }
+    pub fn oldest(&self) -> u64 {
+        self.blocks
+            .iter()
+            .filter_map(|&address| {
+                let ptr = address as *mut Thread;
+                if Thread::gone(ptr) {
+                    return None;
+                }
+                // SAFETY: pool mappings persist and the epoch is always atomic.
+                let epoch = unsafe { (*ptr).epoch.load(Ordering::SeqCst) };
+                (epoch != 0).then_some(epoch)
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// An empty notification makes a back edge return to the dispatcher.
+    /// Leave existing signals and the kernel's GONE marker intact.
+    pub fn interrupt(&self) {
+        for &address in &self.blocks {
+            let ptr = address as *mut Thread;
+            // SAFETY: the kernel and dispatcher access this aligned word
+            // atomically while the pool retains the mapping.
+            let state =
+                unsafe { core::sync::atomic::AtomicU32::from_ptr(&raw mut (*ptr).area.state) };
+            let _ = state.compare_exchange(
+                0,
+                epitaph::translation::SIGNALLED,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            );
+        }
+    }
     pub fn clear(&self, pc: u64) {
         for &address in &self.blocks {
             let ptr = address as *mut Thread;
             if Thread::gone(ptr) {
                 continue;
             }
-            // SAFETY: every block stays mapped. No tag or entry can be
-            // installed under us while we hold the dispatch lock. Clear
-            // just the address: even an old tag then gives a miss.
+            // SAFETY: every block stays mapped. A racing publisher checks
+            // the live bit again after storing its address.
             let table = unsafe { &(*ptr).lookup };
-            table[(pc as usize >> 2) % SLOTS][1].store(0, Ordering::Release);
+            table[(pc as usize >> 2) % SLOTS][1].store(0, Ordering::SeqCst);
         }
     }
 }

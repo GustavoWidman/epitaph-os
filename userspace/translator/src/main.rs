@@ -94,7 +94,7 @@ extern "C" fn resume(thread: &mut Thread) -> ! {
         if vdso::handle(s) {
             continue;
         }
-        let exit = match dispatch::execute(s, &thread.lookup) {
+        let exit = match dispatch::execute(s, &thread.lookup, &thread.epoch) {
             Ok(exit) => exit,
             Err(signo) => {
                 signal::deliver(s, Some(&signal::fault(signo, s.pc)));

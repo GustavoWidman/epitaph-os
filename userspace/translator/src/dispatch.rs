@@ -1,5 +1,6 @@
-//! Code and its exit tokens have the same lifetime. Only the entry
-//! lookup and publication run under the lock. Linked execution does not.
+//! Readers announce an epoch before following a bucket or a generated
+//! link. Writers unlink first, advance the epoch and defer reclamation
+//! until no reader from the old generation can still reach the text.
 use crate::{
     arena::{Arena, CAPACITY},
     mappings::{page, Fetch, Images, Maps},
@@ -14,18 +15,37 @@ use crate::{
 use abi::Siginfo;
 use alloc::{
     collections::{BTreeMap, VecDeque},
+    sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    mem::MaybeUninit,
+    ptr,
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+};
 use translate::{tiered_unit, Arch, Exit, Features, Link, State, Tier, Unit};
 
 static START: AtomicUsize = AtomicUsize::new(0);
 static CACHE: Lock<Option<Cache>> = Lock::new(None);
 
+static GENERATE: Lock<()> = Lock::new(());
+static EPOCH: AtomicU64 = AtomicU64::new(1);
+const BUCKETS: usize = 16384;
+static ROOTS: [AtomicPtr<Text>; BUCKETS] = [const { AtomicPtr::new(ptr::null_mut()) }; BUCKETS];
+
+fn bucket(pc: u64) -> &'static AtomicPtr<Text> {
+    &ROOTS[(pc.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - BUCKETS.ilog2())) as usize]
+}
+
+// Exit tokens are the allocation address plus a one-based stop index.
+// An aligned allocation leaves five low bits for up to 31 exits.
+#[repr(align(32))]
 struct Text {
+    pc: u64,
+    live: AtomicBool,
+    next: AtomicPtr<Text>,
     address: usize,
     unit: Unit,
-    base: usize,
     older: Option<usize>,
 }
 impl Text {
@@ -62,14 +82,10 @@ struct Cache {
     maps: Maps,
     images: Option<Images>,
     arena: Arena,
-    epoch: u64,
-    active: BTreeMap<usize, u64>,
     retired: VecDeque<(u64, usize)>,
     index: BTreeMap<u64, usize>,
     incoming: BTreeMap<u64, Vec<(usize, Link)>>,
-    text: BTreeMap<usize, Text>,
-    next: usize,
-    stops: BTreeMap<usize, Exit>,
+    text: BTreeMap<usize, Arc<Text>>,
 }
 
 pub fn initialize(features: Features, log: bool, first: *mut Thread, images: Images) {
@@ -82,14 +98,10 @@ pub fn initialize(features: Features, log: bool, first: *mut Thread, images: Ima
         maps: Maps::default(),
         images: Some(images),
         arena: Arena::new(start),
-        epoch: 1,
-        active: BTreeMap::new(),
         retired: VecDeque::new(),
         index: BTreeMap::new(),
         incoming: BTreeMap::new(),
         text: BTreeMap::new(),
-        next: 0,
-        stops: BTreeMap::new(),
     });
 }
 pub fn initial() {
@@ -101,35 +113,35 @@ pub fn initial() {
 }
 
 impl Cache {
-    fn enter(&mut self, pc: u64) -> Result<Option<usize>, i32> {
-        self.collect();
-        let Some(address) = self.lookup(pc)? else {
-            return Ok(None);
-        };
-        // The same lock orders entry against removal. Once active, this
-        // thread may follow old branches until its next dispatcher exit.
-        self.active.insert(Thread::current() as usize, self.epoch);
-        Ok(Some(address))
-    }
-
-    fn leave(&mut self) {
-        self.active.remove(&(Thread::current() as usize));
+    fn unlink(&self, pc: u64, address: usize) {
+        let target = &self.text[&address];
+        target.live.store(false, Ordering::SeqCst);
+        let mut link = bucket(pc);
+        loop {
+            let current = link.load(Ordering::Acquire);
+            assert!(!current.is_null());
+            // SAFETY: publication and removal are serialized. Every
+            // reachable allocation has a strong owner in self.text.
+            let node = unsafe { &*current };
+            if ptr::eq(node, Arc::as_ptr(target)) {
+                link.store(node.next.load(Ordering::Relaxed), Ordering::Release);
+                break;
+            }
+            link = &node.next;
+        }
     }
 
     fn collect(&mut self) {
         if self.retired.is_empty() {
             return;
         }
-        let oldest = self.active.values().copied().min().unwrap_or(self.epoch);
+        let oldest = self.threads.oldest();
         while let Some(&(epoch, address)) = self.retired.front() {
             if epoch >= oldest {
                 break;
             }
             self.retired.pop_front();
             let old = self.text.remove(&address).unwrap();
-            for i in 1..=old.unit.stops.len() {
-                self.stops.remove(&(old.base + i));
-            }
             self.arena.free(address, old.unit.text.code.len());
         }
     }
@@ -146,7 +158,8 @@ impl Cache {
                     dead.push((pc, address));
                 }
             }
-            for &(pc, _) in &dead {
+            for &(pc, address) in &dead {
+                self.unlink(pc, address);
                 self.threads.clear(pc);
                 if let Some(edges) = self.incoming.get(&pc) {
                     for &(from, link) in edges {
@@ -178,11 +191,12 @@ impl Cache {
                         // is removed and reused in a later generation.
                         text.patch(*link, None);
                     }
-                    self.retired.push_back((self.epoch, from));
+                    self.retired
+                        .push_back((EPOCH.load(Ordering::Relaxed), from));
                     next = text.older;
                 }
             }
-            self.epoch += 1;
+            EPOCH.fetch_add(1, Ordering::SeqCst);
             self.collect();
         }
         // Restoring write access comes last. Any subsequent translation
@@ -190,34 +204,44 @@ impl Cache {
         self.maps.thaw(r);
     }
 
-    fn install(&mut self, pc: u64, unit: Unit) -> Option<usize> {
+    fn install(
+        &mut self,
+        pc: u64,
+        unit: Unit,
+        mut storage: Arc<MaybeUninit<Text>>,
+    ) -> Option<usize> {
         let len = unit.text.code.len();
         let Some(address) = self.arena.allocate(len) else {
             // The calling thread is already outside generated code. Retry
             // from the dispatcher after other threads can drop their epochs.
             self.invalidate(0..epitaph::translation::START);
+            if !self.retired.is_empty() {
+                self.threads.interrupt();
+            }
             return None;
         };
         // SAFETY: the arena reserved a disjoint span. No lookup can name
         // it until both the copy and instruction maintenance have finished.
         unsafe { core::ptr::copy_nonoverlapping(unit.text.code.as_ptr(), address as *mut u8, len) }
         publish(address, len);
-        let base = self.next;
-        for &exit in &unit.stops {
-            self.next += 1;
-            self.stops.insert(self.next, exit);
-        }
         let older = self.index.insert(pc, address);
-        self.text.insert(
+        if let Some(old) = older {
+            self.unlink(pc, old);
+        }
+        assert!(unit.stops.len() < align_of::<Text>());
+        Arc::get_mut(&mut storage).unwrap().write(Text {
             address,
-            Text {
-                address,
-                unit,
-                base,
-                older,
-            },
-        );
+            unit,
+            older,
+            pc,
+            live: AtomicBool::new(true),
+            next: AtomicPtr::new(bucket(pc).load(Ordering::Relaxed)),
+        });
+        // SAFETY: the unique allocation was initialized above. The cache
+        // owns it until the retirement epoch has passed.
+        self.text.insert(address, unsafe { storage.assume_init() });
         let text = &self.text[&address];
+        bucket(pc).store(Arc::as_ptr(text).cast_mut(), Ordering::Release);
         if let Some(old) = older {
             let old = &self.text[&old];
             old.patch(
@@ -244,58 +268,125 @@ impl Cache {
         }
         Some(address)
     }
-    fn lookup(&mut self, pc: u64) -> Result<Option<usize>, i32> {
-        let tier = match self.index.get(&pc) {
-            Some(&n) if !self.text[&n].unit.promote() => return Ok(Some(n)),
+}
+
+// A single compiler keeps fork's heap snapshot consistent. Each fetch
+// records its source pages under the map lock. Invalidation of even a
+// speculative source advances EPOCH, so stale work cannot be published.
+fn compile(pc: u64) -> Result<(), i32> {
+    let _generator = GENERATE.lock();
+    let (features, hot, epoch, log) = {
+        let mut guard = CACHE.lock();
+        let cache = guard.as_mut().unwrap();
+        cache.collect();
+        let hot = match cache.index.get(&pc) {
+            Some(&n) if !cache.text[&n].unit.promote() => return Ok(()),
             Some(_) => true,
             None => false,
         };
-        let hits = |target| {
-            self.index
-                .get(&target)
-                .map_or(0, |&i| self.text[&i].unit.visits())
-        };
-        let tier = if tier { Tier::Hot(&hits) } else { Tier::Cold };
-        let fetch = Fetch::new(&mut self.maps, pc);
-        let unit = tiered_unit(GUEST, HOST, self.features, pc, self.next, tier, |pc| {
-            fetch.read(pc)
-        })
-        .map_err(|_| {
-            let Some(bytes) = fetch.read(pc) else {
-                return 11;
-            };
-            if self.log {
-                let count = bytes.len().min(if GUEST == Arch::Arm { 4 } else { 15 });
-                system::log(format_args!(
-                    "translator: illegal instruction at {pc:#x}: {:02x?}\n",
-                    &bytes[..count]
-                ));
-            }
-            4
-        })?;
+        (
+            cache.features,
+            hot,
+            EPOCH.load(Ordering::Relaxed),
+            cache.log,
+        )
+    };
+    let hits = |target| {
+        let guard = CACHE.lock();
+        let cache = guard.as_ref().unwrap();
+        cache
+            .index
+            .get(&target)
+            .map_or(0, |&i| cache.text[&i].unit.visits())
+    };
+    let tier = if hot { Tier::Hot(&hits) } else { Tier::Cold };
+    let stable = core::cell::Cell::new(true);
+    let read = |address| {
+        let mut guard = CACHE.lock();
+        let cache = guard.as_mut().unwrap();
+        let fetch = Fetch::new(&mut cache.maps, pc);
+        let bytes = fetch.read(address);
         if !fetch.stable() {
-            return Ok(None);
+            stable.set(false);
         }
-        Ok(self.install(pc, unit))
+        bytes
+    };
+    let storage = Arc::<Text>::new_uninit();
+    let base = Arc::as_ptr(&storage) as usize;
+    let result = tiered_unit(GUEST, HOST, features, pc, base, tier, read);
+    let failed = result.is_err().then(|| read(pc));
+    let mut guard = CACHE.lock();
+    let cache = guard.as_mut().unwrap();
+    if !stable.get()
+        || EPOCH.load(Ordering::Relaxed) != epoch
+        || cache.features.private_memory != features.private_memory
+    {
+        return Ok(());
+    }
+    let unit = result.map_err(|_| {
+        let Some(bytes) = failed.flatten() else {
+            return 11;
+        };
+        if log {
+            let count = bytes.len().min(if GUEST == Arch::Arm { 4 } else { 15 });
+            system::log(format_args!(
+                "translator: illegal instruction at {pc:#x}: {:02x?}\n",
+                &bytes[..count]
+            ));
+        }
+        4
+    })?;
+    cache.install(pc, unit, storage);
+    Ok(())
+}
+
+struct Active<'a>(&'a AtomicU64);
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+impl Active<'_> {
+    fn lookup(&self, pc: u64, table: &Table) -> Option<usize> {
+        let epoch = EPOCH.load(Ordering::SeqCst);
+        self.0.store(epoch, Ordering::SeqCst);
+        // A collector that missed the announcement must have advanced
+        // the epoch before this check. No pointer has been read yet.
+        if EPOCH.load(Ordering::SeqCst) != epoch {
+            return None;
+        }
+        let mut node = bucket(pc).load(Ordering::Acquire);
+        while !node.is_null() {
+            // SAFETY: the epoch covers this traversal and execution.
+            // Unlink leaves each retired node's successor intact.
+            let text = unsafe { &*node };
+            if text.pc == pc {
+                if text.unit.promote() {
+                    return None;
+                }
+                let slot = &table[(pc as usize >> 2) % SLOTS];
+                slot[0].store(pc, Ordering::Relaxed);
+                slot[1].store(text.entry() as u64, Ordering::SeqCst);
+                // Either the writer sees and clears this entry, or we
+                // see the retirement and clear the racing publication.
+                if !text.live.load(Ordering::SeqCst) {
+                    slot[1].store(0, Ordering::Release);
+                    return None;
+                }
+                return Some(text.address);
+            }
+            node = text.next.load(Ordering::Acquire);
+        }
+        None
     }
 }
 
-pub fn execute(state: &mut State, table: &Table) -> Result<Exit, i32> {
-    let address = {
-        let mut guard = CACHE.lock();
-        let cache = guard.as_mut().unwrap();
-        let pc = state.pc;
-        let Some(index) = cache.enter(pc)? else {
-            return Ok(Exit::Indirect);
-        };
-        let text = &cache.text[&index];
-        // Only this thread can install a pair or read it in generated
-        // code. Invalidation under the same lock only clears the target.
-        // Publish it last, once both the code and the tag are ready.
-        let slot = &table[(pc as usize >> 2) % SLOTS];
-        slot[0].store(pc, Ordering::Relaxed);
-        slot[1].store(text.entry() as u64, Ordering::Release);
-        text.address
+pub fn execute(state: &mut State, table: &Table, epoch: &AtomicU64) -> Result<Exit, i32> {
+    let active = Active(epoch);
+    let Some(address) = active.lookup(state.pc, table) else {
+        drop(active);
+        compile(state.pc)?;
+        return Ok(Exit::Indirect);
     };
     // SAFETY: only host code produced by the emitter is installed. It
     // obeys the C ABI and the table and state outlive the execution.
@@ -308,14 +399,18 @@ pub fn execute(state: &mut State, table: &Table) -> Result<Exit, i32> {
         core::arch::asm!("isb", options(nostack, preserves_flags));
     }
     let token = run(state, table.as_ptr().cast());
-    let mut guard = CACHE.lock();
-    let cache = guard.as_mut().unwrap();
-    cache.leave();
-    Ok(if token == 0 {
+    let result = if token == 0 {
         Exit::Indirect
     } else {
-        cache.stops[&token]
-    })
+        let index = token % align_of::<Text>();
+        // SAFETY: only generated exits return nonzero tokens. All direct
+        // and indirect targets share this thread's active epoch, including
+        // the allocation that owns the exit record.
+        let text = unsafe { &*((token - index) as *const Text) };
+        text.unit.stops[index - 1]
+    };
+    drop(active);
+    Ok(result)
 }
 
 pub fn divide(pc: u64) {
@@ -363,7 +458,11 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
             (&raw mut (*ptr).raised).write(*info);
         }
     }
-    cache.leave();
+    // SAFETY: the interrupted frame will not resume. Its epoch guard
+    // cannot run Drop on the abandoned stack.
+    unsafe {
+        (*ptr).epoch.store(0, Ordering::Release);
+    }
     if retry {
         let p = page(address);
         cache.invalidate(p..p + system::PAGE as u64);
@@ -393,12 +492,12 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
 /// Fork copies both the cache and the allocator. All runtime allocations
 /// while a guest runs happen under this lock, so both copies are idle.
 pub fn fork(call: impl FnOnce() -> epitaph::Result<u64>) -> epitaph::Result<u64> {
+    let _generator = GENERATE.lock();
     let mut guard = CACHE.lock();
     let result = call()?;
     if result == 0 {
         let cache = guard.as_mut().unwrap();
         cache.threads.after_fork();
-        cache.active.clear();
     }
     Ok(result)
 }
