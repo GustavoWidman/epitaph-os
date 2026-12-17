@@ -110,6 +110,8 @@ fn main() -> Result<()> {
                 eprintln!("translator: divide error at {:#x}", image.state.pc);
                 memory::fault(SIGFPE)
             }
+        } else if let Exit::Fma(operation) = exit {
+            operation.complete(&mut image.state);
         } else if let Exit::X87(operation) = exit {
             operation.complete(&mut image.state);
         } else if exit == Exit::Trap {

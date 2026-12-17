@@ -96,21 +96,21 @@ fn inventory() {
         }
     }
     add(&[0xf3, 0x90]);
-    let missing: Vec<_> = Code::values()
-        .filter(|&c| {
-            required(c) && !forms.contains_key(&(c, false)) && !forms.contains_key(&(c, true))
-        })
-        .collect();
     verify(
         forms,
-        &missing,
+        required,
         include_str!("../../../../tests/translate/v2.txt"),
     );
 }
 
 type Forms = BTreeMap<(Code, bool), Vec<u8>>;
 
-fn verify(forms: Forms, missing: &[Code], recorded: &str) {
+fn verify(forms: Forms, required: fn(Code) -> bool, recorded: &str) {
+    let missing: Vec<_> = Code::values()
+        .filter(|&c| {
+            required(c) && !forms.contains_key(&(c, false)) && !forms.contains_key(&(c, true))
+        })
+        .collect();
     let mut inventory = String::new();
     let mut illegal = Vec::new();
     let mut previous = None;
@@ -147,11 +147,27 @@ fn verify(forms: Forms, missing: &[Code], recorded: &str) {
     assert_eq!(expected, inventory);
 }
 
-/// Check every implemented VEX form against its own CPU recording.
-/// Keep the unimplemented opcodes visible until all v3 tables close.
+fn avx(code: Code) -> bool {
+    // A VEX encoding can require another extension, e.g. GFNI.
+    let features = code.cpuid_features();
+    code.op_code().mode64()
+        && code.encoding() == iced_x86::EncodingKind::VEX
+        && !features.is_empty()
+        && features.iter().all(|f| {
+            matches!(
+                f,
+                Feature::AVX
+                    | Feature::AVX2
+                    | Feature::F16C
+                    | Feature::FMA
+                    | Feature::AES
+                    | Feature::PCLMULQDQ
+            )
+        })
+}
+
 #[test]
 fn avx_inventory() {
-    use iced_x86::EncodingKind;
     let mut forms = BTreeMap::new();
     for map in 1..=3 {
         for op in 0..=255 {
@@ -178,21 +194,10 @@ fn avx_inventory() {
                         ];
                         let decoded = Decoder::new(64, &bytes, DecoderOptions::NONE).decode();
                         let code = decoded.code();
-                        if code.encoding() != EncodingKind::VEX
-                            || !code.cpuid_features().iter().any(|f| {
-                                matches!(
-                                    f,
-                                    Feature::AVX | Feature::AVX2 | Feature::F16C | Feature::FMA
-                                )
-                            })
-                        {
+                        if !avx(code) {
                             continue;
                         }
                         let bytes = &bytes[..decoded.len()];
-                        if translate(X86, Arm, Features::default(), 0, bytes).is_err() {
-                            continue;
-                        }
-                        translate(X86, X86, Features::default(), 0, bytes).unwrap();
                         let memory = decoded.memory_base() != iced_x86::Register::None;
                         forms
                             .entry((code, memory))
@@ -204,7 +209,7 @@ fn avx_inventory() {
     }
     verify(
         forms,
-        &[],
+        avx,
         include_str!("../../../../tests/translate/avx.txt"),
     );
 }

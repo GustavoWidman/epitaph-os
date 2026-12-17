@@ -8,14 +8,14 @@ use Arch::*;
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Cpu {
-    slots: [u64; SLOTS],
+    slots: [u64; size_of::<State>() / 8],
     memory: [u8; 256],
 }
 
 impl Cpu {
     fn new() -> Self {
         Self {
-            slots: [0; SLOTS],
+            slots: [0; size_of::<State>() / 8],
             memory: [0; 256],
         }
     }

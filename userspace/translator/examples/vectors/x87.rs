@@ -21,6 +21,7 @@ pub(super) fn translated(case: &Case, cache: &mut Cache) -> (State, [u64; MEMORY
         let index = cache.insert(pc, unit).unwrap();
         match cache.enter(index, &mut state, &mut arena) {
             Exit::X87(op) => op.complete(&mut state),
+            Exit::Fma(op) => op.complete(&mut state),
             Exit::Indirect => {}
             other => panic!("{other:?}"),
         }

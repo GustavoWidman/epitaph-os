@@ -5,11 +5,19 @@
 
 use super::{dispatch::Cache, integer::sample, x87, Arch, Random, DATA, HOST, SEED};
 
+fn fused(name: &str) -> bool {
+    name.starts_with("VEX_Vfm") || name.starts_with("VEX_Vfnm")
+}
+
 #[cfg(target_arch = "x86_64")]
 fn available(name: &str) -> bool {
     use std::arch::is_x86_feature_detected as has;
     if name.starts_with("VEX_") {
-        has!("avx2") && has!("f16c") && has!("aes") && has!("pclmulqdq")
+        (!fused(name) || has!("fma"))
+            && has!("avx2")
+            && has!("f16c")
+            && has!("aes")
+            && has!("pclmulqdq")
     } else if name.starts_with("Sha") {
         has!("sha")
     } else if name.starts_with("Aes") {
@@ -69,6 +77,9 @@ pub(super) fn check(record: bool, avx: bool) {
                         }
                     }
                 }
+                if fused(name) {
+                    c.before.mxcsr.0 |= u64::from(n) << 13;
+                }
                 if estimate {
                     c.before.mxcsr.0 |= 0x8040;
                 }
@@ -114,7 +125,7 @@ pub(super) fn check(record: bool, avx: bool) {
                 } else if stack {
                     c.bytes.extend([0xdb, 0x7e, 32, 0xdb, 0xe3]); // FSTP m80, FNINIT
                 }
-                let (s, data) = if mmx || stack {
+                let (s, data) = if mmx || stack || fused(name) {
                     x87::translated(&c, &mut cache)
                 } else {
                     c.execute(false)

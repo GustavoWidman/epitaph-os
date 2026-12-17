@@ -19,7 +19,7 @@ mod unit;
 mod x86;
 pub use unit::{tiered_unit, unit, Link, Tier, Unit};
 
-pub use x86::{Division, FloatingStack, X87};
+pub use x86::{Division, FloatingStack, Fma, X87};
 
 #[cfg(test)]
 mod tests;
@@ -87,6 +87,8 @@ pub enum Exit {
     Divide(Division),
     /// Finish a register-stack operation after its last guest memory access.
     X87(X87),
+    /// Round a captured ternary operation once at the guest precision.
+    Fma(Fma),
 }
 
 /// The instruction that produced the last result. X4 retains its
@@ -287,6 +289,8 @@ pub struct State {
     pub fpcr: u64,
     /// x86 SSE control and status.
     pub mxcsr: Mxcsr,
+    /// Operand captured before an [Exit::Fma].
+    pub fma_input: [u64; 4],
 }
 
 const PC: u8 = 32;
@@ -307,7 +311,10 @@ const EXPECTED_HIGH: u8 = FPSR + 1;
 const X87: u8 = EXPECTED_HIGH + 1;
 const FPCR: u8 = X87 + 16;
 const MXCSR: u8 = FPCR + 1;
-const SLOTS: usize = size_of::<State>() / size_of::<u64>();
+// Dispatcher scratch is populated after the last guest access and
+// consumed at the exit. It never participates in register liveness.
+const FMA_INPUT: u8 = MXCSR + 1;
+const SLOTS: usize = core::mem::offset_of!(State, fma_input) / size_of::<u64>();
 const _: () = assert!(SLOTS == MXCSR as usize + 1 && SLOTS <= 128);
 
 /// Exclusive upper limit for guest allocations. Generated accesses use

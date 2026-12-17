@@ -477,7 +477,7 @@ fn graph<M: Machine>(
         } else {
             m.cache(false);
             let token = match node.exit {
-                Exit::Trap | Exit::X87(_) => {
+                Exit::Trap | Exit::X87(_) | Exit::Fma(_) => {
                     stops.push(node.exit);
                     base + stops.len()
                 }

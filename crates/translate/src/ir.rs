@@ -115,7 +115,7 @@ pub(super) enum Op {
     /// Read a selected element, otherwise return zero without
     /// evaluating the address as a host memory operand.
     MaskedLoad(u8),
-    /// Publish a completed gather element before the next access.
+    /// Publish a completed gather element or capture an exit operand.
     Commit(u8),
     /// Store two computed words with one 128-bit transfer. The
     /// operands are the address, low word and this high word.

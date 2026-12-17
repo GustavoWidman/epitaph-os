@@ -3,6 +3,8 @@
 //! and a single commit. No temporary register assignment is visible
 //! to a fault on the upper half of a memory operand.
 
+mod fma;
+pub use fma::Fma;
 mod gather;
 mod half;
 mod lanes;
@@ -130,6 +132,7 @@ impl Reader<'_> {
             }
             (2, 1, 0x8c | 0x8e) => self.masked_move(&v, if self.rex & 8 == 0 { 32 } else { 64 }),
             (2, 1, 0x90..=0x93) => self.gather(&v),
+            (2, 1, 0x96..=0x9f | 0xa6..=0xaf | 0xb6..=0xbf) => self.fused(&v),
             _ => self.lane_operation(&v),
         }
     }

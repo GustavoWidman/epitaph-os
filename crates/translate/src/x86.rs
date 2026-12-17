@@ -18,6 +18,7 @@ mod vector;
 mod x87;
 pub use x87::{FloatingStack, X87};
 
+pub use avx::Fma;
 pub use division::Division;
 
 use crate::ir::{
