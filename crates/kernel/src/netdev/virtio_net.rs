@@ -43,17 +43,21 @@ use core::{
 
 use buffer::Buffer;
 use net::{
-    bytes::{Checksum, PIECES},
+    bytes::PIECES,
     vnet,
     wire::ethernet::{self, Mac},
     Payload,
 };
 use spin::Once;
-use virtio::{fill_indirect, Descriptor, Segment};
+use virtio::Segment;
+mod tx;
+use tx::Tx;
+pub(super) use tx::TxSlot;
 
 use super::{
     doorbell::{self, Bell},
-    qdisc::{self, Discipline, Pending},
+    qdisc::{self, Discipline},
+    transmit::{self, Transmit},
     Count, Device, Frame, Offloads, Port, ETHERNET_MTU, MIN_MTU,
 };
 use crate::{
@@ -154,12 +158,6 @@ pub const BUDGET: usize = 64;
 fn budget() -> usize {
     (qdisc::WEIGHT.load(Ordering::Relaxed) as usize).clamp(1, usize::from(QUEUE_SIZE))
 }
-/// How many frames the card is not told of while their sender holds its
-/// doorbell.
-const MOST_UNTOLD: u16 = 32;
-/// A frame's buffers: the headers for the device, the packet's headers,
-/// and its payload slices.
-const TX_SEGMENTS: usize = 2 + net::bytes::PIECES;
 /// A VLAN tag's bytes, which a received frame may carry past the MTU.
 const VLAN_TAG: usize = 4;
 
@@ -235,37 +233,11 @@ impl Rx {
     }
 }
 
-/// One frame the device reads, kept at a fixed address until it is done.
-pub struct TxSlot {
-    /// The virtio header, then the Ethernet header, with a tag or without.
-    header: [u8; NET_HEADER + ethernet::HEADER + ethernet::TAG],
-    pub(super) frame: Frame,
-    table: [Descriptor; TX_SEGMENTS],
-    /// Stands in for `table` when the frame's data is in more pieces.
-    long_table: Vec<Descriptor>,
-}
-
-impl TxSlot {
-    fn header(&self) -> &[u8] {
-        &self.header[..NET_HEADER + self.frame.header.len()]
-    }
-}
-
-struct Tx {
-    queue: Queue,
-    /// The frame of each chain in flight, by head.
-    inflight: Vec<Option<Box<TxSlot>>>,
-    discipline: Discipline,
-    limit: queue::ByteLimit,
-    /// A chain that needed more descriptors than the ring had free.
-    retry: Option<Box<TxSlot>>,
-}
-
 /// One receive and one send queue, and the thread that polls the former.
 struct Pair {
     cpu: usize,
     rx: IrqSpinLock<Rx>,
-    tx: IrqSpinLock<Tx>,
+    tx: IrqSpinLock<Transmit<Tx>>,
     /// The thread polls the receive queue, whose interrupts are off.
     polling: AtomicBool,
     poller: Once<Arc<Task>>,
@@ -390,7 +362,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         let receive = net.clone();
         targets.push((cpu, Box::new(move || receive.rx_interrupt(pair))));
         let send = net.clone();
-        targets.push((cpu, Box::new(move || send.tx_interrupt(pair))));
+        targets.push((cpu, Box::new(move || transmit::interrupt(&*send, pair))));
     }
     let changed = net.clone();
     targets.push((cpus[0], Box::new(move || changed.config_interrupt())));
@@ -415,14 +387,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
             average: 0,
             spare: Vec::new(),
         };
-        let mut tx = Tx {
-            inflight: (0..tx.ring.size()).map(|_| None).collect(),
-            queue: tx,
-            discipline: Discipline::new(qdisc::default_queue(super::config::QUEUE_LEN)),
-            limit: queue::ByteLimit::default(),
-            retry: None,
-        };
-        tx.queue.ring.disable_interrupts();
+        let tx = Transmit::new(Tx::new(tx, net.indirect));
         pairs.push(Pair {
             cpu,
             rx: IrqSpinLock::new(rx),
@@ -678,84 +643,6 @@ impl Net {
         }
     }
 
-    /// Takes the frames the device finished sending off `tx`.
-    fn reclaim(tx: &mut Tx) {
-        let mut bytes = 0;
-        while let Some((head, _)) = tx.queue.ring.pop_used() {
-            if let Some(slot) = tx
-                .inflight
-                .get_mut(usize::from(head))
-                .and_then(Option::take)
-            {
-                bytes += slot.frame.len();
-            }
-        }
-        if bytes != 0 {
-            tx.limit.completed(bytes, time::now().as_nanos());
-        }
-    }
-
-    /// Fill a ring until a byte or descriptor limit stops us, or the
-    /// discipline asks to wait for its clock. Check again after enabling
-    /// interrupts so a completion during the handoff cannot be lost.
-    fn drain(&self, tx: &mut Tx, index: usize) {
-        loop {
-            Self::reclaim(tx);
-            let mut blocked = false;
-            while tx.retry.is_some() || !tx.discipline.queue.empty() {
-                if !tx.limit.available() || tx.queue.ring.free() == 0 {
-                    blocked = true;
-                    break;
-                }
-                let slot = if let Some(slot) = tx.retry.take() {
-                    slot
-                } else {
-                    let queue = &mut tx.discipline.queue;
-                    let before = queue.stats.drops;
-                    let pending = queue.dequeue(time::now().as_nanos());
-                    for _ in before..queue.stats.drops {
-                        self.count(Count::SendDropped);
-                    }
-                    let Some(pending) = pending else {
-                        if let Some(port) = self.port.get() {
-                            tx.discipline.arm(port, index);
-                        }
-                        break;
-                    };
-                    let Pending::Hardware(slot) = pending else {
-                        unreachable!("software frame in a hardware queue");
-                    };
-                    slot
-                };
-                if let Err(slot) = self.add(tx, slot) {
-                    if tx.queue.ring.free() == tx.queue.ring.size() {
-                        self.count(Count::SendError);
-                        continue;
-                    }
-                    tx.retry = Some(slot);
-                    blocked = true;
-                    break;
-                }
-            }
-            if tx.queue.ring.unpublished() != 0 {
-                tx.queue.kick();
-            }
-            if !blocked {
-                tx.queue.ring.disable_interrupts();
-                return;
-            }
-            if !tx.queue.ring.enable_interrupts() {
-                return;
-            }
-        }
-    }
-
-    fn tx_interrupt(&self, index: usize) {
-        if let Some(pair) = self.pairs().get(index) {
-            self.drain(&mut pair.tx.lock(), index);
-        }
-    }
-
     /// A configuration change: the link may have come or gone.
     fn config_interrupt(&self) {
         if self.features & F_STATUS == 0 {
@@ -764,112 +651,6 @@ impl Net {
         let status = self.transport.config(|c| c.u16(CONFIG_STATUS));
         if let Some(port) = self.port.get() {
             port.set_carrier(status & STATUS_LINK_UP != 0);
-        }
-    }
-
-    /// The frame `frame` as the device reads it, with its headers for
-    /// the device; `None` when its checksum is missing and is none the card
-    /// can do.
-    fn prepare(&self, frame: Frame) -> Option<Box<TxSlot>> {
-        let mut slot = Box::new(TxSlot {
-            header: [0; NET_HEADER + ethernet::HEADER + ethernet::TAG],
-            frame,
-            table: [Descriptor::default(); TX_SEGMENTS],
-            long_table: Vec::new(),
-        });
-        if slot.frame.packet.checksum == Checksum::Missing {
-            let link = slot.frame.header.len();
-            let offload = vnet::Header::describe(link, &mut slot.frame.packet).ok()?;
-            slot.header[..vnet::LEN].copy_from_slice(&offload.emit());
-        }
-        let header = slot.frame.header;
-        header.emit(&mut slot.header[NET_HEADER..]);
-        Some(slot)
-    }
-
-    /// Puts `slot` on the ring of `tx`, or gives it back when the ring is
-    /// full.
-    fn add(&self, tx: &mut Tx, mut slot: Box<TxSlot>) -> Result<(), Box<TxSlot>> {
-        let mut segments = [Segment {
-            addr: 0,
-            len: 0,
-            device_writes: false,
-        }; TX_SEGMENTS];
-        let payload = slot.frame.packet.payload.pieces();
-        if payload
-            .iter()
-            .any(|piece| mm::is_scattered(piece.as_slice()))
-        {
-            return self.add_scattered(tx, slot);
-        }
-        let mut count = 0;
-        let mut push = |addr: *const u8, len: usize| {
-            if len > 0 {
-                segments[count] = Segment {
-                    addr: bus_address(addr),
-                    len: len as u32,
-                    device_writes: false,
-                };
-                count += 1;
-            }
-        };
-        push(slot.header.as_ptr(), slot.header().len());
-        let packet = &slot.frame.packet;
-        push(packet.head().as_ptr(), packet.head().len());
-        for piece in packet.payload.pieces() {
-            push(piece.as_slice().as_ptr(), piece.len());
-        }
-        let head = if self.indirect {
-            let len = fill_indirect(&mut slot.table[..count], &segments[..count]);
-            tx.queue
-                .ring
-                .add_indirect(bus_address(slot.table.as_ptr()), len)
-        } else {
-            tx.queue.ring.add(&segments[..count])
-        };
-        match head {
-            Some(head) => {
-                tx.limit.sent(slot.frame.len());
-                tx.inflight[usize::from(head)] = Some(slot);
-                Ok(())
-            }
-            None => Err(slot),
-        }
-    }
-
-    /// [`Net::add`] for a frame whose data the device cannot reach in one
-    /// piece for each slice.
-    #[cold]
-    fn add_scattered(&self, tx: &mut Tx, mut slot: Box<TxSlot>) -> Result<(), Box<TxSlot>> {
-        let packet = &slot.frame.packet;
-        let headers = [slot.header(), packet.head()];
-        let payload = packet.payload.pieces().iter().map(|piece| piece.as_slice());
-        let segments: Vec<Segment> = headers
-            .into_iter()
-            .chain(payload)
-            .flat_map(mm::physical_runs)
-            .map(|(addr, len)| Segment {
-                addr: addr.as_u64(),
-                len: len as u32,
-                device_writes: false,
-            })
-            .collect();
-        let head = if self.indirect {
-            slot.long_table = vec![Descriptor::default(); segments.len()];
-            let len = fill_indirect(&mut slot.long_table, &segments);
-            tx.queue
-                .ring
-                .add_indirect(bus_address(slot.long_table.as_ptr()), len)
-        } else {
-            tx.queue.ring.add(&segments)
-        };
-        match head {
-            Some(head) => {
-                tx.limit.sent(slot.frame.len());
-                tx.inflight[usize::from(head)] = Some(slot);
-                Ok(())
-            }
-            None => Err(slot),
         }
     }
 
@@ -923,6 +704,19 @@ impl Net {
     }
 }
 
+impl transmit::Card for Net {
+    type Ring = Tx;
+    fn tx(&self, index: usize) -> Option<&IrqSpinLock<Transmit<Tx>>> {
+        Some(&self.pairs().get(index)?.tx)
+    }
+    fn port(&self) -> Option<&Arc<Port>> {
+        self.port.get()
+    }
+    fn bell(&self) -> Option<Bell> {
+        self.bell.get().copied()
+    }
+}
+
 impl Device for Net {
     fn queue_pairs(&self) -> usize {
         self.pairs().len()
@@ -944,68 +738,15 @@ impl Device for Net {
         }
     }
     fn resume(&self, index: usize, key: crate::sched::timer::TimerKey) {
-        if let Some(pair) = self.pairs().get(index) {
-            let mut tx = pair.tx.lock();
-            if tx.discipline.expired(key) {
-                self.drain(&mut tx, index);
-            }
-        }
+        transmit::resume(self, index, key);
     }
 
     fn transmit(&self, frame: Frame) {
-        let pairs = self.pairs();
-        if pairs.is_empty() {
-            return self.count(Count::SendDropped);
-        }
-        let own = percpu::this().id % pairs.len();
-        let index = frame
-            .packet
-            .tx_queue
-            .map(usize::from)
-            .filter(|&ring| ring < pairs.len())
-            .unwrap_or(own);
-        let Some(slot) = self.prepare(frame) else {
-            return self.count(Count::SendError);
-        };
-        let mut tx = pairs[index].tx.lock();
-        if tx.retry.is_none() && tx.discipline.queue.bypass(&slot.frame) {
-            Self::reclaim(&mut tx);
-            if tx.limit.available() && tx.queue.ring.free() != 0 {
-                tx.discipline.queue.sent_direct(&slot.frame);
-                match self.add(&mut tx, slot) {
-                    Ok(()) => {
-                        // A deferred doorbell rings only the local queue.
-                        let waits =
-                            || index == own && self.bell.get().is_some_and(|bell| bell.waits());
-                        if tx.queue.ring.unpublished() < MOST_UNTOLD && waits() {
-                            tx.queue.ring.expose();
-                        } else {
-                            tx.queue.kick();
-                        }
-                    }
-                    Err(slot) => {
-                        tx.retry = Some(slot);
-                        self.drain(&mut tx, index);
-                    }
-                }
-                return;
-            }
-        }
-        let queue = &mut tx.discipline.queue;
-        let before = queue.stats.drops;
-        queue.enqueue(Pending::Hardware(slot), time::now().as_nanos());
-        for _ in before..queue.stats.drops {
-            self.count(Count::SendDropped);
-        }
-        self.drain(&mut tx, index);
+        transmit::send(self, frame);
     }
 
     fn ring(&self) {
-        let pairs = self.pairs();
-        let mut tx = pairs[percpu::this().id % pairs.len()].tx.lock();
-        if tx.queue.ring.unpublished() > 0 {
-            tx.queue.kick();
-        }
+        transmit::ring(self);
     }
 
     fn offloads(&self) -> Offloads {
