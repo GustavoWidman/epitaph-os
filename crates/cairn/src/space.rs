@@ -4,7 +4,7 @@
 use super::*;
 
 const GROUP: u32 = 1 << 18;
-const MAP: u32 = GROUP / 8 / BLOCK as u32;
+pub(super) const MAP: u32 = GROUP / 8 / BLOCK as u32;
 
 pub(super) struct Space {
     maps: Vec<Vec<u8>>,

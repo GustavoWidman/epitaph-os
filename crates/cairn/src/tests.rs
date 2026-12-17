@@ -510,3 +510,5 @@ fn colliding_names_survive_replay_and_removal() -> Result<()> {
     assert!(fs.list(ROOT)?.is_empty());
     Ok(())
 }
+
+mod power;
