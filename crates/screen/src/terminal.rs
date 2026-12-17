@@ -480,3 +480,35 @@ fn ibm(b: u8) -> char {
         _ => HIGH.chars().nth((b - 128) as usize).unwrap(),
     }
 }
+
+impl Terminal {
+    /// Read a character in a screen dump, optionally including scrollback.
+    pub fn dump_cell(&self, index: usize, viewport: bool) -> Cell {
+        let y = index / self.cols();
+        let row = if viewport {
+            self.row(y)
+        } else {
+            self.page.current(y)
+        };
+        row[index % self.cols()]
+    }
+
+    /// Write one byte of a character or its VGA color attribute.
+    pub fn write_cell(&mut self, index: usize, byte: u8, attribute: bool) {
+        let cols = self.cols();
+        let cell = &mut self.page.live(index / cols)[index % cols];
+        if attribute {
+            cell.set_attribute(byte)
+        } else {
+            cell.ch = char::from(byte);
+            cell.width = 1;
+        }
+    }
+
+    /// Set the absolute cursor in the live page.
+    pub fn position(&mut self, x: usize, y: usize) {
+        self.page.cursor.x = x.min(self.cols() - 1);
+        self.page.cursor.y = y.min(self.rows() - 1);
+        self.page.cursor.wrap = false;
+    }
+}

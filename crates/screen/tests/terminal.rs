@@ -225,3 +225,16 @@ fn palette_and_loaded_glyphs() {
     assert_eq!(font.glyph('A'), Some(&[3, 4][..]));
     assert!(screen::Font::bitmap(0, 2, &[], &[]).is_none());
 }
+
+#[test]
+fn dump_attributes_and_cursor() {
+    let mut terminal = Terminal::new(4, 2, 0);
+    terminal.write_cell(3, b'x', false);
+    terminal.write_cell(3, 0x14, true);
+    terminal.position(12, 13);
+    assert_eq!(terminal.cursor().0, 3);
+    let cell = terminal.dump_cell(3, false);
+    assert_eq!(cell.attribute(), 0x14);
+    assert_eq!(cell.ch, 'x');
+    assert_eq!(cell.style.fg, Color::Indexed(1));
+}
