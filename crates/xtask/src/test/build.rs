@@ -68,6 +68,8 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Usb
             | Image::Pressure
             | Image::Net
+            | Image::E1000e
+            | Image::Igb
             | Image::Bench
             | Image::Store
             | Image::Hello

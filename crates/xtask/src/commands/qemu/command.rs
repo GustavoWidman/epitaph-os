@@ -133,6 +133,9 @@ pub(crate) struct RunOptions {
     /// Give the machine a network card on QEMU's user network.
     #[arg(long)]
     net: bool,
+    /// Choose the PCI network card. Implies --net.
+    #[arg(long, value_enum)]
+    card: Option<crate::net::Model>,
     /// Boot into a disk with these packages of nixpkgs, as in
     /// `--with python3,curl`.
     #[arg(long, value_delimiter = ',', value_name = "PACKAGES")]
@@ -195,6 +198,9 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     };
 
     let mut card = options.net.then(Card::default);
+    if let Some(model) = options.card {
+        card.get_or_insert_default().model = model;
+    }
     if options.ssh {
         let port = ssh::host_port()?;
         kernel_options.push(format!("ssh={port}"));

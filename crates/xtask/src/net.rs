@@ -44,10 +44,19 @@ const BIG_SEED: u64 = 0x6e65_7464_6576_0000;
 /// How long a server waits for a client that went quiet.
 const IDLE: Duration = Duration::from_secs(60);
 
-/// A virtio network card on QEMU's user network, with host ports forwarded
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+pub(crate) enum Model {
+    #[default]
+    Virtio,
+    E1000e,
+    Igb,
+}
+
+/// A network card on QEMU's user network, with host ports forwarded
 /// into the guest and guest connections forwarded out.
 #[derive(Default)]
 pub(crate) struct Card {
+    pub(crate) model: Model,
     /// A host port on 127.0.0.1 and the guest port that QEMU forwards it to.
     pub(crate) hostfwd: Option<(u16, u16)>,
     /// The host port on 127.0.0.1 of the DNS server that the guest reaches
@@ -74,11 +83,16 @@ impl Card {
         if let Some(port) = self.dns {
             let _ = write!(netdev, ",guestfwd=tcp:{DNS_SERVER}:53-tcp:127.0.0.1:{port}");
         }
+        let device = match self.model {
+            Model::Virtio => "virtio-net-pci,mq=on",
+            Model::E1000e => "e1000e",
+            Model::Igb => "igb",
+        };
         vec![
             "-netdev".into(),
             netdev,
             "-device".into(),
-            format!("virtio-net-pci,netdev=net0,mq=on,mac={MAC}"),
+            format!("{device},id=nic0,netdev=net0,mac={MAC}"),
         ]
     }
 }

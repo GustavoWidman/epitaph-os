@@ -75,6 +75,10 @@ pub(crate) enum Image {
     /// reach the host's HTTP and DNS servers, and a server of their own
     /// through a forwarded port.
     Net,
+    /// Network device tests on QEMU's Intel 82574.
+    E1000e,
+    /// Network device tests on QEMU's Intel 82576.
+    Igb,
     /// The disk image running the benchmarks of `userspace/tests/fsbench`
     /// against its ext4 root. Only runs when a filter names it, and is
     /// meant for `--release` kernels.
@@ -112,7 +116,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 23] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -124,6 +128,8 @@ impl Image {
         Self::Usb,
         Self::Pressure,
         Self::Net,
+        Self::E1000e,
+        Self::Igb,
         Self::Bench,
         Self::Store,
         Self::Hello,
@@ -149,6 +155,8 @@ impl Image {
             Self::Usb => "usb",
             Self::Pressure => "pressure",
             Self::Net => "net",
+            Self::E1000e => "e1000e",
+            Self::Igb => "igb",
             Self::Bench => "fsbench",
             Self::Store => "store",
             Self::Hello => "hello",
@@ -179,7 +187,7 @@ impl Image {
             Self::Sata => Some("sata"),
             Self::Usb => Some("usb"),
             Self::Pressure => Some("pressure"),
-            Self::Net => Some("net"),
+            Self::Net | Self::E1000e | Self::Igb => Some(self.as_str()),
             Self::Bench => Some("fsbench"),
             Self::Store => Some("store"),
             Self::Hello => Some("hello"),
@@ -229,6 +237,8 @@ impl Image {
             | Self::Sata
             | Self::Usb
             | Self::Net
+            | Self::E1000e
+            | Self::Igb
             | Self::Bench
             | Self::Store
             | Self::Hello
@@ -303,6 +313,8 @@ impl Image {
             | Self::Usb
             | Self::Pressure
             | Self::Net
+            | Self::E1000e
+            | Self::Igb
             | Self::Bench => Some(disk_image_path(target)),
             Self::Store | Self::Hello | Self::Apps | Self::Debug => {
                 Some(store_image_path(target, self.as_str()))
@@ -364,6 +376,8 @@ impl Image {
     pub(crate) fn host_tests(self) -> &'static [&'static str] {
         match self {
             Self::Net => &[super::net::HOSTFWD_TEST],
+            Self::E1000e => &["e1000e::hostfwd_host"],
+            Self::Igb => &["igb::hostfwd_host"],
             _ => &[],
         }
     }
@@ -375,7 +389,7 @@ impl Image {
     pub(crate) fn etc(self, expected: &[String]) -> Vec<(&'static str, String)> {
         let suite = self.as_str();
         match self {
-            Self::Bench | Self::Net => {
+            Self::Bench | Self::Net | Self::E1000e | Self::Igb => {
                 let mut scripts: Vec<&str> = expected
                     .iter()
                     .map(String::as_str)
@@ -386,7 +400,7 @@ impl Image {
                     .collect();
                 // The net boot's first test leases the address the others
                 // use; the rest run in name order.
-                scripts.sort_by_key(|&test| self == Self::Net && test != super::net::FIRST_TEST);
+                scripts.sort_by_key(|&test| self.card().is_some() && test != super::net::FIRST_TEST);
                 let dir = self.scripts_dir();
                 let run: String = scripts
                     .iter()
@@ -440,7 +454,24 @@ impl Image {
 
     /// Where its disk holds the scripts it runs through `/etc/test-run`.
     pub(crate) fn scripts_dir(self) -> String {
-        format!("/libexec/{}", self.as_str())
+        format!(
+            "/libexec/{}",
+            if self.card().is_some() {
+                "net"
+            } else {
+                self.as_str()
+            }
+        )
+    }
+
+    pub(crate) fn card(self) -> Option<crate::net::Model> {
+        use crate::net::Model;
+        match self {
+            Self::Net => Some(Model::Virtio),
+            Self::E1000e => Some(Model::E1000e),
+            Self::Igb => Some(Model::Igb),
+            _ => None,
+        }
     }
 
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
@@ -794,7 +825,7 @@ impl Suites {
             Image::Rust => &self.rust,
             Image::Nix => &self.nix,
             Image::Disk => &self.disk,
-            Image::Net => &self.net,
+            Image::Net | Image::E1000e | Image::Igb => &self.net,
             Image::Bench => &self.bench,
             Image::Store => &self.store,
             Image::Hello => &self.hello,

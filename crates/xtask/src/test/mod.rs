@@ -28,7 +28,7 @@ use clap::{Args, ValueEnum};
 
 pub(crate) use self::bench::{run as bench, Options as BenchOptions};
 
-use self::catalog::{Boot, BootKind, Image, Kernel};
+use self::catalog::{Boot, BootKind, Kernel};
 use self::report::{Entry, ExpectedFailures, Outcome};
 use crate::commands::build::Flavor;
 use crate::commands::DiskDevice;
@@ -406,7 +406,9 @@ fn select<'a>(boots: Vec<Boot<'a>>, filters: &[String]) -> Vec<Boot<'a>> {
 
 /// Tests that run only together: what the host does, and the guest's end of
 /// it.
-const PAIRS: [[&str; 2]; 2] = [
+const PAIRS: [[&str; 2]; 4] = [
+    ["e1000e::hostfwd_host", "e1000e::hostfwd"],
+    ["igb::hostfwd_host", "igb::hostfwd"],
     [net::HOSTFWD_TEST, "net::hostfwd"],
     ["console::console_input", "ktest::console::echo"],
 ];
@@ -422,6 +424,10 @@ const OPT_IN: [&str; 6] = [
     "memory_idle",
 ];
 
+/// Exercise both DMA directions, carrier and the driver's public settings.
+/// Other network scripts still run on these cards when named explicitly.
+const CARD_TESTS: [&str; 5] = ["dhcp", "bql", "curl", "ethtool", "link"];
+
 /// Has `boot` run only the tests the filters name. It runs all of them but the
 /// [`OPT_IN`] when a filter names the boot itself, or nothing but the
 /// host's checks of what the tests leave.
@@ -429,6 +435,19 @@ fn narrow(boot: &mut Boot, filters: &[String]) {
     let BootKind::Image(image) = boot.kind else {
         return;
     };
+    if matches!(image, catalog::Image::E1000e | catalog::Image::Igb) {
+        let suite = image.as_str();
+        boot.expected.retain(|name| {
+            CARD_TESTS.iter().any(|test| matches(name, test))
+                || filters.iter().any(|f| {
+                    f != suite
+                        && (matches(name, f)
+                            || PAIRS.iter().any(|pair| {
+                                pair.contains(&name.as_str()) && pair.iter().any(|n| matches(n, f))
+                            }))
+                })
+        });
+    }
     let names_test = boot
         .known_names()
         .filter(|name| !image.host_checks().contains(&name.as_str()))
@@ -449,9 +468,10 @@ fn narrow(boot: &mut Boot, filters: &[String]) {
             boot.only.extend(pair.map(str::to_string));
         }
     }
-    if image == Image::Net {
+    if image.card().is_some() {
         // It leases the address the others use.
-        boot.only.push(format!("net::{}", net::FIRST_TEST));
+        boot.only
+            .push(format!("{}::{}", image.as_str(), net::FIRST_TEST));
     }
     let only = &boot.only;
     boot.expected.retain(|name| matches_any(name, only));
