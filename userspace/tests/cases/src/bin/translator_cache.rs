@@ -35,17 +35,46 @@ fn main() {
             .unwrap();
         assert!(off.status.success() && off.stderr.is_empty());
         assert_eq!(fs::read(&file).unwrap(), valid);
-        // Run both bash checks before clearing the snapshot so the first reuses
-        // true's loader and libc and the second reuses bash's own units.
-        assert!(counts(BASH, &["--norc", "-c", "true"]).1 > 100);
-        counts(
-            BASH,
-            &[
+        // Run a single bash process against true's snapshot so we verify both
+        // cross-program reuse (loader and libc) and fork/exec chains in one start.
+        let bash = Command::new(BASH)
+            .args([
                 "--norc",
                 "-ec",
                 "(/nix/profile/bin/true); exec /nix/profile/bin/true",
-            ],
+            ])
+            .env(CACHE, DIR)
+            .env(LOG, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&bash.stderr);
+        assert!(bash.status.success(), "{BASH} {} {log}", bash.status);
+        let parse = |line: &str, name: &str| {
+            line.rsplit_once(name)
+                .unwrap_or_else(|| panic!("{BASH} {line:?}"))
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|line| line.starts_with("translator: generated="))
+            .collect();
+        assert!(
+            lines.len() >= 3,
+            "{BASH}: expected >= 3 flushes, got {log:?}"
         );
+        let mut shared = false;
+        for line in &lines {
+            assert!(line.contains("dirty=false"), "{BASH}: {line:?}");
+            if parse(line, "generated=") > 100 && parse(line, "restored=") > 100 {
+                shared = true;
+            }
+        }
+        assert!(shared, "{BASH}: expected cross-program reuse, got {log:?}");
         fs::remove_dir_all(DIR).unwrap();
     });
 }
