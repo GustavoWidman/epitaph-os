@@ -23,9 +23,11 @@ if [[ "$old" == "$new" ]] || [[ $(printf '%s\n%s\n' "$old" "$new" | sort -V | ta
 	exit 1
 fi
 
-# Every crate of this workspace is a lockfile entry without a `source`.
-stale=$(awk -v v="$new" '
-	function check() { if (name != "" && !sourced && version != "\"" v "\"") print name }
+# Every crate of this workspace is a lockfile entry without a `source`, and
+# so is a path dependency from another workspace, which keeps its own version.
+# An entry still at the base's version is a crate of this one left behind.
+stale=$(awk -v v="$old" '
+	function check() { if (name != "" && !sourced && version == "\"" v "\"") print name }
 	/^\[\[package\]\]/ { check(); name = ""; version = ""; sourced = 0; next }
 	/^name = / { name = $3 }
 	/^version = / { version = $3 }
@@ -33,7 +35,7 @@ stale=$(awk -v v="$new" '
 	END { check() }
 ' Cargo.lock)
 if [[ -n "$stale" ]]; then
-	echo "Cargo.lock still lists old versions for: $stale" >&2
+	echo "Cargo.lock still lists $old for: $stale" >&2
 	exit 1
 fi
 echo "version $old -> $new"
