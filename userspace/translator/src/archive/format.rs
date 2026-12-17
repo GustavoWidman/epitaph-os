@@ -6,6 +6,43 @@ use translate::{Arch, Features};
 const FORMAT: u32 = 3;
 pub const MAX_OBSERVATIONS: usize = 256;
 
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
+const AT_SECURE: u64 = 23;
+
+/// Pure trust decision over auxiliary vector entries. Cache access is enabled
+/// only when `AT_SECURE` is never set and all four real/effective IDs are
+/// present and match.
+pub fn trusted_auxv(
+    host: impl IntoIterator<Item = (u64, u64)>,
+    program: impl IntoIterator<Item = (u64, u64)>,
+) -> bool {
+    let mut secure = false;
+    let (mut uid, mut euid, mut gid, mut egid) = (None, None, None, None);
+    for (kind, value) in host {
+        match kind {
+            AT_UID => uid = Some(value),
+            AT_EUID => euid = Some(value),
+            AT_GID => gid = Some(value),
+            AT_EGID => egid = Some(value),
+            AT_SECURE => secure |= value != 0,
+            _ => {}
+        }
+    }
+    for (kind, value) in program {
+        if kind == AT_SECURE {
+            secure |= value != 0;
+        }
+    }
+    !secure
+        && matches!(
+            (uid, euid, gid, egid),
+            (Some(u), Some(eu), Some(g), Some(eg)) if u == eu && g == eg
+        )
+}
+
 pub fn header(build: [u8; 20], guest: Arch, host: Arch, abi: u8, features: Features) -> Vec<u8> {
     let mut out = Vec::with_capacity(48);
     out.extend_from_slice(&FORMAT.to_le_bytes());
@@ -131,5 +168,51 @@ mod tests {
         assert_eq!(consumed, encoded.len());
         assert!(decode_observations(&encoded[..encoded.len() - 1]).is_none());
         assert!(decode_observations(&(MAX_OBSERVATIONS as u32 + 1).to_le_bytes()).is_none());
+    }
+
+    #[test]
+    fn auxv_trust_checks_secure_and_ids() {
+        let base = [
+            (AT_UID, 1000),
+            (AT_EUID, 1000),
+            (AT_GID, 1000),
+            (AT_EGID, 1000),
+        ];
+        assert!(trusted_auxv(base, []));
+        assert!(trusted_auxv(base, [(AT_SECURE, 0)]));
+        // AT_SECURE set with equal IDs must disable caching (on either stack).
+        assert!(!trusted_auxv([(AT_SECURE, 1)].into_iter().chain(base), []));
+        assert!(!trusted_auxv(base, [(AT_SECURE, 1)]));
+        assert!(!trusted_auxv(
+            base.into_iter().chain([(AT_SECURE, 1), (AT_SECURE, 0)]),
+            [],
+        ));
+        // Mismatched real/effective UID or GID must disable caching.
+        assert!(!trusted_auxv(
+            [
+                (AT_UID, 1000),
+                (AT_EUID, 0),
+                (AT_GID, 1000),
+                (AT_EGID, 1000)
+            ],
+            [],
+        ));
+        assert!(!trusted_auxv(
+            [
+                (AT_UID, 1000),
+                (AT_EUID, 1000),
+                (AT_GID, 1000),
+                (AT_EGID, 0)
+            ],
+            [],
+        ));
+        // Missing any of the four ID entries must fail closed.
+        for drop_idx in 0..base.len() {
+            let partial = base
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, pair)| (i != drop_idx).then_some(pair));
+            assert!(!trusted_auxv(partial, [(AT_SECURE, 0)]), "drop {drop_idx}");
+        }
     }
 }

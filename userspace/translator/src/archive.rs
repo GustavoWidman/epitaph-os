@@ -12,6 +12,7 @@ use alloc::{vec, vec::Vec};
 use epitaph::{call, Error};
 use translate::{Features, Unit};
 mod format;
+pub use format::trusted_auxv;
 
 const LIMIT: usize = 8 << 20;
 const BUCKETS: usize = 16384;

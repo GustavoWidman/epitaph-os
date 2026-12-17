@@ -4,12 +4,7 @@ use crate::{GUEST, SP};
 use epitaph::translation::{AT_PROGRAM_ENTRY, AT_PROGRAM_STACK};
 use translate::{Arch, Features, State};
 
-const AT_UID: u64 = 11;
-const AT_EUID: u64 = 12;
-const AT_GID: u64 = 13;
-const AT_EGID: u64 = 14;
 const AT_HWCAP: u64 = 16;
-const AT_SECURE: u64 = 23;
 const AT_HWCAP2: u64 = 26;
 const AT_SYSINFO_EHDR: u64 = 33;
 
@@ -74,22 +69,23 @@ pub fn read(sp: *mut u64) -> Start {
     let mut state = State::default();
     let mut host_vdso = 0;
     let mut caps = [0; 2];
-    let mut secure = false;
-    let (mut uid, mut euid, mut gid, mut egid) = (None, None, None, None);
+    let mut host_aux = [(0u64, 0u64); 8];
+    let mut host_len = 0usize;
 
-    host.vector(|kind, value| match kind {
-        AT_UID => uid = Some(*value),
-        AT_EUID => euid = Some(*value),
-        AT_GID => gid = Some(*value),
-        AT_EGID => egid = Some(*value),
-        AT_SECURE => secure |= *value != 0,
-        AT_SYSINFO_EHDR => host_vdso = *value,
-        AT_PROGRAM_ENTRY => state.pc = *value,
-        AT_PROGRAM_STACK => state.r[SP] = *value,
-        AT_HWCAP => caps[0] = *value,
-        AT_HWCAP2 => caps[1] = *value,
+    host.vector(|kind, value| {
+        if matches!(kind, 11..=14 | 23) && host_len < host_aux.len() {
+            host_aux[host_len] = (kind, *value);
+            host_len += 1;
+        }
+        match kind {
+            AT_SYSINFO_EHDR => host_vdso = *value,
+            AT_PROGRAM_ENTRY => state.pc = *value,
+            AT_PROGRAM_STACK => state.r[SP] = *value,
+            AT_HWCAP => caps[0] = *value,
+            AT_HWCAP2 => caps[1] = *value,
 
-        _ => {}
+            _ => {}
+        }
     });
     assert_ne!(state.r[SP], 0);
     let mut program = Stack(state.r[SP] as *mut u64);
@@ -106,12 +102,13 @@ pub fn read(sp: *mut u64) -> Start {
         }
     });
     let mut images = crate::mappings::Images::default();
+    let mut program_secure = 0u64;
     program.vector(|kind, value| {
         match kind {
             3 => images.headers = *value,     // AT_PHDR
             5 => images.count = *value,       // AT_PHNUM
             7 => images.interpreter = *value, // AT_BASE
-            AT_SECURE => secure |= *value != 0,
+            23 => program_secure |= *value,   // AT_SECURE
             _ => {}
         }
         if kind == AT_SYSINFO_EHDR {
@@ -124,12 +121,7 @@ pub fn read(sp: *mut u64) -> Start {
             };
         }
     });
-    let trusted = !secure
-        && matches!(
-            (uid, euid, gid, egid),
-            (Some(u), Some(eu), Some(g), Some(eg)) if u == eu && g == eg
-        );
-    if !trusted {
+    if !crate::archive::trusted_auxv(host_aux[..host_len].iter().copied(), [(23, program_secure)]) {
         directory = None;
     }
     let mut features = features(caps);
