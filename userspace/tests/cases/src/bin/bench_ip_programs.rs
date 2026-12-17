@@ -48,6 +48,71 @@ fn main() {
             }
         }
     }
+    accounting(&mut report);
+}
+
+/// Measure the two hooks outside the timed runs. Keep the TCP handshakes
+/// and FINs outside the deltas and allow a delayed ACK to arrive.
+fn accounting(report: &mut impl FnMut(&str, f64, &str)) {
+    let root = Group::root();
+    let group = Group::new("accounting", "");
+    let dir = group.open();
+    group.set("cgroup.procs", 0);
+    let maps = [IN, OUT].map(|hook| {
+        let counts = map(ARRAY, 4, 2).unwrap();
+        let fd = load(&firewall(hook == IN, None, counts)).unwrap();
+        change(8, &dir, fd, hook, MULTI).unwrap();
+        close(fd);
+        counts
+    });
+    let mut delta = |name: &str, before: [[u64; 2]; 2]| {
+        for ((hook, fd), [packets, bytes]) in ["in", "out"].into_iter().zip(maps).zip(before) {
+            let [n, b] = counters(fd);
+            report(
+                &format!("{name}_{hook}_packets"),
+                (n - packets) as f64,
+                "packets",
+            );
+            report(&format!("{name}_{hook}_bytes"), (b - bytes) as f64, "bytes");
+        }
+    };
+
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.connect(udp.local_addr().unwrap()).unwrap();
+    let before = maps.map(counters);
+    let mut small = [0; 32];
+    for _ in 0..UDP {
+        udp.send(&small).unwrap();
+        assert_eq!(udp.recv(&mut small).unwrap(), small.len());
+    }
+    delta("udp", before);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    client.set_nodelay(true).unwrap();
+    server.set_nodelay(true).unwrap();
+    let before = maps.map(counters);
+    let mut chunk = [0; 16384];
+    for _ in 0..TCP {
+        client.write_all(&chunk).unwrap();
+        server.read_exact(&mut chunk).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    delta("bulk", before);
+    let before = maps.map(counters);
+    for _ in 0..TCP / 2 {
+        client.write_all(&small).unwrap();
+        server.read_exact(&mut small).unwrap();
+        server.write_all(&small).unwrap();
+        client.read_exact(&mut small).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    delta("exchange", before);
+    root.set("cgroup.procs", 0);
+    for fd in maps {
+        close(fd);
+    }
 }
 
 fn measure(mode: &str) -> (f64, f64, u32) {
