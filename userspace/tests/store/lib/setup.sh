@@ -24,7 +24,7 @@ substituters =
 experimental-features = nix-command
 CONF
     nix-store --load-db < /nix/registration
-    for command in bash ls unshare bwrap runc crun ip iperf3 wireguard-go wg nft iptables conntrack \
+    for command in bash ls unshare bwrap runc crun ip iperf3 wireguard-go wg nft iptables ipset conntrack \
         setfacl liburing-tests nix; do
         ln -s $(package $command) /nix/var/nix/gcroots/$command
     done
