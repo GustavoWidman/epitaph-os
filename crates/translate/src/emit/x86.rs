@@ -380,6 +380,9 @@ impl Machine for X86 {
         self.mov(4, 15);
         self.bind_short(empty);
     }
+    fn fused(&mut self, op: crate::Fma) -> Vec<usize> {
+        self.scalar_fma(op)
+    }
     fn divide(&mut self, div: crate::Division) -> Vec<usize> {
         self.integer_division(div)
     }

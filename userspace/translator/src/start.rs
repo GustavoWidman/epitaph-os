@@ -134,6 +134,9 @@ fn features(_caps: [u64; 2]) -> Features {
         crc32: has(20),
         carryless: has(1),
         popcnt: has(23),
+        // SAFETY: OSXSAVE permits XGETBV with ECX=0. FMA3 needs
+        // both XMM and YMM state enabled by the kernel.
+        fma: has(12) && has(27) && has(28) && unsafe { core::arch::x86_64::_xgetbv(0) & 6 == 6 },
         sha: __cpuid(0).eax >= 7 && __cpuid(7).ebx & (1 << 29) != 0,
         ..Features::default()
     }

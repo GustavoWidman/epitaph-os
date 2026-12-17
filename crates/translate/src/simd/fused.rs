@@ -29,6 +29,10 @@ pub(crate) enum Operands {
 }
 
 impl Fma {
+    pub(crate) fn scalar_arm(self) -> bool {
+        self.count == 1 && matches!(self.operands, Operands::Arm { element: None, .. })
+    }
+
     /// Fuse each element with the incoming destination, preserving
     /// the other scalar elements and clearing unused upper lanes.
     pub fn complete(self, state: &mut State) {

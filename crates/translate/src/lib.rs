@@ -62,6 +62,8 @@ pub struct Features {
     pub crc32: bool,
     /// Hardware population count on an x86 host.
     pub popcnt: bool,
+    /// FMA3 with OS support for the AVX register state.
+    pub fma: bool,
     /// PMULL on Arm or PCLMULQDQ on x86.
     pub carryless: bool,
     /// Arm AES instructions or x86 AES-NI.
@@ -86,6 +88,8 @@ pub enum Exit {
     Return,
     /// Enter the supervisor.
     Trap,
+    /// Resume after an x86 software breakpoint.
+    Breakpoint,
     /// Read the virtual counter. Arm supplies a destination register,
     /// x86 splits the result between EDX and EAX.
     Counter(Option<u8>),
@@ -391,7 +395,7 @@ fn decode_for(
         let Some(len) = decoded else { break };
         let next = pc.wrapping_add(len as u64);
         let exit = b.exit.get();
-        if let Some(Exit::Trap | Exit::Counter(_)) = exit {
+        if let Some(Exit::Trap | Exit::Breakpoint | Exit::Counter(_)) = exit {
             b.write(PC, Value::Imm(next));
         }
         let instruction = b.finish(pc);
