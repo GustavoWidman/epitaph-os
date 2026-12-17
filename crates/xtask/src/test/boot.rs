@@ -19,9 +19,10 @@ use super::report::{Raw, Status};
 use super::touched;
 use super::usb;
 use crate::commands::{
-    boot_disk_args, drive_args, linux_command, null_drive_args, prepare_firmware_vars,
-    prepare_runtime_image, qemu_command, run_exception_test, scaled, spawn_stderr_reader,
-    spawn_stdout_reader, DiskDevice, Drive, QemuOutput, DEFAULT_MEMORY, HEADLESS, RNG_ARGS,
+    behind_bridges, boot_disk_args, drive_args, linux_command, null_drive_args,
+    prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test, scaled,
+    spawn_stderr_reader, spawn_stdout_reader, DiskDevice, Drive, QemuOutput, DEFAULT_MEMORY,
+    HEADLESS, RNG_ARGS,
 };
 use crate::disk::{
     self, spare_faults_path, spare_image_path, ROOT_LABEL, ROOT_PARTUUID, ROOT_UUID,
@@ -367,6 +368,12 @@ impl Session {
         command.args(monitor.args()?);
         if let Some(card) = card {
             command.args(card.args());
+        }
+        // The devices of the boots that test disks and the network on PCI
+        // sit behind bridges, as in the virtual machines of clouds and
+        // hypervisors.
+        if matches!(boot.kind, BootKind::Image(Image::Scsi | Image::Net)) {
+            command = behind_bridges(&command, boot.target);
         }
         command
             .args(HEADLESS)
