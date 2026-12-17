@@ -50,11 +50,13 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
         _ if w & 0xffa0fc00 == 0x7ea0d400 => {
             scalar(b.low(b.float(Float::Sub, bits, a, c), bits - 1));
         }
-        _ if w & 0xffbe7c00 == 0x1e244000 || matches!(w & 0xffbffc00, 0x1e264000 | 0x1e27c000) => {
+        _ if w & 0xffbe7c00 == 0x1e244000
+            || matches!(w & 0xffbffc00, 0x1e264000 | 0x1e274000 | 0x1e27c000) =>
+        {
             let mode = if !i.bit(17) {
                 Imm([0, 2, 1, 3][i.field(15, 2) as usize])
             } else if i.bit(16) {
-                // FRINTI takes the rounding direction from FPCR.
+                // FRINTI and FRINTX take the rounding direction from FPCR.
                 let control = Reg(crate::FPCR);
                 b.alu(
                     Or,
@@ -64,8 +66,14 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
             } else {
                 Imm(4) // FRINTA, nearest with ties away from zero
             };
-            let (result, invalid, _) = crate::simd::round::integral(b, a, bits, mode);
-            b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), invalid));
+            let (result, invalid, inexact) = crate::simd::round::integral(b, a, bits, mode);
+            let raised = if w & 0xffbffc00 == 0x1e274000 {
+                // Only FRINTX raises inexact for a discarded fraction.
+                b.alu(Or, invalid, b.alu(Shl, inexact, Imm(4)))
+            } else {
+                invalid
+            };
+            b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), raised));
             scalar(result)
         }
         _ if w & 0xffbffc00 == 0x1e20c000 => scalar(b.low(a, bits - 1)),

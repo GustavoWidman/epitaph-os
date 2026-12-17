@@ -333,6 +333,34 @@ pub(super) fn pairwise_long(b: &Builder, i: &Word, dst: u8, x: u8) -> Option<()>
     Some(())
 }
 
+/// MUL, MLA and MLS by an indexed halfword or word. With halfwords
+/// the high bit of Rm belongs to the lane selector.
+pub(super) fn integer_by_element(b: &Builder, i: &Word, dst: u8, x: u8) -> Option<()> {
+    let (bits, m, lane) = match i.field(22, 2) {
+        1 => (16, i.field(16, 4), i.field(20, 2)),
+        2 => (32, i.field(16, 5), i.field(21, 1)),
+        _ => return None,
+    };
+    let source = Reg(crate::VECTOR + 2 * m as u8 + u8::from(i.bit(11)));
+    let element = b.low(
+        b.alu(Shr, source, Imm(u64::from(lane) * u64::from(bits))),
+        bits,
+    );
+    let factor = b.alu(Mul, element, Imm(u64::MAX / mask(bits)));
+    for half in 0..2 {
+        let mut result = Imm(0);
+        if half == 0 || i.bit(30) {
+            result = b.packed(Mul, bits, Reg(x + half), factor);
+            if i.bit(29) {
+                let op = if i.bit(14) { Sub } else { Add };
+                result = b.packed(op, bits, Reg(dst + half), result);
+            }
+        }
+        b.write(dst + half, result);
+    }
+    Some(())
+}
+
 /// SMULL, UMULL and their accumulating and subtracting forms.
 pub(super) fn multiply_long(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> {
     let width = 8u8 << i.field(22, 2);
