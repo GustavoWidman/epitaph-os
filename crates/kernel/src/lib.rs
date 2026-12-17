@@ -29,6 +29,7 @@ pub mod futex;
 pub mod inet;
 pub mod initrd;
 mod inotify;
+mod input;
 pub mod ipc;
 pub mod irq;
 pub mod locks;

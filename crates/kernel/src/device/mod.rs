@@ -83,7 +83,7 @@ pub enum What {
     Optical(scsi::Identity),
     Usb(Arc<crate::usb::tree::Node>),
     UsbInterface(::usb::descriptor::Interface),
-    Input(Arc<crate::usb::input::Input>),
+    Input(Arc<crate::input::Input>),
     ScsiHost,
     ScsiTarget,
     ScsiUnit(scsi::Identity),
