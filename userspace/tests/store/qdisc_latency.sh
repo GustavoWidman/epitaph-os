@@ -26,5 +26,8 @@ for leaf in pfifo fq_codel; do
     [ -n "$delay" ] || fail "$(cat /tmp/qdisc-ping)"
     echo "bench tbf_${leaf}_ping $delay ms" > /dev/console
     cat /tmp/qdisc-rate > /dev/console
-    tc -s qdisc show dev bulk > /dev/console
+    stats=$(tc -s qdisc show dev bulk)
+    echo "$stats" > /dev/console
+    is "busy queues" "$(echo "$stats" | grep -c 'Sent [1-9][0-9]* bytes [1-9]')" 2
+    echo "$stats" | grep -q 'overlimits [1-9]'
 done
