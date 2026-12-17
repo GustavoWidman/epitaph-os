@@ -135,18 +135,8 @@ impl Reader<'_> {
                 0x28 => b.alu(Mul, b.signed(a, 32), b.signed(c, 32)),
                 0x29 => b.alu(Sub, Imm(0), b.alu(Eq, a, c)),
                 0x2b => {
-                    let src = if h == 0 { x } else { y };
-                    let mut result = Imm(0);
-                    for i in 0..4 {
-                        let lane = b.element_at(src, i, 32);
-                        let clipped = b.select(
-                            b.bit(lane, 31),
-                            Imm(0),
-                            b.select(b.alu(Less, Imm(65535), lane), Imm(65535), lane),
-                        );
-                        result = b.alu(Or, result, b.alu(Shl, clipped, Imm(u64::from(16 * i))));
-                    }
-                    result
+                    let [lo, hi] = if h == 0 { x } else { y };
+                    b.reduce_packed(op, lo, hi)
                 }
                 0x37 => b.lanes(Lane::Greater(true), 64, a, c),
                 0x38..=0x3f => {

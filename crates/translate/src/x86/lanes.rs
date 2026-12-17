@@ -1,7 +1,7 @@
 //! SSE lane shifts, permutations, reductions and extraction.
 
 use super::{Operand, Reader};
-use crate::ir::{Alu::*, Value::*};
+use crate::ir::{Alu::*, Builder, Value, Value::*};
 use crate::VECTOR;
 
 impl Reader<'_> {
@@ -83,50 +83,14 @@ impl Reader<'_> {
         let dst = VECTOR + 2 * r;
         let left = [Reg(dst), Reg(dst + 1)];
         let right = self.xmm_source(rm, true)?;
-        let lane = |v, i: u8, width: u8| b.low(b.alu(Shr, v, Imm(u64::from(i * width))), width);
         for h in 0..2 {
-            let (x, y) = (left[h], right[h]);
-            let mut result = Imm(0);
-            match op {
-                0xf4 => result = b.alu(Mul, b.low(x, 32), b.low(y, 32)),
-                0xf5 => {
-                    for i in 0..2 {
-                        let product = |j| {
-                            b.alu(
-                                Mul,
-                                b.signed(lane(x, j, 16), 16),
-                                b.signed(lane(y, j, 16), 16),
-                            )
-                        };
-                        let sum = b.low(b.alu(Add, product(2 * i), product(2 * i + 1)), 32);
-                        result = b.alu(Or, result, b.alu(Shl, sum, Imm(u64::from(32 * i))));
-                    }
-                }
-                0xf6 => {
-                    for i in 0..8 {
-                        let (a, c) = (lane(x, i, 8), lane(y, i, 8));
-                        let diff = b.select(b.alu(Less, a, c), b.alu(Sub, c, a), b.alu(Sub, a, c));
-                        result = b.alu(Add, result, diff);
-                    }
-                }
-                _ => {
-                    // Each narrowed input occupies one half of the result.
-                    let input = if h == 0 { left } else { right };
-                    let bits = if op == 0x6b { 16 } else { 8 };
-                    let bias = if op == 0x67 { 0 } else { 1u64 << (bits - 1) };
-                    let max = Imm((1 << bits) - 1);
-                    for i in 0..64 / bits {
-                        let n = 32 / bits;
-                        let x = lane(input[usize::from(i / n)], i % n, bits * 2);
-                        let x = b.alu(Add, b.signed(x, bits * 2), Imm(bias));
-                        let clipped =
-                            b.select(b.bit(x, 63), Imm(0), b.select(b.alu(Less, max, x), max, x));
-                        let out = b.alu(Xor, clipped, Imm(bias));
-                        result = b.alu(Or, result, b.alu(Shl, out, Imm(u64::from(i * bits))));
-                    }
-                }
-            }
-            b.write(dst + h as u8, result);
+            let (a, c) = if matches!(op, 0x63 | 0x67 | 0x6b) {
+                let [a, c] = if h == 0 { left } else { right };
+                (a, c)
+            } else {
+                (left[h], right[h])
+            };
+            b.write(dst + h as u8, b.reduce_packed(op, a, c));
         }
         Some(())
     }
@@ -212,5 +176,77 @@ impl Reader<'_> {
             )
         }
         Some(())
+    }
+}
+
+impl Builder {
+    /// A packed reduction consumes two words. PACK instructions take
+    /// both from one vector, horizontal sums take one from each.
+    pub(in crate::x86) fn reduce_packed(&self, op: u8, x: Value, y: Value) -> Value {
+        let lane =
+            |v, i: u8, width: u8| self.low(self.alu(Shr, v, Imm(u64::from(i * width))), width);
+        let mut result = Imm(0);
+        match op {
+            0xf4 => self.alu(Mul, self.low(x, 32), self.low(y, 32)),
+            0xf5 => {
+                for i in 0..2 {
+                    let product = |j| {
+                        self.alu(
+                            Mul,
+                            self.signed(lane(x, j, 16), 16),
+                            self.signed(lane(y, j, 16), 16),
+                        )
+                    };
+                    let sum = self.low(self.alu(Add, product(2 * i), product(2 * i + 1)), 32);
+                    result = self.alu(Or, result, self.alu(Shl, sum, Imm(u64::from(32 * i))));
+                }
+                result
+            }
+            0xf6 => {
+                for i in 0..8 {
+                    let (a, c) = (lane(x, i, 8), lane(y, i, 8));
+                    let diff = self.select(
+                        self.alu(Less, a, c),
+                        self.alu(Sub, c, a),
+                        self.alu(Sub, a, c),
+                    );
+                    result = self.alu(Add, result, diff);
+                }
+                result
+            }
+            0x63 | 0x67 | 0x6b | 0x2b => {
+                let bits = if matches!(op, 0x6b | 0x2b) { 16 } else { 8 };
+                for i in 0..64 / bits {
+                    let input = self.element_at([x, y], i, 2 * bits);
+                    let out = self.saturate(
+                        self.signed(input, 2 * bits),
+                        bits,
+                        matches!(op, 0x63 | 0x6b),
+                    );
+                    result = self.alu(Or, result, self.alu(Shl, out, Imm(u64::from(i * bits))));
+                }
+                result
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    pub(in crate::x86) fn saturate(&self, v: Value, bits: u8, signed: bool) -> Value {
+        let bias = if signed { 1 << (bits - 1) } else { 0 };
+        let max = Imm((1 << bits) - 1);
+        let biased = self.alu(Add, v, Imm(bias));
+        let clipped = self.select(
+            self.bit(biased, 63),
+            Imm(0),
+            self.select(self.alu(Less, max, biased), max, biased),
+        );
+        self.alu(Xor, clipped, Imm(bias))
+    }
+    pub(in crate::x86) fn merge_scalar(&self, old: Value, v: Value, bits: u8) -> Value {
+        self.alu(
+            Or,
+            self.alu(And, old, Imm(!crate::ir::mask(bits))),
+            self.low(v, bits),
+        )
     }
 }

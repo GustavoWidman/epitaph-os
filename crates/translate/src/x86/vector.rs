@@ -236,11 +236,7 @@ impl Reader<'_> {
                 Operand::Register(slot),
                 64,
                 if bits == 32 {
-                    b.alu(
-                        Or,
-                        b.alu(And, Reg(slot), Imm(0xffffffff00000000)),
-                        b.low(v, 32),
-                    )
+                    b.merge_scalar(Reg(slot), v, 32)
                 } else {
                     v
                 },
@@ -345,11 +341,7 @@ impl Reader<'_> {
                     if scalar { bits } else { 64 },
                 ),
             };
-            let mut result = if scalar && bits == 32 {
-                b.alu(And, Reg(dst), Imm(0xffff_ffff_0000_0000))
-            } else {
-                Imm(0)
-            };
+            let mut result = Imm(0);
             for shift in (0..if scalar { bits } else { 64 }).step_by(bits.into()) {
                 let offset = Imm(shift.into());
                 let lane = |v| b.low(b.alu(Shr, v, offset), bits);
@@ -386,7 +378,14 @@ impl Reader<'_> {
                 };
                 result = b.alu(Or, result, b.alu(Shl, value, offset));
             }
-            b.write(dst, result);
+            b.write(
+                dst,
+                if scalar {
+                    b.merge_scalar(Reg(dst), result, bits)
+                } else {
+                    result
+                },
+            );
         }
         Some(())
     }

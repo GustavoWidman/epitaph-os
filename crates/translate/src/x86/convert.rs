@@ -86,11 +86,7 @@ impl Reader<'_> {
             return Some(());
         }
         if count == 1 && output == 32 {
-            result[0] = b.alu(
-                Or,
-                result[0],
-                b.alu(And, Reg(dst), Imm(0xffff_ffff_0000_0000)),
-            );
+            result[0] = b.merge_scalar(Reg(dst), result[0], 32);
         }
         b.write(dst, result[0]);
         if count > 1 && !(op == 0x2a && output == 32) {
@@ -166,11 +162,7 @@ impl Reader<'_> {
             b.step(Op::WriteMxcsr, status, Imm(0));
         }
         if scalar && bits == 32 {
-            result[0] = b.alu(
-                Or,
-                result[0],
-                b.alu(And, Reg(dst), Imm(0xffff_ffff_0000_0000)),
-            );
+            result[0] = b.merge_scalar(Reg(dst), result[0], 32);
         }
         b.write(dst, result[0]);
         if !scalar {
@@ -215,12 +207,13 @@ impl Reader<'_> {
             b.select(invalid, Imm(0xffc0_0000), y)
         };
         for half in 0..if scalar { 1 } else { 2 } {
-            let high = if scalar {
-                b.alu(And, Reg(dst), Imm(0xffff_ffff_0000_0000))
+            let low = estimate(2 * half);
+            let value = if scalar {
+                b.merge_scalar(Reg(dst), low, 32)
             } else {
-                b.alu(Shl, estimate(2 * half + 1), Imm(32))
+                b.alu(Or, low, b.alu(Shl, estimate(2 * half + 1), Imm(32)))
             };
-            b.write(dst + half, b.alu(Or, estimate(2 * half), high));
+            b.write(dst + half, value);
         }
         Some(())
     }

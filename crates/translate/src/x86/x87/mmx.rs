@@ -127,29 +127,7 @@ impl Reader<'_> {
                         let shift = Imm(if op & 8 == 0 { 0 } else { 32 });
                         b.interleave(8 << (op & 3), b.alu(Shr, x, shift), b.alu(Shr, y, shift))[0]
                     }
-                    0x63 | 0x67 | 0x6b => {
-                        let width = if op == 0x6b { 16 } else { 8 };
-                        let bias = if op == 0x67 { 0 } else { 1u64 << (width - 1) };
-                        let max = Imm((1 << width) - 1);
-                        let mut out = Imm(0);
-                        for i in 0..64 / width {
-                            let n = 32 / width;
-                            let src = if i < n { x } else { y };
-                            let v = b.alu(Shr, src, Imm(u64::from(i % n * width * 2)));
-                            let v = b.alu(Add, b.signed(v, width * 2), Imm(bias));
-                            let v = b.select(
-                                b.bit(v, 63),
-                                Imm(0),
-                                b.select(b.alu(Less, max, v), max, v),
-                            );
-                            out = b.alu(
-                                Or,
-                                out,
-                                b.alu(Shl, b.alu(Xor, v, Imm(bias)), Imm(u64::from(i * width))),
-                            );
-                        }
-                        out
-                    }
+                    0x63 | 0x67 | 0x6b | 0xf4..=0xf6 => b.reduce_packed(op, x, y),
                     0xd1..=0xd3 | 0xe1 | 0xe2 | 0xf1..=0xf3 => {
                         let kind = match op >> 4 {
                             0xd => Shr,
@@ -157,27 +135,6 @@ impl Reader<'_> {
                             _ => Shl,
                         };
                         b.shift_lanes_by(kind, 8 << (op & 3), x, y)
-                    }
-                    0xf4 => b.alu(Mul, b.low(x, 32), b.low(y, 32)),
-                    0xf5 => {
-                        let product = |shift| {
-                            let word = |a| b.signed(b.alu(Shr, a, Imm(shift)), 16);
-                            b.alu(Mul, word(x), word(y))
-                        };
-                        let sum =
-                            |shift| b.low(b.alu(Add, product(shift), product(shift + 16)), 32);
-                        b.alu(Or, sum(0), b.alu(Shl, sum(32), Imm(32)))
-                    }
-                    0xf6 => {
-                        let mut sum = Imm(0);
-                        for i in 0..8 {
-                            let get = |a| b.low(b.alu(Shr, a, Imm(i * 8)), 8);
-                            let (a, c) = (get(x), get(y));
-                            let diff =
-                                b.select(b.alu(Less, a, c), b.alu(Sub, c, a), b.alu(Sub, a, c));
-                            sum = b.alu(Add, sum, diff);
-                        }
-                        sum
                     }
                     _ => self.integer_half(op, x, y)?,
                 })
