@@ -191,6 +191,8 @@ impl Events {
     pub const CLOSED: Events = Events(16);
     /// The byte that the urgent pointer names came.
     pub const URGENT: Events = Events(32);
+    /// A new urgent pointer arrived, possibly ahead of its byte.
+    pub const URGENT_POINTER: Events = Events(64);
 
     pub fn has(self, other: Events) -> bool {
         self.0 & other.0 != 0

@@ -53,7 +53,7 @@ impl By {
 }
 
 /// What an open file keeps for its signals.
-struct Notice {
+pub(crate) struct Notice {
     /// The signal `F_SETSIG` chose, which says what happened to which
     /// descriptor; 0 for a plain `SIGIO`.
     signal: AtomicU32,
@@ -123,14 +123,16 @@ impl Notice {
             .downcast()
             .unwrap_or_else(|_| unreachable!("a file has nothing else attached"))
     }
-}
 
-impl Watcher for Notice {
-    fn wake(self: Arc<Self>, events: PollEvents) {
+    /// A new urgent pointer goes to the same owner even without O_ASYNC.
+    pub(crate) fn urgent(&self) {
+        self.deliver(signal::info(Signal::SIGURG, SI_KERNEL));
+    }
+
+    fn deliver(&self, info: Siginfo) {
         let (owner, Some(by)) = self.owner.lock().clone() else {
             return;
         };
-        let info = self.info(events);
         let send = |process: &Arc<Process>| {
             if by.may_signal(process) && signal::send_process(process, info).is_err() {
                 let _ = signal::send_process(process, signal::info(Signal::SIGIO, SI_KERNEL));
@@ -161,6 +163,12 @@ impl Watcher for Notice {
                 }
             }),
         }
+    }
+}
+
+impl Watcher for Notice {
+    fn wake(self: Arc<Self>, events: PollEvents) {
+        self.deliver(self.info(events));
     }
 
     fn released(self: Arc<Self>) {
@@ -195,7 +203,11 @@ pub fn set_owner(file: &OpenFile, owner: Owner) {
         cred: process::cred(),
         process: Arc::downgrade(process::current().process()),
     };
-    *Notice::of(file).owner.lock() = (owner, Some(by));
+    let notice = Notice::of(file);
+    *notice.owner.lock() = (owner, Some(by));
+    if let Some(tcp) = file.ops_as::<crate::inet::tcp::TcpSocket>() {
+        tcp.set_notice(Arc::downgrade(&notice));
+    }
 }
 
 /// Turns the signals of `file`, which the caller has as `fd`, on or off,
