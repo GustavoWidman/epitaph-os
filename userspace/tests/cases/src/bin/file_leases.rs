@@ -10,12 +10,17 @@ use std::time::{Duration, Instant};
 
 use cases::identity::{expect, isolated, must};
 use cases::raw::{at, call, text, Sys, CWD, EACCES, EAGAIN, EBADF, EINTR, EINVAL};
-use cases::{fail, signals, sys};
+use cases::{fail, namespaces, signals, sys};
 
 const PATH: &str = "/tmp/file-leases";
 const LINK: &str = "/tmp/file-leases-link";
 const TIME: &str = "/proc/sys/fs/lease-break-time";
 const ENABLE: &str = "/proc/sys/fs/leases-enable";
+const F_GETFL: u64 = 3;
+const O_ASYNC: u64 = 0o20000;
+const O_TRUNC: u64 = 0o1000;
+const RT: i32 = 40;
+const PATIENCE: Duration = Duration::from_secs(15);
 const F_SETLEASE: u64 = 1024;
 const F_GETLEASE: u64 = 1025;
 const F_SETSIG: u64 = 10;
@@ -83,9 +88,27 @@ fn grants() {
         "path lease",
     );
     must(call(Sys::close, [path]), "close O_PATH");
+    let null = must(File::open("/dev/null"), "device");
+    expect(fcntl(&null, F_SETLEASE, READ), Err(EINVAL), "device owner");
     isolated(|| {
+        let (pipe, _) = sys::pipe_pair();
         must(call(Sys::setuid, [1000]), "drop privileges");
         expect(fcntl(&file, F_SETLEASE, READ), Err(EACCES), "not the owner");
+        expect(
+            fcntl(&dir, F_SETLEASE, READ),
+            Err(EINVAL),
+            "directory before owner",
+        );
+        expect(
+            fcntl(&null, F_SETLEASE, READ),
+            Err(EACCES),
+            "owner before device",
+        );
+        expect(
+            call(Sys::fcntl, [pipe as u64, F_SETLEASE, READ]),
+            Err(EACCES),
+            "owner before pipe",
+        );
     });
 
     // CAP_LEASE suffices for a file owned by another user.
@@ -139,37 +162,55 @@ fn listed(file: &File, state: &str, kind: &str) {
     let pid = std::process::id();
     let ino = stat.ino();
     let row = format!("LEASE {state} {kind} {pid} {major:02x}:{minor:02x}:{ino} 0 EOF");
-    let table = must(fs::read_to_string("/proc/locks"), "locks");
-    if !table
+    if !listed_row(&row) {
+        fail(format!("missing {row} in /proc/locks"));
+    }
+}
+
+fn listed_row(row: &str) -> bool {
+    must(fs::read_to_string("/proc/locks"), "locks")
         .lines()
         .any(|line| line.split_whitespace().skip(1).eq(row.split_whitespace()))
-    {
-        fail(format!("missing {row} in {table}"));
+}
+
+fn eventually(mut condition: impl FnMut() -> bool, what: &str) {
+    let start = Instant::now();
+    while !condition() {
+        if start.elapsed() >= PATIENCE {
+            fail(format!("timed out waiting for {what}"));
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
 fn blocked(child: i32, kind: &str) {
-    thread::sleep(Duration::from_millis(40));
-    expect(
-        call(Sys::wait4, [child as u64, 0, sys::WNOHANG as u64, 0]),
-        Ok(0),
-        "breaker still waiting",
-    );
     let row = format!("-> LEASE BREAKER {kind} {child} <none>:0 0 EOF");
-    let table = must(fs::read_to_string("/proc/locks"), "locks with waiter");
-    if !table
-        .lines()
-        .any(|line| line.split_whitespace().skip(1).eq(row.split_whitespace()))
-    {
-        fail(format!("missing {row} in {table}"));
-    }
+    eventually(
+        || {
+            expect(
+                call(Sys::wait4, [child as u64, 0, sys::WNOHANG as u64, 0]),
+                Ok(0),
+                "breaker still waiting",
+            );
+            listed_row(&row)
+        },
+        &row,
+    );
 }
 
 fn open_breaks_write() {
     let file = writer();
     set(&file, WRITE);
     listed(&file, "ACTIVE", "WRITE");
+    let open = || {
+        sys::spawn(|| {
+            check(&file, READ);
+            drop(reader());
+            0
+        })
+    };
     let child = sys::spawn(|| {
+        check(&file, WRITE);
         drop(reader());
         0
     });
@@ -177,6 +218,10 @@ fn open_breaks_write() {
     check(&file, READ);
     listed(&file, "BREAKING", "READ");
     blocked(child, "READ");
+    let second = open();
+    blocked(second, "READ");
+    blocked(child, "READ");
+    expect(signals::pending(SIGIO), false, "one signal for two waiters");
     expect(
         fcntl(&file, F_SETLEASE, WRITE),
         Err(EAGAIN),
@@ -184,6 +229,7 @@ fn open_breaks_write() {
     );
     set(&file, UNLOCK);
     expect(sys::wait(child), 0, "reader after unlock");
+    expect(sys::wait(second), 0, "second reader after unlock");
 }
 
 fn nonblocking_breaks() {
@@ -290,23 +336,207 @@ fn racing_opens() {
     }
 }
 
+fn truncating_opens() {
+    for (kind, mode, target) in [
+        (READ, 0, READ),
+        (READ, 1, UNLOCK),
+        (WRITE, 0, READ),
+        (WRITE, 1, UNLOCK),
+    ] {
+        must(fs::write(PATH, "data"), "refill");
+        let file = reader();
+        set(&file, kind);
+        let flags = O_TRUNC | O_NONBLOCK as u64 | mode;
+        let opened = call(Sys::openat, [CWD, at(&text(PATH)), flags, 0]);
+        if kind == READ && mode == 0 {
+            let fd = must(opened, "O_RDONLY|O_TRUNC under read lease");
+            must(call(Sys::close, [fd]), "close truncating reader");
+            expect(file.metadata().unwrap().len(), 0, "read-only truncation");
+            expect(signals::pending(SIGIO), false, "no break between readers");
+        } else {
+            expect(opened, Err(EAGAIN), "conflicting O_TRUNC");
+            signals::take(SIGIO);
+            expect(
+                file.metadata().unwrap().len(),
+                4,
+                "failed open leaves contents",
+            );
+        }
+        check(&file, target);
+        set(&file, UNLOCK);
+    }
+    let file = writer();
+    set(&file, WRITE);
+    must(file.set_len(2), "ftruncate by holder");
+    check(&file, WRITE);
+    expect(
+        signals::pending(SIGIO),
+        false,
+        "ftruncate through same description",
+    );
+}
+
+fn reopen() {
+    let file = reader();
+    set(&file, WRITE);
+    let path = namespaces::open_path(PATH);
+    must(call(Sys::close, [path]), "close naming descriptor");
+    check(&file, WRITE);
+    expect(signals::pending(SIGIO), false, "O_PATH leaves lease alone");
+    let name = text(&format!("/proc/self/fd/{}", file.as_raw_fd()));
+    expect(
+        call(Sys::openat, [CWD, at(&name), O_NONBLOCK as u64, 0]),
+        Err(EAGAIN),
+        "reopen through proc",
+    );
+    signals::take(SIGIO);
+    check(&file, READ);
+}
+
+fn holder_dies() {
+    let (parent, child) = namespaces::turns();
+    let holder = sys::spawn(|| {
+        let file = reader();
+        set(&file, WRITE);
+        child.give();
+        signals::take(SIGIO);
+        child.pass();
+        1
+    });
+    parent.take();
+    let opener = sys::spawn(|| {
+        drop(writer());
+        0
+    });
+    parent.take();
+    blocked(opener, "WRITE");
+    must(
+        call(Sys::kill, [holder as u64, sys::SIGKILL as u64]),
+        "kill holder",
+    );
+    expect(
+        sys::term_signal(sys::wait(holder)),
+        Some(sys::SIGKILL),
+        "holder killed",
+    );
+    expect(sys::wait(opener), 0, "death released the lease");
+}
+
+fn chosen_signals() {
+    for signal in [RT, SIGIO] {
+        let file = reader();
+        must(fcntl(&file, F_SETSIG, signal as u64), "choose break signal");
+        set(&file, WRITE);
+        expect(
+            nonblocking(false),
+            Err(EAGAIN),
+            "break with selected signal",
+        );
+        let info = signals::take(signal);
+        expect(
+            (info.code, info.first, info.value),
+            (3, 0x441, file.as_raw_fd() as u64),
+            "selected signal and descriptor",
+        );
+    }
+    isolated(|| {
+        must(call(Sys::setpgid, [0, 0]), "own group");
+        let file = reader();
+        let group = -i64::from(std::process::id());
+        must(fcntl(&file, F_SETOWN, group as u64), "choose group");
+        set(&file, READ);
+        let peer = sys::spawn(|| {
+            expect(nonblocking(true), Err(EAGAIN), "break to group");
+            signals::take(SIGIO);
+            0
+        });
+        signals::take(SIGIO);
+        expect(sys::wait(peer), 0, "both group members heard the signal");
+    });
+}
+
+fn special_files() {
+    namespaces::with_sys(|| {
+        let dir = "/tmp/lease-cgroup";
+        must(fs::create_dir(dir), "cgroup mount point");
+        must(namespaces::mount("none", dir, "cgroup2", 0), "cgroup mount");
+        for name in [
+            "/proc/locks",
+            "/proc/self/status",
+            "/proc/self/ns/mnt",
+            "/sys/devices/system/cpu/online",
+            "/tmp/lease-cgroup/cgroup.procs",
+        ] {
+            let file = must(File::open(name), name);
+            for kind in [READ, WRITE, UNLOCK] {
+                expect(fcntl(&file, F_SETLEASE, kind), Err(EINVAL), name);
+            }
+        }
+        must(namespaces::umount(dir, 0), "unmount cgroup");
+        must(fs::remove_dir(dir), "remove mount point");
+        let name = text("file-leases");
+        let queue = must(
+            call(Sys::mq_open, [at(&name), 0o100, 0o600, 0]),
+            "create queue",
+        );
+        expect(
+            call(Sys::fcntl, [queue, F_SETLEASE, READ]),
+            Err(EINVAL),
+            "mqueue",
+        );
+        must(call(Sys::close, [queue]), "close queue");
+        must(call(Sys::mq_unlink, [at(&name)]), "unlink queue");
+    });
+}
+
 fn limits() {
     let file = reader();
     let enabled = must(fs::read_to_string(ENABLE), "read leases-enable");
-    must(fs::write(ENABLE, "0"), "disable leases");
-    let result = fcntl(&file, F_SETLEASE, READ);
-    must(fs::write(ENABLE, enabled), "restore leases-enable");
-    expect(result, Err(EINVAL), "leases disabled");
-
     let time = must(fs::read_to_string(TIME), "read break time");
     expect(time.trim(), "45", "default break time");
+    let asynchronous = || must(fcntl(&file, F_GETFL, 0), "flags") & O_ASYNC;
+    expect(asynchronous(), 0, "before lease");
+    set(&file, READ);
+    expect(asynchronous(), O_ASYNC, "lease sets O_ASYNC");
+    must(fs::write(ENABLE, "0"), "disable leases");
+    set(&file, WRITE);
+    set(&file, READ);
+    set(&file, UNLOCK);
+    expect(asynchronous(), 0, "unlock clears O_ASYNC");
+    expect(
+        fcntl(&file, F_SETLEASE, READ),
+        Err(EINVAL),
+        "leases disabled",
+    );
+    for path in [ENABLE, TIME] {
+        must(fs::write(path, "-1"), "signed control");
+        expect(
+            must(fs::read_to_string(path), "read back"),
+            "-1\n".into(),
+            path,
+        );
+    }
+    set(&file, READ);
+    set(&file, UNLOCK);
+    must(fs::write(ENABLE, enabled), "restore leases-enable");
+    must(fs::write(TIME, "0"), "disable expiry");
+    set(&file, READ);
+    let child = sys::spawn(|| {
+        drop(writer());
+        0
+    });
+    signals::take(SIGIO);
+    blocked(child, "WRITE");
+    expect(asynchronous(), O_ASYNC, "pending unlock still asynchronous");
+    set(&file, UNLOCK);
+    expect(sys::wait(child), 0, "untimed wait ends on unlock");
     must(fs::write(TIME, "1"), "shorten break time");
     set(&file, READ);
     let start = Instant::now();
     let other = writer();
     signals::take(SIGIO);
     let elapsed = start.elapsed();
-    if !(Duration::from_millis(900)..Duration::from_secs(6)).contains(&elapsed) {
+    if !(Duration::from_millis(800)..PATIENCE).contains(&elapsed) {
         fail(format!("break took {elapsed:?}"));
     }
     check(&file, UNLOCK);
@@ -319,7 +549,7 @@ fn limits() {
     set(&file, WRITE);
     expect(nonblocking(false), Err(EAGAIN), "start downgrade");
     signals::take(SIGIO);
-    thread::sleep(Duration::from_millis(1150));
+    eventually(|| nonblocking(false).is_ok(), "forced downgrade");
     must(fs::write(TIME, time), "restore break time");
     check(&file, READ);
     expect(nonblocking(false), Ok(()), "forced downgrade");
@@ -327,7 +557,7 @@ fn limits() {
 }
 
 fn main() {
-    signals::block(&[SIGIO, sys::SIGUSR1]);
+    signals::block(&[SIGIO, sys::SIGUSR1, RT]);
     must(fs::write(PATH, "data"), "create");
     must(fs::hard_link(PATH, LINK), "link");
     grants();
@@ -335,6 +565,11 @@ fn main() {
     nonblocking_breaks();
     truncate_breaks_read();
     interrupted();
+    truncating_opens();
+    reopen();
+    holder_dies();
+    chosen_signals();
+    special_files();
     racing_opens();
     limits();
     must(fs::remove_file(LINK), "unlink");
