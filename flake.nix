@@ -77,7 +77,7 @@
           p.util-linux p.bubblewrap p.runc p.crun p.iproute2
           p.iperf3 p.wireguard-go p.wireguard-tools
           p.nftables p.iptables p.ipset p.conntrack-tools p.acl
-          p.usbutils p.systemd p.evtest
+          p.usbutils p.systemd p.evtest p.kbd
         ]);
         # What the apps image's disk holds, likewise.
         appPrograms = storePaths (p: with p; [
