@@ -31,7 +31,7 @@ pub struct FloatingStack {
     control: u16,
     status: u16,
     empty: u16,
-    reserved: u16,
+    tags: u16,
     stores: [u64; 5],
 }
 
@@ -43,7 +43,7 @@ impl Default for FloatingStack {
             control: 0x037f,
             status: 0,
             empty: 0xff,
-            reserved: 0,
+            tags: 0,
             stores: [0; 5],
         };
         stack.prepare();
@@ -73,6 +73,7 @@ enum Input {
 enum Action {
     Initialize,
     Restore,
+    Environment,
     Empty,
     Mmx(Option<u8>),
     Clear,
@@ -153,6 +154,7 @@ impl FloatingStack {
         }
     }
     fn prepare(&mut self) {
+        self.tags = self.tag_word();
         let value = if self.empty & 1 == 0 {
             self.read(0)
         } else {
@@ -213,12 +215,18 @@ impl X87 {
         };
         if !matches!(
             self.0,
-            Action::Restore | Action::Control | Action::Clear | Action::Mmx(_) | Action::Empty
+            Action::Restore
+                | Action::Environment
+                | Action::Control
+                | Action::Clear
+                | Action::Mmx(_)
+                | Action::Empty
         ) {
             f.status &= !ROUNDED_UP;
         }
         match self.0 {
             Action::Restore => {}
+            Action::Environment => f.load_environment(operand),
             Action::Initialize => *f = FloatingStack::default(),
             Action::Empty => f.empty = 0xff,
             Action::Mmx(dst) => {
@@ -433,6 +441,7 @@ impl Reader<'_> {
             let addr = self.addr(rm, true)?;
             let fetch = |bits| b.write(crate::DIVISOR, b.load(addr, bits));
             match (op, group) {
+                (0xd9, 4 | 6) => return self.environment(addr, group == 4),
                 (0xd9, 5) => {
                     fetch(16);
                     Control

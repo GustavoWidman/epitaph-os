@@ -98,3 +98,71 @@ impl super::FloatingStack {
         self.prepare();
     }
 }
+
+impl Reader<'_> {
+    /// FLDENV and FNSTENV use seven words, or seven doublewords with
+    /// the fields in their low halves. As for FXSAVE, pointers are zero.
+    pub(super) fn environment(&self, addr: Value, load: bool) -> Option<()> {
+        let b = self.b;
+        let bits = if self.word { 16 } else { 32 };
+        let at = |i: u64| b.alu(Add, addr, Imm(i * u64::from(bits / 8)));
+        if load {
+            let mut header = Imm(0);
+            for i in 0..3 {
+                header = b.alu(Or, header, b.alu(Shl, b.load(at(i), 16), Imm(i * 16)));
+            }
+            // Check the tail before changing any register.
+            b.load(at(6), bits);
+            b.write(crate::DIVISOR, header);
+            b.jump(Imm(self.next()), crate::Exit::X87(X87(Action::Environment)));
+        } else {
+            for (i, shift) in [0, 16, 48].into_iter().enumerate() {
+                let field = b.low(b.alu(Shr, Reg(CONTROL), Imm(shift)), 16);
+                b.store(at(i as u64), bits, b.alu(Or, field, Imm(0xffff0000)));
+            }
+            for i in 3..7 {
+                b.store(at(i), bits, Imm(0));
+            }
+            // FNSTENV masks all floating point exceptions after the store.
+            b.write(CONTROL, b.alu(Or, Reg(CONTROL), Imm(0x3f)));
+        }
+        Some(())
+    }
+}
+
+impl super::FloatingStack {
+    pub(super) fn tag_word(&self) -> u16 {
+        let mut tags = 0u16;
+        for i in 0..8 {
+            let exponent = self.high[i] & 0x7fff;
+            let tag = if self.empty & (1 << i) != 0 {
+                3
+            } else if exponent == 0 && self.values[i] == 0 {
+                1
+            } else if matches!(exponent, 0 | 0x7fff) || self.values[i] >> 63 == 0 {
+                2
+            } else {
+                0
+            };
+            tags |= tag << (2 * i);
+        }
+        tags.rotate_left(u32::from(self.top()) * 2)
+    }
+
+    pub(super) fn load_environment(&mut self, header: u64) {
+        let old_top = self.top();
+        self.control = header as u16;
+        self.status = (header >> 16) as u16;
+        // An environment load changes TOP without loading the physical registers.
+        let delta = usize::from(self.top().wrapping_sub(old_top) & 7);
+        self.values.rotate_left(delta);
+        self.high.rotate_left(delta);
+        let tags = ((header >> 32) as u16).rotate_right(u32::from(self.top()) * 2);
+        self.empty = 0;
+        for i in 0..8 {
+            if tags >> (2 * i) & 3 == 3 {
+                self.empty |= 1 << i;
+            }
+        }
+    }
+}

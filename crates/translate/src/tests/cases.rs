@@ -631,3 +631,15 @@ fn x86_absolute_moves_stack_destinations_and_locked_bits() {
         );
     }
 }
+
+#[test]
+fn x86_pop_flags_preserves_the_user_mode_interrupt_flag() {
+    let mut cpu = Cpu::new();
+    cpu.slots[4] = 32;
+    cpu.memory[32..40].copy_from_slice(&0xcd5u64.to_le_bytes());
+    cpu.run(X86, &[0x9d]).unwrap();
+    assert_eq!(cpu.slots[4], 40);
+    cpu.run(X86, &[0x9c]).unwrap();
+    assert_eq!(cpu.slots[4], 32);
+    assert_eq!(&cpu.memory[32..40], &0xed7u64.to_le_bytes());
+}
