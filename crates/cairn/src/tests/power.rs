@@ -149,7 +149,7 @@ impl Sim {
                 1 => self.ordered()?,
                 _ => self.torn()?,
             };
-            let recovered = Volume::mount(image).and_then(|mut fs| state(&mut fs));
+            let recovered = recover(image).and_then(|mut fs| state(&mut fs));
             assert!(
                 recovered.as_ref().is_ok_and(|s| self.states.contains(s)),
                 "cut {}, scenario {scenario}, recovery error {:?}",
@@ -277,7 +277,7 @@ fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
 }
 
 fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> {
-    let mut fs = Volume::format(Image {
+    let mut fs = format_disk(Image {
         capacity: BASE + blocks,
         blocks: BTreeMap::new(),
     })?;
@@ -285,7 +285,7 @@ fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> {
         fs.head = LOG - 1;
         fs.checkpoint()?;
     }
-    Volume::mount(Sim {
+    mount(Sim {
         stable: fs.disk,
         queue: Vec::new(),
         states: vec![State::new()],
@@ -325,7 +325,7 @@ fn run(seed: u64, blocks: u32, wrap: bool, resume: bool, ops: usize) -> Result<(
             let mut disk = fs.into_device();
             disk.stable = disk.torn()?;
             disk.queue.clear();
-            fs = Volume::mount(disk)?;
+            fs = recover(disk)?;
             let recovered = state(&mut fs)?;
             assert!(fs.disk.states.contains(&recovered));
             fs.disk.states = vec![recovered];

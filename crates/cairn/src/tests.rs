@@ -43,6 +43,28 @@ impl Device for Disk {
     }
 }
 
+fn clean(disk: &mut impl Device) {
+    let report = cairn_check::check(disk);
+    assert!(report.is_clean(), "{report:?}");
+}
+
+fn format_disk<D: Device>(disk: D) -> Result<Volume<D>> {
+    let mut fs = Volume::format(disk)?;
+    clean(&mut fs.disk);
+    Ok(fs)
+}
+
+fn mount<D: Device>(mut disk: D) -> Result<Volume<D>> {
+    clean(&mut disk);
+    Volume::mount(disk)
+}
+
+fn recover<D: Device>(mut disk: D) -> Result<Volume<D>> {
+    let report = cairn_check::check(&mut disk);
+    assert!(report.errors.is_empty(), "{report:?}");
+    Volume::mount(disk)
+}
+
 fn check(fs: &mut Volume<Disk>, id: u64, expected: &[u8]) {
     let mut buf = vec![0; expected.len() + 1];
     assert_eq!(fs.read(id, 0, &mut buf), Ok(expected.len()));
@@ -51,7 +73,7 @@ fn check(fs: &mut Volume<Disk>, id: u64, expected: &[u8]) {
 
 #[test]
 fn overwrite_replay_and_checkpoint() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let mut data = vec![7; 40 * BLOCK + 1];
     let id = fs.file(ROOT, b"file", &data)?;
     fs.checkpoint()?;
@@ -67,13 +89,13 @@ fn overwrite_replay_and_checkpoint() -> Result<()> {
         assert_eq!(fs.disk.writes.is_empty(), len < 65536);
         data[offset..offset + len].fill(byte);
         fs.fsync(id)?;
-        fs = Volume::mount(fs.disk)?;
+        fs = mount(fs.disk)?;
         check(&mut fs, id, &data);
     }
     fs.checkpoint()?;
     assert_eq!(block_of(&fs, id, 0), original);
     assert_ne!(block_of(&fs, id, 4), original + 3);
-    fs = Volume::mount(fs.disk)?;
+    fs = mount(fs.disk)?;
     check(&mut fs, id, &data);
     fs.write(id, 0, &vec![8; 3 * BLOCK])?;
     assert_ne!(block_of(&fs, id, 0), original);
@@ -82,14 +104,14 @@ fn overwrite_replay_and_checkpoint() -> Result<()> {
 
 #[test]
 fn directories_splits_and_removal() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let dir = fs.mkdir(ROOT, b"dir")?;
     let link = fs.symlink(dir, b"link", b"../dir")?;
     for i in 0..2000 {
         fs.file(dir, format!("{i}").as_bytes(), &[i as u8; 3000])?;
     }
     fs.checkpoint()?;
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     assert_eq!(fs.remove(ROOT, b"dir"), Err(Error::NotEmpty));
     check(&mut fs, link, b"../dir");
     assert_eq!(fs.list(dir)?.len(), 2001);
@@ -102,16 +124,16 @@ fn directories_splits_and_removal() -> Result<()> {
     fs.remove(dir, b"link")?;
     fs.remove(ROOT, b"dir")?;
     fs.fsync(ROOT)?;
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     assert!(fs.list(ROOT)?.is_empty());
     fs.checkpoint()?;
-    assert!(Volume::mount(fs.disk)?.list(ROOT)?.is_empty());
+    assert!(mount(fs.disk)?.list(ROOT)?.is_empty());
     Ok(())
 }
 
 #[test]
 fn broken_tail_and_alternate_root() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let id = fs.file(ROOT, b"x", b"hi")?;
     fs.fsync(id)?;
     fs.append(id, &[4; BLOCK])?;
@@ -120,26 +142,26 @@ fn broken_tail_and_alternate_root() -> Result<()> {
     for sector in LOG_START + 1..LOG_START + u64::from(fs.used) {
         let mut lost = fs.disk.clone();
         assert!(lost.sectors.remove(&sector).is_some());
-        check(&mut Volume::mount(lost)?, id, b"hi");
+        check(&mut recover(lost)?, id, b"hi");
     }
     let mut torn = fs.disk.clone();
     torn.sectors.get_mut(&(LOG_START + 1)).unwrap()[38] ^= 1;
-    check(&mut Volume::mount(torn)?, id, b"hi");
+    check(&mut recover(torn)?, id, b"hi");
     fs.checkpoint()?;
     fs.disk.sectors.remove(&first_sector(fs.slot));
-    assert_eq!(Volume::mount(fs.disk)?.stat(id)?.1, BLOCK + 2);
+    assert_eq!(mount(fs.disk)?.stat(id)?.1, BLOCK + 2);
     Ok(())
 }
 
 #[test]
 fn record_wraps() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     fs.head = LOG - 1;
     fs.checkpoint()?;
     fs.file(ROOT, b"x", &[4; 3500])?;
     fs.file(ROOT, b"y", &[5; 3500])?;
     fs.fsync(ROOT)?;
-    assert_eq!(Volume::mount(fs.disk)?.list(ROOT)?.len(), 2);
+    assert_eq!(mount(fs.disk)?.list(ROOT)?.len(), 2);
     Ok(())
 }
 
@@ -156,6 +178,7 @@ fn block_of(fs: &Volume<Disk>, id: u64, index: u64) -> u32 {
 // power failed. Keep the writer going on a separate branch of the simulation.
 struct Power {
     recovered: Volume<Disk>,
+    checker: cairn_check::Prefix,
     pending: Vec<(u64, Vec<u8>)>,
     files: usize,
     appends: usize,
@@ -167,6 +190,8 @@ impl Power {
     fn cut(&mut self) -> Result<()> {
         use cairn_loads::pattern;
         let fs = &mut self.recovered;
+        let report = self.checker.check(&mut fs.disk);
+        assert!(report.is_clean(), "{report:?}");
         // Memoize the common part of mount: the same checkpoint and log
         // prefix yield the same tree. flush() proves no byte they depend on
         // has changed. Also start cold periodically and after the last sync.
@@ -176,7 +201,7 @@ impl Power {
         let mut start_files = self.files.saturating_sub(1);
         let mut start_appends = self.appends.saturating_sub(1);
         if self.cuts.is_multiple_of(2048) || self.pending.is_empty() {
-            *fs = Volume::mount(core::mem::take(&mut fs.disk))?;
+            *fs = mount(core::mem::take(&mut fs.disk))?;
             start_files = 0;
             start_appends = 0;
         }
@@ -244,9 +269,10 @@ impl Device for Power {
 #[test]
 fn every_write_of_durable_creates_and_appends() -> Result<()> {
     use cairn_loads::{pattern, COUNT};
-    let blank = Volume::format(Disk::default())?.disk;
-    let mut fs = Volume::mount(Power {
-        recovered: Volume::mount(blank)?,
+    let blank = format_disk(Disk::default())?.disk;
+    let mut fs = mount(Power {
+        recovered: mount(blank)?,
+        checker: cairn_check::Prefix::default(),
         pending: Vec::new(),
         files: 0,
         appends: 0,
@@ -275,19 +301,19 @@ fn every_write_of_durable_creates_and_appends() -> Result<()> {
 
 #[test]
 fn group_tail_has_room_for_both_maps() -> Result<()> {
-    let mut fs = Volume::format(Disk {
+    let mut fs = format_disk(Disk {
         capacity: Some(BASE + (1 << 18) + 9),
         ..Disk::default()
     })?;
     fs.file(ROOT, b"x", b"data")?;
     fs.checkpoint()?;
-    assert_eq!(Volume::mount(fs.disk)?.list(ROOT)?.len(), 1);
+    assert_eq!(mount(fs.disk)?.list(ROOT)?.len(), 1);
     Ok(())
 }
 
 #[test]
 fn replay_repairs_an_interrupted_in_place_write() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let id = fs.file(ROOT, b"db", &[1; BLOCK * 4])?;
     fs.fsync(id)?;
     fs.write(id, BLOCK, &[2; BLOCK * 2])?;
@@ -298,35 +324,37 @@ fn replay_repairs_an_interrupted_in_place_write() -> Result<()> {
     // The first page reached its home, the second did not. The old root
     // and log still have to recover both, including the repeated overwrite.
     fs.disk.write(block + 1, &[3; BLOCK])?;
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     let mut expected = [1; BLOCK * 4];
     expected[BLOCK..2 * BLOCK].fill(3);
     expected[2 * BLOCK..3 * BLOCK].fill(2);
     check(&mut fs, id, &expected);
     fs.checkpoint()?;
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     check(&mut fs, id, &expected);
     fs.disk.sectors.get_mut(&first_sector(block + 2)).unwrap()[0] ^= 1;
+    assert!(!cairn_check::check(&mut fs.disk).is_clean());
     assert_eq!(fs.read(id, 2 * BLOCK, &mut [0]), Err(Error::Corrupt));
     Ok(())
 }
 
 #[test]
 fn missing_direct_write_ends_replay() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let id = fs.file(ROOT, b"x", b"hi")?;
     fs.fsync(id)?;
     fs.append(id, &[4; 65536])?;
     fs.fsync(id)?;
     let block = block_of(&fs, id, 0);
     assert!(fs.disk.sectors.remove(&first_sector(block)).is_some());
-    check(&mut Volume::mount(fs.disk)?, id, b"hi");
+    assert!(cairn_check::check(&mut fs.disk).interrupted.is_some());
+    check(&mut recover(fs.disk)?, id, b"hi");
     Ok(())
 }
 
 #[test]
 fn logged_appends_merge_at_checkpoint() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let id = fs.file(ROOT, b"x", &[])?;
     fs.disk.writes.clear();
     let mut expected = Vec::new();
@@ -340,18 +368,18 @@ fn logged_appends_merge_at_checkpoint() -> Result<()> {
     }
     let home = first_sector(block_of(&fs, id, 0));
     assert!(!fs.disk.sectors.contains_key(&home));
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     check(&mut fs, id, &expected);
     fs.disk.writes.clear();
     fs.checkpoint()?;
     assert_eq!(fs.disk.writes[0], (home, expected.len()));
-    check(&mut Volume::mount(fs.disk)?, id, &expected);
+    check(&mut mount(fs.disk)?, id, &expected);
     Ok(())
 }
 
 #[test]
 fn direct_extent_survives_interrupted_overwrite() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let mut expected = vec![1; 65536];
     let id = fs.file(ROOT, b"db", &expected)?;
     fs.fsync(id)?;
@@ -360,13 +388,13 @@ fn direct_extent_survives_interrupted_overwrite() -> Result<()> {
     let block = block_of(&fs, id, 0);
     fs.disk.write(block + 1, &[2; BLOCK])?;
     expected[BLOCK..3 * BLOCK].fill(2);
-    check(&mut Volume::mount(fs.disk)?, id, &expected);
+    check(&mut mount(fs.disk)?, id, &expected);
     Ok(())
 }
 
 #[test]
 fn eight_overwrites_fit_one_sector_of_overhead() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let mut expected = vec![1; 65536];
     let id = fs.file(ROOT, b"db", &expected)?;
     fs.checkpoint()?;
@@ -378,13 +406,13 @@ fn eight_overwrites_fit_one_sector_of_overhead() -> Result<()> {
     fs.fsync(id)?;
     assert_eq!(fs.disk.writes.len(), 1);
     assert_eq!(fs.disk.writes[0].1, expected.len() + SECTOR);
-    check(&mut Volume::mount(fs.disk)?, id, &expected);
+    check(&mut mount(fs.disk)?, id, &expected);
     Ok(())
 }
 
 #[test]
 fn partial_and_replaced_allocations_share_a_record() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     fs.disk.writes.clear();
     let mut data = vec![7; 3 * BLOCK + 11];
     let id = fs.file(ROOT, b"x", &data)?;
@@ -397,11 +425,11 @@ fn partial_and_replaced_allocations_share_a_record() -> Result<()> {
     assert!(fs.disk.writes.is_empty());
     fs.fsync(id)?;
     assert_eq!(fs.disk.writes.len(), 1);
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     assert_eq!(fs.lookup(ROOT, b"gone"), Err(Error::Missing));
     check(&mut fs, id, &data);
     fs.checkpoint()?;
-    check(&mut Volume::mount(fs.disk)?, id, &data);
+    check(&mut mount(fs.disk)?, id, &data);
     Ok(())
 }
 
@@ -413,9 +441,10 @@ fn invalid_checksummed_records() -> Result<()> {
         (Key(0, FREE, BASE.into()), 1u32.to_le_bytes().to_vec()),
         (Key(0, FREE, u64::MAX), 1u32.to_le_bytes().to_vec()),
     ] {
-        let mut fs = Volume::format(Disk::default())?;
+        let mut fs = format_disk(Disk::default())?;
         fs.pending.item(key, Some(&value));
         fs.fsync(ROOT)?;
+        assert!(!cairn_check::check(&mut fs.disk).is_clean());
         assert!(matches!(Volume::mount(fs.disk), Err(Error::Corrupt)));
     }
     Ok(())
@@ -424,7 +453,7 @@ fn invalid_checksummed_records() -> Result<()> {
 #[test]
 fn failed_commit_requires_remount() -> Result<()> {
     for failure in 0..4 {
-        let mut fs = Volume::format(Disk::default())?;
+        let mut fs = format_disk(Disk::default())?;
         let id = fs.file(ROOT, b"x", b"pending")?;
         fs.disk.fail_write = failure != 2;
         fs.disk.fail_flush = failure == 2;
@@ -441,7 +470,7 @@ fn failed_commit_requires_remount() -> Result<()> {
         assert_eq!(fs.fsync(ROOT), Err(Error::Io));
         assert_eq!(fs.checkpoint(), Err(Error::Io));
         assert_eq!(fs.disk.writes.len(), writes);
-        let mut fs = Volume::mount(fs.disk)?;
+        let mut fs = mount(fs.disk)?;
         fs.file(ROOT, b"y", b"")?;
         fs.checkpoint()?;
     }
@@ -450,7 +479,7 @@ fn failed_commit_requires_remount() -> Result<()> {
 
 #[test]
 fn full_during_allocation_returns_every_run() -> Result<()> {
-    let mut fs = Volume::format(Disk {
+    let mut fs = format_disk(Disk {
         capacity: Some(BASE + 300),
         ..Disk::default()
     })?;
@@ -462,22 +491,19 @@ fn full_during_allocation_returns_every_run() -> Result<()> {
     let bytes = vec![3; 256 * BLOCK];
     let id = fs.file(ROOT, b"fits", &bytes)?;
     fs.checkpoint()?;
-    check(&mut Volume::mount(fs.disk)?, id, &bytes);
+    check(&mut mount(fs.disk)?, id, &bytes);
     Ok(())
 }
 
 #[test]
 fn sync_after_unlink() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let id = fs.file(ROOT, b"x", b"data")?;
     fs.fsync(id)?;
     fs.remove(ROOT, b"x")?;
     fs.fsync(id)?;
     assert_eq!(fs.fsync(id + 1), Err(Error::Missing));
-    assert_eq!(
-        Volume::mount(fs.disk)?.lookup(ROOT, b"x"),
-        Err(Error::Missing)
-    );
+    assert_eq!(mount(fs.disk)?.lookup(ROOT, b"x"), Err(Error::Missing));
     Ok(())
 }
 
@@ -487,27 +513,27 @@ fn colliding_names_survive_replay_and_removal() -> Result<()> {
     let b = b"\x85^\x08\xe4\x8e\x18p<j\x9c:\xd2^\x8e^\xb2\xe0";
     assert_ne!(a, b);
     assert_eq!(files::name_key(ROOT, a), files::name_key(ROOT, b));
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let first = fs.file(ROOT, a, b"first")?;
     let second = fs.mkdir(ROOT, b)?;
     assert_eq!(fs.file(ROOT, a, b""), Err(Error::Exists));
     assert_eq!(fs.mkdir(ROOT, b), Err(Error::Exists));
     fs.fsync(ROOT)?;
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     assert_eq!(fs.list(ROOT)?.len(), 2);
     assert_eq!(fs.lookup(ROOT, a)?, first);
     assert_eq!(fs.lookup(ROOT, b)?, second);
     fs.rename(ROOT, a, ROOT, b, RENAME_EXCHANGE)?;
     fs.fsync(ROOT)?;
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     assert_eq!(fs.lookup(ROOT, a)?, second);
     assert_eq!(fs.lookup(ROOT, b)?, first);
     fs.rename(ROOT, b, ROOT, a, RENAME_EXCHANGE)?;
     fs.checkpoint()?;
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     fs.remove(ROOT, a)?;
     fs.fsync(ROOT)?;
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     assert_eq!(fs.lookup(ROOT, a), Err(Error::Missing));
     assert_eq!(fs.lookup(ROOT, b)?, second);
     fs.file(ROOT, a, b"again")?;
@@ -521,7 +547,7 @@ mod power;
 
 #[test]
 fn checkpoint_writes_only_changed_map_paths() -> Result<()> {
-    let mut fs = Volume::format(Disk {
+    let mut fs = format_disk(Disk {
         capacity: Some(BASE + (1024 << 18)),
         ..Disk::default()
     })?;
@@ -543,7 +569,7 @@ fn checkpoint_writes_only_changed_map_paths() -> Result<()> {
         pages,
         [BASE + 1, BASE + 17, BASE + (16 << 18) + 17].map(u64::from)
     );
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     let id = fs.lookup(ROOT, b"new")?;
     check(&mut fs, id, b"contents");
     Ok(())
@@ -552,7 +578,7 @@ fn checkpoint_writes_only_changed_map_paths() -> Result<()> {
 #[test]
 fn sparse_volume_changes_two_index_branches() -> Result<()> {
     const GROUP: u32 = 1 << 18;
-    let mut fs = Volume::format(Disk {
+    let mut fs = format_disk(Disk {
         capacity: Some(BASE + 1025 * GROUP),
         ..Disk::default()
     })?;
@@ -587,14 +613,14 @@ fn sparse_volume_changes_two_index_branches() -> Result<()> {
         })
         .collect();
     assert_eq!(pages, expected.map(|block| (first_sector(block), BLOCK)));
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     check(&mut fs, id, &data);
     Ok(())
 }
 
 #[test]
 fn rename_and_exchange() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let dir = fs.mkdir(ROOT, b"dir")?;
     let sub = fs.mkdir(dir, b"sub")?;
     let old = fs.file(ROOT, b"out", &[3; 65536])?;
@@ -621,7 +647,7 @@ fn rename_and_exchange() -> Result<()> {
     fs.rename(dir, b"tmp", dir, b"built", RENAME_NOREPLACE)?;
     fs.rename(dir, b"built", ROOT, b"out", 0)?;
     fs.fsync(id)?;
-    let mut fs = Volume::mount(fs.disk)?;
+    let mut fs = mount(fs.disk)?;
     assert_eq!(fs.lookup(ROOT, b"out")?, id);
     assert_eq!(fs.stat(old), Err(Error::Missing));
     assert_eq!(fs.lookup(dir, b"built"), Err(Error::Missing));
@@ -629,7 +655,7 @@ fn rename_and_exchange() -> Result<()> {
     check(&mut fs, id, &[7; BLOCK]);
     fs.rename(ROOT, b"out", dir, b"sub", RENAME_EXCHANGE)?;
     fs.checkpoint()?;
-    let fs = Volume::mount(fs.disk)?;
+    let fs = mount(fs.disk)?;
     assert_eq!(fs.lookup(ROOT, b"out")?, sub);
     assert_eq!(fs.lookup(dir, b"sub")?, id);
     Ok(())
@@ -637,7 +663,7 @@ fn rename_and_exchange() -> Result<()> {
 
 #[test]
 fn truncate_preserves_prefix_and_clears_tail() -> Result<()> {
-    let mut fs = Volume::format(Disk::default())?;
+    let mut fs = format_disk(Disk::default())?;
     let mut data = vec![5; 65537];
     let id = fs.file_with_mode(ROOT, b"x", &data, true)?;
     assert_eq!(fs.truncate(ROOT, 0), Err(Error::Invalid));
@@ -660,11 +686,11 @@ fn truncate_preserves_prefix_and_clears_tail() -> Result<()> {
         data.resize(size, 0);
         check(&mut fs, id, &data);
         fs.fsync(id)?;
-        fs = Volume::mount(fs.disk)?;
+        fs = mount(fs.disk)?;
         assert!(fs.executable(id)?);
         check(&mut fs, id, &data);
         fs.checkpoint()?;
-        fs = Volume::mount(fs.disk)?;
+        fs = mount(fs.disk)?;
         check(&mut fs, id, &data);
         if size != 0 {
             fs.write(id, size - 1, &[9])?;
