@@ -16,7 +16,9 @@ pub fn installed(test: impl Fn()) {
         // the same environment, including its fork and exec descendants.
         std::env::remove_var(CACHE);
         test();
-        std::fs::create_dir(DIR).unwrap();
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(DIR)
+            .unwrap();
         std::env::set_var(CACHE, DIR);
         test();
         test();

@@ -114,7 +114,9 @@ fn library() {
 
 fn main() {
     installed_once(|| {
-        fs::create_dir(DIR).unwrap();
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+            .create(DIR)
+            .unwrap();
         let cold = counts(TRUE, &[]);
         let warm = counts(TRUE, &[]);
 

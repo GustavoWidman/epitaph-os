@@ -19,7 +19,9 @@ const CACHE: &str = "EPITAPH_TRANSLATOR_CACHE";
 const DIR: &str = "/tmp/timing-cache";
 fn clear() {
     let _ = fs::remove_dir_all(DIR);
-    fs::create_dir(DIR).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .create(DIR)
+        .unwrap();
 }
 
 const INPUT: &str = "/tmp/input";
