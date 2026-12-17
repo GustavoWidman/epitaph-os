@@ -3,7 +3,7 @@ core::arch::global_asm!(include_str!("../../asm/x86_64_exception.asm"));
 #[cfg(all(not(test), feature = "ktest"))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_gdbstub_exception_test.asm"));
 
-use core::fmt;
+use core::{arch::asm, fmt};
 
 use abi::Signal;
 
@@ -64,6 +64,13 @@ unsafe extern "C" {
     fn x86_64_debug_entry();
     #[cfg(feature = "ktest")]
     fn gdbstub_exception_test_loop() -> !;
+}
+
+/// Raises an exception that nothing handles, nor what comes of that, on which
+/// the CPU shuts down and the chipset resets the machine.
+pub(super) fn fault_for_good() -> ! {
+    idt::unload();
+    unsafe { asm!("ud2", options(noreturn, nomem, nostack)) }
 }
 
 static IDT: SyncUnsafeCell<[IdtEntry; 256]> =
