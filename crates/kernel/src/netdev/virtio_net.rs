@@ -958,13 +958,12 @@ impl Device for Net {
         if tx.retry.is_none() && tx.discipline.queue.bypass(&pending) {
             Self::reclaim(&mut tx);
             if tx.limit.available() && tx.queue.ring.free() != 0 {
-                let bytes = pending.frame.len() as u32;
+                tx.discipline.queue.sent_direct(&pending);
                 let Some(slot) = self.prepare(pending.frame) else {
                     return self.count(Count::SendError);
                 };
                 match self.add(&mut tx, slot) {
                     Ok(()) => {
-                        tx.discipline.queue.stats.sent(bytes);
                         // A deferred doorbell rings only the local queue.
                         let waits = || index == own && self.bell.get().is_some_and(|bell| bell.waits());
                         if tx.queue.ring.unpublished() < MOST_UNTOLD && waits() {

@@ -174,7 +174,9 @@ impl Expiry for Wake {
             .as_mut()
             .is_some_and(|q| q.expired(key))
         {
-            drain(&port);
+            if let Some(interface) = port.interface() {
+                run(&interface, None);
+            }
         }
     }
 }
@@ -213,8 +215,11 @@ impl Interface {
         }
     }
     pub fn qdisc_name(&self) -> &'static str {
-        if self.tx_queues() > 1 && self.device().is_some_and(|d| d.hardware().is_some()) {
+        if self.multiqueue() {
             return "mq";
+        }
+        if !self.traffic.active() && self.device().is_none_or(|d| d.hardware().is_none()) {
+            return "noqueue";
         }
         let mut name = "noqueue";
         self.discipline(0, |q| name = q.queue.kind.name());
@@ -225,40 +230,43 @@ impl Interface {
 /// Run a configured software link. Packets sent in answer to one of
 /// these join the same queue and are taken by the outermost drain.
 pub fn send(interface: &Interface, p: Pending) {
-    {
-        let mut state = interface.traffic.state.lock();
-        let Some(q) = state.as_mut() else {
-            return;
-        };
+    run(interface, Some(p));
+}
+
+fn run(interface: &Interface, incoming: Option<Pending>) {
+    let port = &interface.port;
+    let mut state = port.traffic.state.lock();
+    let Some(q) = state.as_mut() else {
+        return;
+    };
+    if let Some(p) = incoming {
         if matches!(q.queue.kind, Kind::Noqueue) {
             drop(state);
             deliver(interface, p);
             return;
         }
-        let before = q.queue.stats.drops;
-        q.queue.enqueue(p, time::now().as_nanos());
-        for _ in before..q.queue.stats.drops {
-            interface.count(Count::SendDropped);
+        if !q.running && q.queue.bypass(&p) {
+            q.running = true;
+            q.queue.sent_direct(&p);
+            drop(state);
+            deliver(interface, p);
+            state = port.traffic.state.lock();
+        } else {
+            let before = q.queue.stats.drops;
+            q.queue.enqueue(p, time::now().as_nanos());
+            for _ in before..q.queue.stats.drops {
+                interface.count(Count::SendDropped);
+            }
+            if q.running {
+                return;
+            }
+            q.running = true;
         }
-        if q.running {
-            return;
-        }
+    } else if q.running {
+        return;
+    } else {
+        q.running = true;
     }
-    drain(&interface.port);
-}
-
-fn drain(port: &Arc<Port>) {
-    let Some(interface) = port.interface() else {
-        return;
-    };
-    let mut state = port.traffic.state.lock();
-    let Some(q) = state.as_mut() else {
-        return;
-    };
-    if q.running {
-        return;
-    }
-    q.running = true;
     loop {
         let Some(q) = state.as_mut() else {
             return;
@@ -274,7 +282,7 @@ fn drain(port: &Arc<Port>) {
             return;
         };
         drop(state);
-        deliver(&interface, p);
+        deliver(interface, p);
         state = port.traffic.state.lock();
     }
 }
