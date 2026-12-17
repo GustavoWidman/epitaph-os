@@ -87,6 +87,53 @@ const PAGE: u8 = 8;
 const LOGGED: u8 = 9;
 type Change = (Key, Option<Vec<u8>>);
 
+// Keep data in the page cache until a barrier needs a contiguous record.
+// A checkpoint can commit fresh allocations without assembling that record.
+#[derive(Default)]
+struct Pending {
+    items: Vec<u8>,
+    runs: Vec<(usize, Rc<Vec<u8>>, usize)>,
+    data_len: usize,
+}
+
+impl Pending {
+    fn item(&mut self, key: Key, value: Option<&[u8]>) {
+        key.encode(&mut self.items);
+        self.items
+            .extend(value.map_or(u32::MAX, |v| v.len() as u32).to_le_bytes());
+        if !matches!(key.1, PAGE | LOGGED) {
+            if let Some(v) = value {
+                self.items.extend(v);
+            }
+        }
+    }
+
+    fn data(&mut self, run: Rc<Vec<u8>>, len: usize) {
+        self.runs.push((self.items.len(), run, len));
+        self.data_len += len;
+    }
+
+    fn size(&self) -> usize {
+        20 + self.items.len() + self.data_len
+    }
+
+    fn encode(&self, record: &mut Vec<u8>) {
+        let mut start = 0;
+        for (at, data, len) in &self.runs {
+            record.extend_from_slice(&self.items[start..*at]);
+            record.extend_from_slice(&data[..*len]);
+            start = *at;
+        }
+        record.extend_from_slice(&self.items[start..]);
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.runs.clear();
+        self.data_len = 0;
+    }
+}
+
 pub struct Volume<D> {
     disk: D,
     tree: Tree,
@@ -100,7 +147,8 @@ pub struct Volume<D> {
     head: u32,
     used: u32,
     chain: u32,
-    pending: Vec<u8>,
+    pending: Pending,
+    buffer: Vec<u8>,
     in_place: bool,
 }
 
@@ -118,7 +166,8 @@ impl<D: Device> Volume<D> {
             head: 0,
             used: 0,
             chain: 0,
-            pending: vec![0; 16],
+            pending: Pending::default(),
+            buffer: Vec::new(),
             in_place: false,
         })
     }
@@ -181,38 +230,29 @@ impl<D: Device> Volume<D> {
     // A record starts at a sector boundary. Several changes can share the
     // record up to a durability barrier. Never rewrite a flushed tail sector.
     fn record(&mut self, changes: Vec<Change>) -> Result<()> {
-        for (key, value) in &changes {
-            key.encode(&mut self.pending);
-            self.pending.extend(
-                value
-                    .as_ref()
-                    .map_or(u32::MAX, |v| v.len() as u32)
-                    .to_le_bytes(),
-            );
-            if let Some(v) = value {
-                self.pending.extend(v);
-            }
-        }
         self.apply(changes, false)?;
-        if self.used + (self.pending.len() + 4).div_ceil(SECTOR) as u32 >= LOG / 3 {
+        if self.used + self.pending.size().div_ceil(SECTOR) as u32 >= LOG / 3 {
             self.checkpoint()?;
         }
         Ok(())
     }
 
     fn write_log(&mut self) -> Result<()> {
-        if self.pending.len() == 16 {
+        if self.pending.items.is_empty() {
             return Ok(());
         }
-        let size = self.pending.len() + 4;
+        let size = self.pending.size();
         let sectors = size.div_ceil(SECTOR) as u32;
         if sectors > LOG - self.used {
             return Err(Error::Full);
         }
-        let record = &mut self.pending;
-        record[..4].copy_from_slice(&(size as u32).to_le_bytes());
-        record[4..12].copy_from_slice(&(self.generation + 1).to_le_bytes());
-        record[12..16].copy_from_slice(&self.chain.to_le_bytes());
+        let record = &mut self.buffer;
+        record.clear();
+        record.reserve(sectors as usize * SECTOR);
+        record.extend((size as u32).to_le_bytes());
+        record.extend((self.generation + 1).to_le_bytes());
+        record.extend(self.chain.to_le_bytes());
+        self.pending.encode(record);
         self.chain = crc(record);
         record.extend(self.chain.to_le_bytes());
         record.resize(sectors as usize * SECTOR, 0);
@@ -223,7 +263,7 @@ impl<D: Device> Volume<D> {
         if split < record.len() {
             self.disk.write_sectors(LOG_START, &record[split..])?;
         }
-        record.truncate(16);
+        self.pending.clear();
         self.generation += 1;
         self.used += sectors;
         Ok(())
@@ -289,11 +329,23 @@ impl<D: Device> Volume<D> {
         self.disk.flush()
     }
 
-    fn cache_run(&mut self, block: u32, data: Vec<u8>, start: usize) {
+    fn cache_run(
+        &mut self,
+        block: u32,
+        mut data: Vec<u8>,
+        start: usize,
+        replay: bool,
+    ) -> Rc<Vec<u8>> {
+        let len = data.len();
+        data.resize(start + (len - start).next_multiple_of(BLOCK), 0);
         let run = Rc::new(data);
+        if !replay {
+            self.pending.data(run.clone(), len);
+        }
         for (i, at) in (start..run.len()).step_by(BLOCK).enumerate() {
             self.pages.insert(block + i as u32, (run.clone(), at));
         }
+        run
     }
 
     fn write_pages(&mut self) -> Result<()> {
@@ -334,7 +386,7 @@ impl<D: Device> Volume<D> {
             self.disk.flush()?;
             self.in_place = false;
         } else {
-            self.pending.truncate(16);
+            self.pending.clear();
         }
         self.write_pages()?;
         let slot = 1 - self.slot;

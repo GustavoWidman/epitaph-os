@@ -443,9 +443,12 @@ impl<D: Device> Volume<D> {
 
     pub(super) fn apply(&mut self, changes: Vec<Change>, replay: bool) -> Result<()> {
         for (mut key, value) in changes {
+            if !replay {
+                self.pending.item(key, value.as_deref());
+            }
             match key.1 {
                 LOGGED => {
-                    let mut data = value.ok_or(Error::Corrupt)?;
+                    let data = value.ok_or(Error::Corrupt)?;
                     let mut bytes = data.as_slice();
                     let block = u32le(&mut bytes)?;
                     if bytes.is_empty() || bytes.len() > RUN {
@@ -455,9 +458,8 @@ impl<D: Device> Volume<D> {
                     if replay {
                         self.space.claim(block, count as u32)?;
                     }
-                    data.resize(4 + count * BLOCK, 0);
-                    let v = self.descriptor(block, &data[4..]);
-                    self.cache_run(block, data, 4);
+                    let run = self.cache_run(block, data, 4, replay);
+                    let v = self.descriptor(block, &run[4..]);
                     key.1 = EXTENT;
                     self.tree.set(key, Some(v));
                     continue;
@@ -491,7 +493,7 @@ impl<D: Device> Volume<D> {
                         let at = 12 + 4 * (pos + i);
                         v[at..at + 4].copy_from_slice(&crc(page).to_le_bytes());
                     }
-                    self.cache_run(block, data, 0);
+                    self.cache_run(block, data, 0, replay);
                     self.in_place = true;
                     continue;
                 }
