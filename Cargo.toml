@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["userspace/tests/cairn-loads"]
 members = [
   "crates/abi",
   "crates/ata",

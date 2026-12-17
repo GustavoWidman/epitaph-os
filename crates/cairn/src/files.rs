@@ -12,10 +12,11 @@ fn kind(tag: u8) -> Result<Kind> {
     }
 }
 
-pub(super) fn inode(kind: Kind, size: usize, generation: u64) -> Vec<u8> {
+pub(super) fn inode(kind: Kind, size: usize, generation: u64, executable: bool) -> Vec<u8> {
     let mut v = vec![kind as u8];
     v.extend((size as u64).to_le_bytes());
     v.extend(generation.to_le_bytes());
+    v.push(u8::from(executable));
     v
 }
 
@@ -115,21 +116,41 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn mkdir(&mut self, parent: u64, name: &[u8]) -> Result<u64> {
-        self.create(parent, name, Kind::Directory, &[])
+        self.create(parent, name, Kind::Directory, &[], false)
     }
 
     pub fn file(&mut self, parent: u64, name: &[u8], data: &[u8]) -> Result<u64> {
-        self.create(parent, name, Kind::File, data)
+        self.file_with_mode(parent, name, data, false)
+    }
+    pub fn file_with_mode(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        data: &[u8],
+        executable: bool,
+    ) -> Result<u64> {
+        self.create(parent, name, Kind::File, data, executable)
+    }
+    pub fn executable(&self, id: u64) -> Result<bool> {
+        let v = self.tree.get(Key(id, INODE, 0)).ok_or(Error::Missing)?;
+        Ok(*v.get(17).ok_or(Error::Corrupt)? != 0)
     }
 
     pub fn symlink(&mut self, parent: u64, name: &[u8], target: &[u8]) -> Result<u64> {
         if target.len() > INLINE_LIMIT {
             return Err(Error::Invalid);
         }
-        self.create(parent, name, Kind::Symlink, target)
+        self.create(parent, name, Kind::Symlink, target, false)
     }
 
-    fn create(&mut self, parent: u64, name: &[u8], kind: Kind, data: &[u8]) -> Result<u64> {
+    fn create(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        kind: Kind,
+        data: &[u8],
+        executable: bool,
+    ) -> Result<u64> {
         if self.stat(parent)?.0 != Kind::Directory
             || name.is_empty()
             || name.len() > 255
@@ -152,7 +173,7 @@ impl<D: Device> Volume<D> {
             (Key(id, PARENT, parent), Some(name.to_vec())),
             (
                 Key(id, INODE, 0),
-                Some(inode(kind, data.len(), self.generation + 1)),
+                Some(inode(kind, data.len(), self.generation + 1, executable)),
             ),
         ];
         if kind != Kind::Directory {
@@ -349,7 +370,12 @@ impl<D: Device> Volume<D> {
         }
         changes.push((
             Key(id, INODE, 0),
-            Some(inode(kind, size.max(end), self.generation + 1)),
+            Some(inode(
+                kind,
+                size.max(end),
+                self.generation + 1,
+                self.executable(id)?,
+            )),
         ));
         self.record(changes)
     }
