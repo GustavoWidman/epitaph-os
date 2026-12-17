@@ -455,6 +455,8 @@ fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u6
             }
             Ok(0)
         }
+        FcntlCmd::F_GETLEASE => locks::leases::get(&*files.get(fd)?),
+        FcntlCmd::F_SETLEASE => locks::leases::set(&*files.get(fd)?, fd, arg as i32),
         FcntlCmd::F_GETSIG => Ok(sigio::signal(&*files.get(fd)?).into()),
         FcntlCmd::F_SETSIG => sigio::set_signal(&*files.get(fd)?, arg as u32).map(|()| 0),
         FcntlCmd::F_SETOWN => set_owner(&files.get(fd)?, arg as i32),

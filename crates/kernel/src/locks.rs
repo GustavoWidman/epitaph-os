@@ -1,4 +1,4 @@
-//! Advisory file locks: `flock`, and the record locks of `fcntl`.
+//! File leases, `flock`, and the record locks of `fcntl`.
 //!
 //! An open file description owns what `flock` and the `F_OFD_*` commands
 //! take and gives it up when its last descriptor closes. The descriptor
@@ -8,6 +8,8 @@
 //!
 //! A file has an entry here while something holds or awaits a lock on it.
 //! Whoever does keeps the file open, so its inode's address names it.
+
+pub mod leases;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 
@@ -44,6 +46,7 @@ struct State {
     /// What `flock` took, each of the whole file.
     whole: Locks<Owner>,
     records: Locks<Owner>,
+    leases: leases::Leases,
 }
 
 impl State {
@@ -150,7 +153,10 @@ impl Entry {
     }
 
     fn existing(file: &OpenFile) -> Option<Self> {
-        let key = key(file).ok()?;
+        Self::by_key(key(file).ok()?)
+    }
+
+    fn by_key(key: usize) -> Option<Self> {
         let locks = bucket(key).lock().get(&key)?.clone();
         Some(Self {
             key,
@@ -223,7 +229,10 @@ impl Drop for Entry {
         self.locks = None;
         let unused = files.get(&self.key).is_some_and(|locks| {
             let state = locks.state.lock();
-            Arc::strong_count(locks) == 1 && state.whole.is_empty() && state.records.is_empty()
+            Arc::strong_count(locks) == 1
+                && state.whole.is_empty()
+                && state.records.is_empty()
+                && state.leases.is_empty()
         });
         if unused {
             files.remove(&self.key);
@@ -426,6 +435,8 @@ fn description_released(file: &OpenFile) {
         let owner = Owner::description(file);
         entry.unlock(Space::Whole, owner, Span::FILE);
         entry.unlock(Space::Records, owner, Span::FILE);
+        let locks = entry.locks();
+        let _ = locks.state.lock().leases.release(locks, owner);
     }
 }
 
@@ -456,7 +467,8 @@ pub fn table() -> String {
             .collect();
         for entry in entries {
             let file = entry.locks();
-            let state = file.state.lock();
+            let mut state = file.state.lock();
+            state.leases.list(file, &mut out, &mut number);
             let whole = state.whole.iter().map(|held| ("FLOCK ", held));
             let records = state.records.iter().map(|held| match held.owner.pid {
                 -1 => ("OFDLCK", held),

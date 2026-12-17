@@ -46,9 +46,10 @@ pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
 pub const SI_SIGIO: i32 = -5;
 pub const SI_TKILL: i32 = -6;
-/// Why a signal that `F_SETSIG` chose came, `POLL_MSG` (3) left out.
+/// Why a signal that `F_SETSIG` chose came.
 pub const POLL_IN: i32 = 1;
 pub const POLL_OUT: i32 = 2;
+pub const POLL_MSG: i32 = 3;
 pub const POLL_ERR: i32 = 4;
 pub const POLL_PRI: i32 = 5;
 pub const POLL_HUP: i32 = 6;

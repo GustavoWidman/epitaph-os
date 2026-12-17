@@ -481,6 +481,20 @@ static SYS_FS: Table = Table {
             Entry::File(|| format!("{}\t0\t{FILE_MAX}\n", vfs::OpenFile::allocated())),
         ),
         ("inotify", Entry::Dir(&SYS_FS_INOTIFY)),
+        (
+            "lease-break-time",
+            Entry::Control(
+                || limit(&locks::leases::BREAK_TIME),
+                |text| set_limit(&locks::leases::BREAK_TIME, text),
+            ),
+        ),
+        (
+            "leases-enable",
+            Entry::Control(
+                || limit(&locks::leases::ENABLED),
+                |text| set_limit(&locks::leases::ENABLED, text),
+            ),
+        ),
         ("mqueue", Entry::Dir(&SYS_FS_MQUEUE)),
         (
             "nr_open",
