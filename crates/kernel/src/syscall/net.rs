@@ -1178,7 +1178,7 @@ fn write_control(
         },
         cut: false,
     };
-    for stamp in received.stamp.into_iter().chain(received.software) {
+    for stamp in received.timestamps() {
         control.put(stamp.kind as i32, &stamp.data);
     }
     if received.passes.cred {
