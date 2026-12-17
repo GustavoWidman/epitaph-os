@@ -264,7 +264,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         _ if w & 0x7c000000 == 0x14000000 => {
             let target = pc.wrapping_add(i.offset(0, 26, 2));
             let exit = if i.bit(31) {
-                b.write(LR, Imm(next));
+                b.write(LR, b.address(next));
                 Exit::Call(next)
             } else {
                 Exit::Direct(target)
@@ -277,7 +277,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         {
             let exit = match i.field(21, 2) {
                 1 => {
-                    b.write(LR, Imm(next));
+                    b.write(LR, b.address(next));
                     Exit::Call(next)
                 }
                 2 => Exit::Return,
@@ -318,7 +318,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             } else {
                 pc.wrapping_add(offset)
             };
-            put(b, d, Imm(addr))
+            put(b, d, b.address(addr))
         }
         _ if w & 0x1f800000 == 0x12800000 => {
             let shift = i.field(21, 2) * 16;
@@ -483,11 +483,11 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         _ if w & 0xbf000000 == 0x0d000000 => elements::single_structure(b, &i)?,
         _ if w & 0xbf200000 == 0x0c000000 => structures(b, &i)?,
         _ if w & 0x3f000000 == 0x1c000000 && i.field(30,2)<3 => {
-            let addr=Imm(pc.wrapping_add(i.offset(5,19,2)));
+            let addr=b.address(pc.wrapping_add(i.offset(5,19,2)));
             memory::transfer(b,addr,d,32<<i.field(30,2),true,true);
         }
         _ if w & 0x3b000000 == 0x18000000 && !i.bit(26) => {
-            let addr = Imm(pc.wrapping_add(i.offset(5, 19, 2)));
+            let addr = b.address(pc.wrapping_add(i.offset(5, 19, 2)));
             let value = match i.field(30, 2) {
                 0 => b.load(addr, 32),
                 1 => b.load(addr, 64),
@@ -521,7 +521,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                     return None;
                 }
                 let held = b.alu(Eq, Reg(crate::RESERVATION), tag);
-                b.step(crate::ir::Op::SkipZero(Some(m)), held, Imm(next));
+                b.step(crate::ir::Op::SkipZero(Some(m)), held, b.address(next));
                 let old = b.atomic(Atomic::Compare(crate::EXPECTED), width, addr, reg(d));
                 put(b,m, b.invert(b.alu(Eq, old, Reg(crate::EXPECTED))));
                 b.jump(Imm(next), Exit::Direct(next))
@@ -614,7 +614,7 @@ fn exclusive_pair(b: &Builder, i: &Word, next: u64) -> Option<()> {
             return None;
         }
         let held = b.alu(Eq, Reg(crate::RESERVATION), tag);
-        b.step(crate::ir::Op::SkipZero(Some(status)), held, Imm(next));
+        b.step(crate::ir::Op::SkipZero(Some(status)), held, b.address(next));
         let failed = if bits == 32 {
             let packed = b.alu(Or, b.low(reg(first), 32), b.alu(Shl, reg(second), Imm(32)));
             let old = b.atomic(Atomic::Compare(crate::EXPECTED), 64, addr, packed);

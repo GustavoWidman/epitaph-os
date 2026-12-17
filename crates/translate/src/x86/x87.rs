@@ -52,6 +52,7 @@ impl Default for FloatingStack {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 enum Binary {
     Add,
     Mul,
@@ -60,6 +61,7 @@ enum Binary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 enum Input {
     Float(u8),
     Integer(u8),
@@ -69,6 +71,7 @@ enum Input {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 enum Store {
     Float(u8),
     Integer(u8),
@@ -76,6 +79,7 @@ enum Store {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 enum Action {
     Initialize,
     Examine,
@@ -124,6 +128,7 @@ enum Action {
 /// The register operation that remains after the memory access has
 /// succeeded. Complete it before dispatching the next guest instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct X87(Action);
 
 impl FloatingStack {

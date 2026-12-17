@@ -5,6 +5,8 @@ use crate::{decode_for, emit, ir, Arch, Block, Exit, Features, Illegal, Instruct
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+mod relocate;
+
 const THRESHOLD: u64 = 32;
 
 /// Cold entries count visits before loading local registers. A promoted
@@ -35,6 +37,7 @@ const BUDGET: usize = 192;
 /// An external direct edge. The original bytes fall through to a stub
 /// which writes the destination PC and returns to the dispatcher.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct Link {
     /// Offset of the host jump.
     pub offset: usize,
@@ -44,7 +47,11 @@ pub struct Link {
 
 /// Generated control flow, including every synchronous fault site.
 #[derive(Debug)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct Unit {
+    /// Original bytes of each decoded basic block in a relocatable unit.
+    pub sources: Vec<(u64, Vec<u8>)>,
+    pub(crate) fixups: Vec<(usize, Fixup)>,
     // The address is embedded in code, so the allocation must outlive
     // all links. The emitted load and store are individually aligned.
     // A lost decrement can delay promotion and has no other effect.
@@ -71,7 +78,16 @@ pub struct Unit {
     pub(crate) layout: emit::profile::Layout,
 }
 
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
+pub(crate) enum Fixup {
+    Guest(u64),
+    Counter,
+    Token(usize),
+}
+
 pub(super) struct Node {
+    pub source: Vec<u8>,
     pub pc: u64,
     pub instructions: Vec<Instruction>,
     pub exit: Exit,
@@ -107,8 +123,10 @@ fn graph<B: AsRef<[u8]>>(
     while cursor < queue.len() && nodes.len() < limit && count < BUDGET {
         let pc = queue[cursor];
         cursor += 1;
-        let Some((mut instructions, exit)) =
-            fetch(pc).and_then(|b| decode_for(guest, host, features, pc, b.as_ref()).ok())
+        let bytes = fetch(pc);
+        let Some((mut instructions, exit, len)) = bytes
+            .as_ref()
+            .and_then(|b| decode_for(guest, host, features, pc, b.as_ref()).ok())
         else {
             if pc == start {
                 return Err(Illegal { pc });
@@ -173,7 +191,28 @@ fn graph<B: AsRef<[u8]>>(
                 }
             }
         }
+        // Direct targets have become graph edges. The remaining
+        // immediate PC writes are continuations of dispatcher exits.
+        if features.relocatable
+            && matches!(
+                exit,
+                Exit::Trap | Exit::Breakpoint | Exit::Counter(_) | Exit::X87(_) | Exit::Fma(_)
+            )
+        {
+            for (slot, v) in &mut last.writes {
+                if *slot == PC {
+                    if let Value::Imm(pc) = *v {
+                        *v = Value::Address(pc);
+                    }
+                }
+            }
+        }
         nodes.push(Node {
+            source: if features.relocatable {
+                bytes.unwrap().as_ref()[..len].to_vec()
+            } else {
+                Vec::new()
+            },
             pc,
             instructions,
             exit,
@@ -320,7 +359,11 @@ pub fn tiered_unit<B: AsRef<[u8]>>(
         }
     }
     let remaining = matches!(tier, Tier::Cold).then(|| Box::new(AtomicU64::new(THRESHOLD)));
-    Ok(emit::unit(guest, host, features, base, &nodes, remaining))
+    let mut unit = emit::unit(guest, host, features, base, &nodes, remaining);
+    if features.relocatable {
+        unit.sources = nodes.into_iter().map(|n| (n.pc, n.source)).collect();
+    }
+    Ok(unit)
 }
 
 /// Put an independent comparison next to its branch so x86 can

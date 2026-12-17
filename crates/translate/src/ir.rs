@@ -9,6 +9,7 @@ use core::cell::{Cell, RefCell};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Value {
     Imm(u64),
+    Address(u64),
     Reg(u8),
     Temp(usize),
 }
@@ -223,6 +224,7 @@ pub(super) struct Instruction {
 pub(super) struct Builder {
     pub forms: RefCell<Forms>,
     pub(super) guest: Arch,
+    pub(super) relocatable: bool,
     pub(super) native_sse: bool,
     pub(super) guest_bit_counts: bool,
     pub(super) exit: Cell<Option<Exit>>,
@@ -242,6 +244,7 @@ impl Builder {
         Self {
             forms: RefCell::default(),
             guest,
+            relocatable: false,
             native_sse: false,
             guest_bit_counts: false,
             exit: Cell::new(None),
@@ -296,8 +299,16 @@ impl Builder {
         });
         Temp(id)
     }
+    pub(super) fn address(&self, pc: u64) -> Value {
+        if self.relocatable {
+            Address(pc)
+        } else {
+            Imm(pc)
+        }
+    }
     pub(super) fn alu(&self, op: Alu, a: Value, b: Value) -> Value {
         match (a, b, op) {
+            (Address(x), Imm(y), Add) | (Imm(y), Address(x), Add) => Address(x.wrapping_add(y)),
             (Imm(x), Imm(y), _) => Imm(op.eval(x, y)),
             (_, Imm(0), Add | Sub | Or | Xor | Shl | Shr | Sar) | (_, Imm(u64::MAX), And) => a,
             (_, Imm(0), And | Mul) => Imm(0),
@@ -542,7 +553,7 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
         let mut mark = |v| match v {
             Reg(r) => live |= 1 << r,
             Temp(t) => i.steps[t].live = true,
-            Imm(_) => {}
+            Imm(_) | Address(_) => {}
         };
         for &write in &i.writes {
             if keep(&write) {
@@ -576,7 +587,7 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
                     match arg {
                         Reg(r) => live |= 1 << r,
                         Temp(t) => defs[t].live = true,
-                        Imm(_) => {}
+                        Imm(_) | Address(_) => {}
                     }
                 }
             }

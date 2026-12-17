@@ -12,7 +12,7 @@ profile = ["translate/profile"]
 
 [dependencies]
 abi = { path = "../../crates/abi" }
-translate = { path = "../../crates/translate" }
+translate = { path = "../../crates/translate", features = ["persist"] }
 epitaph = { path = "../epitaph" }
 
 [profile.release]

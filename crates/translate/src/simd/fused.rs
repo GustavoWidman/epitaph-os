@@ -7,6 +7,7 @@ use crate::{ir::mask, Mxcsr, State};
 /// A fused operation whose memory operand has already been captured.
 /// The dispatcher can complete it without touching guest memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub struct Fma {
     pub(crate) dst: u8,
     pub(crate) operands: Operands,
@@ -15,6 +16,7 @@ pub struct Fma {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub(crate) enum Operands {
     X86 {
         input: u8,

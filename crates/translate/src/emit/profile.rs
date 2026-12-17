@@ -9,12 +9,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Offsets of the scalar and optional grouped repeat loop heads.
 #[derive(Clone, Copy, Default, Debug)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub(super) struct Iterations {
     pub(super) scalar: usize,
     pub(super) wide: Option<(usize, u8)>,
 }
 
 #[derive(Default, Debug)]
+#[cfg_attr(feature = "persist", derive(bincode::Encode, bincode::Decode))]
 pub(crate) struct Layout {
     pub(super) nodes: Vec<(usize, usize)>,
     pub(super) misses: Vec<usize>,

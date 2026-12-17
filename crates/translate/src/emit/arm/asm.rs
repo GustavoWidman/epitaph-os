@@ -223,6 +223,16 @@ pub(super) fn branch(bytes: i64) -> Option<u32> {
 }
 
 impl Arm {
+    pub(super) fn literal(&mut self, reg: u32, x: u64, kind: crate::unit::Fixup) {
+        if self.relocations.base.is_none() {
+            return self.constant(reg, x);
+        }
+        self.relocations.fields.push((self.code.len(), kind));
+        for half in 0..4 {
+            let op = if half == 0 { 0xd2800000 } else { 0xf2800000 };
+            self.word(op | (half << 21) | (((x >> (16 * half)) as u32 & 0xffff) << 5) | reg);
+        }
+    }
     pub(super) fn constant(&mut self, reg: u32, x: u64) {
         if x > 0xffff {
             if let Some(field) = bitmask(x, 64) {

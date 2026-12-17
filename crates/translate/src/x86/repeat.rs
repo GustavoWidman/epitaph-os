@@ -10,7 +10,7 @@ impl Reader<'_> {
         let width = if self.short_addr { 32 } else { 64 };
         let count = b.low(Reg(RCX), width);
         if self.repeat != 0 {
-            b.step(crate::ir::Op::SkipZero(None), count, Imm(self.next()));
+            b.step(crate::ir::Op::SkipZero(None), count, b.address(self.next()));
         }
         let size = u64::from(bits / 8);
         let step = b.select(Reg(D), Imm(size.wrapping_neg()), Imm(size));

@@ -9,10 +9,10 @@ impl X86 {
         let room = self.jump_equal(true);
         self.mov(4, 15);
         self.bind_short(room);
-        if next as i32 as u64 == next {
+        if self.relocations.base.is_none() && next as i32 as u64 == next {
             self.push_immediate(next as u32);
         } else {
-            self.materialize(0, Place::Immediate(next));
+            self.materialize(0, Place::Address(next));
             self.push(0);
         }
     }
