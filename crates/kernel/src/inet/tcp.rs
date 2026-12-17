@@ -546,7 +546,7 @@ impl TcpSocket {
         // sender's buffer. A user timeout needs the peer's actual window.
         connection.config.user_timeout.is_zero()
             && connection.is_up_to_date()
-            && !state.group.active()
+            && !state.group.needs_segments()
             && pair.is_open()
             && !self.net.watches_lo()
             && state.local_path == Some(self.net.generation())
@@ -1062,12 +1062,17 @@ impl TcpSocket {
             return Err(bytes);
         };
         let taken = bytes.len();
+        let Some(count) = pair.peer_group().and_then(|peer| state.group.direct(peer)) else {
+            return Err(bytes);
+        };
         if let Some(tell) = pair.give(bytes)? {
             *given = Some(tell.after(given.take()));
         }
         connection.handed_over(now(), taken);
-        self.net
-            .count_straight(connection.remote(), taken, connection.mss());
+        let (packets, bytes) =
+            self.net
+                .count_straight(connection.remote(), taken, connection.mss());
+        count(packets, bytes);
         Ok(())
     }
 

@@ -113,7 +113,17 @@ enum Op {
     Exit,
 }
 
+/// A constant-key addition to a permanent array entry. An update either
+/// counts a fixed amount per packet or adds the packet length.
+struct Counter {
+    map: usize,
+    key: [u8; 4],
+    word: usize,
+    amount: Option<u64>,
+}
+
 pub struct Program {
+    accounting: Option<Vec<Counter>>,
     raw: Vec<Instruction>,
     ops: Vec<Op>,
     maps: Vec<Arc<dyn Map>>,
@@ -356,10 +366,42 @@ impl Program {
             };
             ops.push(op);
         }
-        Ok(Self { raw, ops, maps })
+        let accounting = accounting(&ops, &maps);
+        Ok(Self {
+            raw,
+            ops,
+            maps,
+            accounting,
+        })
+    }
+
+    pub fn only_counts(&self) -> bool {
+        self.accounting.is_some()
+    }
+
+    /// A local TCP write can account for several segments together.
+    pub fn count(&self, packets: u64, bytes: u64) {
+        let Some(counters) = &self.accounting else {
+            return;
+        };
+        for counter in counters {
+            let Some(entry) = self.maps[counter.map].lookup(&counter.key) else {
+                continue;
+            };
+            if let Some(word) = entry.words().get(counter.word) {
+                let n = counter
+                    .amount
+                    .map_or(bytes, |amount| packets.wrapping_mul(amount));
+                word.fetch_add(n, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn allows(&self, packet: &impl Packet) -> bool {
+        if self.only_counts() {
+            self.count(1, packet.length().into());
+            return true;
+        }
         let mut registers = [0u64; 11];
         let mut stack = [0u8; STACK];
         let mut entry = None;
@@ -412,4 +454,80 @@ impl Program {
         }
         false
     }
+}
+
+/// Evaluate the checked operations once with unknown context fields. If
+/// every branch is constant, the program accepts, and the only effects are
+/// array additions, those additions alone suffice on the packet path.
+fn accounting(ops: &[Op], maps: &[Arc<dyn Map>]) -> Option<Vec<Counter>> {
+    #[derive(Clone, Copy)]
+    enum Scalar {
+        Constant(u64),
+        Length,
+        Unknown,
+    }
+    impl Scalar {
+        fn known(self) -> Option<u64> {
+            match self {
+                Self::Constant(n) => Some(n),
+                _ => None,
+            }
+        }
+    }
+    use Scalar::*;
+    let mut registers = [Unknown; 11];
+    let mut stack = [0; STACK];
+    let mut entry = None;
+    let mut counters = Vec::new();
+    let mut pc = 0;
+    while let Some(op) = ops.get(pc) {
+        pc += 1;
+        match *op {
+            Op::Skip => {}
+            Op::Set(to, n) => registers[to] = Constant(n),
+            Op::Copy(to, from) => registers[to] = registers[from],
+            Op::Or(to, n) => registers[to] = Constant(u64::from(registers[to].known()? as u32 | n)),
+            Op::Length(to) => registers[to] = Length,
+            Op::Protocol(to) => registers[to] = Unknown,
+            Op::Store(start, from) => stack[start..start + 4]
+                .copy_from_slice(&(registers[from].known()? as u32).to_ne_bytes()),
+            Op::StoreImmediate(start, value) => stack[start..start + 4].copy_from_slice(&value),
+            Op::LoadBytes(..) => return None,
+            Op::Lookup(map, ref range) => {
+                let key: [u8; 4] = stack[range.clone()].try_into().ok()?;
+                let crate::map::Value::Array(_) = maps[map].lookup(&key)? else {
+                    return None;
+                };
+                entry = Some((map, key));
+                registers[0] = Constant(1);
+            }
+            Op::Add(word, from) => {
+                let (map, key) = entry?;
+                let amount = match registers[from] {
+                    Constant(n) => Some(n),
+                    Length => None,
+                    Unknown => return None,
+                };
+                counters.push(Counter {
+                    map,
+                    key,
+                    word,
+                    amount,
+                });
+            }
+            Op::Branch {
+                register,
+                value,
+                equal,
+                target,
+            } => {
+                if (registers[register].known()? == value) == equal {
+                    pc = target;
+                }
+            }
+            Op::Jump(target) => pc = target,
+            Op::Exit => return (registers[0].known()? == 1).then_some(counters),
+        }
+    }
+    None
 }

@@ -3,30 +3,47 @@
 //! the hierarchy.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use bpf::skb;
 use cgroup::devices::{Filter, Hook, Program};
 use net::{ip::Datagram, Bytes, Packet};
 
 use super::{with_tree, Id, Tree};
-use crate::{process, sync::IrqSpinLock};
+use crate::{
+    process,
+    sync::{IrqSpinLock, IrqSpinLockGuard},
+};
 
 #[derive(Default)]
 struct Chain {
-    active: AtomicBool,
+    mode: AtomicU8,
     programs: IrqSpinLock<Vec<Arc<Filter>>>,
 }
 
 impl Chain {
     fn replace(&self, filters: Vec<Arc<Filter>>) {
-        let active = !filters.is_empty();
+        let mode = if filters.is_empty() {
+            0
+        } else if only_counts(&filters) {
+            1
+        } else {
+            2
+        };
         *self.programs.lock() = filters;
-        self.active.store(active, Ordering::Release);
+        self.mode.store(mode, Ordering::Release);
     }
 
     fn active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.mode.load(Ordering::Acquire) != 0
+    }
+
+    fn direct(&self) -> Option<Counts<'_>> {
+        if !self.active() {
+            return Some(Counts(None));
+        }
+        let filters = self.programs.lock();
+        only_counts(&filters).then_some(Counts(Some(filters)))
     }
 
     fn allows(&self, data: Data) -> bool {
@@ -40,6 +57,14 @@ impl Chain {
         allow
     }
 }
+
+fn only_counts(filters: &[Arc<Filter>]) -> bool {
+    filters
+        .iter()
+        .all(|filter| matches!(&filter.program,Program::Packet(p) if p.only_counts()))
+}
+
+struct Counts<'a>(Option<IrqSpinLockGuard<'a, Vec<Arc<Filter>>>>);
 
 #[derive(Default)]
 pub struct PacketFilters {
@@ -68,8 +93,27 @@ impl PacketFilters {
         })
     }
 
-    pub fn active(&self) -> bool {
-        self.ingress.active() || self.egress.active()
+    pub fn needs_segments(&self) -> bool {
+        self.ingress.mode.load(Ordering::Acquire) == 2
+            || self.egress.mode.load(Ordering::Acquire) == 2
+    }
+
+    /// Hold the two lists through delivery so a concurrent attachment
+    /// cannot turn a count into an unchecked drop. Always take egress first.
+    pub fn direct<'a>(&'a self, peer: &'a Self) -> Option<impl FnOnce(usize, usize) + 'a> {
+        let out = self.egress.direct()?;
+        let input = peer.ingress.direct()?;
+        Some(move |packets, bytes| {
+            for list in [out, input] {
+                if let Some(filters) = list.0 {
+                    for filter in filters.iter() {
+                        if let Program::Packet(p) = &filter.program {
+                            p.count(packets as u64, bytes as u64);
+                        }
+                    }
+                }
+            }
+        })
     }
 
     pub fn sender(self: &Arc<Self>) -> Option<Arc<Self>> {
