@@ -21,6 +21,10 @@ const PING_BYTES: usize = 64;
 
 fn main() {
     let mut report = bench::report();
+    // The first streams after a boot go through memory that nothing has
+    // touched yet. In a virtual machine, above all in one inside another,
+    // that takes the host longer than the streams take.
+    tcp_throughput(4);
     report("tcp_throughput_1stream", tcp_throughput(1), "MiB/s");
     report("tcp_throughput_4streams", tcp_throughput(4), "MiB/s");
     report("tcp_connect_accept_close", connection_rate(), "conn/s");
