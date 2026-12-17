@@ -7,7 +7,7 @@ const DIR: &str = "/tmp/translations";
 const CACHE: &str = "EPITAPH_TRANSLATOR_CACHE";
 const TRUE: &str = "/nix/profile/bin/true";
 
-fn counts(path: &str, args: &[&str]) -> (usize, usize) {
+fn counts(path: &str, args: &[&str]) -> (usize, usize, usize) {
     let output = Command::new(path)
         .args(args)
         .env(CACHE, DIR)
@@ -27,7 +27,7 @@ fn counts(path: &str, args: &[&str]) -> (usize, usize) {
             .unwrap()
     };
     assert!(log.contains("dirty=false"), "{path} {args:?} {log:?}");
-    (field("generated="), field("restored="))
+    (field("generated="), field("restored="), field("relocated="))
 }
 
 fn image(result: u32) -> Vec<u8> {
@@ -62,7 +62,7 @@ fn image(result: u32) -> Vec<u8> {
         .map(u32::to_le_bytes)
         .concat()
     };
-    file[4084..4084 + code.len()].copy_from_slice(&code);
+    file[4088..4088 + code.len()].copy_from_slice(&code);
     file
 }
 
@@ -80,7 +80,7 @@ fn library() {
     }
     let cold = counts(&program, &["a", "1"]);
     let warm = counts(&program, &["b", "1"]);
-    assert!(warm.1 > 0 && warm.0 < cold.0, "{cold:?} {warm:?}");
+    assert!(warm.2 > 0 && warm.0 < cold.0, "{cold:?} {warm:?}");
     let mut file = fs::OpenOptions::new().write(true).open(PATH).unwrap();
     let before = file.metadata().unwrap();
     file.write_all(&image(2)).unwrap();
@@ -99,7 +99,7 @@ fn library() {
     fs::write("/tmp/new.text", image(3)).unwrap();
     fs::rename("/tmp/new.text", PATH).unwrap();
     counts(&program, &["a", "3"]);
-    fs::write(PATH, &image(4)[..4100]).unwrap();
+    fs::write(PATH, &image(4)[..4104]).unwrap();
     counts(&program, &["b", "4"]);
     fs::remove_file(PATH).unwrap();
 }
@@ -112,7 +112,7 @@ fn main() {
 
         writeln!(
             fs::File::create("/dev/console").unwrap(),
-            "true (generated, restored) cold {cold:?} warm {warm:?}"
+            "true (generated, restored, relocated) cold {cold:?} warm {warm:?}"
         )
         .unwrap();
         assert!(

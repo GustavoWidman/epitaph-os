@@ -35,7 +35,7 @@ int main(int argc,char **argv) {
     if (fd<0 || mmap((void *)address,8192,5,0x12,fd,0)!=(void *)address) return 2;
     struct action action={receive,{0},4,0};
     if (sigaction(11,&action,0)) return 3;
-    entry=address+4084;
+    entry=address+4088;
     unsigned (*call)(word,word,word)=(void *)entry;
     for (int i=0;i<40;i++) {
         if (call(0,0,0)!=expected) return 4;
