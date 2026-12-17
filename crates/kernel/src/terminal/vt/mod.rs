@@ -63,7 +63,16 @@ pub(crate) fn start() {
 
 /// Resolve tty0 at open time. The resulting descriptor stays on that tty.
 pub(crate) fn open(number: u32, flags: OpenFlags) -> Result<TerminalFile, Errno> {
-    TerminalFile::open(get(number)?, flags, number == 0)
+    let _allocation = ALLOCATION.lock();
+    TerminalFile::open(allocate(number)?, flags, number == 0)
+}
+
+/// Count an opening of /dev/console before the terminal can be deallocated.
+pub(super) fn open_console() -> Arc<Terminal> {
+    let _allocation = ALLOCATION.lock();
+    let tty = allocate(0).expect("screen console without a display");
+    tty.state.lock().ends.opened();
+    tty
 }
 
 /// The foreground terminal number, starting at one.
@@ -73,16 +82,22 @@ pub(crate) fn active() -> u32 {
 
 /// Lazily allocate one terminal and publish its screen devices.
 pub(super) fn get(number: u32) -> Result<Arc<Terminal>, Errno> {
+    let number = if number == 0 { active() } else { number };
+    if let Some(Some(tty)) = TERMINALS.lock().get(number as usize) {
+        return Ok(tty.clone());
+    }
+    let _allocation = ALLOCATION.lock();
+    allocate(number)
+}
+
+// The caller holds ALLOCATION through publication and any open count change.
+fn allocate(number: u32) -> Result<Arc<Terminal>, Errno> {
     let display = display::get().ok_or(Errno::ENODEV)?;
     let number = if number == 0 { active() } else { number };
     if number > LAST {
         return Err(Errno::ENXIO);
     }
     let index = number as usize;
-    if let Some(Some(tty)) = TERMINALS.lock().get(index) {
-        return Ok(tty.clone());
-    }
-    let _allocation = ALLOCATION.lock();
     if let Some(Some(tty)) = TERMINALS.lock().get(index) {
         return Ok(tty.clone());
     }

@@ -140,7 +140,10 @@ fn notify(mode: &Mode, number: u16) -> bool {
 
 fn finish(to: u32) -> Result<()> {
     let target = get(to)?;
-    let from = ACTIVE.swap(to, Ordering::AcqRel);
+    let from = {
+        let _paint = super::PAINT.lock();
+        ACTIVE.swap(to, Ordering::AcqRel)
+    };
     let mode = target.state.lock().screen.as_ref().unwrap().mode.clone();
     if mode.settings.control == Control::Process && !notify(&mode, mode.settings.acquire) {
         reset(&target);
@@ -277,7 +280,13 @@ fn deallocate(requested: u32) -> Result<()> {
         if requested != 0 && requested != number {
             continue;
         }
-        if number == active() || entry.as_ref().is_some_and(|tty| Arc::strong_count(tty) > 1) {
+        // The worker can retain the old frame across a switch. Its reference
+        // does not keep the terminal open.
+        let in_use = entry.as_ref().is_some_and(|tty| {
+            let state = tty.state.lock();
+            state.ends.in_use() || state.session.is_some()
+        });
+        if number == active() || in_use {
             if requested != 0 {
                 return Err(Errno::EBUSY);
             }
