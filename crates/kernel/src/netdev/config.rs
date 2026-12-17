@@ -82,8 +82,10 @@ pub struct Link {
     /// sockets, and the administrator's `IFF_PROMISC` and `IFF_ALLMULTI`.
     pub promiscuity: u32,
     pub all_multicast: u32,
+    /// The multicast addresses that packet sockets and `SIOCADDMULTI` ask
+    /// for, and how many times.
     pub multicast: Vec<(Mac, u32)>,
-    /// SIOCADDMULTI holds one reference independent of socket memberships.
+    /// Those of `SIOCADDMULTI`, which asks for each once.
     pub global_multicast: Vec<Mac>,
     pub unicast: u32,
     /// The index of the bridge it is a port of, zero for none.
@@ -104,6 +106,7 @@ pub struct Link {
 pub enum Membership {
     Promiscuous,
     AllMulticast,
+    /// The frames of one multicast address.
     Multicast(Mac),
     /// The frames of another unicast address, which a card here receives
     /// by receiving every frame.
@@ -1061,6 +1064,7 @@ impl Draft {
         }
     }
 
+    /// `SIOCADDMULTI` and `SIOCDELMULTI`.
     pub fn global_multicast(&mut self, index: u32, mac: Mac, add: bool) -> Result<(), Errno> {
         let addresses = &mut self.link_mut(index)?.global_multicast;
         match (add, addresses.iter().position(|&a| a == mac)) {
@@ -1750,10 +1754,13 @@ impl Net {
                     }
                     _ => continue,
                 };
-                if let Some(link) = draft.config.link(index) {
-                    if matches!(link.interface.what(), What::Card) && !draft.effects.iter().any(|effect|matches!(effect,Effect::ReceiveMode(card) if card.index==index)) {
-                        draft.effects.push(Effect::ReceiveMode(link.interface.clone()));
-                    }
+                let told = |effect: &Effect| matches!(effect, Effect::ReceiveMode(card) if card.index == index);
+                let Some(link) = draft.config.link(index) else {
+                    continue;
+                };
+                if matches!(link.interface.what(), What::Card) && !draft.effects.iter().any(told) {
+                    let card = link.interface.clone();
+                    draft.effects.push(Effect::ReceiveMode(card));
                 }
             }
             let generation = draft.config.generation;

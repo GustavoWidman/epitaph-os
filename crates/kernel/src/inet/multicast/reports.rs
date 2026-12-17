@@ -29,6 +29,11 @@ use crate::{
 
 type Key = (u32, IpAddr);
 
+/// How many sources an answer to queries about some of them may name. Past
+/// that it tells of the whole group, so that a host that sends many queries
+/// cannot make it grow.
+const MAX_PARTIAL: usize = 256;
+
 /// An EXCLUDE listener accepts everything except the intersection of
 /// all exclusions, less any source that an INCLUDE listener requested.
 pub(super) fn aggregate(members: Option<&Members>) -> Filter {
@@ -73,6 +78,7 @@ impl Router {
             Version::Sources
         }
     }
+
     fn repeats(&self) -> u8 {
         if self.robustness == 0 {
             2
@@ -120,6 +126,22 @@ impl Reports {
         self.pending.retain(|report| report.key.0 != index);
         self.routers.retain(|(i, _), _| *i != index);
         self.last.retain(|(i, _)| *i != index);
+        self.disarm_if_idle();
+    }
+
+    /// Drops what is left to say in a namespace that ends. Its timer would
+    /// hold it.
+    pub(super) fn end(&mut self) {
+        self.pending.clear();
+        self.disarm_if_idle();
+    }
+
+    fn disarm_if_idle(&mut self) {
+        if self.pending.is_empty() {
+            if let Some(key) = self.armed.take() {
+                timer::cancel(key);
+            }
+        }
     }
 
     fn arm(&mut self, net: &Net) {
@@ -293,59 +315,48 @@ pub(crate) fn input(net: &Net, index: u32, datagram: &Datagram) {
             continue;
         }
         let filter = aggregate(Some(members));
-        let (record, sources) = if query.sources.is_empty() {
-            (
-                if filter.include {
-                    Record::Include
-                } else {
-                    Record::Exclude
-                },
-                filter.sources,
-            )
-        } else {
-            let wanted = query
-                .sources
-                .iter()
-                .copied()
-                .filter(|s| filter.accepts(*s))
-                .collect::<Vec<_>>();
-            if wanted.is_empty() {
-                continue;
-            }
-            (Record::Include, wanted)
-        };
+        let mut wanted = query.sources.clone();
+        wanted.retain(|source| filter.accepts(*source));
+        if wanted.is_empty() && !query.sources.is_empty() {
+            continue;
+        }
         let deadline = at + delay(query.delay);
-        if let Some(old) = reports
-            .pending
-            .iter_mut()
-            .find(|r| r.key == key && r.answer)
-        {
-            old.at = old.at.min(deadline);
-            if query.sources.is_empty() {
-                old.record = record;
-                old.sources = sources;
-                old.partial = false;
-            } else if old.partial {
-                old.sources.extend(sources);
-                old.sources.sort_unstable();
-                old.sources.dedup();
-            }
-        } else {
-            reports.pending.push(Pending {
+        let waiting = |r: &Pending| r.key == key && r.answer;
+        let old = reports.pending.iter().position(waiting);
+        let mut answer = match old {
+            Some(old) => reports.pending.swap_remove(old),
+            None => Pending {
                 key,
                 at: deadline,
-                record,
-                sources,
                 repeats: 1,
+                record: Record::Include,
+                sources: Vec::new(),
                 answer: true,
                 partial: !query.sources.is_empty(),
-            });
+            },
+        };
+        answer.at = answer.at.min(deadline);
+        if answer.partial {
+            answer.sources.extend(wanted);
+            answer.sources.sort_unstable();
+            answer.sources.dedup();
+            answer.partial = !query.sources.is_empty() && answer.sources.len() <= MAX_PARTIAL;
         }
+        if !answer.partial {
+            answer.record = match filter.include {
+                true => Record::Include,
+                false => Record::Exclude,
+            };
+            answer.sources = filter.sources;
+        }
+        reports.pending.push(answer);
     }
     reports.arm(net);
 }
 
+/// The timer of a namespace's reports.
 struct Wake(Net);
+
 impl Expiry for Wake {
     fn expire(self: Arc<Self>, key: TimerKey) {
         let net = &self.0;
@@ -403,7 +414,7 @@ fn send(net: &Net, (index, group): Key, version: Version, record: Record, source
         IpAddr::V6(_) => config
             .addresses_of(index)
             .map(|a| a.addr)
-            .find(|a| matches!(a,IpAddr::V6(v6) if v6.is_unicast_link_local()))
+            .find(|a| matches!(a, IpAddr::V6(v6) if v6.is_unicast_link_local()))
             .unwrap_or(Ipv6Addr::UNSPECIFIED.into()),
     };
     let (base, width) = if group.is_ipv6() { (76, 16) } else { (40, 4) };
