@@ -412,7 +412,7 @@ fn wide_runs(rng: &mut Random) {
     }
 }
 
-fn register_shuffles(rng: &mut Random) {
+pub(super) fn register_shuffles(rng: &mut Random) {
     for control in 0..=255 {
         for encoding in [
             &[0x66, 0x0f, 0x70][..],   // PSHUFD
@@ -433,10 +433,7 @@ fn register_shuffles(rng: &mut Random) {
                 c.bytes.push(control);
             }
             let actual = c.execute(false);
-            #[cfg(target_arch = "x86_64")]
-            assert_eq!(actual, c.execute(true), "{:02x?}", c.bytes);
-            #[cfg(target_arch = "aarch64")]
-            assert_eq!(actual.0.pc, c.bytes.len() as u64);
+            c.verify(&actual);
         }
     }
 }

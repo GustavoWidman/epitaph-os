@@ -9,7 +9,7 @@ vectors integer &
 integer=$!
 vectors blocks "$count" &
 blocks=$!
-(vectors lanes && vectors replay /bin/x86_64.txt) &
+(vectors lanes && vectors replay /bin/x86_64.txt "$count") &
 replay=$!
 status=0
 for pid in "$families" "$integer" "$blocks" "$replay"; do

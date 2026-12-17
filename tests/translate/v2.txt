@@ -1,3 +1,4 @@
+# Native x86_64 Linux, AuthenticAMD AMD Ryzen 7 5800U with Radeon Graphics
 Pause f390 15b8d14c40bccabe
 Sahf 9e 2b887372afb1ef72
 Lahf 9f 66153200c5d670bf

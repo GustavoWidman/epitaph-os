@@ -139,7 +139,7 @@ fn verify(forms: Forms, required: fn(Code) -> bool, recorded: &str) {
         "missing {missing:?}\nillegal {illegal:?}"
     );
     let mut expected = String::new();
-    for line in recorded.lines() {
+    for line in recorded.lines().filter(|line| !line.starts_with('#')) {
         let (encoding, digest) = line.rsplit_once(' ').unwrap();
         u64::from_str_radix(digest, 16).unwrap();
         writeln!(expected, "{encoding}").unwrap();

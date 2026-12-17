@@ -1,7 +1,5 @@
 //! Parse newline-delimited JSON from standard input and sum the value
-//! field. The result matches the jq reduction in the timing driver.
-
-//! Use the musl entry point to avoid installing guest signal handlers.
+//! field. Use the musl entry point to avoid installing guest signal handlers.
 #![no_main]
 
 use serde_json::{Deserializer, Value};

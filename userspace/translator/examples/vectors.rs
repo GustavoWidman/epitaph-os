@@ -6,8 +6,21 @@
 mod aes;
 #[path = "vectors/bmi.rs"]
 mod bmi;
+#[cfg(not(target_os = "macos"))]
 #[path = "../src/cache.rs"]
 mod cache;
+#[cfg(target_os = "macos")]
+mod cache {
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn publish(write: usize, execute: usize, len: usize) {
+        debug_assert_eq!(write, execute);
+        unsafe extern "C" {
+            fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
+        }
+        // SAFETY: The text owner has exclusive access to this range.
+        unsafe { sys_icache_invalidate(execute as *mut _, len) }
+    }
+}
 #[path = "vectors/dispatch.rs"]
 mod dispatch;
 #[path = "vectors/division.rs"]
@@ -28,6 +41,8 @@ mod inventory;
 mod memory;
 #[path = "vectors/mxcsr.rs"]
 mod mxcsr;
+#[path = "vectors/oracle.rs"]
+mod oracle;
 #[path = "vectors/ordering.rs"]
 mod ordering;
 #[path = "vectors/packed_strings.rs"]
@@ -104,6 +119,7 @@ impl Random {
     }
 }
 
+#[derive(Clone)]
 struct Case {
     arch: Arch,
     before: State,
@@ -483,11 +499,12 @@ fn main() {
     );
     if !matches!(
         args.first().map(String::as_str),
-        Some("ordering" | "record")
+        Some("ordering" | "record" | "native-record")
     ) {
         fault::install().unwrap();
     }
     match args.first().map(String::as_str) {
+        Some("native-record") => oracle::record(),
         Some("aes") => aes::check(),
         Some("lanes") => families::lanes(),
         Some("families") => families::check(args[1].parse().unwrap()),
@@ -509,7 +526,8 @@ fn main() {
                 .parse()
                 .unwrap();
             assert_ne!(count, 0);
-            for index in 0..count {
+            let requested = args.get(2).map_or(count, |n| n.parse::<usize>().unwrap());
+            for index in 0..requested.min(count) {
                 let case = Case::generate(Arch::X86, &mut rng, index);
                 assert_eq!(
                     case.execute(false),
@@ -518,7 +536,7 @@ fn main() {
                     case.bytes
                 )
             }
-            assert!(lines.next().is_none());
+            assert_eq!(lines.count(), count.saturating_sub(requested));
         }
         mode => {
             let count = args.get(1).map_or(DEFAULT, |n| n.parse().unwrap());
@@ -543,6 +561,7 @@ fn main() {
             }
             if mode == Some("record") {
                 assert_eq!(HOST, Arch::X86);
+                oracle::header();
                 println!("x86-2 {count}")
             }
             for index in 0..count {

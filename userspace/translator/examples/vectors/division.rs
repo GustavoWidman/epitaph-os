@@ -36,7 +36,18 @@ pub(super) fn check() {
                     };
                     c.before.r[2] = (c.before.r[2] & !mask) | high;
                 }
-                let divisor = if n % 3 == 0 {
+                let divisor = if n == 0 || n == 1 && signed {
+                    c.bytes.push(0xc1 | op);
+                    c.before.r[1] = if n == 0 { 0 } else { mask };
+                    if n == 1 {
+                        c.before.r[0] = if bits == 8 { 0xff80 } else { 1 << (bits - 1) };
+                        c.before.r[2] = mask;
+                    }
+                    c.before.r[1]
+                } else if bits == 8 && n % 5 == 0 {
+                    c.bytes.push(0xc4 | op); // AH aliases the high dividend byte.
+                    c.before.r[0] >> 8
+                } else if n % 3 == 0 {
                     let offset = (rng.next() as usize % c.memory.len()) * 8;
                     c.bytes.extend([op | 0x46, offset as u8]);
                     c.memory[offset / 8]
@@ -49,10 +60,15 @@ pub(super) fn check() {
                 let Exit::Divide(div) = block.exit else {
                     unreachable!()
                 };
-                let mut expected = c.before.clone();
-                expected.divisor = divisor & mask;
-                if div.complete(&mut expected).is_none() {
-                    continue;
+                let mut standalone = c.before.clone();
+                standalone.divisor = divisor & mask;
+                let valid = div.complete(&mut standalone).is_some();
+                if valid {
+                    c.verify_flags(&(standalone.clone(), c.memory), &[0, 1, 2, 3, 4, 5]);
+                } else {
+                    c.divide_error();
+                    assert_eq!(standalone.r, c.before.r);
+                    assert_eq!(standalone.pc, 0);
                 }
                 // DIV and IDIV leave all six arithmetic flags undefined.
                 // The pending divisor is internal dispatcher storage.
@@ -61,7 +77,7 @@ pub(super) fn check() {
                     state.divisor = 0;
                     (state, data)
                 };
-                let expected = normalize((expected, c.memory));
+                let expected = normalize((standalone, c.memory));
                 let mut cache = super::dispatch::Cache::default();
                 let u = translate::unit(Arch::X86, HOST, super::host::features(), 0, 0, |pc| {
                     c.bytes.get(pc as usize..)
@@ -78,26 +94,24 @@ pub(super) fn check() {
                         super::MEMORY,
                     )
                 };
+                // Nonzero overflow traps directly at DIV on x86. Exercise
+                // that host fault in the recorder's isolated child.
+                if !valid && HOST == Arch::X86 && divisor & mask != 0 {
+                    super::oracle::check_overflow(|| {
+                        cache.enter(index, &mut state);
+                    });
+                    continue;
+                }
                 let result = cache.enter(index, &mut state);
                 if let Exit::Divide(slow) = result {
-                    assert_eq!(bits, 64);
-                    assert_eq!(HOST, Arch::Arm);
-                    assert_ne!(
-                        c.before.r[2],
-                        if signed {
-                            ((low as i64) >> 63) as u64
-                        } else {
-                            0
-                        }
-                    );
-                    slow.complete(&mut state).unwrap();
+                    assert_eq!(state.pc, 0);
+                    assert_eq!(state.r, c.before.r);
+                    assert_eq!(slow.complete(&mut state).is_some(), valid);
                 } else {
+                    assert!(valid);
                     assert_eq!(result, Exit::Indirect);
                 }
                 assert_eq!(normalize((state, c.memory)), expected, "{:02x?}", c.bytes);
-                if HOST == Arch::X86 {
-                    assert_eq!(normalize(c.execute(true)), expected, "{:02x?}", c.bytes);
-                }
             }
         }
     }

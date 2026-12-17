@@ -131,6 +131,9 @@ pub(super) fn check(count: usize) {
                 }
             }
             let (mut actual, data) = case.execute(false);
+            if arch == Arch::X86 && index < 512 && !scan {
+                case.verify(&(actual.clone(), data));
+            }
             if arch != HOST {
                 continue;
             }
@@ -227,15 +230,7 @@ fn products() {
                     *r = (*r as i8) as u64
                 }
             }
-            let actual = case.execute(false);
-            if HOST == Arch::X86 {
-                let mut expected = case.execute(true);
-                // IMUL defines CF and OF. ZF, SF, PF and AF are undefined.
-                for f in [1, 2, 4, 5] {
-                    expected.0.flags[f] = actual.0.flags[f]
-                }
-                assert_eq!(actual, expected)
-            }
+            case.verify_flags(&case.execute(false), &[1, 2, 4, 5]);
         }
     }
 }
@@ -526,21 +521,14 @@ fn double_shifts() {
                 } else {
                     case.before.r[1] = (case.before.r[1] & !255) | u64::from(count)
                 }
-                let mut actual = case.execute(false);
-                if HOST == Arch::X86 {
-                    let mut expected = case.execute(true);
-                    // AF is undefined on a shift. OF is defined only for
-                    // count one. A zero count preserves all flags.
-                    if n != 0 {
-                        actual.0.flags[5] = 0;
-                        expected.0.flags[5] = 0;
-                    }
-                    if n > 1 {
-                        actual.0.flags[3] = 0;
-                        expected.0.flags[3] = 0;
-                    }
-                    assert_eq!(actual, expected, "{:02x?} n={n}", case.bytes);
-                }
+                case.verify_flags(
+                    &case.execute(false),
+                    match n {
+                        0 => &[],
+                        1 => &[5],
+                        _ => &[3, 5],
+                    },
+                );
             }
         }
     }
@@ -575,16 +563,14 @@ fn carry_rotates() {
                     0xd0 => count = 1,
                     _ => case.before.r[1] = (case.before.r[1] & !255) | u64::from(count),
                 }
-                let mut actual = case.execute(false);
-                if HOST == Arch::X86 {
-                    let mut expected = case.execute(true);
-                    // OF is undefined for masked counts above one.
+                case.verify_flags(
+                    &case.execute(false),
                     if count & (if width == 64 { 63 } else { 31 }) > 1 {
-                        expected.0.flags[3] = 0;
-                        actual.0.flags[3] = 0;
-                    }
-                    assert_eq!(actual, expected, "{:02x?} count={count}", case.bytes);
-                }
+                        &[3]
+                    } else {
+                        &[]
+                    },
+                );
             }
         }
     }

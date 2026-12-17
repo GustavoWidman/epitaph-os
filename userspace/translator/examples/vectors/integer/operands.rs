@@ -191,15 +191,7 @@ pub(super) fn register_shifts(rng: &mut Random) {
                     }
                     let masked = count & (bits - 1);
                     x.auxiliary = group < 4 || masked == 0;
-                    let mut actual = x.execute(false);
-                    if HOST == Arch::X86 {
-                        let mut expected = x.execute(true);
-                        if masked > 1 {
-                            actual.0.flags[3] = 0;
-                            expected.0.flags[3] = 0;
-                        }
-                        assert_eq!(actual, expected, "{:02x?}", x.bytes);
-                    }
+                    x.verify_flags(&x.execute(false), if masked > 1 { &[3] } else { &[] });
                 }
             }
         }
@@ -379,9 +371,7 @@ pub(super) fn counts_and_checksums(rng: &mut Random) {
                     x.bytes.extend([0x46 | dst << 3, rng.next() as u8 % 56]);
                 }
                 let expected = x.execute_with(false, Default::default());
-                if HOST == Arch::X86 {
-                    assert_eq!(expected, x.execute(true), "{:02x?}", x.bytes);
-                }
+                x.verify(&expected);
             }
         }
     }
@@ -560,9 +550,7 @@ pub(super) fn indexed(rng: &mut Random) {
                     c.bytes
                         .extend([0x70 | (rng.next() as u8 & 15), 2, 0x89, 0xd0]);
                     let result = c.linked();
-                    if HOST == Arch::X86 {
-                        assert_eq!(result, c.execute(true));
-                    }
+                    c.verify(&result);
                 }
             }
         }

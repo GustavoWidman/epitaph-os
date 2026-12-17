@@ -41,7 +41,10 @@ pub(super) fn check(record: bool, avx: bool) {
     } else {
         include_str!("../../../../tests/translate/v2.txt")
     };
-    for line in table.lines() {
+    if record {
+        super::oracle::header();
+    }
+    for line in table.lines().filter(|line| !line.starts_with('#')) {
         let (encoding, expected) = line.rsplit_once(' ').unwrap();
         let (name, forms) = encoding.split_once(' ').unwrap();
         let mut hash = 0xcbf29ce484222325u64;
@@ -132,7 +135,7 @@ pub(super) fn check(record: bool, avx: bool) {
                 };
                 assert_eq!(s.pc, c.bytes.len() as u64);
                 #[cfg(target_arch = "x86_64")]
-                if available(name) {
+                let (s, data) = if available(name) {
                     if mask {
                         c.bytes.splice(..0, [0x57, 0x48, 0x8d, 0x7e, 32]);
                         c.bytes.push(0x5f);
@@ -141,18 +144,37 @@ pub(super) fn check(record: bool, avx: bool) {
                         wrap_ymm(&mut c.bytes);
                     }
                     let (native, output) = c.execute(true);
-                    assert_eq!(s.r, native.r, "{line}");
-                    assert_eq!(s.flags, native.flags, "{line}");
-                    assert_eq!(s.v, native.v, "{line}");
-                    let expected = if name.starts_with("VEX_Vcvtph2ps") {
-                        half_status(&c, &bytes, s.mxcsr)
+                    if record {
+                        // Record the hardware even when the translation differs.
+                        if s.r != native.r
+                            || s.flags != native.flags
+                            || s.v != native.v
+                            || s.mxcsr != native.mxcsr
+                            || data != output
+                        {
+                            eprintln!("translation differs: {name} {hex} {n}");
+                        }
                     } else {
-                        s.mxcsr
-                    };
-                    assert_eq!(expected, native.mxcsr, "{line}");
-                    assert_eq!(data, output, "{line}");
+                        assert_eq!(s.r, native.r, "{line}");
+                        assert_eq!(s.flags, native.flags, "{line}");
+                        assert_eq!(s.v, native.v, "{line}");
+                        let expected = if name.starts_with("VEX_Vcvtph2ps") {
+                            half_status(&c, &bytes, s.mxcsr)
+                        } else {
+                            s.mxcsr
+                        };
+                        assert_eq!(expected, native.mxcsr, "{line}");
+                        assert_eq!(data, output, "{line}");
+                    }
                     tested += 1;
-                }
+                    if record {
+                        (native, output)
+                    } else {
+                        (s, data)
+                    }
+                } else {
+                    (s, data)
+                };
                 // Estimates have implementation-dependent low bits. Their
                 // bounds and special values are checked in the MXCSR suite.
                 let mut vectors = s.v;
@@ -180,7 +202,7 @@ pub(super) fn check(record: bool, avx: bool) {
         if record {
             #[cfg(target_arch = "x86_64")]
             assert!(available(name), "missing CPU feature for {name}");
-            println!("inventory {encoding} {hash:016x}");
+            println!("{encoding} {hash:016x}");
         } else {
             assert_eq!(
                 hash,
@@ -189,14 +211,16 @@ pub(super) fn check(record: bool, avx: bool) {
             );
         }
     }
-    println!("{HOST:?} checked {tested} inventory cases");
+    if !record {
+        println!("{HOST:?} checked {tested} inventory cases");
+    }
 }
 
 /// The native wrapper loads XMM0..7 and leaves RDI pointing at State.
 /// Supply the other low registers and all upper lanes with VINSERTF128.
 /// VEXTRACTF128 stores them before VZEROUPPER returns to the Rust ABI.
 #[cfg(target_arch = "x86_64")]
-fn wrap_ymm(bytes: &mut Vec<u8>) {
+pub(super) fn wrap_ymm(bytes: &mut Vec<u8>) {
     let instruction = std::mem::take(bytes);
     for load in [true, false] {
         if !load {
