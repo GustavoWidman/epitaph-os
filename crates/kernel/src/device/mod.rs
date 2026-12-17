@@ -13,7 +13,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::fmt::Write;
+use core::{fmt::Write, time::Duration};
 
 use ::uevent::{Action, Event};
 use abi::Errno;
@@ -25,15 +25,36 @@ use crate::{
     dev,
     netdev::netlink::uevent,
     pci::Function,
-    percpu,
+    percpu, sched,
     sync::IrqSpinLock,
     terminal::console::{NAMES, SERIAL},
+    time,
 };
 
 pub use probe::probe;
 
 /// Every device, each after the one it is on.
 static DEVICES: IrqSpinLock<Vec<Arc<Device>>> = IrqSpinLock::new(Vec::new());
+
+/// Waits until `done` holds, which its result says, but no longer than `limit`.
+/// Spins for the moment hardware usually takes, then sleeps between looks.
+pub fn poll(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = time::now();
+    loop {
+        if done() {
+            return true;
+        }
+        let waited = time::now().saturating_duration_since(start);
+        if waited > limit {
+            return false;
+        }
+        if waited > Duration::from_millis(1) {
+            sched::sleep(Duration::from_millis(1));
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
 
 /// A device, or a part of one that programs use as a whole.
 pub struct Device {
