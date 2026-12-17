@@ -412,6 +412,12 @@ impl Expression for Reject {
     }
 
     fn check(&self, place: &Place) -> Result<()> {
+        if place.family == family::BRIDGE {
+            return place.only(Hook::Prerouting.bit() | Hook::Input.bit());
+        }
+        if place.family == family::ARP {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
         let hooks = [Hook::Prerouting, Hook::Input, Hook::Forward, Hook::Output];
         place.only(hooks.iter().fold(0, |mask, hook| mask | hook.bit()))
     }

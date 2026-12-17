@@ -271,12 +271,15 @@ impl World {
             ethertype,
             datagram,
             ethernet: None,
+            bridge: None,
+            packet_type: None,
             iif: iif.map(|link| link as &dyn Device),
             oif: oif.map(|link| link as &dyn Device),
             meta,
             owner: None,
             host: &self.machine,
             space: &self.space,
+            nfproto: 0,
             reject: None,
         };
         self.ruleset.hooks.run(&mut context)

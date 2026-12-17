@@ -140,7 +140,7 @@ impl Slot {
                 Mac => {
                     let at = if source { 6 } else { 0 };
                     let mut raw = [0; 8];
-                    raw[2..].copy_from_slice(ctx.ethernet?.get(at..at + 6)?);
+                    raw[2..].copy_from_slice(ctx.ethernet.as_deref()?.get(at..at + 6)?);
                     let address = u64::from_be_bytes(raw);
                     if i == 0 {
                         key.ip[0] = address.into()

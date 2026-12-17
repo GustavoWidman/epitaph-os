@@ -107,12 +107,35 @@ pub struct Rule {
     cost: usize,
 }
 
+/// A binding to a link name. Match the name at the hook so a rename or
+/// replacement takes effect together with the new link configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    /// Interface name or the bytes before the wildcard.
+    pub name: Name,
+    /// Whether the rest of the interface name may be anything.
+    pub prefix: bool,
+}
+
+impl Binding {
+    /// Whether this binding selects the unpadded interface name.
+    pub fn matches(&self, name: &[u8]) -> bool {
+        if self.prefix {
+            name.starts_with(&self.name)
+        } else {
+            name == &*self.name
+        }
+    }
+}
+
 /// What makes a chain one that packets come to.
 #[derive(Clone)]
 pub struct Base {
     pub kind: Kind,
     pub hook: Hook,
     pub priority: i32,
+    /// Interfaces of a device hook, empty for other hooks.
+    pub devices: Arc<[Binding]>,
     /// Greater than of every base chain that was there before.
     pub serial: u64,
     /// Packets that pass it go on, instead of being dropped.

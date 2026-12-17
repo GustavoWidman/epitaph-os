@@ -61,6 +61,13 @@ pub mod attribute {
         pub const USERDATA: u16 = 6;
         pub const OWNER: u16 = 7;
     }
+    /// Attributes in an NFTA_HOOK_DEVS list.
+    pub mod device {
+        /// NFTA_DEVICE_NAME selects one interface.
+        pub const NAME: u16 = 1;
+        /// NFTA_DEVICE_PREFIX selects all names with this prefix.
+        pub const PREFIX: u16 = 2;
+    }
     pub mod chain {
         pub const TABLE: u16 = 1;
         pub const HANDLE: u16 = 2;
@@ -227,8 +234,27 @@ pub fn chain(
         if let Some(base) = &chain.base {
             flags |= a::chain::IS_BASE;
             out.nested(a::chain::HOOK, |out| {
-                out.be32(a::chain::NUMBER, base.hook as u32);
+                out.be32(a::chain::NUMBER, base.hook.number(table.family));
                 out.be32(a::chain::PRIORITY, base.priority as u32);
+                if !base.devices.is_empty() {
+                    out.nested(a::chain::DEVICES, |out| {
+                        for device in &*base.devices {
+                            out.string(
+                                if device.prefix {
+                                    a::device::PREFIX
+                                } else {
+                                    a::device::NAME
+                                },
+                                &device.name,
+                            );
+                        }
+                    });
+                    if let [device] = &*base.devices {
+                        if !device.prefix {
+                            out.string(a::chain::DEVICE, &device.name);
+                        }
+                    }
+                }
             });
             out.be32(a::chain::POLICY, base.accepts.into());
             out.string(a::chain::KIND, kind_name(base.kind).as_bytes());

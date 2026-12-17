@@ -15,8 +15,8 @@ use net::netlink::{flags as nlm, messages, Header, Message, Writer};
 use super::{
     table_flag,
     write::{self, attribute as a, kind, Where, ITEM},
-    Base, Blob, Chain, Limits, Name, Object, Places, Rule, Ruleset, Table, NAME, SUBSYSTEM,
-    USERDATA,
+    Base, Binding, Blob, Chain, Limits, Name, Object, Places, Rule, Ruleset, Table, NAME,
+    SUBSYSTEM, USERDATA,
 };
 use crate::{
     context::{family, Hook, Host},
@@ -872,7 +872,7 @@ impl<'a> Batch<'a> {
             let wanted = read_base(self.table(table).family, attrs, &hook)?;
             let same = (base.kind, base.hook, base.priority)
                 == (wanted.kind, wanted.hook, wanted.priority);
-            if !same {
+            if !same || base.devices != wanted.devices {
                 return blame(Errno::EEXIST, attrs.get(NAME));
             }
         }
@@ -1779,6 +1779,52 @@ fn object_name(kind: u32) -> Option<&'static [u8]> {
     })
 }
 
+/// NFTA_HOOK_DEV and NFTA_HOOK_DEVS. Overlapping bindings would run
+/// one chain twice on a packet.
+fn bindings(hook: &Attrs) -> Result<Arc<[Binding]>> {
+    use a::chain::{DEVICE, DEVICES};
+    let mut devices = Vec::<Binding>::new();
+    let mut add = |kind, bytes: &[u8]| -> Result<()> {
+        let prefix = match kind {
+            a::device::NAME => false,
+            a::device::PREFIX => true,
+            _ => return Err(Errno::EINVAL.into()),
+        };
+        let name = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+        if name.len() >= 16 || name.contains(&0) || name.is_empty() && !prefix {
+            return Err(Errno::EINVAL.into());
+        }
+        if devices.len() >= 255 {
+            return Err(Errno::EFBIG.into());
+        }
+        let binding = Binding {
+            name: name.into(),
+            prefix,
+        };
+        if devices
+            .iter()
+            .any(|other| other.matches(name) || binding.matches(&other.name))
+        {
+            return Err(Errno::EEXIST.into());
+        }
+        devices.push(binding);
+        Ok(())
+    };
+    match (hook.get(DEVICE), hook.nested(DEVICES)) {
+        (Some(name), None) => add(a::device::NAME, name)?,
+        (None, Some(list)) => {
+            for (kind, bytes) in list.iter() {
+                add(kind, bytes)?;
+            }
+        }
+        _ => return Err(Errno::EINVAL.into()),
+    }
+    if devices.is_empty() {
+        return Err(Errno::EINVAL.into());
+    }
+    Ok(devices.into())
+}
+
 /// The hook of a base chain.
 fn read_base(family: u8, attrs: &Attrs, hook: &Attrs) -> Result<Base> {
     use a::chain::*;
@@ -1790,19 +1836,30 @@ fn read_base(family: u8, attrs: &Attrs, hook: &Attrs) -> Result<Base> {
     };
     let number = hook.need32(NUMBER)?;
     let priority = hook.need32(PRIORITY)? as i32;
-    if hook.has(DEVICE) || hook.has(DEVICES) {
-        return Err(Errno::EOPNOTSUPP.into());
-    }
     let unsupported = Errno::EOPNOTSUPP;
-    let hook = match family {
-        family::INET | family::IPV4 | family::IPV6 => Hook::from_number(number),
-        _ => None,
+    let ip = matches!(family, family::INET | family::IPV4 | family::IPV6);
+    let point = match (family, number) {
+        (family::ARP, 0) => Hook::Input,
+        (family::ARP, 1) => Hook::Output,
+        (family::NETDEV, 0) | (family::INET, 5) => Hook::Ingress,
+        (family::NETDEV, 1) => Hook::Egress,
+        (_, 0..=4) if ip || family == family::BRIDGE => {
+            Hook::from_number(number).ok_or(unsupported)?
+        }
+        _ => return Err(unsupported.into()),
     };
-    let hook = hook.ok_or(unsupported)?;
+    let devices = if matches!(point, Hook::Ingress | Hook::Egress) {
+        bindings(hook)?
+    } else if hook.has(DEVICE) || hook.has(DEVICES) {
+        return Err(unsupported.into());
+    } else {
+        Arc::default()
+    };
+    let hook = point;
     let fits = match kind {
         Kind::Filter => true,
-        Kind::Route => hook == Hook::Output,
-        Kind::Nat => hook != Hook::Forward,
+        Kind::Route => ip && hook == Hook::Output,
+        Kind::Nat => ip && !matches!(hook, Hook::Forward | Hook::Ingress),
     };
     /// Connections are known from here on, `NF_IP_PRI_CONNTRACK`.
     const TRACKED: i32 = -200;
@@ -1813,6 +1870,7 @@ fn read_base(family: u8, attrs: &Attrs, hook: &Attrs) -> Result<Base> {
         kind,
         hook,
         priority,
+        devices,
         serial: 0,
         accepts: true,
         counter: None,

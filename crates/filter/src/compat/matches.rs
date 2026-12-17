@@ -133,7 +133,10 @@ impl Match {
                 self.bucket.take(context.host.now().nanos(), cost, size)
             }
             "mac" => {
-                let src = context.ethernet.and_then(|header| header.get(6..12));
+                let src = context
+                    .ethernet
+                    .as_deref()
+                    .and_then(|header| header.get(6..12));
                 src.is_some_and(|src| (*src == fields.array::<6>(0)) != (fields.u32(8) != 0))
             }
             "multiport" => multiport(fields, context),

@@ -59,6 +59,8 @@ use crate::{
     time,
 };
 
+pub mod frame;
+
 /// What the rules of `net` may take: a namespace that anybody may make has
 /// less.
 pub fn limits(net: &Net) -> Limits {
@@ -433,6 +435,10 @@ impl context::Host for Machine<'_> {
         })
     }
 
+    fn transmit(&self, device: u32, context: &Context, next: Option<IpAddr>) {
+        frame::transmit(self.config, device, context, next);
+    }
+
     fn log(&self, level: u8, line: &[u8]) {
         // As on Linux, what other namespaces say is not for the host's log.
         if *self.net != Net::INITIAL {
@@ -521,7 +527,7 @@ impl Queue<'_> {
         let mut bytes = [0; 14 + TAG];
         let ethernet = crossing.ethernet.map(|header| {
             header.emit(&mut bytes);
-            &bytes[..header.len()]
+            &mut bytes[..header.len()]
         });
         let machine = Machine::of(self.net, config);
         let mut context = Context {
@@ -532,12 +538,15 @@ impl Queue<'_> {
             },
             datagram,
             ethernet,
+            bridge: None,
+            packet_type: None,
             iif: crossing.iif.map(|link| link as &dyn Device),
             oif: crossing.oif.map(|link| link as &dyn Device),
             meta,
             owner: crossing.owner,
             host: &machine,
             space: &self.net.netfilter.space,
+            nfproto: 0,
             reject: None,
         };
         let outcome = rules.hooks.run(&mut context);

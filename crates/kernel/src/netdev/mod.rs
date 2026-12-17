@@ -216,9 +216,39 @@ impl Offloads {
 pub struct Frame {
     pub header: Header,
     pub packet: Packet,
+    /// Allocated only while passing link-layer rules.
+    pub filter: Option<Box<filter::context::Meta>>,
 }
 
 impl Frame {
+    /// An Ethernet frame that has passed no hooks.
+    pub fn new(header: Header, packet: Packet) -> Self {
+        Self {
+            header,
+            packet,
+            filter: None,
+        }
+    }
+
+    /// A software link can carry a frame across namespaces in either
+    /// direction. Only the bound on recursive redirects spans that hop.
+    fn enter(&mut self, net: &Net) {
+        let Some(meta) = self.filter.as_deref_mut() else {
+            return;
+        };
+        if meta.namespace != net.origin.inode {
+            if meta.redirects == 0 {
+                self.filter = None;
+            } else {
+                *meta = filter::context::Meta {
+                    namespace: net.origin.inode,
+                    redirects: meta.redirects,
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.header.len() + self.packet.len()
     }

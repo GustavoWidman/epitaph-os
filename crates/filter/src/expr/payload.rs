@@ -89,7 +89,10 @@ pub fn parse(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expression>> {
         let checksum = attrs.be32(CHECKSUM)?.unwrap_or(0);
         let at = attrs.be32(CHECKSUM_OFFSET)?.unwrap_or(0) as usize;
         let flags = attrs.be32(CHECKSUM_FLAGS)?.unwrap_or(0);
-        if checksum > INTERNET || flags & !PSEUDO != 0 || base == Base::Link {
+        if checksum > INTERNET
+            || flags & !PSEUDO != 0
+            || (base == Base::Link && (checksum != 0 || flags != 0))
+        {
             return Err(Errno::EOPNOTSUPP.into());
         }
         return Ok(Arc::new(Write {
@@ -119,7 +122,11 @@ impl Payload {
         };
         if self.base == Base::Link {
             let from = self.offset..self.offset + self.length;
-            let Some(bytes) = context.ethernet.and_then(|header| header.get(from)) else {
+            let Some(bytes) = context
+                .ethernet
+                .as_deref()
+                .and_then(|header| header.get(from))
+            else {
                 return false;
             };
             out.copy_from_slice(bytes);
@@ -200,6 +207,12 @@ struct Write {
 
 impl Write {
     fn write_to(&self, registers: &Registers, context: &mut Context) -> Option<()> {
+        if self.base == Base::Link {
+            let header = context.ethernet.as_deref_mut()?;
+            let target = header.get_mut(self.offset..self.offset + self.length)?;
+            target.copy_from_slice(registers.value(self.reg, self.length).as_slice());
+            return Some(());
+        }
         let base = self.base.at(context)?;
         let at = base + self.offset;
         let end = at + self.length;

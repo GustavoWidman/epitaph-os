@@ -683,7 +683,12 @@ impl FileOps for TunFile {
                 taken.ok_or(Errno::EAGAIN)?
             }
         };
-        let (Frame { header, mut packet }, port) = taken?;
+        let (
+            Frame {
+                header, mut packet, ..
+            },
+            port,
+        ) = taken?;
         let port = port.ok_or(Errno::EBADFD)?;
         let format = tun_of(&port)?.format();
         let unfinished = format.header == 0 && packet.checksum == Checksum::Missing;
@@ -736,7 +741,7 @@ impl FileOps for TunFile {
         if let (Some(number), true) = (number, tun.has(flags::MULTI_QUEUE)) {
             tun.steering.learn(&packet, number);
         }
-        ethernet::receive_frame(&port, Frame { header, packet });
+        ethernet::receive_frame(&port, Frame::new(header, packet));
         Ok(len)
     }
 

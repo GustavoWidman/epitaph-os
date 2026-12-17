@@ -30,6 +30,8 @@ pub enum Key {
     RouteClass = 13,
     Family = 15,
     UpperProtocol = 16,
+    InputBridge = 17,
+    OutputBridge = 18,
     PacketType = 19,
     Cpu = 20,
     IifGroup = 21,
@@ -38,12 +40,15 @@ pub enum Key {
     Random = 24,
     IifKind = 26,
     OifKind = 27,
+    Pvid = 28,
+    VlanProtocol = 29,
     Time = 30,
     Day = 31,
     Hour = 32,
+    BridgeAddress = 37,
 }
 
-const KEYS: [(Key, usize); 27] = [
+const KEYS: [(Key, usize); 32] = [
     (Key::Length, 4),
     (Key::Protocol, 2),
     (Key::Priority, 4),
@@ -60,6 +65,11 @@ const KEYS: [(Key, usize); 27] = [
     (Key::RouteClass, 4),
     (Key::Family, 1),
     (Key::UpperProtocol, 1),
+    (Key::InputBridge, 16),
+    (Key::OutputBridge, 16),
+    (Key::Pvid, 2),
+    (Key::VlanProtocol, 2),
+    (Key::BridgeAddress, 6),
     (Key::PacketType, 1),
     (Key::Cpu, 4),
     (Key::IifGroup, 4),
@@ -75,13 +85,20 @@ const KEYS: [(Key, usize); 27] = [
 
 /// Whom a frame is for, `PACKET_*`.
 pub fn packet_type(context: &Context) -> u8 {
+    if let Some(kind) = context.packet_type {
+        return kind;
+    }
     const HOST: u8 = 0;
     const BROADCAST: u8 = 1;
     const MULTICAST: u8 = 2;
     if matches!(context.hook, Hook::Output) || context.iif.is_none() {
         return HOST;
     }
-    if let Some(mac) = context.ethernet.and_then(|header| header.first_chunk()) {
+    if let Some(mac) = context
+        .ethernet
+        .as_deref()
+        .and_then(|header| header.first_chunk())
+    {
         return match Mac(*mac) {
             mac if mac.is_broadcast() => BROADCAST,
             mac if mac.is_multicast() => MULTICAST,
@@ -150,12 +167,49 @@ impl Key {
             }
             Key::Trace => registers.set8(reg, context.meta.trace.into()),
             Key::RouteClass | Key::Cgroup => registers.set(reg, 0),
-            Key::Family => registers.set8(reg, context.family()),
+            Key::Family => registers.set8(
+                reg,
+                match context.nfproto {
+                    0 | crate::context::family::INET => context.family(),
+                    other => other,
+                },
+            ),
             Key::UpperProtocol => {
                 if !context.is_ip() {
                     return false;
                 }
                 registers.set8(reg, context.datagram.protocol);
+            }
+            Key::InputBridge | Key::OutputBridge => {
+                let present = if self == Key::InputBridge {
+                    context.iif.is_some()
+                } else {
+                    context.oif.is_some()
+                };
+                let name = context
+                    .bridge
+                    .filter(|_| present)
+                    .map_or([0; 16], |bridge| bridge.name);
+                registers.put(reg, &name);
+            }
+            Key::BridgeAddress => {
+                let Some(bridge) = context.bridge.filter(|_| context.iif.is_some()) else {
+                    return false;
+                };
+                registers.put(reg, &bridge.mac);
+            }
+            Key::Pvid | Key::VlanProtocol => {
+                let Some((pvid, proto)) = context.bridge.and_then(|bridge| bridge.vlan) else {
+                    return false;
+                };
+                registers.set16(
+                    reg,
+                    if self == Key::Pvid {
+                        pvid
+                    } else {
+                        proto.to_be()
+                    },
+                );
             }
             Key::PacketType => registers.set8(reg, packet_type(context)),
             Key::Cpu => registers.set(reg, context.host.cpu()),
@@ -208,6 +262,11 @@ impl Meta {
         let Some((key, length)) = known else {
             return blame(Errno::EOPNOTSUPP, attrs.get(Self::KEY));
         };
+        if matches!(key, Key::Pvid | Key::VlanProtocol | Key::BridgeAddress)
+            && build.family != crate::context::family::BRIDGE
+        {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
         let sets = attrs.has(Self::SOURCE);
         if sets && attrs.has(Self::DESTINATION) {
             return Err(Errno::EINVAL.into());

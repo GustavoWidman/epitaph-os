@@ -63,7 +63,11 @@ pub fn line(context: &Context, prefix: &[u8], flags: u32) -> String {
 }
 
 fn packet(out: &mut String, context: &Context, flags: u32) -> fmt::Result {
-    if let Some(ethernet) = context.ethernet.filter(|_| context.iif.is_some()) {
+    if let Some(ethernet) = context
+        .ethernet
+        .as_deref()
+        .filter(|_| context.iif.is_some())
+    {
         if flags & flag::MAC != 0 && ethernet.len() >= 14 {
             let mac = |out: &mut String, bytes: &[u8]| {
                 for (index, byte) in bytes.iter().enumerate() {
