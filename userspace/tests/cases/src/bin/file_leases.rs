@@ -489,12 +489,119 @@ fn special_files() {
     });
 }
 
+const COPY_CHANGES: [&str; 9] = [
+    "chmod", "fchmod", "chown", "times", "xattr", "rename", "link", "truncate", "open",
+];
+
+/// A lease follows the overlay file, even when metadata alone causes
+/// a copy-up. Truncation by name breaks a lease on the overlay itself,
+/// but never one held directly on the unchanged lower file.
+fn copied(layers: &cases::overlays::Layers) {
+    for peer in [false, true] {
+        for op in COPY_CHANGES {
+            let name = format!("{op}-{peer}");
+            let path = layers.at(&format!("merged/{name}"));
+            let lower = layers.at(&format!("low1/{name}"));
+            let other = format!("{path}-new");
+            let leased = if op == "truncate" { &lower } else { &path };
+            let file = must(File::open(leased), "lease before copy-up");
+            set(&file, READ);
+            let change = || {
+                let raw = text(&path);
+                let p = at(&raw);
+                match op {
+                    "chmod" => {
+                        must(call(Sys::fchmodat, [CWD, p, 0o600]), op);
+                    }
+                    "fchmod" => {
+                        must(call(Sys::fchmod, [file.as_raw_fd() as u64, 0o600]), op);
+                    }
+                    "chown" => {
+                        must(call(Sys::fchownat, [CWD, p, 0, 1, 0]), op);
+                    }
+                    "times" => {
+                        must(call(Sys::utimensat, [CWD, p, 0, 0]), op);
+                    }
+                    "xattr" => {
+                        must(
+                            cases::overlays::set_attribute(&path, "user.test", b"ok"),
+                            op,
+                        );
+                    }
+                    "rename" => must(fs::rename(&path, &other), op),
+                    "link" => must(fs::hard_link(&path, &other), op),
+                    "truncate" => {
+                        must(call(Sys::truncate, [p, 0]), op);
+                    }
+                    "open" => {
+                        let flags = O_TRUNC | O_NONBLOCK as u64;
+                        let fd = must(call(Sys::openat, [CWD, p, flags, 0]), op);
+                        must(call(Sys::close, [fd]), "close truncating reader");
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            if peer {
+                isolated(change);
+            } else {
+                change();
+            }
+            check(&file, READ);
+            expect(signals::pending(SIGIO), false, op);
+            expect(must(fs::metadata(&lower), "unchanged lower").len(), 5, op);
+            let current = if op == "rename" { &other } else { &path };
+            if matches!(op, "open" | "truncate") {
+                expect(must(fs::metadata(current), "copied file").len(), 0, op);
+            }
+            if op != "truncate" {
+                let result = call(
+                    Sys::openat,
+                    [CWD, at(&text(current)), 1 | O_NONBLOCK as u64, 0],
+                );
+                expect(result, Err(EAGAIN), op);
+                signals::take(SIGIO);
+                check(&file, UNLOCK);
+            }
+            set(&file, UNLOCK);
+        }
+    }
+
+    let path = layers.at("merged/by-name");
+    let file = must(File::open(&path), "before truncate");
+    set(&file, READ);
+    let child = sys::spawn(|| {
+        must(
+            call(Sys::truncate, [at(&text(&path)), 0]),
+            "truncate overlay",
+        );
+        0
+    });
+    signals::take(SIGIO);
+    blocked(child, "WRITE");
+    check(&file, UNLOCK);
+    expect(
+        fs::metadata(layers.at("upper/by-name")).is_ok(),
+        false,
+        "no early copy",
+    );
+    set(&file, UNLOCK);
+    expect(sys::wait(child), 0, "truncate after release");
+}
+
 fn overlay() {
     namespaces::inside(0, || {
         let layers = cases::overlays::Layers::new("/tmp/lease-overlay");
         layers.put("upper/file", "data");
         layers.put("low1/copy", "lower");
+        layers.put("low1/by-name", "lower");
+        layers.put("low1/exclusive", "lower");
+        for peer in [false, true] {
+            for op in COPY_CHANGES {
+                layers.put(&format!("low1/{op}-{peer}"), "lower");
+            }
+        }
         layers.mount("");
+        copied(&layers);
         let read = |name: &str| must(File::open(layers.at(name)), name);
         let write = |name: &str| {
             OpenOptions::new()
@@ -567,6 +674,24 @@ fn overlay() {
             signals::take(SIGIO);
             set(&merged, UNLOCK);
             must(namespaces::umount(&second, 0), "unmount second overlay");
+
+            // Only the new upper should consult this lease after copy-up.
+            let exclusive = read("merged/exclusive");
+            set(&exclusive, WRITE);
+            must(
+                call(Sys::fchmod, [exclusive.as_raw_fd() as u64, 0o600]),
+                "copy leased file",
+            );
+            check(&exclusive, WRITE);
+            drop(must(write("low1/exclusive"), "detached lower"));
+            expect(signals::pending(SIGIO), false, "no break from lower");
+            expect(
+                write("upper/exclusive").map(drop),
+                Err(EAGAIN),
+                "exclusive lease follows copy",
+            );
+            signals::take(SIGIO);
+            set(&exclusive, UNLOCK);
 
             let before = read("merged/copy");
             drop(must(write("merged/copy"), "copy up"));
