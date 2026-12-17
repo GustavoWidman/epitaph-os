@@ -187,7 +187,7 @@ The swap boot gives the disk boot's root a second `virtio-blk` disk, `/dev/vdb`,
 EPITAPH_SWAP_MODEL=7:100000 EPITAPH_TIMEOUT_SCALE=20 nix develop -c cargo xtask test swap::model --arch aarch64 --kernel both --release
 ```
 
-`swap::timings` runs only when a filter names it, with `cargo xtask bench swap::timings`: it prints the time a program takes that writes and reads back half again and three times the memory, the pages it wrote to and read from swap, the time of a fault on a page in swap, with `page-cluster` at 0, and how fast pages in swap read in order, with `page-cluster` at 0 and 3. The NixOS `server` boot has a 32 MiB swap file in its `swapDevices`, which systemd makes and turns on: `server::swap` checks it with `swapon` and `free`.
+`swap::timings` runs only when a filter names it, with `cargo xtask bench swap::timings`: it prints the time a program takes that writes and reads back half again and three times the memory, the longest that 256 KiB of that took, the pages it wrote to and read from swap, the time of a fault on a page in swap, with `page-cluster` at 0, and how fast pages in swap read in order, with `page-cluster` at 0 and 3. The NixOS `server` boot has a 32 MiB swap file in its `swapDevices`, which systemd makes and turns on: `server::swap` checks it with `swapon` and `free`.
 
 ### The net boot
 
