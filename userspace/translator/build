@@ -5,4 +5,4 @@ set -eu
 cd "$(dirname "$0")"
 cargo rustc --locked --release --bin translator --target "$1-unknown-linux-musl" -- \
     -C link-self-contained=no -C relocation-model=pic \
-    -C link-arg=-Tfreestanding.ld -C link-arg=--no-pie -C link-arg=-static -C link-arg=--image-base=0x7f1000000000
+    -C link-arg=--build-id=sha1 -C link-arg=-Tfreestanding.ld -C link-arg=--no-pie -C link-arg=-static -C link-arg=--image-base=0x7f1000000000

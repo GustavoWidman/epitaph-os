@@ -26,6 +26,12 @@ pub fn handle(s: &mut State) {
     if shares {
         crate::dispatch::share();
     }
+    if matches!(
+        op,
+        Some(Sysno::exit_group | Sysno::exit | Sysno::execve | Sysno::execveat)
+    ) {
+        crate::dispatch::flush();
+    }
     let result = match op {
         Some(Sysno::rt_sigreturn) => return crate::signal::restore(s),
         Some(Sysno::arch_prctl) => match args[0] {

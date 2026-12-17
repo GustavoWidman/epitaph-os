@@ -3,7 +3,7 @@ use abi::{Personality, Sysno};
 use core::fmt::{self, Write};
 use epitaph::{call, Result};
 
-const HOST: Personality = if cfg!(target_arch = "aarch64") {
+pub const HOST: Personality = if cfg!(target_arch = "aarch64") {
     Personality::LinuxAarch64
 } else {
     Personality::LinuxX86_64

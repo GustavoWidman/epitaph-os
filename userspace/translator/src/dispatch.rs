@@ -104,6 +104,7 @@ struct Cache {
     threads: crate::thread::Pool,
     features: Features,
     log: bool,
+    archive: Option<crate::archive::Archive>,
     maps: Maps,
     images: Option<Images>,
     arena: Arena,
@@ -113,13 +114,21 @@ struct Cache {
     text: BTreeMap<usize, Arc<Text>>,
 }
 
-pub fn initialize(features: Features, log: bool, first: *mut Thread, images: Images) {
+pub fn initialize(
+    mut features: Features,
+    log: bool,
+    first: *mut Thread,
+    images: Images,
+    directory: Option<Vec<u8>>,
+) {
+    features.relocatable = directory.is_some();
     let start = system::map(CAPACITY, READ | WRITE | EXEC).unwrap();
     START.store(start, Ordering::Release);
     *CACHE.lock() = Some(Cache {
         threads: crate::thread::Pool::new(first),
         features,
         log,
+        archive: directory.map(|path| crate::archive::Archive::load(path, features)),
         maps: Maps::default(),
         images: Some(images),
         arena: Arena::new(start),
@@ -252,6 +261,7 @@ impl Cache {
         // The arena owns the executable bytes. Recovery only needs
         // their bounds and the per-instruction metadata.
         unit.text.code = Vec::new();
+        unit.discard_inputs();
         let older = self.index.insert(pc, address);
         if let Some(old) = older {
             self.unlink(pc, old);
@@ -303,6 +313,8 @@ impl Cache {
 // index tracks this root from its first fetch through publication.
 fn compile(pc: u64) -> Result<(), i32> {
     let _generator = GENERATE.lock();
+    let storage = Arc::<Text>::new_uninit();
+    let base = Arc::as_ptr(&storage) as usize;
     let (features, hot, log) = {
         let mut guard = CACHE.lock();
         let cache = guard.as_mut().unwrap();
@@ -313,7 +325,17 @@ fn compile(pc: u64) -> Result<(), i32> {
             None => false,
         };
         cache.maps.sources.begin(pc);
-        (cache.features, hot, cache.log)
+        let mut features = cache.features;
+        if let Some(archive) = &mut cache.archive {
+            if let Some(unit) =
+                archive.lookup(&mut cache.maps, pc, base, features.private_memory, hot)
+            {
+                cache.install(pc, unit, storage);
+                return Ok(());
+            }
+            features.relocatable = cache.maps.cacheable(pc);
+        }
+        (features, hot, cache.log)
     };
     let hits = |target| {
         let guard = CACHE.lock();
@@ -339,8 +361,6 @@ fn compile(pc: u64) -> Result<(), i32> {
         }
         bytes
     };
-    let storage = Arc::<Text>::new_uninit();
-    let base = Arc::as_ptr(&storage) as usize;
     let result = tiered_unit(GUEST, HOST, features, pc, base, tier, read);
     if let Some(sequence) = blocked.get() {
         drop(result);
@@ -374,6 +394,9 @@ fn compile(pc: u64) -> Result<(), i32> {
         }
         4
     })?;
+    if let Some(archive) = &mut cache.archive {
+        archive.record(&cache.maps, &unit, features.private_memory, hot);
+    }
     cache.install(pc, unit, storage);
     Ok(())
 }
@@ -449,6 +472,15 @@ pub fn execute(state: &mut State, table: &Table, epoch: &AtomicU64) -> Result<Ex
     };
     drop(active);
     Ok(result)
+}
+
+pub fn flush() {
+    let _generator = GENERATE.lock();
+    let mut guard = CACHE.lock();
+    let cache = guard.as_mut().unwrap();
+    if let Some(archive) = &mut cache.archive {
+        archive.flush(cache.log);
+    }
 }
 
 pub fn divide(pc: u64) {

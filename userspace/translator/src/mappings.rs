@@ -20,6 +20,8 @@ use epitaph::{
 use translate::Arch;
 
 const SIZE: u64 = PAGE as u64;
+// Internal provenance, stripped before passing protections to the kernel.
+const FILE: u64 = 1 << 63;
 const MASK: u64 = SIZE - 1;
 const MREMAP_FIXED: u64 = 2;
 const MREMAP_DONTUNMAP: u64 = 4;
@@ -85,7 +87,11 @@ impl Maps {
             for h in headers().filter(|h| h[0] as u32 == PT_LOAD) {
                 let flags = h[0] >> 32;
                 let prot = (flags & 1) << 2 | (flags & 2) | (flags & 4) >> 2;
-                self.set(range(bias.wrapping_add(h[2]), h[5]), prot);
+                let start = bias.wrapping_add(h[2]);
+                self.set(range(start, h[5]), prot);
+                if h[4] != 0 && prot & WRITE == 0 {
+                    self.set(range(start, h[4].min(h[5])), prot | FILE);
+                }
             }
         };
         image(images.headers, images.count, None);
@@ -98,7 +104,7 @@ impl Maps {
     }
 
     fn protect(&mut self, p: u64, frozen: bool) -> bool {
-        let prot = self.at(p);
+        let prot = self.at(p) & !FILE;
         let actual = if frozen { (prot | READ) & !WRITE } else { prot };
         // SAFETY: this is one guest page, never a runtime mapping.
         // The dispatch lock excludes a concurrent change of ownership.
@@ -112,6 +118,45 @@ impl Maps {
             self.protected.insert(p);
         } else {
             self.protected.remove(&p);
+        }
+        true
+    }
+
+    fn file_range(&self, r: Range<u64>) -> bool {
+        self.at(r.start) & FILE != 0 && self.boundaries.range(r).all(|(_, prot)| prot & FILE != 0)
+    }
+
+    pub fn cacheable(&self, address: u64) -> bool {
+        address < START && self.at(address) & (FILE | EXEC | WRITE) == FILE | EXEC
+    }
+
+    pub fn eligible(&self, sources: &[(u64, Vec<u8>)]) -> bool {
+        !sources.is_empty()
+            && sources.iter().all(|(pc, bytes)| {
+                !bytes.is_empty()
+                    && bytes.len() <= 960
+                    && self.cacheable(*pc)
+                    && (page(*pc) == page(*pc + bytes.len() as u64 - 1)
+                        || self.cacheable(*pc + bytes.len() as u64 - 1))
+            })
+    }
+
+    /// Called under the publication lock. A hit participates in exactly
+    /// the same reverse index and invalidations as decoded instructions.
+    pub fn validate(&mut self, root: u64, sources: &[(u64, Vec<u8>)]) -> bool {
+        let mut scratch = [0u8; 960];
+        if !self.eligible(sources)
+            || !sources.iter().all(|(pc, bytes)| {
+                let dst = &mut scratch[..bytes.len()];
+                access::read(*pc, dst) == bytes.len() && dst == bytes
+            })
+        {
+            return false;
+        }
+        for (pc, bytes) in sources {
+            for p in range(*pc, bytes.len() as u64).step_by(PAGE) {
+                self.sources.record(p, root);
+            }
         }
         true
     }
@@ -150,11 +195,29 @@ impl Maps {
         // cache. No translator page may be replaced by a program request.
         let result = unsafe { program_call(nr, args) }?;
         match op {
-            Sysno::mmap => self.set(range(result, b), c),
+            Sysno::mmap => {
+                let private_file = d & u64::from(MapFlags::MAP_ANONYMOUS.0 | 3)
+                    == u64::from(MapFlags::MAP_PRIVATE.0);
+                self.set(
+                    range(result, b),
+                    (c & !FILE)
+                        | if private_file && c & WRITE == 0 {
+                            FILE
+                        } else {
+                            0
+                        },
+                );
+            }
             Sysno::munmap => self.set(range(a, b), 0),
-            Sysno::mprotect | Sysno::pkey_mprotect => self.set(range(a, b), c),
+            Sysno::mprotect | Sysno::pkey_mprotect => {
+                // A write permission permanently disqualifies this mapping,
+                // including JITs that alternate RW and RX.
+                let r = range(a, b);
+                let file = c & WRITE == 0 && self.file_range(r.clone());
+                self.set(r, (c & !FILE) | if file { FILE } else { 0 });
+            }
             Sysno::mremap => {
-                let prot = self.at(a);
+                let prot = self.at(a) & !FILE;
                 if d & MREMAP_DONTUNMAP == 0 {
                     self.set(range(a, b), 0);
                 }
