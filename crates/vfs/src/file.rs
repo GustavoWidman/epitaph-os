@@ -634,6 +634,9 @@ impl OpenFile {
             return Err(Errno::EINVAL);
         }
         let access = AccessMode::from_flags(flags)?;
+        if let Some(usage) = path.regular_usage() {
+            usage.open(&path, access.writable(), flags)?;
+        }
         Ok(Arc::new(OpenFile::new(
             Some(path),
             Io::Inode(access),
@@ -674,11 +677,21 @@ impl OpenFile {
     /// The description, which counts as one that writes the file if it may.
     /// What is written to a device or a pipe does not go to the file.
     fn counted(path: Option<Path>, io: Io, flags: OpenFlags) -> Result<OpenFile> {
-        let written = path.as_ref().filter(|path| {
-            let writable = io.access().is_some_and(AccessMode::writable);
-            writable && path.file_type() == FileType::Regular
-        });
-        let writes = written.map(Path::start_writing).transpose()?.is_some();
+        let writable = io.access().is_some_and(AccessMode::writable);
+        let mut writes = false;
+        if let Some(path) = &path {
+            if writable && path.file_type() == FileType::Regular {
+                path.start_writing()?;
+                writes = true;
+            }
+            if let Some(usage) = path.regular_usage() {
+                usage.open(path, writable, flags).inspect_err(|_| {
+                    if writes {
+                        path.stop_writing();
+                    }
+                })?;
+            }
+        }
         let mut file = OpenFile::new(path, io, flags);
         file.writes = writes;
         Ok(file)
@@ -871,7 +884,7 @@ impl OpenFile {
     /// `O_TRUNC`: empties the regular file, just opened for `cred`.
     pub(crate) fn empty(&self, cred: &Cred) -> Result<()> {
         let path = self.path.as_ref().ok_or(Errno::EBADF)?;
-        path.while_writing(|| {
+        path.while_writing(self.flags(), || {
             path.shed_privileges(cred)?;
             path.change(&SetAttr {
                 size: Some(0),
@@ -1501,8 +1514,13 @@ impl Drop for OpenFile {
             (Io::Inode(access), Some(path)) if access.writable() => path.inode().writer_closed(),
             _ => {}
         }
-        if let Some(path) = self.path.as_ref().filter(|_| self.writes) {
-            path.stop_writing();
+        if let (Some(path), Some(access)) = (&self.path, self.access()) {
+            if self.writes {
+                path.stop_writing();
+            }
+            if let Some(usage) = path.regular_usage() {
+                usage.close(access.writable());
+            }
         }
     }
 }

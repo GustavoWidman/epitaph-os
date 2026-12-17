@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use abi::{Stat, Statx, StatxTimestamp, Timespec, WatchMask};
+use abi::{OpenFlags, Stat, Statx, StatxTimestamp, Timespec, WatchMask};
 use cred::{Capability, Cred, UserNs};
 use landlock::Fs;
 use spin::{Mutex, Once};
@@ -158,11 +158,32 @@ impl Path {
         self.mount.remove_writer();
     }
 
+    pub(crate) fn regular_usage(&self) -> Option<&FileUsage> {
+        if self.file_type() == FileType::Regular {
+            self.inode().usage()
+        } else {
+            None
+        }
+    }
+
     /// Changes the file's data with `change`, as whoever has it open for
     /// writing may.
-    pub(crate) fn while_writing<T>(&self, change: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn while_writing<T>(
+        &self,
+        flags: OpenFlags,
+        change: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         self.start_writing()?;
-        let changed = change();
+        // Keep a writer counted through the change, even for truncate
+        // by name or O_TRUNC on a read-only description.
+        let changed = match self.regular_usage() {
+            Some(usage) => usage.open(self, true, flags).and_then(|()| {
+                let result = change();
+                usage.close(true);
+                result
+            }),
+            None => change(),
+        };
         self.stop_writing();
         changed
     }
@@ -544,7 +565,7 @@ impl Path {
         }
         self.access(cred, Access::WRITE)?;
         self.confine(cred, Fs::LANDLOCK_ACCESS_FS_TRUNCATE)?;
-        self.while_writing(|| {
+        self.while_writing(OpenFlags::O_WRONLY, || {
             self.shed_privileges(cred)?;
             self.resize(size)
         })

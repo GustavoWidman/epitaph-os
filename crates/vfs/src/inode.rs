@@ -6,7 +6,8 @@ use core::any::Any;
 use core::ops::Range;
 use core::sync::atomic::{AtomicI32, Ordering};
 
-use abi::{FallocFlags, Seals, Timespec};
+use abi::{FallocFlags, OpenFlags, Seals, Timespec};
+use spin::Mutex;
 
 use crate::ahead::Nearby;
 use crate::inotify::Identity;
@@ -313,19 +314,72 @@ pub enum Arrival {
     Unknown,
 }
 
-/// How many have a file open for writing or, below zero, how many run it: not
-/// both at a time.
+/// Writers exclude running programs. Leases also need to know about
+/// readers, and about opens (such as memfds) that allow execution.
 #[derive(Debug, Default)]
-pub struct FileUsage(AtomicI32);
+pub struct FileUsage {
+    /// Positive for writers, negative for running programs.
+    write_count: AtomicI32,
+    opens: Mutex<Opens>,
+}
+
+/// Called after counting an open, without the count lock held.
+type BreakLeases = fn(&Path, bool, bool) -> Result<()>;
+
+#[derive(Debug, Default)]
+struct Opens {
+    total: usize,
+    writers: usize,
+    breaker: Option<BreakLeases>,
+}
 
 impl FileUsage {
+    /// Under the kernel's lock for the leases of this inode, check for
+    /// conflicting opens and make subsequent opens consult those leases.
+    /// Either the grant sees the open, or the open sees the breaker and
+    /// must take the same kernel lock before proceeding.
+    pub fn check_lease(&self, exclusive: bool, breaker: BreakLeases) -> Result<()> {
+        let mut opens = self.opens.lock();
+        let conflict = if exclusive {
+            opens.total != 1 || self.write_count.load(Ordering::Acquire) < 0
+        } else {
+            opens.writers != 0
+        };
+        if conflict {
+            return Err(Errno::EAGAIN);
+        }
+        opens.breaker = Some(breaker);
+        Ok(())
+    }
+
+    pub(crate) fn open(&self, path: &Path, write: bool, flags: OpenFlags) -> Result<()> {
+        let breaker = {
+            let mut opens = self.opens.lock();
+            opens.total += 1;
+            opens.writers += usize::from(write);
+            opens.breaker
+        };
+        if let Some(check) = breaker {
+            let modifying = write || flags.contains(OpenFlags::O_TRUNC);
+            check(path, modifying, flags.contains(OpenFlags::O_NONBLOCK))
+                .inspect_err(|_| self.close(write))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn close(&self, write: bool) {
+        let mut opens = self.opens.lock();
+        opens.total -= 1;
+        opens.writers -= usize::from(write);
+    }
+
     /// `ETXTBSY` while the file runs.
     pub(crate) fn write(&self) -> Result<()> {
         self.add(1)
     }
 
     pub(crate) fn stop_writing(&self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        self.write_count.fetch_sub(1, Ordering::Release);
     }
 
     /// `ETXTBSY` while somebody writes the file.
@@ -335,16 +389,18 @@ impl FileUsage {
 
     /// For one more that runs it already.
     pub(crate) fn run_again(&self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.write_count.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub(crate) fn stop_running(&self) {
-        self.0.fetch_add(1, Ordering::Release);
+        self.write_count.fetch_add(1, Ordering::Release);
     }
 
     fn add(&self, one: i32) -> Result<()> {
         let add = |count: i32| (count * one >= 0).then_some(count + one);
-        let added = self.0.try_update(Ordering::Acquire, Ordering::Relaxed, add);
+        let added = self
+            .write_count
+            .try_update(Ordering::Acquire, Ordering::Relaxed, add);
         added.map(drop).map_err(|_| Errno::ETXTBSY)
     }
 }
@@ -741,8 +797,8 @@ pub trait Inode: Any + Send + Sync {
         }
     }
 
-    /// Who writes the file and who runs it. `None` for one that takes both
-    /// at once.
+    /// Counts opens and running programs. Files without counts allow
+    /// execution alongside writes and cannot grant leases.
     fn usage(&self) -> Option<&FileUsage> {
         None
     }
