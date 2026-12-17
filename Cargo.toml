@@ -14,6 +14,7 @@ members = [
   "crates/ext4",
   "crates/filter",
   "crates/gpt",
+  "crates/intel-net",
   "crates/ipc",
   "crates/kernel",
   "crates/keymap",

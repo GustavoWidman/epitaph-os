@@ -342,6 +342,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "intel-net"
+version = "0.121.0"
+
+[[package]]
 name = "ipc"
 version = "0.121.0"
 dependencies = [
