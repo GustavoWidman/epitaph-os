@@ -216,8 +216,19 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     });
     let disks = match options.disk {
         Some(device) => {
+            let mut boot = boot;
+            let mut disks = Vec::new();
+            if target == Target::Aarch64 && device == DiskDevice::Sata {
+                // The virt board's firmware cannot boot from AHCI. Give it a
+                // private copy of the ESP on virtio-mmio, as in test boots.
+                let esp = dir.join("sata-esp.img");
+                copy_file(&runtime_image, &esp)?;
+                disks = boot_disk_args(target, &esp)?;
+                boot.boots = false;
+            }
             let drives: Vec<Drive> = [Some(boot), root].into_iter().flatten().collect();
-            drive_args(target, device, &drives)?
+            disks.extend(drive_args(target, device, &drives)?);
+            disks
         }
         None => {
             let mut disks = boot_disk_args(target, &runtime_image)?;

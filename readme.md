@@ -137,6 +137,10 @@ cargo xtask run aarch64 --accel emulated
 # the boot disk on nvme, virtio-scsi or sata
 cargo xtask run x86_64 --disk nvme
 
+# the aarch64 firmware reads a copy of the efi partition on virtio-mmio.
+# epitaph sees the boot disk and any --with disk on sata
+cargo xtask run aarch64 --disk sata
+
 # just the image, to boot somewhere else
 cargo xtask image aarch64
 
