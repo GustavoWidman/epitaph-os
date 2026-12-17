@@ -13,6 +13,7 @@ pub struct Start {
     pub images: crate::mappings::Images,
     pub features: Features,
     pub log: bool,
+    pub directory: Option<alloc::vec::Vec<u8>>,
 }
 
 struct Stack(*mut u64);
@@ -25,24 +26,26 @@ impl Stack {
             value
         }
     }
-    fn environment(&mut self) -> bool {
+    fn environment(&mut self, mut visit: impl FnMut(&[u8])) {
         let count = self.next();
         for _ in 0..=count {
             self.next();
         }
-        let mut log = false;
         loop {
             let name = self.next();
             if name == 0 {
-                return log;
+                break;
             }
-            let prefix = b"EPITAPH_TRANSLATE_LOG=";
-            // SAFETY: each environment entry is a kernel-supplied C string.
-            // A NUL terminates the comparison before the next read.
-            log |= prefix
-                .iter()
-                .enumerate()
-                .all(|(i, &b)| unsafe { (name as *const u8).add(i).read() == b });
+            // SAFETY: the kernel supplied each NUL-terminated string
+            // on the initial stack. Guest execution has not begun.
+            unsafe {
+                let start = name as *const u8;
+                let mut len = 0;
+                while start.add(len).read_volatile() != 0 {
+                    len += 1;
+                }
+                visit(core::slice::from_raw_parts(start, len));
+            }
         }
     }
     fn vector(&mut self, mut visit: impl FnMut(u64, &mut u64)) {
@@ -62,7 +65,7 @@ impl Stack {
 
 pub fn read(sp: *mut u64) -> Start {
     let mut host = Stack(sp);
-    host.environment();
+    host.environment(|_| {});
     let mut state = State::default();
     let mut host_vdso = 0;
     let mut caps = [0; 2];
@@ -78,7 +81,14 @@ pub fn read(sp: *mut u64) -> Start {
     });
     assert_ne!(state.r[SP], 0);
     let mut program = Stack(state.r[SP] as *mut u64);
-    let log = program.environment();
+    let mut log = false;
+    let mut directory = None;
+    program.environment(|entry| {
+        log |= entry.starts_with(b"EPITAPH_TRANSLATE_LOG=");
+        if directory.is_none() {
+            directory = crate::archive::directory(entry);
+        }
+    });
     let mut images = crate::mappings::Images::default();
     program.vector(|kind, value| {
         match kind {
@@ -104,6 +114,7 @@ pub fn read(sp: *mut u64) -> Start {
         state,
         images,
         features,
+        directory,
         log,
     }
 }
