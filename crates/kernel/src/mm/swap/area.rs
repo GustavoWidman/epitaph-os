@@ -284,6 +284,12 @@ pub fn swapoff(path: Path) -> Result<(), Errno> {
         table.len -= 1;
     }
     drop(table);
+    // Whoever found the area before it left the table, such as a write of
+    // pages to it, lets go of it soon. Its device is free for another
+    // `swapon` once `swapoff` returns, as on Linux.
+    while Arc::strong_count(&area) > 1 {
+        sched::sleep(UNREACHED_WAIT);
+    }
     super::CHANGES.fetch_add(1, Ordering::Relaxed);
     if area.priority < 0 && area.priority == NEXT_PRIORITY.load(Ordering::Relaxed) + 1 {
         let _ = NEXT_PRIORITY.compare_exchange(
