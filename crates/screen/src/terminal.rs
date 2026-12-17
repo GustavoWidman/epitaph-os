@@ -133,6 +133,25 @@ impl Terminal {
         )
     }
 
+    /// Copy the viewport for a renderer that runs after the writer resumes.
+    /// Keep the target's allocation across frames and leave history behind.
+    pub fn snapshot(&self, target: &mut Self) {
+        if (self.cols(), self.rows()) != (target.cols(), target.rows()) {
+            *target = Self::new(self.cols(), self.rows(), 0);
+        }
+        for y in 0..self.rows() {
+            target.page.live(y).copy_from_slice(self.row(y));
+        }
+        target.page.offset = 0;
+        target.page.cursor = self.page.cursor;
+        target.visible = self.visible && self.page.offset == 0;
+        target.shape = self.shape;
+        target.colors = self.colors;
+        target.dim = self.dim;
+        target.underline = self.underline;
+        target.reverse = self.reverse;
+    }
+
     pub fn take_replies(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.replies)
     }

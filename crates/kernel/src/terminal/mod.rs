@@ -10,6 +10,7 @@
 pub mod console;
 pub mod job;
 pub mod pty;
+pub mod vt;
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -80,11 +81,13 @@ impl Side {
 /// What is at the other end of a terminal.
 enum Line {
     Serial,
+    Virtual,
     Pty(Master),
 }
 
 struct State {
     tty: Tty,
+    screen: Option<alloc::boxed::Box<vt::Screen>>,
     /// The session whose controlling terminal this is.
     session: Option<Pid>,
     /// `TIOCEXCL`: only `CAP_SYS_ADMIN` opens it again.
@@ -110,6 +113,7 @@ impl State {
 struct News {
     /// The programs reading from the terminal.
     readers: bool,
+    redraw: bool,
 }
 
 pub struct Terminal {
@@ -131,6 +135,7 @@ impl Terminal {
             line,
             state: IrqSpinLock::new(State {
                 tty,
+                screen: None,
                 session: None,
                 exclusive: false,
                 ends: Ends::default(),
@@ -142,7 +147,7 @@ impl Terminal {
 
     fn master(&self) -> Option<&Master> {
         match &self.line {
-            Line::Serial => None,
+            Line::Serial | Line::Virtual => None,
             Line::Pty(master) => Some(master),
         }
     }
@@ -165,14 +170,19 @@ impl Terminal {
             let output = state.tty.pending_output();
             let status = state.tty.has_packet_status();
             result = f(&mut state, &mut news);
-            if let Line::Serial = self.line {
-                console::transmit(&mut state.tty);
+            match self.line {
+                Line::Serial => console::transmit(&mut state.tty),
+                Line::Virtual => vt::transmit(&mut state, &mut news),
+                Line::Pty(_) => {}
             }
             news.readers |= state.tty.bytes_available() > available;
             writers = !writable && state.tty.writable();
             master_readers = state.tty.pending_output() > output
                 || state.ends.packet && !status && state.tty.has_packet_status();
             master_writers = !room && state.tty.input_room() > 0;
+        }
+        if news.redraw {
+            vt::changed(self.dev.minor);
         }
         if news.readers {
             self.side.announce(INPUT);

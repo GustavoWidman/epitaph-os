@@ -199,3 +199,19 @@ fn recycled_lines_use_the_current_erase_colour() {
         }
     }
 }
+
+#[test]
+fn snapshot_keeps_viewport_when_output_continues() {
+    let mut live = Terminal::new(5, 2, 10);
+    live.write(b"first\r\nnext\r\nlast");
+    live.scrollback(1);
+    let mut frame = Terminal::new(1, 1, 0);
+    live.snapshot(&mut frame);
+    live.scrollback(0);
+    live.write(b"!");
+    assert_eq!(text(&frame), "first\nnext");
+    assert_eq!(frame.cursor().2, CursorShape::Hidden);
+    live.snapshot(&mut frame);
+    assert_eq!(text(&frame), "next\nlast!");
+    assert_eq!(frame.cursor(), live.cursor());
+}

@@ -2,7 +2,7 @@
 //! recycles the oldest line, leaving both history and visible text in place.
 
 use alloc::{collections::VecDeque, vec, vec::Vec};
-use core::ops::Range;
+use core::{cell::OnceCell, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Color {
@@ -91,9 +91,9 @@ impl Default for Cursor {
 
 pub(super) struct Page {
     lines: VecDeque<Vec<Cell>>,
-    // Scrolling often clears many rows with the same attributes. Keep
-    // one row ready for a bulk copy into the recycled buffer.
-    blank_line: Vec<Cell>,
+    // Empty rows share a single default line on read. A page that nobody
+    // has read or written owns no cells, even with scrollback enabled.
+    blank_line: OnceCell<Vec<Cell>>,
     pub cols: usize,
     pub rows: usize,
     pub capacity: usize,
@@ -112,10 +112,9 @@ fn split(line: &mut [Cell], at: usize, blank: Cell) {
 
 impl Page {
     pub fn new(cols: usize, rows: usize, capacity: usize) -> Self {
-        let blank_line = vec![Cell::blank(Style::default()); cols];
         Self {
-            lines: (0..rows).map(|_| blank_line.clone()).collect(),
-            blank_line,
+            lines: VecDeque::new(),
+            blank_line: OnceCell::new(),
             cols,
             rows,
             capacity,
@@ -127,11 +126,36 @@ impl Page {
     }
 
     pub fn history(&self) -> usize {
-        self.lines.len() - self.rows
+        self.lines.len().saturating_sub(self.rows)
+    }
+
+    fn line(&self, index: usize) -> &[Cell] {
+        match self.lines.get(index) {
+            Some(line) if !line.is_empty() => line,
+            _ => self
+                .blank_line
+                .get_or_init(|| vec![Cell::blank(Style::default()); self.cols]),
+        }
+    }
+
+    fn prepare(&mut self) {
+        if self.lines.is_empty() {
+            self.lines.resize_with(self.rows, Vec::new);
+        }
+    }
+
+    pub fn live(&mut self, y: usize) -> &mut [Cell] {
+        self.prepare();
+        let index = self.history() + y;
+        let line = &mut self.lines[index];
+        if line.is_empty() {
+            line.resize(self.cols, Cell::blank(Style::default()));
+        }
+        line
     }
 
     pub fn view(&self, y: usize) -> &[Cell] {
-        &self.lines[self.history() - self.offset + y]
+        self.line(self.history() - self.offset + y)
     }
 
     pub fn align(&mut self) {
@@ -140,8 +164,8 @@ impl Page {
             width: 1,
             style: self.cursor.style,
         };
-        for line in self.lines.iter_mut().rev().take(self.rows) {
-            line.fill(cell);
+        for row in 0..self.rows {
+            self.live(row).fill(cell);
         }
     }
 
@@ -153,8 +177,8 @@ impl Page {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let blank = Cell::blank(Style::default());
         if cols != self.cols {
-            self.blank_line.resize(cols, self.blank_line[0]);
-            for line in &mut self.lines {
+            self.blank_line.take();
+            for line in self.lines.iter_mut().filter(|line| !line.is_empty()) {
                 split(line, cols, blank);
                 line.resize(cols, blank);
             }
@@ -162,8 +186,10 @@ impl Page {
         // Drop empty space below the cursor first. Lines displaced from
         // the top remain available in scrollback up to its usual limit.
         let shift = (self.cursor.y + 1).saturating_sub(rows);
-        self.lines
-            .resize_with(self.history() + shift + rows, || vec![blank; cols]);
+        if !self.lines.is_empty() || shift != 0 {
+            self.lines
+                .resize_with(self.history() + shift + rows, Vec::new);
+        }
         self.rows = rows;
         self.cols = cols;
         self.lines
@@ -180,29 +206,34 @@ impl Page {
     pub fn scroll(&mut self, top: usize, count: usize, down: bool, remember: bool) {
         let end = self.region.end;
         let blank = Cell::blank(self.cursor.style);
-        if self.blank_line[0] != blank {
-            self.blank_line.fill(blank);
-        }
+        self.prepare();
+        let clear = |mut line: Vec<Cell>| {
+            if blank != Cell::blank(Style::default()) {
+                line.resize(self.cols, blank);
+                line.fill(blank);
+            } else if !line.is_empty() {
+                // Reuse the oldest row and clear it with a bulk copy.
+                line.copy_from_slice(self.blank_line.get_or_init(|| vec![blank; self.cols]));
+            }
+            line
+        };
         for _ in 0..count.min(end - top) {
             if !down && remember && top == 0 && end == self.rows {
                 if self.offset != 0 {
                     self.offset = (self.offset + 1).min(self.capacity);
                 }
                 let line = if self.history() == self.capacity {
-                    let mut line = self.lines.pop_front().unwrap();
-                    line.copy_from_slice(&self.blank_line);
-                    line
+                    self.lines.pop_front().unwrap()
                 } else {
-                    self.blank_line.clone()
+                    Vec::new()
                 };
-                self.lines.push_back(line);
+                self.lines.push_back(clear(line));
             } else {
                 let first = self.history() + top;
                 let last = self.history() + end - 1;
                 let (from, to) = if down { (last, first) } else { (first, last) };
-                let mut line = self.lines.remove(from).unwrap();
-                line.copy_from_slice(&self.blank_line);
-                self.lines.insert(to, line);
+                let line = self.lines.remove(from).unwrap();
+                self.lines.insert(to, clear(line));
             }
         }
     }
@@ -223,29 +254,38 @@ impl Page {
 
     pub fn erase(&mut self, y: usize, range: Range<usize>) {
         let blank = Cell::blank(self.cursor.style);
-        let i = self.history() + y;
-        let line = &mut self.lines[i];
+        self.cursor.wrap = false;
+        if blank == Cell::blank(Style::default()) {
+            let index = self.history() + y;
+            let Some(line) = self.lines.get_mut(index) else {
+                return;
+            };
+            if line.is_empty() || range == (0..self.cols) {
+                *line = Vec::new();
+                return;
+            }
+        }
+        let line = self.live(y);
         split(line, range.start, blank);
         split(line, range.end, blank);
         line[range].fill(blank);
-        self.cursor.wrap = false;
     }
 
     pub fn shift(&mut self, n: usize, insert: bool) {
         let blank = Cell::blank(self.cursor.style);
-        let i = self.history() + self.cursor.y;
-        let line = &mut self.lines[i];
         let x = self.cursor.x;
-        let n = n.min(self.cols - x);
+        let cols = self.cols;
+        let n = n.min(cols - x);
+        let line = self.live(self.cursor.y);
         split(line, x, blank);
         if insert {
-            split(line, self.cols - n, blank);
-            line.copy_within(x..self.cols - n, x + n);
+            split(line, cols - n, blank);
+            line.copy_within(x..cols - n, x + n);
             line[x..x + n].fill(blank);
         } else {
             split(line, x + n, blank);
             line.copy_within(x + n.., x);
-            line[self.cols - n..].fill(blank);
+            line[cols - n..].fill(blank);
         }
         self.cursor.wrap = false;
     }
@@ -254,16 +294,40 @@ impl Page {
         if insert {
             self.shift(n, true);
         }
-        let i = self.history() + self.cursor.y;
-        let line = &mut self.lines[i];
-        let c = &mut self.cursor;
-        let x = c.x;
+        let x = self.cursor.x;
         let end = x + n;
-        let blank = Cell::blank(c.style);
+        let blank = Cell::blank(self.cursor.style);
+        self.cursor.wrap = wrap && end == self.cols;
+        self.cursor.x = end.min(self.cols - 1);
+        let line = self.live(self.cursor.y);
         split(line, x, blank);
         split(line, end, blank);
-        c.wrap = wrap && end == self.cols;
-        c.x = end.min(self.cols - 1);
         &mut line[x..end]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_rows_allocate_only_on_write() {
+        let mut page = Page::new(100, 37, 256);
+        page.erase(0, 0..100);
+        assert_eq!(page.lines.capacity(), 0);
+        assert!(page.blank_line.get().is_none());
+        page.live(1)[0].ch = 'A';
+        assert_eq!(page.lines.iter().filter(|line| !line.is_empty()).count(), 1);
+        assert_eq!(page.view(0)[0].ch, ' ');
+        page.scroll(0, 2, false, true);
+        assert_eq!(page.history(), 2);
+        assert_eq!(page.lines.iter().filter(|line| !line.is_empty()).count(), 1);
+        page.offset = 2;
+        assert_eq!(page.view(1)[0].ch, 'A');
+        page.resize(80, 24);
+        assert_eq!(page.view(0).len(), 80);
+        assert_eq!(page.view(1)[0].ch, 'A');
+        page.clear_history();
+        assert!(page.lines.iter().all(Vec::is_empty));
     }
 }

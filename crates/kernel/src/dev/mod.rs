@@ -15,7 +15,7 @@ use crate::{
     netdev::tun::TunFile,
     process::signal,
     sched,
-    terminal::{console, job, pty, TerminalFile},
+    terminal::{console, job, pty, vt, TerminalFile},
 };
 
 /// A device node devfs creates, with the directory its name has, if it has
@@ -171,6 +171,10 @@ impl SpecialFiles for Devices {
             TUN => Arc::new(TunFile::open()),
             console::DEV => Arc::new(console::open()),
             console::SERIAL => Arc::new(console::open_serial(flags)?),
+            Dev {
+                major: 4,
+                minor: minor @ 0..=63,
+            } => Arc::new(vt::open(minor, flags)?),
             pty::PTMX => Arc::new(pty::open_master(node)?),
             Dev {
                 major: pty::MAJOR, ..

@@ -2,11 +2,11 @@
 //! leaves the next step (including halt recovery) to the submitting task.
 use super::{Error, Result};
 use crate::{
-    device::poll,
+    device::{self, poll, What},
     dma::Shared,
     log,
     mmio::Registers,
-    pci::{self, Function},
+    pci::Function,
     sched::WaitQueue,
     sync::{IrqSpinLock, Mutex},
     time,
@@ -194,8 +194,12 @@ fn take_ports(function: &Function) {
     // Each is followed by the mask of the ports that can be given.
     const HIGH_SPEED_PORTS: u16 = 0xd0;
     const SUPER_SPEED_PORTS: u16 = 0xd8;
-    let shared = |other: &Function| other.vendor == INTEL && other.class() == EHCI;
-    if function.vendor == INTEL && pci::functions().iter().any(shared) {
+    // Probing BAR sizes again would interrupt devices already in use.
+    let shared = |device: &Arc<device::Device>| match &device.what {
+        What::Pci(other) => other.vendor == INTEL && other.class() == EHCI,
+        _ => false,
+    };
+    if function.vendor == INTEL && device::all().iter().any(shared) {
         for ports in [SUPER_SPEED_PORTS, HIGH_SPEED_PORTS] {
             function.write32(ports, function.read32(ports + 4));
         }
