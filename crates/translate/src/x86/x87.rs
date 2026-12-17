@@ -63,10 +63,16 @@ enum Binary {
 enum Input {
     Float(u8),
     Integer(u8),
-    Truncate(u8),
     Register(u8),
     Zero,
     One,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Store {
+    Float(u8),
+    Integer(u8),
+    Truncate(u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +94,8 @@ enum Action {
     Clear,
     Control,
     Load(Input),
-    Save(Input, bool),
+    Save(Store, bool),
+    SaveRegister(u8, bool),
     Exchange(u8),
     Conditional {
         src: u8,
@@ -152,14 +159,13 @@ impl FloatingStack {
         self.high.rotate_left(1);
         self.empty = (self.empty >> 1) | 0x80;
     }
-    fn convert(&self, value: Number, format: Input) -> (u64, u16) {
+    fn convert(&self, value: Number, format: Store) -> (u64, u16) {
         let mode = Rounding::new(self.control);
         match format {
-            Input::Float(80) => (value.parts().0, 0),
-            Input::Float(bits) => value.encode(bits, mode),
-            Input::Integer(bits) => value.to_integer(bits, mode),
-            Input::Truncate(bits) => value.to_integer(bits, Rounding::Zero),
-            _ => unreachable!(),
+            Store::Float(80) => (value.parts().0, 0),
+            Store::Float(bits) => value.encode(bits, mode),
+            Store::Integer(bits) => value.to_integer(bits, mode),
+            Store::Truncate(bits) => value.to_integer(bits, Rounding::Zero),
         }
     }
     fn prepare(&mut self) {
@@ -178,26 +184,25 @@ impl FloatingStack {
     }
 }
 
-impl Input {
+impl Store {
     fn width(self) -> u8 {
         match self {
             Self::Float(bits) | Self::Integer(bits) | Self::Truncate(bits) => bits,
-            _ => unreachable!(),
         }
     }
 }
 
 // Format, state word and bit position. FISTTP always truncates, even
 // when FIST and FISTP use the same operand with a different rounding mode.
-const STORE_FORMATS: [(Input, u8, u8); 8] = [
-    (Input::Float(32), 0, 0),
-    (Input::Float(64), 1, 0),
-    (Input::Integer(16), 2, 0),
-    (Input::Integer(32), 2, 32),
-    (Input::Integer(64), 3, 0),
-    (Input::Truncate(16), 2, 16),
-    (Input::Truncate(32), 0, 32),
-    (Input::Truncate(64), 4, 0),
+const STORE_FORMATS: [(Store, u8, u8); 8] = [
+    (Store::Float(32), 0, 0),
+    (Store::Float(64), 1, 0),
+    (Store::Integer(16), 2, 0),
+    (Store::Integer(32), 2, 32),
+    (Store::Integer(64), 3, 0),
+    (Store::Truncate(16), 2, 16),
+    (Store::Truncate(32), 0, 32),
+    (Store::Truncate(64), 4, 0),
 ];
 
 pub(crate) enum Inline {
@@ -228,7 +233,6 @@ impl X87 {
         let operand = state.divisor;
         let high = state.expected_high as u16;
         let input = |f: &mut FloatingStack, src| match src {
-            Input::Truncate(_) => unreachable!(),
             Input::One => Number::integer(1),
             Input::Zero => Number::default(),
             Input::Register(r) => f.read(r),
@@ -353,11 +357,14 @@ impl X87 {
             }
             Action::Save(dst, pop) => {
                 let value = f.read(0);
-                if let Input::Register(r) = dst {
-                    f.write(r, value);
-                } else {
-                    f.status |= f.convert(value, dst).1;
+                f.status |= f.convert(value, dst).1;
+                if pop {
+                    f.pop();
                 }
+            }
+            Action::SaveRegister(r, pop) => {
+                let value = f.read(0);
+                f.write(r, value);
                 if pop {
                     f.pop();
                 }
@@ -501,7 +508,7 @@ impl Reader<'_> {
                     self.put(Operand::Register(0), 16, b.alu(Shr, Reg(CONTROL), Imm(16)));
                     return Some(());
                 }
-                (0xdd, 2 | 3, _) => Save(src, group == 3),
+                (0xdd, 2 | 3, _) => SaveRegister(r, group == 3),
                 (0xdd, 4 | 5, _) => Compare {
                     src,
                     quiet: true,
@@ -572,7 +579,7 @@ impl Reader<'_> {
                         16,
                         b.select(empty, Imm(hi.into()), Reg(crate::X87 + 8)),
                     );
-                    Save(Float(80), true)
+                    Save(Store::Float(80), true)
                 }
                 (0xd8 | 0xda | 0xdc | 0xde, _) => {
                     let bits = match op {
@@ -597,9 +604,23 @@ impl Reader<'_> {
                         arithmetic(group, src, 0, false, false)?
                     }
                 }
-                (0xd9 | 0xdb | 0xdd | 0xdf, 0 | 2 | 3)
-                | (0xdf, 5 | 7)
-                | (0xdb | 0xdd | 0xdf, 1) => {
+                (0xd9 | 0xdd, 0) => {
+                    let bits = if op == 0xd9 { 32 } else { 64 };
+                    fetch(bits);
+                    Load(Float(bits))
+                }
+                (0xdb | 0xdf, 0) | (0xdf, 5) => {
+                    let bits = if group == 5 {
+                        64
+                    } else if op == 0xdb {
+                        32
+                    } else {
+                        16
+                    };
+                    fetch(bits);
+                    Load(Integer(bits))
+                }
+                (0xd9 | 0xdb | 0xdd | 0xdf, 2 | 3) | (0xdf, 7) | (0xdb | 0xdd | 0xdf, 1) => {
                     let index = match (op, group) {
                         (0xdf, 1) => 5,
                         (0xdb, 1) => 6,
@@ -607,22 +628,17 @@ impl Reader<'_> {
                         (0xd9, _) => 0,
                         (0xdd, _) => 1,
                         (0xdb, _) => 3,
-                        (0xdf, 5 | 7) => 4,
+                        (0xdf, 7) => 4,
                         _ => 2,
                     };
                     let (format, word, shift) = STORE_FORMATS[index];
                     let bits = format.width();
-                    if group == 0 || group == 5 {
-                        fetch(bits);
-                        Load(format)
-                    } else {
-                        b.store(
-                            addr,
-                            bits,
-                            b.alu(Shr, Reg(STORES + word), Imm(shift.into())),
-                        );
-                        Save(format, group & 1 != 0)
-                    }
+                    b.store(
+                        addr,
+                        bits,
+                        b.alu(Shr, Reg(STORES + word), Imm(shift.into())),
+                    );
+                    Save(format, group & 1 != 0)
                 }
                 _ => return None,
             }
