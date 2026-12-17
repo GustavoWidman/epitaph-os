@@ -195,6 +195,7 @@ fn load_kernel(image: &KernelImage<'_>) -> Result<LoadedKernel, Status> {
         let data = segment.file_data();
         bytes[offset..offset + data.len()].copy_from_slice(data);
     }
+    arch::sync_code(bytes);
 
     Ok(LoadedKernel {
         phys_base,

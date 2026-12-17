@@ -135,6 +135,29 @@ unsafe extern "C" {
     ) -> !;
 }
 
+/// Has the instruction caches take `code`, which the loader wrote, from
+/// memory.
+pub(crate) fn sync_code(code: &[u8]) {
+    let ctr: u64;
+    // SAFETY: the register only describes the caches.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let line = 4usize << (ctr >> 16 & 0xf);
+    let range = code.as_ptr_range();
+    // SAFETY: cache maintenance on memory that `code` borrows.
+    unsafe {
+        for line in (range.start.addr() & !(line - 1)..range.end.addr()).step_by(line) {
+            asm!("dc cvau, {}", in(reg) line, options(nostack, preserves_flags));
+        }
+        asm!(
+            "dsb ish",
+            "ic iallu",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
 pub(crate) fn enter_kernel(entry: u64, boot_info: u64, kernel_root: u64, identity_root: u64) -> ! {
     let ips = (read_mmfr0() & 0xf).min(PA_RANGE_48_BITS);
     let tcr = TCR_BASE | (ips << TCR_IPS_SHIFT);
