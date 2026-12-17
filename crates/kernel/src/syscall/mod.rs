@@ -259,6 +259,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::mlockall => advice::mlockall(a0 as u32),
         Sysno::munlockall => advice::munlockall(),
         Sysno::mremap => mm::mremap(a0, a1, a2, a3 as u32, a4),
+        Sysno::remap_file_pages => mm::remap_file_pages(a0, a1, a2, a3),
         Sysno::msync => mm::msync(a0, a1, a2 as u32),
         Sysno::personality => process::personality(a0 as u32),
         Sysno::kcmp => kcmp::kcmp(a0 as i32, a1 as i32, a2 as u32, a3, a4),

@@ -34,7 +34,7 @@ enum Request {
 
 impl Request {
     /// `EINVAL` for what Linux does not know, and for what takes pages of
-    /// more than one size.
+    /// more than one size or has pages that are alike merged.
     fn decode(advice: u32) -> Result<Request> {
         let keep = |add, remove| Request::Advise(Advice::Keep { add, remove });
         Ok(match Madvise(advice) {
@@ -43,8 +43,6 @@ impl Request {
             Madvise::MADV_SEQUENTIAL => keep(Traits::SEQUENTIAL, Traits::RANDOM),
             Madvise::MADV_DONTFORK => keep(Traits::DONT_FORK, Traits::NONE),
             Madvise::MADV_DOFORK => keep(Traits::NONE, Traits::DONT_FORK),
-            Madvise::MADV_MERGEABLE => keep(Traits::MERGEABLE, Traits::NONE),
-            Madvise::MADV_UNMERGEABLE => keep(Traits::NONE, Traits::MERGEABLE),
             Madvise::MADV_HUGEPAGE => keep(Traits::HUGE, Traits::NO_HUGE),
             Madvise::MADV_NOHUGEPAGE => keep(Traits::NO_HUGE, Traits::HUGE),
             Madvise::MADV_DONTDUMP => keep(Traits::DONT_DUMP, Traits::NONE),

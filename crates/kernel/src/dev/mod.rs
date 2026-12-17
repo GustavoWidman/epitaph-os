@@ -40,6 +40,11 @@ const KMSG: Dev = Dev::new(1, 11);
 const TTY: Dev = Dev::new(5, 0);
 const TUN: Dev = Dev::new(10, 200);
 
+/// Whether `file` is `/dev/zero`, whatever its name.
+pub fn is_zero(file: &Path) -> bool {
+    file.file_type() == FileType::CharDevice && file.metadata().rdev == ZERO
+}
+
 pub static NODES: [Node; 12] = [
     Node {
         name: b"loop-control",

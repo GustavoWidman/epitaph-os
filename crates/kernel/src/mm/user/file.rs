@@ -88,6 +88,10 @@ impl Drop for FileObject {
 }
 
 impl MemoryObject for FileObject {
+    fn grows(&self) -> bool {
+        true
+    }
+
     fn frame(&self, index: u64, create: bool) -> Result<PhysAddr, Fault> {
         let mut frame = None;
         let found = self.inode.with_page(index, create, &mut |page| {
