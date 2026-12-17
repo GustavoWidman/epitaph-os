@@ -43,6 +43,17 @@ with open(node, "r+b", buffering=0) as f:
     fcntl.ioctl(f, 0x400445a0, struct.pack("i", 1))
     fcntl.ioctl(f, 0x40084503, struct.pack("II", 200, 40))
     assert fcntl.ioctl(f, 0x80084503, bytes(8)) == struct.pack("II", 200, 40)
+    assert fcntl.ioctl(f, 0x80804507, bytes(128)).startswith(b"usb-")
+    assert not any(fcntl.ioctl(f, 0x80084509, bytes(8)))
+    assert not any(fcntl.ioctl(f, 0x8008451b, bytes(8)))
+    with open(node, "rb", buffering=0) as other:
+        fcntl.ioctl(other, 0x40044591, 0)
+        try:
+            other.read(24)
+        except OSError as error:
+            assert error.errno == errno.ENODEV
+        else:
+            raise AssertionError("read after EVIOCREVOKE")
     fcntl.ioctl(f, 0x40044590, 1)
     poll = select.poll()
     poll.register(f, select.POLLIN)
@@ -55,6 +66,9 @@ with open(node, "r+b", buffering=0) as f:
             if (kind, code) == (1, 30):
                 values.append(value)
     assert values[0] == 1 and 2 in values
+    assert not fcntl.ioctl(f, 0x80604518, bytes(96))[3] & 64
+    with open("/dev/console", "w") as console:
+        print("EV_KEY KEY_A", *values, file=console)
     f.write(struct.pack("qqHHi", 0, 0, 17, 1, 1) + bytes(24))
     assert fcntl.ioctl(f, 0x80084519, bytes(8))[0] & 2
     fcntl.ioctl(f, 0x40044590, 0)
@@ -63,8 +77,21 @@ with open(node, "r+b", buffering=0) as f:
     assert poll.poll(1000)[0][1] & select.POLLHUP
 
 before = set(glob.glob("/dev/sd?"))
+
+
+def ready_disk():
+    # Linux devtmpfs can publish the name before the disk accepts opens.
+    for path in set(glob.glob("/dev/sd?")) - before:
+        try:
+            with open(path, "rb", buffering=0):
+                return path
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENXIO):
+                raise
+
+
 ask("disk")
-disk = until(lambda: set(glob.glob("/dev/sd?")) - before).pop()
+disk = until(ready_disk)
 at = "/tmp/hotplug"
 os.mkdir(at)
 subprocess.run(["mount", "-t", "ext4", "-o", "ro", disk, at], check=True)
