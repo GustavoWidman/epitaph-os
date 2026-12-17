@@ -3,15 +3,29 @@ use cases::net::{
     get_int, poll_one, raw, recv, send, set_int, socket, AF_INET, SOCK_STREAM, SOL_SOCKET,
     SO_RCVBUF,
 };
+use cases::{
+    raw::{call, Sys},
+    signals,
+};
 use std::{
     net::{TcpListener, TcpStream},
     os::fd::AsRawFd,
 };
+const SIGURG: i32 = 23;
+const F_SETOWN: u64 = 8;
+const SIOCSPGRP: u64 = 0x8902;
+
 fn check(inline: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tx = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     tx.set_nodelay(true).unwrap();
     let rx = listener.accept().unwrap().0;
+    let owner = std::process::id() as i32;
+    call(
+        Sys::ioctl,
+        [rx.as_raw_fd() as u64, SIOCSPGRP, &raw const owner as u64],
+    )
+    .unwrap();
     let at_mark = || {
         let mut mark = -1i32;
         // SAFETY: SIOCATMARK writes one integer.
@@ -21,7 +35,9 @@ fn check(inline: bool) {
     set_int(&rx, SOL_SOCKET, 10, inline.into()).unwrap();
     assert_eq!(get_int(&rx, SOL_SOCKET, 10).unwrap(), i32::from(inline));
     assert_eq!(send(&tx, b"ab", 0).unwrap(), 2);
+    assert!(!signals::pending(SIGURG));
     assert_eq!(send(&tx, b"c!", 1).unwrap(), 2);
+    assert_eq!(signals::take(SIGURG).code, 128);
     assert_eq!(send(&tx, b"def", 0).unwrap(), 3);
     assert_eq!(poll_one(&rx, 2, 2000).unwrap(), 2);
     assert_eq!(at_mark(), 0);
@@ -54,12 +70,22 @@ fn early_pointer() {
     set_int(&listener, SOL_SOCKET, SO_RCVBUF, 4096).unwrap();
     let tx = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let mut rx = listener.accept().unwrap().0;
+    call(
+        Sys::fcntl,
+        [
+            rx.as_raw_fd() as u64,
+            F_SETOWN,
+            u64::from(std::process::id()),
+        ],
+    )
+    .unwrap();
     let error = |rx: &TcpStream| recv(rx, &mut [0], 1).unwrap_err().raw_os_error();
     assert_eq!(error(&rx), Some(22));
     let mut data = [42; 16384];
     data[16383] = b'!';
     assert_eq!(send(&tx, &data, 1).unwrap(), data.len());
     assert_eq!(poll_one(&rx, 3, 1000).unwrap(), 1);
+    assert_eq!(signals::take(SIGURG).code, 128);
     assert_eq!(error(&rx), Some(11));
     set_int(&rx, SOL_SOCKET, 10, 1).unwrap();
     assert_eq!(error(&rx), Some(22));
@@ -69,10 +95,12 @@ fn early_pointer() {
     let mut byte = [0];
     assert_eq!(recv(&rx, &mut byte, 1).unwrap(), 1);
     assert_eq!(byte, [b'!']);
+    assert!(!signals::pending(SIGURG));
     assert_eq!(error(&rx), Some(22));
 }
 
 fn main() {
+    signals::block(&[SIGURG]);
     let idle = socket(AF_INET, SOCK_STREAM).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     for inline in [0, 1] {

@@ -48,6 +48,7 @@ use crate::{
     poll::Head,
     process::signal::Restart,
     sched::timer::{self, Expiry, TimerKey},
+    sigio::Notice,
     stamp,
     sync::{IrqSpinLock, IrqSpinLockGuard},
     uaccess,
@@ -239,6 +240,8 @@ struct State {
     timer: Option<TimerKey>,
     /// A passive open waiting for its first data before it goes to accept.
     defer_until: Option<net::Instant>,
+    /// The open file owns the notice and its choice of signal recipient.
+    notice: Weak<Notice>,
     /// The listener of a connection not accepted yet.
     parent: Option<Weak<TcpSocket>>,
     /// The program's last descriptor is gone.
@@ -405,6 +408,7 @@ fn poll_events(events: Events) -> PollEvents {
 #[derive(Default)]
 struct After {
     notify: PollEvents,
+    urgent: Option<Arc<Notice>>,
     /// The handshake completed: hand the connection to its listener.
     to_parent: Option<Arc<TcpSocket>>,
     /// The handshake failed: the listener has one fewer half open.
@@ -440,6 +444,7 @@ impl TcpSocket {
                 no_space: false,
                 timer: None,
                 defer_until: None,
+                notice: Weak::new(),
                 parent: None,
                 released: false,
                 hold: None,
@@ -1403,6 +1408,10 @@ impl TcpSocket {
         changed
     }
 
+    pub(crate) fn set_notice(&self, notice: Weak<Notice>) {
+        self.state.lock().notice = notice;
+    }
+
     pub fn options(&self) -> Options {
         self.state.lock().options
     }
@@ -1623,6 +1632,9 @@ impl TcpSocket {
             notify: poll_events(events),
             ..After::default()
         };
+        if events.has(Events::URGENT_POINTER) {
+            after.urgent = state.notice.upgrade();
+        }
         if events.has(Events::WRITABLE) && !events.has(Events::ESTABLISHED) {
             // Room is announced only to a writer that ran out of it.
             if state.no_space {
@@ -1699,6 +1711,9 @@ impl TcpSocket {
     }
 
     fn finish(&self, after: After) {
+        if let Some(notice) = after.urgent {
+            notice.urgent();
+        }
         if after.notify.0 != 0 {
             self.head.notify(after.notify);
         }

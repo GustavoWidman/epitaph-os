@@ -1068,6 +1068,7 @@ impl Connection {
             if at >= self.read_to() && self.urgent_in.is_none_or(|old| at > old) {
                 self.urgent_in = Some(at);
                 self.urgent_read = false;
+                events |= Events::URGENT_POINTER;
             }
         }
         events |= self.process_data(now, segment, out);
