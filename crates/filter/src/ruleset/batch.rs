@@ -269,7 +269,9 @@ fn attempt(
             ended = true;
             // The packet path can still grow an ipset during the batch.
             // Reserve the difference before committing live changes.
-            if !failed && batch.check().is_err() {return Attempt::Senseless(last);}
+            if !failed && batch.check().is_err() {
+                return Attempt::Senseless(last);
+            }
             let fits = failed
                 || host
                     .ipsets()

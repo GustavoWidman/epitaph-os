@@ -228,7 +228,7 @@ impl Set {
                     if *work > 1 << 20 {
                         return Err(4357);
                     }
-                    if *work % 256 == 0 {
+                    if (*work).is_multiple_of(256) {
                         host.breathe();
                     }
                     let mut k = Key {
@@ -253,7 +253,7 @@ impl Set {
                         mac: mac.into(),
                         ..Element::parse(c, d, now)?
                     };
-                    if c.timeout.is_some() && *work==1 && self.state.lock().count >= c.max {
+                    if c.timeout.is_some() && *work == 1 && self.state.lock().count >= c.max {
                         self.purge(now, false);
                     }
                     self.change(e, cmd == 9, exist, now)?;

@@ -320,3 +320,60 @@ fn flushing_a_chain_releases_all_bound_chains() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn spoiled_ipset_commands_and_options() {
+    use common::{ipset, ipset_addr};
+    use filter::wire::Put;
+    let mut random = Random(11);
+    let create = ipset(2, 7, b"test", |o| {
+        o.string(3, b"hash:net,port");
+        o.u8(4, 8);
+        o.u8(5, 2);
+        o.nested(0x8007, |d| {
+            d.be32(0x4008, 88);
+            d.be32(0x4013, 32);
+            d.be32(0x4006, 5);
+        });
+    });
+    let add = ipset(9, 7, b"test", |o| {
+        o.be32(0x4009, 1);
+        o.nested(0x8008, |list| {
+            list.nested(0x8007, |d| {
+                ipset_addr(d, 1, 0x0a000001);
+                ipset_addr(d, 2, 0x0a000003);
+                d.be16(0x4004, 80);
+                d.u8(7, 6);
+                d.string(26, b"entry");
+                d.be64(0x4018, 25);
+                d.be32(0x4009, 2);
+            })
+        });
+    });
+    let mut world = World::new();
+    world.limits.memory = 32768;
+    for round in 0..5000 {
+        if round % 20 == 0 {
+            world.machine.ipsets.clear();
+            let _ = world.ipset(&create);
+        }
+        let mut request = if round % 2 == 0 {
+            create.clone()
+        } else {
+            add.clone()
+        };
+        if round % 3 == 0 {
+            request[4] = random.below(16) as u8;
+        }
+        random.spoil(&mut request[16..], 2);
+        let _ = world.ipset(&request);
+        let mut option = [0; 48];
+        option[0] = [6, 7, 8][random.below(3)];
+        option[4] = 7;
+        random.spoil(&mut option, 2);
+        let _ = world
+            .machine
+            .ipsets
+            .sockopt(&mut option[..random.below(49)]);
+    }
+}

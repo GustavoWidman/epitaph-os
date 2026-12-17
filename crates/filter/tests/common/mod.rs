@@ -67,6 +67,7 @@ pub static OUTSIDE: Link = Link(3, "out0");
 /// A router with 10.0.0.1 on the inside and 192.0.2.1 on the outside, and
 /// the same with IPv6.
 pub struct Machine {
+    pub ipsets: filter::ipset::Sets,
     pub now: Cell<Duration>,
     random: Cell<u32>,
     pub lines: RefCell<Vec<String>>,
@@ -78,6 +79,7 @@ pub const ROUTER6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1);
 impl Machine {
     pub fn new() -> Machine {
         Machine {
+            ipsets: Default::default(),
             now: Cell::new(Duration::from_secs(100)),
             random: Cell::new(1),
             lines: RefCell::default(),
@@ -97,6 +99,10 @@ fn is_inside(address: IpAddr) -> bool {
 }
 
 impl Host for Machine {
+    fn ipsets(&self) -> Option<&filter::ipset::Sets> {
+        Some(&self.ipsets)
+    }
+
     fn now(&self) -> Instant {
         Instant(self.now.get().as_nanos() as u64)
     }
@@ -604,4 +610,35 @@ pub fn masquerading(family: u8) -> World {
             .end(),
     );
     world
+}
+
+pub fn ipset(cmd: u8, proto: u8, name: &[u8], fill: impl FnOnce(&mut AttributeWriter)) -> Vec<u8> {
+    let mut writer = Writer::new(usize::MAX);
+    let header = Header {
+        kind: filter::wire::message_type(filter::ipset::SUBSYSTEM, cmd),
+        flags: flags::REQUEST | flags::EXCL,
+        seq: 17,
+        port: ASKER.port,
+    };
+    writer.message(header, &Generic::default(), |o| {
+        o.u8(1, proto);
+        if !name.is_empty() {
+            o.string(2, name);
+        }
+        fill(o);
+    });
+    writer.into_bytes()
+}
+
+pub fn ipset_addr(o: &mut AttributeWriter, kind: u16, ip: u32) {
+    o.nested(kind | 0x8000, |d| d.be32(0x4001, ip));
+}
+
+impl World {
+    pub fn ipset(&self, request: &[u8]) -> filter::ipset::Reply {
+        let message = messages(request).next().expect("ipset message");
+        self.machine
+            .ipsets
+            .request(ASKER.port, &message, &self.machine, self.limits)
+    }
 }
