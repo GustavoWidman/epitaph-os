@@ -325,6 +325,8 @@ pub(crate) fn build(route: &Route, header: &tcp::Header, payload: Payload) -> Pa
 /// What `TCP_INFO` and `/proc/net/tcp` report about a connection.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Info {
+    pub pacing_rate: u64,
+    pub max_pacing_rate: u64,
     pub state: u8,
     /// Linux's congestion avoidance state: 0 open, 3 recovery, 4 loss.
     pub ca_state: u8,
@@ -417,6 +419,8 @@ impl Info {
             out[at..at + 4].copy_from_slice(&value.to_ne_bytes());
         }
         for (at, value) in [
+            (104, info.pacing_rate),
+            (112, info.max_pacing_rate),
             (120, info.bytes_acked),
             (128, info.bytes_received),
             (200, info.bytes_sent),

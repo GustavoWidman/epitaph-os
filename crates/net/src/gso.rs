@@ -224,6 +224,7 @@ pub fn segment(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
         payload.truncate(length);
         let mut segment = Packet::new(head, payload, Checksum::Missing);
         segment.tx_queue = packet.tx_queue;
+        segment.transmit = packet.transmit;
         segments.push(segment);
     }
     Ok(segments)

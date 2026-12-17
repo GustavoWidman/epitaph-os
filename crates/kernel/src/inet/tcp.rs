@@ -307,10 +307,18 @@ impl State {
             local: self.local_path,
             device: self.options.common.device,
             mark: self.options.common.mark,
+            transmit: self.options.common.transmit,
             owner: Some(self.options.common.owner),
             own_mtu: false,
         }
     }
+}
+
+fn paced_info(connection: &Connection, rate: u64) -> tcp::Info {
+    let mut info = connection.info(now());
+    info.pacing_rate = rate;
+    info.max_pacing_rate = rate;
+    info
 }
 
 pub struct TcpSocket {
@@ -1351,7 +1359,9 @@ impl TcpSocket {
     pub fn info(&self) -> tcp::Info {
         let state = self.look();
         match &state.phase {
-            Phase::Connected(connection) => connection.info(now()),
+            Phase::Connected(connection) => {
+                paced_info(connection, state.options.common.transmit.rate)
+            }
             Phase::Listening(listen) => tcp::Info {
                 state: 10,
                 unacked: listen.queue.len() as u32,
@@ -1782,7 +1792,7 @@ impl TcpSocket {
         let state = self.look();
         let (local, remote, linux_state, send_queue, receive_queue) = match &state.phase {
             Phase::Connected(connection) => {
-                let info = connection.info(now());
+                let info = paced_info(connection, state.options.common.transmit.rate);
                 (
                     connection.local(),
                     connection.remote(),
