@@ -565,7 +565,12 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         }
         _ if w & 0x3a000000 == 0x28000000 => pair(b, &i)?,
         _ if w & 0x3a000000 == 0x38000000 => single(b, &i)?,
-        _ => simd(b, &i)?,
+        _ => {
+            simd(b, &i)?;
+            if b.vector.get().is_none() && b.arm.get().is_none() {
+                b.arm.set(Some(ArmForm::Neon(w)));
+            }
+        }
     }
     Some(4)
 }

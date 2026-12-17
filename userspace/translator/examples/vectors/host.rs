@@ -25,6 +25,7 @@ pub(crate) fn features() -> Features {
             aes: std::arch::is_x86_feature_detected!("aes"),
             carryless: std::arch::is_x86_feature_detected!("pclmulqdq"),
             popcnt: std::arch::is_x86_feature_detected!("popcnt"),
+            ssse3: std::arch::is_x86_feature_detected!("ssse3"),
             fma: std::arch::is_x86_feature_detected!("fma"),
             ..Features::default()
         }

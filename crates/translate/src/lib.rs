@@ -62,6 +62,8 @@ pub struct Features {
     pub crc32: bool,
     /// Hardware population count on an x86 host.
     pub popcnt: bool,
+    /// SSSE3 byte shuffles on an x86 host.
+    pub ssse3: bool,
     /// FMA3 with OS support for the AVX register state.
     pub fma: bool,
     /// PMULL on Arm or PCLMULQDQ on x86.

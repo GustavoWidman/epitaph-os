@@ -72,6 +72,7 @@ pub(crate) enum Stack {
 /// operand on x86. The ordinary operations define their dependencies.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ArmForm {
+    Neon(u32),
     StorePair {
         first: u8,
         second: u8,

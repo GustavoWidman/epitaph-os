@@ -41,6 +41,9 @@ trait Machine {
     fn specialized(&self, i: &Instruction) -> bool;
     /// Return the branch separating a numeric result from the NaN path.
     fn numeric(&mut self, scalar: crate::simd::Scalar) -> Option<usize>;
+    fn packed_number(&mut self, _i: &Instruction) -> Option<usize> {
+        None
+    }
     fn finish_numeric(&mut self, branch: usize, _start: usize) {
         let next = self.code().len();
         self.patch(branch, next);
@@ -246,6 +249,7 @@ fn body<M: Machine>(
             .filter(|_| !i.writes.is_empty())
             .and_then(|s| m.numeric(s))
             .or_else(|| i.comparison.and_then(|c| m.compare_fast(c)))
+            .or_else(|| m.packed_number(i))
             .map(|jump| (jump, m.code().len()));
         // A sole result may land in its final register at the last
         // operation. Earlier operations still see the incoming value,
