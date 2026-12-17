@@ -381,6 +381,25 @@ pub(super) fn counts_and_checksums(rng: &mut Random) {
 /// X6 points to aligned data. The direct sequence may lose its monitor
 /// on an interrupt, so retry it from the original input on that path.
 pub(super) fn exclusive_pairs(rng: &mut Random) {
+    // A constrained STXR overlap used by compiled compare-and-set.
+    // Verify both emitted paths against the chosen read-then-write
+    // behavior without depending on a CPU's choice for this encoding.
+    let mut inputs = Random(0xc808_7d0b);
+    for clear in [false, true] {
+        let mut c = sample(Arch::Arm, &mut inputs);
+        c.before.r[8] = c.before.r[6];
+        c.before.r[11] = 0x1234_5678_9abc_def0;
+        c.bytes.extend(0xc85f7d0au32.to_le_bytes());
+        if clear {
+            c.bytes.extend(0xd5033f5fu32.to_le_bytes());
+        }
+        c.bytes.extend(0xc8087d0bu32.to_le_bytes());
+        let (s, data) = c.execute(false);
+        assert_eq!(s.r[8], u64::from(clear));
+        assert_eq!(s.r[10], c.memory[0]);
+        assert_eq!(data[0], if clear { c.memory[0] } else { c.before.r[11] });
+        assert_eq!(data[1..], c.memory[1..]);
+    }
     for i in 0..256u32 {
         let mut x = sample(Arch::Arm, rng);
         let wide = i & 1 != 0;
