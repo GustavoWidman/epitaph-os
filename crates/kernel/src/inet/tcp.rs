@@ -2079,6 +2079,11 @@ impl FileOps for TcpSocket {
                 uaccess::write(arg, &(self.readable_bytes() as i32))?;
                 Ok(0)
             }
+            // Urgent data stays in line, so no mark is ever ahead.
+            Ioctl::SIOCATMARK => {
+                uaccess::write(arg, &0i32)?;
+                Ok(0)
+            }
             _ => ioctl::ioctl(&self.net, cmd, arg, ioctl::Scope::Inet),
         }
     }
