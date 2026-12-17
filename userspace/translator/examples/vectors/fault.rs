@@ -184,3 +184,88 @@ fn interrupted_product_restores_pinned_registers_and_flags() {
     }
     assert_eq!(count, 2);
 }
+
+// Each single-threaded child runs exactly one faulting instruction.
+// SA_RESETHAND lets the second fault terminate it with SIGFPE after
+// the parent-visible snapshot has been written.
+#[cfg(target_arch = "x86_64")]
+pub(super) mod divide {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use translate::State;
+
+    #[repr(C)]
+    pub struct Frame {
+        pub signal: i32,
+        pub pc: u64,
+        pub registers: [u64; 32],
+    }
+    static FRAME: AtomicPtr<Frame> = AtomicPtr::new(ptr::null_mut());
+    static NATIVE: AtomicU64 = AtomicU64::new(0);
+
+    extern "C" fn capture(sig: i32, info: *const Siginfo, context: *const Ucontext) {
+        // SAFETY: the kernel passes a synchronous SA_SIGINFO frame.
+        // The child is the sole writer of the shared snapshot until exit.
+        unsafe {
+            let frame = &mut *FRAME.load(Ordering::Acquire);
+            let host = &(*context).uc_mcontext;
+            if (*info)._sifields[0] != host.rip || (*info).si_code != 1 {
+                return;
+            }
+            let base = NATIVE.load(Ordering::Relaxed);
+            if base != 0 {
+                frame.pc = host.rip.wrapping_sub(base);
+                frame.registers[..4].copy_from_slice(&[host.rax, host.rcx, host.rdx, host.rbx]);
+                frame.registers[6] = host.rsi;
+            } else if let Some(pc) = recover(&*context) {
+                // A unit keeps the writable State base in RDI throughout.
+                frame.pc = pc;
+                frame.registers = (*(host.rdi as *const State)).r;
+            } else {
+                return;
+            }
+            frame.signal = sig;
+        }
+    }
+
+    pub fn run(before: &State, native: u64, run: impl FnOnce()) -> Frame {
+        // SAFETY: one anonymous shared page holds the initialized Frame.
+        // The parent reads only after waitpid and unmaps it after copying.
+        unsafe {
+            let frame = crate::mmap(
+                ptr::null_mut(),
+                crate::PAGE,
+                3,
+                crate::memory::ANON | 1,
+                -1,
+                0,
+            )
+            .cast::<Frame>();
+            assert_ne!(frame as usize, usize::MAX);
+            frame.write(Frame {
+                signal: 0,
+                pc: u64::MAX,
+                registers: before.r,
+            });
+            super::super::oracle::check_overflow(|| {
+                NATIVE.store(native, Ordering::Relaxed);
+                FRAME.store(frame, Ordering::Release);
+                let action = Action {
+                    handler: capture,
+                    mask: [0; 16],
+                    flags: (Flags::SA_SIGINFO | Flags::SA_RESETHAND).0 as i32,
+                    restorer: 0,
+                };
+                if sigaction(SIGFPE, &action, ptr::null_mut()) == 0 {
+                    run();
+                }
+            });
+            let result = frame.read_volatile();
+            assert_eq!(crate::munmap(frame.cast(), crate::PAGE), 0);
+            assert_eq!(result.signal, SIGFPE);
+            assert_eq!(result.pc, before.pc);
+            assert_eq!(result.registers, before.r);
+            result
+        }
+    }
+}

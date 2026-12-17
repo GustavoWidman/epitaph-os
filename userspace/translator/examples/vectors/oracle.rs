@@ -65,6 +65,13 @@ fn image(seed: u64, s: &State, data: &[u64; MEMORY]) -> u64 {
 }
 
 impl Case {
+    fn key(&self) -> u64 {
+        let start = digest(
+            0xcbf29ce484222325,
+            self.bytes.iter().copied().map(u64::from),
+        );
+        image(start, &self.before, &self.memory)
+    }
     pub(super) fn verify(&self, actual: &ResultImage) {
         self.verify_flags(actual, &[]);
     }
@@ -74,16 +81,12 @@ impl Case {
         self.check_native(actual, undefined, false);
     }
 
-    pub(super) fn divide_error(&self) {
-        self.check_native(&(self.before.clone(), self.memory), &[], true);
+    pub(super) fn divide_error(&self, state: &State) {
+        self.check_native(&(state.clone(), self.memory), &[], true);
     }
     fn check_native(&self, actual: &ResultImage, undefined: &[usize], error: bool) {
         assert_eq!(self.arch, Arch::X86);
-        let start = digest(
-            0xcbf29ce484222325,
-            self.bytes.iter().copied().map(u64::from),
-        );
-        let key = image(start, &self.before, &self.memory);
+        let key = self.key();
         let normalize = |(s, data): &ResultImage| {
             let mut s = s.clone();
             for &i in undefined {
@@ -92,15 +95,25 @@ impl Case {
             (s, *data)
         };
         let (s, data) = normalize(actual);
-        let got = if error { 0 } else { image(key, &s, &data) };
+        let fault = |signal, pc, registers: [u64; 32]| {
+            digest(key, [signal, pc].into_iter().chain(registers))
+        };
+        let got = if error {
+            fault(8, s.pc, s.r)
+        } else {
+            image(key, &s, &data)
+        };
         // Use the hardware recording for FPREM1 even when TCG omits
         // quotient bits. The x87 suite also checks their exact value.
         let recorded_remainder = self.bytes.get(10..12) == Some(&[0xd9, 0xf5]);
-        if HOST == Arch::X86 && (!recorded_remainder || RECORD.load(Ordering::Relaxed)) {
+        if HOST == Arch::X86 && (!(recorded_remainder || error) || RECORD.load(Ordering::Relaxed)) {
             if error {
-                if RECORD.load(Ordering::Relaxed) {
-                    self.require_sigfpe();
-                    println!("{key:016x} 0000000000000000");
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let frame = self.require_sigfpe();
+                    let native = fault(frame.signal as u64, frame.pc, frame.registers);
+                    println!("{key:016x} {native:016x}");
+                    assert_eq!(native, got);
                 }
                 return;
             }
@@ -132,22 +145,8 @@ impl Case {
                 self.bytes
             );
         } else {
-            static RESULTS: OnceLock<HashMap<u64, u64>> = OnceLock::new();
-            let results = RESULTS.get_or_init(|| {
-                include_str!("../../../../tests/translate/native.txt")
-                    .lines()
-                    .filter(|l| !l.starts_with('#'))
-                    .map(|line| {
-                        let (key, value) = line.split_once(' ').unwrap();
-                        (
-                            u64::from_str_radix(key, 16).unwrap(),
-                            u64::from_str_radix(value, 16).unwrap(),
-                        )
-                    })
-                    .collect()
-            });
             assert_eq!(
-                results.get(&key),
+                results().get(&key),
                 Some(&got),
                 "native case {key:016x} {:02x?}",
                 self.bytes
@@ -159,24 +158,25 @@ impl Case {
 impl Case {
     // The recorder is a single-threaded Linux process. Run a faulting
     // instruction in a child so a real #DE is distinct from a bad result.
-    fn require_sigfpe(&self) {
-        let code = super::Code::new(&self.original());
+    #[cfg(target_arch = "x86_64")]
+    fn require_sigfpe(&self) -> super::fault::divide::Frame {
+        let mut offset = 0;
+        let code = super::Code::new(&self.original_at(&mut offset));
         let mut state = self.before.clone();
         state.r[4] = 2;
         // SAFETY: the recorder owns DATA and runs a single DIV or IDIV
-        // in the child with RSI pointing into that page. The child makes
-        // no allocations or libc calls except _exit after fork.
+        // in the child with RSI pointing into that page.
         unsafe {
             std::ptr::copy_nonoverlapping(self.memory.as_ptr(), super::DATA as *mut u64, MEMORY);
-            check_overflow(|| code.run(&mut state));
+            super::fault::divide::run(&self.before, (code.address + offset) as u64, || {
+                code.run(&mut state)
+            })
         }
     }
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 pub(super) fn check_overflow(run: impl FnOnce()) {
-    if !RECORD.load(Ordering::Relaxed) {
-        return;
-    }
     unsafe extern "C" {
         fn fork() -> i32;
         fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
@@ -247,4 +247,27 @@ fn has_fma() -> bool {
     return std::is_x86_feature_detected!("fma");
     #[cfg(not(target_arch = "x86_64"))]
     false
+}
+
+#[test]
+#[should_panic(expected = "expected SIGFPE")]
+fn returning_from_a_faulting_divide_fails_outside_recording() {
+    check_overflow(|| {});
+}
+
+fn results() -> &'static HashMap<u64, u64> {
+    static RESULTS: OnceLock<HashMap<u64, u64>> = OnceLock::new();
+    RESULTS.get_or_init(|| {
+        include_str!("../../../../tests/translate/native.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|line| {
+                let (key, value) = line.split_once(' ').unwrap();
+                (
+                    u64::from_str_radix(key, 16).unwrap(),
+                    u64::from_str_radix(value, 16).unwrap(),
+                )
+            })
+            .collect()
+    })
 }

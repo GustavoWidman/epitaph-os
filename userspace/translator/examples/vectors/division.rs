@@ -66,7 +66,6 @@ pub(super) fn check() {
                 if valid {
                     c.verify_flags(&(standalone.clone(), c.memory), &[0, 1, 2, 3, 4, 5]);
                 } else {
-                    c.divide_error();
                     assert_eq!(standalone.r, c.before.r);
                     assert_eq!(standalone.pc, 0);
                 }
@@ -94,12 +93,15 @@ pub(super) fn check() {
                         super::MEMORY,
                     )
                 };
-                // Nonzero overflow traps directly at DIV on x86. Exercise
-                // that host fault in the recorder's isolated child.
-                if !valid && HOST == Arch::X86 && divisor & mask != 0 {
-                    super::oracle::check_overflow(|| {
+                // Nonzero overflow traps directly at DIV on x86.
+                #[cfg(target_arch = "x86_64")]
+                if !valid && divisor & mask != 0 {
+                    let frame = super::fault::divide::run(&c.before, 0, || {
                         cache.enter(index, &mut state);
                     });
+                    state.r = frame.registers;
+                    state.pc = frame.pc;
+                    c.divide_error(&state);
                     continue;
                 }
                 let result = cache.enter(index, &mut state);
@@ -107,6 +109,9 @@ pub(super) fn check() {
                     assert_eq!(state.pc, 0);
                     assert_eq!(state.r, c.before.r);
                     assert_eq!(slow.complete(&mut state).is_some(), valid);
+                    if !valid {
+                        c.divide_error(&state);
+                    }
                 } else {
                     assert!(valid);
                     assert_eq!(result, Exit::Indirect);

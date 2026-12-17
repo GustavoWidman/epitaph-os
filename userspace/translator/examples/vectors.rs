@@ -268,6 +268,10 @@ impl Case {
     /// The wrapper is independent of the translator. Its argument points
     /// at State.r. Slots four (x86) and five (Arm) carry the packed flags.
     fn original(&self) -> Vec<u8> {
+        self.original_at(&mut 0)
+    }
+
+    fn original_at(&self, offset: &mut usize) -> Vec<u8> {
         let mut code = Vec::new();
         match self.arch {
             Arch::X86 => {
@@ -288,6 +292,7 @@ impl Case {
                 };
                 vectors(&mut code, 0x6f);
                 code.extend([0xff, 0x77, 32, 0x9d]);
+                *offset = code.len();
                 code.extend(&self.bytes);
                 code.extend([0x9c, 0x8f, 0x47, 32]);
                 vectors(&mut code, 0x7f);
