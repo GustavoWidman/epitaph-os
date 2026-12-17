@@ -2,7 +2,10 @@
 //! `swapoff` takes back.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use core::{
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
+    time::Duration,
+};
 
 use abi::Errno;
 use swap::{Header, Slots, AREAS as MOST_AREAS, PAGE as HEADER_BYTES};
@@ -298,11 +301,15 @@ const READ_AT_ONCE: usize = 64;
 /// The slots one look at an area goes through with its lock held, while
 /// it empties.
 const LOOK_AT: u32 = 4096;
+/// How long `swapoff` waits when a walk of every address space mapped no
+/// page back, for those that are made or taken down meanwhile.
+const UNREACHED_WAIT: Duration = Duration::from_millis(1);
 
 /// Brings every page of `area`, which takes no more, back into the address
-/// spaces that have it, and takes them out of the swap cache.
+/// spaces that have it, and takes them out of the swap cache. Every address
+/// space is reachable, so it ends once the pages that address spaces that
+/// are made or taken down meanwhile name are done with.
 fn empty(area: &Area) -> Result<(), Errno> {
-    let mut idle_rounds = 0;
     loop {
         if process::signal::is_ending(process::current().process()) {
             return Err(Errno::EINTR);
@@ -314,16 +321,10 @@ fn empty(area: &Area) -> Result<(), Errno> {
             break;
         }
         // An entry that a fork copies meanwhile comes the next time.
-        idle_rounds = if mapped == 0 { idle_rounds + 1 } else { 0 };
-        if idle_rounds > 100 {
-            log!(
-                Error,
-                "Epitaph swap: pages of {} have nobody",
-                area.device.name
-            );
-            return Err(Errno::EBUSY);
+        match mapped {
+            0 => sched::sleep(UNREACHED_WAIT),
+            _ => sched::reschedule_if_needed(),
         }
-        sched::reschedule_if_needed();
     }
     // What is left are frames that only mappings have now, and the slots of
     // writes that an older list of pages still makes.
