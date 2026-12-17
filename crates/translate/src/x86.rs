@@ -190,7 +190,7 @@ impl Reader<'_> {
             return None;
         };
         if rip {
-            addr = self.b.alu(Add, addr, Imm(self.next()))
+            addr = self.b.alu(Add, addr, self.b.address(self.next()))
         }
         if self.short_addr {
             addr = self.b.low(addr, 32)
@@ -254,7 +254,7 @@ impl Reader<'_> {
                     target: if let Reg(r) = target { Some(r) } else { None },
                 });
             }
-            self.push(Imm(self.next()));
+            self.push(self.b.address(self.next()));
             Exit::Call(self.next())
         } else if let Imm(address) = target {
             Exit::Direct(address)

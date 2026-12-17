@@ -140,12 +140,21 @@ impl X86 {
             self.binary(0x89, dst, src)
         }
     }
+    pub(super) fn literal(&mut self, dst: u8, x: u64, kind: crate::unit::Fixup) {
+        if self.relocations.base.is_none() {
+            return self.materialize(dst, Place::Immediate(x));
+        }
+        self.bytes(&[0x48 | dst >> 3, 0xb8 + (dst & 7)]);
+        self.relocations.fields.push((self.code.len(), kind));
+        self.bytes(&x.to_le_bytes());
+    }
     pub(super) fn materialize(&mut self, dst: u8, from: Place) {
         if let Some(src) = self.reg(from) {
             self.mov(dst, src);
             return;
         }
         match from {
+            Place::Address(x) => self.literal(dst, x, crate::unit::Fixup::Guest(x)),
             Place::Immediate(x) if u32::try_from(x).is_ok() => {
                 if dst >= 8 {
                     self.code.push(0x41)

@@ -188,7 +188,7 @@ impl Reader<'_> {
             0xb0 | 0xb1 | 0xc0 | 0xc1 | 0xc7 => self.exchange(op)?,
             0x05 => {
                 b.write(R11, self.packed_flags());
-                b.write(RCX, Imm(self.next()));
+                b.write(RCX, b.address(self.next()));
                 b.exit.set(Some(Exit::Trap))
             }
             // Reserved hint NOPs and disabled CET instructions consume

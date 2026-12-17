@@ -61,7 +61,7 @@ impl Arm {
                         r
                     }
                 });
-                self.constant(NEXT, next);
+                self.read(true, Place::Address(next));
                 self.push_guest(NEXT, features);
                 self.stack = Some(Prepared::Call(target));
             }
@@ -80,7 +80,7 @@ impl Arm {
         self.mov(30, 31);
         self.bind(room);
         if !matches!(self.stack, Some(Prepared::Call(_))) {
-            self.read(true, Place::Immediate(next));
+            self.read(true, Place::Address(next));
         }
         if matches!(self.stack, Some(Prepared::Call(None))) {
             self.stack = None;

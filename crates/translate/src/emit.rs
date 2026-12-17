@@ -22,9 +22,17 @@ enum Place {
     Stack(usize),
     State(u8),
     Immediate(u64),
+    Address(u64),
+}
+
+#[derive(Default)]
+struct Relocations {
+    base: Option<usize>,
+    fields: Vec<(usize, crate::unit::Fixup)>,
 }
 
 trait Machine {
+    fn relocations(&mut self) -> &mut Relocations;
     #[cfg(feature = "profile")]
     fn iterations(&self) -> profile::Iterations {
         unreachable!()
@@ -266,6 +274,7 @@ fn body<M: Machine>(
         let repeated = temp.and_then(|slot| address.repeated(i, map, slot));
         let place = |v| match v {
             Value::Imm(x) => Place::Immediate(x),
+            Value::Address(x) => Place::Address(x),
             Value::Reg(r) => Place::State(r),
             Value::Temp(t) => map[t],
         };
@@ -417,6 +426,7 @@ fn graph<M: Machine>(
     remaining: Option<alloc::boxed::Box<core::sync::atomic::AtomicU64>>,
 ) -> Unit {
     let mut sites = Vec::new();
+    m.relocations().base = features.relocatable.then_some(base);
     m.enter();
     // A cold entry has a dedicated fallthrough jump. Promotion may
     // redirect it while a different CPU is executing the countdown.
@@ -574,7 +584,7 @@ fn graph<M: Machine>(
         if divisor {
             m.write(Place::State(crate::DIVISOR));
         }
-        m.read(false, Place::Immediate(pc));
+        m.read(false, Place::Address(pc));
         m.write(Place::State(PC));
         m.cache(false);
         m.leave(token);
@@ -584,7 +594,7 @@ fn graph<M: Machine>(
         let stub = m.code().len();
         m.patch(at, stub);
         m.cache(false);
-        m.read(false, Place::Immediate(pc));
+        m.read(false, Place::Address(pc));
         m.write(Place::State(PC));
         m.leave(0);
     }
@@ -604,13 +614,15 @@ fn graph<M: Machine>(
                 let stub = m.code().len();
                 m.patch(at, stub);
             }
-            m.read(false, Place::Immediate(target));
+            m.read(false, Place::Address(target));
             m.write(Place::State(PC));
             m.leave(0);
         }
     }
     let alignment = m.fallbacks(&mut sites);
     Unit {
+        sources: Vec::new(),
+        fixups: core::mem::take(&mut m.relocations().fields),
         remaining,
         #[cfg(feature = "profile")]
         layout,

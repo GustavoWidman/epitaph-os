@@ -27,7 +27,7 @@ impl Cpu {
         let mut raised = 0;
         let get = |v, temps: &[u64], slots: &[u64]| match v {
             Reg(r) => slots[r as usize],
-            Imm(c) => c,
+            Imm(c) | Address(c) => c,
             Temp(t) => temps[t],
         };
         for (id, s) in i.steps.iter().enumerate() {

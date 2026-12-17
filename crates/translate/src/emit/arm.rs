@@ -24,6 +24,7 @@ use asm::branch;
 
 #[derive(Default)]
 pub(super) struct Arm {
+    relocations: super::Relocations,
     code: Vec<u8>,
     epilogue: Option<usize>,
     ordered: Vec<Ordered>,
@@ -120,6 +121,9 @@ impl Arm {
 }
 
 impl Machine for Arm {
+    fn relocations(&mut self) -> &mut super::Relocations {
+        &mut self.relocations
+    }
     fn vector_run(
         &mut self,
         insns: &[crate::ir::Instruction],
@@ -298,7 +302,7 @@ impl Machine for Arm {
     }
     fn countdown(&mut self, address: u64, pc: u64) {
         // SUB and CBNZ preserve the guest flags inherited at a link.
-        self.constant(1, address);
+        self.literal(1, address, crate::unit::Fixup::Counter);
         self.load_double(2, 1);
         // Another thread can still be waiting to redirect a hot entry.
         // Saturate before subtracting so zero never wraps to u64::MAX.
@@ -307,7 +311,7 @@ impl Machine for Arm {
         self.store_double(2, 1);
         let cold = self.branch_zero(2, false);
         self.bind(hot);
-        self.constant(1, pc);
+        self.read(false, Place::Address(pc));
         self.write(Place::State(crate::PC));
         self.leave(0);
         self.bind(cold);
@@ -421,7 +425,11 @@ impl Machine for Arm {
     }
     fn leave(&mut self, token: usize) {
         if let Some(epilogue) = self.epilogue {
-            self.read(false, Place::Immediate(token as u64));
+            if let Some(base) = self.relocations.base.filter(|_| token != 0) {
+                self.literal(1, token as u64, crate::unit::Fixup::Token(token - base));
+            } else {
+                self.read(false, Place::Immediate(token as u64));
+            }
             let at = self.jump(false);
             self.patch(at, epilogue);
         } else {
@@ -481,6 +489,7 @@ impl Machine for Arm {
         let reg = 1 + u32::from(second);
         match from {
             Place::Register(r) => self.mov(reg, r.into()),
+            Place::Address(x) => self.literal(reg, x, crate::unit::Fixup::Guest(x)),
             Place::Immediate(x) => {
                 self.constant(reg, x);
             }

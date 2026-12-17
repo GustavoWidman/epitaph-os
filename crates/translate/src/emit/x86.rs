@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 
 #[derive(Default)]
 pub(super) struct X86 {
+    relocations: super::Relocations,
     code: Vec<u8>,
     epilogue: Option<usize>,
     locals: [Option<u8>; 2],
@@ -151,6 +152,9 @@ impl X86 {
     }
 }
 impl Machine for X86 {
+    fn relocations(&mut self) -> &mut super::Relocations {
+        &mut self.relocations
+    }
     fn saves_rbx(&self) -> bool {
         self.epilogue.is_some()
     }
@@ -321,7 +325,7 @@ impl Machine for X86 {
     }
     fn countdown(&mut self, address: u64, pc: u64) {
         // Linked x86 hosts keep guest flags in their state slots.
-        self.read(false, Place::Immediate(address));
+        self.literal(0, address, crate::unit::Fixup::Counter);
         // Sample zero before decrementing. Use a register copy for the
         // update so two simultaneous visitors can lose a count but cannot
         // decrement zero, even if promotion has yet to redirect this entry.
@@ -330,7 +334,7 @@ impl Machine for X86 {
         self.store_decremented_count();
         let cold = self.jump_equal(false);
         self.bind_short(hot);
-        self.read(false, Place::Immediate(pc));
+        self.read(false, Place::Address(pc));
         self.write(Place::State(crate::PC));
         self.leave(0);
         self.bind_short(cold);
@@ -399,7 +403,11 @@ impl Machine for X86 {
     }
     fn leave(&mut self, token: usize) {
         if let Some(epilogue) = self.epilogue {
-            self.read(false, Place::Immediate(token as u64));
+            if let Some(base) = self.relocations.base.filter(|_| token != 0) {
+                self.literal(0, token as u64, crate::unit::Fixup::Token(token - base));
+            } else {
+                self.read(false, Place::Immediate(token as u64));
+            }
             let at = self.jump(false);
             self.patch(at, epilogue);
         } else {

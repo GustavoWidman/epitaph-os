@@ -370,7 +370,7 @@ impl Builder {
     fn apply_lane(&self, i: &Instruction, x: Pair, y: Pair) -> Option<Pair> {
         let mut temps = Vec::with_capacity(i.steps.len());
         let map = |value, temps: &[Value]| match value {
-            Imm(_) => Some(value),
+            Imm(_) | Address(_) => Some(value),
             Temp(t) => temps.get(t).copied(),
             Reg(crate::MXCSR) => Some(value),
             Reg(r) => [x[0], x[1], y[0], y[1]]
