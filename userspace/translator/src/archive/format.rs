@@ -6,11 +6,11 @@ use translate::{Arch, Features};
 const FORMAT: u32 = 4;
 pub const MAX_OBSERVATIONS: usize = 256;
 
-const AT_UID: u64 = 11;
-const AT_EUID: u64 = 12;
-const AT_GID: u64 = 13;
-const AT_EGID: u64 = 14;
-const AT_SECURE: u64 = 23;
+pub const AT_UID: u64 = 11;
+pub const AT_EUID: u64 = 12;
+pub const AT_GID: u64 = 13;
+pub const AT_EGID: u64 = 14;
+pub const AT_SECURE: u64 = 23;
 
 /// Pure trust decision over auxiliary vector entries. Cache access is enabled
 /// only when `AT_SECURE` is never set and all four real/effective IDs are
