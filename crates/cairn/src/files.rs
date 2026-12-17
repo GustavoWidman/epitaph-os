@@ -24,7 +24,7 @@ pub(super) fn inode(kind: Kind, size: usize, generation: u64, executable: bool) 
     v
 }
 
-fn name_key(parent: u64, name: &[u8]) -> Key {
+pub(super) fn name_key(parent: u64, name: &[u8]) -> Key {
     let hash = name.iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     });
@@ -37,14 +37,28 @@ pub struct Entry {
     pub kind: Kind,
 }
 
-fn entry(mut v: &[u8]) -> Result<Entry> {
-    let id = u64le(&mut v)?;
-    let kind = kind(take(&mut v, 1)?[0])?;
-    Ok(Entry {
-        name: v.to_vec(),
-        id,
-        kind,
-    })
+// Names cannot contain NUL. Only colliding entries need a separator.
+fn entry<'a>(bytes: &mut &'a [u8]) -> Result<(u64, Kind, &'a [u8])> {
+    let id = u64le(bytes)?;
+    let kind = kind(take(bytes, 1)?[0])?;
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if !(1..=255).contains(&len) || bytes.len() == len + 1 {
+        return Err(Error::Corrupt);
+    }
+    let name = take(bytes, len)?;
+    if !bytes.is_empty() {
+        take(bytes, 1)?;
+    }
+    Ok((id, kind, name))
+}
+
+fn push_entry(bytes: &mut Vec<u8>, id: u64, kind: Kind, name: &[u8]) {
+    if !bytes.is_empty() {
+        bytes.push(0);
+    }
+    bytes.extend(id.to_le_bytes());
+    bytes.push(kind as u8);
+    bytes.extend(name);
 }
 
 // One CRC per block. The birth generation tells whether replay still needs
@@ -102,22 +116,35 @@ impl<D: Device> Volume<D> {
             .tree
             .get(name_key(parent, name))
             .ok_or(Error::Missing)?;
-        let id = u64le(&mut bytes)?;
-        kind(take(&mut bytes, 1)?[0])?;
-        if bytes != name {
-            return Err(Error::Missing);
+        while !bytes.is_empty() {
+            let (id, _, candidate) = entry(&mut bytes)?;
+            if candidate == name {
+                return Ok(id);
+            }
         }
-        Ok(id)
+        Err(Error::Missing)
     }
 
     pub fn list(&self, parent: u64) -> Result<Vec<Entry>> {
         if self.stat(parent)?.0 != Kind::Directory {
             return Err(Error::Invalid);
         }
-        self.tree
+        let mut entries = Vec::new();
+        for (_, v) in self
+            .tree
             .range(Key(parent, NAME, 0), Key(parent, NAME, u64::MAX))
-            .map(|(_, v)| entry(v))
-            .collect()
+        {
+            let mut bytes = v.as_slice();
+            while !bytes.is_empty() {
+                let (id, kind, name) = entry(&mut bytes)?;
+                entries.push(Entry {
+                    name: name.to_vec(),
+                    id,
+                    kind,
+                });
+            }
+        }
+        Ok(entries)
     }
 
     pub fn mkdir(&mut self, parent: u64, name: &[u8]) -> Result<u64> {
@@ -167,13 +194,20 @@ impl<D: Device> Volume<D> {
             return Err(Error::Invalid);
         }
         let key = name_key(parent, name);
-        if self.tree.get(key).is_some() {
-            return Err(Error::Exists);
+        let bucket = self.tree.get(key).unwrap_or_default();
+        let mut bytes = bucket;
+        while !bytes.is_empty() {
+            if entry(&mut bytes)?.2 == name {
+                return Err(Error::Exists);
+            }
         }
         let id = self.next;
-        let mut v = id.to_le_bytes().to_vec();
-        v.push(kind as u8);
-        v.extend(name);
+        let mut v = Vec::with_capacity(bucket.len() + 10 + name.len());
+        v.extend(bucket);
+        push_entry(&mut v, id, kind, name);
+        if v.len() > tree::MAX_VALUE {
+            return Err(Error::Full);
+        }
         let mut changes = vec![
             (key, Some(v)),
             (Key(id, PARENT, parent), Some(name.to_vec())),
@@ -451,8 +485,20 @@ impl<D: Device> Volume<D> {
 
     pub fn remove(&mut self, parent: u64, name: &[u8]) -> Result<()> {
         self.writable()?;
-        let id = self.lookup(parent, name)?;
-        let mut changes = vec![(name_key(parent, name), None)];
+        let key = name_key(parent, name);
+        let mut bytes = self.tree.get(key).ok_or(Error::Missing)?;
+        let mut remaining = Vec::new();
+        let mut removed = None;
+        while !bytes.is_empty() {
+            let (id, kind, candidate) = entry(&mut bytes)?;
+            if candidate == name {
+                removed = Some(id);
+            } else {
+                push_entry(&mut remaining, id, kind, candidate);
+            }
+        }
+        let id = removed.ok_or(Error::Missing)?;
+        let mut changes = vec![(key, (!remaining.is_empty()).then_some(remaining))];
         for (&k, v) in self.tree.range(Key(id, 0, 0), Key(id, u8::MAX, u64::MAX)) {
             match k.1 {
                 NAME => return Err(Error::NotEmpty),
