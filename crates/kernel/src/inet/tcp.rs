@@ -145,6 +145,12 @@ pub struct Options {
     pub syn_count: u32,
     pub max_segment: u32,
     pub user_timeout: u32,
+    /// Maximum pending Fast Open requests on a listener.
+    pub fastopen: u32,
+    /// Seconds an orphan may stay in FIN_WAIT_2, -1 for a reset.
+    pub linger2: i32,
+    /// Explicit limit on the advertised receive window, zero for automatic.
+    pub window_clamp: u32,
     pub quickack: bool,
     /// `TCP_NOTSENT_LOWAT`: the socket takes no more once this much of what
     /// it has was not sent, unless zero.
@@ -165,6 +171,9 @@ impl Default for Options {
             syn_count: config.syn_retries,
             max_segment: 0,
             user_timeout: 0,
+            fastopen: 0,
+            linger2: 60,
+            window_clamp: 0,
             quickack: true,
             notsent_lowat: 0,
         }
@@ -172,6 +181,17 @@ impl Default for Options {
 }
 
 impl Options {
+    fn receive_space(&self) -> usize {
+        let room = self
+            .common
+            .receive_buffer
+            .unwrap_or(tcp::DEFAULT_RECEIVE_BUFFER);
+        match self.window_clamp {
+            0 => room,
+            limit => room.min(limit as usize),
+        }
+    }
+
     /// The connection's configuration for packets that take `path`.
     fn config(&self, path: Path) -> Config {
         Config {
@@ -179,10 +199,8 @@ impl Options {
             advmss: path.advmss,
             max_segment: (self.max_segment != 0).then_some(self.max_segment as usize),
             send_buffer: self.common.send_buffer.unwrap_or(tcp::DEFAULT_SEND_BUFFER),
-            receive_buffer: self
-                .common
-                .receive_buffer
-                .unwrap_or(tcp::DEFAULT_RECEIVE_BUFFER),
+            receive_buffer: self.receive_space(),
+            linger2: u64::try_from(self.linger2).ok().map(Duration::from_secs),
             nodelay: self.nodelay,
             cork: self.cork,
             keepalive: self.common.keepalive,
@@ -323,8 +341,7 @@ impl State {
     }
 
     fn room(&self) -> usize {
-        let room = self.options.common.receive_buffer;
-        room.unwrap_or(tcp::DEFAULT_RECEIVE_BUFFER)
+        self.options.receive_space()
     }
 
     /// What sends the connection's packets.
@@ -1416,6 +1433,41 @@ impl TcpSocket {
         self.state.lock().options
     }
 
+    /// TCP_FASTOPEN controls a listener's queue, including before listen.
+    pub fn set_fastopen(&self, backlog: i32) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        if backlog < 0 || matches!(state.phase, Phase::Connected(_)) {
+            return Err(Errno::EINVAL);
+        }
+        state.options.fastopen = (backlog as u32).min(MAX_BACKLOG as u32);
+        Ok(())
+    }
+
+    pub fn window_clamp(&self) -> u32 {
+        let state = self.state.lock();
+        match (&state.phase, state.options.window_clamp) {
+            // Linux starts with half its initial 128 KiB receive buffer.
+            (Phase::Connected(_), 0) => {
+                state.options.common.receive_buffer.unwrap_or(128 << 10) as u32 / 2
+            }
+            (_, limit) => limit,
+        }
+    }
+
+    pub fn set_window_clamp(&self, value: i32) -> Result<(), Errno> {
+        if value == 0 {
+            let mut state = self.state.lock();
+            if !matches!(state.phase, Phase::Idle) {
+                return Err(Errno::EINVAL);
+            }
+            state.options.window_clamp = 0;
+        } else {
+            let limit = value.max(tcp::MIN_RECEIVE_BUFFER as i32 / 2);
+            self.set_options(|options| options.window_clamp = limit as u32);
+        }
+        Ok(())
+    }
+
     /// `SO_BINDTODEVICE`
     pub fn bind_device(&self, device: u32) -> Result<(), Errno> {
         let mut state = self.state.lock();
@@ -1472,9 +1524,8 @@ impl TcpSocket {
                 if options.common.send_buffer.is_some() {
                     connection.config.send_buffer = config.send_buffer;
                 }
-                if options.common.receive_buffer.is_some() {
-                    connection.config.receive_buffer = config.receive_buffer;
-                }
+                connection.config.receive_buffer = config.receive_buffer;
+                connection.config.linger2 = config.linger2;
                 if before.common.keepalive != options.common.keepalive
                     || before.keep_idle != options.keep_idle
                 {
@@ -1842,7 +1893,14 @@ impl TcpSocket {
             (options, filter, path)
         };
         let tables = &self.net.inet;
-        let child = TcpSocket::with(self.family, &self.net, options);
+        let child = TcpSocket::with(
+            self.family,
+            &self.net,
+            Options {
+                fastopen: 0,
+                ..options
+            },
+        );
         let mut state = child.state.lock();
         let config = options.config(path);
         let iss = initial_sequence(local, remote);

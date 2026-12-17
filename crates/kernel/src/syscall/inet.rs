@@ -797,8 +797,9 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                     mss => mss,
                 }
                 .into()),
-                TCP_LINGER2 => int(60),
-                TCP_WINDOW_CLAMP | TCP_FASTOPEN => int(0),
+                TCP_LINGER2 => int(options.linger2.into()),
+                TCP_WINDOW_CLAMP => int(tcp.window_clamp().into()),
+                TCP_FASTOPEN => int(options.fastopen.into()),
                 TCP_NOTSENT_LOWAT => int(options.notsent_lowat.into()),
                 TCP_INFO => tcp.info().to_linux(),
                 TCP_CONGESTION => b"reno\0\0\0\0\0\0\0\0\0\0\0\0".to_vec(),
@@ -1256,10 +1257,14 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 TCP_NOTSENT_LOWAT => {
                     tcp.set_options(|options| options.notsent_lowat = number as u32)
                 }
-                // Hints a connection does without: it waits a minute in
-                // `FIN_WAIT_2`, offers the window it has room for and sends no
-                // data with a SYN.
-                TCP_LINGER2 | TCP_WINDOW_CLAMP | TCP_FASTOPEN => {}
+                TCP_FASTOPEN => tcp.set_fastopen(number)?,
+                TCP_WINDOW_CLAMP => tcp.set_window_clamp(number)?,
+                TCP_LINGER2 => tcp.set_options(|options| {
+                    options.linger2 = match number {
+                        0 => 60,
+                        _ => number.clamp(-1, 120),
+                    };
+                }),
                 _ => return Err(Errno::ENOPROTOOPT),
             }
         }
