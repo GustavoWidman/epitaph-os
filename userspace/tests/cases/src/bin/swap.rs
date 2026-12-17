@@ -31,6 +31,7 @@ const MADV_WILLNEED: c_int = 3;
 const MADV_DONTNEED: c_int = 4;
 const MADV_FREE: c_int = 8;
 const MADV_DONTFORK: c_int = 10;
+const MADV_DONTDUMP: c_int = 16;
 const MADV_COLD: c_int = 20;
 const MADV_PAGEOUT: c_int = 21;
 const MAP_DROPPABLE: c_int = 0x08;
@@ -214,6 +215,18 @@ impl Rng {
 /// Pages of new private memory.
 fn private(pages: usize) -> Region {
     Region::anonymous(pages, MAP_PRIVATE)
+}
+
+/// Keep a mapping of its own in smaps. Linux can merge neighboring
+/// anonymous mappings unless their flags differ.
+fn private_for_smaps(pages: usize) -> Region {
+    let region = private(pages);
+    check(
+        "MADV_DONTDUMP",
+        region.advise(0..pages, MADV_DONTDUMP),
+        Ok(()),
+    );
+    region
 }
 
 fn pages_of(bytes: u64) -> usize {
@@ -629,7 +642,7 @@ fn forked(disk: &str) {
 fn advice(disk: &str) {
     let area = Area::on(disk, 0);
     let pages = 4096;
-    let region = private(pages);
+    let region = private_for_smaps(pages);
     fill(&region, 0..pages, 5);
     let pswpout = vmstat("pswpout");
     page_out(&region, 0..pages);
@@ -665,10 +678,20 @@ fn advice(disk: &str) {
     // Read back: in memory again. Linux may still have them in its swap
     // cache, being written, and read none.
     expect(&region, 0..1024, Some(5), "pages read back");
-    let present = pagemap(&region, 0..1024)
-        .iter()
-        .filter(|&&entry| entry & PRESENT != 0 && entry & SWAPPED == 0)
-        .count();
+    // A page being migrated can briefly have a non-present entry.
+    // Observe pagemap alone so we never fault a missing page back in.
+    let limit = Duration::from_secs(if cases::emulated() { 5 } else { 1 });
+    let start = Instant::now();
+    let present = loop {
+        let count = pagemap(&region, 0..1024)
+            .iter()
+            .filter(|&&entry| entry & PRESENT != 0 && entry & SWAPPED == 0)
+            .count();
+        if count == 1024 || start.elapsed() >= limit {
+            break count;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
     check("pages present after a read", present, 1024);
 
     // Pages dropped while on swap read as zeros, and free their slots.
