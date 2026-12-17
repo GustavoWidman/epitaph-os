@@ -203,7 +203,7 @@ impl<D: Device> Volume<D> {
             let block = self.space.allocate(count as u32)?;
             let index = (start + i * (RUN / BLOCK)) as u64;
             if logged {
-                let mut v = Vec::with_capacity(4 + bytes.len());
+                let mut v = Vec::with_capacity(4 + count * BLOCK);
                 v.extend(block.to_le_bytes());
                 v.extend(bytes);
                 changes.push((Key(id, LOGGED, index), Some(v)));
@@ -254,10 +254,10 @@ impl<D: Device> Volume<D> {
         let (_, e, pos) = self.extent(id, index)?;
         let block = e.block + pos as u32;
         let sum: [u8; 4] = e.sums[pos * 4..pos * 4 + 4].try_into().unwrap();
-        let mut data = vec![0; BLOCK];
-        if let Some(page) = self.pages.get(&block) {
-            return Ok(page.clone());
+        if let Some((run, at)) = self.pages.get(&block) {
+            return Ok(run[*at..*at + BLOCK].to_vec());
         }
+        let mut data = vec![0; BLOCK];
         self.disk.read(block, &mut data)?;
         if crc(&data).to_le_bytes() != sum {
             return Err(Error::Corrupt);
@@ -445,7 +445,8 @@ impl<D: Device> Volume<D> {
         for (mut key, value) in changes {
             match key.1 {
                 LOGGED => {
-                    let mut bytes = value.as_deref().ok_or(Error::Corrupt)?;
+                    let mut data = value.ok_or(Error::Corrupt)?;
+                    let mut bytes = data.as_slice();
                     let block = u32le(&mut bytes)?;
                     if bytes.is_empty() || bytes.len() > RUN {
                         return Err(Error::Corrupt);
@@ -454,16 +455,9 @@ impl<D: Device> Volume<D> {
                     if replay {
                         self.space.claim(block, count as u32)?;
                     }
-                    let mut v = Vec::with_capacity(12 + 4 * count);
-                    v.extend(block.to_le_bytes());
-                    v.extend((self.generation + 1).to_le_bytes());
-                    for (i, data) in bytes.chunks(BLOCK).enumerate() {
-                        let mut page = Vec::with_capacity(BLOCK);
-                        page.extend(data);
-                        page.resize(BLOCK, 0);
-                        v.extend(crc(&page).to_le_bytes());
-                        self.pages.insert(block + i as u32, page);
-                    }
+                    data.resize(4 + count * BLOCK, 0);
+                    let v = self.descriptor(block, &data[4..]);
+                    self.cache_run(block, data, 4);
                     key.1 = EXTENT;
                     self.tree.set(key, Some(v));
                     continue;
@@ -496,8 +490,8 @@ impl<D: Device> Volume<D> {
                     for (i, page) in pages.iter().enumerate() {
                         let at = 12 + 4 * (pos + i);
                         v[at..at + 4].copy_from_slice(&crc(page).to_le_bytes());
-                        self.pages.insert(block + i as u32, page.to_vec());
                     }
+                    self.cache_run(block, data, 0);
                     self.in_place = true;
                     continue;
                 }
