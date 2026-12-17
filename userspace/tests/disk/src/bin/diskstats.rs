@@ -14,6 +14,11 @@ fn fields(path: &str) -> Vec<u64> {
         .collect()
 }
 
+/// Reads, sectors, read time, busy time and weighted time. The weighted
+/// time is a sum of nanoseconds shown in milliseconds, so it can trail the
+/// read time by one.
+const MOVING: [usize; 5] = [0, 2, 3, 9, 10];
+
 fn main() {
     cases::namespaces::with_sys(check);
 }
@@ -38,11 +43,13 @@ fn check() {
     let start = device::counters(part);
     let mut seen = false;
     device::while_busy(|| {
-        let until = Instant::now() + Duration::from_millis(500);
+        // A loaded host can be slow to start the readers; the wait ends
+        // as soon as every counter moves.
+        let until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < until {
             seen |= fields(&pending)[0] > 0;
             let current = fields(&stat);
-            if seen && current[3] > before[3] && current[9] > before[9] {
+            if seen && MOVING.iter().all(|&i| current[i] > before[i]) {
                 break;
             }
         }
@@ -50,7 +57,7 @@ fn check() {
     let after = fields(&stat);
     assert!(input() > kib);
     assert!(seen, "no reads in flight");
-    for i in [0, 2, 3, 9, 10] {
+    for i in MOVING {
         assert!(after[i] > before[i], "field {i} in {before:?} -> {after:?}");
     }
     assert!(device::counters(part).read_sectors > start.read_sectors);
