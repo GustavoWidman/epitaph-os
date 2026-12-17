@@ -554,6 +554,7 @@ fn colliding_names_survive_replay_and_removal() -> Result<()> {
     Ok(())
 }
 
+mod damage;
 mod power;
 
 #[test]
