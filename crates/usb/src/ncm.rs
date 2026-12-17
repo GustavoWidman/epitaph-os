@@ -1,5 +1,6 @@
-//! CDC NCM transfer blocks. Offsets are from the NTH, except for the
-//! payload alignment, which applies after the Ethernet header.
+//! CDC NCM transfer blocks. Offsets are from the NTH. Sending aligns the
+//! payload after each Ethernet header as the function asks, as Linux does;
+//! receiving takes tables and datagrams wherever the device puts them.
 use alloc::{vec, vec::Vec};
 use core::ops::Range;
 
@@ -188,9 +189,6 @@ impl Format {
             Some(())
         };
         while next != 0 {
-            if !next.is_multiple_of(self.alignment) {
-                return None;
-            }
             let table = b.get(next..)?;
             let size = word(table, 4)?;
             claim(next..next.checked_add(size)?)?;
@@ -209,7 +207,7 @@ impl Format {
                 if at == 0 && len == 0 {
                     break;
                 }
-                if len < 14 || at > length || self.aligned(at) != at || frames.len() >= self.count {
+                if len < 14 || at > length || frames.len() >= self.count {
                     return None;
                 }
                 let range = at..at.checked_add(len)?;
