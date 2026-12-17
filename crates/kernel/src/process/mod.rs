@@ -242,12 +242,44 @@ pub fn for_each(mut f: impl FnMut(&Arc<Process>)) {
 /// Every address space, for as long as anything has it: those of living
 /// threads, and also that of a child of `fork` before it runs and those
 /// that jobs of the I/O workers hold for the threads they act for. Those
-/// that went leave the list when the next comes.
-static SPACES: crate::sync::Mutex<Vec<Weak<Mm>>> = crate::sync::Mutex::new(Vec::new());
+/// that went leave the list when the next comes. Nothing allocates under
+/// its lock.
+static SPACES: IrqSpinLock<Vec<Weak<Mm>>> = IrqSpinLock::new(Vec::new());
+
+/// Puts `mm` in [`SPACES`].
+fn register(mm: &Arc<Mm>) {
+    let mut room: Vec<Weak<Mm>> = Vec::new();
+    loop {
+        let mut spaces = SPACES.lock();
+        spaces.retain(|known| known.strong_count() > 0);
+        if spaces.len() == spaces.capacity() && room.capacity() > spaces.len() {
+            // The old list, empty, goes once the lock is let go.
+            room.append(&mut spaces);
+            core::mem::swap(&mut *spaces, &mut room);
+        }
+        if spaces.len() < spaces.capacity() {
+            spaces.push(Arc::downgrade(mm));
+            return;
+        }
+        let wanted = (spaces.len() + 1).max(16) * 2;
+        drop(spaces);
+        room = Vec::with_capacity(wanted);
+    }
+}
 
 /// Calls `f` once on every address space, with no lock held.
 pub fn for_each_mm(mut f: impl FnMut(&Arc<Mm>)) {
-    let spaces: Vec<Arc<Mm>> = SPACES.lock().iter().filter_map(Weak::upgrade).collect();
+    let mut spaces: Vec<Arc<Mm>> = Vec::new();
+    loop {
+        let known = SPACES.lock().len();
+        spaces.reserve(known);
+        let list = SPACES.lock();
+        if list.len() <= spaces.capacity() {
+            // Within the room reserved above: nothing allocates.
+            spaces.extend(list.iter().filter_map(Weak::upgrade));
+            break;
+        }
+    }
     for mm in &spaces {
         f(mm);
     }
@@ -940,9 +972,7 @@ impl Mm {
             barriers: AtomicU32::new(0),
             aio: aio::Contexts::new(),
         });
-        let mut spaces = SPACES.lock();
-        spaces.retain(|known| known.strong_count() > 0);
-        spaces.push(Arc::downgrade(&mm));
+        register(&mm);
         mm
     }
 
