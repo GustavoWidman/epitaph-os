@@ -75,6 +75,10 @@ trait Machine {
         false
     }
     fn environment(&mut self, enter: bool);
+    fn arm_environment(&mut self, enter: bool);
+    fn compare_fast(&mut self, _: crate::simd::Comparison) -> Option<usize> {
+        None
+    }
     fn enter(&mut self);
     fn link(&mut self) -> usize;
     fn countdown(&mut self, address: u64, pc: u64);
@@ -230,10 +234,14 @@ fn body<M: Machine>(
             }
             continue;
         }
+        if i.arm_fp {
+            m.arm_environment(true);
+        }
         let number = i
             .scalar
             .filter(|_| !i.writes.is_empty())
             .and_then(|s| m.numeric(s))
+            .or_else(|| i.comparison.and_then(|c| m.compare_fast(c)))
             .map(|jump| (jump, m.code().len()));
         // A sole result may land in its final register at the last
         // operation. Earlier operations still see the incoming value,
@@ -338,6 +346,9 @@ fn body<M: Machine>(
         }
         if let Some((jump, start)) = number {
             m.finish_numeric(jump, start);
+        }
+        if i.arm_fp {
+            m.arm_environment(false);
         }
     }
     m.frame(size, false);

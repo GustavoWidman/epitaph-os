@@ -150,9 +150,7 @@ pub(super) fn selection() {
                 case.bytes = word.to_le_bytes().to_vec();
                 let actual = case.execute(false);
                 if HOST == Arch::Arm {
-                    let mut expected = case.execute(true);
-                    // Floating-point arithmetic currently tracks QC only.
-                    expected.0.fpsr &= 1 << 27;
+                    let expected = case.execute(true);
                     assert_eq!(actual, expected, "{word:08x}");
                 }
             }
@@ -268,6 +266,72 @@ fn scalar_flags() {
             let actual = case.execute(false);
             if HOST == Arch::X86 {
                 assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn arm_environment() {
+    use crate::{Code, State};
+    let mut rng = Random(SEED);
+    for word in [
+        0x1e622820u32,
+        0x1e621820,
+        0x1e620820,
+        0x1e61c020,
+        0x9e620021,
+        0x1e624020,
+        0x1e22c020,
+        0x1e625820,
+        0x1e67c020,
+        0x1e622030,
+        0x1e622020,
+        0x9e780021,
+        0x4e22d420,
+        0x6e62dc20,
+        0x6ea2e420,
+    ] {
+        let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+        case.bytes = word.to_le_bytes().to_vec();
+        let native = Code::new(&case.original());
+        let translated = Code::new(
+            &translate::translate(Arch::Arm, HOST, Default::default(), 0, &case.bytes)
+                .unwrap()
+                .code,
+        );
+        for mode in 0..16 {
+            for [a, b] in [
+                [1.0f64.to_bits(), (2f64).powi(-60).to_bits()],
+                [1.0f64.to_bits(), 0],
+                [1, 0x8000_0000_0000_0000],
+                [0xfff0_0000_0000_0001, 0x7ff8_0000_0000_0002],
+                [1 << 52, 0.25f64.to_bits()],
+                [f64::MAX.to_bits(), 2f64.to_bits()],
+                [rng.next(), rng.next()],
+            ] {
+                let mut input = State {
+                    fpcr: mode << 22,
+                    fpsr: 1 << 27,
+                    ..Default::default()
+                };
+                input.r[1] = rng.next();
+                input.v[1] = [a, b];
+                input.v[2] = [b, a];
+                let mut expected = input.clone();
+                // SAFETY: These are register-only instructions. Both
+                // wrappers preserve the host ABI and floating environment.
+                unsafe {
+                    native.run(&mut expected);
+                    translated.run(&mut input);
+                }
+                expected.pc = 4;
+                for (n, bit) in crate::NZCV.iter().enumerate() {
+                    expected.flags[n] = (expected.r[5] >> bit) & 1;
+                }
+                expected.r[5] = 0;
+                assert_eq!(input, expected, "{word:08x} {mode:x} {a:x} {b:x}");
             }
         }
     }

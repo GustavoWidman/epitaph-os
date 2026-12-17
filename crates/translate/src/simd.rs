@@ -129,6 +129,14 @@ pub(super) enum Aes {
     Keygen(u8),
 }
 
+pub(super) fn quiet_bit(bits: u8) -> u8 {
+    if bits == 64 {
+        51
+    } else {
+        22
+    }
+}
+
 fn infinity(bits: u8) -> u64 {
     if bits == 64 {
         f64::INFINITY.to_bits()
@@ -157,13 +165,52 @@ impl Builder {
         self.select(high, double, rounded)
     }
 
-    /// Truncation has different out-of-range results on the two ISAs.
-    /// Work on the significand so the host's invalid conversion value
-    /// and exception mode cannot affect the result.
-    pub(super) fn truncate_float(&self, bits: u8, x: Value, width: u8, unsigned: bool) -> Value {
+    pub(super) fn signaling(&self, value: Value, bits: u8) -> Value {
+        self.alu(
+            And,
+            self.nan(value, bits),
+            self.invert(self.bit(value, quiet_bit(bits))),
+        )
+    }
+
+    pub(super) fn default_nan(&self, value: Value, bits: u8) -> Value {
+        let canonical = infinity(bits) | (1 << quiet_bit(bits));
+        self.select(
+            self.alu(And, self.bit(Reg(crate::FPCR), 25), self.nan(value, bits)),
+            Imm(canonical),
+            value,
+        )
+    }
+
+    /// FPUnpack flushes only nonzero subnormals and preserves their sign.
+    pub(super) fn arm_input(&self, value: Value, bits: u8, enabled: Value) -> Value {
+        let magnitude = self.low(value, bits - 1);
+        let tiny = self.alu(
+            Less,
+            self.alu(Sub, magnitude, Imm(1)),
+            Imm((1 << (quiet_bit(bits) + 1)) - 1),
+        );
+        let flush = self.alu(And, tiny, self.bit(Reg(crate::FPCR), 24));
+        self.raise(self.alu(Shl, self.alu(And, enabled, flush), Imm(7)));
+        self.select(flush, self.alu(And, value, Imm(1 << (bits - 1))), value)
+    }
+
+    /// Round before testing the range. Negative fractions that round to
+    /// zero are representable even for an unsigned destination.
+    pub(super) fn arm_integer(
+        &self,
+        bits: u8,
+        value: Value,
+        width: u8,
+        unsigned: bool,
+        mode: u64,
+    ) -> Value {
+        let value = self.arm_input(value, bits, Imm(1));
+        let (x, _, inexact) = round::integral(self, value, bits, Imm(mode));
         let (bias, fraction) = if bits == 64 { (1023, 52) } else { (127, 23) };
         let sign = self.bit(x, bits - 1);
-        let exponent = self.alu(Shr, self.low(x, bits - 1), Imm(fraction));
+        let abs = self.low(x, bits - 1);
+        let exponent = self.alu(Shr, abs, Imm(fraction));
         let significand = self.alu(Or, self.low(x, fraction as u8), Imm(1 << fraction));
         let pivot = Imm(bias + fraction);
         let mag = self.select(
@@ -171,30 +218,25 @@ impl Builder {
             self.alu(Shr, significand, self.alu(Sub, pivot, exponent)),
             self.alu(Shl, significand, self.alu(Sub, exponent, pivot)),
         );
-        let mag = self.select(self.alu(Less, exponent, Imm(bias)), Imm(0), mag);
-        let limit = Imm(bias + u64::from(width) - u64::from(!unsigned));
-        let fits = self.alu(Less, exponent, limit);
-        let result = if unsigned {
-            self.select(sign, Imm(0), self.select(fits, mag, Imm(mask(width))))
+        let mag = self.select(self.alu(Eq, abs, Imm(0)), Imm(0), mag);
+        let bound = (bias + u64::from(width) - u64::from(!unsigned)) << fraction;
+        let (negative_max, positive_max, negative_limit) = if unsigned {
+            (0, mask(width), 1)
         } else {
-            let min = 1 << (width - 1);
-            let overflow = if self.guest == Arch::X86 {
-                Imm(min)
-            } else {
-                self.select(sign, Imm(min), Imm(min - 1))
-            };
-            self.select(
-                fits,
-                self.select(sign, self.alu(Sub, Imm(0), mag), mag),
-                overflow,
-            )
+            (1 << (width - 1), mask(width - 1), bound + 1)
         };
-        let result = if self.guest == Arch::Arm {
-            self.select(self.nan(x, bits), Imm(0), result)
-        } else {
-            result
-        };
-        self.low(result, width)
+        let fits = self.alu(
+            Less,
+            abs,
+            self.select(sign, Imm(negative_limit), Imm(bound)),
+        );
+        let result = self.select(
+            fits,
+            self.select(sign, self.alu(Sub, Imm(0), mag), mag),
+            self.select(sign, Imm(negative_max), Imm(positive_max)),
+        );
+        self.raise(self.select(fits, self.alu(Shl, inexact, Imm(4)), Imm(1)));
+        self.low(self.select(self.nan(x, bits), Imm(0), result), width)
     }
 
     pub(super) fn nan(&self, x: Value, bits: u8) -> Value {
@@ -205,13 +247,18 @@ impl Builder {
         // Square root has just the source operand. A NaN in the old
         // destination must never influence the result.
         let x = if matches!(how, Float::Sqrt) { y } else { x };
+        let [x, y] = if self.guest == Arch::Arm {
+            [x, y].map(|v| self.arm_input(v, bits, Imm(1)))
+        } else {
+            [x, y]
+        };
         let raw = self.step(Op::Float(how, bits), x, y);
         // An x86 host executes the guest arithmetic with the same
         // operands and MXCSR. Preserve that CPU's NaN selection.
         if self.native_sse {
             return raw;
         }
-        let quiet = if bits == 64 { 1 << 51 } else { 1 << 22 };
+        let quiet = 1 << quiet_bit(bits);
         let sign = if self.guest == Arch::X86 {
             1 << (bits - 1)
         } else {
@@ -224,15 +271,16 @@ impl Builder {
         // quieting it even if the other source is already quiet.
         // Arm prioritizes signaling NaNs.
         if self.guest == Arch::Arm {
-            let signaling = |v| {
-                self.alu(
-                    And,
-                    self.nan(v, bits),
-                    self.alu(Eq, self.alu(And, v, Imm(quiet)), Imm(0)),
-                )
-            };
-            let prefer_y = self.alu(And, signaling(y), self.invert(signaling(x)));
-            nan = self.select(prefer_y, exceptional, nan)
+            let prefer_y = self.alu(
+                And,
+                self.signaling(y, bits),
+                self.invert(self.signaling(x, bits)),
+            );
+            nan = self.select(
+                self.bit(Reg(crate::FPCR), 25),
+                invalid,
+                self.select(prefer_y, exceptional, nan),
+            );
         }
         self.select(self.nan(raw, bits), nan, raw)
     }

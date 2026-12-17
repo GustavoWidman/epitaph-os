@@ -1,7 +1,7 @@
 //! Keep the caller's environment on the stack outside the return records.
 //! Linked code inherits the hardware MXCSR across direct and indirect edges.
 
-use super::X86;
+use super::{Machine, X86};
 use crate::MXCSR;
 
 const LDMXCSR: u8 = 2 << 3;
@@ -72,6 +72,65 @@ impl X86 {
                 self.0
                     .extend([prefix, dest, 0x0f, 0x2c | u8::from(!truncate), 0xc0]);
             }
+        }
+    }
+}
+
+impl X86 {
+    // With FZ enabled the ordinary expression records IDC before
+    // discarding a denormal. DAZ alone would silently discard it.
+    pub(super) fn flush_enabled(&mut self) -> usize {
+        self.0.extend([0xf6, 0x87]); // TEST byte [RDI+FPCR+3],1
+        self.0
+            .extend((u32::from(crate::FPCR) * 8 + 3).to_le_bytes());
+        self.0.push(1);
+        self.condition(Some(5))
+    }
+
+    pub(super) fn arm_control(&mut self, enter: bool) {
+        if enter {
+            self.push(0);
+            self.stack_mxcsr(STMXCSR);
+            self.pop(0);
+            self.0.extend([0x66, 0x0f, 0x6e, 0xe0]); // MOVD XMM4,EAX
+            self.load(32, 0, 7, None, i32::from(crate::FPCR) * 8);
+            // RMode[0] maps to RC[1], RMode[1] to RC[0].
+            self.0.extend([0xc1, 0xe8, 0x16, 0x89, 0xc1]); // SHR EAX,22; MOV ECX,EAX
+            self.0.extend([0x83, 0xe0, 1, 0xc1, 0xe0, 14]);
+            self.0.extend([0x83, 0xe1, 2, 0xc1, 0xe1, 12, 0x09, 0xc8]);
+            self.0.extend([0x0d, 0x80, 0x1f, 0, 0]); // Mask all exceptions.
+            self.0.extend([0xf6, 0x87]);
+            self.0
+                .extend((u32::from(crate::FPCR) * 8 + 3).to_le_bytes());
+            self.0.push(1);
+            let gradual = self.jump_equal(true);
+            self.0.extend([0x0d, 0, 0x80, 0, 0]); // FTZ
+            self.bind_short(gradual);
+            self.push(0);
+            self.stack_mxcsr(LDMXCSR);
+            self.pop(0);
+        } else {
+            self.push(0);
+            self.stack_mxcsr(STMXCSR);
+            self.pop(0);
+            // A flushed Arm result raises UFC alone. Discard PE only
+            // for this operation, leaving earlier cumulative IXC intact.
+            self.0.extend([0xa9, 0, 0x80, 0, 0]); // TEST EAX,FTZ
+            let gradual = self.jump_equal(true);
+            self.0.extend([0xa8, 0x10]); // TEST AL,UE
+            let normal = self.jump_equal(true);
+            self.0.extend([0x24, 0xdf]); // AND AL,~PE
+            self.bind_short(normal);
+            self.bind_short(gradual);
+            self.0.extend([
+                0x89, 0xc1, 0x83, 0xe1, 1, 0xd1, 0xe8, 0x83, 0xe0, 0x1e, 0x09, 0xc8,
+            ]);
+            self.0.extend([0x09, 0x87]); // OR [RDI+FPSR],EAX
+            self.0.extend((u32::from(crate::FPSR) * 8).to_le_bytes());
+            self.0.extend([0x66, 0x0f, 0x7e, 0xe0]); // MOVD EAX,XMM4
+            self.push(0);
+            self.stack_mxcsr(LDMXCSR);
+            self.pop(0);
         }
     }
 }

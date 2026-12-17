@@ -229,3 +229,55 @@ fn scalar_integer_comparisons_use_the_selected_signedness() {
         assert_eq!(&cpu.slots[v + 4..v + 6], &[mask, 0]);
     }
 }
+
+#[test]
+fn arm_conversion_exceptions() {
+    for (word, input, output, flags) in [
+        (0x9e780000u32, -1.25f64, u64::MAX, 16),
+        (0x9e790000, -0.25, 0, 16),
+        (0x9e710000, -1.25, 0, 1),
+        (0x9e780000, i64::MIN as f64, 1 << 63, 0),
+        (0x9e780000, -(i64::MIN as f64), i64::MAX as u64, 1),
+        (0x9e790000, f64::INFINITY, u64::MAX, 1),
+        (0x9e780000, f64::NAN, 0, 1),
+    ] {
+        let mut cpu = Cpu::new();
+        cpu.slots[VECTOR as usize] = input.to_bits();
+        cpu.slots[FPSR as usize] = 2;
+        cpu.run(Arm, &word.to_le_bytes()).unwrap();
+        assert_eq!(
+            (cpu.slots[0], cpu.slots[FPSR as usize]),
+            (output, flags | 2),
+            "{word:x} {input}"
+        );
+    }
+}
+
+#[test]
+fn arm_comparisons_and_rounding_observe_fpcr() {
+    let mut cpu = Cpu::new();
+    let v = VECTOR as usize;
+    cpu.slots[FPCR as usize] = 3 << 24;
+    for (word, input, want) in [
+        (0x1e612000u32, f64::NAN.to_bits(), 0),
+        (0x1e612010, f64::NAN.to_bits(), 1),
+        (0x1e612000, 0x7ff0000000000001, 1),
+        (0x1e610410, f64::NAN.to_bits(), 0), // FCCMPE EQ, condition false
+        (0x1e611410, f64::NAN.to_bits(), 1),
+        (0x1e64c000, 1, 128),
+        (0x1e615800, 1, 128),
+        (0x1e67c000, 0xfff0000000000001, 1),
+    ] {
+        cpu.slots[Z as usize] = 0;
+        cpu.slots[v] = input;
+        cpu.slots[FPSR as usize] = 0;
+        cpu.run(Arm, &word.to_le_bytes()).unwrap();
+        assert_eq!(cpu.slots[FPSR as usize], want, "{word:x}");
+        if want == 128 {
+            assert_eq!(cpu.slots[v], 0);
+        }
+        if word == 0x1e67c000 {
+            assert_eq!(cpu.slots[v], 0x7ff8000000000000);
+        }
+    }
+}

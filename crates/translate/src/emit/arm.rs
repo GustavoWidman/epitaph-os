@@ -279,6 +279,9 @@ impl Machine for Arm {
     fn frame(&mut self, size: usize, enter: bool) {
         self.assemble_frame(size, enter)
     }
+    fn arm_environment(&mut self, enter: bool) {
+        self.arm_control(enter);
+    }
     fn environment(&mut self, enter: bool) {
         if self.sse {
             self.sse_environment(enter);

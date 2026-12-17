@@ -136,12 +136,17 @@ impl X86 {
         self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x0f, opcode, 0x87]);
         self.bytes(&(u32::from(slot) * 8).to_le_bytes());
     }
-    pub(in crate::emit::x86) fn unordered_compare(&mut self, bits: u8, slot: Option<u8>) {
+    pub(in crate::emit::x86) fn unordered_compare(
+        &mut self,
+        bits: u8,
+        slot: Option<u8>,
+        signaling: bool,
+    ) {
         if bits == 64 {
             self.0.push(0x66);
         }
         if let Some(slot) = slot {
-            self.bytes(&[0x0f, 0x2e, 0x87]);
+            self.bytes(&[0x0f, 0x2e | u8::from(signaling), 0x87]);
             self.bytes(&(u32::from(slot) * 8).to_le_bytes());
         } else {
             self.bytes(&[0x0f, 0x2e, 0xc0]);

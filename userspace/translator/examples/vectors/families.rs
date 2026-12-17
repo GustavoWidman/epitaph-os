@@ -150,11 +150,6 @@ pub(super) fn check(count: usize) {
                     expected.flags[i] = 0
                 }
             }
-            // Floating exception status is outside the scalar IR. QC is
-            // checked for every saturating operation.
-            if fp.is_some() {
-                expected.fpsr &= 1 << 27;
-            }
             assert_eq!(
                 (actual, data),
                 (expected, reference),
@@ -309,9 +304,7 @@ fn packed_arithmetic() {
                 }
                 let actual = case.execute(false);
                 if arch == HOST {
-                    let mut expected = case.execute(true);
-                    // Only QC is modeled in the guest FPSR.
-                    expected.0.fpsr &= 1 << 27;
+                    let expected = case.execute(true);
                     assert_eq!(actual, expected, "{:02x?}", case.bytes)
                 }
             }

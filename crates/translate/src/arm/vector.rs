@@ -73,12 +73,13 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             scalar(b.select(b.condition(i.field(12, 4) as u8), a, c));
         }
         _ if matches!(w & 0xfffffc00, 0x1e22c000 | 0x1e624000) => {
+            let a = b.arm_input(a, bits, Imm(1));
             let value = b.step(
                 crate::ir::Op::Sse(crate::simd::Sse::Precision, bits),
                 a,
                 Imm(0),
             );
-            b.write(dst, b.low(value, 96 - bits));
+            b.write(dst, b.default_nan(b.low(value, 96 - bits), 96 - bits));
             b.write(dst + 1, Imm(0));
         }
         _ if w & 0xbffffc00 == 0x0e205800 => {
@@ -243,8 +244,9 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ if w & 0x7fbefc00 == 0x1e220000 => scalar(b.int_float(bits, reg(n), i.bits(), i.bit(16))),
         _ if w & 0xffa01fe0 == 0x1e201000 => scalar(Imm(float_immediate(i.field(13, 8), bits))),
         _ if w & 0xffa00c00 == 0x1e200400 => {
-            b.compare_float(bits, a, c);
-            condition_flags(b, i, b.condition(i.field(12, 4) as u8))
+            let enabled = b.condition(i.field(12, 4) as u8);
+            compare(b, i, bits, a, c, enabled);
+            condition_flags(b, i, enabled)
         }
         _ if (w >> 24 == 0x1e || w & 0xffa0fc00 == 0x7ea0d400)
             && scalar_math(b, i, dst, x, y, bits) => {}
@@ -274,13 +276,13 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             }
             b.comparison.set(Some(crate::simd::Comparison {
                 branch_only: false,
-                signaling: false,
+                signaling: i.bit(4),
                 guest: b.guest,
                 bits,
                 x,
                 y: (!i.bit(3)).then_some(y),
             }));
-            b.compare_float(bits, a, if i.bit(3) { Imm(0) } else { c })
+            compare(b, i, bits, a, if i.bit(3) { Imm(0) } else { c }, Imm(1))
         }
         _ if w & 0xfffffc00 == 0x9eae0000 => put(b, d, Reg(x + 1)),
         _ if w & 0xfffffc00 == 0x9eaf0000 => b.write(dst + 1, reg(n)),

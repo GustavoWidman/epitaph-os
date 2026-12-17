@@ -282,6 +282,21 @@ impl Machine for X86 {
     fn frame(&mut self, size: usize, enter: bool) {
         self.assemble_frame(size, enter)
     }
+    fn arm_environment(&mut self, enter: bool) {
+        self.arm_control(enter);
+    }
+    fn compare_fast(&mut self, c: crate::simd::Comparison) -> Option<usize> {
+        if self.1.is_none() || c.guest != Arch::Arm {
+            return None;
+        }
+        let slow = self.flush_enabled();
+        self.arm_control(true);
+        self.compare_scalar(c);
+        self.arm_control(false);
+        let done = self.jump(false);
+        self.patch(slow, self.0.len());
+        Some(done)
+    }
     fn environment(&mut self, enter: bool) {
         if self.3 {
             self.sse_environment(enter);
@@ -451,7 +466,6 @@ impl Machine for X86 {
         matches!(i.arm, Some(crate::ir::ArmForm::StorePair { .. }))
             || self.1.is_some()
                 && (i.arm.is_some()
-                    || i.comparison.is_some_and(|c| c.guest == Arch::Arm)
                     || i.vector.is_some()
                     || (i.shifted.is_some() && i.arithmetic.is_none_or(|a| a.live != 0)))
     }
@@ -459,12 +473,6 @@ impl Machine for X86 {
         if self.specialized(i) {
             if let Some(form) = i.arm {
                 self.arm_form(form, i);
-                return true;
-            }
-            if let Some(c) = i.comparison {
-                if !i.writes.is_empty() {
-                    self.compare_scalar(c)
-                }
                 return true;
             }
             if let Some(op) = i.shifted {

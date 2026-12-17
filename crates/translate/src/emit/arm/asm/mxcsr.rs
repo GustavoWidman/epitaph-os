@@ -10,6 +10,29 @@ const MSR_FPCR: u32 = 0xd51b4400;
 const MSR_FPSR: u32 = 0xd51b4420;
 
 impl Arm {
+    // V4 and V5 are scratch across an Arm guest arithmetic instruction.
+    // Saving here leaves the spill frame at a fixed offset from SP.
+    pub(in crate::emit::arm) fn arm_control(&mut self, enter: bool) {
+        if enter {
+            self.word(MRS_FPCR | 4);
+            self.word(MRS_FPSR | 5);
+            self.move_to_float(64, 4, 4);
+            self.move_to_float(64, 5, 5);
+            self.raw_memory(true, 3, Place::State(crate::FPCR));
+            self.word(MSR_FPCR | 3);
+            self.word(MSR_FPSR | 31);
+        } else {
+            self.word(MRS_FPSR | 4);
+            self.raw_memory(true, 3, Place::State(crate::FPSR));
+            self.logical(Or, 32, 3, 3, 4);
+            self.raw_memory(false, 3, Place::State(crate::FPSR));
+            self.float_to_integer_reg(64, 4, 4);
+            self.float_to_integer_reg(64, 5, 5);
+            self.word(MSR_FPCR | 4);
+            self.word(MSR_FPSR | 5);
+        }
+    }
+
     fn install_rounding(&mut self, source: u32) {
         // Rounding toward negative and positive infinity exchange codes.
         self.extract(4, source, 13, 1);
@@ -178,10 +201,14 @@ impl Arm {
             Sse::Precision => {
                 const FCVT_D_S: u32 = 0x1e22c000;
                 const FCVT_S_D: u32 = 0x1e624000;
-                self.lane(bits, 0, 0, false, true);
+                if self.sse {
+                    self.lane(bits, 0, 0, false, true);
+                }
                 self.word(if bits == 32 { FCVT_D_S } else { FCVT_S_D });
                 let to = 96 - bits;
-                self.lane(to, 0, 0, true, false);
+                if self.sse {
+                    self.lane(to, 0, 0, true, false);
+                }
                 self.float_to_integer_reg(to, 1, 0);
             }
             Sse::Integer { width, truncate } => {

@@ -188,6 +188,8 @@ pub(crate) use forms::*;
 
 #[derive(Debug)]
 pub(super) struct Instruction {
+    /// Host arithmetic reads FPCR and contributes exceptions to FPSR.
+    pub arm_fp: bool,
     pub arm: Option<ArmForm>,
     pub stack: Option<Stack>,
     pub sse: Option<SseForm>,
@@ -277,7 +279,14 @@ impl Builder {
         {
             self.write(crate::RESERVATION, Imm(0));
         }
+        let arm_fp = self.guest == Arch::Arm
+            && self
+                .steps
+                .borrow()
+                .iter()
+                .any(|s| matches!(s.op, Op::Float(..) | Op::SignedFloat(_) | Op::Sse(..)));
         Instruction {
+            arm_fp,
             arm: self.arm.get(),
             stack: self.stack.get(),
             sse: self.sse.get(),
@@ -387,6 +396,15 @@ impl Builder {
             value
         };
         self.writes.borrow_mut().push((r, value));
+    }
+    /// All lanes of one instruction contribute to a single sticky update.
+    pub(super) fn raise(&self, flags: Value) {
+        let mut writes = self.writes.borrow_mut();
+        if let Some((_, status)) = writes.iter_mut().find(|(r, _)| *r == crate::FPSR) {
+            *status = self.alu(Or, *status, flags);
+        } else {
+            writes.push((crate::FPSR, self.alu(Or, Reg(crate::FPSR), flags)));
+        }
     }
     /// Revise a pending flag when an instruction preserves it or makes
     /// the update conditional. No guest write has taken effect yet.
@@ -578,6 +596,9 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
                     }
                 }
             }
+        }
+        if i.arm_fp {
+            live |= (1 << crate::FPCR) | (1 << crate::FPSR);
         }
         if fault {
             live = ALL
