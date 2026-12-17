@@ -12,14 +12,15 @@
 //! without a copy. Only what fills little of its buffer is copied out of it,
 //! as a socket would otherwise hold much more memory than data.
 //!
-//! The firewall or flow hash selects the transmit ring. The sender
-//! prepares its slot before locking that ring. A frame goes out as the
-//! virtio header and the Ethernet header in one buffer, then the packet's
-//! headers and its payload slices, through an indirect table when the card
-//! takes one, so a frame uses one ring entry and its payload is never
-//! copied. Finished frames are reclaimed when the next one is sent. When
-//! the ring reaches its descriptor or byte limit, the discipline holds
-//! frames until the completion interrupt. A timer wakes a shaped queue.
+//! A frame leaves through the ring of the CPU that sends it, unless a
+//! firewall rule names another, and its slot is prepared before that ring
+//! is locked. It goes out as the virtio header and the Ethernet header in
+//! one buffer, then the packet's headers and its payload slices, through an
+//! indirect table when the card takes one, so a frame uses one ring entry
+//! and its payload is never copied. Finished frames are reclaimed when the
+//! next one is sent. When the ring reaches its descriptor or byte limit, the
+//! discipline holds frames until the completion interrupt. A timer wakes a
+//! shaped queue.
 //!
 //! With checksum offload the card finishes TCP and UDP checksums, and with
 //! segmentation offload it cuts TCP super-segments; without, the output
@@ -951,7 +952,13 @@ impl Device for Net {
         if pairs.is_empty() {
             return self.count(Count::SendDropped);
         }
-        let index = queue::transmit_queue(&frame, pairs.len());
+        let own = percpu::this().id % pairs.len();
+        let index = frame
+            .packet
+            .tx_queue
+            .map(usize::from)
+            .filter(|&ring| ring < pairs.len())
+            .unwrap_or(own);
         let Some(slot) = self.prepare(frame) else {
             return self.count(Count::SendError);
         };
@@ -963,10 +970,8 @@ impl Device for Net {
                 match self.add(&mut tx, slot) {
                     Ok(()) => {
                         // A deferred doorbell rings only the local queue.
-                        let waits = || {
-                            index == percpu::this().id % pairs.len()
-                                && self.bell.get().is_some_and(|bell| bell.waits())
-                        };
+                        let waits =
+                            || index == own && self.bell.get().is_some_and(|bell| bell.waits());
                         if tx.queue.ring.unpublished() < MOST_UNTOLD && waits() {
                             tx.queue.ring.expose();
                         } else {
