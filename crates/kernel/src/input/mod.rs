@@ -60,8 +60,7 @@ const SYN_DROPPED: Event = (EV_SYN, 3, 0);
 const SYN_REPORT: Event = (EV_SYN, 0, 0);
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
-/// Console input hook. The console can consume Linux key codes here:
-/// value 1 presses, 0 releases and 2 repeats a key.
+/// Linux key values 1, 0 and 2 denote press, release and repeat.
 fn console_key(code: u16, value: i32) {
     crate::terminal::vt::keyboard::key(code as u8, value);
 }
@@ -240,11 +239,14 @@ impl Registration {
 
     /// Revoke clients before withdrawing the device.
     pub fn unregister(self) {
-        let clients = {
+        let (clients, held) = {
             let mut state = self.input.state.lock();
             state.gone = true;
-            core::mem::take(&mut state.clients)
+            let held = core::mem::take(&mut state.keys);
+            (core::mem::take(&mut state.clients), held)
         };
+        // There will be no release report for modifiers held at unplug.
+        release_keys(held.into_values().flatten());
         for client in clients.into_iter().filter_map(|weak| weak.upgrade()) {
             client.revoke();
         }
@@ -397,6 +399,12 @@ impl Client {
     }
 }
 
+fn release_keys(held: impl Iterator<Item = u16>) {
+    for code in held.filter(|&code| code < 256) {
+        console_key(code, 0);
+    }
+}
+
 impl File {
     fn grab(&self, on: bool) -> Result<()> {
         let mut state = self.input.state.lock();
@@ -406,6 +414,9 @@ impl File {
                 return Err(Errno::EBUSY);
             }
             state.grab = Some(Arc::downgrade(&self.client));
+            let held = state.keys.values().flatten().copied().collect::<Vec<_>>();
+            drop(state);
+            release_keys(held.into_iter());
         } else {
             if !current.is_some_and(|client| Arc::ptr_eq(&client, &self.client)) {
                 return Err(Errno::EINVAL);
@@ -611,7 +622,7 @@ impl FileOps for File {
     }
 }
 
-/// Apply the foreground console's lamps or typematic settings to all keyboards.
+/// Set the KD lamp mask or [delay, period] in milliseconds on every keyboard.
 pub(crate) fn configure(leds: Option<u8>, repeat: Option<[u32; 2]>) {
     for device in device::all() {
         let What::Input(input) = &device.what else {
