@@ -62,6 +62,8 @@ pub struct Config {
     /// How long data may wait for an acknowledgment or an open window
     /// before the connection fails, zero for no user limit.
     pub user_timeout: Duration,
+    /// Lifetime of an orphan in FIN_WAIT_2, or None to reset it.
+    pub linger2: Option<Duration>,
     /// The first segments are acknowledged at once.
     pub quick_ack: bool,
     pub ttl: u8,
@@ -92,6 +94,7 @@ impl Default for Config {
             keep_count: 9,
             syn_retries: 6,
             user_timeout: Duration::ZERO,
+            linger2: Some(Duration::from_secs(60)),
             quick_ack: true,
             ttl: 64,
             tos: 0,

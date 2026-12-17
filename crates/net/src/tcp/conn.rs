@@ -22,7 +22,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 const MAX_RTO: Duration = Duration::from_secs(120);
 /// Linux's `TCP_DELACK_MIN`.
 const DELAYED_ACK: Duration = Duration::from_millis(40);
-/// Linux's `TCP_TIMEWAIT_LEN`, also its `tcp_fin_timeout` for orphans.
+/// Linux's `TCP_TIMEWAIT_LEN`.
 const TIME_WAIT: Duration = Duration::from_secs(60);
 /// How long `TCP_CORK` or `MSG_MORE` may hold a partial segment.
 const CORK_TIMEOUT: Duration = Duration::from_millis(200);
@@ -548,8 +548,17 @@ impl Connection {
         self.shutdown();
         self.output(now, out);
         if self.state == State::FinWait2 {
-            self.close_at = Some(now + TIME_WAIT);
+            return self.orphan_fin_wait(now, out);
         }
+        Events::NONE
+    }
+
+    /// The file and the acknowledgment of our FIN can go in either order.
+    fn orphan_fin_wait(&mut self, now: Instant, out: &mut impl Output) -> Events {
+        let Some(wait) = self.config.linger2 else {
+            return self.abort(out);
+        };
+        self.close_at = Some(now + wait);
         Events::NONE
     }
 
@@ -1190,7 +1199,7 @@ impl Connection {
                 State::FinWait1 => {
                     self.state = State::FinWait2;
                     if self.orphaned {
-                        self.close_at = Some(now + TIME_WAIT);
+                        events |= self.orphan_fin_wait(now, out);
                     }
                 }
                 State::Closing => self.enter_time_wait(now),
