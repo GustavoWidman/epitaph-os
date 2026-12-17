@@ -97,7 +97,7 @@ pub struct AddressSpace {
     /// Where the next look for pages to send to swap begins.
     scan_from: u64,
     /// The pages that `MADV_PAGEOUT` sent to swap, to write.
-    pushed: Vec<::swap::Entry>,
+    pushed: Vec<crate::mm::swap::Pushed>,
 }
 
 /// What a fault could not do without sleeping: read a page into memory,

@@ -4,7 +4,6 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use ::swap::Entry;
 use cgroup::memory::Kind;
 
 use super::{page_flags, take_out, usage::is_memory, AddressSpace, Resident, Sharing, Traits, Vma};
@@ -12,7 +11,7 @@ use crate::{
     cgroup::memory::{self, Account},
     mm::{
         paging::{self, Entry as Place, Leaf},
-        swap,
+        swap::{self, Pushed},
         tlb::{Batch, Scope},
         VirtAddr, PAGE_SIZE,
     },
@@ -53,14 +52,15 @@ impl AddressSpace {
     /// `budget` pages of addresses: a page that was used since the last
     /// look is noted as not, and one that was not goes to swap, or is
     /// dropped if its mapping is droppable. With `account`, only its pages
-    /// do. Adds the entries of the pages that went to `out`, which the
-    /// caller writes once it has dropped the lock.
+    /// do. Adds the pages that went to `out`, which the caller writes once
+    /// it has dropped the lock.
     pub fn scan(
         &mut self,
         budget: u64,
         account: Option<&Account>,
-        out: &mut Vec<Entry>,
+        out: &mut Vec<Pushed>,
     ) -> Scanned {
+        let before = out.len();
         let mut scanned = Scanned::default();
         let mut at = self.scan_from;
         let mut gone = Resident::default();
@@ -98,6 +98,7 @@ impl AddressSpace {
         }
         self.scan_from = at;
         drop(batch);
+        swap::settle(&out[before..]);
         self.counts.take(gone);
         scanned
     }
@@ -108,6 +109,7 @@ impl AddressSpace {
     /// to write, from [`AddressSpace::take_pushed`].
     pub(super) fn push(&mut self, range: Range<u64>, now: bool) {
         let mut pushed = core::mem::take(&mut self.pushed);
+        let before = pushed.len();
         let vma = self.vma_at(VirtAddr::new(range.start)).expect("a mapping");
         if !vma.swaps() {
             self.pushed = pushed;
@@ -130,12 +132,13 @@ impl AddressSpace {
             &mut scanned,
         );
         drop(batch);
+        swap::settle(&pushed[before..]);
         self.pushed = pushed;
         self.counts.take(gone);
     }
 
-    /// The entries of the pages that `MADV_PAGEOUT` sent to swap, to write.
-    pub fn take_pushed(&mut self) -> Vec<Entry> {
+    /// The pages that `MADV_PAGEOUT` sent to swap, to write.
+    pub fn take_pushed(&mut self) -> Vec<Pushed> {
         core::mem::take(&mut self.pushed)
     }
 
@@ -198,7 +201,7 @@ impl PushPieces<'_> {
         range: Range<u64>,
         batch: &mut Batch,
         gone: &mut Resident,
-        out: &mut Vec<Entry>,
+        out: &mut Vec<Pushed>,
         scanned: &mut Scanned,
     ) {
         let (start, end) = (VirtAddr::new(range.start), VirtAddr::new(range.end));
@@ -237,7 +240,7 @@ impl PushPieces<'_> {
             gone.count(frame);
             batch.page(virt);
             batch.release(leaf.swap_out(pushed.entry));
-            out.push(pushed.entry);
+            out.push(pushed);
         });
     }
 

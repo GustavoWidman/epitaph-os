@@ -7,9 +7,9 @@ use core::{
     time::Duration,
 };
 
-use ::swap::{Entry, AREAS as MOST_AREAS};
+use ::swap::AREAS as MOST_AREAS;
 
-use super::{area, drop_clean, frame_of, write_out, TABLE};
+use super::{area, drop_clean, frame_of, write_out, Pushed, TABLE};
 use crate::{
     cgroup::memory::{self, Account},
     log,
@@ -168,18 +168,18 @@ pub fn reclaim(account: Option<&Account>, pages: u64) -> u64 {
     freed
 }
 
-/// Writes the pages of `entries` that are not in swap yet, and frees the
+/// Writes the pages of `pushed` that are not in swap yet, and frees the
 /// frames that only the swap cache has of all of them. Returns how many it
-/// freed. Called with nothing held.
-pub fn write(mut entries: Vec<Entry>) -> u64 {
-    if entries.is_empty() {
+/// freed. Called with nothing held, once the pushers settled them.
+pub fn write(mut pushed: Vec<Pushed>) -> u64 {
+    if pushed.is_empty() {
         return 0;
     }
     HOPELESS.store(false, Ordering::Relaxed);
-    entries.sort_unstable();
+    pushed.sort_unstable_by_key(|pushed| pushed.entry);
     let mut freed = 0;
-    for same in entries.chunk_by(|a, b| a.area() == b.area()) {
-        if let Some(area) = area(same[0].area()) {
+    for same in pushed.chunk_by(|a, b| a.entry.area() == b.entry.area()) {
+        if let Some(area) = area(same[0].entry.area()) {
             freed += write_out(&area, same);
         }
     }
