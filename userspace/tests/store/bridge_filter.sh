@@ -82,3 +82,10 @@ $fabric ipset add ports 10.84.0.0/24,physdev:port-west
 $fabric ipset test ports 10.84.0.2,physdev:port-west
 ! $fabric ipset test ports 10.84.0.2,port-west 2>/dev/null || fail "physical and logical keys collided"
 $fabric ipset save ports | grep -q 'physdev:port-west' || fail "missing physical key"
+
+# DNAT to this machine must leave the bridge and reach local input.
+$fabric iptables -t nat -F PREROUTING
+$fabric iptables -t nat -A PREROUTING -i br0 -d 10.84.0.3 -p icmp -j DNAT --to-destination 10.84.0.1
+$fabric iptables -A INPUT -s 10.84.0.2 -d 10.84.0.1 -p icmp -j ACCEPT
+crosses || fail "DNAT to the bridge"
+is "translated local delivery" "$($fabric iptables -nvxL INPUT | awk '/ACCEPT.*icmp/ {print $1}')" 1
