@@ -17,6 +17,7 @@ use crate::{
 
 #[derive(Default)]
 struct Chain {
+    /// Zero for no programs, one for counting alone, two if a program can filter.
     mode: AtomicU8,
     programs: IrqSpinLock<Vec<Arc<Filter>>>,
 }
@@ -61,7 +62,7 @@ impl Chain {
 fn only_counts(filters: &[Arc<Filter>]) -> bool {
     filters
         .iter()
-        .all(|filter| matches!(&filter.program,Program::Packet(p) if p.only_counts()))
+        .all(|filter| matches!(&filter.program, Program::Packet(p) if p.only_counts()))
 }
 
 struct Counts<'a>(Option<IrqSpinLockGuard<'a, Vec<Arc<Filter>>>>);
