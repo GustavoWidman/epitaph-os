@@ -235,6 +235,14 @@ pub fn generate() -> Vec<String> {
     let consoles = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
     let (mut units, mut problems) = generate::fstab(&fstab);
     units.extend(generate::getty(&consoles));
+    // Without logind there is no one to spawn a getty on the first switch.
+    let template = "/etc/systemd/system/getty@.service";
+    if Path::new("/dev/tty0").exists() && Path::new(template).exists() {
+        units.extend((1..=6).map(|n| Generated::Link {
+            path: format!("getty.target.wants/getty@tty{n}.service"),
+            target: template.to_string(),
+        }));
+    }
     let write = |directory: &str, name: &str, text: &str| -> io::Result<()> {
         let path = format!("{directory}/{name}");
         if let Some(parent) = Path::new(&path).parent().and_then(Path::to_str) {
