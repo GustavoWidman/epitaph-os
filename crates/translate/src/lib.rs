@@ -39,6 +39,8 @@ pub enum Arch {
 /// Host properties the caller knows when it makes the code.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Features {
+    /// Byte offset from State to the kernel's notification word, if present.
+    pub signal: Option<u16>,
     /// Decode the REP aliases of BSF and BSR as TZCNT and LZCNT.
     /// The v2 guest keeps the baseline meanings.
     pub guest_bit_counts: bool,

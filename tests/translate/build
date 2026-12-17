@@ -16,7 +16,8 @@ for arch in aarch64 x86_64; do
     rustc --edition 2021 --target "$target" --emit obj -C panic=abort -C opt-level=2 answer.rs -o "$out/rust-$arch.o"
     rustc --edition 2021 --target "$target" -C linker="$link" -C relocation-model=static -C panic=abort -C opt-level=2 std.rs -o "$out/std-$arch"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c clock.c -o "$out/clock-$arch.o"
-    names="c rust atomic float files clock"
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c signals.c -o "$out/signals-$arch.o"
+    names="c rust atomic float files clock signals"
     set --
     if [ "$arch" = aarch64 ]; then
         "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -march=armv8-a+lse -c atomic.c -o "$out/lse-$arch.o"

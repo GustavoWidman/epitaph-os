@@ -217,6 +217,30 @@ matching guest return can use the host return instruction. On a
 mismatch, or after 256 outstanding calls, generated code drops the
 predictions. The guest stack always determines control flow.
 
+## Signal delivery and recovery
+
+A jump to an earlier instruction or itself enters a label that polls the
+thread's notification word. On Arm this takes LDR and CBNZ, on x86 a
+memory CMP and JNE. Other paths to that label can share the poll. The
+liveness pass treats the entire guest state as observable at the label.
+On an indirect jump the same check leads to the table miss path. Calls
+and returns leave notification to the next jump or dispatcher entry.
+
+[Signal delivery](../userspace/translator/src/signal.rs) writes a Linux
+frame to the selected program stack. An interrupted syscall may have to
+run again. In that case the saved PC points at the trap, with arguments
+still in place. A handler can edit the saved PC, general registers,
+condition codes and floating-point image. On x86 that image includes
+the x87 stack in FXSAVE order. On Arm the frame record links to the
+interrupted caller and the vDSO supplies the default return address.
+
+The [fault entry](../userspace/translator/src/access.rs) recognizes
+faults in the checked copy by its instruction range. For generated
+code, the cache finds the unit and its recovery map. A misaligned
+ordered access can resume at a fallback with explicit barriers.
+Otherwise the runtime reconstructs the state and reenters the dispatcher
+on an empty host stack. A fault elsewhere in the translator is fatal.
+
 ## Verification
 
 Run `cargo test -p translate` for the decoding, liveness and encoding
@@ -225,7 +249,9 @@ units on the host. Boot `cargo xtask test user::translator_static` to
 compare native and translated C and Rust binaries, including a direct
 vDSO lookup. Use `user::translator_dynamic` for the foreign glibc,
 coreutils and bash and `user::translator_vectors_cpu` to compare
-generated blocks with native results.
+generated blocks with native results. `user::translator_signals` checks
+alternate stacks, edits to signal frames, fault addresses, a timer in
+a loop and a signal interrupting a blocked read.
 
 The [inventory test](../crates/translate/src/tests/inventory.rs) enumerates
 legacy long-mode opcodes in the independent decoder's MMX, FXSR,

@@ -1,0 +1,78 @@
+// Check a real libc restorer, register changes through ucontext, delivery
+// on an alternate stack and a timer interrupting a linked, syscall-free loop.
+typedef unsigned long word;
+typedef void (*handler)(int, void *, void *);
+struct action {
+    handler function;
+    word mask[16];
+    int flags;
+    void *restorer;
+};
+struct stack { void *base; int flags; word size; };
+extern int sigaction(int, const struct action *, struct action *);
+extern int sigaltstack(const struct stack *, struct stack *);
+extern int raise(int);
+extern int setitimer(int, const long *, long *);
+extern int pipe(int *);
+extern long read(int, void *, word);
+extern int *__errno_location(void);
+extern void _exit(int);
+static unsigned char alt[65536];
+static volatile int count;
+enum { ILL = 4, SEGV = 11, ALRM = 14, USR1 = 10, ONSTACK = 0x08000000, SIGINFO = 4 };
+
+static void receive(int sig, void *info, void *uc) {
+    if ((word)&uc < (word)alt || (word)&uc >= (word)(alt + sizeof(alt))) _exit(21);
+    if (*(int *)info != sig) _exit(22);
+    word *frame = uc;
+#ifdef __x86_64__
+    word *pc = frame + 21;
+    word *value = frame + 18;
+    word *vector = (word *)frame[28] + 20;
+    const unsigned length = sig == ILL ? 2 : 3;
+#else
+    word *pc = frame + 55;
+    word *value = frame + 23;
+    word *vector = frame + 60;
+    const unsigned length = 4;
+#endif
+    if (sig == ILL || sig == SEGV) {
+        if (((word *)info)[2] != (sig == ILL ? *pc : 0)) _exit(23);
+        if (vector[0] != 125) _exit(24);
+        *pc += length;
+        *value = 42;
+        vector[0] = 126;
+    }
+    ++count;
+}
+
+int main(void) {
+    struct stack stack = {alt, 0, sizeof(alt)};
+    struct action action = {receive, {0}, SIGINFO | ONSTACK, 0};
+    if (sigaltstack(&stack, 0) || sigaction(ILL, &action, 0) ||
+        sigaction(SEGV, &action, 0) || sigaction(ALRM, &action, 0) ||
+        sigaction(USR1, &action, 0)) return 1;
+    if (raise(USR1) || count != 1) return 2;
+    word value, vector;
+#ifdef __x86_64__
+#define FAULT(op) __asm__ volatile("mov $125, %%eax; movq %%rax, %%xmm0; xor %%eax, %%eax; " op "; movq %%xmm0, %1" : "=a"(value), "=r"(vector) :: "xmm0", "memory", "cc")
+    FAULT("ud2");
+    if (value != 42 || vector != 126 || count != 2) return 3;
+    FAULT("mov (%%rax), %%rax");
+#else
+#define FAULT(op) __asm__ volatile("mov x0, #125; fmov d0, x0; mov x0, #0; " op "; mov %0, x0; fmov %1, d0" : "=r"(value), "=r"(vector) :: "x0","v0","memory")
+    FAULT(".inst 0");
+    if (value != 42 || vector != 126 || count != 2) return 3;
+    FAULT("ldr x0, [x0]");
+#endif
+    if (value != 42 || vector != 126 || count != 3) return 4;
+    long timer[4] = {0, 0, 0, 20000};
+    if (setitimer(0, timer, 0)) return 5;
+    while (count == 3) {}
+    if (count != 4) return 6;
+    int fds[2];
+    char byte;
+    if (pipe(fds) || setitimer(0, timer, 0)) return 7;
+    if (read(fds[0], &byte, 1) != -1 || *__errno_location() != 4 || count != 5) return 8;
+    return 0;
+}

@@ -66,3 +66,35 @@ impl Reader<'_> {
         Some(())
     }
 }
+
+impl super::FloatingStack {
+    /// FXSAVE keeps ST values in logical order but uses physical tag bits.
+    pub fn save(&self, words: &mut [u32; 32]) -> (u16, u16, u16) {
+        for (i, slot) in words.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            slot.copy_from_slice(&[
+                self.values[i] as u32,
+                (self.values[i] >> 32) as u32,
+                u32::from(self.high[i]),
+                0,
+            ]);
+        }
+        let top = u32::from((self.status >> 11) & 7);
+        (
+            self.control,
+            self.status,
+            u16::from((!self.empty as u8).rotate_left(top)),
+        )
+    }
+
+    /// Reload both the image and the cached rounded forms of ST(0).
+    pub fn restore(&mut self, words: &[u32; 32], control: u16, status: u16, tags: u16) {
+        for (i, slot) in words.as_chunks::<4>().0.iter().enumerate() {
+            self.values[i] = u64::from(slot[0]) | u64::from(slot[1]) << 32;
+            self.high[i] = slot[2] as u16;
+        }
+        self.control = control;
+        self.status = status;
+        self.empty = u16::from((!tags as u8).rotate_right(u32::from((status >> 11) & 7)));
+        self.prepare();
+    }
+}

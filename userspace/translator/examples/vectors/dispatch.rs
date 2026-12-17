@@ -512,3 +512,76 @@ fn checked_division_preserves_inputs_until_the_quotient_fits() {
         assert_eq!(state, expected);
     }
 }
+
+#[cfg(test)]
+mod notifications {
+    use super::*;
+    use crate::HOST;
+    use std::time::Instant;
+    use translate::{unit, Arch, Features};
+
+    // A scratch word inside State stands in for Area.state. These programs
+    // have no FMA operations, so no other code touches that word.
+    const OFFSET: u16 = std::mem::offset_of!(State, fma_input) as u16;
+    // SUB RDX,1 / JNZ start / SYSCALL.
+    const COUNT: &[u8] = &[0x48, 0x83, 0xea, 1, 0x75, 0xfa, 0x0f, 0x05];
+
+    fn program(bytes: &[u8], poll: bool) -> Cache {
+        let mut cache = Cache::default();
+        let features = Features {
+            signal: poll.then_some(OFFSET),
+            ..Features::default()
+        };
+        let u = unit(Arch::X86, HOST, features, 0, 0, |pc| {
+            bytes.get(pc as usize..)
+        })
+        .unwrap();
+        cache.insert(0, u).unwrap();
+        cache
+    }
+
+    #[test]
+    fn pending_notification_leaves_with_the_target_pc() {
+        for bytes in [COUNT, &[0xff, 0xe0]] {
+            let mut cache = program(bytes, true);
+            let mut state = State::default();
+            state.r[2] = 27;
+            state.fma_input[0] = 1;
+            state.pc = 999;
+            // Populate a table hit for JMP RAX. The target is this unit.
+            assert_eq!(cache.get(0), Some(0));
+            assert_eq!(cache.enter(0, &mut state), Exit::Indirect);
+            assert_eq!(state.pc, 0);
+            assert_eq!(state.r[2], 27);
+        }
+    }
+
+    #[test]
+    #[ignore = "times a generated loop on an idle host"]
+    fn poll_cost() {
+        const COUNTDOWN: u64 = 100_000_000;
+        let versions = [program(COUNT, false), program(COUNT, true)];
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..12 {
+            for n in [round % 2, 1 - round % 2] {
+                let mut state = State::default();
+                state.r[2] = COUNTDOWN;
+                let start = Instant::now();
+                assert_eq!(versions[n].enter(0, &mut state), Exit::Trap);
+                let elapsed = start.elapsed();
+                assert_eq!(state.r[2], 0);
+                if round != 0 {
+                    samples[n].push(elapsed.as_nanos());
+                }
+            }
+        }
+        for (i, times) in samples.iter_mut().enumerate() {
+            times.sort_unstable();
+            println!(
+                "poll {} median {} ns per {COUNTDOWN} iterations",
+                i,
+                times[times.len() / 2]
+            );
+        }
+    }
+}

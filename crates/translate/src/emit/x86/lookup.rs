@@ -18,7 +18,8 @@ impl X86 {
     }
     // RAX keeps the guest target until both tag and entry match.
     // RDX and RCX address the table through the native call itself.
-    pub(super) fn lookup(&mut self, next: Option<u64>) -> Option<usize> {
+    pub(super) fn lookup(&mut self, next: Option<u64>, signal: Option<u16>) -> Option<usize> {
+        let pending = signal.map(|offset| self.poll(offset));
         self.mov(1, 0);
         self.shift_table_index(); // SHL RCX,2
         self.mask_table_index(); // AND ECX,0xfff0
@@ -38,6 +39,9 @@ impl X86 {
         };
         self.bind_short(empty);
         self.bind_short(miss);
+        if let Some(at) = pending {
+            self.patch(at, self.0.len());
+        }
         self.memory(STORE, 0, Place::State(crate::PC));
         ret
     }

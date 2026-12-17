@@ -75,6 +75,15 @@ pub(super) struct Node {
     pub targets: Vec<u64>,
 }
 
+impl Node {
+    pub fn back_edges(&self) -> impl Iterator<Item = u64> + '_ {
+        self.targets.iter().copied().filter(|&to| {
+            matches!(self.exit, Exit::Direct(_) | Exit::Branch(..))
+                && to <= self.instructions.last().unwrap().pc
+        })
+    }
+}
+
 fn graph<B: AsRef<[u8]>>(
     guest: Arch,
     host: Arch,
@@ -160,6 +169,10 @@ fn graph<B: AsRef<[u8]>>(
             targets,
         });
     }
+    // A poll can expose all registers to a handler before the next node.
+    // Make the predecessors of such a label keep even immediately overwritten
+    // registers live. Calls and returns have a separate continuation path.
+    let polls: Vec<_> = nodes.iter().flat_map(Node::back_edges).collect();
     let mut inputs = vec![0; nodes.len()];
     let mut outputs = vec![0; nodes.len()];
     let pcs: Vec<_> = nodes.iter().map(|n| n.pc).collect();
@@ -172,6 +185,10 @@ fn graph<B: AsRef<[u8]>>(
                 1 << PC
             };
             for target in &node.targets {
+                if features.signal.is_some() && polls.contains(target) {
+                    live = ir::ALL;
+                    break;
+                }
                 live |= pcs
                     .iter()
                     .position(|p| p == target)
@@ -250,6 +267,10 @@ pub fn tiered_unit<B: AsRef<[u8]>>(
         }
         let mut previous = None;
         for i in &mut node.instructions {
+            if features.signal.is_some() && i.repeat.is_some_and(|r| r.counted) {
+                // Keep the explicit back edge so REP is interruptible.
+                i.repeat = None;
+            }
             if i.vector.is_some_and(|v| match v.op {
                 crate::simd::Packed::Carryless(_) => !features.carryless,
                 crate::simd::Packed::Aes(_) => !features.aes,

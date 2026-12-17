@@ -329,7 +329,7 @@ impl Machine for X86 {
     }
     fn indirect_call(&mut self, next: u64) -> usize {
         self.cache(false);
-        self.lookup(Some(next)).unwrap()
+        self.lookup(Some(next), None).unwrap()
     }
     fn jump_target(&mut self, from: Place) {
         self.materialize(0, from);
@@ -347,8 +347,15 @@ impl Machine for X86 {
     fn divide(&mut self, div: crate::Division) -> Vec<usize> {
         self.integer_division(div)
     }
-    fn indirect(&mut self) {
-        self.lookup(None);
+    fn poll(&mut self, offset: u16) -> usize {
+        const CMP_DWORD_RDI_IMM8: [u8; 2] = [0x83, 0xbf];
+        self.0.extend(CMP_DWORD_RDI_IMM8);
+        self.0.extend(u32::from(offset).to_le_bytes());
+        self.0.push(0);
+        self.assemble_condition(Some(5)) // JNE
+    }
+    fn indirect(&mut self, signal: Option<u16>) {
+        self.lookup(None, signal);
     }
     fn leave(&mut self, token: usize) {
         if let Some(epilogue) = self.1 {
