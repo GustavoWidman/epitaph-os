@@ -398,6 +398,50 @@ fn arm_arithmetic_opcodes() {
 }
 
 #[test]
+fn every_pair_stops_before_illegal() {
+    for (arch, code, len) in [
+        (Arm, &[0x1f, 0x20, 3, 0xd5, 0, 0, 0, 0][..], 4),
+        (X86, &[0x90, 15, 11], 1),
+    ] {
+        for host in [Arm, X86] {
+            let block = translate(arch, host, Features::default(), 0, code).unwrap();
+            assert_eq!(block.exit, Exit::Direct(len));
+            assert_eq!(block.sites.len(), 1);
+            assert!(!block.code.is_empty());
+            assert!(
+                translate(arch, host, Features::default(), len, &code[len as usize..]).is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn memory_order_is_a_host_input() {
+    let code = [0x8b, 0, 0x89, 0x01];
+    for tso in [false, true] {
+        let block = translate(
+            X86,
+            Arm,
+            Features {
+                tso,
+                ..Features::default()
+            },
+            0,
+            &code,
+        )
+        .unwrap();
+        let count = block
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|w| **w == 0xd5033bbfu32.to_le_bytes())
+            .count();
+        assert_eq!(count, if tso { 0 } else { 2 })
+    }
+}
+
+#[test]
 fn repeat_checks_count_before_touching_memory() {
     let mut cpu = Cpu::new();
     cpu.slots[7] = u64::MAX;

@@ -1,4 +1,4 @@
-//! Decode x86_64 and AArch64 instructions into operations and register commits.
+//! Translate an independent block with the C ABI and a map for synchronous fault recovery.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -6,9 +6,15 @@
 extern crate alloc;
 
 mod arm;
+mod emit;
+#[cfg(feature = "profile")]
+pub use emit::profile;
 mod ir;
 mod simd;
+mod unit;
 mod x86;
+pub use unit::{Link, Unit};
+
 pub use x86::{Division, FloatingStack, Fma, X87};
 
 #[cfg(test)]
@@ -79,6 +85,154 @@ pub enum Exit {
     X87(X87),
     /// Round a captured ternary operation once at the guest precision.
     Fma(Fma),
+}
+
+/// The instruction that produced the last result. X4 retains its
+/// input and a variable count remains available in the pinned RCX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShiftRecovery(crate::ir::Shift);
+
+impl ShiftRecovery {
+    fn flags(self, regs: &[u64; 31]) -> Option<[u64; 6]> {
+        use crate::ir::ShiftKind::*;
+        let shift = self.0;
+        let bits = shift.bits;
+        let count = shift.count.unwrap_or(regs[7] as u8) & (bits - 1);
+        if count == 0 {
+            return None;
+        }
+        let value = regs[4] & ir::mask(bits);
+        let sign = |v: u64| v >> (bits - 1);
+        let last = (value >> (count - 1)) & 1;
+        let (result, carry, overflow) = match shift.kind {
+            Left => {
+                let result = (value << count) & ir::mask(bits);
+                let carry = (value >> (bits - count)) & 1;
+                (result, carry, carry ^ sign(result))
+            }
+            Right => (value >> count, last, sign(value)),
+            SignedRight => {
+                let signed = ((value << (64 - bits)) as i64) >> (64 - bits);
+                ((signed >> count) as u64 & ir::mask(bits), last, 0)
+            }
+            RotateLeft | RotateRight => unreachable!(),
+        };
+        Some([
+            carry,
+            u64::from(result == 0),
+            sign(result),
+            overflow,
+            u64::from((result as u8).count_ones().is_multiple_of(2)),
+            ((value ^ result) >> 4) & 1,
+        ])
+    }
+}
+
+/// Where to recover guest flags at a synchronous fault.
+/// Arm hosts use inverted carry at links. On x86 hosts the normal
+/// source at a link is the flag homes in State.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlagSource {
+    /// NZCV contains SF, ZF, inverted CF and OF.
+    Inverted,
+    /// ADD left the carry in its original polarity.
+    Direct,
+    /// X4 contains the full signed product of two 32-bit operands.
+    Product,
+    /// X4 is the high product XOR the sign extension of the low half.
+    WideProduct,
+    /// Subtracting a register from itself or clearing it with XOR.
+    Zero,
+    /// A shift defers its status until a synchronous fault.
+    Shift(ShiftRecovery),
+    /// The x86 host is re-entering an Arm loop with CMP flags still live.
+    ArmCompare,
+    /// A paired store is using RBX as a compare-exchange operand.
+    /// R10 holds its original guest value until the store completes.
+    SavedRbx,
+}
+
+impl FlagSource {
+    /// Recover C, Z, N and V from x86 RFLAGS after a deferred compare.
+    /// Otherwise State already holds those flags.
+    pub fn arm_flags(self, eflags: u64) -> Option<[u64; 4]> {
+        (self == Self::ArmCompare).then_some([
+            (!eflags) & 1,
+            (eflags >> 6) & 1,
+            (eflags >> 7) & 1,
+            (eflags >> 11) & 1,
+        ])
+    }
+
+    /// Recover CF, ZF, SF, OF, PF and AF from the Arm signal frame.
+    pub fn recover(self, pstate: u64, regs: &[u64; 31]) -> [u64; 6] {
+        let [c, z, n, v] = [29, 30, 31, 28].map(|bit| (pstate >> bit) & 1u64);
+        let (carry, overflow) = match self {
+            Self::Shift(s) => {
+                if let Some(flags) = s.flags(regs) {
+                    return flags;
+                }
+                // A masked count of zero preserves the incoming flags.
+                (c ^ 1, v)
+            }
+            Self::Inverted => (c ^ 1, v),
+            Self::ArmCompare | Self::SavedRbx => unreachable!(),
+            Self::Direct => (c, v),
+            Self::Zero => return [0, 1, 0, 0, 1, 0],
+            Self::WideProduct => {
+                let overflow = u64::from(regs[4] != 0);
+                (overflow, overflow)
+            }
+            Self::Product => {
+                let full = regs[4] as i64;
+                let overflow = u64::from(i32::try_from(full).is_err());
+                (overflow, overflow)
+            }
+        };
+        let parity = u64::from((regs[27] as u8).count_ones().is_multiple_of(2));
+        [carry, z, n, overflow, parity, (regs[28] >> 4) & 1]
+    }
+}
+
+/// The first host byte of an instruction. At a memory access, all guest
+/// registers still have their values on entry to this instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Site {
+    /// Recovery rule at a synchronous fault.
+    pub flags: FlagSource,
+    /// Offset from the beginning of the code.
+    pub offset: usize,
+    /// Address in the guest.
+    pub pc: u64,
+}
+
+/// Host text and its two-way address map, in guest program order.
+#[derive(Debug)]
+pub struct Block {
+    /// Machine code with the signature `extern "C" fn(*mut State)`.
+    pub code: Vec<u8>,
+    /// Instructions in order, including those reduced to zero bytes.
+    pub sites: Vec<Site>,
+    /// The last transfer of control.
+    pub exit: Exit,
+}
+
+impl Block {
+    /// Guest instruction containing a host byte offset. When dead writes
+    /// disappear, several instructions can begin at the same host byte.
+    /// Only the last of those owns code.
+    pub fn guest_pc(&self, offset: usize) -> Option<u64> {
+        Some(self.site(offset)?.pc)
+    }
+
+    /// Recovery metadata for a host instruction.
+    pub fn site(&self, offset: usize) -> Option<Site> {
+        if offset >= self.code.len() {
+            return None;
+        }
+        let after = self.sites.partition_point(|s| s.offset <= offset);
+        self.sites.get(after.checked_sub(1)?).copied()
+    }
 }
 
 /// SSE control and accumulated exceptions, zero extended to a state slot.
@@ -177,6 +331,30 @@ const MAX_BLOCK: usize = 64;
 // even for a stream of such instructions.
 const MAX_BLOCK_STEPS: usize = 1024;
 
+/// Translates up to a control transfer, end of input or the block limit.
+/// An unknown instruction after a valid prefix ends the block before it,
+/// so an earlier fault or trap always takes precedence.
+pub fn translate(
+    guest: Arch,
+    host: Arch,
+    features: Features,
+    pc: u64,
+    bytes: &[u8],
+) -> Result<Block, Illegal> {
+    let (mut instructions, exit) = decode_for(guest, host, features, pc, bytes)?;
+    ir::prune(&mut instructions);
+    Ok(emit::block(
+        guest,
+        host,
+        Features {
+            tso: features.tso || features.private_memory || guest == Arch::Arm,
+            ..features
+        },
+        &instructions,
+        exit,
+    ))
+}
+
 #[cfg(test)]
 fn decode(guest: Arch, pc: u64, bytes: &[u8]) -> Result<(Vec<Instruction>, Exit), Illegal> {
     decode_for(guest, Arch::Arm, Features::default(), pc, bytes)
@@ -221,3 +399,34 @@ fn decode_for(
     last.writes.push((PC, Value::Imm(pc)));
     Ok((instructions, Exit::Direct(pc)))
 }
+
+/// Guest register number and host register number, in encoding order.
+/// The table applies on entry to every linked unit, including same-ISA
+/// translations. All other integer slots remain in State.
+pub const fn registers(host: Arch) -> &'static [(u8, u8)] {
+    match host {
+        Arch::Arm => &[
+            (0, 6),
+            (1, 7),
+            (2, 8),
+            (3, 9),
+            (4, 10),
+            (5, 11),
+            (6, 12),
+            (7, 13),
+            (8, 14),
+            (9, 15),
+            (10, 16),
+            (11, 17),
+            (12, 19),
+            (13, 20),
+            (14, 21),
+            (15, 22),
+        ],
+        Arch::X86 => &[(0, 9), (1, 5), (2, 8), (3, 3), (8, 12), (9, 13), (31, 14)],
+    }
+}
+
+/// First host SIMD register containing guest vector zero on Arm.
+/// The next fifteen registers hold vectors one through fifteen.
+pub const ARM_VECTOR_BASE: u8 = 16;
