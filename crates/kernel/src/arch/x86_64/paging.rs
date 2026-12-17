@@ -17,6 +17,8 @@ const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
 const WRITE_THROUGH: u64 = 1 << 3;
 const CACHE_DISABLE: u64 = 1 << 4;
+/// The CPU sets it on the first access through the entry.
+const ACCESSED: u64 = 1 << 5;
 const HUGE: u64 = 1 << 7;
 /// `IA32_PAT`: the kinds of caching that the two bits before choose among, a
 /// byte for each. With the first bit alone it is write-combining, which no
@@ -191,6 +193,18 @@ impl Paging for X86_64 {
             flags = flags | PageFlags::COMBINE;
         }
         flags
+    }
+
+    fn is_young(entry: u64) -> bool {
+        entry & ACCESSED != 0
+    }
+
+    fn old(entry: u64) -> u64 {
+        entry & !ACCESSED
+    }
+
+    fn young(entry: u64) -> u64 {
+        entry | ACCESSED
     }
 
     fn init_user_root(root: PhysAddr) {

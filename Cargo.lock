@@ -499,6 +499,7 @@ dependencies = [
  "screen",
  "scsi",
  "spin",
+ "swap",
  "tty",
  "uevent",
  "uring",
