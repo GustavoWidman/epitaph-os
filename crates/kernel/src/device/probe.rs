@@ -39,7 +39,7 @@ impl Takes {
 
 /// Each with the devices it takes, in the order the drivers start: the one
 /// that brings random numbers is first, and the disks come before the cards.
-const DRIVERS: [Driver; 6] = [
+const DRIVERS: [Driver; 7] = [
     Driver {
         name: "virtio_rng",
         takes: Takes::Virtio(virtio_pci::ENTROPY),
@@ -64,6 +64,11 @@ const DRIVERS: [Driver; 6] = [
         name: "nvme",
         takes: Takes::Class(nvme::CLASS),
         probe: nvme::probe,
+    },
+    Driver {
+        name: "xhci_hcd",
+        takes: Takes::Class(0x0c0330),
+        probe: crate::usb::probe,
     },
     Driver {
         name: "virtio_net",
@@ -115,4 +120,5 @@ pub fn probe() {
             }
         }
     }
+    crate::usb::start();
 }

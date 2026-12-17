@@ -408,6 +408,7 @@ dependencies = [
  "tty",
  "uevent",
  "uring",
+ "usb",
  "vfs",
  "virtio",
 ]

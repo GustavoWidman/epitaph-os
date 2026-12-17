@@ -66,6 +66,7 @@ mod trap;
 pub mod uaccess;
 pub mod unix;
 pub mod uring;
+mod usb;
 pub mod vdso;
 pub mod virtio_pci;
 

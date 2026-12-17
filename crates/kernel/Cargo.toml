@@ -49,5 +49,6 @@ scsi = { path = "../scsi" }
 tty = { path = "../tty" }
 uevent.workspace = true
 uring = { path = "../uring" }
+usb = { path = "../usb" }
 vfs = { path = "../vfs" }
 virtio = { path = "../virtio" }
