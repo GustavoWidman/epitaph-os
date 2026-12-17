@@ -34,8 +34,6 @@ static FILES: [SpinLock<BTreeMap<usize, Arc<FileLocks>>>; 16] =
 static WAITS: SpinLock<Vec<Wait>> = SpinLock::new(Vec::new());
 
 struct FileLocks {
-    /// The file's device and inode number, for `/proc/locks`.
-    id: (Dev, u64),
     state: SpinLock<State>,
     /// Those who wait for a lock on the file, woken by any change.
     changed: WaitQueue,
@@ -43,6 +41,9 @@ struct FileLocks {
 
 #[derive(Default)]
 struct State {
+    /// Device and inode of advisory locks. Leases can name other views
+    /// of the inode, each with its own numbers.
+    id: Option<(Dev, u64)>,
     /// What `flock` took, each of the whole file.
     whole: Locks<Owner>,
     records: Locks<Owner>,
@@ -136,20 +137,26 @@ struct Entry {
 impl Entry {
     /// `file`'s entry, made if there is none.
     fn of(file: &OpenFile) -> Result<Self, Errno> {
-        let key = key(file)?;
+        let entry = Self::for_key(key(file)?);
+        entry.locks().state.lock().id.get_or_insert_with(|| {
+            let stat = file.stat();
+            (Dev::decode(stat.dev), stat.ino)
+        });
+        Ok(entry)
+    }
+
+    fn for_key(key: usize) -> Self {
         let mut files = bucket(key).lock();
         let locks = files.entry(key).or_insert_with(|| {
-            let stat = file.stat();
             Arc::new(FileLocks {
-                id: (Dev::decode(stat.dev), stat.ino),
                 state: SpinLock::new(State::default()),
                 changed: WaitQueue::new(),
             })
         });
-        Ok(Self {
+        Self {
             key,
             locks: Some(locks.clone()),
-        })
+        }
     }
 
     fn existing(file: &OpenFile) -> Option<Self> {
@@ -435,9 +442,8 @@ fn description_released(file: &OpenFile) {
         let owner = Owner::description(file);
         entry.unlock(Space::Whole, owner, Span::FILE);
         entry.unlock(Space::Records, owner, Span::FILE);
-        let locks = entry.locks();
-        let _ = locks.state.lock().leases.release(locks, owner);
     }
+    leases::released(file);
 }
 
 /// Gives up the record locks on `file` of the process that closed a
@@ -480,7 +486,7 @@ pub fn table() -> String {
                     continue;
                 }
                 number += 1;
-                let (dev, ino) = file.id;
+                let (dev, ino) = state.id.expect("advisory lock");
                 let kind = match held.kind {
                     LockKind::Shared => "READ ",
                     LockKind::Exclusive => "WRITE",

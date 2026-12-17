@@ -635,7 +635,7 @@ impl OpenFile {
         }
         let access = AccessMode::from_flags(flags)?;
         if let Some(usage) = path.regular_usage() {
-            usage.open(&path, access.writable(), flags)?;
+            usage.open(path.inode(), access.writable(), flags)?;
         }
         Ok(Arc::new(OpenFile::new(
             Some(path),
@@ -685,7 +685,7 @@ impl OpenFile {
                 writes = true;
             }
             if let Some(usage) = path.regular_usage() {
-                usage.open(path, writable, flags).inspect_err(|_| {
+                usage.open(path.inode(), writable, flags).inspect_err(|_| {
                     if writes {
                         path.stop_writing();
                     }
