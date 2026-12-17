@@ -149,7 +149,9 @@ fn library() {
     fs::remove_file(PATH).unwrap();
 }
 
-fn trust_and_lifecycle(expected_cold: usize) {
+fn trust_and_lifecycle() {
+    let small = format!("/bin/c-{FOREIGN}");
+    const ARG: &str = "123456789012345";
     let snapshot = format!("{DIR}/{STEM}");
     let assert_cache_off = |mut cmd: Command, label: &str| {
         let output = cmd.output().unwrap();
@@ -164,8 +166,8 @@ fn trust_and_lifecycle(expected_cold: usize) {
         ("uid!=euid", Sys::setresuid, [1000u64, 0, 0]),
         ("gid!=egid", Sys::setresgid, [1000u64, 0, 0]),
     ] {
-        let mut cmd = Command::new(TRUE);
-        cmd.env(CACHE, DIR).env(LOG, "1");
+        let mut cmd = Command::new(&small);
+        cmd.arg(ARG).env(CACHE, DIR).env(LOG, "1");
         // SAFETY: pre_exec runs a single async-signal-safe raw syscall before exec.
         unsafe {
             cmd.pre_exec(move || {
@@ -179,13 +181,13 @@ fn trust_and_lifecycle(expected_cold: usize) {
     }
 
     // Setuid execution sets AT_SECURE and disables the cache.
-    let suid = "/tmp/true";
-    fs::copy(TRUE, suid).unwrap();
+    let suid = "/tmp/suid-c";
+    fs::copy(&small, suid).unwrap();
     chown(suid, Some(0), Some(0)).unwrap();
     fs::set_permissions(suid, fs::Permissions::from_mode(0o4755)).unwrap();
     {
         let mut cmd = Command::new(suid);
-        cmd.env(CACHE, DIR).env(LOG, "1");
+        cmd.arg(ARG).env(CACHE, DIR).env(LOG, "1");
         // SAFETY: pre_exec calls raw setresgid/setresuid before exec.
         unsafe {
             cmd.pre_exec(|| {
@@ -203,16 +205,16 @@ fn trust_and_lifecycle(expected_cold: usize) {
     // Group-writable, world-writable, and foreign-owned directories turn the cache off.
     for mode in [0o720, 0o702, 0o777] {
         make_dir(DIR, mode);
-        let mut cmd = Command::new(TRUE);
-        cmd.env(CACHE, DIR).env(LOG, "1");
+        let mut cmd = Command::new(&small);
+        cmd.arg(ARG).env(CACHE, DIR).env(LOG, "1");
         assert_cache_off(cmd, &format!("dir mode {mode:o}"));
         assert!(!Path::new(&snapshot).exists());
     }
     make_dir(DIR, 0o700);
     chown(DIR, Some(1000), Some(0)).unwrap();
     {
-        let mut cmd = Command::new(TRUE);
-        cmd.env(CACHE, DIR).env(LOG, "1");
+        let mut cmd = Command::new(&small);
+        cmd.arg(ARG).env(CACHE, DIR).env(LOG, "1");
         assert_cache_off(cmd, "dir owned by other user");
         assert!(!Path::new(&snapshot).exists());
     }
@@ -226,8 +228,8 @@ fn trust_and_lifecycle(expected_cold: usize) {
     symlink(DIR, sym_leaf).unwrap();
     symlink("/tmp", sym_parent).unwrap();
     for path in [sym_leaf.to_string(), format!("{sym_parent}/translations")] {
-        let mut cmd = Command::new(TRUE);
-        cmd.env(CACHE, &path).env(LOG, "1");
+        let mut cmd = Command::new(&small);
+        cmd.arg(ARG).env(CACHE, &path).env(LOG, "1");
         assert_cache_off(cmd, &format!("symlink dir {path}"));
         assert!(!Path::new(&snapshot).exists());
     }
@@ -237,14 +239,15 @@ fn trust_and_lifecycle(expected_cold: usize) {
     // First EPITAPH_TRANSLATOR_CACHE entry wins even when empty.
     make_dir(DIR, 0o700);
     {
-        let prog = raw::text(TRUE);
-        let arg0 = raw::text("true");
+        let prog = raw::text(&small);
+        let arg0 = raw::text("c");
+        let arg1 = raw::text(ARG);
         let env0 = raw::text("EPITAPH_TRANSLATOR_CACHE=");
         let env1 = raw::text(&format!("EPITAPH_TRANSLATOR_CACHE={DIR}"));
         let env2 = raw::text("EPITAPH_TRANSLATE_LOG=1");
-        let argv = [raw::at(&arg0), 0];
+        let argv = [raw::at(&arg0), raw::at(&arg1), 0];
         let envp = [raw::at(&env0), raw::at(&env1), raw::at(&env2), 0];
-        let mut cmd = Command::new(TRUE);
+        let mut cmd = Command::new(&small);
         // SAFETY: prog, argv and envp point to live NUL-terminated strings until execve.
         unsafe {
             cmd.pre_exec(move || {
@@ -252,7 +255,7 @@ fn trust_and_lifecycle(expected_cold: usize) {
                     Sys::execve,
                     [raw::at(&prog), argv.as_ptr() as u64, envp.as_ptr() as u64],
                 );
-                let _ = (&arg0, &env0, &env1, &env2);
+                let _ = (&arg0, &arg1, &env0, &env1, &env2);
                 res.map(|_| ()).map_err(std::io::Error::from_raw_os_error)
             });
         }
@@ -262,16 +265,17 @@ fn trust_and_lifecycle(expected_cold: usize) {
 
     // Snapshot file owned by another user, writable by group/other, or hard-linked is ignored.
     make_dir(DIR, 0o700);
-    counts(TRUE, &[]);
+    let cold_small = counts(&small, &[ARG]);
+    assert!(cold_small.0 > 0, "expected generated units for {small}");
     chown(&snapshot, Some(1000), Some(0)).unwrap();
-    assert_eq!(counts(TRUE, &[]).1, 0, "foreign-owned snapshot loaded");
+    assert_eq!(counts(&small, &[ARG]).1, 0, "foreign-owned snapshot loaded");
     for mode in [0o620, 0o602] {
         fs::set_permissions(&snapshot, fs::Permissions::from_mode(mode)).unwrap();
-        assert_eq!(counts(TRUE, &[]).1, 0, "mode {mode:o} snapshot loaded");
+        assert_eq!(counts(&small, &[ARG]).1, 0, "mode {mode:o} snapshot loaded");
     }
     let extra = format!("{DIR}/extra-link");
     fs::hard_link(&snapshot, &extra).unwrap();
-    assert_eq!(counts(TRUE, &[]).1, 0, "nlink=2 snapshot loaded");
+    assert_eq!(counts(&small, &[ARG]).1, 0, "nlink=2 snapshot loaded");
     fs::remove_file(&extra).unwrap();
 
     // Planted temporary files do not block publication.
@@ -279,9 +283,9 @@ fn trust_and_lifecycle(expected_cold: usize) {
     for slot in ["tmp0", "tmp1", "tmp2", "tmp3", "tmp.0.0"] {
         fs::write(format!("{DIR}/{STEM}.{slot}"), b"planted").unwrap();
     }
-    assert_eq!(counts(TRUE, &[]).1, 0);
+    assert_eq!(counts(&small, &[ARG]).1, 0);
     assert!(Path::new(&snapshot).exists());
-    assert!(counts(TRUE, &[]).1 > expected_cold * 9 / 10);
+    assert!(counts(&small, &[ARG]).1 > cold_small.0 * 9 / 10);
 
     // Changing effective uid before exit skips publication.
     let threads = format!("/bin/threads-{FOREIGN}");
@@ -383,7 +387,7 @@ fn main() {
         );
         fs::remove_file(&file).unwrap();
         library();
-        trust_and_lifecycle(cold.0);
+        trust_and_lifecycle();
         fs::remove_dir_all(DIR).unwrap();
     });
 }
