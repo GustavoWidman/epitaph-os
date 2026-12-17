@@ -8,8 +8,9 @@ use crate::{
         transmit, Frame,
     },
 };
-use ::usb::{ncm, rndis};
+use ::usb::{ncm, rndis, rtl};
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use net::{bytes::Checksum, checksum::Sum, gso};
 
 pub(in crate::usb) struct Tx {
     pub pending: VecDeque<Box<Outgoing>>,
@@ -32,7 +33,8 @@ impl Tx {
 impl transmit::Ring for Tx {
     type Slot = Outgoing;
     fn prepare(frame: Frame) -> Option<Box<Outgoing>> {
-        (frame.len() <= 1518).then(|| Box::new(Outgoing { frame, local: None }))
+        (frame.len() <= 1518 || (frame.packet.gso.is_some() && frame.len() <= 65535 + 18))
+            .then(|| Box::new(Outgoing { frame, local: None }))
     }
     fn frame(slot: &Outgoing) -> &Frame {
         &slot.frame
@@ -123,6 +125,54 @@ impl Output {
             .build(seq, frames.iter().map(Vec::as_slice))
             .ok_or("frame exceeds NTB")?;
         let bytes = pending.drain(..count).map(|slot| slot.frame.len()).sum();
+        Ok(Self {
+            header,
+            packet: None,
+            count,
+            bytes,
+        })
+    }
+    pub fn realtek(pending: &mut VecDeque<Box<Outgoing>>) -> Result<Self> {
+        let mut header = Vec::new();
+        let mut bytes = 0;
+        let mut count = 0;
+        while let Some(slot) = pending.front_mut() {
+            let len = slot.frame.len();
+            let mac = slot.frame.header.len();
+            let p = &mut slot.frame.packet;
+            let off = if p.checksum == Checksum::Missing {
+                let c = gso::partial_checksum(p).map_err(|_| "bad checksum header")?;
+                Some(rtl::Offload {
+                    offset: mac + c.csum_start,
+                    tcp: c.csum_offset == 16,
+                    ipv4: p.front()[0] >> 4 == 4,
+                    mss: p.gso.unwrap_or(0),
+                })
+            } else {
+                None
+            };
+            let Some(out) = rtl::reserve(&mut header, len, off) else {
+                if count == 0 {
+                    return Err("invalid Realtek frame".into());
+                }
+                break;
+            };
+            slot.frame.header.emit(out);
+            let end = mac + p.head().len();
+            out[mac..end].copy_from_slice(p.head());
+            p.payload.copy_to(&mut out[end..]);
+            if let Some(o) = off.filter(|o| !o.ipv4 && o.mss != 0) {
+                // IPv6 TSO takes the pseudo-header sum without a length.
+                let mut sum = Sum::new();
+                sum.add(&out[mac + 8..mac + 40]);
+                sum.add_u16(6);
+                out[mac + 4..mac + 6].fill(0);
+                out[o.offset + 16..o.offset + 18].copy_from_slice(&(!sum.finish()).to_be_bytes());
+            }
+            bytes += len;
+            count += 1;
+            pending.pop_front();
+        }
         Ok(Self {
             header,
             packet: None,

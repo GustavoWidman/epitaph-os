@@ -3,10 +3,19 @@
 use super::{Card, Function, Peripheral, Protocol, Result, Setup};
 use ::usb::{
     cdc::{self, Notification},
-    ncm, rndis,
+    ncm, rndis, rtl, speed,
 };
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::Ordering;
+
+impl rtl::Io for &Peripheral {
+    fn control(&mut self, setup: Setup, bytes: &mut [u8; 4]) -> Option<usize> {
+        Peripheral::control(self, setup, bytes).ok()
+    }
+    fn delay_ms(&mut self, ms: u64) {
+        super::super::delay(ms)
+    }
+}
 
 pub(super) struct Control<'a> {
     pub dev: &'a Peripheral,
@@ -66,8 +75,16 @@ impl<'a> Control<'a> {
             self.command(rndis::QUERY, oid, 0).ok()?.try_into().ok()?,
         ))
     }
-    pub fn start(&mut self) -> Result<[u8; 6]> {
+    pub fn start(&mut self, rate: u32) -> Result<[u8; 6]> {
         let f = self.f;
+        if f.protocol == Protocol::Realtek {
+            let mut regs = rtl::Registers(self.dev);
+            let (_, mac) = regs
+                .start(rate <= speed::FULL_KBPS)
+                .ok_or("Realtek initialization failed")?;
+            self.carrier = false;
+            return Ok(mac);
+        }
         if f.protocol == Protocol::Ncm {
             let mut buf = [0; 28];
             let n = self.request(true, 0x80, 0, &mut buf)?;
@@ -108,7 +125,11 @@ impl<'a> Control<'a> {
             .ok_or("bad CDC Ethernet address".into())
     }
     pub fn filter(&mut self, mode: u16) -> Result<()> {
-        if self.f.protocol == Protocol::Rndis {
+        if self.f.protocol == Protocol::Realtek {
+            rtl::Registers(self.dev)
+                .filter(mode & 1 != 0, mode & 2 != 0)
+                .ok_or("Realtek packet filter failed")?;
+        } else if self.f.protocol == Protocol::Rndis {
             let filter =
                 1 | 8 | if mode & 1 != 0 { 32 } else { 0 } | if mode & 2 != 0 { 4 } else { 0 };
             self.command(rndis::SET, rndis::FILTER, filter)?;
@@ -118,7 +139,14 @@ impl<'a> Control<'a> {
         Ok(())
     }
     pub fn status(&mut self, b: &[u8], card: &Card) {
-        if self.f.protocol == Protocol::Rndis {
+        if self.f.protocol == Protocol::Realtek {
+            let Some((speed, full)) = rtl::Registers(self.dev).link() else {
+                return;
+            };
+            self.speed = speed;
+            self.carrier = speed != 0;
+            card.full.store(full, Ordering::Release);
+        } else if self.f.protocol == Protocol::Rndis {
             if b == [1, 0, 0, 0, 0, 0, 0, 0] || b == [0xa1, 1, 0, 0, self.f.control, 0, 0, 0] {
                 // A notification for a reply already consumed by command()
                 // must not generate another command and another notification.
