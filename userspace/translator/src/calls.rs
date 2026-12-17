@@ -28,9 +28,7 @@ pub fn handle(s: &mut State) {
     }
     // A pipe or socket can consume data before the kernel encounters a
     // protected destination. Release known output buffers before the read.
-    if let Some(op) = op {
-        prepare_outputs(op, args);
-    }
+    let prepared = op.is_some_and(|op| prepare_outputs(op, args));
     let result = match op {
         Some(Sysno::rt_sigreturn) => return crate::signal::restore(s),
         Some(Sysno::arch_prctl) => match args[0] {
@@ -63,7 +61,10 @@ pub fn handle(s: &mut State) {
         // Calls that replace the translator's stack are handled separately.
         _ => unsafe {
             let result = program_call(number.into(), args);
-            if result == Err(Error(14))
+            // A prepared receive may already have consumed a message
+            // when a different pointer faults. Never issue it twice.
+            if !prepared
+                && result == Err(Error(14))
                 && crate::dispatch::unprotect(0, epitaph::translation::START)
             {
                 program_call(number.into(), args)
@@ -87,7 +88,7 @@ fn vectors(base: u64, count: u64) {
     }
 }
 
-fn prepare_outputs(op: Sysno, [a, b, c, d, e, f]: [u64; 6]) {
+fn prepare_outputs(op: Sysno, [a, b, c, d, e, f]: [u64; 6]) -> bool {
     use crate::{access::value, dispatch::unprotect};
     match op {
         Sysno::read | Sysno::pread64 | Sysno::recvfrom => {
@@ -128,6 +129,7 @@ fn prepare_outputs(op: Sysno, [a, b, c, d, e, f]: [u64; 6]) {
         Sysno::getrandom => {
             unprotect(a, b);
         }
-        _ => {}
+        _ => return false,
     }
+    true
 }
