@@ -24,8 +24,10 @@ fn replay_with(features: translate::Features) {
         let mut cache = super::dispatch::Cache::default();
         let entry = cache.insert(0, unit).unwrap();
         let mut expected = expected.split_whitespace();
-        for index in 0..16 {
-            let mut r = Registers::input(word, index);
+        let inputs = (0..16)
+            .map(|i| Registers::input(word, i))
+            .chain(Registers::boundaries(word));
+        for (index, mut r) in inputs.enumerate() {
             let mut state = State {
                 r: r.r,
                 v: r.v,

@@ -99,11 +99,13 @@ fn arm_differential() {
     let mut failures = 0;
     for &(word, name) in INVENTORY {
         write!(output, "{word:08x}").unwrap();
-        for index in 0..16 * rounds {
-            let input = Registers::input(word, index);
+        let inputs = (0..16 * rounds)
+            .map(|i| Registers::input(word, i))
+            .chain(Registers::boundaries(word));
+        for (index, input) in inputs.enumerate() {
             let mut native = input;
             native.execute(word);
-            if index < 16 {
+            if index < 16 || index >= (16 * rounds) as usize {
                 write!(output, " {:016x}", native.digest(word.into())).unwrap();
             }
             let got = interpret(word, input);
