@@ -136,9 +136,7 @@ impl X86 {
     }
 
     pub(super) fn neon_number(&mut self, w: u32) -> Option<usize> {
-        if self.epilogue.is_none() {
-            return None;
-        }
+        self.epilogue?;
         let op = match w & 0xffa0fc00 {
             0x4e20d400 => 0x58, // FADD
             0x4ea0d400 => 0x5c, // FSUB
