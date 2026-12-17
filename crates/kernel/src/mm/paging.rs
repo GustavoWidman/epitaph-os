@@ -46,6 +46,9 @@ impl PageFlags {
     /// A `PROT_NONE` user page: kept for its contents, out of reach of
     /// every access through its user address, the kernel's included.
     pub const NO_ACCESS: Self = Self(1 << 4);
+    /// A device's memory, such as a screen's: it is not cached, and the CPU
+    /// may put writes to it together and off.
+    pub const COMBINE: Self = Self(1 << 5);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -520,6 +523,13 @@ pub fn free_kernel_pages(start: VirtAddr, pages: usize) {
 /// Maps `len` bytes of device memory at `phys` into the kernel dynamic
 /// region and returns the address of `phys`.
 pub fn map_mmio(phys: PhysAddr, len: usize) -> Result<VirtAddr, MapError> {
+    map_device(phys, len, PageFlags::DEVICE)
+}
+
+/// [`map_mmio`] with the `kind` of caching that suits the memory: none, as
+/// for registers, [`PageFlags::COMBINE`], or with [`PageFlags::READ`] that of
+/// ordinary memory.
+pub fn map_device(phys: PhysAddr, len: usize, kind: PageFlags) -> Result<VirtAddr, MapError> {
     let offset = phys.as_u64() % PAGE_SIZE as u64;
     let first = phys.as_u64() - offset;
     let pages = (offset as usize + len).div_ceil(PAGE_SIZE);
@@ -530,7 +540,7 @@ pub fn map_mmio(phys: PhysAddr, len: usize) -> Result<VirtAddr, MapError> {
             kernel_root(),
             VirtAddr::new(virt.as_u64() + step),
             PhysAddr::new(first + step),
-            PageFlags::WRITE | PageFlags::DEVICE,
+            PageFlags::WRITE | kind,
         )?;
     }
     Ok(VirtAddr::new(virt.as_u64() + offset))
