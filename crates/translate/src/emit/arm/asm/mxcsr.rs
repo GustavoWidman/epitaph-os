@@ -79,7 +79,7 @@ impl Arm {
         self.extract(3, 1, 16, 16);
         let valid = self.branch_zero(3, true);
         // A reserved bit raises #GP before either register changes.
-        self.constant(3, 1 << 55);
+        self.constant(3, crate::GENERAL_PROTECTION);
         const LDR_XZR_X3: u32 = 0xf940007f;
         self.word(LDR_XZR_X3);
         self.bind(valid);

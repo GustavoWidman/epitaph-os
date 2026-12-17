@@ -16,16 +16,14 @@ impl Reader<'_> {
     }
 
     pub(super) fn aligned_to(&self, addr: Value, log2: u8) -> Value {
-        // Misalignment must fault even when the operand and page zero
-        // are mapped. Bits 52..55 lie outside the user address range on
-        // both hosts and below the byte ignored by Arm TBI.
+        // A fixed address is noncanonical even with LA57. Bit 55
+        // remains outside Arm user addresses with top-byte ignore.
         let b = self.b;
-        let mut low = b.low(addr, log2);
-        if log2 == 5 {
-            // The fifth bit would otherwise land inside the ignored tag.
-            low = b.alu(Or, low, b.alu(Shr, low, Imm(4)));
-        }
-        b.alu(Or, addr, b.alu(Shl, low, Imm(52)))
+        b.select(
+            b.alu(Eq, b.low(addr, log2), Imm(0)),
+            addr,
+            Imm(crate::GENERAL_PROTECTION),
+        )
     }
 
     pub(super) fn xmm_source(&self, rm: Operand, aligned: bool) -> Option<[Value; 2]> {
