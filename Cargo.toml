@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/abi",
+  "crates/ata",
   "crates/backtrace",
   "crates/boot",
   "crates/bpf",
