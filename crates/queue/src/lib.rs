@@ -19,10 +19,6 @@ pub trait Packet {
     fn bytes(&self) -> u32;
     /// Stable flow hash.
     fn flow(&self) -> u32;
-    /// Zero-based transmit queue requested by a firewall rule, if any.
-    fn tx_queue(&self) -> Option<u16> {
-        None
-    }
     /// Socket or firewall priority, optionally a class handle.
     fn priority(&self) -> u32 {
         0
@@ -45,20 +41,6 @@ pub trait Packet {
     }
     /// Set Congestion Experienced and repair the header checksum.
     fn mark_ce(&mut self) {}
-}
-
-/// Select a hardware ring, honoring a valid firewall mapping before hashing.
-pub fn transmit_queue(p: &impl Packet, count: usize) -> usize {
-    p.tx_queue()
-        .map(usize::from)
-        .filter(|&i| i < count)
-        .unwrap_or_else(|| {
-            if count <= 1 {
-                0
-            } else {
-                p.flow() as usize % count
-            }
-        })
 }
 
 /// Linux priority to zero-based band mapping.
@@ -181,7 +163,8 @@ pub enum Kind {
         /// Zero-based class for each priority.
         map: [u8; 16],
     },
-    /// One class per hardware transmit ring.
+    /// The root of a card with this many transmit rings. Each ring has a
+    /// queue of its own, so this one never holds a packet.
     Mq(u16),
     /// Single FIFO with controlled delay.
     Codel(Codel),
@@ -303,7 +286,6 @@ impl<P: Packet> Queue<P> {
             Kind::Tbf { .. } => (1, Kind::Bfifo),
             Kind::Prio { bands, .. } => (usize::from(bands.clamp(2, 16)), Kind::Pfifo),
             Kind::PfifoFast => (3, Kind::Pfifo),
-            Kind::Mq(n) => (usize::from(n.max(1)), Kind::Pfifo),
             _ => (0, Kind::Pfifo),
         };
         let tokens = if let Kind::Tbf { burst, .. } = kind {
@@ -415,7 +397,7 @@ impl<P: Packet> Queue<P> {
                 Kind::Fq(f) => {
                     p.departure() == 0 && (!f.enabled || p.rate().min(f.max_rate) == u64::MAX)
                 }
-                Kind::Prio { .. } | Kind::Mq(_) => self.children[self.band(p)].bypass(p),
+                Kind::Prio { .. } => self.children[self.band(p)].bypass(p),
                 _ => true,
             }
     }
@@ -437,7 +419,6 @@ impl<P: Packet> Queue<P> {
             }
             Kind::Prio { map, .. } => usize::from(map[prio as usize & 15]),
             Kind::PfifoFast => usize::from(PRIOMAP[prio as usize & 15]),
-            Kind::Mq(_) => transmit_queue(p, self.children.len()),
             _ => 0,
         };
         if i < self.children.len() {

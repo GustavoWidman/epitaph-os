@@ -97,12 +97,6 @@ fn limits_and_priority() {
             assert_eq!(q.dequeue(0).unwrap().0, i);
         }
     }
-    let mut q = Queue::new(Kind::Mq(2), 1);
-    for i in 0..3 {
-        q.enqueue(packet(i), 0);
-    }
-    assert_eq!(q.stats.queued, 2);
-    assert_eq!(q.stats.drops, 1);
     let mut q = Queue::new(Kind::Noqueue, 0);
     assert!(q.bypass(&packet(1)));
     q.enqueue(packet(1), 0);
@@ -339,31 +333,6 @@ fn idle_flow_remembers_control_and_credit() {
     q.dequeue(99);
     q.enqueue(packet(1), 200);
     assert_eq!(q.classes().next().unwrap().3, 2000);
-}
-
-#[test]
-fn explicit_queue_precedes_hash_and_preserves_priority() {
-    struct Mapped(u16);
-    impl Packet for Mapped {
-        fn bytes(&self) -> u32 {
-            100
-        }
-        fn flow(&self) -> u32 {
-            1
-        }
-        fn tx_queue(&self) -> Option<u16> {
-            Some(self.0)
-        }
-        fn priority(&self) -> u32 {
-            6
-        }
-    }
-    let mut q = Queue::new(Kind::Mq(2), 10);
-    q.replace(0, Queue::new(Kind::PfifoFast, 10));
-    q.enqueue(Mapped(0), 0);
-    q.enqueue(Mapped(2), 0);
-    assert_eq!(q.children()[0].children()[0].stats.queued, 1);
-    assert_eq!(q.children()[1].stats.queued, 1);
 }
 
 #[test]

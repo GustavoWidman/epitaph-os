@@ -64,9 +64,6 @@ impl Pending {
 }
 
 impl Packet for Pending {
-    fn tx_queue(&self) -> Option<u16> {
-        self.frame().tx_queue()
-    }
     fn bytes(&self) -> u32 {
         self.frame().bytes()
     }
@@ -101,9 +98,6 @@ impl Packet for Pending {
 }
 
 impl Packet for Frame {
-    fn tx_queue(&self) -> Option<u16> {
-        self.packet.tx_queue
-    }
     fn bytes(&self) -> u32 {
         self.len() as u32
     }
