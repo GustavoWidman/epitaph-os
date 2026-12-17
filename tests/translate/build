@@ -1,0 +1,47 @@
+#!/bin/sh
+# The Rust toolchain ships both musl sysroots and the linker.
+set -eu
+out=$1
+root=$(rustc --print sysroot)
+host=$(rustc -vV | sed -n 's/^host: //p')
+link=$root/lib/rustlib/$host/bin/rust-lld
+mkdir -p "$out"
+cd "$(dirname "$0")"
+for arch in aarch64 x86_64; do
+    target=$arch-unknown-linux-musl
+    lib=$root/lib/rustlib/$target/lib/self-contained
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c answer.c -o "$out/c-$arch.o"
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c files.c -o "$out/files-$arch.o"
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -ffp-contract=off -c float.c -o "$out/float-$arch.o"
+    rustc --edition 2021 --target "$target" --emit obj -C panic=abort -C opt-level=2 answer.rs -o "$out/rust-$arch.o"
+    rustc --edition 2021 --target "$target" -C linker="$link" -C relocation-model=static -C panic=abort -C opt-level=2 std.rs -o "$out/std-$arch"
+    names="c rust atomic float files"
+    set --
+    if [ "$arch" = aarch64 ]; then
+        "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -march=armv8-a+lse -c atomic.c -o "$out/lse-$arch.o"
+        names="$names lse"
+        set -- -mno-outline-atomics
+    fi
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 "$@" -c atomic.c -o "$out/atomic-$arch.o"
+    faults="fault illegal"
+    if [ "$arch" = x86_64 ]; then faults="$faults divide alignment"; fi
+    for fault in $faults; do
+        set --
+        if [ "$fault" = illegal ]; then set -- -DILLEGAL; fi
+        if [ "$fault" = alignment ]; then set -- -DALIGNMENT; fi
+        if [ "$fault" = divide ]; then set -- -DDIVIDE; fi
+        "$EPITAPH_CLANG" --target="$target" "$@" -c fault.S -o "$out/$fault-$arch.o"
+        "$link" -flavor gnu -static -Ttext=0x400000 "$out/$fault-$arch.o" -o "$out/$fault-$arch"
+    done
+    if [ -n "${EPITAPH_TRANSLATE_BENCH:-}" ]; then
+        set --
+        if [ "$arch" = aarch64 ]; then set -- -mno-outline-atomics; fi
+        "$EPITAPH_CLANG" --target="$target" -O2 -fno-vectorize -fno-slp-vectorize "$@" -c work.c -o "$out/work-$arch.o"
+        "$EPITAPH_CLANG" --target="$target" -O2 "$@" -c kernel.c -o "$out/kernel-$arch.o"
+        names="$names work kernel"
+    fi
+    for name in $names; do
+        "$link" -flavor gnu -static "$lib/crt1.o" "$lib/crti.o" "$out/$name-$arch.o" \
+            "$lib/libc.a" "$lib/crtn.o" -o "$out/$name-$arch"
+    done
+done

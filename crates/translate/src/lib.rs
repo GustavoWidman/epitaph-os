@@ -434,3 +434,6 @@ pub const fn registers(host: Arch) -> &'static [(u8, u8)] {
 /// First host SIMD register containing guest vector zero on Arm.
 /// The next fifteen registers hold vectors one through fifteen.
 pub const ARM_VECTOR_BASE: u8 = 16;
+
+/// CPUID leaf one EDX and AT_HWCAP. FPU, CX8, CMOV, MMX, FXSR, SSE and SSE2.
+pub const X86_HWCAP: u64 = 1 | 1 << 8 | 1 << 15 | 1 << 23 | 1 << 24 | 1 << 25 | 1 << 26;

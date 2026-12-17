@@ -4,7 +4,7 @@ Epitaph runs Linux programs for x86_64 on an aarch64 machine and the other way r
 
 So a translated program is a process like any other. It has its own name, file, arguments and memory in `/proc`, its children and its threads are the kernel's, and a call costs what it costs a program of the machine's own.
 
-No translator comes with the kernel. `install(fd)` names the file of one, for the whole system and from the next `execve` on, and takes `CAP_SYS_ADMIN`. Until then such programs fail with `ENOEXEC`.
+The [translator in userspace](translation.md) is installed separately. `install(fd)` names the file of one, for the whole system and from the next `execve` on, and takes `CAP_SYS_ADMIN`. Until then such programs fail with `ENOEXEC`.
 
 The crate `userspace/epitaph` has the calls in its module `translation`, and `abi::native::translation` the numbers and structures with what each field means. The test `user::translated_program` is a translator that translates nothing, and goes through all of the below.
 

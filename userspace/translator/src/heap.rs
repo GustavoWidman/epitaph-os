@@ -1,0 +1,91 @@
+//! Free lists for the short-lived vectors of a translation. Each list
+//! takes a fresh page only on demand. Large buffers go back to the kernel.
+use crate::{
+    lock::Lock,
+    system::{self, number, PAGE, READ, WRITE},
+};
+use abi::Sysno;
+use core::alloc::{GlobalAlloc, Layout};
+
+struct Heap;
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+const CLASSES: usize = PAGE.trailing_zeros() as usize + 1;
+static FREE: Lock<[usize; CLASSES]> = Lock::new([0; CLASSES]);
+
+fn size(layout: Layout) -> usize {
+    layout
+        .size()
+        .max(layout.align())
+        .max(size_of::<usize>())
+        .next_power_of_two()
+}
+
+// SAFETY: pages are disjoint, and the lock transfers ownership of one
+// aligned block at a time between the lists and callers.
+unsafe impl GlobalAlloc for Heap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let size = size(layout);
+        if size > PAGE {
+            let extra = if layout.align() > PAGE {
+                layout.align()
+            } else {
+                0
+            };
+            let Some(len) = size.checked_add(extra) else {
+                return core::ptr::null_mut();
+            };
+            let Ok(base) = system::map(len, READ | WRITE) else {
+                return core::ptr::null_mut();
+            };
+            let start = base.next_multiple_of(layout.align());
+            unmap(base, start - base);
+            unmap(start + size, len - size - (start - base));
+            return start as *mut u8;
+        }
+        let mut lists = FREE.lock();
+        let head = &mut lists[size.trailing_zeros() as usize];
+        if *head == 0 {
+            let Ok(page) = system::map(PAGE, READ | WRITE) else {
+                return core::ptr::null_mut();
+            };
+            for block in (page..page + PAGE).step_by(size) {
+                // SAFETY: each free block fits a link and is owned by this list.
+                unsafe {
+                    (block as *mut usize).write(*head);
+                }
+                *head = block;
+            }
+        }
+        let result = *head;
+        // SAFETY: a nonempty list starts with a block containing its successor.
+        *head = unsafe { (result as *const usize).read() };
+        result as *mut u8
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        let size = size(layout);
+        if size > PAGE {
+            unmap(p as usize, size);
+        } else {
+            let mut lists = FREE.lock();
+            let head = &mut lists[size.trailing_zeros() as usize];
+            // SAFETY: the caller has given up all uses of this block.
+            unsafe {
+                p.cast::<usize>().write(*head);
+            }
+            *head = p as usize;
+        }
+    }
+}
+fn unmap(address: usize, len: usize) {
+    if len != 0 {
+        // SAFETY: only unused whole pages of a heap allocation are returned.
+        unsafe {
+            let _ = epitaph::call(
+                number(Sysno::munmap),
+                [address as u64, len as u64, 0, 0, 0, 0],
+            );
+        }
+    }
+}

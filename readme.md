@@ -305,9 +305,9 @@ add each kind of test.
 - **ext4 runs its journal in ordered mode only.** it reads and writes 1, 2 and 4 KiB blocks
   on disks whose logical sectors fit them. quota, `meta_bg`, encryption, verity and casefold
   are refused.
-- **a binary runs only on its own architecture.** both personalities are compiled into every
-  kernel, but an aarch64 elf on x86_64 gets `ENOEXEC`, since nothing translates the
-  instructions yet.
+- **foreign programs require a [translator](docs/translation.md).** without one installed
+  the kernel returns `ENOEXEC`. the [kernel interface](docs/translators.md) describes
+  what tracing and core dumps can see.
 - **some of a unit file is only read.** under epitaph's own pid 1 services run in their sandbox,
   but what systemd does with bpf programs, such as `DeviceAllow` and `IPAddressDeny`, is named in
   `systemctl status` as not applied, and a service that wants a disk image for its root doesn't

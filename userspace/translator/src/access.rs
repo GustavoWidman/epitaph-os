@@ -1,0 +1,81 @@
+//! A guest pointer may fault even after checking its range. Keep the
+//! faultable instructions between two labels, outside Rust references.
+use crate::{system, thread::Thread};
+#[cfg(target_arch = "aarch64")]
+use abi::aarch64::Ucontext;
+#[cfg(target_arch = "x86_64")]
+use abi::x86_64::Ucontext;
+use abi::{Pod, Siginfo};
+use epitaph::translation::START;
+
+unsafe extern "C" {
+    fn copy_bytes(dst: *mut u8, src: *const u8, count: usize) -> usize;
+    fn copy_begin();
+    fn copy_end();
+    fn copy_error();
+    fn fault_entry();
+}
+
+// SAFETY: leaf routines use only caller-saved registers. On a fault the
+// saved count still includes the byte that could not be transferred.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".global copy_bytes, copy_begin, copy_end, copy_error, fault_entry",
+    "copy_bytes:", "cbz x2, copy_end",
+    "copy_begin:", "ldrb w3, [x1], #1","strb w3, [x0], #1",
+    "sub x2, x2, #1", "cbnz x2, copy_begin",
+    "copy_end:", "copy_error:", "mov x0, x2","ret",
+    "fault_entry:","b {fault}",fault=sym fault
+);
+// SAFETY: the fault frame has a return slot. Skip it before rt_sigreturn.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global copy_bytes, copy_begin, copy_end, copy_error, fault_entry",
+    "copy_bytes:", "mov rcx,rdx",
+    "copy_begin:", "rep movsb",
+    "copy_end:", "copy_error:", "mov rax,rcx","ret",
+    "fault_entry:","sub rsp,8","call {fault}","add rsp,16",
+    "mov eax, {number}","syscall","ud2",
+    fault=sym fault,number=const system::number(abi::Sysno::rt_sigreturn)
+);
+
+pub fn handler() -> u64 {
+    fault_entry as *const () as u64
+}
+
+extern "C" fn fault(_signal: i32, _info: &Siginfo, context: &mut Ucontext) {
+    #[cfg(target_arch = "aarch64")]
+    let pc = &mut context.uc_mcontext.pc;
+    #[cfg(target_arch = "x86_64")]
+    let pc = &mut context.uc_mcontext.rip;
+    let copy = copy_begin as *const () as u64..copy_end as *const () as u64;
+    if copy.contains(pc) {
+        *pc = copy_error as *const () as u64;
+    } else {
+        system::log(format_args!("translator fault at {:#x}\n", *pc));
+        system::exit(127);
+    }
+    let ptr = Thread::current();
+    // SAFETY: only this thread and the kernel on its behalf write handler.
+    unsafe { (&raw mut (*ptr).area.handler).write_volatile(handler()) }
+}
+
+pub fn read(address: u64, dst: &mut [u8]) -> usize {
+    let len = dst.len().min(START.saturating_sub(address) as usize);
+    // SAFETY: the destination is borrowed for len bytes. The copy routine
+    // checks the source through the page tables and returns on a fault.
+    len - unsafe { copy_bytes(dst.as_mut_ptr(), address as *const u8, len) }
+}
+pub fn write<T: Pod>(address: u64, value: &T) -> bool {
+    if START.saturating_sub(address) < size_of::<T>() as u64 {
+        return false;
+    }
+    // SAFETY: the source is valid. The copy can write only program memory.
+    unsafe {
+        copy_bytes(
+            address as *mut u8,
+            value.as_bytes().as_ptr(),
+            size_of::<T>(),
+        ) == 0
+    }
+}

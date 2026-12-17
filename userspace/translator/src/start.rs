@@ -1,0 +1,124 @@
+//! The kernel supplies two Linux stacks. Only the program's vector changes.
+use crate::{GUEST, SP};
+
+use epitaph::translation::{AT_PROGRAM_ENTRY, AT_PROGRAM_STACK};
+use translate::{Arch, Features, State};
+
+const AT_HWCAP: u64 = 16;
+const AT_HWCAP2: u64 = 26;
+
+pub struct Start {
+    pub state: State,
+    pub features: Features,
+    pub log: bool,
+}
+
+struct Stack(*mut u64);
+impl Stack {
+    fn next(&mut self) -> u64 {
+        // SAFETY: the kernel terminates both lists and the vector with zeros.
+        unsafe {
+            let value = self.0.read();
+            self.0 = self.0.add(1);
+            value
+        }
+    }
+    fn environment(&mut self) -> bool {
+        let count = self.next();
+        for _ in 0..=count {
+            self.next();
+        }
+        let mut log = false;
+        loop {
+            let name = self.next();
+            if name == 0 {
+                return log;
+            }
+            let prefix = b"EPITAPH_TRANSLATE_LOG=";
+            // SAFETY: each environment entry is a kernel-supplied C string.
+            // A NUL terminates the comparison before the next read.
+            log |= prefix
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| unsafe { (name as *const u8).add(i).read() == b });
+        }
+    }
+    fn vector(&mut self, mut visit: impl FnMut(u64, &mut u64)) {
+        loop {
+            let kind = self.next();
+            if kind == 0 {
+                return;
+            }
+            // SAFETY: each tag precedes a writable word in the initial stack.
+            unsafe {
+                visit(kind, &mut *self.0);
+            }
+            self.next();
+        }
+    }
+}
+
+pub fn read(sp: *mut u64) -> Start {
+    let mut host = Stack(sp);
+    host.environment();
+    let mut state = State::default();
+    let mut caps = [0; 2];
+
+    host.vector(|kind, value| match kind {
+        AT_PROGRAM_ENTRY => state.pc = *value,
+        AT_PROGRAM_STACK => state.r[SP] = *value,
+        AT_HWCAP => caps[0] = *value,
+        AT_HWCAP2 => caps[1] = *value,
+
+        _ => {}
+    });
+    assert_ne!(state.r[SP], 0);
+    let mut program = Stack(state.r[SP] as *mut u64);
+    let log = program.environment();
+    program.vector(|kind, value| {
+        if kind == AT_HWCAP {
+            *value = match GUEST {
+                Arch::Arm => 3, // FP and ASIMD
+                Arch::X86 => translate::X86_HWCAP,
+            };
+        }
+    });
+    let mut features = features(caps);
+    features.private_memory = GUEST == Arch::X86;
+    Start {
+        state,
+        features,
+        log,
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn features([hwcap, _hwcap2]: [u64; 2]) -> Features {
+    let has = |bit: u32| hwcap & (1u64 << bit) != 0;
+    Features {
+        aes: has(3),
+        carryless: has(4),
+        sha: has(5) && has(6),
+        crc32: has(7),
+        lse: has(8),
+        rcpc: has(15),
+        rcpc2: has(26),
+        flagm: has(27),
+        ..Features::default()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn features(_caps: [u64; 2]) -> Features {
+    use core::arch::x86_64::__cpuid;
+    let ecx = __cpuid(1).ecx;
+    let has = |bit: u32| ecx & (1u32 << bit) != 0;
+    Features {
+        aes: has(25),
+        crc32: has(20),
+        carryless: has(1),
+        popcnt: has(23),
+        sha: __cpuid(0).eax >= 7 && __cpuid(7).ebx & (1 << 29) != 0,
+        ..Features::default()
+    }
+}

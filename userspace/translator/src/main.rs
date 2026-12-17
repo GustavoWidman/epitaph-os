@@ -1,0 +1,85 @@
+//! Epitaph enters here with the program and its interpreter in place.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod access;
+mod cache;
+mod calls;
+mod dispatch;
+mod heap;
+mod intrinsics;
+mod lock;
+mod start;
+mod system;
+mod thread;
+
+use abi::Personality;
+use thread::Thread;
+use translate::{Arch, Exit};
+
+epitaph::native!();
+
+#[cfg(target_arch = "aarch64")]
+const HOST: Arch = Arch::Arm;
+#[cfg(target_arch = "x86_64")]
+const HOST: Arch = Arch::X86;
+const GUEST: Arch = match HOST {
+    Arch::Arm => Arch::X86,
+    Arch::X86 => Arch::Arm,
+};
+const ABI: Personality = match GUEST {
+    Arch::Arm => Personality::LinuxAarch64,
+    Arch::X86 => Personality::LinuxX86_64,
+};
+const SP: usize = match GUEST {
+    Arch::Arm => 31,
+    Arch::X86 => 4,
+};
+
+#[panic_handler]
+fn panic(message: &core::panic::PanicInfo<'_>) -> ! {
+    system::log(format_args!("translator: {message}\n"));
+    system::exit(127)
+}
+
+// SAFETY: _start has no caller. Pass the untouched kernel stack as
+// argument zero and start Rust with the machine's C stack alignment.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".global _start","_start:","mov x0, sp","b {boot}",boot=sym boot);
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(".global _start","_start:","mov rdi,rsp","and rsp,-16","call {boot}",boot=sym boot);
+
+extern "C" fn boot(sp: *mut u64) -> ! {
+    let start = start::read(sp);
+    dispatch::initialize(start.features, start.log);
+    let ptr = Thread::new(start.state);
+    let stack = Thread::stack(ptr);
+    // SAFETY: the mapping owns a fresh aligned stack. No value from
+    // this frame is used once control passes to run.
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("mov sp, {stack}","b {run}",stack=in(reg) stack,in("x0")ptr,run=sym run,options(noreturn));
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov rsp, {stack}","call {run}",stack=in(reg) stack,in("rdi")ptr,run=sym run,options(noreturn));
+    }
+}
+
+extern "C" fn run(thread: &mut Thread) -> ! {
+    thread.register();
+    loop {
+        let s = &mut thread.state;
+        match dispatch::execute(s, &mut thread.lookup) {
+            Exit::Trap => calls::handle(s),
+            Exit::Divide(d) => {
+                if d.complete(s).is_none() {
+                    dispatch::raise(8, s.pc)
+                }
+            }
+            Exit::Fma(op) => op.complete(s),
+            Exit::X87(op) => op.complete(s),
+            _ => {}
+        }
+    }
+}

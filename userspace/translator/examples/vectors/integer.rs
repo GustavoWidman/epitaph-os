@@ -1,0 +1,474 @@
+//! The direct path reserves X0 or RDI for its state pointer. X6 or RSI
+//! points to the data page. Other operands may coincide, including the
+//! destination and an input to a read-modify-write operation.
+
+#[path = "integer/operands.rs"]
+mod operands;
+use super::{Arch, Case, Random, HOST, SEED};
+
+pub(super) fn check() {
+    let mut rng = Random(SEED ^ 0x1743);
+    operands::indexed(&mut rng);
+    conditions(&mut rng);
+    unary(&mut Random(SEED ^ 0x9e6));
+    operands::strings(&mut rng);
+    operands::memory_flags(&mut rng);
+    operands::register_shifts(&mut rng);
+    operands::vector_transfers(&mut rng);
+    operands::shifted_operands(&mut rng);
+    bit_strings(&mut rng);
+    locked(&mut rng);
+    extensions(&mut rng);
+    arm_data(&mut rng);
+    arm_memory(&mut rng);
+    counters(&mut Random(SEED ^ 0x532c));
+    operands::partial_registers(&mut rng);
+    operands::counts_and_checksums(&mut rng);
+    operands::exclusive_pairs(&mut rng);
+    operands::narrow_immediates(&mut rng);
+    operands::sse4(&mut rng);
+}
+
+fn compare(case: &Case) {
+    let result = case.execute(false);
+    if HOST == case.arch {
+        assert_eq!(result, case.execute(true), "{:02x?}", case.bytes)
+    }
+}
+
+pub(super) fn sample(arch: Arch, rng: &mut Random) -> Case {
+    let mut c = Case::generate(arch, rng, 0);
+    c.bytes.clear();
+    c.auxiliary = true;
+    c
+}
+
+fn conditions(rng: &mut Random) {
+    for cc in 0..16u8 {
+        for i in 0..16u8 {
+            let mut x = sample(Arch::X86, rng);
+            let flags = [0, 1, 2, 3].map(|j| u64::from((i >> j) & 1u8));
+            x.before.flags[..4].copy_from_slice(&flags);
+            let [c, z, n, v] = flags.map(|bit| bit != 0);
+            let arm = [z, c, n, v, c && !z, n == v, !z && n == v, true];
+            let x86 = [
+                v,
+                c,
+                z,
+                c || z,
+                n,
+                x.before.flags[4] != 0,
+                n != v,
+                z || n != v,
+            ];
+            let invert = cc & 1 != 0;
+            let index = usize::from(cc / 2);
+            let d = (rng.next() & 3) as u8;
+            let n = (rng.next() & 3) as u8;
+            x.bytes = vec![0x0f, 0x90 | cc, 0xc0 | n];
+            compare(&x);
+            // High byte destinations share the register with a low byte.
+            x.bytes[2] |= 4;
+            compare(&x);
+            x.bytes = vec![0x0f, 0x40 | cc, 0xc0 | (d << 3) | n];
+            match i % 3 {
+                0 => x.bytes.insert(0, 0x66),
+                1 => x.bytes.insert(0, 0x48),
+                _ => {}
+            }
+            compare(&x);
+            // A taken branch skips MOV EAX,1. Both paths finish at
+            // the same PC, where the native wrapper saves the result.
+            x.bytes = vec![0x70 | cc, 5, 0xb8, 1, 0, 0, 0];
+            let result = x.linked();
+            if HOST == Arch::X86 {
+                assert_eq!(result, x.execute(true), "Jcc {cc} flags {i}");
+            }
+            let mut expected = x.before.clone();
+            if x86[index] == invert {
+                expected.r[0] = 1;
+            }
+            expected.pc = 7;
+            assert_eq!(result, (expected, x.memory));
+
+            let mut a = sample(Arch::Arm, rng);
+            a.before.flags[..4].copy_from_slice(&flags);
+            let cond = u32::from(cc) << 12;
+            let wide = u32::from(i & 1) << 31;
+            let m = 1 + rng.next() as u32 % 3;
+            let n = 1 + rng.next() as u32 % 3;
+            let d = 1 + rng.next() as u32 % 3;
+            let select = [0x1a800000u32, 0x1a800400, 0x5a800000, 0x5a800400][(i / 2 % 4) as usize];
+            let word = wide | select | (m << 16) | cond | (n << 5) | d;
+            a.bytes = word.to_le_bytes().to_vec();
+            compare(&a);
+            let cmp = [0x3a400000u32, 0x7a400000, 0x3a400800, 0x7a400800][(i / 2 % 4) as usize];
+            let rhs = if cmp & 0x800 != 0 {
+                rng.next() as u32 & 31
+            } else {
+                m
+            };
+            let word = cmp | wide | (rhs << 16) | cond | (n << 5) | (rng.next() as u32 & 15);
+            a.bytes = word.to_le_bytes().to_vec();
+            compare(&a);
+            a.bytes = [0x54000040 | u32::from(cc), 0xd2800023]
+                .map(u32::to_le_bytes)
+                .concat();
+            let result = a.linked();
+            if HOST == Arch::Arm {
+                assert_eq!(result, a.execute(true), "B.cond {cc} flags {i}");
+            }
+            let mut expected = a.before.clone();
+            if cc < 14 && arm[index] == invert {
+                expected.r[3] = 1;
+            }
+            expected.pc = 8;
+            assert_eq!(result, (expected, a.memory));
+        }
+    }
+}
+
+fn bit_strings(rng: &mut Random) {
+    for op in [0xa3, 0xab, 0xb3, 0xbb] {
+        for bits in [16, 32, 64] {
+            for i in 0..24 {
+                let mut x = sample(Arch::X86, rng);
+                if bits != 32 {
+                    x.bytes.push(if bits == 16 { 0x66 } else { 0x48 })
+                }
+                let reg = rng.next() as u8 & 3;
+                let immediate = i % 2 == 0;
+                let field = if immediate { op >> 3 & 7 } else { reg };
+                x.bytes.extend([0x0f, if immediate { 0xba } else { op }]);
+                if i % 3 == 0 {
+                    // Index a word on either side of a base in the middle
+                    // of the page. Immediate offsets stay inside one word.
+                    x.before.r[reg as usize] = rng.next() % 448;
+                    x.before.r[reg as usize] = x.before.r[reg as usize].wrapping_sub(224);
+                    x.bytes.extend([0x46 | (field << 3), 32]);
+                } else {
+                    x.bytes.push(0xc0 | (field << 3) | (rng.next() as u8 & 3));
+                }
+                if immediate {
+                    x.bytes.push(rng.next() as u8)
+                }
+                let mut actual = x.execute(false);
+                if HOST == Arch::X86 {
+                    let mut expected = x.execute(true);
+                    // OF, SF, AF and PF are undefined. ZF and DF are preserved.
+                    for j in [2, 3, 4, 5] {
+                        actual.0.flags[j] = 0;
+                        expected.0.flags[j] = 0;
+                    }
+                    assert_eq!(actual, expected, "{:02x?}", x.bytes)
+                }
+            }
+        }
+    }
+}
+
+fn locked(rng: &mut Random) {
+    // ADD, OR, AND, SUB, XOR, XCHG, XADD, CMPXCHG, INC and DEC.
+    for op in [0x01, 0x09, 0x21, 0x29, 0x31, 0x87, 0xc1, 0xb1, 0xff] {
+        for bits in [8, 16, 32, 64] {
+            for i in 0..12 {
+                let mut x = sample(Arch::X86, rng);
+                x.bytes.push(0xf0);
+                if bits == 16 {
+                    x.bytes.push(0x66)
+                }
+                if bits == 64 {
+                    x.bytes.push(0x48)
+                }
+                if matches!(op, 0xc1 | 0xb1) {
+                    x.bytes.push(0x0f)
+                }
+                let reg = if op == 0xff {
+                    i & 1
+                } else {
+                    rng.next() as u8 & 3
+                };
+                let offset = rng.next() as u8 & 7;
+                if op == 0xb1 && i % 2 == 0 {
+                    x.before.r[0] = x.memory[usize::from(offset)]
+                }
+                x.bytes
+                    .extend([op - u8::from(bits == 8), 0x46 | (reg << 3), offset * 8]);
+                // AF is undefined after the three logical operations.
+                x.auxiliary = !matches!(op, 0x09 | 0x21 | 0x31);
+                compare(&x);
+            }
+        }
+    }
+}
+
+fn extensions(rng: &mut Random) {
+    for op in [0xb6, 0xb7, 0xbe, 0xbf] {
+        for i in 0..48 {
+            let mut x = sample(Arch::X86, rng);
+            match i % 3 {
+                0 if op & 1 == 0 => x.bytes.push(0x66),
+                1 => x.bytes.push(0x48),
+                _ => {}
+            }
+            let dst = (rng.next() as u8 & 3) << 3;
+            x.bytes.extend([0x0f, op]);
+            if i % 2 == 0 {
+                let mask = if op & 1 == 0 && i % 3 != 1 { 7 } else { 3 };
+                x.bytes.push(0xc0 | dst | (rng.next() as u8 & mask))
+            } else {
+                x.bytes.extend([0x46 | dst, (rng.next() % 63) as u8]);
+            }
+            compare(&x);
+        }
+    }
+    for op in [0x98, 0x99, 0x9e, 0x9f, 0xf5, 0xf8, 0xf9] {
+        for i in 0..24 {
+            let mut x = sample(Arch::X86, rng);
+            if op <= 0x99 && i % 3 != 0 {
+                x.bytes.push(if i % 3 == 1 { 0x66 } else { 0x48 })
+            }
+            x.bytes.push(op);
+            compare(&x);
+        }
+    }
+}
+
+fn arm_data(rng: &mut Random) {
+    for i in 0..256u32 {
+        let mut a = sample(Arch::Arm, rng);
+        let r = 1 + rng.next() as u32 % 4;
+        let wide = i & 1;
+        let half = rng.next() as u32 % (2 + 2 * wide);
+        let word = 0x72800000 | wide << 31 | half << 21 | (rng.next() as u32 & 65535) << 5 | r;
+        a.bytes = word.to_le_bytes().to_vec();
+        compare(&a);
+        let mut branch = 0x34000040 | wide << 31 | ((i >> 1) & 1) << 24 | r;
+        if i & 4 != 0 {
+            branch |= 1 << 25 | ((i >> 3) & 31) << 19;
+        } else if i & 8 == 0 {
+            a.before.r[r as usize] = if wide == 0 { 1 << 32 } else { 0 };
+        }
+        a.bytes = [branch, 0xd2800023]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let result = a.linked();
+        if HOST == Arch::Arm {
+            assert_eq!(result, a.execute(true), "{branch:08x}");
+        }
+        let src = a.before.r[r as usize];
+        let set = if i & 4 != 0 {
+            (src >> (32 * wide + (i >> 3))) & 1 != 0
+        } else if wide != 0 {
+            src != 0
+        } else {
+            src as u32 != 0
+        };
+        if set != (i & 2 != 0) {
+            a.before.r[3] = 1;
+        }
+        a.before.pc = 8;
+        assert_eq!(result, (a.before, a.memory));
+    }
+    for op in [
+        0x5ac00000u32,
+        0x5ac00400,
+        0x5ac00800,
+        0xdac00c00,
+        0x5ac01000,
+        0xd53b4200,
+        0xd51b4200,
+    ] {
+        for i in 0..24u32 {
+            let mut a = sample(Arch::Arm, rng);
+            let n = 1 + rng.next() as u32 % 3;
+            let d = 1 + rng.next() as u32 % 3;
+            let word = if matches!(op, 0xd53b4200 | 0xd51b4200) {
+                op | d
+            } else {
+                op | ((i & 1) << 31) | (n << 5) | d
+            };
+            a.bytes = word.to_le_bytes().to_vec();
+            compare(&a);
+        }
+    }
+    for op in [0x13000000u32, 0x33000000, 0x53000000, 0x13800000] {
+        for i in 0..64u32 {
+            let mut a = sample(Arch::Arm, rng);
+            let n = 1 + rng.next() as u32 % 3;
+            let d = 1 + rng.next() as u32 % 3;
+            let size = if i & 1 != 0 { 0x80400000 } else { 0 };
+            let mask = if i & 1 != 0 { 63 } else { 31 };
+            let r = if op == 0x13800000 {
+                1 + rng.next() as u32 % 3
+            } else {
+                rng.next() as u32 & mask
+            };
+            let s = rng.next() as u32 & mask;
+            let word = op | size | (r << 16) | (s << 10) | (n << 5) | d;
+            a.bytes = word.to_le_bytes().to_vec();
+            compare(&a)
+        }
+    }
+}
+
+fn arm_memory(rng: &mut Random) {
+    // X1 points halfway through the page fragment. The signed offsets
+    // leave room for the second transfer even for a pair of Q registers.
+    let base = super::DATA as u64 + 32;
+    for vector in [false, true] {
+        for size in 0..=2u32 {
+            for mode in 0..=3u32 {
+                for load in [false, true] {
+                    if !vector && size == 1 && (!load || mode == 0) {
+                        continue;
+                    }
+                    let mut c = sample(Arch::Arm, rng);
+                    c.before.r[1] = base;
+                    let step = if rng.next() & 1 == 0 { 0x7fu32 } else { 0 };
+                    let word = 0x28000000
+                        | (size << 30)
+                        | (u32::from(vector) << 26)
+                        | (mode << 23)
+                        | (u32::from(load) << 22)
+                        | (step << 15)
+                        | (3 << 10)
+                        | (1 << 5)
+                        | 2;
+                    c.bytes = word.to_le_bytes().to_vec();
+                    compare(&c)
+                }
+            }
+        }
+    }
+    for size in 0..=3u32 {
+        for opc in 0..=3u32 {
+            for vector in [false, true] {
+                if opc >= 2 && ((vector && size > 0) || (!vector && size + opc >= 5)) {
+                    continue;
+                }
+                for mode in 0..=5u32 {
+                    let mut c = sample(Arch::Arm, rng);
+                    c.before.r[1] = base;
+                    let form = match mode {
+                        0 | 1 | 3 => {
+                            let offset = (rng.next() as u32 & 31).wrapping_sub(16);
+                            ((offset & 511) << 12) | (mode << 10)
+                        }
+                        2 => (1 << 24) | (1 << 10),
+                        _ => {
+                            let shift = mode - 4;
+                            c.before.r[3] = if shift == 0 { rng.next() & 15 } else { 1 };
+                            let option = [2u32, 3, 6, 7][(rng.next() & 3) as usize];
+                            (1 << 21) | (3 << 16) | (option << 13) | (shift << 12) | (2 << 10)
+                        }
+                    };
+                    let word = 0x38000000
+                        | (size << 30)
+                        | (opc << 22)
+                        | (u32::from(vector) << 26)
+                        | form
+                        | (1 << 5)
+                        | 2;
+                    c.bytes = word.to_le_bytes().to_vec();
+                    compare(&c);
+                }
+            }
+        }
+        for op in [0x089ffc00u32, 0x08dffc00] {
+            let mut c = sample(Arch::Arm, rng);
+            c.bytes = (op | (size << 30) | (6 << 5) | 2).to_le_bytes().to_vec();
+            compare(&c)
+        }
+        // LSE is optional on the reference CPU. The other host still
+        // checks the block and unit paths against each other.
+        if HOST == Arch::Arm && !super::host::features().lse {
+            continue;
+        }
+        for order in 0..4u32 {
+            for op in [0u32, 1, 2, 3, 8] {
+                let mut c = sample(Arch::Arm, rng);
+                let word = 0x38200000
+                    | (size << 30)
+                    | (order << 22)
+                    | (1 << 16)
+                    | (op << 12)
+                    | (6 << 5)
+                    | 2;
+                c.bytes = word.to_le_bytes().to_vec();
+                compare(&c);
+            }
+            for equal in [false, true] {
+                let mut c = sample(Arch::Arm, rng);
+                c.before.r[1] = c.memory[0] ^ u64::from(!equal);
+                let word = 0x08a07c00
+                    | (size << 30)
+                    | ((order & 2) << 21)
+                    | ((order & 1) << 15)
+                    | (1 << 16)
+                    | (6 << 5)
+                    | 2;
+                c.bytes = word.to_le_bytes().to_vec();
+                compare(&c)
+            }
+        }
+    }
+}
+
+fn unary(rng: &mut Random) {
+    for value in [0, 1, 128, 1 << 15, 1 << 31, 1 << 63, u64::MAX, rng.next()] {
+        for r in 0..3 {
+            let mut case = sample(Arch::X86, rng);
+            case.before.r[r] = value;
+            for (prefix, opcode) in [
+                (&[][..], 0xf6),
+                (&[0x66], 0xf7),
+                (&[], 0xf7),
+                (&[0x48], 0xf7),
+            ] {
+                case.bytes = prefix.to_vec();
+                case.bytes.extend([opcode, 0xd8 | r as u8]);
+                compare(&case);
+                if opcode == 0xf6 {
+                    case.bytes[1] |= 4;
+                    compare(&case);
+                }
+            }
+            for dst in 0..3 {
+                case.bytes = vec![0x48, 0x63, 0xc0 | dst << 3 | r as u8];
+                compare(&case);
+            }
+        }
+    }
+}
+
+fn counters(rng: &mut Random) {
+    for wide in [false, true] {
+        for count in 1..=16 {
+            let mut c = sample(Arch::Arm, rng);
+            c.before.r[1] = count | if wide { 0 } else { rng.next() << 32 };
+            c.before.r[3] = (rng.next() << 32) | (rng.next() & 15);
+            // LDR W2,[X6,W3,UXTW #2]; SUBS X1,X1,#1 (or W1); B.NE start.
+            c.bytes = [
+                0xb86358c2u32,
+                0x71000421 | (u32::from(wide) << 31),
+                0x54ffffc1,
+            ]
+            .map(u32::to_le_bytes)
+            .concat();
+            let result = c.linked();
+            if HOST == Arch::Arm {
+                assert_eq!(result, c.execute(true));
+            }
+            let mut expected = c.before.clone();
+            expected.r[1] = 0;
+            let index = expected.r[3] as u32;
+            let word = c.memory[index as usize / 2] >> (32 * (index % 2));
+            expected.r[2] = word & u64::from(u32::MAX);
+            expected.flags[..4].copy_from_slice(&[1, 1, 0, 0]);
+            expected.pc = 12;
+            assert_eq!(result, (expected, c.memory));
+        }
+    }
+}

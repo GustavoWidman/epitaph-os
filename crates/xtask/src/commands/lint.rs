@@ -25,6 +25,7 @@ pub(crate) fn lint() -> Result<(), String> {
     let root = workspace_root();
     let userspace = root.join("userspace");
     let (tests, init) = (userspace.join("tests"), userspace.join("init"));
+    let translator = userspace.join("translator");
     let mut lints = Lints::default();
 
     for (what, dir) in [
@@ -32,6 +33,7 @@ pub(crate) fn lint() -> Result<(), String> {
         ("the userspace tests", &tests),
         ("the Rust target tests", &tests.join("rust")),
         ("the service manager", &init),
+        ("the translator", &translator),
     ] {
         lints.run(
             format!("format of {what}"),
@@ -69,6 +71,11 @@ pub(crate) fn lint() -> Result<(), String> {
             &["-p=loader", &loader, "--locked"],
         );
         let linux = format!("--target={}", target.linux_target());
+        lints.clippy(
+            &format!("the {arch} translator"),
+            &translator,
+            &["--release", "--bins", "--examples", &linux, "--locked"],
+        );
         lints.clippy(
             &format!("the {arch} userspace tests"),
             &tests,

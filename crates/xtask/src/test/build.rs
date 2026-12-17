@@ -1,5 +1,7 @@
 //! Builds everything the selected boots need, once, before any boot starts.
 
+#[path = "translator.rs"]
+mod translator;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -249,7 +251,13 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 )?;
             }
             if user {
-                let tests = files(&user_tests, &binaries);
+                let mut tests = files(&user_tests, &binaries);
+                if user_tests
+                    .iter()
+                    .any(|t| t.name().starts_with("translator_vectors_"))
+                {
+                    translator::vectors(target, &mut tests)?;
+                }
                 if needs(Initramfs::User, Some(Kernel::Linux)) {
                     let mut wanted = [&USER[..], &FILTER].concat();
                     if target == Target::X86_64 {
@@ -267,6 +275,12 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     )?;
                 }
                 if needs(Initramfs::User, Some(Kernel::Epitaph)) {
+                    if user_tests.iter().any(|t| {
+                        t.name().starts_with("translator_")
+                            && !t.name().starts_with("translator_vectors_")
+                    }) {
+                        translator::programs(target, &mut tests)?;
+                    }
                     build_test_initramfs(
                         target,
                         "user",
