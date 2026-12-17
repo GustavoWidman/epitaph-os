@@ -1,7 +1,8 @@
 //! Open counts and lease checks across the views of an overlay file.
 mod common;
 
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
 use common::{at, mkdirs, mount, World};
@@ -39,6 +40,114 @@ fn allow(_: &Arc<dyn Inode>, _: bool, _: bool) -> Result<()> {
 
 fn exclusive(world: &World, name: &str) -> Result<()> {
     FileUsage::check_lease(at(world, name).inode(), true, allow)
+}
+
+/// Interpose on the overlay's upper directory only. Direct lookups still
+/// go through the actual tmpfs directory, including while link is paused.
+struct PausedLink {
+    dir: Arc<dyn Inode>,
+    fail: bool,
+    linked: mpsc::Sender<Arc<dyn Inode>>,
+    resume: Mutex<mpsc::Receiver<()>>,
+}
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+impl Inode for PausedLink {
+    fn metadata(&self) -> Metadata {
+        self.dir.metadata()
+    }
+
+    fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        self.dir.setattr(attr)
+    }
+
+    fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        self.dir.setxattr(name, value, flags)
+    }
+
+    fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> Result<()> {
+        if !self.fail {
+            self.dir.link(name, inode)?;
+        }
+        self.linked.send(inode.clone()).unwrap();
+        self.resume.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+        if self.fail {
+            Err(Errno::ENOSPC)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn copy_with_paused_link(world: &World, fail: bool) {
+    let file = at(world, "/m/f");
+    FileUsage::check_lease(file.inode(), false, read_lease).unwrap();
+    let (linked, copy) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let root = at(world, "/m");
+    let inode: &dyn std::any::Any = &**root.inode();
+    let node = inode.downcast_ref::<overlay::node::Node>().unwrap();
+    node.update(|body| {
+        let upper = body.upper.as_mut().unwrap();
+        upper.inode = Arc::new(PausedLink {
+            dir: upper.inode.clone(),
+            fail,
+            linked,
+            resume: Mutex::new(wait),
+        });
+    });
+
+    std::thread::scope(|scope| {
+        let copying = scope.spawn(|| file.chmod(&world.cred, 0o600));
+        let candidate = copy.recv_timeout(TIMEOUT).unwrap();
+        // The overlay still reads the lower. Give the failing candidate
+        // a separate name so we can inspect the same inode after rollback.
+        assert!(Arc::ptr_eq(
+            &file.inode().backing().unwrap(),
+            at(world, "/l/f").inode()
+        ));
+        let name = if fail {
+            at(world, "/u").inode().link(b"saved", &candidate).unwrap();
+            "/u/saved"
+        } else {
+            "/u/f"
+        };
+        assert!(Arc::ptr_eq(&candidate, at(world, name).inode()));
+        let opened = world.open(name, WRITE | OpenFlags::O_NONBLOCK, 0);
+        resume.send(()).unwrap();
+        let result = copying.join().unwrap();
+        assert_eq!(
+            opened,
+            Err(Errno::EAGAIN),
+            "upper must consult the lease before update"
+        );
+        assert_eq!(result, if fail { Err(Errno::ENOSPC) } else { Ok(()) });
+    });
+}
+
+#[test]
+fn a_direct_open_sees_the_lease_as_soon_as_the_upper_is_linked() {
+    let world = world();
+    let held = world.open("/m/f", READ, 0).unwrap();
+    copy_with_paused_link(&world, false);
+    assert_eq!(world.open("/u/f", WRITE, 0), Err(Errno::EAGAIN));
+    world.files.close(held).unwrap();
+}
+
+#[test]
+fn a_failed_link_removes_the_upper_lease_hook_and_counts() {
+    let world = world();
+    let held = world.open("/m/f", READ, 0).unwrap();
+    copy_with_paused_link(&world, true);
+    assert_eq!(world.stat("/u/f").err(), Some(Errno::ENOENT));
+    let writer = world
+        .open("/u/saved", WRITE | OpenFlags::O_NONBLOCK, 0)
+        .expect("failed copy retained the lease hook");
+    exclusive(&world, "/u/saved").expect("failed copy retained an open count");
+    world.files.close(writer).unwrap();
+    assert_eq!(world.open("/l/f", WRITE, 0), Err(Errno::EAGAIN));
+    world.files.close(held).unwrap();
 }
 
 #[test]
