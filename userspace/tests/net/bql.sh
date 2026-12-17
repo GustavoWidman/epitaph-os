@@ -1,4 +1,5 @@
-# Read the live byte limit while the guest uploads 64 MiB.
+# Read the live byte limit while the guest uploads 16 MiB four times, or as
+# many times as the first argument says.
 set -eu
 PATH=/nix/profile/bin:/bin
 . /etc/test-net
@@ -8,8 +9,10 @@ dir=/sys/class/net/eth0/queues/tx-0/byte_queue_limits
 trap 'rm -f /tmp/bql-ping /tmp/bql-data /tmp/bql-rates' EXIT
 busybox dd if=/dev/zero of=/tmp/bql-data bs=1M count=16 2>/dev/null
 (
-    for _ in 1 2 3 4; do
+    i=0
+    while [ "$i" -lt "${1:-4}" ]; do
         curl -fsS -w '%{speed_upload}\n' -H "Expect:" -T /tmp/bql-data -o /dev/null "http://$host:$http_port$big_path"
+        i=$((i + 1))
     done
 ) >/tmp/bql-rates &
 transfer=$!

@@ -414,6 +414,8 @@ impl Image {
                     .map(|test| match (self, *test) {
                         (Self::UsbNet, "ethtool") => "ethtool /bin/sh /etc/driver.sh\n".into(),
                         (Self::UsbNet, "dhcp") => "dhcp /bin/sh /etc/network.sh\n".into(),
+                        // Linux uploads about 5 MiB/s through QEMU's adapter.
+                        (Self::UsbNet, "bql") => format!("bql /bin/sh {dir}/bql.sh 1\n"),
                         (Self::UsbNet, "traffic" | "unplug") => {
                             format!("{test} /bin/sh /etc/{test}.sh\n")
                         }
