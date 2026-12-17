@@ -512,6 +512,7 @@ pub fn fork(call: impl FnOnce() -> epitaph::Result<u64>) -> epitaph::Result<u64>
     if result == 0 {
         let cache = guard.as_mut().unwrap();
         cache.threads.after_fork();
+        cache.maps.outputs.clear();
     }
     Ok(result)
 }
@@ -561,13 +562,58 @@ pub fn unprotect(address: u64, len: u64) -> bool {
     if address >= epitaph::translation::START || len == 0 {
         return false;
     }
-    let mut guard = CACHE.lock();
-    let cache = guard.as_mut().unwrap();
-    let all = page(address)..address.saturating_add(len);
-    let mut changed = false;
-    while let Some(p) = cache.maps.first_frozen(all.clone()) {
-        cache.invalidate(p..p + system::PAGE as u64);
-        changed = true;
+    CACHE
+        .lock()
+        .as_mut()
+        .unwrap()
+        .unprotect(page(address)..address.saturating_add(len))
+}
+
+/// A thread can have one kernel call in flight. Record the destination
+/// before releasing the lock that thaws it. A blocking call holds no lock.
+#[derive(Default)]
+pub struct Outputs(bool);
+
+impl Outputs {
+    pub fn hold(&mut self, address: u64, len: u64) {
+        if address >= epitaph::translation::START || len == 0 {
+            return;
+        }
+        let mut guard = CACHE.lock();
+        let cache = guard.as_mut().unwrap();
+        let range = page(address)..address.saturating_add(len);
+        cache.unprotect(range.clone());
+        cache
+            .maps
+            .outputs
+            .entry(Thread::current() as usize)
+            .or_default()
+            .push(range);
+        self.0 = true;
     }
-    changed
+}
+
+impl Drop for Outputs {
+    fn drop(&mut self) {
+        if self.0 {
+            CACHE
+                .lock()
+                .as_mut()
+                .unwrap()
+                .maps
+                .outputs
+                .remove(&(Thread::current() as usize));
+        }
+    }
+}
+
+impl Cache {
+    fn unprotect(&mut self, all: core::ops::Range<u64>) -> bool {
+        let mut changed = false;
+        while let Some(p) = self.maps.first_frozen(all.clone()) {
+            self.invalidate(p..p + system::PAGE as u64);
+            changed = true;
+        }
+        changed
+    }
 }

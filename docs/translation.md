@@ -274,12 +274,13 @@ access and retries the guest instruction. A write forbidden by the
 guest's own protection goes through normal signal delivery.
 
 A replacement mapping invalidates old code before entering the kernel.
-A kernel copy that returns EFAULT can retry after temporary protections
-are lifted on frozen pages. Reads, vector reads and message receives
-release their destinations first, since consuming a pipe or socket
-twice could lose input. The runtime conservatively thaws frozen pages
-for operations with indirect asynchronous destinations. An outstanding
-kernel write still requires coordination with any later freeze.
+Only side-effect-free queries can retry a kernel copy after EFAULT.
+Reads, waits, receives and other consuming calls thaw their destinations
+before entering the kernel. The map tracker excludes those ranges from
+freezing through the return of the call, even if another thread compiles
+from the same page. Indirect requests such as ring submissions reserve
+all writable code pages for the duration of the call. Asynchronous
+writes after the call returns still require kernel coordination.
 
 A dispatcher publishes the current epoch in its thread slot and checks
 it again before following the atomic bucket chain. A changed epoch
