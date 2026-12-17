@@ -65,6 +65,9 @@ impl X86 {
             }
             Sse::Precision => {
                 self.code.extend([prefix, 0x0f, 0x5a, 0xc0]);
+                if !self.sse && bits == 64 {
+                    self.arm_tininess(32, 0x5a);
+                }
                 self.code.extend([0x66, rex ^ 8, 0x0f, 0x7e, 0xc0]);
             }
             Sse::Integer { width, truncate } => {
@@ -85,6 +88,81 @@ impl X86 {
             .extend((u32::from(crate::FPCR) * 8 + 3).to_le_bytes());
         self.code.push(1);
         self.condition(Some(5))
+    }
+
+    // On the fast path only multiply and divide can round a tiny
+    // exact result up to the smallest normal. Sums and differences
+    // in this range are exact multiples of the least subnormal.
+    pub(super) fn boundary_lanes(&mut self, double: bool) -> usize {
+        // Isolate each biased exponent, then compare against one.
+        // MOVMSKPD samples only the high dword of each double.
+        self.code.extend([0x66, 0x0f, 0x6f, 0xc8]); // MOVDQA XMM1,XMM0
+        self.code.extend([0x66, 0x0f, 0x72, 0xf1, 1]); // PSLLD
+        self.code
+            .extend([0x66, 0x0f, 0x72, 0xd1, if double { 21 } else { 24 }]); // PSRLD
+        self.code.extend([0x66, 0x0f, 0x76, 0xd2]); // PCMPEQD XMM2,XMM2
+        self.code.extend([0x66, 0x0f, 0x72, 0xd2, 31]);
+        self.code.extend([0x66, 0x0f, 0x76, 0xca]); // PCMPEQD XMM1,XMM2
+        if double {
+            self.code.push(0x66);
+        }
+        self.code.extend([0x0f, 0x50, 0xc1, 0x85, 0xc0]);
+        self.condition(Some(5))
+    }
+
+    // RAX still holds the first input. Repeat only a least-normal
+    // result toward zero. A zero exponent on that probe means the
+    // exact magnitude was below normal, even if SSE never raised UE.
+    // Preserve the original rounding and exceptions across the probe.
+    pub(super) fn arm_tininess(&mut self, bits: u8, opcode: u8) {
+        let narrow = opcode == 0x5a;
+        let double = bits == 64;
+        let rex = if double { 0x48 } else { 0x40 };
+        let shift = if double { 53 } else { 24 };
+        self.code.extend([0x66, rex, 0x0f, 0x7e, 0xc1]); // MOVD/Q RCX,XMM0
+        self.code.extend([rex, 0x01, 0xc9, rex, 0xc1, 0xc9, shift]); // Drop sign, rotate minimum to one.
+        self.code.extend([rex, 0x83, 0xf9, 1]);
+        let other = self.jump_equal(false);
+        self.push(0);
+        self.stack_mxcsr(STMXCSR);
+        self.code
+            .extend([0x8b, 0x0c, 0x24, 0x81, 0xc9, 0, 0x60, 0, 0]); // OR ECX,RC
+        self.push(1);
+        self.stack_mxcsr(LDMXCSR);
+        self.pop(1);
+        let wide = double || narrow;
+        self.code
+            .extend([0x66, if wide { 0x48 } else { 0x40 }, 0x0f, 0x6e, 0xd0]); // MOVD/Q XMM2,RAX
+        self.code.extend([
+            if wide { 0xf2 } else { 0xf3 },
+            0x0f,
+            opcode,
+            if narrow { 0xd2 } else { 0xd1 },
+        ]);
+        self.code.extend([0x66, rex, 0x0f, 0x7e, 0xd1]);
+        self.code.extend([rex, 0x01, 0xc9, rex, 0xc1, 0xe9, shift]); // Shift out sign and fraction.
+        let normal = self.jump_equal(false);
+        self.code.extend([0x80, 0x0c, 0x24, 0x10]); // OR byte [RSP],UE
+        self.code.extend([0xf6, 0x44, 0x24, 1, 0x80]); // TEST FTZ
+        let gradual = self.jump_equal(true);
+        let packed = if double { 0x73 } else { 0x72 };
+        self.code.extend([
+            0x66,
+            0x0f,
+            packed,
+            0xd0,
+            bits - 1,
+            0x66,
+            0x0f,
+            packed,
+            0xf0,
+            bits - 1,
+        ]); // Signed zero.
+        self.bind_short(gradual);
+        self.bind_short(normal);
+        self.stack_mxcsr(LDMXCSR);
+        self.pop(1);
+        self.bind_short(other);
     }
 
     fn arm_sticky(&mut self) {

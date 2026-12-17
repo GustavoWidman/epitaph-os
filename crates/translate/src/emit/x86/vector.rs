@@ -28,8 +28,13 @@ impl X86 {
         self.scalar_home(s.bits, Some(s.op), s.y);
         self.unordered_compare(s.bits, None, false);
         let unordered = self.condition(Some(10));
+        let boundary = matches!(s.op, crate::simd::Float::Mul | crate::simd::Float::Div)
+            .then(|| self.boundary_lanes(s.bits == 64));
         self.movdqu(false, 0, s.dst);
         let done = self.jump(false);
+        if let Some(at) = boundary {
+            self.patch(at, self.code.len());
+        }
         self.patch(unordered, self.code.len());
         self.patch(flush, self.code.len());
         Some(done)

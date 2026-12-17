@@ -110,6 +110,9 @@ impl X86 {
             Sqrt => 0x51,
         };
         self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x0f, opcode, 0xc1]);
+        if !self.sse && matches!(op, Mul | Div) {
+            self.arm_tininess(bits, opcode);
+        }
         self.bytes(&[0x66, rex, 0x0f, 0x7e, 0xc0])
     }
     pub(in crate::emit::x86) fn movdqu_indirect(&mut self, load: bool) {

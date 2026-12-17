@@ -45,6 +45,60 @@ impl Registers {
         }
     }
 
+    /// Include exact, halfway and just-below-normal products, quotients
+    /// and differences. Keep a normal lane alongside each tiny result.
+    pub fn boundaries(word: u32) -> impl Iterator<Item = Self> {
+        let double = word & (1 << 22) != 0;
+        let (min, one, sign) = if double {
+            (1u64 << 52, 1023u64 << 52, 1u64 << 63)
+        } else {
+            (1 << 23, 127 << 23, 1 << 31)
+        };
+        let pairs = match word & !(1 << 22) {
+            0x1e220820 | 0x2e22dc20 | 0x6e22dc20 | 0x1f020c20 | 0x1f028c20 | 0x4e22cc20 => {
+                [(one - 1, min), (one - 2, min + 1), (one, min), (1, one)]
+            }
+            0x1e221820 | 0x6e22fc20 => [
+                (2 * min - 1, one + min),
+                (min, one + 1),
+                (min, one),
+                (1, one),
+            ],
+            0x1e222820 | 0x4e22d420 => [
+                (2 * min - 1, sign | min),
+                (min, sign | 1),
+                (min, 0),
+                (1, one),
+            ],
+            0x1e223820 | 0x4ea2d420 => [(2 * min - 1, min), (min, 1), (min, 0), (1, one)],
+            0x1e224020 if double => [
+                (0x380fffffe0000000, 0),
+                (0x380fffffffffffff, 0),
+                (0x3810000000000000, 0),
+                (1, 0),
+            ],
+            _ => [(0, 0); 4],
+        };
+        let count = if pairs[0].0 == 0 { 0 } else { 64 };
+        (0..count).map(move |i| {
+            let (a, b) = pairs[i / 16];
+            let mut r = Self {
+                fpcr: ((i & 7) as u64) << 22,
+                ..Self::default()
+            };
+            let lane = |x| {
+                if double {
+                    [x, one]
+                } else {
+                    [x | (one << 32), one | (one << 32)]
+                }
+            };
+            r.v[1] = lane(a ^ if i & 8 != 0 { sign } else { 0 });
+            r.v[2] = lane(b);
+            r
+        })
+    }
+
     pub fn digest(&self, seed: u64) -> u64 {
         self.r
             .into_iter()
@@ -189,6 +243,9 @@ instructions! {
     0x4e22d420u32 => "fadd v0.4s, v1.4s, v2.4s",
     0x4ee2d420u32 => "fsub v0.2d, v1.2d, v2.2d",
     0x2e22dc20u32 => "fmul v0.2s, v1.2s, v2.2s",
+    0x6e22dc20u32 => "fmul v0.4s, v1.4s, v2.4s",
+    0x6e62dc20u32 => "fmul v0.2d, v1.2d, v2.2d",
+    0x6e22fc20u32 => "fdiv v0.4s, v1.4s, v2.4s",
     0x6e62fc20u32 => "fdiv v0.2d, v1.2d, v2.2d",
     0x4e22e420u32 => "fcmeq v0.4s, v1.4s, v2.4s",
     0x6ee2e420u32 => "fcmgt v0.2d, v1.2d, v2.2d",

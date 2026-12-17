@@ -184,8 +184,12 @@ impl X86 {
         self.code
             .extend([0x0f, 0xc2, 0xc9, 3, 0x0f, 0x50, 0xc1, 0x85, 0xc0]);
         let unordered = self.condition(Some(5));
+        let boundary = matches!(op, 0x59 | 0x5e).then(|| self.boundary_lanes(double));
         self.movdqu(false, 0, slot(w, 0));
         let done = self.jump(false);
+        if let Some(at) = boundary {
+            self.patch(at, self.code.len());
+        }
         self.patch(unordered, self.code.len());
         self.patch(flush, self.code.len());
         Some(done)
