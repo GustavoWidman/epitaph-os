@@ -3,6 +3,8 @@
 //!
 //! - `peer answer` serves the sockets it was started with. To each connection
 //!   it says how many there are and what they are called.
+//! - `peer room` tells one connection to the first of its sockets how large
+//!   the receive and the send buffer of each are.
 //! - `peer ask <address> [text]` connects to a TCP address or, for one that
 //!   starts with `/`, a Unix socket, sends the text, and prints the answer.
 //! - `peer keep` counts its starts in a file that the manager holds for it
@@ -25,10 +27,11 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["answer"] => answer(),
+        ["room"] => room(),
         ["ask", address] => ask(address, ""),
         ["ask", address, text] => ask(address, text),
         ["keep"] => keep(),
-        _ => Err(io::Error::other("usage: peer answer | ask | keep")),
+        _ => Err(io::Error::other("usage: peer answer | room | ask | keep")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -64,15 +67,7 @@ fn answer() -> io::Result<()> {
             let text = text.clone();
             std::thread::spawn(move || -> io::Result<()> {
                 loop {
-                    // Not through the types of `std`, each of which wants
-                    // the one kind of address.
-                    // SAFETY: no address is asked for, and the descriptor
-                    // returned is new.
-                    let mut stream = match unsafe { accept(fd, null_mut(), null_mut()) } {
-                        ..0 => return Err(io::Error::last_os_error()),
-                        fd => unsafe { File::from_raw_fd(fd) },
-                    };
-                    stream.write_all(text.as_bytes())?;
+                    next(fd)?.write_all(text.as_bytes())?;
                 }
             })
         })
@@ -81,6 +76,39 @@ fn answer() -> io::Result<()> {
         thread
             .join()
             .map_err(|_| io::Error::other("a thread panicked"))??;
+    }
+    Ok(())
+}
+
+/// The next connection to the socket `fd`.
+fn next(fd: RawFd) -> io::Result<File> {
+    // Not through the types of `std`, each of which wants the one kind of
+    // address.
+    // SAFETY: no address is asked for, and the descriptor returned is new.
+    match unsafe { accept(fd, null_mut(), null_mut()) } {
+        ..0 => Err(io::Error::last_os_error()),
+        fd => Ok(unsafe { File::from_raw_fd(fd) }),
+    }
+}
+
+fn room() -> io::Result<()> {
+    let size = |fd, option| {
+        let (mut value, mut length) = (0_i32, size_of::<i32>() as u32);
+        // SAFETY: the kernel writes at most `length` bytes to `value`.
+        match unsafe { getsockopt(fd, SOL_SOCKET, option, &mut value, &mut length) } {
+            ..0 => Err(io::Error::last_os_error()),
+            _ => Ok(value),
+        }
+    };
+    let sockets = FIRST..FIRST + passed()?.len() as RawFd;
+    let mut connection = next(FIRST)?;
+    for fd in sockets {
+        writeln!(
+            connection,
+            "{} {}",
+            size(fd, SO_RCVBUF)?,
+            size(fd, SO_SNDBUF)?
+        )?;
     }
     Ok(())
 }
@@ -103,6 +131,7 @@ fn ask(address: &str, text: &str) -> io::Result<()> {
 
 extern "C" {
     fn accept(fd: RawFd, address: *mut u8, length: *mut u32) -> RawFd;
+    fn getsockopt(fd: RawFd, level: i32, option: i32, value: *mut i32, length: *mut u32) -> i32;
     fn sendmsg(fd: i32, message: *const Message, flags: i32) -> isize;
 }
 
@@ -134,6 +163,8 @@ struct Control {
 }
 
 const SOL_SOCKET: i32 = 1;
+const SO_SNDBUF: i32 = 7;
+const SO_RCVBUF: i32 = 8;
 const SCM_RIGHTS: i32 = 1;
 
 /// Sends `text` to the manager, with the descriptor `fd`.

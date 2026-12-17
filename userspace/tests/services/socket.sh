@@ -1,5 +1,6 @@
 # The first connection starts the service of a socket, which gets them all. A
-# socket may be for one network interface, which has to be there.
+# socket may be for one network interface, which has to be there, and may have
+# larger buffers than programs are allowed.
 . /usr/lib/epitaph/lib
 
 peer=/usr/lib/epitaph/peer
@@ -16,6 +17,15 @@ systemctl start local.socket || fail "local.socket did not start"
 same "the answer through one interface" "$($peer ask 127.0.0.1:7003)" "1 local.socket"
 systemctl stop local.socket local.service
 systemctl start nowhere.socket 2> /dev/null && fail "a socket is for an interface that is not there"
+
+# The buffers of each kind of socket are as large as the unit says, whatever
+# the limits of other programs: the kernel sets aside twice the size asked for.
+systemctl start roomy.socket || fail "roomy.socket did not start"
+for limit in rmem_max wmem_max; do
+    [ "$(cat /proc/sys/net/core/$limit)" -lt 16777216 ] || fail "$limit does not limit this"
+done
+same "the buffers" "$($peer ask /run/roomy | uniq -c | xargs)" "2 33554432 50331648"
+systemctl stop roomy.socket
 
 # Stopped, it starts again with the next connection.
 systemctl stop answer.service
