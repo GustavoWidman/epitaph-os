@@ -47,7 +47,7 @@ const FRESH_FOR: Duration = Duration::from_secs(1);
 const SHARD_HELD_BYTES: usize = 256 * 1024;
 
 struct Shard {
-    cache: Cache<Packet>,
+    cache: Cache<Pending>,
     armed: Option<TimerKey>,
 }
 
@@ -153,10 +153,63 @@ fn rearm(net: &Net, index: usize, shard: &mut Shard) {
     shard.armed = Some(timer::arm(at, timer));
 }
 
+/// A packet waiting for resolution. After bridge DNAT, forwarding resumes
+/// at the bridge, with the same port, source MAC and connection.
+struct Pending {
+    packet: Packet,
+    bridge: Option<(net::wire::ethernet::Header, Box<filter::context::Meta>)>,
+}
+
+impl Pending {
+    fn release(self, interface: &Interface, mac: Mac) -> Option<(Mac, Packet)> {
+        let Some((mut header, meta)) = self.bridge else {
+            return Some((mac, self.packet));
+        };
+        let config = interface.net.config();
+        let input = config.link(meta.physical_in)?;
+        let (master, number) = input.interface.bridge()?;
+        let bridge = super::above::bridge_of(&master)?;
+        if interface.index != meta.bridge_input || !input.is_up() {
+            return None;
+        }
+        header.dst = mac;
+        bridge.input(
+            number,
+            super::Frame {
+                header,
+                packet: self.packet,
+                filter: Some(meta),
+            },
+        );
+        None
+    }
+}
+
+/// Resolves a destination translated to one on the same bridge.
+pub fn resolve_bridge(interface: &Interface, addr: IpAddr, frame: super::Frame) -> Option<Mac> {
+    let pending = Pending {
+        packet: frame.packet,
+        bridge: Some((frame.header, frame.filter?)),
+    };
+    resolve_pending(interface, addr, pending).map(|(mac, _)| mac)
+}
+
 /// Sends `packet` to the neighbor `addr` on `interface`: gives it back with
 /// the neighbor's MAC when that is known, else holds it while the neighbor
 /// resolves.
 pub fn resolve(interface: &Interface, addr: IpAddr, packet: Packet) -> Option<(Mac, Packet)> {
+    resolve_pending(
+        interface,
+        addr,
+        Pending {
+            packet,
+            bridge: None,
+        },
+    )
+    .map(|(mac, pending)| (mac, pending.packet))
+}
+
+fn resolve_pending(interface: &Interface, addr: IpAddr, packet: Pending) -> Option<(Mac, Pending)> {
     let key = Key {
         ifindex: interface.index,
         addr,
@@ -172,7 +225,7 @@ pub fn resolve(interface: &Interface, addr: IpAddr, packet: Packet) -> Option<(M
         }
     }
     let index = shard_of(key);
-    let bytes = packet.len();
+    let bytes = packet.packet.len();
     let result = {
         let mut shard = neighbors.shards[index].lock();
         let resolved = shard
@@ -239,6 +292,9 @@ pub fn update(
     };
     neighbors.changed();
     released
+        .into_iter()
+        .filter_map(|(mac, pending)| pending.release(interface, mac))
+        .collect()
 }
 
 /// The MAC of neighbor `addr` on interface `index` of `net`, if it is known.
@@ -300,8 +356,10 @@ pub fn set(interface: &Interface, addr: IpAddr, mac: Mac, state: State) {
         waiting
     };
     neighbors.changed();
-    for (mac, packet) in waiting {
-        super::ethernet::send(interface, mac, packet);
+    for (mac, pending) in waiting {
+        if let Some((mac, packet)) = pending.release(interface, mac) {
+            super::ethernet::send(interface, mac, packet);
+        }
     }
 }
 
@@ -379,7 +437,7 @@ impl Expiry for ShardTimer {
                         if let Some(link) = link {
                             link.interface.count(Count::SendDropped);
                         }
-                        inet::forward::no_neighbor(net, &config, packet);
+                        inet::forward::no_neighbor(net, &config, packet.packet);
                     }
                 }
             }

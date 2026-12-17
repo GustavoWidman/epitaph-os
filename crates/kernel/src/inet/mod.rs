@@ -1374,7 +1374,8 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
     ];
     stats.count(v6, ecn[usize::from(datagram.tos & 3)]);
     let mut kind = kind;
-    if out.is_filtered(Hook::Prerouting, v6) {
+    // The bridge's prerouting hook has already run the IP chains.
+    if meta.bridge_input == 0 && out.is_filtered(Hook::Prerouting, v6) {
         let dst = datagram.dst;
         match arrive(config, datagram, &entrance, meta, out) {
             Some(passed) => datagram = passed,

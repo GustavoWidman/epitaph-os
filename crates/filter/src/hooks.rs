@@ -55,6 +55,8 @@ mod priority {
 #[derive(Default)]
 pub struct Hooks {
     steps: [[Vec<Step>; Hook::COUNT]; FAMILIES],
+    /// Where br_netfilter calls into IP, by bridge hook.
+    bridge_split: [usize; Hook::COUNT],
     /// [`need`], of all rules.
     needs: u32,
 }
@@ -175,7 +177,22 @@ impl Hooks {
                 let here = found
                     .iter()
                     .filter(|based| based.of == of && based.hook == hook);
-                family[hook as usize] = steps(of, hook, needs[of], here);
+                let steps = steps(of, hook, needs[of], here);
+                if of == BRIDGE {
+                    let priority = match hook {
+                        Hook::Postrouting => i32::MAX,
+                        _ => 0,
+                    };
+                    hooks.bridge_split[hook as usize] = steps.partition_point(|step| match step {
+                        Step::Track => true,
+                        Step::Chain { table, chain, .. } => table
+                            .chain(*chain)
+                            .and_then(|chain| chain.base.as_ref())
+                            .is_some_and(|base| base.priority <= priority),
+                        _ => false,
+                    });
+                }
+                family[hook as usize] = steps;
             }
         }
         hooks.needs = needs[V4] | needs[V6] | needs[BRIDGE];
@@ -238,9 +255,20 @@ impl Hooks {
         self.evaluate(of, context)
     }
 
+    /// Runs one side of the bridge hook that passes frames to IP.
+    pub fn bridge(&self, context: &mut Context, after: bool) -> Outcome {
+        let hook = context.hook as usize;
+        let (early, late) = self.steps[BRIDGE][hook].split_at(self.bridge_split[hook]);
+        Self::walk(if after { late } else { early }, context)
+    }
+
     fn evaluate(&self, of: usize, context: &mut Context) -> Outcome {
+        Self::walk(&self.steps[of][context.hook as usize], context)
+    }
+
+    fn walk(steps: &[Step], context: &mut Context) -> Outcome {
         let mut reroute = false;
-        for step in &self.steps[of][context.hook as usize] {
+        for step in steps {
             let verdict = match step {
                 Step::Track => {
                     if context.is_ip() {

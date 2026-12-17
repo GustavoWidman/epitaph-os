@@ -21,7 +21,7 @@ use net::{
 #[inline]
 pub fn incoming(link: &Link, frame: &mut Frame, direction: Direction) -> bool {
     let mask = link.interface.net.netfilter.active.load(Ordering::Acquire);
-    if mask & hooks::BRIDGE_MASK != 0 {
+    if mask & hooks::BRIDGE_MASK != 0 || mask & 0xffff != 0 && link.interface.bridge().is_some() {
         frame.filter.get_or_insert_default();
     }
     mask & hooks::INGRESS == 0
@@ -75,7 +75,7 @@ fn single(
         output: (!input).then_some(link),
         direction,
     };
-    path.pass(frame, hook)
+    path.pass(frame, hook, None)
 }
 
 /// The ports a frame came and goes by. Neither is the bridge interface.
@@ -129,18 +129,37 @@ pub fn bridge(
         output: output.as_ref(),
         direction: Some(direction),
     };
-    if !path.pass(frame, hook) {
+    // A neighbour resolved while DNAT was waiting. The packet already
+    // crossed IP prerouting and the earlier bridge chains.
+    if hook == Hook::Prerouting
+        && frame
+            .filter
+            .as_ref()
+            .is_some_and(|meta| meta.bridge_input != 0)
+    {
+        return path.pass(frame, hook, Some(true));
+    }
+    let carries_ip = super::bridge::enabled(own, layout, frame, hook);
+    let mut pass = |path: &Path, hook| {
+        if !carries_ip {
+            return path.pass(frame, hook, None);
+        }
+        path.pass(frame, hook, Some(false))
+            && super::bridge::pass(own, input.as_ref(), output.as_ref(), frame, hook)
+            && path.pass(frame, hook, Some(true))
+    };
+    if !pass(&path, hook) {
         return false;
     }
     if to.is_some() {
         path.input = None;
-        return path.pass(frame, Hook::Postrouting);
+        return pass(&path, Hook::Postrouting);
     }
     true
 }
 
 impl Path<'_> {
-    fn pass(&self, frame: &mut Frame, hook: Hook) -> bool {
+    fn pass(&self, frame: &mut Frame, hook: Hook, after: Option<bool>) -> bool {
         let Some(link) = self.input.or(self.output) else {
             return false;
         };
@@ -148,6 +167,9 @@ impl Path<'_> {
         let Some(rules) = net.netfilter.published.get() else {
             return true;
         };
+        if self.family == family::BRIDGE && rules.hooks.active() & hooks::BRIDGE_MASK == 0 {
+            return true;
+        }
         let config = net.config();
         let machine = Machine::of(net, &config);
         let mut bytes = [0; 14 + TAG];
@@ -172,7 +194,11 @@ impl Path<'_> {
             nfproto: 0,
             reject: None,
         };
-        match rules.hooks.frame(self.family, &mut context) {
+        let outcome = match after {
+            Some(after) => rules.hooks.bridge(&mut context, after),
+            None => rules.hooks.frame(self.family, &mut context),
+        };
+        match outcome {
             Outcome::Drop => return false,
             Outcome::Reject(reject) => {
                 if let Some(input) = self.input {

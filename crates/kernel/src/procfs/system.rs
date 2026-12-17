@@ -173,6 +173,7 @@ macro_rules! connection_number {
 static SYS_NET: Table = Table {
     id: 8,
     entries: &[
+        ("bridge", Entry::Dir(&SYS_NET_BRIDGE)),
         ("core", Entry::Dir(&SYS_NET_CORE)),
         ("ipv4", Entry::Dir(&SYS_NET_IPV4)),
         ("ipv6", Entry::Dir(&SYS_NET_IPV6)),
@@ -208,6 +209,38 @@ fn set_network_limit(limit: &AtomicU32, text: &[u8]) -> vfs::Result<()> {
     }
     set_within(limit, 1..=i32::MAX as u32, text)
 }
+/// The settings also exist before a program asks for bridge filtering.
+macro_rules! bridge_flag {
+    ($bit:ident) => {
+        Entry::NetSetting(
+            |net| {
+                format!(
+                    "{}\n",
+                    u8::from(net.netfilter.bridge.enabled(netfilter::bridge::$bit))
+                )
+            },
+            |net, text| {
+                net.netfilter
+                    .bridge
+                    .set(netfilter::bridge::$bit, conf::parse(text)? != 0);
+                Ok(())
+            },
+        )
+    };
+}
+
+static SYS_NET_BRIDGE: Table = Table {
+    id: 22,
+    entries: &[
+        ("bridge-nf-call-iptables", bridge_flag!(IPV4)),
+        ("bridge-nf-call-ip6tables", bridge_flag!(IPV6)),
+        ("bridge-nf-call-arptables", bridge_flag!(ARP)),
+        ("bridge-nf-filter-vlan-tagged", bridge_flag!(VLAN)),
+        ("bridge-nf-filter-pppoe-tagged", bridge_flag!(PPPOE)),
+        ("bridge-nf-pass-vlan-input-dev", bridge_flag!(VLAN_INPUT)),
+    ],
+};
+
 static SYS_NET_CORE: Table = Table {
     id: 21,
     entries: &[
