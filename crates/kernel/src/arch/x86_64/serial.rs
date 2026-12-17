@@ -31,10 +31,6 @@ impl SerialPort {
         <Self as serial::Serial>::write_byte(self, byte)
     }
 
-    pub fn write_str(&self, message: &str) {
-        <Self as serial::Serial>::write_str(self, message)
-    }
-
     pub(super) fn enable_receive_interrupt(&self) {
         outb(FIFO_CONTROL, FIFO_ENABLE_CLEAR);
         outb(MODEM_CONTROL, MODEM_DTR_RTS_OUT2);

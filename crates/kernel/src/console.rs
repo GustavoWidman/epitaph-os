@@ -41,10 +41,7 @@ impl Write for Output {
 /// if a hung CPU holds it.
 pub(crate) fn with_output(report: impl FnOnce(&mut dyn Write) -> fmt::Result) {
     let _guard = hold();
-    let _ = report(&mut Report {
-        line: [0; LINE_MAX],
-        len: 0,
-    });
+    let _ = report(&mut Report::new());
 }
 
 /// The longest line of a report that the log keeps whole.
@@ -54,6 +51,15 @@ const LINE_MAX: usize = 512;
 struct Report {
     line: [u8; LINE_MAX],
     len: usize,
+}
+
+impl Report {
+    const fn new() -> Report {
+        Report {
+            line: [0; LINE_MAX],
+            len: 0,
+        }
+    }
 }
 
 impl Write for Report {
@@ -80,19 +86,10 @@ pub(crate) fn hold() -> Option<IrqSpinLockGuard<'static, ()>> {
     OUTPUT.lock_patiently()
 }
 
-/// Writes without taking the output lock, for a caller that asked for it
-/// with [`hold`].
+/// Writes whole lines without taking the output lock, for a caller that asked
+/// for it with [`hold`], and has the log keep them.
 pub fn print_unlocked(args: fmt::Arguments<'_>) {
-    let _ = SerialWriter.write_fmt(args);
-}
-
-struct SerialWriter;
-
-impl Write for SerialWriter {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        write_lines(text.as_bytes());
-        Ok(())
-    }
+    let _ = Report::new().write_fmt(args);
 }
 
 /// Writes `bytes`, whose lines end in a newline alone.

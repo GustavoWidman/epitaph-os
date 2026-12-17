@@ -3,12 +3,12 @@ core::arch::global_asm!(include_str!("../../asm/x86_64_exception.asm"));
 #[cfg(all(not(test), feature = "ktest"))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_gdbstub_exception_test.asm"));
 
+use core::fmt;
+
 use abi::Signal;
 
-use crate::arch::{contract::exception as contract, Arch};
-use crate::exception::{
-    write_u64_hex, ExceptionContext, ExceptionKind, RawExceptionMetadata, SerialExceptionSink,
-};
+use crate::arch::contract::exception as contract;
+use crate::exception::{self, ExceptionContext, ExceptionKind};
 use crate::mm::{paging, user::Access, VirtAddr, PAGE_SIZE};
 use crate::process::signal;
 use crate::profile::Interrupted;
@@ -47,13 +47,12 @@ struct X86ExceptionMetadata {
     error_code: Option<u64>,
 }
 
-impl RawExceptionMetadata for X86ExceptionMetadata {
-    fn write_raw(&self) {
-        crate::arch::CurrentArch::serial().write_str(" x86_vector=0x");
-        write_u64_hex(u64::from(self.vector), 2);
-        if let Some(error_code) = self.error_code {
-            crate::arch::CurrentArch::serial().write_str(" x86_error_code=0x");
-            write_u64_hex(error_code, 16);
+impl fmt::Display for X86ExceptionMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "x86_vector={:#04x}", self.vector)?;
+        match self.error_code {
+            Some(error_code) => write!(f, " x86_error_code={error_code:#018x}"),
+            None => Ok(()),
         }
     }
 }
@@ -224,7 +223,7 @@ fn report_kernel_exception(frame: &TrapFrame) -> ! {
         vector,
         error_code: error_code_for_vector(vector, frame.error_code),
     };
-    SerialExceptionSink::new().handle_with_metadata(&context, &metadata)
+    exception::report(&context, &metadata)
 }
 
 #[unsafe(no_mangle)]
@@ -247,7 +246,7 @@ extern "C" fn x86_64_exception_entry(
         vector,
         error_code: error_code_for_vector(vector, error_code),
     };
-    SerialExceptionSink::new().handle_with_metadata(&context, &metadata)
+    exception::report(&context, &metadata)
 }
 
 /// Whether a double fault came from a stack that ran into the unmapped page
