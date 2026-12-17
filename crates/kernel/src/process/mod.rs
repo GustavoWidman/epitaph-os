@@ -1570,8 +1570,8 @@ impl Thread {
             .is_some_and(|own| Arc::ptr_eq(own, fs))
     }
 
-    /// Runs `f` on the thread's signal state. After a change that may
-    /// unblock a pending signal comes `signal::mask_changed`.
+    /// Runs `f` on the thread's signal state. `signal::change_mask` changes
+    /// what the thread blocks.
     #[inline]
     pub fn with_signals<R>(&self, f: impl FnOnce(&mut ThreadSignals) -> R) -> R {
         f(&mut self.signals.lock())
@@ -1581,6 +1581,10 @@ impl Thread {
     /// to user mode.
     pub fn notify(&self) {
         self.notify.store(true, Ordering::Release);
+    }
+
+    fn is_notified(&self) -> bool {
+        self.notify.load(Ordering::Acquire)
     }
 
     pub(crate) fn take_notify(&self) -> bool {

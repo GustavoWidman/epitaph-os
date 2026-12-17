@@ -96,20 +96,12 @@ pub fn rt_sigprocmask(how: u32, set: u64, old: u64, set_size: u64) -> Result {
     if set.is_some() && !matches!(how, SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK) {
         return Err(Errno::EINVAL);
     }
-    let previous = thread.with_signals(|signals| {
-        let previous = signals.mask;
-        if let Some(set) = set {
-            signals.mask = match how {
-                SIG_BLOCK => previous | set,
-                SIG_UNBLOCK => previous & !set,
-                _ => set,
-            } & !UNBLOCKABLE;
-        }
-        previous
+    let previous = signal::change_mask(thread, |signals| match (set, how) {
+        (None, _) => {}
+        (Some(set), SIG_BLOCK) => signals.mask |= set,
+        (Some(set), SIG_UNBLOCK) => signals.mask &= !set,
+        (Some(set), _) => signals.mask = set,
     });
-    if set.is_some() {
-        signal::mask_changed(thread);
-    }
     if old != 0 {
         uaccess::write(old, &previous)?;
     }
@@ -131,10 +123,7 @@ pub fn rt_sigpending(set: u64, set_size: u64) -> Result {
 pub fn rt_sigsuspend(mask: u64, set_size: u64) -> Result {
     check_set_size(set_size)?;
     let mask: u64 = uaccess::read(mask)?;
-    current().thread().with_signals(|signals| {
-        signals.saved_mask = Some(signals.mask);
-        signals.mask = mask & !UNBLOCKABLE;
-    });
+    signal::replace_mask(current().thread(), mask);
     pause()
 }
 
@@ -153,9 +142,6 @@ pub fn rt_sigtimedwait(set: u64, info: u64, timeout: u64, set_size: u64) -> Resu
         0 => None,
         address => Some(deadline_after(read_duration(address)?)),
     };
-    let thread_signals = |f: &mut dyn FnMut(&mut process::ThreadSignals)| {
-        current().thread().with_signals(|signals| f(signals));
-    };
     loop {
         if let Some(taken) = signal::dequeue(!set) {
             if info != 0 {
@@ -168,16 +154,14 @@ pub fn rt_sigtimedwait(set: u64, info: u64, timeout: u64, set_size: u64) -> Resu
         }
         // Unblock the awaited signals for the wait only, so sending one
         // wakes the thread.
-        let mut saved = 0;
-        thread_signals(&mut |signals| {
-            saved = signals.mask;
+        let saved = signal::change_mask(current().thread(), |signals| {
+            signals.awaited = signals.mask & set;
             signals.mask &= !set;
-            signals.awaited = saved & set;
         });
         sched::sleep_until_woken(deadline, signal::pending);
-        thread_signals(&mut |signals| {
-            signals.mask = saved;
+        signal::change_mask(current().thread(), |signals| {
             signals.awaited = 0;
+            signals.mask = saved;
         });
         work::run();
         if signal::pending_set() & set == 0 && signal::has_arrived() {
