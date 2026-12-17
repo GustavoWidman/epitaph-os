@@ -14,7 +14,7 @@ use alloc::{vec, vec::Vec};
 use epitaph::{call, Error};
 use translate::{Features, Unit};
 mod format;
-pub use format::trusted_auxv;
+pub use format::{trusted_auxv, AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID};
 
 const LIMIT: usize = 8 << 20;
 const BUCKETS: usize = 16384;
@@ -67,7 +67,7 @@ fn absolute(path: &[u8]) -> Option<Vec<u8>> {
     }
     .ok()? as usize;
     let base = cwd.get(..len.checked_sub(1)?)?;
-    if base.len() + 1 + path.len() >= 4096 {
+    if !base.starts_with(b"/") || base.len() + 1 + path.len() >= 4096 {
         return None;
     }
     let mut out = Vec::with_capacity(base.len() + 1 + path.len());

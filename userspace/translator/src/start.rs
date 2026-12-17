@@ -1,5 +1,8 @@
 //! The kernel supplies two Linux stacks. Only the program's vector changes.
-use crate::{GUEST, SP};
+use crate::{
+    archive::{trusted_auxv, AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID},
+    GUEST, SP,
+};
 
 use epitaph::translation::{AT_PROGRAM_ENTRY, AT_PROGRAM_STACK};
 use translate::{Arch, Features, State};
@@ -73,7 +76,9 @@ pub fn read(sp: *mut u64) -> Start {
     let mut host_len = 0usize;
 
     host.vector(|kind, value| {
-        if matches!(kind, 11..=14 | 23) && host_len < host_aux.len() {
+        if matches!(kind, AT_UID | AT_EUID | AT_GID | AT_EGID | AT_SECURE)
+            && host_len < host_aux.len()
+        {
             host_aux[host_len] = (kind, *value);
             host_len += 1;
         }
@@ -108,7 +113,7 @@ pub fn read(sp: *mut u64) -> Start {
             3 => images.headers = *value,     // AT_PHDR
             5 => images.count = *value,       // AT_PHNUM
             7 => images.interpreter = *value, // AT_BASE
-            23 => program_secure |= *value,   // AT_SECURE
+            AT_SECURE => program_secure |= *value,
             _ => {}
         }
         if kind == AT_SYSINFO_EHDR {
@@ -121,7 +126,10 @@ pub fn read(sp: *mut u64) -> Start {
             };
         }
     });
-    if !crate::archive::trusted_auxv(host_aux[..host_len].iter().copied(), [(23, program_secure)]) {
+    if !trusted_auxv(
+        host_aux[..host_len].iter().copied(),
+        [(AT_SECURE, program_secure)],
+    ) {
         directory = None;
     }
     let mut features = features(caps);
