@@ -285,6 +285,42 @@ pub(super) fn shift_faults() {
                     // The shift alone must publish flags on exit. In
                     // the longer block only a fault can observe them.
                     let (expected, _) = c.execute(false);
+                    // Compute the defined flags one bit at a time so
+                    // recovery and ordinary emission cannot agree on
+                    // the same erroneous barrel shift.
+                    let bits = if wide { 64 } else { 32 };
+                    let sign = 1u64 << (bits - 1);
+                    let mask = sign | (sign - 1);
+                    let mut value = c.before.r[0] & mask;
+                    let mut carry = c.before.flags[0];
+                    let steps = count & (bits - 1);
+                    for _ in 0..steps {
+                        if group == 4 {
+                            carry = u64::from(value & sign != 0);
+                            value = (value << 1) & mask;
+                        } else {
+                            carry = value & 1;
+                            value = (value >> 1) | if group == 7 { value & sign } else { 0 };
+                        }
+                    }
+                    assert_eq!(expected.r[0], value);
+                    if steps == 0 {
+                        assert_eq!(expected.flags, c.before.flags);
+                    } else {
+                        assert_eq!(expected.flags[0], carry);
+                        assert_eq!(expected.flags[1], u64::from(value == 0));
+                        assert_eq!(expected.flags[2], u64::from(value & sign != 0));
+                        assert_eq!(
+                            expected.flags[4],
+                            u64::from((value as u8).count_ones().is_multiple_of(2))
+                        );
+                        if steps == 1 {
+                            assert_eq!(
+                                expected.flags[3],
+                                u64::from((value ^ c.before.r[0]) & sign != 0)
+                            );
+                        }
+                    }
                     // MOV EBX,[RSI+4096]; CMP EAX,EDX
                     c.bytes.extend([0x8b, 0x9e, 0, 0x10, 0, 0, 0x39, 0xd0]);
                     for private_memory in [false, true] {
@@ -328,8 +364,29 @@ pub(super) fn promotions() {
         ]);
         let mut expected = State::default();
         let sentinel = u64::from_le_bytes([SENTINEL; 8]);
+        // SAFETY: the test owns both writable pages between fault runs.
+        unsafe { ptr::write_bytes(DATA as *mut u8, 0, PAGE * 2) };
         protect(&mut expected);
         let result = c.linked_with(host::features()).0;
+        // Model the diamond independently. The final load faults
+        // before replacing RBX and resumes with the sentinel.
+        let mut dx = c.before.r[2];
+        let mut bx = c.before.r[3];
+        for i in PAGE / 8 - 128..=PAGE / 8 {
+            dx = dx.wrapping_add(i as u64);
+            if dx & 1 != 0 {
+                dx ^= bx;
+            }
+            if i == PAGE / 8 {
+                assert_eq!(expected.r[..4], [i as u64, 1, dx, bx]);
+            }
+            bx = if i >= (PAGE - PROTECTED_BYTES) / 8 {
+                sentinel
+            } else {
+                0
+            };
+        }
+        assert_eq!(result.r[..4], [(PAGE / 8 + 1) as u64, 0, dx, bx]);
         completed(8, [sentinel; 2]);
         assert_eq!(expected.pc, 11);
         let mut snapshot = State::default();

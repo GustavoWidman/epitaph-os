@@ -35,7 +35,9 @@ pub(super) fn check(record: bool, avx: bool) {
     assert!(!record || HOST == Arch::X86);
     let mut rng = Random(SEED ^ 0x1234);
     let mut cache = Cache::default();
-    let mut tested = 0;
+    let mut replayed = 0;
+    #[cfg(target_arch = "x86_64")]
+    let mut direct = 0;
     let table = if avx {
         include_str!("../../../../tests/translate/avx.txt")
     } else {
@@ -166,7 +168,7 @@ pub(super) fn check(record: bool, avx: bool) {
                         assert_eq!(expected, native.mxcsr, "{line}");
                         assert_eq!(data, output, "{line}");
                     }
-                    tested += 1;
+                    direct += 1;
                     if record {
                         (native, output)
                     } else {
@@ -193,10 +195,7 @@ pub(super) fn check(record: bool, avx: bool) {
                 {
                     hash = (hash ^ value).wrapping_mul(0x100000001b3);
                 }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    tested += 1;
-                }
+                replayed += 1;
             }
         }
         if record {
@@ -212,7 +211,9 @@ pub(super) fn check(record: bool, avx: bool) {
         }
     }
     if !record {
-        println!("{HOST:?} checked {tested} inventory cases");
+        println!("{HOST:?} checked {replayed} inventory cases against recorded checksums");
+        #[cfg(target_arch = "x86_64")]
+        println!("Compared {direct} cases with native execution");
     }
 }
 
