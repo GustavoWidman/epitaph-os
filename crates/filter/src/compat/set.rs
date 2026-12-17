@@ -7,7 +7,7 @@ use crate::{
     context::{Context, Hook},
     data::{Registers, Verdict},
     expr::{Build, Expression, Place},
-    ipset::{Options, Selector},
+    ipset::{flag, Options, Selector, INVERTED},
     ruleset::Table,
     wire::Result,
 };
@@ -60,7 +60,7 @@ impl Rule {
                     bytes: counter(24),
                 };
             } else {
-                options.flags = u32::from(flags & 128);
+                options.flags = u32::from(flags) & flag::RETURN_NOMATCH;
             }
         }
         Ok(Rule {
@@ -85,7 +85,10 @@ fn selector(fields: Fields, at: usize, revision: u32, build: &Build) -> Result<O
         .and_then(|s| s.at(index))
         .ok_or(Errno::ENOENT)?;
     let (dim, flags) = if revision == 0 {
-        let mut flags = u8::from(fields.u32(at + 4) & 4 != 0);
+        let mut flags = match fields.u32(at + 4) & 4 {
+            0 => 0,
+            _ => INVERTED,
+        };
         let mut dim = 0;
         if fields.u32(at + 24) != 0 {
             return Err(Errno::EINVAL.into());
@@ -120,7 +123,8 @@ impl Expression for Rule {
         self.info.write(out);
     }
     fn check(&self, place: &Place) -> Result<()> {
-        if self.map.is_some() && self.options.flags & 0x600 != 0 {
+        if self.map.is_some() && self.options.flags & (flag::MAP_SKBPRIO | flag::MAP_SKBQUEUE) != 0
+        {
             place.only(Hook::Forward.bit() | Hook::Output.bit() | Hook::Postrouting.bit())?;
         }
         Ok(())
@@ -141,13 +145,13 @@ impl Expression for Rule {
             delete.change(ctx, false, 0, u32::MAX);
         }
         if let Some(skb) = self.map.as_ref().and_then(|s| s.test(ctx, self.options)) {
-            if flags & 256 != 0 {
+            if flags & flag::MAP_SKBMARK != 0 {
                 ctx.meta.mark = (ctx.meta.mark & !(skb.mark as u32)) ^ (skb.mark >> 32) as u32;
             }
-            if flags & 512 != 0 {
+            if flags & flag::MAP_SKBPRIO != 0 {
                 ctx.meta.priority = skb.priority;
             }
-            if flags & 1024 != 0 {
+            if flags & flag::MAP_SKBQUEUE != 0 {
                 ctx.meta.queue = Some(skb.queue);
             }
         }

@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// The most elements that one request may name by its ranges.
+const MOST: usize = 1 << 20;
+
 #[derive(Clone, Copy, Default)]
 struct Range {
     first: u128,
@@ -22,14 +25,14 @@ impl Range {
         let mut first = d.address(ip, width)?;
         let bits = if d.has(cidr) { d.byte(cidr)? } else { width };
         if bits > width || (bits == 0 && !c.fields().contains(&Iface)) {
-            return Err(4104);
+            return Err(error::INVALID_CIDR);
         }
         let mut last = first;
         let mut prefix = 0;
         let mut step = 1;
         if d.has(to) && !test {
             if width != 32 {
-                return Err(4356);
+                return Err(error::HASH_RANGE_UNSUPPORTED);
             }
             last = d.address(to, width)?;
             if first > last {
@@ -37,7 +40,7 @@ impl Range {
             }
             if network {
                 if first == 0 && last == u32::MAX as u128 {
-                    return Err(4357);
+                    return Err(error::HASH_RANGE);
                 }
                 step = 0;
                 prefix = 33;
@@ -48,7 +51,7 @@ impl Range {
             last = first;
         } else if !test && bits < width {
             if width == 128 {
-                return Err(4356);
+                return Err(error::HASH_RANGE_UNSUPPORTED);
             }
             first &= mask(bits, width);
             last = first | !mask(bits, width) & u128::from(u32::MAX);
@@ -87,17 +90,17 @@ impl Range {
 
 impl Element {
     fn parse(c: &Config, d: &Attrs, now: u64) -> Result<Self> {
-        for (flag, kinds, error) in [
-            (COUNTERS, &[BYTES, PACKETS][..], 4111),
-            (COMMENT, &[TEXT][..], 4112),
-            (SKBINFO, &[SKBMARK, PRIORITY, QUEUE][..], 4114),
+        for (flag, kinds, refused) in [
+            (COUNTERS, &[BYTES, PACKETS][..], error::COUNTER),
+            (COMMENT, &[TEXT][..], error::COMMENT),
+            (SKBINFO, &[SKBMARK, PRIORITY, QUEUE][..], error::SKBINFO),
         ] {
             if c.flags & flag == 0 && kinds.iter().any(|&k| d.has(k)) {
-                return Err(error);
+                return Err(refused);
             }
         }
         if c.timeout.is_none() && d.has(TIMEOUT) {
-            return Err(4107);
+            return Err(error::TIMEOUT);
         }
         let timeout = d.number(TIMEOUT, c.timeout.unwrap_or(0))?;
         let extra = if c.flags & (COUNTERS | SKBINFO) != 0 || d.has(TEXT) {
@@ -140,7 +143,7 @@ impl Set {
         work: &mut usize,
     ) -> Result<()> {
         let c = &self.config;
-        let test = cmd == 11;
+        let test = cmd == command::TEST;
         if c.list() {
             return self.member(sets, d, cmd, exist, now);
         }
@@ -192,7 +195,7 @@ impl Set {
                     } else {
                         128
                     };
-                    key.mark = flags & 2;
+                    key.mark = flags & PHYSDEV;
                 }
                 Port => {
                     let mut lo = d.small(PORT)?;
@@ -203,11 +206,11 @@ impl Set {
                     };
                     if !c.bitmap() {
                         if !d.has(PROTO) {
-                            return Err(4355);
+                            return Err(error::MISSING_PROTO);
                         }
                         key.proto = d.byte(PROTO)?;
                         match key.proto {
-                            0 => return Err(4354),
+                            0 => return Err(error::INVALID_PROTO),
                             6 | 17 | 33 | 132 | 136 => {}
                             1 | 58 => hi = lo,
                             _ => {
@@ -225,8 +228,8 @@ impl Set {
             for (second, y) in ranges[1].values() {
                 for port in ports.clone() {
                     *work += 1;
-                    if *work > 1 << 20 {
-                        return Err(4357);
+                    if *work > MOST {
+                        return Err(error::HASH_RANGE);
                     }
                     if (*work).is_multiple_of(256) {
                         host.breathe();
@@ -240,11 +243,17 @@ impl Set {
                     c.normalize(&mut k)?;
                     if test {
                         let options = Options {
-                            flags: if flags & NOMATCH != 0 { 128 } else { 0 },
+                            flags: if flags & NOMATCH != 0 {
+                                flag::RETURN_NOMATCH
+                            } else {
+                                0
+                            },
                             ..Options::default()
                         };
+                        let prefixes: Vec<Prefix> =
+                            self.state.lock().prefixes.keys().rev().copied().collect();
                         return self
-                            .lookup(k, mac, now, options, 0)
+                            .lookup(k, &prefixes, mac, now, options, 0)
                             .map(|_| ())
                             .ok_or(EXIST);
                     }
@@ -256,7 +265,7 @@ impl Set {
                     if c.timeout.is_some() && *work == 1 && self.state.lock().count >= c.max {
                         self.purge(now, false);
                     }
-                    self.change(e, cmd == 9, exist, now)?;
+                    self.change(e, cmd == command::ADD, exist, now)?;
                 }
             }
         }
@@ -265,16 +274,16 @@ impl Set {
 
     fn member(&self, sets: &Sets, d: &Attrs, cmd: u8, exist: bool, now: u64) -> Result<()> {
         let name = d.name(NAME)?;
-        let slot = sets.find(name).ok_or(4352)?;
+        let slot = sets.find(name).ok_or(error::LIST_NAME)?;
         if slot.get().config.list() {
-            return Err(4353);
+            return Err(error::LIST_LOOP);
         }
-        let before = d.number(FLAGS, 0)? & 1 != 0;
+        let before = d.number(FLAGS, 0)? & BEFORE != 0;
         if before && !d.has(REF) {
-            return Err(4354);
+            return Err(error::LIST_BEFORE);
         }
         let reference = if d.has(REF) {
-            Some(sets.find(d.name(REF)?).ok_or(4355)?)
+            Some(sets.find(d.name(REF)?).ok_or(error::LIST_NAMEREF)?)
         } else {
             None
         };
@@ -290,8 +299,8 @@ impl Set {
         };
         let found = position(&slot);
         let at = if let Some(r) = reference {
-            let p = position(&r).ok_or(4357)?;
-            if cmd != 9
+            let p = position(&r).ok_or(error::LIST_REF_EXIST)?;
+            if cmd != command::ADD
                 && found
                     != if before {
                         p.checked_sub(1)
@@ -299,15 +308,19 @@ impl Set {
                         Some(p + 1)
                     }
             {
-                return Err(if cmd == 11 { EXIST } else { 4357 });
+                return Err(if cmd == command::TEST {
+                    EXIST
+                } else {
+                    error::LIST_REF_EXIST
+                });
             }
             p + usize::from(!before)
         } else {
             state.members.len()
         };
         match cmd {
-            11 => found.map(|_| ()).ok_or(EXIST),
-            10 => {
+            command::TEST => found.map(|_| ()).ok_or(EXIST),
+            command::DEL => {
                 if let Some(i) = found {
                     let (_, e) = state.members.remove(i);
                     if state.members.len() <= state.members.capacity() / 4 {
@@ -324,7 +337,7 @@ impl Set {
                     return Err(EXIST);
                 }
                 if found.is_none() && state.count >= self.config.max {
-                    return Err(4356);
+                    return Err(error::LIST_FULL);
                 }
                 let e = Element::parse(&self.config, d, now)?;
                 let old = found.map_or(0, |i| state.members[i].1.cost());

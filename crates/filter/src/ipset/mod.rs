@@ -1,7 +1,8 @@
 //! The sets of nfnetlink's ipset subsystem. A name and index keep their
-//! place across a swap. Each CPU has the contents of that place and the
-//! answer to its last lookup. A change invalidates those answers with one
-//! store. Misses go to one part of a keyed hash table.
+//! place across a swap. Each CPU has the contents of that place, the answer
+//! to its last lookup and the prefixes there are to try. A change makes all
+//! of that stale with one store. Misses go to one part of a keyed hash
+//! table.
 //!
 //! The namespace's ruleset writer serializes commands and the installation
 //! of rules. Packets can change a set at any time.
@@ -21,14 +22,56 @@ use crate::{
 mod netlink;
 mod packet;
 pub use netlink::{Dump, Reply, SUBSYSTEM};
-pub(crate) use packet::{Options, Selector};
+pub(crate) use packet::{flag, Options, Selector, INVERTED};
 
 type Result<T> = core::result::Result<T, i32>;
-const PROTOCOL: i32 = 4097;
-const EXIST: i32 = 4103;
-const FULL: i32 = 4352;
 const MEMORY: i32 = Errno::ENOMEM as i32;
 
+/// ipset's own errors, above the system's. Those from 4352 on are numbered
+/// by each type of set for itself.
+mod error {
+    pub const PROTOCOL: i32 = 4097;
+    pub const FIND_TYPE: i32 = 4098;
+    pub const MAX_SETS: i32 = 4099;
+    pub const BUSY: i32 = 4100;
+    pub const EXIST_SETNAME2: i32 = 4101;
+    pub const TYPE_MISMATCH: i32 = 4102;
+    pub const EXIST: i32 = 4103;
+    pub const INVALID_CIDR: i32 = 4104;
+    pub const INVALID_NETMASK: i32 = 4105;
+    pub const INVALID_FAMILY: i32 = 4106;
+    pub const TIMEOUT: i32 = 4107;
+    pub const REFERENCED: i32 = 4108;
+    pub const IPADDR_IPV4: i32 = 4109;
+    pub const IPADDR_IPV6: i32 = 4110;
+    pub const COUNTER: i32 = 4111;
+    pub const COMMENT: i32 = 4112;
+    pub const INVALID_MARKMASK: i32 = 4113;
+    pub const SKBINFO: i32 = 4114;
+    pub const BITMASK_NETMASK_EXCL: i32 = 4115;
+
+    pub const HASH_FULL: i32 = 4352;
+    pub const HASH_ELEM: i32 = 4353;
+    pub const INVALID_PROTO: i32 = 4354;
+    pub const MISSING_PROTO: i32 = 4355;
+    pub const HASH_RANGE_UNSUPPORTED: i32 = 4356;
+    pub const HASH_RANGE: i32 = 4357;
+
+    pub const BITMAP_RANGE: i32 = 4352;
+    pub const BITMAP_RANGE_SIZE: i32 = 4353;
+
+    pub const LIST_NAME: i32 = 4352;
+    pub const LIST_LOOP: i32 = 4353;
+    pub const LIST_BEFORE: i32 = 4354;
+    pub const LIST_NAMEREF: i32 = 4355;
+    pub const LIST_FULL: i32 = 4356;
+    pub const LIST_REF_EXIST: i32 = 4357;
+}
+use error::{EXIST, PROTOCOL};
+
+/// The flags of sets and elements.
+const BEFORE: u32 = 1;
+const PHYSDEV: u32 = 2;
 const NOMATCH: u32 = 4;
 const COUNTERS: u32 = 8;
 const COMMENT: u32 = 16;
@@ -121,7 +164,7 @@ impl Config {
                 key.ip[0] as u32
             };
             if !(lo..=hi).contains(&index) {
-                return Err(FULL);
+                return Err(error::BITMAP_RANGE);
             }
         }
         if matches!(self.fields()[0], Ip | Net) {
@@ -134,7 +177,7 @@ impl Config {
                 || self.fields() == [Mac]
                 || (self.fields() == [Ip, Mark] && key.mark == 0))
         {
-            return Err(4353);
+            return Err(error::HASH_ELEM);
         }
         Ok(())
     }
@@ -410,7 +453,7 @@ impl Set {
         }
         if old.is_none() && state.count >= self.config.max {
             if self.config.flags & FORCE == 0 {
-                return Err(FULL);
+                return Err(error::HASH_FULL);
             }
             drop(map);
             // Start in a part chosen by the incoming key's secret hash.
@@ -464,7 +507,10 @@ impl Set {
 #[derive(Default)]
 struct Local {
     set: Option<Arc<Set>>,
+    /// What the last lookup found, and the prefixes in the set from the
+    /// most specific on, each with the generation it is of.
     last: Option<(u64, Key, bool)>,
+    prefixes: Option<(u64, Vec<Prefix>)>,
 }
 
 /// A rule or a list holds a reference to a slot, even through a swap.
@@ -479,7 +525,7 @@ impl Slot {
         for local in self.local.iter() {
             *local.lock() = Local {
                 set: Some(set.clone()),
-                last: None,
+                ..Local::default()
             };
         }
     }

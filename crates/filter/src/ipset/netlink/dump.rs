@@ -61,7 +61,7 @@ impl Dump {
             .collect();
         Self {
             header: Header {
-                kind: message_type(SUBSYSTEM, 7),
+                kind: message_type(SUBSYSTEM, command::LIST),
                 flags: flags::MULTI,
                 ..h
             },
@@ -83,9 +83,9 @@ impl Dump {
                 ..Generic::default()
             };
             if !writer.message(self.header, &body, |o| {
-                o.u8(1, self.proto);
+                o.u8(VERSION, self.proto);
                 o.string(SETNAME, &entry.named.name);
-                if self.flags & 2 != 0 {
+                if self.flags & flag::LIST_SETNAME != 0 {
                     return;
                 }
                 if !cursor.started {
@@ -96,7 +96,7 @@ impl Dump {
                     o.nested(DATA | NESTED, |d| entry.describe(d));
                     cursor.started = true;
                 }
-                if self.flags & 4 == 0 {
+                if self.flags & flag::LIST_HEADER == 0 {
                     o.nested(ADT | NESTED, |list| {
                         done = entry.elements(list, &mut cursor, self.now)
                     });
