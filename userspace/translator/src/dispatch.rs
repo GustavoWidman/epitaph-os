@@ -45,6 +45,7 @@ struct Text {
     live: AtomicBool,
     next: AtomicPtr<Text>,
     address: usize,
+    len: usize,
     unit: Unit,
     older: Option<usize>,
 }
@@ -55,7 +56,7 @@ impl Text {
     fn patch(&self, link: Link, target: Option<usize>) {
         let from = self.address + link.offset;
         let bytes = link.encoding(HOST, from, target).unwrap();
-        assert!(link.offset + bytes.len() <= self.unit.text.code.len());
+        assert!(link.offset + bytes.len() <= self.len);
         // Only the displacement of an x86 E9 changes. Its opcode was
         // installed before publication. On Arm replace one complete B.
         let field = from + bytes.len() - size_of::<u32>();
@@ -142,7 +143,7 @@ impl Cache {
             }
             self.retired.pop_front();
             let old = self.text.remove(&address).unwrap();
-            self.arena.free(address, old.unit.text.code.len());
+            self.arena.free(address, old.len);
         }
     }
 
@@ -207,7 +208,7 @@ impl Cache {
     fn install(
         &mut self,
         pc: u64,
-        unit: Unit,
+        mut unit: Unit,
         mut storage: Arc<MaybeUninit<Text>>,
     ) -> Option<usize> {
         let len = unit.text.code.len();
@@ -224,6 +225,9 @@ impl Cache {
         // it until both the copy and instruction maintenance have finished.
         unsafe { core::ptr::copy_nonoverlapping(unit.text.code.as_ptr(), address as *mut u8, len) }
         publish(address, len);
+        // The arena owns the executable bytes. Recovery only needs
+        // their bounds and the per-instruction metadata.
+        unit.text.code = Vec::new();
         let older = self.index.insert(pc, address);
         if let Some(old) = older {
             self.unlink(pc, old);
@@ -231,6 +235,7 @@ impl Cache {
         assert!(unit.stops.len() < align_of::<Text>());
         Arc::get_mut(&mut storage).unwrap().write(Text {
             address,
+            len,
             unit,
             older,
             pc,
@@ -432,6 +437,9 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
         return false;
     };
     let offset = pc - text.address;
+    if offset >= text.len {
+        return false;
+    }
     #[cfg(target_arch = "aarch64")]
     if info.si_signo == 7 && info.si_code == 1 {
         if let Ok(i) = text.unit.alignment.binary_search_by_key(&offset, |a| a.0) {
@@ -443,7 +451,7 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
             return true;
         }
     }
-    let Some(site) = text.unit.text.site(offset) else {
+    let Some(site) = translate::Site::find(&text.unit.text.sites, offset) else {
         return false;
     };
     let address = info._sifields[0];

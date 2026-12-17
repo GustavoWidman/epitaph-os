@@ -246,8 +246,16 @@ impl Block {
         if offset >= self.code.len() {
             return None;
         }
-        let after = self.sites.partition_point(|s| s.offset <= offset);
-        self.sites.get(after.checked_sub(1)?).copied()
+        Site::find(&self.sites, offset)
+    }
+}
+
+impl Site {
+    /// Find the instruction for an offset inside an installed code span.
+    /// The caller checks the span length after releasing the code buffer.
+    pub fn find(sites: &[Self], offset: usize) -> Option<Self> {
+        let after = sites.partition_point(|s| s.offset <= offset);
+        sites.get(after.checked_sub(1)?).copied()
     }
 }
 
