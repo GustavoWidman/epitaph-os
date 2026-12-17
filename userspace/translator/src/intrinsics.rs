@@ -10,9 +10,29 @@ struct Word(MaybeUninit<u64>);
 
 #[no_mangle]
 unsafe extern "C" fn memset(dst: *mut c_void, value: i32, len: usize) -> *mut c_void {
+    #[cfg(target_arch = "aarch64")]
+    let start = {
+        let full = len & !63;
+        if full != 0 {
+            // SAFETY: every pair is contained in the requested writable
+            // span. The two stores repeat the low byte of the C int.
+            unsafe {
+                core::arch::asm!(
+                    "dup v0.16b, {value:w}",
+                    "2:", "stp q0, q0, [{out}], #32", "stp q0, q0, [{out}], #32",
+                    "subs {n}, {n}, #64", "b.ne 2b",
+                    value = in(reg) value, out = inout(reg) dst => _,
+                    n = inout(reg) full => _, out("v0") _, options(nostack),
+                );
+            }
+        }
+        full
+    };
+    #[cfg(target_arch = "x86_64")]
+    let start = 0;
     let end = len & !7;
     let fill = u64::from_ne_bytes([value as u8; 8]);
-    for i in (0..end).step_by(8) {
+    for i in (start..end).step_by(8) {
         // SAFETY: Word has alignment one and fits before end.
         unsafe {
             dst.byte_add(i)
@@ -37,7 +57,28 @@ unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, len: usize) ->
 unsafe extern "C" fn memmove(dst: *mut c_void, src: *const c_void, len: usize) -> *mut c_void {
     let back = dst.addr().wrapping_sub(src.addr()) < len;
     let end = len & !7;
-    for n in (0..end).step_by(8) {
+    #[cfg(target_arch = "aarch64")]
+    let start = if !back && len >= 64 {
+        let full = len & !63;
+        // SAFETY: only whole chunks in the forward-safe direction.
+        // Both loads precede the stores in case the ranges overlap.
+        unsafe {
+            core::arch::asm!(
+                "2:", "ldp q0, q1, [{src}], #32", "ldp q2, q3, [{src}], #32",
+                "stp q0, q1, [{dst}], #32", "stp q2, q3, [{dst}], #32",
+                "subs {n}, {n}, #64", "b.ne 2b",
+                src = inout(reg) src => _, dst = inout(reg) dst => _,
+                n = inout(reg) full => _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _, options(nostack),
+            );
+        }
+        full
+    } else {
+        0
+    };
+    #[cfg(target_arch = "x86_64")]
+    let start = 0;
+    for n in (start..end).step_by(8) {
         let i = if back { len - n - 8 } else { n };
         // SAFETY: the entire word is in both ranges. Read before writing
         // even when the separation is smaller than a word.
