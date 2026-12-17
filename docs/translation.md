@@ -12,7 +12,7 @@ unwinder, dynamic relocations or Rust standard library.
 
 [translate](../crates/translate/src/lib.rs) takes the two instruction sets,
 host features, a guest PC and a byte slice. It uses `alloc` and forbids unsafe
-code. The optional `persist` feature adds the binary unit codec. The
+code. The crate also includes a bounded binary codec for persisted units. The
 decoders follow the
 [AMD64 APM, volume 3](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24594.pdf),
 [Intel SDM, volume 2](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
@@ -278,18 +278,40 @@ in none of the fenced or locked rounds.
 
 ## Reusing units across exec
 
-Set `EPITAPH_TRANSLATOR_CACHE` to an existing directory in the guest before
-starting a translated program. For example, create a private directory
+Set `EPITAPH_TRANSLATOR_CACHE` to an existing private directory in the guest
+before starting a translated program. For example, create one directory per user
 with `mkdir -m 700 "$HOME/translations"` and run
-`export EPITAPH_TRANSLATOR_CACHE="$HOME/translations"`. Use a directory
-whose contents and parent path you trust as executable code. The file
-checksum detects damage but cannot authenticate the writer. Unset the
-variable to disable both reads and writes. To clear the cache, stop
-writers and remove `units-arm`, `units-x86` and their `.tmp[0-3]` files
-from that directory. An empty value disables caching too.
+`export EPITAPH_TRANSLATOR_CACHE="$HOME/translations"`. Only the first
+`EPITAPH_TRANSLATOR_CACHE=` entry in the environment is read, matching
+`getenv`, even if it is empty or longer than 4,000 bytes. Unset the variable or
+set it to an empty value to disable both reads and writes. To clear the cache,
+stop writers and remove `units-arm`, `units-x86` and any `units-*.tmp.*` files
+from that directory.
+
+Because cached files supply native machine code, the directory must be dedicated
+to one user and never writable by a sandboxed or less-trusted process that
+shares it with a trusted process. The file checksum detects damage only and does
+not authenticate the writer. The runtime enforces the following trust policy:
+
+- Caching is disabled with no filesystem I/O when `AT_SECURE` (auxiliary vector
+  type 23) is nonzero, or when the real and effective user or group IDs differ.
+- The directory is opened once before guest entry with
+  `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, rejecting a symlink in any path
+  component (`openat2` with `RESOLVE_NO_SYMLINKS`, falling back to a
+  component-by-component `openat` walk with `O_NOFOLLOW` on `ENOSYS`). It must
+  be a directory owned by the effective UID with no group or other write bits
+  (`mode & 0o022 == 0`); otherwise the cache stays off.
+- Every subsequent `openat`, `renameat` and `unlinkat` runs strictly relative to
+  that directory descriptor. The path string is never resolved again.
+- After opening the snapshot, `fstat` must report a regular file owned by the
+  effective UID with `mode & 0o022 == 0` and `nlink == 1`, and the read length
+  comes from `fstat`. Otherwise the snapshot is ignored.
+- At publication, the write is skipped if the effective UID differs from the one
+  observed when the directory was opened.
 
 The [archive](../userspace/translator/src/archive.rs) reads a bounded
-snapshot before guest entry, closes the descriptor and indexes the
+snapshot before guest entry, closes the snapshot descriptor (keeping the
+`O_CLOEXEC` directory descriptor for publication) and indexes the
 records in memory. Its header identifies the linker build ID, format,
 guest ABI, both architectures and all emitter features. The lookup
 includes the memory ordering mode and promotion tier. A page offset and
@@ -314,17 +336,21 @@ and resolves links. Each process collects its own visits and promotes
 at the same threshold. A promoted graph also carries the successor
 counts used to select its nodes. A different profile triggers compilation.
 
-New templates enter the memory buffer before link patching. Exit and
-exec calls write dirty snapshots to an exclusively created temporary
-file and rename a complete write into place. Concurrent readers get one
-complete version. Concurrent writers can lose additions when the last
-rename wins. A signal can discard unflushed work. Each host has a
-limit of 8 MiB per snapshot and evicts the oldest complete records in
-batches. Four temporary names per host bound space during concurrent
-writes. If killed writers leave all four occupied, remove the temporary
-files with writers stopped to resume publication. The XXH3 checksum
-covers the header and all records. A failed read, a different build or
-a checksum mismatch starts an empty cache.
+New templates enter the memory buffer before link patching. Units whose direct
+branch targets fall outside the guest user address range or wrap around are not
+cached because their back-edge poll placement depends on the load address.
+`exit_group`, the `exit` of the last live thread, `execve` and `execveat` flush
+dirty snapshots (individual non-final thread exits do not). Publication writes
+to an exclusively created temporary file named with the PID and 64 random bits,
+calls `fsync`, and renames the complete file into place relative to the pinned
+directory descriptor so a killed writer cannot block later writes. Concurrent
+readers get one complete version. Concurrent writers can lose additions when the
+last rename wins. A signal can discard unflushed work. Each host has a limit of
+8 MiB per snapshot and evicts the oldest complete records in batches. A
+hand-written bounded binary format validates every length, discriminant,
+register index and link offset before use, and an FNV-1a 64-bit checksum covers
+the header and all records. A failed read, a different build or a checksum
+mismatch starts an empty cache.
 `EPITAPH_TRANSLATE_LOG=1` reports generated, restored and relocated
 unit counts at flush time. In the four-CPU cache test, x86 `true` on Arm
 generated 2,803 units with an empty directory. Arm `true` on x86 generated
@@ -419,10 +445,10 @@ timestamps, replacement by rename and truncation. It maps a text
 fixture at two different addresses and checks the fault PC, saved
 registers and resumption across a page boundary. Writable and anonymous
 copies of the same instructions must still miss after becoming executable.
-Run
-`cargo test -p translate --all-features` to compare relocated units
-with fresh output from both emitters. The vectors example also checks
-every single-bit flip and truncation of a sample archive.
+Run `cargo test -p translate` to compare relocated units with fresh output from
+both emitters, including the seeded randomized differential test across all four
+guest/host pairs and every tier. The vectors example also checks every
+single-bit flip and truncation of a sample archive.
 
 The [inventory test](../crates/translate/src/tests/inventory.rs) enumerates
 legacy long-mode opcodes in the independent decoder's MMX, FXSR,
@@ -540,14 +566,15 @@ Off uses the cache-capable translator with the variable unset.
 | x86 TCG | cold | 120.040 | 643.982 | 379.135 | 74.333 |
 | x86 TCG | warm | 119.002 | 570.983 | 277.483 | 72.290 |
 
-On Arm a warm `true` took 24.1% of its cold time, a 4.16× speedup.
-Cold time includes saving the snapshot and was 0.87 ms above the same
-build with the cache off. The x86 virtual machine took 73.2% of cold
-time on a hit. Neither direction reached a fifth of cold time.
-A tiny static program has little translation to amortize the directory
-lookup and snapshot handling. In the cold script the first `true` can
-reuse library code from Bash. The other 199 calls can also reuse code
-from the first `true` in both runs.
+On Arm, translated entry time increased from 23.583 µs (base) to 27.750 µs with
+the cache off and about 32 µs with the cache enabled (32.416 µs cold, 31.916 µs
+warm). A tiny static program has little translation to amortize the directory
+lookup and snapshot handling. For dynamic `true`, a warm run took 24.1% of its
+cold time (a 4.16× speedup); cold time includes saving the snapshot and was
+0.87 ms above the same build with the cache off. The x86 virtual machine took
+73.2% of cold time on a hit. Neither direction reached a fifth of cold time. In
+the cold script the first `true` can reuse library code from Bash. The other 199
+calls can also reuse code from the first `true` in both runs.
 
 The concurrent `exits` workload runs 100,000 calls per worker on Arm
 and 10,000 on x86 while another thread executes 4,096 distinct
@@ -609,24 +636,33 @@ the native and translated costs on x86.
 
 #### Variation between boots
 
-Taking spread as the highest minus the lowest base ratio, the Arm
-medians for `sha256sum` and Lua exceeded the base median by more than
-one spread in both modes. On emulated x86 only cold zstd crossed that
-threshold. The ranges include changes in the native denominator. For
-example, on Arm the median native net time for `sha256sum` was 574 ms in
-the base group and 415 ms in the warm group. The corresponding translated
-times were 258 ms and 225 ms.
+In the Arm table above, three workloads regressed noticeably against base:
+`sha256sum` rose from 0.450 (0.443–0.486) to 0.540 cold (0.528–0.554) and 0.542
+warm (0.537–0.554), `sha256` rose from 0.554 (0.531–0.644) to 0.650 cold
+(0.605–0.652) and 0.649 warm (0.647–0.650), and Lua stayed 4% above base
+(3.620 to 3.772 cold and 3.767 warm; 3–4% in the paired rerun below). For
+`sha256sum` both cold and warm ranges do not overlap base, and for `sha256` the
+warm range does not overlap base. Taking spread as the highest minus the lowest
+base ratio, on emulated x86 only cold `zstd` exceeded the base median by more
+than one spread. The ranges include changes in the native denominator. For
+example, on Arm the median native net time for `sha256sum` was 574 ms in the
+base group and 415 ms in the warm group, while the corresponding translated times
+were 258 ms and 225 ms.
 
-A second comparison alternated the two builds in three pairs of boots,
-reversing the order in the middle pair. It used the same counts and
-sampling method. On Arm the `sha256sum` ratios were 0.548 base, 0.552 cold
-and 0.544 warm. OpenSSL SHA-256 measured 0.650, 0.655 and 0.633.
-The increases fit within the respective base spreads of 0.026 and
-0.017. Lua still measured 3.712 cold and 3.698 warm against
-3.577 on the base (3.541–3.602). On emulated x86 the paired zstd
-comparison measured 2.799 cold and 3.290 warm against 2.404 on the
-base (2.057–3.739). Only Lua remained more than a base spread above
-the median in the paired comparisons.
+A second comparison alternated the two builds in three pairs of boots, reversing
+the order in the middle pair, with the same counts and sampling method (only the
+base spread/range and the three-boot medians were recorded):
+
+| Host | Workload | Base (range or spread) | Cold | Warm |
+| --- | --- | ---: | ---: | ---: |
+| Arm | `sha256sum` | 0.548 (spread 0.026) | 0.552 | 0.544 |
+| Arm | `sha256` | 0.650 (spread 0.017) | 0.655 | 0.633 |
+| Arm | `lua` | 3.577 (3.541–3.602) | 3.712 | 3.698 |
+| x86 TCG | `zstd` | 2.404 (2.057–3.739) | 2.799 | 3.290 |
+
+In the paired rerun, `sha256sum` and `sha256` stayed within one base spread of
+the base median, while Lua remained 3–4% above base (3.712 cold and 3.698 warm
+against 3.577 base).
 
 ### Linux and polling comparison
 
