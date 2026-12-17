@@ -211,3 +211,21 @@ fn exact_rounding_records_discarded_fractions() {
         assert_eq!(cpu.slots[crate::FPSR as usize], flags);
     }
 }
+
+#[test]
+fn scalar_integer_comparisons_use_the_selected_signedness() {
+    let mut cpu = Cpu::new();
+    let v = VECTOR as usize;
+    cpu.slots[v] = u64::MAX;
+    for (instruction, rhs, mask) in [
+        (0x7ee13402u32, 1, u64::MAX),     // CMHI
+        (0x5ee13402, 1, 0),               // CMGT
+        (0x7ee13c02, u64::MAX, u64::MAX), // CMHS
+        (0x5ee13c02, u64::MAX, u64::MAX), // CMGE
+    ] {
+        cpu.slots[v + 2] = rhs;
+        cpu.slots[v + 5] = 1;
+        cpu.run(Arm, &instruction.to_le_bytes()).unwrap();
+        assert_eq!(&cpu.slots[v + 4..v + 6], &[mask, 0]);
+    }
+}

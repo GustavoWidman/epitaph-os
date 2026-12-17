@@ -36,6 +36,15 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                 b.write(dst + half, v);
             }
         }
+        _ if w & 0xdfe0f400 == 0x5ee03400 => {
+            // CMGT, CMHI and their inclusive forms CMGE and CMHS.
+            let gt = Lane::Greater(!i.bit(29));
+            scalar(if i.bit(11) {
+                b.alu(Xor, b.lanes(gt, 64, c, a), Imm(u64::MAX))
+            } else {
+                b.lanes(gt, 64, a, c)
+            });
+        }
         _ if w & 0xfffffc00 == 0x7ee08800 => {
             // CMGE Dd,Dn,#0
             b.write(dst, b.alu(Sub, b.bit(Reg(x), 63), Imm(1)));
