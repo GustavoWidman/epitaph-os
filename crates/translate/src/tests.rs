@@ -1,0 +1,510 @@
+//! A test interpreter, including the state a failed access leaves behind.
+//! Run the same cases with and without dead result elimination.
+
+use super::*;
+use alloc::vec;
+use ir::{Op, Value::*};
+use Arch::*;
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct Cpu {
+    slots: [u64; size_of::<State>() / 8],
+    memory: [u8; 256],
+}
+
+impl Cpu {
+    fn new() -> Self {
+        Self {
+            slots: [0; size_of::<State>() / 8],
+            memory: [0; 256],
+        }
+    }
+    fn step(&mut self, i: &Instruction, pruned: bool) -> Option<()> {
+        let mut temps = vec![0; i.steps.len()];
+        let mut vector = None;
+        let mut mxcsr = None;
+        let get = |v, temps: &[u64], slots: &[u64]| match v {
+            Reg(r) => slots[r as usize],
+            Imm(c) => c,
+            Temp(t) => temps[t],
+        };
+        for (id, s) in i.steps.iter().enumerate() {
+            if pruned && !s.live {
+                continue;
+            }
+            let [x, y] = s.args.map(|v| get(v, &temps, &self.slots));
+            temps[id] = match s.op {
+                Op::SkipZero(status) if x == 0 => {
+                    if let Some(r) = status {
+                        self.slots[r as usize] = 1;
+                        self.slots[RESERVATION as usize] = 0;
+                    }
+                    self.slots[PC as usize] = y;
+                    return Some(());
+                }
+                Op::SkipZero(_) => 0,
+                Op::Commit(slot) => {
+                    self.slots[slot as usize] = x;
+                    0
+                }
+                Op::StoreQuad(high) => {
+                    let hi = get(high, &temps, &self.slots);
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..16)?;
+                    bytes[..8].copy_from_slice(&y.to_le_bytes());
+                    bytes[8..].copy_from_slice(&hi.to_le_bytes());
+                    0
+                }
+                Op::MaskedLoad(bits) => {
+                    let mut data = [0; 8];
+                    if y != 0 {
+                        let n = usize::from(bits / 8);
+                        data[..n].copy_from_slice(self.memory.get(x as usize..)?.get(..n)?);
+                    }
+                    u64::from_le_bytes(data)
+                }
+                Op::MaskedStore { bits, disabled } => {
+                    if get(disabled, &temps, &self.slots) == 0 {
+                        let n = usize::from(bits / 8);
+                        self.memory
+                            .get_mut(x as usize..)?
+                            .get_mut(..n)?
+                            .copy_from_slice(&y.to_le_bytes()[..n]);
+                    }
+                    0
+                }
+                Op::ProbeWrite => {
+                    if y == 0 {
+                        self.memory.get_mut(x as usize)?;
+                    }
+                    0
+                }
+                Op::Fence => 0,
+                Op::Sse(crate::simd::Sse::Compare(_), _) => 0,
+                Op::Sse(_, _) => unreachable!("conversion tests execute emitted code"),
+                Op::ReadMxcsr => self.slots[MXCSR as usize],
+                Op::WriteMxcsr => {
+                    if x > 0xffff {
+                        return None;
+                    }
+                    mxcsr = Some(x);
+                    0
+                }
+                Op::Transfer { load, slot } => {
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..16)?;
+                    let low = usize::from(slot);
+                    if load {
+                        vector = Some((
+                            low,
+                            [0, 8].map(|n| u64::from_le_bytes(bytes[n..n + 8].try_into().unwrap())),
+                        ));
+                    } else {
+                        bytes[..8].copy_from_slice(&self.slots[low].to_le_bytes());
+                        bytes[8..].copy_from_slice(&self.slots[low + 1].to_le_bytes());
+                    }
+                    0
+                }
+                Op::StoreExclusivePair(first, second) => {
+                    let r = |n: u8| if n == 31 { 0 } else { self.slots[n as usize] };
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..16)?;
+                    let equal =
+                        [EXPECTED, EXPECTED_HIGH]
+                            .into_iter()
+                            .enumerate()
+                            .all(|(n, slot)| {
+                                bytes[n * 8..n * 8 + 8] == self.slots[slot as usize].to_le_bytes()
+                            });
+                    if equal {
+                        bytes[..8].copy_from_slice(&r(first).to_le_bytes());
+                        bytes[8..].copy_from_slice(&r(second).to_le_bytes());
+                    }
+                    u64::from(!equal)
+                }
+                Op::ComparePair(bits) => {
+                    let len = usize::from(bits / 8);
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..2 * len)?;
+                    let read = |s: &[u8]| {
+                        let mut b = [0; 8];
+                        b[..len].copy_from_slice(s);
+                        u64::from_le_bytes(b)
+                    };
+                    let (lo, hi) = bytes.split_at_mut(len);
+                    let old = [read(lo), read(hi)];
+                    let equal = old == [0, 2].map(|r| self.slots[r] & ir::mask(bits));
+                    if equal {
+                        lo.copy_from_slice(&self.slots[3].to_le_bytes()[..len]);
+                        hi.copy_from_slice(&self.slots[1].to_le_bytes()[..len]);
+                    } else {
+                        self.slots[0] = old[0];
+                        self.slots[2] = old[1];
+                    }
+                    self.slots[Z as usize] = u64::from(equal);
+                    return Some(());
+                }
+                Op::Atomic(bits, kind) => {
+                    let len = usize::from(bits / 8);
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..len)?;
+                    let mut value = [0; 8];
+                    value[..len].copy_from_slice(bytes);
+                    let old = u64::from_le_bytes(value);
+                    let next = match kind {
+                        ir::Atomic::Add => old.wrapping_add(y),
+                        ir::Atomic::And => old & y,
+                        ir::Atomic::Or => old | y,
+                        ir::Atomic::Xor => old ^ y,
+                        ir::Atomic::Swap => y,
+                        ir::Atomic::Compare(r)
+                            if old == self.slots[r as usize] & ir::mask(bits) =>
+                        {
+                            y
+                        }
+                        ir::Atomic::Compare(_) => old,
+                    };
+                    bytes.copy_from_slice(&next.to_le_bytes()[..len]);
+                    old
+                }
+                Op::SignedFloat(bits) => {
+                    if bits == 64 {
+                        (x as i64 as f64).to_bits()
+                    } else {
+                        (x as i64 as f32).to_bits().into()
+                    }
+                }
+                Op::Float(op, bits) => {
+                    use crate::simd::Float::*;
+                    if bits == 64 {
+                        let (a, b) = (f64::from_bits(x), f64::from_bits(y));
+                        match op {
+                            Add => a + b,
+                            Sub => a - b,
+                            Mul => a * b,
+                            Div => a / b,
+                            Sqrt => b.sqrt(),
+                        }
+                        .to_bits()
+                    } else {
+                        let (a, b) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
+                        match op {
+                            Add => a + b,
+                            Sub => a - b,
+                            Mul => a * b,
+                            Div => a / b,
+                            Sqrt => b.sqrt(),
+                        }
+                        .to_bits()
+                        .into()
+                    }
+                }
+                Op::Compute(op) => op.eval(x, y),
+                Op::Population => u64::from(x.count_ones()),
+                Op::Crc { bits, castagnoli } => {
+                    let mut crc = x as u32;
+                    for i in 0..bits {
+                        let bit = (crc ^ (y >> i) as u32) & 1;
+                        crc = (crc >> 1) ^ (bit.wrapping_neg() & ir::polynomial(castagnoli));
+                    }
+                    u64::from(crc)
+                }
+                Op::IndexedLoad(bits, _) | Op::Load(bits, _) | Op::Store(bits, _) => {
+                    let x = match s.op {
+                        Op::IndexedLoad(_, scaled) => x.wrapping_add(y.wrapping_mul(if scaled {
+                            u64::from(bits / 8)
+                        } else {
+                            1
+                        })),
+                        Op::Load(_, offset) | Op::Store(_, offset) => {
+                            x.wrapping_add_signed(i64::from(offset))
+                        }
+                        _ => unreachable!(),
+                    };
+                    let len = usize::from(bits / 8);
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..len)?;
+                    let mut data = [0u8; 8];
+                    if matches!(s.op, Op::Load(..) | Op::IndexedLoad(..)) {
+                        data[..len].copy_from_slice(bytes)
+                    } else {
+                        bytes.copy_from_slice(&y.to_le_bytes()[..len])
+                    }
+                    u64::from_le_bytes(data)
+                }
+            };
+        }
+        let writes: Vec<_> = i
+            .writes
+            .iter()
+            .map(|&(r, v)| (r, get(v, &temps, &self.slots)))
+            .collect();
+        if let Some((slot, pair)) = vector {
+            self.slots[slot..slot + 2].copy_from_slice(&pair);
+        }
+        if let Some(x) = mxcsr {
+            self.slots[MXCSR as usize] = x;
+        }
+        for (r, x) in writes {
+            self.slots[r as usize] = x
+        }
+        Some(())
+    }
+    fn run(&mut self, arch: Arch, code: &[u8]) -> Result<Exit, u64> {
+        let (mut block, exit) = decode(arch, 0, code).map_err(|e| e.pc)?;
+        let mut reference = self.clone();
+        let execute = |cpu: &mut Cpu, list: &[Instruction], pruned: bool| {
+            for i in list {
+                cpu.step(i, pruned).ok_or(i.pc)?;
+            }
+            Ok(exit)
+        };
+        let expected = execute(&mut reference, &block, false);
+        ir::prune(&mut block);
+        let actual = execute(self, &block, true);
+        assert_eq!(actual, expected);
+        assert_eq!(self, &reference);
+        actual
+    }
+}
+
+fn random(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+#[test]
+fn arithmetic_flags() {
+    let mut seed = 0xa18d_6a78;
+    for _ in 0..2048 {
+        let (x, y) = (random(&mut seed), random(&mut seed));
+        for (sub, xop, arm) in [(false, 0x01, 0xab010000u32), (true, 0x29, 0xeb010000)] {
+            for arch in [Arm, X86] {
+                let mut cpu = Cpu::new();
+                cpu.slots[..2].copy_from_slice(&[x, y]);
+                let bytes = arm.to_le_bytes();
+                let x86 = [0x48, xop, 0xc8];
+                cpu.run(arch, if arch == Arm { &bytes } else { &x86 })
+                    .unwrap();
+                let (result, carry) = if sub {
+                    x.overflowing_sub(y)
+                } else {
+                    x.overflowing_add(y)
+                };
+                let overflow = if sub {
+                    (x as i64).overflowing_sub(y as i64).1
+                } else {
+                    (x as i64).overflowing_add(y as i64).1
+                };
+                assert_eq!(cpu.slots[0], result);
+                assert_eq!(
+                    cpu.slots[C as usize],
+                    u64::from(carry ^ (sub && arch == Arm))
+                );
+                assert_eq!(cpu.slots[Z as usize], u64::from(result == 0));
+                assert_eq!(cpu.slots[N as usize], result >> 63);
+                assert_eq!(cpu.slots[V as usize], u64::from(overflow));
+                if arch == X86 {
+                    assert_eq!(
+                        cpu.slots[P as usize],
+                        u64::from((result as u8).count_ones().is_multiple_of(2))
+                    );
+                    assert_eq!(cpu.slots[A as usize], ((result ^ x ^ y) >> 4) & 1)
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fault_precedes_overwrite() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = u64::MAX;
+    cpu.slots[1] = 256;
+    // ADD RAX,1; MOV EDX,[RCX]; XOR EAX,EAX
+    assert_eq!(
+        cpu.run(X86, &[0x48, 0x83, 0xc0, 1, 0x8b, 0x11, 0x31, 0xc0]),
+        Err(4)
+    );
+    assert_eq!(cpu.slots[C as usize], 1);
+    assert_eq!(cpu.slots[0], 0);
+}
+
+#[test]
+fn addressing_and_partial_registers() {
+    let mut cpu = Cpu::new();
+    // MOV dword [RIP+8],42; MOV AH,[RIP+2]
+    cpu.slots[0] = u64::MAX;
+    cpu.run(
+        X86,
+        &[0xc7, 5, 8, 0, 0, 0, 42, 0, 0, 0, 0x8a, 0x25, 2, 0, 0, 0],
+    )
+    .unwrap();
+    assert_eq!(cpu.memory[18], 42);
+    assert_eq!(cpu.slots[0], 0xffff_ffff_ffff_2aff);
+    // STP X29,X30,[SP,#-16]!; LDP X0,X1,[SP],#16
+    cpu.slots[29..32].copy_from_slice(&[15, 27, 208]);
+    cpu.run(Arm, &[0xfd, 0x7b, 0xbf, 0xa9, 0xe0, 7, 0xc1, 0xa8])
+        .unwrap();
+    assert_eq!(&cpu.slots[..2], &[15, 27]);
+    assert_eq!(cpu.slots[31], 208);
+}
+
+#[test]
+fn x86_lengths_and_registers() {
+    use iced_x86::{Decoder, DecoderOptions, Register};
+    let mut seed = 42;
+    for _ in 0..4096 {
+        let mut bytes = [0; 15];
+        for byte in &mut bytes {
+            *byte = random(&mut seed) as u8
+        }
+        bytes[0] = 0x48 | (bytes[0] & 7);
+        bytes[1] = 0x8b;
+        let reference = Decoder::new(64, &bytes, DecoderOptions::NONE).decode();
+        let b = Builder::new(X86);
+        assert_eq!(x86::read(&b, 0, &bytes), Some(reference.len()));
+        assert_eq!(
+            b.finish(0).writes[0].0,
+            reference.op0_register() as u8 - Register::RAX as u8
+        );
+    }
+}
+
+#[test]
+fn arm_arithmetic_opcodes() {
+    use yaxpeax_arch::{Decoder, U8Reader};
+    use yaxpeax_arm::armv8::a64::{InstDecoder, Opcode};
+    let mut seed = 88;
+    for _ in 0..4096 {
+        let word = 0x11000000 | (random(&mut seed) as u32 & 0xe07fffff);
+        let bytes = word.to_le_bytes();
+        let reference = InstDecoder::default()
+            .decode(&mut U8Reader::new(&bytes))
+            .unwrap();
+        let b = Builder::new(Arm);
+        assert_eq!(arm::read(&b, 0, &bytes), Some(4));
+        let i = b.finish(0);
+        let flags = i.writes.iter().any(|&(r, _)| r == C);
+        let sub = i
+            .steps
+            .iter()
+            .any(|s| matches!(s.op, Op::Compute(ir::Alu::Sub)));
+        // ADD/SUB of zero can fold away.
+        if word & 0x3ffc00 != 0 {
+            assert_eq!(sub, matches!(reference.opcode, Opcode::SUB | Opcode::SUBS))
+        }
+        assert_eq!(
+            flags,
+            matches!(reference.opcode, Opcode::ADDS | Opcode::SUBS)
+        );
+    }
+}
+
+#[test]
+fn repeat_checks_count_before_touching_memory() {
+    let mut cpu = Cpu::new();
+    cpu.slots[7] = u64::MAX;
+    cpu.run(X86, &[0xf3, 0x48, 0xab]).unwrap();
+    assert_eq!(cpu.slots[PC as usize], 3);
+    cpu.slots[1] = 2;
+    cpu.slots[7] = 24;
+    cpu.slots[0] = 1;
+    cpu.slots[D as usize] = 1;
+    for pc in [0, 3] {
+        cpu.run(X86, &[0xf3, 0x48, 0xab]).unwrap();
+        assert_eq!(cpu.slots[PC as usize], pc)
+    }
+    assert_eq!((cpu.memory[16], cpu.memory[24], cpu.slots[7]), (1, 1, 8))
+}
+
+#[test]
+fn shifts_preserve_flags_for_a_masked_zero_count() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = u64::MAX;
+    cpu.slots[C as usize..=A as usize].fill(1);
+    cpu.run(X86, &[0x48, 0xc1, 0xe8, 64]).unwrap();
+    assert_eq!(cpu.slots[0], u64::MAX);
+    assert_eq!(&cpu.slots[C as usize..=A as usize], &[1; 6])
+}
+
+#[test]
+fn high_half_and_overflow() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = u64::MAX;
+    cpu.slots[1] = 2;
+    cpu.run(X86, &[0x48, 0xf7, 0xe1]).unwrap();
+    assert_eq!(
+        (cpu.slots[2], cpu.slots[0], cpu.slots[V as usize]),
+        (1, u64::MAX - 1, 1)
+    );
+    cpu.run(X86, &[0x48, 0xf7, 0xe9]).unwrap();
+    assert_eq!(
+        (cpu.slots[2], cpu.slots[0], cpu.slots[C as usize]),
+        (u64::MAX, u64::MAX - 3, 0)
+    );
+    cpu.run(Arm, &0x9bc17c02u32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[2], 1);
+}
+
+#[test]
+fn arm_division_is_total() {
+    for (x, y, expected) in [
+        (7, 0, 0),
+        (i64::MIN, -1, i64::MIN),
+        (-19, 4, -4),
+        (10, -3, -3),
+    ] {
+        let mut cpu = Cpu::new();
+        cpu.slots[1] = x as u64;
+        cpu.slots[2] = y as u64;
+        cpu.run(Arm, &0x9ac20c21u32.to_le_bytes()).unwrap();
+        assert_eq!(cpu.slots[1], expected as u64)
+    }
+}
+
+#[test]
+fn carry_in_breaks_ties() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = 8;
+    cpu.slots[1] = u64::MAX;
+    cpu.slots[C as usize] = 1;
+    cpu.run(X86, &[0x48, 0x11, 0xc8]).unwrap();
+    assert_eq!((cpu.slots[0], cpu.slots[C as usize]), (8, 1));
+    cpu.slots[1] = 8;
+    cpu.run(X86, &[0x48, 0x19, 0xc8]).unwrap();
+    assert_eq!((cpu.slots[0], cpu.slots[C as usize]), (u64::MAX, 1))
+}
+
+#[test]
+fn locked_add_and_compare() {
+    let mut cpu = Cpu::new();
+    cpu.slots[1] = 32;
+    cpu.slots[2] = 11;
+    cpu.memory[32] = 9;
+    // LOCK XADD [RCX],EDX
+    cpu.run(X86, &[0xf0, 0x0f, 0xc1, 0x11]).unwrap();
+    assert_eq!((cpu.memory[32], cpu.slots[2]), (20, 9));
+    for (new, success) in [(20, 0), (9, 1)] {
+        // LOCK CMPXCHG [RCX],EDX
+        cpu.run(X86, &[0xf0, 0x0f, 0xb1, 0x11]).unwrap();
+        assert_eq!(
+            (cpu.memory[32], cpu.slots[0], cpu.slots[Z as usize]),
+            (new, 20, success)
+        )
+    }
+    assert!(decode(X86, 0, &[0xf0, 0x01, 0xd1]).is_err());
+}
+
+#[test]
+fn long_string_blocks_stop_at_an_instruction_boundary() {
+    let op = [0x66, 0x0f, 0x3a, 0x62, 0xca, 0x0c];
+    let bytes = op.repeat(MAX_BLOCK);
+    let (instructions, exit) = decode(X86, 0, &bytes).unwrap();
+    assert!(instructions.len() < MAX_BLOCK);
+    let next = (instructions.len() * op.len()) as u64;
+    assert_eq!(exit, Exit::Direct(next));
+    assert!(instructions
+        .last()
+        .unwrap()
+        .writes
+        .contains(&(PC, Imm(next))));
+}
+
+mod half;
