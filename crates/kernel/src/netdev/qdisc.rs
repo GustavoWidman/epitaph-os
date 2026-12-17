@@ -20,28 +20,17 @@ use queue::{Kind, Packet, Queue};
 
 pub static BACKLOG: AtomicU32 = AtomicU32::new(1000);
 pub static WEIGHT: AtomicU32 = AtomicU32::new(64);
-pub static DEFAULT: IrqSpinLock<Kind> = IrqSpinLock::new(Kind::FqCodel(queue::Fair {
-    flows: 1024,
-    quantum: 1514,
-    memory: 32 << 20,
-    batch: 64,
-    codel: queue::Codel {
-        target: 5_000_000,
-        interval: 100_000_000,
-        mtu: 1514,
-        ecn: true,
-        ce_threshold: u64::MAX,
-    },
-}));
+pub static DEFAULT: IrqSpinLock<Kind> = IrqSpinLock::new(Kind::FqCodel(queue::Fair::DEFAULT));
 
 pub fn default_queue(length: u32) -> Queue<Pending> {
     let kind = *DEFAULT.lock();
     Queue::new(
         kind,
         match kind {
-            Kind::FqCodel(_) => 10240,
-            Kind::Fq(_) | Kind::Codel(_) => 10000,
-            Kind::Bfifo => length.saturating_mul(1514),
+            Kind::FqCodel(_) => queue::Fair::LIMIT,
+            Kind::Fq(_) => queue::Pacing::LIMIT,
+            Kind::Codel(_) => queue::Codel::LIMIT,
+            Kind::Bfifo => length.saturating_mul(queue::Codel::DEFAULT.mtu),
             _ => length,
         },
     )
@@ -54,36 +43,89 @@ pub struct Local {
     pub direct: bool,
 }
 
-pub struct Pending {
+pub struct Outgoing {
     pub frame: Frame,
     pub local: Option<Local>,
 }
+/// Queued frames own either a software delivery context or the prepared
+/// device slot. Direct sends need no allocation for the software context.
+pub enum Pending {
+    Software(Box<Outgoing>),
+    Hardware(Box<super::virtio_net::TxSlot>),
+}
+
+impl Pending {
+    fn frame(&self) -> &Frame {
+        match self {
+            Self::Software(out) => &out.frame,
+            Self::Hardware(slot) => &slot.frame,
+        }
+    }
+}
+
 impl Packet for Pending {
+    fn tx_queue(&self) -> Option<u16> {
+        self.frame().tx_queue()
+    }
     fn bytes(&self) -> u32 {
-        self.frame.len() as u32
+        self.frame().bytes()
     }
     fn memory(&self) -> u32 {
-        self.bytes() + size_of::<Self>() as u32
+        let storage = match self {
+            Self::Software(out) => core::mem::size_of_val(&**out),
+            Self::Hardware(slot) => core::mem::size_of_val(&**slot),
+        };
+        self.bytes() + (size_of::<Self>() + storage) as u32
     }
     fn flow(&self) -> u32 {
-        let Some(mut flow) = net::ip::flow(&self.frame.packet) else {
+        self.frame().flow()
+    }
+    fn departure(&self) -> u64 {
+        self.frame().departure()
+    }
+    fn priority(&self) -> u32 {
+        self.frame().priority()
+    }
+    fn rate(&self) -> u64 {
+        self.frame().rate()
+    }
+    fn ecn(&self) -> u8 {
+        self.frame().ecn()
+    }
+    fn mark_ce(&mut self) {
+        match self {
+            Self::Software(out) => out.frame.mark_ce(),
+            Self::Hardware(slot) => slot.frame.mark_ce(),
+        }
+    }
+}
+
+impl Packet for Frame {
+    fn tx_queue(&self) -> Option<u16> {
+        self.packet.tx_queue
+    }
+    fn bytes(&self) -> u32 {
+        self.len() as u32
+    }
+    fn flow(&self) -> u32 {
+        let Some(mut flow) = net::ip::flow(&self.packet) else {
             return 0;
         };
         flow.spread(inet::secret(), true);
         flow.hash
     }
     fn departure(&self) -> u64 {
-        self.frame.packet.transmit.departure
+        self.packet.transmit.departure
     }
     fn priority(&self) -> u32 {
-        self.frame.packet.transmit.priority
+        self.packet.transmit.priority
     }
     fn rate(&self) -> u64 {
-        self.frame.packet.transmit.rate
+        self.packet.transmit.rate
     }
     fn ecn(&self) -> u8 {
-        let head = self.frame.packet.front();
-        match self.frame.header.ethertype {
+        let head = self.packet.front();
+        match self.header.ethertype {
             ethertype::IPV4
                 if head.len() >= 20
                     && head[0] >> 4 == 4
@@ -97,8 +139,8 @@ impl Packet for Pending {
         }
     }
     fn mark_ce(&mut self) {
-        let packet = &mut self.frame.packet;
-        if self.frame.header.ethertype == ethertype::IPV4 {
+        let packet = &mut self.packet;
+        if self.header.ethertype == ethertype::IPV4 {
             let len = usize::from(packet.front()[0] & 15) * 4;
             let bytes = packet.front_mut(len);
             bytes[1] |= 3;
@@ -229,11 +271,11 @@ impl Interface {
 
 /// Run a configured software link. Packets sent in answer to one of
 /// these join the same queue and are taken by the outermost drain.
-pub fn send(interface: &Interface, p: Pending) {
+pub fn send(interface: &Interface, p: Outgoing) {
     run(interface, Some(p));
 }
 
-fn run(interface: &Interface, incoming: Option<Pending>) {
+fn run(interface: &Interface, incoming: Option<Outgoing>) {
     let port = &interface.port;
     let mut state = port.traffic.state.lock();
     let Some(q) = state.as_mut() else {
@@ -245,15 +287,16 @@ fn run(interface: &Interface, incoming: Option<Pending>) {
             deliver(interface, p);
             return;
         }
-        if !q.running && q.queue.bypass(&p) {
+        if !q.running && q.queue.bypass(&p.frame) {
             q.running = true;
-            q.queue.sent_direct(&p);
+            q.queue.sent_direct(&p.frame);
             drop(state);
             deliver(interface, p);
             state = port.traffic.state.lock();
         } else {
             let before = q.queue.stats.drops;
-            q.queue.enqueue(p, time::now().as_nanos());
+            q.queue
+                .enqueue(Pending::Software(Box::new(p)), time::now().as_nanos());
             for _ in before..q.queue.stats.drops {
                 interface.count(Count::SendDropped);
             }
@@ -281,13 +324,16 @@ fn run(interface: &Interface, incoming: Option<Pending>) {
             q.arm(port, 0);
             return;
         };
+        let Pending::Software(p) = p else {
+            unreachable!("hardware slot on a software link");
+        };
         drop(state);
-        deliver(interface, p);
+        deliver(interface, *p);
         state = port.traffic.state.lock();
     }
 }
 
-fn deliver(interface: &Interface, p: Pending) {
+fn deliver(interface: &Interface, p: Outgoing) {
     if let Some(local) = p.local {
         inet::resume_loopback(&interface.net, p.frame.packet, local);
     } else if let Some(device) = interface.device() {

@@ -6,7 +6,7 @@
 //! to the IP input path, which finds the socket it is for, or to ARP. A
 //! packet the stack sends to another machine has its route; the next hop,
 //! the gateway or the destination itself, resolves to a MAC through the
-//! neighbor cache, and the card's queue of the sending CPU takes the
+//! neighbor cache, and the card's selected transmit queue takes the
 //! frame. What the card cannot do for a packet, its checksum or cutting a
 //! TCP super-segment, is done here.
 //!
@@ -156,7 +156,7 @@ pub fn send_frame(
             if interface.traffic.active() {
                 return super::qdisc::send(
                     interface,
-                    super::qdisc::Pending {
+                    super::qdisc::Outgoing {
                         frame: Frame { header, packet },
                         local: None,
                     },
@@ -218,7 +218,7 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
         let Frame { header, packet } = &frame;
         packet::tap_from(sender, interface, header, packet, Direction::Outgoing);
         if interface.traffic.active() {
-            return super::qdisc::send(interface, super::qdisc::Pending { frame, local: None });
+            return super::qdisc::send(interface, super::qdisc::Outgoing { frame, local: None });
         }
         interface.count(Count::Sent(interface.length_of(&frame)));
         device.transmit(frame);
