@@ -5,11 +5,13 @@ use crate::{
     endpoint,
 };
 
+/// Network functions, least preferred first. Realtek's own interface ranks
+/// below ECM, which those adapters also offer, as it has not run on one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Protocol {
     Rndis,
-    Ecm,
     Realtek,
+    Ecm,
     Ncm,
 }
 
