@@ -39,6 +39,7 @@ pub static KNOWN: &[Known] = &[
     known("NOTRACK", &[(0, 0)]),
     known("REDIRECT", &[(0, V4_RANGE)]),
     known("REJECT", &[(0, 4)]),
+    known("SET", &[(0, 64), (1, 8), (2, 16), (3, 20)]),
     known("SNAT", &[(0, V4_RANGE), (1, RANGE), (2, 44)]),
     known("TCPMSS", &[(0, 2)]),
 ];

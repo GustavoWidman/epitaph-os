@@ -1,0 +1,504 @@
+//! The sets of nfnetlink's ipset subsystem. A name and index keep their
+//! place across a swap. Each CPU has the contents of that place and the
+//! answer to its last lookup. A change invalidates those answers with one
+//! store. Misses go to one part of a keyed hash table.
+//!
+//! The namespace's ruleset writer serializes commands and the installation
+//! of rules. Packets can change a set at any time.
+
+use abi::Errno;
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
+use core::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
+
+use crate::{
+    lock::{Lock, PerCpu},
+    map::{Map, Secret},
+};
+
+mod netlink;
+mod packet;
+pub use netlink::{Dump, Reply, SUBSYSTEM};
+pub(crate) use packet::{Options, Selector};
+
+type Result<T> = core::result::Result<T, i32>;
+const PROTOCOL: i32 = 4097;
+const EXIST: i32 = 4103;
+const FULL: i32 = 4352;
+const MEMORY: i32 = Errno::ENOMEM as i32;
+
+const NOMATCH: u32 = 4;
+const COUNTERS: u32 = 8;
+const COMMENT: u32 = 16;
+const FORCE: u32 = 32;
+const SKBINFO: u32 = 64;
+const WILDCARD: u32 = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Ip,
+    Net,
+    Port,
+    Mac,
+    Mark,
+    Iface,
+    Name,
+}
+use Field::*;
+
+struct Kind {
+    name: &'static [u8],
+    revision: u8,
+    fields: &'static [Field],
+}
+
+const fn kind(name: &'static [u8], revision: u8, fields: &'static [Field]) -> Kind {
+    Kind {
+        name,
+        revision,
+        fields,
+    }
+}
+
+static KINDS: &[Kind] = &[
+    kind(b"hash:ip", 6, &[Ip]),
+    kind(b"hash:net", 7, &[Net]),
+    kind(b"hash:ip,port", 7, &[Ip, Port]),
+    kind(b"hash:net,port", 8, &[Net, Port]),
+    kind(b"hash:ip,port,ip", 6, &[Ip, Port, Ip]),
+    kind(b"hash:ip,port,net", 8, &[Ip, Port, Net]),
+    kind(b"hash:net,net", 4, &[Net, Net]),
+    kind(b"hash:net,iface", 8, &[Net, Iface]),
+    kind(b"hash:mac", 1, &[Mac]),
+    kind(b"hash:ip,mark", 3, &[Ip, Mark]),
+    kind(b"bitmap:ip", 3, &[Ip]),
+    kind(b"bitmap:ip,mac", 3, &[Ip, Mac]),
+    kind(b"bitmap:port", 3, &[Port]),
+    kind(b"list:set", 3, &[Name]),
+];
+
+#[derive(Clone)]
+struct Config {
+    kind: &'static Kind,
+    family: u8,
+    revision: u8,
+    flags: u32,
+    timeout: Option<u32>,
+    max: u32,
+    hashsize: u32,
+    bucketsize: u8,
+    initval: u32,
+    netmask: u8,
+    mask: u128,
+    markmask: u32,
+    range: Option<(u32, u32)>,
+}
+
+impl Config {
+    fn width(&self) -> u8 {
+        if self.family == 10 {
+            128
+        } else {
+            32
+        }
+    }
+    fn fields(&self) -> &'static [Field] {
+        self.kind.fields
+    }
+    fn list(&self) -> bool {
+        self.fields() == [Name]
+    }
+    fn bitmap(&self) -> bool {
+        self.range.is_some()
+    }
+    fn normalize(&self, key: &mut Key) -> Result<()> {
+        if let Some((lo, hi)) = self.range {
+            let index = if self.fields() == [Port] {
+                key.port.into()
+            } else {
+                key.ip[0] as u32
+            };
+            if !(lo..=hi).contains(&index) {
+                return Err(FULL);
+            }
+        }
+        if matches!(self.fields()[0], Ip | Net) {
+            key.ip[0] &= self.mask;
+        }
+        key.mark &= self.markmask;
+        if !self.bitmap()
+            && key.ip[0] == 0
+            && (self.fields() == [Ip]
+                || self.fields() == [Mac]
+                || (self.fields() == [Ip, Mark] && key.mark == 0))
+        {
+            return Err(4353);
+        }
+        Ok(())
+    }
+}
+
+fn mask(bits: u8, width: u8) -> u128 {
+    u128::MAX.checked_shl((width - bits) as u32).unwrap_or(0)
+}
+
+/// A zero length means a host field. Networks and interface wildcards
+/// carry their lengths so a more specific entry can take precedence.
+#[derive(Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
+struct Prefix([u8; 2], u8);
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct Key {
+    ip: [u128; 2],
+    mark: u32,
+    port: u16,
+    proto: u8,
+    prefix: Prefix,
+}
+
+impl Key {
+    fn masked(mut self, prefix: Prefix, width: u8) -> Key {
+        self.prefix = prefix;
+        for (ip, bits) in self.ip.iter_mut().zip(prefix.0) {
+            if bits != 0 {
+                *ip &= mask(bits - 1, width);
+            }
+        }
+        if prefix.1 != 0 {
+            self.ip[1] &= mask(prefix.1, 128);
+        }
+        self
+    }
+
+    fn hash(&self, secret: Secret) -> u64 {
+        let [a, b] = self.ip;
+        let Prefix([x, y], z) = self.prefix;
+        secret.hash(&[
+            a as u64,
+            (a >> 64) as u64,
+            b as u64,
+            (b >> 64) as u64,
+            u64::from(self.mark) << 32
+                | u64::from(self.port) << 16
+                | u64::from(self.proto) << 8
+                | u64::from(x),
+            u64::from(y) << 8 | u64::from(z),
+        ])
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Skb {
+    pub mark: u64,
+    pub priority: u32,
+    pub queue: u16,
+}
+
+#[derive(Default)]
+struct Extension {
+    packets: AtomicU64,
+    bytes: AtomicU64,
+    comment: Box<[u8]>,
+    skb: Skb,
+}
+
+#[derive(Default)]
+struct Element {
+    key: Key,
+    expires: u64,
+    flags: u32,
+    extra: Option<Box<Extension>>,
+    // bitmap:ip,mac indexes only the IP, and can learn the MAC later.
+    mac: AtomicU64,
+}
+
+impl Element {
+    fn expired(&self, now: u64) -> bool {
+        self.expires != 0 && self.expires <= now
+    }
+    fn cost(&self) -> usize {
+        160 + self.extra.as_ref().map_or(0, |e| 96 + e.comment.len())
+    }
+}
+
+fn expires(now: u64, seconds: u32) -> u64 {
+    if seconds == 0 {
+        0
+    } else {
+        now.saturating_add(u64::from(seconds) * 1_000_000_000)
+    }
+}
+
+/// Rules, set headers and elements share the namespace's allowance.
+#[derive(Default)]
+struct Budget(AtomicUsize);
+
+impl Budget {
+    fn change(&self, old: usize, new: usize, limit: usize) -> Result<()> {
+        if new <= old {
+            self.0.fetch_sub(old - new, Relaxed);
+            return Ok(());
+        }
+        self.0
+            .try_update(Relaxed, Relaxed, |used| {
+                used.checked_add(new - old).filter(|&n| n <= limit)
+            })
+            .map(|_| ())
+            .map_err(|_| MEMORY)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    count: u32,
+    cost: usize,
+    prefixes: BTreeMap<Prefix, usize>,
+    members: Vec<(Named, Element)>,
+}
+
+struct Set {
+    config: Config,
+    secret: Secret,
+    limit: usize,
+    budget: Arc<Budget>,
+    state: Lock<State>,
+    parts: Box<[Lock<Map<Element>>]>,
+    generation: AtomicU64,
+}
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        self.budget.0.fetch_sub(self.state.get_mut().cost, Relaxed);
+    }
+}
+
+impl Set {
+    fn new(config: Config, secret: Secret, budget: Arc<Budget>, limit: usize) -> Result<Arc<Self>> {
+        let parts = if config.list() {
+            0
+        } else {
+            (config.hashsize / 16).clamp(16, 1024) as usize
+        };
+        let cost = 2048 + parts * 64 + crate::lock::PerCpu::<u8>::default().iter().count() * 192;
+        budget.change(0, cost, limit)?;
+        Ok(Arc::new(Set {
+            config,
+            secret,
+            budget,
+            limit,
+            state: Lock::new(State {
+                cost,
+                ..State::default()
+            }),
+            parts: (0..parts).map(|_| Lock::default()).collect(),
+            generation: AtomicU64::new(1),
+        }))
+    }
+
+    fn part(&self, hash: u64) -> &Lock<Map<Element>> {
+        &self.parts[(hash >> 32) as usize & (self.parts.len() - 1)]
+    }
+
+    fn forget(&self, state: &mut State, e: &Element) {
+        if let Some(n) = state.prefixes.get_mut(&e.key.prefix) {
+            *n -= 1;
+            if *n == 0 {
+                state.prefixes.remove(&e.key.prefix);
+            }
+        }
+        state.count -= 1;
+        state.cost -= e.cost();
+        self.budget.0.fetch_sub(e.cost(), Relaxed);
+    }
+
+    fn purge(&self, now: u64, flush: bool) {
+        if self.config.list() {
+            let mut state = self.state.lock();
+            let mut members = core::mem::take(&mut state.members);
+            members.retain(|(_, e)| {
+                if flush || e.expired(now) {
+                    self.forget(&mut state, e);
+                    false
+                } else {
+                    true
+                }
+            });
+            state.members = members;
+        }
+        for part in &self.parts {
+            let mut state = self.state.lock();
+            let mut map = part.lock();
+            map.retain(|e| {
+                if flush || e.expired(now) {
+                    self.forget(&mut state, e);
+                    false
+                } else {
+                    true
+                }
+            });
+            if map.is_empty() {
+                *map = Map::new();
+            }
+            self.generation.fetch_add(1, Release);
+        }
+    }
+
+    fn change(&self, element: Element, add: bool, exist: bool, now: u64) -> Result<()> {
+        let key = element.key;
+        let hash = key.hash(self.secret);
+        let mut state = self.state.lock();
+        let mut map = self.part(hash).lock();
+        let same = |e: &Element| e.key == key;
+        if let Some(old) = map.get(hash, same) {
+            if !old.expired(now) && add && !exist {
+                return Err(EXIST);
+            }
+            if !old.expired(now)
+                && !add
+                && element.mac.load(Relaxed) != 0
+                && element.mac.load(Relaxed) != old.mac.load(Relaxed)
+            {
+                return if exist { Ok(()) } else { Err(EXIST) };
+            }
+            if add && !old.expired(now) {
+                if let (Some(a), Some(b)) = (&element.extra, &old.extra) {
+                    if a.packets.load(Relaxed) == u64::MAX {
+                        a.packets.store(b.packets.load(Relaxed), Relaxed);
+                    }
+                    if a.bytes.load(Relaxed) == u64::MAX {
+                        a.bytes.store(b.bytes.load(Relaxed), Relaxed);
+                    }
+                }
+            }
+        }
+        let mut old = map.remove(hash, same);
+        if !add {
+            let found = old.as_ref().is_some_and(|e| !e.expired(now));
+            if let Some(e) = old {
+                self.forget(&mut state, &e);
+                self.generation.fetch_add(1, Release);
+            }
+            return if found || exist { Ok(()) } else { Err(EXIST) };
+        }
+        if old.is_none() && state.count >= self.config.max {
+            if self.config.flags & FORCE == 0 {
+                return Err(FULL);
+            }
+            drop(map);
+            for part in &self.parts {
+                let mut part = part.lock();
+                let victim = part.iter().next().map(|e| e.key);
+                if let Some(k) = victim {
+                    old = part.remove(k.hash(self.secret), |e| e.key == k);
+                    break;
+                }
+            }
+            map = self.part(hash).lock();
+        }
+        let cost = element.cost();
+        let before = old.as_ref().map_or(0, Element::cost);
+        if let Err(error) = self.budget.change(before, cost, self.limit) {
+            drop(map);
+            if let Some(e) = old {
+                let h = e.key.hash(self.secret);
+                self.part(h).lock().insert(h, e);
+            }
+            return Err(error);
+        }
+        if let Some(e) = old {
+            if let Some(n) = state.prefixes.get_mut(&e.key.prefix) {
+                *n -= 1;
+                if *n == 0 {
+                    state.prefixes.remove(&e.key.prefix);
+                }
+            }
+        } else {
+            state.count += 1;
+        }
+        if key.prefix != Prefix::default() {
+            *state.prefixes.entry(key.prefix).or_default() += 1;
+        }
+        state.cost = state.cost - before + cost;
+        if let Some(e) = &element.extra {
+            for count in [&e.packets, &e.bytes] {
+                let _ = count.compare_exchange(u64::MAX, 0, Relaxed, Relaxed);
+            }
+        }
+        map.insert(hash, element);
+        self.generation.fetch_add(1, Release);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Local {
+    set: Option<Arc<Set>>,
+    last: Option<(u64, Key, bool)>,
+}
+
+/// A rule or a list holds a reference to a slot, even through a swap.
+pub(crate) struct Slot {
+    local: PerCpu<Lock<Local>>,
+    index: u16,
+}
+
+impl Slot {
+    fn publish(&self, set: &Arc<Set>) {
+        for local in self.local.iter() {
+            *local.lock() = Local {
+                set: Some(set.clone()),
+                last: None,
+            };
+        }
+    }
+    fn get(&self) -> Arc<Set> {
+        self.local
+            .own()
+            .lock()
+            .set
+            .as_ref()
+            .expect("published set")
+            .clone()
+    }
+}
+
+struct Named {
+    name: Box<[u8]>,
+    slot: Arc<Slot>,
+}
+
+#[derive(Default)]
+pub struct Sets {
+    slots: Lock<Vec<Option<Named>>>,
+    budget: Arc<Budget>,
+}
+
+impl Sets {
+    pub(crate) fn rules(&self, old: usize, new: usize, limit: usize) -> bool {
+        self.budget.change(old, new, limit).is_ok()
+    }
+    pub(crate) fn at(&self, index: u16) -> Option<Arc<Slot>> {
+        Some(
+            self.slots
+                .lock()
+                .get(index as usize)?
+                .as_ref()?
+                .slot
+                .clone(),
+        )
+    }
+    fn find(&self, name: &[u8]) -> Option<Arc<Slot>> {
+        self.slots
+            .lock()
+            .iter()
+            .flatten()
+            .find(|entry| entry.name.as_ref() == name)
+            .map(|entry| entry.slot.clone())
+    }
+    pub fn clear(&self) {
+        let slots = core::mem::take(&mut *self.slots.lock());
+        drop(slots);
+    }
+}

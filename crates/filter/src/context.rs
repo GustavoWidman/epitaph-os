@@ -123,6 +123,10 @@ pub struct Socket {
 
 /// What rules ask of the kernel.
 pub trait Host {
+    /// The namespace's sets, when installing iptables rules.
+    fn ipsets(&self) -> Option<&crate::ipset::Sets> {
+        None
+    }
     fn now(&self) -> Instant;
     /// Nanoseconds since 1970.
     fn clock(&self) -> u64;
@@ -175,6 +179,8 @@ pub struct Track {
 pub struct Meta {
     pub mark: u32,
     pub priority: u32,
+    /// Transmit queue requested by the SET target.
+    pub queue: Option<u16>,
     pub track: Track,
     /// Set by `meta nftrace`.
     pub trace: bool,

@@ -1,7 +1,7 @@
 //! The packet filter: nftables, connection tracking and address translation.
 //!
 //! Programs configure it with the netlink messages of `nf_tables`
-//! ([`ruleset`]), `nft_compat` ([`compat`]) and `ctnetlink`
+//! ([`ruleset`]), `nft_compat` ([`compat`]) `ipset` ([`ipset`]) and `ctnetlink`
 //! ([`conntrack`]). A batch of messages works on a copy of the ruleset that
 //! shares what it leaves alone, and the kernel publishes the copy when the
 //! whole batch is good. Packets run through the ruleset they find
@@ -27,6 +27,7 @@ pub mod context;
 pub mod data;
 pub mod expr;
 pub mod hooks;
+pub mod ipset;
 pub mod lock;
 pub mod log;
 pub mod map;
