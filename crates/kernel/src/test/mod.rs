@@ -13,7 +13,7 @@ mod dma;
 mod exec;
 mod file_map;
 mod mm;
-mod net;
+pub(crate) mod net;
 mod process;
 mod random;
 mod sched;

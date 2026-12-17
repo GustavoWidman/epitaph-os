@@ -70,6 +70,12 @@ pub struct NsCount {
 }
 
 impl NsCount {
+    /// Runs a kernel test with the lock that returning a namespace takes.
+    #[cfg(feature = "ktest")]
+    pub fn with_quotas_locked<T>(f: impl FnOnce() -> T) -> T {
+        INITIAL_QUOTAS.while_locked(f)
+    }
+
     /// Associates this charge with its nsfs inode for the life of the namespace.
     pub fn named(mut self, inode: u32) -> Self {
         let id = namespace_id(inode);

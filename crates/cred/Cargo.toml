@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+ktest = []
+
 [dependencies]
 abi = { workspace = true }
 landlock.workspace = true

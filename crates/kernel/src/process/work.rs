@@ -13,6 +13,7 @@
 use alloc::{collections::VecDeque, sync::Arc};
 use core::{
     mem,
+    ops::Deref,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
@@ -22,7 +23,7 @@ use vfs::PollEvents;
 
 use super::{current, signal};
 use crate::{
-    kprintln,
+    irq, kprintln,
     poll::{self, Head},
     sched::{self, Task, WaitQueue},
     sync::IrqSpinLock,
@@ -42,6 +43,39 @@ pub enum By {
 
 pub trait Work: Send + Sync {
     fn run(self: Arc<Self>, by: By);
+}
+
+/// A field whose destructor may take a lock held by an interrupted task.
+/// Move it to the worker only if its owner dies on the interrupt stack.
+/// In particular, this needs no guess about which Arc will be the last.
+pub struct DropInTask<T: Send + Sync + 'static>(Option<T>);
+
+impl<T: Send + Sync + 'static> From<T> for DropInTask<T> {
+    fn from(value: T) -> Self {
+        Self(Some(value))
+    }
+}
+
+impl<T: Send + Sync + 'static> Deref for DropInTask<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("taken only at drop")
+    }
+}
+
+impl<T: Send + Sync + 'static> Drop for DropInTask<T> {
+    fn drop(&mut self) {
+        if irq::on_stack() {
+            orphan(Arc::new(Self(self.0.take())));
+        }
+    }
+}
+
+impl<T: Send + Sync + 'static> Work for DropInTask<T> {
+    fn run(self: Arc<Self>, _: By) {
+        drop(self);
+    }
 }
 
 /// The work left for one thread.
@@ -256,7 +290,7 @@ pub(super) fn finish() {
     }
 }
 
-/// The work of threads that have ended.
+/// Work left for the kernel thread, including by interrupts.
 struct Orphans {
     work: IrqSpinLock<VecDeque<Arc<dyn Work>>>,
     come: WaitQueue,
@@ -267,7 +301,7 @@ static ORPHANS: Orphans = Orphans {
     come: WaitQueue::new(),
 };
 
-/// Leaves `work` for a kernel thread, as the thread it is for has ended.
+/// Leaves `work` for a kernel thread. May be called from an interrupt.
 pub fn orphan(work: Arc<dyn Work>) {
     ORPHANS.work.lock().push_back(work);
     ORPHANS.come.wake_one();
