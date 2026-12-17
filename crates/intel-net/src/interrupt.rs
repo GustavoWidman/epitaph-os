@@ -118,7 +118,7 @@ impl Interrupts {
             }
             io.change(CTRL_EXT, AUTO_MASK, PBA_CLEAR | EXT_AUTO_MASK);
             io.write(IVAR_74, table);
-            io.write(EIAC, (RXQ | TXQ) * ((1 << self.pairs) - 1));
+            io.write(EIAC_74, (RXQ | TXQ) * ((1 << self.pairs) - 1));
             io.write(IMS, OTHER | LSC);
         }
         for q in 0..self.pairs {

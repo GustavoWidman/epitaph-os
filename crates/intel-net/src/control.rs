@@ -265,6 +265,9 @@ impl Model {
             ENABLE | PAD | COLLISION_THRESHOLD | COLLISION_DISTANCE | RETRANSMIT_LATE,
         );
         let mut control = ENABLE | BROADCAST | MULTICAST_PROMISC | STRIP_CRC;
+        if !self.advanced() {
+            control |= SIZE_4096;
+        }
         if self.mtu > 1500 {
             control |= LONG_PACKET;
         }

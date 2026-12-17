@@ -1,0 +1,172 @@
+//! Extended and advanced descriptors have the same write-back layout.
+//! Keep the tag in the frame for the bridge and packet sockets.
+use super::{Net, Pair};
+use crate::{
+    dma::{self, Shared},
+    mm,
+    netdev::{doorbell, ethernet, qdisc, Count},
+    sched,
+};
+use alloc::vec::Vec;
+use buffer::Buffer;
+use core::sync::atomic::{fence, Ordering};
+use intel_net::{
+    descriptor::Receive,
+    registers::{rx, BUFFER, TAIL},
+    Io, BYTES, COUNT, STRIDE,
+};
+use net::{vnet, Payload};
+
+pub(super) struct Rx {
+    descriptors: Shared,
+    buffers: Vec<Buffer>,
+    next: usize,
+    partial: Payload,
+    lost: bool,
+    pub active: bool,
+}
+
+fn buffer() -> Option<Buffer> {
+    let b = Buffer::try_new(BUFFER)?;
+    if mm::is_scattered(&b) {
+        return None;
+    }
+    Some(b)
+}
+
+impl Rx {
+    pub fn new() -> Result<Self, &'static str> {
+        let buffers = (0..COUNT)
+            .map(|_| buffer().ok_or("no receive buffer"))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            descriptors: Shared::new(BYTES)?,
+            buffers,
+            next: 0,
+            partial: Payload::new(),
+            lost: false,
+            active: false,
+        })
+    }
+
+    fn post(&mut self, index: usize) {
+        let at = index * STRIDE;
+        let address = mm::PhysAddr::from_direct(self.buffers[index].end() as u64);
+        self.descriptors.store(at, address.as_u64());
+        self.descriptors.store(at + 8, 0u64);
+    }
+
+    pub fn reset(&mut self) -> u64 {
+        self.next = 0;
+        self.partial = Payload::new();
+        self.lost = false;
+        for index in 0..COUNT {
+            self.post(index);
+        }
+        self.descriptors.address(0)
+    }
+
+    fn ready(&self) -> Option<Receive> {
+        let at = self.next * STRIDE;
+        let status = self.descriptors.load(at + 8);
+        Receive::read(status, self.descriptors.load(at + 12), BUFFER)
+    }
+
+    fn take(&mut self, info: Receive, net: &Net, frames: &mut Vec<(Payload, vnet::Header)>) {
+        let at = self.next;
+        self.lost |= !info.valid;
+        if !self.lost {
+            if let Some(fresh) = buffer() {
+                let mut used = core::mem::replace(&mut self.buffers[at], fresh);
+                self.lost = dma::received(&mut used, info.length).is_err()
+                    || !self.partial.push(used.freeze());
+            } else {
+                self.lost = true;
+            }
+        }
+        self.post(at);
+        self.next = (at + 1) % COUNT;
+        if info.end {
+            let frame = core::mem::take(&mut self.partial);
+            if self.lost || frame.len() > net.model.mtu + 18 {
+                net.count(Count::ReceiveError);
+            } else {
+                let flags = if info.checked { vnet::DATA_VALID } else { 0 };
+                frames.push((
+                    frame,
+                    vnet::Header {
+                        flags,
+                        ..vnet::Header::default()
+                    },
+                ));
+            }
+            self.lost = false;
+        }
+    }
+}
+
+impl Net {
+    pub(super) fn receive(&self, index: usize) {
+        let pair = &self.pairs[index];
+        if !self.running.load(Ordering::Acquire) || pair.polling.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // MSI-X masks on delivery. The single MSI source needs an explicit mask.
+        if !self.irq.msix {
+            self.irq.receive(&self.io, index, false);
+        }
+        if self.poll(pair, index) {
+            if let Some(task) = pair.worker.get() {
+                sched::wake(task);
+            }
+        }
+    }
+
+    fn poll(&self, pair: &Pair, index: usize) -> bool {
+        crate::irq::count::receive();
+        let budget = (qdisc::WEIGHT.load(Ordering::Relaxed) as usize).clamp(1, COUNT);
+        let mut frames = Vec::with_capacity(budget);
+        let mut taken = 0;
+        {
+            let mut ring = pair.rx.lock();
+            if ring.active {
+                while taken < budget {
+                    let Some(info) = ring.ready() else { break };
+                    ring.take(info, self, &mut frames);
+                    taken += 1;
+                }
+                if taken != 0 {
+                    fence(Ordering::Release);
+                    self.io
+                        .write(rx(index) + TAIL, ((ring.next + COUNT - 1) % COUNT) as u32);
+                }
+            }
+        }
+        if let Some(port) = self.port.get() {
+            let _hold = doorbell::hold();
+            for (frame, offload) in frames {
+                ethernet::receive(port, frame, &offload);
+            }
+        }
+        let ring = pair.rx.lock();
+        if ring.active && ring.ready().is_some() {
+            crate::percpu::this().backlog.squeezed();
+            return true;
+        }
+        pair.polling.store(false, Ordering::Release);
+        if ring.active {
+            self.irq.receive(&self.io, index, true);
+        }
+        false
+    }
+
+    pub(super) fn worker(&self, index: usize) {
+        let pair = &self.pairs[index];
+        loop {
+            sched::sleep_until_woken(None, || pair.polling.load(Ordering::Acquire));
+            while self.poll(pair, index) {
+                sched::yield_now();
+            }
+        }
+    }
+}
