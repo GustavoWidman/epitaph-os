@@ -31,8 +31,8 @@ an immediate error. Internal branches pass control directly between
 instruction bodies. External links enter after the C prologue, with a
 common register assignment and a shared floating-point environment.
 An exit returns zero for lookup or a one-based token for a system
-call, division or x87 operation. Exit tokens belong to the code cache
-generation that issued them.
+call, division, fused multiply-add or x87 operation. Exit tokens belong
+to the code cache generation that issued them.
 
 ## Registers and arithmetic
 
@@ -67,8 +67,9 @@ and reserves one spill frame for the block.
 Arm keeps x86 carry inverted so that subtraction feeds unsigned branches
 directly. The fault site describes any pending flag calculation, including
 parity and auxiliary carry. A fault can recover a signed multiply's
-overflow from the product or a zero idiom's flags from constants. The reverse backend can fuse a comparison
-with its immediate branch consumer. Other Arm flag values live in State.
+overflow from the product or a zero idiom's flags from constants.
+The reverse backend can fuse a comparison with its immediate branch
+consumer. Other Arm flag values live in State.
 
 An x86 guest sees x86-64-v2, AES, PCLMULQDQ, MOVBE and SHA in CPUID.
 The runtime chooses optional host instructions separately. In particular
@@ -99,18 +100,19 @@ FXSAVE rotates the tag mask into physical order. Instruction and operand
 pointers and the last x87 opcode are untracked. The x87 transcendental
 instruction set remains incomplete.
 
-CPUID keeps v3 disabled. The decoder accepts BMI operations and a subset
-of AVX and AVX2. REP-prefixed bit scans retain the v2 meaning unless
-`Features::guest_bit_counts` selects TZCNT and LZCNT. YMM high halves
-occupy `State.v[16..32]`. A VEX.128 write clears the corresponding upper
-half. The [VEX decoder](../crates/translate/src/x86/avx.rs) reuses SSE
-operations on separate 128-bit lanes and fetches the full source before
-arithmetic. On Arm a register-only run can cache seven upper halves
-in V0 through V6. It writes them back before any possible fault or
-exit. Eight successive VPADDD operations on the same YMM pair take
-20 Arm instructions. Eight isolated operations take 48.
-A 256-bit store needs a fault-safe cross-page implementation.
-F16C, FMA, gathers and other cross-lane operations remain incomplete.
+CPUID keeps v3 disabled. REP-prefixed bit scans retain their v2
+meaning unless `Features::guest_bit_counts` selects TZCNT and LZCNT.
+The [VEX decoder](../crates/translate/src/x86/avx.rs) fetches the full
+source before arithmetic and reuses SSE expressions for 128-bit lanes.
+For FMA, generated code captures the third operand before an exit. The
+dispatcher aligns the full product and addend in 128 bits and rounds
+once. This also works on an x86 host without FMA.
+
+YMM high halves occupy `State.v[16..32]`. VEX.128 writes clear them.
+On Arm a register-only run caches up to seven halves in V0 through V6,
+writing them back before a possible fault or exit. Eight successive
+VPADDD operations on the same pair take 20 Arm instructions compared
+with 48 for eight isolated operations.
 
 ## Ordering and faults
 
@@ -148,18 +150,24 @@ The trusted guest must only access its own mappings.
 Atomic operations use locked x86 instructions or a compare-exchange
 loop, and Arm load-exclusive/store-exclusive loops or LSE instructions.
 The runtime supplies RCpc, RCpc2, FlagM and LSE from the host. FlagM
-allows CFINV to invert carry in one instruction. Feature detection stays in the runtime.
+allows CFINV to invert carry in one instruction.
 The Arm guest exclusive monitor saves address, width and value. A
 conditional store checks the reservation and compares the saved value
 atomically. An intervening guest store, trap or CLREX clears the
 reservation. This cannot detect another writer changing a value and
 changing it back. It is sufficient only for private guest memory in this
 single-threaded runtime. Misaligned locked x86 operations can fault on
-Arm. A single Q or XMM move uses one host vector access. Integer
-STP and STNP assemble both values before one 8-byte or 16-byte store.
-Vector pairs and structure transfers can issue multiple accesses,
-leaving an earlier store visible on a later fault. There is no general
-guarantee of atomicity for unaligned or split accesses.
+Arm. A gather expands the sign bits of its mask, then commits each
+loaded element and clears its mask entry before the next access. On a
+fault the guest can restart at the same PC.
+
+An x86 split vector store probes the first and last selected bytes
+with atomic additions of zero if they lie on different pages. This
+requires ordinary memory and stable mappings throughout the instruction.
+A masked-off element never needs a probe. A single Q or XMM move uses
+one host vector access. Arm vector pairs and structure transfers can
+leave an earlier store visible on a later fault. Split accesses have
+no general atomicity guarantee.
 
 At a synchronous fault the host instruction offset identifies the last
 site at or before it. The signal frame supplies the pinned registers.
@@ -181,22 +189,16 @@ writable executable segments and PT_INTERP are rejected. Instruction
 fetch reads the original file. Executable mmap, dynamic linking and
 self-modifying code are unsupported.
 
-Generated code uses a 128 MiB reservation. On Arm the first candidate
-starts at 2^47. Both hosts can use a second candidate 32 GiB below
-2^47. The reservation keeps all the units inside it in direct branch
-range. On Linux the runtime tries two shared mappings of a memfd, one
-read/write and one read/execute. It checks that a write through the
-first mapping is visible through the second before using this arrangement.
-Units start at 64-byte boundaries and can share pages. The dispatcher
-writes through the writable alias while guest execution is stopped.
-On Arm it cleans data cache lines at the write address and invalidates
-instruction cache lines at the execution address.
+The code cache reserves 128 MiB within direct branch range. Arm tries
+2^47 first. Both hosts can try 32 GiB below it. On Linux a memfd can
+back both a writable and an executable alias. The runtime verifies
+coherence before packing 64-byte-aligned units into shared pages. On
+Arm, publication cleans data cache lines at the writable alias and
+invalidates instruction cache lines at the executable alias.
 
-When shared executable mappings are unavailable each unit owns whole
-pages. The runtime switches these between read/write and read/execute
-when publishing or patching. If neither range is available or the
-reservation fills, the dispatcher asks the host for fresh anonymous
-pages. A cache flush discards all pointers before reusing any page.
+Without aliases each unit owns pages that switch between read/write
+and read/execute. A full or unavailable reservation falls back to
+anonymous pages. A flush discards all pointers before reusing pages.
 
 The cache indexes units by guest entry PC. A new entry initially
 compiles just its first basic block. A countdown runs on entry from
@@ -209,8 +211,7 @@ loops can stay entirely inside the first unit. Setting
 `EPITAPH_TRANSLATE_EAGER=1` uses speculative graph translation on
 the first visit.
 
-Known external direct targets
-are patched with a relative jump while the guest is stopped. A target
+The dispatcher patches direct jumps while the guest is stopped. A target
 out of reach retains the dispatcher stub. Restoring the original jump
 unlinks an edge. Indirect transfers probe a 4096-entry table indexed
 by bits 2 through 13 of the PC and compare the full tag before jumping.
@@ -247,7 +248,9 @@ signal continuations back to the dispatcher with the correct guest PC,
 and distinguish guest mappings and TLS from the host's. Guest signal
 actions and masks must leave the runtime's fault handling intact. A
 per-thread memory-ordering mode must be inherited across clone and
-reported to the runtime before code selection.
+reported to the runtime before code selection. Concurrent changes to
+mappings or permissions would require a kernel facility to keep the
+pages of a split store writable from its first probe to its last write.
 
 ## Verification
 
@@ -275,10 +278,15 @@ optional extensions. The estimate instructions permit different low
 bits on different CPUs. Their error bounds, signed zeros, NaNs and
 exception behavior have separate tests.
 
-The [AVX recording](../tests/translate/avx.txt) covers 289 supported
-opcode entries and 570 forms. Its 2,280 cases compare full YMM state
-against an AVX2-capable x86 CPU and replay on both hosts. This is a
-partial inventory. It cannot establish v3 completeness.
+The [AVX recording](../tests/translate/avx.txt) covers 669 long-mode
+VEX entries requiring only AVX, AVX2, F16C, FMA, AES or PCLMULQDQ. Its
+1,231 forms give 5,260 cases, including all 32 compare predicates.
+`vectors avx record` checks full YMM state on a capable x86 CPU.
+The [bit operation table](../tests/translate/bmi.rs) supplies another
+32 entries and 64 forms for BMI1, BMI2, TZCNT and LZCNT. The boot tests
+compare them with independent integer operations and with the CPU when
+available. The inventory excludes the XSAVE family and XGETBV, which
+would also be needed to advertise AVX to programs.
 
 ## Measurement
 
@@ -296,9 +304,11 @@ forces shared-memory ordering from process entry.
 ## Results
 
 Times are ratios to native Arm on Linux. Automatic and ordered columns
-are medians of three boots per workload with v2 enabled. All outputs
-matched. The box64 and FEX columns retain the single-boot reference
-measurements. Means are geometric. The eight-workload set ends at VM.
+are medians of three boots per workload with v2 enabled. The table
+combines a full pass with separate reruns of SQLite, SHA-256, sha256sum
+and Mandelbrot after tuning their hot paths. All outputs matched.
+The box64 and FEX columns retain the single-boot reference measurements.
+Means are geometric. The eight-workload set ends at VM.
 
 | Work | Count | Automatic | Ordered | box64 | FEX |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -323,6 +333,12 @@ Individual boots varied substantially. Dense ranged from 0.76× to
 1.72× and Lua from 2.88× to 4.42×. The native Arm Lua 5.5.1 reference
 was cross-compiled with Zig at -O2, which also limits comparability.
 The x86 guest used the packaged static build.
+
+A separate Mandelbrot comparison used 2,048 iterations and identical
+native Arm code. The x86 workload was compiled at `-O2` with contraction
+disabled and `-march=x86-64-v2` or `-march=x86-64-v3`. Over three boots per
+build, v2 took 1.237× native and v3 took 14.964×. Both results matched.
+The scalar SSE fast path does not cover the equivalent VEX loop.
 
 On Arm, SQLite used 2.342 host instructions per guest instruction,
 Lua 2.497 and VM 2.848. A register jump took seven instructions and
