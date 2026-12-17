@@ -34,7 +34,7 @@ pub fn decode_observations(bytes: &[u8]) -> Option<(Vec<(u64, u64)>, usize)> {
     let total = 4usize.checked_add(count.checked_mul(16)?)?;
     let body = bytes.get(4..total)?;
     let mut out = Vec::with_capacity(count);
-    for chunk in body.chunks_exact(16) {
+    for chunk in body.as_chunks::<16>().0 {
         let offset = u64::from_le_bytes(chunk[..8].try_into().ok()?);
         let visits = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
         out.push((offset, visits));
