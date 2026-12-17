@@ -255,7 +255,16 @@ impl Session {
         memory: &str,
         work_dir: &Path,
     ) -> Result<Self, String> {
-        let root = boot.uses_disk().then(|| root_option(kernel, boot.disk));
+        let root = boot.uses_disk().then(|| {
+            if matches!(boot.kind, BootKind::Image(Image::Usb))
+                && kernel == Kernel::Epitaph
+                && boot.target == crate::platform::Target::X86_64
+            {
+                format!("root=PARTUUID={ROOT_PARTUUID}")
+            } else {
+                root_option(kernel, boot.disk)
+            }
+        });
         let option = |name: &str, filters: &[String]| {
             (!filters.is_empty()).then(|| format!("{name}={}", filters.join(",")))
         };
