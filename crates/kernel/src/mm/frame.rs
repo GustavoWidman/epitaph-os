@@ -128,10 +128,16 @@ impl PageInfo {
         self.prev.store(note, Ordering::Release);
     }
 
-    /// Takes away a reference that is certainly not the last.
-    pub fn put_not_last(&self) {
-        let previous = self.refcount.fetch_sub(1, Ordering::AcqRel);
-        assert!(previous > 1, "dropping the last reference to a frame");
+    /// Takes away one of exactly `held` references, in one step with seeing
+    /// that there are that many: `false`, and nothing changes, if there are
+    /// more or fewer, as an owner that the caller does not know of may drop
+    /// its own meanwhile.
+    pub fn put_if(&self, held: u32) -> bool {
+        debug_assert!(held > 1, "the last reference goes through put_frames");
+        let dropped =
+            self.refcount
+                .compare_exchange(held, held - 1, Ordering::AcqRel, Ordering::Acquire);
+        dropped.is_ok()
     }
 
     /// Where the first free object of a slab is, as `heap` counts. A slab's

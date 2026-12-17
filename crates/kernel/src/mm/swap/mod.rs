@@ -263,15 +263,16 @@ pub fn take(entry: Entry, write: bool) -> Found {
     info.get();
     let (state, _) = slots.remove(slot);
     // Past half of the area, a page that comes back alone gives its slot
-    // up, as one that is to be written does: Linux does the same.
+    // up, as one that is to be written does: Linux does the same. Alone,
+    // only the swap cache and the caller have the frame, and the cache's
+    // reference goes in the same step as that is seen.
     let release = write || slots.used() * 2 > slots.good();
-    let alone = release && state.count() == 0 && !state.is_busy() && info.refcount() == 2;
+    let alone = release && state.count() == 0 && !state.is_busy() && info.put_if(2);
     if !alone {
         return Found::Page(frame, false);
     }
     let owner = slots.forget(slot);
     uncache(frame);
-    info.put_not_last();
     drop(slots);
     Gone { owner, frame: None }.finish();
     Found::Page(frame, true)
@@ -288,7 +289,10 @@ pub enum Claim {
 }
 
 /// Has the page at `frame`, which the caller maps read-only and is in the
-/// swap cache, leave the cache for a store, if nothing else has it.
+/// swap cache, leave the cache for a store, if nothing else has it. The
+/// caller holds no lock of its table, so its own mapping may go meanwhile,
+/// and with it the reference that it counts on: the cache's goes only in
+/// the same step as there are still two.
 pub fn claim(frame: PhysAddr) -> Claim {
     let Some(entry) = entry_of(frame) else {
         return Claim::Shared;
@@ -305,9 +309,11 @@ pub fn claim(frame: PhysAddr) -> Claim {
     if state.is_busy() {
         return Claim::Busy;
     }
+    if !info.put_if(2) {
+        return Claim::Shared;
+    }
     let owner = slots.forget(entry.slot());
     uncache(frame);
-    info.put_not_last();
     drop(slots);
     Gone { owner, frame: None }.finish();
     Claim::Alone
