@@ -252,6 +252,20 @@ impl Frame {
         }
     }
 
+    /// Forgets the bridge and the connection of a frame that goes over a wire
+    /// between two interfaces: at the far end it arrives like any other. Its
+    /// mark and the count of redirects stay.
+    fn scrub(&mut self) {
+        if let Some(meta) = self.filter.as_deref_mut() {
+            *meta = filter::context::Meta {
+                namespace: meta.namespace,
+                mark: meta.mark,
+                redirects: meta.redirects,
+                ..Default::default()
+            };
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.header.len() + self.packet.len()
     }
