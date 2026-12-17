@@ -7,6 +7,7 @@ mod asm;
 mod atomic;
 mod division;
 mod flags;
+mod floating_stack;
 mod narrow;
 mod pairs;
 mod shifts;
@@ -397,6 +398,9 @@ impl Machine for Arm {
         self.mov(30, 31);
         self.bind(empty);
         self.stack = Some(stack::Prepared::Return);
+    }
+    fn floating_stack(&mut self, op: crate::x86::Inline) -> Vec<usize> {
+        self.stack_operation(op)
     }
     fn divide(&mut self, div: crate::Division) -> Vec<usize> {
         self.integer_division(div)

@@ -590,3 +590,56 @@ fn environment_decimal_and_stack_operations() {
     step(&mut state, &[0xdf, 0x36]); // FBSTP
     assert_eq!(bytes[..10], packed);
 }
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn register_stack_continuations() {
+    let mut cache = Cache::default();
+    for r in 1..8 {
+        for add in [false, true] {
+            let code: &[u8] = if add {
+                &[0xdc, 0xc0 | r]
+            } else {
+                &[0x0f, 0x6f, 0xc0 | r << 3]
+            };
+            for fallback in [false, true] {
+                let mut state = State::default();
+                let mut words = [0u32; 32];
+                words[1] = 0x8000_0000;
+                words[2] = 0x3fff;
+                let dest = usize::from(r) * 4;
+                words[dest + 1] = 0xc000_0000;
+                words[dest + 2] = 0x3fff;
+                state.x87.restore(
+                    &words,
+                    if add && fallback { 0x27f } else { 0x37f },
+                    0x200,
+                    if !add && fallback { 0 } else { 0xff },
+                );
+                let unit =
+                    translate::unit(Arch::X86, HOST, host::features(), 0, cache.base(), |pc| {
+                        code.get(pc as usize..)
+                    })
+                    .unwrap();
+                let index = cache.insert(0, unit).unwrap();
+                let exit = cache.enter(index, &mut state);
+                assert_eq!(state.pc, code.len() as u64);
+                if fallback {
+                    assert!(matches!(exit, Exit::X87(_)));
+                } else {
+                    assert!(matches!(exit, Exit::Indirect));
+                    let (_, status, tags) = state.x87.save(&mut words);
+                    assert_eq!(tags, 255);
+                    assert_eq!(status, if add { 0 } else { 0x200 });
+                    let expected = if add {
+                        [0, 0xa000_0000, 0x4000]
+                    } else {
+                        [0, 0x8000_0000, 0xffff]
+                    };
+                    assert_eq!(words[dest..dest + 3], expected);
+                }
+                cache.flush();
+            }
+        }
+    }
+}
