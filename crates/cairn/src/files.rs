@@ -61,6 +61,17 @@ fn push_entry(bytes: &mut Vec<u8>, id: u64, kind: Kind, name: &[u8]) {
     bytes.extend(name);
 }
 
+fn without_name(mut bytes: &[u8], name: &[u8]) -> Result<Vec<u8>> {
+    let mut remaining = Vec::new();
+    while !bytes.is_empty() {
+        let (id, kind, candidate) = entry(&mut bytes)?;
+        if candidate != name {
+            push_entry(&mut remaining, id, kind, candidate);
+        }
+    }
+    Ok(remaining)
+}
+
 // One CRC per block. The birth generation tells whether replay still needs
 // the original data to validate a NEW record.
 struct Extent<'a> {
@@ -184,15 +195,7 @@ impl<D: Device> Volume<D> {
         executable: bool,
     ) -> Result<u64> {
         self.writable()?;
-        if self.stat(parent)?.0 != Kind::Directory
-            || name.is_empty()
-            || name.len() > 255
-            || matches!(name, b"." | b"..")
-            || name.contains(&b'/')
-            || name.contains(&0)
-        {
-            return Err(Error::Invalid);
-        }
+        self.check_name(parent, name)?;
         let key = name_key(parent, name);
         let bucket = self.tree.get(key).unwrap_or_default();
         let mut bytes = bucket;
@@ -483,22 +486,121 @@ impl<D: Device> Volume<D> {
         self.record(changes)
     }
 
-    pub fn remove(&mut self, parent: u64, name: &[u8]) -> Result<()> {
+    fn check_name(&self, parent: u64, name: &[u8]) -> Result<()> {
+        if self.stat(parent)?.0 != Kind::Directory
+            || name.is_empty()
+            || name.len() > 255
+            || matches!(name, b"." | b"..")
+            || name.contains(&b'/')
+            || name.contains(&0)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    // A move and the reverse half of an exchange must both leave a tree.
+    fn check_move(&self, id: u64, mut parent: u64) -> Result<()> {
+        let mut seen = alloc::collections::BTreeSet::new();
+        while parent != ROOT {
+            if parent == id {
+                return Err(Error::Invalid);
+            }
+            if !seen.insert(parent) {
+                return Err(Error::Corrupt);
+            }
+            let (key, _) = self
+                .tree
+                .range(Key(parent, PARENT, 0), Key(parent, PARENT, u64::MAX))
+                .next()
+                .ok_or(Error::Corrupt)?;
+            parent = key.2;
+        }
+        Ok(())
+    }
+
+    /// Move a name, replacing the destination by default. The flags use
+    /// Linux renameat2 values and are mutually exclusive.
+    pub fn rename(&mut self, from: u64, old: &[u8], to: u64, new: &[u8], flags: u32) -> Result<()> {
         self.writable()?;
-        let key = name_key(parent, name);
-        let mut bytes = self.tree.get(key).ok_or(Error::Missing)?;
-        let mut remaining = Vec::new();
-        let mut removed = None;
-        while !bytes.is_empty() {
-            let (id, kind, candidate) = entry(&mut bytes)?;
-            if candidate == name {
-                removed = Some(id);
+        if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) {
+            return Err(Error::Invalid);
+        }
+        self.check_name(from, old)?;
+        self.check_name(to, new)?;
+        let source = self.lookup(from, old)?;
+        let target = match self.lookup(to, new) {
+            Ok(_) if flags == RENAME_NOREPLACE => return Err(Error::Exists),
+            Ok(id) if id == source => return Ok(()),
+            Ok(id) => Some(id),
+            Err(Error::Missing) if flags != RENAME_EXCHANGE => None,
+            Err(e) => return Err(e),
+        };
+        let mut changes = Vec::new();
+        let mut moves = vec![(source, from, to, new)];
+        if let Some(id) = target {
+            if flags == RENAME_EXCHANGE {
+                moves.push((id, to, from, old));
             } else {
-                push_entry(&mut remaining, id, kind, candidate);
+                if (self.stat(id)?.0 == Kind::Directory)
+                    != (self.stat(source)?.0 == Kind::Directory)
+                {
+                    return Err(Error::Invalid);
+                }
+                self.delete_object(id, &mut changes)?;
             }
         }
-        let id = removed.ok_or(Error::Missing)?;
+        // Both names may be in one hash bucket. Strip both before
+        // inserting either, then publish one change per bucket.
+        let mut buckets = BTreeMap::new();
+        for (parent, name) in [(from, old), (to, new)] {
+            let key = name_key(parent, name);
+            let bucket = buckets
+                .entry(key)
+                .or_insert_with(|| self.tree.get(key).unwrap_or_default().to_vec());
+            *bucket = without_name(bucket, name)?;
+        }
+        for (id, before, after, name) in moves {
+            let (kind, size) = self.stat(id)?;
+            if before != after {
+                if kind == Kind::Directory {
+                    self.check_move(id, after)?;
+                }
+                changes.push((Key(id, PARENT, before), None));
+            }
+            let bucket = buckets.get_mut(&name_key(after, name)).unwrap();
+            push_entry(bucket, id, kind, name);
+            if bucket.len() > tree::MAX_VALUE {
+                return Err(Error::Full);
+            }
+            changes.push((Key(id, PARENT, after), Some(name.to_vec())));
+            changes.push((
+                Key(id, INODE, 0),
+                Some(inode(
+                    kind,
+                    size,
+                    self.next_generation()?,
+                    self.executable(id)?,
+                )),
+            ));
+        }
+        for (key, value) in buckets {
+            changes.push((key, (!value.is_empty()).then_some(value)));
+        }
+        self.record(changes)
+    }
+
+    pub fn remove(&mut self, parent: u64, name: &[u8]) -> Result<()> {
+        self.writable()?;
+        let id = self.lookup(parent, name)?;
+        let key = name_key(parent, name);
+        let remaining = without_name(self.tree.get(key).ok_or(Error::Missing)?, name)?;
         let mut changes = vec![(key, (!remaining.is_empty()).then_some(remaining))];
+        self.delete_object(id, &mut changes)?;
+        self.record(changes)
+    }
+
+    fn delete_object(&self, id: u64, changes: &mut Vec<Change>) -> Result<()> {
         for (&k, v) in self.tree.range(Key(id, 0, 0), Key(id, u8::MAX, u64::MAX)) {
             match k.1 {
                 NAME => return Err(Error::NotEmpty),
@@ -513,7 +615,7 @@ impl<D: Device> Volume<D> {
             }
             changes.push((k, None));
         }
-        self.record(changes)
+        Ok(())
     }
 
     pub(super) fn valid_data(&mut self, v: &[u8]) -> Result<bool> {
