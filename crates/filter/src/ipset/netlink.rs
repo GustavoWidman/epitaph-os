@@ -14,14 +14,49 @@ mod element;
 pub use dump::Dump;
 
 pub const SUBSYSTEM: u8 = 6;
+
+mod command {
+    pub const PROTOCOL: u8 = 1;
+    pub const CREATE: u8 = 2;
+    pub const DESTROY: u8 = 3;
+    pub const FLUSH: u8 = 4;
+    pub const RENAME: u8 = 5;
+    pub const SWAP: u8 = 6;
+    pub const LIST: u8 = 7;
+    pub const SAVE: u8 = 8;
+    pub const ADD: u8 = 9;
+    pub const DEL: u8 = 10;
+    pub const TEST: u8 = 11;
+    pub const HEADER: u8 = 12;
+    pub const TYPE: u8 = 13;
+    pub const GET_BYNAME: u8 = 14;
+    pub const GET_BYINDEX: u8 = 15;
+}
+
+/// The operations of `SO_IP_SET`.
+mod option {
+    pub const GET_BYNAME: u32 = 6;
+    pub const GET_BYINDEX: u32 = 7;
+    pub const GET_FNAME: u32 = 8;
+    pub const VERSION: u32 = 0x100;
+}
+
+/// The versions of the protocol.
+const OLDEST: u8 = 6;
+const NEWEST: u8 = 7;
+
+/// In an attribute's kind: the value is in network byte order.
 const ORDER: u16 = 0x4000;
+const VERSION: u16 = 1;
 const FAMILY: u16 = 5;
+const LISTED: u16 = 6;
 const TYPE: u16 = 3;
 const SETNAME: u16 = 2;
 const REVISION: u16 = 4;
 const DATA: u16 = 7;
 const ADT: u16 = 8;
 const LINE: u16 = 9;
+const OLDEST_VERSION: u16 = 10;
 const INDEX: u16 = 11;
 
 // The numbers of create and element attributes overlap above 16.
@@ -150,15 +185,21 @@ impl<'a> Attrs<'a> {
         attributes(self.nested(k)?, |kind, bytes| {
             if width == 32 && kind == 1 | ORDER {
                 address = Some(u128::from(u32::from_be_bytes(
-                    bytes.try_into().map_err(|_| 4109)?,
+                    bytes.try_into().map_err(|_| error::IPADDR_IPV4)?,
                 )))
             }
             if width == 128 && kind == 2 | ORDER {
-                address = Some(u128::from_be_bytes(bytes.try_into().map_err(|_| 4110)?))
+                address = Some(u128::from_be_bytes(
+                    bytes.try_into().map_err(|_| error::IPADDR_IPV6)?,
+                ))
             }
             Ok(())
         })?;
-        address.ok_or(if width == 32 { 4109 } else { 4110 })
+        address.ok_or(if width == 32 {
+            error::IPADDR_IPV4
+        } else {
+            error::IPADDR_IPV6
+        })
     }
 }
 
@@ -171,7 +212,7 @@ fn header(h: Header, proto: u8, fill: impl FnOnce(&mut AttributeWriter)) -> Repl
             ..Generic::default()
         },
         |out| {
-            out.u8(1, proto);
+            out.u8(VERSION, proto);
             fill(out);
         },
     );
@@ -180,7 +221,10 @@ fn header(h: Header, proto: u8, fill: impl FnOnce(&mut AttributeWriter)) -> Repl
 
 fn kind_of(a: &Attrs) -> Result<&'static Kind> {
     let name = a.name(TYPE)?;
-    KINDS.iter().find(|k| k.name == name).ok_or(4098)
+    KINDS
+        .iter()
+        .find(|k| k.name == name)
+        .ok_or(error::FIND_TYPE)
 }
 
 impl Sets {
@@ -211,16 +255,16 @@ impl Sets {
         let (_, body) = message.parse::<Generic>().map_err(|_| PROTOCOL)?;
         let a = Attrs::parse(body)?;
         let cmd = message.header.kind as u8;
-        let proto = a.byte(1)?;
+        let proto = a.byte(VERSION)?;
         let h = Header {
             port,
             flags: 0,
             ..message.header
         };
-        if cmd == 1 {
-            return Ok(header(h, 7, |o| o.u8(10, 6)));
+        if cmd == command::PROTOCOL {
+            return Ok(header(h, NEWEST, |o| o.u8(OLDEST_VERSION, OLDEST)));
         }
-        if proto < 6 || (cmd >= 14 && proto != 7) {
+        if proto < OLDEST || (cmd >= command::GET_BYNAME && proto != NEWEST) {
             return Err(PROTOCOL);
         }
         let exist = message.header.flags & flags::EXCL == 0;
@@ -231,7 +275,7 @@ impl Sets {
         };
         let get = || self.find(name.ok_or(PROTOCOL)?).ok_or(NOENT);
         match cmd {
-            2 => {
+            command::CREATE => {
                 let name = name.ok_or(PROTOCOL)?;
                 let c = Config::parse(&a, host)?;
                 if let Some(slot) = self.find(name) {
@@ -267,7 +311,7 @@ impl Sets {
                     .position(Option::is_none)
                     .unwrap_or(slots.len());
                 if at >= u16::MAX as usize {
-                    return Err(4099);
+                    return Err(error::MAX_SETS);
                 }
                 let slot = Arc::new(Slot {
                     local,
@@ -283,7 +327,7 @@ impl Sets {
                     slot,
                 });
             }
-            3 => {
+            command::DESTROY => {
                 self.expire_lists(host.now().0);
                 let mut slots = self.slots.lock();
                 if let Some(name) = name {
@@ -297,7 +341,7 @@ impl Sets {
                         .as_ref()
                         .is_some_and(|e| Arc::strong_count(&e.slot) > 1)
                     {
-                        return Err(4100);
+                        return Err(error::BUSY);
                     }
                     let removed = entry.take();
                     drop(slots);
@@ -308,40 +352,40 @@ impl Sets {
                         .flatten()
                         .any(|e| Arc::strong_count(&e.slot) > 1)
                     {
-                        return Err(4100);
+                        return Err(error::BUSY);
                     }
                     drop(slots);
                     self.clear();
                 }
             }
-            4 => {
+            command::FLUSH => {
                 for e in self.selected(name)? {
                     e.slot.get().purge(0, true);
                     host.breathe();
                 }
             }
-            5 => {
+            command::RENAME => {
                 self.expire_lists(host.now().0);
                 let from = get()?;
                 let to = a.name(TYPE)?;
                 if Arc::strong_count(&from) > 2 {
-                    return Err(4108);
+                    return Err(error::REFERENCED);
                 }
                 if self.find(to).is_some() {
-                    return Err(4101);
+                    return Err(error::EXIST_SETNAME2);
                 }
                 if let Some(Some(entry)) = self.slots.lock().get_mut(from.index as usize) {
                     entry.name = to.into();
                 }
             }
-            6 => {
+            command::SWAP => {
                 let from = get()?;
-                let to = self.find(a.name(TYPE)?).ok_or(4101)?;
+                let to = self.find(a.name(TYPE)?).ok_or(error::EXIST_SETNAME2)?;
                 let (left, right) = (from.get(), to.get());
                 if left.config.fields() != right.config.fields()
                     || left.config.family != right.config.family
                 {
-                    return Err(4102);
+                    return Err(error::TYPE_MISMATCH);
                 }
                 if from.dumps.load(Relaxed) != 0 || to.dumps.load(Relaxed) != 0 {
                     return Err(Errno::EBUSY as i32);
@@ -349,18 +393,18 @@ impl Sets {
                 from.publish(&right);
                 to.publish(&left);
             }
-            7 | 8 => {
+            command::LIST | command::SAVE => {
                 let mut entries = self.selected(name)?;
                 entries.sort_by_key(|e| e.slot.get().config.list());
                 return Ok(Reply::Dump(Dump::new(
                     h,
                     proto,
-                    a.number(6, 0)?,
+                    a.number(LISTED, 0)?,
                     entries,
                     host,
                 )));
             }
-            9..=11 => {
+            command::ADD | command::DEL | command::TEST => {
                 let set = get()?.get();
                 let now = host.now().0;
                 let mut work = 0;
@@ -374,7 +418,7 @@ impl Sets {
                     set.apply(self, &d, cmd, exist, now, host, &mut work)
                 };
                 if a.has(ADT) {
-                    if a.has(DATA) || !a.has(LINE) || cmd == 11 {
+                    if a.has(DATA) || !a.has(LINE) || cmd == command::TEST {
                         return Err(PROTOCOL);
                     }
                     attributes(a.nested(ADT)?, |k, d| {
@@ -388,7 +432,7 @@ impl Sets {
                     apply(a.nested(DATA)?)?;
                 }
             }
-            12 => {
+            command::HEADER => {
                 let set = get()?.get();
                 let name = name.ok_or(PROTOCOL)?;
                 return Ok(header(h, proto, |o| {
@@ -396,24 +440,24 @@ impl Sets {
                     set.config.describe(o);
                 }));
             }
-            13 => {
+            command::TYPE => {
                 let kind = kind_of(&a)?;
                 let family = a.byte(FAMILY)?;
                 return Ok(header(h, proto, |o| {
                     o.string(TYPE, kind.name);
                     o.u8(FAMILY, family);
                     o.u8(REVISION, kind.revision);
-                    o.u8(10, 0);
+                    o.u8(OLDEST_VERSION, 0);
                 }));
             }
-            14 => {
+            command::GET_BYNAME => {
                 let slot = get()?;
                 return Ok(header(h, proto, |o| {
                     o.u8(FAMILY, slot.get().config.family);
                     o.be16(INDEX | ORDER, slot.index);
                 }));
             }
-            15 => {
+            command::GET_BYINDEX => {
                 let slots = self.slots.lock();
                 let entry = slots
                     .get(a.small(INDEX)? as usize)
@@ -456,26 +500,26 @@ impl Sets {
     pub fn sockopt(&self, data: &mut [u8]) -> core::result::Result<(), Errno> {
         let &[a, b, c, d, e, f, g, h] = data.first_chunk().ok_or(Errno::EINVAL)?;
         let op = u32::from_ne_bytes([a, b, c, d]);
-        if op < 256 && u32::from_ne_bytes([e, f, g, h]) < 6 {
+        if op < option::VERSION && u32::from_ne_bytes([e, f, g, h]) < OLDEST.into() {
             return Err(Errno::EPROTO);
         }
         match (op, data.len()) {
-            (256, 8) => data[4..8].copy_from_slice(&7u32.to_ne_bytes()),
-            (6, 40) | (8, 44) => {
+            (option::VERSION, 8) => data[4..8].copy_from_slice(&u32::from(NEWEST).to_ne_bytes()),
+            (option::GET_BYNAME, 40) | (option::GET_FNAME, 44) => {
                 let at = data.len() - 32;
                 data[at + 31] = 0;
                 let name = data[at..].split(|&b| b == 0).next().unwrap_or_default();
                 let slot = self.find(name);
                 let index = slot.as_ref().map_or(u16::MAX, |s| s.index);
                 data[at..at + 2].copy_from_slice(&index.to_ne_bytes());
-                if op == 8 {
+                if op == option::GET_FNAME {
                     if let Some(slot) = slot {
                         data[8..12]
                             .copy_from_slice(&u32::from(slot.get().config.family).to_ne_bytes());
                     }
                 }
             }
-            (7, 40) => {
+            (option::GET_BYINDEX, 40) => {
                 let index = u16::from_ne_bytes([data[8], data[9]]) as usize;
                 let slots = self.slots.lock();
                 if index >= slots.len().max(64) {
@@ -497,13 +541,13 @@ impl Config {
         let kind = kind_of(a)?;
         let revision = a.byte(REVISION)?;
         if revision > kind.revision {
-            return Err(4098);
+            return Err(error::FIND_TYPE);
         }
         let mut family = a.byte(FAMILY)?;
         if matches!(kind.fields, [Port] | [Mac] | [Name]) {
             family = 0
         } else if !matches!(family, 2 | 10) || (family == 10 && kind.name.starts_with(b"bitmap:")) {
-            return Err(4106);
+            return Err(error::INVALID_FAMILY);
         }
         let d = Attrs::parse(if a.has(DATA) { a.nested(DATA)? } else { &[] })?;
         let width = if family == 10 { 128 } else { 32 };
@@ -513,15 +557,15 @@ impl Config {
             width
         };
         if netmask == 0 || netmask > width {
-            return Err(4105);
+            return Err(error::INVALID_NETMASK);
         }
         let mask = if d.has(BITMASK) {
             if d.has(NETMASK) {
-                return Err(4115);
+                return Err(error::BITMASK_NETMASK_EXCL);
             }
             let mask = d.address(BITMASK, width)?;
             if mask == 0 {
-                return Err(4105);
+                return Err(error::INVALID_NETMASK);
             }
             mask
         } else {
@@ -529,7 +573,7 @@ impl Config {
         };
         let markmask = d.number(MARKMASK, u32::MAX)?;
         if markmask == 0 {
-            return Err(4113);
+            return Err(error::INVALID_MARKMASK);
         }
         let mut max = d.number(MAXELEM, 65536)?;
         let range = if kind.name.starts_with(b"bitmap:") {
@@ -542,7 +586,7 @@ impl Config {
                 } else {
                     let bits = d.byte(CIDR)?;
                     if bits > 32 {
-                        return Err(4104);
+                        return Err(error::INVALID_CIDR);
                     }
                     let m = super::mask(bits, 32) as u32;
                     lo &= m;
@@ -557,7 +601,7 @@ impl Config {
             last |= !(mask as u32);
             let count = (u64::from(last - first) >> (32 - netmask)) + 1;
             if count > 65536 {
-                return Err(4353);
+                return Err(error::BITMAP_RANGE_SIZE);
             }
             max = count as u32;
             Some((first, last))

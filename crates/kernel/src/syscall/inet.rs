@@ -122,6 +122,8 @@ pub(super) const IPV6_TCLASS: u32 = 67;
 const IPV6_TRANSPARENT: u32 = 75;
 /// `SO_ORIGINAL_DST`, also of IPv6.
 const ORIGINAL_DST: u32 = 80;
+/// `SO_IP_SET`, by which the rules' programs find the index of a set.
+const IP_SET: u32 = 83;
 const IPV6_FREEBIND: u32 = 78;
 
 /// `ICMP_FILTER` at `SOL_RAW` and `ICMP6_FILTER` at `IPPROTO_ICMPV6`.
@@ -663,7 +665,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
         }
     }
     match (level, name) {
-        (IPPROTO_IP, 83) => {
+        (IPPROTO_IP, IP_SET) => {
             let net = socket.net();
             if !net.allows(Capability::NetAdmin) {
                 return Err(Errno::EPERM);

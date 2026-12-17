@@ -3,6 +3,19 @@
 use super::*;
 use crate::{conntrack::tuple, context::Context};
 
+/// What rules and requests ask for with a lookup or a change.
+pub(crate) mod flag {
+    pub const EXIST: u32 = 1 << 0;
+    pub const LIST_SETNAME: u32 = 1 << 1;
+    pub const LIST_HEADER: u32 = 1 << 2;
+    pub const SKIP_COUNTER_UPDATE: u32 = 1 << 3;
+    pub const SKIP_SUBCOUNTER_UPDATE: u32 = 1 << 4;
+    pub const RETURN_NOMATCH: u32 = 1 << 7;
+    pub const MAP_SKBMARK: u32 = 1 << 8;
+    pub const MAP_SKBPRIO: u32 = 1 << 9;
+    pub const MAP_SKBQUEUE: u32 = 1 << 10;
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Options {
     pub flags: u32,
@@ -10,16 +23,22 @@ pub(crate) struct Options {
     pub bytes: (u8, u64),
 }
 
+/// A set as a rule names it, with the fields of a packet to look up.
 pub(crate) struct Selector {
     pub slot: Arc<Slot>,
+    /// How many fields.
     pub dim: u8,
+    /// [`INVERTED`], and above it a bit for each field that is the source's.
     pub flags: u8,
 }
+
+/// The rule wants what is not in the set.
+pub(crate) const INVERTED: u8 = 1;
 
 impl Selector {
     pub fn test(&self, ctx: &Context, options: Options) -> Option<Skb> {
         let result = self.slot.packet(ctx, self, options, None);
-        if self.flags & 1 != 0 {
+        if self.flags & INVERTED != 0 {
             result.is_none().then(Skb::default)
         } else {
             result
@@ -47,7 +66,11 @@ impl Slot {
         change: Option<(bool, u32)>,
     ) -> Option<Skb> {
         let mut local = self.local.own().lock();
-        let Local { set, last } = &mut *local;
+        let Local {
+            set,
+            last,
+            prefixes,
+        } = &mut *local;
         let set = set.as_ref()?;
         let c = &set.config;
         if c.fields().len() > usize::from(select.dim) || (c.family != 0 && c.family != ctx.family())
@@ -66,8 +89,8 @@ impl Slot {
                 flags: options.flags,
                 ..Options::default()
             };
-            if options.flags & 16 != 0 {
-                sub.flags |= 8;
+            if options.flags & flag::SKIP_SUBCOUNTER_UPDATE != 0 {
+                sub.flags |= flag::SKIP_COUNTER_UPDATE;
             }
             for (member, e) in &state.members {
                 if e.expired(now) {
@@ -162,14 +185,22 @@ impl Slot {
                 mac: mac.into(),
                 flags: 0,
             };
-            set.change(element, add, options.flags & 1 != 0, now).ok()?;
+            set.change(element, add, options.flags & flag::EXIST != 0, now)
+                .ok()?;
             return Some(Skb::default());
         }
         let cache = c.timeout.is_none()
             && c.flags & (COUNTERS | SKBINFO) == 0
             && mac == 0
-            && options.flags & 128 == 0;
+            && options.flags & flag::RETURN_NOMATCH == 0;
         let generation = set.generation.load(Acquire);
+        let is_known = matches!(prefixes, Some((stamp, _)) if *stamp == generation);
+        if key.prefix != Prefix::default() && !is_known {
+            let state = set.state.lock();
+            let known = state.prefixes.keys().rev().copied().collect();
+            *prefixes = Some((generation, known));
+        }
+        let prefixes = prefixes.as_ref().map_or(&[][..], |(_, known)| known);
         if cache {
             if let Some((stamp, previous, answer)) = last {
                 if *stamp == generation && *previous == key {
@@ -177,7 +208,7 @@ impl Slot {
                 }
             }
         }
-        let answer = set.lookup(key, mac, now, options, size);
+        let answer = set.lookup(key, prefixes, mac, now, options, size);
         if cache {
             *last = Some((generation, key, answer.is_some()));
         }
@@ -192,7 +223,7 @@ impl Element {
             return true;
         }
         let holds = |count: &AtomicU64, inc, (op, value)| {
-            let n = if options.flags & 8 != 0 {
+            let n = if options.flags & flag::SKIP_COUNTER_UPDATE != 0 {
                 count.load(Relaxed)
             } else {
                 count.fetch_add(inc, Relaxed).wrapping_add(inc)
@@ -214,6 +245,7 @@ impl Set {
     pub(super) fn lookup(
         &self,
         key: Key,
+        prefixes: &[Prefix],
         mac: u64,
         now: u64,
         options: Options,
@@ -239,7 +271,8 @@ impl Set {
                     return None;
                 }
             }
-            let negative = options.flags & 128 != 0 && self.config.fields().contains(&Net);
+            let negative =
+                options.flags & flag::RETURN_NOMATCH != 0 && self.config.fields().contains(&Net);
             let accept =
                 e.account(&self.config, options, size) && (e.flags & NOMATCH != 0) == negative;
             Some(accept.then(|| e.extra.as_ref().map_or_else(Skb::default, |ext| ext.skb)))
@@ -254,7 +287,7 @@ impl Set {
             .0
             .iter()
             .any(|&bits| bits != 0 && bits != self.config.width() + 1);
-        for (&prefix, _) in self.state.lock().prefixes.iter().rev() {
+        for &prefix in prefixes {
             if exact && prefix.0 != key.prefix.0 {
                 continue;
             }
