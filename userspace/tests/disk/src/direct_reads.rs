@@ -3,8 +3,10 @@
 //! and 4 KiB at random by one thread and by four. Prints the rates as
 //! `bench` lines on the console, for the `fsbench` boot.
 
+use cases::aio::{Context, Iocb, PREAD};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::thread;
 use std::time::Instant;
@@ -65,8 +67,75 @@ fn main() {
         let rate = (threads as usize * READS) as f64 / start.elapsed().as_secs_f64();
         lines += &format!("bench direct_random_read_4kib_threads_{threads} {rate:.0} reads/s\n");
     }
+    for depth in [1, 32] {
+        let rate = random_aio(file.as_raw_fd(), depth);
+        lines += &format!("bench direct_random_read_4kib_qd{depth} {rate:.0} reads/s\n");
+    }
+    let output = must(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(O_DIRECT)
+            .open("/direct-write"),
+        "creating output",
+    );
+    let start = Instant::now();
+    for offset in (0..RANDOM_BYTES).step_by(MIB) {
+        must(output.write_all_at(&buffer, offset), "a direct write");
+    }
+    let rate = RANDOM_BYTES as f64 / MIB as f64 / start.elapsed().as_secs_f64();
+    lines += &format!("bench direct_write_1mib {rate:.0} MiB/s\n");
+    must(output.sync_data(), "flushing output");
+    must(std::fs::remove_file("/direct-write"), "removing output");
     must(
         console.write_all(lines.as_bytes()),
         "writing to the console",
     );
+}
+
+/// Replace completed reads in one io_submit, retaining one buffer per
+/// outstanding request. Creation and destruction stay outside the timing.
+fn random_aio(fd: i32, depth: usize) -> f64 {
+    use cases::identity::must;
+    let context = Context::new(depth as u32);
+    let pages: Vec<_> = (0..depth).map(|_| Aligned::new(PAGE)).collect();
+    let mut free: Vec<_> = (0..depth).collect();
+    let mut batch = Vec::with_capacity(depth);
+    let mut rng = Rng(1);
+    let mut offsets = vec![0; depth];
+    let mut sent = 0;
+    let mut done = 0;
+    let start = Instant::now();
+    while done < READS {
+        batch.clear();
+        while sent < READS {
+            let Some(slot) = free.pop() else {
+                break;
+            };
+            let offset = rng.below(RANDOM_BYTES as usize / PAGE) * PAGE;
+            offsets[slot] = offset as u64;
+            batch.push(Iocb::new(PREAD, fd, slot as u64).with(
+                pages[slot].as_ptr(),
+                PAGE,
+                offset as i64,
+            ));
+            sent += 1;
+        }
+        if !batch.is_empty()
+            && must(context.submit(&mut batch), "io_submit") as usize != batch.len()
+        {
+            fail("short io_submit");
+        }
+        for event in must(context.events(1, depth, None), "io_getevents") {
+            let slot = event.data as usize;
+            if event.res != PAGE as i64 || pages[slot][0] != random_byte(offsets[slot]) {
+                fail("bad direct AIO read");
+            }
+            free.push(slot);
+            done += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+    must(context.destroy(), "io_destroy");
+    READS as f64 / elapsed.as_secs_f64()
 }
