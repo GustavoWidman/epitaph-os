@@ -74,7 +74,10 @@ with open(node, "r+b", buffering=0) as f:
     fcntl.ioctl(f, 0x40044590, 0)
     ask("remove-keyboard")
     until(lambda: not os.path.exists(node))
-    assert poll.poll(1000)[0][1] & select.POLLHUP
+    # The LED event can still be readable when the node disappears.
+    # Hangup is reported even without an interest in input.
+    poll.modify(f, 0)
+    assert any(mask & select.POLLHUP for _, mask in poll.poll(1000)), "no keyboard hangup"
 
 before = set(glob.glob("/dev/sd?"))
 
