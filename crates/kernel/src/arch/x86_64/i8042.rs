@@ -233,6 +233,8 @@ impl Keyboard {
                 return;
             }
             1 if scan == 69 => Some(119),
+            // Alt+Print emits the single SysRq code on an AT keyboard.
+            0 if scan == 0x54 => Some(99),
             0 if matches!(scan,1..=83|86..=88) => Some(scan),
             _ => None,
         };
