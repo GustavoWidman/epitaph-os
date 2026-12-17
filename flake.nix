@@ -177,6 +177,16 @@
           nixos-aarch64-systemd = tested system "aarch64" [ ./nixos/without-bus.nix ];
           nixos-x86_64-server = tested system "x86_64" [ ./nixos/server.nix ];
           nixos-aarch64-server = tested system "aarch64" [ ./nixos/server.nix ];
+          # The standalone commands at the start of ipset's test files,
+          # before the checks that need its host scripts and reference dumps.
+          ipset-tests = pkgs.runCommand "ipset-tests" { } ''
+            tar -xjf ${nixpkgs.legacyPackages.x86_64-linux.ipset.src}
+            cd ipset-*/tests
+            for suite in bitmap:ip hash:ip,mark hash:net hash:net6 hash:net,net hash:net6,net6; do
+              sed -n '/^# .*List set/q; /^[01] ipset /p' "$suite.t" >> "$out"
+              echo '0 ipset destroy test' >> "$out"
+            done
+          '';
           ltp-tests-x86_64 = ltpTests "x86_64-linux";
           ltp-tests-aarch64 = ltpTests "aarch64-linux";
           liburing-tests-x86_64 = liburingTests "x86_64-linux";

@@ -359,6 +359,11 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 if store {
                     let mut paths = paths.clone();
                     paths.add(liburing_tests(target)?)?;
+                    let mut programs = programs.clone();
+                    programs.push((
+                        "store/ipset-tests".to_string(),
+                        nix_store::build("ipset-tests")?,
+                    ));
                     build(Image::Store, &suites.store, &programs, &paths)?;
                 }
                 if hello {

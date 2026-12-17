@@ -212,3 +212,10 @@ sleep 1.1
 ! $router ipset test seen 10.83.1.2 2> /dev/null || fail "an entry outlived its timeout"
 $router iptables -D FORWARD 1
 $router ipset destroy
+
+# ipset's own cases are lines of the expected status and a command.
+while read -r expected command; do
+    status=0
+    $router $command > said 2>&1 || status=$?
+    is "$command ($(cat said))" "$status" "$expected"
+done < /libexec/store/ipset-tests
