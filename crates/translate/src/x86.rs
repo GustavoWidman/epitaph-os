@@ -407,6 +407,14 @@ impl Reader<'_> {
                 self.put(Register(r), width, Reg(RAX));
             }
             0x9c if !self.word => self.push(self.packed_flags()),
+            0x9d => {
+                let bits = if self.word { 16 } else { 64 };
+                let flags = b.load(Reg(RSP), bits);
+                for (slot, bit) in STATUS.into_iter().chain([(D, 10), (V, 11)]) {
+                    b.write(slot, b.bit(flags, bit));
+                }
+                b.write(RSP, b.alu(Add, Reg(RSP), Imm(u64::from(bits / 8))));
+            }
             0x9e => {
                 for (slot, bit) in STATUS {
                     b.write(slot, b.bit(Reg(RAX), bit + 8));

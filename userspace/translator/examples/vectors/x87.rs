@@ -72,6 +72,17 @@ pub(super) fn check() {
     mmx_lanes(&mut rng, &mut cache);
     fx_state(&mut rng, &mut cache);
     supplemental(&mut cache);
+    // FNINIT, FLD1, FLDZ. The two nonempty tags are in physical
+    // registers 7 and 6. Save the environment, empty the stack, then
+    // reload it and read the status word.
+    let mut env = Case::generate(Arch::X86, &mut rng, 0);
+    env.bytes = vec![
+        0xdb, 0xe3, 0xd9, 0xe8, 0xd9, 0xee, 0xd9, 0x36, 0xdb, 0xe3, 0xd9, 0x26, 0xdf, 0xe0,
+    ];
+    let (state, data) = translated(&env, &mut cache);
+    assert_eq!(data[0] & 0xffff0000ffff, 0x30000000037f);
+    assert_eq!(data[1] as u16, 0x1fff);
+    assert_eq!(state.r[0] as u16, 0x3000);
     for i in 0..384 {
         let mut case = Case::generate(Arch::X86, &mut rng, 0);
         case.auxiliary = true;
