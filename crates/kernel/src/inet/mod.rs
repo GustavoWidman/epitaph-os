@@ -736,7 +736,7 @@ impl Net {
     /// Counts `length` bytes that went to a socket of this machine without the
     /// packets of `mss` bytes they would have filled.
     #[inline]
-    pub fn count_straight(&self, peer: SocketAddr, length: usize, mss: usize) {
+    pub fn count_straight(&self, peer: SocketAddr, length: usize, mss: usize) -> (usize, usize) {
         /// What each packet would have begun with: the headers and the
         /// timestamps.
         const TCP: usize = 32;
@@ -751,6 +751,7 @@ impl Net {
         stats.add(v6, Stat::Straight, packets);
         let octets = length + packets * (ip + TCP);
         stats.add(v6, Stat::StraightOctets, octets);
+        (packets, octets)
     }
 }
 

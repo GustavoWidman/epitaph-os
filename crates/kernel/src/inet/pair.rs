@@ -211,7 +211,11 @@ impl End {
             && reader
                 .place
                 .get()
-                .is_some_and(|place| !place.group.active())
+                .is_some_and(|place| !place.group.needs_segments())
+    }
+
+    pub fn peer_group(&self) -> Option<&crate::cgroup::PacketFilters> {
+        Some(&self.outward().reader.0.place.get()?.group)
     }
 
     /// The bytes before `written` that the program at the other end has not
