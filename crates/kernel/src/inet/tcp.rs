@@ -351,7 +351,7 @@ impl State {
     /// What sends the connection's packets.
     fn sender(&self) -> Sender {
         Sender {
-            group: self.group.sender(),
+            group: Some(self.group.clone()),
             local: self.local_path,
             device: self.options.common.device,
             mark: self.options.common.mark,

@@ -39,7 +39,7 @@ use crate::{
 };
 
 pub use self::devices::{change_filters, permit_device};
-pub use self::packets::{refresh, Direct, PacketFilters};
+pub use self::packets::{refresh, DatagramCache, Direct, PacketFilters};
 pub use cgroup::{devices::Filter, Id, Members, ROOT};
 
 type Tree = cgroup::Tree<Arc<Dir>>;

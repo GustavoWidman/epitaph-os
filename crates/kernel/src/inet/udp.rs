@@ -41,7 +41,7 @@ use crate::{
     poll::Head,
     process::{signal::Restart, with_cred},
     stamp::{self, Last, Stamps},
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, IrqSpinLockGuard},
     time, uaccess,
 };
 
@@ -262,6 +262,8 @@ struct State {
     /// A connected unicast route that stays on this host. Any address,
     /// route or socket option change invalidates it.
     local_path: Option<super::Path>,
+    ingress: crate::cgroup::DatagramCache,
+    egress: crate::cgroup::DatagramCache,
     options: Common,
     inbox: Inbox,
     last: Last,
@@ -342,6 +344,8 @@ impl UdpSocket {
                 local: None,
                 remote: None,
                 local_path: None,
+                ingress: Default::default(),
+                egress: Default::default(),
                 options: Common::new(family, owner),
                 inbox: Inbox::default(),
                 last: Last::default(),
@@ -478,9 +482,7 @@ impl UdpSocket {
         state.cork = on;
         if !on {
             if let Some(outgoing) = state.pending.take() {
-                let no_check = state.options.no_check;
-                drop(state);
-                let _ = self.transmit(outgoing, no_check);
+                let _ = self.transmit(outgoing, state);
             }
         }
     }
@@ -593,15 +595,17 @@ impl UdpSocket {
         if more || state.cork {
             state.pending = Some(outgoing);
         } else {
-            let no_check = state.options.no_check;
-            drop(state);
-            self.transmit(outgoing, no_check)?;
+            self.transmit(outgoing, state)?;
         }
         Ok(length)
     }
 
-    /// Sends a datagram that is whole, without a checksum if `no_check`.
-    fn transmit(&self, outgoing: Outgoing, no_check: bool) -> Result<(), Errno> {
+    /// Release the socket before building and delivering the datagram.
+    fn transmit(
+        &self,
+        outgoing: Outgoing,
+        mut state: IrqSpinLockGuard<'_, State>,
+    ) -> Result<(), Errno> {
         let Outgoing {
             src,
             dst,
@@ -611,7 +615,6 @@ impl UdpSocket {
             data,
         } = outgoing;
         let length = data.len();
-        let sender = options.sender(&path, &self.group);
         let ip_header = if dst.is_ipv4() { 20 } else { 40 };
         let size = usize::from(segment);
         let segment = (size != 0 && length > size).then_some(size);
@@ -622,7 +625,7 @@ impl UdpSocket {
         if segment.is_some_and(|size| length.div_ceil(size) > gso::MOST_DATAGRAMS) {
             return Err(Errno::EINVAL);
         }
-        let no_check = no_check && dst.is_ipv4();
+        let no_check = state.options.no_check && dst.is_ipv4();
         if no_check && size != 0 {
             return Err(Errno::EINVAL);
         }
@@ -635,6 +638,26 @@ impl UdpSocket {
             dont_fragment,
             offload: true,
         };
+        let mut out = Queue::new(&self.net);
+        out.net.inet.stats.count(route.dst.is_ipv6(), Stat::UdpOut);
+        // Take the output hook decision once. With no rewriting rules
+        // the socket already knows the exact IP header and length.
+        let verdict = if state.remote == Some(dst) && !out.is_filtered_leaving() {
+            self.group.send_udp(
+                &mut state.egress,
+                route.src,
+                route.dst,
+                ip_header + udp::HEADER + length,
+            )
+        } else {
+            None
+        };
+        drop(state);
+        if verdict == Some(false) {
+            return Err(Errno::EPERM);
+        }
+        let mut sender = options.sender(&path, verdict.is_none().then(|| self.group.clone()));
+        sender.checked = verdict.is_some();
         let (src_port, dst_port) = (src.port(), dst.port());
         let mut header = [0u8; udp::HEADER];
         udp::Header {
@@ -650,8 +673,6 @@ impl UdpSocket {
             packet.checksum = net::bytes::Checksum::Valid;
         }
         packet.gso = segment.map(|size| size as u16);
-        let mut out = Queue::new(&self.net);
-        out.net.inet.stats.count(route.dst.is_ipv6(), Stat::UdpOut);
         let sent = options.stamps.transmit().then(|| {
             let data = if options.stamps.only_time() {
                 Vec::new()
@@ -799,12 +820,17 @@ impl UdpSocket {
 
     /// A datagram for this socket, which arrived on interface `index`.
     fn deliver(&self, datagram: &Datagram, index: u32, mut message: Message) {
-        if !self.group.receive(datagram) {
-            return;
-        }
         let end = datagram.upper + udp::HEADER + message.data.len();
         let queued = {
             let mut state = self.state.lock();
+            let allow = if state.remote.is_some() {
+                self.group.receive_udp(&mut state.ingress, datagram)
+            } else {
+                self.group.receive(datagram)
+            };
+            if !allow {
+                return;
+            }
             let limit = limit(&state.options);
             let keep = state
                 .filter

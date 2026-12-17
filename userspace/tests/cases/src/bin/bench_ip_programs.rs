@@ -14,29 +14,30 @@ const MODES: [&str; 3] = ["bare", "count", "filter"];
 
 fn main() {
     let mut report = bench::report();
-    let mut times = [[[0.0; SAMPLES]; 2]; 3];
+    let mut times = [[[0.0; SAMPLES]; 3]; 3];
     // Rotate the starting mode so that a change of clock speed favors
     // each of the three equally.
     for round in 0..SAMPLES {
         for step in 0..MODES.len() {
             let at = (round + step) % MODES.len();
             let mode = MODES[at];
-            let (udp, tcp, jit) = measure(mode);
+            let (udp, tcp, send_to, jit) = measure(mode);
             times[at][0][round] = udp;
             times[at][1][round] = tcp;
+            times[at][2][round] = send_to;
             if round == 0 && at != 0 {
                 report(&format!("jit_{mode}"), jit as f64, "bytes");
             }
         }
     }
     for (at, mode) in MODES.iter().enumerate() {
-        for (protocol, name) in ["udp", "tcp"].iter().enumerate() {
+        for (protocol, name) in ["udp", "tcp", "send_to"].iter().enumerate() {
             let mut ns = times[at][protocol];
             let mut extra = std::array::from_fn::<_, SAMPLES, _>(|i| ns[i] - times[0][protocol][i]);
             ns.sort_by(f64::total_cmp);
             extra.sort_by(f64::total_cmp);
             let rate = 1e9 / ns[SAMPLES / 2];
-            let (rate, unit) = if protocol == 0 {
+            let (rate, unit) = if protocol != 1 {
                 (rate, "packets/s")
             } else {
                 (rate / 64.0, "MiB/s")
@@ -115,7 +116,7 @@ fn accounting(report: &mut impl FnMut(&str, f64, &str)) {
     }
 }
 
-fn measure(mode: &str) -> (f64, f64, u32) {
+fn measure(mode: &str) -> (f64, f64, f64, u32) {
     let root = Group::root();
     let group = Group::new(mode, "");
     let dir = group.open();
@@ -156,9 +157,16 @@ fn measure(mode: &str) -> (f64, f64, u32) {
     for &map in &maps {
         assert!(counters(map)[1] >= u64::from(TCP) * chunk.len() as u64);
     }
+    // An unconnected sender and receiver take the packet interpreter.
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let send_to = bench::micros_per(UDP, || {
+        socket.send_to(&small, address).unwrap();
+        assert_eq!(socket.recv(&mut small).unwrap(), small.len());
+    });
     root.set("cgroup.procs", 0);
     for fd in maps.into_iter().chain(allow.into_iter().flatten()) {
         close(fd);
     }
-    (datagram * 1e3, transfer * 1e3, jit)
+    (datagram * 1e3, transfer * 1e3, send_to * 1e3, jit)
 }
