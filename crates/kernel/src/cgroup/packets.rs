@@ -70,6 +70,54 @@ impl Chain {
     }
 }
 
+/// One direction of a UDP socket. A reconnect or a per-message source
+/// or destination override can change the addresses without a new socket.
+#[derive(Default)]
+pub struct DatagramCache(Option<Box<Decision>>);
+
+struct Decision {
+    src: IpAddr,
+    dst: IpAddr,
+    stamp: u64,
+    action: Option<Action>,
+}
+
+impl DatagramCache {
+    #[inline]
+    fn allows(&mut self, chain: &Chain, src: IpAddr, dst: IpAddr, length: usize) -> Option<bool> {
+        let stamp = chain.version();
+        if stamp & 1 == 0 {
+            return Some(true);
+        }
+        if self.0.as_ref().is_none_or(|d| {
+            d.stamp != stamp
+                || d.src != src
+                || d.dst != dst
+                || d.action.as_ref().is_some_and(|a| !a.valid())
+        }) {
+            self.resolve(chain, stamp, src, dst)?;
+        }
+        let action = self.0.as_ref()?.action.as_ref()?;
+        action.count(1, length as u64);
+        Some(action.accepts())
+    }
+
+    #[cold]
+    fn resolve(&mut self, chain: &Chain, stamp: u64, src: IpAddr, dst: IpAddr) -> Option<()> {
+        let action = chain.specialize(src, dst);
+        if action.as_ref().is_some_and(|a| !a.valid()) {
+            return None;
+        }
+        self.0 = Some(Box::new(Decision {
+            src,
+            dst,
+            stamp,
+            action,
+        }));
+        Some(())
+    }
+}
+
 /// Tied to a single connected pair. A negative result means the ordinary
 /// TCP path has to build segments and run the programs there.
 pub struct Direct {
@@ -167,8 +215,22 @@ impl PacketFilters {
         direct.valid(stamps).then(|| Box::new(direct))
     }
 
-    pub fn sender(self: &Arc<Self>) -> Option<Arc<Self>> {
-        self.egress.active().then(|| self.clone())
+    #[inline]
+    pub fn send_udp(
+        &self,
+        cache: &mut DatagramCache,
+        src: IpAddr,
+        dst: IpAddr,
+        length: usize,
+    ) -> Option<bool> {
+        cache.allows(&self.egress, src, dst, length)
+    }
+
+    #[inline]
+    pub fn receive_udp(&self, cache: &mut DatagramCache, datagram: &Datagram) -> bool {
+        cache
+            .allows(&self.ingress, datagram.src, datagram.dst, datagram.end)
+            .unwrap_or_else(|| self.receive(datagram))
     }
 
     pub fn receive(&self, datagram: &Datagram) -> bool {
@@ -176,7 +238,7 @@ impl PacketFilters {
     }
 
     pub fn send(&self, packet: &Packet) -> bool {
-        self.egress.allows(Data(packet, packet.len()))
+        !self.egress.active() || self.egress.allows(Data(packet, packet.len()))
     }
 }
 

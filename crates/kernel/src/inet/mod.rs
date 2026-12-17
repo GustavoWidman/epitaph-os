@@ -396,9 +396,10 @@ impl Common {
     }
 
     /// What sends the socket's packets along `path`.
-    pub fn sender(&self, path: &Path, group: &Arc<crate::cgroup::PacketFilters>) -> Sender {
+    pub fn sender(&self, path: &Path, group: Option<Arc<crate::cgroup::PacketFilters>>) -> Sender {
         Sender {
-            group: group.sender(),
+            group,
+            checked: false,
             device: match self.device {
                 0 => path.device,
                 device => device,
@@ -765,6 +766,9 @@ const SPARE_ROOM: usize = 64;
 /// What the route of a packet depends on besides its headers.
 #[derive(Clone, Default)]
 pub struct Sender {
+    /// UDP already checked the socket policy while there were no
+    /// output or postrouting rules that could rewrite the addresses.
+    checked: bool,
     group: Option<Arc<crate::cgroup::PacketFilters>>,
     /// Socket priority, rate in bytes/s and earliest departure in monotonic ns.
     pub transmit: net::bytes::Transmit,
@@ -982,7 +986,7 @@ fn output(
 ) -> bool {
     meta.mark = sender.mark;
     meta.priority = sender.transmit.priority;
-    let filtered = out.is_filtered_leaving();
+    let filtered = !sender.checked && out.is_filtered_leaving();
     if !filtered
         && sender
             .group
