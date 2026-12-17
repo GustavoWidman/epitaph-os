@@ -144,7 +144,7 @@ impl Function {
         unsafe { mmio::write::<u16>(self.config + usize::from(offset & 0xffe), value) }
     }
 
-    fn write32(&self, offset: u16, value: u32) {
+    pub fn write32(&self, offset: u16, value: u32) {
         unsafe { mmio::write::<u32>(self.config + usize::from(offset & 0xffc), value) }
     }
 

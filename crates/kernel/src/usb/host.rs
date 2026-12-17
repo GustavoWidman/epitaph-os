@@ -4,8 +4,9 @@ use super::{Error, Result};
 use crate::{
     device::poll,
     dma::Shared,
+    log,
     mmio::Registers,
-    pci::Function,
+    pci::{self, Function},
     sched::WaitQueue,
     sync::{IrqSpinLock, Mutex},
     time,
@@ -68,6 +69,8 @@ mod register {
 use register::*;
 const SECOND: Duration = Duration::from_secs(1);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+/// Some controllers load their firmware in a reset.
+const RESET_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Memory for Shared {
     fn load(&self, at: usize) -> u32 {
@@ -183,9 +186,26 @@ fn write64(registers: &Registers, at: usize, val: u64) {
     registers.write(at + 4, (val >> 32) as u32);
 }
 
+/// In Intel's chipsets of 2012 to 2014, the ports belong to an EHCI
+/// controller until the system gives them to this one.
+fn take_ports(function: &Function) {
+    const INTEL: u16 = 0x8086;
+    const EHCI: u32 = 0x0c_0320;
+    // Each is followed by the mask of the ports that can be given.
+    const HIGH_SPEED_PORTS: u16 = 0xd0;
+    const SUPER_SPEED_PORTS: u16 = 0xd8;
+    let shared = |other: &Function| other.vendor == INTEL && other.class() == EHCI;
+    if function.vendor == INTEL && pci::functions().iter().any(shared) {
+        for ports in [SUPER_SPEED_PORTS, HIGH_SPEED_PORTS] {
+            function.write32(ports, function.read32(ports + 4));
+        }
+    }
+}
+
 impl Host {
     pub fn start(function: Function) -> Result<Arc<Self>> {
         function.enable();
+        take_ports(&function);
         let regs = function.registers(0, 0, function.regions[0].len as usize)?;
         if regs.len() < 32 || function.vectors() == 0 {
             return Err(Error::Invalid("missing xHCI registers or vector"));
@@ -221,7 +241,9 @@ impl Host {
                 let ownership = regs.read::<u32>(at);
                 regs.write(at, ownership | OS_OWNED);
                 if !poll(SECOND, || regs.read::<u32>(at) & BIOS_OWNED == 0) {
-                    return Err(Error::Invalid("firmware kept xHCI ownership"));
+                    // Some firmware never answers, and is done with it too.
+                    log!(Warning, "Epitaph xHCI: the firmware did not hand it over");
+                    regs.write(at, (ownership & !BIOS_OWNED) | OS_OWNED);
                 }
                 // Disable legacy SMIs and acknowledge outstanding sources.
                 regs.write(
@@ -240,7 +262,7 @@ impl Host {
         op.write(USBCMD, RESET);
         // Some Intel controllers hang if read immediately after reset.
         crate::sched::sleep(Duration::from_millis(1));
-        if !poll(SECOND, || {
+        if !poll(RESET_TIMEOUT, || {
             op.read::<u32>(USBCMD) & RESET == 0 && op.read::<u32>(USBSTS) & NOT_READY == 0
         }) {
             return Err(Error::Invalid("xHCI failed to reset"));

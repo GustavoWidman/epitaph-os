@@ -15,6 +15,8 @@ const PORT_CHANGES: u32 = 0xfe0000;
 const CONNECT_CHANGE: u32 = 1 << 17;
 const WARM_RESET: u32 = 1 << 31;
 const ATTEMPTS: usize = 4;
+/// The contacts of a plug bounce for up to this long.
+const DEBOUNCE_MS: u64 = 100;
 
 #[derive(Clone, Copy)]
 pub(super) struct Location {
@@ -42,6 +44,8 @@ pub(super) struct Bus {
     pub(super) on: Arc<Device>,
     pub(super) devices: Vec<Attached>,
     pub(super) failed: Vec<(u8, u8)>,
+    /// Whether what was there at the start has been found.
+    pub(super) started: bool,
 }
 impl Bus {
     pub(super) fn service(&mut self) -> time::Instant {
@@ -50,6 +54,7 @@ impl Bus {
                 self.root(port);
             }
         }
+        self.started = true;
         let mut index = 0;
         let mut deadline = time::Instant::NEVER;
         while index < self.devices.len() {
@@ -110,7 +115,12 @@ impl Bus {
     }
 
     fn root(&mut self, number: u8) {
-        let status = self.host.port(number);
+        let mut status = self.host.port(number);
+        let plugged = CONNECT_CHANGE | port::CONNECTED;
+        if self.started && status & plugged == plugged {
+            delay(DEBOUNCE_MS);
+            status = self.host.port(number);
+        }
         if status & PORT_CHANGES != 0 {
             self.host.update(number, status & PORT_CHANGES);
         }
@@ -136,7 +146,15 @@ impl Bus {
         let device = &mut self.devices[index];
         let hub = device.hub.unwrap();
         if let Some(report) = &device.report {
-            if report.read(&device.dev).is_some() {
+            if let Some(changes) = report.read(&device.dev) {
+                if changes.first().is_some_and(|bits| bits & 1 != 0) {
+                    // The hub itself, which reports until this is cleared.
+                    for feature in [port::C_HUB_LOCAL_POWER, port::C_HUB_OVER_CURRENT] {
+                        let _ = device
+                            .dev
+                            .control(Setup::clear_hub_feature(feature), &mut []);
+                    }
+                }
                 device.report = device.dev.interrupt(report.ep).ok();
             } else if !device.first_scan {
                 return;
@@ -245,7 +263,7 @@ impl Port<'_> {
                 Ok(host.port(number))
             }
             Self::Hub(dev, ..) => {
-                delay(100);
+                delay(DEBOUNCE_MS);
                 let feature = if warm { port::BH_RESET } else { port::RESET };
                 dev.control(Setup::set_port_feature(number, feature), &mut [])?;
                 let mut status = 0;

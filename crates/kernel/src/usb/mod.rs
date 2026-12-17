@@ -98,6 +98,7 @@ fn enumerate(controllers: Vec<(Arc<Device>, Function)>) {
                     on,
                     devices: Vec::new(),
                     failed: Vec::new(),
+                    started: false,
                 });
             }
             Err(why) => log!(Error, "Epitaph xHCI: {why}"),
