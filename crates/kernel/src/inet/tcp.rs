@@ -753,16 +753,21 @@ impl TcpSocket {
                 .map_or(local, |bound| SocketAddr::new(bound.ip(), port)),
         );
         state.hashed = Some(key);
-        let ports = &tables.tcp;
-        ports.update(port, self, |entry| entry.remote = Some(remote))?;
+        // An automatic bind already supplied the peer for port sharing.
+        if !automatic {
+            tables
+                .tcp
+                .update(port, self, |entry| entry.remote = Some(remote))?;
+        }
         let iss = initial_sequence(local, remote);
         let ts_offset = flow_hash(local, remote, 4) as u32;
         let config = state.options.config(path);
         let sender = state.sender();
-        let connection = Connection::connect(config, local, remote, iss, ts_offset, now());
+        let start = now();
+        let connection = Connection::connect(config, local, remote, iss, ts_offset, start);
         state.phase = Phase::Connected(connection);
         if let Phase::Connected(connection) = &mut state.phase {
-            connection.output(now(), &mut out.from(sender));
+            connection.output(start, &mut out.from(sender));
         }
         tables.stats.count(false, Stat::TcpActiveOpens);
         self.arm(&mut state);
@@ -785,6 +790,10 @@ impl TcpSocket {
                 _ => Some(Ok(())),
             }
         };
+        // A local handshake can finish while flushing the SYN.
+        if let Some(result) = check() {
+            return result;
+        }
         let deadline = self.timeout(true);
         self.head
             .wait(WRITABLE, deadline, Restart::unless_timed(deadline), check)?
