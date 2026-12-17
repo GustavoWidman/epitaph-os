@@ -643,3 +643,24 @@ fn x86_pop_flags_preserves_the_user_mode_interrupt_flag() {
     assert_eq!(cpu.slots[4], 32);
     assert_eq!(&cpu.memory[32..40], &0xed7u64.to_le_bytes());
 }
+
+#[test]
+fn arm_single_lane_and_pairwise_sums() {
+    let mut cpu = Cpu::new();
+    let vector = crate::VECTOR as usize;
+    cpu.slots[2] = 32;
+    cpu.memory[32] = 0xab;
+    cpu.slots[vector + 60] = u64::MAX;
+    // LD1 {V30.B}[1],[X2] leaves every other lane unchanged.
+    cpu.run(Arm, &0x0d40045eu32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[vector + 60], 0xffff_ffff_ffff_abff);
+    // REV32 V30.8B,V30.8B
+    cpu.run(Arm, &0x2e200bdeu32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[vector + 60], 0xffff_ffff_ffab_ffff);
+    // UADDLP V14.8H,V31.16B
+    cpu.slots[vector + 62] = 0x0807060504030201;
+    cpu.slots[vector + 63] = u64::MAX;
+    cpu.run(Arm, &0x6e202beeu32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[vector + 28], 0x000f_000b_0007_0003);
+    assert_eq!(cpu.slots[vector + 29], 0x01fe_01fe_01fe_01fe);
+}
