@@ -2,8 +2,8 @@
 //! failures before that point may restart the port reset sequence.
 use super::topology::Attached;
 use super::{
-    delay, storage, Bus, Endpoint, Error, Identity, Interface, Location, Mutex, Peripheral, Pipe,
-    Result, Ring, Setup, Shared,
+    delay, input, storage, Bus, Endpoint, Error, Identity, Interface, Location, Mutex, Peripheral,
+    Pipe, Result, Ring, Setup, Shared,
 };
 use crate::log;
 use ::usb::{
@@ -18,6 +18,7 @@ use core::sync::atomic::AtomicBool;
 pub(super) struct FunctionDriver {
     pub(super) interface: Interface,
     pub(super) endpoints: Vec<Endpoint>,
+    pub(super) report_len: Option<u16>,
 }
 fn interfaces(config: Configuration<'_>) -> Vec<FunctionDriver> {
     let mut list = Vec::new();
@@ -30,8 +31,20 @@ fn interfaces(config: Configuration<'_>) -> Vec<FunctionDriver> {
                     list.push(FunctionDriver {
                         interface,
                         endpoints: Vec::new(),
+                        report_len: None,
                     });
                     current = list.last_mut();
+                }
+            }
+            Descriptor::Other(data) if data[1] == kind::HID && data.len() >= 9 => {
+                if let Some(function) = &mut current {
+                    function.report_len = data[6..]
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .find(|descriptor| descriptor[0] == kind::REPORT)
+                        .map(|descriptor| u16::from_le_bytes([descriptor[1], descriptor[2]]))
+                        .filter(|number| *number <= 4096);
                 }
             }
             Descriptor::Endpoint(ep) => {
@@ -189,6 +202,24 @@ impl Bus {
                 }
             }
         }
+        let mut hid = Vec::new();
+        for function in &functions {
+            if function.interface.class == class::HID {
+                let name = dev
+                    .string(id.name)
+                    .unwrap_or_else(|| alloc::format!("USB {:04x}:{:04x}", id.vendor, id.product));
+                if let Some(input) = input::Hid::attach(
+                    dev,
+                    &self.on,
+                    function,
+                    id,
+                    name,
+                    dev.string(id.serial).unwrap_or_default(),
+                ) {
+                    hid.push(input);
+                }
+            }
+        }
         let report = status.and_then(|ep| dev.interrupt(ep).ok());
         let attached = Attached {
             dev: dev.clone(),
@@ -197,6 +228,7 @@ impl Bus {
             report,
             first_scan: true,
             storage,
+            hid,
         };
         Ok(attached)
     }

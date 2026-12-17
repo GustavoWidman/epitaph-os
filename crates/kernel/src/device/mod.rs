@@ -81,6 +81,7 @@ pub enum What {
     AtaPort,
     AtaPortClass(u32),
     Optical(scsi::Identity),
+    Input(Arc<crate::usb::input::Input>),
     ScsiHost,
     ScsiTarget,
     ScsiUnit(scsi::Identity),
@@ -103,8 +104,9 @@ pub enum Subsystem {
 
 impl Subsystem {
     pub const BUSES: [&'static str; 6] = ["cpu", "node", "pci", "platform", "scsi", "virtio"];
-    pub const CLASSES: [&'static str; 7] =
-        ["ata_port", "block", "mem", "misc", "net", "nvme", "tty"];
+    pub const CLASSES: [&'static str; 8] = [
+        "ata_port", "block", "input", "mem", "misc", "net", "nvme", "tty",
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -138,6 +140,7 @@ impl What {
             What::AtaPortClass(_) => Class("ata_port"),
             What::Nvme(_) => Class("nvme"),
             What::Block(_) => Class("block"),
+            What::Input(_) => Class("input"),
             What::Node(node) => Class(node.class),
             What::Processor(_) => Bus("cpu"),
             What::Memory => Bus("node"),
@@ -222,6 +225,7 @@ impl Device {
     /// for root alone, its permissions.
     pub fn node(&self) -> Option<(Dev, &str, Option<u32>)> {
         match &self.what {
+            What::Input(input) => Some((input.dev, &input.path, None)),
             What::Block(device) => Some((device.dev, &device.name, None)),
             What::Node(node) => {
                 let name = str::from_utf8(node.name).ok()?;
@@ -316,6 +320,7 @@ pub fn add(on: Option<&Arc<Device>>, name: impl Into<String>, what: What) -> Arc
         driver: Once::new(),
     });
     DEVICES.lock().push(device.clone());
+    crate::fs::add_char(&device);
     device.tell(Action::Add);
     device
 }
@@ -324,6 +329,7 @@ pub fn add(on: Option<&Arc<Device>>, name: impl Into<String>, what: What) -> Arc
 /// numbers as its first one.
 pub fn remove(device: &Arc<Device>) {
     DEVICES.lock().retain(|entry| !Arc::ptr_eq(entry, device));
+    crate::fs::remove_char(device);
     device.tell(Action::Remove);
 }
 
