@@ -1132,12 +1132,22 @@ impl TcpSocket {
     ) -> Result<usize, Errno> {
         let byte = {
             let mut state = self.look();
+            if matches!(state.phase, Phase::Listening(_)) {
+                return Err(Errno::ENOTCONN);
+            }
             if state.options.common.oob_inline {
                 return Err(Errno::EINVAL);
             }
             let Phase::Connected(connection) = &mut state.phase else {
-                return Err(Errno::ENOTCONN);
+                return Err(Errno::EINVAL);
             };
+            // An urgent pointer can precede the segment carrying its byte.
+            if connection
+                .urgent_offset()
+                .is_some_and(|at| at >= connection.readable())
+            {
+                return Err(Errno::EAGAIN);
+            }
             connection.urgent_byte(peek).ok_or(Errno::EINVAL)?
         };
         sink(byte.as_slice())

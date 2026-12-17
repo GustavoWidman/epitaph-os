@@ -1,5 +1,8 @@
 //! TCP urgent pointers delimit normal reads and signal priority readiness.
-use cases::net::{get_int, poll_one, raw, recv, send, set_int, SOL_SOCKET};
+use cases::net::{
+    get_int, poll_one, raw, recv, send, set_int, socket, AF_INET, SOCK_STREAM, SOL_SOCKET,
+    SO_RCVBUF,
+};
 use std::{
     net::{TcpListener, TcpStream},
     os::fd::AsRawFd,
@@ -42,7 +45,49 @@ fn check(inline: bool) {
     assert_eq!(&buf[..3], b"def");
     assert_eq!(at_mark(), 0);
 }
+
+// The first segment announces the last byte of a write that does not
+// fit in the receive window. The mark arrives only after a normal read.
+fn early_pointer() {
+    use std::io::Read;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    set_int(&listener, SOL_SOCKET, SO_RCVBUF, 4096).unwrap();
+    let tx = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut rx = listener.accept().unwrap().0;
+    let error = |rx: &TcpStream| recv(rx, &mut [0], 1).unwrap_err().raw_os_error();
+    assert_eq!(error(&rx), Some(22));
+    let mut data = [42; 16384];
+    data[16383] = b'!';
+    assert_eq!(send(&tx, &data, 1).unwrap(), data.len());
+    assert_eq!(poll_one(&rx, 3, 1000).unwrap(), 1);
+    assert_eq!(error(&rx), Some(11));
+    set_int(&rx, SOL_SOCKET, 10, 1).unwrap();
+    assert_eq!(error(&rx), Some(22));
+    set_int(&rx, SOL_SOCKET, 10, 0).unwrap();
+    rx.read_exact(&mut [0; 16383]).unwrap();
+    assert_eq!(poll_one(&rx, 2, 2000).unwrap(), 2);
+    let mut byte = [0];
+    assert_eq!(recv(&rx, &mut byte, 1).unwrap(), 1);
+    assert_eq!(byte, [b'!']);
+    assert_eq!(error(&rx), Some(22));
+}
+
 fn main() {
+    let idle = socket(AF_INET, SOCK_STREAM).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for inline in [0, 1] {
+        set_int(&idle, SOL_SOCKET, 10, inline).unwrap();
+        set_int(&listener, SOL_SOCKET, 10, inline).unwrap();
+        assert_eq!(
+            recv(&idle, &mut [0], 1).unwrap_err().raw_os_error(),
+            Some(22)
+        );
+        assert_eq!(
+            recv(&listener, &mut [0], 1).unwrap_err().raw_os_error(),
+            Some(107)
+        );
+    }
+    early_pointer();
     check(false);
     check(true);
 }
