@@ -169,6 +169,12 @@ pub struct Node {
 impl Node {
     pub fn new(shared: &Arc<Shared>, body: Body) -> Arc<Node> {
         let file_type = body.top().metadata().file_type;
+        let usage = FileUsage::default();
+        if file_type == FileType::Regular {
+            if let Ok(data) = body.data() {
+                usage.set_backing(&data.inode);
+            }
+        }
         Arc::new_cyclic(|me| Node {
             me: me.clone(),
             shared: shared.clone(),
@@ -180,7 +186,7 @@ impl Node {
             names: Mutex::new(Names::default()),
             known: Known::default(),
             listing: Mutex::new(None),
-            usage: FileUsage::default(),
+            usage,
         })
     }
 
@@ -197,6 +203,11 @@ impl Node {
     pub fn update(&self, change: impl FnOnce(&mut Body)) {
         let mut new = Body::clone(&self.body());
         change(&mut new);
+        if self.file_type == FileType::Regular {
+            if let Ok(data) = new.data() {
+                self.usage.set_backing(&data.inode);
+            }
+        }
         let old = core::mem::replace(&mut *self.body.write(), Arc::new(new));
         drop(old);
     }

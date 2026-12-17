@@ -324,16 +324,61 @@ pub struct FileUsage {
 }
 
 /// Called after counting an open, without the count lock held.
-type BreakLeases = fn(&Path, bool, bool) -> Result<()>;
+type BreakLeases = fn(&Arc<dyn Inode>, bool, bool) -> Result<()>;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Opens {
     total: usize,
     writers: usize,
     breaker: Option<BreakLeases>,
+    /// The real inode an overlay currently reads and writes. Its counts
+    /// include ours, even for readers opened before a copy-up.
+    backing: Option<Arc<dyn Inode>>,
+}
+
+impl core::fmt::Debug for Opens {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Opens")
+            .field("total", &self.total)
+            .field("writers", &self.writers)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FileUsage {
+    /// Switch an overlay's open counts along with its data. Lock from
+    /// the overlay towards its backing. No lease callback runs here.
+    pub fn set_backing(&self, backing: &Arc<dyn Inode>) {
+        let mut opens = self.opens.lock();
+        if opens
+            .backing
+            .as_ref()
+            .is_some_and(|old| same_inode(old, backing))
+        {
+            return;
+        }
+        if let Some(usage) = backing.usage() {
+            usage.count(backing, opens.total, opens.writers);
+        }
+        if let Some(old) = opens.backing.replace(backing.clone()) {
+            if let Some(usage) = old.usage() {
+                usage.uncount(opens.total, opens.writers);
+            }
+        }
+    }
+
+    /// The inode on which a grant excludes new opens.
+    pub fn lease_inode(inode: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
+        let mut real = inode.clone();
+        loop {
+            let next = real.usage()?.opens.lock().backing.clone();
+            match next {
+                Some(next) => real = next,
+                None => return Some(real),
+            }
+        }
+    }
+
     /// Under the kernel's lock for the leases of this inode, check for
     /// conflicting opens and make subsequent opens consult those leases.
     /// Either the grant sees the open, or the open sees the breaker and
@@ -352,24 +397,55 @@ impl FileUsage {
         Ok(())
     }
 
-    pub(crate) fn open(&self, path: &Path, write: bool, flags: OpenFlags) -> Result<()> {
-        let breaker = {
-            let mut opens = self.opens.lock();
-            opens.total += 1;
-            opens.writers += usize::from(write);
-            opens.breaker
-        };
-        if let Some(check) = breaker {
-            check(path, write, flags.contains(OpenFlags::O_NONBLOCK))
+    fn count(
+        &self,
+        inode: &Arc<dyn Inode>,
+        total: usize,
+        writers: usize,
+    ) -> Option<(BreakLeases, Arc<dyn Inode>)> {
+        let mut opens = self.opens.lock();
+        opens.total += total;
+        opens.writers += writers;
+        match &opens.backing {
+            Some(real) => real.usage()?.count(real, total, writers),
+            None => opens.breaker.map(|check| (check, inode.clone())),
+        }
+    }
+
+    fn uncount(&self, total: usize, writers: usize) {
+        let mut opens = self.opens.lock();
+        opens.total -= total;
+        opens.writers -= writers;
+        if let Some(usage) = opens.backing.as_ref().and_then(|real| real.usage()) {
+            usage.uncount(total, writers);
+        }
+    }
+
+    pub(crate) fn open(&self, inode: &Arc<dyn Inode>, write: bool, flags: OpenFlags) -> Result<()> {
+        if let Some((check, real)) = self.count(inode, 1, usize::from(write)) {
+            check(&real, write, flags.contains(OpenFlags::O_NONBLOCK))
                 .inspect_err(|_| self.close(write))?;
         }
         Ok(())
     }
 
     pub(crate) fn close(&self, write: bool) {
-        let mut opens = self.opens.lock();
-        opens.total -= 1;
-        opens.writers -= usize::from(write);
+        self.uncount(1, usize::from(write));
+    }
+
+    /// Keep grants out while an overlay moves its opens to a new inode.
+    /// Never wait for a lease while holding the overlay's copy-up lock.
+    pub fn while_copying<T>(
+        inode: &Arc<dyn Inode>,
+        change: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let Some(usage) = inode.usage() else {
+            return change();
+        };
+        usage.open(inode, true, OpenFlags::O_NONBLOCK)?;
+        let result = change();
+        usage.close(true);
+        result
     }
 
     /// `ETXTBSY` while the file runs.
