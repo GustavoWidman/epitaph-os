@@ -60,7 +60,7 @@ impl<'a> Thread<'a> {
     }
 
     fn request(&mut self, name: &str) -> Result<i32, Errno> {
-        self.at().request(b"user", name.as_bytes(), None)
+        self.at().request(b"user", name.as_bytes(), None, false)
     }
 
     fn describe(&mut self, id: i32) -> String {
@@ -286,6 +286,70 @@ fn keys_count_for_their_owner() {
         (one.used(1000), one.used(1001)),
         (String::new(), String::new())
     );
+}
+
+#[test]
+fn a_new_key_needs_room_for_its_link() {
+    let keys = Keys::new();
+    keys.limits.bytes.store(60, Ordering::Relaxed);
+    let mut one = Thread::new(&keys, 1000);
+    one.at().id(THREAD, true).unwrap();
+    assert_eq!(one.used(1000), "5/60 1/200");
+    // The name and its NUL take 3 bytes, the link 4.
+    assert_eq!(one.add("ab", &"x".repeat(49), THREAD), Err(Errno::EDQUOT));
+    assert_eq!(one.used(1000), "5/60 1/200");
+    one.add("ab", &"x".repeat(48), THREAD).unwrap();
+    assert_eq!(one.used(1000), "60/60 2/200");
+}
+
+#[test]
+fn what_nobody_makes_leaves_a_negative_key() {
+    let keys = Keys::new();
+    let mut one = Thread::new(&keys, 1000);
+    let ring = one.ring("ring", SESSION);
+    let ask = |one: &mut Thread, name: &str, to: Option<i32>| {
+        one.at().request(b"user", name.as_bytes(), to, true)
+    };
+    let listed = |one: &mut Thread, ring: i32| {
+        let (_, data) = one.at().read(ring).unwrap();
+        let (serials, []) = data.as_chunks::<4>() else {
+            panic!("a keyring lists whole numbers");
+        };
+        let serials = serials.iter().map(|&serial| i32::from_ne_bytes(serial));
+        serials.collect::<Vec<i32>>()
+    };
+    assert_eq!(ask(&mut one, "new", Some(ring)), Err(Errno::ENOENT));
+    let there = listed(&mut one, ring);
+    let &[negative] = there.as_slice() else {
+        panic!("the keyring has {there:?}");
+    };
+    assert_eq!(one.describe(negative), "user;1000;1000;3f010000;new");
+    assert!(one
+        .at()
+        .table()
+        .contains(&format!("{negative:08x} I--Q-N-")));
+    assert_eq!(one.read(negative), Err(Errno::ENOKEY));
+    let linked = one.at().link_to(negative, SESSION);
+    assert_eq!(linked, Err(Errno::ENOKEY));
+    // Who asks again hears of it at once, for a minute.
+    assert_eq!(ask(&mut one, "new", None), Err(Errno::ENOKEY));
+    one.now += 60;
+    assert_eq!(ask(&mut one, "new", Some(ring)), Err(Errno::ENOENT));
+    // A payload makes a key of it.
+    let key = listed(&mut one, ring)[0];
+    assert_ne!(key, negative);
+    assert_eq!(one.add("new", "x", ring), Ok(key));
+    one.now += 60;
+    assert_eq!(one.read(key).as_deref(), Ok("x"));
+
+    // It goes into the session's keyring by default, if the thread may
+    // write there.
+    let session = one.at().id(SESSION, false).unwrap();
+    assert_eq!(ask(&mut one, "other", None), Err(Errno::ENOENT));
+    assert_eq!(listed(&mut one, session).len(), 2);
+    one.at().set_permissions(session, 0x0b00_0000).unwrap();
+    assert_eq!(ask(&mut one, "third", None), Err(Errno::EACCES));
+    assert_eq!(listed(&mut one, session).len(), 2);
 }
 
 #[test]
