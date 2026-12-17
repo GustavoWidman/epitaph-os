@@ -11,6 +11,8 @@ mod wire;
 
 use std::process::ExitCode;
 
+epitaph::native!();
+
 fn main() -> ExitCode {
     if std::process::id() == 1 {
         pid1::run();
