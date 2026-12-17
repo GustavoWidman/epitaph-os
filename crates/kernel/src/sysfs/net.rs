@@ -527,33 +527,77 @@ fn forwards(bridge: &Bridge) -> Vec<u8> {
     out
 }
 
-/// Live transmit accounting. Reading the counters leaves the card alone.
+/// How many bytes a transmit ring has outstanding, and may have.
 struct ByteLimits<'a> {
     directory: String,
     link: &'a Link,
     index: usize,
 }
 
+impl ByteLimits<'_> {
+    const HELD: &'static str = "inflight";
+    const SETTINGS: [&'static str; 4] = ["limit", "limit_min", "limit_max", "hold_time"];
+    /// The largest limit a file takes, `DQL_MAX_LIMIT`.
+    const LARGEST: usize = 1_879_048_192;
+
+    fn visit<R>(&self, then: impl FnOnce(&mut queue::ByteLimit) -> R) -> Option<R> {
+        let (mut then, mut out) = (Some(then), None);
+        self.link
+            .interface
+            .device()?
+            .byte_limit(self.index, &mut |limit| {
+                out = then.take().map(|then| then(limit));
+            });
+        out
+    }
+}
+
 impl Files for ByteLimits<'_> {
     fn directory(&self) -> &str {
         &self.directory
     }
+
     fn list(&self, emit: &mut dyn FnMut(&str, u32, u64)) {
-        for name in ["limit", "inflight"] {
-            emit(name, 0o444, PAGE);
+        emit(Self::HELD, 0o444, PAGE);
+        for name in Self::SETTINGS {
+            emit(name, 0o644, PAGE);
         }
     }
+
     fn read(&self, name: &str) -> Option<Result<Vec<u8>>> {
-        let (limit, inflight) = self.link.interface.device()?.byte_limit(self.index)?;
-        let bytes = match name {
-            "limit" => limit,
-            "inflight" => inflight,
-            _ => return None,
-        };
-        Some(Ok(format!("{bytes}\n").into_bytes()))
+        let value = self.visit(|limit| {
+            let (min, max) = limit.bounds();
+            Some(match name {
+                Self::HELD => limit.inflight(),
+                "limit" => limit.limit(),
+                "limit_min" => min,
+                "limit_max" => max,
+                "hold_time" => (limit.hold / 1_000_000) as usize,
+                _ => return None,
+            })
+        })??;
+        Some(Ok(format!("{value}\n").into_bytes()))
     }
-    fn write(&self, _name: &str, _text: &[u8]) -> Option<Result<()>> {
-        None
+
+    fn write(&self, name: &str, text: &[u8]) -> Option<Result<()>> {
+        if !Self::SETTINGS.contains(&name) {
+            return None;
+        }
+        let value = match count(text) {
+            Ok(value) if name == "hold_time" || value as usize <= Self::LARGEST => value as usize,
+            Ok(_) => return Some(Err(Errno::EINVAL)),
+            Err(why) => return Some(Err(why)),
+        };
+        self.visit(|limit| {
+            let (min, max) = limit.bounds();
+            match name {
+                "limit" => limit.set(value),
+                "limit_min" => limit.bound(value, max),
+                "limit_max" => limit.bound(min, value),
+                _ => limit.hold = value as u64 * 1_000_000,
+            }
+        })
+        .map(Ok)
     }
 }
 

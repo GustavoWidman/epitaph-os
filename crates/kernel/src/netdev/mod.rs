@@ -240,10 +240,8 @@ pub trait Device: Send + Sync {
         1
     }
 
-    /// The byte limit and outstanding bytes of a hardware transmit ring.
-    fn byte_limit(&self, _index: usize) -> Option<(usize, usize)> {
-        None
-    }
+    /// Visits the byte limit of a hardware transmit ring under the ring's lock.
+    fn byte_limit(&self, _index: usize, _visit: &mut dyn FnMut(&mut queue::ByteLimit)) {}
 
     /// Tells the device of the frames of the calling CPU that it was not told
     /// of, as their sender held its [`doorbell`].

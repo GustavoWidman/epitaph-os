@@ -192,9 +192,18 @@ fn bucket_20_mbit() {
     q.dequeue(400_000).unwrap();
     assert!(q.empty());
 }
+
+/// A budget with nothing to keep it above what completions ask for.
+fn free_limit() -> ByteLimit {
+    let mut limit = ByteLimit::default();
+    limit.bound(0, 1 << 20);
+    limit.set(0);
+    limit
+}
+
 #[test]
 fn completion_grows_limit() {
-    let mut b = ByteLimit::default();
+    let mut b = free_limit();
     b.sent(1500);
     assert!(!b.available());
     b.completed(1500, 1);
@@ -260,13 +269,29 @@ fn capped_departure_and_weighted_bands() {
 
 #[test]
 fn completion_remembers_excess_over_the_old_limit() {
-    let mut b = ByteLimit::default();
+    let mut b = free_limit();
     b.sent(1500);
     b.completed(1500, 0);
     assert_eq!(b.limit(), 1500);
     b.sent(500);
     b.completed(500, 1);
     assert_eq!(b.limit(), 3500);
+}
+
+#[test]
+fn slack_shrinks_the_limit_down_to_its_floor() {
+    let mut limit = ByteLimit::default();
+    let floor = limit.limit();
+    limit.set(4 * floor);
+    for (start, left) in [(0, 4 * floor), (limit.hold, floor), (2 * limit.hold, floor)] {
+        limit.sent(4500);
+        for after in 0..3 {
+            limit.completed(1500, start + after);
+        }
+        assert_eq!(limit.limit(), left, "at {start} ns");
+    }
+    limit.bound(0, floor / 2);
+    assert_eq!(limit.limit(), floor / 2);
 }
 
 #[test]

@@ -21,3 +21,15 @@ delay=$(sed -n 's|.* = [0-9.]*/\([0-9.]*\)/.*|\1|p' /tmp/bql-ping)
 [ -n "$delay" ] && [ "$limit" -ge 0 ] && [ "$bytes" -ge 0 ] || exit 1
 echo "bench virtio_ping $delay ms" > /dev/console
 echo "virtio tx byte limit $limit inflight $bytes" > /dev/console
+
+# The bounds and the time that slack has to last can be set. Linux keeps the
+# time in ticks, so it is a whole number of them at any rate it ticks at.
+for setting in limit_min=3000 limit_max=90000 hold_time=2000; do
+    file=$dir/${setting%=*}
+    old=$(cat "$file")
+    echo "${setting#*=}" > "$file"
+    [ "$(cat "$file")" = "${setting#*=}" ] || exit 1
+    echo "$old" > "$file"
+done
+! echo 1879048193 > "$dir/limit_max" || exit 1
+! echo 1 > "$dir/inflight" || exit 1
