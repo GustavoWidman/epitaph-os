@@ -608,3 +608,25 @@ impl FileOps for File {
         Ok(0)
     }
 }
+
+/// Apply the foreground console's lamps or typematic settings to all keyboards.
+pub(crate) fn configure(leds: Option<u8>, repeat: Option<[u32; 2]>) {
+    for device in device::all() {
+        let What::Input(input) = &device.what else {
+            continue;
+        };
+        if !input.caps.contains_key(&EV_REP) {
+            continue;
+        }
+        let mut state = input.state.lock();
+        if let Some(leds) = leds {
+            // KD numbers Scroll, Num, Caps. evdev numbers Num, Caps, Scroll.
+            state.leds = (leds & 1) << 2 | (leds >> 1 & 3);
+        }
+        if let Some(repeat) = repeat {
+            state.repeat = repeat;
+        }
+        drop(state);
+        (input.changed)();
+    }
+}

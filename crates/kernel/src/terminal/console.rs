@@ -35,8 +35,12 @@ fn terminal() -> &'static Arc<Terminal> {
 
 /// Opens `/dev/console`, which outlives every hangup.
 pub fn open() -> TerminalFile {
+    let terminal = selected();
+    if matches!(terminal.line, Line::Virtual) {
+        terminal.state.lock().ends.opened();
+    }
     TerminalFile {
-        terminal: selected(),
+        terminal,
         hangups: None,
     }
 }

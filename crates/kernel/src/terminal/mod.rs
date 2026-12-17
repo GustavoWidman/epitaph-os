@@ -533,6 +533,7 @@ impl Terminal {
                 job::hang_up(self, false);
             }
             Ioctl::TCSBRK | Ioctl::TCSBRKP | Ioctl::TIOCSBRK | Ioctl::TIOCCBRK => {}
+            _ if matches!(self.line, Line::Virtual) => return vt::ioctl(self, cmd, arg),
             _ => return Err(Errno::ENOTTY),
         }
         Ok(0)
@@ -554,6 +555,10 @@ impl Terminal {
     /// pseudo-terminal open, the master reads the end, and the terminal
     /// stops controlling a session.
     fn closed(&self) {
+        if matches!(self.line, Line::Virtual) {
+            self.state.lock().ends.closed();
+            return;
+        }
         let Some(master) = self.master() else {
             return;
         };

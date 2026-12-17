@@ -53,6 +53,11 @@ impl Ends {
         }
     }
 
+    /// Whether a process holds the terminal open.
+    pub(super) fn in_use(&self) -> bool {
+        self.files != 0
+    }
+
     pub(super) fn opened(&mut self) {
         self.files += 1;
         self.left = false;

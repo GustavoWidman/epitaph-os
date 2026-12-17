@@ -1,5 +1,8 @@
 //! The numbered Linux consoles. Writers work on a terminal's cells. Only
 //! the display worker sees pixels, from a snapshot taken between writes.
+mod font;
+mod keyboard;
+pub(super) mod switch;
 use super::{Line, News, State, Terminal, TerminalFile};
 use crate::{
     device::{self, What},
@@ -26,6 +29,10 @@ static DIRTY: AtomicBool = AtomicBool::new(false);
 /// The screen state protected by a terminal's line discipline lock.
 pub(super) struct Screen {
     cells: screen::Terminal,
+    face: Arc<font::Face>,
+    mode: switch::Mode,
+    graphics: bool,
+    keyboard: keyboard::Keyboard,
 }
 
 /// Register names without allocating any of their cell buffers.
@@ -80,6 +87,10 @@ fn create(display: Display, number: u32) -> Arc<Terminal> {
     let terminal = Terminal::new(Dev::new(4, number), Line::Virtual, tty);
     terminal.state.lock().screen = Some(Box::new(Screen {
         cells: screen::Terminal::new(cols, rows, 256),
+        face: font::Face::builtin(),
+        mode: switch::Mode::default(),
+        graphics: false,
+        keyboard: keyboard::Keyboard::new(),
     }));
     Arc::new(terminal)
 }
@@ -113,17 +124,34 @@ fn draw(mut display: Display) {
     if cursor.is_some() {
         log_ready();
     }
-    let mut renderer = Renderer::new(Font::parse(screen::SMALL).unwrap(), display.format);
+    let mut face = font::Face::builtin();
+    let mut renderer = Renderer::new(face.font(), display.format);
     let mut frame = screen::Terminal::new(1, 1, 0);
     loop {
         WORK.wait_until(|| DIRTY.swap(false, Ordering::AcqRel).then_some(()));
         let Ok(terminal) = get(0) else { continue };
-        {
-            if let Some(cursor) = &mut cursor {
-                drain_log(cursor, &terminal);
-            }
+        if let Some(cursor) = &mut cursor {
+            let destination =
+                get(REDIRECT.load(Ordering::Acquire)).unwrap_or_else(|_| terminal.clone());
+            drain_log(cursor, &destination);
+        }
+        let next = {
             let state = terminal.state.lock();
-            state.screen.as_ref().unwrap().cells.snapshot(&mut frame);
+            let screen = state.screen.as_ref().unwrap();
+            if screen.graphics {
+                renderer.invalidate();
+                continue;
+            }
+            screen.cells.snapshot(&mut frame);
+            screen.face.clone()
+        };
+        if !Arc::ptr_eq(&face, &next) {
+            drop(renderer);
+            face = next;
+            renderer = Renderer::new(face.font(), display.format);
+        }
+        if BLANK.load(Ordering::Acquire) {
+            frame.write(b"\x1b[0m\x1b[2J\x1b[?25l");
         }
         renderer.draw(&frame, &mut display);
         sched::sleep(Duration::from_nanos(16_666_667));
@@ -161,7 +189,7 @@ pub(crate) struct Foreground(AtomicU32);
 impl Foreground {
     /// Subscribe at the current console.
     pub(crate) fn open() -> Self {
-        Self(AtomicU32::new(active()))
+        Self(AtomicU32::new(switch::GENERATION.load(Ordering::Acquire)))
     }
 }
 
@@ -175,12 +203,13 @@ impl vfs::FileOps for Foreground {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> vfs::Result<usize> {
+        let generation = switch::GENERATION.load(Ordering::Acquire);
         let number = active();
         let text = format!("tty{number}\n");
         let bytes = text.as_bytes().get(offset as usize..).unwrap_or_default();
         let len = bytes.len().min(buf.len());
         buf[..len].copy_from_slice(&bytes[..len]);
-        self.0.store(number, Ordering::Release);
+        self.0.store(generation, Ordering::Release);
         Ok(len)
     }
 
@@ -199,10 +228,109 @@ impl vfs::FileOps for Foreground {
     fn poll(&self, _: &vfs::OpenFile) -> vfs::PollEvents {
         use vfs::PollEvents as Events;
         let ready = Events::IN | Events::OUT | Events::RDNORM | Events::WRNORM;
-        if active() == self.0.load(Ordering::Acquire) {
+        if switch::GENERATION.load(Ordering::Acquire) == self.0.load(Ordering::Acquire) {
             ready
         } else {
             ready | Events::PRI | Events::ERR
         }
     }
+}
+
+static BLANK: AtomicBool = AtomicBool::new(false);
+static REDIRECT: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn ioctl(tty: &Arc<Terminal>, cmd: u32, arg: u64) -> vfs::Result<u64> {
+    use crate::{process, uaccess};
+    let permit =
+        super::job::is_controlling(tty) || process::capable(cred::Capability::SysTtyConfig);
+    let mutates = match cmd {
+        0x4b72 => !matches!(uaccess::read::<u32>(arg)?, 1 | 5),
+        0x5602
+        | 0x5605..=0x5607
+        | 0x5609..=0x560c
+        | 0x560f
+        | 0x4b2f
+        | 0x4b30
+        | 0x4b32
+        | 0x4b3a
+        | 0x4b45
+        | 0x4b47
+        | 0x4b49
+        | 0x4b4b
+        | 0x4b52
+        | 0x4b63
+        | 0x4b65
+        | 0x4b67
+        | 0x4b68
+        | 0x4b6d
+        | 0x4b71
+        | 0x4bfb => true,
+        _ => false,
+    };
+    if mutates && !permit {
+        return Err(Errno::EPERM);
+    }
+    match cmd {
+        0x5600..=0x560f | 0x80085610 => return switch::ioctl(tty, cmd, arg),
+        0x4b2f | 0x4b30 => {}
+        0x4b3a if arg <= 3 => {
+            tty.state.lock().screen.as_mut().unwrap().graphics = arg == 1;
+            changed(tty.dev.minor);
+        }
+        0x4b3a => return Err(Errno::EINVAL),
+        0x4b3b => {
+            let graphics = tty.state.lock().screen.as_ref().unwrap().graphics;
+            uaccess::write(arg, &i32::from(graphics))?;
+        }
+        0x4b66..=0x4b68 | 0x4b6d | 0x4b70..=0x4b72 => font::ioctl(tty, cmd, arg)?,
+        0x541c => return linux(arg, permit),
+        _ => keyboard::ioctl(tty, cmd, arg)?,
+    }
+    Ok(0)
+}
+
+fn linux(arg: u64, permit: bool) -> vfs::Result<u64> {
+    use crate::uaccess;
+    let command = uaccess::read::<u8>(arg)?;
+    match command {
+        4 | 14 if permit => {
+            BLANK.store(command == 14, Ordering::Release);
+            changed(active());
+            switch::event(if command == 14 { 2 } else { 4 }, active(), active());
+        }
+        6 | 7 | 18 => uaccess::write(arg, &0u8)?,
+        10 if permit => {}
+        11 => {
+            crate::process::require(cred::Capability::SysAdmin)?;
+            let number = uaccess::read::<u8>(arg + 1)? as u32;
+            if number > LAST {
+                return Err(Errno::EINVAL);
+            }
+            REDIRECT.store(number, Ordering::Release);
+        }
+        12 => return Ok(u64::from(active() - 1)),
+        13 if permit => {
+            let lines = uaccess::read::<i32>(arg + 4)?;
+            get(0)?
+                .state
+                .lock()
+                .screen
+                .as_mut()
+                .unwrap()
+                .cells
+                .scroll(lines);
+            changed(active());
+        }
+        15 => {
+            return Ok(if BLANK.load(Ordering::Acquire) {
+                active().into()
+            } else {
+                0
+            })
+        }
+        17 => return Ok(REDIRECT.load(Ordering::Acquire).into()),
+        4 | 10 | 13 | 14 => return Err(Errno::EPERM),
+        _ => return Err(Errno::EINVAL),
+    }
+    Ok(0)
 }
