@@ -1074,6 +1074,7 @@ dependencies = [
  "libc",
  "regex",
  "rustc-demangle",
+ "screen",
 ]
 
 [[package]]

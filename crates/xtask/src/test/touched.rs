@@ -5,15 +5,10 @@
 //! The guest asks with a line of its own on the console, [`PREFIX`] and a
 //! name, at a time of its choosing.
 
-use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::path::Path;
 
+use crate::monitor::{Commands, Monitor};
 use crate::platform::Target;
 use crate::utils::path_as_str;
 
@@ -21,7 +16,6 @@ const PREFIX: &str = "\x1eEPM ";
 const PAGE: usize = 4096;
 /// The memory QEMU copies at once.
 const PIECE: u64 = 128 << 20;
-const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The name in `line`, if it asks for a look at the machine's memory.
 pub(super) fn asked(line: &str) -> Option<&str> {
@@ -29,52 +23,27 @@ pub(super) fn asked(line: &str) -> Option<&str> {
     Some(name.trim()).filter(|name| !name.is_empty())
 }
 
-/// Where a machine's QEMU takes commands. The socket goes with this.
-pub(super) struct Monitor(PathBuf);
-
-impl Monitor {
-    /// One no other machine uses, in the temporary directory, since a build
-    /// directory's path may be longer than a socket's may be.
-    pub(super) fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self(env::temp_dir().join(format!("epitaph-{}-{number}.qmp", process::id())))
-    }
-
-    /// The arguments that have QEMU listen on it.
-    pub(super) fn args(&self) -> Result<[String; 2], String> {
-        let path = path_as_str(&self.0)?;
-        Ok(["-qmp".into(), format!("unix:{path},server=on,wait=off")])
-    }
-
-    /// Counts the pages of the machine that hold anything but zeros, and says
-    /// so as the result `<name>_touched`, beside the memory it has,
-    /// `<name>_memory`. A page that was written with zeros alone, or cleared,
-    /// does not count. The machine stands still meanwhile.
-    pub(super) fn report(
-        &self,
-        target: Target,
-        memory: &str,
-        name: &str,
-        work_dir: &Path,
-    ) -> Result<String, String> {
-        let bytes = bytes_of(memory)?;
-        let mut commands = Commands::connect(&self.0)?;
-        commands.run(r#"{"execute":"stop"}"#)?;
-        let touched = touched_pages(&mut commands, memory_base(target), bytes, work_dir);
-        commands.run(r#"{"execute":"cont"}"#)?;
-        Ok(format!(
-            "bench {name}_memory {} KiB\nbench {name}_touched {} KiB\n",
-            bytes >> 10,
-            touched? * PAGE / 1024
-        ))
-    }
-}
-
-impl Drop for Monitor {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+/// Counts the pages of a machine that hold anything but zeros, and says so as
+/// the result `<name>_touched`, beside the `memory` it has, `<name>_memory`. A
+/// page that was written with zeros alone, or cleared, does not count. The
+/// machine stands still meanwhile.
+pub(super) fn report(
+    monitor: &Monitor,
+    target: Target,
+    memory: &str,
+    name: &str,
+    work_dir: &Path,
+) -> Result<String, String> {
+    let bytes = bytes_of(memory)?;
+    let mut commands = monitor.connect()?;
+    commands.run(r#"{"execute":"stop"}"#)?;
+    let touched = touched_pages(&mut commands, memory_base(target), bytes, work_dir);
+    commands.run(r#"{"execute":"cont"}"#)?;
+    Ok(format!(
+        "bench {name}_memory {} KiB\nbench {name}_touched {} KiB\n",
+        bytes >> 10,
+        touched? * PAGE / 1024
+    ))
 }
 
 /// How many of the pages in the `bytes` from the physical address `base` on
@@ -101,38 +70,6 @@ fn touched_pages(
     }
     let _ = fs::remove_file(&piece);
     Ok(touched)
-}
-
-/// A connection to QEMU's monitor, a line of JSON each way.
-struct Commands(BufReader<UnixStream>);
-
-impl Commands {
-    fn connect(socket: &Path) -> Result<Self, String> {
-        let fail = |err| format!("no connection to QEMU's monitor: {err}");
-        let stream = UnixStream::connect(socket).map_err(fail)?;
-        stream.set_read_timeout(Some(TIMEOUT)).map_err(fail)?;
-        let mut commands = Self(BufReader::new(stream));
-        commands.run(r#"{"execute":"qmp_capabilities"}"#)?;
-        Ok(commands)
-    }
-
-    /// Runs `command`, past what QEMU says on its own.
-    fn run(&mut self, command: &str) -> Result<(), String> {
-        let fail = |err| format!("QEMU does not answer {command}: {err}");
-        writeln!(self.0.get_mut(), "{command}").map_err(fail)?;
-        loop {
-            let mut line = String::new();
-            if self.0.read_line(&mut line).map_err(fail)? == 0 {
-                return Err(format!("QEMU ended before it answered {command}"));
-            }
-            if line.starts_with(r#"{"return""#) {
-                return Ok(());
-            }
-            if line.starts_with(r#"{"error""#) {
-                return Err(format!("QEMU refused {command}: {}", line.trim()));
-            }
-        }
-    }
 }
 
 /// Where the memory of a machine starts. Less than 2 GiB lie in one piece.
