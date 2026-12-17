@@ -28,12 +28,20 @@ pub struct Slot {
 }
 
 impl Slot {
+    /// Writes the headers as the card takes them and returns their length.
+    /// The packet keeps its own, by which the discipline tells its flow.
     fn headers(&mut self) -> usize {
         let link = self.frame.header;
         link.emit(&mut self.header);
-        let head = self.frame.packet.head();
+        let packet = &self.frame.packet;
+        let head = packet.head();
         let len = link.len() + head.len();
-        self.header[link.len()..len].copy_from_slice(head);
+        let out = &mut self.header[link.len()..len];
+        out.copy_from_slice(head);
+        match self.context {
+            Some(context) if !head.is_empty() => context.leave_lengths(out, packet.len()),
+            _ => {}
+        }
         len
     }
 
@@ -152,19 +160,10 @@ impl transmit::Ring for Tx {
                 mss: p.gso.unwrap_or(0),
             };
             ctx.encode(false, length)?;
-            if ctx.mss != 0 {
-                let transport_len = u16::try_from(p.len() - off.csum_start).ok()?;
-                let head = p.front_mut(off.header_len);
-                if ctx.ipv4 {
-                    head[2..4].fill(0);
-                    head[10..12].fill(0);
-                } else {
-                    head[4..6].fill(0);
-                }
-                let at = off.csum_start + off.csum_offset;
-                let sum = u16::from_be_bytes([head[at], head[at + 1]]);
-                head[at..at + 2]
-                    .copy_from_slice(&descriptor::without_length(sum, transport_len).to_be_bytes());
+            if p.head().is_empty() {
+                // Headers too long for a head go out from where they are.
+                let length = p.len();
+                ctx.leave_lengths(p.front_mut(off.header_len), length);
             }
             Some(ctx)
         } else {
