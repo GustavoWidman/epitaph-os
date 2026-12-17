@@ -53,7 +53,7 @@ extern "C" fn fault(_signal: i32, _info: &Siginfo, context: &mut Ucontext) {
         // Resume the fallback transfer or reenter on the empty host stack.
     } else {
         system::log(format_args!("translator fault at {:#x}\n", host));
-        system::exit(127);
+        system::fatal(11, host);
     }
     let ptr = Thread::current();
     // SAFETY: only this thread and the kernel on its behalf write handler.

@@ -544,12 +544,16 @@ pub fn change(op: abi::Sysno, nr: u64, args: [u64; 6]) -> epitaph::Result<u64> {
 }
 
 pub fn unprotect(address: u64, len: u64) -> bool {
+    if address >= epitaph::translation::START || len == 0 {
+        return false;
+    }
     let mut guard = CACHE.lock();
     let cache = guard.as_mut().unwrap();
     let all = page(address)..address.saturating_add(len);
-    if !cache.maps.frozen(all.clone()) {
-        return false;
+    let mut changed = false;
+    while let Some(p) = cache.maps.first_frozen(all.clone()) {
+        cache.invalidate(p..p + system::PAGE as u64);
+        changed = true;
     }
-    cache.invalidate(all);
-    true
+    changed
 }

@@ -8,6 +8,8 @@ extern void *mmap(void *,word,int,int,int,long);
 extern int mprotect(void *,word,int), munmap(void *,word);
 extern void *mremap(void *,word,word,int,...);
 extern long syscall(long,...);
+struct vector { void *base; word len; };
+extern long readv(int, const struct vector *, int);
 extern int pipe(int *),close(int);
 extern long read(int,void *,word),write(int,const void *,word);
 extern int pthread_create(word *,const void *,void *(*)(void *),void *);
@@ -93,6 +95,15 @@ int main(void){
     close(fds[0]);
     publish(code);
     if (run()!=19) return 5;
+    uint prefix = 0, pair[] = {42, instruction(23)};
+    struct vector output[] = {{&prefix, 4}, {code + 1, 4}};
+    if (pipe(fds) || write(fds[1],pair,8)!=8 || close(fds[1]) ||
+        readv(fds[0],output,2)!=8 || prefix!=42) return 18;
+    close(fds[0]);
+    publish(code);
+    if (run()!=23) return 19;
+    initialize(code,19);
+    if (run()!=19) return 20;
     // Force a kernel copy to the same page through the EFAULT retry path.
 #ifdef __aarch64__
     enum { CLOCK_GETTIME = 113 };

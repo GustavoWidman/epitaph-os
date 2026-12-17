@@ -19,7 +19,7 @@ impl Reader<'_> {
             b.low(Reg(r), width)
         };
         let kind = op & !1;
-        if !self.short_addr && !self.fs && matches!(kind, 0xa4 | 0xaa) {
+        if !self.short_addr && self.segment.is_none() && matches!(kind, 0xa4 | 0xaa) {
             b.repeat.set(Some(crate::ir::Repeat {
                 bits,
                 counted: self.repeat != 0,
@@ -28,8 +28,8 @@ impl Reader<'_> {
         }
         let source = if matches!(kind, 0xa4 | 0xa6 | 0xac) {
             let mut addr = index(RSI);
-            if self.fs {
-                addr = b.alu(Add, addr, Reg(TLS))
+            if let Some(base) = self.segment {
+                addr = b.alu(Add, addr, Reg(base))
             }
             b.load(addr, bits)
         } else {

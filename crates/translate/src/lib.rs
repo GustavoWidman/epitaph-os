@@ -444,6 +444,8 @@ pub const ARM_VECTOR_BASE: u8 = 16;
 
 /// Slot in State.r for writable high bits of RFLAGS.
 pub const X86_EXTRA_FLAGS: u8 = 16;
+/// Slot in State.r for the x86 GS segment base. FS uses State.tls.
+pub const X86_GS: u8 = 17;
 /// Processor probes toggle AC to identify a 486 or newer and ID for CPUID.
 pub const X86_AC_ID: u64 = (1 << 18) | (1 << 21);
 
