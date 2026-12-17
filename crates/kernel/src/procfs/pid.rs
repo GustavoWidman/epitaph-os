@@ -11,7 +11,7 @@ use ::{cgroup::number as numeral, coredump::Filter, sched::Scheduling};
 use super::{
     memory::{self, Sizes},
     mounts,
-    thread::{self, Memory},
+    thread::{self, Memory, PageMap},
     Dir, File as ProcFile, Link as ProcLink, Node,
 };
 use crate::{
@@ -46,6 +46,7 @@ pub(super) enum File {
     Mountstats,
     OomScore,
     OomScoreAdj,
+    PageMap,
     Personality,
     Setgroups,
     Smaps,
@@ -107,6 +108,7 @@ const ENTRIES: &[(&str, Kind)] = &[
     ("ns", Kind::Namespaces),
     ("oom_score", Kind::File(File::OomScore)),
     ("oom_score_adj", Kind::File(File::OomScoreAdj)),
+    ("pagemap", Kind::File(File::PageMap)),
     ("personality", Kind::File(File::Personality)),
     ("root", Kind::Link(Link::Root)),
     ("setgroups", Kind::File(File::Setgroups)),
@@ -270,9 +272,12 @@ pub(super) fn check_open(pid: Pid, file: File, access: Access) -> Result<()> {
         {
             Ok(())
         }
-        File::Auxv | File::Environ | File::Maps | File::Smaps | File::SmapsRollup => {
-            process(pid)?.check_inspect()
-        }
+        File::Auxv
+        | File::Environ
+        | File::Maps
+        | File::PageMap
+        | File::Smaps
+        | File::SmapsRollup => process(pid)?.check_inspect(),
         File::Mem => with_thread(pid, thread::check_trace).map_err(|err| match err {
             Errno::EPERM => Errno::EACCES,
             err => err,
@@ -288,6 +293,7 @@ pub(super) fn permissions(file: File) -> u32 {
         File::Auxv
         | File::Environ
         | File::Io
+        | File::PageMap
         | File::Personality
         | File::Stack
         | File::Syscall
@@ -305,6 +311,11 @@ pub(super) fn open_memory(pid: Pid) -> Result<Memory> {
             Ok(Memory::of(pid, thread))
         })
     })
+}
+
+/// An opening of the page map of `pid`.
+pub(super) fn open_page_map(pid: Pid) -> Result<PageMap> {
+    mm_for(pid, File::PageMap).map(|mm| PageMap::of(&mm))
 }
 
 /// The memory of `pid`, for who may open `file`, which is about it.
@@ -474,7 +485,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
             })
         }),
         File::Limits => Ok(thread::limits(&*process(pid)?).into_bytes()),
-        File::Mem => Err(Errno::EIO),
+        File::Mem | File::PageMap => Err(Errno::EIO),
         File::Personality => traceable(pid, |_, task| {
             let thread = task.user().ok_or(Errno::ENOENT)?;
             let persona = thread.persona.load(Ordering::Relaxed);

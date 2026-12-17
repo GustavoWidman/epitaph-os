@@ -563,6 +563,9 @@ impl Inode for ProcInode {
             Node::File(File::Pid(pid, pid::File::Mem)) => {
                 return Ok(Some(Arc::new(pid::open_memory(pid)?)));
             }
+            Node::File(File::Pid(pid, pid::File::PageMap)) => {
+                return Ok(Some(Arc::new(pid::open_page_map(pid)?)));
+            }
             _ => {}
         }
         Ok(Some(Arc::new(Opened {

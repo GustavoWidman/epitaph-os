@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     cgroup::memory,
-    mm::{frame, paging, PhysAddr, PAGE_SIZE},
+    mm::{frame, paging, PhysAddr, VirtAddr, PAGE_SIZE},
 };
 
 /// How many pages are in memory, by what they hold.
@@ -266,13 +266,7 @@ impl AddressSpace {
                 return;
             }
             let kind = memory::kind_of(frame);
-            let owners = u64::from(frame::page_info(frame).refcount());
-            // One owner of a page of an object is the object.
-            let mappings = match kind {
-                Some(Kind::Private) => owners,
-                _ => owners.saturating_sub(1),
-            }
-            .max(1);
+            let mappings = mappings(frame, kind);
             let dirty = match (&vma.backing, kind) {
                 (_, Some(Kind::Private | Kind::Shared)) => true,
                 (_, None) | (Backing::Anonymous, _) => false,
@@ -301,6 +295,63 @@ impl AddressSpace {
         });
         usage
     }
+}
+
+/// The entries of `/proc/<pid>/pagemap`: the frame in the lowest 55 bits,
+/// and these.
+mod page_map {
+    /// No other mapping has the page.
+    pub const EXCLUSIVE: u64 = 1 << 56;
+    /// Not to be touched, as `MADV_GUARD_INSTALL` says. Such a page is also
+    /// told as swapped out.
+    pub const GUARD: u64 = 1 << 58;
+    /// Of a file or shared memory.
+    pub const FILE: u64 = 1 << 61;
+    pub const SWAPPED: u64 = 1 << 62;
+    pub const PRESENT: u64 = 1 << 63;
+}
+
+impl AddressSpace {
+    /// Fills `entries` with what `/proc/<pid>/pagemap` says of the pages from
+    /// `start` on, with the frames they are in if `shows_frames`.
+    pub fn page_map(&self, start: VirtAddr, shows_frames: bool, entries: &mut [u64]) {
+        entries.fill(0);
+        let end = VirtAddr::new(start.as_u64() + (entries.len() * PAGE_SIZE) as u64);
+        paging::leaves(self.root().table(), start, end, |leaf| {
+            // A translator is no part of its program.
+            if self.layout().is_of_translator(leaf.virt.as_u64()) {
+                return;
+            }
+            let frame = leaf.frame();
+            let mut entry = page_map::PRESENT;
+            if is_guard(frame) {
+                entry = page_map::GUARD | page_map::SWAPPED;
+            } else if shows_frames {
+                entry |= frame.as_u64() / PAGE_SIZE as u64;
+            }
+            if let (true, Some(kind)) = (is_memory(frame), memory::kind_of(frame)) {
+                if kind != Kind::Private {
+                    entry |= page_map::FILE;
+                }
+                if mappings(frame, Some(kind)) == 1 {
+                    entry |= page_map::EXCLUSIVE;
+                }
+            }
+            let index = (leaf.virt.as_u64() - start.as_u64()) / PAGE_SIZE as u64;
+            entries[index as usize] = entry;
+        });
+    }
+}
+
+/// How many mappings have the page of memory in `frame`.
+fn mappings(frame: PhysAddr, kind: Option<Kind>) -> u64 {
+    let owners = u64::from(frame::page_info(frame).refcount());
+    // One owner of a page of an object is the object.
+    let mappings = match kind {
+        Some(Kind::Private) => owners,
+        _ => owners.saturating_sub(1),
+    };
+    mappings.max(1)
 }
 
 /// Whether a mapped frame is memory that the mapping takes up, and not one

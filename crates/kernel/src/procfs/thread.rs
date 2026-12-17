@@ -18,7 +18,9 @@ use super::system::hides_addresses;
 use crate::{
     arch::UserFrame,
     calls,
+    mm::{VirtAddr, PAGE_SIZE, USER_END},
     process::{
+        capable,
         trace::{self, access, memory},
         Mm, Pid, Process, Thread, RLIMIT_COUNT, RLIM_INFINITY,
     },
@@ -169,6 +171,75 @@ impl Memory {
             Ok(has_it && trace::is_traced_by_caller(thread))
         });
         !matches!(traces, Ok(true))
+    }
+}
+
+/// An opening of `/proc/<pid>/pagemap`: a number for each page of the memory
+/// that the process had then.
+pub(super) struct PageMap {
+    mm: Weak<Mm>,
+    /// Who administers the system may know where in memory the pages are.
+    shows_frames: bool,
+}
+
+/// How many bytes say what there is to know of one page.
+const PER_PAGE: usize = size_of::<u64>();
+
+impl PageMap {
+    pub(super) fn of(mm: &Arc<Mm>) -> PageMap {
+        PageMap {
+            mm: Arc::downgrade(mm),
+            shows_frames: capable(Capability::SysAdmin),
+        }
+    }
+}
+
+impl FileOps for PageMap {
+    fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> Result<usize> {
+        self.read_at(0, buf)
+    }
+
+    fn write(&self, _file: &OpenFile, _buf: &[u8]) -> Result<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    fn size(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn seeks_addresses(&self) -> bool {
+        true
+    }
+
+    /// Reads whole numbers only.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let Some(mm) = self.mm.upgrade() else {
+            return Ok(0);
+        };
+        if !offset.is_multiple_of(PER_PAGE as u64) || !buf.len().is_multiple_of(PER_PAGE) {
+            return Err(Errno::EINVAL);
+        }
+        let first = offset / PER_PAGE as u64;
+        let left = (USER_END / PAGE_SIZE as u64).saturating_sub(first);
+        let count = left.min((buf.len() / PER_PAGE) as u64) as usize;
+        let buf = &mut buf[..count * PER_PAGE];
+        // So many at a time that others do not wait for long to use the
+        // address space.
+        let mut entries = [0; 256];
+        let mut start = VirtAddr::new(first * PAGE_SIZE as u64);
+        for bytes in buf.chunks_mut(entries.len() * PER_PAGE) {
+            let entries = &mut entries[..bytes.len() / PER_PAGE];
+            mm.with(|space| space.page_map(start, self.shows_frames, entries));
+            for (bytes, entry) in bytes.chunks_mut(PER_PAGE).zip(&*entries) {
+                bytes.copy_from_slice(&entry.to_ne_bytes());
+            }
+            start = VirtAddr::new(start.as_u64() + (entries.len() * PAGE_SIZE) as u64);
+        }
+        Ok(buf.len())
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
     }
 }
 
