@@ -269,3 +269,21 @@ $router iptables -I FORWARD -p tcp -m mark --mark 0x42/0xff -j REJECT --reject-w
 $router iptables -t mangle -D FORWARD 1
 $router iptables -D FORWARD 1
 $router ipset destroy
+
+# The line number in a failed restore identifies the bad entry of a batch.
+if $router ipset restore 2> said <<'SETS'
+create lines hash:ip
+add lines 192.0.2.1
+add lines 192.0.2.2
+add lines 192.0.2.1
+add lines 192.0.2.3
+SETS
+then
+    fail "ipset restore accepted a duplicate"
+fi
+grep -q 'Error in line 4:' said || fail "ipset restore gave: $(cat said)"
+$router ipset test lines 192.0.2.2
+! $router ipset test lines 192.0.2.3 2> /dev/null || fail "restore continued past a failure"
+! $router setpriv --bounding-set=-net_admin ipset list 2> said || fail "listed sets without CAP_NET_ADMIN"
+grep -q 'Operation not permitted' said || fail "unprivileged ipset gave: $(cat said)"
+$router ipset destroy
