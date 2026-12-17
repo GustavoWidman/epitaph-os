@@ -233,15 +233,18 @@ fn expires(now: u64, seconds: u32) -> u64 {
 
 /// Rules, set headers and elements share the namespace's allowance.
 #[derive(Default)]
-struct Budget(AtomicUsize);
+struct Budget {
+    used: AtomicUsize,
+    timed: AtomicUsize,
+}
 
 impl Budget {
     fn change(&self, old: usize, new: usize, limit: usize) -> Result<()> {
         if new <= old {
-            self.0.fetch_sub(old - new, Relaxed);
+            self.used.fetch_sub(old - new, Relaxed);
             return Ok(());
         }
-        self.0
+        self.used
             .try_update(Relaxed, Relaxed, |used| {
                 used.checked_add(new - old).filter(|&n| n <= limit)
             })
@@ -270,7 +273,12 @@ struct Set {
 
 impl Drop for Set {
     fn drop(&mut self) {
-        self.budget.0.fetch_sub(self.state.get_mut().cost, Relaxed);
+        self.budget
+            .used
+            .fetch_sub(self.state.get_mut().cost, Relaxed);
+        if self.config.timeout.is_some() {
+            self.budget.timed.fetch_sub(1, Relaxed);
+        }
     }
 }
 
@@ -283,6 +291,9 @@ impl Set {
         };
         let cost = 2048 + parts * 64 + crate::lock::PerCpu::<u8>::default().iter().count() * 192;
         budget.change(0, cost, limit)?;
+        if config.timeout.is_some() {
+            budget.timed.fetch_add(1, Relaxed);
+        }
         Ok(Arc::new(Set {
             config,
             secret,
@@ -310,7 +321,7 @@ impl Set {
         }
         state.count -= 1;
         state.cost -= e.cost();
-        self.budget.0.fetch_sub(e.cost(), Relaxed);
+        self.budget.used.fetch_sub(e.cost(), Relaxed);
     }
 
     fn purge(&self, now: u64, flush: bool) {
@@ -327,7 +338,11 @@ impl Set {
             });
             state.members = members;
         }
-        for part in &self.parts {
+        self.purge_parts(now, flush, 0, 1);
+    }
+
+    fn purge_parts(&self, now: u64, flush: bool, start: usize, step: usize) {
+        for part in self.parts.iter().skip(start).step_by(step) {
             let mut state = self.state.lock();
             let mut map = part.lock();
             map.retain(|e| {
@@ -497,6 +512,39 @@ impl Sets {
             .find(|entry| entry.name.as_ref() == name)
             .map(|entry| entry.slot.clone())
     }
+    /// Whether the namespace needs the expiry timer.
+    pub fn timed(&self) -> bool {
+        self.budget.timed.load(Relaxed) != 0
+    }
+
+    /// A sixteenth of each timed table per tick. Lookups always check the
+    /// exact deadline, even before this returns the space.
+    pub fn sweep(&self, now: net::Instant, turn: usize) {
+        if !self.timed() {
+            return;
+        }
+        let count = self.slots.lock().len();
+        for i in 0..count {
+            let Some(set) = self
+                .slots
+                .lock()
+                .get(i)
+                .and_then(Option::as_ref)
+                .map(|e| e.slot.get())
+            else {
+                continue;
+            };
+            if set.config.timeout.is_none() {
+                continue;
+            }
+            if set.config.list() {
+                set.purge(now.0, false)
+            } else {
+                set.purge_parts(now.0, false, turn % 16, 16)
+            }
+        }
+    }
+
     pub fn clear(&self) {
         let slots = core::mem::take(&mut *self.slots.lock());
         drop(slots);

@@ -182,8 +182,13 @@ impl Expiry for Sweep {
         let turn = self.turn.fetch_add(1, Ordering::Relaxed);
         filter.space.sweep(now(), turn as usize);
         filter.ruleset().sweep(now());
+        filter.ipsets.sweep(now(), turn as usize);
         tell(&self.net);
-        let is_idle = || filter.active.load(Ordering::Relaxed) == 0 && filter.space.count() == 0;
+        let is_idle = || {
+            filter.active.load(Ordering::Relaxed) == 0
+                && filter.space.count() == 0
+                && !filter.ipsets.timed()
+        };
         if !is_idle() && !filter.ended.load(Ordering::Relaxed) {
             timer::arm(time::now() + SWEEP, self);
             return;
