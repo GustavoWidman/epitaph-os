@@ -413,7 +413,10 @@ impl Reader<'_> {
                     b.write(slot, b.bit(flags, bit));
                 }
                 if !self.word {
-                    b.write(crate::X86_ID, b.bit(flags, 21));
+                    b.write(
+                        crate::X86_EXTRA_FLAGS,
+                        b.alu(And, flags, Imm(crate::X86_AC_ID)),
+                    );
                 }
                 b.write(RSP, b.alu(Add, Reg(RSP), Imm(u64::from(bits / 8))));
             }
@@ -590,9 +593,7 @@ impl Reader<'_> {
 
     fn packed_flags(&self) -> Value {
         // Bit one is fixed. User mode runs with interrupts enabled.
-        let mut flags = self
-            .b
-            .alu(Or, Imm(0x202), self.b.alu(Shl, Reg(crate::X86_ID), Imm(21)));
+        let mut flags = self.b.alu(Or, Imm(0x202), Reg(crate::X86_EXTRA_FLAGS));
         for (slot, bit) in STATUS.into_iter().chain([(D, 10), (V, 11)]) {
             flags = self
                 .b
