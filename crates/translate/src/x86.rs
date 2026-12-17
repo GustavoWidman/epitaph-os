@@ -593,7 +593,10 @@ impl Reader<'_> {
 
     fn packed_flags(&self) -> Value {
         // Bit one is fixed. User mode runs with interrupts enabled.
-        let mut flags = self.b.alu(Or, Imm(0x202), Reg(crate::X86_EXTRA_FLAGS));
+        let extra = self
+            .b
+            .alu(And, Reg(crate::X86_EXTRA_FLAGS), Imm(crate::X86_AC_ID));
+        let mut flags = self.b.alu(Or, Imm(0x202), extra);
         for (slot, bit) in STATUS.into_iter().chain([(D, 10), (V, 11)]) {
             flags = self
                 .b

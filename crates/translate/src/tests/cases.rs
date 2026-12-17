@@ -574,6 +574,9 @@ fn x86_absolute_moves_stack_destinations_and_locked_bits() {
 fn x86_pop_flags_preserves_the_user_mode_interrupt_flag() {
     let mut cpu = Cpu::new();
     cpu.slots[4] = 32;
+    cpu.slots[crate::X86_EXTRA_FLAGS as usize] = u64::MAX;
+    cpu.run(X86, &[0x9f]).unwrap(); // LAHF sees only arithmetic flags.
+    assert_eq!(cpu.slots[0], 0x200);
     cpu.memory[32..40].copy_from_slice(&0x240cd5u64.to_le_bytes());
     cpu.run(X86, &[0x9d]).unwrap();
     assert_eq!(cpu.slots[4], 40);
