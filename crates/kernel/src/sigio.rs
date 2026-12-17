@@ -15,7 +15,7 @@ use vfs::{AccessMode, FileType, OpenFile, PollEvents, PollHead, Watcher};
 use crate::{
     process::{
         self,
-        signal::{self, POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_PRI, SI_KERNEL},
+        signal::{self, POLL_ERR, POLL_HUP, POLL_IN, POLL_MSG, POLL_OUT, POLL_PRI, SI_KERNEL},
         Pid, Process,
     },
     sched::Task,
@@ -43,6 +43,13 @@ struct By {
 }
 
 impl By {
+    fn current() -> Arc<Self> {
+        Arc::new(Self {
+            cred: process::cred().into(),
+            process: Arc::downgrade(process::current().process()),
+        })
+    }
+
     fn may_signal(&self, process: &Arc<Process>) -> bool {
         process.with_cred(
             |target| match core::ptr::eq(self.process.as_ptr(), &**process) {
@@ -70,10 +77,6 @@ pub(crate) struct Notice {
 impl Notice {
     /// The signal that `events` raise.
     fn info(&self, events: PollEvents) -> Siginfo {
-        let number = self.signal.load(Ordering::Relaxed);
-        if number == 0 {
-            return signal::info(Signal::SIGIO, SI_KERNEL);
-        }
         const REASONS: [(PollEvents, i32, PollEvents); 4] = [
             (
                 PollEvents::IN,
@@ -100,6 +103,14 @@ impl Notice {
             .into_iter()
             .find(|(event, ..)| events.0 & event.0 != 0)
             .unwrap_or((PollEvents::ERR, POLL_ERR, PollEvents::ERR));
+        self.reason(reason, band)
+    }
+
+    fn reason(&self, reason: i32, band: PollEvents) -> Siginfo {
+        let number = self.signal.load(Ordering::Relaxed);
+        if number == 0 {
+            return signal::info(Signal::SIGIO, SI_KERNEL);
+        }
         let code = match signal::has_own_codes(number) {
             true => signal::SI_SIGIO,
             false => reason,
@@ -130,8 +141,58 @@ impl Notice {
         self.deliver(signal::info(Signal::SIGURG, SI_KERNEL));
     }
 
+    /// A lease uses the existing owner, defaulting to the process taking
+    /// it. It sends signals independently of O_ASYNC.
+    pub(crate) fn lease(file: &OpenFile, fd: i32) -> Arc<Self> {
+        let notice = Self::of(file);
+        notice.fd.store(fd, Ordering::Relaxed);
+        let by = By::current();
+        let pid = process::current().process().pid();
+        let mut owner = notice.owner.lock();
+        if matches!(owner.0, Owner::Nobody) {
+            *owner = (Owner::Process(pid, by.process.clone()), Some(by));
+        }
+        drop(owner);
+        notice
+    }
+
+    pub(crate) fn end_lease(&self) {
+        *self.owner.lock() = (Owner::Nobody, None);
+        self.signal.store(0, Ordering::Relaxed);
+    }
+
+    /// Snapshot the destination before the lease can be released or
+    /// replaced. Delivery may take process locks and runs after unlocking.
+    pub(crate) fn lease_break(&self) -> Delivery {
+        const MSG: PollEvents = PollEvents(0x400);
+        let info = self.reason(POLL_MSG, PollEvents::IN | PollEvents::RDNORM | MSG);
+        self.delivery(info)
+    }
+
+    fn delivery(&self, info: Siginfo) -> Delivery {
+        let (owner, by) = self.owner.lock().clone();
+        Delivery { owner, by, info }
+    }
+
     fn deliver(&self, info: Siginfo) {
-        let (owner, Some(by)) = self.owner.lock().clone() else {
+        self.delivery(info).send();
+    }
+}
+
+pub(crate) struct Delivery {
+    owner: Owner,
+    by: Option<Arc<By>>,
+    info: Siginfo,
+}
+
+impl Delivery {
+    pub(crate) fn send(self) {
+        let Self {
+            owner,
+            by: Some(by),
+            info,
+        } = self
+        else {
             return;
         };
         let send = |process: &Arc<Process>| {
@@ -200,10 +261,7 @@ pub fn owner(file: &OpenFile) -> Owner {
 
 /// `F_SETOWN`: makes `owner` hear of `file`, in the name of the caller.
 pub fn set_owner(file: &OpenFile, owner: Owner) {
-    let by = Arc::new(By {
-        cred: process::cred().into(),
-        process: Arc::downgrade(process::current().process()),
-    });
+    let by = By::current();
     let notice = Notice::of(file);
     *notice.owner.lock() = (owner, Some(by));
     if let Some(tcp) = file.ops_as::<crate::inet::tcp::TcpSocket>() {
