@@ -304,12 +304,16 @@ const LOOK_AT: u32 = 4096;
 /// How long `swapoff` waits when a walk of every address space mapped no
 /// page back, for those that are made or taken down meanwhile.
 const UNREACHED_WAIT: Duration = Duration::from_millis(1);
+/// The rounds in a row that map no page back before `swapoff` says what
+/// it still waits for, about ten seconds of them.
+const UNREACHED_ROUNDS: u32 = 10_000;
 
 /// Brings every page of `area`, which takes no more, back into the address
 /// spaces that have it, and takes them out of the swap cache. Every address
 /// space is reachable, so it ends once the pages that address spaces that
 /// are made or taken down meanwhile name are done with.
 fn empty(area: &Area) -> Result<(), Errno> {
+    let mut idle = 0u32;
     loop {
         if process::signal::is_ending(process::current().process()) {
             return Err(Errno::EINTR);
@@ -317,13 +321,29 @@ fn empty(area: &Area) -> Result<(), Errno> {
         read_all(area)?;
         let mut mapped = 0;
         process::for_each_mm(|mm| mapped += mm.with(|space| space.unuse(area.index)));
-        if area.slots.lock().named() == 0 {
+        let named = area.slots.lock().named();
+        if named == 0 {
             break;
         }
         // An entry that a fork copies meanwhile comes the next time.
         match mapped {
-            0 => sched::sleep(UNREACHED_WAIT),
-            _ => sched::reschedule_if_needed(),
+            0 => {
+                // No address space names what is left: say so once, as
+                // something has kept a slot that it should have freed.
+                idle += 1;
+                if idle == UNREACHED_ROUNDS {
+                    crate::log!(
+                        Warning,
+                        "swapoff: {named} slots of swap area {} named by no address space",
+                        area.index
+                    );
+                }
+                sched::sleep(UNREACHED_WAIT)
+            }
+            _ => {
+                idle = 0;
+                sched::reschedule_if_needed()
+            }
         }
     }
     // What is left are frames that only mappings have now, and the slots of
