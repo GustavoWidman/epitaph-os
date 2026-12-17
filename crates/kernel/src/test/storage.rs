@@ -280,6 +280,7 @@ fn ram_device_with(
         sectors,
         partition: None,
         removed: Default::default(),
+        swap: Default::default(),
         cache: Cache::new(),
         stats: Default::default(),
     });

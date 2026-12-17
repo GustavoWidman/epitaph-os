@@ -128,6 +128,17 @@ impl BlockFile {
         Ok(Self { device, exclusive })
     }
 
+    /// `EPERM` for a read-only device, `ETXTBSY` for a swap area.
+    fn writable(&self) -> Result<(), Errno> {
+        if self.device.read_only() {
+            return Err(Errno::EPERM);
+        }
+        if self.device.swap.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(Errno::ETXTBSY);
+        }
+        Ok(())
+    }
+
     /// The unit Linux would cache the device in: the largest block, up to a
     /// page, that its length is a multiple of.
     fn buffer_size(&self) -> i32 {
@@ -159,9 +170,7 @@ impl BlockFile {
         if end > self.device.bytes() {
             return Err(Errno::EINVAL);
         }
-        if self.device.read_only() {
-            return Err(Errno::EPERM);
-        }
+        self.writable()?;
         let pages = start / PAGE_SIZE as u64..end.div_ceil(PAGE_SIZE as u64);
         self.device.cache.forget(pages.clone());
         let result = self
@@ -219,9 +228,7 @@ impl BlockFile {
     ) -> vfs::Result<Box<dyn DirectIo>> {
         let size = self.device.bytes();
         if op == Op::Write {
-            if self.device.read_only() {
-                return Err(Errno::EPERM);
-            }
+            self.writable()?;
             if offset >= size && len != 0 {
                 return Err(Errno::ENOSPC);
             }
@@ -296,9 +303,7 @@ impl FileOps for BlockFile {
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> vfs::Result<usize> {
-        if self.device.read_only() {
-            return Err(Errno::EPERM);
-        }
+        self.writable()?;
         let size = self.device.bytes();
         if offset >= size && !buf.is_empty() {
             return Err(Errno::ENOSPC);

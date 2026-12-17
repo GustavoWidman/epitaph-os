@@ -175,6 +175,7 @@ fn partition(
         sectors,
         partition: Some(entry),
         removed: AtomicBool::new(false),
+        swap: AtomicBool::new(false),
         cache: Cache::new(),
         stats: Arc::default(),
     })
