@@ -173,7 +173,20 @@ pub(super) fn widen(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> 
                 b.signed(part, width)
             };
             let v = if combine {
-                let a = b.alu(Shr, Reg(x + half), Imm(bit.into()));
+                let a = if i.bit(12) {
+                    b.alu(Shr, Reg(x + half), Imm(bit.into()))
+                } else {
+                    let part = b.alu(
+                        Shr,
+                        Reg(x + u8::from(i.bit(30))),
+                        Imm(u64::from(32 * half + bit / 2)),
+                    );
+                    if i.bit(29) {
+                        b.low(part, width)
+                    } else {
+                        b.signed(part, width)
+                    }
+                };
                 b.alu(if i.bit(13) { Sub } else { Add }, a, value)
             } else {
                 b.alu(Shl, value, Imm(shift.into()))
@@ -398,6 +411,113 @@ pub(super) fn permute(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()
         let halves = b.interleave(bits, part(x), part(y));
         b.write(dst, halves[0]);
         b.write(dst + 1, if i.bit(30) { halves[1] } else { Imm(0) })
+    }
+    Some(())
+}
+
+/// Across-lane reductions. SADDLV and UADDLV widen before adding.
+pub(super) fn reduce(b: &Builder, i: &Word, dst: u8, x: u8) -> Option<()> {
+    let width = 8u8 << i.field(22, 2);
+    if width == 64 || (width == 32 && !i.bit(30)) {
+        return None;
+    }
+    let long = !i.bit(15);
+    let count = if i.bit(30) { 128 } else { 64 };
+    let lane = |bit: u8| {
+        let value = b.alu(Shr, Reg(x + bit / 64), Imm(u64::from(bit % 64)));
+        if long && !i.bit(29) {
+            b.signed(value, width)
+        } else {
+            b.low(value, width)
+        }
+    };
+    let key = |v| {
+        if i.bit(29) {
+            v
+        } else {
+            b.alu(Xor, v, Imm(1 << (width - 1)))
+        }
+    };
+    let mut result = lane(0);
+    for bit in (width..count).step_by(width as usize) {
+        let v = lane(bit);
+        result = if i.bit(12) {
+            b.alu(Add, result, v)
+        } else {
+            let less = b.alu(Less, key(v), key(result));
+            if i.bit(16) {
+                b.select(less, v, result)
+            } else {
+                b.select(less, result, v)
+            }
+        };
+    }
+    b.write(dst, b.low(result, if long { width * 2 } else { width }));
+    b.write(dst + 1, Imm(0));
+    Some(())
+}
+
+/// FCVTZS and FCVTZU in a SIMD register, scalar or packed.
+pub(super) fn truncate_lanes(b: &Builder, i: &Word, dst: u8, x: u8, bits: u8) -> Option<()> {
+    if bits == 64 && !i.bit(30) {
+        return None;
+    }
+    let single = i.bit(28);
+    for half in 0..2 {
+        let mut result = Imm(0);
+        if half == 0 || (!single && i.bit(30)) {
+            let lane = |v| b.truncate_float(bits, b.low(v, bits), bits, i.bit(29));
+            let source = Reg(x + half);
+            result = lane(source);
+            if bits == 32 && !single {
+                let high = lane(b.alu(Shr, source, Imm(32)));
+                result = b.alu(Or, result, b.alu(Shl, high, Imm(32)));
+            }
+        }
+        b.write(dst + half, result);
+    }
+    Some(())
+}
+
+/// FMUL by an indexed element of a vector register.
+pub(super) fn multiply_element(
+    b: &Builder,
+    i: &Word,
+    dst: u8,
+    x: u8,
+    y: u8,
+    bits: u8,
+) -> Option<()> {
+    use crate::simd::Float;
+    if bits == 64 && (i.bit(21) || !i.bit(30)) {
+        return None;
+    }
+    let source = Reg(y + u8::from(i.bit(11)));
+    let value = b.low(
+        if i.bit(21) {
+            b.alu(Shr, source, Imm(32))
+        } else {
+            source
+        },
+        bits,
+    );
+    if i.bit(28) {
+        b.write(dst, b.float(Float::Mul, bits, b.low(Reg(x), bits), value));
+        b.write(dst + 1, Imm(0));
+    } else {
+        let repeated = if bits == 32 {
+            b.alu(Or, value, b.alu(Shl, value, Imm(32)))
+        } else {
+            value
+        };
+        for half in 0..2 {
+            let v = if half == 0 || i.bit(30) {
+                b.packed_float(Float::Mul, bits, Reg(x + half), repeated)
+            } else {
+                Imm(0)
+            };
+            b.write(dst + half, v);
+        }
     }
     Some(())
 }
