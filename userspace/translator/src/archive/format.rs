@@ -3,7 +3,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use translate::{Arch, Features};
 
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 pub const MAX_OBSERVATIONS: usize = 256;
 
 const AT_UID: u64 = 11;
@@ -80,14 +80,60 @@ pub fn decode_observations(bytes: &[u8]) -> Option<(Vec<(u64, u64)>, usize)> {
 }
 
 fn checksum(bytes: &[u8]) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(PRIME);
+    const P1: u64 = 0x9e37_79b1_85eb_ca87;
+    const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    const P3: u64 = 0x1656_67b1_9e37_79f9;
+    const P4: u64 = 0x85eb_ca77_c2b2_ae63;
+    const P5: u64 = 0x27d4_eb2f_1656_67c5;
+    #[inline(always)]
+    fn round(acc: u64, input: u64) -> u64 {
+        acc.wrapping_add(input.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1)
     }
-    hash
+    #[inline(always)]
+    fn merge(acc: u64, lane: u64) -> u64 {
+        (acc ^ round(0, lane)).wrapping_mul(P1).wrapping_add(P4)
+    }
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    let mut h = if !blocks.is_empty() {
+        let mut v1 = P1.wrapping_add(P2);
+        let mut v2 = P2;
+        let mut v3 = 0u64;
+        let mut v4 = 0u64.wrapping_sub(P1);
+        for block in blocks {
+            v1 = round(v1, u64::from_le_bytes(block[0..8].try_into().unwrap()));
+            v2 = round(v2, u64::from_le_bytes(block[8..16].try_into().unwrap()));
+            v3 = round(v3, u64::from_le_bytes(block[16..24].try_into().unwrap()));
+            v4 = round(v4, u64::from_le_bytes(block[24..32].try_into().unwrap()));
+        }
+        let mut acc = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+        acc = merge(acc, v1);
+        acc = merge(acc, v2);
+        acc = merge(acc, v3);
+        merge(acc, v4)
+    } else {
+        P5
+    };
+    h = h.wrapping_add(bytes.len() as u64);
+    let (words, rest) = tail.as_chunks::<8>();
+    for &word in words {
+        h ^= round(0, u64::from_le_bytes(word));
+        h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+    }
+    for &byte in rest {
+        h ^= u64::from(byte).wrapping_mul(P5);
+        h = h.rotate_left(11).wrapping_mul(P1);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(P3);
+    h ^ (h >> 32)
 }
 
 pub fn seal(bytes: &mut Vec<u8>) {
@@ -168,6 +214,42 @@ mod tests {
         assert_eq!(consumed, encoded.len());
         assert!(decode_observations(&encoded[..encoded.len() - 1]).is_none());
         assert!(decode_observations(&(MAX_OBSERVATIONS as u32 + 1).to_le_bytes()).is_none());
+    }
+
+    #[test]
+    fn checksum_covers_short_and_boundary_lengths() {
+        let mut data = alloc::vec![0u8; 96];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        for len in [0, 1, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 96] {
+            let base = checksum(&data[..len]);
+            for i in 0..len {
+                data[i] ^= 1;
+                assert_ne!(checksum(&data[..len]), base, "len={len} i={i}");
+                data[i] ^= 1;
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn checksum_speed() {
+        let buf = alloc::vec![0x5au8; 8 << 20];
+        let mut sink = 0u64;
+        for _ in 0..4 {
+            sink ^= checksum(core::hint::black_box(&buf));
+        }
+        let iters = 32usize;
+        let start = std::time::Instant::now();
+        for _ in 0..iters {
+            sink ^= checksum(core::hint::black_box(&buf));
+        }
+        let elapsed = start.elapsed();
+        let mib = (iters * 8) as f64;
+        let ms_per_mib = (elapsed.as_secs_f64() * 1000.0) / mib;
+        let gib_per_s = mib / (elapsed.as_secs_f64() * 1024.0);
+        std::eprintln!("checksum: {ms_per_mib:.4} ms/MiB ({gib_per_s:.2} GiB/s) sink={sink:#x}");
     }
 
     #[test]
