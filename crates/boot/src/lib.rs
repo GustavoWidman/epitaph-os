@@ -1,6 +1,6 @@
 #![no_std]
 
-pub const BOOT_INFO_VERSION: u32 = 5;
+pub const BOOT_INFO_VERSION: u32 = 6;
 
 /// The most bytes of random seed the loader hands over.
 pub const SEED_MAX: usize = 64;
@@ -25,6 +25,11 @@ pub const UEFI_MEMORY_TYPE_MMIO: u32 = 11;
 pub const UEFI_MEMORY_TYPE_MMIO_PORT_SPACE: u32 = 12;
 pub const UEFI_MEMORY_TYPE_PAL_CODE: u32 = 13;
 pub const UEFI_MEMORY_TYPE_PERSISTENT: u32 = 14;
+
+/// How memory may be cached, of an [`EfiMemoryDescriptor`]'s attributes: with
+/// writes put together, and as ordinary memory is.
+pub const UEFI_MEMORY_WC: u64 = 1 << 1;
+pub const UEFI_MEMORY_WB: u64 = 1 << 3;
 
 /// OS-loader memory types (UEFI reserves 0x8000_0000 and up for OS loaders).
 /// The kernel never hands these frames to its allocator.
@@ -61,6 +66,24 @@ pub struct BootInfo {
     /// firmware's own randomness. The kernel wipes them once it took them.
     pub seed_phys: u64,
     pub seed_len: u64,
+    pub framebuffer: Framebuffer,
+}
+
+/// The screen as the firmware set it up: rows of pixels of four bytes each.
+/// All zero if there is none that others may write to.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Framebuffer {
+    pub phys: u64,
+    pub len: u64,
+    pub width: u32,
+    pub height: u32,
+    /// The pixels from the start of one row to that of the next.
+    pub stride: u32,
+    /// Which bits of a pixel, as a little-endian word, are of which color.
+    pub red: u32,
+    pub green: u32,
+    pub blue: u32,
 }
 
 #[repr(C)]

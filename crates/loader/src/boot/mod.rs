@@ -1,3 +1,4 @@
+mod screen;
 mod seed;
 
 use core::convert::Infallible;
@@ -40,6 +41,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
         slice::from_raw_parts_mut(cmdline_phys as *mut u8, cmdline_room)
     });
     let rsdp_addr = find_rsdp();
+    let framebuffer = screen::find();
 
     let mut tables = PageTables::new(gib_blocks)?;
     let mut memory_map = boot::memory_map(MemoryType::LOADER_DATA).map_err(|err| err.status())?;
@@ -78,6 +80,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
             cmdline_len: cmdline_len as u64,
             seed_phys,
             seed_len: seed_len as u64,
+            framebuffer,
         });
     }
     core::mem::forget(memory_map);

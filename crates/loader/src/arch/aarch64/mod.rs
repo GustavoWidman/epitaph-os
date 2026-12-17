@@ -19,7 +19,9 @@ const ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
 
 const MAIR_NORMAL_WB: u64 = 0xff;
 const MAIR_DEVICE_NGNRE: u64 = 0x04;
-const MAIR: u64 = MAIR_NORMAL_WB | (MAIR_DEVICE_NGNRE << 8);
+const MAIR_NORMAL_NC: u64 = 0x44;
+/// The kernel's page tables name these by their places.
+const MAIR: u64 = MAIR_NORMAL_WB | (MAIR_DEVICE_NGNRE << 8) | (MAIR_NORMAL_NC << 16);
 
 const TCR_T0SZ: u64 = 16;
 const TCR_T1SZ: u64 = 16 << 16;
