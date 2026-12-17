@@ -118,6 +118,12 @@ pub fn request(net: &Net, asker: &Asker, request: &Message) -> Result<Answer> {
     }
     let bridges = u32::from(family) == AF_BRIDGE;
     match header.kind {
+        kind::NEW_QDISC
+        | kind::DEL_QDISC
+        | kind::GET_QDISC
+        | kind::NEW_CLASS
+        | kind::GET_CLASS
+        | kind::DEL_CLASS => return super::traffic::request(net, request, reply),
         kind::GET_NEIGHBOR if bridges => return bridge::get_station(net, request, reply),
         kind::GET_LINK => return link::get(net, request, reply),
         kind::GET_ADDRESS => return address::get(net, request, reply),
@@ -275,6 +281,7 @@ impl Dump {
 fn dump(net: &Net, strict: bool, family: u8, request: &Message, header: Header) -> Result<Dump> {
     let bridges = u32::from(family) == AF_BRIDGE;
     match request.header.kind {
+        kind::GET_QDISC | kind::GET_CLASS => super::traffic::dump(net, request, header),
         kind::GET_LINK if bridges => bridge::dump_links(net, strict, request, header),
         kind::GET_NEIGHBOR if bridges => bridge::dump_stations(net, strict, request, header),
         kind::GET_LINK => link::dump(net, strict, request, header),

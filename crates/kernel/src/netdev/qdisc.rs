@@ -181,6 +181,7 @@ impl Expiry for Wake {
 
 #[derive(Default)]
 pub struct Traffic {
+    pub mq: AtomicU32,
     active: AtomicBool,
     state: IrqSpinLock<Option<Box<Discipline>>>,
 }
@@ -190,6 +191,9 @@ impl Traffic {
     }
 }
 impl Interface {
+    pub fn multiqueue(&self) -> bool {
+        self.tx_queues() > 1 && self.device().is_some_and(|d| d.hardware().is_some())
+    }
     pub fn tx_queues(&self) -> usize {
         self.device().map_or(1, |d| d.queue_pairs().max(1))
     }

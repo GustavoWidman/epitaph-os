@@ -123,7 +123,7 @@ static SYS_USER: Table = Table {
 type NetFile = (&'static str, fn(&Net) -> String);
 
 /// The files of `/proc/<pid>/net`.
-pub(super) static NET: [NetFile; 29] = [
+pub(super) static NET: [NetFile; 30] = [
     ("arp", netdev::proc::arp),
     ("dev", netdev::proc::dev),
     ("dev_mcast", netdev::proc::dev_mcast),
@@ -139,6 +139,9 @@ pub(super) static NET: [NetFile; 29] = [
     ("netstat", inet::mib::netstat),
     ("nf_conntrack", netfilter::proc_connections),
     ("packet", netdev::packet::proc),
+    ("psched", |_| {
+        String::from("000003e8 00000040 000f4240 3b9aca00\n")
+    }),
     ("raw", inet::proc::raw4),
     ("raw6", inet::proc::raw6),
     ("route", netdev::proc::route),
