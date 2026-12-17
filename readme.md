@@ -83,7 +83,7 @@ behind that sit the pieces a linux program expects to find:
 - **asynchronous i/o** through `io_uring` and linux's older aio. what can finish at once does so in
   the submitting call, sockets and disks call back when they are ready, and a thread is only
   used for what has to sleep. liburing's own tests and qemu's block layer run on it.
-- **tcp/ip** over loopback and virtio-net cards: tcp, udp, icmp and raw sockets for ipv4 and
+- **tcp/ip** over loopback, virtio-net and intel ethernet. tcp, udp, icmp and raw sockets for ipv4 and
   ipv6, with arp, neighbor discovery and slaac, and no lock shared by every packet. it routes
   between interfaces by tables and rules, bridges them, and gives programs tun and tap devices:
   `ip`, `bridge` and `ss` set it up and look at it, and `wireguard-go` runs a tunnel through it. python's `http.server` answers `urllib` over `127.0.0.1`, `::1` and `localhost`
@@ -91,7 +91,7 @@ behind that sit the pieces a linux program expects to find:
   fetches through it.
 - **a vdso**, so glibc and musl read the clock without entering the kernel.
 - **hardware** means every cpu, with per-cpu run queues and tlb shootdown, pci with msi-x,
-  virtio-blk, virtio-scsi, sata and nvme disks and virtio-net cards with a queue per cpu when the device
+  virtio-blk, virtio-scsi, sata and nvme disks and network cards with a queue per cpu when the device
   offers several, gpt partitions, and a 16550 or pl011 serial console. `/sys` lays it all out as linux
   does and the kernel announces each device, so the stock udev names disks and network cards as usual.
 
@@ -130,6 +130,10 @@ cargo xtask run x86_64 --screen
 
 # the same with packages from nixpkgs, network, and no debug assertions
 cargo xtask run aarch64 --net --release --with python3,curl,git
+
+# with an intel ethernet card
+cargo xtask run aarch64 --card e1000e
+cargo xtask run x86_64 --card igb
 
 # on the host's own cpu if it has the architecture and a hypervisor, which is
 # the default, or on an emulated one
@@ -254,7 +258,9 @@ puts that closure on an ext4 partition of a virtio disk, switches root into it r
 those disks, beside one with sectors that fail on purpose. the `store` boot gives nix a disk of its
 own and has it build things. the `services` boot puts epitaph's service manager through its units,
 and the `nixos` boot has it run a whole nixos. the `net` boot has a virtio network card, leases an
-address over dhcp, fetches files from the host and serves the host one through a forwarded port. the
+address over dhcp, fetches files from the host and serves the host one through a forwarded port.
+the `e1000e` and `igb` boots check transfers, link changes and driver settings on
+[intel cards](docs/architecture.md#intel-ethernet). the
 crash tests pull the plug on qemu mid-write, on either kernel, and boot the other one to check that
 every fsync'd file is still there. console scripts in `tests/console` type into the serial console
 and wait for regexes. every userspace test, and every console script not marked `kernel epitaph`,
