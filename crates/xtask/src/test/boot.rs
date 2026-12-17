@@ -17,6 +17,7 @@ use super::net::Host;
 use super::protocol::{self, End, Suite};
 use super::report::{Raw, Status};
 use super::touched;
+use super::usb;
 use crate::commands::{
     boot_disk_args, drive_args, linux_command, null_drive_args, prepare_firmware_vars,
     prepare_runtime_image, qemu_command, run_exception_test, scaled, spawn_stderr_reader,
@@ -200,6 +201,17 @@ impl Session {
                 );
             }
         }
+        if image == Image::Usb {
+            let stick = work_dir.join("hotplug.img");
+            copy_file(&spare_image_path(boot.target), &stick)?;
+            disks.extend([
+                "-drive".to_string(),
+                format!(
+                    "if=none,id=stick,format=raw,file={}",
+                    crate::utils::image_path_as_str(&stick)?
+                ),
+            ]);
+        }
         let card = match image {
             // For udev to name. What its services ask of the world would
             // leave the host otherwise.
@@ -381,6 +393,11 @@ impl Session {
                     fatal = Some((line.trim().to_string(), now));
                 }
                 hooks.see(line);
+                if let Some(step) = usb::asked(line).filter(|_| image == Image::Usb) {
+                    if let Err(why) = usb::run(&self.monitor, step) {
+                        fatal = Some((why, now));
+                    }
+                }
                 if let Some(name) = touched::asked(line) {
                     let memory = image.memory();
                     match touched::report(&self.monitor, boot.target, &memory, name, work_dir) {

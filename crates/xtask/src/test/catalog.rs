@@ -395,17 +395,19 @@ impl Image {
                 vec![("test-suite", format!("{suite}\n")), ("test-run", run)]
             }
             Self::Scsi | Self::Nvme | Self::Sata | Self::Usb => {
-                let run: String = DEVICE_TESTS
+                let mut run: String = DEVICE_TESTS
                     .iter()
                     .map(|file| match file.strip_suffix(".sh") {
                         Some(name) => format!("{name} /bin/sh /tests/{file}\n"),
                         None => format!("{file} /tests/{file}\n"),
                     })
                     .collect();
-                vec![
-                    ("test-suite", format!("{}\n", self.as_str())),
-                    ("test-run", run),
-                ]
+                let mut etc=vec![("test-suite", format!("{}\n", self.as_str()))];
+                if self==Self::Usb{
+                    run.push_str("hotplug /nix/profile/bin/python3 /etc/hotplug.py\n");
+                    etc.push(("hotplug.py",include_str!("../../../../userspace/tests/usb/hotplug.py").into()));
+                }
+                etc.push(("test-run",run));etc
             }
             Self::Apps => std::env::var("EPITAPH_LTP")
                 .ok()
@@ -446,6 +448,7 @@ impl Image {
             Self::Scsi | Self::Nvme | Self::Sata | Self::Usb => DEVICE_TESTS
                 .iter()
                 .map(|file| format!("{}::{}", self.as_str(), file.trim_end_matches(".sh")))
+                .chain((self == Self::Usb).then(|| "usb::hotplug".to_string()))
                 .collect(),
             _ => Vec::new(),
         }
