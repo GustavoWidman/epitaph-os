@@ -177,7 +177,9 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             );
         }
         // FCVT[NPMZ]S/U. Round in the source format before saturation.
-        _ if w & 0x7fa6fc00 == 0x1e200000 => convert_integer(b, i, d, bits, a),
+        _ if w & 0x7fa6fc00 == 0x1e200000 || w & 0x7fbefc00 == 0x1e240000 => {
+            convert_integer(b, i, d, bits, a)
+        }
         _ if w & 0x7fbe0000 == 0x1e020000 => {
             let fractional = 64 - i.field(10, 6);
             if fractional > u32::from(i.bits()) {
