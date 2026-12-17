@@ -653,20 +653,22 @@ fn user_bytes(
     mm: &Mm,
     range: impl FnOnce(&crate::mm::user::Image) -> core::ops::Range<u64>,
 ) -> Vec<u8> {
-    mm.with(|space| {
-        let range = range(space.image());
-        let len = range.end.saturating_sub(range.start) as usize;
-        // `PR_SET_MM` makes it as long as it likes.
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(len).is_err() {
-            return bytes;
-        }
-        bytes.resize(len, 0u8);
-        match space.copy_from_user(VirtAddr::new(range.start), &mut bytes) {
-            Ok(()) => bytes,
-            Err(_) => Vec::new(),
-        }
-    })
+    let range = mm.with(|space| range(space.image()));
+    let len = range.end.saturating_sub(range.start) as usize;
+    // `PR_SET_MM` makes it as long as it likes.
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(len).is_err() {
+        return bytes;
+    }
+    bytes.resize(len, 0u8);
+    // Pages in swap or of files come in.
+    let read = mm.by_page(range.start, len, |space, at, part| {
+        space.copy_from_user(VirtAddr::new(at), &mut bytes[part])
+    });
+    match read == len {
+        true => bytes,
+        false => Vec::new(),
+    }
 }
 
 /// The name of `task`, or the one that the first thread of `process` left.

@@ -377,13 +377,15 @@ impl AddressSpace {
     /// Shares the pages at `start`, as many as `spare` has, with the kernel,
     /// which keeps them for as long as it likes. Private memory moves to
     /// `spare`, which takes its place, so that no copy on write parts the
-    /// two. `EFAULT` unless the program may write to all of it.
+    /// two; `spare` stays if that fails, for a try again. `EFAULT` unless
+    /// the program may write to all of it.
     pub fn share(
         &mut self,
         start: VirtAddr,
-        spare: KernelPages,
+        spare: &mut Option<KernelPages>,
     ) -> Result<Arc<KernelPages>, Errno> {
-        let len = (spare.len() * PAGE_SIZE) as u64;
+        let pages = spare.as_ref().map_or(0, KernelPages::len);
+        let len = (pages * PAGE_SIZE) as u64;
         let start = checked_range(start, len).map_err(|_| Errno::EFAULT)?;
         let pages = (start..start + len).step_by(PAGE_SIZE);
         let mut shared = KernelPages::none();
@@ -413,13 +415,14 @@ impl AddressSpace {
         if shared.len() > 0 {
             return Err(Errno::EFAULT);
         }
+        let copies = spare.as_ref().ok_or(Errno::EFAULT)?;
         for (at, page) in pages.enumerate() {
-            let to = spare.frame(at).to_virt().as_ptr::<u8>();
+            let to = copies.frame(at).to_virt().as_ptr::<u8>();
             // SAFETY: nobody else has the page yet.
             let to = unsafe { core::slice::from_raw_parts_mut(to, PAGE_SIZE) };
             self.copy_from_user(VirtAddr::new(page), to)?;
         }
-        let pages = Arc::new(spare);
+        let pages = Arc::new(spare.take().ok_or(Errno::EFAULT)?);
         let (protection, name) = first.expect("at least one page");
         self.map(
             Placement::Fixed(VirtAddr::new(start)),
