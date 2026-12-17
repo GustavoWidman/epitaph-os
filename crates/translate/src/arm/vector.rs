@@ -18,6 +18,17 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
     let a = b.low(Reg(x), bits);
     let c = b.low(Reg(y), bits);
     match w {
+        _ if w & 0xbffffc00 == 0x0e205800 => {
+            b.write(dst, count_bits(b, Reg(x)));
+            b.write(
+                dst + 1,
+                if i.bit(30) {
+                    count_bits(b, Reg(x + 1))
+                } else {
+                    Imm(0)
+                },
+            );
+        }
         _ if matches!(
             w & 0xbfa0fc00,
             0x0e20d400 | 0x0ea0d400 | 0x2e20dc00 | 0x2e20fc00
@@ -237,32 +248,11 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ if w & 0xfffffc00 == 0x9eaf0000 => b.write(dst + 1, reg(n)),
         _ if w & 0x7fbffc00 == 0x1e260000 && i.bit(31) == i.bit(22) => put(b, d, a),
         _ if w & 0x7fbffc00 == 0x1e270000 && i.bit(31) == i.bit(22) => scalar(reg(n)),
-        _ if matches!(w & 0x9f80fc00, 0x0f000400 | 0x0f005400) && i.field(19, 4) != 0
-            || matches!(w & 0xdf80fc00, 0x5f000400 | 0x5f005400) =>
+        _ if matches!(w & 0x9f80fc00, 0x0f000400 | 0x0f001400 | 0x0f005400)
+            && i.field(19, 4) != 0
+            || matches!(w & 0xdf80fc00, 0x5f000400 | 0x5f001400 | 0x5f005400) =>
         {
-            let imm = i.field(16, 7) as u8;
-            let width = 1u8.checked_shl(7u32.checked_sub(imm.leading_zeros())?)?;
-            let scalar = i.bit(28);
-            if width < 8 || (width == 64 && !i.bit(30)) || (scalar && width != 64) {
-                return None;
-            }
-            let (op, count) = if i.bit(12) {
-                if i.bit(29) {
-                    return None;
-                }
-                (Shl, imm - width)
-            } else {
-                (if i.bit(29) { Shr } else { Sar }, 2 * width - imm)
-            };
-            b.write(dst, b.shift_lanes(op, width, Reg(x), count));
-            b.write(
-                dst + 1,
-                if !scalar && i.bit(30) {
-                    b.shift_lanes(op, width, Reg(x + 1), count)
-                } else {
-                    Imm(0)
-                },
-            );
+            shift_immediate(b, i, dst, x)?
         }
         _ if w & 0x9ff80c00 == 0x0f000400 => modified_immediate(b, i, dst)?,
         _ if w & 0xbfe08c00 == 0x0e000000 => {

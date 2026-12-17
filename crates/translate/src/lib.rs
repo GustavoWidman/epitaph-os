@@ -83,6 +83,9 @@ pub enum Exit {
     Return,
     /// Enter the supervisor.
     Trap,
+    /// Read the virtual counter. Arm supplies a destination register,
+    /// x86 splits the result between EDX and EAX.
+    Counter(Option<u8>),
     /// Complete a double-width x86 division or report a divide error.
     Divide(Division),
     /// Finish a register-stack operation after its last guest memory access.
@@ -384,7 +387,7 @@ fn decode_for(
         let Some(len) = decoded else { break };
         let next = pc.wrapping_add(len as u64);
         let exit = b.exit.get();
-        if let Some(Exit::Trap) = exit {
+        if let Some(Exit::Trap | Exit::Counter(_)) = exit {
             b.write(PC, Value::Imm(next));
         }
         let instruction = b.finish(pc);
@@ -435,5 +438,5 @@ pub const fn registers(host: Arch) -> &'static [(u8, u8)] {
 /// The next fifteen registers hold vectors one through fifteen.
 pub const ARM_VECTOR_BASE: u8 = 16;
 
-/// CPUID leaf one EDX and AT_HWCAP. FPU, CX8, CMOV, MMX, FXSR, SSE and SSE2.
-pub const X86_HWCAP: u64 = 1 | 1 << 8 | 1 << 15 | 1 << 23 | 1 << 24 | 1 << 25 | 1 << 26;
+/// CPUID leaf one EDX and AT_HWCAP. FPU, TSC, CX8, CMOV, MMX, FXSR, SSE and SSE2.
+pub const X86_HWCAP: u64 = 1 | 1 << 4 | 1 << 8 | 1 << 15 | 1 << 23 | 1 << 24 | 1 << 25 | 1 << 26;

@@ -22,6 +22,25 @@ pub(crate) struct Store {
 /// Fetches the programs that the variable `name` lists, and their closure,
 /// into the local store.
 pub(crate) fn fetch(name: &str) -> Result<Store, String> {
+    fetch_with(name, realize)
+}
+
+/// Packages for a foreign machine come from public substitutes alone.
+pub(crate) fn foreign(name: &str) -> Result<Store, String> {
+    fetch_with(name, |paths, what| {
+        run_command(
+            Command::new("nix")
+                .args(["build", "--builders", "", "--max-jobs", "0", "--no-link"])
+                .args(paths),
+            what,
+        )
+    })
+}
+
+fn fetch_with(
+    name: &str,
+    realize: impl FnOnce(&[String], &str) -> Result<(), String>,
+) -> Result<Store, String> {
     let programs: Vec<String> = env::var(name)
         .map_err(|_| format!("missing ${name}; enter the Nix dev shell"))?
         .split_whitespace()

@@ -32,6 +32,7 @@ pub mod sched;
 pub mod signals;
 pub mod supervise;
 pub mod trace;
+pub mod translator;
 pub mod tunnel;
 pub mod turns;
 pub mod ucred;

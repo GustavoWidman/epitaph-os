@@ -184,3 +184,81 @@ pub(super) fn widen(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> 
     }
     Some(())
 }
+
+/// CNT reduces pairs of fields in parallel, stopping at byte boundaries.
+pub(super) fn count_bits(b: &Builder, mut v: Value) -> Value {
+    for (shift, byte) in [(1, 0x55), (2, 0x33), (4, 0x0f)] {
+        let mask = Imm(u64::from_le_bytes([byte; 8]));
+        v = b.alu(
+            Add,
+            b.alu(And, v, mask),
+            b.alu(And, b.alu(Shr, v, Imm(shift)), mask),
+        );
+    }
+    v
+}
+
+/// LD1R through LD4R read one structure, then fill each vector with its field.
+pub(super) fn replicate(b: &Builder, i: &Word) -> Option<()> {
+    let (d, n, m) = (i.r(0), i.r(5), i.r(16));
+    if !i.bit(23) && m != 0 {
+        return None;
+    }
+    let bits = 8u8 << i.field(10, 2);
+    let bytes = u64::from(bits / 8);
+    let fields = 1 + 2 * u8::from(i.bit(13)) + u8::from(i.bit(21));
+    for f in 0..fields {
+        let address = b.alu(Add, Reg(n), Imm(u64::from(f) * bytes));
+        let mut value = b.load(address, bits);
+        let mut width = bits;
+        while width < 64 {
+            value = b.alu(Or, value, b.alu(Shl, value, Imm(u64::from(width))));
+            width *= 2;
+        }
+        let dst = crate::VECTOR + 2 * ((d + f) & 31);
+        b.write(dst, value);
+        b.write(dst + 1, if i.bit(30) { value } else { Imm(0) });
+    }
+    if i.bit(23) {
+        let delta = if m == SP {
+            Imm(u64::from(fields) * bytes)
+        } else {
+            Reg(m)
+        };
+        b.write(n, b.alu(Add, Reg(n), delta));
+    }
+    Some(())
+}
+
+/// SHL and signed or unsigned right shifts, optionally accumulating each lane.
+pub(super) fn shift_immediate(b: &Builder, i: &Word, dst: u8, x: u8) -> Option<()> {
+    let imm = i.field(16, 7) as u8;
+    let width = 1u8.checked_shl(7u32.checked_sub(imm.leading_zeros())?)?;
+    let scalar = i.bit(28);
+    if width < 8 || (width == 64 && !i.bit(30)) || (scalar && width != 64) {
+        return None;
+    }
+    let (op, count) = if i.bit(14) {
+        if i.bit(29) {
+            return None;
+        }
+        (Shl, imm - width)
+    } else {
+        (if i.bit(29) { Shr } else { Sar }, 2 * width - imm)
+    };
+
+    for half in 0..2 {
+        let value = if half == 1 && (scalar || !i.bit(30)) {
+            Imm(0)
+        } else {
+            let shifted = b.shift_lanes(op, width, Reg(x + half), count);
+            if i.bit(12) && !i.bit(14) {
+                b.packed(Add, width, Reg(dst + half), shifted)
+            } else {
+                shifted
+            }
+        };
+        b.write(dst + half, value);
+    }
+    Some(())
+}

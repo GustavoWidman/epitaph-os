@@ -38,6 +38,8 @@ impl Reader<'_> {
         );
         let extended = b.alu(Eq, leaf, Imm(0x8000_0000));
         let features = b.alu(Eq, leaf, Imm(0x8000_0001));
+        // glibc skips even leaf 1 for an unrecognized vendor. Use its
+        // generic Intel path (family/model zero, no model-specific tuning).
         let vendor = |name| Imm(u32::from_le_bytes(name).into());
 
         // ECX. SSE3, SSSE3, CX16, SSE4.1, SSE4.2 and POPCNT.
@@ -58,7 +60,7 @@ impl Reader<'_> {
             RBX,
             b.select(
                 basic,
-                vendor(*b"Epit"),
+                vendor(*b"Genu"),
                 b.select(structured, Imm(SHA), Imm(0)),
             ),
         );
@@ -66,7 +68,7 @@ impl Reader<'_> {
             RDX,
             b.select(
                 basic,
-                vendor(*b"aphO"),
+                vendor(*b"ineI"),
                 b.select(
                     version,
                     Imm(crate::X86_HWCAP),
@@ -78,7 +80,7 @@ impl Reader<'_> {
             RCX,
             b.select(
                 basic,
-                vendor(*b"S   "),
+                vendor(*b"ntel"),
                 b.select(
                     version,
                     Imm(V2 | PCLMUL | MOVBE | AES),
@@ -112,6 +114,7 @@ impl Reader<'_> {
         let bits = self.bits();
         match op {
             0xa2 => self.cpuid(),
+            0x31 => b.exit.set(Some(Exit::Counter(None))), // RDTSC
             0x60..=0x6b
             | 0x6e
             | 0x6f
@@ -168,7 +171,8 @@ impl Reader<'_> {
                 b.write(RCX, Imm(self.next()));
                 b.exit.set(Some(Exit::Trap))
             }
-            0x1e if self.repeat == 0xf3 && self.byte()? == 0xfa => {}
+            // ENDBR and RDSSP are hints without CET.
+            0x1e if self.repeat == 0xf3 && matches!(self.byte()?, 0xfa | 0xc8..=0xcf) => {}
             0x18 => {
                 let (hint, addr) = self.modrm(bits)?;
                 if hint & 7 > 3 || !matches!(addr, Operand::Memory(..)) {

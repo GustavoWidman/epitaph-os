@@ -4,6 +4,7 @@ use crate::{GUEST, SP};
 use epitaph::translation::{AT_PROGRAM_ENTRY, AT_PROGRAM_STACK};
 use translate::{Arch, Features, State};
 
+const AT_SYSINFO_EHDR: u64 = 33;
 const AT_HWCAP: u64 = 16;
 const AT_HWCAP2: u64 = 26;
 
@@ -62,9 +63,11 @@ pub fn read(sp: *mut u64) -> Start {
     let mut host = Stack(sp);
     host.environment();
     let mut state = State::default();
+    let mut host_vdso = 0;
     let mut caps = [0; 2];
 
     host.vector(|kind, value| match kind {
+        AT_SYSINFO_EHDR => host_vdso = *value,
         AT_PROGRAM_ENTRY => state.pc = *value,
         AT_PROGRAM_STACK => state.r[SP] = *value,
         AT_HWCAP => caps[0] = *value,
@@ -76,6 +79,9 @@ pub fn read(sp: *mut u64) -> Start {
     let mut program = Stack(state.r[SP] as *mut u64);
     let log = program.environment();
     program.vector(|kind, value| {
+        if kind == AT_SYSINFO_EHDR {
+            *value = crate::vdso::install(host_vdso);
+        }
         if kind == AT_HWCAP {
             *value = match GUEST {
                 Arch::Arm => 3, // FP and ASIMD

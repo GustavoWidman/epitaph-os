@@ -281,13 +281,22 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     }) {
                         translator::programs(target, &mut tests)?;
                     }
+                    let dynamic = user_tests.iter().any(|t| t.name() == "translator_dynamic");
+                    let store = dynamic
+                        .then(|| {
+                            nix_store::foreign(match target {
+                                Target::Aarch64 => "EPITAPH_TRANSLATED_X86_64",
+                                Target::X86_64 => "EPITAPH_TRANSLATED_AARCH64",
+                            })
+                        })
+                        .transpose()?;
                     build_test_initramfs(
                         target,
                         "user",
                         Image::User.test_deadline(),
                         &runner,
                         &tests,
-                        None,
+                        store.as_ref(),
                         None,
                     )?;
                 }

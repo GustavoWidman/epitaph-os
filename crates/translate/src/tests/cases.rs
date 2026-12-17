@@ -196,9 +196,9 @@ fn cpuid_uses_the_guest_leaf_and_preserves_flags() {
     cpu.slots[0] = 1 << 32;
     cpu.run(X86, &[0x0f, 0xa2]).unwrap();
     assert_eq!(cpu.slots[0], 7);
-    assert_eq!(cpu.slots[3], u32::from_le_bytes(*b"Epit") as u64);
+    assert_eq!(cpu.slots[3], u32::from_le_bytes(*b"Genu") as u64);
     for (leaf, subleaf, registers) in [
-        (1, 0, [0, 0x02d8_2203, 0x0780_8101, 0]),
+        (1, 0, [0, 0x02d8_2203, 0x0780_8111, 0]),
         (7, 1 << 32, [0, 0, 0, 1 << 29]),
         (7, 1, [0; 4]),
         (0x8000_0000, 0, [0x8000_0001, 0, 0, 0]),
@@ -552,4 +552,60 @@ fn legacy_alignment_faults_precede_the_commit() {
             }
         }
     }
+}
+
+#[test]
+fn disabled_shadow_stack_checks_preserve_the_input() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = 17;
+    cpu.slots[16] = 1;
+    cpu.run(X86, &[0xf3, 0x48, 0x0f, 0x1e, 0xc8]).unwrap();
+    cpu.run(Arm, &0xd503251fu32.to_le_bytes()).unwrap();
+    assert_eq!((cpu.slots[0], cpu.slots[16]), (17, 1));
+}
+
+#[test]
+fn arm_count_reduces_each_byte_independently() {
+    let mut cpu = Cpu::new();
+    let first = VECTOR as usize;
+    let source = 0x80f1_01ff_070e_aa00_u64;
+    for wide in [true, false] {
+        cpu.slots[first] = source;
+        cpu.slots[first + 1] = !source;
+        let cnt = 0x0e205800 | (u32::from(wide) << 30);
+        cpu.run(Arm, &cnt.to_le_bytes()).unwrap();
+        let counts = |x: u64| u64::from_le_bytes(x.to_le_bytes().map(|b| b.count_ones() as u8));
+        assert_eq!(cpu.slots[first], counts(source));
+        assert_eq!(cpu.slots[first + 1], if wide { counts(!source) } else { 0 });
+    }
+}
+
+#[test]
+fn arm_load_replicate_reads_each_field_once() {
+    let mut cpu = Cpu::new();
+    let first = VECTOR as usize;
+    cpu.slots[1] = 32;
+    cpu.memory[32..40].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    cpu.run(Arm, &0x4d40cc3fu32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[first + 62..first + 64], [0x0807060504030201; 2]);
+    // LD2R {V31.16B,V0.16B}, [X1], #2 wraps the vector register list.
+    cpu.run(Arm, &0x4dffc03fu32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[first + 62..first + 64], [0x0101010101010101; 2]);
+    assert_eq!(cpu.slots[first..first + 2], [0x0202020202020202; 2]);
+    assert_eq!(cpu.slots[1], 34);
+}
+
+#[test]
+fn arm_shift_accumulate_rotates_both_words() {
+    let mut cpu = Cpu::new();
+    let first = VECTOR as usize;
+    let values = [0x8000_5555_aaaa_0180u64, 0xfedc_ba98_7654_3210];
+    cpu.slots[first + 60..first + 62].copy_from_slice(&values);
+    for op in [0x4f5157ddu32, 0x6f5117dd] {
+        cpu.run(Arm, &op.to_le_bytes()).unwrap();
+    }
+    assert_eq!(
+        cpu.slots[first + 58..first + 60],
+        values.map(|v| v.rotate_left(17))
+    );
 }
