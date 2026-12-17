@@ -3,6 +3,7 @@
 use super::{delay, Endpoint, Error, Host, Mutex, Result, Ring, Setup, Shared, Transfer};
 use ::usb::{
     descriptor::kind,
+    request,
     xhci::{self, completion, Trb},
 };
 use alloc::{sync::Arc, vec, vec::Vec};
@@ -139,6 +140,19 @@ impl Peripheral {
             delay(20);
         }
         Err(Error::Invalid("USB descriptor unavailable"))
+    }
+    pub(super) fn string(&self, number: u8) -> Option<alloc::string::String> {
+        if number == 0 {
+            return None;
+        }
+        let mut data = [0; 255];
+        let received = self
+            .control(
+                Setup::descriptor(request::DEVICE, kind::STRING, number, 0x409, 255),
+                &mut data,
+            )
+            .ok()?;
+        ::usb::descriptor::string(&data[..received])
     }
     pub(super) fn disconnect(&self) {
         let _active = self.lifecycle.lock();

@@ -4,6 +4,7 @@
 extern crate alloc;
 pub mod bulk;
 pub mod descriptor;
+pub mod hid;
 pub mod xhci;
 
 /// The eight bytes of the setup stage, in bus order.

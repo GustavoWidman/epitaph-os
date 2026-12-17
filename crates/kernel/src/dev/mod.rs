@@ -172,6 +172,16 @@ impl SpecialFiles for Devices {
             Dev {
                 major: pty::MAJOR, ..
             } => Arc::new(pty::open_terminal(node, flags)?),
+            Dev { major: 13, .. } => {
+                for entry in crate::device::all() {
+                    if let crate::device::What::Input(input) = &entry.what {
+                        if input.dev == rdev {
+                            return input.open();
+                        }
+                    }
+                }
+                return Err(Errno::ENODEV);
+            }
             _ => return Err(Errno::ENXIO),
         })
     }
