@@ -411,6 +411,34 @@ static SYS_FS: Table = Table {
             ),
         ),
         (
+            "protected_fifos",
+            Entry::Control(
+                || limit(&vfs::PROTECTED_FIFOS),
+                |text| set_within(&vfs::PROTECTED_FIFOS, 0..=2, text),
+            ),
+        ),
+        (
+            "protected_hardlinks",
+            Entry::Control(
+                || limit(&vfs::PROTECTED_HARDLINKS),
+                |text| set_within(&vfs::PROTECTED_HARDLINKS, 0..=1, text),
+            ),
+        ),
+        (
+            "protected_regular",
+            Entry::Control(
+                || limit(&vfs::PROTECTED_REGULAR),
+                |text| set_within(&vfs::PROTECTED_REGULAR, 0..=2, text),
+            ),
+        ),
+        (
+            "protected_symlinks",
+            Entry::Control(
+                || limit(&vfs::PROTECTED_SYMLINKS),
+                |text| set_within(&vfs::PROTECTED_SYMLINKS, 0..=1, text),
+            ),
+        ),
+        (
             "suid_dumpable",
             Entry::Control(
                 || line(coredump::guard().into()),

@@ -10,7 +10,10 @@ use abi::resolve::*;
 use crate::mount::cover;
 use crate::names::{self, Rest};
 use crate::path::{FsContext, Path};
-use crate::{Access, Cred, Errno, FileType, MountFlags, Result, MAX_SYMLINKS, NAME_MAX, PATH_MAX};
+use crate::{
+    shared_dirs, Access, Cred, Errno, FileType, MountFlags, Result, MAX_SYMLINKS, NAME_MAX,
+    PATH_MAX,
+};
 
 /// The last component of a path, which each call treats its own way.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +93,15 @@ impl Start<'_> {
 enum End {
     At(Path),
     Before(Parent),
+}
+
+/// What a symlink is followed for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// A directory on the way.
+    Way,
+    /// The file that the whole path names.
+    Target,
 }
 
 /// One resolution: its process root, its credentials, the `RESOLVE_*` rules
@@ -178,7 +190,7 @@ impl<'a> Walk<'a> {
     pub(crate) fn resolve(&mut self, start: Start<'a>, path: &[u8], follow: bool) -> Result<Path> {
         match self.go(start, path, false)? {
             End::At(path) => Ok(path),
-            End::Before(parent) => self.finish(parent, follow),
+            End::Before(parent) => self.finish(parent, follow, Role::Target),
         }
     }
 
@@ -260,7 +272,7 @@ impl<'a> Walk<'a> {
 
     /// Steps to the last component of `parent`, following symlinks as
     /// [`Walk::resolve`] does.
-    pub(crate) fn finish(&mut self, mut parent: Parent, follow: bool) -> Result<Path> {
+    fn finish(&mut self, mut parent: Parent, follow: bool, role: Role) -> Result<Path> {
         loop {
             if parent.last == Last::Here {
                 if parent.trailing_slash && !parent.dir.is_dir() {
@@ -272,7 +284,7 @@ impl<'a> Walk<'a> {
             let file_type = child.file_type();
             if file_type == FileType::Symlink && (follow || parent.trailing_slash) {
                 let trailing_slash = parent.trailing_slash;
-                parent = self.follow(&parent.dir, &child)?;
+                parent = self.follow(&parent.dir, &child, role)?;
                 parent.trailing_slash |= trailing_slash;
                 continue;
             }
@@ -285,10 +297,15 @@ impl<'a> Walk<'a> {
 
     /// The parent and last component of the target of `link`, which sits in
     /// `dir`.
-    pub(crate) fn follow(&mut self, dir: &Path, link: &Path) -> Result<Parent> {
+    pub(crate) fn follow(&mut self, dir: &Path, link: &Path, role: Role) -> Result<Parent> {
         self.links += 1;
-        if self.links > MAX_SYMLINKS
-            || self.rules & RESOLVE_NO_SYMLINKS != 0
+        if self.links > MAX_SYMLINKS {
+            return Err(Errno::ELOOP);
+        }
+        if role == Role::Target {
+            shared_dirs::may_follow(self.cred, dir, link)?;
+        }
+        if self.rules & RESOLVE_NO_SYMLINKS != 0
             || link.mount_flags().contains(MountFlags::NOSYMFOLLOW)
         {
             return Err(Errno::ELOOP);
@@ -318,8 +335,8 @@ impl<'a> Walk<'a> {
         }
         let mut child = self.step(dir, component)?;
         if child.file_type() == FileType::Symlink {
-            let parent = self.follow(dir, &child)?;
-            child = self.finish(parent, true)?;
+            let parent = self.follow(dir, &child, Role::Way)?;
+            child = self.finish(parent, true, Role::Way)?;
         }
         if !child.is_dir() {
             return Err(Errno::ENOTDIR);
