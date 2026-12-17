@@ -603,15 +603,23 @@ pub struct Received {
     /// The sender's name; see [`Socket::sender_name`].
     from: Address,
     /// When the message came, when the socket tells so. A stream has none.
-    pub stamp: Option<Control>,
-    /// The same for `SO_TIMESTAMPING`.
-    pub software: Option<Control>,
+    at: Option<Duration>,
+    stamps: Stamps,
     /// Who sent the messages of a stream that are used up. The last of a
     /// process may go with them, which is not for under the queue's lock.
     spent: Vec<Sender>,
 }
 
 impl Received {
+    /// Only recvmsg needs control messages. Build them after leaving the
+    /// receive queue, from the options in force when the message was read.
+    pub fn timestamps(&self) -> impl Iterator<Item = Control> {
+        self.stamps
+            .told(self.at)
+            .into_iter()
+            .chain(self.stamps.software(self.at))
+    }
+
     /// Copies what `buf` has room for after what it has, and returns how
     /// much.
     fn copy(&mut self, bytes: &[u8], buf: &mut [u8]) -> usize {
@@ -629,8 +637,8 @@ impl Received {
         self.copy(data, buf);
         self.length = data.len();
         self.passes = settings.passes;
-        self.stamp = settings.stamps.told(message.at);
-        self.software = settings.stamps.software(message.at);
+        self.at = message.at;
+        self.stamps = settings.stamps;
     }
 
     /// Whether the bytes of `message` may follow what it has of a stream.
