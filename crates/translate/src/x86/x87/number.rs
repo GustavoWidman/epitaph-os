@@ -523,3 +523,91 @@ fn underflow_requires_a_tiny_rounded_significand() {
     assert_eq!(result.exponent, -126);
     assert_eq!(flags & (INEXACT | UNDERFLOW), INEXACT);
 }
+
+impl Number {
+    // Truncated significands of log2(10), log2(e), pi, log10(2) and
+    // ln(2). The constant loads round without setting PE or C1.
+    pub(super) fn constant(index: u8, control: u16) -> Self {
+        let (lo, exp, nearest_up) = match index {
+            1 => (0xd49a784bcd1b8afe, 0x4000, false),
+            2 => (0xb8aa3b295c17f0bb, 0x3fff, true),
+            3 => (0xc90fdaa22168c234, 0x4000, true),
+            4 => (0x9a209a84fbcff798, 0x3ffd, true),
+            5 => (0xb17217f7d1cf79ab, 0x3ffe, true),
+            _ => unreachable!(),
+        };
+        let round = match Rounding::new(control) {
+            Rounding::Nearest => nearest_up,
+            Rounding::Up => true,
+            _ => false,
+        };
+        Self::extended(lo + u64::from(round), exp)
+    }
+
+    pub(super) fn extract(self) -> (Self, Self, u16) {
+        if self.is_zero() {
+            return (Self::infinity(true), self, DIVIDE_ZERO);
+        }
+        if self.infinite() {
+            return (Self::infinity(false), self, 0);
+        }
+        if self.nan() {
+            return (self.quiet(), self.quiet(), u16::from(self.signaling()));
+        }
+        let flags = if self.exponent < 1 - BIAS {
+            DENORMAL
+        } else {
+            0
+        };
+        (
+            Self::integer(self.exponent.into()),
+            Self {
+                exponent: 0,
+                ..self
+            },
+            flags,
+        )
+    }
+
+    pub(super) fn scale(self, other: Self, control: u16) -> (Self, u16) {
+        if self.nan() || other.nan() {
+            return self.arithmetic(other, super::Binary::Add, control);
+        }
+        if other.infinite() {
+            if self.is_zero() && !other.negative || self.infinite() && other.negative {
+                return (Self::INDEFINITE, INVALID);
+            }
+            return (
+                if other.negative {
+                    Self::zero(self.negative)
+                } else {
+                    Self::infinity(self.negative)
+                },
+                0,
+            );
+        }
+        if self.is_zero() || self.infinite() {
+            return (self, 0);
+        }
+        let delta = if other.exponent >= 15 {
+            if other.negative {
+                -65536
+            } else {
+                65536
+            }
+        } else {
+            other.to_integer(32, Rounding::Zero).0 as i32
+        };
+        let (result, mut flags) = Self::rounded(
+            self.negative,
+            self.exponent + delta,
+            u128::from(self.significand) << (POINT - 63),
+            Format::extended(0x37f),
+            Rounding::new(control),
+        );
+        if self.exponent < 1 - BIAS || !other.is_zero() && other.exponent < 1 - BIAS {
+            flags |= DENORMAL;
+        }
+        (result, flags)
+    }
+}

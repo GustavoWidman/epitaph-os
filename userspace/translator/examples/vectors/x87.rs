@@ -527,3 +527,66 @@ fn fx_state(rng: &mut Random, cache: &mut Cache) {
         }
     }
 }
+
+#[test]
+fn environment_decimal_and_stack_operations() {
+    let mut state = State::default();
+    let mut bytes = [0u8; 128];
+    state.r[6] = bytes.as_mut_ptr() as u64;
+    let mut cache = Cache::default();
+    let mut step = |state: &mut State, code: &[u8]| {
+        state.pc = 0;
+        let unit = translate::unit(
+            Arch::X86,
+            HOST,
+            translate::Features {
+                private_memory: true,
+                ..Default::default()
+            },
+            0,
+            0,
+            |pc| code.get(pc as usize..),
+        )
+        .unwrap();
+        let index = cache.insert(0, unit).unwrap();
+        match cache.enter(index, state) {
+            Exit::X87(op) => op.complete(state),
+            Exit::Indirect => {}
+            result => panic!("{result:?}"),
+        }
+        assert_eq!(state.pc, code.len() as u64);
+        cache.flush();
+    };
+    step(&mut state, &[0xd9, 0xeb]); // FLDPI
+    step(&mut state, &[0xdd, 0x36]); // FNSAVE
+    assert_eq!(
+        u64::from_le_bytes(bytes[28..36].try_into().unwrap()),
+        0xc90fdaa22168c235
+    );
+    assert_eq!(
+        u16::from_le_bytes(bytes[36..38].try_into().unwrap()),
+        0x4000
+    );
+    let status = |s: &State| s.x87.save(&mut [0; 32]).1;
+    assert_eq!(status(&state), 0);
+    step(&mut state, &[0xdd, 0x26]); // FRSTOR
+    step(&mut state, &[0xd9, 0xe5]); // FXAM
+    assert_eq!(status(&state) & 0x7f00, 0x3c00);
+    step(&mut state, &[0xd9, 0xf4]); // FXTRACT
+    step(&mut state, &[0xd9, 0xfd]); // FSCALE
+    step(&mut state, &[0xdb, 0x3e]); // FSTP tbyte
+    assert_eq!(&bytes[..10], &bytes[28..38]);
+    step(&mut state, &[0xdd, 0xc0]); // FFREE
+    step(&mut state, &[0xd9, 0xe5]);
+    assert_eq!(status(&state) & 0x4500, 0x4100);
+    step(&mut state, &[0xd9, 0xf7]); // FINCSTP
+    assert_eq!(status(&state) & 0x3800, 0);
+    step(&mut state, &[0xd9, 0xf6]); // FDECSTP
+    assert_eq!(status(&state) & 0x3800, 0x3800);
+    let packed = [0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34, 0x56, 0x78, 0x80];
+    bytes[..10].copy_from_slice(&packed);
+    step(&mut state, &[0xdf, 0x26]); // FBLD
+    bytes[..10].fill(0);
+    step(&mut state, &[0xdf, 0x36]); // FBSTP
+    assert_eq!(bytes[..10], packed);
+}

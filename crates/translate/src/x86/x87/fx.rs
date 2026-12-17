@@ -102,10 +102,31 @@ impl super::FloatingStack {
 impl Reader<'_> {
     /// FLDENV and FNSTENV use seven words, or seven doublewords with
     /// the fields in their low halves. As for FXSAVE, pointers are zero.
-    pub(super) fn environment(&self, addr: Value, load: bool) -> Option<()> {
+    pub(super) fn environment(&self, addr: Value, load: bool, image: bool) -> Option<()> {
         let b = self.b;
         let bits = if self.word { 16 } else { 32 };
         let at = |i: u64| b.alu(Add, addr, Imm(i * u64::from(bits / 8)));
+        if image {
+            // FSAVE and FRSTOR append eight packed 80-bit logical values.
+            let mut high = [Imm(0); 2];
+            for i in 0..8u8 {
+                let lo = b.alu(Add, at(7), Imm(10 * u64::from(i)));
+                let hi = b.alu(Add, lo, Imm(8));
+                let shift = Imm(u64::from(i % 4) * 16);
+                if load {
+                    b.write(crate::X87 + i, b.load(lo, 64));
+                    let part = &mut high[usize::from(i / 4)];
+                    *part = b.alu(Or, *part, b.alu(Shl, b.load(hi, 16), shift));
+                } else {
+                    b.store(lo, 64, Reg(crate::X87 + i));
+                    b.store(hi, 16, b.alu(Shr, Reg(crate::X87 + 8 + i / 4), shift));
+                }
+            }
+            if load {
+                b.write(crate::X87 + 8, high[0]);
+                b.write(crate::X87 + 9, high[1]);
+            }
+        }
         if load {
             let mut header = Imm(0);
             for i in 0..3 {
@@ -114,7 +135,14 @@ impl Reader<'_> {
             // Check the tail before changing any register.
             b.load(at(6), bits);
             b.write(crate::DIVISOR, header);
-            b.jump(Imm(self.next()), crate::Exit::X87(X87(Action::Environment)));
+            b.jump(
+                Imm(self.next()),
+                crate::Exit::X87(X87(if image {
+                    Action::RestoreImage
+                } else {
+                    Action::Environment
+                })),
+            );
         } else {
             for (i, shift) in [0, 16, 48].into_iter().enumerate() {
                 let field = b.low(b.alu(Shr, Reg(CONTROL), Imm(shift)), 16);
@@ -124,7 +152,11 @@ impl Reader<'_> {
                 b.store(at(i), bits, Imm(0));
             }
             // FNSTENV masks all floating point exceptions after the store.
-            b.write(CONTROL, b.alu(Or, Reg(CONTROL), Imm(0x3f)));
+            if image {
+                b.jump(Imm(self.next()), crate::Exit::X87(X87(Action::Initialize)));
+            } else {
+                b.write(CONTROL, b.alu(Or, Reg(CONTROL), Imm(0x3f)));
+            }
         }
         Some(())
     }
@@ -174,4 +206,28 @@ fn environment_masks_reserved_control_bits() {
     assert_eq!(stack.control, 0x1f7f);
     stack.load_environment(0);
     assert_eq!(stack.control, 0x40);
+}
+
+impl Reader<'_> {
+    pub(super) fn store_decimal(&self, addr: Value) {
+        let b = self.b;
+        // Use the cached rounded integer, retaining the sign of zero.
+        let raw = Reg(super::STORES + 3);
+        let mut remaining = b.select(b.bit(raw, 63), b.alu(Sub, Imm(0), raw), raw);
+        let valid = b.alu(Less, remaining, Imm(1_000_000_000_000_000_000));
+        let mut parts = [Imm(0), b.alu(And, Reg(crate::X87 + 8), Imm(0x8000))];
+        for i in 0..18 {
+            let next = b.alu(Div, remaining, Imm(10));
+            let digit = b.alu(Sub, remaining, b.alu(Mul, next, Imm(10)));
+            let part = &mut parts[i / 16];
+            *part = b.alu(Or, *part, b.alu(Shl, digit, Imm((i % 16 * 4) as u64)));
+            remaining = next;
+        }
+        b.store(addr, 64, b.select(valid, parts[0], Imm(0xc000000000000000)));
+        b.store(
+            b.alu(Add, addr, Imm(8)),
+            16,
+            b.select(valid, parts[1], Imm(0xffff)),
+        );
+    }
 }
