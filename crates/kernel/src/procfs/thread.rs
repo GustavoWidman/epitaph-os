@@ -14,6 +14,7 @@ use cred::Capability;
 use vfs::{FileOps, OpenFile, PollEvents, Result};
 
 use super::pid::with_thread;
+use super::system::hides_addresses;
 use crate::{
     arch::UserFrame,
     calls,
@@ -77,7 +78,9 @@ pub(super) fn stack(process: &Process, task: &Arc<Task>) -> Result<String> {
         }
     });
     let mut text = String::new();
+    let hidden = hides_addresses();
     for call in calls::among(words.into_iter()) {
+        let call = if hidden { 0 } else { call };
         let _ = writeln!(text, "[<0>] {call:#x}");
     }
     Ok(text)
