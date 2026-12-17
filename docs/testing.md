@@ -60,7 +60,7 @@ A range that overlaps that of the other side is no difference. Linux guards syst
 ### Cairn
 
 ```sh
-nix develop -c cargo test --locked -p cairn
+nix develop -c cargo test --locked -p cairn --all-targets
 nix develop -c cargo xtask bench cairn --arch aarch64 --rounds 3
 ```
 
@@ -78,12 +78,21 @@ removed during replay to check that earlier changes survive. Every 2,048
 writes and after each load it mounts from scratch and checks the entire
 durable prefix.
 
-The second command runs only on request. Choose a native guest for timings.
+A second simulator mounts each sampled disk image from scratch. It checks
+the complete directory and file contents against an in-memory model after
+reordering, dropping and tearing writes between flushes. The default run
+uses seed 7920 and 200 random operations in each of three setups. Run
+`nix develop -c cargo test --locked -p cairn power_cut_sweep -- --ignored`
+for 40 seeds and 300 operations per setup.
+
+The benchmark runs only on request. Choose a native guest for timings.
 It defaults to the host architecture, four CPUs and three rounds. Each round
 runs the release host example twice and boots Linux three times, one at a
 time, rotating the order. The initramfs contains the runner, filesystem
 modules, the flake's formatters and a NAR of `aarch64-linux.vim.out`. The
 guest formats its only disk with `mkfs.ext4`, `mkfs.xfs` or `mkfs.btrfs` and mounts it with defaults.
+For ext4 it passes `-E lazy_itable_init=0,lazy_journal_init=0` to finish
+initialization before measuring the loads.
 Each sample starts with a fresh 2 GiB device. The host uses a file for
 `cairn` and a resident vector for `memory`. QEMU forwards virtio-blk flushes.
 The comparison requires room for the initramfs, the NAR and one test disk.
