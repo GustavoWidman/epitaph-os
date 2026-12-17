@@ -960,6 +960,8 @@ fn leave(
         return None;
     }
     if ip::packet_size(&packet) <= path.mtu {
+        let mut packet = packet;
+        packet.tx_queue = meta.queue;
         netdev::ethernet::output(link, path, dst, packet);
         return None;
     }
@@ -971,7 +973,8 @@ fn leave(
     let fragments = fragments(packet, path.mtu);
     stats.count(v6, Stat::Fragmented);
     stats.add(v6, Stat::FragmentsMade, fragments.len());
-    for fragment in fragments {
+    for mut fragment in fragments {
+        fragment.tx_queue = meta.queue;
         netdev::ethernet::output(link, path, dst, fragment);
     }
     None

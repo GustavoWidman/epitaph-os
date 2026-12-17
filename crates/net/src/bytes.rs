@@ -173,6 +173,8 @@ pub struct Packet {
     /// of this many payload bytes, by device segmentation offload or
     /// `gso::segment`.
     pub gso: Option<u16>,
+    /// A transmit queue selected by the firewall, if the device has it.
+    pub tx_queue: Option<u16>,
 }
 
 impl Packet {
@@ -184,6 +186,7 @@ impl Packet {
             payload,
             checksum,
             gso: None,
+            tx_queue: None,
         };
         packet.head[..head.len()].copy_from_slice(head);
         packet
@@ -203,6 +206,7 @@ impl Packet {
             payload: pieces,
             checksum: Checksum::Unchecked,
             gso: None,
+            tx_queue: None,
         }
     }
 

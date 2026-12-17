@@ -171,7 +171,12 @@ impl Device for Tun {
 
     fn transmit(&self, frame: Frame) {
         let queue = self.queues.get().and_then(|queues| {
-            let at = self.steering.choose(&frame.packet, queues.enabled.len());
+            let at = frame
+                .packet
+                .tx_queue
+                .map(usize::from)
+                .filter(|&at| at < queues.enabled.len())
+                .unwrap_or_else(|| self.steering.choose(&frame.packet, queues.enabled.len()));
             queues.enabled.get(at).cloned()
         });
         let room = self.room.load(Ordering::Relaxed);

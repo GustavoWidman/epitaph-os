@@ -894,17 +894,26 @@ impl Device for Net {
         if pairs.is_empty() {
             return self.count(Count::SendDropped);
         }
+        let selected = frame
+            .packet
+            .tx_queue
+            .map(usize::from)
+            .filter(|&at| at < pairs.len());
         let Some(slot) = self.prepare(frame) else {
             return self.count(Count::SendError);
         };
-        let pair = &pairs[percpu::this().id % pairs.len()];
+        let own = percpu::this().id % pairs.len();
+        let at = selected.unwrap_or(own);
+        let pair = &pairs[at];
         let mut tx = pair.tx.lock();
         let slot = match tx.backlog.is_empty() {
             true => {
                 Self::reclaim(&mut tx);
                 match self.add(&mut tx, slot) {
                     Ok(()) => {
-                        let waits = || self.bell.get().is_some_and(|bell| bell.waits());
+                        // The deferred doorbell rings only the local queue.
+                        let waits =
+                            || at == own && self.bell.get().is_some_and(|bell| bell.waits());
                         match tx.queue.ring.unpublished() < MOST_UNTOLD && waits() {
                             true => tx.queue.ring.expose(),
                             false => tx.queue.kick(),

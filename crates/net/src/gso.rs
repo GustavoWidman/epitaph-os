@@ -222,7 +222,9 @@ pub fn segment(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
         }
         let mut payload = data.split_off_front(offset);
         payload.truncate(length);
-        segments.push(Packet::new(head, payload, Checksum::Missing));
+        let mut segment = Packet::new(head, payload, Checksum::Missing);
+        segment.tx_queue = packet.tx_queue;
+        segments.push(segment);
     }
     Ok(segments)
 }
