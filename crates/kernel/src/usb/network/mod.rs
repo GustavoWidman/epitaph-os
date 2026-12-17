@@ -240,11 +240,10 @@ impl Card {
                     post(&mut rx, b)?;
                     continue;
                 }
-                b.truncate(n);
                 let ranges = match control.ncm {
-                    Some(p) => p.input.frames(&b),
-                    None if self.realtek => rtl::frames(&b),
-                    None if f.protocol == Protocol::Rndis => rndis::frames(&b),
+                    Some(p) => p.input.frames(&b[..n]),
+                    None if self.realtek => rtl::frames(&b[..n]),
+                    None if f.protocol == Protocol::Rndis => rndis::frames(&b[..n]),
                     None => Some(core::iter::once(0..n).collect()),
                 };
                 let Some(ranges) =
@@ -259,10 +258,10 @@ impl Card {
                         let valid = self.realtek && rtl::verified(&b, range.start);
                         frames.push_back((Bytes::copy_from(&b[range]), valid));
                     }
-                    b.resize(size, 0);
                     post(&mut rx, b)?;
                     continue;
                 }
+                b.truncate(n);
                 let data = Bytes::from_vec(b);
                 for range in ranges {
                     let valid = self.realtek && rtl::verified(&data, range.start);
