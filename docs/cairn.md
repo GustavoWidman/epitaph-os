@@ -192,7 +192,7 @@ Names contain 1 through 255 bytes, exclude slash and NUL and cannot be `.` or `.
 
 ### Log and recovery
 
-Start at the checkpoint's log sector with predecessor checksum zero. Records wrap at the end of the ring. Read at most one ring. Each starts on a sector boundary and contains length (32, including header and final checksum), generation (64, one greater than its predecessor or the checkpoint), predecessor checksum (32), a sequence of changes and a checksum (32) over everything from length through the last change. Zero padding to the sector boundary lies outside length and checksum. Old generations beyond the live prefix are stale. A torn record or missing direct data ends recovery before that record. Without a separate durable tail pointer a damaged last record and an interrupted write can look identical.
+Start at the checkpoint's log sector with predecessor checksum zero. Records wrap at the end of the ring. Read at most one ring. Each starts on a sector boundary and contains length (32, including header and final checksum), generation (64, one greater than its predecessor or the checkpoint), predecessor checksum (32), a sequence of changes and a checksum (32) over everything from length through the last change. Bytes after the checksum to the sector boundary lie outside length and checksum and carry nothing. Old generations beyond the live prefix are stale. A torn record or missing direct data ends recovery before that record. Without a separate durable tail pointer a damaged last record and an interrupted write can look identical.
 
 Each change has leaf entry framing. Length 0xffffffff deletes the key and carries no bytes. Tags 1 through 5 replace or delete ordinary items. The following operations carry values and apply in sequence.
 

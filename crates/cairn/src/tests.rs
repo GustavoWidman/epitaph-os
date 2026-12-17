@@ -770,3 +770,17 @@ fn missing_or_duplicate_superblock_rejected() -> Result<()> {
     assert!(matches!(Volume::mount(missing1), Err(Error::Corrupt)));
     Ok(())
 }
+
+#[test]
+fn nonzero_log_padding_ignored() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let id = fs.file(ROOT, b"x", b"hi")?;
+    fs.fsync(id)?;
+    clean(&mut fs.disk);
+    // Trailing bytes after the record checksum carry nothing and are ignored.
+    fs.disk.sectors.get_mut(&LOG_START).unwrap()[SECTOR - 1] ^= 0xa5;
+    clean(&mut fs.disk);
+    let mut mounted = Volume::mount(fs.disk)?;
+    check(&mut mounted, id, b"hi");
+    Ok(())
+}
