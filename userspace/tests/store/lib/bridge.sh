@@ -21,4 +21,3 @@ attach west 2
 attach east 3
 crosses() { $west ping -c 1 -W 1 10.84.0.3 >/dev/null; }
 crosses || fail "no way across the bridge"
-
