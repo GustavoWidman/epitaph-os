@@ -355,3 +355,21 @@ fn direct_extent_survives_interrupted_overwrite() -> Result<()> {
     check(&mut Volume::mount(fs.disk)?, id, &expected);
     Ok(())
 }
+
+#[test]
+fn eight_overwrites_fit_one_sector_of_overhead() -> Result<()> {
+    let mut fs = Volume::format(Disk::default())?;
+    let mut expected = vec![1; 65536];
+    let id = fs.file(ROOT, b"db", &expected)?;
+    fs.checkpoint()?;
+    fs.disk.writes.clear();
+    for (i, page) in expected.chunks_mut(8192).enumerate() {
+        page.fill(i as u8 + 2);
+        fs.write(id, i * 8192, page)?;
+    }
+    fs.fsync(id)?;
+    assert_eq!(fs.disk.writes.len(), 1);
+    assert_eq!(fs.disk.writes[0].1, expected.len() + SECTOR);
+    check(&mut Volume::mount(fs.disk)?, id, &expected);
+    Ok(())
+}
