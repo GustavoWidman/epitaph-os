@@ -25,15 +25,24 @@ static volatile int count;
 static unsigned char from[8192] __attribute__((aligned(4096)));
 static unsigned char to[8192] __attribute__((aligned(4096)));
 extern int mprotect(void *, word, int);
-static volatile int resumed, protection;
+static volatile int resumed, protection, divides;
 #endif
-enum { ILL = 4, SEGV = 11, ALRM = 14, USR1 = 10, ONSTACK = 0x08000000, SIGINFO = 4 };
+enum { ILL = 4, FPE = 8, SEGV = 11, ALRM = 14, USR1 = 10, ONSTACK = 0x08000000, SIGINFO = 4 };
 
 static void receive(int sig, void *info, void *uc) {
     if ((word)&uc < (word)alt || (word)&uc >= (word)(alt + sizeof(alt))) _exit(21);
     if (*(int *)info != sig) _exit(22);
     word *frame = uc;
 #ifdef __x86_64__
+    if (sig == FPE) {
+        // The exception precedes both quotient and remainder writes.
+        if (((int *)info)[2]!=1 || ((word *)info)[2]!=frame[21] ||
+            frame[18]!=(1UL<<63) || frame[17]!=~0UL ||
+            frame[19]!=(divides ? ~0UL : 0)) _exit(36);
+        frame[21]+=3;  // IDIV RCX
+        ++divides;
+        return;
+    }
     if (protection) {
         if (sig != SEGV || ((int *)info)[2] != 128 || ((word *)info)[2]) _exit(30);
         _exit(0);
@@ -87,6 +96,13 @@ int main(int argc, char **argv) {
     }
     if (child < 0 || waitpid(child,&status,0) != child || (status & 127) != SEGV) return 27;
 #ifdef __x86_64__
+    if (sigaction(FPE, &action, 0)) return 37;
+    for (word n=0; n<2; n++) {
+        word divisor=n ? ~0UL : 0;
+        word low=1UL<<63, high=~0UL;
+        __asm__ volatile("idivq %%rcx" : "+a"(low), "+d"(high) : "c"(divisor) : "memory","cc");
+        if (divides!=(int)n+1 || low!=(1UL<<63) || high!=~0UL) return 38;
+    }
     if (argc > 1) {
         word gs, magic = 0x12345678, readback;
         if (syscall(158,0x1001,&magic) || syscall(158,0x1004,&gs) || gs != (word)&magic) return 28;
