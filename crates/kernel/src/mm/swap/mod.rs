@@ -333,9 +333,8 @@ pub enum Claim {
 
 /// Has the page at `frame`, which the caller maps read-only and is in the
 /// swap cache, leave the cache for a store, if nothing else has it. The
-/// caller holds no lock of its table, so its own mapping may go meanwhile,
-/// and with it the reference that it counts on: the cache's goes only in
-/// the same step as there are still two.
+/// caller holds the entry that maps it, so the mapping's reference stays,
+/// and the cache's goes only in the same step as there are still two.
 pub fn claim(frame: PhysAddr) -> Claim {
     let Some(entry) = entry_of(frame) else {
         return Claim::Shared;
