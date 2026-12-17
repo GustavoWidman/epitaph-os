@@ -787,7 +787,7 @@ static VIRTIO_DISKS: AtomicU32 = AtomicU32::new(0);
 static OPTICAL: AtomicU32 = AtomicU32::new(0);
 static HOSTS: AtomicU32 = AtomicU32::new(0);
 
-fn next_host() -> u32 {
+pub(crate) fn next_host() -> u32 {
     HOSTS.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -927,6 +927,17 @@ fn publish(on: Option<&Arc<Device>>, block: Arc<BlockDevice>) -> Arc<Device> {
         );
     }
     device::add(on, block.name.clone(), What::Block(block))
+}
+
+/// Serialize unplug with partition edits. An edit can have published new
+/// partitions since the transport took its snapshot of the device tree.
+pub(crate) fn remove_disk(disk: &Arc<Disk>) {
+    let _users = disk.users.lock();
+    for entry in device::all().into_iter().rev() {
+        if matches!(&entry.what, What::Block(b) if Arc::ptr_eq(&b.disk, disk)) {
+            withdraw(&entry);
+        }
+    }
 }
 
 /// The caller holds the disk's opens while replacing its partitions.

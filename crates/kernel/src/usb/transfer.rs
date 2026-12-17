@@ -71,6 +71,30 @@ impl Peripheral {
             }
         }
     }
+    pub(super) fn reset_toggle(&self, dci: u8) -> Result<()> {
+        let pipes = self.pipes.lock();
+        let _active = self.lifecycle.lock();
+        if self.gone.load(Ordering::Acquire) {
+            return Err(Error::Removed);
+        }
+        let pipe = pipes
+            .iter()
+            .find(|pipe| pipe.dci == dci)
+            .ok_or("missing USB endpoint")?;
+        let layout = self.host.layout;
+        let input = Shared::new(layout.offset(33))?;
+        let command = layout.reset_toggle(
+            &input,
+            &self.output,
+            input.address(0),
+            self.slot,
+            dci,
+            pipe.ring.dequeue(),
+        );
+        self.host.command(command)?;
+        Ok(())
+    }
+
     pub(super) fn control(&self, setup: Setup, data: &mut [u8]) -> Result<usize> {
         if setup.length() != data.len() {
             return Err(Error::Invalid("wrong USB control size"));

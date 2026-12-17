@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 mod configure;
 mod host;
+mod storage;
 mod topology;
 mod transfer;
 use crate::{device::Device, dma::Shared, log, pci::Function, sched, sync::Mutex, time};
@@ -11,6 +12,7 @@ use ::usb::{
     Setup,
 };
 use alloc::{sync::Arc, vec::Vec};
+use configure::FunctionDriver;
 use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -27,6 +29,9 @@ enum Error {
     Command(u8),
     Stall,
     Removed,
+    NoMedium,
+    LostWrite,
+    Unsupported,
 }
 
 impl From<&'static str> for Error {
@@ -44,6 +49,9 @@ impl core::fmt::Display for Error {
             }
             Self::Stall => "USB endpoint stalled",
             Self::Removed => "USB device removed",
+            Self::NoMedium => "no medium",
+            Self::LostWrite => "deferred USB write error",
+            Self::Unsupported => "unsupported SCSI command",
         })
     }
 }
