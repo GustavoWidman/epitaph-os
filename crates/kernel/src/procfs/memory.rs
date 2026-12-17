@@ -299,7 +299,6 @@ fn flags(vma: &Vma) -> String {
         ("dd", is(Traits::DONT_DUMP)),
         ("hg", is(Traits::HUGE)),
         ("nh", is(Traits::NO_HUGE)),
-        ("mg", is(Traits::MERGEABLE)),
         ("dp", is(Traits::DROPPABLE)),
         ("sl", is(Traits::SEALED)),
     ]

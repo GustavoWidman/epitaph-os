@@ -62,16 +62,13 @@ impl AddressSpace {
         self.resolve_alone(addr, access, true).map(|_| ())
     }
 
-    /// The frame that backs `addr` if its mapping is shared, faulting it in;
-    /// `None` for a private mapping. `EFAULT` if nothing maps `addr`.
+    /// The frame that backs `addr` if its mapping is shared, and `None` if it
+    /// is private, faulting it in. `EFAULT` if nobody may read there.
     pub fn shared_frame(&mut self, addr: VirtAddr) -> Result<Option<PhysAddr>, abi::Errno> {
-        let vma = self.vma_at(addr).ok_or(abi::Errno::EFAULT)?;
-        if vma.sharing != Sharing::Shared {
-            return Ok(None);
-        }
-        self.resolve_alone(addr, Access::Read, true)
-            .map(Some)
-            .map_err(|_| abi::Errno::EFAULT)
+        let frame = self.resolve_alone(addr, Access::Read, true);
+        let frame = frame.map_err(|_| abi::Errno::EFAULT)?;
+        let is_shared = |vma: &Vma| vma.sharing == Sharing::Shared;
+        Ok(self.vma_at(addr).is_some_and(is_shared).then_some(frame))
     }
 
     /// Makes the stack above `addr` reach down to it, unless that is more

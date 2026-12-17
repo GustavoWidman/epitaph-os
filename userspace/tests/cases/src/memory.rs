@@ -1,10 +1,14 @@
 //! Mappings for the tests of memory calls.
 
 use std::ffi::{c_int, c_void};
+use std::fs::File;
 use std::io;
 use std::ops::Range;
+use std::os::fd::FromRawFd;
 
 use crate::fail;
+use crate::identity::must;
+use crate::raw::{call, Sys};
 use crate::sys::{self, SigAction, SigInfo, SA_SIGINFO, SIGSEGV};
 
 pub const PAGE: usize = 4096;
@@ -45,6 +49,16 @@ extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
     fn mincore(addr: *mut c_void, len: usize, vector: *mut u8) -> c_int;
+}
+
+/// A file of `pages` zeroed pages that is only in memory.
+pub fn file(pages: usize) -> File {
+    let name = c"file".as_ptr() as u64;
+    let fd = must(call(Sys::memfd_create, [name, 0]), "memfd_create");
+    // SAFETY: the descriptor is new and nobody else has it.
+    let file = unsafe { File::from_raw_fd(fd as c_int) };
+    must(file.set_len((pages * PAGE) as u64), "ftruncate");
+    file
 }
 
 /// The result of a libc call that returns 0 or -1.

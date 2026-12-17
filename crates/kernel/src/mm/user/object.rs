@@ -106,6 +106,12 @@ pub trait MemoryObject: Send + Sync {
     fn writable(&self) -> bool {
         true
     }
+
+    /// Whether a mapping of it may get longer, or a second one like it. What
+    /// is past the object's end faults.
+    fn grows(&self) -> bool {
+        false
+    }
 }
 
 /// The pages of a `MAP_SHARED | MAP_ANONYMOUS` mapping, allocated zeroed on
@@ -113,6 +119,7 @@ pub trait MemoryObject: Send + Sync {
 pub struct SharedAnonymous {
     pages: u64,
     frames: IrqSpinLock<BTreeMap<u64, PhysAddr>>,
+    writable: bool,
 }
 
 impl SharedAnonymous {
@@ -120,7 +127,16 @@ impl SharedAnonymous {
         Self {
             pages,
             frames: IrqSpinLock::new(BTreeMap::new()),
+            writable: true,
         }
+    }
+
+    /// One that nobody may ever store to: `/dev/zero` mapped through a
+    /// descriptor opened without write access.
+    pub fn read_only(pages: u64) -> Self {
+        let mut memory = Self::new(pages);
+        memory.writable = false;
+        memory
     }
 }
 
@@ -149,6 +165,14 @@ impl MemoryObject for SharedAnonymous {
         for (&index, &frame) in self.frames.lock().range(range) {
             visit(index, frame);
         }
+    }
+
+    fn writable(&self) -> bool {
+        self.writable
+    }
+
+    fn grows(&self) -> bool {
+        true
     }
 
     fn punch(&self, range: Range<u64>) -> Result<(), Errno> {

@@ -10,9 +10,13 @@ use super::{
     Result,
 };
 use crate::{
+    dev,
     mm::{
         promise,
-        user::{Backing, FileObject, Placement, Protection, Sharing, Traits, Vma, VmaName},
+        user::{
+            Backing, FileObject, Placement, Protection, SharedAnonymous, Sharing, Traits, Vma,
+            VmaName,
+        },
         VirtAddr, PAGE_SIZE,
     },
     process::{self, current, may_lock_more, translation::within_reach, with_mm, Mm},
@@ -81,7 +85,14 @@ pub(super) fn anywhere() -> Placement {
 /// Anonymous mappings, and mappings of a file's pages.
 pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64) -> Result {
     let flags = MapFlags(flags);
-    if len == 0 || !offset.is_multiple_of(PAGE_SIZE as u64) {
+    if !offset.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(Errno::EINVAL);
+    }
+    let file = match flags.contains(MapFlags::MAP_ANONYMOUS) {
+        true => None,
+        false => Some(process::file(fd)?),
+    };
+    if len == 0 {
         return Err(Errno::EINVAL);
     }
     // What the mapping gets besides what every new one does.
@@ -185,11 +196,9 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         Ok(pages.start)
     };
     let map = |backing, name| with_mm(|mm| map_in(mm, backing, name));
-    if flags.contains(MapFlags::MAP_ANONYMOUS) {
+    let Some(file) = file else {
         return map(Backing::Anonymous, VmaName::Anonymous);
-    }
-
-    let file = process::file(fd)?;
+    };
     let access = file.access().ok_or(Errno::EBADF)?;
     if !access.readable()
         || (sharing == Sharing::Shared
@@ -207,12 +216,26 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         return map(Backing::Object { object, first_page }, name);
     }
     let location = file.path().ok_or(Errno::ENODEV)?;
-    if location.file_type() != FileType::Regular {
+    let is_zero = dev::is_zero(location);
+    if location.file_type() != FileType::Regular && !is_zero {
         return Err(Errno::ENODEV);
     }
     if protection.contains(Protection::EXEC) && location.mount_flags().contains(MountFlags::NOEXEC)
     {
         return Err(Errno::EPERM);
+    }
+    let name = location.name_from(&thread.thread().fs().root());
+    let name = VmaName::Path(name.into());
+    if is_zero {
+        // New memory, which only has the name of the device.
+        let backing = match sharing == Sharing::Shared && !access.writable() {
+            true => Backing::Object {
+                object: Arc::new(SharedAnonymous::read_only(pages)),
+                first_page: 0,
+            },
+            false => Backing::Anonymous,
+        };
+        return map(backing, name);
     }
     let mut object = FileObject::new(file.clone()).ok_or(Errno::ENODEV)?;
     if sharing == Sharing::Shared {
@@ -224,13 +247,12 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
             Err(_) => object.read_only(),
         }
     }
-    let name = location.name_from(&thread.thread().fs().root());
     map(
         Backing::Object {
             object: Arc::new(object),
             first_page: offset / PAGE_SIZE as u64,
         },
-        VmaName::Path(name.into()),
+        name,
     )
 }
 
@@ -321,16 +343,22 @@ pub fn mseal(address: u64, len: u64, flags: u64) -> Result {
 
 const MREMAP_MAYMOVE: u32 = 1;
 const MREMAP_FIXED: u32 = 2;
+const MREMAP_DONTUNMAP: u32 = 4;
 
 pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_address: u64) -> Result {
-    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0
-        || (flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0)
+    let leaves_old = flags & MREMAP_DONTUNMAP != 0;
+    let has_address = leaves_old || flags & MREMAP_FIXED != 0;
+    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0
+        || has_address
+            && (flags & MREMAP_MAYMOVE == 0 || !new_address.is_multiple_of(PAGE_SIZE as u64))
     {
         return Err(Errno::EINVAL);
     }
     let to = if flags & MREMAP_FIXED != 0 {
         within_reach(new_address, new_len).map_err(|_| Errno::EINVAL)?;
         Some(Placement::Fixed(VirtAddr::new(new_address)))
+    } else if leaves_old && new_address != 0 && within_reach(new_address, new_len).is_ok() {
+        Some(Placement::Hint(VirtAddr::new(new_address)))
     } else if flags & MREMAP_MAYMOVE != 0 {
         Some(anywhere())
     } else {
@@ -340,7 +368,10 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_address: u64
     let new_len = usize::try_from(new_len).map_err(|_| Errno::ENOMEM)?;
     let current = current();
     let mm = current.thread().mm();
-    let more = (new_len as u64).saturating_sub(old_len as u64);
+    let more = match leaves_old {
+        true => new_len as u64,
+        false => (new_len as u64).saturating_sub(old_len as u64),
+    };
     let (start, locked) = mm.with(|space| {
         let old = VirtAddr::new(old);
         let vma = space.vma_at(old);
@@ -355,17 +386,30 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_address: u64
         if traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), more) {
             return Err(Errno::EAGAIN);
         }
-        let start = space.remap(old, old_len, new_len, to)?;
-        if start != old {
+        let start = space.remap(old, old_len, new_len, to, leaves_old)?;
+        if start != old && !leaves_old {
             mm.aio.moved(old.as_u64(), start.as_u64());
         }
         Ok((start.as_u64(), comes_at_once(traits)))
     })?;
-    if locked && more > 0 {
+    if locked && new_len > old_len {
         let end_of = |len: usize| start + (len as u64).next_multiple_of(PAGE_SIZE as u64);
         populate_new(&mm, end_of(old_len)..end_of(new_len));
     }
     Ok(start)
+}
+
+/// `remap_file_pages`: the same as mapping another part of the file over a
+/// part of a shared mapping of it.
+pub fn remap_file_pages(address: u64, len: u64, prot: u64, page: u64) -> Result {
+    let start = address & !(PAGE_SIZE as u64 - 1);
+    let len = len & !(PAGE_SIZE as u64 - 1);
+    let end_page = page.checked_add(len / PAGE_SIZE as u64);
+    if prot != 0 || len == 0 || start.checked_add(len).is_none() || end_page.is_none() {
+        return Err(Errno::EINVAL);
+    }
+    with_mm(|mm| mm.with(|space| space.show(VirtAddr::new(start), len as usize, page)))?;
+    Ok(0)
 }
 
 const MS_ASYNC: u32 = 1;

@@ -663,98 +663,189 @@ impl AddressSpace {
 
     /// `mremap`: resizes the mapping at `old` from `old_len` to `new_len`
     /// bytes, growing it in place when the pages after it are free and
-    /// otherwise moving it, with its pages, where `to` says. The old range
-    /// must lie in one mapping.
+    /// otherwise moving it, with its pages, where `to` says. Whatever lies
+    /// behind the part that stays may go, and a fixed place takes several
+    /// mappings if none changes its size. With `leaves_old`, the old mapping
+    /// stays without its pages. A shared mapping whose `old_len` is 0 gets
+    /// another one like it.
     pub fn remap(
         &mut self,
         old: VirtAddr,
         old_len: usize,
         new_len: usize,
         to: Option<Placement>,
+        leaves_old: bool,
     ) -> Result<VirtAddr, Errno> {
         if !old.is_page_aligned() {
             return Err(Errno::EINVAL);
         }
         let old_len = page_ceil(old_len as u64).ok_or(Errno::EINVAL)?;
         let new_len = page_ceil(new_len as u64).ok_or(Errno::EINVAL)?;
-        if old_len == 0 || new_len == 0 {
+        if new_len == 0 || leaves_old && new_len != old_len {
             return Err(Errno::EINVAL);
         }
         let start = old.as_u64();
         let old_end = start.checked_add(old_len).ok_or(Errno::EFAULT)?;
+        let fixed = match to {
+            Some(Placement::Fixed(target)) => {
+                let target = checked_range(target, new_len)?;
+                if target < old_end && start < target + new_len {
+                    return Err(Errno::EINVAL);
+                }
+                Some(target)
+            }
+            _ => None,
+        };
         let vma = self.vma_at(old).ok_or(Errno::EFAULT)?;
-        if vma.end.as_u64() < old_end {
+        if vma.traits.contains(Traits::SEALED) {
+            return Err(Errno::EPERM);
+        }
+        let end = vma.end.as_u64();
+        let moves = fixed.is_some() || leaves_old;
+        if new_len == old_len {
+            return match (moves, fixed) {
+                (false, _) => Ok(old),
+                (true, Some(target)) => self.move_all(start..old_end, target, leaves_old),
+                (true, None) if old_end > end => Err(Errno::EFAULT),
+                (true, None) => self.move_range(start, old_end, new_len, to, leaves_old),
+            };
+        }
+        if new_len < old_len {
+            let kept = start + new_len;
+            if moves && kept > end {
+                return Err(Errno::EFAULT);
+            }
+            if let Some(target) = fixed {
+                self.check_unsealed(target, target + new_len)?;
+            }
+            self.unmap(VirtAddr::new(kept), (old_end - kept) as usize)?;
+            return match moves {
+                true => self.move_range(start, kept, new_len, to, false),
+                false => Ok(old),
+            };
+        }
+
+        if old_end > end {
             return Err(Errno::EFAULT);
         }
-        self.check_unsealed(start, old_end)?;
-        if let Some(Placement::Fixed(target)) = to {
-            let end = target.as_u64().saturating_add(new_len);
-            self.check_unsealed(target.as_u64(), end)?;
-        }
-        let growable = match &vma.backing {
+        let grows = match &vma.backing {
             Backing::Anonymous => true,
-            Backing::Object { object, .. } => object.file().is_some(),
+            Backing::Object { object, .. } => object.grows(),
         };
-        let fixed = matches!(to, Some(Placement::Fixed(_)));
-
-        if new_len <= old_len && !fixed {
-            if new_len < old_len {
-                self.remove_range(start + new_len, old_end);
-            }
-            return Ok(old);
+        if !grows {
+            return Err(Errno::EFAULT);
+        }
+        if old_len == 0 {
+            return match vma.sharing {
+                Sharing::Shared => self.double(old, new_len, to),
+                Sharing::Private => Err(Errno::EINVAL),
+            };
         }
         let new_end = start.checked_add(new_len).filter(|&end| end <= USER_END);
-        if !fixed && growable {
-            if let Some(new_end) = new_end {
-                if !self.overlaps(old_end, new_end) {
-                    self.split_at(start);
-                    self.split_at(old_end);
-                    let vma = self.vmas.get_mut(&start).expect("split at the start");
-                    vma.end = VirtAddr::new(new_end);
-                    self.counts.grow((new_end - old_end) / PAGE_SIZE as u64);
-                    self.join(start, new_end);
-                    return Ok(old);
-                }
+        if let Some(new_end) = new_end.filter(|&end| !moves && !self.overlaps(old_end, end)) {
+            self.split_at(start);
+            self.split_at(old_end);
+            let vma = self.vmas.get_mut(&start).expect("split at the start");
+            vma.end = VirtAddr::new(new_end);
+            self.counts.grow((new_end - old_end) / PAGE_SIZE as u64);
+            self.join(start, new_end);
+            return Ok(old);
+        }
+        if let Some(target) = fixed {
+            self.check_unsealed(target, target + new_len)?;
+        }
+        self.move_range(start, old_end, new_len, to, false)
+    }
+
+    /// Moves every mapping in `range`, whose start is mapped, to `target` and
+    /// what follows, as far from each other as they are.
+    fn move_all(
+        &mut self,
+        range: Range<u64>,
+        target: u64,
+        leaves_old: bool,
+    ) -> Result<VirtAddr, Errno> {
+        let mut parts: Vec<Range<u64>> = self
+            .overlapping(range.start, range.end)
+            .map(|vma| range.start.max(vma.start.as_u64())..range.end.min(vma.end.as_u64()))
+            .collect();
+        parts.sort_by_key(|part| part.start);
+        for Range { start, end } in parts {
+            let target = target + (start - range.start);
+            self.check_unsealed(start, end)?;
+            self.check_unsealed(target, target + (end - start))?;
+            let to = Some(Placement::Fixed(VirtAddr::new(target)));
+            self.move_range(start, end, end - start, to, leaves_old)?;
+        }
+        Ok(VirtAddr::new(target))
+    }
+
+    /// Where `new_len` bytes of what is at `start` go. Makes room at a fixed
+    /// place. `ENOMEM` without `to`.
+    fn new_place(&mut self, start: u64, new_len: u64, to: Option<Placement>) -> Result<u64, Errno> {
+        // The mapping that moves may have to be cut twice, and then there is a
+        // new one.
+        if self.vmas.len() + 3 > MAP_COUNT.load(Ordering::Relaxed) {
+            return Err(Errno::ENOMEM);
+        }
+        let hint = match to.ok_or(Errno::ENOMEM)? {
+            Placement::Fixed(addr) => {
+                let target = checked_range(addr, new_len)?;
+                self.remove_range(target, target + new_len);
+                return Ok(target);
             }
-        }
-        let Some(placement) = to else {
-            return Err(Errno::ENOMEM);
+            Placement::Hint(addr) => self.free_at(addr, new_len),
+            _ => None,
         };
-        if !growable && new_len > old_len {
-            return Err(Errno::ENOMEM);
+        let gap = || match self.layout.is_of_translator(start) {
+            true => self.find_gap_above(new_len),
+            false => self.find_gap(new_len),
+        };
+        hint.or_else(gap).ok_or(Errno::ENOMEM)
+    }
+
+    /// Maps `len` bytes of the object behind the shared mapping at `old`, from
+    /// there on, a second time.
+    fn double(
+        &mut self,
+        old: VirtAddr,
+        len: u64,
+        to: Option<Placement>,
+    ) -> Result<VirtAddr, Errno> {
+        let target = self.new_place(old.as_u64(), len, to)?;
+        let mut copy = self.vma_at(old).ok_or(Errno::EFAULT)?.clone();
+        if let Backing::Object { first_page, .. } = &mut copy.backing {
+            *first_page += (old.as_u64() - copy.start.as_u64()) / PAGE_SIZE as u64;
         }
-        self.move_range(start, old_end, new_len, placement)
+        copy.start = VirtAddr::new(target);
+        copy.end = VirtAddr::new(target + len);
+        self.vmas.insert(target, copy);
+        self.counts.grow(len / PAGE_SIZE as u64);
+        self.join(target, target + len);
+        Ok(VirtAddr::new(target))
     }
 
     /// Moves the mapping `start..end` and its pages to a place for
-    /// `new_len` bytes, which `placement` picks, and returns that place.
+    /// `new_len` bytes, which `to` picks, and returns that place. With
+    /// `leaves_old` a mapping like it stays, without pages.
     fn move_range(
         &mut self,
         start: u64,
         end: u64,
         new_len: u64,
-        placement: Placement,
+        to: Option<Placement>,
+        leaves_old: bool,
     ) -> Result<VirtAddr, Errno> {
+        let vma = self.vma_at(VirtAddr::new(start)).ok_or(Errno::EFAULT)?;
+        if let (Backing::Object { object, .. }, true) = (&vma.backing, leaves_old) {
+            if !object.grows() {
+                return Err(Errno::EINVAL);
+            }
+        }
+        let target = self.new_place(start, new_len, to)?;
         self.split_at(start);
         self.split_at(end);
         let mut moved = self.vmas.remove(&start).expect("split at the start");
-        let target = match placement {
-            Placement::Fixed(addr) => {
-                let target = checked_range(addr, new_len)?;
-                if target < end && start < target + new_len {
-                    self.vmas.insert(start, moved);
-                    return Err(Errno::EINVAL);
-                }
-                self.remove_range(target, target + new_len);
-                Some(target)
-            }
-            _ if self.layout.is_of_translator(start) => self.find_gap_above(new_len),
-            _ => self.find_gap(new_len),
-        };
-        let Some(target) = target else {
-            self.vmas.insert(start, moved);
-            return Err(Errno::ENOMEM);
-        };
         let root = self.root.table();
         let kept = (end - start).min(new_len);
         let mut leaves = Vec::new();
@@ -777,17 +868,57 @@ impl AddressSpace {
         }
         drop(batch);
         self.counts.take(gone);
-        self.counts.shrink((end - start) / PAGE_SIZE as u64);
+        if leaves_old {
+            let mut left = moved.clone();
+            left.traits = left.traits.changed(Traits::NONE, Traits::LOCK);
+            self.vmas.insert(start, left);
+        } else {
+            self.counts.shrink((end - start) / PAGE_SIZE as u64);
+            self.note_free(start, end);
+        }
         self.counts.grow(new_len / PAGE_SIZE as u64);
         moved.start = VirtAddr::new(target);
         moved.end = VirtAddr::new(target + new_len);
         self.vmas.insert(target, moved);
-        self.note_free(start, end);
         self.join(target, target + new_len);
         if failed {
             return Err(Errno::ENOMEM);
         }
         Ok(VirtAddr::new(target))
+    }
+
+    /// `remap_file_pages`: has the shared mapping at `start` show `len` bytes
+    /// of its object from `first_page` on there instead.
+    pub fn show(&mut self, start: VirtAddr, len: usize, first_page: u64) -> Result<(), Errno> {
+        let len = page_ceil(len as u64).ok_or(Errno::EINVAL)?;
+        let end = start.as_u64().checked_add(len).ok_or(Errno::EINVAL)?;
+        let vma = self.vma_at(start).ok_or(Errno::EINVAL)?;
+        let Backing::Object { object, .. } = &vma.backing else {
+            return Err(Errno::EINVAL);
+        };
+        let is_of_it = |vma: &Vma| {
+            vma.sharing == Sharing::Shared
+                && matches!(&vma.backing, Backing::Object { object: other, .. } if Arc::ptr_eq(object, other))
+        };
+        if !self.covers(start.as_u64(), end) || !self.overlapping(start.as_u64(), end).all(is_of_it)
+        {
+            return Err(Errno::EINVAL);
+        }
+        let backing = Backing::Object {
+            object: object.clone(),
+            first_page,
+        };
+        let (protection, name, traits) = (vma.protection, vma.name.clone(), vma.traits);
+        self.map(
+            Placement::Fixed(start),
+            len as usize,
+            protection,
+            Sharing::Shared,
+            backing,
+            name,
+        )?;
+        self.change_traits(start.as_u64()..end, traits, Traits::NONE);
+        Ok(())
     }
 
     /// The page of `addr`, if a mapping of `len` bytes may start there and
