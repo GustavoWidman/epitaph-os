@@ -134,7 +134,7 @@ fn reads_bring_what_follows() {
     assert_eq!(absent, [2]);
     let absent: alloc::vec::Vec<u32> = slots.absent(4, 10).collect();
     assert_eq!(absent, [4, 5]);
-    assert_eq!(slots.end_read(3, false), Some(99));
+    assert_eq!(slots.end_read(3, false), (Some(99), None));
     assert_eq!(slots.get(3).frame(), None);
 }
 
@@ -171,4 +171,35 @@ fn a_slot_given_to_another_page_is_not_written_from_an_old_list() {
     slots.flushed(slot);
     assert!(!slots.start_write(slot, 40));
     assert!(slots.start_write(slot, 50));
+}
+
+#[test]
+fn a_read_that_fails_after_the_last_entry_went_frees_the_slot_and_its_charge() {
+    let mut slots = Slots::new(4, &[]).unwrap();
+    let slot = slots.take(40, 9).unwrap();
+    assert!(slots.add(slot));
+    slots.flushed(slot);
+    assert!(slots.start_write(slot, 40));
+    slots.end_write(slot, true);
+    assert_eq!(slots.forget(slot), None);
+    slots.start_read(slot, 60);
+    assert_eq!(slots.remove(slot).1, None);
+    assert_eq!(slots.end_read(slot, false), (Some(60), Some(9)));
+    assert_eq!(slots.used(), 0);
+}
+
+#[test]
+fn a_write_that_fails_after_the_last_entry_went_leaves_a_frame_nobody_names() {
+    let mut slots = Slots::new(4, &[]).unwrap();
+    let slot = slots.take(40, 9).unwrap();
+    assert!(slots.add(slot));
+    slots.flushed(slot);
+    assert!(slots.start_write(slot, 40));
+    assert_eq!(slots.remove(slot).1, None);
+    slots.end_write(slot, false);
+    let state = slots.get(slot);
+    assert!(state.has_failed() && state.is_unnamed() && state.frame() == Some(40));
+    assert_eq!(slots.forget(slot), Some(9));
+    assert!(slots.get(slot).is_bad());
+    assert_eq!(slots.used(), 0);
 }
