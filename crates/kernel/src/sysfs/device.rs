@@ -268,6 +268,8 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
             const PORT: &[File<u32>] = &[File::text("port_no", |number| Ok(format!("{number}\n")))];
             with(&of("", PORT, number), &none)
         }
+        What::Usb(node) => with(&of("", super::usb::DEVICE, node.as_ref()), &none),
+        What::UsbInterface(i) => with(&of("", super::usb::INTERFACE, i), &none),
         What::Pci(function) => with(&of("", PCI, function), &none),
         What::Virtio(_) => with(&own(VIRTIO), &none),
         What::ScsiUnit(identity) | What::Optical(identity) => {

@@ -180,51 +180,47 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
     vfs.mounts().mount(&at, devfs, MountFlags::RELATIME)
 }
 
-/// Dynamic character devices can precede the first devtmpfs mount or
-/// appear while it is live. An existing node always keeps its owner.
-pub fn add_char(device: &crate::device::Device) {
-    let Some(fs) = DEVFS.get() else { return };
-    if !matches!(device.what, crate::device::What::Input(_)) {
-        return;
+/// Walks the parent directories of a dynamic character node. Removal
+/// must leave missing directories alone, including during early boot.
+fn char_location(device: &crate::device::Device, create: bool) -> Option<(Arc<dyn Inode>, &str)> {
+    if !matches!(
+        device.what,
+        crate::device::What::Input(_) | crate::device::What::Usb(_)
+    ) {
+        return None;
     }
-    let Some((dev, path, mode)) = device.node() else {
-        return;
-    };
-    let mut dir = fs.root();
-    let mut parts = path.split('/').peekable();
-    while let Some(name) = parts.next() {
-        if parts.peek().is_none() {
-            let _ = make(&dir, name, NodeKind::CharDevice(dev), mode.unwrap_or(0o600));
-            return;
+    let mut dir = DEVFS.get()?.root();
+    let (_, path, _) = device.node()?;
+    let mut parts = path.rsplitn(2, '/');
+    let name = parts.next()?;
+    if let Some(parent) = parts.next() {
+        for part in parent.split('/') {
+            dir = match dir.lookup(part.as_bytes()) {
+                Ok(next) => next,
+                Err(_) if create => make(&dir, part, NodeKind::Directory, 0o755).ok()?,
+                Err(_) => return None,
+            };
         }
-        let Ok(next) = dir
-            .lookup(name.as_bytes())
-            .or_else(|_| make(&dir, name, NodeKind::Directory, 0o755))
-        else {
-            return;
-        };
-        dir = next;
+    }
+    Some((dir, name))
+}
+
+/// An existing node always keeps its owner.
+pub fn add_char(device: &crate::device::Device) {
+    if let (Some((dir, name)), Some((dev, _, mode))) = (char_location(device, true), device.node())
+    {
+        let _ = make(&dir, name, NodeKind::CharDevice(dev), mode.unwrap_or(0o600));
     }
 }
 
 pub fn remove_char(device: &crate::device::Device) {
-    let Some(fs) = DEVFS.get() else { return };
-    if !matches!(device.what, crate::device::What::Input(_)) {
-        return;
-    }
-    let Some((dev, path, _)) = device.node() else {
-        return;
-    };
-    let mut dir = fs.root();
-    let mut parts = path.split('/').peekable();
-    while let Some(name) = parts.next() {
-        let Ok(node) = dir.lookup(name.as_bytes()) else {
-            return;
-        };
-        if parts.peek().is_none() && node.metadata().rdev == dev {
+    if let (Some((dir, name)), Some((dev, _, _))) = (char_location(device, false), device.node()) {
+        if dir
+            .lookup(name.as_bytes())
+            .is_ok_and(|node| node.metadata().rdev == dev)
+        {
             let _ = dir.unlink(name.as_bytes());
         }
-        dir = node;
     }
 }
 

@@ -11,6 +11,7 @@ mod device;
 mod file;
 mod machine;
 mod net;
+mod usb;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 
