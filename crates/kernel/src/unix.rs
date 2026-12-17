@@ -44,7 +44,10 @@ use vfs::{FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 use crate::{
     fs::nameless::socket_inode,
     namespace::{Net, NetNs},
-    netdev::{ioctl, socket::Control},
+    netdev::{
+        ioctl,
+        socket::{Control, Kept},
+    },
     poll::Head,
     process::{
         self, current,
@@ -341,11 +344,12 @@ pub struct Settings {
     pub send_buffer: usize,
     pub receive_buffer: usize,
     pub passes: Passes,
+    pub kept: Kept,
     pub stamps: Stamps,
     /// `SO_PEEK_OFF`: how far into the queue the next `MSG_PEEK` looks.
     /// Below 0 each looks at the front.
     pub peek_offset: i32,
-    /// SO_INQ asks for a count after each stream receive.
+    /// `SO_INQ`: a receive from a stream tells how many bytes it left.
     pub inq: bool,
     /// `SO_RCVLOWAT`: how many bytes a read of a stream waits for.
     pub low_water: i32,
@@ -382,6 +386,7 @@ impl Default for Settings {
             send_buffer: DEFAULT_BUFFER,
             receive_buffer: DEFAULT_BUFFER,
             passes: Passes::default(),
+            kept: Kept::default(),
             stamps: Stamps::default(),
             peek_offset: -1,
             inq: false,
@@ -599,6 +604,7 @@ pub struct Received {
     from: Address,
     /// When the message came, when the socket tells so. A stream has none.
     pub stamp: Option<Control>,
+    /// The same for `SO_TIMESTAMPING`.
     pub software: Option<Control>,
     /// Who sent the messages of a stream that are used up. The last of a
     /// process may go with them, which is not for under the queue's lock.
@@ -1745,8 +1751,9 @@ impl FileOps for Socket {
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         match Ioctl(cmd) {
-            Ioctl(0x8905) if self.kind != Kind::Stream => Err(Errno::EOPNOTSUPP),
-            Ioctl(0x8905) => {
+            Ioctl::SIOCATMARK if self.kind != Kind::Stream => Err(Errno::EOPNOTSUPP),
+            // No urgent byte is ever sent.
+            Ioctl::SIOCATMARK => {
                 uaccess::write(arg, &0i32)?;
                 Ok(0)
             }

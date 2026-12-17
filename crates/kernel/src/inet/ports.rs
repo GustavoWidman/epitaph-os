@@ -105,6 +105,7 @@ impl Unprivileged {
 
 /// One socket's hold on a port.
 pub struct Entry<S> {
+    /// `IP_LOCAL_PORT_RANGE`, as the socket's options have it.
     pub port_range: u32,
     /// The bound address: a wildcard, or an address of `lo`. An IPv6
     /// socket bound to an IPv4-mapped address holds the IPv4 address.

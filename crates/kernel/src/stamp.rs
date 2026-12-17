@@ -3,7 +3,7 @@
 
 use core::time::Duration;
 
-use abi::{Errno, SocketOption};
+use abi::{Errno, Ioctl, SocketOption};
 
 use crate::{netdev::socket::Control, time};
 
@@ -13,47 +13,88 @@ const SO_TIMESTAMPNS: u32 = 35;
 const SO_TIMESTAMP_NEW: u32 = 63;
 const SO_TIMESTAMPNS_NEW: u32 = 64;
 
-const TIMESTAMPING: u32 = 37;
-const TIMESTAMPING_NEW: u32 = 65;
-const TX_SOFTWARE: u32 = 2;
-const OPT_ID: u32 = 128;
-const OPT_TSONLY: u32 = 2048;
-const RX_SOFTWARE: u32 = 8;
-const SOFTWARE: u32 = 16;
+const SO_TIMESTAMPING: u32 = 37;
+const SO_TIMESTAMPING_NEW: u32 = 65;
 
-/// One legacy timestamp and an independent SO_TIMESTAMPING request.
+/// The flags of `SO_TIMESTAMPING`, `SOF_TIMESTAMPING_*`.
+const TX_SOFTWARE: u32 = 1 << 1;
+const RX_SOFTWARE: u32 = 1 << 3;
+/// The software's times are told at all.
+const SOFTWARE: u32 = 1 << 4;
+/// A time of sending comes with the number of its send.
+const OPT_ID: u32 = 1 << 7;
+/// It comes without the packet.
+const OPT_TSONLY: u32 = 1 << 11;
+/// One past the last flag Linux knows.
+const FLAGS_END: u32 = 1 << 19;
+
+/// The times a socket was asked to tell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stamps {
+    /// The option of `SO_TIMESTAMP` and its relatives that is on.
     legacy: Option<u32>,
+    /// What `SO_TIMESTAMPING` asks for, and whether by its newer number.
     flags: u32,
     new: bool,
+    /// `SIOCGSTAMP` asked before.
+    asked: bool,
 }
 
-/// Socket ioctls for the last received datagram. Both ABIs use two
-/// 64-bit words on the supported architectures.
+/// When the last message read came, for `SIOCGSTAMP`. No message is stamped
+/// for it until a program asks, so an unstamped one counts as of the time of
+/// the question, as on Linux.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Last(Option<Option<Duration>>);
+
+/// Whether `cmd` is `SIOCGSTAMP` or a relative. The old and the new ones
+/// both give two 64-bit words.
 pub fn is_ioctl(cmd: u32) -> bool {
-    matches!(cmd, 0x8906 | 0x8907 | 0x80108906 | 0x80108907)
+    matches!(
+        Ioctl(cmd),
+        Ioctl::SIOCGSTAMP_OLD
+            | Ioctl::SIOCGSTAMPNS_OLD
+            | Ioctl::SIOCGSTAMP_NEW
+            | Ioctl::SIOCGSTAMPNS_NEW
+    )
 }
 
+/// Writes the time `at` where `cmd` wants it: `ENOENT` without one.
 pub fn ioctl(cmd: u32, arg: u64, at: Option<Duration>) -> Result<u64, Errno> {
     let at = at.ok_or(Errno::ENOENT)?;
-    let part = if cmd & 1 == 0 {
-        at.subsec_micros()
-    } else {
-        at.subsec_nanos()
+    let part = match Ioctl(cmd) {
+        Ioctl::SIOCGSTAMP_OLD | Ioctl::SIOCGSTAMP_NEW => at.subsec_micros(),
+        _ => at.subsec_nanos(),
     };
     crate::uaccess::write(arg, &[at.as_secs(), u64::from(part)])?;
     Ok(0)
 }
 
 impl Stamps {
-    pub fn timestamping(name: u32) -> bool {
-        matches!(name, TIMESTAMPING | TIMESTAMPING_NEW)
+    /// Keeps that a message which came at `came` was read. One whose time
+    /// goes with it as a control message does not count.
+    pub fn read(self, last: &mut Last, came: Option<Duration>) {
+        if self.legacy.is_none() && self.flags & RX_SOFTWARE == 0 {
+            last.0 = Some(came);
+        }
     }
 
+    /// What `SIOCGSTAMP` tells. Messages are stamped from then on.
+    pub fn last(&mut self, last: &mut Last) -> Option<Duration> {
+        self.asked = true;
+        let came = last.0.as_mut()?;
+        Some(*came.get_or_insert_with(time::realtime))
+    }
+
+    /// Whether the option `name` is `SO_TIMESTAMPING`.
+    pub fn timestamping(name: u32) -> bool {
+        matches!(name, SO_TIMESTAMPING | SO_TIMESTAMPING_NEW)
+    }
+
+    /// What `flags` of the option `name` ask for. Only a `udp` socket tells
+    /// when its messages left.
     pub fn request(name: u32, flags: i32, udp: bool) -> Result<Self, Errno> {
         let flags = flags as u32;
-        if flags >= 1 << 19 {
+        if flags >= FLAGS_END {
             return Err(Errno::EINVAL);
         }
         let tx = if udp {
@@ -66,30 +107,39 @@ impl Stamps {
         }
         Ok(Self {
             flags,
-            new: name == TIMESTAMPING_NEW,
+            new: name == SO_TIMESTAMPING_NEW,
             ..Self::default()
         })
     }
 
+    /// Takes over what `request` asks for.
     pub fn configure(&mut self, request: Self) {
         self.flags = request.flags;
         self.new = request.new;
     }
 
+    /// Whether the socket tells when its messages left.
     pub fn transmit(self) -> bool {
         self.flags & (TX_SOFTWARE | SOFTWARE) == TX_SOFTWARE | SOFTWARE
     }
+
+    /// Whether it numbers them.
     pub fn id(self) -> bool {
         self.flags & OPT_ID != 0
     }
+
+    /// Whether it tells that without the packet.
     pub fn only_time(self) -> bool {
         self.flags & OPT_TSONLY != 0
     }
 
+    /// What reading `SO_TIMESTAMPING` gives: the flags, and no hardware
+    /// clock.
     pub fn flags(self) -> [u8; 8] {
         u64::from(self.flags).to_ne_bytes()
     }
 
+    /// The `SO_TIMESTAMPING` message of a time the software took.
     pub fn software(self, came: Option<Duration>) -> Option<Control> {
         if self.flags & SOFTWARE == 0 {
             return None;
@@ -99,10 +149,9 @@ impl Stamps {
             [time.as_secs(), u64::from(time.subsec_nanos()), 0, 0, 0, 0].map(u64::to_ne_bytes);
         Some(Control {
             level: SocketOption::SOL_SOCKET.0,
-            kind: if self.new {
-                TIMESTAMPING_NEW
-            } else {
-                TIMESTAMPING
+            kind: match self.new {
+                true => SO_TIMESTAMPING_NEW,
+                false => SO_TIMESTAMPING,
             },
             data: data.concat(),
         })
@@ -127,7 +176,8 @@ impl Stamps {
 
     /// The time of a message that comes now, if the socket is to tell it.
     pub fn now(self) -> Option<Duration> {
-        (self.legacy.is_some() || self.flags & RX_SOFTWARE != 0).then(time::realtime)
+        let wanted = self.legacy.is_some() || self.flags & RX_SOFTWARE != 0 || self.asked;
+        wanted.then(time::realtime)
     }
 
     /// What a receive tells of a message that came at `came`. One from

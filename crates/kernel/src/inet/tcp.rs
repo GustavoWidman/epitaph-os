@@ -48,6 +48,7 @@ use crate::{
     poll::Head,
     process::signal::Restart,
     sched::timer::{self, Expiry, TimerKey},
+    stamp,
     sync::{IrqSpinLock, IrqSpinLockGuard},
     uaccess,
 };
@@ -144,6 +145,8 @@ pub struct Options {
     pub max_segment: u32,
     pub user_timeout: u32,
     pub quickack: bool,
+    /// `TCP_NOTSENT_LOWAT`: the socket takes no more once this much of what
+    /// it has was not sent, unless zero.
     pub notsent_lowat: u32,
 }
 
@@ -301,6 +304,19 @@ impl State {
             }
             _ => false,
         }
+    }
+
+    /// Whether the next byte to read is the urgent one.
+    fn at_mark(&self) -> bool {
+        matches!(&self.phase, Phase::Connected(connection) if connection.urgent_offset() == Some(0))
+    }
+
+    /// How many bytes of `connection`, its own, a read finds past `start`. An
+    /// urgent byte there is not one of them, unless it stays in the stream.
+    fn unread(&self, connection: &Connection, start: usize) -> usize {
+        let skips = !self.options.common.oob_inline && connection.urgent_offset() == Some(start);
+        let start = start + usize::from(skips);
+        connection.readable().saturating_sub(start)
     }
 
     fn room(&self) -> usize {
@@ -1105,6 +1121,7 @@ impl TcpSocket {
         self.arm(state);
     }
 
+    /// `MSG_OOB`: hands the urgent byte to `sink`.
     pub fn recv_urgent(
         &self,
         peek: bool,
@@ -1139,10 +1156,7 @@ impl TcpSocket {
             let mut pieces: [Bytes; PIECES] = Default::default();
             let (taken, waiting, low_water) = {
                 let mut state = self.look();
-                if copied > 0
-                    && (state.has_only_failed()
-                        || matches!(&state.phase, Phase::Connected(c) if c.urgent_offset()==Some(0)))
-                {
+                if copied > 0 && (state.has_only_failed() || state.at_mark()) {
                     // The next call says so.
                     return Ok(copied);
                 }
@@ -1194,14 +1208,9 @@ impl TcpSocket {
             }
             let ready = || {
                 let state = self.look();
+                let start = state.options.common.peek_start(flags.peek);
                 match &state.phase {
-                    Phase::Connected(connection) => (connection.readable()
-                        > state.options.common.peek_start(flags.peek)
-                            + usize::from(
-                                !state.options.common.oob_inline
-                                    && connection.urgent_offset()
-                                        == Some(state.options.common.peek_start(flags.peek)),
-                            )
+                    Phase::Connected(connection) => (state.unread(connection, start) > 0
                         || connection.fin_received()
                         || connection.state() == TcpState::Closed
                         || state.read_shut)
@@ -1401,7 +1410,8 @@ impl TcpSocket {
         self.update_options(change, false);
     }
 
-    /// Repeated TCP_QUICKACK requests rearm the next acknowledgment.
+    /// `TCP_QUICKACK`, which also answers what came and is not answered yet
+    /// each time it is set.
     pub fn quick_ack(&self, on: bool) {
         self.update_options(|options| options.quickack = on, true);
     }
@@ -1503,17 +1513,13 @@ impl TcpSocket {
     /// The bytes ready to read, for `FIONREAD`.
     pub fn readable_bytes(&self) -> usize {
         let state = self.look();
-        match &state.phase {
-            Phase::Connected(connection) => match connection.urgent_offset() {
-                Some(0) if !state.options.common.oob_inline => {
-                    connection.readable().saturating_sub(1)
-                }
-                Some(n) if n > 0 && !state.options.common.oob_inline => {
-                    n.min(connection.readable())
-                }
-                _ => connection.readable(),
-            },
-            _ => 0,
+        let Phase::Connected(connection) = &state.phase else {
+            return 0;
+        };
+        let unread = state.unread(connection, 0);
+        match connection.urgent_offset() {
+            Some(mark @ 1..) if !state.options.common.oob_inline => unread.min(mark),
+            _ => unread,
         }
     }
 
@@ -1540,10 +1546,7 @@ impl TcpSocket {
                     if connection.urgent_pending() {
                         ready = ready | PollEvents::PRI;
                     }
-                    let skip = usize::from(
-                        !state.options.common.oob_inline && connection.urgent_offset() == Some(0),
-                    );
-                    if connection.readable().saturating_sub(skip) >= state.options.common.low_water
+                    if state.unread(connection, 0) >= state.options.common.low_water
                         || connection.fin_received()
                         || read_shut
                     {
@@ -2252,28 +2255,22 @@ impl FileOps for TcpSocket {
     }
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
-        if crate::stamp::is_ioctl(cmd) {
-            let last = None;
-            return crate::stamp::ioctl(cmd, arg, last);
-        }
         match Ioctl(cmd) {
-            Ioctl(0x8905) => {
-                let at =
-                    matches!(&self.look().phase,Phase::Connected(c) if c.urgent_offset()==Some(0));
-                uaccess::write(arg, &i32::from(at))?;
+            // The bytes of a stream come at no time of their own.
+            _ if stamp::is_ioctl(cmd) => Err(Errno::ENOENT),
+            Ioctl::SIOCATMARK => {
+                uaccess::write(arg, &i32::from(self.look().at_mark()))?;
                 Ok(0)
             }
-            Ioctl::TIOCOUTQ | Ioctl::FIONREAD | Ioctl(0x894b) if self.listening() => {
+            Ioctl::TIOCOUTQ | Ioctl::FIONREAD | Ioctl::SIOCOUTQNSD if self.listening() => {
                 Err(Errno::EINVAL)
             }
-            Ioctl::TIOCOUTQ | Ioctl(0x894b) => {
-                let info = self.info();
-                let count = if cmd == 0x894b {
-                    info.notsent_bytes
-                } else {
-                    info.send_queue
-                };
-                uaccess::write(arg, &count)?;
+            Ioctl::TIOCOUTQ => {
+                uaccess::write(arg, &self.info().send_queue)?;
+                Ok(0)
+            }
+            Ioctl::SIOCOUTQNSD => {
+                uaccess::write(arg, &self.info().notsent_bytes)?;
                 Ok(0)
             }
             Ioctl::FIONREAD => {

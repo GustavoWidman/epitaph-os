@@ -23,6 +23,7 @@ use super::{
 use crate::{
     fs::vfs,
     namespace::Net,
+    netdev::socket::Kept,
     pidfd::{self, PidFd},
     process::{self, current},
     stamp::Stamps,
@@ -127,13 +128,22 @@ fn socket_of(fd: i32) -> Result<(Arc<OpenFile>, AnySocket)> {
     Ok((file, socket))
 }
 
-/// The time64 socket options have the same two 64-bit fields as the
-/// native ABI on both supported architectures.
-fn native_option(level: u32, name: u32) -> u32 {
-    match (level, name) {
-        (1, 66) => SocketOption::SO_RCVTIMEO.0,
-        (1, 67) => SocketOption::SO_SNDTIMEO.0,
+/// The option `name` of `level`, by its older number if it has two: in a
+/// 64-bit program the newer ones take the same structure.
+fn older(level: u32, name: u32) -> u32 {
+    match (SocketOption(level), SocketOption(name)) {
+        (SocketOption::SOL_SOCKET, SocketOption::SO_RCVTIMEO_NEW) => SocketOption::SO_RCVTIMEO.0,
+        (SocketOption::SOL_SOCKET, SocketOption::SO_SNDTIMEO_NEW) => SocketOption::SO_SNDTIMEO.0,
         _ => name,
+    }
+}
+
+/// What `SO_RCVLOWAT` set to `value` gives.
+pub(super) fn low_water(value: i32) -> i32 {
+    match value {
+        0 => 1,
+        ..0 => i32::MAX,
+        value => value,
     }
 }
 
@@ -290,42 +300,101 @@ impl AnySocket {
         }
     }
 
-    fn supports_credentials(&self, name: u32) -> bool {
-        match self {
-            Self::Unix(_) => true,
-            Self::Link(socket)
-                if socket.domain() == AF_NETLINK && name == SocketOption::SO_PASSCRED.0 =>
-            {
-                true
+    /// Whether the socket's messages can say who sent them in the way
+    /// `option` turns on. Any other option passes.
+    fn passes(&self, option: SocketOption) -> bool {
+        match option {
+            SocketOption::SO_PASSCRED => match self {
+                AnySocket::Unix(_) => true,
+                AnySocket::Link(socket) => socket.domain() == AF_NETLINK,
+                AnySocket::Inet(_) => false,
+            },
+            SocketOption::SO_PASSPIDFD | SocketOption::SO_PASSRIGHTS => {
+                matches!(self, AnySocket::Unix(_))
             }
-            _ => !matches!(
-                SocketOption(name),
-                SocketOption::SO_PASSCRED
-                    | SocketOption::SO_PASSPIDFD
-                    | SocketOption::SO_PASSRIGHTS
-                    | SocketOption(34)
-            ),
+            SocketOption::SO_PASSSEC => false,
+            _ => true,
         }
     }
 
+    /// The options that a socket of no Internet protocol only keeps.
+    fn kept(&self) -> Option<Kept> {
+        match self {
+            AnySocket::Unix(socket) => Some(socket.settings().kept),
+            AnySocket::Link(socket) => Some(socket.settings().kept),
+            AnySocket::Inet(_) => None,
+        }
+    }
+
+    fn keep(&self, change: impl Fn(&mut Kept)) {
+        match self {
+            AnySocket::Unix(socket) => socket.set(|settings| change(&mut settings.kept)),
+            AnySocket::Link(socket) => {
+                socket.set_settings(&mut |settings| change(&mut settings.kept))
+            }
+            AnySocket::Inet(_) => {}
+        }
+    }
+
+    /// Sets `option` of `SOL_SOCKET` if the socket would only keep it, or if
+    /// it is the same for sockets of every family.
+    fn set_general(&self, option: SocketOption, value: u64, length: u32) -> Result<bool> {
+        let int = || inet::read_int(value, length);
+        let is_inet = matches!(self, AnySocket::Inet(_));
+        match option {
+            SocketOption::SO_BSDCOMPAT => {}
+            SocketOption::SO_RESERVE_MEM if int()? < 0 => return Err(Errno::EINVAL),
+            SocketOption::SO_RESERVE_MEM => return Err(Errno::EOPNOTSUPP),
+            SocketOption::SO_TXREHASH if !self.is_tcp() => return Err(Errno::EOPNOTSUPP),
+            SocketOption::SO_LINGER if length < 8 => return Err(Errno::EINVAL),
+            _ if is_inet => return Ok(false),
+            SocketOption::SO_LINGER => {
+                let linger = uaccess::read(value)?;
+                self.keep(|kept| kept.set_linger(linger));
+            }
+            SocketOption::SO_REUSEPORT if int()? != 0 => return Err(Errno::EOPNOTSUPP),
+            SocketOption::SO_REUSEPORT => {}
+            SocketOption::SO_PRIORITY => {
+                let priority = inet::set_priority(self.net(), value, length)?;
+                self.keep(|kept| kept.priority = priority);
+            }
+            _ if Kept::is_switch(option) => {
+                let on = int()? != 0;
+                self.keep(|kept| kept.switch(option, on));
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn is_tcp(&self) -> bool {
+        matches!(self, AnySocket::Inet(crate::inet::Socket::Tcp(_)))
+    }
+
     pub fn option(self, level: u32, name: u32, room: OptionRoom) -> Result {
-        let name = native_option(level, name);
+        let name = older(level, name);
         if level == SocketOption::SOL_SOCKET.0 {
-            if !self.supports_credentials(name) {
+            let name = SocketOption(name);
+            if !self.passes(name) {
                 return Err(Errno::EOPNOTSUPP);
             }
+            if let Some(bytes) = self.kept().and_then(|kept| kept.get(name)) {
+                return room.fill(&bytes);
+            }
+            let has_peer = matches!(self, AnySocket::Unix(_));
             match name {
-                14 | 56 | 73 => return room.fill(&0i32.to_ne_bytes()),
-                17 if !matches!(self, Self::Unix(_)) => {
+                SocketOption::SO_BSDCOMPAT
+                | SocketOption::SO_INCOMING_NAPI_ID
+                | SocketOption::SO_RESERVE_MEM => return room.fill(&0i32.to_ne_bytes()),
+                SocketOption::SO_PEERCRED if !has_peer => {
                     return room.fill(&[0i32, -1, -1].map(i32::to_ne_bytes).concat())
                 }
-                59 | 77 if !matches!(self, Self::Unix(_)) => return Err(Errno::ENODATA),
-                74 if !matches!(self, Self::Inet(crate::inet::Socket::Tcp(_))) => {
-                    return Err(Errno::EOPNOTSUPP)
+                SocketOption::SO_PEERGROUPS | SocketOption::SO_PEERPIDFD if !has_peer => {
+                    return Err(Errno::ENODATA)
                 }
+                SocketOption::SO_TXREHASH if !self.is_tcp() => return Err(Errno::EOPNOTSUPP),
                 _ => {}
             }
-            let name = SocketOption(name);
             if let Some(cookie) = self.cookie(name) {
                 let length = room.bytes()?;
                 if length < 8 || length > 8 && name == SocketOption::SO_NETNS_COOKIE {
@@ -342,44 +411,17 @@ impl AnySocket {
     }
 
     pub fn set_option(self, level: u32, name: u32, value: u64, length: u32) -> Result {
-        let name = native_option(level, name);
+        let name = older(level, name);
         if level == SocketOption::SOL_SOCKET.0 {
-            if length < 4 && name != 25 {
+            if length < 4 && name != inet::SO_BINDTODEVICE {
                 return Err(Errno::EINVAL);
             }
-            if !self.supports_credentials(name) {
+            let option = SocketOption(name);
+            if !self.passes(option) {
                 return Err(Errno::EOPNOTSUPP);
             }
-            match name {
-                14 => {
-                    // SO_BSDCOMPAT is obsolete.
-                    inet::read_int(value, length)?;
-                    return Ok(0);
-                }
-                73 => {
-                    return Err(if inet::read_int(value, length)? < 0 {
-                        Errno::EINVAL
-                    } else {
-                        Errno::EOPNOTSUPP
-                    })
-                }
-                74 if !matches!(self, Self::Inet(crate::inet::Socket::Tcp(_))) => {
-                    return Err(Errno::EOPNOTSUPP)
-                }
-                _ => {}
-            }
-            if SocketOption(name) == SocketOption::SO_REUSEPORT && !matches!(self, Self::Inet(_)) {
-                return if inet::read_int(value, length)? == 0 {
-                    Ok(0)
-                } else {
-                    Err(Errno::EOPNOTSUPP)
-                };
-            }
-            if SocketOption(name) == SocketOption::SO_LINGER && length < 8 {
-                return Err(Errno::EINVAL);
-            }
-            if SocketOption(name) == SocketOption::SO_SNDLOWAT {
-                return Err(Errno::ENOPROTOOPT);
+            if self.set_general(option, value, length)? {
+                return Ok(0);
             }
         }
         match self {
@@ -768,17 +810,10 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
             let peer = socket.peer_cred().map_or(nobody, |peer| peer.shown());
             peer.as_bytes().to_vec()
         }
-        SocketOption::SO_REUSEADDR
-        | SocketOption::SO_KEEPALIVE
-        | SocketOption::SO_BROADCAST
-        | SocketOption::SO_DONTROUTE
-        | SocketOption::SO_OOBINLINE
-        | SocketOption::SO_REUSEPORT => int(0),
         SocketOption::SO_RCVLOWAT => settings.low_water.to_ne_bytes().to_vec(),
         SocketOption::SO_SNDLOWAT => int(1),
         SocketOption::SO_RCVTIMEO => inet::timeval(settings.receive_timeout),
         SocketOption::SO_SNDTIMEO => inet::timeval(settings.send_timeout),
-        SocketOption::SO_LINGER => vec![0; 8],
         _ => return Err(Errno::ENOPROTOOPT),
     };
     room.fill(&bytes)
@@ -814,7 +849,7 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
             let size = inet::buffer_size(int()?, force, &RECEIVE_BUFFER);
             socket.set(|settings| settings.receive_buffer = size);
         }
-        SocketOption(84) => {
+        SocketOption::SO_INQ => {
             if length != 4 {
                 return Err(Errno::EINVAL);
             }
@@ -860,12 +895,8 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
             socket.set(|settings| settings.stamps.set(name, on));
         }
         SocketOption::SO_RCVLOWAT => {
-            let bytes = match int()? {
-                0 => 1,
-                ..0 => i32::MAX,
-                bytes => bytes,
-            };
-            socket.set(|settings| settings.low_water = bytes);
+            let low_water = low_water(int()?);
+            socket.set(|settings| settings.low_water = low_water);
         }
         SocketOption::SO_RCVTIMEO => {
             let timeout = inet::read_timeval(value, length)?;
@@ -1159,7 +1190,7 @@ fn write_control(
         control.put_pidfd(received.sender);
     }
     if let Some(left) = inq {
-        control.put(84, &left.to_ne_bytes());
+        control.put(SocketOption::SO_INQ.0 as i32, &left.to_ne_bytes());
     }
     if !control.bytes.is_empty() {
         uaccess::copy_to_user(header.msg_control, &control.bytes)?;

@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use abi::Errno;
+use abi::{Errno, SocketOption};
 use buffer::Bytes;
 use vfs::{FileOps, PollEvents};
 
@@ -25,6 +25,57 @@ pub const OVERHEAD: usize = 576;
 pub const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 pub const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
 
+/// Options of `SOL_SOCKET` that mean something to the protocols of the
+/// Internet alone. Sockets of any other family keep them and tell them back.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Kept {
+    /// A bit for each option that is on, by its number.
+    on: u32,
+    /// `SO_LINGER`, as it was set.
+    linger: [i32; 2],
+    pub priority: u32,
+}
+
+impl Kept {
+    /// Whether `option` is one of these and an `int` that is on or off.
+    pub fn is_switch(option: SocketOption) -> bool {
+        matches!(
+            option,
+            SocketOption::SO_REUSEADDR
+                | SocketOption::SO_DONTROUTE
+                | SocketOption::SO_BROADCAST
+                | SocketOption::SO_KEEPALIVE
+                | SocketOption::SO_OOBINLINE
+                | SocketOption::SO_NO_CHECK
+        )
+    }
+
+    pub fn switch(&mut self, option: SocketOption, on: bool) {
+        let bit = 1 << option.0;
+        self.on = self.on & !bit | if on { bit } else { 0 };
+    }
+
+    /// Linux leaves the time as it was when lingering is turned off.
+    pub fn set_linger(&mut self, [on, seconds]: [i32; 2]) {
+        match on {
+            0 => self.linger[0] = 0,
+            _ => self.linger = [1, seconds],
+        }
+    }
+
+    /// What reading `option` gives, if it is one of these.
+    pub fn get(&self, option: SocketOption) -> Option<Vec<u8>> {
+        let int = |value: i32| value.to_ne_bytes().to_vec();
+        match option {
+            SocketOption::SO_LINGER => Some(self.linger.map(i32::to_ne_bytes).concat()),
+            SocketOption::SO_PRIORITY => Some(int(self.priority as i32)),
+            SocketOption::SO_REUSEPORT => Some(int(0)),
+            _ if Kept::is_switch(option) => Some(int((self.on >> option.0 & 1) as i32)),
+            _ => None,
+        }
+    }
+}
+
 /// The `SOL_SOCKET` options of these sockets.
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -35,7 +86,9 @@ pub struct Settings {
     pub send_timeout: Option<Duration>,
     /// `SO_PASSCRED`: messages come with their sender's credentials.
     pub pass_cred: bool,
-    pub priority: u32,
+    /// `SO_RCVLOWAT`, which messages that come whole make nothing of.
+    pub low_water: i32,
+    pub kept: Kept,
     pub stamps: Stamps,
 }
 
@@ -47,7 +100,8 @@ impl Default for Settings {
             receive_timeout: None,
             send_timeout: None,
             pass_cred: false,
-            priority: 0,
+            low_water: 1,
+            kept: Kept::default(),
             stamps: Stamps::default(),
         }
     }

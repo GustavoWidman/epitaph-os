@@ -32,9 +32,11 @@ pub(super) const MCAST_MSFILTER: u32 = 48;
 fn word(data: &[u8], at: usize) -> u32 {
     u32::from_ne_bytes(data[at..at + 4].try_into().expect("request field"))
 }
+
 fn v4(data: &[u8], at: usize) -> Ipv4Addr {
     Ipv4Addr::from(word(data, at).to_ne_bytes())
 }
+
 fn v6(data: &[u8], at: usize) -> Ipv6Addr {
     Ipv6Addr::from(<[u8; 16]>::try_from(&data[at..at + 16]).expect("IPv6 address"))
 }

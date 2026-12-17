@@ -9,7 +9,7 @@ use abi::{socket::*, Cmsghdr, Errno, Msghdr, Pod, SocketOption};
 use super::{
     inet::{
         IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, IPV6_HOPLIMIT, IPV6_PKTINFO, IPV6_TCLASS,
-        IP_PKTINFO, IP_TOS, IP_TTL, SO_MARK, UDP_GRO, UDP_SEGMENT,
+        IP_PKTINFO, IP_TOS, IP_TTL, SO_MARK, SO_RXQ_OVFL, UDP_GRO, UDP_SEGMENT,
     },
     Result,
 };
@@ -129,7 +129,7 @@ pub(super) fn told(net: &Net, options: &Common, arrival: &Arrival) -> Vec<Contro
     let mut tell = |level, kind, data| told.push(Control { level, kind, data });
     let socket = SocketOption::SOL_SOCKET.0;
     if tells.has(Tells::DROPS) && arrival.drops != 0 {
-        tell(socket, 40, arrival.drops.to_ne_bytes().to_vec());
+        tell(socket, SO_RXQ_OVFL, arrival.drops.to_ne_bytes().to_vec());
     }
     if tells.has(Tells::MARK) {
         tell(socket, SO_MARK, arrival.mark.to_ne_bytes().to_vec());

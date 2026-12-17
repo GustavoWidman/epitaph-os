@@ -2,7 +2,7 @@
 //! `AF_NETLINK`: addresses, messages, control data and options between
 //! user memory and the sockets of `netdev`.
 
-use alloc::{sync::Arc, vec};
+use alloc::sync::Arc;
 
 use abi::{socket::*, Errno, Iovec, Msghdr, SocketOption};
 use cred::Capability;
@@ -13,16 +13,16 @@ use super::{
     event::open,
     filter,
     inet::{
-        buffer_size, int, read_int, read_timeval, set_priority, timeval, Sink, Source,
-        RECEIVE_BUFFER, SEND_BUFFER, SO_PRIORITY, SO_RCVTIMEO, SO_SNDTIMEO,
+        buffer_size, int, read_int, read_timeval, timeval, Sink, Source, RECEIVE_BUFFER,
+        SEND_BUFFER, SO_RCVTIMEO, SO_SNDTIMEO,
     },
-    net::{Name, OptionRoom},
+    net::{low_water, Name, OptionRoom},
     Result,
 };
 use crate::{
     netdev::{
         netlink::NetlinkSocket,
-        packet::PacketSocket,
+        packet::{PacketSocket, PACKET_HDRLEN, SOL_PACKET},
         socket::{LinkSocket, Received},
     },
     process::capable,
@@ -89,8 +89,7 @@ pub fn getpeername(socket: &Socket, address: u64, length: u64) -> Result {
 pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Result {
     if level != SocketOption::SOL_SOCKET.0 {
         let most = room.bytes()?;
-        // PACKET_HDRLEN takes a version in the result buffer.
-        if socket.domain() == AF_PACKET && level == 263 && name == 11 {
+        if (socket.domain(), level, name) == (AF_PACKET, SOL_PACKET, PACKET_HDRLEN) {
             if most < 4 {
                 return Err(Errno::EINVAL);
             }
@@ -111,7 +110,6 @@ pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> R
     let bytes = match name {
         SO_RCVTIMEO => timeval(settings.receive_timeout),
         SO_SNDTIMEO => timeval(settings.send_timeout),
-        SO_PRIORITY => int(settings.priority.into()),
         name if Stamps::timestamping(name) => settings.stamps.flags().to_vec(),
         name if Stamps::have(name) => int(settings.stamps.is_on(name).into()),
         name => match SocketOption(name) {
@@ -123,15 +121,9 @@ pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> R
             SocketOption::SO_RCVBUF => int(settings.receive_buffer as i64),
             SocketOption::SO_PEEK_OFF => return Err(Errno::EOPNOTSUPP),
             SocketOption::SO_PASSCRED => int(settings.pass_cred.into()),
-            SocketOption::SO_REUSEADDR
-            | SocketOption::SO_REUSEPORT
-            | SocketOption::SO_KEEPALIVE
-            | SocketOption::SO_BROADCAST
-            | SocketOption::SO_DONTROUTE
-            | SocketOption::SO_OOBINLINE
-            | SocketOption::SO_ACCEPTCONN => int(0),
-            SocketOption::SO_RCVLOWAT | SocketOption::SO_SNDLOWAT => int(1),
-            SocketOption::SO_LINGER => vec![0; 8],
+            SocketOption::SO_ACCEPTCONN => int(0),
+            SocketOption::SO_RCVLOWAT => int(settings.low_water.into()),
+            SocketOption::SO_SNDLOWAT => int(1),
             _ => return Err(Errno::ENOPROTOOPT),
         },
     };
@@ -156,10 +148,6 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
         SO_SNDTIMEO => {
             let timeout = read_timeval(value, length)?;
             socket.set_settings(&mut |settings| settings.send_timeout = timeout);
-        }
-        SO_PRIORITY => {
-            let priority = set_priority(socket.net(), value, length)?;
-            socket.set_settings(&mut |settings| settings.priority = priority);
         }
         name if Stamps::timestamping(name) => {
             let request = Stamps::request(name, read_int(value, length)?, false)?;
@@ -186,6 +174,10 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
                 socket.set_settings(&mut |settings| settings.receive_buffer = size);
             }
             SocketOption::SO_PEEK_OFF => return Err(Errno::EOPNOTSUPP),
+            SocketOption::SO_RCVLOWAT => {
+                let low_water = low_water(read_int(value, length)?);
+                socket.set_settings(&mut |settings| settings.low_water = low_water);
+            }
             SocketOption::SO_PASSCRED => {
                 let on = read_int(value, length)? != 0;
                 socket.set_settings(&mut |settings| settings.pass_cred = on);

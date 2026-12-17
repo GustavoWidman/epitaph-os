@@ -173,6 +173,7 @@ fn shared_constants_match_both_headers() {
                 "linux/memfd.h",
                 "linux/random.h",
                 "asm/socket.h",
+                "linux/sockios.h",
                 "linux/landlock.h",
                 "linux/fs.h",
                 "linux/fiemap.h",
