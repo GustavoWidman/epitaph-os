@@ -57,6 +57,12 @@ pub fn line(context: &Context, prefix: &[u8], flags: u32) -> String {
     name(&mut out, context.iif.map(|device| device.name()));
     out.push_str(" OUT=");
     name(&mut out, context.oif.map(|device| device.name()));
+    for (input, field) in [(true, " PHYSIN="), (false, " PHYSOUT=")] {
+        if let Some(port) = context.physical(input) {
+            out.push_str(field);
+            name(&mut out, Some(port));
+        }
+    }
     out.push(' ');
     let _ = packet(&mut out, context, flags);
     out

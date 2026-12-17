@@ -130,9 +130,16 @@ pub fn filter_event(net: &Net, message: Vec<u8>, group: u32) {
     broadcast(&sockets, Protocol::Netfilter, message, None);
 }
 
+/// Delivers a record to the socket that bound the log group.
+pub fn filter_log(socket: &NetlinkSocket, message: Vec<u8>) {
+    socket.deliver(Queued::new(message, 0));
+}
+
 /// Takes the tables with a socket that they belong to.
-pub(super) fn closed(net: &Net, port: u32) {
+pub(super) fn closed(socket: &NetlinkSocket, port: u32) {
+    let net = &*socket.net;
     groups_changed(net);
+    net.netfilter.logs.closed(socket);
     let filter = &net.netfilter;
     if port == 0 || !filter.ruleset().has_owner(port) {
         return;
@@ -147,9 +154,10 @@ pub(super) fn closed(net: &Net, port: u32) {
 }
 
 /// Answers one message that is in no batch.
-pub(super) fn request(net: &Net, port: u32, message: &Message) -> Result<Answer> {
+pub(super) fn request(socket: &NetlinkSocket, port: u32, message: &Message) -> Result<Answer> {
     /// `NFNL_SUBSYS_CTNETLINK_EXP`
     const EXPECTATIONS: u8 = conntrack::netlink::EXPECTATIONS;
+    let net = &*socket.net;
     let filter = &net.netfilter;
     let asker = &asker(port);
     let answer = match (message.header.kind >> 8) as u8 {
@@ -162,6 +170,14 @@ pub(super) fn request(net: &Net, port: u32, message: &Message) -> Result<Answer>
                 filter.sweep(net);
             }
             answer
+        }
+        filter::nflog::SUBSYSTEM => {
+            let sockets = net.netlink.lock();
+            let listener = sockets
+                .iter()
+                .find(|candidate| core::ptr::eq(&***candidate, socket))
+                .ok_or(Errno::EBADF)?;
+            filter.logs.configure(listener, message)
         }
         compat::SUBSYSTEM => compat::request(asker, message),
         ipset::SUBSYSTEM => {

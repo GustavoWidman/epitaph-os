@@ -93,6 +93,7 @@ impl Match {
                 let has_ports = matches!(build.compat, Some((6 | 17 | 33 | 132 | 136, false)));
                 has_ports && fields.u8(1) <= 15 && fields.u8(0) <= 2
             }
+            "physdev" => (1..=31).contains(&fields.u8(65)),
             "statistic" => fields.u16(0) <= 1 && fields.u16(2) & !1 == 0,
             "rpfilter" => fields.u8(0) & !0xf == 0,
             _ => true,
@@ -141,11 +142,7 @@ impl Match {
             }
             "multiport" => multiport(fields, context),
             "owner" => owner(fields, context),
-            "physdev" => {
-                // No packet that a bridge passed on comes to these chains.
-                const ONLY_BRIDGED: u8 = 0x1f;
-                fields.u8(65) & ONLY_BRIDGED & !fields.u8(64) == 0
-            }
+            "physdev" => physical(fields, context),
             "pkttype" => {
                 let same = u32::from(packet_type(context)) == fields.u32(0);
                 same != (fields.u32(4) != 0)
@@ -337,6 +334,29 @@ fn be16(bytes: &[u8], at: usize) -> u16 {
         .map_or(0, |bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
+/// xt_physdev_info carries one mask per name, so a trailing '+' is
+/// already represented by zero bytes in the mask.
+fn physical(fields: &Fields, context: &Context) -> bool {
+    let invert = fields.u8(64);
+    let flags = fields.u8(65);
+    let test = |bit, value: bool| flags & bit == 0 || value != (invert & bit != 0);
+    let input = context.physical(true);
+    let output = context.physical(false);
+    if input.is_none() && output.is_none() {
+        return flags & !invert == 0;
+    }
+    let matches = |at, name: [u8; 16]| {
+        name.into_iter()
+            .enumerate()
+            .all(|(index, byte)| (byte ^ fields.u8(at + index)) & fields.u8(at + 16 + index) == 0)
+    };
+    test(4, output.is_some())
+        && test(8, input.is_some())
+        && test(16, output.is_some())
+        && input.is_none_or(|name| test(1, matches(0, name)))
+        && (flags & 2 == 0 || output.is_some_and(|name| test(2, matches(32, name))))
+}
+
 /// A mark, a mask and whether neither must fit.
 fn masked(fields: &Fields, mark: u32) -> bool {
     (mark & fields.u32(4) == fields.u32(0)) != (fields.u8(8) != 0)
@@ -470,6 +490,13 @@ impl Expression for Match {
 
     fn check(&self, place: &Place) -> Result<()> {
         match self.info.name {
+            "physdev" if place.hook == Hook::Output => {
+                let fields = self.info.fields();
+                if fields.u8(65) & 0x12 != 0 && fields.u8(65) & !fields.u8(64) & 4 == 0 {
+                    return Err(Errno::EINVAL.into());
+                }
+                Ok(())
+            }
             "rpfilter" => place.only(Hook::Prerouting.bit()),
             _ => Ok(()),
         }

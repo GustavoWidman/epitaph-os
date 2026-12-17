@@ -88,3 +88,18 @@ is "namespace setting" "$($fabric cat /proc/sys/net/bridge/bridge-nf-call-iptabl
 case "$(uname -r)" in
     *epitaph*) modprobe br_netfilter ;;
 esac
+
+# The physical ports distinguish two members of the same logical link.
+$fabric iptables -F FORWARD
+$fabric iptables -A FORWARD -m physdev --physdev-in port-w+ --physdev-out port-east --physdev-is-bridged -j ACCEPT
+$fabric iptables -A FORWARD -m physdev --physdev-is-in --physdev-is-out ! --physdev-in port-west -j ACCEPT
+$fabric iptables -A FORWARD -j DROP
+crosses || fail "physdev missed a direction"
+is "physdev counters" "$($fabric iptables -nvxL FORWARD | awk '/physdev/ {print $1}')" "1
+1"
+$fabric iptables -F FORWARD
+$fabric ipset create ports hash:net,iface
+$fabric ipset add ports 10.84.0.0/24,physdev:port-west
+$fabric ipset test ports 10.84.0.2,physdev:port-west
+! $fabric ipset test ports 10.84.0.2,port-west 2>/dev/null || fail "physical and logical keys collided"
+$fabric ipset save ports | grep -q 'physdev:port-west' || fail "missing physical key"

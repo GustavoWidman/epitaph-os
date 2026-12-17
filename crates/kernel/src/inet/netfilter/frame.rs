@@ -108,6 +108,7 @@ pub fn bridge(
         .filter(|_| switch.vlan_filtering)
         .map(|at| (switch.ports[at].vlans.pvid, switch.vlan_protocol));
     let bridge = Bridge {
+        index: own.index(),
         name: own.name(),
         mac: own.interface.mac.0,
         vlan,
