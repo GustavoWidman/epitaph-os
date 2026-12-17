@@ -339,20 +339,33 @@ fn compile(pc: u64) -> Result<(), i32> {
         cache.maps.sources.begin(pc);
         let mut features = cache.features;
         if let Some(archive) = &mut cache.archive {
-            if let Some(unit) =
+            if let Some((unit, observed)) =
                 archive.lookup(&mut cache.maps, pc, base, features.private_memory, hot)
             {
-                cache.install(pc, unit, storage);
-                return Ok(());
+                if observed.iter().all(|&(offset, count)| {
+                    cache
+                        .find(pc.wrapping_add(offset))
+                        .map_or(0, |text| text.unit.visits())
+                        == count
+                }) {
+                    cache.archive.as_mut().unwrap().hit();
+                    cache.install(pc, unit, storage);
+                    return Ok(());
+                }
             }
             features.relocatable = cache.maps.cacheable(pc);
         }
         (features, hot, cache.log)
     };
+    let observed = core::cell::RefCell::new(Vec::new());
     let hits = |target| {
         let guard = CACHE.lock();
         let cache = guard.as_ref().unwrap();
-        cache.find(target).map_or(0, |text| text.unit.visits())
+        let count = cache.find(target).map_or(0, |text| text.unit.visits());
+        if features.relocatable {
+            observed.borrow_mut().push((target.wrapping_sub(pc), count));
+        }
+        count
     };
     let tier = if hot { Tier::Hot(&hits) } else { Tier::Cold };
     let blocked = core::cell::Cell::new(None);
@@ -372,6 +385,7 @@ fn compile(pc: u64) -> Result<(), i32> {
     };
     let result = tiered_unit(GUEST, HOST, features, pc, base, tier, read);
     if let Some(sequence) = blocked.get() {
+        drop(observed);
         drop(result);
         drop(storage);
         drop(_generator);
@@ -404,7 +418,12 @@ fn compile(pc: u64) -> Result<(), i32> {
         4
     })?;
     if let Some(archive) = &mut cache.archive {
-        archive.record(&cache.maps, &mut unit, features.private_memory, hot);
+        archive.record(
+            &cache.maps,
+            &mut unit,
+            features.private_memory,
+            hot.then_some(&observed.borrow()),
+        );
     }
     cache.install(pc, unit, storage);
     Ok(())

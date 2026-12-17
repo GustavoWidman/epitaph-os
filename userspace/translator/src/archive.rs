@@ -167,6 +167,10 @@ fn word(bytes: &[u8], offset: usize) -> Option<u32> {
     ))
 }
 
+// A promoted graph depends on the current process's successor counts.
+// Store offsets so the same observations can match after a slide.
+pub type Observations = Vec<(u64, u64)>;
+
 pub struct Archive {
     path: Vec<u8>,
     bytes: Vec<u8>,
@@ -240,7 +244,7 @@ impl Archive {
         base: usize,
         private: bool,
         hot: bool,
-    ) -> Option<Unit> {
+    ) -> Option<(Unit, Observations)> {
         if self.chain.is_empty() || !maps.cacheable(pc) {
             return None;
         }
@@ -260,7 +264,15 @@ impl Archive {
                 1 => &self.bytes[self.header + 4..self.start],
                 _ => return None,
             };
-            let bytes = &self.bytes[at + 9..end];
+            let mut bytes = &self.bytes[at + 9..end];
+            let mut observed = Vec::new();
+            if hot {
+                let (counts, size) =
+                    bincode::decode_from_slice(bytes, config::standard().with_limit::<4096>())
+                        .ok()?;
+                observed = counts;
+                bytes = &bytes[size..];
+            }
             let (mut unit, n): (Unit, _) =
                 bincode::decode_from_slice(bytes, config::standard().with_limit::<LIMIT>()).ok()?;
             if !unit.text.code.is_empty() || n == bytes.len() {
@@ -273,14 +285,24 @@ impl Archive {
                 && unit.relocate(HOST, pc, base).is_some()
                 && maps.validate(pc, &unit.sources)
             {
-                self.restored += 1;
-                return Some(unit);
+                return Some((unit, observed));
             }
         }
         None
     }
 
-    pub fn record(&mut self, maps: &Maps, unit: &mut Unit, private: bool, hot: bool) {
+    pub fn hit(&mut self) {
+        self.restored += 1;
+    }
+
+    pub fn record(
+        &mut self,
+        maps: &Maps,
+        unit: &mut Unit,
+        private: bool,
+        observed: Option<&Observations>,
+    ) {
+        let hot = observed.is_some();
         self.generated += 1;
         if !maps.eligible(&unit.sources) {
             return;
@@ -306,6 +328,10 @@ impl Archive {
         self.bytes
             .extend_from_slice(&key(*pc, source[0], private, hot).to_le_bytes());
         self.bytes.push(u8::from(shared));
+        if let Some(counts) = observed {
+            bincode::encode_into_writer(counts, Append(&mut self.bytes), config::standard())
+                .unwrap();
+        }
         bincode::encode_into_writer(&*unit, Append(&mut self.bytes), config::standard()).unwrap();
         let body = self.bytes.len();
         self.bytes.extend_from_slice(&code[skip..]);
