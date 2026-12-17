@@ -165,7 +165,9 @@ impl Unit {
 
 #[cfg(test)]
 mod tests {
-    use crate::{tiered_unit, Arch::*, Features, Tier, Unit};
+    extern crate std;
+    use crate::{tiered_unit, Arch::*, Features, Link, Tier, Unit};
+    use alloc::{format, string::String, vec, vec::Vec};
 
     #[test]
     fn saved_graph_matches_fresh_text_and_recovery() {
@@ -221,5 +223,188 @@ mod tests {
                 assert_eq!(restored.visits(), fresh.visits());
             }
         }
+    }
+
+    #[test]
+    fn fuzz_relocation() {
+        let mut seed: u64 = 0x1234_5678_9abc_def1;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut bad = std::collections::BTreeMap::<String, usize>::new();
+        let mut ok = 0usize;
+        for (guest, host) in [(Arm, X86), (X86, Arm), (X86, X86), (Arm, Arm)] {
+            for round in 0..40_000usize {
+                let n = 8 + (rnd() % 120) as usize;
+                let mut buf = vec![0u8; n * 4];
+                for b in &mut buf {
+                    *b = rnd() as u8;
+                }
+                let off = if guest == Arm { 0 } else { rnd() % 8 };
+                let tier_kind = round % 3;
+                let feats = Features {
+                    relocatable: true,
+                    signal: Some(128),
+                    fma: round.is_multiple_of(5),
+                    flagm: round.is_multiple_of(7),
+                    lse: round.is_multiple_of(2),
+                    ..Default::default()
+                };
+                let pc_old = 0x6000_4000_0000u64 + off + 4096 * (rnd() % 16);
+                let pc_new = 0x7000_1234_0000u64 + off + 4096 * (rnd() % 16);
+                let compile = |pc: u64, base: usize| {
+                    let hot = |t: u64| (t.wrapping_sub(pc).wrapping_mul(0x9e37_79b9) >> 7) % 3;
+                    let tier = match tier_kind {
+                        0 => Tier::Cold,
+                        1 => Tier::Hot(&hot),
+                        _ => Tier::Eager,
+                    };
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        tiered_unit(guest, host, feats, pc, base, tier, |addr| {
+                            let o = addr.wrapping_sub(pc) as usize;
+                            buf.get(o..)
+                        })
+                    }))
+                };
+                let (Ok(Ok(old)), Ok(Ok(mut fresh))) =
+                    (compile(pc_old, 0x10000), compile(pc_new, 0x20000))
+                else {
+                    continue;
+                };
+                let mut encoded = Vec::new();
+                old.encode(&mut encoded);
+                let Some((mut restored, consumed)) = Unit::decode(&encoded, 1 << 20) else {
+                    *bad.entry(format!("decode none {guest:?}->{host:?}"))
+                        .or_default() += 1;
+                    continue;
+                };
+                assert_eq!(consumed, encoded.len());
+                core::mem::swap(&mut restored.remaining, &mut fresh.remaining);
+                if restored.relocate(host, pc_new, 0x20000).is_none() {
+                    *bad.entry(format!("relocate none {guest:?}->{host:?}"))
+                        .or_default() += 1;
+                    continue;
+                }
+                let mut why = Vec::new();
+                if restored.text.code != fresh.text.code {
+                    why.push("code");
+                }
+                if restored.text.sites != fresh.text.sites {
+                    why.push("sites");
+                }
+                if restored.text.exit != fresh.text.exit {
+                    why.push("exit");
+                }
+                if restored.stops != fresh.stops {
+                    why.push("stops");
+                }
+                if restored.sources != fresh.sources {
+                    why.push("sources");
+                }
+                if format!("{:?}", restored.links) != format!("{:?}", fresh.links) {
+                    why.push("links");
+                }
+                if format!("{:?}", restored.fixups) != format!("{:?}", fresh.fixups) {
+                    why.push("fixups");
+                }
+                if why.is_empty() {
+                    ok += 1;
+                } else {
+                    *bad.entry(format!("{guest:?}->{host:?} tier{tier_kind} {why:?}"))
+                        .or_default() += 1;
+                }
+            }
+        }
+        assert!(ok > 0);
+        assert!(bad.is_empty(), "ok={ok} bad={bad:#?}");
+    }
+
+    #[test]
+    fn wrapping_branch_is_rejected() {
+        const USER_LIMIT: u64 = 0x7f00_0000_0000;
+        let compile = |disp: u32, pc: u64, base| {
+            let mut bytes = vec![0xe9];
+            bytes.extend(disp.to_le_bytes());
+            bytes.extend([0xc3; 8]);
+            tiered_unit(
+                X86,
+                Arm,
+                Features {
+                    relocatable: true,
+                    signal: Some(128),
+                    ..Default::default()
+                },
+                pc,
+                base,
+                Tier::Cold,
+                |a| bytes.get(a.wrapping_sub(pc) as usize..),
+            )
+            .unwrap()
+        };
+        let mut wrapped = compile(0x976b_f010, 0x4000_0000, 0x10000);
+        assert!(!wrapped.targets_in_range(USER_LIMIT));
+        assert!(wrapped.relocate(Arm, 0x7000_1234_0000, 0x20000).is_none());
+
+        for disp in [0x100u32, 0xffff_ff00u32] {
+            let mut old = compile(disp, 0x4000_0000, 0x10000);
+            assert!(old.targets_in_range(USER_LIMIT));
+            let mut fresh = compile(disp, 0x7000_1234_0000, 0x20000);
+            core::mem::swap(&mut old.remaining, &mut fresh.remaining);
+            old.relocate(Arm, 0x7000_1234_0000, 0x20000).unwrap();
+            assert_eq!(old.text.code, fresh.text.code);
+        }
+    }
+
+    #[test]
+    fn decode_and_validate_reject_malformed_units() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..10_000 {
+            let len = (rnd() % 128) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
+            if let Some((mut unit, _)) = Unit::decode(&bytes, 4096) {
+                let _ = unit.validate(Arm);
+                let _ = unit.validate(X86);
+                let _ = unit.relocate(Arm, 0x10000, 0x20000);
+                let mut suffix = vec![0u8; 32];
+                let _ = unit.clear_bindings(Arm, 64, &mut suffix);
+            }
+        }
+        let bytes = [0xc3u8];
+        let mut unit = tiered_unit(
+            X86,
+            Arm,
+            Features {
+                relocatable: true,
+                ..Default::default()
+            },
+            0x4000,
+            0x10000,
+            Tier::Cold,
+            |a| bytes.get(a.wrapping_sub(0x4000) as usize..),
+        )
+        .unwrap();
+        assert!(unit.validate(Arm));
+        // Out-of-bounds and unaligned link offsets must fail validation.
+        let code_len = unit.text.code.len();
+        unit.links.push(Link {
+            offset: code_len,
+            target: 0x5000,
+        });
+        assert!(!unit.validate(Arm));
+        unit.links.last_mut().unwrap().offset = 1;
+        assert!(!unit.validate(Arm));
+        unit.links.pop();
+        // clear_bindings must return None instead of underflowing on offset < start.
+        let mut suffix = unit.text.code.clone();
+        assert!(unit.clear_bindings(Arm, usize::MAX, &mut suffix).is_none());
     }
 }
