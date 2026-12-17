@@ -156,7 +156,7 @@ impl Session {
         let host = (image == Image::Net).then(Host::start).transpose()?;
         let mut disks = Vec::new();
         if image == Image::Ktest {
-            disks = null_drive_args();
+            disks = null_drive_args(boot.target);
             disks.extend(RNG_ARGS.map(str::to_string));
         }
         if let Some(disk) = image.disk_path(boot.target) {

@@ -671,6 +671,28 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
+    /// The fault tests need a separate result for each request in one
+    /// submission, so a bad sector cannot hide the failure of a good one.
+    #[cfg(feature = "ktest")]
+    pub fn submit_together(batches: Vec<Self>) -> Vec<Arc<Completion>> {
+        let device = batches[0].device;
+        let Backend::Hardware(driver) = &device.disk.driver else {
+            panic!("the test needs a hardware disk");
+        };
+        let mut requests = Vec::new();
+        let mut results = Vec::new();
+        for mut batch in batches {
+            assert!(core::ptr::eq(batch.device, device));
+            assert_eq!(batch.requests.len(), 1);
+            let mut request = batch.requests.pop().unwrap();
+            request.done.submit(request.sectors);
+            requests.push(request);
+            results.push(batch.submit());
+        }
+        driver.submit(requests);
+        results
+    }
+
     /// The completion [`Batch::submit`] returns, for a caller that hands
     /// it to others before submitting. It is not done until the batch is
     /// submitted and its requests finish, or the batch is dropped.

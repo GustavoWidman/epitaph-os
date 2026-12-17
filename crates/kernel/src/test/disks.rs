@@ -1,4 +1,4 @@
-//! The drivers of virtio-scsi and NVMe disks, on a disk of each that xtask
+//! The drivers of virtio-scsi, SATA, ATAPI and NVMe disks, on a disk of each that xtask
 //! gives the machine: 16 MiB that read as zeros.
 
 use alloc::{sync::Arc, vec::Vec};
@@ -13,6 +13,9 @@ use crate::{
 
 pub(super) const TESTS: &[Test] = &[
     ("names_and_sizes", names_and_sizes),
+    ("sata_bad_sectors", sata_bad_sectors),
+    ("sata_timeouts", sata_timeouts),
+    ("optical_reads", optical_reads),
     ("a_lost_command_is_sent_again", a_lost_command_is_sent_again),
     (
         "a_command_lost_every_time_fails",
@@ -104,4 +107,106 @@ fn a_command_lost_every_time_fails() -> TestResult {
         read_losing(0)? == [Ok(()), Ok(())],
         "a disk does not work after a read that failed",
     )
+}
+
+/// One command times out, then every attempt times out, then a good
+/// transfer must still see data from the disk.
+fn sata_timeouts() -> TestResult {
+    let drive = disk("sdb")?;
+    check(
+        (drive.dev.major, drive.dev.minor) == (8, 16),
+        "SATA and SCSI numbering",
+    )?;
+    for lost in [1, u32::MAX, 0] {
+        read_page(&drive, lost)?;
+    }
+    Ok(())
+}
+
+fn optical_reads() -> TestResult {
+    let drive = disk("sr0")?;
+    check(drive.read_only() && drive.dev.major == 11, "optical device")?;
+    check(
+        drive.disk.logical() == 2048 && drive.bytes() == 16 << 20,
+        "optical capacity",
+    )?;
+    read_page(&drive, 0)?;
+    let block::Backend::Hardware(driver) = &drive.disk.driver else {
+        return Err("no optical driver");
+    };
+    driver
+        .ioctl(&drive, abi::sg::CDROMEJECT, 0)
+        .map_err(|_| "eject failed")?;
+    check(drive.bytes() == 0, "ejected disc still has a capacity")
+}
+
+fn read_page(drive: &BlockDevice, lost: u32) -> TestResult {
+    use core::sync::atomic::Ordering;
+    let page = crate::dma::Shared::new(PAGE_SIZE)?;
+    page.store(0, 0xa5u8);
+    let mut batch = Batch::new(drive);
+    batch
+        .push(
+            Op::Read,
+            PAGE_SECTORS,
+            PAGE_SECTORS,
+            Some(Segment {
+                phys: page.address(0),
+                len: PAGE_SIZE as u32,
+            }),
+        )
+        .map_err(|_| "read refused")?;
+    watchdog::LOSE.store(lost, Ordering::SeqCst);
+    let result = batch.submit().wait();
+    watchdog::LOSE.store(0, Ordering::SeqCst);
+    if lost == u32::MAX {
+        check(result == Err(Errno::EIO), "lost transfer succeeded")
+    } else {
+        check(
+            result.is_ok() && page.load::<u8>(0) == 0,
+            "read returned no data",
+        )
+    }
+}
+
+/// QEMU injects eight read errors into one full queue of 32 commands.
+fn sata_bad_sectors() -> TestResult {
+    let drive = disk("sdb")?;
+    let bytes = SECTOR_SIZE as usize;
+    let memory = crate::dma::Shared::new(32 * bytes)?;
+    let mut batches = Vec::new();
+    for index in 0..32 {
+        memory.write(index * bytes, &[0xa5; SECTOR_SIZE as usize]);
+        let mut batch = Batch::new(&drive);
+        batch
+            .push(
+                Op::Read,
+                1024 + index as u64,
+                1,
+                Some(Segment {
+                    phys: memory.address(index * bytes),
+                    len: SECTOR_SIZE as u32,
+                }),
+            )
+            .map_err(|_| "sector read refused")?;
+        batches.push(batch);
+    }
+    // Keep the buffer until every transfer has finished, even on failure.
+    let results: Vec<_> = Batch::submit_together(batches)
+        .iter()
+        .map(|done| done.wait())
+        .collect();
+    for (index, result) in results.into_iter().enumerate() {
+        if index % 4 == 0 {
+            check(result == Err(Errno::EIO), "bad SATA sector succeeded")?;
+        } else {
+            let mut data = [0; SECTOR_SIZE as usize];
+            memory.read(index * bytes, &mut data);
+            check(
+                result.is_ok() && data == [0; SECTOR_SIZE as usize],
+                "good SATA sector failed",
+            )?;
+        }
+    }
+    Ok(())
 }
