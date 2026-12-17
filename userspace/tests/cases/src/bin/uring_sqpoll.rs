@@ -9,7 +9,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use cases::cpu;
 use cases::identity::{become_user, expect, isolated, must, GROUP, USER};
+use cases::net::{poll_one, POLLIN};
 use cases::raw::{EACCES, EINVAL, EPERM};
 use cases::sys;
 use cases::uring::{enter, set_up, setup, sq, sqe, Op, Params, Ring, Sqe};
@@ -73,21 +75,52 @@ fn without_a_call() {
     expect(ring.wait().res, 4, "a file of the program");
 }
 
+fn number(text: &str, field: &str) -> u64 {
+    text.lines()
+        .find_map(|line| line.strip_prefix(field))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_else(|| cases::fail(format!("no {field} in {text}")))
+}
+
 fn falls_asleep() {
-    let ring = polled(10, 0);
+    // Epitaph's poller shares our pid. On its CPU we cannot see
+    // NEED_WAKEUP until it blocks: kernel code is not preempted.
+    let affinity = must(cpu::affinity(), "get affinity");
+    cpu::pin(0);
+    let ring = polled(10, setup::SQ_AFF);
+    let info = format!("/proc/self/fdinfo/{}", ring.as_raw_fd());
+    let tid = number(&must(fs::read_to_string(&info), &info), "SqThread:");
+    let path = format!("/proc/self/task/{tid}/status");
+    let mut sleeps = 0;
+    let quiet_ms = if cases::emulated() { 100 } else { 20 };
     for round in 0..3 {
         watch("the poller falls asleep", || {
-            ring.flags() & sq::NEED_WAKEUP != 0
+            if ring.flags() & sq::NEED_WAKEUP == 0 {
+                return false;
+            }
+            if tid == u64::from(std::process::id()) {
+                return true;
+            }
+            // Linux can preempt the poller before its last look at the
+            // queue. Wait for a new voluntary switch into sleep.
+            let status = must(fs::read_to_string(&path), &path);
+            let count = number(&status, "voluntary_ctxt_switches:");
+            if count <= sleeps || !status.lines().any(|line| line.starts_with("State:\tS")) {
+                return false;
+            }
+            sleeps = count;
+            true
         });
-        // It looks once more after it has said so.
-        std::thread::sleep(Duration::from_millis(5));
         ring.push(Sqe::nop(round));
-        std::thread::sleep(Duration::from_millis(20));
+        let events = must(poll_one(&ring, POLLIN, quiet_ms), "poll the ring");
+        expect(events, 0, "no completion before the wakeup");
         expect(ring.peek(), None, "nobody looks");
+        expect(ring.unsubmitted(), 1, "the nop stays on the queue");
         let woken = ring.enter(1, 1, enter::SQ_WAKEUP | enter::GETEVENTS);
         expect(woken, Ok(1), "wake it and wait");
         expect(ring.wait().user_data, round, "the nop");
     }
+    must(cpu::set_affinity(&affinity), "restore affinity");
 }
 
 /// A program that fills the queue waits for room in it.
