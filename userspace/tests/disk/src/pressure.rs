@@ -41,10 +41,19 @@ fn main() {
         .nth(3)
         .unwrap_or_else(|| "/pressure".into());
     let (mib, leave) = (arg(1), arg(2) * MIB);
-    // Memory with no file behind it stays until the process exits.
-    let mut held = vec![0u8; free_memory().saturating_sub(leave)];
-    for page in held.chunks_mut(PAGE) {
-        page[0] = 1;
+    // Memory with no file behind it stays until the process exits. A
+    // writer that truncates its file meanwhile frees its page cache, which
+    // the next round takes as well.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        if free_memory() <= 2 * leave {
+            break;
+        }
+        let mut more = vec![0u8; free_memory().saturating_sub(leave)];
+        for page in more.chunks_mut(PAGE) {
+            page[0] = 1;
+        }
+        held.push(more);
     }
     if free_memory() > 2 * leave {
         fail(format!("{} bytes stayed free", free_memory()));
