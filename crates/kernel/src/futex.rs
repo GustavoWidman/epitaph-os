@@ -116,11 +116,21 @@ pub fn key(mm: &Arc<Mm>, address: u64, private: bool) -> Result<Key, Errno> {
     }
 }
 
-/// Reads the word under a bucket lock, so it does not read a file page in
-/// from disk: `key` already brought in the page of a shared mapping, and a
-/// private one holds the page its owner wrote.
-fn read_word(address: u64) -> Result<u32, Errno> {
-    uaccess::read_atomic(address)
+/// Reads the word under a bucket lock, which a page that is not in memory
+/// cannot be read in under: `None` for that, when the caller drops the lock
+/// and has [`bring_word`] read it in. `key` brought in the page of a shared
+/// mapping, but a private one may have gone to swap since.
+fn read_word(address: u64) -> Option<Result<u32, Errno>> {
+    match uaccess::read_atomic(address) {
+        Err(Errno::EFAULT) => None,
+        read => Some(read),
+    }
+}
+
+/// Brings the word at `address` into memory, with no lock held, after
+/// [`read_word`] found it was not: `EFAULT` if nothing can be read there.
+fn bring_word(address: u64) -> Result<(), Errno> {
+    uaccess::read::<u32>(address).map(|_| ())
 }
 
 /// `FUTEX_WAIT`: sleeps while the word at `address` holds `expected`,
@@ -222,10 +232,17 @@ fn enqueue(
     let ticket = Ticket::new(sleeper, key);
     // The word is read under the lock a waker takes, so a waker that changes
     // it and then wakes cannot slip in between.
-    let mut waiters = WAITERS[key.bucket()].lock();
-    if read_word(address)? != expected {
-        return Err(Errno::EAGAIN);
-    }
+    let mut waiters = loop {
+        let waiters = WAITERS[key.bucket()].lock();
+        match read_word(address) {
+            Some(word) if word? != expected => return Err(Errno::EAGAIN),
+            Some(_) => break waiters,
+            None => {
+                drop(waiters);
+                bring_word(address)?;
+            }
+        }
+    };
     let place = waiters.push(Waiter {
         key,
         bitset,
@@ -323,17 +340,26 @@ pub fn requeue(
     let (from_bucket, to_bucket) = (from.bucket(), to.bucket());
     // Locked in index order, and released the other way round, which also
     // restores the interrupt state each lock saved.
-    let mut low = WAITERS[from_bucket.min(to_bucket)].lock();
-    let mut high = (from_bucket != to_bucket).then(|| WAITERS[from_bucket.max(to_bucket)].lock());
+    let (mut low, mut high) = loop {
+        let low = WAITERS[from_bucket.min(to_bucket)].lock();
+        let high = (from_bucket != to_bucket).then(|| WAITERS[from_bucket.max(to_bucket)].lock());
+        let Some(expected) = expected else {
+            break (low, high);
+        };
+        match read_word(address) {
+            Some(word) if word? != expected => return Err(Errno::EAGAIN),
+            Some(_) => break (low, high),
+            None => {
+                drop(high);
+                drop(low);
+                bring_word(address)?;
+            }
+        }
+    };
     let (source, mut target) = match high.as_mut() {
         Some(high) if from_bucket > to_bucket => (high, Some(&mut low)),
         high => (&mut low, high),
     };
-    if let Some(expected) = expected {
-        if read_word(address)? != expected {
-            return Err(Errno::EAGAIN);
-        }
-    }
     let taken = Taken::out_of(source, from, wake_count, MATCH_ANY);
     let is_meant = |waiter: &Waiter| waiter.key == from;
     let moved = match target.as_mut() {

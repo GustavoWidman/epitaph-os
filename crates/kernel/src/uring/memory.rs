@@ -37,9 +37,10 @@ impl Area {
         for at in 0..pages as u64 {
             uaccess::read::<u8>(address.wrapping_add(at * page))?;
         }
-        let spare = KernelPages::new(pages).ok_or(Errno::ENOMEM)?;
+        let mut spare = Some(KernelPages::new(pages).ok_or(Errno::ENOMEM)?);
         let mm = current().thread().mm();
-        mm.with(|space| space.share(VirtAddr::new(address), spare))
+        // Pages may go to swap again after the reads above.
+        mm.with_faults(|space| space.share(VirtAddr::new(address), &mut spare))
             .map(Area)
     }
 

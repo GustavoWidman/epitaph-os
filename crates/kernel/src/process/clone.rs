@@ -348,7 +348,8 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     // As on Linux, an address that takes no id only goes without it.
     let tid_bytes = identity.own().to_ne_bytes();
     if args.has(CloneFlags::CLONE_CHILD_SETTID) {
-        let _ = mm.with(|space| space.copy_to_user(VirtAddr::new(args.child_tid), &tid_bytes));
+        let at = VirtAddr::new(args.child_tid);
+        let _ = mm.with_faults(|space| space.copy_to_user(at, &tid_bytes));
     }
     // The child is the last to hold its memory, and takes it down itself.
     drop(mm);
