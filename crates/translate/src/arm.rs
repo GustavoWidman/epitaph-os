@@ -81,6 +81,9 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         NOP | 0xd503251f /* CHKFEAT */ | 0xd503233f | 0xd503237f | 0xd50323bf | 0xd50323ff => {}
         _ if w & 0xffffff3f == 0xd503241f => {}
         ISB => b.fence(),
+        // DC CVAU and IC IVAU. Executable writes already detach the
+        // translations. Preserve ordering with respect to publication.
+        _ if matches!(w & !31,0xd50b7b20|0xd50b7520) => b.fence(),
         _ if w & !31 == CNTFRQ_EL0 => put(b, d, Imm(1_000_000_000)),
         _ if w & !31 == CNTVCT_EL0 => b.exit.set(Some(Exit::Counter(Some(d)))),
         // 64-byte lines. Stores to translated pages invalidate the code.

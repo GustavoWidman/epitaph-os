@@ -1,0 +1,118 @@
+// Each function has a direct jump, a constant result and a return.
+// Change just one aligned word. The instruction fetch can occur on a
+// different CPU from the store.
+typedef unsigned long word;
+typedef unsigned uint;
+typedef uint (*function)(void);
+extern void *mmap(void *,word,int,int,int,long);
+extern int mprotect(void *,word,int), munmap(void *,word);
+extern void *mremap(void *,word,word,int,...);
+extern long syscall(long,...);
+extern int pipe(int *),close(int);
+extern long read(int,void *,word),write(int,const void *,word);
+extern int pthread_create(word *,const void *,void *(*)(void *),void *);
+extern int pthread_join(word,void **);
+extern void _exit(int);
+extern int fork(void),waitpid(int,int *,int);
+
+enum { PAGE = 4096, RWX = 7, RX = 5, PRIVATE_ANON = 0x22, FIXED = 16 };
+enum { THREADS = 8, ROUNDS = 32, CALLS = 64 };
+static uint *code;
+static uint ready;
+
+static uint instruction(uint value) {
+#ifdef __x86_64__
+    return value;
+#else
+    return 0x52800000 | value << 5; // MOV W0,#value
+#endif
+}
+
+static void publish(uint *p) {
+#ifdef __aarch64__
+    __asm__ volatile("dc cvau,%0; dsb ish; ic ivau,%0; dsb ish; isb" :: "r"(p) : "memory");
+#else
+    __asm__ volatile("mfence" ::: "memory");
+#endif
+}
+
+static void initialize(uint *p,uint value) {
+#ifdef __x86_64__
+    p[0]=0xb89000eb; // JMP +0 / NOP / MOV EAX,imm32
+    p[2]=0xc3;
+#else
+    p[0]=0x14000001; // B +4
+    p[2]=0xd65f03c0; // RET
+#endif
+    p[1]=instruction(value);
+    publish(p);
+}
+
+static void *worker(void *arg){
+    word id=(word)arg;
+    uint *p=code+id*32;
+    function run=(function)p;
+    word checksum=0;
+    __atomic_add_fetch(&ready,1,__ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&ready,__ATOMIC_ACQUIRE)!=THREADS) {}
+    for (uint i=1;i<=ROUNDS;i++){
+        p[1]=instruction(id*ROUNDS+i);
+        publish(p);
+        for (uint j=0;j<CALLS;j++) checksum+=run();
+    }
+    return (void *)checksum;
+}
+
+static int stress(void){
+    word threads[THREADS];
+    for (word i=0;i<THREADS;i++) initialize(code+i*32,0);
+    for (word i=0;i<THREADS;i++)
+        if (pthread_create(&threads[i],0,worker,(void *)i)) return 11;
+    for (word i=0;i<THREADS;i++) {
+        void *result;
+        if (pthread_join(threads[i],&result)) return 12;
+        word expected=CALLS*ROUNDS*(2*i*ROUNDS+ROUNDS+1)/2;
+        if ((word)result!=expected) return 13;
+    }
+    return 0;
+}
+
+int main(void){
+    code=mmap(0,PAGE,RWX,PRIVATE_ANON,-1,0);
+    if (code==(void *)-1) return 1;
+    function run=(function)code;
+    initialize(code,7);
+    if (run()!=7) return 2;
+    code[1]=instruction(11);
+    publish(code);
+    if (run()!=11) return 3;
+    // A copy from the kernel sees the translator's protection too.
+    int fds[2];
+    uint next=instruction(19);
+    if (pipe(fds) || write(fds[1],&next,4)!=4 || close(fds[1]) || read(fds[0],code+1,4)!=4) return 4;
+    close(fds[0]);
+    publish(code);
+    if (run()!=19) return 5;
+    // Force a kernel copy to the same page through the EFAULT retry path.
+#ifdef __aarch64__
+    enum { CLOCK_GETTIME = 113 };
+#else
+    enum { CLOCK_GETTIME = 228 };
+#endif
+    if (syscall(CLOCK_GETTIME,1,code+8) || run()!=19) return 15;
+    if (mprotect(code,PAGE,RX) || run()!=19) return 6;
+    int child=fork();
+    if (child==0){code[1]=instruction(23); _exit(99);}
+    int status;
+    if (child<0 || waitpid(child,&status,0)!=child || (status&127)!=11) return 7;
+    if (mmap(code,PAGE,RWX,PRIVATE_ANON|FIXED,-1,0)!=code) return 8;
+    initialize(code,29);
+    if (run()!=29) return 9;
+    uint *other=mmap(0,PAGE,RWX,PRIVATE_ANON,-1,0);
+    if (other==(void *)-1) return 10;
+    initialize(other,31);
+    if (((function)other)()!=31 || mremap(other,PAGE,PAGE,3,code)!=code || run()!=31) return 14;
+    int result=stress();
+    if (result) return result;
+    return munmap(code,PAGE)!=0;
+}

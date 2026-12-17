@@ -10,6 +10,7 @@ const AT_HWCAP2: u64 = 26;
 
 pub struct Start {
     pub state: State,
+    pub images: crate::mappings::Images,
     pub features: Features,
     pub log: bool,
 }
@@ -78,7 +79,14 @@ pub fn read(sp: *mut u64) -> Start {
     assert_ne!(state.r[SP], 0);
     let mut program = Stack(state.r[SP] as *mut u64);
     let log = program.environment();
+    let mut images = crate::mappings::Images::default();
     program.vector(|kind, value| {
+        match kind {
+            3 => images.headers = *value,     // AT_PHDR
+            5 => images.count = *value,       // AT_PHNUM
+            7 => images.interpreter = *value, // AT_BASE
+            _ => {}
+        }
         if kind == AT_SYSINFO_EHDR {
             *value = crate::vdso::install(host_vdso);
         }
@@ -94,6 +102,7 @@ pub fn read(sp: *mut u64) -> Start {
     features.private_memory = GUEST == Arch::X86;
     Start {
         state,
+        images,
         features,
         log,
     }
