@@ -36,7 +36,7 @@ impl Macvlan {
 }
 
 impl Device for Macvlan {
-    fn transmit(&self, frame: Frame) {
+    fn transmit(&self, mut frame: Frame) {
         let dst = frame.header.dst;
         if self.mode() == mode::BRIDGE {
             let above = self.lower.above();
@@ -47,8 +47,11 @@ impl Device for Macvlan {
                     continue;
                 }
                 if dst.is_multicast() {
-                    backlog::receive(port, frame.clone());
+                    let mut copy = frame.clone();
+                    copy.scrub();
+                    backlog::receive(port, copy);
                 } else if port.interface().is_some_and(|i| i.mac == dst) {
+                    frame.scrub();
                     return backlog::receive(port, frame);
                 }
             }
