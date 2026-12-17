@@ -17,6 +17,10 @@ use intel_net::{
 };
 use net::{vnet, Payload};
 
+/// What takes less than this part of its buffer is copied out of it, as a
+/// socket would otherwise hold much more memory than data.
+const COPIED_PART: usize = 8;
+
 pub(super) struct Rx {
     descriptors: Shared,
     buffers: Vec<Buffer>,
@@ -75,18 +79,30 @@ impl Rx {
         Receive::read(status, self.descriptors.load(at + 12), BUFFER)
     }
 
+    /// Adds the first `length` bytes of buffer `at` to the frame. Returns
+    /// false if there is no memory for another buffer or no room for a piece.
+    fn gather(&mut self, at: usize, length: usize) -> bool {
+        let used = &mut self.buffers[at];
+        if dma::received(used, length).is_err() {
+            return false;
+        }
+        let small = length < BUFFER / COPIED_PART;
+        if let Some(mut copy) = small.then(|| Buffer::try_new(length)).flatten() {
+            copy.extend(used);
+            used.clear();
+            return self.partial.push(copy.freeze());
+        }
+        let Some(fresh) = buffer() else {
+            used.clear();
+            return false;
+        };
+        let used = core::mem::replace(used, fresh);
+        self.partial.push(used.freeze())
+    }
+
     fn take(&mut self, info: Receive, net: &Net, frames: &mut Vec<(Payload, vnet::Header)>) {
         let at = self.next;
-        self.lost |= !info.valid;
-        if !self.lost {
-            if let Some(fresh) = buffer() {
-                let mut used = core::mem::replace(&mut self.buffers[at], fresh);
-                self.lost = dma::received(&mut used, info.length).is_err()
-                    || !self.partial.push(used.freeze());
-            } else {
-                self.lost = true;
-            }
-        }
+        self.lost = self.lost || !info.valid || !self.gather(at, info.length);
         self.post(at);
         self.next = (at + 1) % COUNT;
         if info.end {
