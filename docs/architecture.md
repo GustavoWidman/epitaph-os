@@ -609,12 +609,16 @@ Connections are tracked once a rule asks for it, through `ct`, address translati
 
 `nft`, `iptables` with its nftables backend and `conntrack` run unmodified, and list what they set byte for byte as on Linux. `conntrack` also reads `/proc/net/nf_conntrack`, and `/proc/sys/net/netfilter` has the limits and times. Each network namespace has its own rules, connections and settings, which `CAP_NET_ADMIN` in the user namespace it belongs to may change, and they end with it. What rules and elements count for may reach 64 MiB in a namespace that a user made and 1 GiB in others, and elements that packets add 64 MiB. A long batch lets other threads run between its messages.
 
+The `ipset` tool speaks protocols 6 and 7 over `NETLINK_NETFILTER`. The iptables match `set` (revisions 0 through 4) and target `SET` (0 through 3) refer to a set by the number that `SO_IP_SET` gives them. A rule keeps that number in use, and a swap replaces the contents behind it on every CPU. A list can hold other sets but no lists. The namespace owns the sets and charges them against the ruleset's limit. A packet can add or delete an entry or take a mark, priority or transmit queue from one.
+
+The hash types are `hash:ip`, `hash:net`, `hash:ip,port`, `hash:net,port`, `hash:ip,port,ip`, `hash:ip,port,net`, `hash:net,net`, `hash:net,iface`, `hash:mac` and `hash:ip,mark`. There are also `bitmap:ip`, `bitmap:ip,mac`, `bitmap:port` and `list:set`. The bitmap types use the same sparse storage as the hash types. Hash order, eviction by `forceadd` and the reported memory size depend on that storage. Each CPU remembers the last lookup of a plain set until a change. Network keys try only prefix lengths present in the set, longest first. A lookup checks a timeout even before the timer returns the space. A dump walks the table a page at a time and may see concurrent changes. One request may expand ranges to at most 1048576 elements. Bridge physical interfaces are unavailable to `hash:net,iface`.
+
 What is left out fails with `EOPNOTSUPP` or `ENOENT`, as from a Linux without the module:
 
 - base chains of the families `bridge`, `arp` and `netdev`, and flowtables
 - the expressions `tproxy`, `queue`, `dup`, `fwd`, `synproxy`, `osf`, `secmark`, `tunnel` and `xfrm`, the zones, labels and helpers of `ct`, `rt` for a next hop and `socket cgroupv2`
 - expected connections and the helpers that make them, so active FTP does not come through
-- the matches `recent` and `set` and the rarer ones of iptables, and all of `iptables-legacy`
+- the `recent` match and the rarer extensions of iptables, and all of `iptables-legacy`
 - `nft monitor trace`, `nfnetlink_queue` and the log groups of `nfnetlink_log`; `log` writes to the kernel's log
 
 IPv6 fragments are not put together, so a rule sees each alone and its connection is invalid. Frames that a bridge only passes on pass no hook, as on Linux without `br_netfilter`.
