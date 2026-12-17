@@ -81,6 +81,20 @@ fn untrusted_lengths() {
     for n in 0..config.len() {
         assert!(Configuration::parse(&config[..n]).is_none())
     }
+    // One wrong count, and one endpoint without room for a packet.
+    let mut sloppy = config;
+    sloppy[4] = 2;
+    assert_eq!(Configuration::parse(&sloppy).unwrap().items.count(), 2);
+    sloppy[22] = 0;
+    let items = Configuration::parse(&sloppy).unwrap().items;
+    assert!(matches!(
+        items.collect::<Vec<_>>()[..],
+        [
+            Descriptor::Interface(_),
+            Descriptor::Other(_),
+            Descriptor::Other(_)
+        ]
+    ));
     let mut seed = 0xd00418u32;
     for i in 0..20000 {
         let mut b = [0u8; 128];

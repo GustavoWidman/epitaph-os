@@ -1,5 +1,7 @@
 //! Each length is checked against both the enclosing descriptor and
-//! the actual transfer. Unknown class descriptors stay in the stream.
+//! the actual transfer. Descriptors of other kinds stay in the stream, and
+//! so do interfaces and endpoints that make no sense: plenty of devices
+//! that work well have a wrong count or an endpoint too many.
 use alloc::string::String;
 
 /// Values of bDescriptorType in descriptor headers and GET_DESCRIPTOR.
@@ -167,43 +169,44 @@ impl<'a> Iterator for Descriptors<'a> {
                 protocol: bytes[7],
                 name: bytes[8],
             }),
-            kind::ENDPOINT if bytes.len() >= 7 => {
-                let size = word(bytes, 4);
-                let packet = size & 2047;
-                if bytes[2] & 0x70 != 0
-                    || bytes[2] & 15 == 0
-                    || !(1..=1024).contains(&packet)
-                    || size >> 11 > 2
-                {
-                    return None;
-                }
-                let companion = if self.0.get(1) == Some(&kind::COMPANION) {
-                    let capability = header(self.0, kind::COMPANION, 6)?;
-                    if capability[2] > 15 {
-                        return None;
+            kind::ENDPOINT => match endpoint(bytes) {
+                Some(mut endpoint) => {
+                    if let Some(companion) = companion(self.0) {
+                        self.0 = &self.0[usize::from(self.0[0])..];
+                        endpoint.companion = Some(companion);
                     }
-                    self.0 = &self.0[capability.len()..];
-                    Some(Companion {
-                        burst: capability[2],
-                        attributes: capability[3],
-                        bytes: word(capability, 4),
-                    })
-                } else {
-                    None
-                };
-                Descriptor::Endpoint(Endpoint {
-                    address: bytes[2],
-                    kind: bytes[3] & 3,
-                    packet,
-                    interval: bytes[6],
-                    transactions: (size >> 11) as u8,
-                    companion,
-                })
-            }
-            kind::INTERFACE | kind::ENDPOINT | kind::COMPANION => return None,
+                    Descriptor::Endpoint(endpoint)
+                }
+                None => Descriptor::Other(bytes),
+            },
             _ => Descriptor::Other(bytes),
         })
     }
+}
+
+fn endpoint(bytes: &[u8]) -> Option<Endpoint> {
+    let bytes = header(bytes, kind::ENDPOINT, 7)?;
+    let size = word(bytes, 4);
+    let packet = size & 2047;
+    let number = bytes[2] & 15;
+    (bytes[2] & 0x70 == 0 && number != 0 && (1..=1024).contains(&packet) && size >> 11 <= 2)
+        .then_some(Endpoint {
+            address: bytes[2],
+            kind: bytes[3] & 3,
+            packet,
+            interval: bytes[6],
+            transactions: (size >> 11) as u8,
+            companion: None,
+        })
+}
+
+fn companion(bytes: &[u8]) -> Option<Companion> {
+    let bytes = header(bytes, kind::COMPANION, 6)?;
+    (bytes[2] <= 15).then_some(Companion {
+        burst: bytes[2],
+        attributes: bytes[3],
+        bytes: word(bytes, 4),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -216,7 +219,7 @@ pub struct Configuration<'a> {
     pub attributes: u8,
     /// Maximum bus draw in units of 2 mA or 8 mA at SuperSpeed.
     pub power: u8,
-    /// Validated descriptors following the configuration header.
+    /// The descriptors that follow the configuration header.
     pub items: Descriptors<'a>,
 }
 impl<'a> Configuration<'a> {
@@ -224,21 +227,7 @@ impl<'a> Configuration<'a> {
     pub fn parse(bytes: &'a [u8]) -> Option<Self> {
         let head = header(bytes, kind::CONFIGURATION, 9)?;
         let items = Descriptors(bytes.get(head.len()..word(head, 2) as usize)?);
-        let mut check = items;
-        let mut left = 0;
-        let mut count = 0usize;
-        while !check.0.is_empty() {
-            match check.next()? {
-                Descriptor::Interface(interface) if left == 0 => {
-                    left = interface.endpoints;
-                    count += usize::from(interface.alternate == 0);
-                }
-                Descriptor::Interface(_) => return None,
-                Descriptor::Endpoint(_) => left = left.checked_sub(1)?,
-                _ => {}
-            }
-        }
-        (head[5] != 0 && left == 0 && count == usize::from(head[4])).then_some(Self {
+        (head[5] != 0).then_some(Self {
             interfaces: head[4],
             value: head[5],
             attributes: head[7],
