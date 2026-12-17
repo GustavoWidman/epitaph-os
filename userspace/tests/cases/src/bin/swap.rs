@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cases::corefile::{self, CoreFile};
@@ -121,6 +121,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "limited" => limited(disk),
         "on_loop" => on_loop(disk),
         "failing" => failing(disk),
+        "claim" => claim(disk),
         "racing_off" => racing_off(disk),
         "stress" => stress(disk, seed, steps.unwrap_or(STRESS_STEPS)),
         // What `reach` runs in a program of its own.
@@ -2351,6 +2352,64 @@ fn all_given_back(group: &Group, when: &str) {
 /// `swapoff` and `swapon` over and over while a process pushes its pages
 /// out and writes them: each `swapoff` ends, and every page holds what was
 /// last written to it.
+/// Stores to pages that came back read-only from swap while another thread
+/// drops the same pages, one by one in the same order: the store's fault
+/// takes the page from the swap cache as the drop lets the mapping's
+/// reference go. Each page ends with the store or with zeros.
+fn claim(disk: &str) {
+    const PAGES: usize = 256;
+    const ROUNDS: u64 = 200;
+    const MARK: u64 = 0x00c1_a1a1_c1a1_a100;
+    let area = Area::on(disk, 0);
+    let region = private(PAGES);
+    // SAFETY: the first word of a page of the region, which is aligned and
+    // which both threads only reach as an atomic.
+    let first = |page: usize| unsafe { AtomicU64::from_ptr(region.page(page).cast()) };
+    for round in 1..=ROUNDS {
+        fill(&region, 0..PAGES, round);
+        // Linux may keep pages that faulted in a moment ago: those that go
+        // are enough.
+        if let Err(errno) = region.advise(0..PAGES, MADV_PAGEOUT) {
+            fail(format!("MADV_PAGEOUT failed with {errno}"));
+        }
+        let out = count_swapped(&region, 0..PAGES);
+        if out < PAGES / 2 {
+            fail(format!(
+                "round {round}: MADV_PAGEOUT left {} of {PAGES} pages",
+                PAGES - out
+            ));
+        }
+        // Back read-only, in the swap cache.
+        expect(&region, 0..PAGES, Some(round), "a page read back");
+        let go = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !go.load(Ordering::Acquire) {}
+                for page in 0..PAGES {
+                    first(page).store(MARK, Ordering::Relaxed);
+                }
+            });
+            scope.spawn(|| {
+                while !go.load(Ordering::Acquire) {}
+                for page in 0..PAGES {
+                    if let Err(errno) = region.advise(page..page + 1, MADV_DONTNEED) {
+                        fail(format!("MADV_DONTNEED failed with {errno}"));
+                    }
+                }
+            });
+            go.store(true, Ordering::Release);
+        });
+        for page in 0..PAGES {
+            let got = first(page).load(Ordering::Relaxed);
+            if got != MARK && got != 0 {
+                fail(format!("round {round}, page {page}: got {got:#x}"));
+            }
+        }
+    }
+    drop(region);
+    area.off();
+}
+
 fn racing_off(disk: &str) {
     let area = Area::on(disk, 0);
     let done = shared::<1>();

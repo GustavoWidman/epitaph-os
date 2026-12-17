@@ -611,7 +611,7 @@ fn swap_run(variable: &str) -> Option<String> {
 }
 
 /// The cases of `/libexec/swap` that the swap boot runs, in order.
-const SWAP_TESTS: [&str; 20] = [
+const SWAP_TESTS: [&str; 21] = [
     "tools",
     "touch",
     "fork",
@@ -629,6 +629,7 @@ const SWAP_TESTS: [&str; 20] = [
     "limited",
     "on_loop",
     "failing",
+    "claim",
     "racing_off",
     "stress",
     "timings",
