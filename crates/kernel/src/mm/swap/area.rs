@@ -184,10 +184,13 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
     // What the area writes goes past the device's cache, which must not
     // keep anything older.
     device.cache.forget(0..u64::MAX);
-    let mut table = TABLE.lock();
-    let index = (0..MOST_AREAS)
-        .find(|&index| table.areas[index].is_none())
-        .ok_or(Errno::EPERM)?;
+    // The place stays free while `CHANGING` is held, and the area is made
+    // before the table's lock is taken, which allocates nothing.
+    let index = {
+        let table = TABLE.lock();
+        (0..MOST_AREAS).find(|&index| table.areas[index].is_none())
+    };
+    let index = index.ok_or(Errno::EPERM)?;
     let area = Arc::new(Area {
         index,
         path,
@@ -199,6 +202,7 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
         taking: AtomicBool::new(true),
         _hold: hold,
     });
+    let mut table = TABLE.lock();
     table.areas[index] = Some(area.clone());
     let len = table.len;
     let at = table.order[..len]
