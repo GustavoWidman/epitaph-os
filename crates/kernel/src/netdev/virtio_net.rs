@@ -436,8 +436,8 @@ impl transmit::Card for Net {
     fn tx(&self, index: usize) -> Option<&IrqSpinLock<Transmit<Tx>>> {
         Some(&self.pairs().get(index)?.tx)
     }
-    fn port(&self) -> Option<&Arc<Port>> {
-        self.port.get()
+    fn port(&self) -> Option<Arc<Port>> {
+        self.port.get().cloned()
     }
     fn bell(&self) -> Option<Bell> {
         self.bell.get().copied()

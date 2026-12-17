@@ -40,7 +40,7 @@ pub mod packet;
 pub mod proc;
 pub mod qdisc;
 pub mod socket;
-mod transmit;
+pub(crate) mod transmit;
 pub mod tun;
 pub mod veth;
 pub mod virtio_net;
@@ -279,6 +279,9 @@ impl Frame {
 pub trait Device: Send + Sync {
     /// Sends `frame` on its selected queue, or drops it.
     fn transmit(&self, frame: Frame);
+
+    /// Wake a driver that opens its endpoints only while the link is up.
+    fn state_changed(&self) {}
 
     /// Visit the discipline under the lock of transmit ring `index` (zero based).
     fn discipline(&self, _index: usize, _visit: &mut dyn FnMut(&mut qdisc::Discipline)) {}

@@ -303,6 +303,9 @@ pub(super) fn changed(interface: Arc<Interface>, turned: Option<bool>) {
 fn have_followed(interface: &Interface, turned: Option<bool>) {
     if turned.is_some() {
         veth::changed(&interface.port);
+        if let Some(device) = interface.device() {
+            device.state_changed()
+        }
     }
     match interface.what() {
         What::Bridge(bridge) => bridge.refresh(),
@@ -317,6 +320,12 @@ fn have_followed(interface: &Interface, turned: Option<bool>) {
 fn detach(interface: &Interface, origin: Option<Origin>) -> Result<Link, Errno> {
     let net = &interface.net;
     net.change_from(origin, |draft| draft.remove_link(interface.index))
+}
+
+/// A physical device left the bus, possibly after moving namespaces.
+pub(crate) fn unplug(port: &Port) {
+    let _moving = MOVING.lock();
+    dismantle(port, None);
 }
 
 /// Deletes an interface that is no card, with those that stand on it and the
