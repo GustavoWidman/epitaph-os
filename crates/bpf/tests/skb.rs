@@ -171,3 +171,45 @@ fn flow_folding_is_limited_to_invariant_header_bytes() {
     assert!(by_length.for_flow(zero, peer).is_none());
     assert!(!by_length.allows(&Short));
 }
+
+#[test]
+fn a_prefix_probe_clears_a_failed_copy_and_keeps_the_full_key() {
+    struct Prefix(Arc<Vec<AtomicU64>>);
+    impl Map for Prefix {
+        fn id(&self) -> u32 {
+            2
+        }
+        fn key_size(&self) -> usize {
+            8
+        }
+        fn value_size(&self) -> usize {
+            8
+        }
+        fn lookup(&self, key: &[u8]) -> Option<Value<'_>> {
+            assert_eq!(&key[..4], &32_u32.to_ne_bytes());
+            assert_eq!(&key[4..], &[0; 4]);
+            Some(Value::Array(&self.0, 0..1))
+        }
+    }
+
+    let map = Arc::new(Prefix(Arc::new(vec![AtomicU64::new(0)])));
+    let mut raw = increment();
+    raw.splice(
+        0..5,
+        [
+            i(0xb4, 2, 0, 0, 12),
+            i(0xbf, 3, 10, 0, 0),
+            i(0x07, 3, 0, 0, -4),
+            i(0xb4, 4, 0, 0, 4),
+            i(0x85, 0, 0, 0, 26),
+            i(0x18, 1, 1, 0, 5),
+            Instruction::default(),
+            i(0xbf, 2, 10, 0, 0),
+            i(0x07, 2, 0, 0, -8),
+            i(0x62, 2, 0, 0, 32),
+        ],
+    );
+    let p = Program::check(raw, |_| Some(map.clone())).unwrap();
+    assert!(p.allows(&Short));
+    assert_eq!(map.0[0].load(Ordering::Relaxed), 1);
+}
