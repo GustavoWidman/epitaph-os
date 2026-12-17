@@ -15,7 +15,7 @@ use crate::utils::{path_as_str, required_env};
 /// the network boot, which boots the same initramfs, the virtio network
 /// driver and the packet sockets DHCP uses; and for the store boot the
 /// interfaces and overlays of containers and tunnels, and what lists sockets.
-pub(crate) const DISK: [&str; 30] = [
+pub(crate) const DISK: [&str; 32] = [
     "sch_codel",
     "sch_fq",
     "sch_fq_codel",
@@ -43,6 +43,8 @@ pub(crate) const DISK: [&str; 30] = [
     "overlay",
     "bridge",
     "8021q",
+    "macvlan",
+    "ipvlan",
     "tun",
     "tcp_diag",
     "udp_diag",

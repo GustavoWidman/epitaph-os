@@ -9,7 +9,7 @@ rate() {
     listens east yes
     before=$(received)
     start=$(date +%s%N)
-    $west iperf3 -c 10.84.0.3 -u -b 0 -l 64 -t 1 > result || fail "$(cat result)"
+    $west iperf3 -c 10.84.0.3 -u -b 0 -l 64 -t 3 > result || fail "$(cat result)"
     elapsed=$(($(date +%s%N) - start))
     count=$(($(received) - before))
     [ "$count" -gt 0 ] || fail "no packets received"
