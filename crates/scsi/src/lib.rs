@@ -18,6 +18,7 @@ pub type Cdb = [u8; 16];
 
 const TEST_UNIT_READY: u8 = 0x00;
 const INQUIRY: u8 = 0x12;
+const START_STOP_UNIT: u8 = 0x1b;
 const READ_CAPACITY_10: u8 = 0x25;
 const READ_10: u8 = 0x28;
 const WRITE_10: u8 = 0x2a;
@@ -47,6 +48,14 @@ pub const UNMAP_LIST_LEN: usize = 24;
 pub fn test_unit_ready() -> Cdb {
     let mut cdb = [0; 16];
     cdb[0] = TEST_UNIT_READY;
+    cdb
+}
+
+/// Has the disk spin up, and answer once it has.
+pub fn start_unit() -> Cdb {
+    let mut cdb = [0; 16];
+    cdb[0] = START_STOP_UNIT;
+    cdb[4] = 1;
     cdb
 }
 
@@ -404,7 +413,7 @@ const STATUS_CONDITION_MET: u8 = 0x04;
 const STATUS_BUSY: u8 = 0x08;
 const STATUS_TASK_SET_FULL: u8 = 0x28;
 
-const KEY_NO_SENSE: u8 = 0x0;
+pub const KEY_NO_SENSE: u8 = 0x0;
 const KEY_RECOVERED: u8 = 0x1;
 const KEY_NOT_READY: u8 = 0x2;
 const KEY_ILLEGAL_REQUEST: u8 = 0x5;

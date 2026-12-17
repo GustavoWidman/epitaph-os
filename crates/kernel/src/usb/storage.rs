@@ -254,7 +254,7 @@ impl Transport {
             retries -= 1;
             match self.transaction(lun, cdb, input, segments, len) {
                 Ok(Status::Passed(received)) => return Ok(received),
-                Ok(Status::Failed) => {
+                Ok(Status::Failed(moved)) => {
                     let mut sense = [0; 16];
                     const REQUEST_SENSE: u8 = 3;
                     sense[0] = REQUEST_SENSE;
@@ -266,13 +266,28 @@ impl Transport {
                         self.buffer.read(64, &mut data);
                         let data = &data[..received as usize];
                         const MEDIUM_NOT_PRESENT: u8 = 0x3a;
-                        if scsi::sense(data).is_some_and(|sense| {
-                            !sense.deferred && sense.code == MEDIUM_NOT_PRESENT
-                        }) {
-                            return Err(Error::NoMedium);
+                        const NOT_READY: u8 = 4;
+                        const START_NEEDED: u8 = 2;
+                        match scsi::sense(data)
+                            .filter(|sense| !sense.deferred)
+                            .map(|sense| (sense.code, sense.qualifier))
+                        {
+                            Some((MEDIUM_NOT_PRESENT, _)) => return Err(Error::NoMedium),
+                            // The disk stands still until it is told to spin,
+                            // and answers once it does.
+                            Some((NOT_READY, START_NEEDED)) => {
+                                if self
+                                    .transaction(lun, scsi::start_unit(), false, &[], 0)
+                                    .is_err()
+                                {
+                                    self.reset()?;
+                                }
+                                continue;
+                            }
+                            _ => {}
                         }
                         match bulk::outcome(cdb, data) {
-                            Outcome::Done if cdb == scsi::synchronize_cache() => return Ok(0),
+                            Outcome::Done => return Ok(moved),
                             // A drive spinning up reports NOT READY, 04/01.
                             // Only this answer extends the discovery deadline.
                             Outcome::Busy if cdb == scsi::test_unit_ready() => {
@@ -396,7 +411,8 @@ impl Transport {
                 fua: false,
                 discard: false,
                 write_zeroes: false,
-                rotational: false,
+                // What Linux says of every disk that it does not ask.
+                rotational: true,
             },
             limits: Limits {
                 max_segments: 256,
