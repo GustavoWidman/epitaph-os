@@ -19,7 +19,7 @@ use core::{
     time::Duration,
 };
 
-use super::{apic, exception, gdt};
+use super::{apic, clock, exception, gdt};
 use crate::{
     mm::{
         frame,
@@ -96,6 +96,7 @@ pub(super) unsafe fn start_cpu(
     }
     CR0.store(read_cr0(), Ordering::Relaxed);
     CR4.store(read_cr4(), Ordering::Relaxed);
+    clock::share_adjustment();
 
     let vector = (code.as_u64() / PAGE_SIZE as u64) as u8;
     ENTERED.store(false, Ordering::Relaxed);
@@ -126,6 +127,7 @@ extern "C" fn x86_64_ap_entry(arg: usize) -> ! {
         asm!("mov cr0, {}", in(reg) CR0.load(Ordering::Relaxed), options(nostack, preserves_flags));
         asm!("mov cr4, {}", in(reg) CR4.load(Ordering::Relaxed), options(nostack, preserves_flags));
     }
+    clock::take_adjustment();
     crate::smp::secondary_main(arg)
 }
 
