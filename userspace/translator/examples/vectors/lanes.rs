@@ -54,9 +54,7 @@ fn int_float() {
             }
             let actual = case.execute(false);
             if HOST == arch {
-                let mut expected = case.execute(true);
-                // The IR does not expose the inexact exception.
-                expected.0.fpsr &= 1 << 27;
+                let expected = case.execute(true);
                 assert_eq!(actual, expected, "{:02x?}", case.bytes)
             }
         }
@@ -95,9 +93,7 @@ fn truncate() {
             }
             let actual = case.execute(false);
             if HOST == arch {
-                let mut expected = case.execute(true);
-                // The floating-point status comparison only covers QC.
-                expected.0.fpsr &= 1 << 27;
+                let expected = case.execute(true);
                 assert_eq!(actual, expected, "{:02x?}", case.bytes)
             }
         }
@@ -377,10 +373,7 @@ fn compare_float() {
             }
             let actual = case.execute(false);
             if arch == HOST {
-                let (mut expected, memory) = case.execute(true);
-                // The comparison produces NZCV or EFLAGS. Only QC is
-                // represented in the guest floating-point status here.
-                expected.fpsr &= 1 << 27;
+                let (expected, memory) = case.execute(true);
                 assert_eq!(actual, (expected, memory), "{:02x?}", case.bytes);
             }
         }
@@ -405,8 +398,7 @@ fn fixed_float() {
                 case.bytes = word.to_le_bytes().to_vec();
                 let actual = case.execute(false);
                 if HOST == Arch::Arm {
-                    let (mut expected, memory) = case.execute(true);
-                    expected.fpsr &= 1 << 27;
+                    let (expected, memory) = case.execute(true);
                     assert_eq!(actual, (expected, memory), "{word:08x}");
                 }
             }

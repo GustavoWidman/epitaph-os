@@ -294,6 +294,12 @@ impl Case {
                     }
                 };
                 vectors(&mut code, true);
+                let control = (std::mem::offset_of!(State, fpcr) as u32 / 8) << 10;
+                code.extend(0xd53b4405u32.to_le_bytes()); // MRS X5,FPCR
+                code.extend(0xd53b4427u32.to_le_bytes()); // MRS X7,FPSR
+                code.extend(0xa9bf1fe5u32.to_le_bytes()); // STP X5,X7,[SP,#-16]!
+                code.extend((0xf9400005 | control).to_le_bytes());
+                code.extend(0xd51b4405u32.to_le_bytes()); // MSR FPCR,X5
                 let status = (std::mem::offset_of!(State, fpsr) as u32 / 8) << 10;
                 code.extend((0xf9400005 | status).to_le_bytes());
                 code.extend(0xd51b4425u32.to_le_bytes()); // MSR FPSR,X5
@@ -306,6 +312,11 @@ impl Case {
                 code.extend(0xf9001405u32.to_le_bytes()); // STR X5,[X0,#40]
                 code.extend(0xd53b4425u32.to_le_bytes()); // MRS X5,FPSR
                 code.extend((0xf9000005 | status).to_le_bytes());
+                code.extend(0xd53b4405u32.to_le_bytes()); // MRS X5,FPCR
+                code.extend((0xf9000005 | control).to_le_bytes());
+                code.extend(0xa8c11fe5u32.to_le_bytes()); // LDP X5,X7,[SP],#16
+                code.extend(0xd51b4405u32.to_le_bytes()); // MSR FPCR,X5
+                code.extend(0xd51b4427u32.to_le_bytes()); // MSR FPSR,X7
                 vectors(&mut code, false);
                 for n in [1, 2, 3, 4] {
                     code.extend((0xf9000000u32 | (n << 10) | n).to_le_bytes())

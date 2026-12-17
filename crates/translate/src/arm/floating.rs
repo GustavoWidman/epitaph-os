@@ -8,15 +8,7 @@ pub(super) fn convert_integer(b: &Builder, i: &Word, d: u8, bits: u8, a: Value) 
     } else {
         [0, 2, 1, 3][i.field(19, 2) as usize]
     };
-    let value = if mode == 3 {
-        a
-    } else {
-        let (v, invalid, inexact) = crate::simd::round::integral(b, a, bits, Imm(mode));
-        let raised = b.alu(Or, invalid, b.alu(Shl, inexact, Imm(4)));
-        b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), raised));
-        v
-    };
-    put(b, d, b.truncate_float(bits, value, i.bits(), i.bit(16)))
+    put(b, d, b.arm_integer(bits, a, i.bits(), i.bit(16), mode))
 }
 
 pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8) -> bool {
@@ -66,6 +58,7 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
             } else {
                 Imm(4) // FRINTA, nearest with ties away from zero
             };
+            let a = b.arm_input(a, bits, Imm(1));
             let (result, invalid, inexact) = crate::simd::round::integral(b, a, bits, mode);
             let raised = if w & 0xffbffc00 == 0x1e274000 {
                 // Only FRINTX raises inexact for a discarded fraction.
@@ -73,8 +66,8 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
             } else {
                 invalid
             };
-            b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), raised));
-            scalar(result)
+            b.raise(raised);
+            scalar(b.default_nan(result, bits))
         }
         _ if w & 0xffbffc00 == 0x1e20c000 => scalar(b.low(a, bits - 1)),
         _ if w & 0xffbffc00 == 0x1e214000 => scalar(b.alu(Xor, a, Imm(1 << (bits - 1)))),
@@ -100,27 +93,19 @@ pub(super) fn scalar_math(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8
 /// zero and FMAX positive zero. The numeric forms ignore a single quiet
 /// NaN, while a signaling NaN always raises invalid and is quieted.
 fn extreme(b: &Builder, i: &Word, a: Value, c: Value, bits: u8) -> Value {
+    let [a, c] = [a, c].map(|v| b.arm_input(v, bits, Imm(1)));
     let min = i.bit(12);
     let [less, equal, unordered] = b.float_order(bits, a, c);
     let ordered = b.select(less, if min { a } else { c }, if min { c } else { a });
     let result = b.select(equal, b.alu(if min { Or } else { And }, a, c), ordered);
-    let quiet = if bits == 64 { 51 } else { 22 };
+    let quiet = crate::simd::quiet_bit(bits);
     let nan = b.nan(a, bits);
-    let signaling = |v| b.alu(And, b.nan(v, bits), b.invert(b.bit(v, quiet)));
+    let signaling = |v| b.signaling(v, bits);
     let invalid = b.alu(Or, signaling(a), signaling(c));
-    b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), invalid));
+    b.raise(invalid);
     let first = b.select(nan, a, c);
     let value = b.select(invalid, b.select(signaling(a), a, c), first);
-    let canonical = if bits == 64 {
-        0x7ff8000000000000
-    } else {
-        0x7fc00000
-    };
-    let mut value = b.select(
-        b.bit(Reg(crate::FPCR), 25),
-        Imm(canonical),
-        b.alu(Or, value, Imm(1 << quiet)),
-    );
+    let mut value = b.default_nan(b.alu(Or, value, Imm(1 << quiet)), bits);
     if i.bit(13) {
         let one = b.alu(Xor, nan, b.nan(c, bits));
         value = b.select(
@@ -144,16 +129,11 @@ pub(super) fn compare_lanes(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: 
         if half == 0 || !scalar && i.bit(30) {
             for bit in (0..if scalar { bits } else { 64 }).step_by(bits as usize) {
                 let lane = |r| b.low(b.alu(Shr, Reg(r + half), Imm(bit.into())), bits);
-                let (a, c) = (lane(x), lane(y));
+                let [a, c] = [lane(x), lane(y)].map(|v| b.arm_input(v, bits, Imm(1)));
                 let [greater, equal, unordered] = b.float_order(bits, c, a);
                 let yes = if !i.bit(29) {
-                    let quiet = if bits == 64 { 51 } else { 22 };
                     for v in [a, c] {
-                        invalid = b.alu(
-                            Or,
-                            invalid,
-                            b.alu(And, b.nan(v, bits), b.invert(b.bit(v, quiet))),
-                        );
+                        invalid = b.alu(Or, invalid, b.signaling(v, bits));
                     }
                     equal
                 } else {
@@ -170,7 +150,7 @@ pub(super) fn compare_lanes(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: 
         }
         b.write(dst + half, result);
     }
-    b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), invalid));
+    b.raise(invalid);
     Some(())
 }
 /// FCVTZS and FCVTZU in a SIMD register, scalar or packed.
@@ -182,7 +162,7 @@ pub(super) fn truncate_lanes(b: &Builder, i: &Word, dst: u8, x: u8, bits: u8) ->
     for half in 0..2 {
         let mut result = Imm(0);
         if half == 0 || (!single && i.bit(30)) {
-            let lane = |v| b.truncate_float(bits, b.low(v, bits), bits, i.bit(29));
+            let lane = |v| b.arm_integer(bits, b.low(v, bits), bits, i.bit(29), 3);
             let source = Reg(x + half);
             result = lane(source);
             if bits == 32 && !single {
@@ -235,4 +215,17 @@ pub(super) fn multiply_element(
         }
     }
     Some(())
+}
+
+pub(super) fn compare(b: &Builder, i: &Word, bits: u8, a: Value, c: Value, enabled: Value) {
+    let [a, c] = [a, c].map(|v| b.arm_input(v, bits, enabled));
+    let signals = |v| {
+        if i.bit(4) {
+            b.nan(v, bits)
+        } else {
+            b.signaling(v, bits)
+        }
+    };
+    b.raise(b.alu(And, enabled, b.alu(Or, signals(a), signals(c))));
+    b.compare_float(bits, a, c);
 }
