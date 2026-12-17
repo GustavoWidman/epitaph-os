@@ -585,9 +585,9 @@ impl Machine for Arm {
     }
 }
 
-pub(super) fn direct(from: usize, to: Option<usize>) -> Option<Vec<u8>> {
+pub(super) fn direct(from: usize, to: Option<usize>) -> Option<[u8; 4]> {
     let bytes = to.map_or(4, |addr| addr as i128 - from as i128);
-    Some(branch(i64::try_from(bytes).ok()?)?.to_le_bytes().to_vec())
+    Some(branch(i64::try_from(bytes).ok()?)?.to_le_bytes())
 }
 
 #[cfg(feature = "profile")]

@@ -12,7 +12,16 @@ struct Heap;
 static HEAP: Heap = Heap;
 
 const CLASSES: usize = PAGE.trailing_zeros() as usize + 1;
-static FREE: Lock<[usize; CLASSES]> = Lock::new([0; CLASSES]);
+struct Free {
+    heads: [usize; CLASSES],
+    page: usize,
+    end: usize,
+}
+static FREE: Lock<Free> = Lock::new(Free {
+    heads: [0; CLASSES],
+    page: 0,
+    end: 0,
+});
 
 fn size(layout: Layout) -> usize {
     layout
@@ -45,11 +54,24 @@ unsafe impl GlobalAlloc for Heap {
             return start as *mut u8;
         }
         let mut lists = FREE.lock();
-        let head = &mut lists[size.trailing_zeros() as usize];
-        if *head == 0 {
-            let Ok(page) = system::map(PAGE, READ | WRITE) else {
-                return core::ptr::null_mut();
-            };
+        let class = size.trailing_zeros() as usize;
+        if lists.heads[class] == 0 {
+            // Reserve pages in batches. Touch only the page being assigned
+            // to this size class, even for a process that exits immediately.
+            if lists.page == lists.end {
+                let mut len = 64 * PAGE;
+                let Some(base) = system::map(len, READ | WRITE).ok().or_else(|| {
+                    len = PAGE;
+                    system::map(len, READ | WRITE).ok()
+                }) else {
+                    return core::ptr::null_mut();
+                };
+                lists.page = base;
+                lists.end = base + len;
+            }
+            let page = lists.page;
+            lists.page += PAGE;
+            let head = &mut lists.heads[class];
             for block in (page..page + PAGE).step_by(size) {
                 // SAFETY: each free block fits a link and is owned by this list.
                 unsafe {
@@ -58,6 +80,7 @@ unsafe impl GlobalAlloc for Heap {
                 *head = block;
             }
         }
+        let head = &mut lists.heads[class];
         let result = *head;
         // SAFETY: a nonempty list starts with a block containing its successor.
         *head = unsafe { (result as *const usize).read() };
@@ -69,7 +92,7 @@ unsafe impl GlobalAlloc for Heap {
             unmap(p as usize, size);
         } else {
             let mut lists = FREE.lock();
-            let head = &mut lists[size.trailing_zeros() as usize];
+            let head = &mut lists.heads[size.trailing_zeros() as usize];
             // SAFETY: the caller has given up all uses of this block.
             unsafe {
                 p.cast::<usize>().write(*head);

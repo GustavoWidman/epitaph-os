@@ -11,13 +11,20 @@ pub(crate) fn publish(write: usize, execute: usize, len: usize) {
         asm!("mrs {}, ctr_el0",out(reg) ctr,options(nostack));
         let data = 4usize << ((ctr >> 16) & 15);
         let instruction = 4usize << (ctr & 15);
-        for p in ((write & !(data - 1))..write + len).step_by(data) {
-            asm!("dc cvau, {}",in(reg)p,options(nostack))
+        // IDC and DIC advertise coherence at the point of unification.
+        // Even with coherent caches the stores must complete before fetch.
+        if ctr & (1 << 28) == 0 {
+            for p in ((write & !(data - 1))..write + len).step_by(data) {
+                asm!("dc cvau, {}",in(reg)p,options(nostack))
+            }
         }
         asm!("dsb ish", options(nostack));
-        for p in ((execute & !(instruction - 1))..execute + len).step_by(instruction) {
-            asm!("ic ivau, {}",in(reg)p,options(nostack))
+        if ctr & (1 << 29) == 0 {
+            for p in ((execute & !(instruction - 1))..execute + len).step_by(instruction) {
+                asm!("ic ivau, {}",in(reg)p,options(nostack))
+            }
+            asm!("dsb ish", options(nostack));
         }
-        asm!("dsb ish", "isb", options(nostack));
+        asm!("isb", options(nostack));
     }
 }
