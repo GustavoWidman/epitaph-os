@@ -1,6 +1,6 @@
 //! Run the x86 sequences on host cores. Per-worker mailboxes delimit
 //! rounds without adding synchronization between the accesses under test.
-use super::{function, host, Arch, Code, State};
+use super::{function, modes, Arch, Mode, Program, State};
 use std::sync::atomic::{
     AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -25,7 +25,7 @@ enum Barrier {
 struct Line(AtomicU64);
 
 impl Test {
-    fn programs(self, barrier: Barrier) -> Vec<Code> {
+    fn programs(self, barrier: Barrier, mode: Mode) -> Vec<Program> {
         // RSI and RDX point to X and Y, exchanged on the other side.
         // RDI points at a different line for each worker, so the locked
         // operations themselves never transfer data between workers.
@@ -38,8 +38,7 @@ impl Test {
             Barrier::Fenced => &[0x0f, 0xae, 0xf0], // MFENCE
             Barrier::Locked => &[0xf0, 0x48, 0x83, 0x07, 0], // LOCK ADD [RDI],0
         };
-        let pair =
-            |a: &[u8], b: &[u8]| function(Arch::X86, &[a, fence, b].concat(), host::features());
+        let pair = |a: &[u8], b: &[u8]| function(Arch::X86, &[a, fence, b].concat(), mode);
         match self {
             Self::StoreBuffering => vec![pair(STORE_X, READ_Y), pair(STORE_X, READ_Y)],
             Self::LoadBuffering => vec![pair(READ_X, STORE_Y), pair(READ_X, STORE_Y)],
@@ -53,8 +52,8 @@ impl Test {
         }
     }
 
-    fn check(self, barrier: Barrier, rounds: u64) {
-        let code = self.programs(barrier);
+    fn check(self, barrier: Barrier, rounds: u64, mode: Mode) -> u64 {
+        let code = self.programs(barrier, mode);
         let (x, y, start) = (Line::default(), Line::default(), Line::default());
         let results: [Line; 4] = Default::default();
         let mut observed = 0;
@@ -114,20 +113,29 @@ impl Test {
         if !matches!(self, Self::StoreBuffering) || barrier != Barrier::Plain {
             assert_eq!(observed, 0, "{self:?} {barrier:?}");
         }
+        observed
     }
 }
 
 #[test]
 fn x86_ordering() {
     let rounds = std::env::var("EPITAPH_LITMUS_ROUNDS").map_or(1000, |n| n.parse().unwrap());
-    for test in [
-        Test::StoreBuffering,
-        Test::MessagePassing,
-        Test::LoadBuffering,
-        Test::IndependentReads,
-    ] {
-        for barrier in [Barrier::Plain, Barrier::Fenced, Barrier::Locked] {
-            test.check(barrier, rounds);
+    let mut observed = 0;
+    for mode in modes() {
+        for test in [
+            Test::StoreBuffering,
+            Test::MessagePassing,
+            Test::LoadBuffering,
+            Test::IndependentReads,
+        ] {
+            for barrier in [Barrier::Plain, Barrier::Fenced, Barrier::Locked] {
+                observed += test.check(barrier, rounds, mode);
+            }
         }
+    }
+    // A long stress run must distinguish ordinary store buffering from
+    // the forbidden outcomes. A short smoke run can miss it by chance.
+    if rounds >= 100_000 {
+        assert!(observed > 0, "no plain store buffering observed");
     }
 }
