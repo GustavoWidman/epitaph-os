@@ -2,70 +2,98 @@
 //! of lists. Only opening the first socket and changing attachments walk
 //! the hierarchy.
 
-use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU8, Ordering};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::{
+    net::IpAddr,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
-use bpf::skb;
+use bpf::skb::{self, Action};
 use cgroup::devices::{Filter, Hook, Program};
 use net::{ip::Datagram, Bytes, Packet};
 
 use super::{with_tree, Id, Tree};
-use crate::{
-    process,
-    sync::{IrqSpinLock, IrqSpinLockGuard},
-};
+use crate::{process, sync::Published};
 
 #[derive(Default)]
 struct Chain {
-    /// Zero for no programs, one for counting alone, two if a program can filter.
-    mode: AtomicU8,
-    programs: IrqSpinLock<Vec<Arc<Filter>>>,
+    /// Writers under the hierarchy lock publish before changing the stamp.
+    /// Its low bit distinguishes an empty list without a snapshot.
+    stamp: AtomicU64,
+    programs: Published<Vec<Arc<Filter>>>,
 }
 
 impl Chain {
     fn replace(&self, filters: Vec<Arc<Filter>>) {
-        let mode = if filters.is_empty() {
-            0
-        } else if only_counts(&filters) {
-            1
-        } else {
-            2
-        };
-        *self.programs.lock() = filters;
-        self.mode.store(mode, Ordering::Release);
+        let active = !filters.is_empty();
+        let next = (self.stamp.load(Ordering::Relaxed) & !1).wrapping_add(2);
+        if active || self.active() {
+            self.programs.lock().publish(filters);
+            self.stamp
+                .store(next | u64::from(active), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn version(&self) -> u64 {
+        self.stamp.load(Ordering::Acquire)
     }
 
     fn active(&self) -> bool {
-        self.mode.load(Ordering::Acquire) != 0
-    }
-
-    fn direct(&self) -> Option<Counts<'_>> {
-        if !self.active() {
-            return Some(Counts(None));
-        }
-        let filters = self.programs.lock();
-        only_counts(&filters).then_some(Counts(Some(filters)))
+        self.version() & 1 != 0
     }
 
     fn allows(&self, data: Data) -> bool {
         let mut allow = true;
-        for filter in self.programs.lock().iter() {
-            if let Program::Packet(p) = &filter.program {
-                // A denial does not suppress another program's accounting.
-                allow &= p.allows(&data);
+        if let Some(filters) = self.programs.get() {
+            for filter in filters.iter() {
+                if let Program::Packet(p) = &filter.program {
+                    // A denial does not suppress another program's accounting.
+                    allow &= p.allows(&data);
+                }
             }
         }
         allow
     }
+
+    fn specialize(&self, src: IpAddr, dst: IpAddr) -> Option<Action> {
+        let mut action = Action::accept();
+        if let Some(filters) = self.programs.get() {
+            for filter in filters.iter() {
+                let Program::Packet(p) = &filter.program else {
+                    return None;
+                };
+                action.append(p.for_flow(src, dst)?);
+            }
+        }
+        Some(action)
+    }
 }
 
-fn only_counts(filters: &[Arc<Filter>]) -> bool {
-    filters
-        .iter()
-        .all(|filter| matches!(&filter.program, Program::Packet(p) if p.only_counts()))
+/// Tied to a single connected pair. A negative result means the ordinary
+/// TCP path has to build segments and run the programs there.
+pub struct Direct {
+    stamps: [u64; 4],
+    data: Action,
+    ack: Action,
 }
 
-struct Counts<'a>(Option<IrqSpinLockGuard<'a, Vec<Arc<Filter>>>>);
+impl Direct {
+    fn valid(&self, stamps: [u64; 4]) -> bool {
+        self.stamps == stamps && self.data.valid() && self.ack.valid()
+    }
+
+    fn accepts(&self) -> bool {
+        self.data.accepts() && self.ack.accepts()
+    }
+
+    pub fn count(&self, packets: usize, bytes: usize, acks: usize, header: usize) {
+        self.data.count(packets as u64, bytes as u64);
+        if acks != 0 {
+            self.ack.count(acks as u64, (acks * header) as u64);
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct PacketFilters {
@@ -94,27 +122,49 @@ impl PacketFilters {
         })
     }
 
-    pub fn needs_segments(&self) -> bool {
-        self.ingress.mode.load(Ordering::Acquire) == 2
-            || self.egress.mode.load(Ordering::Acquire) == 2
+    pub fn active(&self) -> bool {
+        self.ingress.active() || self.egress.active()
     }
 
-    /// Hold the two lists through delivery so a concurrent attachment
-    /// cannot turn a count into an unchecked drop. Always take egress first.
-    pub fn direct<'a>(&'a self, peer: &'a Self) -> Option<impl FnOnce(usize, usize) + 'a> {
-        let out = self.egress.direct()?;
-        let input = peer.ingress.direct()?;
-        Some(move |packets, bytes| {
-            for list in [out, input] {
-                if let Some(filters) = list.0 {
-                    for filter in filters.iter() {
-                        if let Program::Packet(p) = &filter.program {
-                            p.count(packets as u64, bytes as u64);
-                        }
-                    }
-                }
-            }
-        })
+    /// A write cannot bypass a program that would reject either the data
+    /// or the acknowledgment. Leave all additions to the path that delivers.
+    #[inline]
+    pub fn direct<'a>(
+        &self,
+        peer: &Self,
+        cache: &'a mut Option<Box<Direct>>,
+        src: IpAddr,
+        dst: IpAddr,
+    ) -> Result<Option<&'a Direct>, ()> {
+        let stamps = [
+            self.egress.version(),
+            peer.ingress.version(),
+            peer.egress.version(),
+            self.ingress.version(),
+        ];
+        if stamps.iter().all(|s| s & 1 == 0) {
+            return Ok(None);
+        }
+        if cache.as_ref().is_none_or(|d| !d.valid(stamps)) {
+            *cache = self.resolve(peer, stamps, src, dst);
+        }
+        cache.as_deref().filter(|d| d.accepts()).map(Some).ok_or(())
+    }
+
+    #[cold]
+    fn resolve(
+        &self,
+        peer: &Self,
+        stamps: [u64; 4],
+        src: IpAddr,
+        dst: IpAddr,
+    ) -> Option<Box<Direct>> {
+        let mut data = self.egress.specialize(src, dst)?;
+        data.append(peer.ingress.specialize(src, dst)?);
+        let mut ack = peer.egress.specialize(dst, src)?;
+        ack.append(self.ingress.specialize(dst, src)?);
+        let direct = Direct { stamps, data, ack };
+        direct.valid(stamps).then(|| Box::new(direct))
     }
 
     pub fn sender(self: &Arc<Self>) -> Option<Arc<Self>> {
