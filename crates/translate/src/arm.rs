@@ -26,6 +26,8 @@ const NOP: u32 = 0xd503201f;
 const CNTFRQ_EL0: u32 = 0xd53be000;
 const CNTVCT_EL0: u32 = 0xd53be040;
 const CTR_EL0: u32 = 0xd53b0020;
+const DCZID_EL0: u32 = 0xd53b00e0;
+const DC_ZVA: u32 = 0xd50b7420;
 const ISB: u32 = 0xd5033fdf;
 const SVC: u32 = 0xd4000001;
 
@@ -109,8 +111,8 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             || w & 0xffe04c00 == 0xf8a04800
             || w & 0xffe00c00 == 0xf8800000
             || w & 0xff000000 == 0xd8000000 => {}
-        // DCZID_EL0.DZP advertises that DC ZVA is unavailable.
-        _ if w & 0xffffffe0 == 0xd53b00e0 => put(b, d, Imm(1 << 4)),
+        _ if w & !31 == DCZID_EL0 => put(b, d, Imm(memory::ZVA_WORDS_LOG2)),
+        _ if w & !31 == DC_ZVA => memory::zero_block(b, reg(d)),
         _ if w & 0x3fe00410 == 0x3a400000 => {
             let op = if i.bit(30) { Sub } else { Add };
             let x = b.low(reg(n), bits);

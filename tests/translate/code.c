@@ -100,6 +100,17 @@ int main(void){
     enum { CLOCK_GETTIME = 228 };
 #endif
     if (syscall(CLOCK_GETTIME,1,code+8) || run()!=19) return 15;
+#ifdef __aarch64__
+    // A cache block zero is also a write to a translated page.
+    word dczid;
+    __asm__ volatile("mrs %0,dczid_el0" : "=r"(dczid));
+    if (!(dczid & 16) && (dczid & 15) >= 2 && (dczid & 15) <= 10) {
+        __asm__ volatile("dc zva,%0; dsb ish" :: "r"(code+1) : "memory");
+        if (code[0] || code[1] || code[2]) return 16;
+        initialize(code,19);
+        if (run()!=19) return 17;
+    }
+#endif
     if (mprotect(code,PAGE,RX) || run()!=19) return 6;
     int child=fork();
     if (child==0){code[1]=instruction(23); _exit(99);}

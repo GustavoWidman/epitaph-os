@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// DCZID_EL0 counts words. A naturally aligned 64-byte block never
+/// crosses a page. All eight stores see the same page permissions.
+pub(super) const ZVA_WORDS_LOG2: u64 = 4;
+
+pub(super) fn zero_block(b: &Builder, address: Value) {
+    const BYTES: u64 = 4 << ZVA_WORDS_LOG2;
+    let start = b.alu(And, address, Imm(!(BYTES - 1)));
+    for offset in (0..BYTES).step_by(8) {
+        b.store(b.alu(Add, start, Imm(offset)), 64, Imm(0));
+    }
+}
+
 fn transfer(b: &Builder, addr: Value, r: u8, bits: u8, load: bool, vector: bool) {
     if vector {
         let lo = crate::VECTOR + 2 * r;

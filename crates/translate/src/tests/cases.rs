@@ -584,3 +584,14 @@ fn x86_pop_flags_preserves_the_user_mode_interrupt_flag() {
     assert_eq!(cpu.slots[4], 32);
     assert_eq!(&cpu.memory[32..40], &0x240ed7u64.to_le_bytes());
 }
+
+#[test]
+fn arm_zeroes_only_the_block_containing_the_address() {
+    let mut cpu = Cpu::new();
+    cpu.memory.fill(0xff);
+    cpu.slots[3] = 127;
+    cpu.run(Arm, &0xd50b7423u32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.memory[..64], [0xff; 64]);
+    assert_eq!(cpu.memory[64..128], [0; 64]);
+    assert_eq!(cpu.memory[128..], [0xff; 128]);
+}
