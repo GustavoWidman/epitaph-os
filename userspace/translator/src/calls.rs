@@ -1,0 +1,33 @@
+//! The kernel decodes the program's Linux call numbers and arguments.
+use crate::{ABI, GUEST, SP};
+use abi::Sysno;
+use epitaph::{translation::program_call, Error};
+use translate::{Arch, State};
+
+pub fn handle(s: &mut State) {
+    let (number, mut args) = match GUEST {
+        Arch::X86 => (s.r[0], [7, 6, 2, 10, 8, 9].map(|r| s.r[r])),
+        Arch::Arm => (s.r[8], [0, 1, 2, 3, 4, 5].map(|r| s.r[r])),
+    };
+    let number = number as u32;
+    let op = ABI.sysno(number);
+    if op == Some(Sysno::sigaltstack) {
+        args[2] = s.r[SP];
+    }
+    let result = match op {
+        Some(Sysno::arch_prctl) => match args[0] {
+            0x1002 if args[1] < epitaph::translation::START => {
+                s.tls = args[1];
+                Ok(0)
+            }
+            0x1003 if crate::access::write(args[1], &s.tls) => Ok(0),
+            0x1003 => Err(Error(14)),
+            _ => Err(Error(22)),
+        },
+        Some(Sysno::clone | Sysno::clone3 | Sysno::vfork) | None => Err(Error(38)),
+        // SAFETY: the kernel consumes the program's register arguments.
+        // Calls that replace the translator's stack are handled separately.
+        _ => unsafe { program_call(number.into(), args) },
+    };
+    s.r[0] = result.unwrap_or_else(|e| (-i64::from(e.0)) as u64);
+}

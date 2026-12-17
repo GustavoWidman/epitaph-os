@@ -75,13 +75,13 @@ pub(super) struct Node {
     pub targets: Vec<u64>,
 }
 
-fn graph<'a>(
+fn graph<B: AsRef<[u8]>>(
     guest: Arch,
     host: Arch,
     features: Features,
     start: u64,
     tier: Tier<'_>,
-    fetch: impl Fn(u64) -> Option<&'a [u8]>,
+    fetch: impl Fn(u64) -> Option<B>,
 ) -> Result<Vec<Node>, Illegal> {
     let mut nodes = Vec::new();
     let mut queue = vec![start];
@@ -96,7 +96,7 @@ fn graph<'a>(
         let pc = queue[cursor];
         cursor += 1;
         let Some((mut instructions, exit)) =
-            fetch(pc).and_then(|b| decode_for(guest, host, features, pc, b).ok())
+            fetch(pc).and_then(|b| decode_for(guest, host, features, pc, b.as_ref()).ok())
         else {
             if pc == start {
                 return Err(Illegal { pc });
@@ -232,14 +232,14 @@ pub fn unit<'a>(
 /// Translate with an entry countdown or a snapshot of successor counts.
 /// When a countdown reaches zero, execution returns before the first
 /// instruction, with the PC identifying the unit to replace.
-pub fn tiered_unit<'a>(
+pub fn tiered_unit<B: AsRef<[u8]>>(
     guest: Arch,
     host: Arch,
     mut features: Features,
     pc: u64,
     base: usize,
     tier: Tier<'_>,
-    fetch: impl Fn(u64) -> Option<&'a [u8]>,
+    fetch: impl Fn(u64) -> Option<B>,
 ) -> Result<Unit, Illegal> {
     let mut nodes = graph(guest, host, features, pc, tier, fetch)?;
     let native = guest == Arch::X86 && host == Arch::Arm;

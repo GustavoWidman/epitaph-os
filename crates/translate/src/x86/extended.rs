@@ -39,8 +39,7 @@ impl Reader<'_> {
         let extended = b.alu(Eq, leaf, Imm(0x8000_0000));
         let features = b.alu(Eq, leaf, Imm(0x8000_0001));
         let vendor = |name| Imm(u32::from_le_bytes(name).into());
-        // EDX. FPU, CX8, CMOV, MMX, FXSR, SSE and SSE2.
-        const BASE: u64 = 1 | 1 << 8 | 1 << 15 | 1 << 23 | 1 << 24 | 1 << 25 | 1 << 26;
+
         // ECX. SSE3, SSSE3, CX16, SSE4.1, SSE4.2 and POPCNT.
         const V2: u64 = 1 | 1 << 9 | 1 << 13 | 1 << 19 | 1 << 20 | 1 << 23;
         const PCLMUL: u64 = 1 << 1;
@@ -70,7 +69,7 @@ impl Reader<'_> {
                 vendor(*b"aphO"),
                 b.select(
                     version,
-                    Imm(BASE),
+                    Imm(crate::X86_HWCAP),
                     b.select(features, Imm(LONG_MODE | SYSCALL), Imm(0)),
                 ),
             ),

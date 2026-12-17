@@ -42,7 +42,7 @@ jobs:
           cache: lint
       - name: Require lockfiles that match the manifests
         run: |
-          for workspace in . userspace/init userspace/tests userspace/tests/rust; do
+          for workspace in . userspace/init userspace/tests userspace/tests/rust userspace/translator; do
             cargo metadata --locked --format-version 1 --manifest-path $workspace/Cargo.toml > /dev/null
           done
       - name: Format and lints

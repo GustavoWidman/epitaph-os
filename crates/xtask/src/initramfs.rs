@@ -84,6 +84,7 @@ fn add_service_manager(tree: &mut Tree, file: &Path) -> Result<(), String> {
 
 /// The name in /tests and the host file that provides it.
 pub(crate) enum TestFile {
+    Tool(String, PathBuf),
     File(String, PathBuf),
     Applet(String, PathBuf),
 }
@@ -307,6 +308,9 @@ pub(crate) fn add_tests(
     tree.insert("tests".to_string(), Node::directory(0o755));
     for test in tests {
         match test {
+            TestFile::Tool(name, file) => {
+                tree.insert(format!("bin/{name}"), Node::file(0o755, read(file)?));
+            }
             TestFile::File(name, file) => {
                 tree.insert(format!("tests/{name}"), Node::file(0o755, read(file)?));
             }

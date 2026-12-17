@@ -4,6 +4,7 @@
 pub use abi::native::*;
 
 mod call;
+pub use call::call;
 pub mod translation;
 
 use core::{fmt, time::Duration};
