@@ -505,6 +505,11 @@ impl Connection {
         self.receive.peek(offset, max)
     }
 
+    /// Whether a read needs output to advertise a window update.
+    pub fn window_update_pending(&self) -> bool {
+        self.ack_now
+    }
+
     /// Reading made room: tell the peer once the window grew enough to be
     /// worth a segment, RFC 9293's receiver-side silly window avoidance.
     fn check_window_update(&mut self) {

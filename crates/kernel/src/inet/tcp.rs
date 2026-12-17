@@ -1320,10 +1320,13 @@ impl TcpSocket {
             state.options.common.read_bytes(peek, taken);
             if !peek {
                 *waiting = state.tell_read();
+                // A read that needs no window update changes no deadline.
                 if let Phase::Connected(connection) = &mut state.phase {
-                    connection.output(now(), &mut out.from(sender));
+                    if connection.window_update_pending() {
+                        connection.output(now(), &mut out.from(sender));
+                        self.arm(state);
+                    }
                 }
-                self.arm(state);
             }
             return Ok(Take::Data(count));
         }
