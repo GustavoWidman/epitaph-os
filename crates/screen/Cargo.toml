@@ -6,3 +6,7 @@ license.workspace = true
 
 [dependencies]
 unicode-width = { version = "0.2", default-features = false }
+
+[[bench]]
+name = "console"
+harness = false
