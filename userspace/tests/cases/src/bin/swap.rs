@@ -18,6 +18,7 @@ use std::os::unix::fs::FileExt;
 use std::process::Command;
 use std::time::Instant;
 
+use cases::corefile::{self, CoreFile};
 use cases::groups::{spawn_in, Group};
 use cases::memory::{check, Region, MAP_ANONYMOUS, MAP_PRIVATE, PAGE, PROT_READ, PROT_RW};
 use cases::raw::{at, call, text, Sys};
@@ -59,6 +60,8 @@ const SWAPS_HEAD: &str = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
 
 /// What the swap files of the cases are called on the root.
 const SWAP_FILE: &str = "/swapfile";
+/// Where `swap::peek` has a core dump written.
+const CORE: &str = "/tmp/swap-core";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -819,7 +822,7 @@ fn lock(disk: &str) {
 
 /// Another process reads and writes pages on swap with
 /// `process_vm_readv`, `process_vm_writev`, `/proc/<pid>/mem` and
-/// `PTRACE_PEEKDATA`.
+/// `PTRACE_PEEKDATA`, and a core dump holds them.
 fn peek(disk: &str) {
     let area = Area::on(disk, 0);
     let pages = 4096;
@@ -948,6 +951,37 @@ fn peek(disk: &str) {
     close(stop);
     check("the child", sys::exit_code(sys::wait(child)), Some(0));
     drop(region);
+
+    // The core dump of a process with pages on swap holds them.
+    let pattern = corefile::get(corefile::PATTERN);
+    corefile::set(corefile::PATTERN, CORE);
+    let _ = fs::remove_file(CORE);
+    let pages = 1024;
+    let region = private(pages);
+    let child = sys::spawn(|| {
+        corefile::limit(u64::MAX);
+        fill(&region, 0..pages, 44);
+        page_out(&region, 0..pages);
+        corefile::end_by(corefile::SIGABRT)
+    });
+    let status = sys::wait(child);
+    corefile::set(corefile::PATTERN, &pattern);
+    check(
+        "the status of the child that dumped core",
+        status,
+        corefile::SIGABRT | corefile::DUMPED,
+    );
+    let core = CoreFile::open(CORE);
+    let _ = fs::remove_file(CORE);
+    let dumped = core
+        .memory(region.at as u64, pages * PAGE)
+        .unwrap_or_else(|| fail("the core file leaves out the pages on swap"));
+    for (index, chunk) in dumped.chunks(8).enumerate() {
+        let (page, at) = (index / WORDS, index % WORDS);
+        if u64::from_ne_bytes(chunk.try_into().unwrap()) != word(44, page, at) {
+            fail(format!("the core file has word {at} of page {page} wrong"));
+        }
+    }
     area.off();
 }
 
