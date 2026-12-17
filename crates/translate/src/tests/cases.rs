@@ -609,3 +609,25 @@ fn arm_shift_accumulate_rotates_both_words() {
         values.map(|v| v.rotate_left(17))
     );
 }
+
+#[test]
+fn x86_absolute_moves_stack_destinations_and_locked_bits() {
+    let mut cpu = Cpu::new();
+    cpu.slots[4] = 32;
+    cpu.memory[32] = 7;
+    cpu.run(X86, &[0x8f, 0x44, 0x24, 8]).unwrap();
+    assert_eq!((cpu.slots[4], cpu.memory[48]), (40, 7));
+    cpu.run(X86, &[0x48, 0xa1, 48, 0, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    assert_eq!(cpu.slots[0], 7);
+    cpu.run(X86, &[0x67, 0xa2, 64, 0, 0, 0]).unwrap();
+    assert_eq!(cpu.memory[64], 7);
+    cpu.slots[0] = 64;
+    for (group, expected, carry) in [(5, 15, 0), (6, 7, 1), (7, 15, 0)] {
+        cpu.run(X86, &[0xf0, 0x0f, 0xba, group << 3, 3]).unwrap();
+        assert_eq!(
+            (cpu.memory[64], cpu.slots[crate::C as usize]),
+            (expected, carry)
+        );
+    }
+}

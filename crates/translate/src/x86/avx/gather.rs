@@ -11,7 +11,9 @@ fn slot(r: u8, bit: u16) -> u8 {
 impl Reader<'_> {
     pub(super) fn gather(&mut self, v: &Vex) -> Option<()> {
         let mut vsib = (0, 0);
-        let (dst, Operand::Memory(base, false)) = self.address_operand(64, Some(&mut vsib))? else {
+        let (dst, Operand::Memory(base, false)) =
+            self.address_operand(64, Some(&mut vsib), Reg(RSP))?
+        else {
             return None;
         };
         let (index, scale) = vsib;

@@ -137,9 +137,14 @@ impl Reader<'_> {
         (r & 7) | ((self.rex & 1) << 3)
     }
     fn modrm(&mut self, bits: u8) -> Option<(u8, Operand)> {
-        self.address_operand(bits, None)
+        self.address_operand(bits, None, Reg(RSP))
     }
-    fn address_operand(&mut self, bits: u8, vsib: Option<&mut (u8, u8)>) -> Option<(u8, Operand)> {
+    fn address_operand(
+        &mut self,
+        bits: u8,
+        vsib: Option<&mut (u8, u8)>,
+        sp: Value,
+    ) -> Option<(u8, Operand)> {
         let byte = self.byte()?;
         let mode = byte >> 6;
         let reg = ((byte >> 3) & 7) | ((self.rex & 4) << 1);
@@ -152,7 +157,13 @@ impl Reader<'_> {
         let sib = byte & 7 == 4;
         let base = if sib { self.byte()? } else { byte };
         let absent = mode == 0 && base & 7 == 5;
-        let mut addr = if absent { Imm(0) } else { Reg(self.ext(base)) };
+        let mut addr = if absent {
+            Imm(0)
+        } else if self.ext(base) == RSP {
+            sp
+        } else {
+            Reg(self.ext(base))
+        };
         if sib {
             let index = ((base >> 3) & 7) | ((self.rex & 2) << 2);
             if let Some(out) = vsib {
@@ -311,12 +322,38 @@ impl Reader<'_> {
                 self.arithmetic(op >> 3, dest, y, bits)?
             }
             0x50..=0x57 if !self.word => self.push(Reg(self.ext(op))),
-            0x58..=0x5f if !self.word => {
-                let r = self.ext(op);
-                b.stack.set(Some(crate::ir::Stack::Pop(r)));
-                b.write(r, b.load(Reg(RSP), 64));
-                if r != RSP {
-                    b.write(RSP, b.alu(Add, Reg(RSP), Imm(8)))
+            0x58..=0x5f | 0x8f => {
+                // POP addresses its memory destination after advancing
+                // RSP. A faulting store must leave RSP unchanged.
+                let bits = if self.word { 16 } else { 64 };
+                let next = b.alu(Add, Reg(RSP), Imm(u64::from(bits / 8)));
+                let rm = if op == 0x8f {
+                    let (group, rm) = self.address_operand(bits, None, next)?;
+                    if group & 7 != 0 {
+                        return None;
+                    }
+                    rm
+                } else {
+                    Register(self.ext(op))
+                };
+                if let Register(r) = rm {
+                    if bits == 64 {
+                        b.stack.set(Some(crate::ir::Stack::Pop(r)));
+                    }
+                }
+                let value = b.load(Reg(RSP), bits);
+                if matches!(rm, Register(RSP)) {
+                    b.write(
+                        RSP,
+                        if bits == 64 {
+                            value
+                        } else {
+                            b.alu(Insert { at: 0, bits }, next, value)
+                        },
+                    );
+                } else {
+                    self.put(rm, bits, value);
+                    b.write(RSP, next);
                 }
             }
             0x63 if width == 64 => {
@@ -382,6 +419,15 @@ impl Reader<'_> {
                 width,
                 b.alu(Sar, b.signed(Reg(RAX), width), Imm(63)),
             ),
+            0xa0..=0xa3 => {
+                let address = self.imm(if self.short_addr { 32 } else { 64 })?;
+                let mem = Operand::Memory(Imm(address), false);
+                if op & 2 == 0 {
+                    self.put(Register(RAX), bits, self.get(mem, bits));
+                } else {
+                    self.put(mem, bits, Reg(RAX));
+                }
+            }
             0xa4..=0xa7 | 0xaa..=0xaf => self.string(op, bits),
             0xc0 | 0xc1 | 0xd0..=0xd3 => self.shift(op, bits)?,
             0xa8 | 0xa9 => {
