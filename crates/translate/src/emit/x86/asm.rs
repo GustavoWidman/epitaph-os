@@ -11,7 +11,7 @@ pub(super) const STORE: u8 = 0x89;
 
 impl X86 {
     fn bytes(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes)
+        self.code.extend_from_slice(bytes)
     }
     pub(super) fn load(
         &mut self,
@@ -25,12 +25,12 @@ impl X86 {
         let rex =
             0x40 | (u8::from(bits == 64) << 3) | (dst >> 3) << 2 | (idx >> 3) << 1 | base >> 3;
         if rex != 0x40 {
-            self.0.push(rex)
+            self.code.push(rex)
         }
         match bits {
             8 => self.bytes(&[0x0f, 0xb6]),
             16 => self.bytes(&[0x0f, 0xb7]),
-            32 | 64 => self.0.push(0x8b),
+            32 | 64 => self.code.push(0x8b),
             _ => unreachable!(),
         }
         let mode = if offset == 0 && base & 7 != 5 {
@@ -41,13 +41,13 @@ impl X86 {
             2
         };
         let sib = index.is_some() || base & 7 == 4;
-        self.0
+        self.code
             .push(mode << 6 | (dst & 7) << 3 | if sib { 4 } else { base & 7 });
         if sib {
-            self.0.push(scale << 6 | (idx & 7) << 3 | base & 7)
+            self.code.push(scale << 6 | (idx & 7) << 3 | base & 7)
         }
         match mode {
-            1 => self.0.push(offset as u8),
+            1 => self.code.push(offset as u8),
             2 => self.bytes(&offset.to_le_bytes()),
             _ => {}
         }
@@ -67,12 +67,12 @@ impl X86 {
         let opcode = if short { 0x83 } else { 0x81 };
         if let Some(r) = self.reg(dst) {
             if bits == 64 || r >= 8 {
-                self.0.push(0x40 | u8::from(bits == 64) << 3 | r >> 3)
+                self.code.push(0x40 | u8::from(bits == 64) << 3 | r >> 3)
             }
             self.bytes(&[opcode, 0xc0 | group << 3 | (r & 7)]);
         } else if let Place::State(r) = dst {
             if bits == 64 {
-                self.0.push(0x48)
+                self.code.push(0x48)
             } else if group != 7 {
                 return false;
             }
@@ -87,7 +87,7 @@ impl X86 {
             return false;
         }
         if short {
-            self.0.push(k as u8)
+            self.code.push(k as u8)
         } else {
             self.bytes(&k.to_le_bytes())
         }
@@ -95,36 +95,36 @@ impl X86 {
     }
     pub(super) fn push(&mut self, r: u8) {
         if r >= 8 {
-            self.0.push(0x41)
+            self.code.push(0x41)
         }
-        self.0.push(0x50 | (r & 7))
+        self.code.push(0x50 | (r & 7))
     }
     pub(super) fn pop(&mut self, r: u8) {
         if r >= 8 {
-            self.0.push(0x41)
+            self.code.push(0x41)
         }
-        self.0.push(0x58 | (r & 7))
+        self.code.push(0x58 | (r & 7))
     }
     pub(super) fn jump_equal(&mut self, equal: bool) -> usize {
-        self.0.push(if equal { 0x74 } else { 0x75 });
-        let field = self.0.len();
-        self.0.push(0);
+        self.code.push(if equal { 0x74 } else { 0x75 });
+        let field = self.code.len();
+        self.code.push(0);
         field
     }
     pub(super) fn bind_short(&mut self, field: usize) {
-        let displacement = i8::try_from(self.0.len() - field - 1).unwrap();
-        self.0[field] = displacement as u8;
+        let displacement = i8::try_from(self.code.len() - field - 1).unwrap();
+        self.code[field] = displacement as u8;
     }
     pub(super) fn return_pop(&mut self, n: u16) {
         if n == 0 {
-            self.0.push(0xc3)
+            self.code.push(0xc3)
         } else {
-            self.0.push(0xc2);
+            self.code.push(0xc2);
             self.bytes(&n.to_le_bytes());
         }
     }
     pub(super) fn call_relative(&mut self) -> usize {
-        let at = self.0.len();
+        let at = self.code.len();
         self.bytes(&[0xe8, 0, 0, 0, 0]);
         at
     }
@@ -148,9 +148,9 @@ impl X86 {
         match from {
             Place::Immediate(x) if u32::try_from(x).is_ok() => {
                 if dst >= 8 {
-                    self.0.push(0x41)
+                    self.code.push(0x41)
                 }
-                self.0.push(0xb8 + (dst & 7));
+                self.code.push(0xb8 + (dst & 7));
                 self.bytes(&(x as u32).to_le_bytes());
             }
             Place::Immediate(x) => {
@@ -161,7 +161,7 @@ impl X86 {
         }
     }
     pub(super) fn memory(&mut self, opcode: u8, reg: u8, place: Place) {
-        if let (Some(_), Place::State(slot)) = (self.1, place) {
+        if let (Some(_), Place::State(slot)) = (self.epilogue, place) {
             if let Some(&(_, host)) = registers(Arch::X86).iter().find(|&&(g, _)| g == slot) {
                 self.bytes(&[0x48 | (host >> 3), opcode, 0xc0 | (reg << 3) | (host & 7)]);
                 return;
@@ -174,7 +174,7 @@ impl X86 {
         let reg = reg & 7;
         let offset = match place {
             Place::State(r) => {
-                self.0.push(0x87 | (reg << 3));
+                self.code.push(0x87 | (reg << 3));
                 usize::from(r) * 8
             }
             Place::Stack(n) => {
@@ -197,7 +197,7 @@ impl X86 {
         let Some(cc) = code else {
             return self.jump(true);
         };
-        let at = self.0.len();
+        let at = self.code.len();
         self.bytes(&[0x0f, 0x80 | cc, 0, 0, 0, 0]);
         at
     }
@@ -205,39 +205,39 @@ impl X86 {
         if conditional {
             self.bytes(&[0x48, 0x85, 0xc0]);
         }
-        let at = self.0.len();
+        let at = self.code.len();
         if conditional {
             self.bytes(&[0x0f, 0x85]);
         } else {
-            self.0.push(0xe9)
+            self.code.push(0xe9)
         }
         self.bytes(&[0; 4]);
         at
     }
     pub(super) fn assemble_patch(&mut self, at: usize, to: usize) {
-        let end = at + if self.0[at] == 0x0f { 6 } else { 5 };
+        let end = at + if self.code[at] == 0x0f { 6 } else { 5 };
         let distance = i32::try_from(to as i64 - end as i64).unwrap();
-        self.0[end - 4..end].copy_from_slice(&distance.to_le_bytes());
+        self.code[end - 4..end].copy_from_slice(&distance.to_le_bytes());
     }
     pub(super) fn multiply_add(&mut self, wide: bool, b: u8, acc: u8) {
         for (src, opcode) in [(b, &[0x0f, 0xaf][..]), (acc, &[0x03][..])] {
             let r = self.reg(Place::State(src));
             let rex = 0x40 | u8::from(wide) << 3 | r.unwrap_or(0) >> 3;
             if rex != 0x40 {
-                self.0.push(rex)
+                self.code.push(rex)
             }
             self.bytes(opcode);
             if let Some(r) = r {
-                self.0.push(0xc0 | (r & 7));
+                self.code.push(0xc0 | (r & 7));
             } else {
-                self.0.push(0x87);
+                self.code.push(0x87);
                 self.bytes(&(u32::from(src) * 8).to_le_bytes());
             }
         }
     }
     pub(super) fn arithmetic_pair(&mut self, op: Arithmetic) {
         if op.bits == 64 {
-            self.0.push(0x48)
+            self.code.push(0x48)
         }
         let opcode = match op.op {
             Add => 0x01,
@@ -265,7 +265,7 @@ impl X86 {
             if alu == And && k == u32::MAX as u64 {
                 self.materialize(dst, a);
                 if dst >= 8 {
-                    self.0.push(0x45)
+                    self.code.push(0x45)
                 }
                 self.bytes(&[0x89, rm | (dst & 7) << 3]);
                 return true;
@@ -419,7 +419,7 @@ impl X86 {
     }
     pub(super) fn push_immediate(&mut self, word: u32) {
         const PUSH: u8 = 0x68;
-        self.0.push(PUSH);
+        self.code.push(PUSH);
         self.bytes(&word.to_le_bytes());
     }
     pub(super) fn mfence(&mut self) {
@@ -430,8 +430,8 @@ impl X86 {
     }
     pub(super) fn divide_by_cx(&mut self, bits: u8, signed: bool) {
         match bits {
-            16 => self.0.push(0x66),
-            64 => self.0.push(0x48),
+            16 => self.code.push(0x66),
+            64 => self.code.push(0x48),
             _ => {}
         }
         let group = if signed { 0xf9 } else { 0xf1 };
@@ -440,7 +440,7 @@ impl X86 {
     pub(super) fn width_prefix(&mut self, bits: u8, reg: u8, rm: u8) {
         let rex = 0x40 | u8::from(bits == 64) << 3 | (reg >> 3) << 2 | rm >> 3;
         if rex != 0x40 {
-            self.0.push(rex);
+            self.code.push(rex);
         }
     }
     pub(super) fn rotate_or_shift(&mut self, op: Shifted, dst: u8) {
@@ -491,15 +491,15 @@ impl X86 {
 
 impl X86 {
     pub(super) fn locked_pair(&mut self, bits: u8) {
-        self.0.push(0xf0);
+        self.code.push(0xf0);
         if bits == 64 {
-            self.0.push(0x48)
+            self.code.push(0x48)
         }
         self.bytes(&[0x0f, 0xc7, 0x0e]);
     }
     pub(super) fn atomic_source(&mut self, kind: Atomic, bits: u8) {
         if !matches!(kind, Atomic::Swap) {
-            self.0.push(0xf0)
+            self.code.push(0xf0)
         }
         self.operand_size(bits);
         let wide = u8::from(bits != 8);
@@ -512,8 +512,8 @@ impl X86 {
     }
     fn operand_size(&mut self, bits: u8) {
         match bits {
-            16 => self.0.push(0x66),
-            64 => self.0.push(0x48),
+            16 => self.code.push(0x66),
+            64 => self.code.push(0x48),
             _ => {}
         }
     }
@@ -536,15 +536,15 @@ impl X86 {
         self.binary(opcode, 6, 1);
     }
     pub(super) fn locked_candidate(&mut self, bits: u8) {
-        self.0.push(0xf0);
+        self.code.push(0xf0);
         if bits == 8 {
-            self.0.push(0x40);
+            self.code.push(0x40);
         }
         self.operand_size(bits);
         self.bytes(&[0x0f, 0xb0 | u8::from(bits != 8), 0x32]);
     }
     pub(super) fn retry_mismatch(&mut self, retry: usize) {
-        let back = (self.0.len() + 2 - retry) as u8;
+        let back = (self.code.len() + 2 - retry) as u8;
         self.bytes(&[0x75, back.wrapping_neg()])
     }
 }

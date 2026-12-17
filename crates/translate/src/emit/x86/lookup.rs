@@ -40,7 +40,7 @@ impl X86 {
         self.bind_short(empty);
         self.bind_short(miss);
         if let Some(at) = pending {
-            self.patch(at, self.0.len());
+            self.patch(at, self.code.len());
         }
         self.memory(STORE, 0, Place::State(crate::PC));
         ret

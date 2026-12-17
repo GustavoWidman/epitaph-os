@@ -4,6 +4,7 @@
 mod elements;
 mod floating;
 mod integer;
+mod lanes;
 mod memory;
 mod vector;
 use elements::structures;

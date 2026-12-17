@@ -19,7 +19,7 @@ impl X86 {
     pub(super) fn scalar_number(&mut self, s: crate::simd::Scalar) -> Option<usize> {
         use super::Machine;
 
-        if self.1.is_none() || s.guest != crate::Arch::Arm {
+        if self.epilogue.is_none() || s.guest != crate::Arch::Arm {
             return None;
         }
         let flush = self.flush_enabled();
@@ -30,8 +30,8 @@ impl X86 {
         let unordered = self.condition(Some(10));
         self.movdqu(false, 0, s.dst);
         let done = self.jump(false);
-        self.patch(unordered, self.0.len());
-        self.patch(flush, self.0.len());
+        self.patch(unordered, self.code.len());
+        self.patch(flush, self.code.len());
         Some(done)
     }
 }

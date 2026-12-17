@@ -76,6 +76,7 @@ trait Machine {
     }
     fn environment(&mut self, enter: bool);
     fn arm_environment(&mut self, enter: bool);
+    fn arm_next_lane(&mut self) {}
     fn compare_fast(&mut self, _: crate::simd::Comparison) -> Option<usize> {
         None
     }
@@ -257,7 +258,14 @@ fn body<M: Machine>(
             Value::Reg(r) => Place::State(r),
             Value::Temp(t) => map[t],
         };
+        let mut arithmetic = false;
         for (t, s) in i.steps.iter().enumerate().filter(|(_, s)| s.live) {
+            if i.arm_fp && matches!(s.op, Op::Float(..) | Op::Sse(..) | Op::SignedFloat(_)) {
+                if arithmetic {
+                    m.arm_next_lane();
+                }
+                arithmetic = true;
+            }
             if matches!(s.op, Op::MaskedStore { .. } | Op::ProbeWrite) {
                 let (skip, op, data) = match s.op {
                     Op::MaskedStore { bits, disabled } => (disabled, Op::Store(bits, 0), s.args[1]),

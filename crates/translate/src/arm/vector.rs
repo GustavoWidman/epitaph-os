@@ -17,6 +17,12 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
     };
     let a = b.low(Reg(x), bits);
     let c = b.low(Reg(y), bits);
+    if ((w >> 24 == 0x1e || w & 0xffa0fc00 == 0x7ea0d400) && scalar_math(b, i, dst, x, y, bits))
+        || super::lanes::integer(b, i, dst, x, y).is_some()
+        || super::lanes::floating(b, i, dst, x, y).is_some()
+    {
+        return Some(());
+    }
     match w {
         _ if matches!(w & 0x9f20fc00, 0x0e20c000 | 0x0e208000 | 0x0e20a000) => {
             multiply_long(b, i, dst, x, y)?
@@ -248,8 +254,6 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             compare(b, i, bits, a, c, enabled);
             condition_flags(b, i, enabled)
         }
-        _ if (w >> 24 == 0x1e || w & 0xffa0fc00 == 0x7ea0d400)
-            && scalar_math(b, i, dst, x, y, bits) => {}
         _ if matches!(w & 0xbfa0fc00, 0x0e20e400 | 0x2e20e400 | 0x2ea0e400)
             || matches!(w & 0xffa0fc00, 0x5e20e400 | 0x7e20e400 | 0x7ea0e400) =>
         {
@@ -492,8 +496,8 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
                     0x0ea01c00 => Some(P::Or),
                     0x2e201c00 => Some(P::Xor),
                     0x0e601c00 => Some(P::Bic),
-                    0x2e206c00 | 0x0e606c00 => Some(P::Min),
-                    0x2e206400 | 0x0e606400 => Some(P::Max),
+                    0x2e206c00 | 0x0e606c00 => Some(P::Min(!i.bit(29))),
+                    0x2e206400 | 0x0e606400 => Some(P::Max(!i.bit(29))),
                     _ => match packed {
                         0x0e208400 => Some(P::Add),
                         0x2e208400 => Some(P::Sub),
