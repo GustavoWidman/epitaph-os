@@ -527,6 +527,36 @@ fn forwards(bridge: &Bridge) -> Vec<u8> {
     out
 }
 
+/// Live transmit accounting. Reading the counters leaves the card alone.
+struct ByteLimits<'a> {
+    directory: String,
+    link: &'a Link,
+    index: usize,
+}
+
+impl Files for ByteLimits<'_> {
+    fn directory(&self) -> &str {
+        &self.directory
+    }
+    fn list(&self, emit: &mut dyn FnMut(&str, u32, u64)) {
+        for name in ["limit", "inflight"] {
+            emit(name, 0o444, PAGE);
+        }
+    }
+    fn read(&self, name: &str) -> Option<Result<Vec<u8>>> {
+        let (limit, inflight) = self.link.interface.device()?.byte_limit(self.index)?;
+        let bytes = match name {
+            "limit" => limit,
+            "inflight" => inflight,
+            _ => return None,
+        };
+        Some(Ok(format!("{bytes}\n").into_bytes()))
+    }
+    fn write(&self, _name: &str, _text: &[u8]) -> Option<Result<()>> {
+        None
+    }
+}
+
 /// Calls `then` with the files about `link`.
 pub fn with_files<R>(link: &Link, then: impl FnOnce(&[&dyn Files]) -> R) -> R {
     let of = |directory, files| Table {
@@ -556,6 +586,19 @@ pub fn with_files<R>(link: &Link, then: impl FnOnce(&[&dyn Files]) -> R) -> R {
     if link.interface.bridge().is_some() {
         files.extend([&of_port as &dyn Files, &port_settings]);
     }
+    let limits: Vec<_> = link
+        .interface
+        .device()
+        .filter(|d| d.hardware().is_some())
+        .into_iter()
+        .flat_map(|d| 0..d.queue_pairs())
+        .map(|index| ByteLimits {
+            link,
+            index,
+            directory: format!("queues/tx-{index}/byte_queue_limits"),
+        })
+        .collect();
+    files.extend(limits.iter().map(|q| q as &dyn Files));
     then(&files)
 }
 
