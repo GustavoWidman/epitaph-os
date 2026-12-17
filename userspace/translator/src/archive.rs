@@ -509,71 +509,27 @@ impl Archive {
         }
         let first = access::value::<u8>(pc)?;
         let tag = key(pc, first, private, hot);
-        let mut index = self.heads[bucket(tag)];
-        while index != 0 {
-            let (at, next) = self.chain[index as usize - 1];
-            index = next;
-            let at = at as usize;
-            let Some(record_tag) = word(&self.bytes, at + 4) else {
-                continue;
-            };
-            if record_tag != tag {
-                continue;
-            }
-            let Some(len) = word(&self.bytes, at) else {
-                continue;
-            };
-            let Some(end) = at.checked_add(len as usize) else {
-                continue;
-            };
-            let Some(kind) = self.bytes.get(at + 8).copied() else {
-                continue;
-            };
-            let prefix = match kind {
-                0 => &[][..],
-                1 => &self.bytes[self.header + 4..self.start],
-                _ => continue,
-            };
-            let Some(mut bytes) = self.bytes.get(at + 9..end) else {
-                continue;
-            };
-            let mut observed = Vec::new();
-            if hot {
-                let Some((counts, size)) = format::decode_observations(bytes) else {
-                    continue;
-                };
-                observed = counts;
-                bytes = &bytes[size..];
-            }
-            let Some((mut unit, n)) = Unit::decode(bytes, LIMIT) else {
-                continue;
-            };
-            if !unit.text.code.is_empty() || n == bytes.len() {
-                continue;
-            }
-            let Some(total) = prefix.len().checked_add(bytes.len() - n) else {
-                continue;
-            };
-            if total > LIMIT {
-                continue;
-            }
-            unit.text.code.reserve_exact(total);
-            unit.text.code.extend_from_slice(prefix);
-            unit.text.code.extend_from_slice(&bytes[n..]);
-            let Some(&(first_pc, _)) = unit.sources.first() else {
-                continue;
-            };
-            let moved = first_pc != pc;
-            if unit.guest == GUEST
-                && unit.targets_in_range(epitaph::translation::START)
-                && unit.relocate(HOST, pc, base).is_some()
-                && unit.targets_in_range(epitaph::translation::START)
-                && maps.validate(pc, &unit.sources)
-            {
-                return Some((unit, observed, moved));
-            }
-        }
-        None
+        let head = self.heads[bucket(tag)];
+        let shared_prefix = &self.bytes[self.header + 4..self.start];
+        format::lookup_bucket(
+            &self.bytes,
+            &self.chain,
+            head,
+            tag,
+            shared_prefix,
+            hot,
+            LIMIT,
+            |mut unit, observed| {
+                let first_pc = unit.sources.first()?.0;
+                let moved = first_pc != pc;
+                (unit.guest == GUEST
+                    && unit.targets_in_range(epitaph::translation::START)
+                    && unit.relocate(HOST, pc, base).is_some()
+                    && unit.targets_in_range(epitaph::translation::START)
+                    && maps.validate(pc, &unit.sources))
+                .then_some((unit, observed, moved))
+            },
+        )
     }
 
     pub fn hit(&mut self, moved: bool) {
