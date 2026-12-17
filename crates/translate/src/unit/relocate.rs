@@ -174,7 +174,8 @@ impl Unit {
 #[cfg(test)]
 mod tests {
     extern crate std;
-    use crate::{tiered_unit, Arch::*, Features, Link, Tier, Unit};
+    use super::Fixup;
+    use crate::{tiered_unit, Arch::*, Features, FlagSource, Link, Site, Tier, Unit};
     use alloc::{format, string::String, vec, vec::Vec};
 
     #[test]
@@ -243,13 +244,42 @@ mod tests {
             seed
         };
         let mut bad = std::collections::BTreeMap::<String, usize>::new();
-        let mut ok = 0usize;
-        for (guest, host) in [(Arm, X86), (X86, Arm), (X86, X86), (Arm, Arm)] {
-            for round in 0..40_000usize {
-                let n = 8 + (rnd() % 120) as usize;
+        let pairs = [(Arm, X86), (X86, Arm), (X86, X86), (Arm, Arm)];
+        let mut pair_tier = [[0usize; 3]; 4];
+        let mut multi_source = [0usize; 4];
+        let mut with_stops = [0usize; 4];
+        for (pi, (guest, host)) in pairs.into_iter().enumerate() {
+            for round in 0..12_000usize {
+                let n = 8 + (rnd() % 64) as usize;
                 let mut buf = vec![0u8; n * 4];
-                for b in &mut buf {
-                    *b = rnd() as u8;
+                if guest == Arm && !round.is_multiple_of(4) {
+                    for word in buf.as_chunks_mut::<4>().0 {
+                        let off = ((rnd() % 13) as i32) - 4;
+                        let rd = (rnd() & 15) as u32;
+                        let rn = (rnd() & 15) as u32;
+                        let cond = (rnd() & 15) as u32;
+                        let imm12 = (rnd() & 0xfff) as u32;
+                        let insn = match rnd() % 16 {
+                            0 | 1 => 0x1400_0000 | ((off as u32) & 0x03ff_ffff), // B
+                            2 | 3 => 0x5400_0000 | (((off as u32) & 0x7ffff) << 5) | cond, // B.cond
+                            4 => 0xb400_0000 | (((off as u32) & 0x7ffff) << 5) | rd, // CBZ
+                            5 => 0xb500_0000 | (((off as u32) & 0x7ffff) << 5) | rd, // CBNZ
+                            6 => 0x9400_0000 | ((off as u32) & 0x03ff_ffff),     // BL
+                            7 => 0xd400_0001,                                    // SVC #0
+                            8 => 0xd65f_03c0,                                    // RET
+                            9 => 0x9100_0000 | (imm12 << 10) | (rn << 5) | rd,   // ADD
+                            10 => 0xf100_0000 | (imm12 << 10) | (rn << 5) | rd,  // SUBS
+                            11 => 0x1000_0000 | (((off as u32) & 0x7ffff) << 5) | rd, // ADR
+                            12 => 0xd503_201f,                                   // NOP
+                            13 => 0xd53b_e040 | rd,                              // MRS CNTVCT_EL0
+                            _ => rnd() as u32,
+                        };
+                        *word = insn.to_le_bytes();
+                    }
+                } else {
+                    for b in &mut buf {
+                        *b = rnd() as u8;
+                    }
                 }
                 let off = if guest == Arm { 0 } else { rnd() % 8 };
                 let tier_kind = round % 3;
@@ -264,7 +294,8 @@ mod tests {
                 let pc_old = 0x6000_4000_0000u64 + off + 4096 * (rnd() % 16);
                 let pc_new = 0x7000_1234_0000u64 + off + 4096 * (rnd() % 16);
                 let compile = |pc: u64, base: usize| {
-                    let hot = |t: u64| (t.wrapping_sub(pc).wrapping_mul(0x9e37_79b9) >> 7) % 3;
+                    let hot =
+                        |t: u64| 1 + ((t.wrapping_sub(pc).wrapping_mul(0x9e37_79b9) >> 7) % 3);
                     let tier = match tier_kind {
                         0 => Tier::Cold,
                         1 => Tier::Hot(&hot),
@@ -306,6 +337,15 @@ mod tests {
                 if restored.text.exit != fresh.text.exit {
                     why.push("exit");
                 }
+                if restored.entry != fresh.entry {
+                    why.push("entry");
+                }
+                if restored.alignment != fresh.alignment {
+                    why.push("alignment");
+                }
+                if restored.locals != fresh.locals {
+                    why.push("locals");
+                }
                 if restored.stops != fresh.stops {
                     why.push("stops");
                 }
@@ -319,15 +359,39 @@ mod tests {
                     why.push("fixups");
                 }
                 if why.is_empty() {
-                    ok += 1;
+                    pair_tier[pi][tier_kind] += 1;
+                    if restored.sources.len() > 1 {
+                        multi_source[pi] += 1;
+                    }
+                    if !restored.stops.is_empty() {
+                        with_stops[pi] += 1;
+                    }
                 } else {
                     *bad.entry(format!("{guest:?}->{host:?} tier{tier_kind} {why:?}"))
                         .or_default() += 1;
                 }
             }
         }
-        assert!(ok > 0);
-        assert!(bad.is_empty(), "ok={ok} bad={bad:#?}");
+        assert!(bad.is_empty(), "pair_tier={pair_tier:?} bad={bad:#?}");
+        for (pi, (guest, host)) in pairs.into_iter().enumerate() {
+            for tier_kind in 0..3 {
+                assert!(
+                    pair_tier[pi][tier_kind] >= 200,
+                    "low count for {guest:?}->{host:?} tier{tier_kind}: {}",
+                    pair_tier[pi][tier_kind]
+                );
+            }
+            assert!(
+                multi_source[pi] >= 100,
+                "low multi_source for {guest:?}->{host:?}: {}",
+                multi_source[pi]
+            );
+            assert!(
+                with_stops[pi] >= 100,
+                "low with_stops for {guest:?}->{host:?}: {}",
+                with_stops[pi]
+            );
+        }
     }
 
     #[test]
@@ -368,6 +432,46 @@ mod tests {
 
     #[test]
     fn decode_and_validate_reject_malformed_units() {
+        let arm = [
+            0x9000_0000u32,
+            0x1000_0041,
+            0x5400_0040,
+            0xd400_0001,
+            0xd65f_03c0,
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
+        let x86 = [
+            0x48, 0x8d, 0x05, 0xf9, 0xff, 0xff, 0xff, 0x8b, 0x06, 0x75, 0x02, 0x0f, 0x05, 0xc3,
+        ];
+        let mut seeds = Vec::new();
+        for (guest, host, bytes) in [
+            (Arm, X86, arm.as_slice()),
+            (X86, Arm, x86.as_slice()),
+            (X86, X86, x86.as_slice()),
+            (Arm, Arm, arm.as_slice()),
+        ] {
+            for tier in [Tier::Cold, Tier::Hot(&|_| 1), Tier::Eager] {
+                let unit = tiered_unit(
+                    guest,
+                    host,
+                    Features {
+                        relocatable: true,
+                        signal: Some(128),
+                        rcpc: true,
+                        ..Default::default()
+                    },
+                    0x4000,
+                    0x10000,
+                    tier,
+                    |a| bytes.get(a.wrapping_sub(0x4000) as usize..),
+                )
+                .unwrap();
+                let mut encoded = Vec::new();
+                unit.encode(&mut encoded);
+                seeds.push((host, encoded));
+            }
+        }
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut rnd = move || {
             seed ^= seed << 13;
@@ -375,17 +479,45 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for _ in 0..10_000 {
-            let len = (rnd() % 128) as usize;
-            let bytes: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
-            if let Some((mut unit, _)) = Unit::decode(&bytes, 4096) {
+        let mut decoded = 0usize;
+        let mut exercise = |host, data: &[u8]| {
+            if let Some((mut unit, consumed)) = Unit::decode(data, 64 << 10) {
+                assert!(consumed <= data.len());
+                decoded += 1;
                 let _ = unit.validate(Arm);
                 let _ = unit.validate(X86);
-                let _ = unit.relocate(Arm, 0x10000, 0x20000);
-                let mut suffix = vec![0u8; 32];
-                let _ = unit.clear_bindings(Arm, 64, &mut suffix);
+                let _ = unit.targets_in_range(0x7f00_0000_0000);
+                let _ = unit.relocate(host, 0x7000_1234_0000, 0x20000);
+                let mut suffix = vec![0u8; unit.text.code.len().min(512)];
+                for start in [0, 4, unit.entry, usize::MAX] {
+                    let _ = unit.clear_bindings(host, start, &mut suffix);
+                }
+            }
+        };
+        let extremes = [0x00u8, 0x01, 0x7f, 0x80, 0x81, 0xfe, 0xff];
+        for (host, base) in &seeds {
+            for len in 0..=base.len() {
+                exercise(*host, &base[..len]);
+            }
+            for i in 0..base.len() {
+                let mut buf = base.clone();
+                buf[i] ^= 1 << (i % 8);
+                exercise(*host, &buf);
+                buf[i] = extremes[i % extremes.len()];
+                exercise(*host, &buf);
+            }
+            for _ in 0..256 {
+                let mut buf = base.clone();
+                let edits = 1 + (rnd() % 4) as usize;
+                for _ in 0..edits {
+                    let i = (rnd() as usize) % buf.len();
+                    buf[i] = rnd() as u8;
+                }
+                exercise(*host, &buf);
             }
         }
+        assert!(decoded >= 500, "too few mutated units decoded: {decoded}");
+
         let bytes = [0xc3u8];
         let mut unit = tiered_unit(
             X86,
@@ -411,6 +543,36 @@ mod tests {
         unit.links.last_mut().unwrap().offset = 1;
         assert!(!unit.validate(Arm));
         unit.links.pop();
+        // Unsorted sites must fail validation.
+        let saved_sites = unit.text.sites.clone();
+        unit.text.sites = vec![
+            Site {
+                flags: FlagSource::Inverted,
+                offset: 8,
+                pc: 0x4000,
+            },
+            Site {
+                flags: FlagSource::Inverted,
+                offset: 4,
+                pc: 0x4001,
+            },
+        ];
+        assert!(!unit.validate(Arm));
+        unit.text.sites = saved_sites;
+        // Unsorted alignment entries must fail validation.
+        unit.alignment = vec![(8, [0; 4]), (4, [0; 4])];
+        assert!(!unit.validate(Arm));
+        unit.alignment.clear();
+        // Out-of-bounds and unaligned fixup offsets must fail validation.
+        unit.fixups.push((code_len, Fixup::Guest(0x5000)));
+        assert!(!unit.validate(Arm));
+        unit.fixups.last_mut().unwrap().0 = 2;
+        assert!(!unit.validate(Arm));
+        unit.fixups.pop();
+        // Out-of-range Fixup::Guest must fail targets_in_range.
+        unit.fixups.push((0, Fixup::Guest(0x7f00_0000_0000)));
+        assert!(!unit.targets_in_range(0x7f00_0000_0000));
+        unit.fixups.pop();
         // clear_bindings must return None instead of underflowing on offset < start.
         let mut suffix = unit.text.code.clone();
         assert!(unit.clear_bindings(Arm, usize::MAX, &mut suffix).is_none());
