@@ -6,7 +6,8 @@ epitaph::native!();
 fn main() {
     installed(|| {
         for arch in [NATIVE, FOREIGN] {
-            run(&format!("/bin/signals-{arch}"), &[]);
+            let args: &[&str] = if arch == FOREIGN { &["translated"] } else { &[] };
+            run(&format!("/bin/signals-{arch}"), args);
         }
         let fault = |name: &str, signo: i32, message: &str| {
             let result = Command::new(format!("/bin/{name}-{FOREIGN}"))
