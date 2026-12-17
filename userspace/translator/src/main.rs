@@ -14,6 +14,7 @@ mod lock;
 mod start;
 mod system;
 mod thread;
+mod vdso;
 
 use abi::Personality;
 use thread::Thread;
@@ -70,8 +71,22 @@ extern "C" fn run(thread: &mut Thread) -> ! {
     thread.register();
     loop {
         let s = &mut thread.state;
+        if vdso::handle(s) {
+            continue;
+        }
         match dispatch::execute(s, &mut thread.lookup) {
             Exit::Trap => calls::handle(s),
+            Exit::Counter(register) => {
+                let value = system::counter();
+                match register {
+                    Some(31) => {}
+                    Some(dst) => s.r[usize::from(dst)] = value,
+                    None => {
+                        s.r[0] = value & 0xffff_ffff;
+                        s.r[2] = value >> 32;
+                    }
+                }
+            }
             Exit::Divide(d) => {
                 if d.complete(s).is_none() {
                     dispatch::raise(8, s.pc)

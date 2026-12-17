@@ -49,3 +49,20 @@ impl Write for Stderr {
 pub fn log(args: fmt::Arguments<'_>) {
     let _ = Stderr.write_fmt(args);
 }
+
+#[cfg(target_arch = "aarch64")]
+pub fn counter() -> u64 {
+    let ticks: u64;
+    // SAFETY: Epitaph enables EL0 access to the virtual counter.
+    unsafe {
+        core::arch::asm!("mrs {}, cntvct_el0",out(reg) ticks,options(nostack,nomem));
+    }
+    ticks
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn counter() -> u64 {
+    const MONOTONIC: u64 = 1;
+    let time = crate::vdso::clock(MONOTONIC).unwrap();
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+}

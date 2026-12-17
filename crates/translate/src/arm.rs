@@ -21,6 +21,10 @@ use crate::{Exit, TLS};
 const SP: u8 = 31;
 const LR: u8 = 30;
 const NOP: u32 = 0xd503201f;
+const CNTFRQ_EL0: u32 = 0xd53be000;
+const CNTVCT_EL0: u32 = 0xd53be040;
+const CTR_EL0: u32 = 0xd53b0020;
+const ISB: u32 = 0xd5033fdf;
 const SVC: u32 = 0xd4000001;
 
 fn reg(n: u8) -> Value {
@@ -72,7 +76,15 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
     let bits = i.bits();
     let next = pc.wrapping_add(4);
     match w {
-        NOP => {}
+        // Without branch protection or pointer authentication these
+        // landing pads and stack signing instructions are architectural hints.
+        NOP | 0xd503251f /* CHKFEAT */ | 0xd503233f | 0xd503237f | 0xd50323bf | 0xd50323ff => {}
+        _ if w & 0xffffff3f == 0xd503241f => {}
+        ISB => b.fence(),
+        _ if w & !31 == CNTFRQ_EL0 => put(b, d, Imm(1_000_000_000)),
+        _ if w & !31 == CNTVCT_EL0 => b.exit.set(Some(Exit::Counter(Some(d)))),
+        // 64-byte lines. Stores to translated pages invalidate the code.
+        _ if w & !31 == CTR_EL0 => put(b, d, Imm((3 << 28) | (4 << 16) | 4)),
         // Prefetch hints need no guest access and cannot fault.
         _ if matches!(w & 0xffc00000, 0xf9800000)
             || w & 0xffe04c00 == 0xf8a04800
@@ -414,6 +426,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             let count = b.low(reg(m), if bits == 64 { 6 } else { 5 });
             put(b, d, shifted(b, reg(n), i.field(10, 2), count, bits))
         }
+        _ if w & 0xbf40d000 == 0x0d40c000 => elements::replicate(b, &i)?,
         _ if w & 0xbf200000 == 0x0c000000 => structures(b, &i)?,
         _ if w & 0x3b000000 == 0x18000000 && !i.bit(26) => {
             let addr = Imm(pc.wrapping_add(i.offset(5, 19, 2)));

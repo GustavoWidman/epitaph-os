@@ -167,6 +167,22 @@ At a synchronous fault the host instruction offset identifies the last
 site at or before it. The signal frame supplies the pinned registers.
 Other values are still in the state. The site supplies the fault PC.
 
+## Dynamic linking and clocks
+
+The first guest PC belongs to the interpreter when the executable names
+one. The interpreter opens and maps the libraries itself. Its checks of
+the auxiliary vector see FP and ASIMD on Arm. On x86, the HWCAP mask
+comes from the same bits as CPUID leaf 1 EDX. The vendor string
+selects glibc’s generic Intel path. With an unknown vendor, the loader
+skips leaf 1 and rejects even baseline x86-64 libraries. Neither CPU uses shadow
+stacks. Landing pads and checks for disabled control-flow protection
+execute as architectural hints.
+
+The [guest vDSO](../userspace/translator/src/vdso.rs) uses the same ELF
+tables, symbol lists and versions as the kernel. Each address names a
+trap. The dispatcher recognizes these addresses on entry and reads time
+through the host vDSO into a local variable. A checked copy transfers
+the result to the guest. An invalid output pointer returns EFAULT.
 
 ## Process and cache
 
@@ -206,9 +222,10 @@ predictions. The guest stack always determines control flow.
 Run `cargo test -p translate` for the decoding, liveness and encoding
 tests. In `userspace/translator`, `cargo test --example vectors` runs
 units on the host. Boot `cargo xtask test user::translator_static` to
-compare native and translated C and Rust binaries, and
-`cargo xtask test user::translator_vectors` to compare generated blocks
-with native results.
+compare native and translated C and Rust binaries, including a direct
+vDSO lookup. Use `user::translator_dynamic` for the foreign glibc,
+coreutils and bash and `user::translator_vectors_cpu` to compare
+generated blocks with native results.
 
 The [inventory test](../crates/translate/src/tests/inventory.rs) enumerates
 legacy long-mode opcodes in the independent decoder's MMX, FXSR,
