@@ -46,6 +46,17 @@ fn main() {
     let set = fs::read_to_string(timeout).ok();
     expect(set, Some("-1\n".into()), timeout);
     must(fs::write(timeout, before), timeout);
+    for (name, value, wrong) in [
+        ("/proc/sys/kernel/sysrq", "176\n", "-"),
+        ("/proc/sys/kernel/kptr_restrict", "2\n", "3"),
+    ] {
+        let before = must(fs::read_to_string(name), name);
+        must(fs::write(name, value), name);
+        expect(fs::read_to_string(name).ok(), Some(value.into()), name);
+        let refused = fs::write(name, wrong).map_err(|err| err.raw_os_error());
+        expect(refused, Err(Some(EINVAL)), name);
+        must(fs::write(name, before), name);
+    }
     let trigger = must(fs::metadata("/proc/sysrq-trigger"), "/proc/sysrq-trigger");
     expect(trigger.mode() & 0o7777, 0o200, "who may ask the kernel");
 
