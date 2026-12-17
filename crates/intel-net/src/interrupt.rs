@@ -11,7 +11,31 @@ pub struct Interrupts {
     layout: Layout,
 }
 
+/// Minimum gap between receive interrupts in units of 256 ns. An idle
+/// vector can fire immediately. Hold the bulk setting through shorter
+/// tail batches to avoid rewriting EITR on every poll.
+pub fn interval(previous: u32, frames: usize, bytes: usize) -> u32 {
+    if frames <= 2 || bytes < 2048 {
+        INTERVAL
+    } else if bytes >= 12 * 1024 || previous == BULK_INTERVAL {
+        BULK_INTERVAL
+    } else {
+        STREAM_INTERVAL
+    }
+}
+
 impl Interrupts {
+    /// Update only the receiving vector and leave a running counter intact.
+    pub fn moderate(self, io: &impl Io, index: usize, ticks: u32) {
+        if !self.msix {
+            io.write(ITR, ticks);
+        } else if self.advanced {
+            io.write(EITR + index * 4, ticks | PRESERVE_COUNTER);
+        } else {
+            io.write(EITR_74 + index * 4, ticks);
+        }
+    }
+
     pub fn new(model: &Model, cpus: usize, entries: usize) -> Self {
         let msix = entries > 1;
         let pairs = cpus.min(model.queues).min(entries.saturating_sub(1)).max(1);
@@ -76,11 +100,22 @@ impl Interrupts {
         }
     }
 
-    pub fn link(self, io: &impl Io) {
-        io.read(ICR);
+    pub fn link_changed(self, io: &impl Io) -> bool {
+        let cause = io.read(ICR);
         if self.msix && !self.advanced {
+            // Reading ICR on the 82574 can also acknowledge queue causes
+            // that arrived while their vectors were masked for polling.
+            let pending = cause & self.queue_causes();
+            if pending != 0 {
+                io.write(ICS, pending);
+            }
             io.write(IMS, LSC | OTHER);
         }
+        cause & LSC != 0
+    }
+
+    fn queue_causes(self) -> u32 {
+        (RXQ | TXQ) * ((1 << self.pairs) - 1)
     }
 
     pub fn enable(self, io: &impl Io) {
@@ -118,7 +153,7 @@ impl Interrupts {
             }
             io.change(CTRL_EXT, AUTO_MASK, PBA_CLEAR | EXT_AUTO_MASK);
             io.write(IVAR_74, table);
-            io.write(EIAC_74, (RXQ | TXQ) * ((1 << self.pairs) - 1));
+            io.write(EIAC_74, self.queue_causes());
             io.write(IMS, OTHER | LSC);
         }
         for q in 0..self.pairs {

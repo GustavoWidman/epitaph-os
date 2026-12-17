@@ -12,7 +12,7 @@ use buffer::Buffer;
 use core::sync::atomic::{fence, Ordering};
 use intel_net::{
     descriptor::Receive,
-    registers::{BUFFER, TAIL},
+    registers::{BUFFER, INTERVAL, TAIL},
     Io, BYTES, COUNT, STRIDE,
 };
 use net::{vnet, Payload};
@@ -21,6 +21,7 @@ pub(super) struct Rx {
     descriptors: Shared,
     buffers: Vec<Buffer>,
     next: usize,
+    interval: u32,
     partial: Payload,
     lost: bool,
     pub active: bool,
@@ -43,6 +44,7 @@ impl Rx {
             descriptors: Shared::new(BYTES)?,
             buffers,
             next: 0,
+            interval: INTERVAL,
             partial: Payload::new(),
             lost: false,
             active: false,
@@ -58,6 +60,7 @@ impl Rx {
 
     pub fn reset(&mut self) -> u64 {
         self.next = 0;
+        self.interval = INTERVAL;
         self.partial = Payload::new();
         self.lost = false;
         for index in 0..COUNT {
@@ -128,15 +131,22 @@ impl Net {
         let budget = qdisc::budget(COUNT);
         let mut frames = Vec::with_capacity(budget);
         let mut taken = 0;
+        let mut bytes = 0;
         {
             let mut ring = pair.rx.lock();
             if ring.active {
                 while taken < budget {
                     let Some(info) = ring.ready() else { break };
+                    bytes += info.length;
                     ring.take(info, self, &mut frames);
                     taken += 1;
                 }
                 if taken != 0 {
+                    let ticks = intel_net::interval(ring.interval, taken, bytes);
+                    if ticks != ring.interval {
+                        self.irq.moderate(&self.io, index, ticks);
+                        ring.interval = ticks;
+                    }
                     fence(Ordering::Release);
                     self.io.write(
                         self.model.rx(index) + TAIL,

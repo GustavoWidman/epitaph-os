@@ -239,9 +239,12 @@ impl Net {
             pair.rx.lock().active = true;
             pair.tx.lock().ring.active = true;
         }
-        self.model
-            .start(&self.io, self.promiscuous.load(Ordering::Relaxed));
-        self.running.store(true, Ordering::Release);
+        {
+            let _rx = self.pairs[0].rx.lock();
+            self.model
+                .start(&self.io, self.promiscuous.load(Ordering::Relaxed));
+            self.running.store(true, Ordering::Release);
+        }
         self.irq.enable(&self.io);
         self.signal_link();
         for index in 0..self.pairs.len() {
@@ -257,11 +260,16 @@ impl Net {
             targets.push((
                 pair.cpu,
                 Box::new(move || {
-                    if !net.running.load(Ordering::Acquire) {
-                        return;
-                    }
                     if !net.irq.msix {
-                        let cause = net.io.read(ICR);
+                        // Quiesce takes the RX lock after clearing running.
+                        // No cause read may cross into the PCH reset wait.
+                        let cause = {
+                            let _rx = net.pairs[index].rx.lock();
+                            if !net.running.load(Ordering::Acquire) {
+                                return;
+                            }
+                            net.io.read(ICR)
+                        };
                         if cause & LSC != 0 {
                             net.signal_link();
                         }
@@ -294,8 +302,8 @@ impl Net {
             targets.push((
                 self.pairs[0].cpu,
                 Box::new(move || {
-                    if net.running.load(Ordering::Acquire) {
-                        net.irq.link(&net.io);
+                    let _rx = net.pairs[0].rx.lock();
+                    if net.running.load(Ordering::Acquire) && net.irq.link_changed(&net.io) {
                         net.signal_link();
                     }
                 }),
@@ -492,6 +500,8 @@ impl Device for Net {
     }
 
     fn set_receive_mode(&self, promiscuous: bool, _all_multicast: bool) {
+        // Serialize the RCTL read with startup and the last RX stop.
+        let _rx = self.pairs[0].rx.lock();
         self.promiscuous.store(promiscuous, Ordering::Relaxed);
         if self.running.load(Ordering::Acquire) {
             self.io.change(

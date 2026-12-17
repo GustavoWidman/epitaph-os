@@ -67,6 +67,7 @@ pub(super) struct Tx {
     waiting: u16,
     pub active: bool,
     armed: bool,
+    last_kick: Option<time::Instant>,
     pub progress: time::Instant,
 }
 
@@ -88,6 +89,7 @@ impl Tx {
             waiting: 0,
             active: false,
             armed: false,
+            last_kick: None,
             progress: time::now(),
         })
     }
@@ -98,6 +100,7 @@ impl Tx {
         self.ring = Ring::default();
         self.waiting = 0;
         self.armed = false;
+        self.last_kick = None;
         self.descriptors.address(0)
     }
 
@@ -248,6 +251,24 @@ impl transmit::Ring for Tx {
             fence(Ordering::Release);
             self.io
                 .write(self.model.tx(self.index) + TAIL, self.ring.tail() as u32);
+            // Reclaim an isolated offload context even if no further send
+            // follows. On a plain frame the extra interrupt can compete
+            // with the reply, especially on a quiet receive queue.
+            let now = time::now();
+            let idle = self
+                .last_kick
+                .replace(now)
+                .is_none_or(|last| now >= last + core::time::Duration::from_millis(1));
+            if self.waiting == 1
+                && idle
+                && !self.armed
+                && self.slots[self.ring.head()]
+                    .as_ref()
+                    .is_some_and(|slot| slot.context.is_some())
+            {
+                self.irq.transmit(&self.io, self.index, true);
+                self.armed = true;
+            }
             self.waiting = 0;
         }
     }

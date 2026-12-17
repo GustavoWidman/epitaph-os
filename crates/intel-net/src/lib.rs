@@ -9,7 +9,7 @@ mod pch;
 mod phy;
 pub mod registers;
 pub use control::*;
-pub use interrupt::Interrupts;
+pub use interrupt::{interval, Interrupts};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {

@@ -192,6 +192,12 @@ fn checksum_and_reset() {
     irq.enable(&io);
     assert_eq!(io.read(IVAR_74), 0x800cba98);
     assert_eq!(io.read(EIAC_74), (RXQ | TXQ) * 3);
+    assert_ne!(io.read(RFCTL) & DISABLE_ACK_INTERRUPT, 0);
+    io.write(ICR, OTHER | RXQ | LSC);
+    assert!(irq.link_changed(&io));
+    assert_eq!(io.read(ICS), RXQ);
+    io.write(ICR, OTHER);
+    assert!(!irq.link_changed(&io));
 }
 
 #[test]
@@ -392,6 +398,23 @@ fn pll_cycle_restores_the_internal_autoload_word() {
     assert!(events.contains(&Pci(PMCSR, 0)));
     assert!(events.contains(&Write(AUTOLOAD_BUS, (PLL_WORD << 4) | (42 << 16))));
     assert!(events.contains(&Write(MDIC_CONFIG, EXTERNAL_MDIO)));
+}
+
+#[test]
+fn interrupt_spacing_follows_the_receive_batch() {
+    assert_eq!(interval(BULK_INTERVAL, 1, 4096), INTERVAL);
+    assert_eq!(interval(BULK_INTERVAL, 16, 16 * 64), INTERVAL);
+    assert_eq!(interval(INTERVAL, 4, 4096), STREAM_INTERVAL);
+    assert_eq!(interval(STREAM_INTERVAL, 9, 12 * 1024), BULK_INTERVAL);
+    assert_eq!(interval(BULK_INTERVAL, 4, 4096), BULK_INTERVAL);
+
+    let io = Fake::default();
+    Interrupts::new(&MODELS[0], 4, 5).moderate(&io, 1, BULK_INTERVAL);
+    assert_eq!(io.read(EITR_74 + 4), BULK_INTERVAL);
+    Interrupts::new(MODELS.last().unwrap(), 4, 5).moderate(&io, 2, STREAM_INTERVAL);
+    assert_eq!(io.read(EITR + 8), STREAM_INTERVAL | PRESERVE_COUNTER);
+    Interrupts::new(&MODELS[1], 4, 0).moderate(&io, 0, BULK_INTERVAL);
+    assert_eq!(io.read(ITR), BULK_INTERVAL);
 }
 
 #[test]
