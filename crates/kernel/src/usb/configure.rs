@@ -7,7 +7,7 @@ use super::{
 };
 use crate::log;
 use ::usb::{
-    class,
+    cdc, class,
     descriptor::{kind, Configuration, Descriptor, Hub},
     endpoint, port, request, speed,
     xhci::{self, trb, Trb},
@@ -21,7 +21,7 @@ pub(super) struct FunctionDriver {
     pub(super) endpoints: Vec<Endpoint>,
     pub(super) report_len: Option<u16>,
 }
-fn interfaces(config: Configuration<'_>) -> Vec<FunctionDriver> {
+fn interfaces(config: Configuration<'_>, network: Option<cdc::Function>) -> Vec<FunctionDriver> {
     let mut list = Vec::new();
     let mut current = None;
     let mut taken = 0u32;
@@ -29,7 +29,10 @@ fn interfaces(config: Configuration<'_>) -> Vec<FunctionDriver> {
         match item {
             Descriptor::Interface(interface) => {
                 current = None;
-                if interface.alternate == 0 {
+                let alternate = network
+                    .filter(|f| f.data.number == interface.number)
+                    .map_or(0, |f| f.data.alternate);
+                if interface.alternate == alternate {
                     list.push(FunctionDriver {
                         interface,
                         endpoints: Vec::new(),
@@ -67,6 +70,7 @@ struct Descriptors {
     raw: Vec<u8>,
     bytes: Vec<u8>,
     functions: Vec<FunctionDriver>,
+    network: Option<cdc::Function>,
 }
 
 impl Bus {
@@ -183,6 +187,7 @@ impl Bus {
             raw,
             bytes,
             functions,
+            network,
         } = descriptors;
         let (hub, status) = configure_hub(dev, &mut loc, &functions, id)?;
         self.endpoints(dev, loc, &functions)?;
@@ -213,8 +218,24 @@ impl Bus {
             first_scan: true,
             storage: Vec::new(),
             hid: Vec::new(),
+            network: None,
         };
         attached.bind_drivers(&functions);
+        if let Some(f) = network {
+            let interface = |number| {
+                attached.interfaces.iter().find(|entry|matches!(&entry.what,crate::device::What::UsbInterface(i) if i.number==number))
+            };
+            if let (Some(control), Some(data)) = (interface(f.control), interface(f.data.number)) {
+                match super::network::attach(dev, control, f) {
+                    Ok(card) => {
+                        control.bind(f.protocol.driver());
+                        data.bind(f.protocol.driver());
+                        attached.network = Some(card);
+                    }
+                    Err(why) => log!(Warning, "Epitaph USB network: {why}"),
+                }
+            }
+        }
         Ok(attached)
     }
 
@@ -283,18 +304,68 @@ impl Bus {
 fn read_and_select_configuration(dev: &Peripheral) -> Result<Descriptors> {
     let raw = dev.descriptor(request::DEVICE, kind::DEVICE, 0, 18)?;
     let id = Identity::parse(&raw).ok_or("bad USB device descriptor")?;
-    let head = dev.descriptor(request::DEVICE, kind::CONFIGURATION, 0, 9)?;
-    let len = u16::from_le_bytes([head[2], head[3]]);
-    let bytes = dev.descriptor(request::DEVICE, kind::CONFIGURATION, 0, len)?;
-    let config = Configuration::parse(&bytes).ok_or("bad USB configuration")?;
-    let functions = interfaces(config);
-    dev.control(Setup::set_configuration(config.value), &mut [])?;
-    Ok(Descriptors {
-        id,
-        raw,
-        bytes,
-        functions,
-    })
+    let mut best = None;
+    // Bound probing even when a broken device reports 255 configurations.
+    for number in 0..id.configurations.clamp(1, 8) {
+        let read =
+            |len| dev.numbered_descriptor(request::DEVICE, kind::CONFIGURATION, number, 0, len);
+        let Ok(head) = read(9) else { continue };
+        let len = u16::from_le_bytes([head[2], head[3]]);
+        if len < 9 {
+            continue;
+        }
+        let Ok(bytes) = read(len) else { continue };
+        let Some(config) = Configuration::parse(&bytes) else {
+            continue;
+        };
+        let network = cdc::find(config);
+        let functions = interfaces(config, network);
+        // A duplicate endpoint must never be claimed by two drivers.
+        if let Some(f) = network {
+            let owns = |number, ep: Endpoint| {
+                functions.iter().any(|i| {
+                    i.interface.number == number
+                        && i.endpoints.iter().any(|e| e.address == ep.address)
+                })
+            };
+            if !owns(f.data.number, f.input)
+                || !owns(f.data.number, f.output)
+                || f.status.is_some_and(|ep| !owns(f.control, ep))
+            {
+                continue;
+            }
+        }
+        let supported = functions.iter().any(|f| {
+            matches!(
+                (
+                    f.interface.class,
+                    f.interface.subclass,
+                    f.interface.protocol
+                ),
+                (class::HID | class::HUB, _, _) | (class::STORAGE, class::SCSI, class::BULK_ONLY)
+            )
+        });
+        let rank = (network.map(|f| f.protocol), supported);
+        if best.as_ref().is_none_or(|(prev, _, _)| rank > *prev) {
+            best = Some((
+                rank,
+                config.value,
+                Descriptors {
+                    id,
+                    raw: raw.clone(),
+                    bytes,
+                    functions,
+                    network,
+                },
+            ));
+        }
+        if rank.0 == Some(cdc::Protocol::Ncm) {
+            break;
+        }
+    }
+    let (_, value, descriptors) = best.ok_or("bad USB configuration")?;
+    dev.control(Setup::set_configuration(value), &mut [])?;
+    Ok(descriptors)
 }
 
 fn configure_hub(

@@ -1,0 +1,309 @@
+//! One worker per Ethernet function owns its endpoint queues. Neither a
+//! packet sender nor a receive-mode change sleeps for a USB transaction.
+#![forbid(unsafe_code)]
+mod control;
+mod tx;
+
+use super::{
+    stream::{Signal, Stream},
+    Peripheral, Result, Setup,
+};
+use crate::{
+    device, log, mm,
+    netdev::{
+        self, doorbell, ethernet, qdisc,
+        transmit::{self, Transmit},
+        Count, Device, Frame, Offloads, Port,
+    },
+    percpu,
+    sched::{self, timer::TimerKey},
+    sync::IrqSpinLock,
+    time,
+};
+use ::usb::{
+    cdc::{Function, Protocol},
+    rndis,
+};
+use alloc::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
+use buffer::Bytes;
+use control::Control;
+use core::{
+    sync::atomic::{AtomicU16, AtomicU32, Ordering},
+    time::Duration,
+};
+use net::{vnet, wire::ethernet::Mac, Payload};
+use spin::Once;
+use tx::{Output, Tx};
+
+pub(super) struct Card {
+    on: Arc<device::Device>,
+    port: Once<Weak<Port>>,
+    tx: IrqSpinLock<Transmit<Tx>>,
+    wake: Arc<Signal>,
+    mode: AtomicU16,
+    speed: AtomicU32,
+}
+
+pub(super) fn attach(
+    dev: &Arc<Peripheral>,
+    on: &Arc<device::Device>,
+    f: Function,
+) -> Result<Arc<Card>> {
+    let mut control = Control::new(dev, f);
+    let mac = Mac(control.start()?);
+    control.filter(2)?;
+    let wake = Arc::new(Signal::new());
+    let card = Arc::new(Card {
+        on: on.clone(),
+        port: Once::new(),
+        tx: IrqSpinLock::new(Transmit::new(Tx::new(wake.clone()))),
+        wake,
+        mode: AtomicU16::new(2),
+        speed: AtomicU32::new(control.speed),
+    });
+    let interface = netdev::add_ethernet(card.clone(), mac, 1500, 1500);
+    card.port.call_once(|| Arc::downgrade(&interface.port));
+    interface.set_carrier(control.carrier);
+    let worker = card.clone();
+    let device = dev.clone();
+    let params = control.ncm;
+    let port = interface.port.clone();
+    if sched::spawn_large(f.protocol.driver(), move || {
+        let mut control = Control::new(&device, f);
+        control.ncm = params;
+        control.carrier = port.carrier();
+        control.speed = worker.speed.load(Ordering::Acquire);
+        worker.work(&mut control, &port)
+    })
+    .is_err()
+    {
+        card.remove();
+        return Err("cannot start USB network thread".into());
+    }
+    Ok(card)
+}
+
+fn post(pipe: &mut Stream<'_, Vec<u8>>, b: Vec<u8>) -> Result<()> {
+    let len = b.len();
+    let runs: Vec<_> = mm::physical_runs(&b)
+        .map(|(p, n)| (p.as_u64(), n as u32))
+        .collect();
+    pipe.push(b, runs.into_iter(), len)
+}
+
+impl Card {
+    pub fn remove(&self) {
+        self.wake.notify();
+        if let Some(port) = self.port.get().and_then(Weak::upgrade) {
+            port.set_carrier(false);
+            netdev::links::unplug(&port);
+        }
+    }
+    fn work(&self, control: &mut Control<'_>, port: &Arc<Port>) {
+        while !control.dev.gone.load(Ordering::Acquire) {
+            if !port.is_up() {
+                self.wake.wait(None);
+                continue;
+            }
+            let result = self.run(control, port);
+            // All streams have stopped. Release frames waiting on the
+            // discipline and account for the cancelled USB requests.
+            {
+                let mut tx = self.tx.lock();
+                tx.discipline.cancel();
+                *tx = Transmit::new(Tx::new(self.wake.clone()));
+            }
+            if let Err(why) = result {
+                if !control.dev.gone.load(Ordering::Acquire) {
+                    log!(Warning, "Epitaph USB network: {why}");
+                    super::delay(100);
+                }
+            }
+        }
+    }
+
+    fn run(&self, control: &mut Control<'_>, port: &Arc<Port>) -> Result<()> {
+        let dev = control.dev;
+        let f = control.f;
+        let mut rx = Stream::<Vec<u8>>::new(dev, f.input, &self.wake)?;
+        let mut tx = Stream::<Output>::new(dev, f.output, &self.wake)?;
+        let mut status = f
+            .status
+            .map(|ep| Stream::<Vec<u8>>::new(dev, ep, &self.wake))
+            .transpose()?;
+        let mut mode = u16::MAX;
+        let mut pending = VecDeque::new();
+        let mut frames = VecDeque::new();
+        let mut seq = 0u16;
+        let mut keepalive = time::now() + Duration::from_secs(5);
+        let size = control.ncm.map_or(
+            if f.protocol == Protocol::Rndis {
+                rndis::RECEIVE
+            } else {
+                2048
+            },
+            |p| p.input.size(),
+        );
+        while port.is_up() && !dev.gone.load(Ordering::Acquire) {
+            let wanted = self.mode.load(Ordering::Acquire);
+            if mode != wanted {
+                control.filter(wanted)?;
+                mode = wanted;
+            }
+            if let (Some(pipe), Some(ep)) = (&mut status, f.status) {
+                if let Some((b, Ok(n))) = pipe.take() {
+                    control.status(&b[..n], self)
+                }
+                if pipe.len() == 0 {
+                    post(pipe, vec![0; usize::from(ep.packet).max(16)])?;
+                    pipe.kick();
+                }
+            }
+            if f.protocol == Protocol::Rndis && time::now() >= keepalive {
+                control.command(rndis::KEEPALIVE, 0, 0)?;
+                keepalive = time::now() + Duration::from_secs(5);
+            }
+            let mut count = 0;
+            let mut bytes = 0;
+            while let Some((output, result)) = tx.take() {
+                count += output.count;
+                bytes += output.bytes;
+                if result.is_err() {
+                    port.count(Count::SendError)
+                }
+            }
+            if count != 0 {
+                {
+                    let mut tx = self.tx.lock();
+                    tx.ring.busy -= count;
+                    tx.ring.completed += bytes;
+                }
+                transmit::interrupt(self, 0);
+            }
+            pending.append(&mut self.tx.lock().ring.pending);
+            while !pending.is_empty() && tx.room() >= 24 {
+                let output = if let Some(params) = control.ncm {
+                    let block = Output::block(&mut pending, params.output, seq)?;
+                    seq = seq.wrapping_add(1);
+                    block
+                } else {
+                    Output::single(pending.pop_front().unwrap(), f.protocol == Protocol::Rndis)
+                };
+                output.submit(&mut tx, usize::from(f.output.packet))?;
+            }
+            tx.kick();
+
+            let budget = qdisc::budget(64);
+            let mut taken = 0;
+            while frames.len() < budget && taken < budget {
+                let Some((mut b, result)) = rx.take() else {
+                    break;
+                };
+                taken += 1;
+                let Ok(n) = result else {
+                    port.count(Count::ReceiveError);
+                    continue;
+                };
+                if n == 0 {
+                    post(&mut rx, b)?;
+                    continue;
+                }
+                b.truncate(n);
+                let ranges = match control.ncm {
+                    Some(p) => p.input.frames(&b),
+                    None if f.protocol == Protocol::Rndis => rndis::frames(&b),
+                    None => Some(core::iter::once(0..n).collect()),
+                };
+                let Some(ranges) =
+                    ranges.filter(|rs| rs.iter().all(|r| (14..=1518).contains(&r.len())))
+                else {
+                    port.count(Count::ReceiveError);
+                    continue;
+                };
+                let data = Bytes::from_vec(b);
+                for range in ranges {
+                    frames.push_back(if range.len() < 256 {
+                        Bytes::copy_from(&data[range])
+                    } else {
+                        data.slice(range)
+                    });
+                }
+            }
+            while rx.len() < 32 {
+                post(&mut rx, vec![0; size])?
+            }
+            rx.kick();
+            if !frames.is_empty() {
+                crate::irq::count::receive();
+                let _hold = doorbell::hold();
+                for data in frames.drain(..budget.min(frames.len())) {
+                    ethernet::receive(port, Payload::from_bytes(data), &vnet::Header::default());
+                }
+            }
+            if !frames.is_empty() || taken == budget {
+                percpu::this().backlog.squeezed();
+                sched::yield_now();
+            } else {
+                self.wake
+                    .wait((f.protocol == Protocol::Rndis).then_some(keepalive));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl transmit::Card for Card {
+    type Ring = Tx;
+    fn tx(&self, index: usize) -> Option<&IrqSpinLock<Transmit<Tx>>> {
+        (index == 0).then_some(&self.tx)
+    }
+    fn port(&self) -> Option<Arc<Port>> {
+        self.port.get()?.upgrade()
+    }
+    fn bell(&self) -> Option<doorbell::Bell> {
+        None
+    }
+}
+impl Device for Card {
+    fn transmit(&self, frame: Frame) {
+        transmit::send(self, frame)
+    }
+    fn state_changed(&self) {
+        self.wake.notify()
+    }
+    fn resume(&self, index: usize, key: TimerKey) {
+        transmit::resume(self, index, key)
+    }
+    fn discipline(&self, index: usize, visit: &mut dyn FnMut(&mut qdisc::Discipline)) {
+        if index == 0 {
+            visit(&mut self.tx.lock().discipline)
+        }
+    }
+    fn byte_limit(&self, index: usize, visit: &mut dyn FnMut(&mut queue::ByteLimit)) {
+        if index == 0 {
+            visit(&mut self.tx.lock().limit)
+        }
+    }
+    fn offloads(&self) -> Offloads {
+        Offloads::default()
+    }
+    fn hardware(&self) -> Option<&Arc<device::Device>> {
+        Some(&self.on)
+    }
+    fn speed_duplex(&self) -> Option<(u32, bool)> {
+        let speed = self.speed.load(Ordering::Acquire);
+        (speed != 0).then_some((speed, true))
+    }
+    fn set_receive_mode(&self, promiscuous: bool, all_multicast: bool) {
+        self.mode.store(
+            u16::from(promiscuous) | (u16::from(all_multicast) * 2),
+            Ordering::Release,
+        );
+        self.wake.notify()
+    }
+}

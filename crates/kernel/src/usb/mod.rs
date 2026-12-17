@@ -4,6 +4,7 @@
 mod configure;
 mod host;
 mod input;
+mod network;
 mod storage;
 mod stream;
 mod topology;

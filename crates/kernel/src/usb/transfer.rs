@@ -131,12 +131,23 @@ impl Peripheral {
         index: u16,
         len: u16,
     ) -> Result<Vec<u8>> {
+        self.numbered_descriptor(recipient, kind, 0, index, len)
+    }
+    pub(super) fn numbered_descriptor(
+        &self,
+        recipient: u8,
+        kind: u8,
+        number: u8,
+        index: u16,
+        len: u16,
+    ) -> Result<Vec<u8>> {
         let mut data = vec![0; len as usize];
         // Devices with slow firmware can NAK or stall their first reads.
         for _ in 0..3 {
-            if let Ok(received) =
-                self.control(Setup::descriptor(recipient, kind, 0, index, len), &mut data)
-            {
+            if let Ok(received) = self.control(
+                Setup::descriptor(recipient, kind, number, index, len),
+                &mut data,
+            ) {
                 // USB 2 hubs have variable-length port bitmaps. Other
                 // descriptors here have a known length, including the
                 // initial device and configuration header reads.
