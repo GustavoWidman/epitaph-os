@@ -176,8 +176,11 @@ one. The interpreter opens and maps the libraries itself. Its checks of
 the auxiliary vector see FP and ASIMD on Arm. On x86, the HWCAP mask
 comes from the same bits as CPUID leaf 1 EDX. The vendor string
 selects glibc’s generic Intel path. With an unknown vendor, the loader
-skips leaf 1 and rejects even baseline x86-64 libraries. Neither CPU uses shadow
-stacks. Landing pads and checks for disabled control-flow protection
+skips leaf 1 and rejects even baseline x86-64 libraries. HotSpot probes
+the writable AC and ID bits before CPUID and ignores the feature bits
+for family 4 and below. The translator reports family 6, model zero.
+It preserves AC without enforcing alignment checks on ordinary accesses.
+Neither CPU uses shadow stacks. Landing pads and checks for disabled control-flow protection
 execute as architectural hints.
 
 The [guest vDSO](../userspace/translator/src/vdso.rs) uses the same ELF
@@ -211,8 +214,10 @@ and its fault map remain valid until the next flush.
 
 The dispatcher serializes translation and linking under a futex lock.
 The lock spans fork so the child inherits a consistent cache and heap.
-A thread or vfork child runs on its own block. The pool can reuse the
-block after the kernel publishes GONE.
+A thread or vfork child runs on its own block. A direct vfork gives
+the translator no way to pass a separate host stack. The runtime uses
+clone with CLONE_VM, CLONE_VFORK and SIGCHLD, so a syscall filter sees
+clone. The pool can reuse the block after the kernel publishes GONE.
 
 New code becomes reachable only after cache maintenance. A cold entry
 starts with a fallthrough jump reserved for promotion. The dispatcher
@@ -336,7 +341,9 @@ Run `EPITAPH_TRANSLATE_APPS=1 cargo xtask test apps --kernel epitaph
 `--arch x86_64` for Arm programs on x86. The runner, shell and installer
 are native. The profile on the disk contains the other architecture's
 programs and libraries. The installer registers the translator before
-the shell adds that profile to its search path. A run restricted to
+the shell adds that profile to its search path. Podman places a matching
+BusyBox in its containers because the container's seccomp filter checks
+the syscall architecture. A run restricted to
 `apps::commands` needs only bash and coreutils. Omit
 `EPITAPH_TRANSLATE_APPS` to test the corresponding native profile.
 
@@ -374,3 +381,48 @@ fetch through inserting and linking the unit. In that build `true`
 took 26.81 ms, including 25.78 ms generating and publishing 2,758 units
 across the loader, libc and program. This is about 96% of elapsed time.
 The translator keeps no generated code across exec.
+
+### Workload comparison
+
+The reference column uses the Linux translator with automatic ordering
+on Arm. The other two columns use Epitaph on Arm with the same workload
+counts and x86-64-v2 guests. Each entry is a median over three boots,
+in units of native time on that system. The last column is a diagnostic
+build with the notification check disabled. All output comparisons
+passed. Boot groups ran separately, so differences between columns
+include variation between runs.
+
+| Workload | Count | Linux reference | Epitaph | Epitaph without polls |
+| --- | ---: | ---: | ---: | ---: |
+| sqlite | 1536 | 2.292 | 2.311 | 2.347 |
+| zstd | 1280 | 1.643 | 1.744 | 1.626 |
+| sha256sum | 2688 | 0.402 | 0.540 | 0.544 |
+| bzip2 | 128 | 1.336 | 1.442 | 1.404 |
+| dense | 1664 | 0.781 | 1.177 | 1.156 |
+| gzip | 130 | 1.029 | 1.031 | 1.052 |
+| links | 3328 | 0.993 | 1.012 | 1.153 |
+| vm | 1664 | 1.398 | 1.457 | 1.522 |
+| mandelbrot | 49152 | 1.217 | 1.676 | 1.191 |
+| strings | 2304 | 1.412 | 1.863 | 1.542 |
+| lua | 32768 | 4.324 | 4.044 | 3.234 |
+| json | 5120 | 2.310 | 2.292 | 2.196 |
+| aes-ctr | 2560 | 0.106 | 0.150 | 0.114 |
+| sha256 | 3712 | 0.657 | 0.655 | 0.608 |
+| Geometric mean | | 1.073 | 1.219 | 1.131 |
+
+The cost of a poll depends on what the loop carries. Besides the load
+and branch, the compiler must keep every guest register recoverable
+at the loop header. Removing that constraint and the checks brought
+Mandelbrot and zstd back to their reference ratios. In the wide REP
+copy loop, each 16 bytes copied pays for a poll. Removing it reduced
+the strings ratio by 17%. The AES loop is fast enough that other costs
+matter too. With polls the translated net times were 53–92 ms for
+160 MiB of input, after subtracting 49–54 ms of startup.
+
+Several differences survive that experiment. The dense ratio lies in
+the reference spread of 0.76–1.72. VM varied from 1.44 to 1.66 without
+polls. The bzip2 ranges overlap with and without checks. The BusyBox
+sha256sum test reads 168 MiB through the guest syscall path, and its
+ratio changed by less than 1% when the checks were removed. These
+measurements include different kernels, I/O paths and code layouts.
+They do not isolate the remaining differences for these four workloads.
