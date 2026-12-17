@@ -77,6 +77,7 @@ fn overwrite_replay_and_checkpoint() -> Result<()> {
     let mut data = vec![7; 40 * BLOCK + 1];
     let id = fs.file(ROOT, b"file", &data)?;
     fs.checkpoint()?;
+    clean(&mut fs.disk);
     let original = block_of(&fs, id, 0);
     for (offset, len, byte) in [
         (23, 8000, 2),
@@ -138,6 +139,7 @@ fn broken_tail_and_alternate_root() -> Result<()> {
     fs.fsync(id)?;
     fs.append(id, &[4; BLOCK])?;
     fs.fsync(id)?;
+    clean(&mut fs.disk);
     // Losing any sector of the append must discard the whole record.
     for sector in LOG_START + 1..LOG_START + u64::from(fs.used) {
         let mut lost = fs.disk.clone();
@@ -148,6 +150,7 @@ fn broken_tail_and_alternate_root() -> Result<()> {
     torn.sectors.get_mut(&(LOG_START + 1)).unwrap()[38] ^= 1;
     check(&mut recover(torn)?, id, b"hi");
     fs.checkpoint()?;
+    clean(&mut fs.disk);
     fs.disk.sectors.remove(&first_sector(fs.slot));
     assert_eq!(mount(fs.disk)?.stat(id)?.1, BLOCK + 2);
     Ok(())
@@ -321,6 +324,7 @@ fn replay_repairs_an_interrupted_in_place_write() -> Result<()> {
     fs.write(id, BLOCK, &[3; BLOCK])?;
     fs.fsync(id)?;
     let block = block_of(&fs, id, 0);
+    clean(&mut fs.disk);
     // The first page reached its home, the second did not. The old root
     // and log still have to recover both, including the repeated overwrite.
     fs.disk.write(block + 1, &[3; BLOCK])?;
@@ -346,6 +350,7 @@ fn missing_direct_write_ends_replay() -> Result<()> {
     fs.append(id, &[4; 65536])?;
     fs.fsync(id)?;
     let block = block_of(&fs, id, 0);
+    clean(&mut fs.disk);
     assert!(fs.disk.sectors.remove(&first_sector(block)).is_some());
     assert!(cairn_check::check(&mut fs.disk).interrupted.is_some());
     check(&mut recover(fs.disk)?, id, b"hi");
@@ -363,6 +368,7 @@ fn logged_appends_merge_at_checkpoint() -> Result<()> {
         expected.extend([byte; BLOCK]);
         check(&mut fs, id, &expected);
         fs.fsync(id)?;
+        clean(&mut fs.disk);
         assert_eq!(fs.disk.writes.len(), byte as usize);
         assert_eq!(fs.disk.writes.last().unwrap().1, BLOCK + SECTOR);
     }
@@ -386,6 +392,7 @@ fn direct_extent_survives_interrupted_overwrite() -> Result<()> {
     fs.write(id, BLOCK, &[2; BLOCK * 2])?;
     fs.fsync(id)?;
     let block = block_of(&fs, id, 0);
+    clean(&mut fs.disk);
     fs.disk.write(block + 1, &[2; BLOCK])?;
     expected[BLOCK..3 * BLOCK].fill(2);
     check(&mut mount(fs.disk)?, id, &expected);
@@ -467,12 +474,15 @@ fn failed_commit_requires_remount() -> Result<()> {
         assert_eq!(fs.file(ROOT, b"y", b""), Err(Error::Io));
         assert_eq!(fs.append(id, b"z"), Err(Error::Io));
         assert_eq!(fs.remove(ROOT, b"x"), Err(Error::Io));
+        assert_eq!(fs.rename(ROOT, b"x", ROOT, b"y", 0), Err(Error::Io));
+        assert_eq!(fs.truncate(id, 0), Err(Error::Io));
         assert_eq!(fs.fsync(ROOT), Err(Error::Io));
         assert_eq!(fs.checkpoint(), Err(Error::Io));
         assert_eq!(fs.disk.writes.len(), writes);
         let mut fs = mount(fs.disk)?;
         fs.file(ROOT, b"y", b"")?;
         fs.checkpoint()?;
+        clean(&mut fs.disk);
     }
     Ok(())
 }
@@ -500,6 +510,7 @@ fn sync_after_unlink() -> Result<()> {
     let mut fs = format_disk(Disk::default())?;
     let id = fs.file(ROOT, b"x", b"data")?;
     fs.fsync(id)?;
+    clean(&mut fs.disk);
     fs.remove(ROOT, b"x")?;
     fs.fsync(id)?;
     assert_eq!(fs.fsync(id + 1), Err(Error::Missing));
@@ -553,6 +564,7 @@ fn checkpoint_writes_only_changed_map_paths() -> Result<()> {
     })?;
     fs.disk.writes.clear();
     fs.checkpoint()?;
+    clean(&mut fs.disk);
     assert_eq!(fs.disk.writes, [(first_sector(fs.slot), BLOCK)]);
     fs.disk.writes.clear();
     fs.file(ROOT, b"new", b"contents")?;
@@ -626,6 +638,7 @@ fn rename_and_exchange() -> Result<()> {
     let old = fs.file(ROOT, b"out", &[3; 65536])?;
     let id = fs.file_with_mode(dir, b"tmp", &[7; BLOCK], true)?;
     fs.checkpoint()?;
+    clean(&mut fs.disk);
     assert_eq!(
         fs.rename(ROOT, b"dir", sub, b"nested", 0),
         Err(Error::Invalid)
@@ -697,5 +710,25 @@ fn truncate_preserves_prefix_and_clears_tail() -> Result<()> {
             data[size - 1] = 9;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn failed_growth_keeps_contents_and_returns_reservations() -> Result<()> {
+    let mut fs = format_disk(Disk {
+        capacity: Some(BASE + 300),
+        ..Disk::default()
+    })?;
+    let id = fs.file(ROOT, b"x", b"prefix")?;
+    fs.fsync(id)?;
+    clean(&mut fs.disk);
+    assert_eq!(fs.truncate(id, 512 * BLOCK), Err(Error::Full));
+    check(&mut fs, id, b"prefix");
+    fs.truncate(id, 256 * BLOCK)?;
+    fs.checkpoint()?;
+    let mut fs = mount(fs.disk)?;
+    let mut expected = vec![0; 256 * BLOCK];
+    expected[..6].copy_from_slice(b"prefix");
+    check(&mut fs, id, &expected);
     Ok(())
 }
