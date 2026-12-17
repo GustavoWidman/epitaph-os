@@ -67,7 +67,8 @@ pub fn wake_writer() {
 /// an area has room and the group, and every one above it, may have more
 /// there.
 pub fn may_take(account: Option<&Account>) -> bool {
-    if HOPELESS.load(Ordering::Relaxed) || super::stats().free == 0 {
+    let cached = super::CACHED.load(Ordering::Relaxed) > 0;
+    if HOPELESS.load(Ordering::Relaxed) || super::stats().free == 0 && !cached {
         return false;
     }
     account.is_none_or(|account| {
@@ -138,14 +139,12 @@ pub fn reclaim(account: Option<&Account>, pages: u64) -> u64 {
     }
     let first = NEXT.fetch_add(1, Ordering::Relaxed) % spaces.len();
     let mut out = Vec::new();
-    let mut full = false;
     'spaces: for at in 0..spaces.len() {
         let mm = &spaces[(first + at) % spaces.len()];
         let mut wraps = 0;
-        while wraps < 2 && !full {
+        while wraps < 2 {
             let scanned = mm.with(|space| space.scan(SCAN, account, &mut out));
             wraps += usize::from(scanned.wrapped);
-            full |= scanned.full;
             if out.len() >= WRITE_AT_ONCE || scanned.full || scanned.wrapped {
                 freed += write(core::mem::take(&mut out));
             }

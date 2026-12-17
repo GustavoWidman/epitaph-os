@@ -65,7 +65,7 @@ impl AddressSpace {
         let mut at = self.scan_from;
         let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(&self.root));
-        while scanned.looked < budget && !scanned.full {
+        while scanned.looked < budget {
             let next = self.mapping_from(VirtAddr::new(at));
             let Some(vma) = next else {
                 if scanned.wrapped {
@@ -204,7 +204,7 @@ impl PushPieces<'_> {
         let (start, end) = (VirtAddr::new(range.start), VirtAddr::new(range.end));
         let droppable = self.vma.traits.contains(Traits::DROPPABLE);
         paging::leaves(root, start, end, |mut leaf| {
-            if scanned.full || !self.wanted(&leaf) {
+            if !self.wanted(&leaf) {
                 return;
             }
             if self.how != Push::Now && leaf.is_young() {
@@ -218,13 +218,19 @@ impl PushPieces<'_> {
                 take_out(leaf, batch, gone);
                 return;
             }
+            let frame = leaf.frame();
+            // With every slot taken, pages that have one still go.
+            if scanned.full && swap::entry_of(frame).is_none() {
+                return;
+            }
             if out.try_reserve(1).is_err() {
                 scanned.full = true;
                 return;
             }
-            let frame = leaf.frame();
             let Some(pushed) = swap::push_out(frame) else {
-                scanned.full = true;
+                // A page that has a slot only stays for now; one that needs
+                // one finds every slot taken.
+                scanned.full |= swap::entry_of(frame).is_none();
                 return;
             };
             let virt = leaf.virt;

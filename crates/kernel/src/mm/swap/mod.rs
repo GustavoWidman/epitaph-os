@@ -233,8 +233,8 @@ pub enum Found {
 
 /// The page in swap at `entry`, for a fault that holds the table that names
 /// it and puts the frame in its place: the entry no longer counts. With
-/// `write`, the page is the caller's alone if nothing else has it, and
-/// leaves the swap cache.
+/// `write`, or when more than half of the area is used, the page is the
+/// caller's alone if nothing else has it, and leaves the swap cache.
 pub fn take(entry: Entry, write: bool) -> Found {
     let Some(area) = area(entry.area()) else {
         return Found::Lost;
@@ -255,7 +255,10 @@ pub fn take(entry: Entry, write: bool) -> Found {
     let info = frame::page_info(frame);
     info.get();
     let (state, _) = slots.remove(slot);
-    let alone = write && state.count() == 0 && !state.is_busy() && info.refcount() == 2;
+    // Past half of the area, a page that comes back alone gives its slot
+    // up, as one that is to be written does: Linux does the same.
+    let release = write || slots.used() * 2 > slots.good();
+    let alone = release && state.count() == 0 && !state.is_busy() && info.refcount() == 2;
     if !alone {
         return Found::Page(frame, false);
     }
