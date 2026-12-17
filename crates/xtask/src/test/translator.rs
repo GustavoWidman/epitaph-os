@@ -42,7 +42,7 @@ pub(super) fn programs(target: Target, files: &mut Vec<TestFile>) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn vectors(target: Target, files: &mut Vec<TestFile>) -> Result<(), String> {
+pub(super) fn example(target: Target, name: &str) -> Result<PathBuf, String> {
     let dir = workspace_root().join("userspace/translator");
     run_command(
         Command::new("cargo").current_dir(&dir).args([
@@ -50,16 +50,21 @@ pub(super) fn vectors(target: Target, files: &mut Vec<TestFile>) -> Result<(), S
             "--release",
             "--locked",
             "--example",
-            "vectors",
+            name,
             "--target",
             target.linux_target(),
         ]),
-        "build instruction tests",
+        "build translator support program",
     )?;
-    let program = dir
+    Ok(dir
         .join("target")
         .join(target.linux_target())
-        .join("release/examples/vectors");
+        .join("release/examples")
+        .join(name))
+}
+
+pub(super) fn vectors(target: Target, files: &mut Vec<TestFile>) -> Result<(), String> {
+    let program = example(target, "vectors")?;
     let count = std::env::var("EPITAPH_TRANSLATE_CASES")
         .unwrap_or_else(|_| "512".into())
         .parse::<usize>()
@@ -73,4 +78,12 @@ pub(super) fn vectors(target: Target, files: &mut Vec<TestFile>) -> Result<(), S
         workspace_root().join("tests/translate/x86_64.txt"),
     ));
     Ok(())
+}
+
+/// A small closure for the dynamic loader tests and the commands script.
+pub(super) fn commands(target: Target) -> Result<crate::nix_store::Store, String> {
+    crate::nix_store::foreign(match target {
+        Target::Aarch64 => "EPITAPH_TRANSLATED_X86_64",
+        Target::X86_64 => "EPITAPH_TRANSLATED_AARCH64",
+    })
 }

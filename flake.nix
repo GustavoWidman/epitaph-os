@@ -83,6 +83,8 @@
         # What the apps image's disk holds, likewise.
         appPrograms = storePaths (p: with p; [
           bash
+          gcc
+          python3
           coreutils
           e2fsprogs
           fio
