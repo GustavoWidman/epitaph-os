@@ -1,6 +1,7 @@
 //! The disk under the root through its device node: its logical and
 //! physical blocks, writes that cover neither a whole block nor one alone,
-//! and `BLKDISCARD`, which fails with `EINVAL` off the logical block and
+//! and `BLKDISCARD`, which fails with `EOPNOTSUPP` on bulk-only USB.
+//! On the other disks it fails with `EINVAL` off the logical block and
 //! otherwise leaves zeros in its range and everything around it alone. The
 //! room between the partition and the backup GPT is what it discards. A
 //! descriptor open for reading alone discards and zeroes nothing, and
@@ -40,6 +41,7 @@ const BLKGETDISKSEQ: c_ulong = 0x8008_1280;
 const EBADF: i32 = 9;
 const EACCES: i32 = 13;
 const EINVAL: i32 = 22;
+const EOPNOTSUPP: i32 = 95;
 
 /// The room after the partition, in which the backup GPT comes last.
 const TAIL: u64 = 1024 * 1024;
@@ -75,11 +77,16 @@ fn refused(result: io::Result<()>, errno: i32, what: &str) {
 
 /// What the descriptor and the caller must have for the calls that change
 /// the disk or flush it.
-fn permissions(path: &str, range: [u64; 2]) {
+fn permissions(path: &str, range: [u64; 2], usb: bool) {
     let disk = must(File::open(path), "opening the disk for reading");
     for request in [BLKDISCARD, BLKZEROOUT] {
         let what = format!("ioctl {request:#x} of a disk open for reading");
-        refused(call(&disk, request, &mut range.clone()), EBADF, &what);
+        let errno = if usb && request == BLKDISCARD {
+            EOPNOTSUPP
+        } else {
+            EBADF
+        };
+        refused(call(&disk, request, &mut range.clone()), errno, &what);
     }
     // SAFETY: the program has one thread, and takes its user back.
     unsafe { seteuid(1000) };
@@ -186,21 +193,29 @@ fn main() {
 
     let start = at + DISCARDED.start as u64;
     let len = DISCARDED.len() as u64;
-    permissions(&path, [start, len]);
+    let usb = fs::read_to_string("/etc/test-suite").is_ok_and(|suite| suite.trim() == "usb");
+    permissions(&path, [start, len], usb);
     refused(
         call(&disk, BLKDISCARD, &mut [start + 256, len]),
-        EINVAL,
+        if usb { EOPNOTSUPP } else { EINVAL },
         "a discard off the block",
     );
     let before = device::counters(number).discard_sectors;
-    must(call(&disk, BLKDISCARD, &mut [start, len]), "BLKDISCARD");
+    let result = call(&disk, BLKDISCARD, &mut [start, len]);
+    let expected = if usb {
+        refused(result, EOPNOTSUPP, "BLKDISCARD on bulk-only storage");
+        0
+    } else {
+        must(result, "BLKDISCARD");
+        bytes[DISCARDED].fill(0);
+        len / 512
+    };
     let discarded = device::counters(number).discard_sectors - before;
-    if discarded != len / 512 {
+    if discarded != expected {
         fail(format!(
             "BLKDISCARD of {len} bytes discarded {discarded} sectors"
         ));
     }
-    bytes[DISCARDED].fill(0);
     must(call(&disk, BLKFLSBUF, &mut 0u64), "BLKFLSBUF");
     let mut back = vec![0; WRITTEN];
     must(disk.read_exact_at(&mut back, at), "reading back");

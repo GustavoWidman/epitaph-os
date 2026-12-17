@@ -189,6 +189,16 @@ impl Session {
                 ..data_drive(&disk)
             });
             disks = drive_args(boot.target, boot.disk, &drives)?;
+            if image == Image::Usb && boot.target == crate::platform::Target::X86_64 {
+                // The spare stays on the root hub. Exercise the route string
+                // and downstream port reset on the root filesystem.
+                let at = disks.len() - 2;
+                disks[at + 1] = disks[at + 1].replace("port=2,", "port=2.1,");
+                disks.splice(
+                    at..at,
+                    ["-device".into(), "usb-hub,bus=xhci.0,port=2".into()],
+                );
+            }
         }
         let card = match image {
             // For udev to name. What its services ask of the world would

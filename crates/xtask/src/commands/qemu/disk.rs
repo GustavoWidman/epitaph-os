@@ -13,6 +13,7 @@ pub(crate) enum DiskDevice {
     VirtioBlk,
     VirtioScsi,
     Sata,
+    Usb,
     Nvme,
     /// An NVMe namespace with logical blocks of 4 KiB.
     #[value(name = "nvme-4k")]
@@ -25,6 +26,7 @@ impl DiskDevice {
             Self::VirtioBlk => "virtio-blk",
             Self::VirtioScsi => "virtio-scsi",
             Self::Sata => "sata",
+            Self::Usb => "usb",
             Self::Nvme => "nvme",
             Self::Nvme4k => "nvme-4k",
         }
@@ -69,6 +71,9 @@ pub(crate) fn drive_args(
     if device == DiskDevice::Sata && target == Target::Aarch64 && !drives.is_empty() {
         add("-device", "ich9-ahci,id=sata".into());
     }
+    if device == DiskDevice::Usb && !drives.is_empty() {
+        add("-device", "qemu-xhci,id=xhci".into());
+    }
     for (port, drive) in drives.iter().enumerate() {
         let mut file = image_path_as_str(drive.image)?.to_string();
         if let Some(faults) = drive.faults {
@@ -94,6 +99,7 @@ pub(crate) fn drive_args(
                 };
                 format!("ide-hd,bus={bus}.{port},serial={id},wwn=0x500000000000000{port}")
             }
+            DiskDevice::Usb => format!("usb-storage,bus=xhci.0,port={}", port + 1),
             DiskDevice::Nvme => format!("nvme,serial={id}"),
             DiskDevice::Nvme4k => {
                 format!("nvme,serial={id},logical_block_size=4096,physical_block_size=4096")
@@ -180,6 +186,7 @@ mod tests {
             (DiskDevice::VirtioScsi, "scsi-hd,"),
             (DiskDevice::Nvme, "nvme,"),
             (DiskDevice::Sata, "ide-hd,"),
+            (DiskDevice::Usb, "usb-storage,"),
             (DiskDevice::Nvme4k, "nvme,"),
         ] {
             let args = drive_args(
