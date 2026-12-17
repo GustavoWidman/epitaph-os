@@ -11,44 +11,30 @@ extern int rename(const char *, const char *);
 extern int mkdir(const char *, unsigned);
 extern int setresuid(unsigned, unsigned, unsigned);
 extern int setfsuid(unsigned);
-extern int prctl(int, ...);
 extern long syscall(long, ...);
 extern void _exit(int);
 #ifdef __x86_64__
 #define NR_EXIT 60
 #define NR_GETTID 186
-#define NR_TGKILL 234
-#define NR_SECCOMP 317
+#define NR_SET_TID_ADDRESS 218
 #else
 #define NR_EXIT 93
 #define NR_GETTID 178
-#define NR_TGKILL 131
-#define NR_SECCOMP 277
+#define NR_SET_TID_ADDRESS 96
 #endif
-extern int getpid(void);
-struct sock_filter { unsigned short code; unsigned char jt, jf; unsigned int k; };
-struct sock_fprog { unsigned short len; struct sock_filter *filter; };
 static _Thread_local unsigned long local = 3;
 static unsigned long counter;
 static unsigned ready;
 static unsigned go;
-static long main_tid;
+static int main_alive;
 static const char *snap_path;
 static void *cancel_worker(void *arg) {
     (void)arg;
-    if (prctl(38, 1, 0, 0, 0)) _exit(11);
-    struct sock_filter code[4] = {
-        { 0x20, 0, 0, 0 },
-        { 0x15, 0, 1, NR_EXIT },
-        { 0x06, 0, 0, 0x00050001 },
-        { 0x06, 0, 0, 0x7fff0000 },
-    };
-    struct sock_fprog prog = { 4, code };
-    if (syscall(NR_SECCOMP, 1, 0, &prog)) _exit(12);
-    if (syscall(NR_EXIT, 0) != -1) _exit(13);
+    // The tracer cancels this SYS_exit(42) via ptrace so cancel_exit clears
+    // our exiting flag without making this thread seccomp-limited.
+    syscall(NR_EXIT, 42);
     __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
-    int pid = getpid();
-    while (syscall(NR_TGKILL, pid, main_tid, 0) == 0) {}
+    while (__atomic_load_n(&main_alive, __ATOMIC_ACQUIRE) != 0) {}
     if (open(snap_path, 0) >= 0) _exit(6);
     _exit(0);
     return 0;
@@ -93,7 +79,8 @@ int main(int argc, char **argv) {
     if (argc > 2 && argv[1][0] == 'c') {
         thread t;
         go = 0;
-        main_tid = syscall(NR_GETTID);
+        main_alive = (int)syscall(NR_GETTID);
+        syscall(NR_SET_TID_ADDRESS, &main_alive);
         snap_path = argv[2];
         if (pthread_create(&t, 0, cancel_worker, 0)) return 1;
         while (!__atomic_load_n(&go, __ATOMIC_ACQUIRE)) {}
