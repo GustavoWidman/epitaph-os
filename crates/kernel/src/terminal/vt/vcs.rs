@@ -84,7 +84,9 @@ impl Format {
 struct Dump {
     number: u32,
     format: Format,
-    seen: AtomicU64,
+    // Linux starts each subscription with an unread update, even if the
+    // program read the device before its first poll.
+    seen: Once<AtomicU64>,
 }
 
 impl Dump {
@@ -112,7 +114,7 @@ pub(crate) fn open(minor: u32) -> Result<Arc<dyn FileOps>> {
     let dump = Dump {
         number: minor & 63,
         format,
-        seen: AtomicU64::new(0),
+        seen: Once::new(),
     };
     dump.terminal()?;
     Ok(Arc::new(dump))
@@ -141,7 +143,10 @@ impl FileOps for Dump {
         {
             return Err(Errno::EINVAL);
         }
-        let seen = watch(self.number).changes.load(Ordering::Acquire);
+        let seen = self
+            .seen
+            .get()
+            .map(|last| (last, watch(self.number).changes.load(Ordering::Acquire)));
         let tty = self.terminal()?;
         let state = tty.state.lock();
         let cells = &state.screen.as_ref().unwrap().cells;
@@ -166,7 +171,9 @@ impl FileOps for Dump {
                 Format::Attributes => cell((at - 4) / 2).attribute(),
             };
         }
-        self.seen.store(seen, Ordering::Release);
+        if let Some((last, generation)) = seen {
+            last.store(generation, Ordering::Release);
+        }
         Ok(len)
     }
 
@@ -211,7 +218,8 @@ impl FileOps for Dump {
         if self.terminal().is_err() {
             return ready | PollEvents::HUP | PollEvents::ERR;
         }
-        if watch(self.number).changes.load(Ordering::Acquire) != self.seen.load(Ordering::Acquire) {
+        let last = self.seen.call_once(|| AtomicU64::new(0));
+        if watch(self.number).changes.load(Ordering::Acquire) != last.load(Ordering::Acquire) {
             ready | PollEvents::PRI
         } else {
             ready

@@ -1,10 +1,26 @@
 //! The foreground console and a numbered terminal with its own line discipline.
 use cases::pty::*;
 
+const VT_GETMODE: u64 = 0x5601;
+const VT_SETMODE: u64 = 0x5602;
+const VT_GETSTATE: u64 = 0x5603;
+const VT_RELDISP: u64 = 0x5605;
+const VT_ACTIVATE: u64 = 0x5606;
+const VT_WAITACTIVE: u64 = 0x5607;
+const KDGETMODE: u64 = 0x4b3b;
+const KDSETMODE: u64 = 0x4b3a;
+const KDGKBMODE: u64 = 0x4b44;
+const KDSKBMODE: u64 = 0x4b45;
+const EVIOCGID: u64 = 0x80084502;
+
+const VT_AUTO: u16 = 0;
+const VT_PROCESS: u16 = 1;
+const VT_ACKACQ: u64 = 2;
+const KD_TEXT: u64 = 0;
+const KD_GRAPHICS: u64 = 1;
+const K_MEDIUMRAW: u64 = 2;
+
 fn main() {
-    if !std::path::Path::new("/dev/tty0").exists() {
-        cases::skip("no virtual consoles");
-    }
     let flags = O_RDWR | O_NOCTTY;
     let front = open("/dev/tty0", flags).unwrap();
     let other = open("/dev/tty63", flags).unwrap();
@@ -18,6 +34,7 @@ fn main() {
     set_termios(other, saved).unwrap();
     screen_dump(other);
     switching(front, other);
+    cases::namespaces::with_sys(|| watch_switch(front));
     keyboard(front);
     close(other);
     close(front);
@@ -27,52 +44,92 @@ fn switching(front: i32, other: i32) {
     use cases::{signals, sys};
     let set_mode = |fd, mode: u16| {
         let request = [mode, 10, 12, 0];
-        control(fd, 0x5602, request.as_ptr() as u64).unwrap();
+        control(fd, VT_SETMODE, request.as_ptr() as u64).unwrap();
+        let mut actual = [0u16; 4];
+        control(fd, VT_GETMODE, actual.as_mut_ptr() as u64).unwrap();
+        assert_eq!(actual, request);
     };
     let active = || {
         let mut state = [0u16; 3];
-        control(front, 0x5603, state.as_mut_ptr() as u64).unwrap();
+        control(front, VT_GETSTATE, state.as_mut_ptr() as u64).unwrap();
         state[0]
     };
     assert_eq!(active(), 1);
-    assert_eq!(get(other, 0x4b3b), Ok(0));
-    let original = get(other, 0x4b44).unwrap();
-    control(other, 0x4b45, 2).unwrap();
-    assert_eq!(get(other, 0x4b44), Ok(2));
-    control(other, 0x4b45, original as u64).unwrap();
+    assert_eq!(get(other, KDGETMODE), Ok(0));
+    control(other, KDSETMODE, KD_GRAPHICS).unwrap();
+    assert_eq!(get(other, KDGETMODE), Ok(1));
+    control(other, KDSETMODE, KD_TEXT).unwrap();
+    let original = get(other, KDGKBMODE).unwrap();
+    control(other, KDSKBMODE, K_MEDIUMRAW).unwrap();
+    assert_eq!(get(other, KDGKBMODE), Ok(2));
+    control(other, KDSKBMODE, original as u64).unwrap();
     signals::block(&[10, 12]);
-    set_mode(front, 1);
+    set_mode(front, VT_PROCESS);
     let child = sys::spawn(|| {
-        set_mode(other, 1);
-        control(other, 0x5606, 63).unwrap();
+        set_mode(other, VT_PROCESS);
+        control(other, VT_ACTIVATE, 63).unwrap();
         signals::take(12);
-        control(other, 0x5605, 2).unwrap();
+        control(other, VT_RELDISP, VT_ACKACQ).unwrap();
         assert_eq!(active(), 63);
-        control(other, 0x5606, 1).unwrap();
+        control(other, VT_ACTIVATE, 1).unwrap();
         signals::take(10);
-        control(other, 0x5605, 1).unwrap();
-        control(other, 0x5607, 1).unwrap();
-        set_mode(other, 0);
+        control(other, VT_RELDISP, 1).unwrap();
+        control(other, VT_WAITACTIVE, 1).unwrap();
+        set_mode(other, VT_AUTO);
         0
     });
     signals::take(10);
     assert_eq!(active(), 1);
-    control(front, 0x5605, 1).unwrap();
+    control(front, VT_RELDISP, 1).unwrap();
     signals::take(12);
-    control(front, 0x5605, 2).unwrap();
+    control(front, VT_RELDISP, VT_ACKACQ).unwrap();
     assert_eq!(active(), 1);
-    set_mode(front, 0);
+    set_mode(front, VT_AUTO);
     assert_eq!(sys::wait(child), 0);
+}
+
+// A dead VT_PROCESS owner cannot prevent a later switch. Each read of
+// tty0/active acknowledges the switch for this descriptor.
+fn watch_switch(front: i32) {
+    use cases::sys;
+    use std::{
+        fs::File,
+        io::{Read, Seek},
+        os::fd::AsRawFd,
+    };
+    let mut active = File::open("/sys/class/tty/tty0/active").unwrap();
+    let mut name = String::new();
+    active.read_to_string(&mut name).unwrap();
+    assert_eq!(name, "tty1\n");
+    let owner = sys::spawn(|| {
+        let request = [1u16, 10, 12, 0];
+        control(front, VT_SETMODE, request.as_ptr() as u64).unwrap();
+        0
+    });
+    assert_eq!(sys::wait(owner), 0);
+    control(front, VT_ACTIVATE, 63).unwrap();
+    control(front, VT_WAITACTIVE, 63).unwrap();
+    expect_soon(
+        || poll(active.as_raw_fd(), 0) & POLLPRI,
+        POLLPRI,
+        "switch notification",
+    );
+    active.rewind().unwrap();
+    name.clear();
+    active.read_to_string(&mut name).unwrap();
+    assert_eq!(name, "tty63\n");
+    control(front, VT_ACTIVATE, 1).unwrap();
+    control(front, VT_WAITACTIVE, 1).unwrap();
 }
 
 fn keyboard(front: i32) {
     let keyboard_ready = || {
-        (0..8).any(|n| {
-            let Ok(fd) = open(&format!("/dev/input/event{n}"), O_NOCTTY) else {
+        (0..8).any(|number| {
+            let Ok(fd) = open(&format!("/dev/input/event{number}"), O_NOCTTY) else {
                 return false;
             };
             let mut id = [0u16; 4];
-            let got = control(fd, 0x80084502, id.as_mut_ptr() as u64);
+            let got = control(fd, EVIOCGID, id.as_mut_ptr() as u64);
             close(fd);
             got.is_ok()
                 && if cfg!(target_arch = "aarch64") {
@@ -94,14 +151,29 @@ fn keyboard(front: i32) {
 }
 
 fn screen_dump(other: i32) {
-    use std::{fs::File, io::Read};
+    use std::{
+        fs::File,
+        io::{Read, Seek},
+        os::fd::AsRawFd,
+    };
     write(other, b"\x1b[Hconsole").unwrap();
     let mut text = [0; 7];
-    File::open("/dev/vcs63")
-        .unwrap()
-        .read_exact(&mut text)
-        .unwrap();
+    let mut dump = File::open("/dev/vcs63").unwrap();
+    // Even with an earlier read, Linux reports data on the first poll.
+    dump.read_exact(&mut text).unwrap();
+    assert_eq!(poll(dump.as_raw_fd(), 0) & POLLPRI, POLLPRI);
+    dump.rewind().unwrap();
+    dump.read_exact(&mut text).unwrap();
     assert_eq!(&text, b"console");
+    assert_eq!(poll(dump.as_raw_fd(), 0) & POLLPRI, 0);
+    write(other, b"X\x08").unwrap();
+    expect_soon(
+        || poll(dump.as_raw_fd(), 0) & POLLPRI,
+        POLLPRI,
+        "screen notification",
+    );
+    dump.read_exact(&mut text[..1]).unwrap();
+    assert_eq!(text[0], b'X');
     let mut header = [0; 6];
     File::open("/dev/vcsa63")
         .unwrap()
