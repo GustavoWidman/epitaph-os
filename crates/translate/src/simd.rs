@@ -197,7 +197,7 @@ impl Builder {
         self.low(result, width)
     }
 
-    fn nan(&self, x: Value, bits: u8) -> Value {
+    pub(super) fn nan(&self, x: Value, bits: u8) -> Value {
         self.alu(Less, Imm(infinity(bits)), self.low(x, bits - 1))
     }
 

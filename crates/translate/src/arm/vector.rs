@@ -1,6 +1,6 @@
 //! Arm floating-point arithmetic, Advanced SIMD.
 
-use super::{elements::*, *};
+use super::{elements::*, floating::*, *};
 
 pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
     use crate::{
@@ -177,18 +177,7 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             );
         }
         // FCVT[NPMZ]S/U. Round in the source format before saturation.
-        _ if w & 0x7fa6fc00 == 0x1e200000 => {
-            let mode = [0, 2, 1, 3][i.field(19, 2) as usize];
-            let value = if mode == 3 {
-                a
-            } else {
-                let (v, invalid, inexact) = crate::simd::round::integral(b, a, bits, Imm(mode));
-                let raised = b.alu(Or, invalid, b.alu(Shl, inexact, Imm(4)));
-                b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), raised));
-                v
-            };
-            put(b, d, b.truncate_float(bits, value, i.bits(), i.bit(16)))
-        }
+        _ if w & 0x7fa6fc00 == 0x1e200000 => convert_integer(b, i, d, bits, a),
         _ if w & 0x7fbe0000 == 0x1e020000 => {
             let fractional = 64 - i.field(10, 6);
             if fractional > u32::from(i.bits()) {
@@ -246,58 +235,12 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
             b.compare_float(bits, a, c);
             condition_flags(b, i, b.condition(i.field(12, 4) as u8))
         }
-        _ if w & 0xffa0cc00 == 0x1e200800 => {
-            let op = [Float::Mul, Float::Div, Float::Add, Float::Sub][i.field(12, 2) as usize];
-            b.scalar.set(Some(crate::simd::Scalar {
-                flags_live: true,
-                guest: b.guest,
-                op,
-                bits,
-                dst,
-                x,
-                y,
-            }));
-            scalar(b.float(op, bits, a, c))
-        }
-        _ if w & 0xffa0fc00 == 0x1e208800 => {
-            // FNMUL
-            let product = b.float(Float::Mul, bits, a, c);
-            scalar(b.alu(Xor, product, Imm(1 << (bits - 1))));
-        }
-        _ if w & 0xffa0fc00 == 0x7ea0d400 => {
-            scalar(b.low(b.float(Float::Sub, bits, a, c), bits - 1));
-        }
-        _ if w & 0xffbe7c00 == 0x1e244000 || matches!(w & 0xffbffc00, 0x1e264000 | 0x1e27c000) => {
-            let mode = if !i.bit(17) {
-                Imm([0, 2, 1, 3][i.field(15, 2) as usize])
-            } else if i.bit(16) {
-                // FRINTI takes the rounding direction from FPCR.
-                let control = Reg(crate::FPCR);
-                b.alu(
-                    Or,
-                    b.alu(Shl, b.bit(control, 22), Imm(1)),
-                    b.bit(control, 23),
-                )
-            } else {
-                Imm(4) // FRINTA, nearest with ties away from zero
-            };
-            let (result, invalid, _) = crate::simd::round::integral(b, a, bits, mode);
-            b.write(crate::FPSR, b.alu(Or, Reg(crate::FPSR), invalid));
-            scalar(result)
-        }
-        _ if w & 0xffbffc00 == 0x1e20c000 => scalar(b.low(a, bits - 1)),
-        _ if w & 0xffbffc00 == 0x1e214000 => scalar(b.alu(Xor, a, Imm(1 << (bits - 1)))),
-        _ if w & 0xffbffc00 == 0x1e21c000 => {
-            b.scalar.set(Some(crate::simd::Scalar {
-                flags_live: true,
-                guest: b.guest,
-                op: Float::Sqrt,
-                bits,
-                dst,
-                x,
-                y: x,
-            }));
-            scalar(b.float(Float::Sqrt, bits, a, a))
+        _ if (w >> 24 == 0x1e || w & 0xffa0fc00 == 0x7ea0d400)
+            && scalar_math(b, i, dst, x, y, bits) => {}
+        _ if matches!(w & 0xbfa0fc00, 0x0e20e400 | 0x2e20e400 | 0x2ea0e400)
+            || matches!(w & 0xffa0fc00, 0x5e20e400 | 0x7e20e400 | 0x7ea0e400) =>
+        {
+            compare_lanes(b, i, dst, x, y, bits)?
         }
         _ if w & 0xbfbffc00 == 0x2ea1f800 => {
             if bits == 64 && !i.bit(30) {

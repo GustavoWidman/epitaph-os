@@ -719,3 +719,35 @@ fn arm_vector_reductions_and_conversions() {
     cpu.run(Arm, &0x5ee1b81fu32.to_le_bytes()).unwrap();
     assert_eq!(&cpu.slots[v + 62..v + 64], &[(-2i64) as u64, 0]);
 }
+
+#[test]
+fn arm_float_extrema_distinguish_zeros_and_quiet_nan_inputs() {
+    let v = crate::VECTOR as usize;
+    let mut cpu = Cpu::new();
+    for (op, a, b, want, invalid) in [
+        (0x1e615800u32, 0, 1u64 << 63, 1u64 << 63, 0), // FMIN
+        (0x1e614800, 1u64 << 63, 0, 0, 0),             // FMAX
+        (
+            0x1e617800,
+            f64::NAN.to_bits(),
+            3f64.to_bits(),
+            3f64.to_bits(),
+            0,
+        ), // FMINNM
+        (
+            0x1e614800,
+            1f64.to_bits(),
+            0x7ff0000000000005,
+            0x7ff8000000000005,
+            1,
+        ),
+    ] {
+        cpu.slots[v] = a;
+        cpu.slots[v + 2] = b;
+        cpu.run(Arm, &op.to_le_bytes()).unwrap();
+        assert_eq!(
+            (cpu.slots[v], cpu.slots[crate::FPSR as usize]),
+            (want, invalid)
+        );
+    }
+}
