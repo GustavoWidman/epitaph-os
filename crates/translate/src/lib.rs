@@ -19,7 +19,8 @@ mod unit;
 mod x86;
 pub use unit::{tiered_unit, unit, Link, Tier, Unit};
 
-pub use x86::{Division, FloatingStack, Fma, X87};
+pub use simd::fused::Fma;
+pub use x86::{Division, FloatingStack, X87};
 
 #[cfg(test)]
 mod tests;

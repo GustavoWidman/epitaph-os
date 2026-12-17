@@ -664,3 +664,39 @@ fn arm_single_lane_and_pairwise_sums() {
     assert_eq!(cpu.slots[vector + 28], 0x000f_000b_0007_0003);
     assert_eq!(cpu.slots[vector + 29], 0x01fe_01fe_01fe_01fe);
 }
+
+#[test]
+fn arm_fused_addend_can_alias_the_destination() {
+    let mut cpu = Cpu::new();
+    for (change, expected) in [
+        (0, 17.0f64),
+        (1 << 15, 5.0),
+        (1 << 21, -17.0),
+        ((1 << 21) | (1 << 15), -5.0),
+    ] {
+        let code = (0x1f420020u32 | change).to_le_bytes();
+        let Exit::Fma(fma) = cpu.run(Arm, &code).unwrap() else {
+            panic!()
+        };
+        let mut state = State::default();
+        for (i, value) in [11.0f64, 2.0, 3.0].into_iter().enumerate() {
+            state.v[i] = [value.to_bits(), u64::MAX];
+        }
+        fma.complete(&mut state);
+        assert_eq!(state.v[0], [expected.to_bits(), 0]);
+    }
+}
+
+#[test]
+fn arm_move_lane_and_multiply_long() {
+    let mut cpu = Cpu::new();
+    let vector = crate::VECTOR as usize;
+    cpu.slots[vector + 48] = 1;
+    // MOV V30.B[7],V24.B[0]
+    cpu.run(Arm, &0x6e0f071eu32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[vector + 60], 1 << 56);
+    cpu.slots[vector + 24] = 0xffff_0000_0000_0000;
+    // UMULL V30.4S,V12.4H,V30.4H
+    cpu.run(Arm, &0x2e7ec19eu32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[vector + 61], 0x00ffff00_00000000);
+}
