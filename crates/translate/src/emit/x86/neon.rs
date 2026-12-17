@@ -13,6 +13,14 @@ impl X86 {
         self.code.extend([0x66, 0x0f, op, 0xc0 | dst << 3 | src]);
     }
 
+    fn repeat_byte(&mut self, reg: u8, value: u8) {
+        self.code.push(0xb8); // MOV EAX,imm32
+        self.code.extend([value; 4]);
+        self.code.extend([0x66, 0x0f, 0x6e, 0xc0 | reg << 3]); // MOVD
+        self.code
+            .extend([0x66, 0x0f, 0x70, 0xc0 | reg << 3 | reg, 0]); // PSHUFD
+    }
+
     fn word_shift(&mut self, reg: u8, left: bool, count: u8) {
         self.code.extend([
             0x66,
@@ -71,17 +79,33 @@ impl X86 {
                 self.packed_reg(0xef, 1, 1);
                 self.packed_reg(0x67, 0, 1);
             }
-            0x4e000000 if ssse3 => {
-                // TBL.16B with one table
-                self.movdqu(true, 0, x);
+            _ if w & 0xbfe09c00 == 0x0e000000 && ssse3 => {
+                // TBL. Each table contributes only its own 16 bytes.
+                // Shift the origin modulo 256 before saturating. Adding
+                // 112 preserves the low nibble below 16 and sets PSHUFB's
+                // zero bit for every out-of-range index.
+                let tables = 1 + ((w >> 13) & 3) as u8;
                 self.movdqu(true, 1, y);
-                // Saturating addition preserves the low nibble below 16
-                // and sets PSHUFB's zero bit for every out-of-range index.
-                self.code.extend([
-                    0xb8, 0x70, 0x70, 0x70, 0x70, 0x66, 0x0f, 0x6e, 0xd0, 0x66, 0x0f, 0x70, 0xd2, 0,
-                ]);
-                self.packed_reg(0xdc, 1, 2);
-                self.code.extend([0x66, 0x0f, 0x38, 0, 0xc1]);
+                self.repeat_byte(2, 0x70);
+                if tables > 1 {
+                    self.repeat_byte(3, 0x10);
+                }
+                for table in 0..tables {
+                    if table > 0 {
+                        self.packed_reg(0xf8, 1, 3); // PSUBB
+                    }
+                    let result = if table == 0 { 0 } else { 4 };
+                    self.movdqu(true, result, VECTOR + (x - VECTOR + table * 2) % 64);
+                    self.packed_reg(0x6f, 5, 1);
+                    self.packed_reg(0xdc, 5, 2); // PADDUSB
+                    self.code.extend([0x66, 0x0f, 0x38, 0, 0xc5 | result << 3]);
+                    if table > 0 {
+                        self.packed_reg(0xeb, 0, result); // POR
+                    }
+                }
+                if w & (1 << 30) == 0 {
+                    self.code.extend([0xf3, 0x0f, 0x7e, 0xc0]); // MOVQ XMM0,XMM0
+                }
             }
             _ if w & 0xff20bc00 == 0x4e003800 => {
                 // ZIP1/2
