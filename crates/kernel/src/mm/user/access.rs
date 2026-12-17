@@ -13,7 +13,7 @@ use abi::Errno;
 
 use super::{page_floor, Access, AddressSpace, Fault};
 use crate::{
-    arch::{CurrentArch, Debug},
+    arch::{CurrentArch, Paging},
     mm::{
         paging::{self, PageFlags},
         PhysAddr, VirtAddr, PAGE_SIZE, USER_END,

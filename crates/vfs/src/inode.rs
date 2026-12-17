@@ -32,6 +32,10 @@ pub trait Host: Send + Sync {
     /// Tells of `page`, which a file is about to keep contents in.
     fn page_added(&self, _page: &Page) {}
 
+    /// Tells that the bytes of `range` in `page`, which a file has had for a
+    /// while, have changed.
+    fn page_written(&self, _page: &Page, _range: Range<usize>) {}
+
     /// How many more pages the files may take before memory runs out.
     fn free_pages(&self) -> u64 {
         u64::MAX

@@ -45,6 +45,13 @@ pub trait Paging {
     fn flush_pages(entries: Entries, pages: &[u64], reach: Reach);
     fn flush_all(entries: Entries, reach: Reach);
 
+    /// Whether the CPUs run what was last written to memory without being
+    /// told, so that [`Paging::sync_code`] has nothing to do.
+    fn code_follows_writes() -> bool;
+    /// Has every CPU run the instructions that were written to `code`, in the
+    /// kernel's own map of memory.
+    fn sync_code(code: &[u8]);
+
     /// Leaves the kernel half fully populated at the root level and the user
     /// half empty, dropping the loader's identity map.
     fn init_kernel_address_space();

@@ -49,7 +49,8 @@ pub struct PageInfo {
     refcount: AtomicU32,
     state: AtomicU8,
     order: AtomicU8,
-    /// The first free object, while the block is a slab of the heap.
+    /// The first free object, while the block is a slab of the heap. While it
+    /// is a page that programs can map, what `code` notes of it. Otherwise 0.
     object: AtomicU16,
     /// The next free block. While the block is allocated, what
     /// `cgroup::memory` notes of it, or 0.
@@ -112,6 +113,12 @@ impl PageInfo {
     /// fields change only under the heap's lock.
     pub(super) fn free_object(&self) -> u16 {
         self.object.load(Ordering::Relaxed)
+    }
+
+    /// What `code` notes of a page, which is no slab.
+    #[inline]
+    pub(super) fn code(&self) -> &AtomicU16 {
+        &self.object
     }
 
     /// The objects of a slab that are in use, which are its owners.
@@ -496,6 +503,7 @@ fn release(pfn: usize, order: usize) {
         memory::uncharge(note);
         info.set_note(0);
     }
+    info.object.store(0, Ordering::Relaxed);
     if order == 0 {
         let cached = cache::with_frames(|frames| {
             if !frames.push(pfn as u32) {

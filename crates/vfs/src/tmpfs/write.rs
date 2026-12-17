@@ -110,7 +110,9 @@ fn write_batch(
         match data.pages.get(index) {
             // A store to a mapping of the file filled the hole.
             Some(there) => {
-                page.copy_to(there, piece.in_page..piece.in_page + piece.len);
+                let range = piece.in_page..piece.in_page + piece.len;
+                page.copy_to(there, range.clone());
+                node.fs.host.page_written(there, range);
                 room += 1;
             }
             None => data.pages.add(index, page),
@@ -158,6 +160,9 @@ fn fill_piece(
             in_page: piece.in_page,
             len: filled,
         };
+    } else if filled > 0 {
+        let range = piece.in_page..piece.in_page + filled;
+        node.fs.host.page_written(&page, range);
     }
     Ok(filled)
 }

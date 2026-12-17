@@ -21,10 +21,6 @@ use crate::{
 /// Debug exceptions of the kernel's own stay off.
 const MDSCR_SS: u64 = 1;
 const MDSCR_MDE: u64 = 1 << 15;
-/// `CTR_EL0.DIC` and `CTR_EL0.IDC`: the instruction caches see every store,
-/// and the data caches need no cleaning for them.
-const CTR_DIC: u64 = 1 << 29;
-const CTR_IDC: u64 = 1 << 28;
 /// The size of `NT_ARM_TLS`: the register, and one that only programs with
 /// SME have.
 const TLS_SIZE: usize = 16;
@@ -206,32 +202,6 @@ impl Debug for Aarch64 {
 
     fn request(_request: u64) -> Option<Request> {
         None
-    }
-
-    fn sync_code(code: &[u8]) {
-        let ctr: u64;
-        // SAFETY: the register only describes the caches.
-        unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
-        let range = code.as_ptr_range();
-        let lines = |log2_words: u64| {
-            let line = 4usize << log2_words;
-            (range.start.addr() & !(line - 1)..range.end.addr()).step_by(line)
-        };
-        // SAFETY: cache maintenance on memory that `code` borrows.
-        unsafe {
-            if ctr & CTR_IDC == 0 {
-                for line in lines(ctr >> 16 & 0xf) {
-                    asm!("dc cvau, {}", in(reg) line, options(nostack, preserves_flags));
-                }
-            }
-            asm!("dsb ish", options(nostack, preserves_flags));
-            if ctr & CTR_DIC == 0 {
-                for line in lines(ctr & 0xf) {
-                    asm!("ic ivau, {}", in(reg) line, options(nostack, preserves_flags));
-                }
-            }
-            asm!("dsb ish", "isb", options(nostack, preserves_flags));
-        }
     }
 }
 

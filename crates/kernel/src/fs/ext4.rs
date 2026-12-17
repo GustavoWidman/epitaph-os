@@ -79,7 +79,7 @@ use crate::{
     },
     cgroup::memory::{self, Account},
     log,
-    mm::Row,
+    mm::{code, Row},
     process,
     sched::{self, WaitQueue},
     sync::{Mutex, MutexGuard, ReadGuard, RwLock, SpinLock, SpinLockGuard, WriteGuard},
@@ -2741,14 +2741,11 @@ impl Node {
             return Ok(());
         }
         let page = self.page(index, index..index + 1)?;
+        let within = (start % PAGE) as usize;
+        let len = (end - start) as usize;
         // SAFETY: the range lies inside the page, which the Arc keeps alive.
-        unsafe {
-            core::ptr::write_bytes(
-                page.as_ptr().add((start % PAGE) as usize),
-                0,
-                (end - start) as usize,
-            );
-        }
+        unsafe { core::ptr::write_bytes(page.as_ptr().add(within), 0, len) };
+        code::written(&page, within..within + len);
         let bs = self.shared.block_size;
         for block in start / bs..end.min(self.size()).div_ceil(bs) {
             let mapped = {
@@ -3226,6 +3223,7 @@ impl Inode for Node {
                                 PAGE_SIZE,
                             )
                         };
+                        code::written(&cached, 0..PAGE_SIZE);
                         cached
                     };
                     pages.push(page);
@@ -3246,6 +3244,8 @@ impl Inode for Node {
                     )
                 };
                 let filled = fill(at, bytes)?.min(want);
+                let start = (from - start) as usize;
+                code::written(&page, start..start + filled);
                 pages.push(page);
                 written = at + filled;
                 if filled < want {

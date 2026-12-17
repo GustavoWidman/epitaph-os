@@ -2,6 +2,7 @@
 //! heap and the page-table mapper.
 
 mod cache;
+pub mod code;
 pub mod frame;
 mod heap;
 pub mod paging;

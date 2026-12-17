@@ -8,6 +8,7 @@ pub mod bench;
 pub mod corefile;
 pub mod cputime;
 pub mod filter;
+pub mod fresh_code;
 pub mod groups;
 pub mod handles;
 pub mod holes_and_whiteouts;

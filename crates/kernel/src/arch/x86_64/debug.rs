@@ -168,9 +168,6 @@ impl Debug for X86_64 {
             _ => return None,
         })
     }
-
-    /// The instruction caches see every store.
-    fn sync_code(_code: &[u8]) {}
 }
 
 /// The registers as `struct user_regs_struct` has them. Programs run with

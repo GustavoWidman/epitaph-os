@@ -130,6 +130,12 @@ impl Paging for X86_64 {
         }
     }
 
+    fn code_follows_writes() -> bool {
+        true
+    }
+
+    fn sync_code(_code: &[u8]) {}
+
     fn init_kernel_address_space() {
         set_memory_types();
         let root = kernel_root();
