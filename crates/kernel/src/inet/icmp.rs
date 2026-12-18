@@ -623,7 +623,12 @@ impl RawSocket {
                 error: None,
             }),
             head: Arc::new(Head::new()),
-            inode: socket_inode(),
+            inode: socket_inode(match (family, ping) {
+                (Family::V4, false) => c"RAW",
+                (Family::V6, false) => c"RAWv6",
+                (Family::V4, true) => c"PING",
+                (Family::V6, true) => c"PINGv6",
+            }),
         });
         socket.net.inet.raw.add(&socket);
         socket

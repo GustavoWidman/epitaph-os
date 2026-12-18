@@ -618,7 +618,7 @@ impl XattrTarget {
                 };
                 locate(&path, flags).map(Some)
             }
-            XattrTarget::Fd(fd) => Ok(super::fs::opened(fd)?.path().cloned()),
+            XattrTarget::Fd(fd) => Ok(xattr_location(&*super::fs::opened(fd)?)),
             XattrTarget::At { dirfd, path, flags } => {
                 let flags = AtFlags(flags);
                 if flags.intersects(!(AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH)) {
@@ -636,6 +636,13 @@ impl XattrTarget {
             }
         }
     }
+}
+
+/// Socket descriptors name their sockfs inode even when bound to a path.
+pub(crate) fn xattr_location(file: &OpenFile) -> Option<Path> {
+    file.path()
+        .cloned()
+        .or_else(|| nameless::location(file).filter(|path| path.file_type() == FileType::Socket))
 }
 
 /// The value that `getxattrat` fills and `setxattrat` takes, and its flags.

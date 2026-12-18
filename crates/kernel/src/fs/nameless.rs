@@ -2,11 +2,11 @@
 //! calls that change a file through its descriptor, and `/proc/<pid>/fd`,
 //! reach them as any other file.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use vfs::{
-    Dev, FileOps, FileSystem, FileType, Inode, Metadata, OpenFile, OwnedInode, Path, SetAttr,
+    Dev, Errno, FileOps, FileSystem, FileType, Inode, Metadata, OpenFile, OwnedInode, Path, SetAttr,
 };
 
 /// The device of every pipe's inode, an anonymous one as on Linux.
@@ -22,8 +22,8 @@ pub fn pipe_inode(perm: u32) -> OwnedInode {
 
 /// The inode of a new socket, which everyone may use: who has the
 /// descriptor has the socket.
-pub fn socket_inode() -> OwnedInode {
-    OwnedInode::new(FileType::Socket, SOCKET_DEV, next_inode(), 0o777)
+pub fn socket_inode(protocol: &'static core::ffi::CStr) -> OwnedInode {
+    OwnedInode::socket(SOCKET_DEV, next_inode(), protocol)
 }
 
 fn next_inode() -> u64 {
@@ -82,5 +82,27 @@ impl Inode for Nameless {
 
     fn setattr(&self, attr: &SetAttr) -> vfs::Result<()> {
         self.inode().setattr(attr)
+    }
+
+    fn getxattr(&self, name: &[u8]) -> vfs::Result<Vec<u8>> {
+        let attrs = self.inode().socket_xattrs().ok_or(Errno::ENODATA)?;
+        attrs.get(name)
+    }
+
+    fn listxattr(&self) -> vfs::Result<Vec<u8>> {
+        Ok(self
+            .inode()
+            .socket_xattrs()
+            .map_or_else(Vec::new, |attrs| attrs.list()))
+    }
+
+    fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> vfs::Result<()> {
+        let attrs = self.inode().socket_xattrs().ok_or(Errno::EOPNOTSUPP)?;
+        attrs.set(name, value, flags)
+    }
+
+    fn removexattr(&self, name: &[u8]) -> vfs::Result<()> {
+        let attrs = self.inode().socket_xattrs().ok_or(Errno::EOPNOTSUPP)?;
+        attrs.remove(name)
     }
 }

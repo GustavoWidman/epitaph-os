@@ -460,7 +460,7 @@ impl PacketSocket {
             state: IrqSpinLock::new(State::default()),
             members: Mutex::new(Vec::new()),
             head: Arc::new(Head::new()),
-            inode: socket_inode(),
+            inode: socket_inode(c"PACKET"),
         });
         let hook = Hook {
             socket: socket.clone(),

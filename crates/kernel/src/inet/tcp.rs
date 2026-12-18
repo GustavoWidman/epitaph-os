@@ -514,7 +514,10 @@ impl TcpSocket {
             head: Arc::new(Head::new()),
             offer: IrqSpinLock::new(None),
             time_wait_since: AtomicU64::new(0),
-            inode: socket_inode(),
+            inode: socket_inode(match family {
+                Family::V4 => c"TCP",
+                Family::V6 => c"TCPv6",
+            }),
             destination: turns::Destination::default(),
             is_served: AtomicBool::new(false),
         })

@@ -163,7 +163,7 @@ impl Target {
     fn locate(&self, context: &Context) -> Result<Option<Path>> {
         match &self.0 {
             Some(path) => attr::locate(path, AtFlags::empty()).map(Some),
-            None => Ok(context.file().path().cloned()),
+            None => Ok(attr::xattr_location(context.file())),
         }
     }
 }
