@@ -15,6 +15,7 @@ pub mod aarch64;
 pub mod aio;
 mod consts;
 pub mod coredump;
+mod crossing;
 pub mod futex;
 mod generated;
 pub mod ipc;
@@ -40,6 +41,7 @@ pub use self::consts::{
     LocalFlags, LockType, Madvise, MapFlags, MemfdFlags, OpenFlags, OutputFlags, PacketStatus,
     ProtFlags, Seals, SigactionFlags, Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
 };
+pub use self::crossing::NO_ADDRESS;
 pub use self::generated::{Errno, Sysno};
 pub use self::personality::{i386_number, Personality, EM_AARCH64, EM_X86_64};
 pub use self::pod::Pod;

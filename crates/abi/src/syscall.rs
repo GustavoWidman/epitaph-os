@@ -30,8 +30,17 @@ impl Personality {
     /// an `epoll_create` size Linux rejects.
     pub fn decode_syscall(self, nr: u64, args: [u64; 6]) -> Result<Syscall, Errno> {
         let sysno = self.sysno(nr as u32).ok_or(Errno::ENOSYS)?;
+        if sysno == Sysno::epoll_create && args[0] as i32 <= 0 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(self.fold(sysno, args))
+    }
+
+    /// The canonical form of call `sysno` with `args`, whatever their values.
+    #[inline]
+    pub(crate) fn fold(self, sysno: Sysno, args: [u64; 6]) -> Syscall {
         let [a0, a1, a2, a3, a4, _] = args;
-        let call = |sysno, args| Ok(Syscall { sysno, args });
+        let call = |sysno, args| Syscall { sysno, args };
         let o_creat = (OpenFlags::O_CREAT | OpenFlags::O_WRONLY | OpenFlags::O_TRUNC).encode(self);
         let nofollow = AtFlags::AT_SYMLINK_NOFOLLOW.0 as u64;
         let sigchld = Signal::SIGCHLD.0 as u64;
@@ -66,7 +75,6 @@ impl Personality {
                 call(Sysno::clone, [flags, 0, 0, 0, 0, 0])
             }
             Sysno::getpgrp => call(Sysno::getpgid, [0; 6]),
-            Sysno::epoll_create if a0 as i32 <= 0 => Err(Errno::EINVAL),
             Sysno::epoll_create => call(Sysno::epoll_create1, [0; 6]),
             Sysno::inotify_init => call(Sysno::inotify_init1, [0; 6]),
             Sysno::eventfd => call(Sysno::eventfd2, [a0, 0, 0, 0, 0, 0]),
