@@ -30,6 +30,7 @@ pub mod raw;
 pub mod running;
 pub mod sched;
 pub mod signals;
+pub mod socket_xattrs;
 pub mod supervise;
 pub mod trace;
 pub mod translator;
