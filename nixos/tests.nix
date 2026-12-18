@@ -38,6 +38,20 @@ in
     uid = 1000;
   };
 
+  systemd.services.journal-reader = {
+    requires = [ "systemd-journald.socket" ];
+    after = [ "systemd-journald.socket" ];
+    serviceConfig = {
+      Type = "oneshot";
+      DynamicUser = true;
+      SupplementaryGroups = "systemd-journal";
+    };
+    script = ''
+      journalctl --no-pager -u sshd -o cat | grep -q 'Server listening'
+      echo journal-reader-ready
+    '';
+  };
+
   systemd.services.tests = {
     description = "Tests of the running system";
     wantedBy = [ "multi-user.target" ];

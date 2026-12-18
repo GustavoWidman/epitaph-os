@@ -15,3 +15,9 @@ systemctl show nginx -p User,Type,MainPID > /tmp/said
 check '^User=nginx$'
 check "^MainPID=$(cat /run/nginx/nginx.pid)$"
 systemctl is-active sshd nginx multi-user.target
+
+# Like a log collector, this unit needs the journal socket and reads as a
+# member of systemd-journal.
+systemctl start journal-reader
+journalctl --no-pager -u journal-reader -o cat > /tmp/said
+check '^journal-reader-ready$'
