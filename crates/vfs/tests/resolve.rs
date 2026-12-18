@@ -204,6 +204,52 @@ fn forty_links_resolve_and_forty_one_do_not() {
 }
 
 #[test]
+fn links_nested_forty_deep_resolve_and_forty_one_do_not() {
+    let world = tree();
+    // Each link is a directory on the way through the target of the one
+    // before it.
+    world.symlink("/a/b", "/w39").unwrap();
+    for i in 0..39 {
+        world
+            .symlink(&format!("w{}/.", i + 1), &format!("/w{i}"))
+            .unwrap();
+    }
+    world.symlink("w0/.", "/over").unwrap();
+    assert_eq!(world.read_file("/w0/file").unwrap(), b"data");
+    assert_eq!(world.stat("/over/file").err(), Some(Errno::ELOOP));
+    assert_eq!(world.stat("/over").err(), Some(Errno::ELOOP));
+}
+
+#[test]
+fn a_walk_goes_on_from_where_a_target_ends() {
+    let world = tree();
+    let file = world.stat("/a/b/file").unwrap().ino;
+    world.symlink("..", "/a/b/up").unwrap();
+    world.symlink("/", "/a/root").unwrap();
+    world.symlink("b//", "/a/slash").unwrap();
+    world.symlink("slash/up/b", "/a/chain").unwrap();
+    world.symlink("chain", "/a/again").unwrap();
+    world.symlink("b/file", "/a/to-file").unwrap();
+    world.symlink("missing/b", "/a/broken").unwrap();
+    assert_eq!(world.stat("/a/b/up/b/file").unwrap().ino, file);
+    assert_eq!(world.stat("/a/root/a/b/file").unwrap().ino, file);
+    assert_eq!(world.stat("/a/slash/file").unwrap().ino, file);
+    assert_eq!(world.stat("/a/chain/file").unwrap().ino, file);
+    assert_eq!(world.stat("/a/again/file").unwrap().ino, file);
+    assert_eq!(world.stat("/a/again/../b/file").unwrap().ino, file);
+    assert_eq!(world.stat("/a/again/up/again/up").unwrap().ino, {
+        world.stat("/a").unwrap().ino
+    });
+    assert_eq!(world.stat("/a/to-file/x").err(), Some(Errno::ENOTDIR));
+    assert_eq!(world.stat("/a/to-file/").err(), Some(Errno::ENOTDIR));
+    assert_eq!(world.stat("/a/broken/file").err(), Some(Errno::ENOENT));
+    // The last component after a target is the walk's own to create.
+    let fd = world.open("/a/again/new", CREAT | WRONLY, 0o644).unwrap();
+    world.file(fd).write(b"new").unwrap();
+    assert_eq!(world.read_file("/a/b/new").unwrap(), b"new");
+}
+
+#[test]
 fn o_nofollow_refuses_only_a_final_symlink() {
     let world = tree();
     world.symlink("/a/b/file", "/link").unwrap();

@@ -770,6 +770,12 @@ impl<'a> Rest<'a> {
         self.0.is_empty()
     }
 
+    /// The bytes left, names and slashes.
+    #[inline]
+    pub(crate) fn len(self) -> usize {
+        self.0.len()
+    }
+
     /// The next name, and what comes after it.
     pub(crate) fn split(self) -> Option<(&'a [u8], Rest<'a>)> {
         let end = self.0.iter().position(|&byte| byte == b'/');
