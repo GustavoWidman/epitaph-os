@@ -153,7 +153,7 @@ fn entries_print_as_journalctl_prints_them() {
     let print = |output: &str, entry: &Entry| {
         let mut out = String::new();
         let output = Output::parse(output).unwrap();
-        output.print(entry, "box", "b00t", &mut out);
+        output.print(entry, "box", "b00t", 9, false, &mut out);
         out
     };
     let one = entry("a.service", 4, "say \"hi\"\tnow");
@@ -172,7 +172,9 @@ fn entries_print_as_journalctl_prints_them() {
     assert_eq!(print("cat", &one), "say \"hi\"\tnow\n");
     assert_eq!(
         print("json", &one),
-        "{\"__REALTIME_TIMESTAMP\":\"1797310528000000\",\"__MONOTONIC_TIMESTAMP\":\"1500000\",\
+        "{\"__CURSOR\":\"s=b00t;i=a;b=b00t;m=16e360;t=662a4f7929000\",\
+         \"__SEQNUM\":\"10\",\"__SEQNUM_ID\":\"b00t\",\
+         \"__REALTIME_TIMESTAMP\":\"1797310528000000\",\"__MONOTONIC_TIMESTAMP\":\"1500000\",\
          \"_BOOT_ID\":\"b00t\",\"_HOSTNAME\":\"box\",\"_TRANSPORT\":\"stdout\",\
          \"PRIORITY\":\"4\",\
          \"_SYSTEMD_UNIT\":\"a.service\",\"SYSLOG_IDENTIFIER\":\"prog\",\"_PID\":\"42\",\
@@ -317,7 +319,7 @@ fn a_stream_is_cut_into_lines() {
 fn journalctl_reads_its_options() {
     let read = |line: &str| {
         let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
-        Reading::parse(&arguments)
+        Reading::parse(&arguments, "0123456789abcdef0123456789abcdef", 0)
     };
     let reading = read("-b --no-pager -u nginx -u x.socket -p warning..err -o cat -n 5").unwrap();
     let reading = reading.unwrap();
@@ -351,6 +353,89 @@ fn journalctl_reads_its_options() {
     }
     assert_eq!(read("-n 3").unwrap().unwrap().start(&journal), 17);
     assert_eq!(read("").unwrap().unwrap().start(&journal), 0);
+}
+
+#[test]
+fn journalctl_follows_from_a_time_or_checkpoint_without_losing_the_backlog() {
+    const BOOT: &str = "0123456789abcdef0123456789abcdef";
+    let now = 1_797_310_529 * SEC;
+    let parse = |line: &str| {
+        let arguments: Vec<_> = line.split_whitespace().map(str::to_string).collect();
+        Reading::parse(&arguments, BOOT, now)
+    };
+    let read = |line: &str| parse(line).unwrap().unwrap();
+    let options = "--follow --all --show-cursor --output=json --boot=all --merge";
+    let mut journal = Journal::new(1 << 20);
+    for i in 0..32 {
+        journal.add(entry("a.service", 6, &i.to_string()));
+    }
+    let first = read(&format!("{options} --since=2000-01-01"));
+    assert!(first.follow && first.all && first.show_cursor);
+    assert_eq!(first.output, Output::Json);
+    assert_eq!(first.filter.since, Some(946_684_800 * SEC));
+    assert_eq!(first.start(&journal), 0);
+    assert_eq!(read("-f").start(&journal), 22);
+    assert_eq!(read("-f --no-tail").start(&journal), 0);
+    assert_eq!(read("--lines=all -f").start(&journal), 0);
+    assert_eq!(read("-S2000-01-01 -f -n 1").start(&journal), 31);
+
+    let live = read("--since=now --follow");
+    assert!(messages(&journal, &live.filter, live.start(&journal)).is_empty());
+    let mut new = entry("a.service", 6, "new");
+    new.clock.realtime = now;
+    journal.add(new);
+    assert_eq!(
+        messages(&journal, &live.filter, live.start(&journal)),
+        ["new"]
+    );
+
+    let clock = journal.get(9).unwrap().clock;
+    let cursor = unit::journal::cursor(BOOT, 9, clock);
+    let resume = read(&format!("{options} --after-cursor={cursor}"));
+    assert_eq!(resume.start(&journal), 10);
+    assert_eq!(
+        read(&format!("-r --after-cursor={cursor}")).reverse_end(&journal),
+        9
+    );
+    let other = "ffffffffffffffffffffffffffffffff";
+    assert_eq!(
+        read(&format!("-f --after-cursor=s={other};i=fff")).start(&journal),
+        0
+    );
+    let mut small = Journal::new(256);
+    for _ in 0..20 {
+        small.add(entry("a.service", 6, "x"));
+    }
+    assert_eq!(resume.start(&small), small.range().start);
+    for bad in [
+        "--since=2025-02-29",
+        "--since=never",
+        "--after-cursor=abc",
+        "--after-cursor",
+        "--follow --reverse",
+        &format!("--since=now --after-cursor={cursor}"),
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn json_all_keeps_long_fields_and_identifies_the_sender_of_lifecycle_messages() {
+    let print = |entry: &Entry, all| {
+        let mut out = String::new();
+        Output::Json.print(entry, "box", "boot", 0, all, &mut out);
+        out
+    };
+    let long = entry("a.service", 6, &"x".repeat(4096 - "MESSAGE=".len()));
+    assert!(print(&long, false).ends_with("\"MESSAGE\":null}\n"));
+    assert!(print(&long, true).contains(&"x".repeat(long.message.len())));
+    let started = Entry::manager(Some("a.service".into()), 6, "started".into());
+    let json = print(&started, true);
+    assert!(json.contains("\"_SYSTEMD_UNIT\":\"init.scope\""));
+    assert!(json.contains("\"UNIT\":\"a.service\""));
+    let multi = print(&entry("a.service", 6, "olá\nline two"), true);
+    assert!(multi.contains("\"MESSAGE\":\"olá\\nline two\""));
+    assert_eq!(multi.lines().count(), 1);
 }
 
 struct Machine {

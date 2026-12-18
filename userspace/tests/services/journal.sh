@@ -31,3 +31,14 @@ same "a message by /dev/kmsg" "$(journalctl -b --dmesg -t writer -o cat)" 'back\
 journalctl -f -n 0 -p err -u talk -o cat > /tmp/followed &
 until_ sh -c 'systemctl start talk.service && grep -q grave /tmp/followed'
 kill $!
+
+# A finite query ends with the last matching cursor. The same cursor in a
+# JSON record resumes strictly after that entry, even with a filter.
+journalctl -p err -u talk --output=json --all --show-cursor > /tmp/cursors
+cursor=$(sed -n 's/^-- cursor: //p' /tmp/cursors)
+[ -n "$cursor" ] || fail "no cursor"
+same "last JSON cursor" "$(sed -n 's/.*"__CURSOR":"\([^"]*\)".*/\1/p' /tmp/cursors | tail -1)" "$cursor"
+same "nothing past the end" "$(journalctl -p err -u talk --after-cursor="$cursor" -o cat)" ""
+systemctl start talk.service
+until_ sh -c "journalctl -p err -u talk --after-cursor='$cursor' -o cat | grep -q grave"
+same "one new entry" "$(journalctl -p err -u talk --after-cursor="$cursor" -o cat)" grave

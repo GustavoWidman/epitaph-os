@@ -132,7 +132,14 @@ impl Log {
         let echo = self.echo && entry.transport != Transport::Kernel;
         if echo || is_managers && !self.hide_status && entry.priority <= self.status {
             let mut line = String::new();
-            Output::ShortMonotonic.print(&entry, &self.hostname, &self.boot_id, &mut line);
+            Output::ShortMonotonic.print(
+                &entry,
+                &self.hostname,
+                &self.boot_id,
+                self.journal.range().end,
+                false,
+                &mut line,
+            );
             if let Some(console) = &mut self.console {
                 // A console that takes nothing must not hold up the system.
                 let _ = console.write_all(line.replace('\n', "\r\n").as_bytes());

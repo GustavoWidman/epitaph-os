@@ -776,7 +776,14 @@ impl Query {
         for number in journal.tail(&filter, lines)..journal.range().end {
             let entry = journal.get(number).filter(|entry| filter.admits(entry));
             if let Some(entry) = entry {
-                Output::Short.print(entry, system.hostname(), system.boot_id(), &mut log);
+                Output::Short.print(
+                    entry,
+                    system.hostname(),
+                    system.boot_id(),
+                    number,
+                    false,
+                    &mut log,
+                );
             }
         }
         if !log.is_empty() {

@@ -691,7 +691,7 @@ impl Init {
             [] => ("", arguments),
         };
         if tool == "journalctl" {
-            match Reading::parse(arguments) {
+            match Reading::parse(arguments, &self.log.boot_id, sys::clock().realtime) {
                 Err(problem) => client.answer(&Reply::refused(problem)),
                 Ok(None) => client.answer(&Reply::default()),
                 Ok(Some(_)) if !client.can_read_journal() => {
@@ -699,7 +699,11 @@ impl Init {
                 }
                 Ok(Some(reading)) => {
                     let next = reading.start(&self.log.journal);
-                    client.state = State::Reading { reading, next };
+                    client.state = State::Reading {
+                        reading,
+                        next,
+                        last: None,
+                    };
                 }
             }
             return;

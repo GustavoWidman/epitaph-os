@@ -225,6 +225,7 @@ pub struct Filter {
     pub priorities: Option<(u8, u8)>,
     /// Only what came from the kernel's log.
     pub kernel: bool,
+    pub since: Option<Usec>,
 }
 
 impl Filter {
@@ -237,6 +238,7 @@ impl Filter {
                     .identifier
                     .as_deref()
                     .is_some_and(|name| self.identifiers.iter().any(|want| want == name)))
+            && self.since.is_none_or(|since| entry.clock.realtime >= since)
             && (!self.kernel || entry.transport == Transport::Kernel)
             && self
                 .priorities
@@ -333,7 +335,15 @@ impl Output {
     }
 
     /// Adds `entry` to `out`, with the end of its line.
-    pub fn print(self, entry: &Entry, hostname: &str, boot_id: &str, out: &mut String) {
+    pub fn print(
+        self,
+        entry: &Entry,
+        hostname: &str,
+        boot_id: &str,
+        number: u64,
+        all: bool,
+        out: &mut String,
+    ) {
         let realtime = entry.clock.realtime;
         match self {
             Output::Cat => {
@@ -341,7 +351,7 @@ impl Output {
                 out.push('\n');
                 return;
             }
-            Output::Json => return json(entry, hostname, boot_id, out),
+            Output::Json => return json(entry, hostname, boot_id, number, all, out),
             Output::Short => {
                 let (_, month, day, hour, minute, second) = broken_down(realtime);
                 let month = MONTHS[month as usize - 1];
@@ -397,20 +407,45 @@ fn broken_down(realtime: Usec) -> (i64, u32, u32, u64, u64, u64) {
     (year, month, day, rest / 3600, rest / 60 % 60, rest % 60)
 }
 
+/// The in-memory journal has one sequence per boot. Its sequence number
+/// remains unique even if two messages arrived in the same microsecond.
+pub fn cursor(boot_id: &str, number: u64, clock: Clock) -> String {
+    format!(
+        "s={boot_id};i={:x};b={boot_id};m={:x};t={:x}",
+        number + 1,
+        clock.monotonic,
+        clock.realtime
+    )
+}
+
 /// One object a line, with the names journald gives the fields.
-fn json(entry: &Entry, hostname: &str, boot_id: &str, out: &mut String) {
+fn json(entry: &Entry, hostname: &str, boot_id: &str, number: u64, all: bool, out: &mut String) {
     let realtime = entry.clock.realtime.to_string();
     let monotonic = entry.clock.monotonic.to_string();
     let priority = entry.priority.to_string();
     let pid = entry.pid.map(|pid| pid.to_string());
+    let cursor = cursor(boot_id, number, entry.clock);
+    let seq = (number + 1).to_string();
+    let manager = entry.pid == Some(1);
     let fields = [
+        ("__CURSOR", Some(cursor.as_str())),
+        ("__SEQNUM", Some(seq.as_str())),
+        ("__SEQNUM_ID", Some(boot_id)),
         ("__REALTIME_TIMESTAMP", Some(realtime.as_str())),
         ("__MONOTONIC_TIMESTAMP", Some(&monotonic)),
         ("_BOOT_ID", Some(boot_id)),
         ("_HOSTNAME", Some(hostname)),
         ("_TRANSPORT", Some(entry.transport.name())),
         ("PRIORITY", Some(&priority)),
-        ("_SYSTEMD_UNIT", entry.unit.as_deref()),
+        (
+            "_SYSTEMD_UNIT",
+            if manager {
+                Some("init.scope")
+            } else {
+                entry.unit.as_deref()
+            },
+        ),
+        ("UNIT", entry.unit.as_deref().filter(|_| manager)),
         ("SYSLOG_IDENTIFIER", entry.identifier.as_deref()),
         ("_PID", pid.as_deref()),
     ];
@@ -421,16 +456,21 @@ fn json(entry: &Entry, hostname: &str, boot_id: &str, out: &mut String) {
         out.push_str(if index == 0 { "{" } else { "," });
         quote(name, out);
         out.push(':');
-        quote(value, out);
+        json_value(name, value.as_bytes(), all, out);
     }
     out.push_str(",\"MESSAGE\":");
-    json_message(&entry.message, out);
+    json_value("MESSAGE", &entry.message, all, out);
     out.push_str("}\n");
 }
 
 /// Non-printable fields are arrays of unsigned bytes, including when
 /// their contents are not valid UTF-8.
-fn json_message(bytes: &[u8], out: &mut String) {
+fn json_value(name: &str, bytes: &[u8], all: bool, out: &mut String) {
+    // systemd counts the field name and '=' against the JSON threshold.
+    if !all && name.len() + 1 + bytes.len() >= 4096 {
+        out.push_str("null");
+        return;
+    }
     if let Ok(text) = std::str::from_utf8(bytes) {
         if text
             .chars()
