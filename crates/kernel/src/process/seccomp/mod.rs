@@ -7,7 +7,7 @@ mod listener;
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use abi::Errno;
+use abi::{Errno, Personality};
 use bpf::{Instruction, Program, SeccompData};
 
 pub use self::listener::{Answer, Listener, Notifier};
@@ -55,26 +55,33 @@ pub enum Action {
     /// The tracer decides, told these 16 bits. Without one that asked for
     /// that there is no call, and it fails with `ENOSYS`.
     Trace(u16),
-    /// The supervisor behind the filter's listener decides.
-    Ask(Arc<Notifier>),
+    /// The supervisor behind the filter's listener decides, told of the
+    /// call as the filter saw it: the supervisor installed the filter, and
+    /// knows calls in its ABI.
+    Ask(Arc<Notifier>, SeccompData),
     /// The call runs, and the console says so.
     Log,
     Allow,
 }
 
 impl Action {
-    /// What `filter` means by `value`; an action the kernel does not know
-    /// kills the process. Without a listener to ask the call fails with
-    /// `ENOSYS`.
-    fn from_result(value: u32, filter: Option<&Filter>) -> Action {
+    /// What `filter` means by `value` for `call`; an action the kernel does
+    /// not know kills the process. Without a listener to ask the call fails
+    /// with `ENOSYS`.
+    fn from_result(value: u32, filter: Option<&Filter>, call: &mut Call) -> Action {
         let data = value & DATA;
         match value & ACTION {
             ALLOW => Action::Allow,
             LOG => Action::Log,
             TRACE => Action::Trace(data as u16),
-            USER_NOTIF => match filter.and_then(|filter| filter.notifier.clone()) {
-                Some(notifier) => Action::Ask(notifier),
-                None => Action::Fail(Errno::ENOSYS as i32),
+            USER_NOTIF => match filter {
+                Some(
+                    filter @ Filter {
+                        notifier: Some(notifier),
+                        ..
+                    },
+                ) => Action::Ask(notifier.clone(), *call.seen_by(filter.personality)),
+                _ => Action::Fail(Errno::ENOSYS as i32),
             },
             ERRNO => Action::Fail(data.min(MAX_ERRNO) as i32),
             TRAP => Action::Trap(data as u16),
@@ -102,6 +109,8 @@ pub struct Filter {
     logs: bool,
     /// The way to the supervisor that a listener was made for.
     notifier: Option<Arc<Notifier>>,
+    /// The ABI of the call that installed it, which it sees every call in.
+    personality: Personality,
 }
 
 impl Drop for Filter {
@@ -113,11 +122,13 @@ impl Drop for Filter {
 }
 
 impl Filter {
-    /// `EINVAL` if the instructions are no program for system calls.
+    /// A filter that a call of `personality` installs. `EINVAL` if the
+    /// instructions are no program for system calls.
     pub fn new(
         listing: Vec<Instruction>,
         logs: bool,
         notifier: Option<Arc<Notifier>>,
+        personality: Personality,
     ) -> Result<Filter, Errno> {
         let program = Program::for_seccomp(&listing).map_err(|_| Errno::EINVAL)?;
         Ok(Filter {
@@ -125,6 +136,7 @@ impl Filter {
             listing,
             logs,
             notifier,
+            personality,
         })
     }
 
@@ -140,6 +152,55 @@ impl Filter {
     fn is_supervised(&self) -> bool {
         (self.notifier.as_ref()).is_some_and(|notifier| !notifier.is_closed())
     }
+}
+
+/// A system call as the filters of its thread see it. A filter sees it in
+/// the ABI of the call that installed the filter, as a program of that
+/// architecture that ran the caller in an emulator would have made it.
+pub struct Call {
+    personality: Personality,
+    data: SeccompData,
+    /// `data` as a filter of the other personality sees it, once one has.
+    converted: Option<SeccompData>,
+}
+
+impl Call {
+    /// Call `data` of `personality`.
+    pub fn new(personality: Personality, data: SeccompData) -> Call {
+        Call {
+            personality,
+            data,
+            converted: None,
+        }
+    }
+
+    /// The call as a filter that a call of `personality` installed sees it:
+    /// [`Personality::convert_syscall`] makes it a call of `personality`.
+    /// One that has no counterpart there stays as it is, so that a filter
+    /// that looks at the architecture finds a foreign one.
+    fn seen_by(&mut self, personality: Personality) -> &SeccompData {
+        if personality == self.personality {
+            return &self.data;
+        }
+        let (from, data) = (self.personality, &self.data);
+        self.converted
+            .get_or_insert_with(|| convert(from, personality, data))
+    }
+}
+
+fn convert(from: Personality, to: Personality, data: &SeccompData) -> SeccompData {
+    let [nr, _, pc_low, pc_high, words @ ..] = *data;
+    let arg = |i: usize| u64::from(words[2 * i]) | u64::from(words[2 * i + 1]) << 32;
+    let args = core::array::from_fn(arg);
+    let Some((nr, args)) = from.convert_syscall(to, nr.into(), args) else {
+        return *data;
+    };
+    let mut seen = [0; 16];
+    seen[..4].copy_from_slice(&[nr, to.audit_arch(), pc_low, pc_high]);
+    for (words, arg) in seen[4..].as_chunks_mut().0.iter_mut().zip(args) {
+        *words = [arg as u32, (arg >> 32) as u32];
+    }
+    seen
 }
 
 /// The filters of a thread, the newest last.
@@ -225,18 +286,18 @@ impl Thread {
 
     /// What the thread's filters make of a call: the strictest of their
     /// answers, and the newest filter's among equals.
-    pub fn judge(&self, call: &SeccompData) -> Action {
+    pub fn judge(&self, call: &mut Call) -> Action {
         // The order of strictness is that of the actions as signed numbers.
         let strictness = |value: u32| (value & ACTION) as i32;
         let filters = self.seccomp.filters();
         let (mut result, mut strictest) = (ALLOW, None);
         for filter in filters.iter().rev() {
-            let value = filter.program.run(call);
+            let value = filter.program.run(call.seen_by(filter.personality));
             if strictness(value) < strictness(result) {
                 (result, strictest) = (value, Some(&**filter));
             }
         }
-        Action::from_result(result, strictest)
+        Action::from_result(result, strictest, call)
     }
 
     /// Takes over the limits of `parent`, which makes this thread. The

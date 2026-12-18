@@ -261,3 +261,9 @@ fn a_call_of_the_same_side_stays() {
         assert_eq!(personality.convert_syscall(personality, 5000, ARGS), None);
     }
 }
+
+#[test]
+fn each_side_has_its_audit_arch() {
+    assert_eq!(X86_64.audit_arch(), 0xc000_003e);
+    assert_eq!(AARCH64.audit_arch(), 0xc000_00b7);
+}

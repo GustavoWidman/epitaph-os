@@ -67,6 +67,13 @@ impl Personality {
         }
     }
 
+    /// `AUDIT_ARCH_*`, which names the personality to seccomp filters and
+    /// tracers: the ELF machine, 64 bits, little-endian.
+    pub const fn audit_arch(self) -> u32 {
+        const AUDIT_ARCH_64BIT_LE: u32 = 0xc000_0000;
+        AUDIT_ARCH_64BIT_LE | self.elf_machine() as u32
+    }
+
     /// `MINSIGSTKSZ`: the smallest alternate signal stack `sigaltstack` accepts.
     pub const fn min_sigstksz(self) -> usize {
         match self {
