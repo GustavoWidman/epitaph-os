@@ -33,6 +33,7 @@ epitaph::native!();
 
 const ENOEXEC: i32 = 8;
 const EPERM: i32 = 1;
+const SIGSYS: i32 = 31;
 /// What [`ordinary`] exits with.
 const ORDINARY: i32 = 42;
 
@@ -70,6 +71,18 @@ const SCENARIOS: &[(&str, Ends)] = &[
     ("exec", With(0)),
     ("exec_ordinary", With(ORDINARY)),
     ("filter", With(0)),
+    ("sandboxed", With(0)),
+    ("sandboxed_alone", By(SIGSYS)),
+    // x86_64's C library sets the thread pointer with arch_prctl, which a
+    // filter of aarch64 has no counterpart for.
+    (
+        "filtered_ordinary",
+        if cfg!(target_arch = "x86_64") {
+            By(SIGSYS)
+        } else {
+            With(ORDINARY)
+        },
+    ),
 ];
 
 // The runtime of Rust's library would give the program signal handlers and an
@@ -84,6 +97,7 @@ extern "C" fn main(count: i32, arguments: *const *const c_char) -> i32 {
     match arguments.get(1) {
         _ if is_translator => run_scenario(),
         Some(&"ordinary") => ordinary(),
+        Some(&"ordinary_filtered") => ordinary_filtered(),
         _ => test(),
     }
     0
@@ -182,8 +196,28 @@ fn run_scenario() {
         "exec" => threads::exec(&program),
         "exec_ordinary" => threads::exec_ordinary(&program),
         "filter" => threads::filter(&program),
+        "sandboxed" => threads::sandboxed(),
+        "sandboxed_alone" => threads::sandboxed_alone(),
+        "filtered_ordinary" => threads::filtered_ordinary(&program),
         name => fail(format!("there is no {name}")),
     }
+}
+
+/// What a program of this architecture finds under the filter of a translated
+/// one, [`cases::filter::sandbox`] for the other architecture.
+fn ordinary_filtered() {
+    const AT_FDCWD: u64 = -100i64 as u64;
+    let directory = c"/tmp/translated-program".as_ptr() as u64;
+    expect(call(Sys::getppid, []), Err(EPERM), "getppid");
+    expect(call(Sys::getpid, []).is_ok(), true, "getpid");
+    let setuid = call(Sys::fchmodat, [AT_FDCWD, directory, 0o4755, 0]);
+    expect(setuid, Err(EPERM), "fchmodat with S_ISUID");
+    let nofollow = abi::OpenFlags::O_NOFOLLOW.encode(foreign::HOST).into();
+    let opened = call(Sys::openat, [AT_FDCWD, directory, nofollow, 0]);
+    expect(opened, Err(EPERM), "openat with O_NOFOLLOW");
+    let opened = must(call(Sys::openat, [AT_FDCWD, directory, 0, 0]), "openat");
+    must(call(Sys::close, [opened]), "close");
+    std::process::exit(ORDINARY);
 }
 
 /// What a program of this architecture is after a translated one ran it.

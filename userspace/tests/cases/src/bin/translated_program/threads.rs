@@ -1,11 +1,11 @@
 //! Processes and threads of a program, what else they run, and its filters.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use abi::{
     native::translation::{GONE, SIGNALLED},
-    Personality, Sysno,
+    OpenFlags, Personality, Sysno,
 };
 use cases::filter::{self, load, ret, skip_unless, Prog};
 use cases::identity::{expect, must};
@@ -13,7 +13,7 @@ use cases::raw::{call, Sys};
 use cases::{fail, sys};
 use epitaph::translation::{program_call, signal, PROGRAM};
 
-use super::foreign::PERSONALITY;
+use super::foreign::{HOST, PERSONALITY};
 use super::program::{program, Program, Shared, AREA};
 use super::signals::set_action;
 
@@ -28,6 +28,7 @@ const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 
 const HANDLER: u64 = 0x40_0def;
 const EPERM: i32 = 1;
+const ENOTDIR: i32 = 20;
 
 fn wait(child: u64) -> i32 {
     let mut status = 0i32;
@@ -307,4 +308,83 @@ pub fn filter(this: &Program) {
     let pid = must(program(Sysno::getpid, []), "getpid");
     must(program(Sysno::kill, [pid, sys::SIGUSR1 as u64]), "kill");
     expect(this.next_signal().handler, HANDLER, "a signal");
+}
+
+const SANDBOXED: &CStr = c"/tmp/translated-program/sandboxed";
+const AT_FDCWD: u64 = -100i64 as u64;
+
+/// The program's `open`, or `openat` where it has none.
+fn open(flags: OpenFlags, mode: u64) -> Result<u64, i32> {
+    let (path, flags) = (
+        SANDBOXED.as_ptr() as u64,
+        u64::from(flags.encode(PERSONALITY)),
+    );
+    match PERSONALITY.syscall_number(Sysno::open) {
+        Some(_) => program(Sysno::open, [path, flags, mode]),
+        None => program(Sysno::openat, [AT_FDCWD, path, flags, mode]),
+    }
+}
+
+/// The program's `chmod`, or `fchmodat` where it has none.
+fn chmod(mode: u64) -> Result<u64, i32> {
+    let path = SANDBOXED.as_ptr() as u64;
+    match PERSONALITY.syscall_number(Sysno::chmod) {
+        Some(_) => program(Sysno::chmod, [path, mode]),
+        None => program(Sysno::fchmodat, [AT_FDCWD, path, mode, 0]),
+    }
+}
+
+/// A filter that a call of this architecture installed, which ends a thread
+/// that makes a call of another, sees the program's calls as calls of this
+/// architecture, the legacy calls of `x86_64` among them.
+pub fn sandboxed() {
+    filter::no_new_privs();
+    must(filter::add_filter(0, &filter::sandbox(HOST)), "seccomp");
+    expect(program(Sysno::getppid, []), Err(EPERM), "getppid");
+    expect(program(Sysno::getpid, []).is_ok(), true, "getpid");
+    let created = open(OpenFlags::O_CREAT | OpenFlags::O_WRONLY, 0o644);
+    must(program(Sysno::close, [must(created, "creating")]), "close");
+    must(chmod(0o755), "chmod");
+    expect(chmod(0o4755), Err(EPERM), "chmod with S_ISUID");
+    let nofollow = open(OpenFlags::O_RDONLY | OpenFlags::O_NOFOLLOW, 0);
+    expect(nofollow, Err(EPERM), "open with O_NOFOLLOW");
+    let directory = open(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY, 0);
+    expect(directory, Err(ENOTDIR), "open with O_DIRECTORY");
+    let opened = must(open(OpenFlags::O_RDONLY, 0), "open");
+    if PERSONALITY.syscall_number(Sysno::poll).is_some() {
+        expect(program(Sysno::poll, [0, 0, 0]), Ok(0), "poll");
+        let same = program(Sysno::dup2, [opened, opened]);
+        expect(same, Ok(opened), "dup2 of a descriptor onto itself");
+    }
+    must(program(Sysno::close, [opened]), "close");
+    let path = SANDBOXED.as_ptr() as u64;
+    must(program(Sysno::unlinkat, [AT_FDCWD, path, 0]), "unlinkat");
+}
+
+/// The same filter ends the program at a call that this architecture has no
+/// counterpart for.
+pub fn sandboxed_alone() {
+    filter::no_new_privs();
+    must(filter::add_filter(0, &filter::sandbox(HOST)), "seccomp");
+    match PERSONALITY.syscall_number(Sysno::modify_ldt) {
+        Some(_) => drop(program(Sysno::modify_ldt, [0, 0, 0])),
+        // Every call of aarch64 is one of x86_64 too, but for numbers that
+        // are no call at all.
+        // SAFETY: the call takes nothing.
+        None => drop(unsafe { program_call(1000, [0; 6]) }),
+    }
+    fail("the program goes on");
+}
+
+/// A filter that the program installs sees the calls of a program of this
+/// architecture that it runs as calls of its own architecture.
+pub fn filtered_ordinary(this: &Program) {
+    AREA.share();
+    must(program(Sysno::prctl, [38, 1, 0, 0, 0]), "prctl");
+    let ops = filter::sandbox(PERSONALITY);
+    let filter = Prog::new(&ops);
+    let args = [filter::SET_MODE_FILTER, 0, &raw const filter as u64];
+    must(program(Sysno::seccomp, args), "seccomp");
+    let error = run(this, this.variable("ORDINARY"), "ordinary_filtered");
+    fail(format!("execve failed with {error}"));
 }
