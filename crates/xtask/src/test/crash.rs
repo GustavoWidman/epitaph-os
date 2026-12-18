@@ -36,15 +36,24 @@ pub(super) fn run(boot: &Boot, crash: Crash, work_dir: &Path, log: &Path) -> Rep
     let start = Instant::now();
     let mut output = String::new();
     let result = crash_and_check(boot, crash, work_dir, &mut output);
+    if super::soak::interrupted() {
+        return Report {
+            results: Vec::new(),
+            tail: None,
+            interrupted: true,
+        };
+    }
     let _ = fs::write(log, &output);
     match result {
         Ok(()) => Report {
             results: vec![Raw::pass(boot.name(), start.elapsed())],
             tail: None,
+            interrupted: false,
         },
         Err(reason) => Report {
             results: vec![Raw::fail(boot.name(), Some(start.elapsed()), reason)],
             tail: Some(tail(&output)),
+            interrupted: false,
         },
     }
 }
@@ -126,6 +135,9 @@ fn write_until_killed(
     let start = Instant::now();
     let mut kill_at = None;
     let stopped = loop {
+        if super::soak::interrupted() {
+            break Err("interrupted".to_string());
+        }
         if !console.poll(&session.rx) {
             break Err("QEMU closed its console before the kill".to_string());
         }
@@ -172,6 +184,9 @@ fn check(
     let mut console = Console::default();
     let start = Instant::now();
     let stopped = loop {
+        if super::soak::interrupted() {
+            break Err("interrupted".to_string());
+        }
         let open = console.poll(&session.rx);
         if let Some(line) = console.fatal() {
             break Err(format!("the checker's kernel failed: {line}"));

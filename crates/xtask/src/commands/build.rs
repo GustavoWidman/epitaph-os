@@ -20,6 +20,14 @@ pub(crate) enum Flavor {
 }
 
 impl Flavor {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Release => "release",
+            Self::Profile => "profile",
+        }
+    }
+
     /// Profiled kernels have a directory of their own, since their flags
     /// rebuild every crate.
     pub(crate) fn target_dir(self) -> &'static str {

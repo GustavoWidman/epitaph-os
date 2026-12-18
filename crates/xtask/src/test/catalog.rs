@@ -716,7 +716,7 @@ const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 15] = {
     ]
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BootKind {
     Image(Image),
     Exception(ExceptionKind),

@@ -133,4 +133,59 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn soak_options_parse_and_validate_combinations() {
+        let base = ["xtask", "test", "disk::uring_stress"];
+        let parse = |more: &[&str]| Cli::try_parse_from(base.iter().chain(more));
+
+        assert!(parse(&["--repeat", "16"]).is_ok());
+        assert!(parse(&["--for", "30m"]).is_ok());
+        assert!(parse(&["--for", "8h", "--vary-smp"]).is_ok());
+        assert!(parse(&["--repeat", "16", "--for", "1h30m", "--vary-smp"]).is_ok());
+        assert!(parse(&[
+            "--arch",
+            "aarch64",
+            "--kernel",
+            "epitaph",
+            "--accel",
+            "native",
+            "--repeat",
+            "16",
+            "--vary-smp"
+        ])
+        .is_ok());
+        assert!(parse(&["--repeat", "5", "--cpus", "2"]).is_ok());
+
+        // --vary-smp requires --repeat or --for.
+        assert_eq!(
+            parse(&["--vary-smp"]).err().unwrap().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        // --vary-smp conflicts with --cpus.
+        assert_eq!(
+            parse(&["--repeat", "4", "--vary-smp", "--cpus", "4"])
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::ArgumentConflict
+        );
+        // --profile conflicts with soak options.
+        assert_eq!(
+            parse(&["--repeat", "4", "--profile"]).err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+        assert_eq!(
+            parse(&["--for", "10m", "--profile"]).err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+        // Zero and malformed values are rejected.
+        for bad in [&["--repeat", "0"][..], &["--for", "0m"], &["--for", "abc"]] {
+            assert_eq!(
+                parse(bad).err().unwrap().kind(),
+                ErrorKind::ValueValidation,
+                "expected value validation error for {bad:?}"
+            );
+        }
+    }
 }

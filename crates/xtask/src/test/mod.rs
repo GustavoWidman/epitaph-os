@@ -15,6 +15,7 @@ mod profile;
 mod protocol;
 mod report;
 mod shard;
+mod soak;
 mod touched;
 mod usb;
 mod vt;
@@ -24,9 +25,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use clap::{Args, ValueEnum};
+use clap::{ArgGroup, Args, ValueEnum};
 
 pub(crate) use self::bench::{run as bench, Options as BenchOptions};
 
@@ -38,6 +39,7 @@ use crate::platform::{AccelChoice, Target};
 use crate::utils::workspace_root;
 
 #[derive(Args)]
+#[command(group(ArgGroup::new("soak").multiple(true)))]
 pub(crate) struct Options {
     /// Keep tests whose name holds these `::` segments in a row.
     filters: Vec<String>,
@@ -56,10 +58,10 @@ pub(crate) struct Options {
     list: bool,
     /// Write every result to this file as JSON.
     #[arg(long)]
-    json: Option<PathBuf>,
-    /// QEMU instances at once; the number of CPUs by default.
+    pub(super) json: Option<PathBuf>,
+    /// QEMU instances at once; the number of CPUs by default, or 1 in soak mode.
     #[arg(long)]
-    jobs: Option<usize>,
+    pub(super) jobs: Option<usize>,
     /// Run only the boots whose machine has this many CPUs, and give that
     /// many to a boot that runs only on request.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
@@ -82,12 +84,37 @@ pub(crate) struct Options {
     /// Boot optimized Epitaph kernels that sample themselves, one machine at
     /// a time unless `--jobs` says otherwise, and report where each test's
     /// time went.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "soak")]
     profile: bool,
     /// Leave the disks of the boots in `build/test-runs`, for a look at what
     /// the machines wrote.
     #[arg(long)]
     keep: bool,
+    /// Repeat the selected tests this many rounds on fresh boots.
+    #[arg(
+        long,
+        group = "soak",
+        value_name = "N",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub(super) repeat: Option<u64>,
+    /// Repeat the selected tests on fresh boots until this duration elapses (e.g. 30m, 8h).
+    #[arg(
+        long = "for",
+        group = "soak",
+        value_name = "DURATION",
+        value_parser = soak::parse_duration
+    )]
+    pub(super) duration: Option<Duration>,
+    /// Rotate each soak round through 1, 2, 4 and 8 CPUs, capped at the host CPU count.
+    #[arg(long, conflicts_with = "cpus", requires = "soak")]
+    pub(super) vary_smp: bool,
+}
+
+impl Options {
+    fn is_soak(&self) -> bool {
+        self.repeat.is_some() || self.duration.is_some()
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -158,7 +185,14 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     let suites = catalog::Suites::load()?;
     let expected_failures = ExpectedFailures::load()?;
     let mut all = catalog::boots(&targets, &kernels, &scripts, &suites);
-    if let Some(cpus) = options.cpus {
+    if options.is_soak() {
+        if options.vary_smp {
+            soak::dedup_boots(&mut all);
+        } else if let Some(cpus) = options.cpus {
+            soak::dedup_boots(&mut all);
+            all.iter_mut().for_each(|boot| boot.cpus = cpus);
+        }
+    } else if let Some(cpus) = options.cpus {
         all.iter_mut()
             .filter(|boot| matches!(boot.kind, BootKind::Image(image) if image.on_request()))
             .for_each(|boot| boot.cpus = cpus);
@@ -226,6 +260,18 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
             report::write_json(&[], path)?;
         }
         return Ok(());
+    }
+    if options.is_soak() {
+        return soak::run(
+            &options,
+            &boots,
+            &suites,
+            &expected_failures,
+            &targets,
+            flavor,
+            unmatched,
+            started,
+        );
     }
     build::build(&boots, &suites, flavor)?;
     let root = workspace_root()
@@ -362,34 +408,44 @@ impl Runner<'_> {
     /// The results of `boot` that the filters ask for, held against the list
     /// of expected failures.
     fn judge(&self, boot: &Boot, report: boot::Report, log: &Path) -> Vec<Entry> {
-        let boot_name = boot.name();
-        let results = report.results.into_iter();
-        results
-            .filter(|raw| {
-                raw.name == boot_name
-                    || self.options.filters.is_empty()
-                    || matches_any(&raw.name, &self.options.filters)
-            })
-            .filter(|raw| !matches_any(&raw.name, &self.options.skip))
-            .map(|raw| {
-                let outcome = self
-                    .expected_failures
-                    .outcome(boot.kernel, boot.target, &raw);
-                let tail = (raw.name == boot_name && outcome == Outcome::Fail)
-                    .then(|| report.tail.clone())
-                    .flatten();
-                Entry {
-                    kernel: boot.kernel,
-                    target: boot.target,
-                    cpus: boot.cpus,
-                    raw,
-                    outcome,
-                    log: log.to_path_buf(),
-                    tail,
-                }
-            })
-            .collect()
+        judge(self.options, &self.expected_failures, boot, report, log)
     }
+}
+
+/// The results of `boot` that the filters ask for, held against the list
+/// of expected failures.
+pub(super) fn judge(
+    options: &Options,
+    expected_failures: &ExpectedFailures,
+    boot: &Boot,
+    report: boot::Report,
+    log: &Path,
+) -> Vec<Entry> {
+    let boot_name = boot.name();
+    let results = report.results.into_iter();
+    results
+        .filter(|raw| {
+            raw.name == boot_name
+                || options.filters.is_empty()
+                || matches_any(&raw.name, &options.filters)
+        })
+        .filter(|raw| !matches_any(&raw.name, &options.skip))
+        .map(|raw| {
+            let outcome = expected_failures.outcome(boot.kernel, boot.target, &raw);
+            let tail = (raw.name == boot_name && outcome == Outcome::Fail)
+                .then(|| report.tail.clone())
+                .flatten();
+            Entry {
+                kernel: boot.kernel,
+                target: boot.target,
+                cpus: boot.cpus,
+                raw,
+                outcome,
+                log: log.to_path_buf(),
+                tail,
+            }
+        })
+        .collect()
 }
 
 /// The most boots of Linux that a run does again. When more than these fail,

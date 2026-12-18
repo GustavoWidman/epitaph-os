@@ -59,7 +59,7 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Pass => "pass",
             Self::Fail => "FAIL",
@@ -325,7 +325,7 @@ pub(crate) fn json_string(text: &str) -> String {
     out
 }
 
-fn relative(path: &Path) -> String {
+pub(super) fn relative(path: &Path) -> String {
     let root = workspace_root();
     let root = root.canonicalize().unwrap_or(root);
     path.strip_prefix(&root)
