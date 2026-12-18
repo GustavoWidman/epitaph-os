@@ -12,4 +12,22 @@ expect root@nixos:~\]#
 send nix-store --verify-path /run/current-system && getent group nixbld
 expect nixbld:[^:]*:[0-9]+:nixbld[0-9]+
 expect root@nixos:~\]#
+# Vector must read its checkpoint, including when more than ten entries
+# arrived while it was down. Replaying from boot duplicates the first one.
+send log=/var/lib/vector/events.json; logger -t probe journal-before
+expect root@nixos:~\]#
+send until grep -q journal-before "$log" 2>/dev/null; do sleep .1; done
+expect root@nixos:~\]#
+send systemctl stop vector && printf '\\n' && cat /var/lib/vector/journal/checkpoint.txt
+expect ^s=[0-9a-f]{32};i=[0-9a-f]+;
+expect root@nixos:~\]#
+send for i in $(seq 1 24); do logger -t probe journal-paused-$i; done
+expect root@nixos:~\]#
+send systemctl start vector && logger -t probe journal-after
+expect root@nixos:~\]#
+send until grep -q journal-after "$log"; do sleep .1; done
+expect root@nixos:~\]#
+send printf '\\n'; grep -c '"message":"journal-before"' "$log"; grep -c '"message":"journal-paused-' "$log"
+expect ^1\n24$
+expect root@nixos:~\]#
 send poweroff
