@@ -51,6 +51,15 @@ in
       touch "$out/epitaph-translator"
     '';
 
+    nix.settings = lib.mkIf config.boot.epitaph.translator.enable {
+      extra-platforms = [
+        (if pkgs.stdenv.hostPlatform.isAarch64 then "x86_64-linux" else "aarch64-linux")
+      ];
+      # Even small wrappers such as Helix's need a foreign builder when
+      # nixpkgs prefers to build them locally. Use the cache for them too.
+      always-allow-substitutes = lib.mkDefault true;
+    };
+
     # xtask supplies the registration separately because it includes the
     # generation itself. Populate the store before the daemon can start.
     systemd.services.register-nix-paths = lib.mkIf config.nix.enable {
