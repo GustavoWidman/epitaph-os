@@ -167,7 +167,17 @@ fn build_disk(
             Node::file(0o755, read(&translator)?),
         );
     }
-    for path in closure(&[profile])? {
+    let register = profile
+        .join("etc/systemd/system/register-nix-paths.service")
+        .is_file();
+    let paths = closure(&[profile])?;
+    if register {
+        tree.insert(
+            "nix-path-registration".into(),
+            Node::file(0o444, nix_store::registration(&paths)?),
+        );
+    }
+    for path in paths {
         add_store_path(
             &mut tree,
             &path,
