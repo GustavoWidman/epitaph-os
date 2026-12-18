@@ -449,6 +449,10 @@ coreutils and bash and `user::translator_vectors_cpu` to compare
 generated blocks with native results. `user::translator_signals` checks
 alternate stacks, edits to signal frames, fault addresses, a timer in
 a loop and a signal interrupting a blocked read.
+`user::translator_filtered` runs a C program of either architecture
+under a seccomp filter of the machine's, as nix runs its builders. The
+filter ends a thread that makes a call of another architecture, and
+refuses a mode with `S_ISUID` and an `open` with `O_NOFOLLOW`.
 
 The translator test harness repeats commands with caching disabled,
 with an empty directory and with the preceding run's cache.
