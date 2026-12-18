@@ -17,27 +17,30 @@
       # `target`, evaluated and held together on `system` with no builder of
       # the target's. See docs/nixos.md.
       nixos = { system, target, modules }:
+        let
+          foreign = if target == "aarch64-linux" then "x86_64-linux" else "aarch64-linux";
+        in
         import "${nixpkgs}/nixos/lib/eval-config.nix" {
           system = null;
           pkgs = import ./nixos/host-builders.nix {
             host = nixpkgs.legacyPackages.${system};
             target = nixpkgs.legacyPackages.${target};
           };
-          inherit modules;
+          modules = modules ++ [
+            {
+              _module.args.foreignPkgs = nixpkgs.legacyPackages.${foreign};
+            }
+          ];
         };
       # The machine of the `nixos` boot, under Epitaph's service manager and,
       # to compare it with, under systemd.
       tested = system: arch: modules:
-        let
-          foreign = if arch == "aarch64" then "x86_64-linux" else "aarch64-linux";
-        in
         (nixos {
           inherit system;
           target = "${arch}-linux";
           modules = [
             ./nixos/configuration.nix
             ./nixos/tests.nix
-            { _module.args.foreignPkgs = nixpkgs.legacyPackages.${foreign}; }
           ] ++ modules;
         }).config.system.build.toplevel;
     in

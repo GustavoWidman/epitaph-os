@@ -238,7 +238,13 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                         System::Server => Image::Server,
                     };
                     let tests = files(suites.of(image), &binaries);
-                    nixos::build_disk(target, system, image.test_deadline(), &programs, &tests)?;
+                    nixos::build_test_disk(
+                        target,
+                        system,
+                        image.test_deadline(),
+                        &programs,
+                        &tests,
+                    )?;
                 }
             }
             if rust {

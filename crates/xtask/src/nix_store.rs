@@ -176,16 +176,24 @@ pub(crate) fn fetch_inputs(name: &str) -> Result<Package, String> {
 /// The store path of the flake's package `name`, built if the store has it
 /// not, by this machine alone.
 pub(crate) fn build(name: &str) -> Result<PathBuf, String> {
+    build_with(&[&format!(".#{name}")])
+}
+
+pub(crate) fn build_with(args: &[&str]) -> Result<PathBuf, String> {
     let output = Command::new("nix")
         .current_dir(workspace_root())
         .args(["build", "--no-link", "--print-out-paths", "--builders", ""])
-        .arg(format!(".#{name}"))
+        .args(args)
         .stderr(Stdio::inherit())
         .output()
         .map_err(|err| format!("failed to start nix build: {err}"))?;
     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() || path.is_empty() {
-        return Err(format!("nix build .#{name} failed: {}", output.status));
+        return Err(format!(
+            "nix build {} failed: {}",
+            args.join(" "),
+            output.status
+        ));
     }
     Ok(PathBuf::from(path))
 }

@@ -16,6 +16,7 @@ use crate::image::set_kernel_options;
 use crate::initramfs::build_disk_initramfs;
 use crate::net::Card;
 use crate::nix_store::fetch_packages;
+use crate::nixos;
 use crate::platform::{Accel, AccelChoice, Target};
 use crate::ssh;
 use crate::stop::{describe_stop, stands_still};
@@ -27,8 +28,8 @@ use crate::utils::{
 /// more.
 pub(crate) const DEFAULT_MEMORY: &str = "512M";
 
-/// The memory of a machine that runs packages.
-const PACKAGES_MEMORY: &str = "4G";
+/// The memory of a machine that boots from a root disk.
+const DISK_MEMORY: &str = "4G";
 
 /// The CPUs of a machine, as QEMU's `-smp` takes it, unless a boot asks for
 /// another count.
@@ -123,14 +124,15 @@ pub(crate) struct RunOptions {
     /// CPUs of the machine.
     #[arg(long, default_value_t = DEFAULT_CPUS, value_parser = clap::value_parser!(u32).range(1..))]
     smp: u32,
-    /// Memory of the machine, as `2G` or `512M`: 512M, or 4G with packages.
+    /// Memory of the machine, as `2G` or `512M`: 512M, or 4G with packages or NixOS.
     #[arg(long)]
     memory: Option<String>,
     /// The device the disks are on, when the boot disk is not on the
     /// machine's own.
     #[arg(long, value_enum)]
     disk: Option<DiskDevice>,
-    /// Give the machine a network card on QEMU's user network.
+    /// Give the machine a network card on QEMU's user network. With
+    /// --nixos, also forward a port on localhost to port 22.
     #[arg(long)]
     net: bool,
     /// Choose the PCI network card. Implies --net.
@@ -140,6 +142,9 @@ pub(crate) struct RunOptions {
     /// `--with python3,curl`.
     #[arg(long, value_delimiter = ',', value_name = "PACKAGES")]
     with: Vec<String>,
+    /// Boot a fresh NixOS disk on every run. Repeat for more module files.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["with", "ssh"])]
+    nixos: Vec<PathBuf>,
     /// Run sshd, for this host alone to log in as root without a password.
     /// Implies `--net` and `--with openssh`, and the machine says how to
     /// reach it.
@@ -154,17 +159,18 @@ pub(crate) struct RunOptions {
 }
 
 /// Builds the boot image from the current tree, then boots it with the
-/// serial console on this terminal. Given packages, the machine has a second
-/// disk with them, which is its root.
+/// serial console on this terminal. With packages or NixOS the machine
+/// mounts a second disk as its root.
 pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     let target = options.target;
     let mut packages = options.with.clone();
     if options.ssh {
         packages.push(ssh::PACKAGE.to_string());
     }
-    let has_packages = !packages.is_empty();
-    let memory = match has_packages {
-        true => PACKAGES_MEMORY,
+    let has_nixos = !options.nixos.is_empty();
+    let has_root = has_nixos || !packages.is_empty();
+    let memory = match has_root {
+        true => DISK_MEMORY,
         false => DEFAULT_MEMORY,
     };
     let machine = Machine {
@@ -185,11 +191,22 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
         options.push(target.serial_console().to_string());
         options
     };
-    let root = if has_packages {
-        let store = fetch_packages(target, &packages)?;
-        let host_key = options.ssh.then(ssh::host_key).transpose()?;
-        let root = build_packages_disk(target, &store, host_key.as_deref())?;
-        image_with(target, flavor, &build_disk_initramfs(target, "run", &[])?)?;
+    let mut card = options.net.then(Card::default);
+    if let Some(model) = options.card {
+        card.get_or_insert_default().model = model;
+    }
+    let root = if has_root {
+        let initramfs = build_disk_initramfs(target, "run", &[])?;
+        let root = if has_nixos {
+            let image = build_dir(target).join("run-nixos.img");
+            nixos::build_machine(target, &options.nixos, card.is_some(), &image)?;
+            image
+        } else {
+            let store = fetch_packages(target, &packages)?;
+            let host_key = options.ssh.then(ssh::host_key).transpose()?;
+            build_packages_disk(target, &store, host_key.as_deref())?
+        };
+        image_with(target, flavor, &initramfs)?;
         kernel_options.push(format!("root=LABEL={ROOT_LABEL}"));
         Some(root)
     } else {
@@ -197,13 +214,16 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
         None
     };
 
-    let mut card = options.net.then(Card::default);
-    if let Some(model) = options.card {
-        card.get_or_insert_default().model = model;
-    }
-    if options.ssh {
+    if options.ssh || (has_nixos && card.is_some()) {
         let port = ssh::host_port()?;
-        kernel_options.push(format!("ssh={port}"));
+        if has_nixos {
+            eprintln!(
+                "forwarding 127.0.0.1:{port} to guest port {}",
+                ssh::GUEST_PORT
+            );
+        } else {
+            kernel_options.push(format!("ssh={port}"));
+        }
         card.get_or_insert_default().hostfwd = Some((port, ssh::GUEST_PORT));
     }
 
@@ -251,6 +271,9 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     let mut command = qemu_command(machine, &firmware_vars, &disks)?;
     if let Some(card) = card {
         command.args(card.args());
+    } else if has_nixos {
+        // QEMU would otherwise supply a network of its own to dhcpcd.
+        command.args(["-nic", "none"]);
     }
     command.args(RNG_ARGS);
     if options.screen && target == Target::Aarch64 {

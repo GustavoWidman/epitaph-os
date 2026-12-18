@@ -62,3 +62,22 @@ enum CommandLine {
     )]
     GenAbi,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn nixos_takes_multiple_modules_but_no_package_disk() {
+        let run = ["xtask", "run", "aarch64", "--nixos", "machine.nix"];
+        let parse = |more: &[&str]| Cli::try_parse_from(run.iter().chain(more));
+        assert!(parse(&["--nixos", "users.nix", "--net", "--screen"]).is_ok());
+        for args in [&["--ssh"][..], &["--with", "curl"]] {
+            assert_eq!(
+                parse(args).err().unwrap().kind(),
+                ErrorKind::ArgumentConflict
+            );
+        }
+    }
+}

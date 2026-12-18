@@ -2,10 +2,10 @@
 //! as the flake evaluates it, on an ext4 root laid out as NixOS expects it.
 //! See docs/nixos.md.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::commands::build::build_translator;
+use crate::commands::build::{build_service_manager, build_translator};
 use crate::disk::{write_disk, Size, MIB};
 use crate::initramfs::{add_tests, TestFile};
 use crate::nix_store::{self, closure};
@@ -81,7 +81,7 @@ pub(crate) fn disk_path(target: Target, system: System) -> PathBuf {
 /// Builds the disk of `target` that `system` boots from: each `(name,
 /// file)` of `programs` is at `/usr/lib/epitaph/<name>` and each of `tests`
 /// likewise at `/tests/<name>`.
-pub(crate) fn build_disk(
+pub(crate) fn build_test_disk(
     target: Target,
     system: System,
     deadline: Duration,
@@ -92,12 +92,62 @@ pub(crate) fn build_disk(
     // here, so no builder is asked for.
     let profile = nix_store::build(&system.package(target))?;
     let mut tree = Tree::new();
+    add_tests(&mut tree, system.suite(), deadline, tests)?;
+    build_disk(target, &disk_path(target, system), profile, programs, tree)
+}
+
+/// Build a fresh system without the test service or its programs. Resolve
+/// the modules before nix changes to the workspace to read the flake.
+pub(crate) fn build_machine(
+    target: Target,
+    modules: &[PathBuf],
+    network: bool,
+    image: &Path,
+) -> Result<(), String> {
+    let mut files = Vec::new();
+    for module in modules {
+        let file = module
+            .canonicalize()
+            .map_err(|err| format!("cannot resolve {}: {err}", module.display()))?;
+        let path = path_as_str(&file)?;
+        if !file.is_file() || path.contains('\n') {
+            return Err(format!(
+                "expected a NixOS module file: {}",
+                module.display()
+            ));
+        }
+        files.push(path.to_owned());
+    }
+    let profile = nix_store::build_with(&[
+        "--impure",
+        "--file",
+        "nixos/run.nix",
+        "--argstr",
+        "target",
+        &format!("{}-linux", target.as_str()),
+        "--argstr",
+        "modules",
+        &files.join("\n"),
+        "--arg",
+        "network",
+        if network { "true" } else { "false" },
+    ])?;
+    let programs = [("init".into(), build_service_manager(target)?)];
+    build_disk(target, image, profile, &programs, Tree::new())
+}
+
+fn build_disk(
+    target: Target,
+    image: &Path,
+    profile: PathBuf,
+    programs: &[(String, PathBuf)],
+    mut tree: Tree,
+) -> Result<(), String> {
     for (name, permissions) in DIRECTORIES {
         tree.insert(name.to_string(), Node::directory(permissions));
     }
     tree.insert(PROFILE.to_string(), Node::symlink(path_as_str(&profile)?));
     tree.insert("init".into(), Node::symlink(format!("/{PROFILE}/init")));
-    add_tests(&mut tree, system.suite(), deadline, tests)?;
     for (name, file) in programs {
         tree.insert(format!("{PROGRAMS}/{name}"), Node::file(0o755, read(file)?));
     }
@@ -115,5 +165,5 @@ pub(crate) fn build_disk(
             path_as_str(&path)?.trim_start_matches('/'),
         )?;
     }
-    write_disk(&disk_path(target, system), &tree, &Size::of(&tree, ROOM)).map(drop)
+    write_disk(image, &tree, &Size::of(&tree, ROOM)).map(drop)
 }
