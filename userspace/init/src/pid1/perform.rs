@@ -428,6 +428,9 @@ impl Init {
             }
             identity = Some(found);
         }
+        if spawn.idle {
+            self.prepare_idle();
+        }
         // The first process of a PID namespace is made into it, and the
         // manager's next one is not.
         let sandbox = &spawn.exec.sandbox;
@@ -461,7 +464,8 @@ impl Init {
         }
         let pid = forked?;
         if pid == 0 {
-            let failure = child::run(spawn, handed, &self.programs);
+            let idle = self.take_idle().filter(|_| spawn.idle);
+            let failure = child::run(spawn, handed, &self.programs, idle);
             if failure.status != 0 {
                 let text = format!("{}\n{}", spawn.group.name, failure.problem);
                 let _ = sys::write_all(self.complain.as_raw_fd(), text.as_bytes());

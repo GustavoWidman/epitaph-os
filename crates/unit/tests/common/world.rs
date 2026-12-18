@@ -14,6 +14,7 @@ use unit::value::{Exit, Usec, SEC, SIGHUP, SIGKILL, SIGTERM};
 
 use super::Tree;
 
+#[derive(Clone)]
 pub struct Process {
     pub pid: Pid,
     pub unit: UnitId,
@@ -23,6 +24,7 @@ pub struct Process {
     pub environment: Vec<(String, String)>,
     pub sockets: Vec<Name>,
     ends: Option<(Usec, Exit)>,
+    idle_since: Option<Usec>,
 }
 
 /// What processes do, by the first word of their command:
@@ -133,6 +135,7 @@ impl World {
                     actions.extend(self.manager.handle(self.clock, answer));
                 }
             }
+            self.release_idle();
         }
     }
 
@@ -258,51 +261,29 @@ impl World {
                 "/true".to_string()
             }
         };
-        self.started
-            .push(format!("{}: {command}", spawn.group.name));
-        let (program, argument) = command.split_once(' ').unwrap_or((&command, ""));
-        let number = argument
-            .split(' ')
-            .next()
-            .and_then(|it| it.parse::<i32>().ok());
-        let number = number.unwrap_or(0);
-        let mut left_behind = false;
-        let ends = match program {
-            "/true" => Some((now, Exit::SUCCESS)),
-            "/false" => Some((now, Exit::Status(1))),
-            "/exit" => Some((now, Exit::Status(number))),
-            "/sleep" => Some((now + number as u64 * SEC, Exit::SUCCESS)),
-            "/fork" => {
-                left_behind = true;
-                Some((now, Exit::SUCCESS))
-            }
-            "/absent" => {
-                return Event::Spawned {
-                    unit: spawn.unit,
-                    role: spawn.role,
-                    pid: Err("no such program".to_string()),
-                }
-            }
-            _ => None,
-        };
+        if command.split_whitespace().next() == Some("/absent") {
+            return Event::Spawned {
+                unit: spawn.unit,
+                role: spawn.role,
+                pid: Err("no such program".to_string()),
+            };
+        }
         let pid = self.next_pid;
         self.next_pid += 1;
-        let process = |pid, command, ends| Process {
+        self.processes.push(Process {
             pid,
             unit: spawn.unit,
             name: spawn.group.name.to_string(),
             role: spawn.role,
             command,
-            environment: spawn.environment.clone(),
-            sockets: spawn.sockets.clone(),
-            ends,
-        };
-        if left_behind {
-            let daemon = process(self.next_pid, "/daemon".to_string(), None);
-            self.next_pid += 1;
-            self.processes.push(daemon);
+            environment: spawn.environment,
+            sockets: spawn.sockets,
+            ends: None,
+            idle_since: spawn.idle.then_some(now),
+        });
+        if !spawn.idle {
+            self.execute(self.processes.len() - 1);
         }
-        self.processes.push(process(pid, command, ends));
         if spawn.report_exec {
             self.external.push_back(Event::Executed {
                 unit: spawn.unit,
@@ -313,6 +294,68 @@ impl World {
             unit: spawn.unit,
             role: spawn.role,
             pid: Ok(pid),
+        }
+    }
+
+    /// PID 1 listens for timeout requests when a unit needs the console.
+    /// Otherwise a child waits out the extra second for an answer.
+    fn idle_deadline(&self) -> Option<Usec> {
+        let first = self.processes.iter().filter_map(|p| p.idle_since).min()?;
+        let seconds = if self.manager.uses_console(None) {
+            5
+        } else {
+            6
+        };
+        Some(first + seconds * SEC)
+    }
+
+    fn release_idle(&mut self) {
+        let Some(deadline) = self.idle_deadline() else {
+            return;
+        };
+        let now = self.clock.monotonic;
+        if self.manager.has_jobs() && now < deadline {
+            return;
+        }
+        let all = !self.manager.has_jobs() || self.manager.uses_console(None);
+        for i in 0..self.processes.len() {
+            if self.processes[i]
+                .idle_since
+                .is_some_and(|at| all || now >= at + 6 * SEC)
+            {
+                self.processes[i].idle_since = None;
+                self.execute(i);
+            }
+        }
+    }
+
+    fn execute(&mut self, index: usize) {
+        let now = self.clock.monotonic;
+        let process = &mut self.processes[index];
+        let command = process.command.as_str();
+        self.started.push(format!("{}: {command}", process.name));
+        let (program, argument) = command.split_once(' ').unwrap_or((command, ""));
+        let number = argument
+            .split(' ')
+            .next()
+            .and_then(|it| it.parse::<i32>().ok());
+        let number = number.unwrap_or(0);
+        process.ends = match program {
+            "/true" | "/fork" => Some((now, Exit::SUCCESS)),
+            "/false" => Some((now, Exit::Status(1))),
+            "/exit" => Some((now, Exit::Status(number))),
+            "/sleep" => Some((now + number as u64 * SEC, Exit::SUCCESS)),
+            _ => None,
+        };
+        if program == "/fork" {
+            let daemon = Process {
+                pid: self.next_pid,
+                command: "/daemon".to_string(),
+                ends: None,
+                ..process.clone()
+            };
+            self.next_pid += 1;
+            self.processes.push(daemon);
         }
     }
 
@@ -331,11 +374,12 @@ impl World {
             any = true;
             let resists = match signal {
                 SIGKILL => self.unkillable.contains(&process.name),
-                SIGTERM => process.command.starts_with("/stubborn"),
+                SIGTERM => process.idle_since.is_none() && process.command.starts_with("/stubborn"),
                 SIGHUP => true,
                 _ => false,
             };
             if !resists {
+                process.idle_since = None;
                 process.ends = Some((
                     now,
                     Exit::Signal {
@@ -399,6 +443,7 @@ impl World {
             let ends = self.processes.iter().filter_map(|it| it.ends);
             let next = ends
                 .map(|(at, _)| at)
+                .chain(self.idle_deadline())
                 .chain(self.manager.deadline())
                 .min()
                 .filter(|at| *at <= end);

@@ -7,6 +7,7 @@ mod child;
 mod client;
 mod directories;
 mod failure;
+mod idle;
 mod leftovers;
 mod log;
 mod paths;
@@ -61,6 +62,8 @@ const CONNECTIONS_MAX: usize = 128;
 /// What a descriptor in the event loop is for.
 enum Source {
     Signals(OwnedFd),
+    /// An idle child asks the manager to release all of them.
+    Idle,
     Notify(OwnedFd),
     /// New processes say here why they cannot become their program.
     Complaints(OwnedFd),
@@ -119,6 +122,8 @@ struct Init {
     epoll: Epoll,
     sources: HashMap<u64, Source>,
     last_token: u64,
+    idle: Option<idle::Idle>,
+    console: Option<String>,
     /// What happened and the manager has not heard of yet.
     events: VecDeque<Event>,
     children: HashMap<Pid, UnitId>,
@@ -218,6 +223,10 @@ impl Init {
             epoll: Epoll::new()?,
             sources: HashMap::new(),
             last_token: 0,
+            idle: None,
+            console: fs::read_to_string("/sys/class/tty/console/active")
+                .ok()
+                .and_then(|names| names.split_whitespace().next_back().map(str::to_owned)),
             events: VecDeque::new(),
             children: HashMap::new(),
             cgroups: Cgroups::default(),
@@ -307,6 +316,7 @@ impl Init {
             | Source::Streams(fd)
             | Source::Control(fd)
             | Source::Executed { pipe: fd, .. } => (fd, libc::EPOLLIN),
+            Source::Idle => (&self.idle.as_ref().expect("open").manager, libc::EPOLLIN),
             Source::Stream(stream) => (&stream.socket, libc::EPOLLIN),
             Source::Client(client) => (&client.socket, libc::EPOLLIN),
             Source::Paths(_, paths) => (paths.descriptor(), libc::EPOLLIN),
@@ -369,6 +379,7 @@ impl Init {
                 actions.extend(self.manager.handle(sys::clock(), answer));
             }
         }
+        self.update_idle();
         if let Some(token) = asked {
             self.planned(token);
         }
@@ -398,6 +409,11 @@ impl Init {
                 for signal in sys::read_signals(fd) {
                     self.signalled(signal);
                 }
+            }
+            Source::Idle => {
+                self.log.hide_status = self.manager.uses_console(self.console.as_deref());
+                self.idle = None;
+                keep = false;
             }
             Source::Notify(fd) => while self.read_notification(fd) {},
             Source::Complaints(fd) => self.read_complaints(fd),

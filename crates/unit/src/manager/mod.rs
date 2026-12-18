@@ -128,6 +128,8 @@ pub struct Spawn {
     pub notify: bool,
     /// Report [`Event::Executed`] once its program runs.
     pub report_exec: bool,
+    /// Fork at once, but wait for the job queue to empty before exec.
+    pub idle: bool,
     /// Whether it runs in `RootDirectory=`.
     pub rooted: bool,
     /// The units whose private namespaces and directories it may share.
@@ -465,7 +467,6 @@ pub struct Manager<F> {
     invocations: u64,
     /// Random bits that set this boot's invocation IDs apart.
     seed: u64,
-    idle_deadline: Option<Usec>,
 }
 
 impl<F: Files> Manager<F> {
@@ -483,7 +484,6 @@ impl<F: Files> Manager<F> {
             doubts: VecDeque::new(),
             invocations: 0,
             seed,
-            idle_deadline: None,
         }
     }
 
@@ -517,7 +517,6 @@ impl<F: Files> Manager<F> {
         units
             .chain(doubts)
             .chain(jobs)
-            .chain(self.idle_deadline)
             .filter(|deadline| *deadline != INFINITY)
             .min()
     }
@@ -612,10 +611,6 @@ impl<F: Files> Manager<F> {
             .collect();
         for id in late {
             self.job_timeout(id);
-        }
-        if self.idle_deadline.is_some_and(|at| at <= now) {
-            self.idle_deadline = None;
-            self.release_idle();
         }
     }
 
@@ -1323,6 +1318,7 @@ impl<F: Files> Manager<F> {
             non_blocking: with.non_blocking,
             notify: with.notify,
             report_exec: with.report_exec,
+            idle: with.idle,
             rooted: with.rooted,
             joins: self.joins(unit),
         })));
@@ -1396,6 +1392,7 @@ struct SpawnWith {
     non_blocking: bool,
     notify: bool,
     report_exec: bool,
+    idle: bool,
     rooted: bool,
 }
 
@@ -1408,6 +1405,7 @@ impl Default for SpawnWith {
             non_blocking: false,
             notify: false,
             report_exec: false,
+            idle: false,
             rooted: true,
         }
     }
