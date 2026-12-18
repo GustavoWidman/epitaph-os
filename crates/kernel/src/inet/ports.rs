@@ -103,6 +103,18 @@ impl Unprivileged {
     }
 }
 
+/// What identifies a `SO_REUSEPORT` listener group, matching Linux's
+/// `inet_reuseport_add_sock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReuseportGroup {
+    pub addr: IpAddr,
+    pub port: u16,
+    pub family: Family,
+    pub v6only: bool,
+    pub device: u32,
+    pub uid: u32,
+}
+
 /// One socket's hold on a port.
 pub struct Entry<S> {
     /// `IP_LOCAL_PORT_RANGE`, as the socket's options have it.
@@ -355,6 +367,41 @@ impl<S> Ports<S> {
             index += 1;
         }
         None
+    }
+
+    /// Picks a live listener in `group`, other than `exclude`, by a hash of the
+    /// connection's addresses, as Linux's `reuseport_migrate_sock` does without
+    /// a BPF program.
+    pub fn migrate(
+        &self,
+        group: ReuseportGroup,
+        local: SocketAddr,
+        remote: SocketAddr,
+        exclude: *const S,
+    ) -> Option<Arc<S>> {
+        let shard = self.shard(group.port).lock();
+        let matches = |held: &Entry<S>| {
+            held.port == group.port
+                && held.listening
+                && held.reuseport
+                && held.family == group.family
+                && held.v6only == group.v6only
+                && held.device == group.device
+                && held.uid == group.uid
+                && held.addr == group.addr
+                && !held.is(exclude)
+        };
+        let count = shard.iter().filter(|held| matches(held)).count() as u64;
+        if count == 0 {
+            return None;
+        }
+        let pick = flow_hash(local, remote, 2) % count;
+        let candidates = shard.iter().filter(|held| matches(held));
+        candidates
+            .clone()
+            .skip(pick as usize)
+            .chain(candidates.take(pick as usize))
+            .find_map(|held| held.socket.upgrade())
     }
 
     /// Broadcast and multicast go to every match. Release the shard

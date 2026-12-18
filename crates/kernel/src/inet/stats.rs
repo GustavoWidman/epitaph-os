@@ -95,6 +95,8 @@ pub enum Stat {
     WindowProbe,
     KeepAlive,
     DelayedAck,
+    TcpMigrateReqSuccess,
+    TcpMigrateReqFailure,
 
     /// What went from one socket of this machine to another without segments,
     /// in the packets it would have taken. It is also in each count that those
