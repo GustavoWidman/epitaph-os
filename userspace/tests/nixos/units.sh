@@ -21,3 +21,12 @@ systemctl is-active sshd nginx multi-user.target
 systemctl start journal-reader
 journalctl --no-pager -u journal-reader -o cat > /tmp/said
 check '^journal-reader-ready$'
+
+# Both managers give a JSON reader the cursor that --show-cursor prints.
+journalctl --boot=all --since=2000-01-01 --all -u sshd -n 1 --output=json --show-cursor > /tmp/said
+check '"__REALTIME_TIMESTAMP":"[0-9][0-9]*"'
+check '"__MONOTONIC_TIMESTAMP":"[0-9][0-9]*"'
+check '"__SEQNUM":"[0-9][0-9]*"'
+check '^-- cursor: '
+cursor=$(sed -n 's/^-- cursor: //p' /tmp/said)
+grep -Fq "\"__CURSOR\":\"$cursor\"" /tmp/said || { cat /tmp/said; exit 1; }
