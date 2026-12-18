@@ -1,0 +1,8 @@
+[Unit]
+Description=Leaves a child for the manager to reap
+
+[Service]
+Type=forking
+PIDFile=/run/forking.pid
+ExecStart=/bin/sh -c "sleep 1000 & echo $$! > /run/forking.pid"
+TimeoutStopSec=2s

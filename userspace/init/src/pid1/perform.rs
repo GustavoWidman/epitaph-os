@@ -352,11 +352,21 @@ impl Init {
 
     /// The process a daemon wrote to its PID file. One that is not of the
     /// unit could be anybody's, so it does not count.
-    fn pid_file(&self, unit: UnitId, path: &str) -> Option<Pid> {
+    fn pid_file(&mut self, unit: UnitId, path: &str) -> Option<Pid> {
         let text = fs::read_to_string(path).ok()?;
         let pid: Pid = text.trim().parse().ok().filter(|pid| *pid > 1)?;
         let name = self.manager.name_of(unit);
-        (cgroups::unit_of(pid).as_ref() == Some(name)).then_some(pid)
+        if cgroups::unit_of(pid).as_ref() != Some(name) {
+            return None;
+        }
+        // A daemon orphaned by its starter is now ours to reap. The
+        // manager waits for its exit even after the cgroup empties. Only
+        // track children, whose PIDs cannot be reused before we reap them.
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        if status.lines().any(|line| line == "PPid:\t1") {
+            self.children.insert(pid, unit);
+        }
+        Some(pid)
     }
 
     /// Starts a process for a unit.
