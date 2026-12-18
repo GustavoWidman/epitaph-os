@@ -722,7 +722,10 @@ impl Socket {
                 closed: false,
             }),
             head: Arc::new(Head::new()),
-            inode: socket_inode(),
+            inode: socket_inode(match kind {
+                Kind::Stream => c"UNIX-STREAM",
+                Kind::Datagram | Kind::SeqPacket => c"UNIX",
+            }),
         });
         let mut all = socket.net.unix.lock();
         all.insert(socket.inode.ino, Arc::downgrade(&socket));

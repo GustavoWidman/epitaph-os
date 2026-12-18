@@ -399,7 +399,7 @@ impl NetlinkSocket {
             state: IrqSpinLock::new(State::default()),
             head: Arc::new(Head::new()),
             room: Head::new(),
-            inode: socket_inode(),
+            inode: socket_inode(c"NETLINK"),
         });
         socket.net.netlink.lock().push(socket.clone());
         if socket.protocol == Protocol::Uevent {

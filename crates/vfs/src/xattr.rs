@@ -1,8 +1,9 @@
 //! Extended attributes of a filesystem that keeps them in memory.
 
 use alloc::{collections::BTreeMap, vec::Vec};
+use core::ffi::CStr;
 
-use crate::{Errno, Result, XATTR_CREATE, XATTR_REPLACE};
+use crate::{Errno, Result, SleepyMutex, XATTR_CREATE, XATTR_REPLACE};
 
 /// What one inode may hold: that many attributes, whose values have that
 /// many bytes between them.
@@ -70,5 +71,83 @@ fn check_namespace(name: &[u8]) -> Result<()> {
         Ok(())
     } else {
         Err(Errno::EOPNOTSUPP)
+    }
+}
+
+type Entry = (Vec<u8>, Vec<u8>);
+
+/// Sockfs lists user attributes in insertion order, then the read-only
+/// protocol name. Only the user attributes count against the limits.
+pub struct SocketXattrs {
+    protocol: &'static CStr,
+    entries: SleepyMutex<Vec<Entry>>,
+}
+
+impl SocketXattrs {
+    const PROTOCOL: &'static CStr = c"system.sockprotoname";
+
+    pub(crate) fn new(protocol: &'static CStr) -> Self {
+        Self {
+            protocol,
+            entries: SleepyMutex::new(Vec::new()),
+        }
+    }
+
+    pub fn get(&self, name: &[u8]) -> Result<Vec<u8>> {
+        if name == Self::PROTOCOL.to_bytes() {
+            return Ok(self.protocol.to_bytes_with_nul().to_vec());
+        }
+        if !name.starts_with(b"user.") {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        self.entries
+            .lock()
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .ok_or(Errno::ENODATA)
+    }
+
+    pub fn list(&self) -> Vec<u8> {
+        let mut names = Vec::new();
+        for (name, _) in self.entries.lock().iter() {
+            names.extend_from_slice(name);
+            names.push(0);
+        }
+        names.extend_from_slice(Self::PROTOCOL.to_bytes_with_nul());
+        names
+    }
+
+    pub fn set(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        if !name.starts_with(b"user.") {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let mut entries = self.entries.lock();
+        // Linux charges the new value before looking up the old one,
+        // even for a replacement or a failing CREATE.
+        let bytes: usize = entries.iter().map(|(_, value)| value.len()).sum();
+        if entries.len() >= MAX_COUNT || bytes + value.len() > MAX_BYTES {
+            return Err(Errno::ENOSPC);
+        }
+        match entries.iter_mut().find(|(key, _)| key == name) {
+            Some(_) if flags & XATTR_CREATE != 0 => return Err(Errno::EEXIST),
+            Some((_, old)) => *old = value.to_vec(),
+            None if flags & XATTR_REPLACE != 0 => return Err(Errno::ENODATA),
+            None => entries.push((name.to_vec(), value.to_vec())),
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, name: &[u8]) -> Result<()> {
+        if !name.starts_with(b"user.") {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let mut entries = self.entries.lock();
+        let index = entries
+            .iter()
+            .position(|(key, _)| key == name)
+            .ok_or(Errno::ENODATA)?;
+        entries.remove(index);
+        Ok(())
     }
 }

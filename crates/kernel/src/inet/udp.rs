@@ -364,7 +364,10 @@ impl UdpSocket {
                 receive_errors: [false; 2],
             }),
             head: Arc::new(Head::new()),
-            inode: socket_inode(),
+            inode: socket_inode(match family {
+                Family::V4 => c"UDP",
+                Family::V6 => c"UDPv6",
+            }),
         })
     }
 

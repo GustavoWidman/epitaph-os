@@ -17,6 +17,7 @@ use crate::cpus::{self, Apart};
 use crate::inode::holder_of;
 use crate::inotify;
 use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS};
+use crate::xattr::SocketXattrs;
 use crate::{
     Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Metadata, Result, SetAttr, SleepyMutex,
     TimeSet, WriteAt, PAGE_SIZE,
@@ -229,6 +230,7 @@ pub struct OwnedInode {
     uid: AtomicU32,
     gid: AtomicU32,
     perm: AtomicU32,
+    socket_xattrs: Option<SocketXattrs>,
 }
 
 impl OwnedInode {
@@ -241,7 +243,19 @@ impl OwnedInode {
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             perm: AtomicU32::new(perm),
+            socket_xattrs: None,
         }
+    }
+
+    /// A sockfs inode starts with only the name of its protocol.
+    pub fn socket(dev: Dev, ino: u64, protocol: &'static core::ffi::CStr) -> OwnedInode {
+        let mut inode = Self::new(FileType::Socket, dev, ino, 0o777);
+        inode.socket_xattrs = Some(SocketXattrs::new(protocol));
+        inode
+    }
+
+    pub fn socket_xattrs(&self) -> Option<&SocketXattrs> {
+        self.socket_xattrs.as_ref()
     }
 
     pub fn set_owner(&self, uid: u32, gid: u32) {
