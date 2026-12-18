@@ -19,8 +19,6 @@ use crate::users;
 pub struct Listener {
     pub fd: OwnedFd,
     pub name: String,
-    /// A reload can change ListenStream= without reopening this descriptor.
-    pub ip: bool,
 }
 
 /// Opens everything a socket unit listens on, with its names.
@@ -34,7 +32,6 @@ pub fn listen(unit: &str, socket: &Socket, group: Option<&str>) -> io::Result<Ve
         open.push(Listener {
             fd,
             name: name.to_string(),
-            ip: listen.is_ip(),
         });
     }
     if let Some(path) = socket.listen.iter().find_map(Listen::path) {
@@ -322,8 +319,10 @@ pub fn peer(fd: &OwnedFd) -> io::Result<unit::manager::Peer> {
     }
 }
 
-/// IP sockets retain their creator's packet filters. A short-lived helper
-/// joins the socket unit's group so PID 1 itself never has to move.
+/// IP sockets keep the packet filters of the group they were made in, and
+/// the connections they accept keep the listener's. A short-lived helper
+/// joins the socket unit's group to open a listener, so PID 1 itself never
+/// has to move.
 pub fn in_group(
     group: Option<&str>,
     open: impl FnOnce() -> io::Result<OwnedFd>,

@@ -92,14 +92,11 @@ impl Init {
                 name,
                 identify,
             } => {
+                // An accepted connection keeps the packet filters of its
+                // listener, which opened in the socket unit's group.
                 let connection = self.sockets.get(&name).and_then(|listening| {
-                    let group = self.cgroups.path(&name);
-                    listening.open.iter().find_map(|listener| {
-                        sockets::in_group(group.filter(|_| listener.ip), || {
-                            sys::accept(&listener.fd, 0)
-                        })
-                        .ok()
-                    })
+                    let mut open = listening.open.iter();
+                    open.find_map(|listener| sys::accept(&listener.fd, 0).ok())
                 })?;
                 if let unit::config::Body::Socket(socket) = &self.manager.config(unit).body {
                     let attributes = socket.xattr_accept.clone();
