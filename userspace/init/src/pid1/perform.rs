@@ -62,17 +62,34 @@ impl Init {
                 return Some(Event::Listening { unit, result });
             }
             Action::WatchSocket { unit, name, on } => self.watch_socket(unit, &name, on),
-            Action::Accept { unit, name } => {
+            Action::Accept {
+                unit,
+                name,
+                identify,
+            } => {
                 let connection = self.sockets.get(&name).and_then(|listening| {
                     let mut open = listening.open.iter();
                     open.find_map(|(fd, _)| sys::accept(fd, 0).ok())
                 })?;
+                let peer = if identify {
+                    match sockets::peer(&connection) {
+                        Ok(peer) => Some(peer),
+                        Err(error) => {
+                            self.log
+                                .say(Some(&name), 4, format!("cannot identify peer: {error}"));
+                            return None;
+                        }
+                    }
+                } else {
+                    None
+                };
                 self.last_connection += 1;
                 let id = self.last_connection;
                 self.connections.insert(id, connection);
                 return Some(Event::Accepted {
                     unit,
                     connection: id,
+                    peer,
                 });
             }
             Action::CloseSocket { name, remove } => {

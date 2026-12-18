@@ -1,6 +1,6 @@
 //! The state machine of a socket unit, and the services it starts.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use super::{Action, Active, Manager, Pid, Request, Role, SpawnWith, State, Task, UnitId, Whom};
@@ -30,6 +30,13 @@ enum Phase {
     Failed,
 }
 
+/// Source of an accepted connection, independent of its ephemeral port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Peer {
+    Ip(std::net::IpAddr),
+    User(u32),
+}
+
 #[derive(Debug, Default)]
 pub(super) struct SocketState {
     phase: Phase,
@@ -40,6 +47,7 @@ pub(super) struct SocketState {
     /// How many connections it accepted, and how many are open.
     pub accepted: u64,
     pub connections: u32,
+    peers: HashMap<UnitId, Peer>,
     /// When it last started its service, against `TriggerLimitBurst=`.
     triggers: VecDeque<Usec>,
 }
@@ -358,7 +366,12 @@ impl<F: Files> Manager<F> {
         }
         if self.socket(unit).accept {
             let name = self.name(unit);
-            self.actions.push(Action::Accept { unit, name });
+            let identify = self.socket(unit).max_connections_per_source > 0;
+            self.actions.push(Action::Accept {
+                unit,
+                name,
+                identify,
+            });
             return;
         }
         let Some(service) = self.related(unit, &[Dep::Triggers]).first().copied() else {
@@ -385,7 +398,18 @@ impl<F: Files> Manager<F> {
     }
 
     /// Starts an instance of the service for one connection.
-    pub(super) fn socket_accepted(&mut self, unit: UnitId, connection: u64) {
+    pub(super) fn socket_accepted(&mut self, unit: UnitId, connection: u64, peer: Option<Peer>) {
+        let limit = self.socket(unit).max_connections_per_source;
+        if limit > 0 {
+            let peers = &self.socket_state(unit).peers;
+            if peer.is_none_or(|source| {
+                peers.values().filter(|p| **p == source).count() >= limit as usize
+            }) {
+                self.log_unit(unit, 4, format!("refusing connection from {peer:?}"));
+                self.actions.push(Action::CloseConnection(connection));
+                return;
+            }
+        }
         let state = self.socket_state(unit);
         let number = state.accepted;
         state.accepted += 1;
@@ -401,7 +425,11 @@ impl<F: Files> Manager<F> {
             }
             self.add_edge(service, Dep::After, unit);
             self.add_edge(unit, Dep::Triggers, service);
-            self.enqueue(service, Request::Start, JobMode::Replace)
+            let started = self.enqueue(service, Request::Start, JobMode::Replace);
+            if let (true, Some(peer)) = (started, peer) {
+                self.socket_state(unit).peers.insert(service, peer);
+            }
+            started
         });
         if !started {
             self.actions.push(Action::CloseConnection(connection));
@@ -421,6 +449,7 @@ impl<F: Files> Manager<F> {
                 self.forget(service);
                 let state = self.socket_state(unit);
                 state.connections = state.connections.saturating_sub(1);
+                state.peers.remove(&service);
             }
         }
         if !matches!(

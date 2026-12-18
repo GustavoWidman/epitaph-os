@@ -402,3 +402,34 @@ fn fixed_delay_follows_the_machine_and_unit_across_restarts() {
     world.manager = unit::manager::Manager::new(loader, world.clock, 7);
     assert_ne!(delay(&mut world, "a.timer"), first);
 }
+
+#[test]
+fn the_source_limit_counts_live_connections_of_each_peer() {
+    use unit::manager::Peer;
+    for peers in [
+        [Peer::User(0), Peer::User(1)],
+        ["192.0.2.1", "192.0.2.2"].map(|ip| Peer::Ip(ip.parse().unwrap())),
+        ["::1", "::2"].map(|ip| Peer::Ip(ip.parse().unwrap())),
+    ] {
+        let mut world = World::new(&[
+            (
+                "a.socket",
+                &socket("ListenStream=/run/a\nAccept=yes\nMaxConnectionsPerSource=1"),
+            ),
+            ("a@.service", DAEMON),
+        ]);
+        world.start("a.socket");
+        world.peer = peers[0];
+        world.connect("a.socket");
+        world.connect("a.socket");
+        assert_eq!(world.open_connections.len(), 1);
+        world.peer = peers[1];
+        world.connect("a.socket");
+        assert_eq!(world.processes.len(), 2);
+        world.exit_pid(world.processes[0].pid, Exit::SUCCESS);
+        world.peer = peers[0];
+        world.connect("a.socket");
+        assert_eq!(world.property("a.socket", "NAccepted"), "3");
+        assert_eq!(world.open_connections.len(), 2);
+    }
+}

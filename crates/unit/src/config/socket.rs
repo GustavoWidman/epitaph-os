@@ -72,6 +72,7 @@ pub struct Socket {
     pub group: Option<String>,
     pub backlog: i32,
     pub max_connections: u32,
+    pub max_connections_per_source: u32,
     pub pass_credentials: bool,
     pub receive_buffer: Option<u64>,
     pub send_buffer: Option<u64>,
@@ -108,6 +109,7 @@ impl Default for Socket {
             group: None,
             backlog: 4096,
             max_connections: 64,
+            max_connections_per_source: 0,
             pass_credentials: false,
             receive_buffer: None,
             send_buffer: None,
@@ -180,6 +182,10 @@ impl Socket {
             }
             "Backlog" => self.backlog = number(value, 0, i32::MAX)?,
             "MaxConnections" => self.max_connections = number(value, 0, i32::MAX)? as u32,
+            "MaxConnectionsPerSource" => {
+                self.max_connections_per_source =
+                    value.parse().map_err(|_| "not an unsigned limit")?;
+            }
             "PassCredentials" => self.pass_credentials = flag(value)?,
             "ReceiveBuffer" => self.receive_buffer = value::size(value),
             "SendBuffer" => self.send_buffer = value::size(value),
@@ -226,7 +232,6 @@ impl Socket {
             | "KeepAliveProbes"
             | "KeepAliveTimeSec"
             | "Mark"
-            | "MaxConnectionsPerSource"
             | "MessageQueueMaxMessages"
             | "MessageQueueMessageSize"
             | "PassFileDescriptorsToExec"

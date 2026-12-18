@@ -15,3 +15,21 @@ are_gone() {
 }
 until_ are_gone
 systemctl stop echo.socket
+
+cat > /run/systemd/system/capped.socket <<'UNIT'
+[Socket]
+ListenStream=127.0.0.1:7010
+ListenStream=/run/capped
+Accept=yes
+MaxConnectionsPerSource=1
+UNIT
+cat > /run/systemd/system/capped@.service <<'UNIT'
+[Service]
+StandardInput=socket
+ExecStart=/bin/cat
+UNIT
+systemctl daemon-reload
+systemctl start capped.socket || fail "capped.socket did not start"
+/usr/lib/epitaph/peer cap || fail "per-source connection limit"
+property capped.socket NAccepted 2
+systemctl stop capped.socket

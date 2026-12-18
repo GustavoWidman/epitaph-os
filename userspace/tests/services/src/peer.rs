@@ -26,6 +26,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
+        ["cap"] => cap(),
         ["answer"] => answer(),
         ["room"] => room(),
         ["ask", address] => ask(address, ""),
@@ -237,4 +238,22 @@ fn keep() -> io::Result<()> {
     loop {
         std::thread::sleep(Duration::from_secs(1000));
     }
+}
+
+fn cap() -> io::Result<()> {
+    fn check(mut first: impl Read + Write, mut second: impl Read) -> io::Result<()> {
+        first.write_all(b"x")?;
+        let mut byte = [0];
+        first.read_exact(&mut byte)?;
+        assert_eq!(byte, *b"x");
+        match second.read(&mut byte) {
+            Ok(0) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+            _ => Err(io::Error::other("extra connection was not closed")),
+        }
+    }
+    let tcp = || TcpStream::connect("127.0.0.1:7010");
+    check(tcp()?, tcp()?)?;
+    let unix = || UnixStream::connect("/run/capped");
+    check(unix()?, unix()?)
 }

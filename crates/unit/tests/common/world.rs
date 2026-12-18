@@ -53,6 +53,7 @@ pub struct World {
     pub mounts: Vec<String>,
     pub listening: Vec<String>,
     pub watched: Vec<String>,
+    pub peer: unit::manager::Peer,
     pub open_connections: Vec<u64>,
     pub path_holds: bool,
     /// Whether paths cannot be watched.
@@ -97,6 +98,7 @@ impl World {
             mounts: Vec::new(),
             listening: Vec::new(),
             watched: Vec::new(),
+            peer: unit::manager::Peer::User(0),
             open_connections: Vec::new(),
             path_holds: false,
             path_fails: false,
@@ -179,11 +181,15 @@ impl World {
                     self.watched.push(name.to_string());
                 }
             }
-            Action::Accept { unit, .. } => {
+            Action::Accept { unit, identify, .. } => {
                 let connection = self.next_connection;
                 self.next_connection += 1;
                 self.open_connections.push(connection);
-                return Some(Event::Accepted { unit, connection });
+                return Some(Event::Accepted {
+                    unit,
+                    connection,
+                    peer: identify.then_some(self.peer),
+                });
             }
             Action::CloseSocket { name, .. } => {
                 self.listening.retain(|open| *open != name.as_str());
