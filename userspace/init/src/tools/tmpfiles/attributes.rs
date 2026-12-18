@@ -168,7 +168,8 @@ fn read_acl(path: &CString, name: &str) -> io::Result<Entries> {
     for entry in bytes[..n as usize]
         .get(4..)
         .unwrap_or_default()
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
     {
         let tag = u16::from_le_bytes([entry[0], entry[1]]);
         let bits = u16::from_le_bytes([entry[2], entry[3]]);
