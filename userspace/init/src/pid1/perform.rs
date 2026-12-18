@@ -629,6 +629,19 @@ impl Init {
     /// Makes a unit's group if it has none, and sets its limits.
     fn limit(&mut self, group: &Group) -> io::Result<()> {
         let made = self.cgroups.make(group)?;
+        if let Some(error) = made.firewall_error {
+            if let Some(id) = self.manager.find(&group.name) {
+                self.manager.refused(id, "IPAddressDeny");
+                if !group.resources.ip.allow.is_empty() {
+                    self.manager.refused(id, "IPAddressAllow");
+                }
+            }
+            self.log.say(
+                Some(&group.name),
+                4,
+                format!("settings not applied: IPAddressDeny ({error})"),
+            );
+        }
         for problem in made.problems {
             self.log.say(Some(&group.name), 4, problem);
         }

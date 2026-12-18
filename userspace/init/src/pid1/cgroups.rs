@@ -20,6 +20,7 @@ pub const ROOT: &str = "/sys/fs/cgroup";
 
 struct Group {
     path: String,
+    firewall: super::firewall::Firewall,
     /// `cgroup.events`, which says whether a process is left.
     events: Option<File>,
     /// `memory.events`, if the group has the controller.
@@ -43,6 +44,7 @@ pub struct Made {
     pub watch: Vec<RawFd>,
     /// What the kernel refused of what the unit asks for.
     pub problems: Vec<String>,
+    pub firewall_error: Option<io::Error>,
 }
 
 impl Cgroups {
@@ -58,6 +60,7 @@ impl Cgroups {
             made.watch.extend(events.as_ref().map(AsRawFd::as_raw_fd));
             let new = Group {
                 path,
+                firewall: Default::default(),
                 events,
                 memory: None,
                 starved: 0,
@@ -66,6 +69,12 @@ impl Cgroups {
             self.units.insert(group.name.clone(), new);
         }
         let known = self.units.get_mut(&group.name).expect("made above");
+        if group.name.kind() != unit::name::Kind::Slice {
+            made.firewall_error = known
+                .firewall
+                .update(&known.path, &group.resources.ip)
+                .err();
+        }
         hand_down(&known.path, &group.resources, &mut made.problems);
         if known.memory.is_none() {
             known.memory = File::open(format!("{}/memory.events", known.path)).ok();

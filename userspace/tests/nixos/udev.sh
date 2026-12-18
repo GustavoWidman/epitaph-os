@@ -50,3 +50,8 @@ if [ -d /sys/block/sda ] && [ "$(cat /sys/block/sda/device/vendor | tr -d ' ')" 
         fi
     done
 fi
+
+# The IP policy of udevd must be installed on its own cgroup.
+case "$(systemctl show -P SettingsNotApplied systemd-udevd.service)" in
+    *IPAddressDeny*) exit 1 ;;
+esac

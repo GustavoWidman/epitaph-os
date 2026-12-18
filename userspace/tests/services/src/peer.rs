@@ -28,6 +28,7 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["tag"] => tag(0, io::stdout()),
         ["listen-tag"] => next(FIRST).and_then(|stream| tag(FIRST, stream)),
+        ["udp", ip] => udp(ip),
         ["cap"] => cap(),
         ["answer"] => answer(),
         ["room"] => room(),
@@ -269,4 +270,19 @@ fn tag(fd: RawFd, mut output: impl Write) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     output.write_all(&value[..n as usize])
+}
+
+fn udp(ip: &str) -> io::Result<()> {
+    let socket = std::net::UdpSocket::bind(ip)?;
+    let address = socket.local_addr()?;
+    socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+    match socket.send_to(b"x", address) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => println!("denied"),
+        Err(e) => return Err(e),
+        Ok(_) => {
+            socket.recv(&mut [0; 1])?;
+            println!("allowed");
+        }
+    }
+    Ok(())
 }
