@@ -105,6 +105,23 @@ mod tests {
     }
 
     #[test]
+    fn prebuilt_nixos_takes_its_own_root_disk() {
+        let run = ["xtask", "run", "aarch64", "--nixos-system", "./result"];
+        let parse = |more: &[&str]| Cli::try_parse_from(run.iter().chain(more));
+        assert!(parse(&["--disk-size", "8G", "--net"]).is_ok());
+        for args in [
+            &["--ssh"][..],
+            &["--with", "curl"],
+            &["--nixos", "machine.nix"],
+        ] {
+            assert_eq!(
+                parse(args).err().unwrap().kind(),
+                ErrorKind::ArgumentConflict
+            );
+        }
+    }
+
+    #[test]
     fn nixos_takes_multiple_modules_but_no_package_disk() {
         let run = ["xtask", "run", "aarch64", "--nixos", "machine.nix"];
         let parse = |more: &[&str]| Cli::try_parse_from(run.iter().chain(more));

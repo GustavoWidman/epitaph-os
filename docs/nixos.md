@@ -36,6 +36,8 @@ On aarch64 the two copies of `uname` print `aarch64` and `x86_64`. On x86_64 the
 
 Repeat `--nixos FILE` to combine modules. Paths are relative to the directory you run from. xtask adds `nixos/epitaph.nix` and the disk settings in `nixos/run.nix`. Your modules replace the test configuration. The manual defaults to off.
 
+For a system evaluated by another flake, build its `config.system.build.toplevel` and pass the result link to `--nixos-system ./result` in place of `--nixos FILE`. Include the Epitaph module and disk settings above in that configuration before building it. xtask uses the resulting closure as is and makes the same fresh disk.
+
 Nix is on by default, with the NixOS build users, sandbox and socket-activated `nix-daemon`. Set `nix.enable = false;` to leave them out. Every run builds a fresh `build/<arch>/run-nixos.img`, so changes you make in the guest disappear on the next run. The machine defaults to 4 GiB of memory.
 
 QEMU leases 10.0.2.15 to the only guest on its private network. With `--net` or `--card`, dhcpcd requests the lease immediately and skips the ARP probes for a conflicting address, saving several seconds at login. Set `networking.dhcpcd.extraConfig = "";` in your module to restore dhcpcd's usual behavior.
