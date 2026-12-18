@@ -47,6 +47,14 @@ impl std::fmt::Display for Listen {
 }
 
 impl Listen {
+    pub fn is_ip(&self) -> bool {
+        matches!(
+            self,
+            Listen::Stream(Address::Ip(_) | Address::Any(_))
+                | Listen::Datagram(Address::Ip(_) | Address::Any(_))
+        )
+    }
+
     /// The path in the filesystem it makes, if any.
     pub fn path(&self) -> Option<&str> {
         match self {

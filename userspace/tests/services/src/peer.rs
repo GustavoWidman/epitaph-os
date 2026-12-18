@@ -28,6 +28,9 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["tag"] => tag(0, io::stdout()),
         ["listen-tag"] => next(FIRST).and_then(|stream| tag(FIRST, stream)),
+        ["send"] => std::net::UdpSocket::bind("127.0.0.1:0")
+            .and_then(|s| s.send_to(b"x", "127.0.0.1:7020"))
+            .map(drop),
         ["udp", ip] => udp(ip),
         ["cap"] => cap(),
         ["answer"] => answer(),

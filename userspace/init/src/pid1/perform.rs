@@ -51,7 +51,7 @@ impl Init {
                 socket,
                 joins,
             } => {
-                let result = match self.listen(&name, &socket, &joins) {
+                let result = match self.listen(unit, &name, &socket, &joins) {
                     Ok(open) => {
                         for ((fd, _), listen) in open.iter().zip(&socket.listen) {
                             use unit::config::socket::Listen;
@@ -95,8 +95,20 @@ impl Init {
                 identify,
             } => {
                 let connection = self.sockets.get(&name).and_then(|listening| {
-                    let mut open = listening.open.iter();
-                    open.find_map(|(fd, _)| sys::accept(fd, 0).ok())
+                    let unit::config::Body::Socket(socket) = &self.manager.config(unit).body else {
+                        return None;
+                    };
+                    let group = self.cgroups.path(&name);
+                    listening
+                        .open
+                        .iter()
+                        .zip(&socket.listen)
+                        .find_map(|((fd, _), listen)| {
+                            sockets::in_group(group.filter(|_| listen.is_ip()), || {
+                                sys::accept(fd, 0)
+                            })
+                            .ok()
+                        })
                 })?;
                 if let unit::config::Body::Socket(socket) = &self.manager.config(unit).body {
                     let attributes = socket.xattr_accept.clone();
@@ -374,19 +386,28 @@ impl Init {
     /// Opens the sockets of a unit, in its network namespace if it has one.
     fn listen(
         &mut self,
+        unit: UnitId,
         name: &Name,
         socket: &Socket,
         joins: &[Name],
     ) -> io::Result<Vec<(OwnedFd, String)>> {
+        if socket
+            .listen
+            .iter()
+            .any(unit::config::socket::Listen::is_ip)
+        {
+            self.limit(&self.manager.group(unit))?;
+        }
         let shared = self.share(name, &socket.exec, joins)?;
+        let group = self.cgroups.path(name);
         let shared = shared.as_ref().map(|shared| shared.borrow());
         let own = shared.as_ref().and_then(|shared| shared.network());
         let path = socket.exec.sandbox.network_namespace.as_ref();
         match shared::namespace(path, own)? {
             Some(network) => ns::within(&network, libc::CLONE_NEWNET, "net", || {
-                sockets::listen(name.as_str(), socket)
+                sockets::listen(name.as_str(), socket, group)
             })?,
-            None => sockets::listen(name.as_str(), socket),
+            None => sockets::listen(name.as_str(), socket, group),
         }
     }
 
