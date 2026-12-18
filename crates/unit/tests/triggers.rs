@@ -392,6 +392,8 @@ fn fixed_delay_follows_the_machine_and_unit_across_restarts() {
     };
     let first = delay(&mut world, "a.timer");
     assert!(first < 3_600_000_000);
+    // SipHash-2-4 over the test machine ID, system manager flag, uid 0 and "a.timer".
+    assert_eq!(first, 1_630_764_340);
     world.pass(3.);
     assert_eq!(delay(&mut world, "a.timer"), first);
     assert_ne!(delay(&mut world, "b.timer"), first);
