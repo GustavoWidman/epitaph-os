@@ -20,6 +20,7 @@ use crate::nixos;
 use crate::platform::{Accel, AccelChoice, Target};
 use crate::ssh;
 use crate::stop::{describe_stop, stands_still};
+use crate::utils::cli::bytes_of;
 use crate::utils::{
     build_dir, copy_file, image_path_as_str, make_writable, path_as_str, required_env,
 };
@@ -127,6 +128,9 @@ pub(crate) struct RunOptions {
     /// Memory of the machine, as `2G` or `512M`: 512M, or 4G with packages or NixOS.
     #[arg(long)]
     memory: Option<String>,
+    /// Size of the root filesystem with --nixos or --with, as `512M` or `16G`.
+    #[arg(long, value_name = "SIZE", value_parser = bytes_of, requires = "root")]
+    disk_size: Option<u64>,
     /// The device the disks are on, when the boot disk is not on the
     /// machine's own.
     #[arg(long, value_enum)]
@@ -140,10 +144,10 @@ pub(crate) struct RunOptions {
     card: Option<crate::net::Model>,
     /// Boot into a disk with these packages of nixpkgs, as in
     /// `--with python3,curl`.
-    #[arg(long, value_delimiter = ',', value_name = "PACKAGES")]
+    #[arg(long, value_delimiter = ',', value_name = "PACKAGES", group = "root")]
     with: Vec<String>,
     /// Boot a fresh NixOS disk on every run. Repeat for more module files.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["with", "ssh"])]
+    #[arg(long, value_name = "FILE", group = "root", conflicts_with = "ssh")]
     nixos: Vec<PathBuf>,
     /// Run sshd, for this host alone to log in as root without a password.
     /// Implies `--net` and `--with openssh`, and the machine says how to
@@ -199,12 +203,18 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
         let initramfs = build_disk_initramfs(target, "run", &[])?;
         let root = if has_nixos {
             let image = build_dir(target).join("run-nixos.img");
-            nixos::build_machine(target, &options.nixos, card.is_some(), &image)?;
+            nixos::build_machine(
+                target,
+                &options.nixos,
+                card.is_some(),
+                &image,
+                options.disk_size,
+            )?;
             image
         } else {
             let store = fetch_packages(target, &packages)?;
             let host_key = options.ssh.then(ssh::host_key).transpose()?;
-            build_packages_disk(target, &store, host_key.as_deref())?
+            build_packages_disk(target, &store, host_key.as_deref(), options.disk_size)?
         };
         image_with(target, flavor, &initramfs)?;
         kernel_options.push(format!("root=LABEL={ROOT_LABEL}"));

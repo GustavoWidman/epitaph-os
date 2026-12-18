@@ -142,7 +142,7 @@ pub(crate) fn build_disk(
         Node::file(0o644, closure_archive(store)?),
     );
     add_programs(&mut tree, programs)?;
-    let size = Size::of(&tree, ROOM);
+    let size = Size::of(&tree, ROOM, None)?;
     tree.insert("etc/fixtures".into(), Node::directory(0o755));
     let disk = format!("{} {}\n", size.disk_bytes(), size.fs_bytes);
     tree.insert("etc/fixtures/disk".into(), Node::file(0o644, disk));
@@ -184,12 +184,14 @@ pub(crate) fn build_packages_disk(
     target: Target,
     store: &Store,
     ssh_host_key: Option<&Path>,
+    disk_size: Option<u64>,
 ) -> Result<PathBuf, String> {
     let dir = build_dir(target);
     fs::create_dir_all(&dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
     let image = dir.join("root.img");
     let tree = packages_root(target, store, ssh_host_key)?;
-    write_disk(&image, &tree, &Size::of(&tree, PACKAGES_ROOM))?;
+    let size = Size::of(&tree, PACKAGES_ROOM, disk_size)?;
+    write_disk(&image, &tree, &size)?;
     Ok(image)
 }
 
@@ -223,7 +225,8 @@ pub(crate) fn build_store_disk(
     // LTP probes the subdirectory limit with up to 65,535 directories
     // alongside its filesystem image. Leave an inode for each of them.
     let room = if suite == "apps" { ROOM } else { STORE_ROOM };
-    let fs = write_disk(&image, &tree, &Size::of(&tree, room))?;
+    let size = Size::of(&tree, room, None)?;
+    let fs = write_disk(&image, &tree, &size)?;
     e2fsck(&fs, "-fn", &[0])?;
     Ok(image)
 }
@@ -247,9 +250,9 @@ pub(crate) struct Size {
 }
 
 impl Size {
-    /// Enough for `tree`, with `room` bytes left, and inodes for the files
-    /// they may hold.
-    pub(crate) fn of(tree: &Tree, room: u64) -> Self {
+    /// The requested filesystem size in bytes, or enough for `tree` with
+    /// `room` bytes left. Extra space gets inodes for the files it may hold.
+    pub(crate) fn of(tree: &Tree, room: u64, requested: Option<u64>) -> Result<Self, String> {
         let files = tree.len() as u64;
         let bytes: u64 = tree
             .values()
@@ -259,10 +262,21 @@ impl Size {
             })
             .map(|len| len.next_multiple_of(BLOCK_SIZE))
             .sum();
-        Self {
-            inodes: files + files / 4 + SPARE_INODES.max(room / BYTES_PER_INODE),
-            fs_bytes: (bytes + bytes / 4 + room).next_multiple_of(MIB),
+        // Allow a quarter of the contents for ext4 metadata.
+        let minimum = (bytes + bytes / 4).next_multiple_of(MIB);
+        let fs_bytes = requested.unwrap_or(minimum + room);
+        let free = fs_bytes.checked_sub(minimum).ok_or_else(|| {
+            format!(
+                "--disk-size {}M is too small: the root filesystem needs at least {}M",
+                fs_bytes / MIB,
+                minimum / MIB
+            )
+        })?;
+        let inodes = files + files / 4 + SPARE_INODES.max(free / BYTES_PER_INODE);
+        if inodes > u64::from(u32::MAX) {
+            return Err("root filesystem needs more inodes than ext4 supports".into());
         }
+        Ok(Self { inodes, fs_bytes })
     }
 
     fn disk_bytes(&self) -> u64 {
@@ -285,7 +299,18 @@ pub(crate) fn write_disk(image: &Path, tree: &Tree, size: &Size) -> Result<Strin
         GPT_BYTES,
         size.fs_bytes,
         tree,
-        &["-U", ROOT_UUID, "-L", ROOT_LABEL, "-N", &inodes],
+        // set_len leaves holes throughout the partition. The GPT touches
+        // only its margins, so the inode tables and journal already read zero.
+        &[
+            "-U",
+            ROOT_UUID,
+            "-L",
+            ROOT_LABEL,
+            "-N",
+            &inodes,
+            "-E",
+            "nodiscard,assume_storage_prezeroed=1",
+        ],
     )
 }
 
@@ -1025,6 +1050,32 @@ pub(crate) fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_size_includes_the_contents_and_their_metadata() {
+        let tree = Tree::from([("file".into(), Node::file(0o644, vec![1; 4 * MIB as usize]))]);
+        let size = |requested| Size::of(&tree, PACKAGES_ROOM, requested);
+        assert_eq!(size(None).unwrap().fs_bytes, 5 * MIB + PACKAGES_ROOM);
+        assert_eq!(size(Some(512 * MIB)).unwrap().fs_bytes, 512 * MIB);
+        let error = size(Some(4 * MIB)).err().unwrap();
+        assert!(error.contains("needs at least 5M"), "{error}");
+    }
+
+    #[test]
+    fn a_large_root_has_inodes_and_leaves_free_space_sparse() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let tree = Tree::from([("file".into(), Node::file(0o644, b"hello"))]);
+        let bytes = 16 * 1024 * MIB;
+        let size = Size::of(&tree, PACKAGES_ROOM, Some(bytes)).unwrap();
+        assert!(size.inodes >= 1_000_000);
+        let image = std::env::temp_dir().join(format!("epitaph-root-{}.img", std::process::id()));
+        write_disk(&image, &tree, &size).unwrap();
+        let metadata = fs::metadata(&image).unwrap();
+        fs::remove_file(&image).unwrap();
+        assert_eq!(metadata.len(), bytes + 2 * GPT_BYTES);
+        assert!(metadata.blocks() * 512 < 64 * MIB);
+    }
 
     #[test]
     fn a_filesystem_holds_what_its_tree_does() {
