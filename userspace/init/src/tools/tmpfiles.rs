@@ -549,7 +549,22 @@ impl Run<'_> {
     }
 
     fn clean(&mut self, item: &Item) -> io::Result<()> {
-        let Some(age) = item.age else {
+        // An X rule can name a directory below an x exclusion. The
+        // enclosing cleanup never enters it, so run its own age pass.
+        let inherited = if item.kind == Kind::ExcludeAlone {
+            self.items
+                .iter()
+                .filter(|parent| {
+                    matches!(parent.kind, Kind::Directory | Kind::EmptiedDirectory)
+                        && (Path::new(&item.path).starts_with(&parent.path)
+                            || path_matches(&item.path, &parent.path))
+                })
+                .max_by_key(|parent| parent.path.len())
+                .and_then(|parent| parent.age)
+        } else {
+            None
+        };
+        let Some(age) = inherited.or(item.age) else {
             return Ok(());
         };
         let before = SystemTime::now() - Duration::from_micros(age);
