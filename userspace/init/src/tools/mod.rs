@@ -3,6 +3,9 @@
 mod notify;
 mod tmpfiles;
 
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+
 use crate::wire;
 
 /// Runs a tool: its name and arguments in, its exit status out.
@@ -20,6 +23,30 @@ pub fn find(name: &str) -> Option<Tool> {
 
 /// `systemctl` and `journalctl`, which the manager answers itself.
 fn ask(name: &str, arguments: &[String]) -> i32 {
+    // Version probes work before the manager socket is available and
+    // without permission to read the journal.
+    if matches!(arguments, [flag] if flag == "--version") {
+        println!("systemd 262 (262.2)\n+EPITAPH +SECCOMP default-hierarchy=unified");
+        return 0;
+    }
+    // Only the default journal lives in PID 1. Let the packaged reader
+    // open journal files with the caller's own credentials.
+    if name == "journalctl"
+        && arguments.iter().any(|arg| {
+            arg.starts_with("--directory=")
+                || arg == "--directory"
+                || arg.starts_with("-D")
+                || arg
+                    .strip_prefix("--namespace=")
+                    .is_some_and(|ns| !matches!(ns, "" | "*") && !ns.starts_with('+'))
+        })
+    {
+        let error = Command::new("/etc/epitaph/journalctl")
+            .args(arguments)
+            .exec();
+        eprintln!("journalctl: cannot open an external journal: {error}");
+        return 1;
+    }
     let request: Vec<String> = std::iter::once(name.to_string())
         .chain(arguments.iter().cloned())
         .collect();
