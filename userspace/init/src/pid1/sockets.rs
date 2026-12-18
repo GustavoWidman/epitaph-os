@@ -17,13 +17,17 @@ use crate::sys::{self, c_string, check, set_option};
 use crate::users;
 
 /// Opens everything a socket unit listens on, with its names.
-pub fn listen(unit: &str, socket: &Socket) -> io::Result<Vec<(OwnedFd, String)>> {
+pub fn listen(
+    unit: &str,
+    socket: &Socket,
+    group: Option<&str>,
+) -> io::Result<Vec<(OwnedFd, String)>> {
     let name = socket.fd_name.as_deref().unwrap_or(unit);
     let mut open = Vec::new();
     for listen in &socket.listen {
-        let fd = one(listen, socket).map_err(|error| {
-            io::Error::new(error.kind(), format!("listen on {listen}: {error}"))
-        })?;
+        let fd = in_group(group.filter(|_| listen.is_ip()), || one(listen, socket)).map_err(
+            |error| io::Error::new(error.kind(), format!("listen on {listen}: {error}")),
+        )?;
         open.push((fd, name.to_string()));
     }
     if let Some(path) = socket.listen.iter().find_map(Listen::path) {
@@ -308,5 +312,69 @@ pub fn peer(fd: &OwnedFd) -> io::Result<unit::manager::Peer> {
         _ => Ok(Peer::Ip(
             std::net::TcpStream::from(fd.try_clone()?).peer_addr()?.ip(),
         )),
+    }
+}
+
+/// IP sockets retain their creator's packet filters. A short-lived helper
+/// joins the socket unit's group so PID 1 itself never has to move.
+pub fn in_group(
+    group: Option<&str>,
+    open: impl FnOnce() -> io::Result<OwnedFd>,
+) -> io::Result<OwnedFd> {
+    let Some(group) = group else {
+        return open();
+    };
+    let (parent, child) = sys::socket_pair(libc::SOCK_SEQPACKET)?;
+    // SAFETY: PID 1 is single-threaded, and the child exits without unwinding.
+    let pid = check(unsafe { libc::fork() })?;
+    if pid == 0 {
+        let result = fs::write(format!("{group}/cgroup.procs"), "0")
+            .and_then(|()| open())
+            .and_then(|fd| pass(&child, &fd));
+        let status = result
+            .err()
+            .map_or(0, |e| e.raw_os_error().unwrap_or(libc::EIO));
+        // SAFETY: do not run the parent's exit handlers.
+        unsafe { libc::_exit(status) }
+    }
+    drop(child);
+    let mut status = 0;
+    // SAFETY: wait only for our own helper and store its status in a live word.
+    sys::retry(|| check(unsafe { libc::waitpid(pid, &mut status, 0) }))?;
+    if !libc::WIFEXITED(status) {
+        return Err(io::Error::other("socket helper died"));
+    }
+    if libc::WEXITSTATUS(status) != 0 {
+        return Err(io::Error::from_raw_os_error(libc::WEXITSTATUS(status)));
+    }
+    sys::receive(&parent, &mut [0])?
+        .descriptors
+        .pop()
+        .ok_or_else(|| io::Error::other("missing socket"))
+}
+
+fn pass(channel: &OwnedFd, fd: &OwnedFd) -> io::Result<()> {
+    let mut byte = 0u8;
+    let mut data = libc::iovec {
+        iov_base: (&raw mut byte).cast(),
+        iov_len: 1,
+    };
+    let mut control = [0u64; 3];
+    // SAFETY: control has space and alignment for one header and one fd.
+    // sendmsg reads both buffers before they go out of scope.
+    unsafe {
+        let mut header: libc::msghdr = mem::zeroed();
+        header.msg_iov = &mut data;
+        header.msg_iovlen = 1;
+        header.msg_control = control.as_mut_ptr().cast();
+        header.msg_controllen = mem::size_of_val(&control) as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&header);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<i32>() as u32) as _;
+        libc::CMSG_DATA(cmsg)
+            .cast::<i32>()
+            .write_unaligned(fd.as_raw_fd());
+        check(libc::sendmsg(channel.as_raw_fd(), &header, 0) as i32).map(drop)
     }
 }
