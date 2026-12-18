@@ -18,9 +18,8 @@ let
     # Without a network card there is no lease to wait for at boot.
     networking.useDHCP = lib.mkIf (!network) (lib.mkDefault false);
 
-    # The manual needs a target builder. The disk has no Nix database.
+    # The manual needs a target builder.
     documentation.enable = lib.mkDefault false;
-    nix.enable = lib.mkDefault false;
   };
 in
 (epitaph.lib.nixos {
