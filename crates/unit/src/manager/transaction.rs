@@ -123,6 +123,18 @@ impl<F: Files> Manager<F> {
         kind: JobKind,
         mode: JobMode,
     ) -> Result<Vec<JobId>, String> {
+        self.try_plan(unit, kind, mode, false).map(Option::unwrap)
+    }
+
+    /// A lenient transaction returns None only for a destructive conflict.
+    /// Cycles and bad dependencies remain errors even for deferred sockets.
+    pub(super) fn try_plan(
+        &mut self,
+        unit: UnitId,
+        kind: JobKind,
+        mode: JobMode,
+        lenient: bool,
+    ) -> Result<Option<Vec<JobId>>, String> {
         let mut plan = Plan::default();
         let alone = mode == JobMode::IgnoreDependencies;
         self.pull(&mut plan, unit, kind, None, alone)?;
@@ -130,6 +142,27 @@ impl<F: Files> Manager<F> {
             self.isolate(&mut plan);
         }
         plan.mark_matters();
+        if lenient {
+            for index in 0..plan.jobs.len() {
+                let job = &plan.jobs[index];
+                if job.gone {
+                    continue;
+                }
+                let active = self.active(job.unit);
+                let stops = job.kind == JobKind::Stop
+                    && (active.is_up() || active == super::Active::Activating);
+                let clashes = self.units[job.unit]
+                    .job
+                    .is_some_and(|old| self.jobs[&old].kind.merge(job.kind).is_none());
+                if stops || clashes {
+                    if job.matters {
+                        return Ok(None);
+                    }
+                    plan.drop_job(index);
+                    plan.collect_garbage();
+                }
+            }
+        }
         self.drop_redundant(&mut plan);
         self.break_cycles(&mut plan, mode)?;
         self.merge(&mut plan)?;
@@ -155,10 +188,11 @@ impl<F: Files> Manager<F> {
             .live()
             .map(|job| (plan.jobs[job].unit, plan.jobs[job].kind))
             .collect();
-        Ok(jobs
-            .into_iter()
-            .map(|(unit, kind)| self.install(unit, kind, irreversible, alone))
-            .collect())
+        Ok(Some(
+            jobs.into_iter()
+                .map(|(unit, kind)| self.install(unit, kind, irreversible, alone))
+                .collect(),
+        ))
     }
 
     /// Adds a job and, recursively, what it entails.

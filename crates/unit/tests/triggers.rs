@@ -458,3 +458,52 @@ fn socket_attributes_expand_reset_and_report_kernel_refusals() {
         "XAttrListen"
     );
 }
+
+#[test]
+fn deferred_triggers_wait_only_for_destructive_conflicts() {
+    let blocked = DAEMON.replace(
+        "DefaultDependencies=no",
+        "DefaultDependencies=no\nConflicts=b.service",
+    );
+    let setup = |mode: &str| {
+        let mut world = World::new(&[
+            (
+                "a.socket",
+                &socket(&format!(
+                    "ListenStream=/run/a\nDeferTrigger={mode}\nDeferTriggerMaxSec=2s"
+                )),
+            ),
+            ("a.service", &blocked),
+            ("b.service", DAEMON),
+            (
+                "busy.service",
+                "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/sleep 1",
+            ),
+        ]);
+        world.start("a.socket");
+        world.start("b.service");
+        world
+    };
+    let mut world = setup("patient");
+    world.connect("a.socket");
+    assert_eq!(world.state("a.socket"), "active (deferred)");
+    assert!(world.watched.is_empty());
+    world.stop("b.service");
+    assert_eq!(world.state("a.service"), "active (running)");
+    let mut world = setup("patient");
+    world.connect("a.socket");
+    world.pass(2.1);
+    assert_eq!(world.result("a.socket"), "timeout");
+    assert_eq!(world.state("b.service"), "active (running)");
+    let mut world = setup("yes");
+    world.request(Request::Start, "busy.service", JobMode::Replace);
+    world.connect("a.socket");
+    assert_eq!(world.state("a.socket"), "active (deferred)");
+    world.pass(1.1);
+    assert_eq!(world.result("a.socket"), "resources");
+    assert_eq!(world.state("b.service"), "active (running)");
+    let mut world = setup("yes");
+    world.stop("b.service");
+    world.connect("a.socket");
+    assert_eq!(world.state("a.service"), "active (running)");
+}

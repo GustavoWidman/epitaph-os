@@ -469,6 +469,8 @@ pub struct Manager<F> {
     /// Units to look at once the jobs at hand are planned: whether anything
     /// still needs them, or still holds them up.
     doubts: VecDeque<UnitId>,
+    deferred: Vec<UnitId>,
+    reconsider_deferred: bool,
     invocations: u64,
     /// Random bits that set this boot's invocation IDs apart.
     seed: u64,
@@ -487,6 +489,8 @@ impl<F: Files> Manager<F> {
             actions: Vec::new(),
             queue: VecDeque::new(),
             doubts: VecDeque::new(),
+            deferred: Vec::new(),
+            reconsider_deferred: false,
             invocations: 0,
             seed,
         }
@@ -500,6 +504,7 @@ impl<F: Files> Manager<F> {
             self.run_jobs();
             match self.doubts.pop_front() {
                 Some(unit) => self.resolve_doubt(unit),
+                None if std::mem::take(&mut self.reconsider_deferred) => self.retry_sockets(),
                 None if self.queue.is_empty() => break,
                 None => {}
             }
@@ -890,6 +895,7 @@ impl<F: Files> Manager<F> {
         }
         if !before.is_down() && after.is_down() {
             times.inactive_enter = clock;
+            self.reconsider_deferred = true;
         }
         if !before.is_up() && after.is_up() {
             times.active_enter = clock;

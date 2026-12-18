@@ -460,6 +460,7 @@ impl<F: Files> Manager<F> {
         };
         let unit = job.unit;
         self.units[unit].job = None;
+        self.reconsider_deferred = true;
         let verb = match job.kind {
             JobKind::Start | JobKind::VerifyActive | JobKind::ReloadOrStart => "started",
             JobKind::Stop => "stopped",
