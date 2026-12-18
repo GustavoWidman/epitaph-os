@@ -29,8 +29,20 @@ pub(super) fn programs(
     ));
     for arch in ["aarch64", "x86_64"] {
         for name in [
-            "c", "rust", "std", "atomic", "clock", "signals", "threads", "code", "float", "files",
-            "fault", "illegal", "library",
+            "c",
+            "rust",
+            "std",
+            "atomic",
+            "clock",
+            "signals",
+            "threads",
+            "code",
+            "float",
+            "files",
+            "sandboxed",
+            "fault",
+            "illegal",
+            "library",
         ] {
             let file = format!("{name}-{arch}");
             files.push(TestFile::Tool(file.clone(), guests.join(file)));
