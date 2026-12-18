@@ -59,12 +59,20 @@ let
       inherit (host)
         buildEnv
         closureInfo
-        formats
         nginx-config-formatter
         replaceVars
         replaceVarsWith
         substitute
         ;
+      # nixConf runs the package it is given to validate the file. Use
+      # the host's copy of the default Nix. A custom Nix may understand
+      # different settings, so leave its check to the target.
+      formats = host.formats // lib.optionalAttrs (stdenv.buildPlatform != stdenv.hostPlatform) {
+        nixConf = args: host.formats.nixConf (args // {
+          package = host.nix;
+          checkConfig = (args.checkConfig or true) && args.package == target.nix;
+        });
+      };
       libcap-text-verifier =
         linuxTools.libcap-text-verifier or host.libcap-text-verifier;
       # Writers of scripts and settings, which check what they write.
