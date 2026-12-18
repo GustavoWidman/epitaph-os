@@ -1,6 +1,10 @@
 [Unit]
 Description=Writes to the log
 StartLimitIntervalSec=0
+Requires=systemd-journald.socket
+BindsTo=systemd-journald.service
+Wants=systemd-journald-dev-log.socket
+After=systemd-journald.socket systemd-journald-dev-log.socket systemd-journald.service
 
 [Service]
 # Whose message it is can be told for as long as its sender is there, so the

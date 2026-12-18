@@ -1430,6 +1430,7 @@ impl State {
                 present: false,
                 look_at: None,
             },
+            Body::Provided => State::Plain { up: true },
             Body::Plain => State::Plain { up: false },
         }
     }
