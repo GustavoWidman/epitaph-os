@@ -23,7 +23,7 @@ use crate::linux_modules::{self, DISK, FILTER, USER, XTABLES};
 use crate::nix_store;
 use crate::nixos::{self, System};
 use crate::platform::Target;
-use crate::utils::{build_dir, copy_file, run_command, run_pair};
+use crate::utils::{build_dir, copy_file, run_command, run_pair, workspace_root};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelBuild {
@@ -82,6 +82,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Apps
             | Image::Debug
             | Image::Nixos
+            | Image::NixosLogin
             | Image::NixosSystemd
             | Image::Server,
         )
@@ -160,6 +161,13 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 BootKind::Exception(_) => false,
             })
         };
+        if let Some(image) = Image::NixosLogin
+            .disk_path(target)
+            .filter(|path| uses(path.clone()))
+        {
+            let module = workspace_root().join("tests/console/nixos-login.nix");
+            nixos::build_machine(target, &[module], true, &image)?;
+        }
         let systems: Vec<System> = System::ALL
             .into_iter()
             .filter(|&system| uses(nixos::disk_path(target, system)))

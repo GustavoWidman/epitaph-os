@@ -291,7 +291,7 @@ impl Session {
         let card = match image {
             // For udev to name. What its services ask of the world would
             // leave the host otherwise.
-            Image::Nixos | Image::NixosSystemd | Image::Server => Some(Card {
+            Image::Nixos | Image::NixosLogin | Image::NixosSystemd | Image::Server => Some(Card {
                 isolated: true,
                 ..Card::default()
             }),
@@ -574,6 +574,9 @@ impl Session {
                     continue;
                 }
                 driver.ended(&text, now);
+                if image == Image::NixosLogin && !status.success() {
+                    break Err(Stop::Failed(format!("QEMU exited with {status}")));
+                }
                 let finished = suite.as_ref().is_none_or(|suite| suite.end().is_some());
                 break if finished && driver.done() {
                     Ok(())
@@ -590,7 +593,9 @@ impl Session {
                 continue;
             }
             if driver.done() && suite.as_ref().is_none_or(|suite| suite.end().is_some()) {
-                if suite.is_none() {
+                // The NixOS login script asks the machine to power off.
+                // Other console boots finish with the shell still running.
+                if suite.is_none() && image != Image::NixosLogin {
                     break Ok(());
                 }
                 let since = *done_at.get_or_insert(now);

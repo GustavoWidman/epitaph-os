@@ -18,6 +18,7 @@ nix develop -c cargo xtask test sata --jobs 2
 nix develop -c cargo xtask bench fsbench::direct_reads --disk sata --rounds 5
 nix develop -c cargo xtask test apps --release         # databases and language runtimes, only on request
 nix develop -c cargo xtask test services nixos         # the service manager, and NixOS under it
+nix develop -c cargo xtask test nixos-login            # log in to the example for run --nixos
 nix develop -c cargo xtask test nixos nixos-systemd --release  # time to nginx listening, next to systemd
 nix develop -c cargo xtask test server --release       # NixOS as a server, under systemd, only on request
 nix develop -c cargo xtask test user --cpus 1          # only the boots with one CPU
@@ -44,7 +45,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--profile` | | Report where each test's time went, one machine at a time unless `--jobs` says otherwise. See [Profiles](#profiles) |
 | `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::wake_bench`, `user::sched_bench`, `user::share_bench`, `user::random_bench`, `user::map_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `services::bench`, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
-The `rust`, `fsbench`, `hello`, `apps`, `nixos-systemd` and `server` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
+The `rust`, `fsbench`, `hello`, `apps`, `nixos-login`, `nixos-systemd` and `server` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
 `--skip boot::swap` leaves the whole swap boot out. With `swap --skip swap::touch` the boot still runs, but xtask omits `swap::touch` from the list and results. A skipped test can still run inside the guest, so other tests keep their prerequisites. A skip that matches nothing has no effect. An empty selection is an error.
 
@@ -193,6 +194,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `fsbench` | Epitaph, Linux | 4 | The disk boot running the timings of `userspace/tests/fsbench`. Only on request. |
 | `services` | Epitaph, Linux | 4 | An initramfs whose `/init` is Epitaph's service manager, with the targets of `userspace/init/units` and the units of `userspace/tests/services/units`. One of them runs the scripts of `userspace/tests/services`, then the manager stops everything and powers off. |
 | `nixos` | Epitaph, Linux | 4 | The NixOS system of `nixos/` on an ext4 disk, under Epitaph's service manager; see [nixos.md](nixos.md). A service of it runs the scripts of `userspace/tests/nixos` once the system is up. The machine has 2 GiB and a virtio network card, which gets an address from QEMU and reaches neither the host nor the internet. |
+| `nixos-login` | Epitaph | 4 | The [example machine](nixos.md#boot-your-own-machine) built as for `run --nixos`. The console script logs in, checks both architectures with `uname -m` and runs `poweroff`. Only on request. |
 | `nixos-systemd` | Epitaph, Linux | 4 | The same system under systemd. Only on request. |
 | `server` | Epitaph, Linux | 4 | The same system under systemd as a server that watches others and runs containers, with the scripts of `userspace/tests/server`. The machine has 3 GiB. Only on request. |
 | `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
@@ -642,7 +644,7 @@ expect ^hello-42$
 
 | Directive | Meaning |
 | --- | --- |
-| `boot <image>` | Required, first: `ktest`, `user`, `nix`, `disk`, `scsi`, `sata`, `nvme` or `default` |
+| `boot <image>` | Required, first: `ktest`, `user`, `nix`, `disk`, `scsi`, `sata`, `nvme`, `nixos-login` or `default` |
 | `kernel <kernel>` | Run only on `epitaph` or `linux` |
 | `timeout <seconds>` | Time each later `expect` may wait; 20 by default |
 | `expect <regex>` | Wait until the regex matches console output that no earlier `expect` consumed |

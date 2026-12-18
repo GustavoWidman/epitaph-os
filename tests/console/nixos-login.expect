@@ -1,0 +1,12 @@
+boot nixos-login
+kernel epitaph
+timeout 45
+expect nixos login:
+send root
+expect Password:
+send epitaph
+expect root@nixos:~\]#
+send printf '\\n%s %s\\n' "$(uname -m)" "$(/etc/foreign/uname -m)"
+expect ^(aarch64 x86_64|x86_64 aarch64)$
+expect root@nixos:~\]#
+send poweroff

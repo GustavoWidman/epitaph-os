@@ -111,7 +111,9 @@ pub(crate) enum Image {
     /// Epitaph's service manager by the disk image's initramfs. A service
     /// of it runs the tests under `userspace/tests/nixos`.
     Nixos,
-    /// The same under systemd. Only runs when a filter names it.
+    /// A login on the serial console of a machine built as by run --nixos.
+    NixosLogin,
+    /// The NixOS test system under systemd. Only runs when a filter names it.
     NixosSystemd,
     /// A NixOS server with databases, monitoring and containers on a disk
     /// of its own, under systemd. A service of it runs the tests under
@@ -122,7 +124,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 26] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -145,6 +147,7 @@ impl Image {
         Self::Debug,
         Self::Services,
         Self::Nixos,
+        Self::NixosLogin,
         Self::NixosSystemd,
         Self::Server,
         Self::Default,
@@ -174,6 +177,7 @@ impl Image {
             Self::Debug => "debug",
             Self::Services => "services",
             Self::Nixos => System::Epitaph.suite(),
+            Self::NixosLogin => "nixos-login",
             Self::NixosSystemd => System::Systemd.suite(),
             Self::Server => System::Server.suite(),
             Self::Default => "default",
@@ -206,7 +210,7 @@ impl Image {
             Self::Debug => Some("debug"),
             Self::Services => Some("services"),
             Self::Nixos | Self::NixosSystemd | Self::Server => Some(self.as_str()),
-            Self::Default => None,
+            Self::Default | Self::NixosLogin => None,
         }
     }
 
@@ -214,13 +218,19 @@ impl Image {
     pub(crate) fn on_request(self) -> bool {
         matches!(
             self,
-            Self::Rust | Self::Bench | Self::Hello | Self::Apps | Self::NixosSystemd | Self::Server
+            Self::Rust
+                | Self::Bench
+                | Self::Hello
+                | Self::Apps
+                | Self::NixosLogin
+                | Self::NixosSystemd
+                | Self::Server
         )
     }
 
     fn runs_on(self, kernel: Kernel) -> bool {
         match self {
-            Self::Ktest => kernel == Kernel::Epitaph,
+            Self::Ktest | Self::NixosLogin => kernel == Kernel::Epitaph,
             _ => true,
         }
     }
@@ -257,6 +267,7 @@ impl Image {
             | Self::Apps
             | Self::Debug
             | Self::Nixos
+            | Self::NixosLogin
             | Self::NixosSystemd => "2G".to_string(),
             Self::User => "1G".to_string(),
             Self::Server => "3G".to_string(),
@@ -336,6 +347,7 @@ impl Image {
                 Some(store_image_path(target, self.as_str()))
             }
             Self::Nixos => Some(nixos::disk_path(target, System::Epitaph)),
+            Self::NixosLogin => Some(store_image_path(target, self.as_str())),
             Self::NixosSystemd => Some(nixos::disk_path(target, System::Systemd)),
             Self::Server => Some(nixos::disk_path(target, System::Server)),
             Self::Ktest | Self::User | Self::Rust | Self::Nix | Self::Services | Self::Default => {
@@ -958,6 +970,7 @@ impl Suites {
             | Image::Usb
             | Image::Pressure
             | Image::Swap
+            | Image::NixosLogin
             | Image::Default => &[],
         }
     }
