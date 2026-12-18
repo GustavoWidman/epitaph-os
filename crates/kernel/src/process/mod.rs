@@ -955,6 +955,8 @@ impl PollHead for Process {
 /// that share it (`CLONE_VM`) share the `Arc`.
 pub struct Mm {
     root: Arc<Root>,
+    /// The address space, and what the faults of each CPU that shared it
+    /// brought and took, which [`Mm::alone`] counts in it.
     space: SplitLock<AddressSpace, Faulted>,
     /// Faults brought many pages that [`Mm::alone`] has not counted.
     has_grown: AtomicBool,
@@ -1131,6 +1133,17 @@ impl Mm {
 
     fn activate(&self) {
         self.root.activate();
+    }
+}
+
+/// Counts what CPUs noted while they shared the address space before it
+/// goes, which its drop checks against the pages its tables map. Its
+/// threads count that as they leave it, but the last to let go of it may be
+/// none of them: an io_uring worker that still fills the memory of a program
+/// that ran another, a caller of `process_vm_readv`, reclaim.
+impl Drop for Mm {
+    fn drop(&mut self) {
+        drop(self.alone());
     }
 }
 

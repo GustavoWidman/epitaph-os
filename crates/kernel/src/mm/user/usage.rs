@@ -68,7 +68,8 @@ impl SubAssign for Resident {
 
 /// The pages that the faults of one CPU brought, less those they took, while
 /// they shared the address space. Only that CPU adds to it, with interrupts
-/// masked.
+/// masked. Whoever takes the address space alone counts it, and so does
+/// whoever drops it.
 #[derive(Default)]
 pub struct Faulted {
     anonymous: AtomicI64,
