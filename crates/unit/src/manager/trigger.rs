@@ -1,12 +1,32 @@
 //! Timers and path units.
 
 use std::collections::VecDeque;
+use std::hash::Hasher;
+
+use siphasher::sip::SipHasher24;
 
 use super::{Action, Active, Clock, Manager, Request, State, UnitId};
 use crate::config::trigger::{Base, PathWatch, Timer, Watch};
 use crate::config::{Body, Dep, JobMode};
 use crate::load::Files;
 use crate::value::{Usec, INFINITY, SEC};
+
+/// systemd's timer_get_fixed_delay_hash. PID 1 is the system manager,
+/// running as uid 0. The name contributes its bytes without a trailing NUL.
+fn fixed_delay_hash(machine: &str, name: &str) -> u64 {
+    let mut hash = SipHasher24::new_with_key(&[
+        0x51, 0x0a, 0xdb, 0x76, 0x29, 0x51, 0x42, 0xc2, 0x80, 0x35, 0xea, 0xe6, 0x8e, 0x3a, 0x37,
+        0xbd,
+    ]);
+    let id = (machine.len() == 32)
+        .then(|| u128::from_str_radix(machine, 16).ok())
+        .flatten();
+    hash.write(&id.unwrap_or_default().to_be_bytes());
+    hash.write_u8(1);
+    hash.write_u32(0);
+    hash.write(name.as_bytes());
+    hash.finish()
+}
 
 #[derive(Debug, Default)]
 pub(super) struct TimerState {
@@ -17,7 +37,7 @@ pub(super) struct TimerState {
     elapsed: bool,
     started: Clock,
     /// The next times, on each clock.
-    monotonic: Option<Usec>,
+    pub monotonic: Option<Usec>,
     realtime: Option<Usec>,
     /// When a calendar timer last elapsed, since the epoch.
     pub last: Usec,
@@ -224,9 +244,27 @@ impl<F: Files> Manager<F> {
             .filter_map(|calendar| calendar.next(after))
             .map(|seconds| seconds as Usec * SEC)
             .min();
-        // Spread the load as asked, the same way for the same boot and timer.
+        // A persistent timer catching up on a missed event spreads the
+        // starts from manager startup, even if the event is days overdue.
+        let realtime = realtime.map(|at| {
+            if state.last_monotonic < self.startup.monotonic {
+                at.max(
+                    self.clock
+                        .realtime
+                        .saturating_sub(self.clock.monotonic - self.startup.monotonic),
+                )
+            } else {
+                at
+            }
+        });
         let delay = match timer.random_delay {
             0 => 0,
+            most if timer.fixed_random_delay => {
+                fixed_delay_hash(
+                    &self.loader.host().machine_id,
+                    self.units[unit].unit.name.as_str(),
+                ) % most
+            }
             most => {
                 let hash = unit as u64 ^ self.seed ^ after as u64;
                 hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) % most
@@ -234,8 +272,8 @@ impl<F: Files> Manager<F> {
         };
         let elapsed = monotonic.is_none() && realtime.is_none();
         let state = self.timer_state(unit);
-        state.monotonic = monotonic.map(|at| at.saturating_add(delay));
-        state.realtime = realtime.map(|at| at.saturating_add(delay));
+        state.monotonic = monotonic.map(|at| at.checked_add(delay).unwrap_or(INFINITY - 1));
+        state.realtime = realtime.map(|at| at.checked_add(delay).unwrap_or(INFINITY - 1));
         state.elapsed = elapsed;
         state.running = up;
     }

@@ -274,6 +274,10 @@ impl<F: Files> Manager<F> {
             all.extend([
                 ("LastTriggerUSec", state.last.to_string()),
                 (
+                    "NextElapseUSecMonotonic",
+                    state.monotonic.unwrap_or(0).to_string(),
+                ),
+                (
                     "NextElapseUSecRealtime",
                     state.next(self.clock).unwrap_or(0).to_string(),
                 ),

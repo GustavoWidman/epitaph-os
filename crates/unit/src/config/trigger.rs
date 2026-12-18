@@ -58,6 +58,7 @@ pub struct Timer {
     pub persistent: bool,
     pub accuracy: Usec,
     pub random_delay: Usec,
+    pub fixed_random_delay: bool,
     pub remain_after_elapse: bool,
 }
 
@@ -70,6 +71,7 @@ impl Default for Timer {
             persistent: false,
             accuracy: MINUTE,
             random_delay: 0,
+            fixed_random_delay: false,
             remain_after_elapse: true,
         }
     }
@@ -110,8 +112,8 @@ impl Timer {
             "AccuracySec" => self.accuracy = span(value)?,
             "RandomizedDelaySec" => self.random_delay = span(value)?,
             "RemainAfterElapse" => self.remain_after_elapse = flag(value)?,
-            "FixedRandomDelay"
-            | "RandomizedOffsetSec"
+            "FixedRandomDelay" => self.fixed_random_delay = flag(value)?,
+            "RandomizedOffsetSec"
             | "WakeSystem"
             | "OnClockChange"
             | "OnTimezoneChange"
