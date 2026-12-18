@@ -83,6 +83,9 @@ pub struct Socket {
     /// The network interface that an IP socket is for, if only one.
     pub interface: Option<String>,
     pub v6_only: Option<bool>,
+    pub xattr_listen: Vec<(String, String)>,
+    pub xattr_accept: Vec<(String, String)>,
+    pub xattr_entry_point: Vec<(String, String)>,
     pub writable: bool,
     pub remove_on_stop: bool,
     pub symlinks: Vec<String>,
@@ -119,6 +122,9 @@ impl Default for Socket {
             free_bind: false,
             interface: None,
             v6_only: None,
+            xattr_listen: Vec::new(),
+            xattr_accept: Vec::new(),
+            xattr_entry_point: Vec::new(),
             writable: false,
             remove_on_stop: false,
             symlinks: Vec::new(),
@@ -204,6 +210,23 @@ impl Socket {
                     _ => return Err("not an IPv6 binding".to_string()),
                 };
             }
+            "XAttrListen" | "XAttrAccept" | "XAttrEntryPoint" => {
+                let list = match key {
+                    "XAttrListen" => &mut self.xattr_listen,
+                    "XAttrAccept" => &mut self.xattr_accept,
+                    _ => &mut self.xattr_entry_point,
+                };
+                if value.is_empty() {
+                    list.clear();
+                } else {
+                    let (name, value) = value.split_once('=').ok_or("expected name=value")?;
+                    let name = scope.expand(name)?;
+                    if !name.starts_with("user.") {
+                        return Err("expected a user.* attribute".to_string());
+                    }
+                    list.push((name, scope.expand(value)?));
+                }
+            }
             "Writable" => self.writable = flag(value)?,
             "RemoveOnStop" => self.remove_on_stop = flag(value)?,
             "Symlinks" => super::list(&mut self.symlinks, value, scope)?,
@@ -249,10 +272,7 @@ impl Socket {
             | "SocketProtocol"
             | "TCPCongestion"
             | "Timestamping"
-            | "Transparent"
-            | "XAttrAccept"
-            | "XAttrEntryPoint"
-            | "XAttrListen" => {
+            | "Transparent" => {
                 return Ok(match value {
                     "" | "off" | "no" | "0" => Outcome::Applied,
                     _ => Outcome::NotApplied,

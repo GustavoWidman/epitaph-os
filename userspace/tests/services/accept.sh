@@ -33,3 +33,42 @@ systemctl start capped.socket || fail "capped.socket did not start"
 /usr/lib/epitaph/peer cap || fail "per-source connection limit"
 property capped.socket NAccepted 2
 systemctl stop capped.socket
+
+cat > /run/systemd/system/tagged.socket <<'UNIT'
+[Socket]
+ListenStream=/run/tagged
+XAttrEntryPoint=user.role=path
+XAttrListen=user.role=listen
+XAttrAccept=user.role=accepted
+Accept=yes
+UNIT
+cat > /run/systemd/system/tagged@.service <<'UNIT'
+[Service]
+StandardInput=socket
+ExecStart=/usr/lib/epitaph/peer tag
+UNIT
+systemctl daemon-reload
+systemctl start tagged.socket || fail "tagged.socket did not start"
+tag=$(/usr/lib/epitaph/peer ask /run/tagged)
+case "$(uname -r)" in
+    *epitaph*) property tagged.socket SettingsNotApplied "XAttrAccept XAttrEntryPoint XAttrListen" ;;
+    *) same "the accepted socket's tag" "$tag" accepted ;;
+esac
+systemctl stop tagged.socket
+
+cat > /run/systemd/system/tagged-listen.socket <<'UNIT'
+[Socket]
+ListenStream=/run/tagged-listen
+XAttrListen=user.role=listen
+UNIT
+cat > /run/systemd/system/tagged-listen.service <<'UNIT'
+[Service]
+ExecStart=/usr/lib/epitaph/peer listen-tag
+UNIT
+systemctl daemon-reload
+systemctl start tagged-listen.socket || fail "tagged-listen.socket did not start"
+case "$(uname -r)" in
+    *epitaph*) property tagged-listen.socket SettingsNotApplied XAttrListen ;;
+    *) same "the listening socket's tag" "$(/usr/lib/epitaph/peer ask /run/tagged-listen)" listen ;;
+esac
+systemctl stop tagged-listen.socket

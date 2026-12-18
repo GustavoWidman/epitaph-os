@@ -323,7 +323,13 @@ impl<F: Files> Manager<F> {
             ),
             ("Job", entry.job.unwrap_or(0).to_string()),
             ("InvocationID", entry.invocation.clone()),
-            ("SettingsNotApplied", config.not_applied().join(" ")),
+            ("SettingsNotApplied", {
+                let mut keys = config.not_applied();
+                keys.extend_from_slice(&entry.refused);
+                keys.sort_unstable();
+                keys.dedup();
+                keys.join(" ")
+            }),
         ]);
         if let Load::Bad(problem) = &config.load {
             all.push(("LoadError", problem.clone()));

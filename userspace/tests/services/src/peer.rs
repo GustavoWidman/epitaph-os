@@ -26,6 +26,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
+        ["tag"] => tag(0, io::stdout()),
+        ["listen-tag"] => next(FIRST).and_then(|stream| tag(FIRST, stream)),
         ["cap"] => cap(),
         ["answer"] => answer(),
         ["room"] => room(),
@@ -131,6 +133,7 @@ fn ask(address: &str, text: &str) -> io::Result<()> {
 }
 
 extern "C" {
+    fn fgetxattr(fd: i32, name: *const std::ffi::c_char, value: *mut u8, len: usize) -> isize;
     fn accept(fd: RawFd, address: *mut u8, length: *mut u32) -> RawFd;
     fn getsockopt(fd: RawFd, level: i32, option: i32, value: *mut i32, length: *mut u32) -> i32;
     fn sendmsg(fd: i32, message: *const Message, flags: i32) -> isize;
@@ -256,4 +259,14 @@ fn cap() -> io::Result<()> {
     check(tcp()?, tcp()?)?;
     let unix = || UnixStream::connect("/run/capped");
     check(unix()?, unix()?)
+}
+
+fn tag(fd: RawFd, mut output: impl Write) -> io::Result<()> {
+    let mut value = [0; 64];
+    // SAFETY: the name is terminated and value is writable for its length.
+    let n = unsafe { fgetxattr(fd, c"user.role".as_ptr(), value.as_mut_ptr(), value.len()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    output.write_all(&value[..n as usize])
 }
