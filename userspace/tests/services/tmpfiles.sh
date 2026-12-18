@@ -47,3 +47,6 @@ same "the numeric owner" "$(stat -c '%a %u %g' /tmp/trial-ep)" "750 9987 9987"
 echo 'd /tmp/trial-ep :0700 :9991 :9992 -' > /tmp/e.conf
 systemd-tmpfiles --create /tmp/e.conf || fail "creation-only owner"
 same "the existing owner" "$(stat -c '%a %u %g' /tmp/trial-ep)" "750 9987 9987"
+echo 'f /tmp/invalid-id 0640 4294967295 9987 -' > /tmp/e.conf
+systemd-tmpfiles --create /tmp/e.conf 2>/dev/null && fail "accepted the chown sentinel"
+[ ! -e /tmp/invalid-id ] || fail "an invalid owner left a file behind"

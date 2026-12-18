@@ -53,14 +53,52 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
             status = MISTAKES;
         }
     }
-    let items: Vec<Item> = items
+    let mut items: Vec<Item> = items
         .into_iter()
         .filter(|item| request.scope.admits(item))
         .collect();
+    // Resolve both fields before making anything. A bad rule must not
+    // leave a new root-owned node behind, even for a recursive operation.
+    let mut users = HashMap::new();
+    let mut groups = HashMap::new();
+    items.retain_mut(|item| {
+        for (owner, known, what) in [
+            (&mut item.user, &mut users, "user"),
+            (&mut item.group, &mut groups, "group"),
+        ] {
+            let Some(field) = owner else { continue };
+            let name = &field.name;
+            if known.contains_key(name) {
+                continue;
+            }
+            let id = tmpfiles::numeric_id(name).or_else(|| {
+                if name.parse::<u32>().is_ok() {
+                    None
+                } else if what == "user" {
+                    users::user(name).map(|user| user.uid)
+                } else {
+                    users::group(name)
+                }
+            });
+            if let Some(id) = id {
+                known.insert(name.clone(), id);
+            } else if request.graceful {
+                *owner = None;
+                if let Some(mode) = &mut item.mode {
+                    mode.bits &= 0o777;
+                }
+            } else {
+                eprintln!("<3>{}: there is no {what} {name}", item.path);
+                status = MISTAKES;
+                return false;
+            }
+        }
+        true
+    });
     let mut run = Run {
         items: &items,
-        users: HashMap::new(),
-        groups: HashMap::new(),
+        users,
+        groups,
     };
     for (wanted, step) in [
         (request.remove, Step::Remove),
@@ -404,22 +442,16 @@ impl Run<'_> {
         if !found.is_dir() && found.nlink() > 1 && !links_are_protected() {
             return Err(problem("the file has other names".to_string()));
         }
-        let user = match item.user.as_ref().filter(|owner| new || !owner.if_new) {
-            Some(owner) => {
-                let find = |name: &str| users::user(name).map(|user| user.uid);
-                Some(look_up(&mut self.users, &owner.name, find, "user")?)
-            }
-            None => None,
-        };
-        let group = match item.group.as_ref().filter(|owner| new || !owner.if_new) {
-            Some(owner) => Some(look_up(
-                &mut self.groups,
-                &owner.name,
-                users::group,
-                "group",
-            )?),
-            None => None,
-        };
+        let user = item
+            .user
+            .as_ref()
+            .filter(|owner| new || !owner.if_new)
+            .map(|owner| self.users[&owner.name]);
+        let group = item
+            .group
+            .as_ref()
+            .filter(|owner| new || !owner.if_new)
+            .map(|owner| self.groups[&owner.name]);
         let bits = found.mode() & 0o7777;
         let mode = match item.mode.filter(|mode| new || !mode.if_new) {
             Some(mode) if mode.masked => masked(mode.bits, bits, found.is_dir()),
@@ -608,26 +640,6 @@ fn is_locked(directory: &Held) -> bool {
     // SAFETY: no pointers. Closing the descriptor lets go of the lock.
     let result = unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     check(result).is_err()
-}
-
-fn look_up(
-    known: &mut HashMap<String, u32>,
-    name: &str,
-    find: impl Fn(&str) -> Option<u32>,
-    what: &str,
-) -> io::Result<u32> {
-    if let Some(id) = tmpfiles::numeric_id(name) {
-        return Ok(id);
-    }
-    if name.parse::<u32>().is_ok() {
-        return Err(problem(format!("invalid {what} id {name}")));
-    }
-    if let Some(id) = known.get(name) {
-        return Ok(*id);
-    }
-    let id = find(name).ok_or_else(|| problem(format!("there is no {what} {name}")))?;
-    known.insert(name.to_string(), id);
-    Ok(id)
 }
 
 /// `~`: the bits of a mode that make sense for what is there.
