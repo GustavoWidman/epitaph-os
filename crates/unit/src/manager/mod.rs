@@ -782,6 +782,8 @@ impl<F: Files> Manager<F> {
     /// Reads every unit's files again, keeping where each unit stands.
     fn reload_files(&mut self) {
         self.loader.rescan();
+        let mut limits = Vec::new();
+        let mut slice_filter_changed = false;
         for unit in 0..self.units.len() {
             self.units[unit].edges.clear();
             let name = self.units[unit].unit.name.clone();
@@ -795,11 +797,12 @@ impl<F: Files> Manager<F> {
                     self.names.entry(alias.clone()).or_insert(unit);
                 }
                 let limited = running && self.units[unit].unit.resources != fresh.resources;
+                slice_filter_changed |= name.kind() == Kind::Slice
+                    && self.units[unit].unit.resources.ip != fresh.resources.ip;
                 self.units[unit].unit = fresh;
                 self.report_load(unit);
                 if limited {
-                    let group = Box::new(self.units[unit].unit.group());
-                    self.actions.push(Action::Limit(group));
+                    limits.push(unit);
                 }
             } else if self.units[unit].unit.source.is_some() {
                 self.units[unit].unit.load = fresh.load;
@@ -812,6 +815,17 @@ impl<F: Files> Manager<F> {
         }
         for unit in 0..self.units.len() {
             self.order_target(unit);
+        }
+        if slice_filter_changed {
+            limits.extend((0..self.units.len()).filter(|&id| {
+                matches!(self.name_of(id).kind(), Kind::Service | Kind::Socket)
+                    && !self.active(id).is_down()
+            }));
+            limits.sort_unstable();
+            limits.dedup();
+        }
+        for id in limits {
+            self.actions.push(Action::Limit(Box::new(self.group(id))));
         }
         // Jobs may have nothing to wait for any more, or each other.
         self.untangle();
@@ -1327,6 +1341,25 @@ impl<F: Files> Manager<F> {
         }
     }
 
+    /// Fold slice rules into the leaf so a local allow can override a
+    /// parent denial. Separate cgroup programs would combine with AND.
+    pub fn group(&self, unit: UnitId) -> Group {
+        let mut group = self.units[unit].unit.group();
+        if matches!(group.name.kind(), Kind::Service | Kind::Socket) {
+            let path = crate::defaults::group_path(&group.slice, &group.name);
+            for part in std::iter::once("-.slice")
+                .chain(path.split('/').filter(|part| part.ends_with(".slice")))
+            {
+                if let Some(parent) = Name::parse(part).and_then(|name| self.find(&name)) {
+                    let filter = &self.units[parent].unit.resources.ip;
+                    group.resources.ip.deny.extend_from_slice(&filter.deny);
+                    group.resources.ip.allow.extend_from_slice(&filter.allow);
+                }
+            }
+        }
+        group
+    }
+
     /// Asks for a process of `unit`.
     #[allow(clippy::too_many_arguments)]
     fn spawn(&mut self, unit: UnitId, role: Role, task: Task, exec: Rc<Exec>, with: SpawnWith) {
@@ -1335,7 +1368,7 @@ impl<F: Files> Manager<F> {
         environment.push(("INVOCATION_ID".to_string(), entry.invocation.clone()));
         self.actions.push(Action::Spawn(Box::new(Spawn {
             unit,
-            group: entry.unit.group(),
+            group: self.group(unit),
             role,
             task,
             exec,

@@ -297,3 +297,24 @@ fn percentages_and_sizes() {
         assert_eq!(format_size(bytes), text);
     }
 }
+
+#[test]
+fn ip_filters_collect_both_families_and_inherit_slice_rules() {
+    let unit = parse("IPAddressDeny=any\nIPAddressDeny=\nIPAddressDeny=link-local bad multicast\nIPAddressDeny=192.0.2.5 ::1/128\nIPAddressAllow=localhost");
+    assert_eq!(unit.resources.ip.deny.len(), 6);
+    assert_eq!(unit.resources.ip.deny[1], ("fe80::".parse().unwrap(), 64));
+    assert_eq!(
+        unit.resources.ip.deny[4],
+        ("192.0.2.5".parse().unwrap(), 32)
+    );
+    assert_eq!(unit.resources.ip.allow.len(), 2);
+    assert!(unit.not_applied().is_empty());
+    let mut world = World::new(&[
+        ("a.service","[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\nSlice=limited.slice\nIPAddressAllow=localhost"),
+        ("limited.slice","[Slice]\nIPAddressDeny=any"),
+    ]);
+    world.start("a.service");
+    let rules = world.manager.group(world.id("a.service")).resources.ip;
+    assert_eq!(rules.deny.len(), 2);
+    assert_eq!(rules.allow.len(), 2);
+}

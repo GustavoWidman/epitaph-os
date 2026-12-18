@@ -7,6 +7,7 @@ mod child;
 mod client;
 mod directories;
 mod failure;
+mod firewall;
 mod idle;
 mod leftovers;
 mod log;

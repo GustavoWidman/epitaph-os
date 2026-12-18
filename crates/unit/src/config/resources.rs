@@ -52,6 +52,7 @@ impl OomPolicy {
 pub struct Resources {
     /// The part of the CPUs it gets when others want them too, of 100 each.
     pub cpu_weight: Option<u64>,
+    pub ip: IpFilter,
     /// The CPU time it gets per second.
     pub cpu_quota: Usec,
     /// How often it gets its part of that.
@@ -76,6 +77,7 @@ impl Default for Resources {
     fn default() -> Resources {
         Resources {
             cpu_weight: None,
+            ip: IpFilter::default(),
             cpu_quota: INFINITY,
             cpu_period: 100 * MSEC,
             memory_high: INFINITY,
@@ -118,8 +120,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "IOWriteBandwidthMax",
     "IOWriteIOPSMax",
     "IPAccounting",
-    "IPAddressAllow",
-    "IPAddressDeny",
     "IPEgressFilterPath",
     "IPIngressFilterPath",
     "ManagedOOMMemoryPressure",
@@ -167,6 +167,44 @@ impl Resources {
             None => Err("not an amount of memory".to_string()),
         };
         match key {
+            "IPAddressDeny" | "IPAddressAllow" => {
+                let list = if key == "IPAddressDeny" {
+                    &mut self.ip.deny
+                } else {
+                    &mut self.ip.allow
+                };
+                if value.is_empty() {
+                    list.clear();
+                }
+                let mut invalid = Vec::new();
+                for word in value.split_whitespace() {
+                    let host = word.trim_end_matches('.').to_ascii_lowercase();
+                    let prefixes = match word {
+                        "any" => "0.0.0.0/0 ::/0",
+                        "link-local" => "169.254.0.0/16 fe80::/64",
+                        "multicast" => "224.0.0.0/4 ff00::/8",
+                        _ if matches!(host.as_str(), "localhost" | "localhost.localdomain")
+                            || host.ends_with(".localhost")
+                            || host.ends_with(".localhost.localdomain") =>
+                        {
+                            "127.0.0.0/8 ::1"
+                        }
+                        _ => word,
+                    };
+                    for prefix in prefixes.split_whitespace() {
+                        match prefix_address(prefix) {
+                            Some(addr) => list.push(addr),
+                            None => invalid.push(prefix),
+                        }
+                    }
+                }
+                if !invalid.is_empty() {
+                    return Ok(Outcome::Partly(format!(
+                        "invalid address prefixes: {}",
+                        invalid.join(" ")
+                    )));
+                }
+            }
             "CPUWeight" => {
                 self.cpu_weight = match value {
                     "" => None,
@@ -363,4 +401,21 @@ fn amount(value: &str, all: u64) -> Option<u64> {
         Some(share) => Some((u128::from(all) * u128::from(share) / 10_000) as u64),
         None => value::size(value),
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IpFilter {
+    pub allow: Vec<(std::net::IpAddr, u8)>,
+    pub deny: Vec<(std::net::IpAddr, u8)>,
+}
+
+fn prefix_address(word: &str) -> Option<(std::net::IpAddr, u8)> {
+    let (ip, prefix) = match word.split_once('/') {
+        Some((ip, len)) => (ip, Some(len.parse().ok()?)),
+        None => (word, None),
+    };
+    let ip: std::net::IpAddr = ip.parse().ok()?;
+    let width = if ip.is_ipv4() { 32 } else { 128 };
+    let bits = prefix.unwrap_or(width);
+    (bits <= width).then_some((ip, bits))
 }
