@@ -18,7 +18,7 @@ use alloc::{
 use core::{
     net::{IpAddr, SocketAddr},
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     time::Duration,
 };
 
@@ -37,7 +37,7 @@ use super::{
     filter::Filter,
     flow_hash, initial_sequence, now,
     pair::{self, End, Given, Pair, Wish},
-    ports::Entry,
+    ports::{Entry, ReuseportGroup},
     stats::Stat,
     Common, Family, Owner, Path, Queue, Sender, SEGMENT_LIMIT,
 };
@@ -222,12 +222,38 @@ impl Options {
     }
 }
 
+// Where a listening session is, as the connections it took a SYN for see it,
+// also after `close()` dropped the listener.
+/// The listener takes connections.
+const LISTENING: u8 = 0;
+/// The listener stopped, and its connections end with it.
+const STOPPED_NO_MIGRATE: u8 = 1;
+/// The listener stopped, and its connections go to another of its group.
+const STOPPED_MIGRATE: u8 = 2;
+
 struct Listen {
     backlog: usize,
     /// Connections that finished their handshake, for `accept`.
     queue: VecDeque<Arc<TcpSocket>>,
     /// Connections still in their handshake.
     half_open: usize,
+    /// Transitions from [`LISTENING`] when the listener closes or shuts down.
+    gate: Arc<AtomicU8>,
+}
+
+/// The listener of a connection not yet in an accept queue.
+struct Parent {
+    listener: Weak<TcpSocket>,
+    gate: Arc<AtomicU8>,
+    /// The listener's `SO_REUSEPORT` group, if any.
+    group: Option<ReuseportGroup>,
+}
+
+/// Discards packets when dropping a half-open connection silently.
+struct DropOutput;
+
+impl tcp::Output for DropOutput {
+    fn send(&mut self, _packet: net::Packet) {}
 }
 
 // Most sockets are connections, which keep their state inline rather
@@ -262,7 +288,7 @@ struct State {
     /// The open file owns the notice and its choice of signal recipient.
     notice: Weak<Notice>,
     /// The listener of a connection not accepted yet.
-    parent: Option<Weak<TcpSocket>>,
+    parent: Option<Parent>,
     /// The program's last descriptor is gone.
     released: bool,
     /// The network namespace's, while a program has the socket.
@@ -431,12 +457,11 @@ fn poll_events(events: Events) -> PollEvents {
 struct After {
     notify: PollEvents,
     urgent: Option<Arc<Notice>>,
-    /// The handshake completed: hand the connection to its listener.
-    to_parent: Option<Arc<TcpSocket>>,
+    /// The handshake completed: hand the connection to its listener, or
+    /// migrate it if that listener stopped with `tcp_migrate_req` enabled.
+    to_parent: Option<Parent>,
     /// The handshake failed: the listener has one fewer half open.
-    parent_lost: Option<Arc<TcpSocket>>,
-    /// The handshake completed after its listener closed.
-    orphaned: bool,
+    parent_lost: Option<(Arc<TcpSocket>, Arc<AtomicU8>)>,
 }
 
 impl TcpSocket {
@@ -668,12 +693,17 @@ impl TcpSocket {
             self.take_port(&mut state, local)?;
         }
         let local = state.local.expect("bound");
+        let reuseport = state.options.common.reuseport;
         let ports = &self.net.inet.tcp;
-        ports.update(local.port(), self, |entry| entry.listening = true)?;
+        ports.update(local.port(), self, |entry| {
+            entry.listening = true;
+            entry.reuseport = reuseport;
+        })?;
         state.phase = Phase::Listening(Listen {
             backlog,
             queue: VecDeque::new(),
             half_open: 0,
+            gate: Arc::new(AtomicU8::new(LISTENING)),
         });
         Ok(())
     }
@@ -1405,18 +1435,35 @@ impl TcpSocket {
         }
         let mut out = Queue::new(&self.net);
         let mut children = VecDeque::new();
+        let mut migration = None;
         let result = {
             let mut state = self.look();
             let sender = state.sender();
             match &mut state.phase {
                 Phase::Idle => Err(Errno::ENOTCONN),
-                Phase::Listening(listen) => {
+                Phase::Listening(_) => {
                     if how != SHUT_WR {
-                        children = core::mem::take(&mut listen.queue);
-                        state.phase = Phase::Idle;
+                        migration = self
+                            .reuseport_group(&state)
+                            .filter(|_| self.net.inet.settings.migrate_req());
+                        let stopped = if migration.is_some() {
+                            STOPPED_MIGRATE
+                        } else {
+                            STOPPED_NO_MIGRATE
+                        };
+                        let gate = match core::mem::replace(&mut state.phase, Phase::Idle) {
+                            Phase::Listening(listen) => {
+                                children = listen.queue;
+                                Some(listen.gate)
+                            }
+                            _ => None,
+                        };
                         let port = state.local.map_or(0, |local| local.port());
                         let ports = &self.net.inet.tcp;
                         let _ = ports.update(port, self, |entry| entry.listening = false);
+                        if let Some(gate) = gate {
+                            gate.store(stopped, Ordering::Release);
+                        }
                     }
                     Ok(())
                 }
@@ -1439,7 +1486,7 @@ impl TcpSocket {
         };
         out.flush();
         for child in children {
-            child.abort();
+            self.migrate_or_abort(migration, child);
         }
         self.head
             .notify(READABLE | WRITABLE | PollEvents::RDHUP | PollEvents::HUP);
@@ -1774,8 +1821,7 @@ impl TcpSocket {
             state.defer_until = None;
             if let Some(parent) = state.parent.take() {
                 self.net.inet.stats.count(false, Stat::TcpPassiveOpens);
-                after.to_parent = parent.upgrade();
-                after.orphaned = after.to_parent.is_none();
+                after.to_parent = Some(parent);
             }
         }
         if events.has(Events::CLOSED) {
@@ -1793,7 +1839,9 @@ impl TcpSocket {
             }
             if let Some(parent) = state.parent.take() {
                 if !events.has(Events::ESTABLISHED) {
-                    after.parent_lost = parent.upgrade();
+                    if let Some(listener) = parent.listener.upgrade() {
+                        after.parent_lost = Some((listener, parent.gate));
+                    }
                 }
             }
             self.forget(state);
@@ -1828,24 +1876,100 @@ impl TcpSocket {
             self.head.notify(after.notify);
         }
         if let Some(parent) = after.to_parent {
-            parent.enqueue(self.this());
+            let mut child = Some(self.this());
+            if parent.gate.load(Ordering::Acquire) == LISTENING {
+                if let Some(listener) = parent.listener.upgrade() {
+                    child = listener.enqueue(&parent.gate, child.unwrap());
+                }
+            }
+            if let Some(child) = child {
+                let mut migrated = false;
+                if parent.gate.load(Ordering::Acquire) == STOPPED_MIGRATE {
+                    let target = parent
+                        .group
+                        .filter(|_| self.net.inet.settings.migrate_req())
+                        .and_then(|group| {
+                            let (local, remote) = child.connection_addresses()?;
+                            self.net.inet.tcp.migrate(
+                                group,
+                                local,
+                                remote,
+                                parent.listener.as_ptr(),
+                            )
+                        });
+                    if let Some(target) = target {
+                        if target.enqueue_migrated(child.clone(), true) {
+                            self.net.inet.stats.count(false, Stat::TcpMigrateReqSuccess);
+                            migrated = true;
+                        }
+                    }
+                    if !migrated {
+                        self.net.inet.stats.count(false, Stat::TcpMigrateReqFailure);
+                    }
+                }
+                if !migrated {
+                    child.abort();
+                }
+            }
         }
-        if after.orphaned {
-            self.abort();
-        }
-        if let Some(parent) = after.parent_lost {
+        if let Some((parent, gate)) = after.parent_lost {
             if let Phase::Listening(listen) = &mut parent.state.lock().phase {
-                listen.half_open = listen.half_open.saturating_sub(1);
+                if Arc::ptr_eq(&listen.gate, &gate) {
+                    listen.half_open = listen.half_open.saturating_sub(1);
+                }
             }
         }
     }
 
-    /// A connection of this listener finished its handshake.
-    fn enqueue(&self, child: Arc<TcpSocket>) {
+    /// The `SO_REUSEPORT` group this listener belongs to, if any.
+    fn reuseport_group(&self, state: &State) -> Option<ReuseportGroup> {
+        if !state.options.common.reuseport {
+            return None;
+        }
+        let local = state.local?;
+        Some(ReuseportGroup {
+            addr: local.ip(),
+            port: local.port(),
+            family: self.family,
+            v6only: state.options.common.v6only,
+            device: state.options.common.device,
+            uid: state.options.common.owner.uid,
+        })
+    }
+
+    /// The local and remote addresses of a connected socket.
+    fn connection_addresses(&self) -> Option<(SocketAddr, SocketAddr)> {
+        match &self.state.lock().phase {
+            Phase::Connected(connection) => Some((connection.local(), connection.remote())),
+            _ => None,
+        }
+    }
+
+    /// Migrates `child` from this stopping listener to a live peer in `group`,
+    /// or resets it if migration is disabled or no live peer remains.
+    fn migrate_or_abort(&self, group: Option<ReuseportGroup>, child: Arc<TcpSocket>) {
+        if let Some(group) = group {
+            let target = child
+                .connection_addresses()
+                .and_then(|(local, remote)| self.net.inet.tcp.migrate(group, local, remote, self));
+            if let Some(target) = target {
+                if target.enqueue_migrated(child.clone(), false) {
+                    self.net.inet.stats.count(false, Stat::TcpMigrateReqSuccess);
+                    return;
+                }
+            }
+            self.net.inet.stats.count(false, Stat::TcpMigrateReqFailure);
+        }
+        child.abort();
+    }
+
+    /// A connection of this listener finished its handshake. Returns `Some(child)`
+    /// if this listener stopped listening since accepting the SYN.
+    fn enqueue(&self, gate: &Arc<AtomicU8>, child: Arc<TcpSocket>) -> Option<Arc<TcpSocket>> {
         let queued = {
             let mut state = self.state.lock();
             match &mut state.phase {
-                Phase::Listening(listen) => {
+                Phase::Listening(listen) if Arc::ptr_eq(&listen.gate, gate) => {
                     listen.half_open = listen.half_open.saturating_sub(1);
                     listen.queue.push_back(child.clone());
                     true
@@ -1855,9 +1979,163 @@ impl TcpSocket {
         };
         if queued {
             self.head.notify(READABLE);
+            None
         } else {
-            child.abort();
+            Some(child)
         }
+    }
+
+    /// Adds a migrated connection to this listener's accept queue. Half-open
+    /// completions respect the backlog limit; already-queued connections from a
+    /// closing listener are accepted unconditionally as in Linux's
+    /// `inet_csk_listen_stop`.
+    fn enqueue_migrated(&self, child: Arc<TcpSocket>, check_backlog: bool) -> bool {
+        let queued = {
+            let mut state = self.state.lock();
+            match &mut state.phase {
+                Phase::Listening(listen) => {
+                    if check_backlog && listen.queue.len() > listen.backlog {
+                        let stats = &self.net.inet.stats;
+                        stats.count(false, Stat::ListenOverflows);
+                        stats.count(false, Stat::ListenDrops);
+                        false
+                    } else {
+                        listen.queue.push_back(child);
+                        true
+                    }
+                }
+                _ => false,
+            }
+        };
+        if queued {
+            self.head.notify(READABLE);
+        }
+        queued
+    }
+
+    /// When the timer of a half-open connection whose listener stopped fires,
+    /// hands the connection to a live peer in the same `SO_REUSEPORT` group,
+    /// or drops it silently when migration is off or no peer remains.
+    /// Returns false if it dropped the connection, which leaves the timer
+    /// nothing to do.
+    fn migrate_half_open_on_timer(&self, key: TimerKey) -> bool {
+        let (group, local, remote, old_ptr, old_gate) = {
+            let mut state = self.state.lock();
+            let Phase::Connected(connection) = &state.phase else {
+                return true;
+            };
+            if connection.state() != TcpState::SynReceived {
+                return true;
+            }
+            let Some(parent) = &state.parent else {
+                return true;
+            };
+            let status = parent.gate.load(Ordering::Acquire);
+            if status == LISTENING {
+                return true;
+            }
+            if status != STOPPED_MIGRATE || !self.net.inet.settings.migrate_req() {
+                if status == STOPPED_MIGRATE && parent.group.is_some() {
+                    self.net.inet.stats.count(false, Stat::TcpMigrateReqFailure);
+                }
+                if state.timer == Some(key) {
+                    state.timer = None;
+                }
+                let events = match &mut state.phase {
+                    Phase::Connected(connection) => connection.abort(&mut DropOutput),
+                    _ => Events::NONE,
+                };
+                let mut after = self.after(&mut state, events | Events::CLOSED);
+                after.to_parent = None;
+                drop(state);
+                self.finish(after);
+                return false;
+            }
+            let Some(group) = parent.group else {
+                return true;
+            };
+            (
+                group,
+                connection.local(),
+                connection.remote(),
+                parent.listener.as_ptr(),
+                parent.gate.clone(),
+            )
+        };
+        let target = self.net.inet.tcp.migrate(group, local, remote, old_ptr);
+        if let Some(target) = target {
+            let claimed = {
+                let mut state = target.state.lock();
+                let new_group = target.reuseport_group(&state);
+                match &mut state.phase {
+                    Phase::Listening(listen) if listen.half_open < MAX_HALF_OPEN => {
+                        listen.half_open += 1;
+                        Some((listen.gate.clone(), new_group))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((new_gate, new_group)) = claimed {
+                let attached = {
+                    let mut state = self.state.lock();
+                    let still_same = matches!(
+                        &state.phase,
+                        Phase::Connected(connection) if connection.state() == TcpState::SynReceived
+                    ) && state
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| Arc::ptr_eq(&parent.gate, &old_gate));
+                    if still_same {
+                        state.parent = Some(Parent {
+                            listener: target.me.clone(),
+                            gate: new_gate.clone(),
+                            group: new_group,
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if attached {
+                    self.net.inet.stats.count(false, Stat::TcpMigrateReqSuccess);
+                    return true;
+                }
+                if let Phase::Listening(listen) = &mut target.state.lock().phase {
+                    if Arc::ptr_eq(&listen.gate, &new_gate) {
+                        listen.half_open = listen.half_open.saturating_sub(1);
+                    }
+                }
+                // The handshake moved on meanwhile, and the timer is the
+                // connection's to handle as any other.
+                return true;
+            }
+        }
+        self.net.inet.stats.count(false, Stat::TcpMigrateReqFailure);
+        let after = {
+            let mut state = self.state.lock();
+            let still_same = matches!(
+                &state.phase,
+                Phase::Connected(connection) if connection.state() == TcpState::SynReceived
+            ) && state
+                .parent
+                .as_ref()
+                .is_some_and(|parent| Arc::ptr_eq(&parent.gate, &old_gate));
+            if !still_same {
+                return true;
+            }
+            if state.timer == Some(key) {
+                state.timer = None;
+            }
+            let events = match &mut state.phase {
+                Phase::Connected(connection) => connection.abort(&mut DropOutput),
+                _ => Events::NONE,
+            };
+            let mut after = self.after(&mut state, events | Events::CLOSED);
+            after.to_parent = None;
+            after
+        };
+        self.finish(after);
+        false
     }
 
     /// Resets the connection, as closing a listener does to the ones it
@@ -1874,7 +2152,6 @@ impl TcpSocket {
             };
             let mut after = self.after(&mut state, events | Events::CLOSED);
             after.to_parent = None;
-            after.orphaned = false;
             after
         };
         out.flush();
@@ -1927,13 +2204,14 @@ impl TcpSocket {
         remote: SocketAddr,
         out: &mut Queue,
     ) {
-        let (options, filter, path, group) = {
+        let (options, filter, path, group, gate, reuseport) = {
             let mut state = self.state.lock();
             if !state.group.receive(arrived.datagram) || arrived.kept(&state.filter) == 0 {
                 return;
             }
             let filter = state.filter.clone();
             let options = state.options;
+            let reuseport = self.reuseport_group(&state);
             let Phase::Listening(listen) = &mut state.phase else {
                 return;
             };
@@ -1952,7 +2230,8 @@ impl TcpSocket {
                 return;
             };
             listen.half_open += 1;
-            (options, filter, path, state.group.clone())
+            let gate = listen.gate.clone();
+            (options, filter, path, state.group.clone(), gate, reuseport)
         };
         let tables = &self.net.inet;
         let child = TcpSocket::with(
@@ -1975,7 +2254,11 @@ impl TcpSocket {
         state.bound = true;
         state.released = true;
         state.hashed = Some((local, remote));
-        state.parent = Some(self.me.clone());
+        state.parent = Some(Parent {
+            listener: self.me.clone(),
+            gate: gate.clone(),
+            group: reuseport,
+        });
         state.filter = filter;
         state.local_path = path.local;
         // A deferred listener needs an input event on the child's first
@@ -1988,7 +2271,9 @@ impl TcpSocket {
         let Ok(recycled) = tables.connections.add((local, remote), child.clone()) else {
             drop(state);
             if let Phase::Listening(listen) = &mut self.state.lock().phase {
-                listen.half_open = listen.half_open.saturating_sub(1);
+                if Arc::ptr_eq(&listen.gate, &gate) {
+                    listen.half_open = listen.half_open.saturating_sub(1);
+                }
             }
             return;
         };
@@ -2009,6 +2294,7 @@ impl TcpSocket {
     pub fn release(&self) {
         let mut out = Queue::new(&self.net);
         let mut children = VecDeque::new();
+        let mut migration = None;
         let hold;
         let after = {
             let mut state = self.state.lock();
@@ -2025,10 +2311,26 @@ impl TcpSocket {
                     self.forget(&mut state);
                     After::default()
                 }
-                Phase::Listening(listen) => {
-                    children = core::mem::take(&mut listen.queue);
-                    state.phase = Phase::Idle;
+                Phase::Listening(_) => {
+                    migration = self
+                        .reuseport_group(&state)
+                        .filter(|_| self.net.inet.settings.migrate_req());
+                    let stopped = if migration.is_some() {
+                        STOPPED_MIGRATE
+                    } else {
+                        STOPPED_NO_MIGRATE
+                    };
+                    let gate = match core::mem::replace(&mut state.phase, Phase::Idle) {
+                        Phase::Listening(listen) => {
+                            children = listen.queue;
+                            Some(listen.gate)
+                        }
+                        _ => None,
+                    };
                     self.forget(&mut state);
+                    if let Some(gate) = gate {
+                        gate.store(stopped, Ordering::Release);
+                    }
                     After::default()
                 }
                 Phase::Connected(connection) => {
@@ -2051,7 +2353,7 @@ impl TcpSocket {
         out.flush();
         self.finish(after);
         for child in children {
-            child.abort();
+            self.migrate_or_abort(migration, child);
         }
         drop(hold);
     }
@@ -2211,6 +2513,17 @@ impl Expiry for TcpSocket {
         let mut out = Queue::new(&self.net);
         let after = {
             let mut state = self.look();
+            let stopped = |state: &State| {
+                let parent = state.parent.as_ref();
+                parent.is_some_and(|parent| parent.gate.load(Ordering::Acquire) != LISTENING)
+            };
+            if stopped(&state) {
+                drop(state);
+                if !self.migrate_half_open_on_timer(key) {
+                    return;
+                }
+                state = self.look();
+            }
             let sender = state.sender();
             if state.timer == Some(key) {
                 state.timer = None;

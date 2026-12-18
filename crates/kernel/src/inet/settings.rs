@@ -28,6 +28,9 @@ pub struct Settings {
     pub hash_policy6: AtomicI32,
     /// `ip_default_ttl`.
     pub ttl: AtomicI32,
+    /// `tcp_migrate_req`: 1 to migrate queued and half-open connections of a
+    /// closed or shut down `SO_REUSEPORT` listener to another in its group.
+    pub tcp_migrate_req: AtomicI32,
     /// `ping_group_range`, the first group in the low half; none by default.
     pub ping_groups: AtomicU64,
 }
@@ -49,6 +52,7 @@ impl Default for Settings {
             hash_policy: AtomicI32::new(0),
             hash_policy6: AtomicI32::new(0),
             ttl: AtomicI32::new(super::DEFAULT_TTL.into()),
+            tcp_migrate_req: AtomicI32::new(0),
             ping_groups: AtomicU64::new(1),
         }
     }
@@ -78,6 +82,11 @@ impl Settings {
     /// The hop limit of a packet whose socket sets none.
     pub fn default_ttl(&self) -> u8 {
         self.ttl.load(Ordering::Relaxed) as u8
+    }
+
+    /// Whether `net.ipv4.tcp_migrate_req` is enabled for this namespace.
+    pub fn migrate_req(&self) -> bool {
+        self.tcp_migrate_req.load(Ordering::Relaxed) != 0
     }
 
     /// The groups whose members may open a ping socket, the first and the

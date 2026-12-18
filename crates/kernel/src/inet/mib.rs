@@ -276,6 +276,8 @@ pub fn netstat(net: &Net) -> String {
             ("TCPWinProbe", get(Stat::WindowProbe)),
             ("TCPKeepAlive", get(Stat::KeepAlive)),
             ("DelayedACKs", get(Stat::DelayedAck)),
+            ("TCPMigrateReqSuccess", get(Stat::TcpMigrateReqSuccess)),
+            ("TCPMigrateReqFailure", get(Stat::TcpMigrateReqFailure)),
         ],
     );
     let overlaps = net.inet.reassembler.lock().overlaps;
