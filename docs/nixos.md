@@ -147,9 +147,11 @@ Two settings keep systemd from waiting for two more seconds. `SYSTEMD_DEFAULT_MO
 - what systemd keeps with BPF programs on a cgroup: `DevicePolicy` and `DeviceAllow`, whose programs the kernel would run but the manager does not make, and `IPAddressDeny`
 - resources: `MemoryPressureWatch`, `CPUPressureWatch`, `IOPressureWatch`
 - logins and terminals: `PAMName`, `UtmpIdentifier`, `TTYVTDisallocate`
-- sockets and messages: `MaxConnectionsPerSource`, `PassSecurity`, `Timestamping`, `DeferTrigger`, `XAttrEntryPoint`, `XAttrListen`, `XAttrAccept`, `CoredumpReceive`, `LogExtraFields`
+- sockets and messages: `MaxConnectionsPerSource`, `PassSecurity`, `Timestamping`, `DeferTrigger`, `CoredumpReceive`, `LogExtraFields`
 
 A unit of another configuration may also name `RestrictFileSystems` and `PrivateBPF`, which need BPF too, `SystemCallLog` and `NUMAPolicy`. One that asks for a disk image as its root or part of it, for encrypted credentials, `PrivateUsers=managed`, `LogNamespace`, or a label of SELinux, AppArmor or Smack does not load.
+
+A socket unit can label three separate objects. `XAttrEntryPoint=` sets attributes on the Unix socket's filesystem node, `XAttrListen=` on the listening descriptor and `XAttrAccept=` on each accepted connection. The connection starts with no user attributes of its own.
 
 The sandbox costs a start little. From the fork to the program, the best of four medians of 15 starts with release kernels on aarch64, under Apple's hypervisor with 4 CPUs:
 
