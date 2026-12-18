@@ -59,7 +59,7 @@ nix shell --extra-experimental-features 'nix-command flakes' --system x86_64-lin
 
 On x86_64 use `--system aarch64-linux` for the other architecture. With the translator enabled, `nixos/epitaph.nix` adds the other architecture to Nix's `extra-platforms` and defaults `always-allow-substitutes` to true. This lets Nix fetch even small wrappers that nixpkgs normally builds locally.
 
-Native builds work in Nix's sandbox. A foreign build can fail with `Bad system call` because Nix's syscall filter rejects calls of the other architecture. Running a substituted program outside the build sandbox does not have that restriction.
+Builds for either architecture run in Nix's sandbox with its syscall filter on. The filter is the machine's, and it sees a translated builder's calls as the machine's calls; [translators.md](translators.md#calls) says how.
 
 ## The configuration
 
