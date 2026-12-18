@@ -61,10 +61,19 @@ impl Listen {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Defer {
+    No,
+    Yes,
+    Patient,
+}
+
 #[derive(Clone, Debug)]
 pub struct Socket {
     pub listen: Vec<Listen>,
     pub accept: bool,
+    pub defer: Defer,
+    pub defer_max: Usec,
     pub service: Option<String>,
     pub mode: u32,
     pub directory_mode: u32,
@@ -105,6 +114,8 @@ impl Default for Socket {
         Socket {
             listen: Vec::new(),
             accept: false,
+            defer: Defer::No,
+            defer_max: value::INFINITY,
             service: None,
             mode: 0o666,
             directory_mode: 0o755,
@@ -176,6 +187,14 @@ impl Socket {
                     },
                 });
             }
+            "DeferTrigger" => {
+                self.defer = match value {
+                    "patient" => Defer::Patient,
+                    _ if flag(value)? => Defer::Yes,
+                    _ => Defer::No,
+                };
+            }
+            "DeferTriggerMaxSec" => self.defer_max = timeout(value)?,
             "Accept" => self.accept = flag(value)?,
             "Service" => self.service = Some(scope.expand(value)?),
             "SocketMode" => self.mode = value::mode(value).ok_or("not a file mode")?,
@@ -246,8 +265,6 @@ impl Socket {
             "AcceptFileDescriptors"
             | "Broadcast"
             | "DeferAcceptSec"
-            | "DeferTrigger"
-            | "DeferTriggerMaxSec"
             | "FlushPending"
             | "IPTOS"
             | "IPTTL"
@@ -291,6 +308,9 @@ impl Socket {
     pub(super) fn check(&mut self) -> Option<String> {
         if self.listen.is_empty() {
             return Some("no Listen setting".to_string());
+        }
+        if self.accept && self.defer != Defer::No {
+            return Some("Accept=yes with DeferTrigger=".to_string());
         }
         if self.accept && self.service.is_some() {
             return Some("Accept=yes with Service=".to_string());

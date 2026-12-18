@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::{Action, Active, Manager, Pid, Request, Role, SpawnWith, State, Task, UnitId, Whom};
 use crate::config::exec::Command;
-use crate::config::socket::{Listen, Socket};
+use crate::config::socket::{Defer, Listen, Socket};
 use crate::config::{Body, Dep, JobMode};
 use crate::load::Files;
 use crate::name::{Kind, Name};
@@ -20,6 +20,7 @@ enum Phase {
     Opening,
     StartPost,
     Listening,
+    Deferred,
     /// Its service has the sockets, or every connection allowed is taken.
     Running,
     StopPre,
@@ -58,7 +59,7 @@ impl SocketState {
             Phase::Dead => Active::Inactive,
             Phase::Failed => Active::Failed,
             Phase::StartPre | Phase::Opening | Phase::StartPost => Active::Activating,
-            Phase::Listening | Phase::Running => Active::Active,
+            Phase::Listening | Phase::Deferred | Phase::Running => Active::Active,
             _ => Active::Deactivating,
         }
     }
@@ -70,6 +71,7 @@ impl SocketState {
             Phase::Opening => "start-chown",
             Phase::StartPost => "start-post",
             Phase::Listening => "listening",
+            Phase::Deferred => "deferred",
             Phase::Running => "running",
             Phase::StopPre => "stop-pre",
             Phase::StopPost => "stop-post",
@@ -108,7 +110,15 @@ impl<F: Files> Manager<F> {
 
     fn set_socket_phase(&mut self, unit: UnitId, phase: Phase) {
         let before = self.active(unit);
-        let timeout = self.socket(unit).timeout;
+        let timeout = if phase == Phase::Deferred {
+            self.deferred.push(unit);
+            self.socket(unit).defer_max
+        } else {
+            if self.socket_state(unit).phase == Phase::Deferred {
+                self.deferred.retain(|id| *id != unit);
+            }
+            self.socket(unit).timeout
+        };
         let now = self.clock.monotonic;
         let timed = !matches!(
             phase,
@@ -329,6 +339,7 @@ impl<F: Files> Manager<F> {
                 self.signal(unit, Whom::All, SIGKILL, Vec::new());
             }
             Phase::FinalSigkill => self.socket_nothing_to_kill(unit),
+            Phase::Deferred => self.socket_commands(unit, Phase::StopPre),
             _ => {
                 if let Some(pid) = control {
                     self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
@@ -374,13 +385,47 @@ impl<F: Files> Manager<F> {
             });
             return;
         }
+        self.trigger_socket(unit);
+    }
+
+    pub(super) fn retry_sockets(&mut self) {
+        for unit in self.deferred.clone() {
+            self.trigger_socket(unit);
+        }
+    }
+
+    fn trigger_socket(&mut self, unit: UnitId) {
         let Some(service) = self.related(unit, &[Dep::Triggers]).first().copied() else {
             return;
         };
-        self.set_socket_phase(unit, Phase::Running);
-        if self.active(service).is_down()
-            && !self.enqueue(service, Request::Start, JobMode::Replace)
-        {
+        let defer = self.socket(unit).defer;
+        let pending = self.units[service]
+            .job
+            .is_some_and(|id| !self.jobs[&id].kind.is_stop());
+        let started = if !self.active(service).is_down() || pending {
+            true
+        } else if defer == Defer::No {
+            self.enqueue(service, Request::Start, JobMode::Replace)
+        } else {
+            match self.try_plan(service, super::JobKind::Start, JobMode::Fail, true) {
+                Ok(Some(_)) => true,
+                Ok(None) if defer == Defer::Patient || !self.jobs.is_empty() => {
+                    // Keep the original deadline and leave the input queued.
+                    if self.socket_state(unit).phase != Phase::Deferred {
+                        self.set_socket_phase(unit, Phase::Deferred);
+                    }
+                    return;
+                }
+                Ok(None) => false,
+                Err(error) => {
+                    self.log_unit(unit, 4, error);
+                    false
+                }
+            }
+        };
+        if started {
+            self.set_socket_phase(unit, Phase::Running);
+        } else {
             self.socket_state(unit).failed = Some("resources");
             self.socket_commands(unit, Phase::StopPre);
         }
@@ -454,7 +499,7 @@ impl<F: Files> Manager<F> {
         }
         if !matches!(
             self.socket_state(unit).phase,
-            Phase::Running | Phase::Listening
+            Phase::Running | Phase::Listening | Phase::Deferred
         ) {
             return;
         }
