@@ -5,7 +5,7 @@ use super::{Action, Active, Manager, State, UnitId};
 use crate::config::{Dep, EmergencyAction, JobMode};
 use crate::load::Files;
 use crate::name::Name;
-use crate::value::{Usec, INFINITY, SEC};
+use crate::value::{Usec, INFINITY};
 
 pub type JobId = u32;
 
@@ -130,9 +130,6 @@ pub(super) struct Job {
     /// The clients that wait for it.
     pub clients: Vec<u64>,
 }
-
-/// How long an `idle` service waits for the other jobs.
-const IDLE_TIMEOUT: Usec = 5 * SEC;
 
 impl<F: Files> Manager<F> {
     pub(super) fn request(
@@ -290,17 +287,6 @@ impl<F: Files> Manager<F> {
         while let Some(id) = self.queue.pop_front() {
             self.run_job(id);
         }
-        // Once only `idle` services wait, they need not.
-        let busy = self.jobs.values().any(|job| !self.waits_idle(job.unit));
-        if !busy && self.idle_deadline.take().is_some() {
-            self.release_idle();
-        }
-    }
-
-    /// Notes that a service waits for the others' jobs to end.
-    pub(super) fn wait_idle(&mut self) {
-        let at = self.clock.monotonic + IDLE_TIMEOUT;
-        self.idle_deadline.get_or_insert(at);
     }
 
     fn run_job(&mut self, id: JobId) {

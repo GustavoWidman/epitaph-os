@@ -106,7 +106,9 @@ pub(super) struct ServiceState {
     pub status: Option<String>,
     /// The connection an `Accept=yes` instance serves.
     pub connection: Option<u64>,
-    waiting_idle: bool,
+    /// An idle service is active from its first successful fork, even if
+    /// that was a condition or a command before the main one.
+    idle_started: bool,
 }
 
 impl ServiceState {
@@ -114,11 +116,14 @@ impl ServiceState {
         match self.phase {
             Phase::Dead => Active::Inactive,
             Phase::Failed => Active::Failed,
-            Phase::Condition
-            | Phase::StartPre
-            | Phase::Start
-            | Phase::StartPost
-            | Phase::AutoRestart => Active::Activating,
+            Phase::Condition | Phase::StartPre | Phase::Start | Phase::StartPost => {
+                if self.idle_started {
+                    Active::Active
+                } else {
+                    Active::Activating
+                }
+            }
+            Phase::AutoRestart => Active::Activating,
             Phase::Running | Phase::Exited => Active::Active,
             Phase::Reload | Phase::ReloadSignal | Phase::ReloadNotify => Active::Reloading,
             _ => Active::Deactivating,
@@ -312,43 +317,10 @@ impl<F: Files> Manager<F> {
             self.start_commands(unit, Phase::StartPost);
             return;
         };
-        if kind == Type::Idle && self.others_have_jobs(unit) {
-            self.set_phase(unit, Phase::Start, timeout);
-            self.service_state_mut(unit).waiting_idle = true;
-            self.wait_idle();
-            return;
-        }
         self.set_phase(unit, Phase::Start, timeout);
         match kind {
             Type::Forking => self.run_control(unit, command),
             _ => self.run_main(unit, command),
-        }
-    }
-
-    /// Whether any job is left but those of services that wait like this one.
-    fn others_have_jobs(&self, unit: UnitId) -> bool {
-        self.jobs
-            .values()
-            .any(|job| job.unit != unit && !self.waits_idle(job.unit))
-    }
-
-    pub(super) fn waits_idle(&self, unit: UnitId) -> bool {
-        matches!(&self.units[unit].state, State::Service(state) if state.waiting_idle)
-            || matches!(&self.units[unit].unit.body,
-                Body::Service(service) if service.kind == Type::Idle)
-    }
-
-    /// Starts the `idle` services that waited.
-    pub(super) fn release_idle(&mut self) {
-        for unit in 0..self.units.len() {
-            let State::Service(state) = &mut self.units[unit].state else {
-                continue;
-            };
-            if std::mem::take(&mut state.waiting_idle) && state.phase == Phase::Start {
-                if let Some(command) = self.service(unit).start.first().cloned() {
-                    self.run_main(unit, command);
-                }
-            }
         }
     }
 
@@ -363,6 +335,7 @@ impl<F: Files> Manager<F> {
     fn run_service(&mut self, unit: UnitId, role: Role, command: Command) {
         let service = self.service(unit);
         let exec = Rc::new(service.exec.clone());
+        let idle = service.kind == Type::Idle;
         let report_exec = role == Role::Main && service.kind == Type::Exec;
         let notify = service.notify_access() != NotifyAccess::None;
         let state = self.service_state(unit);
@@ -400,6 +373,7 @@ impl<F: Files> Manager<F> {
                 non_blocking,
                 notify,
                 report_exec,
+                idle,
                 rooted,
             },
         );
@@ -430,12 +404,10 @@ impl<F: Files> Manager<F> {
             self.spawn_failed(unit, phase);
             return;
         };
+        let kind = self.service(unit).kind;
         let state = self.service_state_mut(unit);
         match role {
-            Role::Control => {
-                state.control = Some(pid);
-                return;
-            }
+            Role::Control => state.control = Some(pid),
             Role::Main => {
                 state.main = Some(pid);
                 state.main_exit = None;
@@ -443,7 +415,14 @@ impl<F: Files> Manager<F> {
                 state.main_exited = 0;
             }
         }
-        match self.service(unit).kind {
+        if kind == Type::Idle && !state.idle_started && state.active() == Active::Activating {
+            state.idle_started = true;
+            self.changed(unit, Active::Activating, true);
+        }
+        if role == Role::Control {
+            return;
+        }
+        match kind {
             Type::Simple | Type::Idle => self.start_commands(unit, Phase::StartPost),
             Type::Notify | Type::NotifyReload => self.arm_watchdog(unit),
             _ => {}
@@ -563,7 +542,6 @@ impl<F: Files> Manager<F> {
         if !restarting {
             state.stopped_on_purpose = true;
         }
-        state.waiting_idle = false;
         match state.phase {
             Phase::AutoRestart => {
                 let outcome = state.outcome;
@@ -714,7 +692,6 @@ impl<F: Files> Manager<F> {
         state.main = None;
         state.control = None;
         state.ready = false;
-        state.waiting_idle = false;
         state.status = None;
         let failed = !matches!(state.outcome, Outcome::Success | Outcome::Condition);
         let connection = state.connection.take();

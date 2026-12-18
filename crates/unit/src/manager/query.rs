@@ -1,6 +1,8 @@
 //! What the manager can be asked about its units, as `systemctl` shows it.
 
+use super::service::Phase;
 use super::{Active, Manager, Pid, State, UnitId};
+use crate::config::exec::Stream;
 use crate::config::resources::Resources;
 use crate::config::{Body, Dep, Load};
 use crate::load::Files;
@@ -71,6 +73,45 @@ impl<F: Files> Manager<F> {
 
     pub fn invocation(&self, unit: UnitId) -> &str {
         &self.units[unit].invocation
+    }
+
+    /// Whether any job still holds up the programs of idle services.
+    pub fn has_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    /// Whether a running unit may take the console. An unknown console
+    /// can be any terminal, and tty0 can be any virtual console.
+    pub fn uses_console(&self, console: Option<&str>) -> bool {
+        self.units.iter().any(|entry| {
+            let exec = match (&entry.state, &entry.unit.body) {
+                (State::Service(state), Body::Service(service))
+                    if !matches!(
+                        state.phase,
+                        Phase::Dead | Phase::Failed | Phase::Exited | Phase::AutoRestart
+                    ) =>
+                {
+                    &service.exec
+                }
+                (State::Socket(state), Body::Socket(socket)) if !state.active().is_down() => {
+                    &socket.exec
+                }
+                _ => return false,
+            };
+            let tty = exec.tty_path.trim_start_matches("/dev/");
+            let terminal = exec.tty_reset
+                || exec.tty_hangup
+                || [&exec.stdin, &exec.stdout, &exec.stderr].contains(&&Stream::Tty);
+            terminal
+                && console.is_none_or(|name| {
+                    tty == "console"
+                        || tty == name
+                        || name == "tty0"
+                            && tty
+                                .strip_prefix("tty")
+                                .is_some_and(|n| n.parse::<u8>().is_ok())
+                })
+        })
     }
 
     pub fn jobs(&self) -> Vec<JobInfo> {

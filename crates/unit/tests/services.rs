@@ -210,13 +210,20 @@ fn idle_waits_for_the_other_jobs() {
             "all.target",
             "[Unit]\nDefaultDependencies=no\nWants=a.service b.service\n",
         ),
-        ("a.service", &service("Type=idle\nExecStart=/daemon")),
+        (
+            "a.service",
+            &service("Type=idle\nStandardOutput=tty\nExecStart=/daemon"),
+        ),
         ("b.service", &service("Type=oneshot\nExecStart=/sleep 2")),
     ]);
     world.start("all.target");
     assert_eq!(world.started, ["b.service: /sleep 2"]);
+    assert_eq!(world.state("a.service"), "active (running)");
+    let pid = world.main_pid("a.service");
     world.pass(2.0);
     assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.main_pid("a.service"), pid);
+    assert_eq!(world.started, ["b.service: /sleep 2", "a.service: /daemon"]);
     // Nor does it wait for ever.
     world
         .tree
@@ -224,9 +231,60 @@ fn idle_waits_for_the_other_jobs() {
     world.event(unit::manager::Event::DaemonReload);
     world.stop("a.service");
     world.request(Request::Restart, "all.target", JobMode::Replace);
-    assert_eq!(world.state("a.service"), "activating (start)");
-    world.pass(5.0);
     assert_eq!(world.state("a.service"), "active (running)");
+    world.pass(4.9);
+    assert_eq!(world.started.last().unwrap(), "b.service: /sleep 99");
+    world.pass(0.1);
+    assert_eq!(world.started.last().unwrap(), "a.service: /daemon");
+    assert_eq!(world.state("a.service"), "active (running)");
+}
+
+#[test]
+fn idle_children_wait_for_an_answer_without_a_console() {
+    let mut world = World::new(&[
+        ("a.service", &service("Type=idle\nExecStart=/daemon")),
+        ("b.service", &service("Type=oneshot\nExecStart=/sleep 99")),
+    ]);
+    world.start("b.service");
+    world.start("a.service");
+    world.pass(5.0);
+    assert_eq!(world.started, ["b.service: /sleep 99"]);
+    world.pass(1.0);
+    assert_eq!(world.started.last().unwrap(), "a.service: /daemon");
+}
+
+#[test]
+fn idle_control_commands_do_not_hold_up_dependents() {
+    let mut world = World::new(&[
+        ("a.service", &service("Type=idle\nExecStartPre=/true\nExecStart=/daemon")),
+        ("b.service", "[Unit]\nDefaultDependencies=no\nAfter=a.service\nWants=a.service\n[Service]\nType=oneshot\nExecStart=/sleep 2"),
+    ]);
+    world.start("b.service");
+    assert_eq!(world.state("a.service"), "active (start-pre)");
+    assert_eq!(world.started, ["b.service: /sleep 2"]);
+    world.pass(2.0);
+    assert_eq!(
+        world.started,
+        [
+            "b.service: /sleep 2",
+            "a.service: /true",
+            "a.service: /daemon"
+        ]
+    );
+}
+
+#[test]
+fn stopping_an_idle_service_cancels_its_waiting_program() {
+    let mut world = World::new(&[
+        ("a.service", &service("Type=idle\nExecStart=/daemon")),
+        ("b.service", &service("Type=oneshot\nExecStart=/sleep 2")),
+    ]);
+    world.start("b.service");
+    world.start("a.service");
+    world.stop("a.service");
+    world.pass(6.0);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    assert_eq!(world.started, ["b.service: /sleep 2"]);
 }
 
 // The commands around the main one.

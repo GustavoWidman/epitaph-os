@@ -29,6 +29,8 @@ pub struct Log {
     /// Entries of the manager's that the console shows: those at least this
     /// important.
     status: u8,
+    /// An idle child timed out and a unit still owns the console.
+    pub hide_status: bool,
     /// The console shows every entry.
     echo: bool,
     /// Which source in the event loop is the socket of `syslog(3)`.
@@ -103,6 +105,7 @@ impl Log {
             hostname,
             boot_id,
             console: console.ok(),
+            hide_status: false,
             status: match on("systemd.show_status") {
                 true => 6,
                 false => 3,
@@ -127,7 +130,7 @@ impl Log {
         let is_managers = entry.pid == Some(1);
         // The console has what the kernel said.
         let echo = self.echo && entry.transport != Transport::Kernel;
-        if echo || is_managers && entry.priority <= self.status {
+        if echo || is_managers && !self.hide_status && entry.priority <= self.status {
             let mut line = String::new();
             Output::ShortMonotonic.print(&entry, &self.hostname, &self.boot_id, &mut line);
             if let Some(console) = &mut self.console {
