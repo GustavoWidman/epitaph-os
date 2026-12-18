@@ -68,11 +68,16 @@ pub(crate) struct Report {
     pub(crate) results: Vec<Raw>,
     /// The end of the log, when the boot failed.
     pub(crate) tail: Option<String>,
+    /// Stopped early because the host asked to interrupt the run.
+    pub(crate) interrupted: bool,
 }
 
 /// Boots once, and once more if Linux failed for a timer interrupt it lost.
 pub(crate) fn run(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
     let report = run_once(boot, work_dir, log);
+    if report.interrupted {
+        return report;
+    }
     let failed = report.results.iter().any(|raw| raw.status == Status::Fail);
     let lost_timer = || {
         fs::read(log)
@@ -109,10 +114,14 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
                 Report {
                     results: Vec::new(),
                     tail: None,
+                    interrupted: false,
                 }
             } else {
                 run_once(&ordinary, work_dir, log)
             };
+            if report.interrupted {
+                return report;
+            }
             let mut screen = boot.clone();
             screen.variant.options = Some("console=tty0 TERM=linux".into());
             let mut output = String::new();
@@ -143,9 +152,10 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
                 Err(reason) => Report {
                     results: vec![Raw::fail(boot.name(), None, reason)],
                     tail: None,
+                    interrupted: false,
                 },
             };
-            if image.disk_path(boot.target).is_some() {
+            if !report.interrupted && image.disk_path(boot.target).is_some() {
                 report.results.extend(check_disk(boot, work_dir));
             }
             return report;
@@ -158,10 +168,12 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         Ok(()) => Report {
             results: vec![Raw::pass(boot.name(), elapsed)],
             tail: None,
+            interrupted: false,
         },
         Err(reason) => Report {
             results: vec![Raw::fail(boot.name(), Some(elapsed), reason)],
             tail: Some(tail(&output)),
+            interrupted: false,
         },
     }
 }
@@ -184,6 +196,8 @@ enum Stop {
     Failed(String),
     /// The machine went on running without getting anywhere.
     Hung(String),
+    /// Stopped early by a host signal (for example Ctrl-C during a soak).
+    Interrupted,
 }
 
 impl Session {
@@ -486,6 +500,9 @@ impl Session {
         let mut looks = String::new();
 
         let stopped: Result<(), Stop> = loop {
+            if super::soak::interrupted() {
+                break Err(Stop::Interrupted);
+            }
             // QEMU writes the console a byte at a time, and what follows
             // looks at all of it: take everything that has arrived first,
             // or a chatty boot outruns this loop.
@@ -567,6 +584,9 @@ impl Session {
             }
 
             if let Ok(Some(status)) = self.child.try_wait() {
+                if super::soak::interrupted() {
+                    break Err(Stop::Interrupted);
+                }
                 // QEMU may exit with console output its readers have not
                 // passed on yet: judge the boot once they reach the end of
                 // its pipes.
@@ -623,6 +643,16 @@ impl Session {
             }
         };
 
+        if matches!(stopped, Err(Stop::Interrupted)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            return Report {
+                results: Vec::new(),
+                tail: None,
+                interrupted: true,
+            };
+        }
+
         let mut hung = None;
         if let Err(Stop::Hung(_)) = &stopped {
             let tail = tail(&String::from_utf8_lossy(&console));
@@ -648,7 +678,9 @@ impl Session {
         let (mut tail, heading, description) = match hung {
             Some((tail, description)) => (tail, "The machine hung:", Some(description)),
             None => {
-                let failed = stopped.is_err() && boot.kernel == Kernel::Epitaph;
+                let aborted = matches!(suite.as_ref().and_then(Suite::end), Some(End::Aborted(_)));
+                let failed = (stopped.is_err() || fatal.is_some() || aborted)
+                    && boot.kernel == Kernel::Epitaph;
                 let stop = failed.then(|| describe_stop(&output, &kernel));
                 (tail(&output), "The kernel stopped in:", stop.flatten())
             }
@@ -661,6 +693,7 @@ impl Session {
 
         let stopped = stopped.map_err(|stop| match stop {
             Stop::Failed(why) | Stop::Hung(why) => why,
+            Stop::Interrupted => unreachable!("interrupted boots return early"),
         });
         let stopped = stopped.and_then(|()| match suite.as_ref().and_then(Suite::end) {
             Some(End::Aborted(reason)) => Err(format!("suite aborted: {reason}")),
@@ -699,7 +732,11 @@ impl Session {
             Ok(()) => Raw::pass(boot.name(), elapsed),
             Err(reason) => Raw::fail(boot.name(), Some(elapsed), reason),
         });
-        Report { results, tail }
+        Report {
+            results,
+            tail,
+            interrupted: false,
+        }
     }
 }
 
