@@ -286,3 +286,27 @@ fn ready(fd: OwnedFd, kind: i32, socket: &Socket) -> io::Result<OwnedFd> {
     }
     Ok(fd)
 }
+
+/// A Unix peer is identified by the credentials at connect time. For IP,
+/// the kernel supplies the address even for a dual-stack listener.
+pub fn peer(fd: &OwnedFd) -> io::Result<unit::manager::Peer> {
+    use unit::manager::Peer;
+    let mut domain = 0i32;
+    let mut len = size_of::<i32>() as libc::socklen_t;
+    // SAFETY: SO_DOMAIN fills an integer of the supplied size.
+    check(unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&raw mut domain).cast(),
+            &mut len,
+        )
+    })?;
+    match domain {
+        libc::AF_UNIX => Ok(Peer::User(sys::peer(fd)?.uid)),
+        _ => Ok(Peer::Ip(
+            std::net::TcpStream::from(fd.try_clone()?).peer_addr()?.ip(),
+        )),
+    }
+}

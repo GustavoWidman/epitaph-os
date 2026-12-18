@@ -32,6 +32,7 @@ pub use self::job::{JobId, JobKind, JobResult, Request};
 use self::mount::MountState;
 pub use self::query::{JobInfo, UnitInfo};
 use self::service::ServiceState;
+pub use self::socket::Peer;
 use self::socket::SocketState;
 use self::trigger::{PathState, TimerState};
 
@@ -192,6 +193,7 @@ pub enum Action {
     /// Accepts one connection. Answered by [`Event::Accepted`] if there is
     /// one.
     Accept {
+        identify: bool,
         unit: UnitId,
         name: Name,
     },
@@ -371,6 +373,7 @@ pub enum Event {
         unit: UnitId,
     },
     Accepted {
+        peer: Option<Peer>,
         unit: UnitId,
         connection: u64,
     },
@@ -571,7 +574,11 @@ impl<F: Files> Manager<F> {
             Event::Notified { unit, pid, message } => self.service_notified(unit, pid, &message),
             Event::Listening { unit, result } => self.socket_listening(unit, result),
             Event::Ready { unit } => self.socket_ready(unit),
-            Event::Accepted { unit, connection } => self.socket_accepted(unit, connection),
+            Event::Accepted {
+                unit,
+                connection,
+                peer,
+            } => self.socket_accepted(unit, connection, peer),
             Event::PathChanged {
                 unit,
                 holds,
