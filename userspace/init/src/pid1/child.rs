@@ -337,6 +337,18 @@ fn command_line(
         limits(exec)?;
     }
 
+    if let Some(id) = exec.utmp_id {
+        let line = if exec.tty_path_set {
+            exec.tty_path
+                .strip_prefix("/dev/")
+                .unwrap_or(&exec.tty_path)
+        } else {
+            ""
+        };
+        if let Err(error) = super::utmp::init(id, line) {
+            eprintln!("{unit}: settings not applied: UtmpIdentifier ({error})");
+        }
+    }
     namespaces.enter()?;
     if confined && exec.sandbox.protect_control_groups.needs_namespace() {
         ns::unshare(libc::CLONE_NEWCGROUP)

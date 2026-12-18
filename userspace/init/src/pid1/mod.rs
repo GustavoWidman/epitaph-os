@@ -20,6 +20,7 @@ mod shared;
 mod shutdown;
 mod sockets;
 mod stage;
+mod utmp;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
@@ -127,6 +128,7 @@ struct Init {
     /// What happened and the manager has not heard of yet.
     events: VecDeque<Event>,
     children: HashMap<Pid, UnitId>,
+    utmp: HashMap<Pid, [u8; 4]>,
     cgroups: Cgroups,
     /// Where each group is in the event loop.
     groups: HashMap<Name, u64>,
@@ -229,6 +231,7 @@ impl Init {
                 .and_then(|names| names.split_whitespace().next_back().map(str::to_owned)),
             events: VecDeque::new(),
             children: HashMap::new(),
+            utmp: HashMap::new(),
             cgroups: Cgroups::default(),
             groups: HashMap::new(),
             programs: Programs::new(environments.manager),
@@ -564,6 +567,15 @@ impl Init {
             };
             self.hear(pid);
             self.children.remove(&pid);
+            if let Some(id) = self.utmp.remove(&pid) {
+                if let Err(error) = utmp::dead(id, pid, exit) {
+                    self.log.say(
+                        Some(self.manager.name_of(unit)),
+                        4,
+                        format!("cannot update utmp: {error}"),
+                    );
+                }
+            }
             let killed = matches!(
                 exit,
                 Exit::Signal {

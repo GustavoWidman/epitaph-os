@@ -436,6 +436,8 @@ pub struct Exec {
     pub stdout: Stream,
     pub stderr: Stream,
     pub tty_path: String,
+    pub utmp_id: Option<[u8; 4]>,
+    pub tty_path_set: bool,
     pub tty_reset: bool,
     pub tty_hangup: bool,
     pub syslog_identifier: Option<String>,
@@ -517,6 +519,8 @@ impl Default for Exec {
             stdout: Stream::Inherit,
             stderr: Stream::Inherit,
             tty_path: "/dev/console".to_string(),
+            utmp_id: None,
+            tty_path_set: false,
             tty_reset: false,
             tty_hangup: false,
             syslog_identifier: None,
@@ -575,7 +579,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "TTYRows",
     "TTYVTDisallocate",
     "TimeoutCleanSec",
-    "UtmpIdentifier",
     "UtmpMode",
 ];
 
@@ -817,7 +820,20 @@ impl Exec {
             }
             "StandardOutput" => self.stdout = stream(value, scope)?,
             "StandardError" => self.stderr = stream(value, scope)?,
-            "TTYPath" => self.tty_path = scope.expand(value)?,
+            "TTYPath" => {
+                self.tty_path = scope.expand(value)?;
+                self.tty_path_set = !value.is_empty();
+            }
+            "UtmpIdentifier" => {
+                let text = scope.expand(value)?;
+                self.utmp_id = (!text.is_empty()).then(|| {
+                    // ut_id is a four-byte suffix, right-padded for short IDs.
+                    let tail = &text.as_bytes()[text.len().saturating_sub(4)..];
+                    let mut id = [0; 4];
+                    id[..tail.len()].copy_from_slice(tail);
+                    id
+                });
+            }
             "TTYReset" => self.tty_reset = flag(value)?,
             "TTYVHangup" => self.tty_hangup = flag(value)?,
             "SyslogIdentifier" => {
