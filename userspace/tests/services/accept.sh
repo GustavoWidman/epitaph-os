@@ -56,10 +56,8 @@ UNIT
 systemctl daemon-reload
 systemctl start tagged.socket || fail "tagged.socket did not start"
 tag=$(/usr/lib/epitaph/peer ask /run/tagged)
-case "$(uname -r)" in
-    *epitaph*) property tagged.socket SettingsNotApplied "XAttrAccept XAttrEntryPoint XAttrListen" ;;
-    *) same "the accepted socket's tag" "$tag" accepted ;;
-esac
+same "the accepted socket's tag" "$tag" accepted
+property tagged.socket SettingsNotApplied ""
 systemctl stop tagged.socket
 
 cat > /run/systemd/system/tagged-listen.socket <<'UNIT'
@@ -74,8 +72,6 @@ ExecStart=/usr/lib/epitaph/peer listen-tag
 UNIT
 systemctl daemon-reload
 systemctl start tagged-listen.socket || fail "tagged-listen.socket did not start"
-case "$(uname -r)" in
-    *epitaph*) property tagged-listen.socket SettingsNotApplied XAttrListen ;;
-    *) same "the Unix and netlink listener tags" "$(/usr/lib/epitaph/peer ask /run/tagged-listen)" "listen listen" ;;
-esac
+same "the Unix and netlink listener tags" "$(/usr/lib/epitaph/peer ask /run/tagged-listen)" "listen listen"
+property tagged-listen.socket SettingsNotApplied ""
 systemctl stop tagged-listen.socket
