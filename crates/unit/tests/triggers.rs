@@ -371,3 +371,34 @@ fn a_trigger_whose_unit_cannot_start_fails() {
     }
     assert!(world.started.is_empty());
 }
+
+#[test]
+fn fixed_delay_follows_the_machine_and_unit_across_restarts() {
+    let timer = "[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=1min\nRandomizedDelaySec=1h\nFixedRandomDelay=yes";
+    let mut world = World::new(&[
+        ("a.timer", timer),
+        ("b.timer", timer),
+        ("a.service", DAEMON),
+        ("b.service", DAEMON),
+    ]);
+    let delay = |world: &mut World, name: &str| {
+        world.start(name);
+        let at = world
+            .property(name, "NextElapseUSecRealtime")
+            .parse::<u64>()
+            .unwrap();
+        world.stop(name);
+        at - world.clock.realtime - 60_000_000
+    };
+    let first = delay(&mut world, "a.timer");
+    assert!(first < 3_600_000_000);
+    world.pass(3.);
+    assert_eq!(delay(&mut world, "a.timer"), first);
+    assert_ne!(delay(&mut world, "b.timer"), first);
+    let mut host = common::host();
+    host.machine_id = "0123456789abcdef0123456789abcdef".into();
+    let loader =
+        unit::load::Loader::new(world.tree.clone(), host, vec!["/etc/systemd/system".into()]);
+    world.manager = unit::manager::Manager::new(loader, world.clock, 7);
+    assert_ne!(delay(&mut world, "a.timer"), first);
+}

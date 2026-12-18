@@ -8,3 +8,20 @@ until_ enough
 systemctl stop tick.timer
 property tick.timer ActiveState inactive
 systemctl stop noise.service
+
+# A deadline relative to boot has the same base after a restart.
+cat > /run/systemd/system/fixed.timer <<'UNIT'
+[Timer]
+Unit=tick.service
+OnBootSec=2h
+RandomizedDelaySec=1h
+FixedRandomDelay=yes
+UNIT
+systemctl daemon-reload
+systemctl start fixed.timer || fail "fixed.timer did not start"
+first=$(systemctl show -P NextElapseUSecMonotonic fixed.timer)
+[ "$first" -gt 7200000000 ] && [ "$first" -lt 10800000000 ] || fail "no delay: $first"
+sleep 1
+systemctl restart fixed.timer || fail "fixed.timer did not restart"
+property fixed.timer NextElapseUSecMonotonic "$first"
+systemctl stop fixed.timer
