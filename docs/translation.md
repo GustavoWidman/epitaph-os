@@ -512,9 +512,13 @@ Run `EPITAPH_TRANSLATE_APPS=1 cargo xtask test apps --kernel epitaph
 `--arch x86_64` for Arm programs on x86. The runner, shell and installer
 are native. The profile on the disk contains the other architecture's
 programs and libraries. The installer registers the translator before
-the shell adds that profile to its search path. Podman places a matching
-BusyBox in its containers because the container's seccomp filter checks
-the syscall architecture. A run restricted to
+the shell adds that profile to its search path. Podman places a BusyBox
+of the profile's architecture in its containers. The containers' seccomp
+filter is the translated runtime's, and it sees the calls of a native
+program in its own ABI, so it ends one at a call that its architecture
+has no counterpart for. On x86_64 that is the `arch_prctl` with which the
+C library sets its thread pointer. On aarch64 a native BusyBox runs under
+it too. A run restricted to
 `apps::commands` needs only bash and coreutils. Omit
 `EPITAPH_TRANSLATE_APPS` to test the corresponding native profile.
 
