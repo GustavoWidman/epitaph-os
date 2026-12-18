@@ -109,7 +109,7 @@ impl Unit {
                 }
             }
             Body::Plain if self.name.kind() == Kind::Slice => self.add_parent_slice(),
-            Body::Plain => {}
+            Body::Provided | Body::Plain => {}
         }
         if defaults && matches!(self.name.kind(), Kind::Target | Kind::Slice) {
             self.until_shutdown();

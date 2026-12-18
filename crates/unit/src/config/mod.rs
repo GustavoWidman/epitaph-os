@@ -315,6 +315,8 @@ pub struct Mount {
 
 #[derive(Clone, Debug)]
 pub enum Body {
+    /// Already running in the manager, with no process or socket to start.
+    Provided,
     Service(Box<Service>),
     Socket(Box<Socket>),
     Mount(Box<Mount>),
@@ -690,7 +692,7 @@ impl Unit {
             Body::Timer(timer) => timer.set(key, value, scope),
             Body::Path(path) => path.set(key, value, scope),
             Body::Mount(mount) => mount.set(key, value, scope),
-            Body::Plain => Ok(Outcome::Unknown),
+            Body::Provided | Body::Plain => Ok(Outcome::Unknown),
         }
     }
 
@@ -754,7 +756,7 @@ impl Unit {
                     mount.place
                 )),
             },
-            Body::Plain => match name.kind() {
+            Body::Provided | Body::Plain => match name.kind() {
                 Kind::Automount | Kind::Swap | Kind::Scope => {
                     Some(format!("{} units are not supported", name.kind().suffix()))
                 }

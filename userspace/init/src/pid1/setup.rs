@@ -216,20 +216,12 @@ pub fn environments() -> Environments {
 const EARLY: &str = "/run/systemd/generator.early";
 const GENERATED: &str = "/run/systemd/generator";
 
-/// The units for what the manager does itself: it is the journal.
-const JOURNAL: &str = "\
-[Unit]
-Description=Journal, kept by the service manager
-DefaultDependencies=no
-IgnoreOnIsolate=yes
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStop=:true
-";
-
-const REPLACED: [&str; 7] = [
+/// The journal and its sockets belong to PID 1 for the whole boot.
+pub const JOURNAL: &[&str] = &[
+    "systemd-journald.service",
+    "systemd-journald@.service",
+    "systemd-journald@.socket",
+    "systemd-journald-sync@.service",
     "systemd-journald.socket",
     "systemd-journald-dev-log.socket",
     "systemd-journald-audit.socket",
@@ -278,14 +270,6 @@ pub fn generate() -> Vec<String> {
         if let Err(error) = result {
             problems.push(format!("cannot write {unit:?}: {error}"));
         }
-    }
-    let replaced = write(EARLY, "systemd-journald.service", JOURNAL).and_then(|()| {
-        REPLACED
-            .iter()
-            .try_for_each(|unit| std::os::unix::fs::symlink("/dev/null", format!("{EARLY}/{unit}")))
-    });
-    if let Err(error) = replaced {
-        problems.push(format!("cannot write units to {EARLY}: {error}"));
     }
     problems
 }

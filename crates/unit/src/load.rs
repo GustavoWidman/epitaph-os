@@ -4,7 +4,7 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
-use crate::config::{Dep, Load, Source, Unit};
+use crate::config::{Body, Dep, Load, Source, Unit};
 use crate::name::{Kind, Name};
 use crate::specifier::Host;
 
@@ -38,6 +38,7 @@ pub struct Loader<F> {
     host: Host,
     paths: Vec<String>,
     index: OnceCell<Index>,
+    provided: &'static [&'static str],
 }
 
 /// What the search path holds.
@@ -60,7 +61,23 @@ impl<F: Files> Loader<F> {
             host,
             paths,
             index: OnceCell::new(),
+            provided: &[],
         }
+    }
+
+    /// These services and sockets are part of the manager. They take
+    /// precedence over unit files, including masks and drop-ins.
+    pub fn providing(mut self, names: &'static [&'static str]) -> Self {
+        self.provided = names;
+        self.rescan();
+        self
+    }
+
+    fn provides(&self, name: &Name) -> bool {
+        self.provided.contains(&name.as_str())
+            || name
+                .template()
+                .is_some_and(|t| self.provided.contains(&t.as_str()))
     }
 
     pub fn files(&self) -> &F {
@@ -104,10 +121,16 @@ impl<F: Files> Loader<F> {
                     index.entries.entry(name).or_default().push(dir);
                 }
             }
+            for name in self.provided {
+                index.entries.entry((*name).into()).or_default();
+            }
             for (name, dirs) in &index.entries {
                 let Some(unit) = Name::parse(name) else {
                     continue;
                 };
+                if self.provides(&unit) {
+                    continue;
+                }
                 let path = format!("{}/{name}", self.paths[dirs[0]]);
                 let Some(target) = self.files.link(&path) else {
                     continue;
@@ -183,6 +206,15 @@ impl<F: Files> Loader<F> {
 
     /// Reads a unit by its canonical name.
     pub fn load(&self, name: &Name) -> Unit {
+        if self.provides(name) {
+            let mut unit = Unit::empty(name.clone());
+            unit.body = Body::Provided;
+            unit.description = format!("{name}, provided by the service manager");
+            unit.default_dependencies = false;
+            unit.ignore_on_isolate = true;
+            unit.refuse_manual_stop = true;
+            return unit;
+        }
         let index = self.index();
         let mut fragment = None;
         for file in std::iter::once(name.clone()).chain(name.template()) {

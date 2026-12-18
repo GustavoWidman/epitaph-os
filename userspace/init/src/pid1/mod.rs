@@ -211,7 +211,7 @@ impl Init {
         }
 
         let paths = SEARCH_PATH.map(str::to_string).to_vec();
-        let loader = Loader::new(Disk, host.clone(), paths);
+        let loader = Loader::new(Disk, host.clone(), paths).providing(setup::JOURNAL);
         let seed = u64::from_str_radix(host.boot_id.get(..16).unwrap_or("0"), 16).unwrap_or(0);
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
         let mut init = Init {
