@@ -59,6 +59,7 @@ systemctl stop tagged.socket
 cat > /run/systemd/system/tagged-listen.socket <<'UNIT'
 [Socket]
 ListenStream=/run/tagged-listen
+ListenNetlink=route 0
 XAttrListen=user.role=listen
 UNIT
 cat > /run/systemd/system/tagged-listen.service <<'UNIT'
@@ -69,6 +70,6 @@ systemctl daemon-reload
 systemctl start tagged-listen.socket || fail "tagged-listen.socket did not start"
 case "$(uname -r)" in
     *epitaph*) property tagged-listen.socket SettingsNotApplied XAttrListen ;;
-    *) same "the listening socket's tag" "$(/usr/lib/epitaph/peer ask /run/tagged-listen)" listen ;;
+    *) same "the Unix and netlink listener tags" "$(/usr/lib/epitaph/peer ask /run/tagged-listen)" "listen listen" ;;
 esac
 systemctl stop tagged-listen.socket

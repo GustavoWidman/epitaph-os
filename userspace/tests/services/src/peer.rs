@@ -27,7 +27,11 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["tag"] => tag(0, io::stdout()),
-        ["listen-tag"] => next(FIRST).and_then(|stream| tag(FIRST, stream)),
+        ["listen-tag"] => next(FIRST).and_then(|mut stream| {
+            tag(FIRST, &mut stream)?;
+            stream.write_all(b" ")?;
+            tag(FIRST + 1, stream)
+        }),
         ["send"] => std::net::UdpSocket::bind("127.0.0.1:0")
             .and_then(|s| s.send_to(b"x", "127.0.0.1:7020"))
             .map(drop),
