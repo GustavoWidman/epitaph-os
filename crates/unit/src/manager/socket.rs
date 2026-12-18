@@ -399,10 +399,14 @@ impl<F: Files> Manager<F> {
             return;
         };
         let defer = self.socket(unit).defer;
-        let pending = self.units[service]
-            .job
-            .is_some_and(|id| !self.jobs[&id].kind.is_stop());
-        let started = if !self.active(service).is_down() || pending {
+        let pending = self.units[service].job.is_some_and(|id| {
+            matches!(
+                self.jobs[&id].kind,
+                super::JobKind::Start | super::JobKind::Restart
+            )
+        });
+        let active = self.active(service);
+        let started = if active.is_up() || active == Active::Activating || pending {
             true
         } else if defer == Defer::No {
             self.enqueue(service, Request::Start, JobMode::Replace)
