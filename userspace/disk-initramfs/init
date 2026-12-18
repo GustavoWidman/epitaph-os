@@ -2,8 +2,8 @@
 # /init of the disk boot's initramfs. It loads the modules under
 # /lib/modules when the kernel takes modules, mounts the partition that
 # root= on the kernel's command line names read-write, and switches to it,
-# where /init is the test runner. The name is a device, or PARTUUID=, UUID=
-# or LABEL= and what the partition's GPT entry or its filesystem goes by. A
+# where /init is the runner or NixOS stage 2. The name is a device, or
+# PARTUUID=, UUID= or LABEL= with the partition or filesystem identifier. A
 # step that fails aborts the disk suite in the result protocol of
 # docs/testing.md and powers off, so the boot fails at once with the reason.
 
@@ -22,8 +22,8 @@ device() {
     esac
 }
 
-mount -t devtmpfs devtmpfs /dev || abort "cannot mount devtmpfs on /dev"
-mount -t proc proc /proc || abort "cannot mount proc on /proc"
+mount -t devtmpfs -o nosuid,strictatime,mode=755 devtmpfs /dev || abort "cannot mount devtmpfs on /dev"
+mount -t proc -o nosuid,noexec,nodev proc /proc || abort "cannot mount proc on /proc"
 
 # The names a shell's process substitution and many scripts use. devtmpfs is
 # one filesystem wherever it is mounted, so the next root has them as well.
@@ -55,6 +55,26 @@ done
 
 mount -t ext4 "$device" /newroot || abort "cannot mount $device as ext4"
 mount -t tmpfs tmpfs /newroot/tmp || abort "cannot mount a tmpfs on /newroot/tmp"
-umount /proc
+
+# On a NixOS disk /init links to the system profile. Stage 2 reads
+# /proc/cmdline first and skips all its early mounts if /proc/1 exists.
+if [ -L /newroot/init ]; then
+    mkdir -p /dev/pts /dev/shm /run || abort "cannot make early mount points"
+    mount -t devpts -o nosuid,noexec,mode=620,ptmxmode=0666,gid=3 devpts /dev/pts ||
+        abort "cannot mount devpts"
+    mount -t tmpfs -o nosuid,nodev,strictatime,mode=1777,size=50% tmpfs /dev/shm ||
+        abort "cannot mount /dev/shm"
+    mount -t sysfs -o nosuid,noexec,nodev sysfs /sys || abort "cannot mount sysfs"
+    mount -t tmpfs -o nosuid,nodev,strictatime,mode=755,size=25% tmpfs /run ||
+        abort "cannot mount /run"
+    mkdir -m 0750 /run/keys || abort "cannot make /run/keys"
+    mount -t ramfs -o nosuid,nodev,mode=750 ramfs /run/keys || abort "cannot mount /run/keys"
+    for dir in proc sys dev run; do
+        mount -o move "/$dir" "/newroot/$dir" || abort "cannot move /$dir to the new root"
+    done
+else
+    # The test runner mounts devtmpfs, devpts and proc itself.
+    umount /proc
+fi
 exec switch_root /newroot /init
 abort "switch_root to /newroot failed"
