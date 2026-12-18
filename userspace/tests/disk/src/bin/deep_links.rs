@@ -14,7 +14,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::symlink;
 
 use cases::identity::{expect, must};
-use cases::raw::{at, call, text, Sys, CWD, ELOOP, EXDEV};
+use cases::raw::{at, call, text, Sys, CWD, ELOOP, ENOTDIR, EXDEV};
 use cases::uring::{enter, setup, sq, sqe, Op, Params, Ring, Sqe};
 
 /// `MAXSYMLINKS`
@@ -189,11 +189,28 @@ fn uring(base: &str) {
     by_ring(base, &polled, sqe::ASYNC, wake);
 }
 
+/// A link on the way must lead to a directory, also when the names it
+/// passed are known and its target ends in a file.
+fn through_a_file(base: &str) {
+    must(
+        symlink("dir/file", format!("{base}/to-file")),
+        "make a link",
+    );
+    must(fs::metadata(format!("{base}/dir/file")), "look up the file");
+    for rest in ["/.", "/..", "/./", "/x"] {
+        let what = format!("stat {base}/to-file{rest}");
+        let error = fs::metadata(format!("{base}/to-file{rest}")).map(drop);
+        let error = error.map_err(|error| error.raw_os_error());
+        expect(error, Err(Some(ENOTDIR)), &what);
+    }
+}
+
 fn every_way(base: &str) {
     lay_out(base);
     directly(base);
     resolving(base);
     uring(base);
+    through_a_file(base);
 }
 
 fn main() {
