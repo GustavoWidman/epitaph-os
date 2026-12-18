@@ -55,10 +55,7 @@ impl Init {
                     Ok(open) => {
                         for ((fd, _), listen) in open.iter().zip(&socket.listen) {
                             use unit::config::socket::Listen;
-                            if !matches!(
-                                listen,
-                                Listen::Stream(_) | Listen::Datagram(_) | Listen::Sequential(_)
-                            ) {
+                            if matches!(listen, Listen::Fifo(_) | Listen::Special(_)) {
                                 continue;
                             }
                             self.socket_attributes(
