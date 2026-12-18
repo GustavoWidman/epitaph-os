@@ -71,7 +71,7 @@ Two things are lost on a host that is not Linux. Checks that need a Linux progra
 
 `cargo xtask test nixos` builds `build/<arch>/nixos.img`, a GPT disk with one ext4 partition. It holds the closure of the system under `/nix/store`, the system profile, `/init`, a link to the profile's, the manager under `/usr/lib/epitaph` and the tests. Activation makes the rest at boot, as on any NixOS machine.
 
-The disk carries no kernel. Epitaph starts from its EFI system partition and Linux by QEMU's `-kernel`, both with the disk boot's initramfs, which mounts the partition `root=` names and runs `switch_root` to `/init`. NixOS's stage 2 then activates the system and starts the service manager.
+The disk carries no kernel. Epitaph starts from its EFI system partition and Linux by QEMU's `-kernel`, both with the disk boot's initramfs, which mounts the partition `root=` names and runs `switch_root` to `/init`. On a NixOS disk the initramfs moves `/proc`, `/sys`, `/dev` and `/run` into the new root before the switch. Stage 2 reads `/proc/cmdline` before it checks for `/proc/1`, whose presence tells it that stage 1 has set up all the early mounts. It then activates the system and starts the service manager.
 
 With `nixos/epitaph.nix`, xtask puts the machine's [translator](translators.md) at `/usr/lib/epitaph/translator` beside the manager. On Epitaph the manager registers it before starting services, so an aarch64 machine can run x86_64 programs and an x86_64 machine can run aarch64 programs. Dynamically linked programs still need their own loader and libraries. On Linux the manager skips registration.
 
