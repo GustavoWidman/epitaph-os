@@ -9,8 +9,8 @@ use unit::name::Name;
 use unit::systemctl::{self, Reply};
 
 use super::log::Log;
-use crate::sys;
 use crate::wire::{self, END, ERR, OUT};
+use crate::{sys, users};
 
 /// How much of an answer is made before its reader takes some.
 const AHEAD: usize = 64 * 1024;
@@ -18,6 +18,7 @@ const AHEAD: usize = 64 * 1024;
 pub struct Client {
     pub socket: OwnedFd,
     pub is_root: bool,
+    gid: u32,
     input: Vec<u8>,
     output: Vec<u8>,
     pub state: State,
@@ -42,14 +43,23 @@ pub enum State {
 
 impl Client {
     pub fn new(socket: OwnedFd) -> io::Result<Client> {
-        let is_root = sys::peer(&socket)?.uid == 0;
+        let peer = sys::peer(&socket)?;
         Ok(Client {
             socket,
-            is_root,
+            is_root: peer.uid == 0,
+            gid: peer.gid,
             input: Vec::new(),
             output: Vec::new(),
             state: State::Asking,
         })
+    }
+
+    pub fn can_read_journal(&self) -> bool {
+        self.is_root
+            || users::group("systemd-journal").is_some_and(|gid| {
+                self.gid == gid
+                    || sys::peer_groups(&self.socket).is_ok_and(|groups| groups.contains(&gid))
+            })
     }
 
     /// Reads what has arrived. Gives the request once it is whole, and an

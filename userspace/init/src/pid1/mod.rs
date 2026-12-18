@@ -694,9 +694,8 @@ impl Init {
             match Reading::parse(arguments) {
                 Err(problem) => client.answer(&Reply::refused(problem)),
                 Ok(None) => client.answer(&Reply::default()),
-                // Services log what only root should see.
-                Ok(Some(_)) if !client.is_root => {
-                    client.answer(&Reply::refused("Only root may read the journal."));
+                Ok(Some(_)) if !client.can_read_journal() => {
+                    client.answer(&Reply::refused("Access denied: the journal requires root or membership in systemd-journal."));
                 }
                 Ok(Some(reading)) => {
                     let next = reading.start(&self.log.journal);
