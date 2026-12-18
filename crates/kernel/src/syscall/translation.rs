@@ -67,8 +67,12 @@ pub(super) fn dispatch(frame: &mut TrapFrame, work: u8) -> Option<Restart> {
 /// could be there to prevent. The filter knows the calls of another
 /// architecture, and the program may have taken the translator over.
 fn stays_inside(call: &Syscall) -> bool {
+    // `ARCH_SET_GS` to `ARCH_GET_GS`: the thread's own segment bases, which
+    // a translator on x86_64 sets as one on aarch64 sets `TPIDR_EL0`.
+    const SEGMENT_BASES: core::ops::RangeInclusive<u64> = 0x1001..=0x1004;
     match call.sysno {
         Sysno::mmap => MapFlags(call.args[3] as u32).contains(MapFlags::MAP_ANONYMOUS),
+        Sysno::arch_prctl => SEGMENT_BASES.contains(&call.args[0]),
         Sysno::munmap
         | Sysno::mprotect
         | Sysno::madvise

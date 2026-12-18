@@ -37,7 +37,7 @@ The conversion happens at most once a call, and only when a filter's ABI is not 
 
 What a filter's answer does is still the program's business. The `SIGSYS` of `SECCOMP_RET_TRAP`, `SECCOMP_RET_KILL_THREAD` and `SECCOMP_RET_KILL_PROCESS` names the call and its architecture as the program made it, as on Linux. It goes to a handler of the program, which reads it against the program's registers. A tracer told of `SECCOMP_RET_TRACE` sees the program's call too. So does the line on the console for `SECCOMP_RET_LOG` and for a call that ends a thread, which names the architecture beside the number. A supervisor behind `SECCOMP_RET_USER_NOTIF` installed the filter, and is told of the call as its filter saw it. Its answer goes to the program's call as it is.
 
-Filters cannot judge the translator's own calls. A program could have taken the translator over, as nothing keeps them apart but the translator's care, so in a process with filters the translator's own calls fail with `EPERM` unless they concern nothing but the memory and the threads of the process.
+Filters cannot judge the translator's own calls. A program could have taken the translator over, as nothing keeps them apart but the translator's care, so in a process with filters the translator's own calls fail with `EPERM` unless they concern nothing but the memory and the threads of the process, such as the thread pointer that a translator on x86_64 sets with `arch_prctl`.
 
 The program cannot make a few calls whose meaning lies in registers: `arch_prctl`, `rt_sigreturn`, `rseq` and `ptrace`. The first two are for the translator to do, and the others say that they do not exist.
 
