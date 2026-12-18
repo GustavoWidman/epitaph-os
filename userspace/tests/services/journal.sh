@@ -1,6 +1,9 @@
 # The log holds what services print and send, and gives it back.
 . /usr/lib/epitaph/lib
 
+same "journal version" "$(journalctl --version | head -n 1)" "systemd 262 (262.2)"
+same "manager version" "$(systemctl --version)" "$(journalctl --version)"
+
 systemctl start talk.service
 # What went through the socket has its own way there.
 until_ sh -c 'journalctl -t talker -o cat | grep -q "through the socket"'

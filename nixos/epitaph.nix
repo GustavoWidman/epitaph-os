@@ -81,6 +81,9 @@ in
       '';
     };
 
+    # Journal directories supplied by the caller use systemd's disk format.
+    environment.etc."epitaph/journalctl".source = "${pkgs.systemd}/bin/journalctl";
+
     boot.systemdExecutable = manager;
     # With the attributes by which modules ask what systemd was built with.
     systemd.package = pkgs.systemd // {
