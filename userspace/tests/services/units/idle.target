@@ -1,0 +1,4 @@
+[Unit]
+Description=A target ordered after an idle service
+Wants=idle.service idle-after.service
+After=idle.service idle-after.service
