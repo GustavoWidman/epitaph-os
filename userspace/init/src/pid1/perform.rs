@@ -53,7 +53,8 @@ impl Init {
             } => {
                 let result = match self.listen(unit, &name, &socket, &joins) {
                     Ok(open) => {
-                        for ((fd, _), listen) in open.iter().zip(&socket.listen) {
+                        for (listener, listen) in open.iter().zip(&socket.listen) {
+                            let fd = &listener.fd;
                             use unit::config::socket::Listen;
                             if matches!(listen, Listen::Fifo(_) | Listen::Special(_)) {
                                 continue;
@@ -92,20 +93,13 @@ impl Init {
                 identify,
             } => {
                 let connection = self.sockets.get(&name).and_then(|listening| {
-                    let unit::config::Body::Socket(socket) = &self.manager.config(unit).body else {
-                        return None;
-                    };
                     let group = self.cgroups.path(&name);
-                    listening
-                        .open
-                        .iter()
-                        .zip(&socket.listen)
-                        .find_map(|((fd, _), listen)| {
-                            sockets::in_group(group.filter(|_| listen.is_ip()), || {
-                                sys::accept(fd, 0)
-                            })
-                            .ok()
+                    listening.open.iter().find_map(|listener| {
+                        sockets::in_group(group.filter(|_| listener.ip), || {
+                            sys::accept(&listener.fd, 0)
                         })
+                        .ok()
+                    })
                 })?;
                 if let unit::config::Body::Socket(socket) = &self.manager.config(unit).body {
                     let attributes = socket.xattr_accept.clone();
@@ -387,7 +381,7 @@ impl Init {
         name: &Name,
         socket: &Socket,
         joins: &[Name],
-    ) -> io::Result<Vec<(OwnedFd, String)>> {
+    ) -> io::Result<Vec<sockets::Listener>> {
         if socket
             .listen
             .iter()
@@ -444,7 +438,7 @@ impl Init {
             };
             let listening = self.sockets.get_mut(name).expect("counted above");
             listening.tokens.push(token);
-            let fd = &listening.open[index].0;
+            let fd = &listening.open[index].fd;
             if let Err(error) = self.epoll.add(fd, libc::EPOLLIN, token) {
                 let text = format!("cannot wait for connections: {error}");
                 self.log.say(Some(name), 3, text);
@@ -459,8 +453,8 @@ impl Init {
         for token in listening.tokens.drain(..) {
             self.sources.remove(&token);
         }
-        for (fd, _) in &listening.open {
-            self.epoll.remove(fd);
+        for listener in &listening.open {
+            self.epoll.remove(&listener.fd);
         }
     }
 
@@ -494,7 +488,8 @@ impl Init {
         for socket in &spawn.sockets {
             let open = self.sockets.get(socket).map(|socket| &socket.open);
             let open = open.into_iter().flatten();
-            descriptors.extend(open.map(|(fd, name)| (fd.as_raw_fd(), name.clone())));
+            descriptors
+                .extend(open.map(|listener| (listener.fd.as_raw_fd(), listener.name.clone())));
         }
         let sockets = descriptors.len();
         let is_main = spawn.role == unit::manager::Role::Main;
