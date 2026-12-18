@@ -287,6 +287,7 @@ pub fn set_non_blocking(fd: RawFd, on: bool) -> io::Result<()> {
 pub struct Sender {
     pub pid: Pid,
     pub uid: u32,
+    pub gid: u32,
 }
 
 pub struct Message {
@@ -338,6 +339,7 @@ pub fn receive(socket: &impl AsRawFd, buffer: &mut [u8]) -> io::Result<Message> 
                     message.sender = Some(Sender {
                         pid: sender.pid,
                         uid: sender.uid,
+                        gid: sender.gid,
                     });
                 }
                 (libc::SOL_SOCKET, libc::SCM_RIGHTS) => {
@@ -377,7 +379,38 @@ pub fn peer(socket: &impl AsRawFd) -> io::Result<Sender> {
     Ok(Sender {
         pid: sender.pid,
         uid: sender.uid,
+        gid: sender.gid,
     })
+}
+
+/// Supplementary groups held when the peer connected. The peer may have
+/// exited or changed credentials by the time the request arrives.
+pub fn peer_groups(socket: &impl AsRawFd) -> io::Result<Vec<libc::gid_t>> {
+    let mut groups = vec![0; 16];
+    loop {
+        let mut size = mem::size_of_val(groups.as_slice()) as libc::socklen_t;
+        // SAFETY: the buffer holds `size` bytes of group IDs.
+        let result = check(unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERGROUPS,
+                groups.as_mut_ptr().cast(),
+                &mut size,
+            )
+        });
+        let count = size as usize / mem::size_of::<libc::gid_t>();
+        match result {
+            Err(error) if error.raw_os_error() == Some(libc::ERANGE) && count > groups.len() => {
+                groups.resize(count, 0);
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {
+                groups.truncate(count);
+                return Ok(groups);
+            }
+        }
+    }
 }
 
 /// Accepts a connection that does not block, if one is there.
