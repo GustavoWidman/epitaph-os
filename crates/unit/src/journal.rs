@@ -24,7 +24,7 @@ pub struct Entry {
     pub identifier: Option<Rc<str>>,
     pub pid: Option<Pid>,
     pub transport: Transport,
-    pub message: String,
+    pub message: Vec<u8>,
 }
 
 /// The way an entry came, as `_TRANSPORT` names it.
@@ -58,14 +58,17 @@ impl Entry {
             identifier: Some("systemd".into()),
             pid: Some(1),
             transport: Transport::Journal,
-            message,
+            message: message.into_bytes(),
         }
     }
 
     /// Takes the sender's name off the front of the message, and its process
     /// if it is there: `name[123]: text`.
     fn take_tag(&mut self) {
-        let Some((tag, text)) = self.message.split_once(':') else {
+        let Some(end) = self.message.iter().position(|b| *b == b':') else {
+            return;
+        };
+        let Ok(tag) = std::str::from_utf8(&self.message[..end]) else {
             return;
         };
         let (name, pid) = match tag.split_once('[') {
@@ -77,7 +80,8 @@ impl Entry {
         }
         self.identifier = Some(name.into());
         self.pid = pid;
-        self.message = text.strip_prefix(' ').unwrap_or(text).to_string();
+        let space = self.message.get(end + 1) == Some(&b' ');
+        self.message.drain(..end + 1 + usize::from(space));
     }
 
     fn cost(&self) -> usize {
@@ -175,7 +179,7 @@ impl Journal {
     }
 
     pub fn add(&mut self, mut entry: Entry) {
-        truncate(&mut entry.message, LINE_MAX);
+        entry.message.truncate(LINE_MAX);
         entry.message.shrink_to_fit();
         self.bytes += entry.cost();
         self.entries.push_back(entry);
@@ -209,13 +213,6 @@ impl Journal {
             .filter(|number| self.get(*number).is_some_and(|entry| filter.admits(entry)))
             .nth(count - 1)
             .unwrap_or(range.start)
-    }
-}
-
-fn truncate(text: &mut String, limit: usize) {
-    if text.len() > limit {
-        let end = (0..=limit).rev().find(|at| text.is_char_boundary(*at));
-        text.truncate(end.unwrap_or(0));
     }
 }
 
@@ -340,7 +337,7 @@ impl Output {
         let realtime = entry.clock.realtime;
         match self {
             Output::Cat => {
-                out.push_str(&entry.message);
+                out.push_str(&String::from_utf8_lossy(&entry.message));
                 out.push('\n');
                 return;
             }
@@ -374,7 +371,10 @@ impl Output {
         out.push_str(": ");
         // Further lines of a message are indented below its first.
         let indent = out.len() - start;
-        for (index, line) in entry.message.split('\n').enumerate() {
+        for (index, line) in String::from_utf8_lossy(&entry.message)
+            .split('\n')
+            .enumerate()
+        {
             if index > 0 {
                 out.push('\n');
                 out.extend(std::iter::repeat_n(' ', indent));
@@ -397,8 +397,7 @@ fn broken_down(realtime: Usec) -> (i64, u32, u32, u64, u64, u64) {
     (year, month, day, rest / 3600, rest / 60 % 60, rest % 60)
 }
 
-/// One object a line, with the names journald gives the fields. Every value
-/// is a string.
+/// One object a line, with the names journald gives the fields.
 fn json(entry: &Entry, hostname: &str, boot_id: &str, out: &mut String) {
     let realtime = entry.clock.realtime.to_string();
     let monotonic = entry.clock.monotonic.to_string();
@@ -414,7 +413,6 @@ fn json(entry: &Entry, hostname: &str, boot_id: &str, out: &mut String) {
         ("_SYSTEMD_UNIT", entry.unit.as_deref()),
         ("SYSLOG_IDENTIFIER", entry.identifier.as_deref()),
         ("_PID", pid.as_deref()),
-        ("MESSAGE", Some(&entry.message)),
     ];
     let present = fields
         .iter()
@@ -425,7 +423,31 @@ fn json(entry: &Entry, hostname: &str, boot_id: &str, out: &mut String) {
         out.push(':');
         quote(value, out);
     }
+    out.push_str(",\"MESSAGE\":");
+    json_message(&entry.message, out);
     out.push_str("}\n");
+}
+
+/// Non-printable fields are arrays of unsigned bytes, including when
+/// their contents are not valid UTF-8.
+fn json_message(bytes: &[u8], out: &mut String) {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if text
+            .chars()
+            .all(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        {
+            quote(text, out);
+            return;
+        }
+    }
+    out.push('[');
+    for (i, byte) in bytes.iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{byte}");
+    }
+    out.push(']');
 }
 
 fn quote(text: &str, out: &mut String) {
@@ -448,14 +470,15 @@ fn quote(text: &str, out: &mut String) {
 
 /// Takes a `<n>` priority, or a syslog facility and priority, off the front
 /// of a line.
-pub fn prefixed(line: &str) -> (Option<u8>, &str) {
+pub fn prefixed(line: &[u8]) -> (Option<u8>, &[u8]) {
     let parse = || {
-        let (number, rest) = line.strip_prefix('<')?.split_once('>')?;
-        let digits = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
-        let number: u16 = number
-            .parse()
-            .ok()
-            .filter(|_| digits && number.len() <= 3)?;
+        let line = line.strip_prefix(b"<")?;
+        let end = line.iter().take(4).position(|b| *b == b'>')?;
+        let (number, rest) = (&line[..end], &line[end + 1..]);
+        if !number.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let number = std::str::from_utf8(number).ok()?.parse::<u16>().ok()?;
         Some((Some((number & 7) as u8), rest))
     };
     parse().unwrap_or((None, line))
@@ -465,8 +488,11 @@ pub fn prefixed(line: &str) -> (Option<u8>, &str) {
 /// `<13>Jan  2 03:04:05 name[123]: text`. The sender is whoever the socket
 /// says it is.
 pub fn syslog(datagram: &[u8]) -> Entry {
-    let text = String::from_utf8_lossy(datagram);
-    let (priority, rest) = prefixed(text.trim_end_matches(['\n', '\0']));
+    let end = datagram
+        .iter()
+        .rposition(|b| !matches!(b, b'\n' | 0))
+        .map_or(0, |i| i + 1);
+    let (priority, rest) = prefixed(&datagram[..end]);
     let rest = without_date(rest);
     let mut entry = Entry {
         clock: Clock::default(),
@@ -475,7 +501,7 @@ pub fn syslog(datagram: &[u8]) -> Entry {
         identifier: None,
         pid: None,
         transport: Transport::Syslog,
-        message: rest.to_string(),
+        message: rest.to_vec(),
     };
     entry.take_tag();
     entry
@@ -512,7 +538,7 @@ pub fn kernel(message: &[u8]) -> Option<(u64, Entry)> {
 }
 
 /// Text with the bytes that `\x0a` and the like stand for.
-fn unescape(text: &str) -> String {
+fn unescape(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let [byte, after @ ..] = rest {
@@ -528,19 +554,21 @@ fn unescape(text: &str) -> String {
         bytes.push(byte);
         rest = after;
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    bytes
 }
 
 /// Takes `Jan  2 03:04:05 ` off the front.
-fn without_date(text: &str) -> &str {
-    let month = text
-        .get(..4)
-        .is_some_and(|start| MONTHS.contains(&&start[..3]) && start.ends_with(' '));
-    let bytes = text.as_bytes();
-    let colons = bytes.len() >= 16 && bytes[9] == b':' && bytes[12] == b':' && bytes[15] == b' ';
-    match month && colons {
-        true => text.get(16..).unwrap_or(text),
-        false => text,
+fn without_date(bytes: &[u8]) -> &[u8] {
+    if bytes.len() >= 16
+        && bytes[3] == b' '
+        && bytes[9] == b':'
+        && bytes[12] == b':'
+        && bytes[15] == b' '
+        && MONTHS.iter().any(|month| month.as_bytes() == &bytes[..3])
+    {
+        &bytes[16..]
+    } else {
+        bytes
     }
 }
 
@@ -557,7 +585,7 @@ pub fn native(datagram: &[u8], trusted: bool) -> Option<Entry> {
         identifier: None,
         pid: None,
         transport: Transport::Journal,
-        message: String::new(),
+        message: Vec::new(),
     };
     let mut found = false;
     let mut rest = datagram;
@@ -579,7 +607,7 @@ pub fn native(datagram: &[u8], trusted: bool) -> Option<Entry> {
         let text = || String::from_utf8_lossy(value).into_owned();
         match key {
             b"MESSAGE" => {
-                entry.message = text();
+                entry.message = value.to_vec();
                 found = true;
             }
             b"PRIORITY" => entry.priority = text().parse().ok().filter(|level| *level < 8)?,
@@ -600,7 +628,7 @@ pub struct Lines {
 impl Lines {
     /// Adds what was read and hands each whole line to `line`. A line longer
     /// than [`LINE_MAX`] comes in pieces.
-    pub fn push(&mut self, bytes: &[u8], mut line: impl FnMut(&str)) {
+    pub fn push(&mut self, bytes: &[u8], mut line: impl FnMut(&[u8])) {
         for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
             self.rest.extend_from_slice(piece);
             if self.rest.ends_with(b"\n") || self.rest.len() >= LINE_MAX {
@@ -610,12 +638,14 @@ impl Lines {
     }
 
     /// Hands over what is left when the stream ends.
-    pub fn finish(&mut self, mut line: impl FnMut(&str)) {
+    pub fn finish(&mut self, mut line: impl FnMut(&[u8])) {
         if self.rest.is_empty() {
             return;
         }
-        let text = String::from_utf8_lossy(&self.rest);
-        line(text.trim_end_matches(['\n', '\r']));
+        while matches!(self.rest.last(), Some(b'\n' | b'\r')) {
+            self.rest.pop();
+        }
+        line(&self.rest);
         self.rest.clear();
     }
 }

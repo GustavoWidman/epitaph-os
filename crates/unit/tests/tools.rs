@@ -29,7 +29,7 @@ fn entry(unit: &str, priority: u8, message: &str) -> Entry {
         identifier: Some("prog".into()),
         pid: Some(42),
         transport: Transport::Stdout,
-        message: message.to_string(),
+        message: message.as_bytes().to_vec(),
     }
 }
 
@@ -37,7 +37,7 @@ fn messages(journal: &Journal, filter: &Filter, from: u64) -> Vec<String> {
     (from..journal.range().end)
         .filter_map(|number| journal.get(number))
         .filter(|entry| filter.admits(entry))
-        .map(|entry| entry.message.clone())
+        .map(|entry| String::from_utf8(entry.message.clone()).unwrap())
         .collect()
 }
 
@@ -51,7 +51,7 @@ fn the_journal_keeps_the_newest_entries_within_its_size() {
     assert_eq!(range.end, 100);
     assert!((5..40).contains(&(range.end - range.start)), "{range:?}");
     assert!(journal.get(range.start - 1).is_none());
-    assert!(journal.get(99).unwrap().message.ends_with("99"));
+    assert!(journal.get(99).unwrap().message.ends_with(b"99"));
     // One that is too large on its own still is the newest entry.
     journal.add(entry("a.service", 6, &"x".repeat(2 * LINE_MAX)));
     assert_eq!(journal.range(), 100..101);
@@ -178,6 +178,8 @@ fn entries_print_as_journalctl_prints_them() {
          \"_SYSTEMD_UNIT\":\"a.service\",\"SYSLOG_IDENTIFIER\":\"prog\",\"_PID\":\"42\",\
          \"MESSAGE\":\"say \\\"hi\\\"\\tnow\"}\n"
     );
+    let binary = native(b"MESSAGE=\x01\xff\x00\n", false).unwrap();
+    assert!(print("json", &binary).ends_with("\"MESSAGE\":[1,255,0]}\n"));
     let two = entry("a.service", 4, "first\nsecond");
     let indent = " box prog[42]: ".len();
     assert_eq!(
@@ -195,7 +197,12 @@ fn syslog_messages_give_their_priority_name_and_process() {
     let read = |text: &str| {
         let entry = syslog(text.as_bytes());
         let identifier = entry.identifier.as_deref().map(str::to_string);
-        (entry.priority, identifier, entry.pid, entry.message)
+        (
+            entry.priority,
+            identifier,
+            entry.pid,
+            String::from_utf8(entry.message).unwrap(),
+        )
     };
     let name = |name: &str| Some(name.to_string());
     assert_eq!(
@@ -210,9 +217,9 @@ fn syslog_messages_give_their_priority_name_and_process() {
         read("just some text: here"),
         (5, None, None, "just some text: here".to_string())
     );
-    assert_eq!(prefixed("<3>x"), (Some(3), "x"));
+    assert_eq!(prefixed(b"<3>x"), (Some(3), b"x".as_slice()));
     for plain in ["<>x", "<x>y", "<+3>x", "<3", "x<3>"] {
-        assert_eq!(prefixed(plain), (None, plain));
+        assert_eq!(prefixed(plain.as_bytes()), (None, plain.as_bytes()));
     }
     assert_eq!(syslog("<13>Jän: x".as_bytes()).priority, 5);
 }
@@ -229,7 +236,7 @@ fn messages_of_the_kernel_say_when_they_came_and_from_whom() {
             entry.clock.monotonic,
             entry.priority,
             who,
-            entry.message,
+            String::from_utf8(entry.message).unwrap(),
         ))
     };
     let who = |name: &str, pid| (Some(name.to_string()), pid);
@@ -258,7 +265,7 @@ fn native_messages_hold_fields_of_lines_and_of_bytes() {
     binary.extend(5u64.to_le_bytes());
     binary.extend(b"a\nb\nc\nOTHER=1\n");
     let entry = native(&binary, true).unwrap();
-    assert_eq!(entry.message, "a\nb\nc");
+    assert_eq!(entry.message, b"a\nb\nc");
     assert_eq!(entry.priority, 3);
     assert_eq!(entry.identifier.as_deref(), Some("me"));
     assert_eq!(entry.unit.as_deref(), Some("x.service"));
@@ -279,11 +286,13 @@ fn a_stream_is_cut_into_lines() {
     let mut lines = Lines::default();
     let mut seen = Vec::new();
     for piece in ["one\ntw", "o\r\n\nthr", "ee"] {
-        lines.push(piece.as_bytes(), |line| seen.push(line.to_string()));
+        lines.push(piece.as_bytes(), |line| {
+            seen.push(std::str::from_utf8(line).unwrap().to_string())
+        });
     }
     assert_eq!(seen, ["one", "two", ""]);
-    lines.finish(|line| seen.push(line.to_string()));
-    lines.finish(|line| seen.push(line.to_string()));
+    lines.finish(|line| seen.push(std::str::from_utf8(line).unwrap().to_string()));
+    lines.finish(|line| seen.push(std::str::from_utf8(line).unwrap().to_string()));
     assert_eq!(seen[3..], ["three"]);
 
     let mut pieces = Vec::new();

@@ -294,7 +294,7 @@ impl Stream {
             };
             let ended = message.length == 0;
             let mut lines = Vec::new();
-            let mut line = |text: &str| lines.push(text.to_string());
+            let mut line = |text: &[u8]| lines.push(text.to_vec());
             match ended {
                 true => self.lines.finish(&mut line),
                 false => self.lines.push(&buffer[..message.length], &mut line),
@@ -315,9 +315,9 @@ impl Stream {
     }
 
     /// Returns whether the line makes sense where it stands.
-    fn line(&mut self, text: &str, pid: Option<Pid>, log: &mut Log) -> bool {
+    fn line(&mut self, text: &[u8], pid: Option<Pid>, log: &mut Log) -> bool {
         if let Some(header) = &mut self.header {
-            header.push(text.to_string());
+            header.push(String::from_utf8_lossy(text).into_owned());
             if header.len() == StreamHeader::LINES {
                 let Some(header) = StreamHeader::parse(header) else {
                     return false;
@@ -342,7 +342,7 @@ impl Stream {
                 identifier: self.identifier.clone(),
                 pid,
                 transport: Transport::Stdout,
-                message: text.to_string(),
+                message: text.to_vec(),
             });
         }
         true
