@@ -746,8 +746,8 @@ pub fn listxattr(target: XattrTarget, list: u64, size: u64) -> Result {
 }
 
 /// Whether the caller may read or change attribute `name` of `location`.
-/// `user.` attributes belong to the contents of regular files and
-/// directories, and follow their permission bits; `trusted.` ones take
+/// `user.` attributes on regular files, directories and sockets follow
+/// their permission bits. Attributes under `trusted.` take
 /// `CAP_SYS_ADMIN`, and without it are not there to read. The others are
 /// anyone's to read, and [`may_change_xattr`] says who changes them.
 fn may_use_xattr(caller: &Caller, location: &Path, name: &[u8], access: Access) -> Result<()> {
@@ -763,16 +763,22 @@ fn may_use_xattr(caller: &Caller, location: &Path, name: &[u8], access: Access) 
         return Ok(());
     }
     let meta = location.metadata();
-    if !matches!(meta.file_type, FileType::Regular | FileType::Directory) {
-        return Err(refused);
-    }
-    // Everyone may write to a directory such as `/tmp`, and only its owner
-    // to its attributes.
-    let sticky = meta.is_dir() && meta.perm & S_ISVTX != 0;
-    if sticky && access == Access::WRITE && !meta.owned_by(caller.cred) {
+    // Permission to write a socket or a sticky directory alone does not
+    // give permission to change its attributes.
+    let owner_only = match meta.file_type {
+        FileType::Regular => false,
+        FileType::Directory => meta.perm & S_ISVTX != 0,
+        FileType::Socket => true,
+        _ => return Err(refused),
+    };
+    if owner_only && access == Access::WRITE && !meta.owned_by(caller.cred) {
         return Err(Errno::EPERM);
     }
-    location.access(caller.cred, access)
+    location.access(caller.cred, access)?;
+    if meta.file_type == FileType::Socket && name == b"user." {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
 }
 
 /// Whether the caller may set attribute `name` of `location` to `value`, or
