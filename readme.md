@@ -133,6 +133,9 @@ cargo xtask run x86_64 --screen
 # the same with packages from nixpkgs, network, and no debug assertions
 cargo xtask run aarch64 --net --release --with python3,curl,git
 
+# a fresh nixos machine from your module, with the translator (docs/nixos.md)
+cargo xtask run aarch64 --nixos ./machine.nix
+
 # with an intel ethernet card
 cargo xtask run aarch64 --card e1000e
 cargo xtask run x86_64 --card igb

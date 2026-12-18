@@ -2,6 +2,40 @@
 
 A NixOS configuration boots on Epitaph, and on Linux, under systemd or under Epitaph's own service manager. The manager reads the unit files NixOS generated. NixOS itself is not patched: the manager goes in through the options `boot.systemdExecutable` and `systemd.package`, and a configuration that does not set them runs the systemd of nixpkgs.
 
+## Boot your own machine
+
+Save this as `machine.nix`. Use a throwaway password here because `initialPassword` puts it in the Nix store.
+
+```nix
+{ pkgs, foreignPkgs, ... }:
+{
+  system.stateVersion = "26.05";
+  users.users.root.initialPassword = "epitaph";
+  environment.systemPackages = [ pkgs.hello pkgs.curl ];
+  environment.etc."foreign/uname".source = "${foreignPkgs.coreutils}/bin/uname";
+}
+```
+
+```sh
+nix develop -c cargo xtask run aarch64 --nixos ./machine.nix
+nix develop -c cargo xtask run x86_64 --nixos ./machine.nix
+```
+
+Add `--accel native` to require hardware acceleration on a host of the same architecture. The default uses it when available. Log in as `root` with password `epitaph` on this terminal, or add `--screen` to use the console in a window.
+
+```sh
+hello
+uname -m
+/etc/foreign/uname -m
+poweroff
+```
+
+On aarch64 the two copies of `uname` print `aarch64` and `x86_64`. On x86_64 the order reverses. The flake gives each module `foreignPkgs`, nixpkgs for the other Linux architecture. The link in `/etc` brings the foreign program and its libraries onto the disk while leaving the native `uname` on PATH.
+
+Repeat `--nixos FILE` to combine modules. Paths are relative to the directory you run from. xtask adds `nixos/epitaph.nix` and the disk settings in `nixos/run.nix`. Your modules replace the test configuration. The manual and Nix itself default to off. Every run builds a fresh `build/<arch>/run-nixos.img`, so changes you make in the guest disappear on the next run. The machine defaults to 4 GiB of memory.
+
+Set packages and SSH access in the module. `--with` and `--ssh` conflict with `--nixos`. With `--net` or `--card`, QEMU forwards the printed port on 127.0.0.1 to guest port 22. For example, set `services.openssh.enable = true;`, configure a user with an authorized key and connect with `ssh -p 2222 user@127.0.0.1` if the printed port is 2222. A fresh disk also means fresh SSH host keys.
+
 ## The configuration
 
 | File | What it holds |
