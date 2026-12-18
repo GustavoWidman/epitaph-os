@@ -2,6 +2,12 @@
 
 use abi::{Personality, EM_AARCH64, EM_X86_64};
 
+/// This architecture.
+pub const HOST: Personality = if cfg!(target_arch = "x86_64") {
+    Personality::LinuxX86_64
+} else {
+    Personality::LinuxAarch64
+};
 pub const PERSONALITY: Personality = if cfg!(target_arch = "x86_64") {
     Personality::LinuxAarch64
 } else {
