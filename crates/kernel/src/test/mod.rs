@@ -21,6 +21,7 @@ mod smp;
 mod storage;
 mod uaccess;
 mod user_mm;
+mod walk;
 
 use alloc::vec::Vec;
 use core::{
@@ -38,6 +39,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("user_mm", user_mm::TESTS),
     ("uaccess", uaccess::TESTS),
     ("file_map", file_map::TESTS),
+    ("walk", walk::TESTS),
     ("exec", exec::TESTS),
     ("process", process::TESTS),
     ("cgroup", cgroup::TESTS),
