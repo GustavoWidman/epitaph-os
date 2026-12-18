@@ -9,4 +9,7 @@ expect root@nixos:~\]#
 send printf '\\n%s %s\\n' "$(uname -m)" "$(/etc/foreign/uname -m)"
 expect ^(aarch64 x86_64|x86_64 aarch64)$
 expect root@nixos:~\]#
+send nix-store --verify-path /run/current-system && getent group nixbld
+expect nixbld:[^:]*:[0-9]+:nixbld[0-9]+
+expect root@nixos:~\]#
 send poweroff
