@@ -93,7 +93,14 @@ pub(crate) fn build_test_disk(
     let profile = nix_store::build(&system.package(target))?;
     let mut tree = Tree::new();
     add_tests(&mut tree, system.suite(), deadline, tests)?;
-    build_disk(target, &disk_path(target, system), profile, programs, tree)
+    build_disk(
+        target,
+        &disk_path(target, system),
+        profile,
+        programs,
+        tree,
+        None,
+    )
 }
 
 /// Build a fresh system without the test service or its programs. Resolve
@@ -103,6 +110,7 @@ pub(crate) fn build_machine(
     modules: &[PathBuf],
     network: bool,
     image: &Path,
+    disk_size: Option<u64>,
 ) -> Result<(), String> {
     let mut files = Vec::new();
     for module in modules {
@@ -133,7 +141,7 @@ pub(crate) fn build_machine(
         if network { "true" } else { "false" },
     ])?;
     let programs = [("init".into(), build_service_manager(target)?)];
-    build_disk(target, image, profile, &programs, Tree::new())
+    build_disk(target, image, profile, &programs, Tree::new(), disk_size)
 }
 
 fn build_disk(
@@ -142,6 +150,7 @@ fn build_disk(
     profile: PathBuf,
     programs: &[(String, PathBuf)],
     mut tree: Tree,
+    disk_size: Option<u64>,
 ) -> Result<(), String> {
     for (name, permissions) in DIRECTORIES {
         tree.insert(name.to_string(), Node::directory(permissions));
@@ -165,5 +174,6 @@ fn build_disk(
             path_as_str(&path)?.trim_start_matches('/'),
         )?;
     }
-    write_disk(image, &tree, &Size::of(&tree, ROOM)).map(drop)
+    let size = Size::of(&tree, ROOM, disk_size)?;
+    write_disk(image, &tree, &size).map(drop)
 }

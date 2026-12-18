@@ -87,6 +87,24 @@ mod tests {
     use clap::error::ErrorKind;
 
     #[test]
+    fn disk_size_requires_a_root_disk() {
+        let run = ["xtask", "run", "aarch64", "--disk-size"];
+        let parse = |more: &[&str]| Cli::try_parse_from(run.iter().chain(more));
+        assert!(parse(&["16G", "--nixos", "machine.nix"]).is_ok());
+        assert!(parse(&["512M", "--with", "curl"]).is_ok());
+        assert_eq!(
+            parse(&["16G"]).err().unwrap().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        for value in ["", "0G", "1.5G", "M", "512MB", "18446744073709551615G"] {
+            assert_eq!(
+                parse(&[value, "--with", "curl"]).err().unwrap().kind(),
+                ErrorKind::ValueValidation
+            );
+        }
+    }
+
+    #[test]
     fn nixos_takes_multiple_modules_but_no_package_disk() {
         let run = ["xtask", "run", "aarch64", "--nixos", "machine.nix"];
         let parse = |more: &[&str]| Cli::try_parse_from(run.iter().chain(more));
