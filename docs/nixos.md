@@ -21,6 +21,8 @@ nix develop -c cargo xtask run aarch64 --nixos ./machine.nix
 nix develop -c cargo xtask run x86_64 --nixos ./machine.nix
 ```
 
+Add `--disk-size 16G` to `--nixos` or `--with` for a 16 GiB root filesystem. Free space in the sparse image takes no space on the host until written.
+
 Add `--accel native` to require hardware acceleration on a host of the same architecture. The default uses it when available. Log in as `root` with password `epitaph` on this terminal, or add `--screen` to use the console in a window.
 
 ```sh

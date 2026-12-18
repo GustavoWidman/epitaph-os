@@ -135,6 +135,7 @@ cargo xtask run aarch64 --net --release --with python3,curl,git
 
 # a fresh nixos machine from your module, with the translator (docs/nixos.md)
 cargo xtask run aarch64 --nixos ./machine.nix
+cargo xtask run aarch64 --nixos ./machine.nix --disk-size 16G
 
 # with an intel ethernet card
 cargo xtask run aarch64 --card e1000e
