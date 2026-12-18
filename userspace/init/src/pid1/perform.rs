@@ -576,6 +576,9 @@ impl Init {
         drop(handed);
         drop(report);
         self.children.insert(pid, spawn.unit);
+        if let Some(id) = spawn.exec.utmp_id.filter(|_| is_program) {
+            self.utmp.insert(pid, id);
+        }
         if let Some(pipe) = executed {
             let unit = spawn.unit;
             self.add_or_say(Source::Executed { unit, pid, pipe });

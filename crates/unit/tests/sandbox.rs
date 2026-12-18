@@ -572,3 +572,17 @@ fn user_namespaces_map_what_is_asked() {
     assert_eq!(id_map(PrivateUsers::Identity, 5).unwrap(), "0 0 65536\n");
     assert_eq!(id_map(PrivateUsers::Full, 5).unwrap(), "0 0 4294967295\n");
 }
+
+#[test]
+fn utmp_identifiers_use_the_last_four_bytes_of_the_expanded_name() {
+    let tree = Tree::units(&[(
+        "getty@.service",
+        "[Service]\nExecStart=/getty\nUtmpIdentifier=%I",
+    )]);
+    assert_eq!(
+        exec_of(tree.load("getty@ttyAMA0.service")).utmp_id,
+        Some(*b"AMA0")
+    );
+    assert_eq!(exec("UtmpIdentifier=x").utmp_id, Some(*b"x\0\0\0"));
+    assert_eq!(exec("UtmpIdentifier=tty1\nUtmpIdentifier=").utmp_id, None);
+}
