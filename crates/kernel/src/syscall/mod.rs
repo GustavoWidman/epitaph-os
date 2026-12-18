@@ -6,7 +6,7 @@ pub(crate) mod advice;
 mod aio;
 pub(crate) mod attr;
 mod barrier;
-mod bpf;
+pub(crate) mod bpf;
 mod control;
 mod cred;
 pub(crate) mod direct;

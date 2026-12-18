@@ -3,6 +3,7 @@
 mod maps;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, sync::Weak, vec::Vec};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use ::bpf::{
     device::{self, Instruction, Refused, MAX_INSTRUCTIONS},
@@ -64,6 +65,34 @@ const WORDS: usize = 42;
 const INFO_WORDS: usize = 58;
 /// The largest size of either that a newer program may pass.
 const MAX_SIZE: usize = 4096;
+
+/// `BPF_MAXINSNS`, the instruction limit for unprivileged `BPF_PROG_LOAD`.
+const UNPRIVILEGED_MAX_INSTRUCTIONS: usize = 4096;
+
+/// `kernel.unprivileged_bpf_disabled`: 0 allows unprivileged `bpf()` where the
+/// object type permits it, 1 disables it until reboot, and 2 disables it while
+/// allowing later changes. Defaults to 2, matching Linux with
+/// `CONFIG_BPF_UNPRIV_DEFAULT_OFF`.
+static UNPRIVILEGED_DISABLED: AtomicU32 = AtomicU32::new(2);
+
+/// The current value of `kernel.unprivileged_bpf_disabled`.
+pub(crate) fn unprivileged_disabled() -> u32 {
+    UNPRIVILEGED_DISABLED.load(Ordering::Relaxed)
+}
+
+/// Sets `kernel.unprivileged_bpf_disabled` to 0, 1 or 2, for a caller that
+/// has `CAP_SYS_ADMIN`. Once it is 1 it stays 1.
+pub(crate) fn set_unprivileged_disabled(value: u32) -> core::result::Result<(), Errno> {
+    if value > 2 {
+        return Err(Errno::EINVAL);
+    }
+    UNPRIVILEGED_DISABLED
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            (current != 1 || value == 1).then_some(value)
+        })
+        .map(|_| ())
+        .map_err(|_| Errno::EPERM)
+}
 
 /// The programs there are, by number.
 static LOADED: SpinLock<Loaded> = SpinLock::new(Loaded {
@@ -191,16 +220,26 @@ fn capable(capability: Capability) -> bool {
 
 fn load(attributes: &Attributes) -> Result {
     let (kind, count) = (attributes.word(0), attributes.word(4) as usize);
+    attributes.end_at(72)?;
     if attributes.word(44) & !ALIGNMENT != 0 {
         return Err(Errno::EINVAL);
     }
-    if !capable(Capability::Bpf) {
+    let bpf_cap = capable(Capability::Bpf);
+    if unprivileged_disabled() != 0 && !bpf_cap {
         return Err(Errno::EPERM);
     }
-    if count == 0 || count > MAX_INSTRUCTIONS {
+    let limit = if bpf_cap {
+        MAX_INSTRUCTIONS
+    } else {
+        UNPRIVILEGED_MAX_INSTRUCTIONS
+    };
+    if count == 0 || count > limit {
         return Err(Errno::E2BIG);
     }
-    if !capable(Capability::NetAdmin) {
+    if kind != SKB_PROGRAM && !bpf_cap {
+        return Err(Errno::EPERM);
+    }
+    if kind == DEVICE_PROGRAM && !capable(Capability::NetAdmin) {
         return Err(Errno::EPERM);
     }
     // The legacy skb programs may be attached in either direction.
@@ -210,7 +249,6 @@ fn load(attributes: &Attributes) -> Result {
     {
         return Err(Errno::EINVAL);
     }
-    attributes.end_at(72)?;
     let bytes = uaccess::read_vec(attributes.long(8), count * Instruction::SIZE)?;
     let (chunks, _) = bytes.as_chunks();
     let instructions = chunks.iter().copied().map(Instruction::decode).collect();
