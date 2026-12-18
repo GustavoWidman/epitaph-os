@@ -6,6 +6,24 @@ use crate::commands::{self, Flavor};
 use crate::gen_abi;
 use crate::platform::Target;
 
+/// Bytes in a QEMU size such as `512M` or `2G`.
+pub(crate) fn bytes_of(size: &str) -> Result<u64, String> {
+    let bad = || format!("expected a positive size such as 512M or 16G, got {size}");
+    let (number, unit) = size
+        .split_at_checked(size.len().saturating_sub(1))
+        .ok_or_else(bad)?;
+    let factor = match unit {
+        "M" => 1 << 20,
+        "G" => 1 << 30,
+        _ => return Err(bad()),
+    };
+    let number: u64 = number.parse().map_err(|_| bad())?;
+    number
+        .checked_mul(factor)
+        .filter(|&n| n > 0)
+        .ok_or_else(bad)
+}
+
 #[derive(Parser)]
 #[command(disable_version_flag = true, arg_required_else_help = true)]
 pub(crate) struct Cli {

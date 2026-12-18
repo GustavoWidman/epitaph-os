@@ -10,6 +10,7 @@ use std::path::Path;
 
 use crate::monitor::{Commands, Monitor};
 use crate::platform::Target;
+use crate::utils::cli::bytes_of;
 use crate::utils::path_as_str;
 
 const PREFIX: &str = "\x1eEPM ";
@@ -78,19 +79,6 @@ fn memory_base(target: Target) -> u64 {
         Target::X86_64 => 0,
         Target::Aarch64 => 1 << 30,
     }
-}
-
-/// How much `memory` is, as QEMU's `-m` takes it.
-fn bytes_of(memory: &str) -> Result<u64, String> {
-    let bad = || format!("no size of a machine's memory: {memory}");
-    let (number, unit) = memory.split_at_checked(memory.len() - 1).ok_or_else(bad)?;
-    let shift = match unit {
-        "M" => 20,
-        "G" => 30,
-        _ => return Err(bad()),
-    };
-    let number: u64 = number.parse().map_err(|_| bad())?;
-    Ok(number << shift)
 }
 
 #[cfg(test)]
