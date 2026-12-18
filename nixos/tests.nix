@@ -25,6 +25,7 @@ in
     locations."/".return = ''200 "hidden\n"'';
   };
   # The programs that start it, a line each.
+  environment.etc."reference-tmpfiles".source = "${pkgs.systemd}/bin/systemd-tmpfiles";
   environment.etc."firewall-nftables".text =
     lib.concatLines other.config.systemd.services.nftables.serviceConfig.ExecStart;
 
@@ -61,7 +62,7 @@ in
       # A target comes after what it wants, unless that says otherwise.
       DefaultDependencies = false;
     };
-    path = [ pkgs.attr pkgs.nftables pkgs.openssh ];
+    path = [ pkgs.attr pkgs.e2fsprogs pkgs.nftables pkgs.openssh ];
     serviceConfig = {
       Type = "oneshot";
       ExecStart = "/usr/lib/epitaph/runner";

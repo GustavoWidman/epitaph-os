@@ -50,8 +50,8 @@ pub enum Kind {
     /// `Z`: also of all below.
     AdjustTree,
     /// `t`, `T`, `h`, `H`, `a` and `A`: extended attributes, file attributes
-    /// and access control lists, which are not set.
-    Unsupported,
+    /// and access control lists. Upper case descends into directories.
+    Attributes(char),
 }
 
 impl Kind {
@@ -184,7 +184,7 @@ fn item(line: &str, context: &Context<'_>) -> Result<Item, String> {
         'R' => Kind::RemoveTree,
         'z' => Kind::Adjust,
         'Z' => Kind::AdjustTree,
-        't' | 'T' | 'h' | 'H' | 'a' | 'A' => Kind::Unsupported,
+        't' | 'T' | 'h' | 'H' | 'a' | 'A' => Kind::Attributes(letter),
         _ => return Err(format!("no such type: {letter}")),
     };
     let path = expand(&path)?;
@@ -246,7 +246,9 @@ fn item(line: &str, context: &Context<'_>) -> Result<Item, String> {
         item.argument = Some(expand(&argument)?);
     }
     match (kind, &item.argument) {
-        (Kind::Write | Kind::Device { .. }, None) => Err("it needs an argument".to_string()),
+        (Kind::Write | Kind::Device { .. } | Kind::Attributes(_), None) => {
+            Err("it needs an argument".to_string())
+        }
         (Kind::Device { .. }, Some(numbers)) if device(numbers).is_none() => {
             Err(format!("not a device number: {numbers}"))
         }
