@@ -18,7 +18,28 @@ const LINKS_MAX: usize = 32;
 /// A file, or a link itself, whatever its name leads to by now.
 pub struct Held(File);
 
+impl From<File> for Held {
+    fn from(file: File) -> Self {
+        Self(file)
+    }
+}
+
 impl Held {
+    /// Change the held inode, including a symlink itself, without a second lookup.
+    pub fn chown(&self, user: Option<u32>, group: Option<u32>) -> io::Result<()> {
+        // SAFETY: the empty path selects the open descriptor.
+        sys::check(unsafe {
+            libc::fchownat(
+                self.0.as_raw_fd(),
+                c"".as_ptr(),
+                user.unwrap_or(u32::MAX),
+                group.unwrap_or(u32::MAX),
+                libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            )
+        })
+        .map(drop)
+    }
+
     /// Holds what is at `path`. A link there is not followed.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Held> {
         // musl counts `O_PATH` to the access mode, which the standard library

@@ -321,3 +321,14 @@ pub fn path_matches(glob: &str, path: &str) -> bool {
         }
     }
 }
+
+/// Numeric user and group IDs do not require an account database entry.
+/// Both widths of the all-ones sentinel are reserved by systemd.
+pub fn numeric_id(text: &str) -> Option<u32> {
+    if (text.starts_with('0') && text.len() > 1) || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse()
+        .ok()
+        .filter(|id| !matches!(*id, 65535 | u32::MAX))
+}
