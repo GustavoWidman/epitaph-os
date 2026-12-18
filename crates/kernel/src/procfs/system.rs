@@ -39,6 +39,7 @@ use crate::{
     sched,
     sync::IrqSpinLock,
     syscall::{
+        bpf,
         inet::{BufferLimit, RECEIVE_BUFFER, SEND_BUFFER},
         keys,
     },
@@ -743,6 +744,13 @@ static SYS_KERNEL: Table = Table {
         ),
         ("tainted", Entry::File(|| line(0))),
         ("threads-max", Entry::File(|| line(65536))),
+        (
+            "unprivileged_bpf_disabled",
+            Entry::Control(
+                || line(bpf::unprivileged_disabled().into()),
+                set_unprivileged_bpf_disabled,
+            ),
+        ),
         ("version", Entry::File(|| text(VERSION))),
         ("yama", Entry::Dir(&SYS_KERNEL_YAMA)),
     ],
@@ -970,6 +978,11 @@ fn set_modprobe(text: &[u8]) -> vfs::Result<()> {
 fn set_dmesg_restrict(text: &[u8]) -> vfs::Result<()> {
     process::require(Capability::SysAdmin)?;
     set_within(&log::RESTRICTED, 0..=1, text)
+}
+
+fn set_unprivileged_bpf_disabled(text: &[u8]) -> vfs::Result<()> {
+    process::require(Capability::SysAdmin)?;
+    bpf::set_unprivileged_disabled(number(text)?)
 }
 
 /// `/proc/sys/kernel/printk`.

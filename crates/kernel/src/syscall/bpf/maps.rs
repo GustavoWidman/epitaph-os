@@ -263,18 +263,29 @@ impl FileOps for Table {
 }
 
 pub(super) fn create(attr: &Attributes) -> Result {
-    if !capable(Capability::Bpf) {
-        return Err(Errno::EPERM);
-    }
     attr.end_at(44)?;
-    let (key, value, limit) = (attr.word(4) as usize, attr.word(8) as usize, attr.word(12));
+    let (kind, key, value, limit, flags) = (
+        attr.word(0),
+        attr.word(4) as usize,
+        attr.word(8) as usize,
+        attr.word(12),
+        attr.word(16),
+    );
     if limit == 0 || value == 0 || attr.long(20) != 0 {
         return Err(Errno::EINVAL);
     }
+    match (kind, flags) {
+        (ARRAY, 0) if key == 4 => {}
+        (LPM_TRIE, NO_PREALLOC) if (5..=20).contains(&key) && value <= 65536 => {}
+        _ => return Err(Errno::EINVAL),
+    }
+    if !capable(Capability::Bpf) && (super::unprivileged_disabled() != 0 || kind != ARRAY) {
+        return Err(Errno::EPERM);
+    }
     let name = name(attr, 28)?;
-    let data = match (attr.word(0), attr.word(16)) {
-        (ARRAY, 0) if key == 4 => {
-            let count = value.div_ceil(8) * limit as usize;
+    let data = match kind {
+        ARRAY => {
+            let count = value.div_ceil(8).saturating_mul(limit as usize);
             if count > 8 * 1024 * 1024 {
                 return Err(Errno::ENOMEM);
             }
@@ -283,10 +294,7 @@ pub(super) fn create(attr: &Attributes) -> Result {
             words.resize_with(count, AtomicU64::default);
             Data::Array(Arc::new(words))
         }
-        (LPM_TRIE, NO_PREALLOC) if (5..=20).contains(&key) && value <= 65536 => {
-            Data::Trie(IrqSpinLock::default(), Arc::default())
-        }
-        _ => return Err(Errno::EINVAL),
+        _ => Data::Trie(IrqSpinLock::default(), Arc::default()),
     };
     let id = LAST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let table = Arc::new(Table {
