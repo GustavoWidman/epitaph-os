@@ -1,6 +1,8 @@
 //! `systemd-tmpfiles`: makes, adjusts, cleans and removes what `tmpfiles.d`
 //! says.
 
+mod attributes;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
@@ -59,7 +61,6 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
         items: &items,
         users: HashMap::new(),
         groups: HashMap::new(),
-        unsupported: 0,
     };
     for (wanted, step) in [
         (request.remove, Step::Remove),
@@ -86,10 +87,6 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
                 }
             }
         }
-    }
-    if run.unsupported > 0 {
-        let count = run.unsupported;
-        eprintln!("<6>not applied: {count} lines that set attributes or access control lists");
     }
     status
 }
@@ -185,7 +182,6 @@ struct Run<'a> {
     items: &'a [Item],
     users: HashMap<String, u32>,
     groups: HashMap<String, u32>,
-    unsupported: usize,
 }
 
 fn problem(text: String) -> io::Error {
@@ -363,10 +359,9 @@ impl Run<'_> {
             }
             Kind::Adjust => self.each(item, |run, path| run.adjust(item, path, false, 0)),
             Kind::AdjustTree => self.each(item, |run, path| run.adjust_tree(item, path)),
-            Kind::Unsupported => {
-                self.unsupported += 1;
-                Ok(())
-            }
+            Kind::Attributes(letter) => self.each(item, |_, path| {
+                attributes::apply(item, &Held::open(path)?, letter)
+            }),
             Kind::Exclude | Kind::ExcludeAlone | Kind::Remove | Kind::RemoveTree => Ok(()),
         }
     }
@@ -563,7 +558,7 @@ impl Run<'_> {
                 path_matches(&item.path, &name)
                     && !matches!(
                         item.kind,
-                        Kind::Adjust | Kind::AdjustTree | Kind::Unsupported
+                        Kind::Adjust | Kind::AdjustTree | Kind::Attributes(_)
                     )
             });
             let keeps = found.dev() != device || found.is_dir() && is_locked(&held);
