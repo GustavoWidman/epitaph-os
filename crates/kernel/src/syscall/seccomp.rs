@@ -19,7 +19,7 @@ use crate::{
     log,
     process::{
         self, current,
-        seccomp::{self, Action, Answer, Filter, Listener, Mode, Notifier, Refusal},
+        seccomp::{self, Action, Answer, Call, Filter, Listener, Mode, Notifier, Refusal},
         signal, trace, ExitStatus,
     },
     uaccess,
@@ -107,10 +107,17 @@ fn filter(flags: FilterFlags, argument: u64) -> Result {
 /// those up or hold `CAP_SYS_ADMIN`.
 fn read_filter(address: u64, logs: bool, notifier: Option<Arc<Notifier>>) -> Result<Filter> {
     let listing = Listing::read(address)?;
-    if !current().thread().no_new_privs() && !process::cred().capable_here(Capability::SysAdmin) {
+    let current = current();
+    let thread = current.thread();
+    if !thread.no_new_privs() && !process::cred().capable_here(Capability::SysAdmin) {
         return Err(Errno::EACCES);
     }
-    Filter::new(listing.instructions()?, logs, notifier)
+    Filter::new(
+        listing.instructions()?,
+        logs,
+        notifier,
+        thread.personality(),
+    )
 }
 
 /// Whether the call in `frame` may run as far as the thread's filters go.
@@ -147,14 +154,15 @@ fn judge(personality: Personality, frame: &mut TrapFrame, mode: Mode, asks: bool
                 core: false,
             });
         }
-        Mode::Filter => current()
-            .thread()
-            .judge(&describe(personality, number, frame)),
+        Mode::Filter => {
+            let mut call = Call::new(personality, describe(personality, number, frame));
+            current().thread().judge(&mut call)
+        }
     };
     match action {
         Action::Allow => return true,
         Action::Log => {
-            report(number, "is logged");
+            report(personality, number, "is logged");
             return true;
         }
         // The tracer saw the call already.
@@ -173,8 +181,8 @@ fn judge(personality: Personality, frame: &mut TrapFrame, mode: Mode, asks: bool
                 && frame.syscall_number() as i32 >= 0
                 && judge(personality, frame, mode, false);
         }
-        Action::Ask(notifier) => {
-            let answer = notifier.ask(&describe(personality, number, frame));
+        Action::Ask(notifier, call) => {
+            let answer = notifier.ask(&call);
             match answer {
                 Ok(Answer::Continue) => return true,
                 Ok(Answer::Return(value)) => frame.set_return(value),
@@ -188,14 +196,14 @@ fn judge(personality: Personality, frame: &mut TrapFrame, mode: Mode, asks: bool
             signal::force(filtered(personality, number, data, frame));
         }
         Action::KillThread(_) if process_has_others() => {
-            report(number, "ends its thread");
+            report(personality, number, "ends its thread");
             process::exit_thread(ExitStatus::Killed {
                 signal: Signal::SIGSYS,
                 core: false,
             })
         }
         Action::KillThread(data) | Action::KillProcess(data) => {
-            report(number, "ends its process");
+            report(personality, number, "ends its process");
             frame.restore_return();
             signal::die(frame, filtered(personality, number, data, frame))
         }
@@ -203,11 +211,14 @@ fn judge(personality: Personality, frame: &mut TrapFrame, mode: Mode, asks: bool
     false
 }
 
-/// The signal for call `number`, which a filter refused with `data`.
+/// The signal for call `number`, which a filter refused with `data`. It
+/// names the call as the caller made it, whatever ABI the filter saw it in:
+/// the handler that gets it is the caller's, and makes sense of it with the
+/// caller's registers.
 fn filtered(personality: Personality, number: u32, data: u16, frame: &TrapFrame) -> Siginfo {
     let mut info = signal::info_fault(Signal::SIGSYS, SYS_SECCOMP, frame.pc());
     info.si_errno = data.into();
-    info._sifields[1] = u64::from(number) | u64::from(audit_arch(personality)) << 32;
+    info._sifields[1] = u64::from(number) | u64::from(personality.audit_arch()) << 32;
     info
 }
 
@@ -217,19 +228,11 @@ fn process_has_others() -> bool {
         .with_threads(|threads| threads.len() > 1)
 }
 
-/// `AUDIT_ARCH_*`: the ELF machine, 64 bits, little-endian.
-pub(super) fn audit_arch(personality: Personality) -> u32 {
-    match personality {
-        Personality::LinuxX86_64 => 0xc000_003e,
-        Personality::LinuxAarch64 => 0xc000_00b7,
-    }
-}
-
 fn describe(personality: Personality, number: u32, frame: &TrapFrame) -> SeccompData {
     let halves = |value: u64| [value as u32, (value >> 32) as u32];
     let [pc_low, pc_high] = halves(frame.pc());
     let mut data = [0; 16];
-    data[..4].copy_from_slice(&[number, audit_arch(personality), pc_low, pc_high]);
+    data[..4].copy_from_slice(&[number, personality.audit_arch(), pc_low, pc_high]);
     let arguments = data[4..].as_chunks_mut().0;
     for (words, argument) in arguments.iter_mut().zip(frame.syscall_args()) {
         *words = halves(argument);
@@ -238,8 +241,10 @@ fn describe(personality: Personality, number: u32, frame: &TrapFrame) -> Seccomp
 }
 
 /// Says on the console what a filter did, a few times a second at most: a
-/// process could ask for a line with every call.
-fn report(number: u32, what: &str) {
+/// process could ask for a line with every call. The line names the call
+/// as the process made it, with its architecture, as Linux's audit records
+/// do.
+fn report(personality: Personality, number: u32, what: &str) {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     const PER_SECOND: u64 = 5;
@@ -251,9 +256,10 @@ fn report(number: u32, what: &str) {
     }
     if LINES.fetch_add(1, Ordering::Relaxed) < PER_SECOND {
         let pid = current().process().pid();
+        let arch = personality.audit_arch();
         log!(
             Notice,
-            "Epitaph seccomp pid={pid} system call {number} {what}"
+            "Epitaph seccomp pid={pid} arch={arch:#x} system call {number} {what}"
         );
     }
 }
