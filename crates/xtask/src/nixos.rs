@@ -105,13 +105,11 @@ pub(crate) fn build_test_disk(
 
 /// Build a fresh system without the test service or its programs. Resolve
 /// the modules before nix changes to the workspace to read the flake.
-pub(crate) fn build_machine(
+pub(crate) fn build_profile(
     target: Target,
     modules: &[PathBuf],
     network: bool,
-    image: &Path,
-    disk_size: Option<u64>,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let mut files = Vec::new();
     for module in modules {
         let file = module
@@ -126,7 +124,7 @@ pub(crate) fn build_machine(
         }
         files.push(path.to_owned());
     }
-    let profile = nix_store::build_with(&[
+    nix_store::build_with(&[
         "--impure",
         "--file",
         "nixos/run.nix",
@@ -139,7 +137,29 @@ pub(crate) fn build_machine(
         "--arg",
         "network",
         if network { "true" } else { "false" },
-    ])?;
+    ])
+}
+
+/// Resolve a result link on the host so the guest profile names the store path.
+pub(crate) fn prebuilt(path: &Path) -> Result<PathBuf, String> {
+    let profile = path
+        .canonicalize()
+        .map_err(|err| format!("cannot resolve {}: {err}", path.display()))?;
+    if !profile.join("init").is_file() {
+        return Err(format!(
+            "expected a NixOS system with init: {}",
+            path.display()
+        ));
+    }
+    Ok(profile)
+}
+
+pub(crate) fn build_machine(
+    target: Target,
+    profile: PathBuf,
+    image: &Path,
+    disk_size: Option<u64>,
+) -> Result<(), String> {
     let programs = [("init".into(), build_service_manager(target)?)];
     build_disk(target, image, profile, &programs, Tree::new(), disk_size)
 }

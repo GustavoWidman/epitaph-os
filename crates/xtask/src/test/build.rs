@@ -166,7 +166,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             .filter(|path| uses(path.clone()))
         {
             let module = workspace_root().join("tests/console/nixos-login.nix");
-            nixos::build_machine(target, &[module], true, &image, None)?;
+            let profile = nixos::build_profile(target, &[module], true)?;
+            nixos::build_machine(target, profile, &image, None)?;
         }
         let systems: Vec<System> = System::ALL
             .into_iter()

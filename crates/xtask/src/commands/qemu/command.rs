@@ -128,7 +128,7 @@ pub(crate) struct RunOptions {
     /// Memory of the machine, as `2G` or `512M`: 512M, or 4G with packages or NixOS.
     #[arg(long)]
     memory: Option<String>,
-    /// Size of the root filesystem with --nixos or --with, as `512M` or `16G`.
+    /// Size of the root filesystem with NixOS or --with, as `512M` or `16G`.
     #[arg(long, value_name = "SIZE", value_parser = bytes_of, requires = "root")]
     disk_size: Option<u64>,
     /// The device the disks are on, when the boot disk is not on the
@@ -136,7 +136,7 @@ pub(crate) struct RunOptions {
     #[arg(long, value_enum)]
     disk: Option<DiskDevice>,
     /// Give the machine a network card on QEMU's user network. With
-    /// --nixos, also forward a port on localhost to port 22.
+    /// NixOS, also forward a port on localhost to port 22.
     #[arg(long)]
     net: bool,
     /// Choose the PCI network card. Implies --net.
@@ -149,6 +149,9 @@ pub(crate) struct RunOptions {
     /// Boot a fresh NixOS disk on every run. Repeat for more module files.
     #[arg(long, value_name = "FILE", group = "root", conflicts_with = "ssh")]
     nixos: Vec<PathBuf>,
+    /// Boot a fresh disk from a prebuilt NixOS system (system.build.toplevel).
+    #[arg(long, value_name = "PATH", group = "root", conflicts_with = "ssh")]
+    nixos_system: Option<PathBuf>,
     /// Run sshd, for this host alone to log in as root without a password.
     /// Implies `--net` and `--with openssh`, and the machine says how to
     /// reach it.
@@ -171,7 +174,7 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     if options.ssh {
         packages.push(ssh::PACKAGE.to_string());
     }
-    let has_nixos = !options.nixos.is_empty();
+    let has_nixos = options.nixos_system.is_some() || !options.nixos.is_empty();
     let has_root = has_nixos || !packages.is_empty();
     let memory = match has_root {
         true => DISK_MEMORY,
@@ -203,13 +206,11 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
         let initramfs = build_disk_initramfs(target, "run", &[])?;
         let root = if has_nixos {
             let image = build_dir(target).join("run-nixos.img");
-            nixos::build_machine(
-                target,
-                &options.nixos,
-                card.is_some(),
-                &image,
-                options.disk_size,
-            )?;
+            let profile = match &options.nixos_system {
+                Some(path) => nixos::prebuilt(path)?,
+                None => nixos::build_profile(target, &options.nixos, card.is_some())?,
+            };
+            nixos::build_machine(target, profile, &image, options.disk_size)?;
             image
         } else {
             let store = fetch_packages(target, &packages)?;
