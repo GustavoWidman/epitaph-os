@@ -433,3 +433,28 @@ fn the_source_limit_counts_live_connections_of_each_peer() {
         assert_eq!(world.open_connections.len(), 2);
     }
 }
+
+#[test]
+fn socket_attributes_expand_reset_and_report_kernel_refusals() {
+    let mut world = World::new(&[
+        ("a.socket",&socket("ListenStream=/run/a\nXAttrEntryPoint=user.%p=%n\nXAttrListen=user.a=old\nXAttrListen=\nXAttrListen=user.b=one=two\nXAttrAccept=trusted.a=x\nXAttrAccept=user.c=")),
+        ("a.service", DAEMON),
+    ]);
+    world.start("a.socket");
+    let id = world.id("a.socket");
+    let unit::config::Body::Socket(socket) = &world.manager.config(id).body else {
+        panic!()
+    };
+    assert_eq!(
+        socket.xattr_entry_point,
+        [("user.a".into(), "a.socket".into())]
+    );
+    assert_eq!(socket.xattr_listen, [("user.b".into(), "one=two".into())]);
+    assert_eq!(socket.xattr_accept, [("user.c".into(), "".into())]);
+    assert!(world.manager.refused(id, "XAttrListen"));
+    assert!(!world.manager.refused(id, "XAttrListen"));
+    assert_eq!(
+        world.property("a.socket", "SettingsNotApplied"),
+        "XAttrListen"
+    );
+}

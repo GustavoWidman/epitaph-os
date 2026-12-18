@@ -451,6 +451,8 @@ struct Entry {
     conditions: Option<bool>,
     /// The 128-bit ID of its current or last run.
     invocation: String,
+    /// Settings the running kernel refused for this invocation.
+    refused: Vec<&'static str>,
 }
 
 pub struct Manager<F> {
@@ -671,6 +673,7 @@ impl<F: Files> Manager<F> {
             checking: false,
             conditions: None,
             invocation: String::new(),
+            refused: Vec::new(),
         });
         for name in aliases.into_iter().chain([name.clone(), canonical]) {
             self.names.insert(name, id);
@@ -1197,6 +1200,7 @@ impl<F: Files> Manager<F> {
     }
 
     fn start_body(&mut self, unit: UnitId) -> Result<(), JobResult> {
+        self.units[unit].refused.clear();
         self.report_not_applied(unit);
         self.new_invocation(unit);
         match &self.units[unit].state {
@@ -1209,6 +1213,16 @@ impl<F: Files> Manager<F> {
             State::Path(_) => self.path_start(unit),
         }
         Ok(())
+    }
+
+    /// Returns true on the first refusal, so the caller can log it once.
+    pub fn refused(&mut self, unit: UnitId, setting: &'static str) -> bool {
+        let refused = &mut self.units[unit].refused;
+        if refused.contains(&setting) {
+            return false;
+        }
+        refused.push(setting);
+        true
     }
 
     /// Says once what the unit asks for and will not get.

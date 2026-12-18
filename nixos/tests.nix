@@ -61,7 +61,7 @@ in
       # A target comes after what it wants, unless that says otherwise.
       DefaultDependencies = false;
     };
-    path = [ pkgs.nftables pkgs.openssh ];
+    path = [ pkgs.attr pkgs.nftables pkgs.openssh ];
     serviceConfig = {
       Type = "oneshot";
       ExecStart = "/usr/lib/epitaph/runner";

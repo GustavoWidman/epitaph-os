@@ -53,6 +53,33 @@ impl Init {
             } => {
                 let result = match self.listen(&name, &socket, &joins) {
                     Ok(open) => {
+                        for ((fd, _), listen) in open.iter().zip(&socket.listen) {
+                            use unit::config::socket::Listen;
+                            if !matches!(
+                                listen,
+                                Listen::Stream(_) | Listen::Datagram(_) | Listen::Sequential(_)
+                            ) {
+                                continue;
+                            }
+                            self.socket_attributes(
+                                unit,
+                                &name,
+                                "XAttrListen",
+                                fd,
+                                None,
+                                &socket.xattr_listen,
+                            );
+                            if let Some(path) = listen.path() {
+                                self.socket_attributes(
+                                    unit,
+                                    &name,
+                                    "XAttrEntryPoint",
+                                    fd,
+                                    Some(path),
+                                    &socket.xattr_entry_point,
+                                );
+                            }
+                        }
                         let tokens = Vec::new();
                         self.sockets.insert(name, Listening { open, tokens });
                         Ok(())
@@ -71,6 +98,17 @@ impl Init {
                     let mut open = listening.open.iter();
                     open.find_map(|(fd, _)| sys::accept(fd, 0).ok())
                 })?;
+                if let unit::config::Body::Socket(socket) = &self.manager.config(unit).body {
+                    let attributes = socket.xattr_accept.clone();
+                    self.socket_attributes(
+                        unit,
+                        &name,
+                        "XAttrAccept",
+                        &connection,
+                        None,
+                        &attributes,
+                    );
+                }
                 let peer = if identify {
                     match sockets::peer(&connection) {
                         Ok(peer) => Some(peer),
@@ -290,6 +328,47 @@ impl Init {
         }
         let [uid, gid] = gone;
         Owner { uid, gid }.remove_ipc();
+    }
+
+    fn socket_attributes(
+        &mut self,
+        unit: UnitId,
+        name: &Name,
+        key: &'static str,
+        fd: &OwnedFd,
+        path: Option<&str>,
+        attributes: &[(String, String)],
+    ) {
+        for (attr, value) in attributes {
+            let attr = sys::c_string(attr);
+            // SAFETY: names are NUL-terminated and value has the given byte length.
+            let result = unsafe {
+                match path {
+                    Some(path) => libc::lsetxattr(
+                        sys::c_string(path).as_ptr(),
+                        attr.as_ptr(),
+                        value.as_ptr().cast(),
+                        value.len(),
+                        0,
+                    ),
+                    None => libc::fsetxattr(
+                        fd.as_raw_fd(),
+                        attr.as_ptr(),
+                        value.as_ptr().cast(),
+                        value.len(),
+                        0,
+                    ),
+                }
+            };
+            if result < 0 && self.manager.refused(unit, key) {
+                let error = io::Error::last_os_error();
+                self.log.say(
+                    Some(name),
+                    5,
+                    format!("settings not applied: {key} ({error})"),
+                );
+            }
+        }
     }
 
     /// Opens the sockets of a unit, in its network namespace if it has one.
