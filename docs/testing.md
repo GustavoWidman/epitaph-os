@@ -24,6 +24,7 @@ nix develop -c cargo xtask test server --release       # NixOS as a server, unde
 nix develop -c cargo xtask test user --cpus 1          # only the boots with one CPU
 nix develop -c cargo xtask test --list                 # what would run
 nix develop -c cargo xtask test user::call_bench --profile --arch aarch64  # where its time goes
+nix develop -c cargo xtask test disk::uring_stress --arch aarch64 --kernel epitaph --repeat 16 --vary-smp
 nix develop -c cargo xtask test --json build/results.json
 ```
 
@@ -43,6 +44,9 @@ nix develop -c cargo xtask test --json build/results.json
 | `--list` | | Print the boots and tests that would run, then exit |
 | `--keep` | | Leave the disks of the boots in `build/test-runs/<boot>/`, to look at what the machines wrote: a journal, a core, a database |
 | `--profile` | | Report where each test's time went, one machine at a time unless `--jobs` says otherwise. See [Profiles](#profiles) |
+| `--repeat N` | none | Repeat the selected tests N rounds on fresh boots. See [Soak testing](#soak-testing) |
+| `--for DURATION` | none | Repeat the selected tests on fresh boots until DURATION elapses (`30s`, `30m`, `8h`, `1h30m`). See [Soak testing](#soak-testing) |
+| `--vary-smp` | | Rotate each soak round through 1, 2, 4 and 8 CPUs, capped at the host CPU count. Requires `--repeat` or `--for` and conflicts with `--cpus` |
 | `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::wake_bench`, `user::sched_bench`, `user::share_bench`, `user::random_bench`, `user::map_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `services::bench`, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
 The `rust`, `fsbench`, `hello`, `apps`, `nixos-login`, `nixos-systemd` and `server` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
@@ -52,6 +56,48 @@ The `rust`, `fsbench`, `hello`, `apps`, `nixos-login`, `nixos-systemd` and `serv
 To divide the same selection between two machines, give one `--shard 1/2` and the other `--shard 2/2`. With the same N, the hash of a test's name puts it on the same machine across runs, kernels and CPU counts. The two ends of a test run together. A boot whose tests only the guest knows, such as `ktest`, goes whole to one machine. A shard with no work succeeds.
 
 Each machine boots only the images it needs. The guest gets the names to run through `tests=`. The `user` list can exceed the kernel command line, so its initramfs holds only that shard's tests and the guest gets `tests=user`. Every shard checks its boots and runs prerequisites such as DHCP. The shard with the first selected test counts the boot result and the checks at shutdown. The other shards still report a failure. Use `--list` on each machine to see the partition.
+
+## Soak testing
+
+`--repeat N` and `--for DURATION` (using `s`, `m`, `h`, `d` or combinations such as `1h30m`) build the selected images once and repeat the selected tests across fresh boots, one machine at a time unless `--jobs` says otherwise. When both are given, the run stops when either limit is reached. Combine them with any filter and with `--arch`, `--kernel`, `--accel`, `--release`, `--cpus` or `--json`.
+
+`--vary-smp` rotates each round through 1, 2, 4 and 8 CPUs, omitting counts above the host's CPU count, and records the CPU count with every result. Duplicate catalog CPU variants (such as `user` at 4 and 1 CPUs) are collapsed to one boot per round.
+
+Every failure — a kernel panic, an exception, a failed test assertion, or a hang that exceeds a test or boot timeout — is archived in a directory of its own under `build/<arch>/soak/`:
+
+- `console.log`: the full console log, including the symbolized panic backtrace or hung-machine CPU and task report
+- `kernel.elf`: a copy of the Epitaph kernel binary that ran, so symbols stay intact across later rebuilds
+- `info.txt`: the test, boot, round, kernel, architecture, build flavor, acceleration, CPU count, UTC timestamp, git revision, failure reason and panic signature
+
+Temporary disk copies and logs of passing rounds are removed as each boot ends so long runs do not fill the disk. At the end, and on Ctrl-C (`SIGINT`) or `SIGTERM`, xtask prints a summary table with per-test rounds, failures and skips, followed by each distinct panic or failure grouped by its panic message and first backtrace frames, with its hit count, CPU breakdown and a path to one full console log. Pressing Ctrl-C a second time exits immediately. xtask exits nonzero when any round failed.
+
+### Stress filters
+
+These existing tests exercise concurrency and races across kernel subsystems:
+
+| Area | Filters |
+| --- | --- |
+| `io_uring` | `disk::uring_stress`, `disk::uring`, `user::uring_ends`, `user::uring_sqpoll`, `store::liburing` |
+| Futexes | `user::futex_stress`, `user::wakeups` |
+| Swap | `swap::stress`, `swap::claim`, `swap::racing_off`, `swap::model` |
+| Signals and tracing | `user::clone_signals`, `user::signal_handover`, `user::signal_awaited`, `user::signal_unblock`, `user::ptrace_storm`, `user::ptrace_races` |
+| Fork, exec, memory and scheduler | `user::fork_threads`, `user::exec_threads`, `user::fault_threads`, `user::munmap_race`, `user::epoll_threads`, `cgroup::races`, `cgroup::memory_races`, `sched::moves_between_groups` |
+| Network | `user::local_streams_watched`, `user::native_streams`, `user::native_threads`, `user::tcp_bulk`, `user::connections`, `net::hostfwd_host`, `store::filter` |
+| Filesystem | `disk::name_races`, `disk::remount`, `disk::direct_holes`, `disk::write_tree`, `disk::block_sizes`, `user::overlay_threads`, `user::mounts`, `user::name_changes` |
+
+Run an overnight soak at low scheduling priority with `nice`:
+
+```sh
+nice -n 10 nix develop -c cargo xtask test \
+  --arch aarch64 --kernel epitaph --accel native \
+  --for 8h --vary-smp --jobs 1 \
+  disk::uring_stress user::futex_stress swap::stress swap::claim \
+  user::clone_signals user::ptrace_storm \
+  user::fork_threads user::exec_threads user::munmap_race \
+  cgroup::races sched::moves_between_groups \
+  user::local_streams_watched user::native_streams \
+  disk::name_races disk::remount user::overlay_threads
+```
 
 ## Comparing kernels
 
