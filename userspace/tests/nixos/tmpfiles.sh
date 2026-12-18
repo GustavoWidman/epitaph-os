@@ -15,7 +15,8 @@ e $base/existing 0710 9987 9988 -
 w $base/write 0600 9987 9988 - abc
 C $base/copy - 9987 9988 - $base/source
 p $base/pipe 0620 9987 9988 -
-x $base/exclude - - - -
+d $base/clean 0755 - - 0
+x $base/clean/exclude - - - -
 a $base/acl - - - - u:9987:rw-
 A+ $base/acls - - - - d:group:9988:r-x,g:9988:r-X
 h $base/flags - - - - +d
@@ -34,7 +35,13 @@ trial() {
     readlink link
     getfattr -d -m - acl acls acls/child xattr
     lsattr -d flags
-    rm -rf dir empty file replace link adjust tree existing write copy pipe acl acls flags xattr source
+    touch empty/removed clean/removed clean/exclude
+    "$1" --remove --clean "$base/rules.conf" || echo "cleanup status $?"
+    ls -A empty clean
+    echo "d $base/invalid 0750 4294967295 9988 -" > invalid.conf
+    "$1" --create "$base/invalid.conf" 2>/dev/null || echo "invalid status $?"
+    [ ! -e invalid ] || { echo "created invalid"; rm -rf invalid; }
+    rm -rf clean dir empty file replace link adjust tree existing write copy pipe acl acls flags xattr source
 }
 trial /etc/reference-tmpfiles > reference
 trial systemd-tmpfiles > actual

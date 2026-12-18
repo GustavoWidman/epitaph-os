@@ -530,8 +530,12 @@ impl Run<'_> {
             Kind::Remove => remove_one,
             Kind::RemoveTree => remove_tree,
             Kind::EmptiedDirectory => |path| {
-                let entries = Held::open(path)?.entries()?;
-                entries.iter().try_for_each(|path| remove_tree(path))
+                // The child paths go through this directory's /proc/self/fd entry.
+                let directory = Held::open(path)?;
+                directory
+                    .entries()?
+                    .iter()
+                    .try_for_each(|path| remove_tree(path))
             },
             _ => return Ok(()),
         };
