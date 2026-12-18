@@ -30,6 +30,12 @@ ExecStart=/bin/cat
 UNIT
 systemctl daemon-reload
 systemctl start capped.socket || fail "capped.socket did not start"
+# Reload changes the next start's addresses. Both open listeners still accept.
+cat >> /run/systemd/system/capped.socket <<'UNIT'
+ListenStream=
+ListenStream=/run/capped
+UNIT
+systemctl daemon-reload
 /usr/lib/epitaph/peer cap || fail "per-source connection limit"
 property capped.socket NAccepted 2
 systemctl stop capped.socket

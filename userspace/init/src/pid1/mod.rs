@@ -107,7 +107,7 @@ impl Source {
 /// The descriptors of a socket unit.
 #[derive(Default)]
 struct Listening {
-    open: Vec<(OwnedFd, String)>,
+    open: Vec<sockets::Listener>,
     /// Their places in the event loop while they are watched.
     tokens: Vec<u64>,
 }

@@ -16,19 +16,26 @@ use super::directories::make_directories;
 use crate::sys::{self, c_string, check, set_option};
 use crate::users;
 
+pub struct Listener {
+    pub fd: OwnedFd,
+    pub name: String,
+    /// A reload can change ListenStream= without reopening this descriptor.
+    pub ip: bool,
+}
+
 /// Opens everything a socket unit listens on, with its names.
-pub fn listen(
-    unit: &str,
-    socket: &Socket,
-    group: Option<&str>,
-) -> io::Result<Vec<(OwnedFd, String)>> {
+pub fn listen(unit: &str, socket: &Socket, group: Option<&str>) -> io::Result<Vec<Listener>> {
     let name = socket.fd_name.as_deref().unwrap_or(unit);
     let mut open = Vec::new();
     for listen in &socket.listen {
         let fd = in_group(group.filter(|_| listen.is_ip()), || one(listen, socket)).map_err(
             |error| io::Error::new(error.kind(), format!("listen on {listen}: {error}")),
         )?;
-        open.push((fd, name.to_string()));
+        open.push(Listener {
+            fd,
+            name: name.to_string(),
+            ip: listen.is_ip(),
+        });
     }
     if let Some(path) = socket.listen.iter().find_map(Listen::path) {
         for link in &socket.symlinks {
