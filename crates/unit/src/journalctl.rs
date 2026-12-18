@@ -3,6 +3,7 @@
 use crate::config::exec::priority;
 use crate::journal::{Filter, Journal, Output};
 use crate::name::Name;
+use crate::value::{Usec, DAY, SEC};
 
 /// Which entries to print, how, and whether to go on with new ones.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -13,6 +14,10 @@ pub struct Reading {
     pub lines: Option<usize>,
     pub follow: bool,
     pub reverse: bool,
+    pub all: bool,
+    pub show_cursor: bool,
+    /// Sequence numbers in cursors start at one, journal indexes at zero.
+    after: Option<u64>,
 }
 
 /// Lines shown when only the last ones are asked for.
@@ -21,8 +26,14 @@ const LAST: usize = 10;
 impl Reading {
     /// Reads the arguments, without the program's name. `Ok(None)` is a
     /// request about the files of a journal on disk, which needs no answer.
-    pub fn parse(arguments: &[String]) -> Result<Option<Reading>, String> {
+    pub fn parse(
+        arguments: &[String],
+        boot_id: &str,
+        now: Usec,
+    ) -> Result<Option<Reading>, String> {
         let mut reading = Reading::default();
+        let mut explicit_lines = false;
+        let mut no_tail = false;
         let mut rest = arguments.iter().peekable();
         while let Some(argument) = rest.next() {
             // `-ufoo` is `-u foo`, and `-fu foo` is `-f -u foo`.
@@ -35,7 +46,7 @@ impl Reading {
             } else if let Some(short) = argument.strip_prefix('-') {
                 for (at, flag) in short.char_indices() {
                     let after = &short[at + flag.len_utf8()..];
-                    if "upotnb".contains(flag) && !after.is_empty() {
+                    if "upotnbS".contains(flag) && !after.is_empty() {
                         flags.push((format!("-{flag}"), Some(after.to_string())));
                         break;
                     }
@@ -73,6 +84,7 @@ impl Reading {
                             Output::parse(&name).ok_or(format!("Unknown output '{name}'."))?;
                     }
                     "-n" | "--lines" => {
+                        explicit_lines = true;
                         // The number is optional.
                         let next = next == "all" || next.parse::<usize>().is_ok();
                         reading.lines = match given || next {
@@ -88,38 +100,154 @@ impl Reading {
                         };
                     }
                     "-b" | "--boot" => {
-                        if given || next.parse::<i64>().is_ok() {
+                        if given || next == "all" || next.parse::<i64>().is_ok() {
                             let boot = value()?;
-                            if boot != "0" {
+                            if !matches!(boot.as_str(), "0" | "all") && boot != boot_id {
                                 return Err(format!("No journal of boot {boot} is kept."));
                             }
                         }
                     }
                     "-k" | "--dmesg" => reading.filter.kernel = true,
-                    "-f" | "--follow" => {
-                        reading.follow = true;
-                        reading.lines = reading.lines.or(Some(LAST));
+                    "-f" | "--follow" => reading.follow = true,
+                    "--no-tail" => no_tail = true,
+                    "-a" | "--all" => reading.all = true,
+                    "--show-cursor" => reading.show_cursor = true,
+                    "--after-cursor" => {
+                        let cursor = value()?;
+                        reading.after = Some(after_cursor(&cursor, boot_id).ok_or_else(|| {
+                            "Failed to seek to cursor: Invalid argument".to_string()
+                        })?);
+                    }
+                    "-S" | "--since" => {
+                        let time = value()?;
+                        reading.filter.since = Some(
+                            since(&time, now)
+                                .ok_or_else(|| format!("Failed to parse timestamp: {time}"))?,
+                        );
+                    }
+                    "--namespace" => {
+                        let ns = value()?;
+                        if !matches!(ns.as_str(), "" | "*") && !ns.starts_with('+') {
+                            return Err(format!("No journal of namespace {ns} is kept."));
+                        }
                     }
                     "-r" | "--reverse" => reading.reverse = true,
                     "--flush" | "--sync" | "--rotate" | "--relinquish-var" => return Ok(None),
                     // These ask for what is done anyway.
-                    "-e" | "--pager-end" | "-x" | "--catalog" | "-q" | "--quiet" | "-a"
-                    | "--all" | "-l" | "--full" | "-m" | "--merge" | "--no-pager" | "--system"
-                    | "--no-hostname" | "--no-tail" => {}
+                    "-e" | "--pager-end" | "-x" | "--catalog" | "-q" | "--quiet" | "-l"
+                    | "--full" | "-m" | "--merge" | "--no-pager" | "--system" | "--no-hostname" => {
+                    }
                     _ => return Err(format!("unrecognized option '{flag}'")),
                 }
             }
+        }
+        if reading.follow && reading.reverse {
+            return Err("Please specify either --reverse or --follow, not both.".into());
+        }
+        if reading.after.is_some() && reading.filter.since.is_some() {
+            return Err("Please specify only one of --since= and --after-cursor=.".into());
+        }
+        // A starting point takes precedence over the implied ten-line tail,
+        // regardless of the order in which the options were given.
+        if no_tail {
+            reading.lines = None;
+        } else if reading.follow
+            && !explicit_lines
+            && reading.filter.since.is_none()
+            && reading.after.is_none()
+        {
+            reading.lines = Some(LAST);
         }
         Ok(Some(reading))
     }
 
     /// The number of the first entry to print.
     pub fn start(&self, journal: &Journal) -> u64 {
+        if let Some(after) = self.after {
+            let range = journal.range();
+            return if self.reverse {
+                range.start
+            } else {
+                after.clamp(range.start, range.end)
+            };
+        }
         match self.lines {
             Some(lines) => journal.tail(&self.filter, lines),
             None => journal.range().start,
         }
     }
+
+    /// The upper bound when reading backwards, excluding the cursor itself.
+    pub fn reverse_end(&self, journal: &Journal) -> u64 {
+        let end = journal.range().end;
+        self.after.map_or(end, |seq| seq.saturating_sub(1).min(end))
+    }
+}
+
+/// The manager has one sequence per boot. A checkpoint from an older
+/// boot resumes at the first entry still available.
+fn after_cursor(text: &str, boot_id: &str) -> Option<u64> {
+    let (mut id, mut number) = (None, None);
+    for field in text.split(';') {
+        let (key, value) = field.split_once('=')?;
+        match key {
+            "s" | "b" if value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                if key == "s" {
+                    id = Some(value);
+                }
+            }
+            "i" => number = Some(u64::from_str_radix(value, 16).ok()?),
+            "m" | "t" | "x" => {
+                u64::from_str_radix(value, 16).ok()?;
+            }
+            _ => return None,
+        }
+    }
+    let number = number?;
+    Some(if id?.eq_ignore_ascii_case(boot_id) {
+        number
+    } else {
+        0
+    })
+}
+
+/// Wall time in microseconds. As with calendar timers the date is in UTC.
+fn since(text: &str, now: Usec) -> Option<Usec> {
+    if text == "now" {
+        return Some(now);
+    }
+    if let Some(seconds) = text.strip_prefix('@') {
+        return seconds.parse::<Usec>().ok()?.checked_mul(SEC);
+    }
+    let text = text.strip_suffix(" UTC").unwrap_or(text);
+    let (date, time) = text.split_once(' ').unwrap_or((text, "00:00:00"));
+    let mut fields = date.split('-');
+    let year = fields.next()?.parse::<u64>().ok()?;
+    let month = fields.next()?.parse::<u64>().ok()?;
+    let day = fields.next()?.parse::<u64>().ok()?;
+    if fields.next().is_some()
+        || !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
+        return None;
+    }
+    // Invert civil(), counting leap days at the end of a March-based year.
+    let y = year - u64::from(month <= 2);
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * ((month + 9) % 12) + 2) / 5 + day
+        - 1
+        - 719_468;
+    if crate::calendar::civil(days as i64) != (year as i64, month as u32, day as u32) {
+        return None;
+    }
+    let mut fields = time.split(':');
+    let hour = fields.next()?.parse::<u64>().ok()?;
+    let minute = fields.next()?.parse::<u64>().ok()?;
+    let second = fields.next().unwrap_or("0").parse::<u64>().ok()?;
+    if fields.next().is_some() || hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+    Some(days * DAY + (hour * 3600 + minute * 60 + second) * SEC)
 }
 
 /// `err`, which is all from `emerg` to it, or `warning..err`.

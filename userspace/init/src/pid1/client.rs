@@ -4,7 +4,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 
 use unit::journalctl::Reading;
-use unit::manager::JobResult;
+use unit::manager::{Clock, JobResult};
 use unit::name::Name;
 use unit::systemctl::{self, Reply};
 
@@ -36,7 +36,11 @@ pub enum State {
         quiet: bool,
     },
     /// It reads the journal. `next` is the number of the entry to print next.
-    Reading { reading: Reading, next: u64 },
+    Reading {
+        reading: Reading,
+        next: u64,
+        last: Option<(u64, Clock)>,
+    },
     /// All of the answer is made.
     Answered,
 }
@@ -114,7 +118,12 @@ impl Client {
 
     /// Makes more of the answer of a client that reads the journal.
     fn print(&mut self, log: &Log) {
-        let State::Reading { reading, next } = &mut self.state else {
+        let State::Reading {
+            reading,
+            next,
+            last,
+        } = &mut self.state
+        else {
             return;
         };
         let journal = &log.journal;
@@ -125,14 +134,17 @@ impl Client {
             let entry = journal.get(number);
             if let Some(entry) = entry.filter(|entry| reading.filter.admits(entry)) {
                 let (hostname, boot_id) = (&log.hostname, &log.boot_id);
-                reading.output.print(entry, hostname, boot_id, &mut text);
+                reading
+                    .output
+                    .print(entry, hostname, boot_id, number, reading.all, &mut text);
+                *last = Some((number, entry.clock));
             }
             text.len()
         };
         let mut done = !reading.follow;
         if reading.reverse {
             // All at once: what comes first is what changes.
-            for number in (*next..range.end).rev() {
+            for number in (*next..reading.reverse_end(journal)).rev() {
                 print(number);
             }
         } else {
@@ -143,6 +155,12 @@ impl Client {
                     done = false;
                     break;
                 }
+            }
+        }
+        if done && reading.show_cursor {
+            if let Some((number, clock)) = *last {
+                let cursor = unit::journal::cursor(&log.boot_id, number, clock);
+                text.push_str(&format!("-- cursor: {cursor}\n"));
             }
         }
         if !text.is_empty() {
