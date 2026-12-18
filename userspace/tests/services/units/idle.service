@@ -1,0 +1,4 @@
+[Service]
+Type=idle
+ExecStart=/usr/lib/epitaph/probe now
+StandardOutput=truncate:/run/idle
