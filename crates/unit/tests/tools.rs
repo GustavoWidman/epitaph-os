@@ -887,3 +887,26 @@ fn a_run_of_tmpfiles_is_about_its_prefixes() {
     assert!(!path_matches("/tmp/*", "/tmp/.hidden"));
     assert!(!path_matches("/tmp/*", "/tmp/a/b"));
 }
+
+#[test]
+fn tmpfiles_accepts_decimal_ids_without_an_account() {
+    for id in [0, 9987, 65534, 65536, u32::MAX - 1] {
+        assert_eq!(tmpfiles::numeric_id(&id.to_string()), Some(id));
+    }
+    for invalid in [
+        "",
+        "+3",
+        "-1",
+        "012",
+        "65535",
+        "4294967295",
+        "4294967296",
+        "user",
+    ] {
+        assert_eq!(tmpfiles::numeric_id(invalid), None);
+    }
+    let (items, errors) = items("d /tmp/trial-ep 0750 9987 :9988 -");
+    assert!(errors.is_empty());
+    assert_eq!(items[0].user.as_ref().unwrap().name, "9987");
+    assert!(items[0].group.as_ref().unwrap().if_new);
+}

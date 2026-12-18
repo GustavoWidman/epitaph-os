@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{
-    chown, symlink, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    symlink, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -265,7 +265,7 @@ impl Run<'_> {
                 }
                 self.adjust(item, path, new, 0o644)
             }
-            Kind::Write => self.each(item, |_, path| {
+            Kind::Write => self.each(item, |run, path| {
                 let found = fs::symlink_metadata(path)?;
                 // It may be reached through a link of root's.
                 let follow = found.is_symlink() && found.uid() == 0;
@@ -275,7 +275,9 @@ impl Run<'_> {
                     .custom_flags(if follow { 0 } else { libc::O_NOFOLLOW })
                     .open(path)?;
                 let text = item.argument.as_deref().unwrap_or_default();
-                file.write_all(text.as_bytes())
+                file.write_all(text.as_bytes())?;
+                let held = Held::from(file);
+                run.adjust_held(item, &held, false, 0)
             }),
             Kind::Directory | Kind::EmptiedDirectory => {
                 let place = Place::find(path, true)?;
@@ -331,7 +333,7 @@ impl Run<'_> {
                 let place = Place::find(path, true)?;
                 let path = &place.path;
                 if fs::read_link(path).is_ok_and(|held| held == Path::new(target)) {
-                    return Ok(());
+                    return self.adjust(item, path, false, 0);
                 }
                 if fs::symlink_metadata(path).is_ok() {
                     if !item.force {
@@ -339,7 +341,8 @@ impl Run<'_> {
                     }
                     remove_tree(path)?;
                 }
-                symlink(target, path)
+                symlink(target, path)?;
+                self.adjust(item, path, true, 0o777)
             }
             Kind::Copy => {
                 let factory = format!("/usr/share/factory{path}");
@@ -349,14 +352,14 @@ impl Run<'_> {
                 }
                 let place = Place::find(path, true)?;
                 let path = &place.path;
-                if path.exists() && !item.force {
-                    return Ok(());
+                let mut owner = item.clone();
+                owner.mode = None;
+                self.copy(&owner, Path::new(source), path)?;
+                let source = fs::symlink_metadata(source)?;
+                if fs::symlink_metadata(path)?.file_type() == source.file_type() {
+                    self.adjust(item, path, false, 0)?;
                 }
-                copy(Path::new(source), path)?;
-                match item.mode {
-                    Some(mode) => self.adjust(item, path, true, mode.bits),
-                    None => Ok(()),
-                }
+                Ok(())
             }
             Kind::Adjust => self.each(item, |run, path| run.adjust(item, path, false, 0)),
             Kind::AdjustTree => self.each(item, |run, path| run.adjust_tree(item, path)),
@@ -397,11 +400,11 @@ impl Run<'_> {
     /// Sets mode and owner as the item has them. `usual` is the mode of what
     /// is new, if the item has none.
     fn adjust(&mut self, item: &Item, path: &Path, new: bool, usual: u32) -> io::Result<()> {
-        let held = Held::open(path)?;
+        self.adjust_held(item, &Held::open(path)?, new, usual)
+    }
+
+    fn adjust_held(&mut self, item: &Item, held: &Held, new: bool, usual: u32) -> io::Result<()> {
         let found = held.metadata()?;
-        if found.is_symlink() {
-            return Ok(());
-        }
         // A user may have given somebody else's file a name here.
         if !found.is_dir() && found.nlink() > 1 && !links_are_protected() {
             return Err(problem("the file has other names".to_string()));
@@ -411,7 +414,7 @@ impl Run<'_> {
                 let find = |name: &str| users::user(name).map(|user| user.uid);
                 Some(look_up(&mut self.users, &owner.name, find, "user")?)
             }
-            None => new.then_some(0),
+            None => None,
         };
         let group = match item.group.as_ref().filter(|owner| new || !owner.if_new) {
             Some(owner) => Some(look_up(
@@ -420,7 +423,7 @@ impl Run<'_> {
                 users::group,
                 "group",
             )?),
-            None => new.then_some(0),
+            None => None,
         };
         let bits = found.mode() & 0o7777;
         let mode = match item.mode.filter(|mode| new || !mode.if_new) {
@@ -432,10 +435,13 @@ impl Run<'_> {
         let moves = user.is_some_and(|uid| uid != found.uid())
             || group.is_some_and(|gid| gid != found.gid());
         if moves {
-            chown(held.path(), user, group)?;
+            if !found.is_symlink() && bits & mode != bits {
+                fs::set_permissions(held.path(), Permissions::from_mode(bits & mode))?;
+            }
+            held.chown(user, group)?;
         }
         // A new owner loses the special bits.
-        if mode != bits || moves {
+        if !found.is_symlink() && (mode != bits || moves) {
             fs::set_permissions(held.path(), Permissions::from_mode(mode))?;
         }
         Ok(())
@@ -448,6 +454,40 @@ impl Run<'_> {
             for path in held.entries()? {
                 self.adjust_tree(item, &path)?;
             }
+        }
+        Ok(())
+    }
+
+    /// C+ merges trees, retaining existing files. New entries inherit
+    /// source ownership unless the rule specifies a replacement.
+    fn copy(&mut self, item: &Item, from: &Path, to: &Path) -> io::Result<()> {
+        let source = fs::symlink_metadata(from)?;
+        let exists = fs::symlink_metadata(to).is_ok();
+        if exists {
+            if !source.is_dir() || !fs::symlink_metadata(to)?.is_dir() {
+                return Ok(());
+            }
+            if !item.force && fs::read_dir(to)?.next().is_some() {
+                return Ok(());
+            }
+        } else if source.is_symlink() {
+            symlink(fs::read_link(from)?, to)?;
+        } else if source.is_dir() {
+            fs::DirBuilder::new().mode(0o700).create(to)?;
+        } else {
+            let mut file = File::create_new(to)?;
+            io::copy(&mut File::open(from)?, &mut file)?;
+        }
+        let held = Held::open(to)?;
+        if source.is_dir() && held.metadata()?.is_dir() {
+            for entry in fs::read_dir(from)? {
+                let entry = entry?;
+                self.copy(item, &entry.path(), &held.path().join(entry.file_name()))?;
+            }
+        }
+        if !exists {
+            held.chown(Some(source.uid()), Some(source.gid()))?;
+            self.adjust_held(item, &held, true, source.mode() & 0o7777)?;
         }
         Ok(())
     }
@@ -581,6 +621,12 @@ fn look_up(
     find: impl Fn(&str) -> Option<u32>,
     what: &str,
 ) -> io::Result<u32> {
+    if let Some(id) = tmpfiles::numeric_id(name) {
+        return Ok(id);
+    }
+    if name.parse::<u32>().is_ok() {
+        return Err(problem(format!("invalid {what} id {name}")));
+    }
     if let Some(id) = known.get(name) {
         return Ok(*id);
     }
@@ -625,25 +671,6 @@ fn remove_tree(path: &Path) -> io::Result<()> {
         true => fs::remove_dir_all(path),
         false => fs::remove_file(path),
     }
-}
-
-fn copy(from: &Path, to: &Path) -> io::Result<()> {
-    let found = fs::symlink_metadata(from)?;
-    if found.is_symlink() {
-        return symlink(fs::read_link(from)?, to);
-    }
-    if !found.is_dir() {
-        return fs::copy(from, to).map(drop);
-    }
-    match fs::DirBuilder::new().mode(found.mode() & 0o7777).create(to) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-        _ => {}
-    }
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        copy(&entry.path(), &to.join(entry.file_name()))?;
-    }
-    Ok(())
 }
 
 /// A credential given to this service or to the system.

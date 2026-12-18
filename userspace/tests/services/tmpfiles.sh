@@ -40,3 +40,10 @@ echo 'd /run/theirs - - - 0' > /tmp/old.conf
 systemd-tmpfiles --clean /tmp/old.conf || fail "it failed to clean"
 same "what is left of the tree" "$(ls /run/theirs)" ""
 secret "a cleaning"
+
+echo 'd /tmp/trial-ep 0750 9987 9987 -' > /tmp/e.conf
+systemd-tmpfiles --create /tmp/e.conf || fail "numeric owner"
+same "the numeric owner" "$(stat -c '%a %u %g' /tmp/trial-ep)" "750 9987 9987"
+echo 'd /tmp/trial-ep :0700 :9991 :9992 -' > /tmp/e.conf
+systemd-tmpfiles --create /tmp/e.conf || fail "creation-only owner"
+same "the existing owner" "$(stat -c '%a %u %g' /tmp/trial-ep)" "750 9987 9987"
