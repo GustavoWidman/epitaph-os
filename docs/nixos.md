@@ -34,16 +34,38 @@ poweroff
 
 On aarch64 the two copies of `uname` print `aarch64` and `x86_64`. On x86_64 the order reverses. The flake gives each module `foreignPkgs`, nixpkgs for the other Linux architecture. The link in `/etc` brings the foreign program and its libraries onto the disk while leaving the native `uname` on PATH.
 
-Repeat `--nixos FILE` to combine modules. Paths are relative to the directory you run from. xtask adds `nixos/epitaph.nix` and the disk settings in `nixos/run.nix`. Your modules replace the test configuration. The manual and Nix itself default to off. Every run builds a fresh `build/<arch>/run-nixos.img`, so changes you make in the guest disappear on the next run. The machine defaults to 4 GiB of memory.
+Repeat `--nixos FILE` to combine modules. Paths are relative to the directory you run from. xtask adds `nixos/epitaph.nix` and the disk settings in `nixos/run.nix`. Your modules replace the test configuration. The manual defaults to off.
+
+Nix is on by default, with the NixOS build users, sandbox and socket-activated `nix-daemon`. Set `nix.enable = false;` to leave them out. Every run builds a fresh `build/<arch>/run-nixos.img`, so changes you make in the guest disappear on the next run. The machine defaults to 4 GiB of memory.
 
 Set packages and SSH access in the module. `--with` and `--ssh` conflict with `--nixos`. With `--net` or `--card`, QEMU forwards the printed port on 127.0.0.1 to guest port 22. For example, set `services.openssh.enable = true;`, configure a user with an authorized key and connect with `ssh -p 2222 user@127.0.0.1` if the printed port is 2222. A fresh disk also means fresh SSH host keys.
+
+### Fetch and build packages
+
+Use `--net` for network access and `--disk-size` to make room for nixpkgs and the packages it fetches.
+
+```sh
+nix develop -c cargo xtask run aarch64 --nixos ./machine.nix --net --disk-size 8G
+```
+
+Root and ordinary users can fetch packages from cache.nixos.org. These commands run native Hello and x86_64 Helix on aarch64.
+
+```sh
+nix shell --extra-experimental-features 'nix-command flakes' nixpkgs#hello -c hello
+nix shell --extra-experimental-features 'nix-command flakes' --system x86_64-linux nixpkgs#helix -c hx --version
+```
+
+On x86_64 use `--system aarch64-linux` for the other architecture. With the translator enabled, `nixos/epitaph.nix` adds the other architecture to Nix's `extra-platforms` and defaults `always-allow-substitutes` to true. This lets Nix fetch even small wrappers that nixpkgs normally builds locally.
+
+Native builds work in Nix's sandbox. A foreign build can fail with `Bad system call` because Nix's syscall filter rejects calls of the other architecture. Running a substituted program outside the build sandbox does not have that restriction.
 
 ## The configuration
 
 | File | What it holds |
 | --- | --- |
 | `nixos/configuration.nix` | The machine the `nixos` boot runs: an ext4 root, OpenSSH, nginx and the firewall. An ordinary module. |
-| `nixos/epitaph.nix` | Boots a configuration under Epitaph's service manager. Add it to any module list. |
+| `nixos/epitaph.nix` | Boots a configuration under Epitaph's service manager, registers the store paths and configures Nix for the translator. |
+| `nixos/run.nix` | Combines the modules given to `run --nixos` with `epitaph.nix` and the settings for the root disk and network. |
 | `nixos/server.nix` | What the `server` boot adds under systemd: databases, monitoring, logs, a VPN and containers. |
 | `nixos/without-bus.nix` | Turns off logind, oomd and lingering users, which ask the service manager for things over D-Bus. `epitaph.nix` imports it. |
 | `nixos/tests.nix` | A user to log in as, and the service that runs the tests of `userspace/tests/nixos`. |
@@ -67,11 +89,15 @@ A NixOS system is mostly packages, which the binary cache has, held together by 
 
 nixpkgs marks some of the small files in its own packages as not worth a download, and those still want a builder of the target. `always-allow-substitutes = true` in the host's `nix.conf` has nix take them from the cache too.
 
+When the host and target differ, the host's Nix checks the generated `nix.conf`. A custom `nix.package` may accept different settings, so its configuration goes unchecked on a cross build.
+
 Two things are lost on a host that is not Linux. Checks that need a Linux program, such as `visudo`'s of the sudoers file, accept what they are given, and udev's hardware database is empty. A configuration that needs a package the cache does not have, or an overlay that changes one, still needs a builder of the target's kind.
 
 ## The disk
 
 `cargo xtask test nixos` builds `build/<arch>/nixos.img`, a GPT disk with one ext4 partition. It holds the closure of the system under `/nix/store`, the system profile, `/init`, a link to the profile's, the manager under `/usr/lib/epitaph` and the tests. Activation makes the rest at boot, as on any NixOS machine.
+
+On a machine with Nix enabled, xtask also writes the store registration of the whole closure to `/nix-path-registration`. After stage 2 starts the manager, `register-nix-paths.service` imports it with `nix-store --load-db` before the daemon socket opens, then removes the file. The system profile keeps the closure alive across garbage collection. The test machines in `nixos/configuration.nix` disable Nix and skip this step.
 
 The disk carries no kernel. Epitaph starts from its EFI system partition and Linux by QEMU's `-kernel`, both with the disk boot's initramfs, which mounts the partition `root=` names and runs `switch_root` to `/init`. On a NixOS disk the initramfs moves `/proc`, `/sys`, `/dev` and `/run` into the new root before the switch. Stage 2 reads `/proc/cmdline` before it checks for `/proc/1`, whose presence tells it that stage 1 has set up all the early mounts. It then activates the system and starts the service manager.
 
