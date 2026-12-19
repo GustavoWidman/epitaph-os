@@ -532,3 +532,390 @@ fn property_changes_include_status_without_a_state_transition_and_file_reloads()
     assert_eq!(changed(&actions), 1);
     assert!(matches!(actions.last(), Some(Action::Reloading(false))));
 }
+
+mod calls {
+    use super::*;
+    use dbus::{field, Kind, Limits, Message};
+    use unit::bus::{self, Caller, Dispatch};
+    use unit::manager::{Action, Event};
+
+    const ROOT: &str = bus::path::MANAGER;
+    const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+    const UNIT: &str = "org.freedesktop.systemd1.Unit";
+    const SERVICE: &str = "org.freedesktop.systemd1.Service";
+    const WORKER: &str = "/org/freedesktop/systemd1/unit/worker_2eservice";
+    const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+
+    fn wire(message: Message) -> Message {
+        let limits = Limits::default();
+        Message::parse(&message.encode(limits).unwrap(), limits).unwrap()
+    }
+
+    fn manager(member: &str, args: Vec<Value>) -> Message {
+        Message::method_call(77, ROOT, member)
+            .interface(MANAGER)
+            .body(args)
+    }
+
+    fn exchange(world: &mut World, call: Message) -> Vec<Message> {
+        let call = wire(call);
+        let serial = call.header.serial;
+        let caller = Caller {
+            client: 31,
+            pid: 100,
+            unit_of: &|m, pid| m.owner(pid).map(|id| m.name_of(id).clone()),
+            environment: &Environment::new(),
+            measure: &|_| (Usage::default(), 0),
+        };
+        let mut messages = Vec::new();
+        match world.manager.dispatch(&call, &caller) {
+            Dispatch::Reply(message) => messages.push(message),
+            Dispatch::Event(event) => {
+                let empty = matches!(event, Event::ResetFailed(_) | Event::DaemonReload);
+                world.observe(event, |m, action| match action {
+                    Action::JobReply { client: 31, result } => {
+                        messages.push(bus::reply(serial, result.clone().map(Some)))
+                    }
+                    Action::Reply { client: 31, result } => {
+                        messages.push(bus::reply(serial, result.clone().map(|()| None)))
+                    }
+                    _ => messages.extend(m.bus_signals(action)),
+                });
+                if empty {
+                    messages.push(bus::reply(serial, Ok(None)))
+                }
+            }
+        }
+        messages.into_iter().map(wire).collect()
+    }
+
+    fn answer(world: &mut World, call: Message) -> Message {
+        let serial = call.header.serial;
+        let messages = exchange(world, call);
+        let mut replies = messages
+            .into_iter()
+            .filter(|m| m.header.kind != Kind::Signal);
+        let reply = replies.next().unwrap();
+        assert_eq!(reply.header.field(field::REPLY_SERIAL), Some(&U32(serial)));
+        assert!(replies.next().is_none());
+        reply
+    }
+
+    fn error(world: &mut World, call: Message, expected: Error) {
+        let reply = answer(world, call);
+        assert_eq!(reply.header.kind, Kind::Error);
+        assert_eq!(
+            reply.header.field(field::ERROR_NAME),
+            Some(&string(expected.name()))
+        );
+    }
+
+    fn dict(value: &Value) -> BTreeMap<&str, &Value> {
+        let Array(signature, entries) = value else {
+            panic!("{value:?}")
+        };
+        assert_eq!(signature, "{sv}");
+        entries
+            .iter()
+            .map(|entry| {
+                let Value::DictEntry(pair) = entry else {
+                    panic!()
+                };
+                let (Value::String(key), Value::Variant(value)) = pair.as_ref() else {
+                    panic!()
+                };
+                (key.as_str(), value.as_ref())
+            })
+            .collect()
+    }
+
+    fn worker() -> World {
+        World::new(&[(
+            "worker.service",
+            "[Unit]\nDefaultDependencies=no\nDescription=Worker\n[Service]\nExecStart=/daemon",
+        )])
+    }
+
+    #[test]
+    fn job_reply_precedes_completion_and_changes_carry_values() {
+        let mut world = worker();
+        let name = string("worker.service");
+        let messages = exchange(
+            &mut world,
+            manager("StartUnit", vec![name.clone(), string("replace")]),
+        );
+        let reply = messages
+            .iter()
+            .position(|m| m.header.kind == Kind::MethodReturn)
+            .unwrap();
+        let job = &messages[reply].body[0];
+        let id = parse_job_path(job).unwrap();
+        assert!(messages[..reply]
+            .iter()
+            .any(|m| m.header.field(field::MEMBER) == Some(&string("JobNew"))
+                && m.body == [U32(id), job.clone(), name.clone()]));
+        assert!(messages[reply + 1..]
+            .iter()
+            .any(
+                |m| m.header.field(field::MEMBER) == Some(&string("JobRemoved"))
+                    && m.body == [U32(id), job.clone(), name.clone(), string("done")]
+            ));
+        let changes: Vec<_> = messages
+            .iter()
+            .filter(|m| {
+                m.header.field(field::PATH) == Some(&ObjectPath(WORKER.into()))
+                    && m.header.field(field::MEMBER) == Some(&string("PropertiesChanged"))
+            })
+            .collect();
+        assert!(!changes.is_empty());
+        for pair in changes.chunks(2) {
+            assert_eq!(pair[0].body[0], string(SERVICE));
+            assert_eq!(pair[1].body[0], string(UNIT));
+            let changed = dict(&pair[1].body[1]);
+            for key in [
+                "ActiveState",
+                "SubState",
+                "LoadState",
+                "ConditionResult",
+                "Job",
+                "InvocationID",
+            ] {
+                assert!(changed.contains_key(key), "{key}");
+            }
+        }
+        let last = dict(&changes.last().unwrap().body[1]);
+        assert_eq!(last["ActiveState"], &string("active"));
+        assert_eq!(last["ConditionResult"], &Bool(true));
+    }
+
+    #[test]
+    fn queries_and_read_only_properties() {
+        let mut world = worker();
+        world.start("worker.service");
+        let path = ObjectPath(WORKER.into());
+        for pid in [0, world.main_pid("worker.service") as u32] {
+            let reply = answer(&mut world, manager("GetUnitByPID", vec![U32(pid)]));
+            assert_eq!(reply.body, std::slice::from_ref(&path));
+        }
+        let get = Message::method_call(3, "/org/freedesktop/systemd1/unit/self", "Get")
+            .interface(PROPERTIES)
+            .body(vec![string(UNIT), string("ActiveState")]);
+        assert_eq!(
+            answer(&mut world, get).body,
+            [Value::Variant(Box::new(string("active")))]
+        );
+        let all = Message::method_call(4, WORKER, "GetAll")
+            .interface(PROPERTIES)
+            .body(vec![string("")]);
+        let reply = answer(&mut world, all);
+        let values = dict(&reply.body[0]);
+        assert_eq!(values["Id"], &string("worker.service"));
+        assert_eq!(
+            values["MainPID"],
+            &U32(world.main_pid("worker.service") as u32)
+        );
+        let set = Message::method_call(5, WORKER, "Set")
+            .interface(PROPERTIES)
+            .body(vec![
+                string(UNIT),
+                string("ActiveState"),
+                Value::Variant(Box::new(string("failed"))),
+            ]);
+        error(&mut world, set, Error::PropertyReadOnly);
+        for call in [
+            manager("ListUnits", vec![]),
+            manager("ListUnitsFiltered", vec![strings(&["running"])]),
+            manager(
+                "ListUnitsByPatterns",
+                vec![strings(&["active"]), strings(&["w*.service"])],
+            ),
+            manager("ListUnitsByNames", vec![strings(&["worker.service"])]),
+        ] {
+            let reply = answer(&mut world, call);
+            let [Array(sig, rows)] = reply.body.as_slice() else {
+                panic!("{reply:?}")
+            };
+            assert_eq!(sig, "(ssssssouso)");
+            assert!(rows.contains(&Struct(vec![
+                string("worker.service"),
+                string("Worker"),
+                string("loaded"),
+                string("active"),
+                string("running"),
+                string(""),
+                path.clone(),
+                U32(0),
+                string(""),
+                ObjectPath("/".into())
+            ])));
+        }
+    }
+
+    #[test]
+    fn refusals_and_unsupported_modes() {
+        let mut world = World::new(&[("masked.service", "")]);
+        error(
+            &mut world,
+            manager("GetUnit", vec![string("absent.service")]),
+            Error::NoSuchUnit,
+        );
+        error(
+            &mut world,
+            manager(
+                "StartUnit",
+                vec![string("masked.service"), string("replace")],
+            ),
+            Error::UnitMasked,
+        );
+        for mode in [
+            "flush",
+            "triggering",
+            "ignore-requirements",
+            "restart-dependencies",
+            "typo",
+        ] {
+            error(
+                &mut world,
+                manager("StartUnit", vec![string("worker.service"), string(mode)]),
+                Error::InvalidArgs,
+            );
+        }
+        error(
+            &mut world,
+            manager("ListUnitsFiltered", vec![Array("u".into(), vec![])]),
+            Error::InvalidArgs,
+        );
+        error(&mut world, manager("Missing", vec![]), Error::UnknownMethod);
+        error(
+            &mut world,
+            Message::method_call(5, ROOT, "Start").interface(UNIT),
+            Error::UnknownInterface,
+        );
+        error(
+            &mut world,
+            Message::method_call(6, "/unknown", "Ping"),
+            Error::UnknownObject,
+        );
+    }
+
+    #[test]
+    fn unit_methods_and_live_job() {
+        let mut world = World::new(&[(
+            "worker.service",
+            "[Unit]\nDefaultDependencies=no\n[Service]\nType=notify\nExecStart=/daemon",
+        )]);
+        let start = Message::method_call(9, WORKER, "Start")
+            .interface(UNIT)
+            .body(vec![string("fail")]);
+        let reply = answer(&mut world, start);
+        let [job @ ObjectPath(path)] = reply.body.as_slice() else {
+            panic!("{reply:?}")
+        };
+        let id = parse_job_path(job).unwrap();
+        assert_eq!(
+            answer(&mut world, manager("GetJob", vec![U32(id)])).body,
+            std::slice::from_ref(job)
+        );
+        let reply = answer(&mut world, manager("ListJobs", vec![]));
+        let [Array(sig, jobs)] = reply.body.as_slice() else {
+            panic!()
+        };
+        assert_eq!(sig, "(usssoo)");
+        assert!(jobs.contains(&Struct(vec![
+            U32(id),
+            string("worker.service"),
+            string("start"),
+            string("running"),
+            job.clone(),
+            ObjectPath(WORKER.into())
+        ])));
+        let all = Message::method_call(10, path, "GetAll")
+            .interface(PROPERTIES)
+            .body(vec![string("")]);
+        let reply = answer(&mut world, all);
+        let props = dict(&reply.body[0]);
+        assert_eq!(props["State"], &string("running"));
+        assert_eq!(props["JobType"], &string("start"));
+        assert_eq!(props["Id"], &U32(id));
+        assert_eq!(
+            props["Unit"],
+            &Struct(vec![string("worker.service"), ObjectPath(WORKER.into())])
+        );
+        let cancel =
+            Message::method_call(11, path, "Cancel").interface("org.freedesktop.systemd1.Job");
+        assert_eq!(answer(&mut world, cancel).header.kind, Kind::MethodReturn);
+        error(
+            &mut world,
+            manager("GetJob", vec![U32(id)]),
+            Error::NoSuchJob,
+        );
+    }
+
+    #[test]
+    fn load_then_reload_and_answer_after_the_last_signal() {
+        let mut world = worker();
+        let args = vec![string("worker.service")];
+        error(
+            &mut world,
+            manager("GetUnit", args.clone()),
+            Error::NoSuchUnit,
+        );
+        for method in ["LoadUnit", "GetUnit"] {
+            let reply = answer(&mut world, manager(method, args.clone()));
+            assert_eq!(reply.body, [ObjectPath(WORKER.into())]);
+        }
+        world.event(Event::Tick);
+        for method in ["Reload", "Reexecute"] {
+            let messages = exchange(&mut world, manager(method, vec![]));
+            let changes: Vec<_> = messages
+                .iter()
+                .filter(|m| m.header.field(field::MEMBER) == Some(&string("Reloading")))
+                .map(|m| &m.body[..])
+                .collect();
+            assert_eq!(changes, [[Bool(true)], [Bool(false)]]);
+            assert_eq!(messages.last().unwrap().header.kind, Kind::MethodReturn);
+        }
+    }
+
+    #[test]
+    fn match_rules_and_subscriptions_are_optional_on_direct_connections() {
+        let mut world = worker();
+        for method in ["Subscribe", "Unsubscribe"] {
+            let reply = answer(&mut world, manager(method, vec![]));
+            assert_eq!(reply.header.kind, Kind::MethodReturn);
+            assert!(reply.body.is_empty());
+        }
+        for method in ["AddMatch", "RemoveMatch"] {
+            let call = Message::method_call(7, "/org/freedesktop/DBus", method)
+                .interface("org.freedesktop.DBus")
+                .body(vec![string("type='signal'")]);
+            assert_eq!(answer(&mut world, call).header.kind, Kind::MethodReturn);
+        }
+    }
+
+    #[test]
+    fn introspection_describes_methods_and_typed_properties() {
+        let mut world = worker();
+        for (path, method, property, signature) in [
+            (ROOT, "StartUnit", "Version", "s"),
+            (WORKER, "Start", "Job", "(uo)"),
+        ] {
+            let call = Message::method_call(5, path, "Introspect")
+                .interface("org.freedesktop.DBus.Introspectable");
+            let reply = answer(&mut world, call);
+            let [Value::String(xml)] = reply.body.as_slice() else {
+                panic!()
+            };
+            let doc = roxmltree::Document::parse(xml).unwrap();
+            assert_eq!(doc.root_element().tag_name().name(), "node");
+            for name in [method, "Introspect", "GetAll", "Ping"] {
+                assert!(doc.descendants().any(
+                    |node| node.has_tag_name("method") && node.attribute("name") == Some(name)
+                ));
+            }
+            assert!(doc.descendants().any(|node| node.has_tag_name("property")
+                && node.attribute("name") == Some(property)
+                && node.attribute("type") == Some(signature)));
+        }
+    }
+}
