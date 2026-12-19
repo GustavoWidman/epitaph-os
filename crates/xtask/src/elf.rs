@@ -11,11 +11,13 @@ const EM_AARCH64: u16 = 183;
 const SHT_SYMTAB: u32 = 2;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
+const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
 const ELF_HEADER_SIZE: usize = 64;
 const SECTION_HEADER_SIZE: usize = 64;
 const SYMBOL_SIZE: usize = 24;
 
+/// The address of the function or variable `name` in the kernel's symbols.
 pub(crate) fn resolve_kernel_symbol(data: &[u8], name: &str) -> Result<u64, String> {
     validate_kernel_elf(data)?;
 
@@ -65,7 +67,7 @@ pub(crate) fn resolve_kernel_symbol(data: &[u8], name: &str) -> Result<u64, Stri
             let value = read_u64(symbol, 8)?;
             let size = read_u64(symbol, 16)?;
 
-            if info & 0x0f != STT_FUNC || size == 0 {
+            if !matches!(info & 0x0f, STT_FUNC | STT_OBJECT) || size == 0 {
                 continue;
             }
 
