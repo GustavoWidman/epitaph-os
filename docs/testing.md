@@ -613,6 +613,8 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::run` uses nixpkgs' `systemd-run` to check the exit status of short and longer commands, collection after failure, input and output through pipes, a scope and the environment inherited from `systemctl set-environment`.
 
+`nixos::switch` applies the running system again with `switch-to-configuration test`. It checks for failed units and compares the invocation IDs of all previously active units except `local-fs.target` and `remote-fs.target`, which nixpkgs marks for a stop on every switch.
+
 `nixos::bus` checks that PID 1 owns `org.freedesktop.systemd1` on dbus-broker. It runs `hostnamectl hostname` and `timedatectl show -p CanNTP` to exercise activation and unit property reads. `nixos::bus_access` runs `busctl` as the test user, looks up nginx and checks that `StartUnit` returns `org.freedesktop.DBus.Error.AccessDenied`.
 
 `nixos::machined` runs `machinectl list`, checks that `systemd-machined` is an active service of type `dbus` and gives the `mymachines` name service two seconds to answer a lookup for an unknown machine.
