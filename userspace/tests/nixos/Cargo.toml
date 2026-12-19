@@ -29,3 +29,7 @@ path = "src/journal_fences.rs"
 [[bin]]
 name = "unix_ipc"
 path = "src/unix_ipc.rs"
+
+[[bin]]
+name = "path_walk"
+path = "src/path_walk.rs"

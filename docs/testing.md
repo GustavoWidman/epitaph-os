@@ -114,6 +114,28 @@ It boots Linux, Epitaph and each kernel named with `--against` in turn for `--ro
 
 A range that overlaps that of the other side is no difference. Linux guards system calls and switches against the side channels of CPUs, which costs it time and which Epitaph does not do: `--linux-options mitigations=off` compares like with like.
 
+### Path resolution
+
+```sh
+nix develop -c cargo xtask bench nixos::path_walk --arch aarch64 --kernel both --rounds 7 --json build/path-walk.json
+nix develop -c cargo xtask test nixos::path_walk --arch aarch64 --profile
+```
+
+The guest times warm lookups on tmpfs under `/run` and on the ext4 root.
+One thread runs alone, then four use the same directory or separate ones.
+Depths 1, 4 and 8 count components from the working directory (`cwd`) or
+an open directory (`fd`). Absolute paths (`abs`) add the fixture directory
+and worker directory, plus `run` on tmpfs. The calls use `fstatat`,
+`faccessat` for read access and `openat` with `close`. They also follow a
+symlink or look for a missing last component. The guest times `readlinkat`
+on the link itself. Each worker binds its own Unix datagram socket for
+pathname `connect` and 100-byte `sendto` calls.
+
+Each boot reports the median time in nanoseconds per call across the
+workers' 31 batches of 64 calls after one warm-up batch. Workers start
+each batch together. For `sendto` they send eight packets per batch and
+drain the queue outside the timer. Use an idle host and profile separately.
+
 ### Unix sockets
 
 ```sh
