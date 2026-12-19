@@ -1,0 +1,32 @@
+//! D-Bus wire format. The caller owns the connection and passes descriptors
+//! separately. A UnixFd value is an index into that list.
+#![forbid(unsafe_code)]
+
+mod signature;
+mod wire;
+
+pub use signature::Signature;
+pub use wire::{ByteOrder, Reader, Value, Writer};
+
+pub const MAX_ARRAY: usize = 1 << 26;
+pub const MAX_MESSAGE: usize = 1 << 27;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Truncated,
+    TrailingBytes,
+    Padding,
+    Utf8,
+    Nul,
+    ObjectPath,
+    Signature,
+    SignatureLength,
+    Depth,
+    Boolean,
+    ArrayLength,
+    MessageLength,
+    TypeMismatch,
+    FdIndex,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

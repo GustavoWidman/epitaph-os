@@ -15,6 +15,7 @@ members = [
   "crates/coredump",
   "crates/cpio",
   "crates/cred",
+  "crates/dbus",
   "crates/ext4",
   "crates/filter",
   "crates/gpt",
