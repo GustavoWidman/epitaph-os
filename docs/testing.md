@@ -125,6 +125,14 @@ nix develop -c cargo xtask test journal-crash --kernel both
 
 `journal-reboot` crosses kernels with Epitaph as PID 1 and crosses managers on each kernel. The second boot checks both boot IDs, the history under `-b -1`, a saved cursor, archive checksums and file verification. `journal-crash` builds the writer with one-shot test hooks. It kills the writer during append, after an archive rename, between the archive data and state fences during automatic rotation, and while copying a runtime segment. The guest checks the acknowledged records and verifies the files after restart. The host then cuts power during a stream of uncommitted entries, checks a copy of the filesystem with e2fsck and boots the original. A torn tail may be quarantined. The last synced marker must remain readable. Both commands accept `--arch` and `--list`. Their serial logs are under `build/journal-reboot` and `build/journal-crash`.
 
+To measure the file operations separately, run the following benchmark.
+
+```sh
+nix develop -c cargo xtask bench nixos::journal_fences --arch aarch64 --kernel both --rounds 7 --json build/fences.json
+```
+
+Each boot mounts a fresh journal volume with no other writers. Each sample is the median of 101 operations in microseconds. `fallocate` extends the file by a fresh 128 KiB. On an initialized shared mapping, `state` and `batch` overwrite one byte and 128 KiB respectively and call `fdatasync`. `notify` calls `ftruncate` at the existing length. `notify-sync` inserts that notification between the one-byte write and its fence. `rename` moves the file within its directory and calls `fsync` on that directory.
+
 To compare the two kernels and the two managers together, select both benchmark tests in one command.
 
 ```sh

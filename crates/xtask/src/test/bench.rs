@@ -114,6 +114,13 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     let scripts = catalog::scripts()?;
     let mut suites = catalog::Suites::load()?;
     let journal = options.filters.iter().any(|f| f.ends_with("journal_bench"));
+    let fences = options.filters == ["nixos::journal_fences"];
+    if fences {
+        suites.nixos.push(catalog::UserTest::Script(
+            "journal_fences".into(),
+            workspace_root().join("tests/journal/fences.sh"),
+        ));
+    }
     if journal {
         let pair = ["nixos::journal_bench", "nixos-systemd::journal_bench"];
         if options.filters.len() != pair.len()
@@ -251,13 +258,13 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
             let (name, boot) = &sides[(round + at) % sides.len()];
             let log = logs.join(format!("{name}-{}-{round}.log", boot.id()));
             let mut boot = boot.clone();
-            if journal {
+            if journal || fences {
                 let volume = runs.join("journal.img");
                 crate::disk::journal_volume(&volume)?;
                 boot.variant.journal = Some(volume);
             }
             failed += time(name, &boot, &runs.join(name), &log, &mut table);
-            if journal && failed > 0 {
+            if (journal || fences) && failed > 0 {
                 return Err(format!("journal benchmark failed, see {}", log.display()));
             }
         }

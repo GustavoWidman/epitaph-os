@@ -21,3 +21,7 @@ libc = "0.2"
 [[bin]]
 name = "journal-bench"
 path = "src/journal_bench.rs"
+
+[[bin]]
+name = "journal-fences"
+path = "src/journal_fences.rs"
