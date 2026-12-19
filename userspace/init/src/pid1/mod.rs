@@ -556,6 +556,11 @@ impl Init {
             Source::Stream(stream) => {
                 let unit_of = |pid| unit_behind(&self.children, &self.manager, pid);
                 keep = stream.read(&mut self.log, &unit_of);
+                // A child may still hold the same open file. Closing our
+                // descriptor alone can leave the hangup ready forever.
+                if !keep {
+                    self.epoll.remove(&stream.socket);
+                }
             }
             Source::BusListener(fd) => self.accept_bus(fd),
             Source::BusPeer(_) => {

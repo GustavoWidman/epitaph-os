@@ -156,14 +156,11 @@ impl Cgroups {
         if !self.units.contains_key(&group.name) {
             let path = format!("{ROOT}{}", group_path(&group.slice, &group.name));
             fs::create_dir_all(&path)?;
-            // The group of all others has no such file.
-            let events = File::open(format!("{path}/cgroup.events")).ok();
-            made.watch.extend(events.as_ref().map(AsRawFd::as_raw_fd));
             let new = Group {
                 path,
                 firewall: Default::default(),
                 devices: Default::default(),
-                events,
+                events: None,
                 memory: None,
                 starved: 0,
                 limits: Resources::default().files(),
@@ -185,6 +182,12 @@ impl Cgroups {
                 .err();
         }
         hand_down(&known.path, &group.resources, &mut made.problems);
+        // A retained group needs fresh watches under its new token.
+        if known.events.is_none() {
+            known.events = File::open(format!("{}/cgroup.events", known.path)).ok();
+            made.watch
+                .extend(known.events.as_ref().map(AsRawFd::as_raw_fd));
+        }
         if known.memory.is_none() {
             known.memory = File::open(format!("{}/memory.events", known.path)).ok();
             made.watch
@@ -324,11 +327,20 @@ impl Cgroups {
     }
 
     /// Removes the group of a unit. One with processes stays.
-    pub fn remove(&mut self, unit: &Name) {
-        if let Some(group) = self.units.get(unit).filter(|group| group.path != ROOT) {
-            if remove(&group.path).is_ok() {
-                self.units.remove(unit);
-            }
+    pub fn remove(&mut self, unit: &Name, epoll: &sys::Epoll) {
+        let Some(group) = self.units.get_mut(unit).filter(|group| group.path != ROOT) else {
+            return;
+        };
+        // Forget the old token before rmdir can wake its watchers. Even
+        // a successful removal need not close the last inherited handle.
+        for file in [group.events.take(), group.memory.take()]
+            .into_iter()
+            .flatten()
+        {
+            epoll.remove(&file);
+        }
+        if remove(&group.path).is_ok() {
+            self.units.remove(unit);
         }
     }
 }
