@@ -17,3 +17,7 @@ path = "src/journal_files.rs"
 journal = { path = "../../journal" }
 unit = { path = "../../../crates/unit" }
 libc = "0.2"
+
+[[bin]]
+name = "journal-bench"
+path = "src/journal_bench.rs"

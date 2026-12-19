@@ -218,6 +218,13 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             if !systems.is_empty() {
                 bins.extend(["listening", "journal-files"]);
             }
+            let journal_bench = suites
+                .nixos
+                .iter()
+                .any(|test| test.name() == "journal_bench");
+            if journal_bench {
+                bins.push("journal-bench");
+            }
             let crash = suites
                 .nixos
                 .iter()
@@ -245,6 +252,9 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     )?;
                 }
                 let mut programs = programs(&["runner", "listening", "journal-files"]);
+                if journal_bench {
+                    programs.push(("journal-bench".into(), binaries.join("journal-bench")));
+                }
                 programs.push(("init".to_string(), init));
                 for system in systems {
                     let image = match system {
@@ -257,7 +267,11 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     nixos::build_test_disk(
                         target,
                         system,
-                        image.test_deadline(),
+                        if journal_bench {
+                            std::time::Duration::from_secs(90)
+                        } else {
+                            image.test_deadline()
+                        },
                         &programs,
                         &tests,
                     )?;
