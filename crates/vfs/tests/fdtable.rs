@@ -363,3 +363,88 @@ fn threads_find_their_descriptors_while_others_come_and_go() {
     });
     assert_eq!(table.open_files().len(), 1 + THREADS);
 }
+
+/// Slot 1 is the only free number. A lookup may miss it, see a new open,
+/// or see a duplicate of slot 0. A reference acquired before a close must
+/// keep that description alive even when the number is used again.
+#[test]
+fn open_close_dup_and_lookup_race_for_the_same_slot() {
+    const ROUNDS: usize = 10_000;
+    let world = world();
+    world.write_file("/other", b"other");
+    let table = &world.files;
+    table.set_limit(2);
+    assert_eq!(world.open("/f", RDONLY, 0), Ok(0));
+    let source = world.file(0);
+    let other = world.stat("/other").unwrap().ino;
+    let start = std::sync::Barrier::new(4);
+    let first = table.reserve().unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut initial = Some(first);
+            start.wait();
+            for round in 0..ROUNDS {
+                let reserved = match initial.take().map_or_else(|| table.reserve(), Ok) {
+                    Ok(slot) => slot,
+                    Err(Errno::EMFILE) => {
+                        assert!(matches!(table.close(1), Ok(()) | Err(Errno::EBADF)));
+                        continue;
+                    }
+                    Err(err) => panic!("reserve failed: {err:?}"),
+                };
+                assert_eq!(reserved.number(), 1);
+                let file = world
+                    .vfs
+                    .open(&world.caller(), AT_FDCWD, b"/other", RDONLY, 0)
+                    .unwrap();
+                assert_eq!(table.get(1).err(), Some(Errno::EBADF));
+                assert_eq!(table.dup2(0, 1), Err(Errno::EBUSY));
+                if round % 5 != 0 {
+                    assert_eq!(reserved.fill(file, true), 1);
+                }
+            }
+        });
+        scope.spawn(|| {
+            start.wait();
+            for round in 0..ROUNDS {
+                let result = if round % 2 == 0 {
+                    table.dup2(0, 1)
+                } else {
+                    table.dup3(0, 1, OpenFlags::O_CLOEXEC)
+                };
+                assert!(matches!(result, Ok(1) | Err(Errno::EBUSY)));
+            }
+        });
+        scope.spawn(|| {
+            start.wait();
+            for round in 0..ROUNDS {
+                if round % 2 == 0 {
+                    table.close_range(1, 1, false).unwrap();
+                } else {
+                    assert!(matches!(table.close(1), Ok(()) | Err(Errno::EBADF)));
+                }
+            }
+        });
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..ROUNDS {
+                let held = match table.get(1) {
+                    Ok(file) => file,
+                    Err(Errno::EBADF) => continue,
+                    Err(err) => panic!("lookup failed: {err:?}"),
+                };
+                let expected = if Arc::ptr_eq(&held, &source) {
+                    (source.stat().ino, 10)
+                } else {
+                    (other, 5)
+                };
+                thread::yield_now();
+                let stat = held.stat();
+                assert_eq!((stat.ino, stat.size), expected);
+            }
+        });
+    });
+    table.close_range(1, u32::MAX, false).unwrap();
+    assert_eq!(table.dup(0), Ok(1));
+    assert!(Arc::ptr_eq(&table.get(1).unwrap(), &source));
+}
