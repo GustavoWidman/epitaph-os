@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::{
     hint::spin_loop,
     sync::atomic::{AtomicUsize, Ordering},
@@ -22,6 +22,7 @@ use crate::{
 pub(super) const TESTS: &[Test] = &[
     ("pid_reuse", pid_reuse),
     ("shared_counts_go_with_mm", shared_counts_go_with_mm),
+    ("walk_keeps_no_space_alive", walk_keeps_no_space_alive),
 ];
 
 /// Ids start over past the highest and skip every one still in use, given
@@ -114,4 +115,46 @@ fn shared_counts_go_with_mm() -> TestResult {
         .map_err(|_| "MADV_DONTNEED failed")?;
     drop(mm);
     Ok(())
+}
+
+/// A walk of every address space holds only the one it looks at: one that
+/// its last user lets go of while the walk looks at another goes then, with
+/// its pages and its slots in swap, not once the walk ends.
+fn walk_keeps_no_space_alive() -> TestResult {
+    let new = || {
+        AddressSpace::new()
+            .map(Mm::new)
+            .map_err(|_| "no memory for an address space")
+    };
+    let (first, second) = (new()?, new()?);
+    let weak: [Weak<Mm>; 2] = [Arc::downgrade(&first), Arc::downgrade(&second)];
+    let mut held = [Some(first), Some(second)];
+    let mut left = None;
+    crate::process::for_each_mm(|mm| {
+        let Some(at) = weak
+            .iter()
+            .position(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(mm)))
+        else {
+            return;
+        };
+        if left.is_none() {
+            // The other one's last user lets go of it.
+            let other = 1 - at;
+            held[other] = None;
+            left = Some(weak[other].strong_count());
+        }
+    });
+    check(
+        left.is_some(),
+        "the walk did not come to the address spaces",
+    )?;
+    check(
+        left == Some(0),
+        "an address space let go of during a walk stayed until the walk ended",
+    )?;
+    drop(held);
+    check(
+        weak.iter().all(|w| w.strong_count() == 0),
+        "an address space outlived its users",
+    )
 }
