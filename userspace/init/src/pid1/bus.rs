@@ -194,6 +194,9 @@ impl Init {
         if self.bus.peers.remove(&token) {
             self.sources.remove(&token);
             self.manager.disconnect(token);
+            // Dropping the last reference can make a unit collectable.
+            // Disconnect may itself be inside a broadcast.
+            self.events.push_back(Event::Tick);
         }
     }
 
