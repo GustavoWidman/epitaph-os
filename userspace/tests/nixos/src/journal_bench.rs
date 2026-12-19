@@ -1,5 +1,7 @@
 //! One producer and one independent reader for all four kernel/manager pairs.
-use std::io::{BufRead, BufReader, Write};
+use std::collections::BTreeSet;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -7,6 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
+
+// Write the leading newline and sample together. A console prompt
+// between the two would turn the sample into an unrecognized line.
+fn report(label: &str, part: &str, value: impl std::fmt::Display, unit: &str) {
+    let line = format!("\nbench {label}.{part} {value} {unit}\n");
+    std::io::stdout().lock().write_all(line.as_bytes()).unwrap();
+}
 
 fn control(method: &str, parameters: &str) {
     let mut peer = UnixStream::connect("/run/systemd/journal/io.systemd.journal").unwrap();
@@ -27,6 +36,99 @@ fn control(method: &str, parameters: &str) {
 
 fn sync() {
     control("Synchronize", r#"{"offline":true}"#);
+}
+
+// Time the blocking retry only after a full socket. A slow
+// successful call alone is not evidence of backpressure.
+#[derive(Default, Copy, Clone)]
+struct Stalls {
+    count: u64,
+    wait: Duration,
+}
+
+const COUNTERS: [&str; 5] = [
+    "rotations",
+    "spare_hits",
+    "spare_misses",
+    "archive_joins",
+    "join_ns",
+];
+
+enum Snapshot {
+    Writer { pid: u64, values: [u64; 5] },
+    // The other manager exposes no worker statistics. Count new archive
+    // names instead of subtracting directory sizes across a vacuum.
+    Archives(BTreeSet<String>),
+}
+
+impl Snapshot {
+    fn read(dir: &str) -> Self {
+        if Path::new("/etc/epitaph/journalctl").exists() {
+            let output = Command::new("journalctl")
+                .arg("--writer-state")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            let get = |key| {
+                text.split_whitespace()
+                    .filter_map(|s| s.split_once('='))
+                    .find(|(name, _)| *name == key)
+                    .unwrap()
+                    .1
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            Self::Writer {
+                pid: get("pid"),
+                values: COUNTERS.map(get),
+            }
+        } else {
+            Self::Archives(
+                std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .filter(|s| s.contains('@') && s.ends_with(".journal"))
+                    .collect(),
+            )
+        }
+    }
+
+    fn report(self, dir: &str, label: &str, stalls: Stalls) {
+        let emit = |key, value: u64, unit| report(label, key, value, unit);
+        emit("stalls", stalls.count, "events");
+        emit("stall_ns", stalls.wait.as_nanos() as u64, "wait-ns");
+        match (self, Self::read(dir)) {
+            (
+                Self::Writer { pid, values },
+                Self::Writer {
+                    pid: end,
+                    values: after,
+                },
+            ) => {
+                assert_eq!(pid, end, "writer restarted");
+                for ((name, first), last) in COUNTERS.into_iter().zip(values).zip(after) {
+                    emit(
+                        name,
+                        last.checked_sub(first).unwrap(),
+                        if name == "join_ns" {
+                            "wait-ns"
+                        } else {
+                            "events"
+                        },
+                    );
+                }
+            }
+            (Self::Archives(before), Self::Archives(after)) => {
+                emit(
+                    "rotations",
+                    after.difference(&before).count() as u64,
+                    "events",
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 enum Sender {
@@ -51,10 +153,48 @@ impl Sender {
         Self::Datagram(socket)
     }
 
-    fn send(&mut self, packet: &[u8]) {
-        match self {
-            Self::Stream(socket) => socket.write_all(packet).unwrap(),
-            Self::Datagram(socket) => assert_eq!(socket.send(packet).unwrap(), packet.len()),
+    fn send(&mut self, mut packet: &[u8], stalls: &mut Stalls) {
+        let fd = match self {
+            Self::Stream(s) => s.as_raw_fd(),
+            Self::Datagram(s) => s.as_raw_fd(),
+        };
+        while !packet.is_empty() {
+            let send = |flags| loop {
+                // SAFETY: the socket and packet remain live through send.
+                let n = unsafe {
+                    libc::send(
+                        fd,
+                        packet.as_ptr().cast(),
+                        packet.len(),
+                        flags | libc::MSG_NOSIGNAL,
+                    )
+                };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            };
+            let n = match send(libc::MSG_DONTWAIT) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // POLLOUT need not mean the whole datagram fits. Let the
+                    // kernel wait for this packet instead of spinning on poll.
+                    let start = Instant::now();
+                    let sent = send(0).unwrap();
+                    stalls.wait += start.elapsed();
+                    stalls.count += 1;
+                    sent
+                }
+                Err(e) => panic!("send failed: {e}"),
+            };
+            assert_ne!(n, 0);
+            if matches!(self, Self::Datagram(_)) {
+                assert_eq!(n, packet.len());
+            }
+            packet = &packet[n..];
         }
     }
 }
@@ -126,18 +266,20 @@ fn log(dir: &str, profile: &str, mode: &str, clients: usize, count: usize) {
     };
     let mut senders: Vec<_> = (0..clients).map(packets).collect();
     sync();
+    let before = Snapshot::read(dir);
     // Park each worker on either side of the timed interval. Thread setup
     // and teardown must not be counted as logging or sync time.
     let gate = Barrier::new(clients + 1);
     let (tx, rx) = mpsc::channel();
+    let mut stalls = vec![Stalls::default(); clients];
     let (sent, total) = thread::scope(|scope| {
-        for (sender, _, packets) in &mut senders {
+        for ((sender, _, packets), blocked) in senders.iter_mut().zip(&mut stalls) {
             let (gate, tx) = (&gate, tx.clone());
             scope.spawn(move || {
                 gate.wait();
                 let start = Instant::now();
                 for packet in packets {
-                    sender.send(packet);
+                    sender.send(packet, blocked);
                 }
                 tx.send((start, Instant::now())).unwrap();
                 gate.wait();
@@ -161,18 +303,20 @@ fn log(dir: &str, profile: &str, mode: &str, clients: usize, count: usize) {
         gate.wait();
         (last - first, total)
     });
+    if mode != "warm" {
+        let mut sum = Stalls::default();
+        for s in stalls {
+            sum.wait += s.wait;
+            sum.count += s.count;
+        }
+        before.report(dir, &label, sum);
+    }
     let ids = senders.into_iter().flat_map(|(_, ids, _)| ids).collect();
     verify(dir, &tag, ids);
     if mode != "warm" {
-        println!(
-            "\nbench {label}.send {} ns",
-            sent.as_nanos() / count as u128
-        );
-        println!(
-            "\nbench {label}.total {} ns",
-            total.as_nanos() / count as u128
-        );
-        println!("\nbench {label}.drain {} ns", (total - sent).as_nanos());
+        report(&label, "send", sent.as_nanos() / count as u128, "ns");
+        report(&label, "total", total.as_nanos() / count as u128, "ns");
+        report(&label, "drain", (total - sent).as_nanos(), "ns");
     }
 }
 
@@ -218,6 +362,8 @@ fn job(action: &str) -> u128 {
 fn units(dir: &str, profile: &str, busy: bool) {
     let mode = if busy { "busy" } else { "idle" };
     let tag = format!("bench-{profile}-{mode}");
+    let before = Snapshot::read(dir);
+    let mut stalls = Stalls::default();
     let stop = AtomicBool::new(false);
     let ready = Barrier::new(2);
     let mut samples = [Vec::new(), Vec::new()];
@@ -228,7 +374,7 @@ fn units(dir: &str, profile: &str, busy: bool) {
                 let mut ids = Vec::new();
                 loop {
                     let id = format!("{tag}-{}", ids.len());
-                    sender.send(&packet("native", &tag, &id));
+                    sender.send(&packet("native", &tag, &id), &mut stalls);
                     ids.push(id);
                     if ids.len() == 1 {
                         ready.wait();
@@ -249,11 +395,20 @@ fn units(dir: &str, profile: &str, busy: bool) {
         }
         stop.store(true, Ordering::Relaxed);
     });
+    if !busy {
+        sync();
+    }
+    before.report(dir, &format!("{profile}.{mode}"), stalls);
     for (action, mut values) in ["start", "stop"].into_iter().zip(samples) {
         values.sort_unstable();
         for percentile in [50, 99] {
             let value = values[(values.len() * percentile).div_ceil(100) - 1];
-            println!("\nbench {profile}.{mode}.{action}.p{percentile} {value} ns");
+            report(
+                &format!("{profile}.{mode}.{action}"),
+                &format!("p{percentile}"),
+                value,
+                "ns",
+            );
         }
     }
 }
