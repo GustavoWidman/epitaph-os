@@ -357,6 +357,13 @@ fn urgent_lookahead_respects_packet_and_record_limits() {
     assert!(!fits_batch(&frame, FRAME - frame.len() + 1, 126).unwrap());
     assert!(!fits_batch(&frame, 0, 127).unwrap());
     assert!(!fits_batch(&stop(), 0, 0).unwrap());
+    let mut ordinary = Queue::default();
+    for seq in 1..=2 {
+        push(&mut ordinary, seq, 32, 6);
+    }
+    let ordinary = packet(&mut ordinary);
+    assert!(fits_batch(&ordinary, frame.len(), 2).unwrap());
+    assert!(!fits_batch(&ordinary, 0, 127).unwrap());
     push(&mut queue, 3, FRAME, 2);
     assert!(!fits_batch(&packet(&mut queue), 0, 0).unwrap());
     assert!(!fits_batch(&packet(&mut queue), 0, 0).unwrap());
