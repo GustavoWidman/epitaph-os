@@ -4,7 +4,7 @@ use crate::{Storage, Writer};
 
 const MIB: u64 = 1 << 20;
 const FOUR_GIB: u64 = 4096 * MIB;
-const MIN_FILE: u64 = MIB / 2;
+pub(crate) const MIN_FILE: u64 = MIB / 2;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics {
