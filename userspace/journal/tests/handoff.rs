@@ -321,6 +321,13 @@ fn a_sync_separates_batches_and_preserves_a_failed_fence() {
         q.acknowledge(ack(sequence)).unwrap();
     }
     let result = Control {
+        stats: journal::handoff::RotationStats {
+            rotations: 9,
+            spare_hits: 2,
+            spare_misses: 3,
+            archive_joins: 5,
+            join_ns: 9876543210,
+        },
         id: 9,
         op: Operation::Sync,
         persistent: false,

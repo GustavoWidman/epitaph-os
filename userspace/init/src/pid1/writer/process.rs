@@ -239,6 +239,7 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
     send_wait(
         fd,
         &Control {
+            stats: Default::default(),
             id: transition,
             op: Operation::Opened,
             error,
@@ -263,6 +264,7 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
                 send_wait(
                     fd,
                     &Control {
+                        stats: Default::default(),
                         id: 0,
                         op: Operation::Opened,
                         error: errno(e),
@@ -450,6 +452,7 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
                 send_wait(
                     fd,
                     &Control {
+                        stats: Default::default(),
                         id: 0,
                         op: Operation::Opened,
                         error: libc::EIO,

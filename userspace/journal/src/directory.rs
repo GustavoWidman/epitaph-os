@@ -227,11 +227,18 @@ pub(crate) struct Closing {
 }
 
 impl Closing {
-    pub(crate) fn finish(self, dir: &Directory) -> io::Result<()> {
+    pub(crate) fn finish(
+        self,
+        dir: &Directory,
+        stats: &mut crate::handoff::RotationStats,
+    ) -> io::Result<()> {
+        let start = std::time::Instant::now();
         let result = self
             .worker
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("journal archive thread failed")));
+        stats.join_ns += start.elapsed().as_nanos() as u64;
+        stats.archive_joins += 1;
         if result.is_err() {
             dir.quarantine(self.target, &self.archive, &self.meta, self.now)?;
         }

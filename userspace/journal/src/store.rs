@@ -10,6 +10,7 @@ use crate::access::Access;
 use crate::config::{Config, Mode};
 use crate::directory::{Closing, Directory, Target};
 use crate::format::{Cursor, Error};
+use crate::handoff::RotationStats;
 use crate::permissions::component;
 use crate::policy::{Metrics, Timer};
 use crate::vacuum::{charge, filesystem, page_size, Usage};
@@ -55,6 +56,7 @@ pub struct Store {
     // At most one unnamed inode. A slow or unsupported preparation
     // never holds up the next append or sync.
     spare: Option<Spare>,
+    stats: RotationStats,
     timer: Timer,
     usage: Option<(Usage, SystemTime)>,
     acl_warning: Option<io::Error>,
@@ -133,6 +135,7 @@ impl Store {
             files: BTreeMap::new(),
             closing: None,
             spare: None,
+            stats: RotationStats::default(),
             timer: Timer::default(),
             usage: None,
             acl_warning: None,
@@ -149,9 +152,13 @@ impl Store {
         self.timer.wait(clock)
     }
 
+    pub fn stats(&self) -> RotationStats {
+        self.stats
+    }
+
     fn finish_archive(&mut self) -> io::Result<()> {
         if let Some(closing) = self.closing.take() {
-            closing.finish(&self.dir)?;
+            closing.finish(&self.dir, &mut self.stats)?;
         }
         Ok(())
     }
@@ -226,6 +233,7 @@ impl Store {
             let usage = self.usage.take();
             let overlap = replacing && self.location == Location::Persistent;
             self.closing = self.dir.retire(target, file.writer, now, overlap)?;
+            self.stats.rotations += u64::from(file.last != 0);
             if file.last != 0 && self.settings.config.retention == 0 {
                 if let Some((usage, _)) = usage {
                     self.usage = Some((usage, self.dir.fd.metadata()?.modified()?));
@@ -302,7 +310,12 @@ impl Store {
         }
     }
 
-    fn open_file(&mut self, target: Target, now: u64) -> Result<Target, WriteError> {
+    fn open_file(
+        &mut self,
+        target: Target,
+        now: u64,
+        replacing: bool,
+    ) -> Result<Target, WriteError> {
         if self.files.contains_key(&target) {
             return Ok(target);
         }
@@ -314,7 +327,15 @@ impl Store {
             }
         }
         self.check_directory()?;
-        let mut writer = if let Some(writer) = self.replacement(target)? {
+        let spare = self.replacement(target)?;
+        // Only automatic persistent rollovers expect a prepared inode.
+        // Opening a new store or a new user's journal is not a miss.
+        if spare.is_some() {
+            self.stats.spare_hits += 1;
+        } else if replacing && self.location == Location::Persistent {
+            self.stats.spare_misses += 1;
+        }
+        let mut writer = if let Some(writer) = spare {
             writer
         } else {
             let mut access_error = None;
@@ -333,7 +354,7 @@ impl Store {
             );
             if let (Target::User(_), Some(error)) = (target, access_error) {
                 self.acl_warning = Some(error);
-                return self.open_file(Target::System, now);
+                return self.open_file(Target::System, now, false);
             }
             result?
         };
@@ -407,15 +428,16 @@ impl Store {
             self.acl_warning = Some(io::Error::other("systemd-journal group missing"));
             target = Target::System;
         }
-        if self.files.get(&target).is_some_and(|f| {
+        let mut replacing = self.files.get(&target).is_some_and(|f| {
             f.writer
                 .needs_rotation(now, self.settings.config.max_file_age)
-        }) {
+        });
+        if replacing {
             self.retire(target, now, true)?;
         }
         let mut retried = false;
         loop {
-            let result = self.open_file(target, now).and_then(|chosen| {
+            let result = self.open_file(target, now, replacing).and_then(|chosen| {
                 target = chosen;
                 let active = self.files.get_mut(&target).unwrap();
                 let size = active.writer.storage.bytes().len();
@@ -452,7 +474,8 @@ impl Store {
                             || (rollover && self.files.get(&target).is_some_and(|f| f.last != 0)))
                     {
                         retried = true;
-                        self.retire(target, now, !space)?;
+                        replacing = !space;
+                        self.retire(target, now, replacing)?;
                         if space {
                             self.vacuum(now)?;
                         }

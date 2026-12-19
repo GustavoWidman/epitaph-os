@@ -6,7 +6,7 @@ use unit::journal::{valid_clock, Origin, Sender};
 use unit::manager::Clock;
 
 mod control;
-pub use control::{Control, Operation};
+pub use control::{Control, Operation, RotationStats};
 mod passed;
 mod queue;
 pub use passed::Passed;

@@ -147,6 +147,7 @@ impl Stores {
             self.fallback()?;
         }
         request.persistent = self.persistent;
+        request.stats = self.active.as_ref().map(Store::stats).unwrap_or_default();
         send_wait(fd, &request.encode())?;
         Ok(request.op == Switch && request.error == 0)
     }
