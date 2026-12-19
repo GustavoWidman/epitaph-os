@@ -42,6 +42,16 @@ pub(crate) fn stands_still(console: &str) -> bool {
     failed && after.ends_with('\n') && after.trim_end().lines().count() == 1
 }
 
+/// The first whole line of `console` that reports a panic or an exception,
+/// from the kernel's word for it on.
+pub(crate) fn failure(console: &str) -> Option<&str> {
+    let (whole, _) = console.rsplit_once('\n')?;
+    whole.lines().find_map(|line| {
+        let at = FAILURES.iter().filter_map(|kind| line.find(kind)).min()?;
+        Some(line[at..].trim_end())
+    })
+}
+
 /// The places on the line about the kernel's stop: the instruction that
 /// failed, if it names one, and an address in each call.
 fn stop(console: &str) -> Option<Vec<u64>> {
@@ -81,6 +91,23 @@ mod tests {
         );
         assert_eq!(stop("Epitaph stopped at 0xff10\n"), Some(vec![0xff10]));
         assert_eq!(stop("/ # "), None);
+    }
+
+    #[test]
+    fn finds_the_whole_line_of_a_failure() {
+        assert_eq!(
+            failure("boot\r\nEpitaph exception kind=page_fault ip=0xff10\r\nEpitaph stopped"),
+            Some("Epitaph exception kind=page_fault ip=0xff10")
+        );
+        assert_eq!(
+            failure("boot\r\nEpitaph exception kind=page_fault ip=0xff"),
+            None
+        );
+        assert_eq!(
+            failure("/ # Epitaph panic: no at lib.rs:3\n"),
+            Some("Epitaph panic: no at lib.rs:3")
+        );
+        assert_eq!(failure("Epitaph kernel entered\r\n"), None);
     }
 
     #[test]
