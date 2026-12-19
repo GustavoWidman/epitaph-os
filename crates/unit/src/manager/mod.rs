@@ -10,6 +10,7 @@ pub mod bus;
 mod job;
 mod mount;
 mod query;
+mod refusal;
 mod service;
 mod socket;
 mod transaction;
@@ -32,6 +33,7 @@ use self::job::{Job, JobState};
 pub use self::job::{JobId, JobKind, JobResult, Request};
 use self::mount::MountState;
 pub use self::query::{JobInfo, UnitInfo};
+pub use self::refusal::Refusal;
 use self::service::ServiceState;
 pub use self::socket::Peer;
 use self::socket::SocketState;
@@ -437,6 +439,7 @@ struct Entry {
     edges: BTreeMap<Dep, Vec<UnitId>>,
     state: State,
     job: Option<JobId>,
+    nop_job: Option<JobId>,
     times: Timestamps,
     /// The starts that count against `StartLimitBurst=`.
     starts: VecDeque<Usec>,
@@ -671,6 +674,7 @@ impl<F: Files> Manager<F> {
             unit,
             edges: BTreeMap::new(),
             job: None,
+            nop_job: None,
             times: Timestamps::default(),
             starts: VecDeque::new(),
             limited: false,

@@ -414,17 +414,19 @@ impl<F: Files> Manager<F> {
             self.enqueue(service, Request::Start, JobMode::Replace)
         } else {
             match self.try_plan(service, super::JobKind::Start, JobMode::Fail, true) {
-                Ok(Some(_)) => true,
-                Ok(None) if defer == Defer::Patient || !self.jobs.is_empty() => {
+                Ok(_) => true,
+                Err(super::Refusal::Destructive(..))
+                    if defer == Defer::Patient || !self.jobs.is_empty() =>
+                {
                     // Keep the original deadline and leave the input queued.
                     if self.socket_state(unit).phase != Phase::Deferred {
                         self.set_socket_phase(unit, Phase::Deferred);
                     }
                     return;
                 }
-                Ok(None) => false,
+                Err(super::Refusal::Destructive(..)) => false,
                 Err(error) => {
-                    self.log_unit(unit, 4, error);
+                    self.log_unit(unit, 4, error.to_string());
                     false
                 }
             }

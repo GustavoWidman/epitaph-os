@@ -5,6 +5,10 @@ pub enum Error {
     LoadFailed,
     BadUnitSetting,
     UnitMasked,
+    NoIsolation,
+    TransactionJobsConflicting,
+    TransactionOrderIsCyclic,
+    NoSuchProcess,
     NoSuchJob,
     JobTypeNotApplicable,
     OnlyByDependency,
@@ -29,6 +33,12 @@ impl Error {
             Self::LoadFailed => "org.freedesktop.systemd1.LoadFailed",
             Self::BadUnitSetting => "org.freedesktop.systemd1.BadUnitSetting",
             Self::UnitMasked => "org.freedesktop.systemd1.UnitMasked",
+            Self::NoIsolation => "org.freedesktop.systemd1.NoIsolation",
+            Self::TransactionJobsConflicting => {
+                "org.freedesktop.systemd1.TransactionJobsConflicting"
+            }
+            Self::TransactionOrderIsCyclic => "org.freedesktop.systemd1.TransactionOrderIsCyclic",
+            Self::NoSuchProcess => "org.freedesktop.systemd1.NoSuchProcess",
             Self::NoSuchJob => "org.freedesktop.systemd1.NoSuchJob",
             Self::JobTypeNotApplicable => "org.freedesktop.systemd1.JobTypeNotApplicable",
             Self::OnlyByDependency => "org.freedesktop.systemd1.OnlyByDependency",

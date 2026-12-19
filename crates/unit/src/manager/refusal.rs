@@ -1,0 +1,72 @@
+//! A failed request has a name for programs and a reason for people.
+
+use std::fmt;
+
+use super::{bus::Error, JobId, JobKind};
+use crate::name::Name;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    NoSuchUnit(Name),
+    LoadFailed(String),
+    BadUnitSetting(Name, String),
+    Masked(Name),
+    OnlyByDependency,
+    NoIsolation,
+    Destructive(Name, JobKind),
+    JobsConflicting(String),
+    OrderIsCyclic(String),
+    NotApplicable(Name, JobKind),
+    Exists(Name),
+    ShuttingDown,
+    NoSuchJob(JobId),
+    InvalidArgs(&'static str),
+    NoSuchProcess(&'static str),
+    NotSupported,
+}
+
+impl Refusal {
+    pub fn error(&self) -> Error {
+        match self {
+            Self::NoSuchUnit(_) => Error::NoSuchUnit,
+            Self::LoadFailed(_) => Error::LoadFailed,
+            Self::BadUnitSetting(..) => Error::BadUnitSetting,
+            Self::Masked(_) => Error::UnitMasked,
+            Self::OnlyByDependency => Error::OnlyByDependency,
+            Self::NoIsolation => Error::NoIsolation,
+            Self::Destructive(..) => Error::TransactionIsDestructive,
+            Self::JobsConflicting(_) => Error::TransactionJobsConflicting,
+            Self::OrderIsCyclic(_) => Error::TransactionOrderIsCyclic,
+            Self::NotApplicable(..) => Error::JobTypeNotApplicable,
+            Self::Exists(_) => Error::UnitExists,
+            Self::ShuttingDown => Error::ShuttingDown,
+            Self::NoSuchJob(_) => Error::NoSuchJob,
+            Self::InvalidArgs(_) => Error::InvalidArgs,
+            Self::NoSuchProcess(_) => Error::NoSuchProcess,
+            Self::NotSupported => Error::NotSupported,
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSuchUnit(name) => write!(f, "{name} not found"),
+            Self::BadUnitSetting(name, problem) => write!(f, "{name} cannot be used: {problem}"),
+            Self::Masked(name) => write!(f, "{name} is masked"),
+            Self::OnlyByDependency => f.write_str("it may be requested by dependency only"),
+            Self::NoIsolation => f.write_str("it may not be isolated"),
+            Self::Destructive(name, kind) => {
+                write!(f, "{name} has a {} job in the way", kind.as_str())
+            }
+            Self::LoadFailed(text) | Self::JobsConflicting(text) => f.write_str(text),
+            Self::OrderIsCyclic(path) => write!(f, "the order of these units is a cycle: {path}"),
+            Self::NotApplicable(name, kind) => write!(f, "{name} cannot {}", kind.as_str()),
+            Self::Exists(name) => write!(f, "{name} already exists"),
+            Self::ShuttingDown => f.write_str("D-Bus is shutting down"),
+            Self::NoSuchJob(id) => write!(f, "Job {id} does not exist."),
+            Self::InvalidArgs(text) | Self::NoSuchProcess(text) => f.write_str(text),
+            Self::NotSupported => f.write_str("Unit type does not support process killing."),
+        }
+    }
+}

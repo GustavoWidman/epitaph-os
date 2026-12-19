@@ -9,12 +9,13 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::job::{order, JobId, JobKind, JobResult, JobState, Order};
-use super::{Manager, UnitId};
+use super::{Manager, Refusal, UnitId};
 use crate::config::{Dep, JobMode, Load};
 use crate::load::Files;
 
 /// A job that may come to be.
 struct Planned {
+    id: JobId,
     unit: UnitId,
     kind: JobKind,
     gone: bool,
@@ -116,17 +117,17 @@ impl Plan {
 
 impl<F: Files> Manager<F> {
     /// Plans `kind` for `unit` with everything it entails, and puts the jobs
-    /// in place.
+    /// in place. A merge returns the ID of the job already installed.
     pub(super) fn plan(
         &mut self,
         unit: UnitId,
         kind: JobKind,
         mode: JobMode,
-    ) -> Result<Vec<JobId>, String> {
-        self.try_plan(unit, kind, mode, false).map(Option::unwrap)
+    ) -> Result<JobId, Refusal> {
+        self.try_plan(unit, kind, mode, false)
     }
 
-    /// A lenient transaction returns None only for a destructive conflict.
+    /// A lenient transaction refuses even to stop a running unit.
     /// Cycles and bad dependencies remain errors even for deferred sockets.
     pub(super) fn try_plan(
         &mut self,
@@ -134,7 +135,7 @@ impl<F: Files> Manager<F> {
         kind: JobKind,
         mode: JobMode,
         lenient: bool,
-    ) -> Result<Option<Vec<JobId>>, String> {
+    ) -> Result<JobId, Refusal> {
         let mut plan = Plan::default();
         let alone = mode == JobMode::IgnoreDependencies;
         self.pull(&mut plan, unit, kind, None, alone)?;
@@ -142,10 +143,10 @@ impl<F: Files> Manager<F> {
             self.isolate(&mut plan);
         }
         plan.mark_matters();
-        if lenient {
+        if lenient || mode == JobMode::Fail {
             for index in 0..plan.jobs.len() {
                 let job = &plan.jobs[index];
-                if job.gone {
+                if job.gone || job.matters && !lenient {
                     continue;
                 }
                 let active = self.active(job.unit);
@@ -156,7 +157,7 @@ impl<F: Files> Manager<F> {
                     .is_some_and(|old| self.jobs[&old].kind.merge(job.kind).is_none());
                 if stops || clashes {
                     if job.matters {
-                        return Ok(None);
+                        return Err(Refusal::Destructive(self.name(job.unit), job.kind));
                     }
                     plan.drop_job(index);
                     plan.collect_garbage();
@@ -169,6 +170,9 @@ impl<F: Files> Manager<F> {
         // With one job left for each unit the order may differ.
         self.break_cycles(&mut plan, mode)?;
         self.drop_redundant(&mut plan);
+        if plan.jobs[0].gone {
+            return Err(Refusal::JobsConflicting("its requirements conflict".into()));
+        }
         self.check_installed(&plan, mode)?;
 
         if mode == JobMode::Isolate {
@@ -180,19 +184,21 @@ impl<F: Files> Manager<F> {
                 .map(|(id, _)| *id)
                 .collect();
             for job in stale {
-                self.finish_job(job, super::JobResult::Canceled);
+                self.finish_job_alone(job, JobResult::Canceled);
             }
         }
         let irreversible = mode == JobMode::ReplaceIrreversibly;
-        let jobs: Vec<(UnitId, JobKind)> = plan
-            .live()
-            .map(|job| (plan.jobs[job].unit, plan.jobs[job].kind))
-            .collect();
-        Ok(Some(
-            jobs.into_iter()
-                .map(|(unit, kind)| self.install(unit, kind, irreversible, alone))
-                .collect(),
-        ))
+        // The first job is the anchor. It survives both redundancy
+        // passes and takes precedence when several jobs merge.
+        let mut install = |index: usize| {
+            let job = &plan.jobs[index];
+            self.install(job.id, job.unit, job.kind, irreversible, alone)
+        };
+        let anchor = install(0);
+        for job in plan.live().skip(1) {
+            install(job);
+        }
+        Ok(anchor)
     }
 
     /// Adds a job and, recursively, what it entails.
@@ -203,26 +209,13 @@ impl<F: Files> Manager<F> {
         kind: JobKind,
         by: Option<Link>,
         alone: bool,
-    ) -> Result<(), String> {
-        let starts = !matches!(kind, JobKind::Stop | JobKind::Nothing);
-        if starts && by.is_none() {
-            // Asked for by name: a file that has appeared since counts.
-            if self.units[unit].unit.load == Load::NotFound {
-                self.retry_load(unit);
-            }
-        }
-        if starts {
-            let name = &self.units[unit].unit.name;
-            match &self.units[unit].unit.load {
-                Load::Loaded => {}
-                Load::NotFound => return Err(format!("{name} not found")),
-                Load::Masked => return Err(format!("{name} is masked")),
-                Load::Bad(problem) => return Err(format!("{name} cannot be used: {problem}")),
-            }
+    ) -> Result<(), Refusal> {
+        if !matches!(kind, JobKind::Stop | JobKind::Nothing) {
+            self.validate_load(unit, by.is_none())?;
         }
         if kind == JobKind::Reload && !self.can_reload(unit) {
             return match by {
-                None => Err(format!("{} cannot reload", self.units[unit].unit.name)),
+                None => Err(Refusal::NotApplicable(self.name(unit), kind)),
                 Some(_) => Ok(()),
             };
         }
@@ -233,6 +226,7 @@ impl<F: Files> Manager<F> {
         }
         let job = plan.jobs.len();
         plan.jobs.push(Planned {
+            id: self.next_job_id(),
             unit,
             kind,
             gone: false,
@@ -303,12 +297,25 @@ impl<F: Files> Manager<F> {
                 if self.active(other).is_up() {
                     let pulled = self.pull(plan, other, JobKind::Reload, link(false, false), false);
                     if let Err(problem) = pulled {
-                        self.log_unit(unit, 4, problem);
+                        self.log_unit(unit, 4, problem.to_string());
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    pub(super) fn validate_load(&mut self, unit: UnitId, by_name: bool) -> Result<(), Refusal> {
+        // Asked for by name: a file that has appeared since counts.
+        if by_name && self.units[unit].unit.load == Load::NotFound {
+            self.retry_load(unit);
+        }
+        match &self.units[unit].unit.load {
+            Load::Loaded => Ok(()),
+            Load::NotFound => Err(Refusal::NoSuchUnit(self.name(unit))),
+            Load::Masked => Err(Refusal::Masked(self.name(unit))),
+            Load::Bad(problem) => Err(Refusal::BadUnitSetting(self.name(unit), problem.clone())),
+        }
     }
 
     /// Looks for a unit's files again, without disturbing the others.
@@ -346,6 +353,7 @@ impl<F: Files> Manager<F> {
             }
             let job = plan.jobs.len();
             plan.jobs.push(Planned {
+                id: self.next_job_id(),
                 unit,
                 kind: JobKind::Stop,
                 gone: false,
@@ -383,7 +391,7 @@ impl<F: Files> Manager<F> {
 
     /// Finds cycles in the order the jobs would run in, and drops a job that
     /// does not matter from each.
-    fn break_cycles(&mut self, plan: &mut Plan, mode: JobMode) -> Result<(), String> {
+    fn break_cycles(&mut self, plan: &mut Plan, mode: JobMode) -> Result<(), Refusal> {
         if mode == JobMode::IgnoreDependencies {
             return Ok(());
         }
@@ -399,7 +407,7 @@ impl<F: Files> Manager<F> {
                 jobs.peek().is_some() && jobs.all(|job| !plan.jobs[job].matters)
             });
             let Some(victim) = victim else {
-                return Err(format!("the order of these units is a cycle: {path}"));
+                return Err(Refusal::OrderIsCyclic(path));
             };
             self.log_unit(
                 victim,
@@ -506,7 +514,7 @@ impl<F: Files> Manager<F> {
     }
 
     /// Leaves one job for each unit.
-    fn merge(&mut self, plan: &mut Plan) -> Result<(), String> {
+    fn merge(&mut self, plan: &mut Plan) -> Result<(), Refusal> {
         loop {
             let conflict = plan.of_unit.keys().find_map(|&unit| {
                 let jobs: Vec<usize> = plan.jobs_of(unit).collect();
@@ -537,7 +545,9 @@ impl<F: Files> Manager<F> {
                 }
                 (true, true) => {
                     let name = &self.units[plan.jobs[a].unit].unit.name;
-                    return Err(format!("{name} would have to start and stop"));
+                    return Err(Refusal::JobsConflicting(format!(
+                        "{name} would have to start and stop"
+                    )));
                 }
             };
             let unit = plan.jobs[loser].unit;
@@ -549,9 +559,6 @@ impl<F: Files> Manager<F> {
             );
             plan.drop_job(loser);
             plan.collect_garbage();
-            if plan.jobs[0].gone {
-                return Err("its requirements conflict".to_string());
-            }
         }
         let groups: Vec<Vec<usize>> = plan.of_unit.values().cloned().collect();
         for jobs in groups {
@@ -566,7 +573,7 @@ impl<F: Files> Manager<F> {
                 let merged = plan.jobs[*first]
                     .kind
                     .merge(plan.jobs[*job].kind)
-                    .expect("conflicts are gone");
+                    .ok_or_else(|| Refusal::JobsConflicting("its requirements conflict".into()))?;
                 plan.jobs[*first].kind = merged;
                 plan.jobs[*job].gone = true;
             }
@@ -575,16 +582,19 @@ impl<F: Files> Manager<F> {
     }
 
     /// Refuses a plan that would replace a job that must run.
-    fn check_installed(&self, plan: &Plan, mode: JobMode) -> Result<(), String> {
+    fn check_installed(&self, plan: &Plan, mode: JobMode) -> Result<(), Refusal> {
         for job in plan.live() {
             let planned = &plan.jobs[job];
+            if planned.kind == JobKind::Nothing {
+                continue;
+            }
             let Some(old) = self.units[planned.unit].job.map(|old| &self.jobs[&old]) else {
                 continue;
             };
             let clashes = old.kind.merge(planned.kind).is_none();
             if clashes && (mode == JobMode::Fail || old.irreversible) {
                 let name = &self.units[planned.unit].unit.name;
-                return Err(format!("{name} has a {} job in the way", old.kind.as_str()));
+                return Err(Refusal::Destructive(name.clone(), old.kind));
             }
         }
         Ok(())
