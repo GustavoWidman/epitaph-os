@@ -5,6 +5,9 @@ mod error;
 mod introspect;
 pub mod path;
 mod properties;
+mod transient;
+
+pub use transient::{Settings, Transient};
 
 pub use dispatch::{reply, Caller, Dispatch};
 pub use error::Error;

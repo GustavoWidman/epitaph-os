@@ -33,7 +33,7 @@ pub enum Dispatch {
     Event(Event),
 }
 
-type Failure = (Error, String);
+pub(super) type Failure = (Error, String);
 
 fn failure(serial: u32, (error, text): Failure) -> Message {
     Message::error(serial, serial, error.name()).body(vec![string(text)])
@@ -60,7 +60,7 @@ fn dictionary(properties: impl IntoIterator<Item = Property>) -> Value {
     Array("{sv}".into(), entries.collect())
 }
 
-fn invalid() -> Failure {
+pub(super) fn invalid() -> Failure {
     (Error::InvalidArgs, "Invalid method arguments.".into())
 }
 

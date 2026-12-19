@@ -93,6 +93,16 @@ pub fn nanoseconds(text: &str) -> Option<u64> {
 
 /// A span as systemd prints it: `1min 30s`, `500ms`, `infinity`.
 pub fn format_span(span: Usec) -> String {
+    format_span_parts(span, false)
+}
+
+/// With microsecond accuracy systemd writes the last part of a span
+/// as a decimal number of seconds or milliseconds.
+pub(crate) fn precise_span(span: Usec) -> String {
+    format_span_parts(span, true)
+}
+
+fn format_span_parts(span: Usec, decimal: bool) -> String {
     if span == INFINITY {
         return "infinity".to_string();
     }
@@ -113,6 +123,15 @@ pub fn format_span(span: Usec) -> String {
         ("us", 1),
     ] {
         if rest >= scale {
+            if decimal && rest < MINUTE && !rest.is_multiple_of(scale) {
+                let precision = scale.ilog10() as usize;
+                parts.push(format!(
+                    "{}.{:0precision$}{name}",
+                    rest / scale,
+                    rest % scale
+                ));
+                break;
+            }
             parts.push(format!("{}{name}", rest / scale));
             rest %= scale;
         }
