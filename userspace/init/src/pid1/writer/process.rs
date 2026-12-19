@@ -250,6 +250,7 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
     let mut decoder = Decoder::default();
     let mut buf = vec![0; FRAME];
     let mut pending = None;
+    let mut check_idle = false;
     loop {
         let now = sys::clock();
         let mut timeout = -1;
@@ -276,12 +277,25 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
         let message = if let Some(message) = pending.take() {
             message
         } else {
-            wait(fd, libc::POLLIN, timeout)?;
+            // Give queued input and controls precedence. One quiet
+            // millisecond after traffic is enough to try preparation,
+            // without a recurring timer while the writer sleeps.
+            let idle = check_idle && stores.persistent && timeout != 0;
+            wait(fd, libc::POLLIN, if idle { 1 } else { timeout })?;
             match sys::receive(fd, &mut buf) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if idle {
+                        check_idle = false;
+                        if let Some(store) = &mut stores.active {
+                            store.idle(sys::clock().realtime);
+                        }
+                    }
+                    continue;
+                }
                 other => other?,
             }
         };
+        check_idle = true;
         if message.truncated || message.length == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }

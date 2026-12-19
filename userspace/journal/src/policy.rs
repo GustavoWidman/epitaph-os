@@ -103,6 +103,25 @@ impl Metrics {
 }
 
 impl<S: Storage> Writer<S> {
+    // Start with a fifth of the capacity left so that a burst can still
+    // fit while the replacement is being prepared. No hard limit changes.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn near_rotation(&self, now: u64, age: u64, limit: u64) -> bool {
+        const HIGH_WATER_PERCENT: u128 = 80;
+        let near =
+            |used: u64, max: u64| u128::from(used) * 100 >= u128::from(max) * HIGH_WATER_PERCENT;
+        let image = self.storage.bytes();
+        let w = |i: usize| u64::from_le_bytes(image[i..i + 8].try_into().unwrap());
+        let tail = w(136);
+        w(152) != 0
+            && (near(now.saturating_sub(w(184)), age)
+                || near(w(208), w(112) / 16 * 3 / 4)
+                || near(w(216), w(128) / 16 * 3 / 4)
+                || near(tail + w(tail as usize + 8), limit)
+                || near(w(240), 100)
+                || near(w(248), 100))
+    }
+
     pub fn needs_rotation(&self, now: u64, age: u64) -> bool {
         let image = self.storage.bytes();
         let w = |i: usize| u64::from_le_bytes(image[i..i + 8].try_into().unwrap());

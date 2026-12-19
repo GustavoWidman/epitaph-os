@@ -255,6 +255,34 @@ mod tests {
     const FIELD: &[u8] = b"MESSAGE=test";
 
     #[test]
+    fn idle_preparation_precedes_the_unchanged_rotation_limits() {
+        let mut writer = Writer::new(Memory::default(), layout()).unwrap();
+        let limit = 1 << 20;
+        let now = CLOCK.realtime;
+        assert!(!writer.near_rotation(now, 100, limit));
+        writer.append(1, CLOCK, [FIELD]).unwrap();
+        assert!(!writer.near_rotation(now + 79, 100, limit));
+        assert!(writer.near_rotation(now + 80, 100, limit));
+        assert!(!writer.needs_rotation(now + 80, 100));
+        assert!(writer.needs_rotation(now + 101, 100));
+        for (at, buckets) in [(208, 2047), (216, 1023)] {
+            let max = buckets * 3u64 / 4;
+            let original = writer.storage.image[at..at + 8].to_vec();
+            let mark = (max * 80).div_ceil(100);
+            for used in [mark - 1, mark, max, max + 1] {
+                writer.storage.image[at..at + 8].copy_from_slice(&used.to_le_bytes());
+                assert_eq!(writer.near_rotation(now, 100, limit), used >= mark);
+                assert_eq!(writer.needs_rotation(now, 100), used > max);
+            }
+            writer.storage.image[at..at + 8].copy_from_slice(&original);
+        }
+        let large = format!("MESSAGE={}", "x".repeat(850 << 10));
+        writer.append(2, CLOCK, [large.as_bytes()]).unwrap();
+        assert!(writer.near_rotation(now, 100, limit));
+        assert!(!writer.needs_rotation(now, 100));
+    }
+
+    #[test]
     fn a_batch_wakes_readers_once_and_each_clean_file_is_marked_online_before_mutation() {
         let mut writer = Writer::new(Memory::default(), layout()).unwrap();
         for i in 1..=2 {

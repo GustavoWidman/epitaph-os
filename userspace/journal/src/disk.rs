@@ -194,18 +194,7 @@ impl Writer<Mapping> {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         }
         let name = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
-        let file_id =
-            Id::uuid(uuid.trim()).ok_or_else(|| io::Error::other("invalid random UUID"))?;
-        let FileOptions {
-            limit,
-            metrics,
-            compress,
-        } = options;
-        let limit = metrics.map_or(limit, |m| m.file_limit.min(limit));
-        let mut layout = Layout::new(file_id, machine, boot, limit, page_size()? as usize)?
-            .table_limit(metrics.map_or(limit, |m| m.table_limit));
-        layout.compress = compress;
+        let (file_id, layout) = options.layout(machine, boot)?;
         let temp = CString::new(format!(".{file_id}.tmp")).unwrap();
         let fd = directory.as_raw_fd();
         let flags =
@@ -217,16 +206,7 @@ impl Writer<Mapping> {
         }
         // SAFETY: openat gave us a new descriptor.
         let file = unsafe { File::from_raw_fd(raw) };
-        let mapping = Mapping {
-            file,
-            base: NonNull::dangling(),
-            size: 0,
-            allocated: 0,
-            metrics,
-        };
-        let prepared = Self::prepare(mapping, layout, for_append, |storage| {
-            prepare(&storage.file)
-        });
+        let prepared = options.initialize(file, layout, for_append, prepare);
         let result = prepared.and_then(|writer| {
             // SAFETY: both names and the directory remain live across renameat2.
             let rc = unsafe {
@@ -251,5 +231,116 @@ impl Writer<Mapping> {
         let writer = result?;
         directory.sync_all()?;
         Ok(writer)
+    }
+}
+
+impl FileOptions {
+    fn layout(&self, machine: Id, boot: Id) -> Result<(Id, Layout), WriteError> {
+        let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+        let file_id =
+            Id::uuid(uuid.trim()).ok_or_else(|| io::Error::other("invalid random UUID"))?;
+        let FileOptions {
+            limit,
+            metrics,
+            compress,
+        } = *self;
+        let limit = metrics.map_or(limit, |m| m.file_limit.min(limit));
+        let mut layout = Layout::new(file_id, machine, boot, limit, page_size()? as usize)?
+            .table_limit(metrics.map_or(limit, |m| m.table_limit));
+        layout.compress = compress;
+        Ok((file_id, layout))
+    }
+
+    fn initialize(
+        &self,
+        file: File,
+        layout: Layout,
+        for_append: bool,
+        prepare: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<Writer<Mapping>, WriteError> {
+        let mapping = Mapping {
+            file,
+            base: NonNull::dangling(),
+            size: 0,
+            allocated: 0,
+            metrics: self.metrics,
+        };
+        Writer::prepare(mapping, layout, for_append, |storage| {
+            prepare(&storage.file)
+        })
+    }
+
+    /// The filesystem reclaims this inode on close or crash until linkat
+    /// installs it. No visible name or directory mutation belongs to the helper.
+    pub(crate) fn spare(
+        self,
+        directory: &File,
+        machine: Id,
+        boot: Id,
+        used: u64,
+        prepare: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<Writer<Mapping>, WriteError> {
+        let (_, layout) = self.layout(machine, boot)?;
+        if let Some(metrics) = self.metrics {
+            let available = filesystem(directory)?.1;
+            let size = layout.minimum() as u64;
+            // Leave enough space above KeepFree for a foreground open
+            // that races this one, and never speculate past MaxUse.
+            if available.saturating_sub(metrics.keep_free) < 2 * size
+                || (metrics.max_use > 0 && metrics.max_use.saturating_sub(used) < size)
+            {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
+            }
+        }
+        // SAFETY: the held directory and static dot name are live across openat.
+        let flags = libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC;
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                c".".as_ptr(),
+                flags,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: openat returned a new owned descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let writer = self.initialize(file, layout, true, prepare)?;
+        #[cfg(feature = "crash-test")]
+        crate::crash_point("spare");
+        Ok(writer)
+    }
+}
+
+impl Writer<Mapping> {
+    /// Only a successfully fenced spare reaches this point. linkat cannot
+    /// replace a file. A failed directory fence after linking is fatal.
+    pub(crate) fn link(
+        self,
+        directory: &File,
+        target: crate::directory::Target,
+    ) -> io::Result<Option<Self>> {
+        let name = CString::new(target.name())?;
+        // SAFETY: both descriptors and both terminated names are live.
+        let rc = unsafe {
+            libc::linkat(
+                self.storage.file.as_raw_fd(),
+                c"".as_ptr(),
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            )
+        };
+        if rc < 0 {
+            // A filesystem or confinement policy may allow O_TMPFILE
+            // without supporting publication. Try normal creation instead.
+            return Ok(None);
+        }
+        #[cfg(feature = "crash-test")]
+        crate::crash_point("link");
+        directory.sync_all()?;
+        Ok(Some(self))
     }
 }

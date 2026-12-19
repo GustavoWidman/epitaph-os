@@ -41,6 +41,10 @@ write-$old"
     test "$(journalctl -b 0 -t "$tag" -o cat)" = "check-$id"
     test "$(journalctl --after-cursor="$(cat "$root/cursor")" -t "$tag" -o cat)" = "check-$id"
 fi
+case " $(cat /proc/cmdline) " in
+    *" journal.idle=1 "*) set -- spare link ;;
+    *) set -- append rotate archive copy ;;
+esac
 if [ "$cut" = yes ]; then
     state() { journalctl --writer-state; }
     restarted() {
@@ -53,8 +57,9 @@ if [ "$cut" = yes ]; then
         state
         exit 1
     }
-    for point in append rotate archive copy; do
+    for point in "$@"; do
         if [ "$point" = copy ]; then journalctl --relinquish-var; fi
+        case $point in spare|link) journalctl --rotate ;; esac
         echo "$point" | systemd-cat -t checkpoint
         journalctl --sync
         trigger=/run/systemd/journal/cut-$point
@@ -65,6 +70,23 @@ if [ "$cut" = yes ]; then
             # Cross the DATA occupancy limit with distinct messages to
             # rotate while the writer still has a replacement to fill.
             archive) seq 1 3500 | systemd-cat -t uncommitted ;;
+            # Leave a quiet interval near the DATA limit. Kill the helper
+            # after its private file sync, or let the next burst link that
+            # inode and kill the writer before the directory sync.
+            spare|link)
+                # Use the actual table size, since the filesystem space
+                # reported for the same disk can differ between kernels.
+                bytes=$(od -An -j 112 -N 8 -tu8 "$dir/system.journal")
+                limit=$((bytes / 16 * 3 / 4))
+                high=$((limit * 9 / 10))
+                seq 1 "$high" | systemd-cat -t "idle-$point"
+                if [ "$point" = link ]; then
+                    journalctl --sync
+                    echo "$high" > "$root/linked"
+                    sleep 0.05
+                    seq "$((high + 1))" "$((limit + 128))" | systemd-cat -t uncommitted
+                fi
+                ;;
             copy) if journalctl --flush; then exit 1; fi ;;
         esac
         restarted
@@ -79,10 +101,10 @@ if [ "$cut" = yes ]; then
     sync
 fi
 if [ -f "$root/crashed" ]; then
-    test "$(journalctl -D "$dir" -t checkpoint -o cat)" = "append
-rotate
-archive
-copy"
+    test "$(journalctl -D "$dir" -t checkpoint -o cat)" = "$(printf '%s\n' "$@")"
+    if [ "$1" = spare ]; then
+        test "$(journalctl -D "$dir" -t idle-link -o cat)" = "$(seq 1 "$(cat "$root/linked")")"
+    fi
     # The writer kills preserve verifiable files. A power cut can
     # additionally tear an ONLINE tail. Check its synced prefix below.
     sha256sum -c "$root/crashed"

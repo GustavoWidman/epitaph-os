@@ -3,6 +3,7 @@ mod migrate;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
+use std::thread::JoinHandle;
 use std::time::SystemTime;
 
 use crate::access::Access;
@@ -32,6 +33,11 @@ pub struct Settings {
     pub access: Access,
 }
 
+struct Spare {
+    target: Target,
+    worker: JoinHandle<Option<Writer<Mapping>>>,
+}
+
 struct Active {
     writer: Writer<Mapping>,
     last: u64,
@@ -46,6 +52,9 @@ pub struct Store {
     files: BTreeMap<Target, Active>,
     // At most one archive may overlap writes, only within a single batch.
     closing: Option<Closing>,
+    // At most one unnamed inode. A slow or unsupported preparation
+    // never holds up the next append or sync.
+    spare: Option<Spare>,
     timer: Timer,
     usage: Option<(Usage, SystemTime)>,
     acl_warning: Option<io::Error>,
@@ -123,6 +132,7 @@ impl Store {
             metrics,
             files: BTreeMap::new(),
             closing: None,
+            spare: None,
             timer: Timer::default(),
             usage: None,
             acl_warning: None,
@@ -148,6 +158,10 @@ impl Store {
 
     pub fn vacuum(&mut self, now: u64) -> io::Result<()> {
         self.finish_archive()?;
+        // Reclaim speculation before considering any archived history.
+        if self.spare.as_ref().is_some_and(|s| s.worker.is_finished()) {
+            self.spare = None;
+        }
         self.usage = None;
         let retention = self.settings.config.retention;
         let usage = self.dir.vacuum(&self.metrics, now, retention, |_| false)?;
@@ -230,6 +244,64 @@ impl Store {
         self.maintain(now)
     }
 
+    fn options(&self) -> crate::FileOptions {
+        crate::FileOptions {
+            limit: self.metrics.file_limit,
+            metrics: Some(self.metrics),
+            compress: self.settings.config.compress,
+        }
+    }
+
+    /// Called only after the input queue has stayed empty. Try once per
+    /// near-full active file. A failed attempt is collected on rotation.
+    pub fn idle(&mut self, now: u64) {
+        if self.location != Location::Persistent || self.spare.is_some() {
+            return;
+        }
+        let Some((usage, _)) = &self.usage else {
+            return;
+        };
+        let used = usage.used;
+        let age = self.settings.config.max_file_age;
+        let Some((&target, _)) = self
+            .files
+            .iter()
+            .find(|(_, f)| f.writer.near_rotation(now, age, self.metrics.file_limit))
+        else {
+            return;
+        };
+        let Ok(dir) = self.dir.fd.try_clone() else {
+            return;
+        };
+        let options = self.options();
+        let settings = self.settings;
+        let worker = std::thread::Builder::new().spawn(move || {
+            options
+                .spare(&dir, settings.machine, settings.boot, used, |file| {
+                    settings.access.prepare(file, target)
+                })
+                .ok()
+        });
+        if let Ok(worker) = worker {
+            self.spare = Some(Spare { target, worker });
+        }
+    }
+
+    fn replacement(&mut self, target: Target) -> io::Result<Option<Writer<Mapping>>> {
+        let Some(spare) = &self.spare else {
+            return Ok(None);
+        };
+        // Even if rotation overtakes the worker, its unnamed file is
+        // still suitable for a future rotation of this same target.
+        if spare.target != target || !spare.worker.is_finished() {
+            return Ok(None);
+        }
+        match self.spare.take().unwrap().worker.join() {
+            Ok(Some(writer)) => writer.link(&self.dir.fd, target),
+            _ => Ok(None),
+        }
+    }
+
     fn open_file(&mut self, target: Target, now: u64) -> Result<Target, WriteError> {
         if self.files.contains_key(&target) {
             return Ok(target);
@@ -242,30 +314,29 @@ impl Store {
             }
         }
         self.check_directory()?;
-        let mut access_error = None;
-        let result = Writer::install(
-            &self.dir.fd,
-            &target.name(),
-            self.settings.machine,
-            self.settings.boot,
-            crate::FileOptions {
-                limit: self.metrics.file_limit,
-                metrics: Some(self.metrics),
-                compress: self.settings.config.compress,
-            },
-            true,
-            |file| {
-                self.settings
-                    .access
-                    .prepare(file, target)
-                    .inspect_err(|e| access_error = Some(io::Error::new(e.kind(), e.to_string())))
-            },
-        );
-        if let (Target::User(_), Some(error)) = (target, access_error) {
-            self.acl_warning = Some(error);
-            return self.open_file(Target::System, now);
-        }
-        let mut writer = result?;
+        let mut writer = if let Some(writer) = self.replacement(target)? {
+            writer
+        } else {
+            let mut access_error = None;
+            let result = Writer::install(
+                &self.dir.fd,
+                &target.name(),
+                self.settings.machine,
+                self.settings.boot,
+                self.options(),
+                true,
+                |file| {
+                    self.settings.access.prepare(file, target).inspect_err(|e| {
+                        access_error = Some(io::Error::new(e.kind(), e.to_string()))
+                    })
+                },
+            );
+            if let (Target::User(_), Some(error)) = (target, access_error) {
+                self.acl_warning = Some(error);
+                return self.open_file(Target::System, now);
+            }
+            result?
+        };
         // At most 2 MiB of charged hot fields across a full store.
         writer.set_cache_budget(if target == Target::System {
             1 << 20
@@ -439,5 +510,9 @@ impl Drop for Store {
         // An unrelated append error can discard this store before the
         // batch ends. Never let a closer outlive the store on fallback.
         let _ = self.finish_archive();
+        // Relinquishing /var must release the worker's descriptors too.
+        if let Some(spare) = self.spare.take() {
+            let _ = spare.worker.join();
+        }
     }
 }
