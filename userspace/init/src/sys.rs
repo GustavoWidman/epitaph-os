@@ -292,6 +292,7 @@ pub struct Sender {
 
 pub struct Message {
     pub length: usize,
+    pub truncated: bool,
     pub sender: Option<Sender>,
     pub descriptors: Vec<OwnedFd>,
 }
@@ -324,6 +325,7 @@ pub fn receive(socket: &impl AsRawFd, buffer: &mut [u8]) -> io::Result<Message> 
     })?;
     let mut message = Message {
         length,
+        truncated: header.msg_flags & libc::MSG_CTRUNC != 0,
         sender: None,
         descriptors: Vec::new(),
     };
@@ -468,4 +470,18 @@ pub fn hostname() -> String {
     unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
     let end = name.iter().position(|byte| *byte == 0).unwrap_or(0);
     String::from_utf8_lossy(&name[..end]).into_owned()
+}
+
+/// Keep the private socket owner-only from the moment it is bound. PID 1
+/// runs on one thread, so no other creation can see this mask.
+pub fn private_listener(bind: impl FnOnce() -> io::Result<OwnedFd>) -> io::Result<OwnedFd> {
+    // SAFETY: umask takes only permission bits.
+    let old = unsafe { libc::umask(0o177) };
+    let socket = bind();
+    // SAFETY: restore the previous mask even if bind failed.
+    unsafe { libc::umask(old) };
+    let socket = socket?;
+    // SAFETY: the descriptor belongs to the bound socket.
+    check(unsafe { libc::listen(socket.as_raw_fd(), libc::SOMAXCONN) })?;
+    Ok(socket)
 }

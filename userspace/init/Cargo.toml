@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 abi = { path = "../../crates/abi" }
 bpf = { path = "../../crates/bpf" }
+dbus = { path = "../../crates/dbus" }
 epitaph = { path = "../epitaph" }
 libc = "0.2"
 unit = { path = "../../crates/unit" }

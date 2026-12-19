@@ -17,10 +17,11 @@ impl Init {
     pub(super) fn perform(&mut self, action: Action) -> Option<Event> {
         match action {
             Action::JobNew { .. }
-            | Action::JobReply { .. }
             | Action::JobRemoved { .. }
-            | Action::Reply { .. } => {}
-            Action::UnitChanged(_) | Action::Reloading(_) => {}
+            | Action::UnitChanged(_)
+            | Action::Reloading(_) => self.broadcast(&action),
+            Action::JobReply { client, result } => self.bus_reply(client, result.map(Some)),
+            Action::Reply { client, result } => self.bus_reply(client, result.map(|()| None)),
             Action::Spawn(spawn) => {
                 let (unit, role) = (spawn.unit, spawn.role);
                 let pid = self.spawn(&spawn).map_err(|error| error.to_string());
