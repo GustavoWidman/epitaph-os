@@ -268,7 +268,7 @@ impl Resources {
                 };
             }
             "TasksAccounting" => self.tasks_accounting = flag(value)?,
-            "OOMPolicy" if kind == Kind::Service => {
+            "OOMPolicy" if matches!(kind, Kind::Service | Kind::Scope) => {
                 self.oom_policy = Some(match value {
                     "continue" => OomPolicy::Continue,
                     "stop" => OomPolicy::Stop,

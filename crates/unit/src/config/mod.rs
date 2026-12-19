@@ -314,10 +314,30 @@ pub struct Mount {
 }
 
 #[derive(Clone, Debug)]
+pub struct ScopeConfig {
+    pub slice: Option<String>,
+    pub kill: service::Kill,
+    pub stop_timeout: Usec,
+    pub runtime_max: Usec,
+}
+
+impl Default for ScopeConfig {
+    fn default() -> Self {
+        Self {
+            slice: None,
+            kill: service::Kill::default(),
+            stop_timeout: 90 * SEC,
+            runtime_max: INFINITY,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum Body {
     /// Already running in the manager, with no process or socket to start.
     Provided,
     Service(Box<Service>),
+    Scope(Box<ScopeConfig>),
     Socket(Box<Socket>),
     Mount(Box<Mount>),
     Timer(Box<Timer>),
@@ -417,6 +437,7 @@ impl Unit {
     pub fn empty(name: Name) -> Unit {
         let body = match name.kind() {
             Kind::Service => Body::Service(Box::default()),
+            Kind::Scope => Body::Scope(Box::default()),
             Kind::Socket => Body::Socket(Box::default()),
             Kind::Mount => Body::Mount(Box::new(Mount {
                 place: name.path().unwrap_or_default(),
@@ -719,6 +740,15 @@ impl Unit {
                 }
                 _ => service.set(key, value, scope),
             },
+            Body::Scope(config) => {
+                match key {
+                    "Slice" => config.slice = Some(scope.expand(value)?),
+                    "TimeoutStopSec" => config.stop_timeout = span(value)?,
+                    "RuntimeMaxSec" => config.runtime_max = span(value)?,
+                    _ => return config.kill.set(key, value),
+                }
+                Ok(Outcome::Applied)
+            }
             Body::Socket(socket) => socket.set(key, value, scope),
             Body::Timer(timer) => timer.set(key, value, scope),
             Body::Path(path) => path.set(key, value, scope),
@@ -737,7 +767,7 @@ impl Unit {
         let kind = self.name.kind();
         match kind {
             Kind::Slice if SLICE_NOT_APPLIED.contains(&key) => Ok(Outcome::NotApplied),
-            Kind::Service | Kind::Socket | Kind::Slice => {
+            Kind::Service | Kind::Scope | Kind::Socket | Kind::Slice => {
                 self.resources.set(key, value, kind, scope)
             }
             // What mounts and unmounts runs in the manager's own group.
@@ -790,6 +820,9 @@ impl Unit {
         let problem = match &mut self.body {
             _ if contradiction.is_some() => contradiction,
             Body::Service(service) => service.check(self.success_action),
+            Body::Scope(_) => {
+                (!self.transient).then(|| "scope units must be transient".to_string())
+            }
             Body::Socket(socket) => socket.check(),
             Body::Timer(timer) => timer.check(),
             Body::Path(path) => path.check(),
@@ -802,7 +835,7 @@ impl Unit {
                 )),
             },
             Body::Provided | Body::Plain => match name.kind() {
-                Kind::Automount | Kind::Swap | Kind::Scope => {
+                Kind::Automount | Kind::Swap => {
                     Some(format!("{} units are not supported", name.kind().suffix()))
                 }
                 _ => None,

@@ -12,6 +12,7 @@ mod kill;
 mod mount;
 mod query;
 mod refusal;
+mod scope;
 mod service;
 mod socket;
 mod transaction;
@@ -37,6 +38,8 @@ pub use self::kill::{KillRequest, KillWhom};
 use self::mount::MountState;
 pub use self::query::{JobInfo, UnitInfo};
 pub use self::refusal::Refusal;
+pub use self::scope::Process;
+use self::scope::ScopeState;
 use self::service::ServiceState;
 pub use self::socket::Peer;
 use self::socket::SocketState;
@@ -190,6 +193,14 @@ pub enum Action {
     Reloading(bool),
     /// Answered by [`Event::Spawned`].
     Spawn(Box<Spawn>),
+    /// Move existing processes. A scope start waits for Adopted, an explicit
+    /// attachment also carries the client waiting for its reply.
+    Adopt {
+        unit: UnitId,
+        processes: Vec<Process>,
+        subgroup: Option<String>,
+        client: Option<u64>,
+    },
     /// Sends `signal`, then each of `then`. Answer a client request with
     /// [`Event::KillResult`] and an internal signal with [`Event::Signalled`].
     Signal {
@@ -375,6 +386,15 @@ pub enum Event {
         units: Vec<bus::Transient>,
         mode: JobMode,
     },
+    Abandon {
+        client: u64,
+        name: Name,
+    },
+    Adopted {
+        unit: UnitId,
+        client: Option<u64>,
+        result: Result<(), Refusal>,
+    },
     SetProperties {
         client: u64,
         settings: bus::Settings,
@@ -491,6 +511,7 @@ enum State {
         look_at: Option<Usec>,
     },
     Service(Box<ServiceState>),
+    Scope(Box<ScopeState>),
     Socket(Box<SocketState>),
     Mount(Box<MountState>),
     Timer(Box<TimerState>),
@@ -617,6 +638,7 @@ impl<F: Files> Manager<F> {
     pub fn deadline(&self) -> Option<Usec> {
         let units = self.units.iter().filter_map(|entry| match &entry.state {
             State::Service(service) => service.deadline(),
+            State::Scope(scope) => scope.deadline,
             State::Socket(socket) => socket.deadline,
             State::Mount(mount) => mount.deadline,
             State::Timer(timer) => timer.deadline(self.clock),
@@ -658,6 +680,18 @@ impl<F: Files> Manager<F> {
                 let result = self.start_transient(client, units, mode);
                 self.job_reply(client, result);
             }
+            Event::Abandon { client, name } => {
+                let result = self.abandon(&name);
+                self.actions.push(Action::Reply { client, result });
+            }
+            Event::Adopted {
+                unit,
+                client,
+                result,
+            } => match client {
+                Some(client) => self.actions.push(Action::Reply { client, result }),
+                None => self.scope_adopted(unit, result),
+            },
             Event::SetProperties { client, settings } => {
                 let result = self.apply_settings(settings);
                 self.actions.push(Action::Reply { client, result });
@@ -705,23 +739,26 @@ impl<F: Files> Manager<F> {
                 starved,
             } => match self.units[unit].state {
                 State::Service(_) => self.service_exited(unit, pid, exit, starved),
+                State::Scope(_) if starved => self.scope_starved(unit),
                 State::Socket(_) => self.socket_exited(unit, pid, exit),
                 State::Mount(_) => self.mount_exited(unit, pid, exit),
                 _ => {}
             },
-            Event::Starved { unit } => {
-                if let State::Service(_) = self.units[unit].state {
-                    self.service_starved(unit);
-                }
-            }
+            Event::Starved { unit } => match self.units[unit].state {
+                State::Service(_) => self.service_starved(unit),
+                State::Scope(_) => self.scope_starved(unit),
+                _ => {}
+            },
             Event::Empty { unit } => match self.units[unit].state {
                 State::Service(_) => self.service_empty(unit),
+                State::Scope(_) => self.scope_empty(unit),
                 State::Socket(_) => self.socket_empty(unit),
                 State::Mount(_) => self.mount_empty(unit),
                 _ => {}
             },
             Event::Signalled { unit, any } if !any => match self.units[unit].state {
                 State::Service(_) => self.service_nothing_to_kill(unit),
+                State::Scope(_) => self.scope_empty(unit),
                 State::Socket(_) => self.socket_nothing_to_kill(unit),
                 State::Mount(_) => self.mount_empty(unit),
                 _ => {}
@@ -777,6 +814,7 @@ impl<F: Files> Manager<F> {
             }
             match &self.units[unit].state {
                 State::Service(service) if due(service.deadline()) => self.service_timeout(unit),
+                State::Scope(scope) if due(scope.deadline) => self.scope_timeout(unit),
                 State::Socket(socket) if due(socket.deadline) => self.socket_timeout(unit),
                 State::Mount(mount) if due(mount.deadline) => self.mount_timeout(unit),
                 State::Timer(timer) if due(timer.deadline(self.clock)) => self.timer_elapsed(unit),
@@ -877,7 +915,16 @@ impl<F: Files> Manager<F> {
     }
 
     fn read(&self, name: &Name) -> Unit {
-        let mut unit = self.loader.load(name);
+        let mut unit = if name.kind() == Kind::Scope
+            && self
+                .find(name)
+                .is_some_and(|id| self.transient.contains(&id))
+        {
+            // A reload keeps the existing scope's process state.
+            self.loader.load_fragment(name)
+        } else {
+            self.loader.load(name)
+        };
         if unit.load == Load::Loaded {
             unit.add_defaults(&|name| self.loader.exists(name) || self.is_mounted(name));
         }
@@ -1020,8 +1067,10 @@ impl<F: Files> Manager<F> {
         }
         if slice_filter_changed {
             limits.extend((0..self.units.len()).filter(|&id| {
-                matches!(self.name_of(id).kind(), Kind::Service | Kind::Socket)
-                    && !self.active(id).is_down()
+                matches!(
+                    self.name_of(id).kind(),
+                    Kind::Service | Kind::Scope | Kind::Socket
+                ) && !self.active(id).is_down()
             }));
             limits.sort_unstable();
             limits.dedup();
@@ -1060,6 +1109,7 @@ impl<F: Files> Manager<F> {
                 false => Active::Inactive,
             },
             State::Service(service) => service.active(),
+            State::Scope(scope) => scope.active(),
             State::Socket(socket) => socket.active(),
             State::Mount(mount) => mount.active(),
             State::Timer(timer) => timer.active(),
@@ -1074,6 +1124,7 @@ impl<F: Files> Manager<F> {
             State::Device { present: true, .. } => "plugged",
             State::Plain { .. } | State::Device { .. } => "dead",
             State::Service(service) => service.sub_state(),
+            State::Scope(scope) => scope.sub_state(),
             State::Socket(socket) => socket.sub_state(),
             State::Mount(mount) => mount.sub_state(),
             State::Timer(timer) => timer.sub_state(),
@@ -1314,6 +1365,7 @@ impl<F: Files> Manager<F> {
             let before = self.active(unit);
             match &mut self.units[unit].state {
                 State::Service(service) => service.reset_failed(),
+                State::Scope(scope) => scope.reset_failed(),
                 State::Socket(socket) => socket.reset_failed(),
                 State::Mount(mount) => mount.reset_failed(),
                 State::Timer(timer) => timer.reset_failed(),
@@ -1380,6 +1432,7 @@ impl<F: Files> Manager<F> {
         self.units[unit].limited = true;
         match &mut self.units[unit].state {
             State::Service(_) => self.service_limited(unit),
+            State::Scope(scope) => scope.limited(),
             State::Socket(_) => self.socket_limited(unit),
             State::Mount(_) => self.mount_limited(unit),
             State::Timer(timer) => timer.fail(),
@@ -1435,6 +1488,7 @@ impl<F: Files> Manager<F> {
             State::Plain { .. } => self.set_plain(unit, true),
             State::Device { .. } => self.find_device(unit),
             State::Service(_) => self.service_start(unit),
+            State::Scope(_) => self.scope_start(unit)?,
             State::Socket(_) => self.socket_start(unit),
             State::Mount(_) => self.mount_start(unit),
             State::Timer(_) => self.timer_start(unit),
@@ -1518,6 +1572,7 @@ impl<F: Files> Manager<F> {
                 self.changed(unit, before, true);
             }
             State::Service(_) => self.service_stop(unit),
+            State::Scope(_) => self.scope_stop(unit),
             State::Socket(_) => self.socket_stop(unit),
             State::Mount(_) => self.mount_stop(unit),
             State::Timer(_) => self.timer_stop(unit),
@@ -1553,7 +1608,10 @@ impl<F: Files> Manager<F> {
     /// parent denial. Separate cgroup programs would combine with AND.
     pub fn group(&self, unit: UnitId) -> Group {
         let mut group = self.units[unit].unit.group();
-        if matches!(group.name.kind(), Kind::Service | Kind::Socket) {
+        if matches!(
+            group.name.kind(),
+            Kind::Service | Kind::Scope | Kind::Socket
+        ) {
             let path = crate::defaults::group_path(&group.slice, &group.name);
             for part in std::iter::once("-.slice")
                 .chain(path.split('/').filter(|part| part.ends_with(".slice")))
@@ -1690,6 +1748,7 @@ impl State {
     fn initial(unit: &Unit) -> State {
         match &unit.body {
             Body::Service(_) => State::Service(Box::default()),
+            Body::Scope(_) => State::Scope(Box::default()),
             Body::Socket(_) => State::Socket(Box::default()),
             Body::Mount(_) => State::Mount(Box::default()),
             Body::Timer(_) => State::Timer(Box::default()),

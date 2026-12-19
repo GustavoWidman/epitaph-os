@@ -131,13 +131,28 @@ impl<F: Files> Manager<F> {
         let kind = entry.unit.name.kind();
         match kind {
             Kind::Service => service(entry, view, all),
+            Kind::Scope => {
+                if let (Body::Scope(config), State::Scope(state)) = (&entry.unit.body, &entry.state)
+                {
+                    all.extend([
+                        property("Result", string(state.outcome.as_str())),
+                        property("KillMode", string(config.kill.mode.as_str())),
+                        property("KillSignal", I32(config.kill.signal)),
+                        property("SendSIGHUP", Bool(config.kill.send_sighup)),
+                        property("TimeoutStopUSec", U64(config.stop_timeout)),
+                        property("RuntimeMaxUSec", U64(config.runtime_max)),
+                    ]);
+                }
+            }
             Kind::Socket => socket(entry, view, all),
             Kind::Timer => timer(entry, view, self.clock, all),
             Kind::Mount => mount(entry, all),
             _ => {}
         }
-        if matches!(kind, Kind::Service | Kind::Socket | Kind::Slice)
-            || (kind == Kind::Mount && view == View::Bus)
+        if matches!(
+            kind,
+            Kind::Service | Kind::Scope | Kind::Socket | Kind::Slice
+        ) || (kind == Kind::Mount && view == View::Bus)
         {
             cgroup(&entry.unit, view, all);
             if let (Kind::Service, Some(count)) = (kind, inputs.stored) {
@@ -457,7 +472,7 @@ fn cgroup(config: &Unit, view: View, all: &mut Vec<Property>) {
             string(parent.as_ref().map_or("", |name| name.as_str())),
         ));
     }
-    if view == View::Show || config.name.kind() == Kind::Service {
+    if view == View::Show || matches!(config.name.kind(), Kind::Service | Kind::Scope) {
         all.push(property(
             "OOMPolicy",
             string(resources.oom_policy().as_str()),
