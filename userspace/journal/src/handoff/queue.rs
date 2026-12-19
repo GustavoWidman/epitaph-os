@@ -46,6 +46,7 @@ struct Pending {
 #[derive(Default)]
 pub struct Queue {
     items: VecDeque<Pending>,
+    frame: Vec<u8>,
     reserved: usize,
     sent: usize,
     offset: usize,
@@ -89,7 +90,15 @@ impl Queue {
         // record cannot fit, keep counting for the loss report without
         // copying its remaining payload.
         let available = self.available(urgent).unwrap_or(0);
-        let mut bytes = Vec::with_capacity((entry.message.len() + 384).min(available).max(MESSAGE));
+        // Leave room for the optional SYSLOG_FACILITY and SYSLOG_PID
+        // fields without enlarging every native or stdout allocation.
+        let overhead = if entry.facility.is_some() || entry.syslog_pid.is_some() {
+            448
+        } else {
+            384
+        };
+        let mut bytes =
+            Vec::with_capacity((entry.message.len() + overhead).min(available).max(MESSAGE));
         bytes.extend(entry.clock.realtime.to_le_bytes());
         bytes.extend(entry.clock.monotonic.to_le_bytes());
         bytes.push(entry.priority);
@@ -184,7 +193,15 @@ impl Queue {
         if !self.pending() {
             return Ok(());
         }
-        let mut frame = start(DATA);
+        // The link copies each complete packet on send. A retry rebuilds
+        // it from the uncommitted offsets in the same bounded buffer.
+        let frame = &mut self.frame;
+        if frame.is_empty() {
+            *frame = start(DATA);
+            frame.reserve_exact(FRAME - HEADER);
+        } else {
+            frame.truncate(HEADER);
+        }
         let mut offset = self.offset;
         let mut sent = self.sent;
         for item in self.items.iter().skip(self.sent).take(BATCH) {
@@ -219,7 +236,8 @@ impl Queue {
                 break;
             }
         }
-        send(&finish(frame))?;
+        set_length(frame);
+        send(frame)?;
         self.sent = sent;
         self.offset = offset;
         Ok(())

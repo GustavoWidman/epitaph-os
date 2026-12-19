@@ -37,9 +37,13 @@ fn start(kind: u16) -> Vec<u8> {
 }
 
 fn finish(mut bytes: Vec<u8>) -> Vec<u8> {
+    set_length(&mut bytes);
+    bytes
+}
+
+fn set_length(bytes: &mut [u8]) {
     let n = bytes.len() as u32;
     bytes[4..8].copy_from_slice(&n.to_le_bytes());
-    bytes
 }
 
 fn take<'a>(buf: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
