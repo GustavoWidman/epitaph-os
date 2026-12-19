@@ -1,4 +1,5 @@
 //! One runtime or persistent store, owned exclusively by the writer.
+mod migrate;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
@@ -63,6 +64,21 @@ impl Store {
         settings: Settings,
         now: u64,
     ) -> io::Result<Option<Self>> {
+        let mut store = Self::open_for_flush(root, location, settings, now)?;
+        if let Some(s) = &mut store {
+            s.vacuum(now)?
+        }
+        Ok(store)
+    }
+
+    /// Defer initial vacuum until interrupted migration has reconciled
+    /// both copies. No archived source or destination can expire meanwhile.
+    pub fn open_for_flush(
+        root: &File,
+        location: Location,
+        settings: Settings,
+        now: u64,
+    ) -> io::Result<Option<Self>> {
         let config = settings.config;
         let persistent = location == Location::Persistent;
         if config.storage == Mode::None || (persistent && config.storage == Mode::Volatile) {
@@ -95,7 +111,7 @@ impl Store {
             metrics.clamp_runtime(&config.system.resolve(0, 0, page));
             metrics
         };
-        let mut store = Self {
+        let store = Self {
             dir,
             location,
             settings,
@@ -105,7 +121,6 @@ impl Store {
             acl_warning: None,
             sealing_keys,
         };
-        store.vacuum(now)?;
         Ok(Some(store))
     }
 

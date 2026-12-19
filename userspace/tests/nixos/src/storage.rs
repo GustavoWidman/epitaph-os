@@ -53,6 +53,7 @@ fn check(path: &Path, group: u32, mode: u32) {
 pub fn test(dir: &Path, reader: &str, identity: &Identity) {
     let access = Access::read(Path::new("/"));
     let group = access.group.unwrap();
+    migration(dir, reader, identity, access);
     let mut config = Config {
         storage: Mode::Auto,
         sync_interval: 100,
@@ -297,4 +298,105 @@ fn inherited_acl(dir: &Path, settings: Settings) {
     write(&mut store, 1, 2, sender(1000), Target::User(1000));
     write(&mut store, 2, 2, Origin::Manager, Target::System);
     store.rotate(3).unwrap();
+}
+
+fn migration(dir: &Path, reader: &str, id: &Identity, access: Access) {
+    let base = dir.join("migration");
+    fs::create_dir(&base).unwrap();
+    let root = File::open(&base).unwrap();
+    let settings = Settings {
+        machine: id.machine,
+        boot: id.boot,
+        access,
+        config: Config::default(),
+    };
+    let open = |location| {
+        Store::open_for_flush(&root, location, settings, clock(0).realtime)
+            .unwrap()
+            .unwrap()
+    };
+    let mut runtime = open(Location::Runtime);
+    write(&mut runtime, 1, 6, sender(1000), Target::System);
+    runtime.rotate(clock(2).realtime).unwrap();
+    let run_dir = base.join("run/log/journal").join(id.machine.to_string());
+    let src = fs::read_dir(&run_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = fs::read(&src).unwrap();
+    let query = |p: &Path| {
+        run(
+            reader,
+            &[
+                &format!("--file={}", p.display()),
+                "--show-cursor",
+                "-o",
+                "cat",
+            ],
+        )
+    };
+    let cursor = query(&src);
+    assert!(cursor.starts_with(b"store-1\n-- cursor: "));
+    assert!(!base.join("var").exists());
+    let mut persistent = open(Location::Persistent);
+    let name = src.file_name().unwrap().to_str().unwrap();
+    let target = base.join("var/log/journal").join(id.machine.to_string());
+    let dest = target.join(name);
+    // A different inode at the archive name must never be replaced.
+    fs::write(&dest, b"collision").unwrap();
+    let retained = runtime.migrate(&mut persistent, clock(3).realtime).unwrap();
+    assert_eq!(retained, [name]);
+    assert_eq!(fs::read(&dest).unwrap(), b"collision");
+    assert_eq!(query(&src), cursor);
+    fs::remove_file(&dest).unwrap();
+    // An interrupted copy can be retried, as can a crash after publish.
+    let tmp = target.join(format!(".copy-{name}.tmp"));
+    fs::write(&tmp, b"incomplete").unwrap();
+    // The initrd can use a separate sequence domain within this boot.
+    let mut inherited = bytes.clone();
+    inherited[72] ^= 1;
+    let domain = unit::journal::Id::from_bytes(inherited[72..88].try_into().unwrap()).unwrap();
+    let other = name.replace(&id.boot.to_string(), &domain.to_string());
+    assert_ne!(other, name);
+    fs::write(run_dir.join(&other), &inherited).unwrap();
+    let unrelated = run_dir.join("unrelated.journal");
+    fs::write(&unrelated, &bytes).unwrap();
+    let retained = runtime.migrate(&mut persistent, clock(4).realtime).unwrap();
+    assert_eq!(retained, ["unrelated.journal"]);
+    assert_eq!(query(&unrelated), cursor);
+    assert!(!run_dir.join(&other).exists());
+    let moved = target.join(other);
+    assert_eq!(fs::read(&moved).unwrap(), inherited);
+    assert!(query(&moved).starts_with(format!("store-1\n-- cursor: s={domain};").as_bytes()));
+    run(
+        reader,
+        &["--verify", &format!("--file={}", moved.display())],
+    );
+    assert!(!src.exists() && !tmp.exists());
+    assert_eq!(fs::read(&dest).unwrap(), bytes);
+    assert_eq!(query(&dest), cursor);
+    let inode = dest.metadata().unwrap().ino();
+    fs::write(&src, &bytes).unwrap();
+    // Both names are visible if the writer died before removing the source.
+    // A reader merging the two directories must return the cursor once.
+    assert_eq!(
+        run(
+            reader,
+            &[
+                &format!("--file={}", src.display()),
+                &format!("--file={}", dest.display()),
+                "--show-cursor",
+                "-o",
+                "cat",
+            ],
+        ),
+        cursor,
+    );
+    let retained = runtime.migrate(&mut persistent, clock(5).realtime).unwrap();
+    assert_eq!(retained, ["unrelated.journal"]);
+    assert!(!src.exists());
+    assert_eq!(dest.metadata().unwrap().ino(), inode);
+    run(reader, &["--verify", &format!("--file={}", dest.display())]);
 }
