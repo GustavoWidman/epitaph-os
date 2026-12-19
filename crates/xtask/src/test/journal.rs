@@ -44,7 +44,11 @@ pub(super) fn run(
         "build/journal-reboot"
     });
     let mut passed = 0;
-    for first in &boots {
+    // A fresh supervisor for the idle cuts keeps exponential restart
+    // backoff from consuming the original guest test's deadline.
+    let normal = boots.iter().map(|boot| (boot, false));
+    let idle_cuts = boots.iter().filter(|_| cut).map(|boot| (boot, true));
+    for (first, idle) in normal.chain(idle_cuts) {
         for second in &boots {
             if first.target != second.target
                 || (first.kernel != second.kernel
@@ -54,7 +58,8 @@ pub(super) fn run(
             {
                 continue;
             }
-            let pair = format!("{}-to-{}", first.id(), second.id());
+            let suffix = if idle { "-idle" } else { "" };
+            let pair = format!("{}-to-{}{suffix}", first.id(), second.id());
             if list {
                 println!("{pair}");
                 continue;
@@ -66,11 +71,16 @@ pub(super) fn run(
             for (phase, machine) in [("write", first), ("check", second)] {
                 let mut machine = machine.clone();
                 machine.variant.journal = Some(volume.clone());
-                machine.variant.options = Some(format!("journal.phase={phase}"));
+                let mode = if cut && phase == "write" {
+                    "cut"
+                } else {
+                    phase
+                };
+                let extra = if idle { " journal.idle=1" } else { "" };
+                machine.variant.options = Some(format!("journal.phase={mode}{extra}"));
                 let work = root.join(phase);
                 let log = root.join(format!("{phase}.log"));
                 if cut && phase == "write" {
-                    machine.variant.options = Some("journal.phase=cut".into());
                     let seed = 1
                         + u64::from(first.kernel == Kernel::Linux)
                         + 2 * u64::from(second.kernel == Kernel::Linux);
