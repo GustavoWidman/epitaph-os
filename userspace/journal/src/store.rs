@@ -3,6 +3,7 @@ mod migrate;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
+use std::time::SystemTime;
 
 use crate::access::Access;
 use crate::config::{Config, Mode};
@@ -10,7 +11,7 @@ use crate::directory::{Directory, Target};
 use crate::format::{Cursor, Error};
 use crate::permissions::component;
 use crate::policy::{Metrics, Timer};
-use crate::vacuum::{filesystem, page_size};
+use crate::vacuum::{charge, filesystem, page_size, Usage};
 use crate::{Mapping, Storage, WriteError, Writer};
 use unit::journal::{Id, Origin};
 use unit::manager::Clock;
@@ -34,6 +35,7 @@ pub struct Settings {
 struct Active {
     writer: Writer<Mapping>,
     last: u64,
+    allocated: u64,
 }
 
 pub struct Store {
@@ -43,6 +45,7 @@ pub struct Store {
     metrics: Metrics,
     files: BTreeMap<Target, Active>,
     timer: Timer,
+    usage: Option<(Usage, SystemTime)>,
     acl_warning: Option<io::Error>,
     pub sealing_keys: bool,
 }
@@ -118,6 +121,7 @@ impl Store {
             metrics,
             files: BTreeMap::new(),
             timer: Timer::default(),
+            usage: None,
             acl_warning: None,
             sealing_keys,
         };
@@ -133,15 +137,69 @@ impl Store {
     }
 
     pub fn vacuum(&mut self, now: u64) -> io::Result<()> {
+        self.usage = None;
         let retention = self.settings.config.retention;
         let usage = self.dir.vacuum(&self.metrics, now, retention, |_| false)?;
         self.timer.vacuum = usage.next_expiry;
+        self.usage = Some((usage, self.dir.fd.metadata()?.modified()?));
         Ok(())
     }
 
+    // Only the writer creates and grows active files. Invalidate cached
+    // usage if another process added or removed files between operations.
+    fn check_directory(&mut self) -> io::Result<()> {
+        if let Some((_, stamp)) = self.usage.as_ref() {
+            if *stamp != self.dir.fd.metadata()?.modified()? {
+                self.usage = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn maintain(&mut self, now: u64) -> io::Result<()> {
+        self.check_directory()?;
+        if let Some((usage, _)) = &self.usage {
+            let available = filesystem(&self.dir.fd)?.1;
+            let limit = self.metrics.limit(usage.used, available);
+            if (self.metrics.max_files == 0 || usage.files <= self.metrics.max_files)
+                && (limit == 0 || usage.used <= limit)
+                && self.timer.vacuum.is_none_or(|deadline| deadline > now)
+            {
+                return Ok(());
+            }
+        }
+        self.vacuum(now)
+    }
+
+    fn allocated(&mut self, target: Target, created: bool, now: u64) -> io::Result<()> {
+        let active = self.files.get_mut(&target).unwrap();
+        let allocated = charge(&active.writer.storage.file.metadata()?);
+        if let Some((usage, stamp)) = &mut self.usage {
+            usage.used = usage
+                .used
+                .saturating_sub(active.allocated)
+                .saturating_add(allocated);
+            if created {
+                usage.files += 1;
+                *stamp = self.dir.fd.metadata()?.modified()?;
+            }
+        }
+        active.allocated = allocated;
+        self.maintain(now)
+    }
+
     fn rotate_one(&mut self, target: Target, now: u64) -> io::Result<()> {
+        self.check_directory()?;
         if let Some(file) = self.files.remove(&target) {
+            // A rename preserves both the file count and allocated blocks.
+            // Empty files are removed. Retention needs the new archive age.
+            let usage = self.usage.take();
             self.dir.rotate(target, file.writer, now)?;
+            if file.last != 0 && self.settings.config.retention == 0 {
+                if let Some((usage, _)) = usage {
+                    self.usage = Some((usage, self.dir.fd.metadata()?.modified()?));
+                }
+            }
         }
         Ok(())
     }
@@ -151,7 +209,7 @@ impl Store {
             self.rotate_one(target, now)?;
         }
         self.timer.sync = None;
-        self.vacuum(now)
+        self.maintain(now)
     }
 
     fn open_file(&mut self, target: Target, now: u64) -> Result<Target, WriteError> {
@@ -165,6 +223,7 @@ impl Store {
                 self.rotate_one(oldest, now)?;
             }
         }
+        self.check_directory()?;
         let mut access_error = None;
         let result = Writer::create_with(
             &self.dir.fd,
@@ -194,8 +253,15 @@ impl Store {
         } else {
             (1 << 20) / MAX_USERS
         });
-        self.files.insert(target, Active { writer, last: 0 });
-        self.vacuum(now)?;
+        self.files.insert(
+            target,
+            Active {
+                writer,
+                last: 0,
+                allocated: 0,
+            },
+        );
+        self.allocated(target, true, now)?;
         Ok(target)
     }
 
@@ -203,6 +269,7 @@ impl Store {
         let Some(active) = self.files.remove(&target) else {
             return Ok(());
         };
+        self.usage = None;
         let meta = active.writer.storage.file.metadata()?;
         self.dir.quarantine(target, &target.name(), &meta, now)
     }
@@ -251,7 +318,6 @@ impl Store {
                 .needs_rotation(now, self.settings.config.max_file_age)
         }) {
             self.rotate_one(target, now)?;
-            self.vacuum(now)?;
         }
         let mut retried = false;
         loop {
@@ -272,7 +338,11 @@ impl Store {
                             self.settings.config.sync_interval,
                         );
                     }
-                    let maintenance = if grew { self.vacuum(now) } else { Ok(()) };
+                    let maintenance = if grew {
+                        self.allocated(target, false, now)
+                    } else {
+                        Ok(())
+                    };
                     return Ok(Published {
                         target,
                         cursor,
@@ -289,7 +359,9 @@ impl Store {
                     {
                         retried = true;
                         self.rotate_one(target, now)?;
-                        self.vacuum(now)?;
+                        if space {
+                            self.vacuum(now)?;
+                        }
                         continue;
                     }
                     if matches!(error, WriteError::Io(_)) && !space {
