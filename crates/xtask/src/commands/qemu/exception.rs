@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use super::command::{
 };
 use super::output::{
     qemu_output_text, spawn_stderr_reader, spawn_stdout_reader, stop_qemu, stop_spawned_qemu,
-    wait_for_serial_contains,
+    wait_for_output, wait_for_serial_contains, QemuOutput,
 };
 use crate::elf::resolve_kernel_symbol;
 use crate::gdbstub::{GdbClient, GdbSocket};
@@ -19,6 +19,7 @@ use crate::image::set_kernel_options;
 use crate::monitor::Monitor;
 use crate::picture::read_text;
 use crate::platform::{ExceptionKind, Target};
+use crate::stop::{failure, STOPPED};
 
 /// Boots the `ktest` kernel in `image` to wait, patches a faulting instruction in
 /// through the gdbstub and waits for the kernel's exception report, on the
@@ -156,13 +157,13 @@ fn test_qemu_gdbstub_exception(
     let mut stderr_text = String::new();
 
     let result = (|| {
-        wait_for_serial_contains(
+        wait_for_console(
             &mut child,
             &rx,
             deadline,
             &mut stdout_bytes,
             &mut stderr_text,
-            b"Epitaph kernel entered",
+            "Epitaph kernel entered",
         )?;
 
         let ProbeSymbols { patch_point, armed } = resolve_probe_symbols(kernel)?;
@@ -182,16 +183,22 @@ fn test_qemu_gdbstub_exception(
         // The second line has the calls: at least the probe's loop.
         let stopped = format!("Epitaph stopped at {patch_point:#x} in 0x");
         let report = case.expected_report(patch_point);
-        for expected in [&report, &stopped] {
-            wait_for_serial_contains(
-                &mut child,
-                &rx,
-                deadline,
-                &mut stdout_bytes,
-                &mut stderr_text,
-                expected.as_bytes(),
-            )?;
-        }
+        wait_for_console(
+            &mut child,
+            &rx,
+            deadline,
+            &mut stdout_bytes,
+            &mut stderr_text,
+            &report,
+        )?;
+        wait_for_serial_contains(
+            &mut child,
+            &rx,
+            deadline,
+            &mut stdout_bytes,
+            &mut stderr_text,
+            stopped.as_bytes(),
+        )?;
         wait_for_screen(&monitor, deadline, picture, &[report.trim_end(), &stopped])
     })();
 
@@ -199,6 +206,52 @@ fn test_qemu_gdbstub_exception(
     *output = qemu_output_text(&stdout_bytes, &stderr_text);
     result
 }
+
+/// Waits until the console shows `expected`. A report of any other panic or
+/// exception fails at once, as the kernel stands still after it and nothing
+/// more comes: the line of its calls gets [`STOP_GRACE`] to arrive for the
+/// log.
+fn wait_for_console(
+    child: &mut Child,
+    rx: &mpsc::Receiver<QemuOutput>,
+    deadline: Instant,
+    stdout_bytes: &mut Vec<u8>,
+    stderr_text: &mut String,
+    expected: &str,
+) -> Result<(), String> {
+    loop {
+        let console = String::from_utf8_lossy(stdout_bytes);
+        if console.contains(expected) {
+            return Ok(());
+        }
+        if let Some(failed) = failure(&console) {
+            let reason = format!(
+                "the kernel reported {failed:?} while the test waited for {:?}",
+                expected.trim_end()
+            );
+            let grace = deadline.min(Instant::now() + scaled(STOP_GRACE));
+            while !has_stop_line(stdout_bytes) {
+                if wait_for_output(child, rx, grace, stdout_bytes, stderr_text).is_err() {
+                    break;
+                }
+            }
+            return Err(reason);
+        }
+        wait_for_output(child, rx, deadline, stdout_bytes, stderr_text)?;
+    }
+}
+
+/// Whether the console holds the whole line of the calls behind a stop.
+fn has_stop_line(stdout_bytes: &[u8]) -> bool {
+    let console = String::from_utf8_lossy(stdout_bytes);
+    console
+        .split_once(STOPPED)
+        .is_some_and(|(_, rest)| rest.contains('\n'))
+}
+
+/// How long the kernel has to print the calls behind an exception it was
+/// not meant to raise.
+const STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// Waits until the machine's screen shows every part of `expected`, whose
 /// spaces do not count, as a line may go on in the next row. `picture` is the
