@@ -20,6 +20,8 @@ pub enum Type {
     Forking,
     /// When its processes have ended.
     Oneshot,
+    /// When its name on the system bus has an owner.
+    Dbus,
     /// When it says `READY=1`.
     Notify,
     /// Like `Notify`, and it reloads on a signal it answers with
@@ -36,6 +38,7 @@ impl Type {
             Type::Exec => "exec",
             Type::Forking => "forking",
             Type::Oneshot => "oneshot",
+            Type::Dbus => "dbus",
             Type::Notify => "notify",
             Type::NotifyReload => "notify-reload",
             Type::Idle => "idle",
@@ -253,11 +256,7 @@ impl Service {
                     "notify" => Type::Notify,
                     "notify-reload" => Type::NotifyReload,
                     "idle" => Type::Idle,
-                    "dbus" => {
-                        return Ok(Outcome::Refused(
-                            "Type=dbus needs a message bus".to_string(),
-                        ));
-                    }
+                    "dbus" => Type::Dbus,
                     _ => return Err("not a service type".to_string()),
                 };
                 self.kind_given = true;
@@ -278,7 +277,13 @@ impl Service {
                     path => Some(format!("/run/{path}")),
                 };
             }
-            "BusName" => self.bus_name = Some(scope.expand(value)?),
+            "BusName" => {
+                let name = scope.expand(value)?;
+                if !dbus::valid_bus_name(&name) {
+                    return Err("not a bus name".to_string());
+                }
+                self.bus_name = Some(name);
+            }
             "ExecCondition" => return commands(&mut self.condition, value, scope),
             "ExecStartPre" => return commands(&mut self.start_pre, value, scope),
             "ExecStart" => return commands(&mut self.start, value, scope),
@@ -379,14 +384,15 @@ impl Service {
     }
 
     pub(super) fn check(&mut self, success_action: EmergencyAction) -> Option<String> {
-        // A bus name without a type means Type=dbus, which starts when the
-        // name appears on the bus. Nothing here waits for the bus.
-        if !self.kind_given && self.bus_name.is_some() {
-            return Some("Type=dbus needs a message bus".to_string());
+        if !self.kind_given {
+            if self.bus_name.is_some() {
+                self.kind = Type::Dbus;
+            } else if self.start.is_empty() {
+                self.kind = Type::Oneshot;
+            }
         }
-        // Without a program to run, the service is done when it has started.
-        if !self.kind_given && self.start.is_empty() {
-            self.kind = Type::Oneshot;
+        if self.kind == Type::Dbus && self.bus_name.is_none() {
+            return Some("Type=dbus needs BusName=".to_string());
         }
         if self.start.is_empty() && self.stop.is_empty() && success_action == EmergencyAction::None
         {

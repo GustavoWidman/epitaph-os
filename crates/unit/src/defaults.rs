@@ -3,6 +3,7 @@
 
 use crate::config::exec::{DirectoryKind, Exec};
 use crate::config::sandbox::PrivateTmp;
+use crate::config::service::Type;
 use crate::config::socket::Listen;
 use crate::config::{Body, Dep, Unit};
 use crate::name::{ancestors, escape, Kind, Name};
@@ -57,6 +58,10 @@ impl Unit {
                 if defaults {
                     self.after_sysinit();
                     self.add_dep(Dep::After, Name::new("basic.target"));
+                }
+                if service.kind == Type::Dbus {
+                    self.add_dep(Dep::Requires, Name::new("dbus.socket"));
+                    self.add_dep(Dep::After, Name::new("dbus.socket"));
                 }
             }
             Body::Scope(_) => self.add_slice(),

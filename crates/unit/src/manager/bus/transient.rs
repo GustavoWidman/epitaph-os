@@ -377,11 +377,19 @@ fn process_setting(
                 "exec",
                 "forking",
                 "oneshot",
+                "dbus",
                 "notify",
                 "notify-reload",
                 "idle",
             ],
         )?,
+        "BusName" => {
+            let name = string(value)?;
+            if !dbus::valid_bus_name(name) {
+                return Err(invalid());
+            }
+            name
+        }
         "User" | "Group" => {
             let s = plain(string(value)?)?;
             if s.contains(['/', ':']) || s.contains(char::is_whitespace) {

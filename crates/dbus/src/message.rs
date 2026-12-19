@@ -67,6 +67,11 @@ pub struct Header {
     pub message_len: usize,
 }
 
+/// Whether a well-known or unique name can be a message destination.
+pub fn valid_bus_name(s: &str) -> bool {
+    name(s, DESTINATION)
+}
+
 fn name(s: &str, code: u8) -> bool {
     let bus = matches!(code, DESTINATION | SENDER);
     let unique = bus && s.starts_with(':');

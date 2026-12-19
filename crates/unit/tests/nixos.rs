@@ -52,8 +52,6 @@ fn every_unit_loads_and_nothing_in_it_is_unknown() {
         let unit = loader.load(&loader.canonical(&name));
         match &unit.load {
             Load::Loaded | Load::Masked => {}
-            // D-Bus services need a bus, which the manager does not speak to.
-            Load::Bad(reason) if reason.contains("dbus") => {}
             load => problems.push(format!("{name}: {load:?}")),
         }
         for notice in &unit.notices {
