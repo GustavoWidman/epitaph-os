@@ -19,7 +19,7 @@ use crate::specifier::{Context, Host};
 use crate::value::{self, Usec, INFINITY, SEC};
 use crate::words;
 
-use self::resources::Resources;
+use self::resources::{DeviceAccess, DevicePolicy, DeviceRule, DeviceTarget, Resources};
 use self::service::Service;
 use self::socket::Socket;
 use self::trigger::{PathWatch, Timer};
@@ -376,6 +376,10 @@ impl Scope<'_> {
     pub(crate) fn expand(&self, text: &str) -> Result<String, String> {
         self.context.expand(text).map_err(|error| error.to_string())
     }
+
+    pub(crate) fn host(&self) -> &Host {
+        self.context.host
+    }
 }
 
 /// What became of a setting.
@@ -516,9 +520,7 @@ impl Unit {
                 "Unit" => self.set(key, &assignment.value, scope),
                 "Install" => self.install(key, &assignment.value, scope),
                 _ if Some(section) == own => match self.set_own(key, &assignment.value, scope) {
-                    Ok(Outcome::Unknown) => {
-                        self.set_resources(key, &assignment.value, scope.context.host)
-                    }
+                    Ok(Outcome::Unknown) => self.set_resources(key, &assignment.value, scope),
                     outcome => outcome,
                 },
                 _ => {
@@ -697,15 +699,20 @@ impl Unit {
     }
 
     /// Applies a setting of the unit's cgroup, if its type has one.
-    fn set_resources(&mut self, key: &str, value: &str, host: &Host) -> Result<Outcome, String> {
+    fn set_resources(
+        &mut self,
+        key: &str,
+        value: &str,
+        scope: &Scope<'_>,
+    ) -> Result<Outcome, String> {
         let kind = self.name.kind();
         match kind {
             Kind::Slice if SLICE_NOT_APPLIED.contains(&key) => Ok(Outcome::NotApplied),
             Kind::Service | Kind::Socket | Kind::Slice => {
-                self.resources.set(key, value, kind, host)
+                self.resources.set(key, value, kind, scope)
             }
             // What mounts and unmounts runs in the manager's own group.
-            Kind::Mount => match Resources::default().set(key, value, kind, host)? {
+            Kind::Mount => match Resources::default().set(key, value, kind, scope)? {
                 Outcome::Applied if !asks_nothing(value) => Ok(Outcome::NotApplied),
                 outcome => Ok(outcome),
             },
@@ -734,6 +741,15 @@ impl Unit {
             exec.settle_streams();
             exec.settle_scheduling();
             exec.settle_sandbox(self.default_dependencies, var_mounted);
+            if exec.sandbox.private_devices && self.resources.devices.policy == DevicePolicy::Auto {
+                self.resources.devices.policy = DevicePolicy::Closed;
+            }
+            if self.resources.devices.is_active() && exec.sandbox.protect_clock {
+                self.resources.devices.allow.push(DeviceRule {
+                    target: DeviceTarget::Char("rtc".to_string()),
+                    access: DeviceAccess::from_bits(DeviceAccess::READ),
+                });
+            }
         }
         let is_service = matches!(self.body, Body::Service(_));
         let contradiction = match &self.body {

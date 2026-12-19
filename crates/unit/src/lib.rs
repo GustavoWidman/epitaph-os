@@ -4,6 +4,7 @@
 pub mod calendar;
 pub mod config;
 pub mod defaults;
+pub mod devices;
 pub mod file;
 pub mod generate;
 pub mod journal;
