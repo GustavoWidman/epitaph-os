@@ -12,6 +12,7 @@
 //! - `peer bus <unit> <masked>` drives the manager over its private socket.
 
 mod bus;
+mod varlink;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -35,6 +36,8 @@ fn main() -> ExitCode {
         ["bus", mode @ ("scope" | "scope-pidfd" | "attach")] => bus::scope(mode),
         ["bus", "set-properties"] => bus::set_properties(),
         ["bus", "denied"] => bus::denied(),
+        ["varlink", "subscribe", log_path] => varlink::subscribe(log_path),
+        ["varlink", "denied"] => varlink::denied(),
         ["tag"] => tag(0, io::stdout()),
         ["listen-tag"] => next(FIRST).and_then(|mut stream| {
             tag(FIRST, &mut stream)?;
