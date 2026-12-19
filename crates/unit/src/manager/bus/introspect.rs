@@ -1,0 +1,170 @@
+//! The same method signatures check incoming calls and describe them to clients.
+
+use super::path::bus_label_escape;
+use super::{Error, Inputs, Object};
+use crate::load::Files;
+use crate::manager::Manager;
+use crate::name::Kind;
+
+pub(super) const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+pub(super) const UNIT: &str = "org.freedesktop.systemd1.Unit";
+pub(super) const JOB: &str = "org.freedesktop.systemd1.Job";
+pub(super) const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+pub(super) const PEER: &str = "org.freedesktop.DBus.Peer";
+pub(super) const INTROSPECT: &str = "org.freedesktop.DBus.Introspectable";
+pub(super) const DBUS: &str = "org.freedesktop.DBus";
+
+pub(super) fn specific(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Service => "org.freedesktop.systemd1.Service",
+        Kind::Socket => "org.freedesktop.systemd1.Socket",
+        Kind::Target => "org.freedesktop.systemd1.Target",
+        Kind::Device => "org.freedesktop.systemd1.Device",
+        Kind::Mount => "org.freedesktop.systemd1.Mount",
+        Kind::Automount => "org.freedesktop.systemd1.Automount",
+        Kind::Swap => "org.freedesktop.systemd1.Swap",
+        Kind::Timer => "org.freedesktop.systemd1.Timer",
+        Kind::Path => "org.freedesktop.systemd1.Path",
+        Kind::Slice => "org.freedesktop.systemd1.Slice",
+        Kind::Scope => "org.freedesktop.systemd1.Scope",
+    }
+}
+
+// Each method has zero or more arguments and at most one result.
+type Method = (&'static str, &'static [&'static str], &'static str);
+
+pub(super) fn methods(interface: &str) -> &'static [Method] {
+    match interface {
+        MANAGER => &[
+            ("GetUnit", &["s"], "o"),
+            ("LoadUnit", &["s"], "o"),
+            ("GetUnitByPID", &["u"], "o"),
+            ("GetJob", &["u"], "o"),
+            ("StartUnit", &["s", "s"], "o"),
+            ("StopUnit", &["s", "s"], "o"),
+            ("RestartUnit", &["s", "s"], "o"),
+            ("ReloadUnit", &["s", "s"], "o"),
+            ("TryRestartUnit", &["s", "s"], "o"),
+            ("ReloadOrRestartUnit", &["s", "s"], "o"),
+            ("KillUnit", &["s", "s", "i"], ""),
+            ("ResetFailedUnit", &["s"], ""),
+            ("ResetFailed", &[], ""),
+            ("ListUnits", &[], "a(ssssssouso)"),
+            ("ListUnitsFiltered", &["as"], "a(ssssssouso)"),
+            ("ListUnitsByPatterns", &["as", "as"], "a(ssssssouso)"),
+            ("ListUnitsByNames", &["as"], "a(ssssssouso)"),
+            ("ListJobs", &[], "a(usssoo)"),
+            ("Subscribe", &[], ""),
+            ("Unsubscribe", &[], ""),
+            ("Reload", &[], ""),
+            ("Reexecute", &[], ""),
+        ],
+        UNIT => &[
+            ("Start", &["s"], "o"),
+            ("Stop", &["s"], "o"),
+            ("Restart", &["s"], "o"),
+            ("Reload", &["s"], "o"),
+            ("TryRestart", &["s"], "o"),
+            ("ReloadOrRestart", &["s"], "o"),
+            ("Kill", &["s", "i"], ""),
+            ("ResetFailed", &[], ""),
+        ],
+        JOB => &[("Cancel", &[], "")],
+        PROPERTIES => &[
+            ("Get", &["s", "s"], "v"),
+            ("GetAll", &["s"], "a{sv}"),
+            ("Set", &["s", "s", "v"], ""),
+        ],
+        PEER => &[("Ping", &[], ""), ("GetMachineId", &[], "s")],
+        INTROSPECT => &[("Introspect", &[], "s")],
+        DBUS => &[("AddMatch", &["s"], ""), ("RemoveMatch", &["s"], "")],
+        _ => &[],
+    }
+}
+
+fn signals(interface: &str) -> &'static [(&'static str, &'static [&'static str])] {
+    match interface {
+        MANAGER => &[
+            ("JobNew", &["u", "o", "s"]),
+            ("JobRemoved", &["u", "o", "s", "s"]),
+            ("Reloading", &["b"]),
+        ],
+        PROPERTIES => &[("PropertiesChanged", &["s", "a{sv}", "as"])],
+        _ => &[],
+    }
+}
+
+impl<F: Files> Manager<F> {
+    pub(super) fn interfaces(&self, object: Object) -> Vec<&'static str> {
+        let mut names = match object {
+            Object::Manager => vec![MANAGER],
+            Object::Unit(id) => vec![UNIT, specific(self.name_of(id).kind())],
+            Object::Job(_) => vec![JOB],
+        };
+        names.extend([PROPERTIES, PEER, INTROSPECT]);
+        names
+    }
+
+    pub(super) fn introspect(&self, object: Object, inputs: &Inputs<'_>) -> Result<String, Error> {
+        let mut xml = String::from("<node>");
+        for interface in self.interfaces(object) {
+            xml.push_str(&format!(r#"<interface name="{interface}">"#));
+            for (name, args, result) in methods(interface) {
+                xml.push_str(&format!(r#"<method name="{name}">"#));
+                for arg in *args {
+                    xml.push_str(&format!(r#"<arg type="{arg}" direction="in"/>"#));
+                }
+                if !result.is_empty() {
+                    xml.push_str(&format!(r#"<arg type="{result}" direction="out"/>"#));
+                }
+                xml.push_str("</method>");
+            }
+            for (name, args) in signals(interface) {
+                xml.push_str(&format!(r#"<signal name="{name}">"#));
+                for arg in *args {
+                    xml.push_str(&format!(r#"<arg type="{arg}"/>"#));
+                }
+                xml.push_str("</signal>");
+            }
+            if !matches!(interface, PROPERTIES | PEER | INTROSPECT) {
+                for property in self.get_all(object, interface, inputs)? {
+                    xml.push_str(&format!(
+                        r#"<property name="{}" type="{}" access="read"/>"#,
+                        property.name,
+                        property.signature().as_str()
+                    ));
+                }
+            }
+            xml.push_str("</interface>");
+        }
+        if object == Object::Manager {
+            xml.push_str(r#"<node name="unit"/><node name="job"/>"#);
+        }
+        xml.push_str("</node>");
+        Ok(xml)
+    }
+
+    /// Intermediate nodes let a client walk the tree starting at /.
+    pub(super) fn children_xml(&self, path: &str) -> Option<String> {
+        let mut xml = String::from("<node>");
+        let mut child = |label: &str| xml.push_str(&format!(r#"<node name="{label}"/>"#));
+        match path {
+            "/" => child("org"),
+            "/org" => child("freedesktop"),
+            "/org/freedesktop" => child("systemd1"),
+            "/org/freedesktop/systemd1/unit" => {
+                for unit in self.list() {
+                    child(&bus_label_escape(unit.name.as_str()));
+                }
+            }
+            "/org/freedesktop/systemd1/job" => {
+                for id in self.jobs.keys() {
+                    child(&id.to_string());
+                }
+            }
+            _ => return None,
+        }
+        xml.push_str("</node>");
+        Some(xml)
+    }
+}

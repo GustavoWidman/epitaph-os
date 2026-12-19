@@ -1,0 +1,425 @@
+//! Translate a direct peer's call into a query or one manager event. The
+//! connection assigns outgoing serials and handles the no-reply flag.
+
+use dbus::Value::{Array, ObjectPath, String as Str, Struct, Variant, I32, U32};
+use dbus::{field, Message, Signature, Value};
+
+use super::introspect::{methods, DBUS, INTROSPECT, JOB, MANAGER, PEER, PROPERTIES, UNIT};
+use super::path::{self, job_path, parse_job_path, parse_unit_path, unit_path};
+use super::properties::string;
+use super::{Error, Inputs, Object, Property};
+use crate::config::JobMode;
+use crate::load::Files;
+use crate::manager::{Event, JobId, KillWhom, Manager, Pid, Refusal, Request, UnitId};
+use crate::name::Name;
+use crate::systemctl::Usage;
+use crate::words::Environment;
+
+/// The connection identity and facts only the supervising program knows.
+pub struct Caller<'a, F: Files> {
+    pub client: u64,
+    pub pid: Pid,
+    pub unit_of: &'a dyn Fn(&Manager<F>, Pid) -> Option<Name>,
+    pub environment: &'a Environment,
+    pub measure: &'a dyn Fn(&Name) -> (Usage, usize),
+}
+
+pub enum Dispatch {
+    Reply(Message),
+    /// JobReply or Reply will answer the call. ResetFailed and DaemonReload
+    /// have no such action and are answered after performing the event.
+    Event(Event),
+}
+
+type Failure = (Error, String);
+
+fn failure(serial: u32, (error, text): Failure) -> Message {
+    Message::error(serial, serial, error.name()).body(vec![string(text)])
+}
+
+fn refused(reason: Refusal) -> Failure {
+    (reason.error(), reason.to_string())
+}
+
+/// An action answering a method call, addressed to its original call serial.
+pub fn reply(serial: u32, result: Result<Option<JobId>, Refusal>) -> Message {
+    match result {
+        Ok(job) => {
+            Message::method_return(serial, serial).body(job.into_iter().map(job_path).collect())
+        }
+        Err(reason) => failure(serial, refused(reason)),
+    }
+}
+
+fn dictionary(properties: impl IntoIterator<Item = Property>) -> Value {
+    let entries = properties
+        .into_iter()
+        .map(|p| Value::DictEntry(Box::new((string(p.name), Variant(Box::new(p.value))))));
+    Array("{sv}".into(), entries.collect())
+}
+
+fn invalid() -> Failure {
+    (Error::InvalidArgs, "Invalid method arguments.".into())
+}
+
+fn unknown() -> Failure {
+    (Error::UnknownMethod, "Unknown method.".into())
+}
+
+fn check_method<'a>(
+    interfaces: Vec<&'static str>,
+    interface: Option<&'a str>,
+    member: &str,
+    args: &[Value],
+) -> Result<&'a str, Failure> {
+    let interface = match interface {
+        Some(i) if interfaces.contains(&i) => i,
+        Some(i) => return Err((Error::UnknownInterface, format!("Unknown interface {i}."))),
+        None => interfaces
+            .into_iter()
+            .find(|i| methods(i).iter().any(|m| m.0 == member))
+            .ok_or_else(unknown)?,
+    };
+    let (_, inputs, _) = methods(interface)
+        .iter()
+        .find(|m| m.0 == member)
+        .ok_or_else(unknown)?;
+    if Signature::of(args).map_err(|_| invalid())?.as_str() != inputs.concat() {
+        return Err(invalid());
+    }
+    Ok(interface)
+}
+
+fn job_mode(mode: &str) -> Result<JobMode, Failure> {
+    // The unit file parser approximates some modes with replace. A caller
+    // needs to know when the transaction it requested cannot be made.
+    match mode {
+        "replace" | "replace-irreversibly" | "fail" | "isolate" | "ignore-dependencies" => {
+            JobMode::parse(mode).ok_or_else(invalid)
+        }
+        "flush" | "ignore-requirements" | "triggering" | "restart-dependencies" => {
+            Err((Error::InvalidArgs, format!("Unsupported job mode {mode}.")))
+        }
+        _ => Err((Error::InvalidArgs, "Invalid job mode.".into())),
+    }
+}
+
+fn operation(client: u64, name: Name, member: &str, args: &[Value]) -> Result<Event, Failure> {
+    let request = match (member, args) {
+        ("Kill", [Str(whom), I32(signal)]) => {
+            return Ok(Event::KillUnit {
+                client,
+                name,
+                whom: KillWhom::parse(whom).map_err(refused)?,
+                signal: *signal,
+            })
+        }
+        ("ResetFailed", []) => return Ok(Event::ResetFailed(vec![name])),
+        ("Start", _) => Request::Start,
+        ("Stop", _) => Request::Stop,
+        ("Restart", _) => Request::Restart,
+        ("Reload", _) => Request::Reload,
+        ("TryRestart", _) => Request::TryRestart,
+        ("ReloadOrRestart", _) => Request::ReloadOrRestart,
+        _ => return Err(unknown()),
+    };
+    let [Str(mode)] = args else {
+        return Err(invalid());
+    };
+    Ok(Event::QueueJob {
+        client,
+        name,
+        request,
+        mode: job_mode(mode)?,
+    })
+}
+
+impl<F: Files> Manager<F> {
+    /// Stop tracking a client's interest in jobs without cancelling any.
+    pub fn disconnect(&mut self, client: u64) {
+        for job in self.jobs.values_mut() {
+            job.requesters.retain(|id| *id != client);
+        }
+    }
+
+    pub fn dispatch(&mut self, call: &Message, caller: &Caller<'_, F>) -> Dispatch {
+        self.method(call, caller)
+            .unwrap_or_else(|problem| Dispatch::Reply(failure(call.header.serial, problem)))
+    }
+
+    fn method(&mut self, call: &Message, caller: &Caller<'_, F>) -> Result<Dispatch, Failure> {
+        let header = &call.header;
+        let Some(path @ ObjectPath(text)) = header.field(field::PATH) else {
+            return Err(invalid());
+        };
+        let Some(Str(member)) = header.field(field::MEMBER) else {
+            return Err(invalid());
+        };
+        let interface = match header.field(field::INTERFACE) {
+            Some(Str(name)) => Some(name.as_str()),
+            None => None,
+            _ => return Err(invalid()),
+        };
+        let answer =
+            |body| Dispatch::Reply(Message::method_return(header.serial, header.serial).body(body));
+        let args = call.body.as_slice();
+        let object = if text == path::MANAGER {
+            Some(Object::Manager)
+        } else if text == "/org/freedesktop/systemd1/unit/self" {
+            (caller.unit_of)(self, caller.pid)
+                .and_then(|name| self.find(&name))
+                .map(Object::Unit)
+        } else if let Some(id) = parse_job_path(path) {
+            self.jobs.contains_key(&id).then_some(Object::Job(id))
+        } else {
+            parse_unit_path(path).map(|name| Object::Unit(self.look_up(&name)))
+        };
+        let Some(object) = object else {
+            if text == "/org/freedesktop/DBus" {
+                check_method(vec![DBUS], interface, member, args)?;
+                return Ok(answer(vec![]));
+            }
+            if interface.is_none_or(|i| i == INTROSPECT) && member == "Introspect" {
+                if let Some(xml) = self.children_xml(text) {
+                    if !args.is_empty() {
+                        return Err(invalid());
+                    }
+                    return Ok(answer(vec![string(xml)]));
+                }
+            }
+            return Err((Error::UnknownObject, "Unknown object.".into()));
+        };
+
+        let interface = check_method(self.interfaces(object), interface, member, args)?;
+        let client = caller.client;
+        let result = match (interface, member.as_str(), args) {
+            (PEER, "Ping", _) | (MANAGER, "Subscribe" | "Unsubscribe", _) => {
+                return Ok(answer(vec![]))
+            }
+            (PEER, "GetMachineId", _) => string(&self.loader.host().machine_id),
+            (PROPERTIES, "Set", _) => {
+                return Err((Error::PropertyReadOnly, "Property is read-only.".into()))
+            }
+            (PROPERTIES | INTROSPECT, _, _) => self.describe_object(object, caller, args)?,
+            (MANAGER, "GetUnitByPID", [U32(pid)]) => {
+                let pid = if *pid == 0 {
+                    caller.pid
+                } else {
+                    Pid::try_from(*pid).map_err(|_| invalid())?
+                };
+                let id = (caller.unit_of)(self, pid)
+                    .and_then(|name| self.find(&name))
+                    .ok_or_else(|| {
+                        (
+                            Error::NoUnitForPID,
+                            format!("PID {pid} does not belong to any loaded unit."),
+                        )
+                    })?;
+                unit_path(self.name_of(id))
+            }
+            (MANAGER, "GetJob", [U32(id)]) => {
+                if !self.jobs.contains_key(id) {
+                    return Err(refused(Refusal::NoSuchJob(*id)));
+                }
+                job_path(*id)
+            }
+            (MANAGER, "ListJobs", _) => self.list_jobs(),
+            (MANAGER, "ListUnits", _) => self.list_units(&[], &[])?,
+            (MANAGER, "ListUnitsFiltered", [Array(_, states)]) => self.list_units(states, &[])?,
+            (MANAGER, "ListUnitsByPatterns", [Array(_, states), Array(_, patterns)]) => {
+                self.list_units(states, patterns)?
+            }
+            (MANAGER, "ListUnitsByNames", [Array(_, names)]) => self.units_by_name(names)?,
+            (MANAGER, "Reload" | "Reexecute", _) => {
+                return Ok(Dispatch::Event(Event::DaemonReload))
+            }
+            (MANAGER, "ResetFailed", _) => {
+                return Ok(Dispatch::Event(Event::ResetFailed(Vec::new())))
+            }
+            (MANAGER, method, [Str(name), rest @ ..]) => {
+                let name = self.bus_name(caller, name, method)?;
+                let id = match method {
+                    "GetUnit" => self.loaded(&name)?,
+                    "LoadUnit" => self.look_up(&name),
+                    _ => {
+                        if method == "ResetFailedUnit" {
+                            self.loaded(&name)?;
+                        }
+                        let op = method.strip_suffix("Unit").ok_or_else(unknown)?;
+                        return operation(client, name, op, rest).map(Dispatch::Event);
+                    }
+                };
+                unit_path(self.name_of(id))
+            }
+            (UNIT, method, _) => {
+                let Object::Unit(id) = object else {
+                    return Err(unknown());
+                };
+                return operation(client, self.name_of(id).clone(), method, args)
+                    .map(Dispatch::Event);
+            }
+            (JOB, "Cancel", _) => {
+                let Object::Job(id) = object else {
+                    return Err(unknown());
+                };
+                return Ok(Dispatch::Event(Event::CancelJob { client, id }));
+            }
+            _ => return Err(unknown()),
+        };
+        Ok(answer(vec![result]))
+    }
+
+    fn loaded(&self, name: &Name) -> Result<UnitId, Failure> {
+        self.find(name)
+            .ok_or_else(|| (Error::NoSuchUnit, format!("Unit {name} not loaded.")))
+    }
+
+    fn bus_name(&self, caller: &Caller<'_, F>, name: &str, method: &str) -> Result<Name, Failure> {
+        if name.is_empty() {
+            let owner = (caller.unit_of)(self, caller.pid)
+                .ok_or_else(|| (Error::NoSuchUnit, "Client not member of any unit.".into()))?;
+            self.loaded(&owner)?;
+            return Ok(owner);
+        }
+        let error = match method {
+            "GetUnit" | "ResetFailedUnit" | "KillUnit" => Error::NoSuchUnit,
+            _ => Error::InvalidArgs,
+        };
+        Name::parse(name).ok_or_else(|| (error, "Invalid unit name.".into()))
+    }
+
+    fn describe_object(
+        &self,
+        object: Object,
+        caller: &Caller<'_, F>,
+        args: &[Value],
+    ) -> Result<Value, Failure> {
+        let measures = match object {
+            Object::Unit(id) => Some((caller.measure)(self.name_of(id))),
+            _ => None,
+        };
+        let inputs = Inputs {
+            environment: Some(caller.environment),
+            usage: measures.as_ref().map(|(usage, _)| usage),
+            stored: measures.as_ref().map(|(_, stored)| *stored),
+        };
+        let properties = |name: &str| {
+            self.get_all(object, name, &inputs)
+                .map_err(|error| (error, "Unknown property interface.".into()))
+        };
+        match args {
+            [] => self
+                .introspect(object, &inputs)
+                .map(string)
+                .map_err(|e| (e, "Unknown object.".into())),
+            [Str(i)] => Ok(dictionary(properties(i)?)),
+            [Str(i), Str(key)] => {
+                let p = properties(i)?
+                    .into_iter()
+                    .find(|p| p.name == key)
+                    .ok_or_else(|| (Error::UnknownProperty, "Unknown property.".into()))?;
+                Ok(Variant(Box::new(p.value)))
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    fn list_jobs(&self) -> Value {
+        let jobs = self.jobs.iter().map(|(&id, job)| {
+            let unit = self.name_of(job.unit);
+            Struct(vec![
+                U32(id),
+                string(unit.as_str()),
+                string(job.kind.as_str()),
+                string(job.state.as_str()),
+                job_path(id),
+                unit_path(unit),
+            ])
+        });
+        Array("(usssoo)".into(), jobs.collect())
+    }
+
+    fn units_by_name(&mut self, names: &[Value]) -> Result<Value, Failure> {
+        if names.len() > 4096 {
+            return Err((
+                Error::LimitsExceeded,
+                "Too many unit names requested.".into(),
+            ));
+        }
+        let mut units = Vec::new();
+        for value in names {
+            let Str(name) = value else {
+                return Err(invalid());
+            };
+            if let Some(name) = Name::parse(name) {
+                let id = self.look_up(&name);
+                units.push(self.unit_row(id));
+            }
+        }
+        Ok(Array("(ssssssouso)".into(), units))
+    }
+
+    fn unit_row(&self, id: UnitId) -> Value {
+        let unit = self.config(id);
+        let job = self.units[id]
+            .job
+            .and_then(|id| self.jobs.get(&id).map(|job| (id, job)));
+        let (number, kind, path) = match job {
+            Some((id, job)) => (id, job.kind.as_str(), job_path(id)),
+            None => (0, "", ObjectPath("/".into())),
+        };
+        Struct(vec![
+            string(unit.name.as_str()),
+            string(&unit.description),
+            string(unit.load.as_str()),
+            string(self.active(id).as_str()),
+            string(self.sub_state(id)),
+            string(""),
+            unit_path(&unit.name),
+            U32(number),
+            string(kind),
+            path,
+        ])
+    }
+
+    fn list_units(&self, states: &[Value], patterns: &[Value]) -> Result<Value, Failure> {
+        if states.len() > 256 || patterns.len() > 4096 {
+            return Err((Error::LimitsExceeded, "Too many states or patterns.".into()));
+        }
+        // systemd uses fnmatch with FNM_NOESCAPE on the canonical unit name.
+        let patterns: Vec<_> = patterns
+            .iter()
+            .map(|value| match value {
+                Str(s) => Ok(s.replace('\\', "\\\\")),
+                _ => Err(invalid()),
+            })
+            .collect::<Result<_, _>>()?;
+        let mut rows = Vec::new();
+        for (id, entry) in self.units.iter().enumerate() {
+            let name = &entry.unit.name;
+            if self.find(name) != Some(id) {
+                continue;
+            }
+            let fields = [
+                entry.unit.load.as_str(),
+                self.active(id).as_str(),
+                self.sub_state(id),
+            ];
+            if !states.is_empty()
+                && !states
+                    .iter()
+                    .any(|v| matches!(v, Str(s) if fields.contains(&s.as_str())))
+            {
+                continue;
+            }
+            if patterns.is_empty()
+                || patterns
+                    .iter()
+                    .any(|pattern| crate::devices::fnmatch(pattern, name.as_str()))
+            {
+                rows.push(self.unit_row(id));
+            }
+        }
+        Ok(Array("(ssssssouso)".into(), rows))
+    }
+}

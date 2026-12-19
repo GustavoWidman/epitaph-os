@@ -2,6 +2,8 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     NoSuchUnit,
+    NoUnitForPID,
+    LimitsExceeded,
     LoadFailed,
     BadUnitSetting,
     UnitMasked,
@@ -29,6 +31,8 @@ pub enum Error {
 impl Error {
     pub fn name(self) -> &'static str {
         match self {
+            Self::NoUnitForPID => "org.freedesktop.systemd1.NoUnitForPID",
+            Self::LimitsExceeded => "org.freedesktop.DBus.Error.LimitsExceeded",
             Self::NoSuchUnit => "org.freedesktop.systemd1.NoSuchUnit",
             Self::LoadFailed => "org.freedesktop.systemd1.LoadFailed",
             Self::BadUnitSetting => "org.freedesktop.systemd1.BadUnitSetting",
