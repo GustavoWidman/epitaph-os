@@ -118,7 +118,7 @@ pub trait System {
     fn program(&self, pid: Pid) -> Option<String>;
     /// How many descriptors are held for a unit.
     fn stored(&self, unit: &Name) -> usize;
-    fn journal(&self) -> &Journal;
+    fn journal(&self) -> Option<&Journal>;
     fn boot_id(&self) -> &str;
     fn hostname(&self) -> &str;
 }
@@ -821,7 +821,9 @@ impl Query {
             units: vec![info.name.to_string()],
             ..Filter::default()
         };
-        let journal = system.journal();
+        let Some(journal) = system.journal() else {
+            return;
+        };
         let lines = self.options.lines.unwrap_or(10);
         let mut log = String::new();
         for number in journal.tail(&filter, lines)..journal.range().end {
