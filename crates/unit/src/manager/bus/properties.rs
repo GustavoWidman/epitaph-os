@@ -362,6 +362,10 @@ fn service(entry: &Entry, view: View, all: &mut Vec<Property>) {
             "Group",
             string(service.exec.group.as_deref().unwrap_or_default()),
         ),
+        property(
+            "PAMName",
+            string(service.exec.pam_name.as_deref().unwrap_or_default()),
+        ),
         property("MainPID", U32(state.main.unwrap_or(0) as u32)),
         property("ControlPID", U32(state.control.unwrap_or(0) as u32)),
         property(

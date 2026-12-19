@@ -625,3 +625,77 @@ fn consoles_get_a_login() {
     assert!(matches!(&links[0], Generated::Link { path, .. }
         if path == "getty.target.wants/serial-getty@ttyS0.service"));
 }
+
+#[test]
+fn pam_name_loads_and_validates() {
+    assert!(
+        !unit::config::exec::NOT_APPLIED.contains(&"PAMName"),
+        "PAMName is applied"
+    );
+    assert_eq!(
+        accepted("PAMName=login").exec.pam_name.as_deref(),
+        Some("login")
+    );
+    assert_eq!(
+        accepted("PAMName=systemd-user\nKillMode=mixed")
+            .exec
+            .pam_name
+            .as_deref(),
+        Some("systemd-user")
+    );
+    assert_eq!(accepted("PAMName=login\nPAMName=").exec.pam_name, None);
+    let template = Tree::units(&[(
+        "session@.service",
+        "[Service]\nExecStart=/daemon\nPAMName=%i",
+    )])
+    .load("session@login.service");
+    assert_eq!(template.load, Load::Loaded);
+    assert!(template.notices.is_empty(), "{:?}", template.notices);
+    assert_eq!(service(&template).exec.pam_name.as_deref(), Some("login"));
+
+    // systemd refuses PAMName= with PrivatePIDs= or KillMode=process/none
+    // on every unit type that carries a kill context.
+    refused("PAMName=login\nPrivatePIDs=yes");
+    refused("PAMName=login\nKillMode=process");
+    refused("PAMName=login\nKillMode=none");
+
+    for mode in ["process", "none"] {
+        let socket = Tree::units(&[(
+            "a.socket",
+            &format!("[Socket]\nListenStream=/run/a.sock\nPAMName=login\nKillMode={mode}"),
+        )])
+        .load("a.socket");
+        assert!(
+            matches!(socket.load, Load::Bad(_)),
+            "socket {mode}: {:?}",
+            socket.load
+        );
+
+        let mount = Tree::units(&[(
+            "mnt-data.mount",
+            &format!("[Mount]\nWhat=tmpfs\nWhere=/mnt/data\nPAMName=login\nKillMode={mode}"),
+        )])
+        .load("mnt-data.mount");
+        assert!(
+            matches!(mount.load, Load::Bad(_)),
+            "mount {mode}: {:?}",
+            mount.load
+        );
+    }
+
+    for mode in ["control-group", "mixed"] {
+        let socket = Tree::units(&[(
+            "a.socket",
+            &format!("[Socket]\nListenStream=/run/a.sock\nPAMName=login\nKillMode={mode}"),
+        )])
+        .load("a.socket");
+        assert_eq!(socket.load, Load::Loaded, "socket {mode}");
+
+        let mount = Tree::units(&[(
+            "mnt-data.mount",
+            &format!("[Mount]\nWhat=tmpfs\nWhere=/mnt/data\nPAMName=login\nKillMode={mode}"),
+        )])
+        .load("mnt-data.mount");
+        assert_eq!(mount.load, Load::Loaded, "mount {mode}");
+    }
+}

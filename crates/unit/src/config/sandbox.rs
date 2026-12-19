@@ -634,6 +634,8 @@ impl Exec {
         let directory = self.working_directory.as_ref().map(|it| it.path.as_str());
         let problem = if sandbox.private_pids && !is_service {
             "PrivatePIDs= is for services"
+        } else if sandbox.private_pids && self.pam_name.is_some() {
+            "PAMName= with PrivatePIDs="
         } else if sandbox.user_namespace.is_some() && sandbox.private_users != PrivateUsers::No {
             "PrivateUsers= with UserNamespacePath="
         } else if self.dynamic_user && directory == Some("~") {

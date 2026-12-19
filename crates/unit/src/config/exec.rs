@@ -410,6 +410,7 @@ pub struct Exec {
     pub group: Option<String>,
     pub supplementary_groups: Vec<String>,
     pub dynamic_user: bool,
+    pub pam_name: Option<String>,
     pub environment: Vec<(String, String)>,
     /// Each file, and whether it may be missing.
     pub environment_files: Vec<(String, bool)>,
@@ -499,6 +500,7 @@ impl Default for Exec {
             group: None,
             supplementary_groups: Vec::new(),
             dynamic_user: false,
+            pam_name: None,
             environment: Vec::new(),
             environment_files: Vec::new(),
             pass_environment: Vec::new(),
@@ -545,7 +547,7 @@ impl Default for Exec {
 }
 
 /// The settings that need something the manager or the system lacks: images,
-/// BPF, NUMA, PAM or a login record. The service runs without them.
+/// BPF, NUMA or a login record. The service runs without them.
 pub const NOT_APPLIED: &[&str] = &[
     "BPFDelegateAttachments",
     "BPFDelegateCommands",
@@ -565,7 +567,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "MountImagePolicy",
     "NUMAMask",
     "NUMAPolicy",
-    "PAMName",
     "PrivateBPF",
     "RestrictFileSystems",
     "RootHashSignature",
@@ -686,6 +687,10 @@ impl Exec {
                 }
             }
             "DynamicUser" => self.dynamic_user = flag(value)?,
+            "PAMName" => {
+                let name = scope.expand(value)?;
+                self.pam_name = (!name.is_empty()).then_some(name);
+            }
             "Environment" => {
                 if value.is_empty() {
                     self.environment.clear();

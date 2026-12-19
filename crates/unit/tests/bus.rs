@@ -111,6 +111,7 @@ fn signature(name: &str) -> &'static str {
         | "KillMode"
         | "User"
         | "Group"
+        | "PAMName"
         | "StatusText"
         | "Result"
         | "What"
@@ -1703,6 +1704,7 @@ mod calls {
             ("RemainAfterExit", Bool(false)),
             ("User", string("user")),
             ("Group", string("users")),
+            ("PAMName", string("login")),
             ("WorkingDirectory", string("/srv/%i")),
             (
                 "Environment",
@@ -1779,6 +1781,7 @@ Type=simple
 RemainAfterExit=no
 User=user
 Group=users
+PAMName=login
 WorkingDirectory=/srv/%%i
 Environment="TEST=a b" "NAME=%%n" "QUOTES=\"" "LANGUAGE=\303\251"
 ExecStart=
