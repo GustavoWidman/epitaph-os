@@ -175,6 +175,15 @@ fn boundaries(kind: &str, a: i32, b: i32) {
     if &buf[..n] != b"three three three" {
         fail(format!("{kind}: the last message read as {:?}", &buf[..n]));
     }
+    must(send_bytes(a, b"discard", 0), "send");
+    must(send_bytes(a, b"tail", 0), "send");
+    let n = must(recv_bytes(b, &mut [], MSG_TRUNC), "consume without room");
+    expect(n, 7, "length before truncation");
+    let mut large = vec![0xa5; 256 << 10];
+    let n = must(recv_bytes(b, &mut large, 0), "recv into a large buffer");
+    if n != 4 || &large[..4] != b"tail" || large[4..].iter().any(|&byte| byte != 0xa5) {
+        fail(format!("{kind}: wrong payload or overwritten tail"));
+    }
     must_fail(
         recv_bytes(b, &mut buf, MSG_DONTWAIT),
         EAGAIN,

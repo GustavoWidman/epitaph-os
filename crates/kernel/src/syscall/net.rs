@@ -510,9 +510,12 @@ impl AnySocket {
             }
             AnySocket::Unix(socket) => socket,
         };
-        let mut data = vec![0u8; (length as usize).min(CHUNK)];
-        let received = socket.recv(&mut data, flags(raw_flags)?, file.nonblocking())?;
-        uaccess::copy_to_user(buf, &data[..received.copied])?;
+        let (data, received) = socket.recv_owned(
+            (length as usize).min(CHUNK),
+            flags(raw_flags)?,
+            file.nonblocking(),
+        )?;
+        uaccess::copy_to_user(buf, &data)?;
         if address != 0 {
             match socket.sender_name(&received) {
                 // Not even the bytes of its family.
@@ -1207,9 +1210,8 @@ fn receive_message(
 ) -> Result {
     let flags = flags(raw_flags)?;
     let total = vectors.iter().map(|v| v.iov_len).sum::<u64>() as usize;
-    let mut data = vec![0u8; total.min(CHUNK)];
-    let received = socket.recv(&mut data, flags, file.nonblocking())?;
-    let mut rest = &data[..received.copied];
+    let (data, received) = socket.recv_owned(total.min(CHUNK), flags, file.nonblocking())?;
+    let mut rest = data.as_slice();
     for vector in vectors {
         if rest.is_empty() {
             break;
