@@ -8,3 +8,6 @@ license.workspace = true
 [dependencies]
 siphasher = "1"
 unit = { path = "../../crates/unit" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
