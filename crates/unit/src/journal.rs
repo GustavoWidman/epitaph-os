@@ -709,10 +709,13 @@ impl StreamHeader {
             return None;
         };
         let text = |text: &String| Some(text.clone()).filter(|text| !text.is_empty());
+        // The user manager sends the facility and level together. As in
+        // journald-stream.c, accept up to 999. Our journal keeps only the level.
+        let priority = priority.parse::<u16>().ok().filter(|level| *level <= 999)?;
         Some(StreamHeader {
             identifier: text(identifier),
             unit: text(unit),
-            priority: priority.parse().ok().filter(|level| *level < 8)?,
+            priority: (priority & 7) as u8,
             prefixed: prefixed != "0",
         })
     }

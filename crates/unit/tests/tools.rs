@@ -313,6 +313,16 @@ fn a_stream_is_cut_into_lines() {
         })
     );
     assert_eq!(StreamHeader::parse(&header[..6]), None);
+    let mut header = header;
+    for (priority, level) in [
+        ("30", Some(6)),
+        ("999", Some(7)),
+        ("1000", None),
+        ("-1", None),
+    ] {
+        header[2] = priority.into();
+        assert_eq!(StreamHeader::parse(&header).map(|h| h.priority), level);
+    }
 }
 
 #[test]
