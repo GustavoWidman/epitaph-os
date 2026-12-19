@@ -241,6 +241,25 @@ impl<F: Files> Loader<F> {
 
     /// Reads a unit by its canonical name.
     pub fn load(&self, name: &Name) -> Unit {
+        let unit = self.load_fragment(name);
+        // A fragment left in the transient directory has no process
+        // references. Only a staged request can introduce a new scope.
+        if name.kind() == Kind::Scope
+            && unit.transient
+            && !self
+                .staged
+                .iter()
+                .any(|file| Some(&file.path) == unit.source.as_ref())
+        {
+            return Unit::failed(
+                name.clone(),
+                Load::Bad("scope units must be transient".into()),
+            );
+        }
+        unit
+    }
+
+    pub(crate) fn load_fragment(&self, name: &Name) -> Unit {
         if self.provides(name) {
             let mut unit = Unit::empty(name.clone());
             unit.body = Body::Provided;

@@ -67,6 +67,8 @@ pub struct World {
     /// Units whose stored descriptors were closed.
     pub forgotten: Vec<String>,
     pub signals: Vec<(String, i32)>,
+    pub pidfds: Vec<Pid>,
+    pub adopted: Vec<(Pid, Option<String>)>,
     /// Events handled since time last moved.
     events: usize,
     next_pid: Pid,
@@ -110,6 +112,8 @@ impl World {
             released: Vec::new(),
             forgotten: Vec::new(),
             signals: Vec::new(),
+            pidfds: Vec::new(),
+            adopted: Vec::new(),
             events: 0,
             next_pid: 100,
             next_connection: 1,
@@ -168,6 +172,35 @@ impl World {
                 for file in self.tree.list(&format!("{path}.d")) {
                     self.tree.remove(&format!("{path}.d/{file}"));
                 }
+            }
+            Action::Adopt {
+                unit,
+                client,
+                processes,
+                subgroup,
+            } => {
+                let name = self.manager.name_of(unit).to_string();
+                let mut any = false;
+                for member in processes {
+                    if let Some(process) = self.processes.iter_mut().find(|p| p.pid == member.pid) {
+                        process.unit = unit;
+                        process.name.clone_from(&name);
+                        self.adopted.push((member.pid, subgroup.clone()));
+                        any = true;
+                    }
+                }
+                let result = if any || client.is_some() {
+                    Ok(())
+                } else {
+                    Err(unit::manager::Refusal::AttachFailed(
+                        "No processes left".into(),
+                    ))
+                };
+                return Some(Event::Adopted {
+                    unit,
+                    client,
+                    result,
+                });
             }
             Action::Spawn(spawn) => return Some(self.spawn(*spawn)),
             Action::Signal {

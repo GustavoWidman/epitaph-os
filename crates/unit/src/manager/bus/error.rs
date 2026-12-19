@@ -2,6 +2,8 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     NoSuchUnit,
+    UnixProcessIdUnknown,
+    Failed,
     NoUnitForPID,
     LimitsExceeded,
     LoadFailed,
@@ -32,6 +34,8 @@ pub enum Error {
 impl Error {
     pub fn name(self) -> &'static str {
         match self {
+            Self::UnixProcessIdUnknown => "org.freedesktop.DBus.Error.UnixProcessIdUnknown",
+            Self::Failed => "org.freedesktop.DBus.Error.Failed",
             Self::NoUnitForPID => "org.freedesktop.systemd1.NoUnitForPID",
             Self::LimitsExceeded => "org.freedesktop.DBus.Error.LimitsExceeded",
             Self::NoSuchUnit => "org.freedesktop.systemd1.NoSuchUnit",

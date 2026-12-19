@@ -8,6 +8,8 @@ use crate::name::Name;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     NoSuchUnit(Name),
+    ScopeNotRunning(Name),
+    AttachFailed(String),
     LoadFailed(String),
     BadUnitSetting(Name, String),
     Masked(Name),
@@ -30,6 +32,8 @@ impl Refusal {
     pub fn error(&self) -> Error {
         match self {
             Self::NoSuchUnit(_) => Error::NoSuchUnit,
+            Self::ScopeNotRunning(_) => Error::ScopeNotRunning,
+            Self::AttachFailed(_) => Error::Failed,
             Self::LoadFailed(_) => Error::LoadFailed,
             Self::BadUnitSetting(..) => Error::BadUnitSetting,
             Self::Masked(_) => Error::UnitMasked,
@@ -54,6 +58,12 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoSuchUnit(name) => write!(f, "{name} not found"),
+            Self::ScopeNotRunning(name) => {
+                write!(f, "Scope {name} is not running, cannot abandon.")
+            }
+            Self::AttachFailed(text) => {
+                write!(f, "Failed to attach processes to control group: {text}")
+            }
             Self::BadUnitSetting(name, problem) => write!(f, "{name} cannot be used: {problem}"),
             Self::Masked(name) => write!(f, "{name} is masked"),
             Self::OnlyByDependency => f.write_str("it may be requested by dependency only"),

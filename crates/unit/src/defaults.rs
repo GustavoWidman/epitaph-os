@@ -59,6 +59,7 @@ impl Unit {
                     self.add_dep(Dep::After, Name::new("basic.target"));
                 }
             }
+            Body::Scope(_) => self.add_slice(),
             Body::Socket(socket) => {
                 if let Some(service) = self.triggered() {
                     self.add_dep(Dep::Triggers, service.clone());
@@ -111,7 +112,7 @@ impl Unit {
             Body::Plain if self.name.kind() == Kind::Slice => self.add_parent_slice(),
             Body::Provided | Body::Plain => {}
         }
-        if defaults && matches!(self.name.kind(), Kind::Target | Kind::Slice) {
+        if defaults && matches!(self.name.kind(), Kind::Target | Kind::Slice | Kind::Scope) {
             self.until_shutdown();
         }
         for path in paths {
@@ -257,6 +258,7 @@ impl Unit {
     pub fn slice(&self) -> Name {
         let given = match &self.body {
             Body::Service(service) => service.exec.slice.as_deref(),
+            Body::Scope(scope) => scope.slice.as_deref(),
             Body::Socket(socket) => socket.exec.slice.as_deref(),
             _ => None,
         };

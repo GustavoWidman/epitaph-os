@@ -451,7 +451,10 @@ impl Query {
             if name.kind() == Kind::Service {
                 block.push(Property::stored(system.stored(name)).text());
             }
-            if matches!(name.kind(), Kind::Service | Kind::Socket | Kind::Slice) {
+            if matches!(
+                name.kind(),
+                Kind::Service | Kind::Scope | Kind::Socket | Kind::Slice
+            ) {
                 for (name, value) in system.usage(name).properties() {
                     block.push(match value {
                         Some(value) => Property { name, value }.text(),

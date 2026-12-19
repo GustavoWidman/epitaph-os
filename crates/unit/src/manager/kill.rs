@@ -73,6 +73,7 @@ impl<F: Files> Manager<F> {
             State::Service(state) => (state.main, state.control),
             State::Socket(state) => (None, state.control),
             State::Mount(state) => (None, state.control),
+            State::Scope(_) => (None, None),
             State::Plain { .. } if self.name_of(unit).kind() == Kind::Slice => (None, None),
             _ => return Err(Refusal::NotSupported),
         };
