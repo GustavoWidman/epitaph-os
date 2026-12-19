@@ -55,6 +55,8 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
     let group = access.group.unwrap();
     migration(dir, reader, identity, access);
     let mut config = Config {
+        // The pressure cases use repeated bytes to hit exact file limits.
+        compress: None,
         storage: Mode::Auto,
         sync_interval: 100,
         ..Config::default()

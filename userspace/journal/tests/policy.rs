@@ -37,11 +37,19 @@ fn config_shadowing_masks_errors_and_defaults() {
         root.join("etc/systemd/journald.conf.d/60-b.conf"),
     )
     .unwrap();
-    write("etc/systemd/journald.conf.d/80-c.conf","SystemMaxUse=2M\nSystemMaxUse=9999999999999999999999T\nSyncIntervalSec=0\nMaxFileSec=0\nMaxRetentionSec=1h 2s\nRateLimitBurst=0\nRateLimitInterval=3\nRateLimitIntervalSec=2min\nMaxLevelStore=err\nForwardToConsole=yes\nSplitMode=login\nCompress=no\nSeal=no\nCompress=4K\nSeal=yes\nAudit=yes\nStorage=bad");
+    write("etc/systemd/journald.conf.d/80-c.conf","SystemMaxUse=2M\nSystemMaxUse=9999999999999999999999T\nSyncIntervalSec=0\nMaxFileSec=0\nMaxRetentionSec=1h 2s\nRateLimitBurst=0\nRateLimitInterval=3\nRateLimitIntervalSec=2min\nMaxLevelStore=err\nForwardToConsole=yes\nSplitMode=login\nCompress=no\nSeal=no\nCompress=invalid\nCompress=4K\nSeal=yes\nAudit=yes\nStorage=bad");
     let (c, errors) = Config::read(&root, false);
     assert_eq!(errors.len(), 6, "{errors:?}");
     assert!(errors[0].contains("80-c.conf:3:"));
     assert_eq!(c.storage, Mode::Auto);
+    assert_eq!(c.compress, Some(4096));
+    for (setting, expected) in [("no", None), ("yes", Some(512)), ("2", Some(8))] {
+        write(
+            "etc/systemd/journald.conf.d/90-compress.conf",
+            &format!("Compress={setting}"),
+        );
+        assert_eq!(Config::read(&root, false).0.compress, expected);
+    }
     assert!(c.split_uid && c.read_kmsg && c.forward_console);
     assert_eq!(c.rate.interval, 2 * MINUTE);
     assert_eq!(c.rate.burst, 0);

@@ -15,6 +15,12 @@ use crate::policy::Metrics;
 use crate::vacuum::{filesystem, page_size};
 use crate::{Storage, WriteError, Writer};
 
+pub struct FileOptions {
+    pub limit: u64,
+    pub metrics: Option<Metrics>,
+    pub compress: Option<u64>,
+}
+
 pub struct Mapping {
     pub(crate) file: File,
     base: NonNull<u8>,
@@ -141,7 +147,18 @@ impl Writer<Mapping> {
         boot: Id,
         limit: u64,
     ) -> Result<Self, WriteError> {
-        Self::create_with(directory, name, machine, boot, limit, None, |_| Ok(()))
+        Self::create_with(
+            directory,
+            name,
+            machine,
+            boot,
+            FileOptions {
+                limit,
+                metrics: None,
+                compress: crate::config::Config::default().compress,
+            },
+            |_| Ok(()),
+        )
     }
 
     pub fn create_with(
@@ -149,8 +166,7 @@ impl Writer<Mapping> {
         name: &str,
         machine: Id,
         boot: Id,
-        limit: u64,
-        metrics: Option<Metrics>,
+        options: FileOptions,
         prepare: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<Self, WriteError> {
         if name.contains('/') || !name.ends_with(".journal") {
@@ -160,9 +176,15 @@ impl Writer<Mapping> {
         let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
         let file_id =
             Id::uuid(uuid.trim()).ok_or_else(|| io::Error::other("invalid random UUID"))?;
+        let FileOptions {
+            limit,
+            metrics,
+            compress,
+        } = options;
         let limit = metrics.map_or(limit, |m| m.file_limit.min(limit));
-        let layout = Layout::new(file_id, machine, boot, limit, page_size()? as usize)?
+        let mut layout = Layout::new(file_id, machine, boot, limit, page_size()? as usize)?
             .table_limit(metrics.map_or(limit, |m| m.table_limit));
+        layout.compress = compress;
         let temp = CString::new(format!(".{file_id}.tmp")).unwrap();
         let fd = directory.as_raw_fd();
         let flags =

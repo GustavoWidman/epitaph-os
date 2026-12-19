@@ -34,6 +34,7 @@ pub struct Layout {
     file: Id,
     machine: Id,
     boot: Id,
+    pub(crate) compress: Option<u64>,
     buckets: usize,
     page: usize,
     limit: usize,
@@ -61,6 +62,7 @@ impl Layout {
             file,
             machine,
             boot,
+            compress: None,
             buckets: (limit / 576).max(2047),
             page,
             limit: limit - limit % page,
@@ -99,7 +101,11 @@ impl Layout {
         image[..self.minimum()].fill(0);
         image[..8].copy_from_slice(b"LPKSHHRH");
         image[8..12].copy_from_slice(&2u32.to_le_bytes()); // TAIL_ENTRY_BOOT_ID
-        image[12..16].copy_from_slice(&0x14u32.to_le_bytes()); // KEYED_HASH | COMPACT
+        let mut flags = 0x14u32; // KEYED_HASH | COMPACT
+        if self.compress.is_some() {
+            flags |= 1 << 1; // COMPRESSED_LZ4
+        }
+        image[12..16].copy_from_slice(&flags.to_le_bytes());
         image[24..40].copy_from_slice(&self.file.bytes());
         image[40..56].copy_from_slice(&self.machine.bytes());
         image[72..88].copy_from_slice(&self.boot.bytes()); // sequence domain
@@ -243,11 +249,35 @@ impl<'a> Plan<'a> {
     fn intern(&mut self, table: Table, bytes: &[u8]) -> Result<(usize, bool)> {
         let hash = hash::keyed(self.layout.file, bytes);
         let bucket = table.first + (hash % table.buckets as u64) as usize * HASH_ITEM;
+        // The file has a single encoder and immutable settings, so equal
+        // inputs have equal representations. Compare those on a hash hit
+        // without decompressing potentially large values.
+        let mut compressed;
+        let (flags, bytes) = if table.kind == 1
+            && self
+                .layout
+                .compress
+                .is_some_and(|n| bytes.len() as u64 >= n)
+        {
+            use lz4_flex::block::{compress_into, get_maximum_output_size};
+            // Journal LZ4 objects prefix a raw block with a 64-bit length.
+            compressed = vec![0; 8 + get_maximum_output_size(bytes.len())];
+            compressed[..8].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            let size = compress_into(bytes, &mut compressed[8..]).expect("maximum block size");
+            if size + 8 < bytes.len() {
+                (2, &compressed[..8 + size])
+            } else {
+                (0, bytes)
+            }
+        } else {
+            (0, bytes)
+        };
         let size = table.payload.checked_add(bytes.len()).ok_or(Error::Full)?;
         let mut at = self.word(bucket) as usize;
         let mut depth = 0;
         while at != 0 {
             if self.word(at + 16) == hash
+                && self.read(at + 1, 1)[0] == flags
                 && self.word(at + 8) == size as u64
                 && self.read(at + table.payload, bytes.len()) == bytes
             {
@@ -257,6 +287,7 @@ impl<'a> Plan<'a> {
             depth += 1;
         }
         let at = self.object(table.kind, size)?;
+        self.changes.objects[at - self.changes.start + 1] = flags;
         self.set(at + 16, hash);
         let pos = at - self.changes.start + table.payload;
         self.changes.objects[pos..pos + bytes.len()].copy_from_slice(bytes);
@@ -313,6 +344,27 @@ mod tests {
     fn layout(cap: u64) -> Result<Layout> {
         let id = |n| Id::from_bytes([n; 16]).unwrap();
         Layout::new(id(1), id(2), id(3), cap, 4096)
+    }
+
+    #[test]
+    fn compression_uses_original_hash_and_stable_data_offsets() {
+        let mut layout = layout(1 << 20).unwrap();
+        layout.compress = Some(512);
+        let mut image = vec![0; layout.minimum()];
+        layout.initialize(&mut image).unwrap();
+        assert_eq!(image[12], 0x16);
+        let mut plan = Plan::new(&layout, &image).unwrap();
+        let field = [b"BLOB=".as_slice(), &[0; 507]].concat();
+        let short = plan.data(&field[..511]).unwrap();
+        assert_eq!(plan.read(short + 1, 1), [0]);
+        let at = plan.data(&field).unwrap();
+        assert_eq!(plan.read(at + 1, 1), [2]);
+        assert!(plan.word(at + 8) < 512);
+        assert_eq!(plan.word(at + 16), hash::keyed(layout.file, &field));
+        assert_eq!(at, plan.data(&field).unwrap());
+        let mut different = field;
+        different[511] = 1;
+        assert_ne!(at, plan.data(&different).unwrap());
     }
 
     #[test]

@@ -100,7 +100,7 @@ SystemMaxFileSize=16M
 SyncIntervalSec=1min
 ```
 
-`Storage=persistent` creates the persistent directory. It is the default. `auto` uses it only if it exists, `volatile` keeps files under `/run`, and `none` disables file storage. The `System` and `Runtime` limits each accept `MaxUse`, `KeepFree`, `MaxFileSize` and `MaxFiles`. `MaxFileSec` and `MaxRetentionSec` control age. `SplitMode=uid` gives regular users access to their own persistent files. `SplitMode=none` uses the system file. The writer accepts `Compress=no` and `Seal=no`. It warns and ignores requests to compress or seal files.
+`Storage=persistent` creates the persistent directory. It is the default. `auto` uses it only if it exists, `volatile` keeps files under `/run`, and `none` disables file storage. The `System` and `Runtime` limits each accept `MaxUse`, `KeepFree`, `MaxFileSize` and `MaxFiles`. `MaxFileSec` and `MaxRetentionSec` control age. `SplitMode=uid` gives regular users access to their own persistent files. `SplitMode=none` uses the system file. By default the writer uses LZ4 when a field of at least 512 bytes compresses to a smaller representation. Set `Compress=4K` to raise the threshold or `Compress=no` to disable compression. Files are unsealed. The writer warns on requests to seal them.
 
 Run these controls as root.
 
