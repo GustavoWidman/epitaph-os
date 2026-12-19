@@ -611,6 +611,8 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::bus` checks that PID 1 owns `org.freedesktop.systemd1` on dbus-broker. It runs `hostnamectl hostname` and `timedatectl show -p CanNTP` to exercise activation and unit property reads. `nixos::bus_access` runs `busctl` as the test user, looks up nginx and checks that `StartUnit` returns `org.freedesktop.DBus.Error.AccessDenied`.
 
+`nixos::machined` runs `machinectl list`, checks that `systemd-machined` is an active service of type `dbus` and gives the `mymachines` name service two seconds to answer a lookup for an unknown machine.
+
 Under systemd, `nixos-systemd::boot_waits` checks how long PID 1 takes to get to the generators and how long the mount of `/run/wrappers` waits after `local-fs-pre.target`. It allows for the speed of the machine by measuring how long the same boot spent running generators and loading units.
 
 ### Control group IP programs

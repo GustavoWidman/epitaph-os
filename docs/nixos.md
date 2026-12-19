@@ -166,7 +166,9 @@ The sandbox costs a start little. From the fork to the program, the best of four
 
 `cargo test -p unit --test nixos` with `NIXOS_UNITS` set to the `etc/systemd/system` of a built system loads every unit file in it, fails on a key the manager does not know, and prints those it does not apply.
 
+The system bus can start `systemd-machined` on demand. Its unit names `org.freedesktop.machine1` with `BusName=`, so the manager waits for that name before reporting the service active.
+
 ## What does not work
 
-- The manager serves the system bus but does not watch for a service to acquire its bus name. Services of `Type=dbus`, including those with a `BusName=` and no explicit type, do not load.
+- The configuration still disables logind, oomd and lingering users.
 - There are no user managers (`user@.service`), and the only generators are those for `/etc/fstab` and gettys.

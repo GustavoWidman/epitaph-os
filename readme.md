@@ -315,8 +315,8 @@ add each kind of test.
 - **some of a unit file is only read.** under epitaph's own pid 1 services run in their sandbox,
   but what systemd does with bpf programs, such as `DeviceAllow` and `IPAddressDeny`, is named in
   `systemctl status` as not applied, and a service that wants a disk image for its root doesn't
-  start. root can talk to the manager over its private d-bus socket. there is no system bus
-  or logind yet.
+  start. the manager serves its private d-bus socket and the system bus. the nixos configuration
+  still leaves logind off.
 - **it has only met qemu.** the pl011, pl031 and gic addresses on aarch64 are the ones qemu's
   `virt` machine uses, and no real hardware has booted it.
 
