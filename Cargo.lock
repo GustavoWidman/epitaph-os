@@ -273,6 +273,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbus"
+version = "0.147.0"
+
+[[package]]
 name = "epitaph"
 version = "0.147.0"
 dependencies = [
