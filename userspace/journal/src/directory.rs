@@ -181,6 +181,8 @@ impl Directory {
             }
             return Err(error);
         }
+        #[cfg(all(target_os = "linux", feature = "crash-test"))]
+        crate::crash_point("rotate");
         if let Err(error) = writer.archive() {
             self.quarantine(target, &archive, &meta, now)?;
             return Err(error);

@@ -25,3 +25,12 @@ pub mod policy;
 pub mod store;
 #[cfg(target_os = "linux")]
 pub mod vacuum;
+
+/// Only the crash fixture builds the manager with these one-shot cut points.
+#[cfg(all(target_os = "linux", feature = "crash-test"))]
+fn crash_point(name: &str) {
+    if std::fs::remove_file(format!("/run/systemd/journal/cut-{name}")).is_ok() {
+        // SAFETY: signal the calling process, without running cleanup handlers.
+        unsafe { libc::raise(libc::SIGKILL) };
+    }
+}

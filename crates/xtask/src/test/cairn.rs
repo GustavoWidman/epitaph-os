@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 fn image(target: Target, dir: &Path) -> Result<(), String> {
-    let bins = build_programs(target, &["runner", "cairn-loads"], false)?.0;
+    let bins = build_programs(target, &["runner", "cairn-loads"], false, false)?.0;
     let store = nix_store::fetch_packages(
         target,
         &[

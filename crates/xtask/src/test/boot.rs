@@ -201,7 +201,7 @@ enum Stop {
 }
 
 impl Session {
-    fn start(boot: &Boot, work_dir: &Path) -> Result<Self, String> {
+    pub(super) fn start(boot: &Boot, work_dir: &Path) -> Result<Self, String> {
         let BootKind::Image(image) = boot.kind else {
             unreachable!("exception and crash boots have their own drivers")
         };

@@ -218,7 +218,12 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             if !systems.is_empty() {
                 bins.extend(["listening", "journal-files"]);
             }
-            let (binaries, init) = build_programs(target, &bins, services || !systems.is_empty())?;
+            let crash = suites
+                .nixos
+                .iter()
+                .any(|test| test.name() == "journal_crash");
+            let (binaries, init) =
+                build_programs(target, &bins, services || !systems.is_empty(), crash)?;
             let runner = binaries.join("runner");
             let programs = |names: &[&str]| -> Vec<(String, PathBuf)> {
                 let file = |name: &&str| (name.to_string(), binaries.join(name));
@@ -602,6 +607,7 @@ pub(super) fn build_programs(
     target: Target,
     bins: &[&str],
     manager: bool,
+    journal_crash: bool,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
     let tests = userspace_dir();
     let binaries = tests
@@ -623,6 +629,9 @@ pub(super) fn build_programs(
     }
 
     let (mut service, init) = service_manager(target);
+    if journal_crash {
+        service.args(["--features", "journal/crash-test"]);
+    }
     let init_action = format!("build the service manager for {}", target.as_str());
     let jobs = thread::available_parallelism().map_or(1, usize::from);
     if jobs >= PARALLEL_JOBS && std::env::var_os("CARGO_BUILD_JOBS").is_none() {

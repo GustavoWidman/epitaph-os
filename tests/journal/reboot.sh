@@ -8,7 +8,9 @@ root=/var/log/journal
 dir=$root/$machine
 journalctl --relinquish-var
 mount -t ext4 -L journal "$root"
+cut=no
 case " $(cat /proc/cmdline) " in
+    *" journal.phase=cut "*) phase=write; cut=yes ;;
     *" journal.phase=write "*) phase=write ;;
     *" journal.phase=check "*) phase=check ;;
     *) exit 1 ;;
@@ -39,6 +41,58 @@ write-$old"
     test "$(journalctl -b 0 -t "$tag" -o cat)" = "check-$id"
     test "$(journalctl --after-cursor="$(cat "$root/cursor")" -t "$tag" -o cat)" = "check-$id"
 fi
+if [ "$cut" = yes ]; then
+    state() { journalctl --writer-state; }
+    restarted() {
+        for i in $(seq 1 150); do
+            if [ ! -e "$trigger" ] && state | grep -q 'ready=1 .*exit=-9 storage=persistent'; then
+                return
+            fi
+            sleep 0.02
+        done
+        state
+        exit 1
+    }
+    for point in append rotate copy; do
+        if [ "$point" = copy ]; then journalctl --relinquish-var; fi
+        echo "$point" | systemd-cat -t checkpoint
+        journalctl --sync
+        trigger=/run/systemd/journal/cut-$point
+        touch "$trigger"
+        case $point in
+            append) echo tail | systemd-cat -t uncommitted ;;
+            rotate) if journalctl --rotate; then exit 1; fi ;;
+            copy) if journalctl --flush; then exit 1; fi ;;
+        esac
+        restarted
+        # Unacknowledged in-flight entries are reported once on recovery.
+        journalctl --sync || journalctl --sync
+        test "$(journalctl -t checkpoint -o cat | tail -1)" = "$point"
+    done
+    test -z "$(find "$dir" -name '.copy-*.tmp' -print)"
+    test -n "$(find "$dir" -name '*.journal~' -print)"
+    for file in "$dir"/*.journal~; do journalctl --file="$file" --verify; done
+    sha256sum "$dir"/*.journal~ > "$root/crashed"
+    sync
+fi
+if [ -f "$root/crashed" ]; then
+    test "$(journalctl -D "$dir" -t checkpoint -o cat)" = "append
+rotate
+copy"
+    # The three writer kills preserve verifiable files. A power cut can
+    # additionally tear an ONLINE tail. Check its synced prefix below.
+    sha256sum -c "$root/crashed"
+fi
 for file in "$dir"/system@*.journal; do journalctl --verify --file="$file"; done
+if [ "$cut" = yes ]; then
+    echo synced | systemd-cat -t durable
+    journalctl --sync
+    echo 'journal checkpoint ready' >/dev/console
+    seq 1 10000 | systemd-cat -t uncommitted
+    sleep 5
+    exit 1
+elif [ -f "$root/crashed" ]; then
+    test "$(journalctl -b -1 -t durable -o cat)" = synced
+fi
 journalctl --relinquish-var
 umount "$root"

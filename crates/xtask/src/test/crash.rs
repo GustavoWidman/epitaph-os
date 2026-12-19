@@ -299,3 +299,27 @@ fn splitmix64(seed: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
 }
+
+/// The guest checkpoints only after verifying its synced prefix. Leave
+/// the original log volume untouched for replay by the second guest.
+pub(super) fn cut_journal(boot: &Boot, work: &Path, log: &Path, seed: u64) -> Result<(), String> {
+    let mut session = Session::start(boot, work)?;
+    let mut console = Console::default();
+    let deadline = Instant::now() + scaled(Duration::from_secs(120));
+    let result = loop {
+        if !console.poll(&session.rx) || Instant::now() > deadline || super::soak::interrupted() {
+            break Err(format!("no journal checkpoint, see {}", log.display()));
+        }
+        if let Some(line) = console.fatal() {
+            break Err(line);
+        }
+        if console.has("journal checkpoint ready") {
+            std::thread::sleep(Duration::from_millis(splitmix64(seed) % 100));
+            break session.child.kill().map_err(|e| e.to_string());
+        }
+    };
+    let _ = session.child.kill();
+    let _ = session.child.wait();
+    fs::write(log, console.text()).map_err(|e| e.to_string())?;
+    result
+}
