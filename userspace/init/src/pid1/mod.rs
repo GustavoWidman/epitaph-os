@@ -5,6 +5,7 @@ mod cgroups;
 mod checks;
 mod child;
 mod client;
+mod devices;
 mod directories;
 mod failure;
 mod firewall;

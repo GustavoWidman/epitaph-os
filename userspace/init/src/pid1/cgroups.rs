@@ -21,6 +21,7 @@ pub const ROOT: &str = "/sys/fs/cgroup";
 struct Group {
     path: String,
     firewall: super::firewall::Firewall,
+    devices: super::devices::Devices,
     /// `cgroup.events`, which says whether a process is left.
     events: Option<File>,
     /// `memory.events`, if the group has the controller.
@@ -45,6 +46,7 @@ pub struct Made {
     /// What the kernel refused of what the unit asks for.
     pub problems: Vec<String>,
     pub firewall_error: Option<io::Error>,
+    pub devices_error: Option<io::Error>,
 }
 
 impl Cgroups {
@@ -61,6 +63,7 @@ impl Cgroups {
             let new = Group {
                 path,
                 firewall: Default::default(),
+                devices: Default::default(),
                 events,
                 memory: None,
                 starved: 0,
@@ -73,6 +76,12 @@ impl Cgroups {
             made.firewall_error = known
                 .firewall
                 .update(&known.path, &group.resources.ip)
+                .err();
+        }
+        if known.path != ROOT {
+            made.devices_error = known
+                .devices
+                .update(&known.path, &group.resources.devices)
                 .err();
         }
         hand_down(&known.path, &group.resources, &mut made.problems);
