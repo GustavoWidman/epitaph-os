@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use abi::Errno;
 use cred::UserNs;
-use spin::{Mutex, Once, RwLock};
+use spin::{Mutex, MutexGuard, Once, RwLock};
 
 use crate::confine::Ruled;
 use crate::dentry::Dentry;
@@ -221,8 +221,76 @@ impl Drop for Mounted {
 
 /// Held while a tree of mounts changes, and by who needs one to stay as it
 /// is. No mount is dropped under it, since the last of a filesystem may
-/// write to a disk.
+/// write to a disk. [`tree`] and [`try_tree`] take it.
 pub(crate) static TREE: Mutex<()> = Mutex::new(());
+
+/// Namespaces whose last reference went as an [`NsRef`] while somebody held
+/// [`TREE`], for whoever lets go of it to end.
+static ENDED: Mutex<Vec<MountNs>> = Mutex::new(Vec::new());
+
+/// [`TREE`], held. Letting go of it ends the namespaces that lost their
+/// last reference meanwhile.
+pub(crate) struct TreeLock(Option<MutexGuard<'static, ()>>);
+
+pub(crate) fn tree() -> TreeLock {
+    TreeLock(Some(TREE.lock()))
+}
+
+pub(crate) fn try_tree() -> Option<TreeLock> {
+    TREE.try_lock().map(|guard| TreeLock(Some(guard)))
+}
+
+impl Drop for TreeLock {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        end_namespaces();
+    }
+}
+
+fn end_namespaces() {
+    loop {
+        let ended = core::mem::take(&mut *ENDED.lock());
+        if ended.is_empty() {
+            return;
+        }
+        drop(ended);
+    }
+}
+
+/// A namespace looked up from one of its mounts. Its processes can let go
+/// of it meanwhile, which makes this the last reference, possibly under
+/// [`TREE`]. The end of a namespace takes [`TREE`], so the last one of
+/// these leaves it to whoever lets go of that lock, which may be its own
+/// holder.
+pub(crate) struct NsRef(Option<Arc<MountNs>>);
+
+impl NsRef {
+    pub(crate) fn into_arc(mut self) -> Arc<MountNs> {
+        self.0.take().expect("a namespace")
+    }
+}
+
+impl Deref for NsRef {
+    type Target = Arc<MountNs>;
+
+    fn deref(&self) -> &Arc<MountNs> {
+        self.0.as_ref().expect("a namespace")
+    }
+}
+
+impl Drop for NsRef {
+    fn drop(&mut self) {
+        let Some(ns) = self.0.take().and_then(Arc::into_inner) else {
+            return;
+        };
+        ENDED.lock().push(ns);
+        // Whoever holds it now lets go after the push, and ends it.
+        if let Some(guard) = TREE.try_lock() {
+            drop(guard);
+            end_namespaces();
+        }
+    }
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -331,7 +399,7 @@ impl Mount {
             return;
         };
         // While somebody changes a tree, more walks will come.
-        if let Some(_tree) = TREE.try_lock() {
+        if let Some(_tree) = try_tree() {
             if self.is_in(&ns) {
                 ns.split(self);
             }
@@ -381,8 +449,8 @@ impl Mount {
         self.place.read().at.clone()
     }
 
-    pub(crate) fn ns(&self) -> Option<Arc<MountNs>> {
-        self.place.read().ns.upgrade()
+    pub(crate) fn ns(&self) -> Option<NsRef> {
+        self.place.read().ns.upgrade().map(|ns| NsRef(Some(ns)))
     }
 
     pub(crate) fn is_in(&self, ns: &MountNs) -> bool {

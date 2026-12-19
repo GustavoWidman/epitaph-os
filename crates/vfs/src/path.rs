@@ -14,7 +14,7 @@ use crate::cpus::{self, Apart, Heat};
 use crate::dentry::Dentry;
 use crate::hold::Hold;
 use crate::idmap::NOBODY;
-use crate::mount::Mount;
+use crate::mount::{Mount, NsRef};
 use crate::mount_ns::MountNs;
 use crate::propagation;
 use crate::{
@@ -232,7 +232,7 @@ impl Path {
     /// The mount namespace whose tree the location is in. `None` for what
     /// was unmounted and what the kernel holds for itself.
     pub fn namespace(&self) -> Option<Arc<MountNs>> {
-        self.mount.ns()
+        self.mount.ns().map(NsRef::into_arc)
     }
 
     /// Whether the location is in the tree of `mounts`.

@@ -515,3 +515,41 @@ fn a_mount_goes_below_another() {
     seat.mounts.unmount(seat.at("/c"), true).unwrap();
     assert_eq!((seat.shows("/c"), other.shows("/c")), (3, 3));
 }
+
+/// A namespace whose last process lets go of it while an unmount that
+/// reaches it runs ends after the unmount, not under the lock it holds.
+#[test]
+fn a_namespace_ends_during_an_unmount_that_reaches_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    static DONE: AtomicBool = AtomicBool::new(false);
+    // A deadlock spins on a lock forever. Say so instead of hanging.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(60));
+        if !DONE.load(Ordering::Relaxed) {
+            eprintln!("an unmount and the end of a namespace deadlocked");
+            std::process::abort();
+        }
+    });
+    let world = world();
+    let first = Seat::first(&world);
+    first.set("/", Propagation::Shared);
+    for _ in 0..20000 {
+        let peer = first.unshare(UserNs::INITIAL);
+        first.mount("/a", 2).unwrap();
+        assert_eq!(peer.shows("/a"), 2);
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                drop(peer);
+            });
+            start.wait();
+            first.unmount("/a").unwrap();
+        });
+        assert_eq!(first.shows("/a"), 1);
+    }
+    DONE.store(true, Ordering::Relaxed);
+}
