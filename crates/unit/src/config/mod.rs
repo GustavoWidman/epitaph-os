@@ -535,8 +535,12 @@ impl Unit {
             let outcome = match section {
                 "Unit" => self.set(key, &assignment.value, scope),
                 "Install" => self.install(key, &assignment.value, scope),
-                "Slice" if own == Some("Slice") && managed && key == "Delegate" => {
-                    self.resources.set_delegate(&assignment.value)
+                "Slice"
+                    if own == Some("Slice")
+                        && managed
+                        && matches!(key, "Delegate" | "DelegateSubgroup") =>
+                {
+                    self.resources.set_delegation(key, &assignment.value)
                 }
                 _ if Some(section) == own => match self.set_own(key, &assignment.value, scope) {
                     Ok(Outcome::Unknown) => self.set_resources(key, &assignment.value, scope),

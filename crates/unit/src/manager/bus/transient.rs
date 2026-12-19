@@ -6,7 +6,7 @@ use dbus::Value::{Array, Bool, Bytes, String as Str, Struct, Variant, I32, U64};
 
 use super::dispatch::{invalid, Failure};
 use super::Error;
-use crate::config::resources::{DeviceAccess, DeviceRule, DeviceTarget};
+use crate::config::resources::{Controller, DeviceAccess, DeviceRule, DeviceTarget, Resources};
 use crate::config::{own_section, Source, Unit};
 use crate::load::{PERSISTENT_CONTROL, RUNTIME_CONTROL, TRANSIENT};
 use crate::name::{normalize_path, Kind, Name};
@@ -423,6 +423,23 @@ fn resource(
     let line = match key {
         "Delegate" | "MemoryAccounting" | "TasksAccounting" | "IOAccounting" | "IPAccounting" => {
             format!("{key}={}", yes_no(value)?)
+        }
+        "DelegateControllers" => {
+            let names = strings(value)?;
+            if !names
+                .iter()
+                .all(|name| Controller::ALL.iter().any(|c| c.as_str() == *name))
+            {
+                return Err(invalid());
+            }
+            format!("Delegate={}", names.join(" "))
+        }
+        "DelegateSubgroup" => {
+            let name = plain(string(value)?)?;
+            if !Resources::valid_subgroup(name) || name.trim() != name {
+                return Err(invalid());
+            }
+            format!("DelegateSubgroup={name}")
         }
         "CPUAccounting" | "BlockIOAccounting" => {
             boolean(value)?;
