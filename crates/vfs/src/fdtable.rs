@@ -74,48 +74,74 @@ struct Table {
 
 /// A set of descriptors.
 #[derive(Clone, Default)]
-struct Bits(Vec<u64>);
+struct Bits {
+    /// Together with the lock and the rest of the table this fits in one
+    /// cache line. Only higher descriptors need a separate allocation.
+    first: [u64; INLINE],
+    more: Vec<u64>,
+    /// How far the table grew, in words, even if nr_open has since fallen.
+    words: usize,
+}
+
+const INLINE: usize = 8;
 
 const WORD: usize = u64::BITS as usize;
 
 impl Bits {
+    fn word(&self, at: usize) -> u64 {
+        if at < INLINE {
+            self.first[at]
+        } else {
+            self.more[at - INLINE]
+        }
+    }
+
     fn has(&self, fd: usize) -> bool {
-        let word = self.0.get(fd / WORD).copied().unwrap_or(0);
-        word >> (fd % WORD) & 1 != 0
+        fd / WORD < self.words && self.word(fd / WORD) >> (fd % WORD) & 1 != 0
     }
 
     fn set(&mut self, fd: usize, has: bool) {
         let at = fd / WORD;
-        if at >= self.0.len() {
+        if at >= self.words {
             if !has {
                 return;
             }
-            self.0.resize(at + 1, 0);
+            if at >= INLINE {
+                self.more.resize(at + 1 - INLINE, 0);
+            }
+            self.words = at + 1;
         }
-        self.0[at] &= !(1 << (fd % WORD));
-        self.0[at] |= u64::from(has) << (fd % WORD);
+        let word = if at < INLINE {
+            &mut self.first[at]
+        } else {
+            &mut self.more[at - INLINE]
+        };
+        let bit = 1 << (fd % WORD);
+        if has {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
     }
 
     /// The lowest one from `from` on that is not in the set.
     fn lowest_absent(&self, from: usize) -> usize {
         let mut below = (1 << (from % WORD)) - 1;
-        for (at, word) in self.0.iter().enumerate().skip(from / WORD) {
-            let taken = word | below;
+        for at in from / WORD..self.words {
+            let taken = self.word(at) | below;
             if taken != u64::MAX {
                 return at * WORD + taken.trailing_ones() as usize;
             }
             below = 0;
         }
-        from.max(self.0.len() * WORD)
+        from.max(self.words * WORD)
     }
 
     /// Those from `first` to `last`, both included, in order.
     fn within(&self, first: usize, last: usize) -> impl Iterator<Item = usize> + '_ {
-        let words = self.0.iter().enumerate().skip(first / WORD);
-        words
-            .take_while(move |(at, _)| *at <= last / WORD)
-            .flat_map(|(at, word)| {
-                let mut left = *word;
+        (first / WORD..self.words.min(last / WORD + 1))
+            .flat_map(|at| {
+                let mut left = self.word(at);
                 core::iter::from_fn(move || {
                     let bit = left.trailing_zeros() as usize;
                     left &= left.checked_sub(1)?;
@@ -171,7 +197,7 @@ impl Table {
 
     /// Lowering nr_open leaves existing places usable, but limits growth.
     fn check_growth(&self, fd: usize) -> Result<()> {
-        let reach = (self.open.0.len() * WORD).max(WORD);
+        let reach = (self.open.words * WORD).max(WORD);
         if fd >= reach && fd >= NR_OPEN.load(Ordering::Relaxed) as usize & !63 {
             return Err(Errno::EMFILE);
         }

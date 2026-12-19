@@ -448,3 +448,35 @@ fn open_close_dup_and_lookup_race_for_the_same_slot() {
     assert_eq!(table.dup(0), Ok(1));
     assert!(Arc::ptr_eq(&table.get(1).unwrap(), &source));
 }
+
+#[test]
+fn ranges_and_forks_keep_holes_and_reservations_across_bitmap_words() {
+    let world = world();
+    let table = &world.files;
+    let source = world.open("/f", RDONLY, 0).unwrap();
+    for fd in [62, 63, 64, 65, 127, 128, 129, 511, 512, 513] {
+        table.dup2(source, fd).unwrap();
+    }
+    let pending = table.reserve().unwrap();
+    assert_eq!(pending.number(), 1);
+    table.close_range(63, 128, true).unwrap();
+    for fd in [62, 63, 64, 65, 127, 128, 129, 511, 512, 513] {
+        assert_eq!(table.cloexec(fd), Ok((63..=128).contains(&fd)));
+    }
+    let child = table.fork();
+    child.close_on_exec();
+    assert_eq!(child.dup_min(source, 63, false), Ok(63));
+    assert_eq!(child.dup(source), Ok(1));
+    table.close_range(1, 128, false).unwrap();
+    assert_eq!(table.dup(source), Ok(2));
+    assert_eq!(table.dup2(source, 1), Err(Errno::EBUSY));
+    assert_eq!(pending.fill(world.file(source), false), 1);
+    for fd in [62, 63, 64, 65, 127, 128] {
+        assert_eq!(table.get(fd).err(), Some(Errno::EBADF));
+    }
+    for fd in [129, 511, 512, 513] {
+        assert!(table.get(fd).is_ok());
+    }
+    table.close_range(129, u32::MAX, false).unwrap();
+    assert_eq!(table.open_files().len(), 3);
+}
