@@ -2847,8 +2847,17 @@ impl Node {
         }
         let raw = {
             let mut fs = self.shared.fs.write();
-            fs.truncate(self.ino, size, now)
-                .map(|raw| self.changed(&fs, raw, true))
+            fs.truncate(self.ino, size, now).map(|raw| {
+                // A same-length notification usually changes only times.
+                // Still truncate to drop KEEP_SIZE extents past EOF, and
+                // compare the on-disk size too: cached writes may have
+                // grown the file without recording the new size yet.
+                let data = {
+                    let before = self.raw.lock();
+                    size != old || raw.size != before.size || raw.blocks != before.blocks
+                };
+                self.changed(&fs, raw, data);
+            })
         };
         raw.map_err(report)?;
         if size < old {

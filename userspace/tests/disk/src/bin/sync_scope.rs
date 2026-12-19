@@ -100,6 +100,17 @@ fn overwrite(model: &mut Model, rng: &mut Rng) {
         must(file.sync_data(), "fdatasync");
         device::counters(disk).write_sectors - before.write_sectors
     });
+    // A same-length truncate for inotify changes only timestamps when
+    // there are no preallocated blocks past EOF.
+    within("fdatasync after a same-length truncate", 16, |_| {
+        let bytes = rng.bytes(PAGE);
+        must(file.write_all_at(&bytes, 0), "overwriting");
+        model.get_mut(&path).expect("modelled file")[..PAGE].copy_from_slice(&bytes);
+        must(file.set_len((4 * PAGE) as u64), "notifying readers");
+        let before = device::counters(disk);
+        must(file.sync_data(), "fdatasync");
+        device::counters(disk).write_sectors - before.write_sectors
+    });
 }
 
 /// `fdatasync` after a direct overwrite of blocks the file has writes
