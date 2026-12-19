@@ -10,3 +10,7 @@ pub use disk::Mapping;
 
 mod writer;
 pub use writer::{Storage, WriteError, Writer};
+
+#[cfg(target_os = "linux")]
+pub mod directory;
+pub mod history;
