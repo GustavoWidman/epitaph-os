@@ -20,6 +20,11 @@ pub trait Storage {
         self.grow(preferred)
     }
     fn sync(&self) -> io::Result<()>;
+    /// After installation the file's access policy is fixed. State and
+    /// index fences need the contents and any metadata needed to read them.
+    fn sync_data(&self) -> io::Result<()> {
+        self.sync()
+    }
     fn notify(&self) -> io::Result<()>;
 }
 
@@ -96,7 +101,7 @@ impl<S: Storage> Writer<S> {
 
     fn set_state(&mut self, state: u8) -> io::Result<()> {
         self.storage.bytes_mut()[STATE] = state;
-        if let Err(error) = self.storage.sync() {
+        if let Err(error) = self.storage.sync_data() {
             // Never leave a failed fence looking like a clean checkpoint.
             self.storage.bytes_mut()[STATE] = ONLINE;
             self.failed = true;
@@ -155,7 +160,7 @@ impl<S: Storage> Writer<S> {
         // OFFLINE already fences all entries and indexes. Only the new
         // ARCHIVED state needs to reach disk after the rename.
         if self.storage.bytes()[STATE] == ONLINE {
-            self.storage.sync()?;
+            self.storage.sync_data()?;
         }
         self.set_state(2)
     }
@@ -165,7 +170,9 @@ impl<S: Storage> Writer<S> {
     pub fn offline(&mut self) -> io::Result<()> {
         self.post_change()?;
         if self.storage.bytes()[STATE] == ONLINE {
-            self.storage.sync().inspect_err(|_| self.failed = true)?;
+            self.storage
+                .sync_data()
+                .inspect_err(|_| self.failed = true)?;
             self.set_state(OFFLINE)?;
         }
         Ok(())

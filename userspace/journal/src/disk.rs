@@ -131,6 +131,10 @@ impl Storage for Mapping {
         self.file.sync_all()
     }
 
+    fn sync_data(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
     fn notify(&self) -> io::Result<()> {
         // Stores through MAP_SHARED do not themselves generate IN_MODIFY.
         self.file.set_len(self.allocated as u64)
