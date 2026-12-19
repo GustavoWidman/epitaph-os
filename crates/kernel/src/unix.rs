@@ -1437,7 +1437,15 @@ impl Socket {
 
     /// Tells the senders that wait for room here at their own end.
     fn let_in(&self) {
-        let senders = core::mem::take(&mut self.state.lock().shut_out);
+        let senders = {
+            let mut state = self.state.lock();
+            // Most queues have never shut out a sender. Leave an empty
+            // map in place and skip the draining iterator.
+            if state.shut_out.is_empty() {
+                return;
+            }
+            core::mem::take(&mut state.shut_out)
+        };
         for sender in senders.values().filter_map(Weak::upgrade) {
             sender.head.notify(WRITABLE);
         }

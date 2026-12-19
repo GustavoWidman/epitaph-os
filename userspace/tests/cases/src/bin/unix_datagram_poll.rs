@@ -60,6 +60,12 @@ fn reading() {
     let (receiver, sender, epoll) = full();
     receiver.recv(&mut [0]).unwrap();
     expect_room(&sender, &epoll);
+    // Fill the queue again and reuse the same epoll registration.
+    send(&sender, b"x", MSG_DONTWAIT).unwrap();
+    must_fail(send(&sender, b"x", MSG_DONTWAIT), EAGAIN, "full again");
+    assert_eq!(poll_one(&sender, POLLOUT, 0).unwrap(), 0);
+    receiver.recv(&mut [0]).unwrap();
+    expect_room(&sender, &epoll);
 }
 
 fn closing() {
