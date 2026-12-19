@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 use abi::resolve::*;
 
 use crate::mount::cover;
-use crate::names::{self, Rest};
+use crate::names::{self, Reached, Rest};
 use crate::path::{FsContext, Path};
 use crate::{
     shared_dirs, Access, Cred, Errno, FileType, MountFlags, Result, MAX_SYMLINKS, NAME_MAX,
@@ -67,25 +67,42 @@ impl Start<'_> {
     /// Goes along `rest` from here, as far as the table of names knows the
     /// way. Threads that walk from the directory they share do not count a
     /// reference to it each, as long as that gets them anywhere.
-    fn set_out<'p>(self, rest: Rest<'p>, cred: &Cred, parent: bool) -> Result<(Path, Rest<'p>)> {
+    fn set_out<'p>(self, rest: Rest<'p>, walk: &Walk, parent: bool) -> Result<(Path, Rest<'p>)> {
+        let cred = walk.cred;
         let go = |start: &Path| {
             // Nothing here waits: the context is locked.
             let owners = start.mount.owners().is_some();
             let (reached, left) = match names::is_known_to_let(&**start.inode(), cred, owners) {
-                true => names::run(&start.dentry, rest, cred, owners, parent)?,
-                false => (None, rest),
+                true => names::run(start, rest, cred, owners, parent)?,
+                false => (Reached::Here, rest),
             };
-            let reached = Path {
-                mount: start.mount.clone(),
-                dentry: reached.unwrap_or_else(|| start.dentry.clone()),
+            let dentry = match reached {
+                Reached::Here => start.dentry.clone(),
+                Reached::Child(dentry) => dentry,
+                Reached::Mounted(mount) => return Ok((mount.root_path(), left, true)),
             };
-            Ok((reached, left))
+            Ok((
+                Path {
+                    mount: start.mount.clone(),
+                    dentry,
+                },
+                left,
+                false,
+            ))
         };
-        match self {
-            Start::Root(fs) => fs.look(|places| go(&places.root)),
-            Start::Cwd(fs) => fs.look(|places| go(&places.cwd)),
-            Start::At(path) => Ok((path, rest)),
-        }
+        let (path, left, crossed) = match self {
+            Start::Root(fs) => fs.look(|places| go(&places.root))?,
+            Start::Cwd(fs) => fs.look(|places| go(&places.cwd))?,
+            Start::At(path) => return Ok((path, rest)),
+        };
+        // Resolving a stack of mounts can drop the last hold on one.
+        // Do it outside the context lock.
+        let path = if crossed {
+            walk.crossed(cover(path))?
+        } else {
+            path
+        };
+        Ok((path, left))
     }
 }
 
@@ -171,15 +188,20 @@ impl<'a> Walk<'a> {
     /// Goes from a directory on `from` to one on `to`, which the rules may
     /// forbid.
     fn cross(&self, from: &Path, to: Path) -> Result<Path> {
-        if self.rules & RESOLVE_NO_XDEV != 0 && !Arc::ptr_eq(&from.mount, &to.mount) {
+        if Arc::ptr_eq(&from.mount, &to.mount) {
+            return Ok(to);
+        }
+        self.crossed(to)
+    }
+
+    /// The walk came to `to` from a different mount.
+    fn crossed(&self, to: Path) -> Result<Path> {
+        if self.rules & RESOLVE_NO_XDEV != 0 {
             return Err(Errno::EXDEV);
         }
         // Every CPU comes by here, so the mark is written only to change it.
         let expiring = &to.mount.expiring;
-        if !self.unmounting
-            && expiring.load(Ordering::Relaxed)
-            && !Arc::ptr_eq(&from.mount, &to.mount)
-        {
+        if !self.unmounting && expiring.load(Ordering::Relaxed) {
             expiring.store(false, Ordering::Relaxed);
         }
         Ok(to)
@@ -306,23 +328,27 @@ impl<'a> Walk<'a> {
         } else {
             start
         };
-        let (dir, rest) = start.set_out(Rest::new(text), self.cred, parent)?;
+        let (dir, rest) = start.set_out(Rest::new(text), self, parent)?;
         dir.check_lookup()?;
         Ok((dir, text.len() - rest.len()))
     }
 
     /// Takes `dir` as far along `rest` as the table of names knows the way,
-    /// which stays on the mount and passes no symlink, so no rule forbids
-    /// it. Returns what is left to go.
-    fn run<'p>(&self, dir: &mut Path, rest: Rest<'p>, parent: bool) -> Result<Rest<'p>> {
+    /// checking each mount it crosses. Returns what is left to go.
+    fn run<'p>(&self, dir: &mut Path, mut rest: Rest<'p>, parent: bool) -> Result<Rest<'p>> {
         // What says no says it again on the slow way.
-        if rest.is_empty() || dir.inode().known().is_none() || self.search(dir).is_err() {
-            return Ok(rest);
-        }
-        let owners = dir.mount.owners().is_some();
-        let (reached, rest) = names::run(&dir.dentry, rest, self.cred, owners, parent)?;
-        if let Some(dentry) = reached {
-            dir.dentry = dentry;
+        while !rest.is_empty() && dir.inode().known().is_some() && self.search(dir).is_ok() {
+            let owners = dir.mount.owners().is_some();
+            let (reached, left) = names::run(dir, rest, self.cred, owners, parent)?;
+            rest = left;
+            match reached {
+                Reached::Here => break,
+                Reached::Child(dentry) => {
+                    dir.dentry = dentry;
+                    break;
+                }
+                Reached::Mounted(mount) => *dir = self.crossed(cover(mount.root_path()))?,
+            }
         }
         Ok(rest)
     }

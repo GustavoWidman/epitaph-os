@@ -59,6 +59,76 @@ fn getcwd_names_paths_across_mounts() {
 }
 
 #[test]
+fn cached_crossings_follow_the_mount_seen_here() {
+    let world = mounted();
+    world.mkdir("/alias").unwrap();
+    bind(&world, "/", "/alias", false).unwrap();
+    let open = |name: &[u8], resolve| {
+        world
+            .vfs
+            .open_within(
+                &world.caller(),
+                AT_FDCWD,
+                name,
+                RDONLY,
+                0,
+                vfs::OpenChecks {
+                    resolve,
+                    regular: false,
+                },
+            )
+            .map(drop)
+    };
+    for _ in 0..3 {
+        assert_eq!(world.read_file("/mnt/sub/file").unwrap(), b"in the mount");
+        assert_eq!(
+            world.read_file("/alias/mnt/hidden").unwrap(),
+            b"under the mount"
+        );
+        assert_eq!(world.stat("/alias/mnt/sub/file").err(), Some(Errno::ENOENT));
+        assert_eq!(
+            open(b"/mnt/sub/file", abi::resolve::RESOLVE_NO_XDEV),
+            Err(Errno::EXDEV)
+        );
+    }
+    let at = world.lookup("/mnt").unwrap();
+    world.mounts.unmount(at, false).unwrap();
+    assert_eq!(world.read_file("/mnt/hidden").unwrap(), b"under the mount");
+    assert_eq!(open(b"/mnt/hidden", abi::resolve::RESOLVE_NO_XDEV), Ok(()));
+}
+
+#[test]
+fn cached_crossings_check_search_on_the_mounted_root() {
+    let world = mounted();
+    let root = world.lookup("/mnt").unwrap();
+    let reader = user(1000);
+    let lookup = || {
+        world
+            .vfs
+            .lookup(
+                &world.as_user(&reader),
+                AT_FDCWD,
+                b"/mnt/sub/file",
+                AtFlags::empty(),
+            )
+            .map(drop)
+    };
+    for perm in [0o755, 0o700, 0o755] {
+        root.chmod(&world.cred, perm).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                lookup(),
+                if perm == 0o700 {
+                    Err(Errno::EACCES)
+                } else {
+                    Ok(())
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn stacked_mounts_show_the_newest() {
     let world = mounted();
     let at = world.lookup("/mnt").unwrap();
