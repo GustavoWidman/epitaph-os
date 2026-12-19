@@ -5,4 +5,5 @@ pub mod path;
 mod properties;
 
 pub use error::Error;
+pub(crate) use properties::View;
 pub use properties::{Inputs, Object, Property};

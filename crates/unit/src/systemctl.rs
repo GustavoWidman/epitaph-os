@@ -5,6 +5,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
+use dbus::Value;
+
+use crate::bus::{Property, View};
 use crate::config::resources::Resources;
 use crate::config::{EmergencyAction, JobMode, Load};
 use crate::journal::{matches, Filter, Journal, Output};
@@ -434,32 +437,27 @@ impl Query {
         let mut reply = Reply::default();
         let mut blocks: Vec<Vec<(&'static str, String)>> = Vec::new();
         if self.patterns.is_empty() {
-            let failed = manager.list();
-            let failed = failed.iter().filter(|unit| unit.active == Active::Failed);
-            blocks.push(vec![
-                ("SystemState", manager.system_state().to_string()),
-                ("NFailedUnits", failed.count().to_string()),
-                ("NNames", manager.list().len().to_string()),
-                ("NJobs", manager.jobs().len().to_string()),
-            ]);
+            blocks.push(
+                manager
+                    .summary(View::Show)
+                    .iter()
+                    .map(Property::text)
+                    .collect(),
+            );
         }
         for unit in self.units(manager, &mut reply) {
             let mut block = manager.properties(unit);
             let name = manager.name_of(unit);
             if name.kind() == Kind::Service {
-                block.push(("NFileDescriptorStore", system.stored(name).to_string()));
+                block.push(Property::stored(system.stored(name)).text());
             }
             if matches!(name.kind(), Kind::Service | Kind::Socket | Kind::Slice) {
-                let usage = system.usage(name);
-                let number = |number: Option<u64>| match number {
-                    Some(number) => number.to_string(),
-                    None => "[not set]".to_string(),
-                };
-                let nanoseconds = usage.cpu.map(|cpu| cpu.saturating_mul(1000));
-                block.push(("CPUUsageNSec", number(nanoseconds)));
-                block.push(("MemoryCurrent", number(usage.memory)));
-                block.push(("MemoryPeak", number(usage.memory_peak)));
-                block.push(("TasksCurrent", number(usage.tasks)));
+                for (name, value) in system.usage(name).properties() {
+                    block.push(match value {
+                        Some(value) => Property { name, value }.text(),
+                        None => (name, "[not set]".into()),
+                    });
+                }
             }
             blocks.push(block);
         }
@@ -624,16 +622,12 @@ impl Query {
     fn status<F: Files>(&self, manager: &mut Manager<F>, system: &dyn System) -> Reply {
         let mut reply = Reply::default();
         if self.patterns.is_empty() {
-            let failed = manager.list();
-            let failed = failed.iter().filter(|unit| unit.active == Active::Failed);
+            let [state, failed, units, jobs] = manager.summary(View::Show).map(|p| p.text().1);
             let _ = write!(
                 reply.out,
                 "● {}\n    State: {}\n    Units: {} loaded\n     Jobs: {} queued\n   Failed: {} units\n",
                 system.hostname(),
-                manager.system_state(),
-                manager.list().len(),
-                manager.jobs().len(),
-                failed.count()
+                state, units, jobs, failed
             );
             return reply;
         }
@@ -668,8 +662,13 @@ impl Query {
             return;
         }
         let info = manager.info(unit);
-        let properties: BTreeMap<&str, String> = manager.properties(unit).into_iter().collect();
-        let property = |name: &str| properties.get(name).map_or("", String::as_str);
+        let properties: BTreeMap<_, _> = manager
+            .show_properties(unit)
+            .into_iter()
+            .map(|p| (p.name, p))
+            .collect();
+        let value = |name: &str| properties.get(name).map(|p| &p.value);
+        let property = |name: &str| properties.get(name).map(|p| p.text().1).unwrap_or_default();
         let _ = write!(out, "{} {}", dot(info.active), info.name);
         if !info.description.is_empty() && info.description != info.name.as_str() {
             let _ = write!(out, " - {}", info.description);
@@ -693,7 +692,7 @@ impl Query {
         if info.sub != active {
             let _ = write!(active, " ({})", info.sub);
         }
-        if !matches!(result, "" | "success") {
+        if !matches!(result.as_str(), "" | "success") {
             let _ = write!(active, " (Result: {result})");
         }
         let since = match info.active {
@@ -702,56 +701,59 @@ impl Query {
             Active::Activating => "InactiveExitTimestamp",
             Active::Deactivating => "ActiveExitTimestamp",
         };
-        if !property(since).is_empty() {
-            let monotonic: Usec = property(&format!("{since}Monotonic")).parse().unwrap_or(0);
-            let ago = manager.now().monotonic.saturating_sub(monotonic);
-            // Whole seconds are precise enough past the first.
-            let ago = match ago {
-                ago if ago >= SEC => ago / SEC * SEC,
-                ago => ago / MSEC * MSEC,
-            };
-            let _ = write!(
-                active,
-                " since {}; {} ago",
-                property(since),
-                format_span(ago)
-            );
-        }
-        line("Active", &active);
-        if property("ConditionResult") == "no" && info.active == Active::Inactive {
-            line("Condition", "start condition unmet");
-        }
-        for (label, name) in [("TriggeredBy", "TriggeredBy"), ("Triggers", "Triggers")] {
-            if !property(name).is_empty() {
-                line(label, property(name));
+        let timestamp = property(since);
+        if !timestamp.is_empty() {
+            let _ = write!(active, " since {timestamp}");
+            if let Some(Value::U64(monotonic)) = value(&format!("{since}Monotonic")) {
+                let ago = manager.now().monotonic.saturating_sub(*monotonic);
+                // Whole seconds are precise enough past the first.
+                let ago = match ago {
+                    ago if ago >= SEC => ago / SEC * SEC,
+                    ago => ago / MSEC * MSEC,
+                };
+                let _ = write!(active, "; {} ago", format_span(ago));
             }
         }
-        if !property("Listen").is_empty() {
-            line("Listen", property("Listen"));
+        line("Active", &active);
+        if value("ConditionResult") == Some(&Value::Bool(false)) && info.active == Active::Inactive
+        {
+            line("Condition", "start condition unmet");
+        }
+        for name in ["TriggeredBy", "Triggers", "Listen"] {
+            let text = property(name);
+            if !text.is_empty() {
+                line(name, &text);
+            }
         }
         if !config.documentation.is_empty() {
-            line("Docs", &config.documentation.join(" "));
+            line("Docs", &property("Documentation"));
         }
         let processes = system.processes(&info.name);
-        let main: Pid = property("ExecMainPID").parse().unwrap_or(0);
-        if main > 0 {
-            let number = property("ExecMainStatus").parse().unwrap_or(0);
-            let about = match property("ExecMainCode") {
-                "0" => system.program(main).unwrap_or("n/a".to_string()),
-                "1" => Exit::Status(number).to_string(),
-                code => {
-                    let core = code == "3";
-                    let signal = number;
-                    Exit::Signal { signal, core }.to_string()
-                }
-            };
-            line("Main PID", &format!("{main} ({about})"));
+        if let (Some(Value::U32(main)), Some(Value::I32(code)), Some(Value::I32(number))) = (
+            value("ExecMainPID"),
+            value("ExecMainCode"),
+            value("ExecMainStatus"),
+        ) {
+            if *main > 0 {
+                let about = match code {
+                    0 => system.program(*main as Pid).unwrap_or("n/a".to_string()),
+                    1 => Exit::Status(*number).to_string(),
+                    _ => Exit::Signal {
+                        signal: *number,
+                        core: *code == 3,
+                    }
+                    .to_string(),
+                };
+                line("Main PID", &format!("{main} ({about})"));
+            }
         }
-        if !property("StatusText").is_empty() {
-            line("Status", &format!("\"{}\"", property("StatusText")));
+        let status = property("StatusText");
+        if !status.is_empty() {
+            line("Status", &format!("\"{status}\""));
         }
-        if !property("SettingsNotApplied").is_empty() {
-            line("Not applied", property("SettingsNotApplied"));
+        let skipped = property("SettingsNotApplied");
+        if !skipped.is_empty() {
+            line("Not applied", &skipped);
         }
         if !processes.is_empty() {
             print_usage(&config.resources, &system.usage(&info.name), &mut line);
