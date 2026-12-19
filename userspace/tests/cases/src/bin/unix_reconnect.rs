@@ -13,6 +13,16 @@ fn main() {
         let b = UnixDatagram::bind_addr(&two).unwrap();
         let client = UnixDatagram::bind_addr(&local).unwrap();
         client.connect_addr(&one).unwrap();
+        // An explicit destination overrides the peer for this packet
+        // only. Both receivers see the same source address.
+        client.send_to_addr(b"other", &two).unwrap();
+        client.send(b"default").unwrap();
+        for (receiver, expected) in [(&b, &b"other"[..]), (&a, &b"default"[..])] {
+            let mut buf = [0u8; 8];
+            let (len, sender) = receiver.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..len], expected);
+            assert_eq!(sender.as_abstract_name(), local.as_abstract_name());
+        }
         a.send_to_addr(b"x", &local).unwrap();
         client.connect_addr(&one).unwrap();
         assert_eq!(recv(&client, &mut [0], MSG_DONTWAIT).unwrap(), 1);

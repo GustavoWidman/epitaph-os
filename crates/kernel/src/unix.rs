@@ -424,6 +424,19 @@ struct State {
 }
 
 impl State {
+    /// The peer a connected socket sends to; `EPIPE` once it has gone or
+    /// writing is shut down.
+    fn connected_peer(&self) -> Result<Arc<Socket>, Errno> {
+        if self.write_shut {
+            return Err(Errno::EPIPE);
+        }
+        match &self.role {
+            Role::Connected(peer) => Ok(peer.clone()),
+            Role::Disconnected(_) => Err(Errno::EPIPE),
+            _ => Err(Errno::ENOTCONN),
+        }
+    }
+
     /// The connections that wait for `accept`, if there is room for one
     /// more. `ECONNREFUSED` of a socket that does not listen.
     fn pending(&mut self) -> Result<Option<&mut VecDeque<Arc<Socket>>>, Errno> {
@@ -1108,46 +1121,12 @@ impl Socket {
         ancillary.in_flight = InFlight::charge(ancillary.rights.len())?;
         let result = match self.kind {
             Kind::Stream => self.send_stream(data, ancillary, nonblocking),
-            Kind::SeqPacket => {
-                if let Some(error) = self.take_error() {
-                    return Err(error);
-                }
-                let peer = self.connected_peer()?;
-                self.send_message(&peer, data, ancillary, nonblocking)
-            }
-            Kind::Datagram => {
-                let target = match to {
-                    Some(target) => {
-                        self.may_reach(&target)?;
-                        target
-                    }
-                    None => self.peer().ok_or(Errno::ENOTCONN)?,
-                };
-                let result = self.send_message(&target, data, ancillary, nonblocking);
-                if result == Err(Errno::ECONNREFUSED) {
-                    self.send_to(None, Some(&target));
-                }
-                result
-            }
+            Kind::SeqPacket | Kind::Datagram => self.send_message(to, data, ancillary, nonblocking),
         };
         if self.kind == Kind::Stream && result == Err(Errno::EPIPE) && !flags.no_signal {
             raise_sigpipe();
         }
         result
-    }
-
-    /// The peer a connected socket sends to; `EPIPE` once it has gone or
-    /// writing is shut down.
-    fn connected_peer(&self) -> Result<Arc<Socket>, Errno> {
-        let state = self.state.lock();
-        if state.write_shut {
-            return Err(Errno::EPIPE);
-        }
-        match &state.role {
-            Role::Connected(peer) => Ok(peer.clone()),
-            Role::Disconnected(_) => Err(Errno::EPIPE),
-            _ => Err(Errno::ENOTCONN),
-        }
     }
 
     fn message(data: Bytes, ancillary: Ancillary, from: Address) -> Message {
@@ -1180,11 +1159,13 @@ impl Socket {
         mut ancillary: Ancillary,
         nonblocking: bool,
     ) -> Result<usize, Errno> {
-        let peer = self.connected_peer()?;
+        let (peer, settings) = {
+            let state = self.state.lock();
+            (state.connected_peer()?, state.settings)
+        };
         if data.is_empty() {
             return Ok(0);
         }
-        let settings = self.settings();
         let limit = settings.send_buffer;
         let patience = Patience::new(nonblocking, settings.send_timeout);
         let length = data.len();
@@ -1234,18 +1215,39 @@ impl Socket {
     /// Sends one whole message to `target`, waiting for room for all of it.
     fn send_message(
         &self,
-        target: &Arc<Socket>,
+        to: Option<Arc<Socket>>,
         data: Bytes,
         ancillary: Ancillary,
         nonblocking: bool,
     ) -> Result<usize, Errno> {
-        let settings = self.settings();
+        if let (Kind::Datagram, Some(target)) = (self.kind, &to) {
+            self.may_reach(target)?;
+        }
+        // Snapshot the destination, limits and source name together.
+        // Never hold both sockets' locks. Each retry still checks for
+        // shutdown and changes to the sender's credential options.
+        let (target, settings, from) = {
+            let mut state = self.state.lock();
+            let target = if self.kind == Kind::SeqPacket {
+                if let Some(error) = state.error.take() {
+                    return Err(error);
+                }
+                state.connected_peer()?
+            } else if let Some(target) = to {
+                target
+            } else if let Role::Connected(peer) = &state.role {
+                peer.clone()
+            } else {
+                return Err(Errno::ENOTCONN);
+            };
+            (target, state.settings, state.address.clone())
+        };
         let limit = settings.send_buffer;
         let length = data.len();
         if length > limit.saturating_sub(32) {
             return Err(Errno::EMSGSIZE);
         }
-        let mut message = Self::message(data, ancillary, self.address());
+        let mut message = Self::message(data, ancillary, from);
         let charge = message.cost();
         if !self.kind.connected() {
             self.outstanding.fetch_add(charge, Ordering::Relaxed);
@@ -1282,7 +1284,11 @@ impl Socket {
         };
         // Room in `target`'s queue is announced on its head.
         let patience = Patience::new(nonblocking, settings.send_timeout);
-        patience.wait(&target.head, WRITABLE, push)?;
+        let result = patience.wait(&target.head, WRITABLE, push);
+        if self.kind == Kind::Datagram && result == Err(Errno::ECONNREFUSED) {
+            self.send_to(None, Some(&target));
+        }
+        result?;
         target.head.notify(READABLE);
         Ok(length)
     }
