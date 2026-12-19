@@ -48,6 +48,7 @@ members = [
   "crates/virtio",
   "crates/xtask",
   "userspace/epitaph",
+  "userspace/journal",
 ]
 resolver = "2"
 
