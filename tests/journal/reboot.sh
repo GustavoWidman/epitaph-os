@@ -53,7 +53,7 @@ if [ "$cut" = yes ]; then
         state
         exit 1
     }
-    for point in append rotate copy; do
+    for point in append rotate archive copy; do
         if [ "$point" = copy ]; then journalctl --relinquish-var; fi
         echo "$point" | systemd-cat -t checkpoint
         journalctl --sync
@@ -62,6 +62,9 @@ if [ "$cut" = yes ]; then
         case $point in
             append) echo tail | systemd-cat -t uncommitted ;;
             rotate) if journalctl --rotate; then exit 1; fi ;;
+            # Cross the DATA occupancy limit with distinct messages to
+            # rotate while the writer still has a replacement to fill.
+            archive) seq 1 3500 | systemd-cat -t uncommitted ;;
             copy) if journalctl --flush; then exit 1; fi ;;
         esac
         restarted
@@ -78,8 +81,9 @@ fi
 if [ -f "$root/crashed" ]; then
     test "$(journalctl -D "$dir" -t checkpoint -o cat)" = "append
 rotate
+archive
 copy"
-    # The three writer kills preserve verifiable files. A power cut can
+    # The writer kills preserve verifiable files. A power cut can
     # additionally tear an ONLINE tail. Check its synced prefix below.
     sha256sum -c "$root/crashed"
 fi

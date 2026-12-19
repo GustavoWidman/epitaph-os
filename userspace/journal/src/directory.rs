@@ -163,6 +163,16 @@ impl Directory {
     }
 
     pub fn rotate(&self, target: Target, writer: Writer<Mapping>, now: u64) -> io::Result<()> {
+        self.retire(target, writer, now, false).map(drop)
+    }
+
+    pub(crate) fn retire(
+        &self,
+        target: Target,
+        writer: Writer<Mapping>,
+        now: u64,
+        overlap: bool,
+    ) -> io::Result<Option<Closing>> {
         let meta = writer.storage.file.metadata()?;
         let name = target.name();
         if !trusted(&meta) {
@@ -170,7 +180,7 @@ impl Directory {
         }
         let head = history::head(writer.storage.bytes())?;
         if head.sequence == 0 {
-            return self.remove(&name, &meta);
+            return self.remove(&name, &meta).map(|()| None);
         }
         let archive = head.archive(&target.stem());
         if let Err(error) = self.move_file(&name, &meta, &archive) {
@@ -183,10 +193,48 @@ impl Directory {
         }
         #[cfg(all(target_os = "linux", feature = "crash-test"))]
         crate::crash_point("rotate");
-        if let Err(error) = writer.archive() {
-            self.quarantine(target, &archive, &meta, now)?;
-            return Err(error);
+        let result = if overlap {
+            // Only the old inode passes to the helper. The writer remains
+            // the sole owner of directory changes, including quarantine.
+            std::thread::Builder::new()
+                .spawn(move || writer.archive())
+                .map(Some)
+        } else {
+            writer.archive().map(|()| None)
+        };
+        match result {
+            Ok(worker) => Ok(worker.map(|worker| Closing {
+                worker,
+                target,
+                archive,
+                meta,
+                now,
+            })),
+            Err(error) => {
+                self.quarantine(target, &archive, &meta, now)?;
+                Err(error)
+            }
         }
-        Ok(())
+    }
+}
+
+pub(crate) struct Closing {
+    worker: std::thread::JoinHandle<io::Result<()>>,
+    target: Target,
+    archive: String,
+    meta: Metadata,
+    now: u64,
+}
+
+impl Closing {
+    pub(crate) fn finish(self, dir: &Directory) -> io::Result<()> {
+        let result = self
+            .worker
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("journal archive thread failed")));
+        if result.is_err() {
+            dir.quarantine(self.target, &self.archive, &self.meta, self.now)?;
+        }
+        result
     }
 }
