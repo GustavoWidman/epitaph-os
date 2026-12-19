@@ -131,6 +131,7 @@ pub struct Reader<'a> {
     order: ByteOrder,
     bytes: &'a [u8],
     pub(crate) pos: usize,
+    pub(crate) required_fds: u32,
     fds: u32,
 }
 
@@ -140,6 +141,7 @@ impl<'a> Reader<'a> {
             order,
             bytes,
             pos: 0,
+            required_fds: 0,
             fds: 0,
         }
     }
@@ -243,6 +245,7 @@ impl<'a> Reader<'a> {
                 if index >= self.fds {
                     return Err(Error::FdIndex);
                 }
+                self.required_fds = self.required_fds.max(index + 1);
                 Value::UnixFd(index)
             }
             b's' | b'o' => {
@@ -322,7 +325,7 @@ impl Writer {
         Ok(self.bytes)
     }
 
-    fn put(&mut self, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn put(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.len() > self.limit - self.bytes.len() {
             return Err(Error::MessageLength);
         }
