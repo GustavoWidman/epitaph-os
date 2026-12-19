@@ -14,10 +14,15 @@ pub fn jenkins(bytes: &[u8]) -> u64 {
     let [mut a, mut b, mut c] = [0xdead_beef_u32.wrapping_add(bytes.len() as u32); 3];
     let mut rest = bytes;
     while !rest.is_empty() {
-        let mut block = [0; 12];
-        let n = rest.len().min(12);
-        block[..n].copy_from_slice(&rest[..n]);
-        rest = &rest[n..];
+        let mut tail = [0; 12];
+        let block = if let Some((block, more)) = rest.split_first_chunk::<12>() {
+            rest = more;
+            block
+        } else {
+            tail[..rest.len()].copy_from_slice(rest);
+            rest = &[];
+            &tail
+        };
         let word = |i| u32::from_le_bytes([block[i], block[i + 1], block[i + 2], block[i + 3]]);
         a = a.wrapping_add(word(0));
         b = b.wrapping_add(word(4));
@@ -54,6 +59,11 @@ mod tests {
         assert_eq!(keyed(key, b""), 0x726f_db47_dd0e_0e31);
         assert_eq!(keyed(key, &[0, 1, 2]), 0x8567_6696_d7fb_7e2d);
         assert_eq!(jenkins(b""), 0xdead_beef_dead_beef);
+        let bytes: Vec<_> = (0..4096).map(|n| n as u8).collect();
+        assert_eq!(jenkins(&bytes[..11]), 0x2ca6_817a_032e_5ed4);
+        assert_eq!(jenkins(&bytes[..12]), 0x5e4a_a593_0cb6_e7e9);
+        assert_eq!(jenkins(&bytes[..13]), 0xbc9d_6816_6bff_0f35);
+        assert_eq!(jenkins(&bytes), 0xf237_ec2a_3d17_1d9d);
         assert_eq!(
             jenkins(b"Four score and seven years ago"),
             0x1777_0551_ce72_26e6
