@@ -225,7 +225,7 @@ impl Store {
         }
         self.check_directory()?;
         let mut access_error = None;
-        let result = Writer::create_with(
+        let result = Writer::install(
             &self.dir.fd,
             &target.name(),
             self.settings.machine,
@@ -235,6 +235,7 @@ impl Store {
                 metrics: Some(self.metrics),
                 compress: self.settings.config.compress,
             },
+            true,
             |file| {
                 self.settings
                     .access

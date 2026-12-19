@@ -169,6 +169,18 @@ impl Writer<Mapping> {
         options: FileOptions,
         prepare: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<Self, WriteError> {
+        Self::install(directory, name, machine, boot, options, false, prepare)
+    }
+
+    pub(crate) fn install(
+        directory: &File,
+        name: &str,
+        machine: Id,
+        boot: Id,
+        options: FileOptions,
+        for_append: bool,
+        prepare: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<Self, WriteError> {
         if name.contains('/') || !name.ends_with(".journal") {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         }
@@ -203,9 +215,10 @@ impl Writer<Mapping> {
             allocated: 0,
             metrics,
         };
-        let result = Self::new(mapping, layout).and_then(|writer| {
-            prepare(&writer.storage.file)?;
-            writer.storage.sync()?;
+        let prepared = Self::prepare(mapping, layout, for_append, |storage| {
+            prepare(&storage.file)
+        });
+        let result = prepared.and_then(|writer| {
             // SAFETY: both names and the directory remain live across renameat2.
             let rc = unsafe {
                 libc::syscall(
