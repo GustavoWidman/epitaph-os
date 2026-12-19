@@ -199,6 +199,70 @@ fn only_the_driver_can_authorize_parked_calls() {
 }
 
 #[test]
+fn a_reference_tracks_exit_properties_without_subscribe() {
+    use unit::name::Name;
+    use unit::value::Exit;
+
+    let mut world = World::new(&[(
+        "test.service",
+        "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon",
+    )]);
+    let mut bus = registered();
+    let serial = query_uid(&mut bus, ":1.2");
+    receive(&mut bus, answer(serial, 0));
+    let client = bus.clients().next().unwrap();
+    world.start("test.service");
+    let unit = world.id("test.service");
+    let change = Action::UnitChanged(unit);
+    assert!(!bus.tracks(&world.manager, &change));
+    world.event(Event::Reference {
+        client,
+        name: Name::new("test.service"),
+        add: true,
+    });
+    assert!(!bus.wants(&change, None));
+    assert!(bus.tracks(&world.manager, &change));
+    let mut signals = Vec::new();
+    let exit = Event::Exited {
+        unit,
+        pid: world.processes.remove(0).pid,
+        exit: Exit::Status(42),
+        starved: false,
+    };
+    world.observe(exit, |manager, action| {
+        if bus.tracks(manager, action) {
+            signals = manager.bus_signals(action);
+        }
+    });
+    let property = |i: usize, key: &str| {
+        let Value::Array(_, entries) = &signals[i].body[1] else {
+            panic!()
+        };
+        entries
+            .iter()
+            .find_map(|entry| match entry {
+                Value::DictEntry(pair) if pair.0 == string(key) => Some(pair.1.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        property(0, "Result"),
+        Value::Variant(Box::new(string("exit-code")))
+    );
+    assert_eq!(
+        property(0, "ExecMainStatus"),
+        Value::Variant(Box::new(Value::I32(42)))
+    );
+    assert_eq!(
+        property(1, "ActiveState"),
+        Value::Variant(Box::new(string("failed")))
+    );
+    world.manager.disconnect(client);
+    assert!(!bus.tracks(&world.manager, &change));
+}
+
+#[test]
 fn signals_follow_subscribers_and_requesters() {
     let mut bus = registered();
     let mut world = World::new(&[]);
