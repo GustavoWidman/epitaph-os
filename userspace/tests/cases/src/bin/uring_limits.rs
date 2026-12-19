@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
 use cases::raw::ENOMEM;
+use cases::supervise::until;
 use cases::sys;
 use cases::uring::{
-    enter, register, register_on, setup, sqe, Op, Params, Resources, Ring, Sqe, Time, Update,
+    enter, register, register_on, setup, sq, sqe, Op, Params, Resources, Ring, Sqe, Time, Update,
     Vector,
 };
 
@@ -163,10 +164,19 @@ const SUCCEEDS: u32 = 1 << 5;
 /// Makes and closes rings of some MiB each whose timeouts `leave` has run out
 /// but the thread has not looked at, as it must first ask for that.
 fn closed(leave: fn(&Ring)) {
+    let flags = setup::SINGLE_ISSUER | setup::DEFER_TASKRUN | setup::TASKRUN_FLAG;
     for _ in 0..32 {
-        let ring = Ring::with(32768, setup::SINGLE_ISSUER | setup::DEFER_TASKRUN);
+        let ring = Ring::with(32768, flags);
         leave(&ring);
     }
+}
+
+/// The timer may be past due before its callback queues the work.
+/// Observe the flag without entering the ring and running that work.
+fn wait_for_timeout(ring: &Ring) {
+    until("the timeout left work for the issuer", || {
+        ring.flags() & sq::TASKRUN != 0
+    });
 }
 
 /// One that repeats, and is about to as its ring is closed.
@@ -176,7 +186,7 @@ fn repeating() {
         ring.start(&[Sqe::new(Op::TIMEOUT, 1)
             .at(time.address(), 1)
             .op_flags(REPEATS)]);
-        std::thread::sleep(Duration::from_millis(3));
+        wait_for_timeout(ring);
     });
 }
 
@@ -193,7 +203,7 @@ fn counting() {
             silent,
             Sqe::new(Op::TIMEOUT, 2).at(long.address(), 1).off(1),
         ]);
-        std::thread::sleep(Duration::from_millis(3));
+        wait_for_timeout(ring);
         ring.start(&[Sqe::nop(3)]);
         let _ = ring.enter(0, 0, enter::GETEVENTS);
     });
