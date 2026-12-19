@@ -406,3 +406,115 @@ fn parked_calls_are_bounded_and_do_not_block_reads() {
     ));
     assert_eq!(receive(&mut bus, answer(serial, 0)).len(), 64);
 }
+
+const SERVICE_NAME: &str = "org.example.Service";
+
+fn owner_signal(new: &str) -> Message {
+    Message::signal(1, PATH, DRIVER, "NameOwnerChanged").body(vec![
+        string(SERVICE_NAME),
+        string(":1.20"),
+        string(new),
+    ])
+}
+
+fn watched(bus: &mut SystemBus) -> u32 {
+    let calls = bus.watch(100, 7, Some(SERVICE_NAME.into()));
+    let [add, lookup] = calls.as_slice() else {
+        panic!()
+    };
+    assert_eq!(add.header.field(field::MEMBER), Some(&string("AddMatch")));
+    assert!(
+        matches!(add.body.as_slice(), [Str(rule)] if rule.ends_with("member='NameOwnerChanged',arg0='org.example.Service'"))
+    );
+    assert_eq!(
+        lookup.header.field(field::MEMBER),
+        Some(&string("GetNameOwner"))
+    );
+    assert_eq!(lookup.body, [string(SERVICE_NAME)]);
+    lookup.header.serial
+}
+
+#[test]
+fn catch_up_then_ask_for_the_unique_owners_pid() {
+    let mut bus = registered();
+    let serial = watched(&mut bus);
+    let reply = Message::method_return(99, serial).body(vec![string(":1.20")]);
+    assert!(receive(&mut bus, from(":1.5", reply.clone())).is_empty());
+    assert!(matches!(
+        receive(&mut bus, from(DRIVER, reply)).as_slice(),
+        [Delivery::Owner { unit: 7, owner: Some(owner), from_signal: false }] if owner == ":1.20"
+    ));
+    let pid = bus.owner_pid(100, 7, ":1.20");
+    assert_eq!(
+        pid.header.field(field::MEMBER),
+        Some(&string("GetConnectionUnixProcessID"))
+    );
+    assert_eq!(pid.body, [string(":1.20")]);
+    assert!(matches!(
+        receive(&mut bus, answer(pid.header.serial, 123)).as_slice(),
+        [Delivery::OwnerPid { unit: 7, pid: 123 }]
+    ));
+    assert_eq!(bus.deadline(), None);
+}
+
+#[test]
+fn only_a_driver_signal_reports_a_definite_loss_and_retires_pending_lookups() {
+    let mut bus = registered();
+    let serial = watched(&mut bus);
+    assert!(receive(&mut bus, from(":1.9", owner_signal(""))).is_empty());
+    assert!(matches!(
+        receive(&mut bus, from(DRIVER, owner_signal(":1.21"))).as_slice(),
+        [Delivery::Owner { unit: 7, owner: Some(owner), from_signal: true }] if owner == ":1.21"
+    ));
+    let missing = Message::error(1, serial, "org.freedesktop.DBus.Error.NameHasNoOwner");
+    assert!(receive(&mut bus, from(DRIVER, missing)).is_empty());
+    let pid = bus.owner_pid(100, 7, ":1.21");
+    assert!(matches!(
+        receive(&mut bus, from(DRIVER, owner_signal(""))).as_slice(),
+        [Delivery::Owner {
+            unit: 7,
+            owner: None,
+            from_signal: true
+        }]
+    ));
+    assert!(receive(&mut bus, answer(pid.header.serial, 123)).is_empty());
+    let remove = bus.watch(100, 7, None);
+    assert_eq!(
+        remove[0].header.field(field::MEMBER),
+        Some(&string("RemoveMatch"))
+    );
+    assert!(receive(&mut bus, from(DRIVER, owner_signal(":1.22"))).is_empty());
+    assert_eq!(bus.deadline(), None);
+}
+
+#[test]
+fn watches_wait_for_registration_and_distinguish_missing_names_from_bus_errors() {
+    let mut bus = SystemBus::new(0);
+    assert!(bus.watch(0, 7, Some(SERVICE_NAME.into())).is_empty());
+    for (serial, body) in [(1, vec![string(":1.1")]), (2, vec![U32(1)]), (3, vec![])] {
+        let reply = Message::method_return(1, serial).body(body);
+        assert_eq!(receive(&mut bus, from(DRIVER, reply)).len(), 1);
+    }
+    let calls = receive(&mut bus, from(DRIVER, Message::method_return(1, 4)));
+    let [Delivery::Send(_), Delivery::Send(lookup)] = calls.as_slice() else {
+        panic!()
+    };
+    let missing = Message::error(
+        1,
+        lookup.header.serial,
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+    );
+    assert!(matches!(
+        receive(&mut bus, from(DRIVER, missing)).as_slice(),
+        [Delivery::Owner {
+            unit: 7,
+            owner: None,
+            from_signal: false
+        }]
+    ));
+    bus.watch(100, 7, None);
+    let serial = watched(&mut bus);
+    let error = Message::error(1, serial, Error::AccessDenied.name());
+    assert!(receive(&mut bus, from(DRIVER, error)).is_empty());
+    assert_eq!(bus.deadline(), None);
+}

@@ -15,7 +15,7 @@ use super::Error;
 use crate::config::JobMode;
 use crate::load::Files;
 use crate::manager::{
-    service::Phase, Action, Active, Event, Manager, Pid, Refusal, Request, State,
+    service::Phase, Action, Active, Event, Manager, Pid, Refusal, Request, State, UnitId,
 };
 use crate::name::Name;
 use crate::value::{Usec, SEC};
@@ -74,6 +74,21 @@ fn driver_call(serial: u32, member: &str, body: Vec<Value>) -> Message {
         .body(body)
 }
 
+fn match_rule(interface: &str, member: &str) -> String {
+    format!(
+        "type='signal',sender='{DBUS}',path='{DRIVER}',interface='{interface}',member='{member}'"
+    )
+}
+
+fn owner_match(serial: u32, member: &str, name: &str) -> Message {
+    let rule = match_rule(DBUS, "NameOwnerChanged");
+    driver_call(
+        serial,
+        member,
+        vec![string(format!("{rule},arg0='{name}'"))],
+    )
+}
+
 fn text(message: &Message, code: u8) -> &str {
     match message.header.field(code) {
         Some(Str(s)) => s,
@@ -125,6 +140,15 @@ pub enum Delivery {
         message: Message,
         descriptors: Vec<OwnedFd>,
     },
+    Owner {
+        unit: UnitId,
+        owner: Option<String>,
+        from_signal: bool,
+    },
+    OwnerPid {
+        unit: UnitId,
+        pid: Pid,
+    },
     Activate(String),
     Left(u64),
 }
@@ -162,6 +186,17 @@ enum Registration {
     Ready,
 }
 
+enum Query {
+    Owner,
+    Pid,
+}
+
+struct NameQuery {
+    unit: UnitId,
+    query: Query,
+    deadline: Usec,
+}
+
 pub struct SystemBus {
     registration: Registration,
     timeout: Usec,
@@ -169,6 +204,8 @@ pub struct SystemBus {
     senders: HashMap<String, Sender>,
     subscribers: HashSet<u64>,
     lookups: HashMap<u32, Lookup>,
+    watches: HashMap<UnitId, String>,
+    queries: HashMap<u32, NameQuery>,
 }
 
 impl SystemBus {
@@ -182,6 +219,8 @@ impl SystemBus {
             senders: HashMap::new(),
             subscribers: HashSet::new(),
             lookups: HashMap::new(),
+            watches: HashMap::new(),
+            queries: HashMap::new(),
         }
     }
 
@@ -197,6 +236,7 @@ impl SystemBus {
         self.lookups
             .values()
             .map(|q| q.deadline)
+            .chain(self.queries.values().map(|q| q.deadline))
             .chain((self.registration != Registration::Ready).then_some(self.timeout))
             .min()
     }
@@ -204,7 +244,8 @@ impl SystemBus {
     fn next_serial(&mut self) -> u32 {
         loop {
             self.serial = self.serial.wrapping_add(1).max(5);
-            if !self.lookups.contains_key(&self.serial) {
+            if !self.lookups.contains_key(&self.serial) && !self.queries.contains_key(&self.serial)
+            {
                 return self.serial;
             }
         }
@@ -249,14 +290,22 @@ impl SystemBus {
     }
 
     /// A malformed or refused registration leaves no usable connection.
-    fn register(&mut self, serial: u32, message: &Message) -> Result<Vec<Delivery>, dbus::Error> {
+    fn register(
+        &mut self,
+        now: Usec,
+        serial: u32,
+        message: &Message,
+    ) -> Result<Vec<Delivery>, dbus::Error> {
         use Registration::*;
         if message.header.kind != Kind::MethodReturn {
             return Err(dbus::Error::Header);
         }
         let add_match = |serial, interface, member| {
-            let rule = format!("type='signal',sender='{DBUS}',path='{DRIVER}',interface='{interface}',member='{member}'");
-            driver_call(serial, "AddMatch", vec![string(rule)])
+            driver_call(
+                serial,
+                "AddMatch",
+                vec![string(match_rule(interface, member))],
+            )
         };
         let (next, call) = match (self.registration, serial, message.body.as_slice()) {
             (Hello, 1, [Str(name)]) if name.starts_with(':') => {
@@ -270,12 +319,91 @@ impl SystemBus {
             (Activation, 3, []) => (Owners, add_match(4, DBUS, "NameOwnerChanged")),
             (Owners, 4, []) => {
                 self.registration = Ready;
-                return Ok(vec![]);
+                let mut messages = Vec::new();
+                for unit in self.watches.keys().copied().collect::<Vec<_>>() {
+                    messages.extend(self.install(now, unit).into_iter().map(Delivery::Send));
+                }
+                return Ok(messages);
             }
             _ => return Err(dbus::Error::Header),
         };
         self.registration = next;
         Ok(vec![Delivery::Send(call)])
+    }
+
+    /// Before registration, remember the name for the first round of matches.
+    /// Removing a watch also retires its outstanding driver call.
+    pub fn watch(&mut self, now: Usec, unit: UnitId, name: Option<String>) -> Vec<Message> {
+        if self.watches.get(&unit) == name.as_ref() {
+            return vec![];
+        }
+        let mut messages = Vec::new();
+        self.queries.retain(|_, q| q.unit != unit);
+        if let Some(old) = self.watches.remove(&unit) {
+            if self.registration == Registration::Ready {
+                messages.push(owner_match(self.next_serial(), "RemoveMatch", &old));
+            }
+        }
+        if let Some(name) = name {
+            self.watches.insert(unit, name);
+            if self.registration == Registration::Ready {
+                messages.extend(self.install(now, unit));
+            }
+        }
+        messages
+    }
+
+    /// The driver handles these calls in order. A name already acquired by
+    /// the time the match takes effect is covered by the second call.
+    fn install(&mut self, now: Usec, unit: UnitId) -> [Message; 2] {
+        let serial = self.next_serial();
+        let lookup = self.query(now, unit, Query::Owner);
+        let name = &self.watches[&unit];
+        [
+            owner_match(serial, "AddMatch", name),
+            driver_call(lookup, "GetNameOwner", vec![string(name)]),
+        ]
+    }
+
+    fn query(&mut self, now: Usec, unit: UnitId, query: Query) -> u32 {
+        let serial = self.next_serial();
+        self.queries.insert(
+            serial,
+            NameQuery {
+                unit,
+                query,
+                deadline: now.saturating_add(TIMEOUT),
+            },
+        );
+        serial
+    }
+
+    pub fn owner_pid(&mut self, now: Usec, unit: UnitId, owner: &str) -> Message {
+        let serial = self.query(now, unit, Query::Pid);
+        driver_call(serial, "GetConnectionUnixProcessID", vec![string(owner)])
+    }
+
+    fn name_changed(&mut self, name: &str, old: &str, new: &str) -> Vec<Delivery> {
+        let mut deliveries = Vec::new();
+        if name == old && new.is_empty() {
+            if let Some(sender) = self.senders.remove(name) {
+                self.subscribers.remove(&sender.client);
+                self.lookups.retain(|_, q| q.name != name);
+                deliveries.push(Delivery::Left(sender.client));
+            }
+        }
+        for (&unit, watched) in &self.watches {
+            if watched == name {
+                // The signal supersedes a catch-up or PID lookup in flight.
+                self.queries.retain(|_, q| q.unit != unit);
+                deliveries.push(Delivery::Owner {
+                    unit,
+                    owner: (!new.is_empty()).then(|| new.to_string()),
+                    from_signal: true,
+                });
+            }
+        }
+        deliveries
     }
 
     pub fn receive(
@@ -323,13 +451,9 @@ impl SystemBus {
                         return Ok(vec![Delivery::Activate(name.clone())])
                     }
                     (DBUS, "NameOwnerChanged", [Str(name), Str(old), Str(new)])
-                        if name == old && new.is_empty() =>
+                        if new.is_empty() || dbus::valid_bus_name(new) =>
                     {
-                        if let Some(sender) = self.senders.remove(name) {
-                            self.subscribers.remove(&sender.client);
-                            self.lookups.retain(|_, q| &q.name != name);
-                            return Ok(vec![Delivery::Left(sender.client)]);
-                        }
+                        return Ok(self.name_changed(name, old, new));
                     }
                     (DBUS, "NameLost", [Str(name)]) if name == SERVICE => {
                         return Err(dbus::Error::Header)
@@ -342,7 +466,10 @@ impl SystemBus {
                     return Ok(vec![]);
                 };
                 if serial <= 4 {
-                    return self.register(serial, &message);
+                    return self.register(now, serial, &message);
+                }
+                if let Some(query) = self.queries.remove(&serial) {
+                    return Ok(query.reply(&message).into_iter().collect());
                 }
                 return Ok(self.credentials(now, serial, message));
             }
@@ -434,6 +561,36 @@ impl SystemBus {
             },
         );
         vec![Delivery::Send(request)]
+    }
+}
+
+impl NameQuery {
+    fn reply(self, message: &Message) -> Option<Delivery> {
+        let unit = self.unit;
+        match (self.query, message.header.kind, message.body.as_slice()) {
+            (Query::Owner, Kind::MethodReturn, [Str(owner)]) if dbus::valid_bus_name(owner) => {
+                Some(Delivery::Owner {
+                    unit,
+                    owner: Some(owner.clone()),
+                    from_signal: false,
+                })
+            }
+            (Query::Owner, Kind::Error, _)
+                if text(message, field::ERROR_NAME)
+                    == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
+            {
+                Some(Delivery::Owner {
+                    unit,
+                    owner: None,
+                    from_signal: false,
+                })
+            }
+            (Query::Pid, Kind::MethodReturn, [U32(pid)]) => {
+                let pid = Pid::try_from(*pid).ok()?;
+                (pid > 1).then_some(Delivery::OwnerPid { unit, pid })
+            }
+            _ => None,
+        }
     }
 }
 

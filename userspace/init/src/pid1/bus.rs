@@ -11,7 +11,7 @@ use dbus::auth::{Client, Server, Status};
 use dbus::{field, Header, Kind, Limits, Message, Value};
 use unit::bus::system::{activation_failure, Delivery, SystemBus, TIMEOUT};
 use unit::bus::{self, Caller, Dispatch};
-use unit::manager::{Action, Event, JobId, Pid, Refusal};
+use unit::manager::{Action, Event, JobId, Pid, Refusal, UnitId};
 use unit::value::Usec;
 
 use super::{sockets, unit_behind, Init, Source};
@@ -276,12 +276,37 @@ impl Init {
     fn join_bus(&mut self) -> io::Result<()> {
         let peer = Peer::new(sys::system_bus()?, 0, Auth::Connecting);
         let token = self.add(Source::BusPeer(Box::new(peer)))?;
+        let now = sys::clock().monotonic;
+        let mut protocol = SystemBus::new(now);
+        for (unit, name) in self.manager.bus_names() {
+            protocol.watch(now, unit, Some(name.into()));
+        }
         self.bus.system = Some(System {
             token,
-            protocol: SystemBus::new(sys::clock().monotonic),
+            protocol,
             blocked: None,
         });
         Ok(())
+    }
+
+    pub(super) fn watch_bus_name(&mut self, unit: UnitId, name: Option<String>) {
+        let Some(system) = &mut self.bus.system else {
+            return;
+        };
+        let token = system.token;
+        for message in system.protocol.watch(sys::clock().monotonic, unit, name) {
+            self.send_bus(token, message);
+        }
+    }
+
+    pub(super) fn bus_name_pid(&mut self, unit: UnitId, owner: &str) {
+        if let Some(system) = &mut self.bus.system {
+            let token = system.token;
+            let message = system
+                .protocol
+                .owner_pid(sys::clock().monotonic, unit, owner);
+            self.send_bus(token, message);
+        }
     }
 
     pub(super) fn expire_bus(&mut self) {
@@ -395,6 +420,22 @@ impl Init {
                     message,
                     descriptors,
                 } => self.bus_call(token, client, pid, message, descriptors),
+                Delivery::Owner {
+                    unit,
+                    owner,
+                    from_signal,
+                } => {
+                    self.handle(Event::BusName {
+                        unit,
+                        owner,
+                        from_signal,
+                    });
+                }
+                Delivery::OwnerPid { unit, pid } => {
+                    if let Some(pid) = self.daemon_pid(unit, pid) {
+                        self.handle(Event::BusNamePid { unit, pid });
+                    }
+                }
                 Delivery::Left(client) => {
                     self.manager.disconnect(client);
                     self.events.push_back(Event::Tick);
