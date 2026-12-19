@@ -338,6 +338,9 @@ pub struct Unit {
     pub documentation: Vec<String>,
     /// The fragment, unless the unit is made up by the manager.
     pub source: Option<String>,
+    pub transient: bool,
+    /// Collect failed units too (CollectMode=inactive-or-failed).
+    pub collect_failed: bool,
     pub drop_ins: Vec<String>,
     pub deps: Deps,
     pub default_dependencies: bool,
@@ -429,6 +432,8 @@ impl Unit {
             load: Load::Loaded,
             documentation: Vec::new(),
             source: None,
+            transient: false,
+            collect_failed: false,
             drop_ins: Vec::new(),
             deps: Deps::new(),
             // These two hold services to the very end.
@@ -479,6 +484,8 @@ impl Unit {
     /// drop-ins, in the order they apply.
     pub fn parse(name: Name, fragment: Option<&Source>, drop_ins: &[Source], host: &Host) -> Unit {
         let mut unit = Unit::empty(name.clone());
+        unit.transient =
+            fragment.is_some_and(|file| file.path == format!("{}/{name}", crate::load::TRANSIENT));
         unit.source = fragment.map(|source| source.path.clone());
         unit.drop_ins = drop_ins.iter().map(|source| source.path.clone()).collect();
         let scope = Scope {
@@ -508,6 +515,15 @@ impl Unit {
             ));
         }
         let own = own_section(self.name.kind());
+        // Slice delegation is available through the manager API. Ordinary
+        // slice fragments still have no Delegate= setting.
+        let managed = self.transient
+            || [
+                crate::load::RUNTIME_CONTROL,
+                crate::load::PERSISTENT_CONTROL,
+            ]
+            .iter()
+            .any(|dir| std::path::Path::new(&source.path).starts_with(dir));
         for assignment in assignments {
             let key = assignment.key.as_str();
             let section = assignment.section.as_str();
@@ -519,6 +535,9 @@ impl Unit {
             let outcome = match section {
                 "Unit" => self.set(key, &assignment.value, scope),
                 "Install" => self.install(key, &assignment.value, scope),
+                "Slice" if own == Some("Slice") && managed && key == "Delegate" => {
+                    self.resources.set_delegate(&assignment.value)
+                }
                 _ if Some(section) == own => match self.set_own(key, &assignment.value, scope) {
                     Ok(Outcome::Unknown) => self.set_resources(key, &assignment.value, scope),
                     outcome => outcome,
@@ -653,8 +672,14 @@ impl Unit {
             "FailureAction" => self.failure_action = action(value)?,
             "SuccessAction" => self.success_action = action(value)?,
             "SourcePath" => {}
-            "CollectMode"
-            | "DebugInvocation"
+            "CollectMode" => {
+                self.collect_failed = match value {
+                    "inactive" => false,
+                    "inactive-or-failed" => true,
+                    _ => return Err("not a collection mode".into()),
+                }
+            }
+            "DebugInvocation"
             | "FailureActionExitStatus"
             | "JobTimeoutRebootArgument"
             | "OnSuccessJobMode"
@@ -809,7 +834,7 @@ impl Mount {
 }
 
 /// The section of a unit's type.
-fn own_section(kind: Kind) -> Option<&'static str> {
+pub(crate) fn own_section(kind: Kind) -> Option<&'static str> {
     Some(match kind {
         Kind::Service => "Service",
         Kind::Socket => "Socket",

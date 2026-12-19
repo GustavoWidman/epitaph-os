@@ -331,7 +331,7 @@ impl Resources {
         Ok(Outcome::Applied)
     }
 
-    fn set_delegate(&mut self, value: &str) -> Result<Outcome, String> {
+    pub(super) fn set_delegate(&mut self, value: &str) -> Result<Outcome, String> {
         if value.is_empty() {
             self.delegate = Some(Vec::new());
             return Ok(Outcome::Applied);
@@ -420,7 +420,11 @@ impl Resources {
                 // The kernel hands out 1 ms and more.
                 let least = (MSEC * SEC).div_ceil(quota).min(SEC);
                 let period = self.cpu_period.max(least);
-                format!("{} {period}", (quota * period / SEC).max(MSEC))
+                format!(
+                    "{} {period}",
+                    (u128::from(quota) * u128::from(period) / u128::from(SEC))
+                        .max(u128::from(MSEC))
+                )
             }
         };
         let together = self.oom_policy() == OomPolicy::Kill;
