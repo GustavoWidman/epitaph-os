@@ -381,6 +381,7 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
                 }
                 acks.push(ack);
             };
+        let data = side.is_none();
         let closed = if let Some(decision) = side {
             let input = decoded.as_mut().ok_or(io::ErrorKind::InvalidData)?;
             input.decide(decision, identity, |r| append(r, &mut urgent, &mut acks))?;
@@ -403,7 +404,11 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
         // Drain only what is already queued. A fence or a descriptor
         // consumed by the lookahead is the first packet of the next turn.
         let mut bytes = packet.len();
-        while urgent && bytes < FRAME && acks.iter().all(|a| a.errno == 0) {
+        while (data || urgent)
+            && !acks.is_empty()
+            && bytes < FRAME
+            && acks.iter().all(|a| a.errno == 0)
+        {
             let next = match sys::receive(fd, &mut buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 other => other?,

@@ -127,7 +127,7 @@ pub struct Decoder {
     partial: Option<(u64, usize, Vec<u8>)>,
 }
 
-/// Only complete data frames can join an urgent sync. Leave fragments,
+/// Only complete data frames can join the current batch. Leave fragments,
 /// descriptor traffic and controls at their original batch boundaries.
 pub fn fits_batch(mut packet: &[u8], bytes: usize, mut records: usize) -> io::Result<bool> {
     if packet.len() > FRAME.saturating_sub(bytes) || header(&mut packet)? != DATA {
