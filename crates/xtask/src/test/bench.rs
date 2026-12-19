@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 
-use super::catalog::{self, Boot, BootKind, Kernel, Variant};
+use super::catalog::{self, Boot, BootKind, Image, Kernel, Variant};
 use super::report::{json_string, Status};
 use super::{boot, build, narrow, select, KernelChoice};
 use crate::commands::{build::Flavor, DiskDevice};
@@ -17,6 +17,13 @@ use crate::utils::workspace_root;
 
 /// How many CPUs the machines of the catalog have that `--cpus` changes.
 const CATALOG_CPUS: u32 = 4;
+
+const JOURNAL_SIDES: [&str; 4] = [
+    "linux-systemd",
+    "epitaph-init",
+    "linux-init",
+    "epitaph-systemd",
+];
 
 #[derive(Args)]
 pub(crate) struct Options {
@@ -51,6 +58,31 @@ pub(crate) struct Options {
     json: Option<PathBuf>,
 }
 
+fn journal_metrics() -> Vec<(String, &'static str)> {
+    let mut metrics = vec![("restart.pss".into(), "KiB")];
+    for part in ["send", "total", "drain"] {
+        metrics.push((format!("volatile.native1.{part}"), "ns"));
+        for profile in ["plain", "default"] {
+            for case in [
+                "native1", "native4", "stdout1", "stdout4", "syslog1", "syslog4", "binary1",
+                "burst1", "crit1", "rotate1", "follow1",
+            ] {
+                metrics.push((format!("{profile}.{case}.{part}"), "ns"));
+            }
+        }
+    }
+    for profile in ["plain", "default"] {
+        for load in ["idle", "busy"] {
+            for action in ["start", "stop"] {
+                for p in [50, 99] {
+                    metrics.push((format!("{profile}.{load}.{action}.p{p}"), "ns"));
+                }
+            }
+        }
+    }
+    metrics
+}
+
 fn parse_other(text: &str) -> Result<(String, PathBuf), String> {
     match text.split_once('=') {
         Some((name, path)) if !name.is_empty() => Ok((name.to_string(), path.into())),
@@ -81,6 +113,26 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     let rounds = options.rounds.unwrap_or(5);
     let scripts = catalog::scripts()?;
     let mut suites = catalog::Suites::load()?;
+    let journal = options.filters.iter().any(|f| f.ends_with("journal_bench"));
+    if journal {
+        let pair = ["nixos::journal_bench", "nixos-systemd::journal_bench"];
+        if options.filters.len() != pair.len()
+            || !pair.iter().all(|f| options.filters.iter().any(|s| s == f))
+            || options.kernel.kernels().len() != 2
+            || options.disk.is_some()
+            || !options.against.is_empty()
+            || options.linux_options.is_some()
+        {
+            return Err(format!(
+                "bench {} requires both kernels and the default disk and Linux options",
+                pair.join(" ")
+            ));
+        }
+        suites.nixos.push(catalog::UserTest::Script(
+            "journal_bench".into(),
+            workspace_root().join("tests/journal/bench.sh"),
+        ));
+    }
     // This workload only exists in an explicit Epitaph benchmark run.
     if options
         .filters
@@ -129,7 +181,17 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
                 },
                 ..boot.clone()
             };
-            sides.push((name.to_string(), boot));
+            let label = if journal {
+                let manager = if boot.kind == BootKind::Image(Image::NixosSystemd) {
+                    "systemd"
+                } else {
+                    "init"
+                };
+                format!("{name}-{manager}")
+            } else {
+                name.to_string()
+            };
+            sides.push((label, boot));
         };
         match boot.kernel {
             Kernel::Linux => add(
@@ -157,6 +219,16 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         }
     }
 
+    if journal {
+        sides.sort_by_key(|(name, _)| JOURNAL_SIDES.iter().position(|s| s == name));
+        if !sides
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .eq(JOURNAL_SIDES)
+        {
+            return Err("journal benchmark needs one boot per kernel and manager".into());
+        }
+    }
     let build = workspace_root().join("build");
     let (logs, runs) = (build.join("bench-logs"), build.join("bench-runs"));
     for dir in [&logs, &runs] {
@@ -178,7 +250,19 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         for at in 0..sides.len() {
             let (name, boot) = &sides[(round + at) % sides.len()];
             let log = logs.join(format!("{name}-{}-{round}.log", boot.id()));
-            failed += time(name, boot, &runs.join(name), &log, &mut table);
+            let mut boot = boot.clone();
+            if journal {
+                let volume = runs.join("journal.img");
+                crate::disk::journal_volume(&volume)?;
+                boot.variant.journal = Some(volume);
+            }
+            failed += time(name, &boot, &runs.join(name), &log, &mut table);
+            if journal && failed > 0 {
+                return Err(format!("journal benchmark failed, see {}", log.display()));
+            }
+        }
+        if journal {
+            table.check_journal(round + 1)?;
         }
         println!("round {} of {} done", round + 1, rounds);
     }
@@ -199,6 +283,13 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
 fn time(name: &str, boot: &Boot, work_dir: &Path, log: &Path, table: &mut Table) -> usize {
     let report = boot::run(boot, work_dir, log);
     let _ = fs::remove_dir_all(work_dir);
+    if boot.variant.journal.is_some()
+        && (report.interrupted
+            || report.results.is_empty()
+            || report.results.iter().any(|r| r.status != Status::Pass))
+    {
+        return 1;
+    }
     let output = fs::read(log).unwrap_or_default();
     for (timing, value, unit) in String::from_utf8_lossy(&output).lines().filter_map(parse) {
         table.add(name, timing, value, unit);
@@ -287,6 +378,28 @@ impl Table {
         values.push(value);
     }
 
+    // Check after every round. One duplicate cannot mask a later missing sample.
+    fn check_journal(&self, rounds: usize) -> Result<(), String> {
+        if self.sides != JOURNAL_SIDES {
+            return Err("missing or pooled journal benchmark sides".into());
+        }
+        for (name, unit) in journal_metrics() {
+            let Some(row) = self.rows.iter().find(|r| r.name == name && r.unit == unit) else {
+                return Err(format!("missing journal benchmark metric {name} ({unit})"));
+            };
+            for side in JOURNAL_SIDES {
+                let values = row.values.get(side).map(Vec::as_slice).unwrap_or_default();
+                if values.len() != rounds || values.iter().any(|v| !v.is_finite() || *v <= 0.) {
+                    return Err(format!(
+                        "invalid sample for {side} {} in round {rounds}",
+                        row.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The median and the range of each timing on each side, how many times
     /// as good it is as on the first one, and the geometric mean of that.
     fn text(&self) -> String {
@@ -360,6 +473,24 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::{median, parse, parse_other, Table};
+
+    #[test]
+    fn journal_rounds_require_distinct_complete_pairs() {
+        let mut table = Table::default();
+        for side in super::JOURNAL_SIDES {
+            assert!(table.check_journal(1).is_err());
+            for (name, unit) in super::journal_metrics() {
+                table.add(side, &name, 10., unit);
+            }
+        }
+        table.check_journal(1).unwrap();
+        assert!(table.check_journal(2).is_err());
+        let sides = std::mem::replace(&mut table.sides, vec!["linux".into(), "epitaph".into()]);
+        assert!(table.check_journal(1).is_err());
+        table.sides = sides;
+        table.add("linux-systemd", "default.native1.total", 10., "ns");
+        assert!(table.check_journal(1).is_err());
+    }
 
     #[test]
     fn lines_of_timings_are_found() {
