@@ -569,7 +569,7 @@ impl Init {
                     .map(|(fd, name)| (fd.as_raw_fd(), name.clone())),
             );
         }
-        let mut environment = self.environment.clone();
+        let mut environment = self.manager.service_environment(&self.environment);
         for name in &spawn.exec.pass_environment {
             if let Ok(value) = std::env::var(name) {
                 environment.insert(name.clone(), value);

@@ -827,6 +827,18 @@ impl Init {
                 self.catch_up();
                 client.answer(&Reply::default());
             }
+            Call::Environment { unset, items } => {
+                let items: Vec<_> = items.iter().map(String::as_str).collect();
+                let result = if unset {
+                    self.manager.modify_environment(&items, &[])
+                } else {
+                    self.manager.modify_environment(&[], &items)
+                };
+                match result {
+                    Ok(()) => client.answer(&Reply::default()),
+                    Err((_, problem)) => client.answer(&Reply::refused(problem)),
+                }
+            }
             Call::DaemonReload => {
                 self.reload();
                 self.catch_up();

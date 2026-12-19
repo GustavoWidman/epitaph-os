@@ -47,6 +47,10 @@ pub enum Call {
     },
     ResetFailed(Vec<Name>),
     DaemonReload,
+    Environment {
+        unset: bool,
+        items: Vec<String>,
+    },
     /// Ends the system without stopping its units.
     System(EmergencyAction),
     Query(Query),
@@ -173,6 +177,15 @@ pub fn parse(arguments: &[String]) -> Result<Call, String> {
         "reboot" => down("reboot.target", EmergencyAction::RebootForce),
         "halt" => down("halt.target", EmergencyAction::HaltForce),
         "daemon-reload" | "daemon-reexec" => Call::DaemonReload,
+        "set-environment" | "unset-environment" => {
+            if patterns.is_empty() {
+                return Err("Too few arguments.".into());
+            }
+            Call::Environment {
+                unset: verb == "unset-environment",
+                items: patterns,
+            }
+        }
         "reset-failed" if patterns.is_empty() => Call::ResetFailed(Vec::new()),
         "reset-failed" => Call::ResetFailed(names()?),
         "status" => query(QueryKind::Status),

@@ -9,6 +9,7 @@ use super::introspect::{
 };
 use super::path::{self, job_path, parse_job_path, parse_unit_path, unit_path};
 use super::properties::string;
+use super::transient::strings;
 use super::{Error, Inputs, Object, Property, Settings, Transient};
 use crate::config::JobMode;
 use crate::load::Files;
@@ -251,6 +252,18 @@ impl<F: Files> Manager<F> {
                     return Err(refused(Refusal::NoSuchJob(*id)));
                 }
                 job_path(*id)
+            }
+            (MANAGER, "SetEnvironment", [set]) => {
+                self.modify_environment(&[], &strings(set)?)?;
+                return Ok(answer(vec![]));
+            }
+            (MANAGER, "UnsetEnvironment", [unset]) => {
+                self.modify_environment(&strings(unset)?, &[])?;
+                return Ok(answer(vec![]));
+            }
+            (MANAGER, "UnsetAndSetEnvironment", [unset, set]) => {
+                self.modify_environment(&strings(unset)?, &strings(set)?)?;
+                return Ok(answer(vec![]));
             }
             (MANAGER, "ListJobs", _) => self.list_jobs(),
             (MANAGER, "ListUnits", _) => self.list_units(&[], &[])?,
