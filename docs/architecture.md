@@ -903,6 +903,12 @@ PID 1 matches `NameOwnerChanged` for each watched name and immediately asks `Get
 
 The broker's launcher asks for units through `StartUnit`. A driver that sends `ActivationRequest` instead gets a start job in mode `replace`. If the manager refuses the job it sends `ActivationFailure` to the driver with the unit name, error name and reason. A pending stop of the socket or daemon makes that error `ShuttingDown`.
 
+### The ManagedOOM Varlink socket
+
+PID 1 also listens on `/run/systemd/io.systemd.ManagedOOM` with mode 0666 on the same epoll loop, serving up to 128 non-blocking stream peers with NUL-terminated JSON frames bounded to 64 KiB of input and 1 MiB of queued output per connection. Any peer may call `org.varlink.service.GetInfo` and `GetInterfaceDescription`. Only a process whose unit is `systemd-oomd.service`, checked through `SO_PEERCRED` and its cgroup, may call `io.systemd.ManagedOOM.SubscribeManagedOOMCGroups`; other callers receive `org.varlink.service.PermissionDenied`, and a second streaming subscriber receives `io.systemd.ManagedOOM.SubscriptionTaken`.
+
+With `more: true`, the initial reply lists every active slice, service or scope that enables `ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill` or non-empty `OOMRules=`, including its normalized `ManagedOOMMemoryPressureLimit`, `ManagedOOMMemoryPressureDurationSec` and `rules` when set. Whenever a unit that supports those settings enters an active, reloading, inactive or failed state, reloads while active, or changes properties through the bus, PID 1 streams an update to the subscriber so `systemd-oomd` tracks or drops the group. `ManagedOOMPreference=` is applied directly to the unit's cgroup as `user.oomd_avoid` or `user.oomd_omit`. A malformed, oversized or truncated frame closes only that connection.
+
 ### D-Bus wire format
 
 The `dbus` crate works on bytes in memory. Its client and server take chunks of the EXTERNAL handshake and return the bytes to send and how much input they consumed. The server checks the identity against the uid the caller got from `SO_PEERCRED`. A read can contain both `BEGIN` and the first message.

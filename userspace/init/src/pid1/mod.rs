@@ -25,6 +25,7 @@ mod sockets;
 mod stage;
 mod unit_files;
 mod utmp;
+mod varlink;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
@@ -79,6 +80,8 @@ enum Source {
     Stream(Box<Stream>),
     BusListener(OwnedFd),
     BusPeer(Box<bus::Peer>),
+    VarlinkListener(OwnedFd),
+    VarlinkPeer(Box<varlink::Peer>),
     Control(OwnedFd),
     Client(Box<Client>),
     /// A descriptor of a socket unit, which [`Init::sockets`] owns.
@@ -130,6 +133,7 @@ struct Init {
     sources: HashMap<u64, Source>,
     last_token: u64,
     bus: bus::Bus,
+    varlink: varlink::Varlink,
     idle: Option<idle::Idle>,
     console: Option<String>,
     /// What happened and the manager has not heard of yet.
@@ -233,6 +237,7 @@ impl Init {
             sources: HashMap::new(),
             last_token: 0,
             bus: bus::Bus::default(),
+            varlink: varlink::Varlink::default(),
             idle: None,
             console: fs::read_to_string("/sys/class/tty/console/active")
                 .ok()
@@ -318,6 +323,15 @@ impl Init {
                 self.log.say(None, 3, text);
             }
         }
+        match varlink::listen() {
+            Ok(listener) => {
+                self.add_or_say(Source::VarlinkListener(listener));
+            }
+            Err(error) => {
+                let text = format!("cannot listen on the ManagedOOM varlink socket: {error}");
+                self.log.say(None, 3, text);
+            }
+        }
         if let Ok(mounts) = File::open("/proc/self/mountinfo") {
             // Where the table cannot be waited on it is read when asked for.
             let _ = self.add(Source::Mounts(mounts));
@@ -337,11 +351,13 @@ impl Init {
             | Source::Native(fd)
             | Source::Streams(fd)
             | Source::BusListener(fd)
+            | Source::VarlinkListener(fd)
             | Source::Control(fd)
             | Source::Executed { pipe: fd, .. } => (fd, libc::EPOLLIN),
             Source::Idle => (&self.idle.as_ref().expect("open").manager, libc::EPOLLIN),
             Source::Stream(stream) => (&stream.socket, libc::EPOLLIN),
             Source::BusPeer(peer) => (&peer.socket, peer.interest()),
+            Source::VarlinkPeer(peer) => (&peer.socket, libc::EPOLLIN),
             Source::Client(client) => (&client.socket, libc::EPOLLIN),
             Source::Paths(_, paths) => (paths.descriptor(), libc::EPOLLIN),
             Source::Kernel(file) => (file, libc::EPOLLIN),
@@ -495,6 +511,11 @@ impl Init {
             Source::BusPeer(_) => {
                 self.sources.insert(token, source);
                 return self.serve_bus(token, events);
+            }
+            Source::VarlinkListener(fd) => self.accept_varlink(fd),
+            Source::VarlinkPeer(_) => {
+                self.sources.insert(token, source);
+                return self.serve_varlink(token, events);
             }
             Source::Control(fd) => {
                 while let Ok(socket) = sys::accept(fd, libc::SOCK_NONBLOCK) {

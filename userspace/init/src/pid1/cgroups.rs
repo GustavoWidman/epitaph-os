@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
 use unit::bus::{Error, ProcessId};
-use unit::config::resources::Resources;
+use unit::config::resources::{ManagedOomPreference, Resources};
 use unit::defaults::group_path;
 use unit::manager::{self, Pid, Process};
 use unit::name::Name;
@@ -91,6 +91,8 @@ struct Group {
     starved: u64,
     /// What the files with its limits say.
     limits: [(&'static str, String); 6],
+    /// Applied `ManagedOOMPreference=` extended attribute state.
+    oom_preference: ManagedOomPreference,
 }
 
 #[derive(Default)]
@@ -129,6 +131,7 @@ impl Cgroups {
                 memory: None,
                 starved: 0,
                 limits: Resources::default().files(),
+                oom_preference: ManagedOomPreference::None,
             };
             self.units.insert(group.name.clone(), new);
         }
@@ -161,6 +164,10 @@ impl Cgroups {
                     .problems
                     .push(format!("cannot set {file} to {value}: {error}")),
             }
+        }
+        if known.oom_preference != group.resources.managed_oom.preference {
+            apply_oom_preference(&known.path, group.resources.managed_oom.preference);
+            known.oom_preference = group.resources.managed_oom.preference;
         }
         Ok(made)
     }
@@ -287,6 +294,24 @@ impl Cgroups {
                 self.units.remove(unit);
             }
         }
+    }
+}
+
+/// Mirrors systemd's `cgroup_oomd_xattr_apply`: sets `user.oomd_omit` or
+/// `user.oomd_avoid` to `"1"` and clears the other, ignoring filesystems
+/// without xattr support.
+fn apply_oom_preference(path: &str, preference: ManagedOomPreference) {
+    if preference == ManagedOomPreference::Omit {
+        let _ = sys::set_xattr(path, "user.oomd_omit", b"1");
+    }
+    if preference == ManagedOomPreference::Avoid {
+        let _ = sys::set_xattr(path, "user.oomd_avoid", b"1");
+    }
+    if preference != ManagedOomPreference::Avoid {
+        let _ = sys::remove_xattr(path, "user.oomd_avoid");
+    }
+    if preference != ManagedOomPreference::Omit {
+        let _ = sys::remove_xattr(path, "user.oomd_omit");
     }
 }
 
