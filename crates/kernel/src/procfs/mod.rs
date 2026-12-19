@@ -134,6 +134,10 @@ enum File {
         write: Option<Control>,
         ino: u64,
     },
+    Command {
+        which: system::Command,
+        ino: u64,
+    },
     Trigger {
         write: Control,
         ino: u64,
@@ -202,6 +206,8 @@ enum Entry {
     File(fn() -> String),
     /// A file that also takes writes, such as `/proc/sys/vm/drop_caches`.
     Control(fn() -> String, Control),
+    /// A command line with Linux's proc_dostring write semantics.
+    Command(system::Command),
     /// A file that takes nothing but writes.
     Trigger(Control),
     Own(Open),
@@ -225,6 +231,10 @@ impl Table {
             Entry::Control(text, write) => Node::File(File::System {
                 text,
                 write: Some(write),
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::Command(which) => Node::File(File::Command {
+                which,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::Trigger(write) => Node::File(File::Trigger {
@@ -359,6 +369,7 @@ impl Node {
             Node::Dir(Dir::Table(table)) => table.id << 8,
             Node::File(
                 File::System { ino, .. }
+                | File::Command { ino, .. }
                 | File::Trigger { ino, .. }
                 | File::Own { ino, .. }
                 | File::Limit { ino, .. }
@@ -393,6 +404,7 @@ impl Node {
             Node::File(File::System { write, .. }) => write.is_some(),
             Node::File(
                 File::Trigger { .. }
+                | File::Command { .. }
                 | File::Limit { .. }
                 | File::NextId { .. }
                 | File::Name { .. }
@@ -429,6 +441,7 @@ impl Node {
     fn text(self, view: &PidNs, opener: &Cred) -> Result<Vec<u8>> {
         match self {
             Node::File(File::NextId { whose, .. }) => Ok(whose.text().into_bytes()),
+            Node::File(File::Command { which, .. }) => Ok(which.line()),
             Node::File(File::System { text, .. }) => Ok(text().into_bytes()),
             Node::File(File::Limit { kind, .. }) => {
                 let limit = process::user_ns().limit(kind);
@@ -537,9 +550,12 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Table(_) | Dir::Confs(_) | Dir::Conf(..)) => {
                 !access.contains(Access::EXEC)
             }
-            Node::File(File::System { .. } | File::Trigger { .. } | File::Name { .. }) => {
-                process::cred().euid != 0
-            }
+            Node::File(
+                File::System { .. }
+                | File::Command { .. }
+                | File::Trigger { .. }
+                | File::Name { .. },
+            ) => process::cred().euid != 0,
             Node::File(File::NextId {
                 whose: NextId::Pid, ..
             }) => false,
@@ -883,6 +899,14 @@ impl FileOps for Opened {
                 write: Some(write), ..
             })
             | Node::File(File::Trigger { write, .. }) => write(buf)?,
+            Node::File(File::Command { which, .. }) => {
+                // Linux checks the writer too, even if root opened the file.
+                if self.inode.withholds(Access::WRITE) {
+                    return Err(Errno::EPERM);
+                }
+                which.write(offset, buf);
+                self.text.invalidate();
+            }
             Node::File(File::NextId { whose, .. }) => whose.set(buf)?,
             Node::File(File::Name { which, .. }) => which(&UtsNs::current()).set_line(buf)?,
             Node::File(File::NetSetting { write, .. }) => write(&Net::current(), buf)?,

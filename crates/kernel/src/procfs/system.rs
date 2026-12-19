@@ -692,7 +692,7 @@ static SYS_KERNEL: Table = Table {
                 |text| set_within(&KPTR_RESTRICT, 0..=2, text),
             ),
         ),
-        ("modprobe", Entry::Control(modprobe, set_modprobe)),
+        ("modprobe", Entry::Command(Command::Modprobe)),
         (
             "msg_next_id",
             Entry::NextId(NextId::Ipc(ipc::Object::Message)),
@@ -710,6 +710,7 @@ static SYS_KERNEL: Table = Table {
         ("panic_on_oops", Entry::Control(|| line(1), ignore)),
         ("ns_last_pid", Entry::NextId(NextId::Pid)),
         ("pid_max", Entry::File(|| line(PID_MAX as u64))),
+        ("poweroff_cmd", Entry::Command(Command::Poweroff)),
         ("printk", Entry::Control(printk, set_printk)),
         (
             "printk_devkmsg",
@@ -958,22 +959,47 @@ fn drop_caches(text: &[u8]) -> vfs::Result<()> {
     }
 }
 
-/// `/proc/sys/kernel/modprobe`: the program that loads modules, as it was
-/// last set. The kernel has no modules and never runs it.
-static MODPROBE: IrqSpinLock<Option<String>> = IrqSpinLock::new(None);
-
-fn modprobe() -> String {
-    let path = MODPROBE.lock().clone();
-    text(path.as_deref().unwrap_or("/sbin/modprobe"))
+/// Programs named in /proc/sys/kernel. The kernel has neither modules nor
+/// a request for an orderly shutdown, so it never runs either one.
+#[derive(Clone, Copy)]
+pub(super) enum Command {
+    Modprobe,
+    Poweroff,
 }
 
-fn set_modprobe(text: &[u8]) -> vfs::Result<()> {
-    /// `KMOD_PATH_LEN`.
-    const LONGEST: usize = 256;
-    let path = core::str::from_utf8(text).map_err(|_| abi::Errno::EINVAL)?;
-    let path: String = path.trim_end().chars().take(LONGEST - 1).collect();
-    *MODPROBE.lock() = Some(path);
-    Ok(())
+static COMMANDS: IrqSpinLock<[Option<Vec<u8>>; 2]> = IrqSpinLock::new([None, None]);
+
+impl Command {
+    fn default_path(self) -> &'static [u8] {
+        match self {
+            Self::Modprobe => b"/sbin/modprobe",
+            Self::Poweroff => b"/sbin/poweroff",
+        }
+    }
+
+    pub(super) fn line(self) -> Vec<u8> {
+        let mut line = COMMANDS.lock()[self as usize]
+            .clone()
+            .unwrap_or_else(|| self.default_path().to_vec());
+        line.push(b'\n');
+        line
+    }
+
+    /// Continue at the file position, dropping the old tail. Both
+    /// KMOD_PATH_LEN and POWEROFF_CMD_PATH_LEN include the final NUL.
+    pub(super) fn write(self, offset: u64, buf: &[u8]) {
+        const MAX: usize = 256 - 1;
+        let mut commands = COMMANDS.lock();
+        let path = commands[self as usize].get_or_insert_with(|| self.default_path().to_vec());
+        if buf.is_empty() || offset > path.len() as u64 {
+            return;
+        }
+        path.truncate(offset as usize);
+        let room = MAX - path.len();
+        let bytes = &buf[..buf.len().min(room)];
+        let end = bytes.iter().position(|b| matches!(b, 0 | b'\n'));
+        path.extend_from_slice(&bytes[..end.unwrap_or(bytes.len())]);
+    }
 }
 
 fn set_dmesg_restrict(text: &[u8]) -> vfs::Result<()> {
