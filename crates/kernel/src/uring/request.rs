@@ -404,6 +404,12 @@ impl Request {
             if freed.is_ok() {
                 return;
             }
+            // A timer that fired while we armed it set CALLED but could
+            // not queue work while we owned the request. Defer it just
+            // as if it had fired after we let go.
+            if self.waits_for(Waits::Timer) && self.ring.has(IORING_SETUP_DEFER_TASKRUN) {
+                return self.clone().leave();
+            }
             body = self.take_body();
             self.stop_timer();
         }

@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys, EINVAL, ENOENT};
+use cases::supervise::until;
 use cases::sys;
-use cases::uring::{brief, setup, sqe, Op, Ring, Sqe, Time};
+use cases::uring::{brief, setup, sq, sqe, Op, Ring, Sqe, Time};
 
 const EBADF: i32 = 9;
 const ETIME: i32 = 62;
@@ -334,6 +335,22 @@ fn timeouts() {
     }
 }
 
+/// A timer can fire while the submitting thread is still arming it.
+/// Even then, only GETEVENTS may run the deferred completion.
+fn deferred_timeouts() {
+    let flags = setup::SINGLE_ISSUER | setup::DEFER_TASKRUN | setup::TASKRUN_FLAG;
+    let ring = Ring::with(8, flags);
+    let now = Time::millis(0);
+    for _ in 0..32 {
+        ring.start(&[timeout(1, &now, 0, 0)]);
+        until("a deferred timeout", || {
+            expect(ring.ready(), 0, "no timeout before GETEVENTS");
+            ring.flags() & sq::TASKRUN != 0
+        });
+        expect(ring.wait().res, -ETIME, "the deferred timeout");
+    }
+}
+
 fn multishot_timeouts() {
     let ring = &Ring::new(64);
     let short = Time::millis(5);
@@ -517,6 +534,7 @@ fn main() {
     quiet();
     drain();
     timeouts();
+    deferred_timeouts();
     multishot_timeouts();
     removed_timeouts();
     linked_timeouts();
