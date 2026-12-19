@@ -208,9 +208,11 @@ $router iptables -I FORWARD -i to-left -j SET --add-set seen src --timeout 1 --e
 connects 10.83.2.2 80 || fail "SET stopped a packet"
 $router ipset test seen 10.83.1.2 || fail "SET missed the sender"
 ! $left ipset list seen 2> /dev/null || fail "a set crossed namespaces"
-sleep 1.1
-! $router ipset test seen 10.83.1.2 2> /dev/null || fail "an entry outlived its timeout"
+# A late segment of the connection would renew the entry. With the rule gone
+# nothing renews it, and a second is its whole life.
 $router iptables -D FORWARD 1
+sleep 1.5
+! $router ipset test seen 10.83.1.2 2> /dev/null || fail "an entry outlived its timeout"
 $router ipset destroy
 
 # ipset's own cases are lines of the expected status and a command.
