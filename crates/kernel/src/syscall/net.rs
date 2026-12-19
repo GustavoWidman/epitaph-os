@@ -1271,9 +1271,9 @@ fn receive_message(
         uaccess::copy_to_user(header.msg_name, &name[..copied])?;
         header.msg_namelen = whole as u32;
     }
-    let inq = socket
-        .settings()
-        .inq
+    // Only a stream can enable SO_INQ. Packet receives need no
+    // second look at the socket's settings after taking a message.
+    let inq = (socket.kind() == Kind::Stream && socket.settings().inq)
         .then(|| socket.readable_bytes().min(i32::MAX as usize) as i32);
     let (used, cut) = write_control(header, received, raw_flags, inq)?;
     header.msg_controllen = used as u64;
