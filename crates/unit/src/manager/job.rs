@@ -1,7 +1,7 @@
 //! Jobs: one change of one unit's state each, run when their ordering lets
 //! them.
 
-use super::{Action, Active, Manager, State, UnitId};
+use super::{Action, Active, Manager, Refusal, State, UnitId};
 use crate::config::{Dep, EmergencyAction, JobMode};
 use crate::load::Files;
 use crate::name::Name;
@@ -139,7 +139,6 @@ impl<F: Files> Manager<F> {
         names: &[Name],
         mode: JobMode,
     ) {
-        let mut results = Vec::new();
         let mut waiting = false;
         for name in names {
             let unit = self.unit(name);
@@ -149,38 +148,36 @@ impl<F: Files> Manager<F> {
             }
             .and_then(|()| self.plan(unit, self.kind_for(unit, request), mode));
             match planned {
-                Ok(jobs) => {
-                    let anchor = jobs.iter().find(|job| self.jobs[job].unit == unit);
-                    match (client, anchor) {
-                        (Some(client), Some(id)) => {
-                            let job = self.jobs.get_mut(id).expect("just planned");
+                Ok(id) => {
+                    if let Some(client) = client {
+                        if let Some(job) = self.jobs.get_mut(&id) {
                             job.clients.push(client);
                             waiting = true;
                         }
-                        // Nothing to do: the unit is as it was asked to be.
-                        _ => results.push((name.clone(), JobResult::Done)),
                     }
                 }
                 Err(problem) => {
                     self.log_unit(unit, 4, format!("cannot {request:?}: {problem}"));
-                    match client {
-                        Some(client) => self.actions.push(Action::Refused {
+                    if let Some(client) = client {
+                        self.actions.push(Action::Refused {
                             client,
                             name: name.clone(),
-                            problem,
-                        }),
-                        None => results.push((name.clone(), JobResult::Failed)),
+                            problem: problem.to_string(),
+                        });
                     }
                 }
             }
         }
-        if let (Some(client), true) = (client, !results.is_empty() || !waiting) {
-            self.actions.push(Action::Finished { client, results });
+        if let (Some(client), false) = (client, waiting) {
+            self.actions.push(Action::Finished {
+                client,
+                results: Vec::new(),
+            });
         }
     }
 
     /// Whether somebody outside may ask this of a unit.
-    fn allow(&self, unit: UnitId, request: Request, mode: JobMode) -> Result<(), String> {
+    fn allow(&self, unit: UnitId, request: Request, mode: JobMode) -> Result<(), Refusal> {
         let config = &self.units[unit].unit;
         let starts = matches!(
             request,
@@ -191,10 +188,10 @@ impl<F: Files> Manager<F> {
             Request::Stop | Request::Restart | Request::TryRestart | Request::ReloadOrRestart
         );
         if starts && config.refuse_manual_start || stops && config.refuse_manual_stop {
-            return Err("it may be requested by dependency only".to_string());
+            return Err(Refusal::OnlyByDependency);
         }
         if mode == JobMode::Isolate && !config.allow_isolate {
-            return Err("it may not be isolated".to_string());
+            return Err(Refusal::NoIsolation);
         }
         Ok(())
     }
@@ -205,17 +202,24 @@ impl<F: Files> Manager<F> {
     }
 
     fn kind_for(&self, unit: UnitId, request: Request) -> JobKind {
-        let down = self.active(unit).is_down();
+        let active = self.active(unit);
         match request {
             Request::Start => JobKind::Start,
             Request::Stop => JobKind::Stop,
             Request::Restart => JobKind::Restart,
             Request::Reload => JobKind::Reload,
             Request::VerifyActive => JobKind::VerifyActive,
-            Request::TryRestart if down => JobKind::Nothing,
+            Request::TryRestart if active.is_down() || active == Active::Deactivating => {
+                JobKind::Nothing
+            }
             Request::TryRestart => JobKind::Restart,
-            Request::ReloadOrRestart if down => JobKind::Start,
-            Request::ReloadOrRestart if self.can_reload(unit) => JobKind::Reload,
+            Request::ReloadOrRestart if self.can_reload(unit) => {
+                if active.is_up() {
+                    JobKind::Reload
+                } else {
+                    JobKind::Start
+                }
+            }
             Request::ReloadOrRestart => JobKind::Restart,
         }
     }
@@ -231,15 +235,34 @@ impl<F: Files> Manager<F> {
         }
     }
 
+    /// Jobs get numbers when planned, even those later dropped or merged.
+    /// Zero means no job in the unit's Job property.
+    pub(super) fn next_job_id(&mut self) -> JobId {
+        loop {
+            self.last_job = self.last_job.wrapping_add(1).max(1);
+            if !self.jobs.contains_key(&self.last_job) {
+                return self.last_job;
+            }
+        }
+    }
+
     /// Puts a planned job in place, merging it with the one its unit has.
     pub(super) fn install(
         &mut self,
+        id: JobId,
         unit: UnitId,
         kind: JobKind,
         irreversible: bool,
         ignore_order: bool,
     ) -> JobId {
-        if let Some(old) = self.units[unit].job {
+        // A nop (try-restart of an inactive unit) coexists with the
+        // ordinary job, even when that job is waiting to start it.
+        if kind == JobKind::Nothing {
+            if let Some(old) = self.units[unit].nop_job {
+                return old;
+            }
+            self.units[unit].nop_job = Some(id);
+        } else if let Some(old) = self.units[unit].job {
             match self.jobs[&old].kind.merge(kind) {
                 Some(merged) => {
                     let job = self.jobs.get_mut(&old).expect("installed");
@@ -259,8 +282,6 @@ impl<F: Files> Manager<F> {
                 None => self.finish_job_alone(old, JobResult::Canceled),
             }
         }
-        self.last_job += 1;
-        let id = self.last_job;
         let config = &self.units[unit].unit;
         let deadline = match config.job_timeout {
             INFINITY => None,
@@ -278,7 +299,9 @@ impl<F: Files> Manager<F> {
                 clients: Vec::new(),
             },
         );
-        self.units[unit].job = Some(id);
+        if kind != JobKind::Nothing {
+            self.units[unit].job = Some(id);
+        }
         self.queue.push_back(id);
         id
     }
@@ -454,12 +477,17 @@ impl<F: Files> Manager<F> {
         }
     }
 
-    fn finish_job_alone(&mut self, id: JobId, result: JobResult) {
+    pub(super) fn finish_job_alone(&mut self, id: JobId, result: JobResult) {
         let Some(job) = self.jobs.remove(&id) else {
             return;
         };
         let unit = job.unit;
-        self.units[unit].job = None;
+        if job.kind == JobKind::Nothing {
+            self.units[unit].nop_job = None;
+        } else {
+            self.units[unit].job = None;
+            self.units[unit].checking = false;
+        }
         self.reconsider_deferred = true;
         let verb = match job.kind {
             JobKind::Start | JobKind::VerifyActive | JobKind::ReloadOrStart => "started",
@@ -491,8 +519,6 @@ impl<F: Files> Manager<F> {
                 results: vec![(name.clone(), result)],
             });
         }
-        // An assertion or a lost race may leave a unit half way in checking.
-        self.units[unit].checking = false;
         self.doubts.push_back(unit);
         self.queue_neighbours(unit);
     }
