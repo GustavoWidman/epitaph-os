@@ -193,17 +193,33 @@ impl Directory {
         }
         #[cfg(all(target_os = "linux", feature = "crash-test"))]
         crate::crash_point("rotate");
+        // For the two cut points, hold each worker until its join so
+        // the test observes exactly zero or one completed state fence.
+        #[cfg(feature = "crash-test")]
+        let (release, start) = std::sync::mpsc::channel::<()>();
+        #[cfg(feature = "crash-test")]
+        let hold = ["overlap", "overlap-one"].iter().any(|point| {
+            std::path::Path::new(&format!("/run/systemd/journal/cut-{point}")).exists()
+        });
         let result = if overlap {
             // Only the old inode passes to the helper. The writer remains
             // the sole owner of directory changes, including quarantine.
             std::thread::Builder::new()
-                .spawn(move || writer.archive())
+                .spawn(move || {
+                    #[cfg(feature = "crash-test")]
+                    if hold {
+                        let _ = start.recv();
+                    }
+                    writer.archive()
+                })
                 .map(Some)
         } else {
             writer.archive().map(|()| None)
         };
         match result {
             Ok(worker) => Ok(worker.map(|worker| Closing {
+                #[cfg(feature = "crash-test")]
+                release,
                 worker,
                 target,
                 archive,
@@ -219,6 +235,8 @@ impl Directory {
 }
 
 pub(crate) struct Closing {
+    #[cfg(feature = "crash-test")]
+    release: std::sync::mpsc::Sender<()>,
     worker: std::thread::JoinHandle<io::Result<()>>,
     target: Target,
     archive: String,
@@ -232,6 +250,8 @@ impl Closing {
         dir: &Directory,
         stats: &mut crate::handoff::RotationStats,
     ) -> io::Result<()> {
+        #[cfg(feature = "crash-test")]
+        drop(self.release);
         let start = std::time::Instant::now();
         let result = self
             .worker

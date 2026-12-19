@@ -135,6 +135,7 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
     }
     drop(store);
     rollover(dir, settings);
+    overlap(dir, settings, reader);
     pressure(dir, settings);
     let mut private = settings;
     private.access.group = None;
@@ -161,7 +162,20 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
     )
     .is_err());
     inherited_acl(dir, settings);
-    deny_acl_writes();
+    // Set up two dirty files while user ACLs can still be installed.
+    let failures = dir.join("failed-closes");
+    fs::create_dir(&failures).unwrap();
+    let mut dirty = Store::open(
+        &File::open(&failures).unwrap(),
+        Location::Persistent,
+        settings,
+        1,
+    )
+    .unwrap()
+    .unwrap();
+    write(&mut dirty, 1, 5, Origin::Manager, Target::System);
+    write(&mut dirty, 2, 5, sender(1000), Target::User(1000));
+    deny(libc::SYS_fsetxattr);
     let fallback = dir.join("fallback");
     fs::create_dir(&fallback).unwrap();
     let root = File::open(&fallback).unwrap();
@@ -176,15 +190,30 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
     let tree = fallback.join("var/log/journal").join(&machine);
     assert_eq!(fs::read_dir(&tree).unwrap().count(), 1);
     check(&tree.join("system.journal"), group, 0o640);
+
+    // Both workers inherit this filter. Failure of the oldest data
+    // fence must neither acknowledge rotation nor detach the other.
+    deny(libc::SYS_fdatasync);
+    assert_eq!(
+        dirty.rotate(clock(3).realtime).unwrap_err().raw_os_error(),
+        Some(libc::EOPNOTSUPP)
+    );
+    assert_eq!(dirty.stats().archive_joins, 2);
+    let tree = failures.join("var/log/journal").join(machine);
+    assert_eq!(fs::read_dir(&tree).unwrap().count(), 2);
+    for entry in fs::read_dir(&tree).unwrap() {
+        let file = entry.unwrap().path();
+        assert_eq!(file.extension().unwrap(), "journal~");
+        assert_eq!(fs::read(file).unwrap()[16], 1);
+    }
 }
 
-// Inject filesystem ACL refusal into this final, single-process case only.
-// All other operations, including the protected system write, run normally.
-fn deny_acl_writes() {
+// The final cases restrict only this test process and its workers.
+fn deny(syscall: libc::c_long) {
     let insn = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let mut filters = [
         insn(0x20, 0, 0, 0), // seccomp_data.nr
-        insn(0x15, 0, 1, libc::SYS_fsetxattr as u32),
+        insn(0x15, 0, 1, syscall as u32),
         insn(
             0x06,
             0,
@@ -205,6 +234,55 @@ fn deny_acl_writes() {
             0
         );
     }
+}
+
+// Force several automatic rotations inside one unpublished batch. Check
+// the oldest fence at the bound and the remaining fences at publication.
+fn overlap(dir: &Path, mut settings: Settings, reader: &str) {
+    let base = dir.join("overlap");
+    fs::create_dir(&base).unwrap();
+    let root = File::open(&base).unwrap();
+    let tree = base
+        .join("var/log/journal")
+        .join(settings.machine.to_string());
+    settings.config.max_file_age = 1;
+    let mut store = Store::open(&root, Location::Persistent, settings, 1)
+        .unwrap()
+        .unwrap();
+    for n in 1..=4 {
+        let field = format!("MESSAGE=overlap-{n}");
+        store
+            .append_in_batch(n, clock(2 * n), 5, Origin::Manager, [field.as_bytes()])
+            .unwrap()
+            .maintenance
+            .unwrap();
+        assert_eq!(store.stats().rotations, n - 1);
+        assert_eq!(store.stats().archive_joins, n.saturating_sub(3));
+    }
+    assert_eq!(store.stats().spare_misses, 3);
+    store.post_change(clock(9).realtime).unwrap();
+    assert_eq!(store.stats().archive_joins, 3);
+    store.sync(clock(10).realtime).unwrap();
+    let mut messages = Vec::new();
+    for entry in fs::read_dir(&tree).unwrap() {
+        let path = entry.unwrap().path();
+        let state = if path.ends_with("system.journal") {
+            0
+        } else {
+            2
+        };
+        assert_eq!(fs::read(&path).unwrap()[16], state);
+        let file = format!("--file={}", path.display());
+        run(reader, &[&file, "--verify"]);
+        messages.push(run(reader, &[&file, "-o", "cat"]));
+    }
+    messages.sort();
+    assert_eq!(
+        messages,
+        (1..=4)
+            .map(|n| format!("overlap-{n}\n").into_bytes())
+            .collect::<Vec<_>>()
+    );
 }
 
 fn rollover(dir: &Path, mut settings: Settings) {

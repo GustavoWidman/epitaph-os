@@ -1,6 +1,6 @@
 //! One runtime or persistent store, owned exclusively by the writer.
 mod migrate;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::thread::JoinHandle;
@@ -19,6 +19,10 @@ use unit::journal::{Id, Origin};
 use unit::manager::Clock;
 
 const MAX_USERS: usize = 64;
+// One older fence and its successor can run together. Each keeps a
+// mapping, an encoder cache and a thread stack, even on a stalled disk.
+// Rotating all user journals must not create one worker per user.
+const MAX_CLOSING: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Location {
@@ -51,8 +55,8 @@ pub struct Store {
     settings: Settings,
     metrics: Metrics,
     files: BTreeMap<Target, Active>,
-    // At most one archive may overlap writes, only within a single batch.
-    closing: Option<Closing>,
+    // Ordered by the durable rename. No worker survives a batch barrier.
+    closing: VecDeque<Closing>,
     // At most one unnamed inode. A slow or unsupported preparation
     // never holds up the next append or sync.
     spare: Option<Spare>,
@@ -133,7 +137,7 @@ impl Store {
             settings,
             metrics,
             files: BTreeMap::new(),
-            closing: None,
+            closing: VecDeque::new(),
             spare: None,
             stats: RotationStats::default(),
             timer: Timer::default(),
@@ -156,15 +160,27 @@ impl Store {
         self.stats
     }
 
-    fn finish_archive(&mut self) -> io::Result<()> {
-        if let Some(closing) = self.closing.take() {
-            closing.finish(&self.dir, &mut self.stats)?;
+    fn finish_oldest(&mut self) -> io::Result<()> {
+        let closing = self.closing.pop_front().unwrap();
+        closing.finish(&self.dir, &mut self.stats)
+    }
+
+    fn finish_archives(&mut self) -> io::Result<()> {
+        // Even if a fence or its quarantine fails, drain every worker.
+        // Keep the earliest error for the publisher.
+        let mut result = Ok(());
+        while !self.closing.is_empty() {
+            result = result.and(self.finish_oldest());
+            #[cfg(feature = "crash-test")]
+            if self.closing.len() == 1 && result.is_ok() {
+                crate::crash_point("overlap-one");
+            }
         }
-        Ok(())
+        result
     }
 
     pub fn vacuum(&mut self, now: u64) -> io::Result<()> {
-        self.finish_archive()?;
+        self.finish_archives()?;
         // Reclaim speculation before considering any archived history.
         if self.spare.as_ref().is_some_and(|s| s.worker.is_finished()) {
             self.spare = None;
@@ -224,15 +240,25 @@ impl Store {
         self.retire(target, now, false)
     }
 
-    fn retire(&mut self, target: Target, now: u64, replacing: bool) -> io::Result<()> {
-        self.finish_archive()?;
+    fn retire(&mut self, target: Target, now: u64, concurrent: bool) -> io::Result<()> {
+        let overlap = concurrent && self.location == Location::Persistent;
+        if !overlap {
+            self.finish_archives()?;
+        } else if self.closing.len() == MAX_CLOSING {
+            self.finish_oldest()?;
+        }
         self.check_directory()?;
         if let Some(file) = self.files.remove(&target) {
             // A rename preserves both the file count and allocated blocks.
             // Empty files are removed. Retention needs the new archive age.
             let usage = self.usage.take();
-            let overlap = replacing && self.location == Location::Persistent;
-            self.closing = self.dir.retire(target, file.writer, now, overlap)?;
+            if let Some(closing) = self.dir.retire(target, file.writer, now, overlap)? {
+                self.closing.push_back(closing);
+                #[cfg(feature = "crash-test")]
+                if self.closing.len() == 2 {
+                    crate::crash_point("overlap");
+                }
+            }
             self.stats.rotations += u64::from(file.last != 0);
             if file.last != 0 && self.settings.config.retention == 0 {
                 if let Some((usage, _)) = usage {
@@ -244,10 +270,16 @@ impl Store {
     }
 
     pub fn rotate(&mut self, now: u64) -> io::Result<()> {
-        self.finish_archive()?;
+        self.finish_archives()?;
+        let concurrent = self.files.len() > 1;
+        let mut result = Ok(());
         while let Some(&target) = self.files.keys().next() {
-            self.rotate_one(target, now)?;
+            result = self.retire(target, now, concurrent);
+            if result.is_err() {
+                break;
+            }
         }
+        result.and(self.finish_archives())?;
         self.timer.sync = None;
         self.maintain(now)
     }
@@ -398,7 +430,7 @@ impl Store {
         let mut done = self.append_in_batch(sequence, clock, priority, origin, fields)?;
         done.maintenance = done
             .maintenance
-            .and(self.finish_archive())
+            .and(self.finish_archives())
             .and_then(|()| self.poll(clock));
         Ok(done)
     }
@@ -497,7 +529,7 @@ impl Store {
     ) -> io::Result<()> {
         // Publication and sync both complete a batch. A failed old file
         // fence must reach the caller even if its replacement is healthy.
-        self.finish_archive()?;
+        self.finish_archives()?;
         for (&target, active) in &mut self.files {
             if let Err(error) = action(&mut active.writer) {
                 self.isolate(target, now)?;
@@ -532,7 +564,7 @@ impl Drop for Store {
     fn drop(&mut self) {
         // An unrelated append error can discard this store before the
         // batch ends. Never let a closer outlive the store on fallback.
-        let _ = self.finish_archive();
+        let _ = self.finish_archives();
         // Relinquishing /var must release the worker's descriptors too.
         if let Some(spare) = self.spare.take() {
             let _ = spare.worker.join();

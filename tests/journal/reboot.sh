@@ -43,6 +43,7 @@ write-$old"
 fi
 case " $(cat /proc/cmdline) " in
     *" journal.idle=1 "*) set -- spare link ;;
+    *" journal.overlap=1 "*) set -- append overlap overlap-one ;;
     *) set -- append rotate archive copy ;;
 esac
 if [ "$cut" = yes ]; then
@@ -60,13 +61,18 @@ if [ "$cut" = yes ]; then
     for point in "$@"; do
         if [ "$point" = copy ]; then journalctl --relinquish-var; fi
         case $point in spare|link) journalctl --rotate ;; esac
+        case $point in
+            overlap|overlap-one)
+                echo "$point" | setpriv --reuid 1000 --regid users --clear-groups systemd-cat -t user-checkpoint
+                ;;
+        esac
         echo "$point" | systemd-cat -t checkpoint
         journalctl --sync
         trigger=/run/systemd/journal/cut-$point
         touch "$trigger"
         case $point in
             append) echo tail | systemd-cat -t uncommitted ;;
-            rotate) if journalctl --rotate; then exit 1; fi ;;
+            rotate|overlap|overlap-one) if journalctl --rotate; then exit 1; fi ;;
             # Cross the DATA occupancy limit with distinct messages to
             # rotate while the writer still has a replacement to fill.
             archive) seq 1 3500 | systemd-cat -t uncommitted ;;
@@ -90,6 +96,11 @@ if [ "$cut" = yes ]; then
             copy) if journalctl --flush; then exit 1; fi ;;
         esac
         restarted
+        case $point in
+            overlap|overlap-one)
+                test "$(journalctl -D "$dir" -t user-checkpoint -o cat | tail -1)" = "$point"
+                ;;
+        esac
         # Unacknowledged in-flight entries are reported once on recovery.
         journalctl --sync || journalctl --sync
         test "$(journalctl -t checkpoint -o cat | tail -1)" = "$point"
@@ -104,6 +115,10 @@ if [ -f "$root/crashed" ]; then
     test "$(journalctl -D "$dir" -t checkpoint -o cat)" = "$(printf '%s\n' "$@")"
     if [ "$1" = spare ]; then
         test "$(journalctl -D "$dir" -t idle-link -o cat)" = "$(seq 1 "$(cat "$root/linked")")"
+    fi
+    if [ "$2" = overlap ]; then
+        test "$(journalctl -D "$dir" -t user-checkpoint -o cat)" = "$(printf '%s\n' overlap overlap-one)"
+        for file in "$dir"/user-1000@*.journal; do journalctl --verify --file="$file"; done
     fi
     # The writer kills preserve verifiable files. A power cut can
     # additionally tear an ONLINE tail. Check its synced prefix below.

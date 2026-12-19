@@ -44,11 +44,13 @@ pub(super) fn run(
         "build/journal-reboot"
     });
     let mut passed = 0;
-    // A fresh supervisor for the idle cuts keeps exponential restart
-    // backoff from consuming the original guest test's deadline.
-    let normal = boots.iter().map(|boot| (boot, false));
-    let idle_cuts = boots.iter().filter(|_| cut).map(|boot| (boot, true));
-    for (first, idle) in normal.chain(idle_cuts) {
+    // A fresh supervisor per group keeps exponential restart backoff
+    // from consuming the guest test's deadline.
+    let groups: &[&str] = if cut { &["", "idle", "overlap"] } else { &[""] };
+    for (first, group) in groups
+        .iter()
+        .flat_map(|&group| boots.iter().map(move |b| (b, group)))
+    {
         for second in &boots {
             if first.target != second.target
                 || (first.kernel != second.kernel
@@ -58,7 +60,11 @@ pub(super) fn run(
             {
                 continue;
             }
-            let suffix = if idle { "-idle" } else { "" };
+            let suffix = if group.is_empty() {
+                String::new()
+            } else {
+                format!("-{group}")
+            };
             let pair = format!("{}-to-{}{suffix}", first.id(), second.id());
             if list {
                 println!("{pair}");
@@ -76,7 +82,11 @@ pub(super) fn run(
                 } else {
                     phase
                 };
-                let extra = if idle { " journal.idle=1" } else { "" };
+                let extra = if group.is_empty() {
+                    String::new()
+                } else {
+                    format!(" journal.{group}=1")
+                };
                 machine.variant.options = Some(format!("journal.phase={mode}{extra}"));
                 let work = root.join(phase);
                 let log = root.join(format!("{phase}.log"));
