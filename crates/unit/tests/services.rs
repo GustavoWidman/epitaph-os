@@ -132,6 +132,110 @@ fn forking_fails_with_its_first_process() {
     assert_eq!(world.result("a.service"), "timeout");
 }
 
+const BUS_NAME: &str = "org.example.Daemon";
+
+fn dbus_service(extra: &str) -> World {
+    let mut world = world(&format!(
+        "BusName={BUS_NAME}\nExecStart=/daemon\nTimeoutStartSec=5\n{extra}"
+    ));
+    world.tree.unit(
+        "dbus.socket",
+        "[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream=/run/dbus/system_bus_socket",
+    );
+    world
+        .tree
+        .unit("dbus.service", &service("ExecStart=/daemon"));
+    world.start("a.service");
+    world
+}
+
+#[test]
+fn dbus_waits_for_ownership_before_running_start_post() {
+    let mut world = dbus_service("Type=dbus\nExecStartPost=/sleep 1");
+    assert_eq!(world.state("a.service"), "activating (start)");
+    assert_eq!(world.state("dbus.socket"), "active (listening)");
+    assert!(!world.manager.bus_running());
+    let pid = world.main_pid("a.service");
+    world.bus_owner(BUS_NAME, None, false);
+    world.pass(4.0);
+    assert!(world.finished.is_empty());
+    world.bus_owner(BUS_NAME, Some(pid), true);
+    assert_eq!(world.state("a.service"), "activating (start-post)");
+    world.pass(1.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    assert_eq!(world.main_pid("a.service"), pid);
+    world.bus_owner(BUS_NAME, None, true);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    assert_eq!(world.result("a.service"), "success");
+    assert!(world.bus_names.is_empty());
+}
+
+#[test]
+fn dbus_start_times_out_without_a_bus_or_an_owner() {
+    let mut world = dbus_service("");
+    assert_eq!(world.property("a.service", "Type"), "dbus");
+    world.pass(5.0);
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    assert_eq!(world.result("a.service"), "timeout");
+    assert!(world.bus_names.is_empty());
+}
+
+#[test]
+fn a_disconnected_bus_does_not_take_down_a_service() {
+    let mut world = dbus_service("");
+    let pid = world.main_pid("a.service");
+    world.connect("dbus.socket");
+    assert!(world.manager.bus_running());
+    world.reconnect_bus();
+    world.bus_owner(BUS_NAME, Some(pid), false);
+    world.stop("dbus.service");
+    assert!(!world.manager.bus_running());
+    world.bus_names.clear();
+    world.pass(10.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    world.connect("dbus.socket");
+    assert!(world.manager.bus_running());
+    world.reconnect_bus();
+    world.bus_owner(BUS_NAME, None, false);
+    world.pass(1.5);
+    assert_eq!(world.state("a.service"), "active (running-revalidating)");
+    world.bus_owner(BUS_NAME, Some(pid), true);
+    world.pass(3.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    world.bus_owner(BUS_NAME, None, false);
+    world.pass(1.0);
+    world.bus_owner(BUS_NAME, None, false);
+    world.pass(0.999);
+    assert_eq!(world.state("a.service"), "active (running-revalidating)");
+    world.pass(0.001);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+}
+
+#[test]
+fn a_bus_name_does_not_replace_notify_readiness_or_a_known_main_pid() {
+    let mut world = started("Type=notify\nBusName=org.example.Daemon\nExecStart=/daemon");
+    let pid = world.main_pid("a.service");
+    assert_eq!(world.property("a.service", "BusName"), BUS_NAME);
+    world.bus_owner(BUS_NAME, Some(pid + 1), true);
+    assert_eq!(world.state("a.service"), "activating (start)");
+    world.notify("a.service", "READY=1");
+    world.bus_owner(BUS_NAME, None, true);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.main_pid("a.service"), pid);
+}
+
+#[test]
+fn a_bus_owner_supplies_a_missing_main_pid() {
+    let mut world = started("Type=forking\nBusName=org.example.Daemon\nExecStart=/fork");
+    let daemon = world.running("a.service")[0].pid;
+    assert_eq!(world.property("a.service", "MainPID"), "0");
+    world.bus_owner(BUS_NAME, Some(daemon), true);
+    assert_eq!(world.main_pid("a.service"), daemon);
+    world.exit("a.service", Exit::SUCCESS);
+    assert!(world.bus_names.is_empty());
+}
+
 #[test]
 fn notify_is_up_when_it_says_so() {
     let mut world = started("Type=notify\nExecStart=/daemon");

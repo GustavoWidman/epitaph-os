@@ -279,6 +279,16 @@ pub enum Action {
     WriteStamp {
         name: Name,
     },
+    /// Follow this service's name on the system bus, or stop following it.
+    WatchBusName {
+        unit: UnitId,
+        name: Option<String>,
+    },
+    /// Ask the driver for the process behind this unique name.
+    BusNamePid {
+        unit: UnitId,
+        owner: String,
+    },
     /// Reads the process ID a daemon left. Answered by [`Event::PidFile`].
     ReadPidFile {
         unit: UnitId,
@@ -495,6 +505,17 @@ pub enum Event {
     Stamp {
         unit: UnitId,
         realtime: Option<Usec>,
+    },
+    /// A signal is definitive. A lookup after reconnect may find a service
+    /// that has yet to reconnect itself.
+    BusName {
+        unit: UnitId,
+        owner: Option<String>,
+        from_signal: bool,
+    },
+    BusNamePid {
+        unit: UnitId,
+        pid: Pid,
     },
     PidFile {
         unit: UnitId,
@@ -795,6 +816,12 @@ impl<F: Files> Manager<F> {
             Event::Unwatched { unit, problem } => self.path_unwatched(unit, &problem),
             Event::Device { unit, present } => self.device_found(unit, present),
             Event::Stamp { unit, realtime } => self.timer_stamp(unit, realtime),
+            Event::BusName {
+                unit,
+                owner,
+                from_signal,
+            } => self.service_bus_name(unit, owner, from_signal),
+            Event::BusNamePid { unit, pid } => self.service_bus_pid(unit, pid),
             Event::PidFile { unit, pid } => self.service_pid_file(unit, pid),
             Event::Mounts(mounts) => self.mounts_changed(&mounts),
         }
@@ -1057,6 +1084,7 @@ impl<F: Files> Manager<F> {
                 slice_filter_changed |= name.kind() == Kind::Slice
                     && self.units[unit].unit.resources.ip != fresh.resources.ip;
                 self.units[unit].unit = fresh;
+                self.update_bus_watch(unit);
                 self.report_load(unit);
                 if limited {
                     limits.push(unit);

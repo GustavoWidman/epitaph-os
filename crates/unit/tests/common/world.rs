@@ -51,6 +51,7 @@ pub struct World {
     pub holds: bool,
     pub devices: Vec<String>,
     pub pid_files: BTreeMap<String, Pid>,
+    pub bus_names: BTreeMap<UnitId, String>,
     pub mounts: Vec<String>,
     pub listening: Vec<String>,
     pub watched: Vec<String>,
@@ -99,6 +100,7 @@ impl World {
             holds: true,
             devices: Vec::new(),
             pid_files: BTreeMap::new(),
+            bus_names: BTreeMap::new(),
             mounts: Vec::new(),
             listening: Vec::new(),
             watched: Vec::new(),
@@ -285,6 +287,18 @@ impl World {
             }
             Action::WriteStamp { name } => {
                 self.stamps.insert(name.to_string(), self.clock.realtime);
+            }
+            Action::WatchBusName { unit, name } => match name {
+                Some(name) => {
+                    self.bus_names.insert(unit, name);
+                }
+                None => {
+                    self.bus_names.remove(&unit);
+                }
+            },
+            Action::BusNamePid { unit, owner } => {
+                let pid = owner.strip_prefix(":1.")?.parse().ok()?;
+                return Some(Event::BusNamePid { unit, pid });
             }
             Action::ReadPidFile { unit, path } => {
                 return Some(Event::PidFile {
@@ -544,6 +558,29 @@ impl World {
             mode,
         });
         self.settle();
+    }
+
+    /// The simulated bus gives process N the unique name :1.N.
+    pub fn bus_owner(&mut self, name: &str, pid: Option<Pid>, from_signal: bool) {
+        let (&unit, _) = self
+            .bus_names
+            .iter()
+            .find(|(_, n)| *n == name)
+            .expect("watched name");
+        self.event(Event::BusName {
+            unit,
+            owner: pid.map(|pid| format!(":1.{pid}")),
+            from_signal,
+        });
+        self.settle();
+    }
+
+    pub fn reconnect_bus(&mut self) {
+        self.bus_names = self
+            .manager
+            .bus_names()
+            .map(|(id, name)| (id, name.into()))
+            .collect();
     }
 
     pub fn start(&mut self, name: &str) {
