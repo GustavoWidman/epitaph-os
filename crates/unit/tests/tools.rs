@@ -486,6 +486,35 @@ impl System for Machine {
     }
 }
 
+#[test]
+fn systemctl_selects_the_manager_before_parsing_its_commands() {
+    let other = |line: &str| {
+        systemctl::other_manager(
+            &line
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
+    };
+    for line in [
+        "--user is-system-running",
+        "status --machine=box",
+        "--machine box list-units",
+        "-M visitor@ status",
+        "-qMbox status",
+    ] {
+        assert!(other(line), "{line}");
+    }
+    for line in [
+        "--system status",
+        "show -pMainPID",
+        "show --property --user",
+        "status -- -Mbox",
+    ] {
+        assert!(!other(line), "{line}");
+    }
+}
+
 fn call(line: &str) -> Result<Call, String> {
     let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
     systemctl::parse(&arguments)

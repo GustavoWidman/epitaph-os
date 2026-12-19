@@ -47,6 +47,13 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
         eprintln!("journalctl: cannot open an external journal: {error}");
         return 1;
     }
+    if name == "systemctl" && unit::systemctl::other_manager(arguments) {
+        let error = Command::new("/etc/epitaph/systemctl")
+            .args(arguments)
+            .exec();
+        eprintln!("systemctl: cannot run systemd's systemctl: {error}");
+        return 1;
+    }
     let request: Vec<String> = std::iter::once(name.to_string())
         .chain(arguments.iter().cloned())
         .collect();

@@ -111,6 +111,8 @@ in
 
     # Journal directories supplied by the caller use systemd's disk format.
     environment.etc."epitaph/journalctl".source = "${pkgs.systemd}/bin/journalctl";
+    # User managers and container machines are handled by systemd's own systemctl.
+    environment.etc."epitaph/systemctl".source = "${pkgs.systemd}/bin/systemctl";
     # Dynamically linked helper that opens PAM sessions for the static manager.
     environment.etc."epitaph/pam".source = "${pamHelper}/bin/epitaph-pam";
 
