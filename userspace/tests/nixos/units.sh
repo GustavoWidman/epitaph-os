@@ -11,6 +11,18 @@ check 'nginx: worker process'
 
 journalctl -u sshd --no-pager > /tmp/said
 check 'sshd\[[0-9]*\]: Server listening on 0.0.0.0 port 22'
+# Status is public, but its log lines have the same readers as journalctl.
+systemctl status sshd -n 100 --no-pager > /tmp/said
+check 'Server listening on 0.0.0.0 port 22'
+/run/current-system/sw/bin/setpriv --reuid visitor --regid users --clear-groups systemctl status sshd -n 100 --no-pager > /tmp/said
+check ' Active: active (running)'
+if grep -q 'Server listening' /tmp/said; then
+    echo "status exposed sshd's journal to visitor"
+    exit 1
+fi
+/run/current-system/sw/bin/setpriv --reuid visitor --regid users --groups systemd-journal systemctl status sshd -n 100 --no-pager > /tmp/said
+check 'Server listening on 0.0.0.0 port 22'
+
 systemctl show nginx -p User,Type,MainPID > /tmp/said
 check '^User=nginx$'
 check "^MainPID=$(cat /run/nginx/nginx.pid)$"

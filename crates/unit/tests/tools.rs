@@ -483,8 +483,8 @@ impl System for Machine {
         0
     }
 
-    fn journal(&self) -> &Journal {
-        &self.journal
+    fn journal(&self) -> Option<&Journal> {
+        Some(&self.journal)
     }
 
     fn boot_id(&self) -> &str {

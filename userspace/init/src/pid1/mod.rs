@@ -804,6 +804,7 @@ impl Init {
                 let reply = query.answer(
                     &mut self.manager,
                     &Machine {
+                        client,
                         stored: &self.stored,
                         cgroups: &self.cgroups,
                         log: &self.log,
@@ -930,6 +931,7 @@ fn unit_behind(children: &HashMap<Pid, UnitId>, manager: &Manager<Disk>, pid: Pi
 
 /// What `systemctl` shows beyond what the manager knows.
 struct Machine<'a> {
+    client: &'a Client,
     stored: &'a HashMap<Name, Vec<(OwnedFd, String)>>,
     cgroups: &'a Cgroups,
     log: &'a Log,
@@ -954,8 +956,8 @@ impl systemctl::System for Machine<'_> {
         self.stored.get(unit).map_or(0, Vec::len)
     }
 
-    fn journal(&self) -> &Journal {
-        &self.log.journal
+    fn journal(&self) -> Option<&Journal> {
+        self.client.can_read_journal().then_some(&self.log.journal)
     }
 
     fn boot_id(&self) -> &str {
