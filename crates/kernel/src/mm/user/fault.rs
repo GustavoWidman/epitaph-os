@@ -117,8 +117,11 @@ impl AddressSpace {
             self.grow_stack(addr)?;
             resolved = self.resolve(addr, access, check_protection, &mut outcome);
         }
-        self.counts.take(outcome.gone);
+        // What came first: a page may come and go in one fault, as one that
+        // swap gives back read-only and is copied for a store, here where
+        // nothing else of its kind may be in memory.
         self.counts.bring(outcome.come);
+        self.counts.take(outcome.gone);
         if outcome.missing.is_some() {
             self.missing = outcome.missing;
         }
