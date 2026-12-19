@@ -248,6 +248,8 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
             signal_handlers: handlers,
         };
         let child = Process::new(identity.clone(), birth);
+        let randomized = parent.state.lock().randomized;
+        child.state.lock().randomized = randomized;
         job::inherit(parent, &child);
         child.oom.inherit(&parent.oom);
         // The death signal starts afresh.

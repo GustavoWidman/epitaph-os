@@ -773,12 +773,13 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<String> {
         None => (0, -1),
     };
     let mut out = format!(
-        "{} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 {} {} {} {} {} {} {} {} {} {nice} {threads} 0 {start} {} {resident}",
+        "{} ({comm}) {} {} {} {} {terminal} {foreground} {} {} {} {} {} {} {} {} {} {} {nice} {threads} 0 {start} {} {resident}",
         number(process, pid, view),
         thread::state(process, own_task.as_ref()).0,
         process.ppid(view),
         view.shown(group.pgid),
         view.shown(group.sid),
+        process.task_flags(pid),
         own.events.faults.minor,
         children.events.faults.minor,
         own.events.faults.major,

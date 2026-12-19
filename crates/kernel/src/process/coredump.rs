@@ -178,8 +178,6 @@ impl Choice {
 
 /// A process that dumps core.
 pub(super) struct Dump {
-    /// The thread that writes the file.
-    writer: Pid,
     /// `SIGKILL` came.
     killed: bool,
     /// The other threads, which wait until it is written.
@@ -222,7 +220,7 @@ impl Standing {
 /// short, so that no signal interrupts what it waits for.
 pub(super) fn goes_on(thread: &Thread) -> bool {
     let state = thread.process().state.lock();
-    (state.dump.as_ref()).is_some_and(|dump| dump.writer == thread.tid() && !dump.killed)
+    state.dump_writer == Some(thread.tid()) && state.dump.as_ref().is_some_and(|dump| !dump.killed)
 }
 
 /// Has the calling thread, which is about to end, wait while its process
@@ -230,11 +228,11 @@ pub(super) fn goes_on(thread: &Thread) -> bool {
 pub(super) fn park(task: &Arc<Task>) {
     let thread = task.user().expect("a user task");
     let process = thread.process();
-    let waits = |dump: &mut Option<Box<Dump>>| {
-        (dump.as_mut()).is_some_and(|dump| dump.writer != thread.tid())
-    };
-    if !waits(&mut process.state.lock().dump) {
-        return;
+    {
+        let state = process.state.lock();
+        if state.dump.is_none() || state.dump_writer == Some(thread.tid()) {
+            return;
+        }
     }
     // SAFETY: the thread's own frame stays until it has ended.
     let standing = Standing::own(task, unsafe { &*task.trap_frame() });
@@ -369,8 +367,8 @@ fn begin(process: &Process, writer: Pid, signal: Signal) -> bool {
             signal,
             core: false,
         });
+        state.dump_writer = Some(writer);
         state.dump = Some(Box::new(Dump {
-            writer,
             killed: false,
             threads: Vec::new(),
         }));

@@ -471,6 +471,13 @@ pub fn watchpoints_hang() -> bool {
     crate::emulated()
 }
 
+/// Field 9 of a task's stat file, after its parenthesized name.
+pub fn task_flags(path: &str) -> u32 {
+    let stat = must(std::fs::read_to_string(path), path);
+    let fields = stat.rsplit_once(") ").unwrap().1;
+    must(fields.split_whitespace().nth(9 - 3).unwrap().parse(), path)
+}
+
 /// The letter that `/proc/<pid>/stat` shows for the state of `pid`.
 pub fn state_of(pid: Pid) -> char {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();

@@ -433,6 +433,10 @@ struct State {
     lingering: Vec<Pid>,
     /// Every thread has ended.
     over: bool,
+    /// Whether the program started with address randomization.
+    randomized: bool,
+    /// The thread that began a core dump. Its flag outlives the dump.
+    dump_writer: Option<Pid>,
     /// The process dumps core.
     dump: Option<Box<coredump::Dump>>,
 }
@@ -651,6 +655,8 @@ impl Process {
                 tracer: None,
                 lingering: Vec::new(),
                 over: false,
+                randomized: false,
+                dump_writer: None,
                 dump: None,
             }),
             pending: IrqSpinLock::new(Pending::default()),
@@ -857,6 +863,27 @@ impl Process {
             Life::Exiting(status) | Life::Zombie(status) => Some(status),
             Life::Running | Life::Stopped(_) => None,
         }
+    }
+
+    /// The flags of one task in field 9 of its stat file. Exec makes the
+    /// caller the leader, so every other thread is still as clone left it.
+    pub fn task_flags(&self, tid: Pid) -> u32 {
+        const PF_FORKNOEXEC: u32 = 0x40;
+        const PF_DUMPCORE: u32 = 0x200;
+        const PF_RANDOMIZE: u32 = 0x0040_0000;
+
+        let state = self.state.lock();
+        let mut flags = 0;
+        if tid != self.pid() || !self.did_exec.load(Ordering::Relaxed) {
+            flags |= PF_FORKNOEXEC;
+        }
+        if state.dump_writer == Some(tid) {
+            flags |= PF_DUMPCORE;
+        }
+        if state.randomized {
+            flags |= PF_RANDOMIZE;
+        }
+        flags
     }
 
     /// Whether its core dump is being written.

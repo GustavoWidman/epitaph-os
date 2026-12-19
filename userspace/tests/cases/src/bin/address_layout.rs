@@ -26,22 +26,25 @@ const PARTS: [&str; 5] = [
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("show") {
+        const PF_RANDOMIZE: u32 = 0x0040_0000;
+        let flags = cases::trace::task_flags("/proc/self/stat");
+        println!("{}", flags & PF_RANDOMIZE != 0);
         return println!("{:?}", addresses());
     }
     set(RANDOMIZE, "2");
     let moves = PARTS.len() - usize::from(!position_independent());
-    for (part, places) in PARTS.iter().zip(runs()).take(moves) {
+    for (part, places) in PARTS.iter().zip(runs(true)).take(moves) {
         // Two of eight may share an address, of the few there are for a heap.
         if places.len() < RUNS - 1 {
             fail(format!("{part} was at {places:x?} in {RUNS} runs"));
         }
     }
     set(RANDOMIZE, "0");
-    let fixed = runs();
+    let fixed = runs(false);
     set(RANDOMIZE, "2");
     stay("with randomize_va_space at 0", fixed);
     personality(ADDR_NO_RANDOMIZE);
-    let fixed = runs();
+    let fixed = runs(false);
     personality(0);
     stay("with ADDR_NO_RANDOMIZE", fixed);
 
@@ -87,12 +90,18 @@ fn set(path: &str, value: &str) {
 }
 
 /// Where each part was in `RUNS` runs of this program.
-fn runs() -> [BTreeSet<usize>; 5] {
+fn runs(randomized: bool) -> [BTreeSet<usize>; 5] {
     let mut all = [const { BTreeSet::new() }; 5];
     for _ in 0..RUNS {
         let output = Command::new("/proc/self/exe").arg("show").output();
         let output = output.unwrap_or_else(|err| fail(err));
         let text = String::from_utf8_lossy(&output.stdout);
+        let (flag, text) = text.split_once('\n').unwrap();
+        check(
+            "PF_RANDOMIZE",
+            flag,
+            if randomized { "true" } else { "false" },
+        );
         let numbers = text.trim().trim_matches(['[', ']']).split(", ");
         let numbers: Vec<usize> = numbers.filter_map(|number| number.parse().ok()).collect();
         check("the addresses of a run", numbers.len(), all.len());

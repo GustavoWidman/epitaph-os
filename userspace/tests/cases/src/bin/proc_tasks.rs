@@ -14,6 +14,9 @@ use cases::raw::{self, call, Sys};
 use cases::supervise::{close, pause, put_down, sleeper, until};
 use cases::{fail, sys, trace::*};
 
+const PF_FORKNOEXEC: u32 = 0x40;
+const PF_RANDOMIZE: u32 = 0x0040_0000;
+
 fn read(path: &str) -> String {
     match fs::read(path) {
         Ok(data) => String::from_utf8_lossy(&data).into_owned(),
@@ -92,6 +95,9 @@ fn threads() {
         expect(read(&format!("{task}/comm")), format!("{name}\n"), "comm");
         let head = format!("{tid} ({name}");
         expect(stat(&format!("{task}/stat"), 1), head, "stat");
+        let flags = task_flags(&format!("{task}/stat"));
+        assert_eq!(flags & PF_FORKNOEXEC != 0, tid != pid);
+        assert_ne!(flags & PF_RANDOMIZE, 0);
         let status = read(&format!("{task}/status"));
         for line in [
             format!("Name:\t{name}"),
@@ -138,6 +144,9 @@ fn sleepers_child() -> Pid {
 fn states() {
     let before = ticks();
     let pid = sleeper();
+    let flags = task_flags(&format!("/proc/{pid}/stat"));
+    assert_ne!(flags & PF_FORKNOEXEC, 0);
+    assert_ne!(flags & PF_RANDOMIZE, 0);
     let start = started(pid);
     assert!((before..=ticks()).contains(&start));
     let state = || stat(&format!("/proc/{pid}/stat"), 3);
