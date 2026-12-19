@@ -18,6 +18,7 @@ mod socket;
 mod transaction;
 mod transient;
 mod trigger;
+pub mod varlink;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -189,6 +190,9 @@ pub enum Action {
     /// The unit's properties may have changed. At most once per handle,
     /// before any job signal that refers to the change.
     UnitChanged(UnitId),
+    /// A unit that supports `ManagedOOM*` changed active state or reloaded
+    /// while active, so any `io.systemd.ManagedOOM` subscriber gets an update.
+    ManagedOomUpdate(UnitId),
     /// True before rereading the unit files and false once done.
     Reloading(bool),
     /// Answered by [`Event::Spawned`].
@@ -1063,6 +1067,7 @@ impl<F: Files> Manager<F> {
     fn reload_files(&mut self) {
         self.loader.rescan();
         let mut limits = Vec::new();
+        let mut managed_oom = Vec::new();
         let mut slice_filter_changed = false;
         for unit in 0..self.units.len() {
             if self.find(self.name_of(unit)) != Some(unit) {
@@ -1081,6 +1086,7 @@ impl<F: Files> Manager<F> {
                     self.names.entry(alias.clone()).or_insert(unit);
                 }
                 let limited = running && self.units[unit].unit.resources != fresh.resources;
+                let notify_oom = running && fresh.can_set_managed_oom();
                 slice_filter_changed |= name.kind() == Kind::Slice
                     && self.units[unit].unit.resources.ip != fresh.resources.ip;
                 self.units[unit].unit = fresh;
@@ -1088,6 +1094,9 @@ impl<F: Files> Manager<F> {
                 self.report_load(unit);
                 if limited {
                     limits.push(unit);
+                }
+                if notify_oom {
+                    managed_oom.push(unit);
                 }
             } else if self.units[unit].unit.source.is_some() {
                 self.units[unit].unit.load = fresh.load;
@@ -1115,6 +1124,9 @@ impl<F: Files> Manager<F> {
         }
         for id in limits {
             self.actions.push(Action::Limit(Box::new(self.group(id))));
+        }
+        for id in managed_oom {
+            self.actions.push(Action::ManagedOomUpdate(id));
         }
         // Jobs may have nothing to wait for any more, or each other.
         self.untangle();
@@ -1194,6 +1206,12 @@ impl<F: Files> Manager<F> {
     fn changed(&mut self, unit: UnitId, before: Active, reloaded: bool) {
         self.unit_changed(unit);
         let after = self.active(unit);
+        if before != after
+            && (after.is_down() || after.is_up())
+            && self.units[unit].unit.can_set_managed_oom()
+        {
+            self.actions.push(Action::ManagedOomUpdate(unit));
+        }
         let clock = self.clock;
         let times = &mut self.units[unit].times;
         if before.is_down() && !after.is_down() {

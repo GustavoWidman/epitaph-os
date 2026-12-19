@@ -67,6 +67,8 @@ pub struct World {
     pub released: Vec<String>,
     /// Units whose stored descriptors were closed.
     pub forgotten: Vec<String>,
+    /// Encoded `io.systemd.ManagedOOM` update frames emitted by the manager.
+    pub managed_oom_updates: Vec<Vec<u8>>,
     pub signals: Vec<(String, i32)>,
     pub pidfds: Vec<Pid>,
     pub adopted: Vec<(Pid, Option<String>)>,
@@ -113,6 +115,7 @@ impl World {
             limited: Vec::new(),
             released: Vec::new(),
             forgotten: Vec::new(),
+            managed_oom_updates: Vec::new(),
             signals: Vec::new(),
             pidfds: Vec::new(),
             adopted: Vec::new(),
@@ -166,6 +169,11 @@ impl World {
             | Action::UnitRemoved(_)
             | Action::UnitChanged(_)
             | Action::Reloading(_) => {}
+            Action::ManagedOomUpdate(unit) => {
+                if let Some(frame) = self.manager.managed_oom_update_message(unit) {
+                    self.managed_oom_updates.push(frame);
+                }
+            }
             Action::WriteUnit(file) => self.tree.file(&file.path, &file.text),
             Action::RemoveTransient(name) => {
                 use unit::load::{Files, TRANSIENT};

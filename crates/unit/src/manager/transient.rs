@@ -113,6 +113,9 @@ impl<F: Files> Manager<F> {
         unit.notices = fresh.notices;
         self.unit_changed(id);
         self.actions.push(Action::Limit(Box::new(self.group(id))));
+        if !self.active(id).is_down() && self.units[id].unit.can_set_managed_oom() {
+            self.actions.push(Action::ManagedOomUpdate(id));
+        }
         Ok(())
     }
 

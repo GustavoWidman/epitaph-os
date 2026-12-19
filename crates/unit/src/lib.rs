@@ -2,6 +2,7 @@
 //! any I/O.
 
 pub use manager::bus;
+pub use manager::varlink;
 
 pub mod calendar;
 pub mod config;
@@ -11,6 +12,7 @@ pub mod file;
 pub mod generate;
 pub mod journal;
 pub mod journalctl;
+pub mod json;
 pub mod load;
 pub mod manager;
 pub mod mount;
