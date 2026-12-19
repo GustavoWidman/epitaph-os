@@ -1006,6 +1006,7 @@ version = "0.148.2"
 dependencies = [
  "abi",
  "bpf",
+ "dbus",
  "siphasher",
 ]
 

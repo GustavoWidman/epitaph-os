@@ -1,6 +1,8 @@
 //! systemd's unit files and what a service manager does with them, without
 //! any I/O.
 
+pub use manager::bus;
+
 pub mod calendar;
 pub mod config;
 pub mod defaults;
