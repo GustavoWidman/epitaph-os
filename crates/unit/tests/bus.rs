@@ -1,9 +1,21 @@
-use dbus::Value;
+//! The systemd1 objects as clients see them through Properties.GetAll.
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::world::World;
+use dbus::Value::{Array, Bool, Bytes, ObjectPath, Struct, I32, U32, U64};
+use dbus::{ByteOrder, Reader, Signature, Value, Writer};
 use unit::bus::path::{
     bus_label_escape, bus_label_unescape, job_path, parse_job_path, parse_unit_path, unit_path,
 };
-use unit::bus::Error;
+use unit::bus::{Error, Inputs, Object};
+use unit::config::Dep;
 use unit::name::Name;
+use unit::systemctl::Usage;
+use unit::value::{Exit, INFINITY, SEC};
+use unit::words::Environment;
 
 #[test]
 fn labels() {
@@ -67,4 +79,417 @@ fn error_names() {
         Error::PropertyReadOnly.name(),
         "org.freedesktop.DBus.Error.PropertyReadOnly"
     );
+}
+
+fn string(text: &str) -> Value {
+    Value::String(text.into())
+}
+
+fn strings(items: &[&str]) -> Value {
+    Array("s".into(), items.iter().copied().map(string).collect())
+}
+
+// The vtable signatures are independent of the Rust types of the counters.
+fn signature(name: &str) -> &'static str {
+    match name {
+        "Version"
+        | "Architecture"
+        | "ControlGroup"
+        | "DefaultStandardOutput"
+        | "SystemState"
+        | "Id"
+        | "Following"
+        | "Description"
+        | "LoadState"
+        | "ActiveState"
+        | "SubState"
+        | "FragmentPath"
+        | "Type"
+        | "BusName"
+        | "Restart"
+        | "PIDFile"
+        | "KillMode"
+        | "User"
+        | "Group"
+        | "StatusText"
+        | "Result"
+        | "What"
+        | "Where"
+        | "Options"
+        | "DevicePolicy"
+        | "DelegateSubgroup"
+        | "Slice"
+        | "OOMPolicy" => "s",
+        "Environment" | "Names" | "Documentation" | "DropInPaths" | "DelegateControllers" => "as",
+        "CanStart"
+        | "CanStop"
+        | "RefuseManualStart"
+        | "RefuseManualStop"
+        | "CanReload"
+        | "CanIsolate"
+        | "Transient"
+        | "StopWhenUnneeded"
+        | "DefaultDependencies"
+        | "ConditionResult"
+        | "RemainAfterExit"
+        | "Accept"
+        | "MemoryAccounting"
+        | "TasksAccounting"
+        | "Delegate" => "b",
+        "NFailedUnits"
+        | "NNames"
+        | "NJobs"
+        | "MainPID"
+        | "ControlPID"
+        | "ExecMainPID"
+        | "NRestarts"
+        | "NFileDescriptorStore"
+        | "NAccepted"
+        | "NConnections"
+        | "NRefused" => "u",
+        "KillSignal" | "ExecMainCode" | "ExecMainStatus" => "i",
+        "CPUWeight"
+        | "MemoryHigh"
+        | "MemoryMax"
+        | "TasksMax"
+        | "MemoryCurrent"
+        | "MemoryPeak"
+        | "TasksCurrent"
+        | "CPUUsageNSec"
+        | "LastTriggerUSecMonotonic"
+        | "NextElapseUSecRealtime"
+        | "NextElapseUSecMonotonic" => "t",
+        "InvocationID" => "ay",
+        "Job" => "(uo)",
+        "LoadError" => "(ss)",
+        "Listen" => "a(ss)",
+        _ if name.ends_with("USec")
+            || name.ends_with("Timestamp")
+            || name.ends_with("TimestampMonotonic") =>
+        {
+            "t"
+        }
+        _ if Dep::ALL.iter().any(|dep| dep.as_str() == name) => "as",
+        _ => panic!("unexpected property {name}"),
+    }
+}
+
+type Table = BTreeMap<&'static str, Value>;
+
+fn get_all(world: &World, object: Object, interface: &str, inputs: &Inputs<'_>) -> Table {
+    let properties = world.manager.get_all(object, interface, inputs).unwrap();
+    let mut table = Table::new();
+    for p in properties {
+        let expected = Signature::new(signature(p.name)).unwrap();
+        assert_eq!(p.signature(), expected, "{}", p.name);
+        let values = std::slice::from_ref(&p.value);
+        let bytes = Writer::new(ByteOrder::Little).write(values).unwrap();
+        let decoded = Reader::new(ByteOrder::Little, &bytes)
+            .read(&expected)
+            .unwrap();
+        assert_eq!(decoded, values, "{}", p.name);
+        assert!(
+            table.insert(p.name, p.value).is_none(),
+            "duplicate {}",
+            p.name
+        );
+    }
+    table
+}
+
+fn unit(world: &World, name: &str, interface: &str) -> Table {
+    get_all(
+        world,
+        Object::Unit(world.id(name)),
+        &format!("org.freedesktop.systemd1.{interface}"),
+        &Inputs::default(),
+    )
+}
+
+#[test]
+fn a_service_reports_its_job_then_its_invocation_and_usage() {
+    let mut world = World::new(&[("web.service",
+        "[Unit]\nDescription=Web server\nDefaultDependencies=no\nRefuseManualStop=yes\n\
+         [Service]\nType=notify\nExecStart=/daemon\nRestartSec=250ms\nMemoryMax=2M\nBusName=org.example.Web")]);
+    world.start("web.service");
+    let id = world.id("web.service");
+    let job = world
+        .manager
+        .jobs()
+        .into_iter()
+        .find(|j| j.unit.as_str() == "web.service")
+        .unwrap();
+    let starting = unit(&world, "web.service", "Unit");
+    assert_eq!(starting["Job"], Struct(vec![U32(job.id), job_path(job.id)]));
+    assert_eq!(starting["ActiveState"], string("activating"));
+    world.pass(0.25);
+    world.notify("web.service", "READY=1\nSTATUS=listening");
+    let common = unit(&world, "web.service", "Unit");
+    assert_eq!(common["Id"], string("web.service"));
+    assert_eq!(common["Names"], strings(&["web.service"]));
+    assert_eq!(common["Description"], string("Web server"));
+    assert_eq!(common["LoadState"], string("loaded"));
+    assert_eq!(common["ActiveState"], string("active"));
+    assert_eq!(common["SubState"], string("running"));
+    assert_eq!(common["ActiveEnterTimestamp"], U64(world.clock.realtime));
+    assert_eq!(
+        common["ActiveEnterTimestampMonotonic"],
+        U64(world.clock.monotonic)
+    );
+    assert_eq!(common["Job"], Struct(vec![U32(0), ObjectPath("/".into())]));
+    assert_eq!(common["Requires"], strings(&["system.slice"]));
+    assert_eq!(common["Wants"], strings(&[]));
+    assert_eq!(common["RefuseManualStop"], Bool(true));
+    assert_eq!(common["CanStop"], Bool(false));
+    assert_eq!(common["ConditionResult"], Bool(true));
+    let invocation = u128::from_str_radix(world.manager.invocation(id), 16).unwrap();
+    assert_eq!(
+        common["InvocationID"],
+        Bytes(invocation.to_be_bytes().to_vec())
+    );
+    assert!(!common.contains_key("Type"));
+    assert!(!common.contains_key("ControlGroup"));
+    let usage = Usage {
+        cpu: Some(2345),
+        tasks: Some(3),
+        memory: Some(4096),
+        memory_peak: Some(8192),
+    };
+    let inputs = Inputs {
+        usage: Some(&usage),
+        stored: Some(4),
+        ..Inputs::default()
+    };
+    let service = get_all(
+        &world,
+        Object::Unit(id),
+        "org.freedesktop.systemd1.Service",
+        &inputs,
+    );
+    assert_eq!(service["Type"], string("notify"));
+    assert_eq!(service["BusName"], string("org.example.Web"));
+    assert_eq!(service["MainPID"], U32(100));
+    assert_eq!(service["ExecMainPID"], U32(100));
+    assert_eq!(service["ControlPID"], U32(0));
+    assert_eq!(service["ExecMainCode"], I32(0));
+    assert_eq!(service["StatusText"], string("listening"));
+    assert_eq!(service["RestartUSec"], U64(250_000));
+    assert_eq!(service["ControlGroup"], string("/system.slice/web.service"));
+    assert_eq!(service["TasksMax"], U64(4915));
+    assert_eq!(service["MemoryMax"], U64(2 << 20));
+    assert_eq!(service["CPUUsageNSec"], U64(2_345_000));
+    assert_eq!(service["TasksCurrent"], U64(3));
+    assert_eq!(service["MemoryCurrent"], U64(4096));
+    assert_eq!(service["MemoryPeak"], U64(8192));
+    assert_eq!(service["NFileDescriptorStore"], U32(4));
+    assert!(!service.contains_key("Id"));
+    let all = get_all(&world, Object::Unit(id), "", &inputs);
+    assert_eq!(all, common.into_iter().chain(service).collect());
+    assert_eq!(
+        world
+            .manager
+            .get_all(Object::Unit(id), "org.freedesktop.systemd1.Socket", &inputs),
+        Err(Error::UnknownInterface)
+    );
+}
+
+#[test]
+fn failed_service_and_manager() {
+    let mut world = World::new(&[(
+        "bad.service",
+        "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/exit 42",
+    )]);
+    let startup = world.clock;
+    world.pass(1.);
+    world.start("bad.service");
+    let service = unit(&world, "bad.service", "Service");
+    assert_eq!(service["Result"], string("exit-code"));
+    assert_eq!(service["ExecMainCode"], I32(1));
+    assert_eq!(service["ExecMainStatus"], I32(42));
+    assert_eq!(service["ExecMainPID"], U32(100));
+    assert_eq!(service["MainPID"], U32(0));
+    assert!(!service.contains_key("MemoryCurrent"));
+    assert_eq!(
+        unit(&world, "bad.service", "Unit")["ActiveState"],
+        string("failed")
+    );
+    let env = Environment::from([("LANG".into(), "C".into())]);
+    let inputs = Inputs {
+        environment: Some(&env),
+        ..Inputs::default()
+    };
+    let manager = get_all(
+        &world,
+        Object::Manager,
+        "org.freedesktop.systemd1.Manager",
+        &inputs,
+    );
+    assert_eq!(manager["Version"], string("262"));
+    assert_eq!(manager["ControlGroup"], string(""));
+    assert_eq!(manager["Architecture"], string("x86-64"));
+    assert_eq!(manager["SystemState"], string("degraded"));
+    assert_eq!(manager["Environment"], strings(&["LANG=C"]));
+    assert_eq!(manager["NFailedUnits"], U32(1));
+    assert_eq!(manager["NJobs"], U32(0));
+    assert_eq!(manager["NNames"], U32(world.manager.list().len() as u32));
+    assert_eq!(manager["UserspaceTimestamp"], U64(startup.realtime));
+    assert_eq!(
+        manager["UserspaceTimestampMonotonic"],
+        U64(startup.monotonic)
+    );
+    assert_eq!(get_all(&world, Object::Manager, "", &inputs), manager);
+}
+
+#[test]
+fn socket_addresses_and_connections() {
+    let mut world = World::new(&[
+        ("a.socket", "[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream=/run/a\nAccept=yes\nMaxConnectionsPerSource=1"),
+        ("a@.service", "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon"),
+    ]);
+    world.start("a.socket");
+    world.connect("a.socket");
+    world.connect("a.socket");
+    let socket = unit(&world, "a.socket", "Socket");
+    assert_eq!(
+        socket["Listen"],
+        Array(
+            "(ss)".into(),
+            vec![Struct(vec![string("Stream"), string("/run/a")])]
+        )
+    );
+    assert_eq!(socket["Accept"], Bool(true));
+    assert_eq!(socket["NAccepted"], U32(1));
+    assert_eq!(socket["NConnections"], U32(1));
+    assert_eq!(socket["NRefused"], U32(1));
+    assert_eq!(socket["Slice"], string("system.slice"));
+    assert!(!socket.contains_key("OOMPolicy"));
+    assert_eq!(world.property("a.socket", "Listen"), "/run/a");
+
+    let instance = world.processes[0].unit;
+    world.exit_pid(world.processes[0].pid, Exit::SUCCESS);
+    assert_eq!(
+        world
+            .manager
+            .get_all(Object::Unit(instance), "", &Inputs::default()),
+        Err(Error::UnknownObject)
+    );
+}
+
+#[test]
+fn timer_clocks_are_distinct() {
+    let mut world = World::new(&[
+        (
+            "a.timer",
+            "[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=3s\nOnCalendar=*-*-* 08:01:00",
+        ),
+        (
+            "a.service",
+            "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/true",
+        ),
+    ]);
+    world.start("a.timer");
+    let timer = unit(&world, "a.timer", "Timer");
+    assert_eq!(timer["LastTriggerUSec"], U64(0));
+    assert_eq!(
+        timer["NextElapseUSecRealtime"],
+        U64(world.clock.realtime + 60 * SEC)
+    );
+    assert_eq!(
+        timer["NextElapseUSecMonotonic"],
+        U64(world.clock.monotonic + 3 * SEC)
+    );
+    assert_eq!(
+        world.property("a.timer", "NextElapseUSecRealtime"),
+        (world.clock.realtime + 3 * SEC).to_string()
+    );
+    world.pass(3.);
+    let timer = unit(&world, "a.timer", "Timer");
+    assert_eq!(timer["LastTriggerUSec"], U64(world.clock.realtime));
+    assert_eq!(
+        timer["LastTriggerUSecMonotonic"],
+        U64(world.clock.monotonic)
+    );
+    assert!(!timer.contains_key("ControlGroup"));
+}
+
+#[test]
+fn mount_and_slice() {
+    let mut world = World::new(&[
+        ("srv.mount", "[Unit]\nDefaultDependencies=no\n[Mount]\nWhat=tmpfs\nWhere=/srv\nType=tmpfs\nOptions=nosuid"),
+        ("app-web.slice", "[Unit]\nDefaultDependencies=no\n[Slice]\nCPUWeight=250\nMemoryHigh=4M"),
+    ]);
+    world.start("srv.mount");
+    world.start("app-web.slice");
+    let mount = unit(&world, "srv.mount", "Mount");
+    assert_eq!(mount["Where"], string("/srv"));
+    assert_eq!(mount["What"], string("tmpfs"));
+    assert_eq!(mount["Type"], string("tmpfs"));
+    assert_eq!(mount["Options"], string("nosuid"));
+    assert_eq!(mount["ControlGroup"], string("/system.slice/srv.mount"));
+    let slice = unit(&world, "app-web.slice", "Slice");
+    assert_eq!(slice["ControlGroup"], string("/app.slice/app-web.slice"));
+    assert_eq!(slice["Slice"], string("app.slice"));
+    assert_eq!(slice["MemoryHigh"], U64(4 << 20));
+    assert_eq!(slice["MemoryMax"], U64(INFINITY));
+    assert_eq!(slice["CPUWeight"], U64(250));
+    assert_eq!(slice["TasksMax"], U64(INFINITY));
+}
+
+#[test]
+fn names_include_aliases_and_absent_units_have_a_load_error() {
+    let mut world = World::new(&[(
+        "a.service",
+        "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon",
+    )]);
+    world
+        .tree
+        .link("/etc/systemd/system/alias.service", "a.service");
+    world.start("alias.service");
+    let common = unit(&world, "alias.service", "Unit");
+    assert_eq!(common["Names"], strings(&["a.service", "alias.service"]));
+    assert_eq!(common["Id"], string("a.service"));
+    let manager = get_all(&world, Object::Manager, "", &Inputs::default());
+    assert_eq!(
+        manager["NNames"],
+        U32(world.manager.list().len() as u32 + 1)
+    );
+    assert!(!manager.contains_key("Environment"));
+
+    world.manager.look_up(&Name::new("absent.service"));
+    let absent = unit(&world, "absent.service", "Unit");
+    assert_eq!(absent["InvocationID"], Bytes(vec![]));
+    assert_eq!(
+        absent["LoadError"],
+        Struct(vec![
+            string("org.freedesktop.systemd1.NoSuchUnit"),
+            string("Unit absent.service not found."),
+        ])
+    );
+}
+
+#[test]
+fn a_timer_deadline_can_fall_outside_the_realtime_clock() {
+    let mut world = World::new(&[
+        (
+            "late.timer",
+            "[Unit]\nDefaultDependencies=no\n[Timer]\nOnBootSec=18446744073709551614us",
+        ),
+        (
+            "late.service",
+            "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon",
+        ),
+    ]);
+    world.start("late.timer");
+    assert_eq!(world.property("late.timer", "NextElapseUSecRealtime"), "0");
+    assert_eq!(
+        unit(&world, "late.timer", "Timer")["NextElapseUSecMonotonic"],
+        U64(u64::MAX - 1)
+    );
+}
+
+#[test]
+fn a_slice_with_an_empty_parent_prefix_has_no_parent_name() {
+    let mut world = World::new(&[]);
+    world.manager.look_up(&Name::new("-app.slice"));
+    assert_eq!(unit(&world, "-app.slice", "Slice")["Slice"], string(""));
 }
