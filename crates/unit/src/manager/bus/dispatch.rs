@@ -19,7 +19,7 @@ use crate::load::Files;
 use crate::manager::{
     Action, Event, JobId, KillWhom, Manager, Pid, Process, Refusal, Request, UnitId,
 };
-use crate::name::{normalize_path, Name};
+use crate::name::{normalize_path, Kind, Name};
 use crate::systemctl::Usage;
 use crate::words::Environment;
 
@@ -351,7 +351,13 @@ impl<F: Files> Manager<F> {
                     "GetUnit" => self.loaded(&name)?,
                     "LoadUnit" => self.look_up(&name),
                     _ => {
-                        if method == "ResetFailedUnit" {
+                        // Scopes can only be created with StartTransientUnit.
+                        // A runtime may stop one after its last process left.
+                        // Loading it here would put the collected name back
+                        // in GetUnit and ListUnits as a missing unit.
+                        if method == "ResetFailedUnit"
+                            || (method == "StopUnit" && name.kind() == Kind::Scope)
+                        {
                             self.loaded(&name)?;
                         }
                         let op = method.strip_suffix("Unit").ok_or_else(unknown)?;

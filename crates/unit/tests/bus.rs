@@ -1035,6 +1035,206 @@ mod calls {
         world
     }
 
+    fn runtime() -> World {
+        let service = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/runtime";
+        let mut world = World::new(&[
+            ("first.service", service),
+            ("next.service", service),
+            ("exec.service", service),
+        ]);
+        world.start("first.service");
+        world.start("next.service");
+        world.start("exec.service");
+        world
+    }
+
+    fn container_properties(slice: &str, pid: u32) -> Vec<(&'static str, Value)> {
+        vec![
+            ("Slice", string(slice)),
+            ("DefaultDependencies", Bool(false)),
+            ("PIDs", pids(&[pid])),
+            ("Delegate", Bool(true)),
+            ("CPUAccounting", Bool(true)),
+            ("MemoryAccounting", Bool(true)),
+            ("IOAccounting", Bool(true)),
+            ("TasksAccounting", Bool(true)),
+        ]
+    }
+
+    fn allow_device(device: &str) -> (&'static str, Value) {
+        let entry = Struct(vec![string(device), string("rwm")]);
+        ("DeviceAllow", Array("(ss)".into(), vec![entry]))
+    }
+
+    #[test]
+    fn crun_retries_without_the_property_named_by_the_manager() {
+        let mut world = runtime();
+        let name = "libpod-123.scope";
+        let start = |extra: bool| {
+            let mut items = container_properties("machine.slice", 100);
+            items.push(("DevicePolicy", string("strict")));
+            items.push(allow_device("/dev/char/1:3"));
+            items.push(allow_device("char-136"));
+            if extra {
+                items.push(("Unsupported", Bool(true)));
+            }
+            let mut call = start_transient(name, items, vec![]);
+            call.body[1] = string("fail");
+            call
+        };
+        let reply = answer(&mut world, start(true));
+        assert_eq!(
+            reply.header.field(field::ERROR_NAME),
+            Some(&string("org.freedesktop.DBus.Error.PropertyReadOnly"))
+        );
+        assert_eq!(
+            reply.body,
+            [string(
+                "Cannot set property Unsupported, or unknown property."
+            )]
+        );
+        assert!(world.adopted.is_empty());
+        let messages = exchange(&mut world, start(false));
+        let job = &messages
+            .iter()
+            .find(|m| m.header.kind == Kind::MethodReturn)
+            .unwrap()
+            .body[0];
+        assert!(messages.iter().any(|m| m.header.field(field::MEMBER)
+            == Some(&string("JobRemoved"))
+            && m.body
+                == [
+                    U32(parse_job_path(job).unwrap()),
+                    job.clone(),
+                    string(name),
+                    string("done")
+                ]));
+        let resources = &world.manager.config(world.id(name)).resources;
+        assert_eq!(resources.devices.allow.len(), 2);
+        let attach = manager(
+            "AttachProcessesToUnit",
+            vec![string(name), string("/container"), pids(&[101])],
+        );
+        assert_eq!(answer(&mut world, attach).header.kind, Kind::MethodReturn);
+        assert_eq!(
+            world.adopted,
+            [(100, None), (101, Some("container".into()))]
+        );
+    }
+
+    #[test]
+    fn podman_finds_the_group_of_an_existing_scope() {
+        let mut world = runtime();
+        let name = "libpod-conmon-123.scope";
+        let start = start_transient(
+            name,
+            vec![
+                ("Slice", string("machine.slice")),
+                ("PIDs", pids(&[100])),
+                ("Delegate", Bool(true)),
+                ("DefaultDependencies", Bool(false)),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            answer(&mut world, start.clone()).header.kind,
+            Kind::MethodReturn
+        );
+        let exists = answer(&mut world, start);
+        assert_eq!(
+            exists.header.field(field::ERROR_NAME),
+            Some(&string("org.freedesktop.systemd1.UnitExists"))
+        );
+        assert_eq!(
+            exists.body,
+            [string(
+                "Unit libpod-conmon-123.scope was already loaded or has a fragment file."
+            )]
+        );
+        // go-systemd's GetUnitTypeProperties reads the type interface directly.
+        let all = Message::method_call(
+            7,
+            "/org/freedesktop/systemd1/unit/libpod_2dconmon_2d123_2escope",
+            "GetAll",
+        )
+        .interface(PROPERTIES)
+        .body(vec![string("org.freedesktop.systemd1.Scope")]);
+        let reply = answer(&mut world, all);
+        assert_eq!(
+            dict(&reply.body[0])["ControlGroup"],
+            &string("/machine.slice/libpod-conmon-123.scope")
+        );
+    }
+
+    #[test]
+    fn runc_resets_a_failed_scope_before_reusing_its_name() {
+        let mut world = runtime();
+        let get = Message::method_call(8, ROOT, "Get")
+            .interface(PROPERTIES)
+            .body(vec![string(MANAGER), string("Version")]);
+        assert_eq!(
+            answer(&mut world, get).body,
+            [Value::Variant(Box::new(string("262")))]
+        );
+        let name = "docker-123.scope";
+        let start = |pid| {
+            let mut items = container_properties("system.slice", pid);
+            items.push(("Description", string("libcontainer container 123")));
+            items.push(("OOMPolicy", string("kill")));
+            start_transient(name, items, vec![])
+        };
+        assert_eq!(
+            answer(&mut world, start(100)).header.kind,
+            Kind::MethodReturn
+        );
+        world.starve(100);
+        error(&mut world, start(101), Error::UnitExists);
+        let reset = manager("ResetFailedUnit", vec![string(name)]);
+        assert_eq!(answer(&mut world, reset).header.kind, Kind::MethodReturn);
+        assert_eq!(
+            answer(&mut world, start(101)).header.kind,
+            Kind::MethodReturn
+        );
+        let limits = settings(vec![
+            ("DeviceAllow", Array("(ss)".into(), vec![])),
+            ("DevicePolicy", string("strict")),
+            allow_device("/dev/char/1:3"),
+            ("MemoryMax", U64(64 << 20)),
+            ("TasksMax", U64(50)),
+        ]);
+        let set = manager("SetUnitProperties", vec![string(name), Bool(true), limits]);
+        assert_eq!(answer(&mut world, set).header.kind, Kind::MethodReturn);
+        let resources = &world.manager.config(world.id(name)).resources;
+        assert_eq!(resources.memory_max, 64 << 20);
+        assert_eq!(resources.tasks_max, Some(50));
+        assert_eq!(resources.devices.allow.len(), 1);
+        let attach = manager(
+            "AttachProcessesToUnit",
+            vec![string(name), string("/"), pids(&[102])],
+        );
+        assert_eq!(answer(&mut world, attach).header.kind, Kind::MethodReturn);
+        assert_eq!(world.adopted, [(100, None), (101, None), (102, None)]);
+    }
+
+    #[test]
+    fn late_stop_does_not_load_a_collected_scope_again() {
+        let mut world = scope(vec![("Delegate", Bool(true))]);
+        world.exit_pid(100, Exit::Status(0));
+        let name = string("test.scope");
+        let stop = manager("StopUnit", vec![name.clone(), string("replace")]);
+        let reset = manager("ResetFailedUnit", vec![name.clone()]);
+        let get = manager("GetUnit", vec![name]);
+        for call in [stop, reset, get] {
+            let reply = answer(&mut world, call);
+            assert_eq!(
+                reply.header.field(field::ERROR_NAME),
+                Some(&string(Error::NoSuchUnit.name()))
+            );
+            assert_eq!(reply.body, [string("Unit test.scope not loaded.")]);
+            assert!(world.manager.find(&Name::new("test.scope")).is_none());
+        }
+    }
+
     #[test]
     fn scope_adopts_once_and_lives_until_empty_and_unreferenced() {
         let mut world = scope(vec![
