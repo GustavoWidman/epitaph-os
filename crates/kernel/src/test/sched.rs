@@ -82,6 +82,7 @@ pub(super) const TESTS: &[Test] = &[
     ("task_report", task_report),
     ("cpu_time_split", cpu_time_split),
     ("moves_between_groups", moves_between_groups),
+    ("lifted_quota", lifted_quota),
     ("many_timers", many_timers),
 ];
 
@@ -131,6 +132,23 @@ fn set_policy(task: &Arc<Task>, policy: Policy, priority: u8) {
         })
     });
     set.expect("any change is fine");
+}
+
+/// A task that saw its group limited and asks for time once the quota is
+/// lifted goes on, instead of waiting for a period that never comes.
+fn lifted_quota() -> TestResult {
+    let group = Group::new(u64::MAX - 2, None);
+    let settings = |quota| Settings {
+        shares: Settings::DEFAULT.shares,
+        limit: Limit {
+            quota,
+            period: 100_000,
+        },
+    };
+    // A new limit leaves this CPU no time until it takes a slice.
+    group.configure(settings(Some(1000)));
+    group.configure(settings(None));
+    check(group.has_time_here(), "a lifted quota still stops tasks")
 }
 
 /// Threads that run, wait and sleep while others move them between groups

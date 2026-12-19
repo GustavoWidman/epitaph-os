@@ -145,6 +145,13 @@ impl Group {
         }
     }
 
+    /// Whether a task here that found the group out of time may go on
+    /// without waiting for the next period.
+    #[cfg(feature = "ktest")]
+    pub fn has_time_here(self: &Arc<Self>) -> bool {
+        self.refill().is_ok()
+    }
+
     /// What the tasks of the group and those below it weigh that have
     /// something to run, and the busy ones of them.
     #[cfg(feature = "ktest")]
@@ -203,6 +210,11 @@ impl Group {
     fn refill(self: &Arc<Self>) -> Result<(), u64> {
         let (end, releases) = {
             let mut budget = self.budget.lock();
+            // `configure` lifts a quota under this lock. A task that found
+            // the group out of time before that has no period to wait for.
+            if !self.limited.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             let cpu = percpu::this().id;
             let left = &self.parts[cpu].left;
             let now = time::now().as_nanos();
@@ -236,7 +248,7 @@ impl Expiry for Group {
                 return;
             }
             budget.pool.look(now);
-            if budget.pool.can_release() {
+            if budget.pool.can_release() || !self.limited.load(Ordering::Relaxed) {
                 budget.pool.release(now);
                 None
             } else {
