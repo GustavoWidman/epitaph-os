@@ -64,8 +64,6 @@ let
     '';
 in
 {
-  imports = [ ./without-bus.nix ];
-
   options.boot.epitaph.translator.enable = lib.mkOption {
     type = lib.types.bool;
     default = true;
