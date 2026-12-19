@@ -229,3 +229,74 @@ fn first_policy_filters_pending_records_without_renumbering() {
     });
     assert_eq!((q.count(), q.charged(), q.loss.records), (0, 0, 0));
 }
+
+#[test]
+fn passed_records_have_bounded_tokens_and_ordered_decisions() {
+    use journal::handoff::Passed;
+    use unit::journal::SourceTime;
+    let sender = Sender {
+        pid: 40,
+        uid: 1002,
+        gid: 100,
+    };
+    let clock = Clock {
+        realtime: 100,
+        monotonic: 11,
+    };
+    for message in [
+        Passed::Decode {
+            token: 1,
+            sender,
+            source: SourceTime::Socket(86),
+            unit: "foo.service".into(),
+        },
+        Passed::Project {
+            token: 1,
+            priority: 4,
+            identifier: "tag".into(),
+            message: vec![0, 255, 10],
+        },
+        Passed::Release {
+            token: 1,
+            error: 22,
+        },
+    ] {
+        let packet = message.encode();
+        assert_eq!(Passed::parse(&packet).unwrap(), Some(message));
+        for n in 0..packet.len() {
+            assert!(Passed::parse(&packet[..n]).is_err())
+        }
+    }
+    let mut q = Queue::default();
+    assert!(q.reserve(1024));
+    push(&mut q, 1, 10, 3);
+    assert!(q.accept(
+        2,
+        2,
+        &Entry {
+            clock,
+            ..Default::default()
+        }
+    ));
+    push(&mut q, 3, 10, 3);
+    let mut decoder = Decoder::default();
+    decoder
+        .receive(&packet(&mut q), |m| assert_eq!(m.sequence, 1))
+        .unwrap();
+    assert_eq!(
+        Passed::parse(&packet(&mut q)).unwrap(),
+        Some(Passed::Decide {
+            token: 2,
+            sequence: 2,
+            clock
+        })
+    );
+    q.release(1024);
+    decoder
+        .receive(&packet(&mut q), |m| assert_eq!(m.sequence, 3))
+        .unwrap();
+    for i in 1..=3 {
+        q.acknowledge(ack(i)).unwrap()
+    }
+    assert_eq!(q.charged(), 0);
+}

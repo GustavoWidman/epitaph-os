@@ -336,7 +336,7 @@ pub fn in_group(
     if pid == 0 {
         let result = fs::write(format!("{group}/cgroup.procs"), "0")
             .and_then(|()| open())
-            .and_then(|fd| pass(&child, &fd));
+            .and_then(|fd| pass(&child, &fd, &[0]));
         let status = result
             .err()
             .map_or(0, |e| e.raw_os_error().unwrap_or(libc::EIO));
@@ -359,11 +359,10 @@ pub fn in_group(
         .ok_or_else(|| io::Error::other("missing socket"))
 }
 
-fn pass(channel: &OwnedFd, fd: &OwnedFd) -> io::Result<()> {
-    let mut byte = 0u8;
+pub(super) fn pass(channel: &OwnedFd, fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
     let mut data = libc::iovec {
-        iov_base: (&raw mut byte).cast(),
-        iov_len: 1,
+        iov_base: bytes.as_ptr().cast_mut().cast(),
+        iov_len: bytes.len(),
     };
     let mut control = [0u64; 3];
     // SAFETY: control has space and alignment for one header and one fd.
@@ -381,6 +380,14 @@ fn pass(channel: &OwnedFd, fd: &OwnedFd) -> io::Result<()> {
         libc::CMSG_DATA(cmsg)
             .cast::<i32>()
             .write_unaligned(fd.as_raw_fd());
-        check(libc::sendmsg(channel.as_raw_fd(), &header, 0) as i32).map(drop)
+        let sent = check(libc::sendmsg(
+            channel.as_raw_fd(),
+            &header,
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        ) as i32)?;
+        if sent as usize != bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
     }
 }

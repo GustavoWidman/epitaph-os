@@ -5,7 +5,9 @@ use unit::config::exec::LogRate;
 use unit::journal::{valid_clock, Origin, Sender};
 use unit::manager::Clock;
 
+mod passed;
 mod queue;
+pub use passed::Passed;
 pub use queue::{Loss, Queue};
 
 pub const FRAME: usize = 64 << 10;

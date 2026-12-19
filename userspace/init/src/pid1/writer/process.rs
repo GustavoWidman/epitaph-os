@@ -8,16 +8,16 @@ use std::path::Path;
 use abi::{LandlockCreate, LandlockFs as Fs, LandlockRule};
 use journal::access::Access;
 use journal::config::{Config, Mode};
-use journal::handoff::{Ack, Admission, Decoder, Response, FRAME};
+use journal::handoff::{Ack, Admission, Decoder, Passed, Response, FRAME};
 use journal::store::{Location, Settings, Store};
 use journal::WriteError;
 use unit::journal::{Id, Identity};
 use unit::manager::Pid;
 
-use super::{receive, send, wait};
+use super::{input::Decoded, send, wait};
 use crate::sys;
 
-pub(super) fn spawn(identity: &Identity) -> io::Result<(Pid, OwnedFd)> {
+pub(super) fn spawn(identity: &Identity, enabled: bool) -> io::Result<(Pid, OwnedFd)> {
     let (parent, child) = sys::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK)?;
     for fd in [&parent, &child] {
         sys::set_option(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, 2 * FRAME as i32)?;
@@ -33,7 +33,7 @@ pub(super) fn spawn(identity: &Identity) -> io::Result<(Pid, OwnedFd)> {
     std::panic::set_hook(Box::new(|_| unsafe { libc::_exit(127) }));
     sys::reset_signals(false);
     let result = detach(child.as_raw_fd()).and_then(|fd| {
-        let result = run(&fd, identity);
+        let result = run(&fd, identity, enabled);
         if let Err(error) = &result {
             let code = error.raw_os_error().unwrap_or(libc::EIO);
             let _ = send(&fd, &Response::Closed(code).encode());
@@ -157,9 +157,11 @@ fn restrict_files(machine: Id, enabled: bool) -> io::Result<()> {
 }
 
 fn respond(fd: &OwnedFd, result: Response) -> io::Result<()> {
-    let data = result.encode();
+    send_wait(fd, &result.encode())
+}
+fn send_wait(fd: &OwnedFd, data: &[u8]) -> io::Result<()> {
     loop {
-        match send(fd, &data) {
+        match send(fd, data) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait(fd, libc::POLLOUT, -1)?,
             other => return other,
         }
@@ -170,9 +172,13 @@ fn errno(error: io::Error) -> i32 {
     error.raw_os_error().unwrap_or(libc::EIO)
 }
 
-fn run(fd: &OwnedFd, identity: &Identity) -> io::Result<()> {
+fn run(fd: &OwnedFd, identity: &Identity, enabled: bool) -> io::Result<()> {
     let root = Path::new("/");
-    let (config, warnings) = Config::read(root, true);
+    let (config, warnings) = if enabled {
+        Config::read(root, true)
+    } else {
+        (Config::default(), Vec::new())
+    };
     respond(
         fd,
         Response::Ready(Admission {
@@ -194,13 +200,18 @@ fn run(fd: &OwnedFd, identity: &Identity) -> io::Result<()> {
         machine: identity.machine,
         boot: identity.boot,
     };
-    let mut store = Store::open(
-        &File::open(root)?,
-        Location::Runtime,
-        settings,
-        sys::clock().realtime,
-    )?;
+    let mut store = if enabled {
+        Store::open(
+            &File::open(root)?,
+            Location::Runtime,
+            settings,
+            sys::clock().realtime,
+        )?
+    } else {
+        None
+    };
     confine(identity.machine, store.is_some())?;
+    let mut decoded: Option<Decoded> = None;
     let mut decoder = Decoder::default();
     let mut buf = vec![0; FRAME];
     loop {
@@ -213,12 +224,40 @@ fn run(fd: &OwnedFd, identity: &Identity) -> io::Result<()> {
             }
         }
         wait(fd, libc::POLLIN, timeout)?;
-        let Some(packet) = receive(fd, &mut buf)? else {
+        let message = sys::receive(fd, &mut buf)?;
+        if message.truncated || message.length == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let packet = &buf[..message.length];
+        let side = Passed::parse(packet)?;
+        if let Some(decode @ Passed::Decode { token, .. }) = side {
+            if decoded.is_some() || message.descriptors.len() != 1 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let response =
+                match Decoded::request(decode, message.descriptors.into_iter().next().unwrap()) {
+                    Ok(input) => {
+                        let next = input.projection();
+                        decoded = Some(input);
+                        next
+                    }
+                    Err(e) => Passed::Release {
+                        token,
+                        error: errno(e),
+                    },
+                };
+            if matches!(response, Passed::Release { .. }) {
+                decoded = None
+            }
+            send_wait(fd, &response.encode())?;
             continue;
-        };
+        }
+        if !message.descriptors.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut acks = Vec::new();
         let mut urgent = false;
-        let closed = decoder.receive(packet, |record| {
+        let append = |record: journal::handoff::Message<'_>| {
             let mut ack = Ack {
                 sequence: record.sequence,
                 published: false,
@@ -247,7 +286,19 @@ fn run(fd: &OwnedFd, identity: &Identity) -> io::Result<()> {
                 ack.errno = libc::ENODEV
             }
             acks.push(ack);
-        })?;
+        };
+        let closed = if let Some(decision) = side {
+            let input = decoded.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+            input.decide(decision, identity, append)?;
+            let next = input.projection();
+            if matches!(next, Passed::Release { .. }) {
+                decoded = None
+            }
+            send_wait(fd, &next.encode())?;
+            false
+        } else {
+            decoder.receive(packet, append)?
+        };
         if closed {
             let result = store
                 .as_mut()

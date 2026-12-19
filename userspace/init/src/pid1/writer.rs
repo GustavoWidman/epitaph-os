@@ -1,12 +1,13 @@
 //! Supervision of the optional journal process. Unit dispatch never waits
 //! for a send, an acknowledgement, startup or the death of this process.
+mod input;
 mod process;
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-use journal::handoff::{stop, Admission, Queue, Response};
+use journal::handoff::{stop, Admission, Passed, Queue, Response, FRAME};
 use unit::journal::{Identity, Record};
 use unit::manager::Pid;
 use unit::value::{Exit, MSEC, SEC};
@@ -79,10 +80,13 @@ fn wait(fd: &OwnedFd, events: i16, timeout: i32) -> io::Result<()> {
 struct Updates {
     config: Option<Admission>,
     warnings: Vec<String>,
+    passed: Option<Passed>,
 }
 
 pub(super) struct Supervisor {
     queue: Queue,
+    pub enabled: bool,
+    inputs: input::Inputs,
     pid: Option<Pid>,
     token: Option<u64>,
     ready: bool,
@@ -99,9 +103,11 @@ pub(super) struct Supervisor {
 }
 
 impl Supervisor {
-    pub fn new() -> Self {
+    pub fn new(enabled: bool) -> Self {
         Self {
             queue: Queue::default(),
+            enabled,
+            inputs: Default::default(),
             pid: None,
             token: None,
             ready: false,
@@ -123,17 +129,25 @@ impl Supervisor {
     }
 
     pub fn enqueue(&mut self, sequence: u64, record: &Record<'_>, identity: &Identity) {
-        self.queue.push(sequence, record, identity);
+        if !self.accept_input(sequence, &record.entry) && self.enabled {
+            self.queue.push(sequence, record, identity);
+        }
     }
 
     fn recovering(&self) -> bool {
         self.ready && self.queue.loss.records > self.reported && self.queue.charged() < 1 << 20
     }
 
+    fn pending(&self) -> bool {
+        self.queue.pending() || self.can_send_input()
+    }
     pub fn deadline(&self) -> Option<u64> {
+        self.wakeup().into_iter().chain(self.input_deadline()).min()
+    }
+    fn wakeup(&self) -> Option<u64> {
         if self.pid.is_none() {
             Some(self.restart)
-        } else if self.ready && self.queue.pending() && !self.watching {
+        } else if self.ready && self.pending() && !self.watching {
             Some(0)
         } else {
             self.recovering().then_some(self.notice_at)
@@ -141,6 +155,7 @@ impl Supervisor {
     }
 
     fn backoff(&mut self, now: u64) {
+        self.cancel_inputs();
         self.queue.disconnect();
         self.pid = None;
         self.ready = false;
@@ -150,6 +165,7 @@ impl Supervisor {
 
     fn lost_link(&mut self, error: io::Error) {
         self.queue.last_errno = error.raw_os_error().unwrap_or(libc::EPIPE);
+        self.cancel_inputs();
         self.queue.disconnect();
         self.ready = false;
         self.token = None;
@@ -161,11 +177,15 @@ impl Supervisor {
     }
 
     fn read(&mut self, fd: &OwnedFd, updates: &mut Updates) -> io::Result<()> {
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; FRAME];
         for _ in 0..RECEIVE_PACKETS {
             let Some(bytes) = receive(fd, &mut buf)? else {
                 break;
             };
+            if let Some(passed) = Passed::parse(bytes)? {
+                updates.passed = Some(passed);
+                break;
+            }
             match Response::parse(bytes)? {
                 Response::Ready(policy) if !self.ready => {
                     self.ready = true;
@@ -190,10 +210,14 @@ impl Supervisor {
 
     fn flush(&mut self, fd: &OwnedFd) -> io::Result<()> {
         for _ in 0..SEND_PACKETS {
-            if !self.queue.pending() {
+            let result = if self.can_send_input() {
+                self.send_input(fd)
+            } else if self.queue.pending() {
+                self.queue.transmit(|bytes| send(fd, bytes))
+            } else {
                 break;
-            }
-            if let Err(e) = self.queue.transmit(|bytes| send(fd, bytes)) {
+            };
+            if let Err(e) = result {
                 if e.kind() == io::ErrorKind::WouldBlock {
                     self.writable = false;
                     break;
@@ -208,7 +232,7 @@ impl Supervisor {
         if self.ready && self.writable {
             self.flush(fd)?
         }
-        let watch = self.ready && self.queue.pending();
+        let watch = self.ready && self.pending();
         if self.watching != watch {
             let events = libc::EPOLLIN | if watch { libc::EPOLLOUT } else { 0 };
             epoll.modify(fd, events, token)?;
@@ -275,7 +299,7 @@ impl Supervisor {
             concat!(
                 "pid={} ready={} starts={} exit={} storage={} queued={} bytes={} flight={} ring={} ",
                 "lost={} lost_bytes={} urgent={} uncertain={} first={} last={} published={} ",
-                "synced={} errno={} warnings={}\n"
+                "synced={} errno={} warnings={} rejected={}\n"
             ),
             self.pid.unwrap_or(0),
             u8::from(self.ready),
@@ -295,7 +319,7 @@ impl Supervisor {
             q.published,
             q.synced,
             q.last_errno,
-            self.policy.map_or(0, |p| p.warnings)
+            self.policy.map_or(0, |p| p.warnings), self.inputs.rejected
         )
     }
 }
@@ -306,8 +330,14 @@ impl Init {
             return;
         };
         let now = sys::clock().monotonic;
+        if writer.input_deadline().is_some_and(|d| now >= d) {
+            if let Some(token) = writer.token {
+                self.sources.remove(&token);
+            }
+            writer.lost_link(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+        }
         if writer.pid.is_none() && now >= writer.restart {
-            let (pid, fd) = match process::spawn(&self.log.identity) {
+            let (pid, fd) = match process::spawn(&self.log.identity, writer.enabled) {
                 Ok(pair) => pair,
                 Err(e) => {
                     writer.queue.last_errno = e.raw_os_error().unwrap_or(libc::EIO);
@@ -367,6 +397,12 @@ impl Init {
         for warning in updates.warnings {
             self.log.writer_notice(warning);
         }
+        if let Some(passed) = updates.passed {
+            if let Err(e) = self.log.projected(passed) {
+                self.log.writer.as_mut().unwrap().lost_link(e);
+                return false;
+            }
+        }
         keep
     }
 
@@ -391,6 +427,10 @@ impl Init {
 
     pub(super) fn drain_writer(&mut self) {
         if let Some(mut writer) = self.log.writer.take() {
+            if writer.has_inputs() {
+                // Shutdown still has a finite deadline if a read stalls.
+                writer.cancel_inputs();
+            }
             if let Some(Source::JournalWriter(fd)) =
                 writer.token.and_then(|t| self.sources.remove(&t))
             {

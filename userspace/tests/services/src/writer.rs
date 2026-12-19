@@ -174,3 +174,61 @@ pub fn run() -> io::Result<()> {
     assert!(bytes.windows(marker.len()).any(|w| w == marker));
     Ok(())
 }
+
+pub fn passed() -> io::Result<()> {
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    unsafe extern "C" {
+        fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    let socket = UnixDatagram::unbound()?;
+    socket.connect("/run/systemd/journal/socket")?;
+    let original = until(|s| s["ready"] == 1)?;
+    let pid = original["pid"];
+    signal(pid, 19);
+    // SAFETY: MFD_ALLOW_SEALING, with a live terminated name.
+    let fd = unsafe { memfd_create(c"journal".as_ptr().cast(), 2) };
+    assert!(fd >= 0);
+    // SAFETY: a fresh descriptor, owned here.
+    let mut sealed = unsafe { File::from_raw_fd(fd) };
+    sealed.write_all(b"SYSLOG_IDENTIFIER=passed\nMESSAGE=sealed\nBLOB\n")?;
+    sealed.write_all(&300000u64.to_le_bytes())?;
+    sealed.write_all(&vec![0; 300000])?;
+    sealed.write_all(b"\n\nSYSLOG_IDENTIFIER=passed\nMESSAGE=second\n")?;
+    // SAFETY: F_ADD_SEALS and four integer seal bits.
+    assert_eq!(unsafe { fcntl(fd, 1033, 15) }, 0);
+    super::send_fd(&socket, b"", fd)?;
+    let temp = "/tmp/passed-journal";
+    fs::write(temp, b"SYSLOG_IDENTIFIER=passed\nMESSAGE=mutable\n")?;
+    let regular = File::open(temp)?;
+    super::send_fd(&socket, b"", regular.as_raw_fd())?;
+    let bad = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open("/tmp/truncated-journal")?;
+    (&bad).write_all(b"SYSLOG_IDENTIFIER=passed\nMESSAGE=wrong\nBAD\n\x01")?;
+    super::send_fd(&socket, b"", bad.as_raw_fd())?;
+    let large = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open("/tmp/large-journal")?;
+    large.set_len((16 << 20) + 1)?;
+    super::send_fd(&socket, b"", large.as_raw_fd())?;
+    super::send_fd(&socket, b"", socket.as_raw_fd())?;
+    for _ in 0..12 {
+        super::send_fd(&socket, b"", socket.as_raw_fd())?;
+    }
+    until(|s| s["rejected"] > original["rejected"])?;
+    assert_eq!(output("journalctl", &["-t", "passed", "-o", "cat"])?, "");
+    signal(pid, 18);
+    let done = until(|s| s["queued"] == 0 && s["rejected"] >= original["rejected"] + 15)?;
+    assert_eq!(done["pid"], pid);
+    assert_eq!(
+        output("journalctl", &["-t", "passed", "-o", "cat"])?,
+        "sealed\nsecond\nmutable\n"
+    );
+    Ok(())
+}
