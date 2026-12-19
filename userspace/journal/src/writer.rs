@@ -65,6 +65,12 @@ impl<S: Storage> Writer<S> {
         })
     }
 
+    /// Divide a store's hot-field allowance among open files. The on-disk
+    /// tables remain authoritative even with a zero allowance.
+    pub fn set_cache_budget(&mut self, bytes: usize) {
+        self.encoder.set_cache_budget(bytes);
+    }
+
     fn check(&self) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other("journal publication failed"));

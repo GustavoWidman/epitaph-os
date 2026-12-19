@@ -1,0 +1,306 @@
+//! One runtime or persistent store, owned exclusively by the writer.
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
+
+use crate::access::Access;
+use crate::config::{Config, Mode};
+use crate::directory::{Directory, Target};
+use crate::format::{Cursor, Error};
+use crate::permissions::component;
+use crate::policy::{Metrics, Timer};
+use crate::vacuum::{filesystem, page_size};
+use crate::{Mapping, Storage, WriteError, Writer};
+use unit::journal::{Id, Origin};
+use unit::manager::Clock;
+
+const MAX_USERS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Location {
+    Runtime,
+    Persistent,
+}
+
+#[derive(Clone, Copy)]
+pub struct Settings {
+    pub machine: Id,
+    pub boot: Id,
+    pub config: Config,
+    pub access: Access,
+}
+
+struct Active {
+    writer: Writer<Mapping>,
+    last: u64,
+}
+
+pub struct Store {
+    dir: Directory,
+    location: Location,
+    settings: Settings,
+    metrics: Metrics,
+    files: BTreeMap<Target, Active>,
+    timer: Timer,
+    acl_warning: Option<io::Error>,
+    pub sealing_keys: bool,
+}
+
+/// A maintenance failure after publication must never trigger a replay.
+#[derive(Debug)]
+pub struct Published {
+    pub target: Target,
+    pub cursor: Cursor,
+    pub maintenance: io::Result<()>,
+}
+
+impl Store {
+    /// The root descriptor is trusted. Before flush only Runtime is opened.
+    /// Auto may decline persistent storage without creating its parent.
+    pub fn open(
+        root: &File,
+        location: Location,
+        settings: Settings,
+        now: u64,
+    ) -> io::Result<Option<Self>> {
+        let config = settings.config;
+        let persistent = location == Location::Persistent;
+        if config.storage == Mode::None || (persistent && config.storage == Mode::Volatile) {
+            return Ok(None);
+        }
+        let create = !persistent || config.storage == Mode::Persistent;
+        let base = if persistent { "var" } else { "run" };
+        let parent = component(root, base, create)
+            .and_then(|p| component(&p, "log", create))
+            .and_then(|p| component(&p, "journal", create));
+        let parent = match parent {
+            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        settings.access.directory(&parent)?;
+        let fd = component(&parent, &settings.machine.to_string(), true)?;
+        settings.access.directory(&fd)?;
+        let dir = Directory::new(fd, settings.machine)?;
+        let sealing_keys = dir.path().join("fss").symlink_metadata().is_ok();
+        dir.take_over(now)?;
+        let used = dir.usage()?.used;
+        let total = filesystem(&dir.fd)?.0;
+        let page = page_size()?;
+        let metrics = if persistent {
+            config.system.resolve(total, used, page)
+        } else {
+            let mut metrics = config.runtime.resolve(total, used, page);
+            // /var may not yet be mounted. Use the smallest possible
+            // default system segment until its actual size is known.
+            metrics.clamp_runtime(&config.system.resolve(0, 0, page));
+            metrics
+        };
+        let mut store = Self {
+            dir,
+            location,
+            settings,
+            metrics,
+            files: BTreeMap::new(),
+            timer: Timer::default(),
+            acl_warning: None,
+            sealing_keys,
+        };
+        store.vacuum(now)?;
+        Ok(Some(store))
+    }
+
+    pub fn take_acl_warning(&mut self) -> Option<io::Error> {
+        self.acl_warning.take()
+    }
+
+    pub fn wait(&self, clock: Clock) -> Option<u64> {
+        self.timer.wait(clock)
+    }
+
+    pub fn vacuum(&mut self, now: u64) -> io::Result<()> {
+        let retention = self.settings.config.retention;
+        let usage = self.dir.vacuum(&self.metrics, now, retention, |_| false)?;
+        self.timer.vacuum = usage.next_expiry;
+        Ok(())
+    }
+
+    fn rotate_one(&mut self, target: Target, now: u64) -> io::Result<()> {
+        if let Some(file) = self.files.remove(&target) {
+            self.dir.rotate(target, file.writer, now)?;
+        }
+        Ok(())
+    }
+
+    pub fn rotate(&mut self, now: u64) -> io::Result<()> {
+        while let Some(&target) = self.files.keys().next() {
+            self.rotate_one(target, now)?;
+        }
+        self.timer.sync = None;
+        self.vacuum(now)
+    }
+
+    fn open_file(&mut self, target: Target, now: u64) -> Result<Target, WriteError> {
+        if self.files.contains_key(&target) {
+            return Ok(target);
+        }
+        if target != Target::System && self.files.len() >= MAX_USERS {
+            let users = self.files.iter().filter(|(k, _)| **k != Target::System);
+            if users.clone().count() >= MAX_USERS {
+                let oldest = *users.min_by_key(|(_, v)| v.last).unwrap().0;
+                self.rotate_one(oldest, now)?;
+            }
+        }
+        let mut access_error = None;
+        let result = Writer::create_with(
+            &self.dir.fd,
+            &target.name(),
+            self.settings.machine,
+            self.settings.boot,
+            self.metrics.file_limit,
+            Some(self.metrics),
+            |file| {
+                self.settings
+                    .access
+                    .prepare(file, target)
+                    .inspect_err(|e| access_error = Some(io::Error::new(e.kind(), e.to_string())))
+            },
+        );
+        if let (Target::User(_), Some(error)) = (target, access_error) {
+            self.acl_warning = Some(error);
+            return self.open_file(Target::System, now);
+        }
+        let mut writer = result?;
+        // At most 2 MiB of charged hot fields across a full store.
+        writer.set_cache_budget(if target == Target::System {
+            1 << 20
+        } else {
+            (1 << 20) / MAX_USERS
+        });
+        self.files.insert(target, Active { writer, last: 0 });
+        self.vacuum(now)?;
+        Ok(target)
+    }
+
+    fn isolate(&mut self, target: Target, now: u64) -> io::Result<()> {
+        let Some(active) = self.files.remove(&target) else {
+            return Ok(());
+        };
+        let meta = active.writer.storage.file.metadata()?;
+        self.dir.quarantine(target, &target.name(), &meta, now)
+    }
+
+    /// Only failures before publication are retryable. Reserve errors and
+    /// clock regression get one rotation and vacuum, never an unbounded loop.
+    pub fn append<'a>(
+        &mut self,
+        sequence: u64,
+        clock: Clock,
+        priority: u8,
+        origin: Origin,
+        fields: impl IntoIterator<Item = &'a [u8]> + Clone,
+    ) -> Result<Published, WriteError> {
+        let mut target = if self.location == Location::Persistent && self.settings.config.split_uid
+        {
+            self.settings
+                .access
+                .user(origin)
+                .map_or(Target::System, Target::User)
+        } else {
+            Target::System
+        };
+        let now = clock.realtime;
+        if target != Target::System && self.settings.access.group.is_none() {
+            self.acl_warning = Some(io::Error::other("systemd-journal group missing"));
+            target = Target::System;
+        }
+        if self.files.get(&target).is_some_and(|f| {
+            f.writer
+                .needs_rotation(now, self.settings.config.max_file_age)
+        }) {
+            self.rotate_one(target, now)?;
+            self.vacuum(now)?;
+        }
+        let mut retried = false;
+        loop {
+            let result = self.open_file(target, now).and_then(|chosen| {
+                target = chosen;
+                let active = self.files.get_mut(&target).unwrap();
+                let size = active.writer.storage.bytes().len();
+                let cursor = active.writer.append(sequence, clock, fields.clone())?;
+                active.last = sequence;
+                Ok((cursor, size != active.writer.storage.bytes().len()))
+            });
+            match result {
+                Ok((cursor, grew)) => {
+                    if self.location == Location::Persistent {
+                        self.timer.dirty(
+                            clock.monotonic,
+                            priority,
+                            self.settings.config.sync_interval,
+                        );
+                    }
+                    let maintenance =
+                        self.poll(clock)
+                            .and_then(|()| if grew { self.vacuum(now) } else { Ok(()) });
+                    return Ok(Published {
+                        target,
+                        cursor,
+                        maintenance,
+                    });
+                }
+                Err(error) => {
+                    let rollover =
+                        matches!(error, WriteError::Format(Error::Full | Error::Regressed));
+                    let space = matches!(&error,WriteError::Io(e) if matches!(e.raw_os_error(),Some(libc::ENOSPC|libc::EDQUOT)));
+                    if !retried
+                        && (space
+                            || (rollover && self.files.get(&target).is_some_and(|f| f.last != 0)))
+                    {
+                        retried = true;
+                        self.rotate_one(target, now)?;
+                        self.vacuum(now)?;
+                        continue;
+                    }
+                    if matches!(error, WriteError::Io(_)) && !space {
+                        self.isolate(target, now)?
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn apply(
+        &mut self,
+        now: u64,
+        action: fn(&mut Writer<Mapping>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for (&target, active) in &mut self.files {
+            if let Err(error) = action(&mut active.writer) {
+                self.isolate(target, now)?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn post_change(&mut self, now: u64) -> io::Result<()> {
+        self.apply(now, Writer::post_change)
+    }
+
+    pub fn sync(&mut self, now: u64) -> io::Result<()> {
+        self.apply(now, Writer::offline)?;
+        self.timer.sync = None;
+        Ok(())
+    }
+
+    pub fn poll(&mut self, clock: Clock) -> io::Result<()> {
+        if self.timer.sync.is_some_and(|d| d <= clock.monotonic) {
+            self.sync(clock.realtime)?
+        }
+        if self.timer.vacuum.is_some_and(|d| d <= clock.realtime) {
+            self.vacuum(clock.realtime)?
+        }
+        Ok(())
+    }
+}

@@ -16,3 +16,4 @@ path = "src/journal_files.rs"
 [dependencies]
 journal = { path = "../../journal" }
 unit = { path = "../../../crates/unit" }
+libc = "0.2"

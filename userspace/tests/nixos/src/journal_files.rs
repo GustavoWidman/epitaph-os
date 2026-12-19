@@ -10,6 +10,8 @@ use journal::{Mapping, Writer};
 use unit::journal::{native, Id, Identity};
 use unit::manager::Clock;
 
+mod storage;
+
 const LIMIT: u64 = 1 << 20;
 const BINARY: &[u8] = b"\xff\0first\nsecond";
 
@@ -65,6 +67,10 @@ fn main() {
         stable: true,
     };
     let directory = File::open(dir).unwrap();
+    if args.get(3).is_some_and(|mode| mode == "storage") {
+        storage::test(Path::new(dir), reader, &identity);
+        return;
+    }
     if args.get(3).is_some_and(|mode| mode == "history") {
         history(Path::new(dir), reader, &identity);
         let pressure = Path::new(dir).join("pressure");
