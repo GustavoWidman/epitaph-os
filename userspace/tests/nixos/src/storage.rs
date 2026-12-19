@@ -206,6 +206,33 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
         assert_eq!(file.extension().unwrap(), "journal~");
         assert_eq!(fs::read(file).unwrap()[16], 1);
     }
+
+    // A bad archive must survive takeover and the initial vacuum without
+    // disabling persistent storage. An unreadable active file must fail.
+    let bad = dir.join("unreadable");
+    let tree = bad
+        .join("var/log/journal")
+        .join(identity.machine.to_string());
+    fs::create_dir_all(&tree).unwrap();
+    let root = File::open(bad).unwrap();
+    let archive = tree.join(format!(
+        "system@{}-{:016x}-{:016x}.journal",
+        identity.boot,
+        1,
+        clock(1).realtime
+    ));
+    fs::copy(run_dir.join("system.journal"), &archive).unwrap();
+    let inode = archive.metadata().unwrap().ino();
+    deny(libc::SYS_read);
+    assert_eq!(
+        fs::read(&archive).unwrap_err().raw_os_error(),
+        Some(libc::EOPNOTSUPP)
+    );
+    let reopen = || Store::open(&root, Location::Persistent, settings, clock(4).realtime);
+    assert!(reopen().unwrap().is_some());
+    assert_eq!(archive.metadata().unwrap().ino(), inode);
+    fs::rename(archive, tree.join("system.journal")).unwrap();
+    assert!(matches!(reopen(), Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP)));
 }
 
 // The final cases restrict only this test process and its workers.

@@ -72,6 +72,11 @@ impl Directory {
         if !trusted(meta) {
             return Ok(State::Foreign);
         }
+        let data = self.header(name, meta)?;
+        Ok(history::inspect(&data, meta.len(), self.machine))
+    }
+
+    fn header(&self, name: &str, meta: &Metadata) -> io::Result<Vec<u8>> {
         let file = File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -81,7 +86,7 @@ impl Directory {
         }
         let mut data = Vec::with_capacity(HEADER);
         file.take(HEADER as u64).read_to_end(&mut data)?;
-        Ok(history::inspect(&data, meta.len(), self.machine))
+        Ok(data)
     }
 
     pub(crate) fn remove(&self, name: &str, meta: &Metadata) -> io::Result<()> {
@@ -136,15 +141,54 @@ impl Directory {
     /// files must stop occupying active names. Never reopen one for writes.
     pub fn take_over(&self, now: u64) -> io::Result<()> {
         let mut active = Vec::new();
+        let mut interrupted = Vec::new();
         for entry in fs::read_dir(self.path())? {
             let entry = entry?;
-            if let Some(target) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.strip_suffix(".journal"))
-                .and_then(Target::parse)
-            {
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|s| s.ends_with(".journal")) else {
+                continue;
+            };
+            if let Some((stem, _)) = name.split_once('@') {
+                // A durable rename can precede the worker's data fence.
+                // A cut here leaves an ONLINE tail under an archive name.
+                // Authenticate the name against the header before moving it.
+                if crate::vacuum::parse(name).is_none() {
+                    continue;
+                }
+                let Some(target) = Target::parse(stem) else {
+                    continue;
+                };
+                // Old history may be unreadable or vacuumed during this
+                // scan. Active names below still require strict takeover.
+                let Ok(meta) = entry.metadata() else { continue };
+                if !trusted(&meta) {
+                    continue;
+                }
+                let Ok(bytes) = self.header(name, &meta) else {
+                    continue;
+                };
+                if history::interrupted(&bytes, self.machine)
+                    .is_some_and(|head| head.archive(stem) == name)
+                {
+                    interrupted.push((target, name.to_owned(), meta));
+                }
+            } else if let Some(target) = name.strip_suffix(".journal").and_then(Target::parse) {
                 active.push(target);
+            }
+        }
+        for (target, name, meta) in interrupted {
+            // The name can disappear or change again before move_file
+            // rechecks the inode. Keep failures of the actual fence fatal.
+            match self.quarantine(target, &name, &meta, now) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    continue
+                }
+                result => result?,
             }
         }
         for target in active {

@@ -290,6 +290,38 @@ fn history(dir: &Path, reader: &str, identity: &Identity) {
     let file = format!("--file={}", rotated.display());
     assert_eq!(run(reader, &[&file, "-o", "cat"]), b"item-2\n");
     run(reader, &[&file, "--verify"]);
+    // A completed rename alone says nothing about the data fence.
+    // Keep an interrupted tail byte-for-byte, but outside clean archives.
+    let mut torn = fs::read(&rotated).unwrap();
+    torn[16] = 1;
+    torn[4096..].fill(0);
+    let suffix = rotated
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("system")
+        .unwrap();
+    let pending = dir.join(format!("user-1003{suffix}"));
+    let other = dir.join(format!(
+        "user-1004{}",
+        suffix.replace("-0000000000000004-", "-0000000000000005-")
+    ));
+    fs::write(&pending, &torn).unwrap();
+    fs::write(&other, &torn).unwrap();
+    let ino = pending.metadata().unwrap().ino();
+    directory.take_over(17).unwrap();
+    assert!(!pending.exists());
+    let saved = fs::read_dir(dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|e| e.metadata().unwrap().ino() == ino)
+        .unwrap()
+        .path();
+    assert_eq!(saved.extension().unwrap(), "journal~");
+    assert_eq!(fs::read(saved).unwrap(), torn);
+    assert_eq!(fs::read(other).unwrap(), torn);
+    assert_eq!(fs::read(rotated).unwrap()[16], 2);
     assert_eq!(fs::read(old).unwrap(), before);
 }
 
