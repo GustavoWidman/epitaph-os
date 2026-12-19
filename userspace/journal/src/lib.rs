@@ -2,3 +2,11 @@
 
 pub mod format;
 pub mod hash;
+
+#[cfg(target_os = "linux")]
+mod disk;
+#[cfg(target_os = "linux")]
+pub use disk::Mapping;
+
+mod writer;
+pub use writer::{Storage, WriteError, Writer};

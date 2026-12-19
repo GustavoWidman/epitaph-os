@@ -75,6 +75,10 @@ impl Layout {
         (DATA_TABLE + self.buckets * HASH_ITEM).next_multiple_of(self.page)
     }
 
+    pub fn page_size(&self) -> usize {
+        self.page
+    }
+
     pub fn limit(&self) -> usize {
         self.limit
     }

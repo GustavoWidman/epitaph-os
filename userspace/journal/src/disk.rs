@@ -1,0 +1,164 @@
+//! Linux backing for a journal in a caller-owned directory. The mapping
+//! covers only space reserved with fallocate, never a foreign file.
+
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::ptr::NonNull;
+use std::slice;
+
+use unit::journal::Id;
+
+use crate::format::Layout;
+use crate::{Storage, WriteError, Writer};
+
+pub struct Mapping {
+    file: File,
+    base: NonNull<u8>,
+    size: usize,
+    // Reservation can succeed even if installing the larger mapping fails.
+    allocated: usize,
+}
+
+impl Mapping {
+    fn unmap(&self) {
+        if self.size != 0 {
+            // SAFETY: this is the complete mapping still owned by self.
+            unsafe { libc::munmap(self.base.as_ptr().cast(), self.size) };
+        }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        self.unmap();
+    }
+}
+
+impl Storage for Mapping {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the file is never shrunk. The initial empty mapping uses
+        // a non-null dangling pointer and all subsequent ones are live.
+        unsafe { slice::from_raw_parts(self.base.as_ptr(), self.size) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the mapping lives for this borrow and has one writer.
+        unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.size) }
+    }
+
+    fn grow(&mut self, size: usize) -> io::Result<()> {
+        if size <= self.size || size > u32::MAX as usize {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let fd = self.file.as_raw_fd();
+        if size > self.allocated {
+            let start = self.allocated;
+            // SAFETY: fallocate uses only integer arguments.
+            let rc = unsafe { libc::fallocate(fd, 0, start as _, (size - start) as _) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.allocated = size;
+        }
+        let size = self.allocated;
+        // SAFETY: all bytes have backing storage and the file descriptor
+        // remains open. Keep the old mapping if replacement fails.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let Some(base) = NonNull::new(base.cast()) else {
+            // SAFETY: mmap succeeded but returned an address unusable by Rust.
+            unsafe { libc::munmap(base, size) };
+            return Err(io::Error::other("null journal mapping"));
+        };
+        self.unmap();
+        self.base = base;
+        self.size = size;
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
+    fn notify(&self) -> io::Result<()> {
+        // Stores through MAP_SHARED do not themselves generate IN_MODIFY.
+        self.file.set_len(self.allocated as u64)
+    }
+}
+
+impl Writer<Mapping> {
+    /// Create a private file, make its empty header durable, and install it
+    /// without replacing an existing name. The directory must be trusted.
+    pub fn create(
+        directory: &File,
+        name: &str,
+        machine: Id,
+        boot: Id,
+        limit: u64,
+    ) -> Result<Self, WriteError> {
+        if name.contains('/') || !name.ends_with(".journal") {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+        }
+        let name = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+        let file_id =
+            Id::uuid(uuid.trim()).ok_or_else(|| io::Error::other("invalid random UUID"))?;
+        // SAFETY: sysconf takes no pointers.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let layout = Layout::new(file_id, machine, boot, limit, page as usize)?;
+        let temp = CString::new(format!(".{file_id}.tmp")).unwrap();
+        let fd = directory.as_raw_fd();
+        let flags =
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // SAFETY: temp remains a terminated, single-component filename.
+        let raw = unsafe { libc::openat(fd, temp.as_ptr(), flags, 0o600 as libc::c_uint) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: openat gave us a new descriptor.
+        let file = unsafe { File::from_raw_fd(raw) };
+        let mapping = Mapping {
+            file,
+            base: NonNull::dangling(),
+            size: 0,
+            allocated: 0,
+        };
+        let result = Self::new(mapping, layout).and_then(|writer| {
+            // SAFETY: both names and the directory remain live across renameat2.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    fd,
+                    temp.as_ptr(),
+                    fd,
+                    name.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(writer)
+        });
+        if result.is_err() {
+            // SAFETY: only our exclusive temporary name is removed.
+            unsafe { libc::unlinkat(fd, temp.as_ptr(), 0) };
+        }
+        let writer = result?;
+        directory.sync_all()?;
+        Ok(writer)
+    }
+}

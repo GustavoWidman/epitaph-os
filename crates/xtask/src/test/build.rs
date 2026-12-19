@@ -216,7 +216,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 bins.extend(["peer", "probe"]);
             }
             if !systems.is_empty() {
-                bins.push("listening");
+                bins.extend(["listening", "journal-files"]);
             }
             let (binaries, init) = build_programs(target, &bins, services || !systems.is_empty())?;
             let runner = binaries.join("runner");
@@ -239,7 +239,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                         &files(&suites.services, &binaries),
                     )?;
                 }
-                let mut programs = programs(&["runner", "listening"]);
+                let mut programs = programs(&["runner", "listening", "journal-files"]);
                 programs.push(("init".to_string(), init));
                 for system in systems {
                     let image = match system {

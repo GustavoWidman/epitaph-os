@@ -8,3 +8,11 @@ publish.workspace = true
 [[bin]]
 name = "listening"
 path = "src/listening.rs"
+
+[[bin]]
+name = "journal-files"
+path = "src/journal_files.rs"
+
+[dependencies]
+journal = { path = "../../journal" }
+unit = { path = "../../../crates/unit" }
