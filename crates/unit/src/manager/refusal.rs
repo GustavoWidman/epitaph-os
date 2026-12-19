@@ -18,6 +18,7 @@ pub enum Refusal {
     OrderIsCyclic(String),
     NotApplicable(Name, JobKind),
     Exists(Name),
+    NotReferenced,
     ShuttingDown,
     NoSuchJob(JobId),
     InvalidArgs(&'static str),
@@ -38,6 +39,7 @@ impl Refusal {
             Self::JobsConflicting(_) => Error::TransactionJobsConflicting,
             Self::OrderIsCyclic(_) => Error::TransactionOrderIsCyclic,
             Self::NotApplicable(..) => Error::JobTypeNotApplicable,
+            Self::NotReferenced => Error::NotReferenced,
             Self::Exists(_) => Error::UnitExists,
             Self::ShuttingDown => Error::ShuttingDown,
             Self::NoSuchJob(_) => Error::NoSuchJob,
@@ -62,7 +64,10 @@ impl fmt::Display for Refusal {
             Self::LoadFailed(text) | Self::JobsConflicting(text) => f.write_str(text),
             Self::OrderIsCyclic(path) => write!(f, "the order of these units is a cycle: {path}"),
             Self::NotApplicable(name, kind) => write!(f, "{name} cannot {}", kind.as_str()),
-            Self::Exists(name) => write!(f, "{name} already exists"),
+            Self::NotReferenced => f.write_str("Unit has not been referenced yet."),
+            Self::Exists(name) => {
+                write!(f, "Unit {name} was already loaded or has a fragment file.")
+            }
             Self::ShuttingDown => f.write_str("D-Bus is shutting down"),
             Self::NoSuchJob(id) => write!(f, "Job {id} does not exist."),
             Self::InvalidArgs(text) | Self::NoSuchProcess(text) => f.write_str(text),
