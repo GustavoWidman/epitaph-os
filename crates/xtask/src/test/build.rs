@@ -217,6 +217,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             }
             if !systems.is_empty() {
                 bins.extend(["listening", "journal-files"]);
+                bins.extend(standalone(&suites.nixos));
             }
             let journal_bench = suites
                 .nixos

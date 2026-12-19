@@ -112,7 +112,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     }
     let rounds = options.rounds.unwrap_or(5);
     let scripts = catalog::scripts()?;
-    let mut suites = catalog::Suites::load()?;
+    let mut suites = catalog::Suites::for_filters(&options.filters)?;
     let journal = options.filters.iter().any(|f| f.ends_with("journal_bench"));
     let fences = options.filters == ["nixos::journal_fences"];
     if fences {
