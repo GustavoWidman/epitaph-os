@@ -441,20 +441,227 @@ fn parse_ipv4_tcp(pkt: &[u8]) -> Option<ParsedTcp> {
     })
 }
 
+const HALF_OPEN_TOTAL: u16 = 24;
+const HALF_OPEN_BASE_PORT: u16 = 41000;
+const HALF_OPEN_CLIENT_ISS: u32 = 0x1000_0000;
+
+/// Sends `HALF_OPEN_TOTAL` raw SYNs over `tun`, collects all initial SYN-ACKs,
+/// verifies neither listener has accepted anything yet, and returns the moment
+/// all initial SYN-ACKs were collected along with each client port's server ISS.
+fn send_half_open_syns(
+    tun: &Tunnel,
+    server_port: u16,
+    listeners: &[OwnedFd],
+) -> (Instant, BTreeMap<u16, u32>) {
+    for i in 0..HALF_OPEN_TOTAL {
+        let syn = tcp_packet(
+            (TUN_PEER, HALF_OPEN_BASE_PORT + i),
+            (TUN_LOCAL, server_port),
+            HALF_OPEN_CLIENT_ISS + u32::from(i),
+            0,
+            TCP_SYN,
+            &[],
+        );
+        must(tun.write(&syn), "write SYN");
+    }
+
+    let mut syn_acks: BTreeMap<u16, u32> = BTreeMap::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while syn_acks.len() < usize::from(HALF_OPEN_TOTAL) {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as i32;
+        if left <= 0 {
+            fail(format!(
+                "received only {}/{HALF_OPEN_TOTAL} SYN-ACKs over tun0",
+                syn_acks.len()
+            ));
+        }
+        let ready = must(poll_one(&tun.file, POLLIN, left), "poll tun0 for SYN-ACK");
+        if ready & POLLIN == 0 {
+            continue;
+        }
+        loop {
+            let pkt = match tun.read() {
+                Ok(pkt) => pkt,
+                Err(EAGAIN) => break,
+                Err(err) => fail(format!("read tun0 failed: {err}")),
+            };
+            if let Some(tcp) = parse_ipv4_tcp(&pkt) {
+                if tcp.src_port == server_port
+                    && (tcp.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
+                {
+                    if let Some(offset) = tcp.dst_port.checked_sub(HALF_OPEN_BASE_PORT) {
+                        expect(
+                            tcp.ack,
+                            HALF_OPEN_CLIENT_ISS + u32::from(offset) + 1,
+                            "SYN-ACK ack number",
+                        );
+                    }
+                    syn_acks.insert(tcp.dst_port, tcp.seq);
+                }
+            }
+        }
+    }
+    let syn_acked_at = Instant::now();
+
+    for (idx, listener) in listeners.iter().enumerate() {
+        match accept(listener, 0) {
+            Err(err) if err.raw_os_error() == Some(EAGAIN) => {}
+            other => fail(format!(
+                "listener {idx} accepted before final ACK: {other:?}"
+            )),
+        }
+    }
+    (syn_acked_at, syn_acks)
+}
+
+fn send_half_open_acks(tun: &Tunnel, server_port: u16, syn_acks: &BTreeMap<u16, u32>) {
+    for i in 0..HALF_OPEN_TOTAL {
+        let client_port = HALF_OPEN_BASE_PORT + i;
+        let server_seq = syn_acks[&client_port];
+        let tag = client_port.to_be_bytes();
+        let ack = tcp_packet(
+            (TUN_PEER, client_port),
+            (TUN_LOCAL, server_port),
+            HALF_OPEN_CLIENT_ISS + u32::from(i) + 1,
+            server_seq.wrapping_add(1),
+            TCP_ACK | TCP_PSH,
+            &tag,
+        );
+        must(tun.write(&ack), "write ACK");
+    }
+}
+
+fn verify_half_open_migrated(survivor: &OwnedFd, tun: &Tunnel, server_port: u16) {
+    let mut seen = BTreeSet::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while seen.len() < usize::from(HALF_OPEN_TOTAL) {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as i32;
+        if left <= 0 {
+            fail(format!(
+                "only {}/{HALF_OPEN_TOTAL} half-open connections migrated to survivor",
+                seen.len()
+            ));
+        }
+        let ready = must(poll_one(survivor, POLLIN, left), "poll survivor");
+        if ready & POLLIN == 0 {
+            continue;
+        }
+        loop {
+            let (fd, _) = match accept(survivor, 0) {
+                Ok(pair) => pair,
+                Err(err) if err.raw_os_error() == Some(EAGAIN) => break,
+                Err(err) => fail(format!("accept failed: {err}")),
+            };
+            let mut stream = TcpStream::from(fd);
+            must(stream.set_nonblocking(false), "blocking");
+            must(
+                stream.set_read_timeout(Some(Duration::from_secs(2))),
+                "read timeout",
+            );
+            let mut tag = [0u8; 2];
+            must(stream.read_exact(&mut tag), "read payload tag");
+            let port = u16::from_be_bytes(tag);
+            if !seen.insert(port) {
+                fail(format!("half-open connection {port} accepted twice"));
+            }
+        }
+    }
+    while let Ok(pkt) = tun.read() {
+        if let Some(tcp) = parse_ipv4_tcp(&pkt) {
+            if tcp.src_port == server_port && (tcp.flags & TCP_RST) != 0 {
+                fail(format!(
+                    "unexpected RST for migrated half-open port {}",
+                    tcp.dst_port
+                ));
+            }
+        }
+    }
+}
+
+fn collect_half_open_post_ack(
+    survivor: &OwnedFd,
+    tun: &Tunnel,
+    server_port: u16,
+) -> (BTreeSet<u16>, BTreeSet<u16>) {
+    let mut accepted = BTreeSet::new();
+    let mut rsts = BTreeSet::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while accepted.union(&rsts).count() < usize::from(HALF_OPEN_TOTAL) {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as i32;
+        if left <= 0 {
+            fail(format!(
+                "half-open with migrate=0 accounted for {} accepted + {} RSTs out of {HALF_OPEN_TOTAL}",
+                accepted.len(),
+                rsts.len()
+            ));
+        }
+        let mut fds = [
+            PollFd {
+                fd: survivor.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: tun.file.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` holds two valid pollfd entries.
+        let _ = unsafe { raw::poll(fds.as_mut_ptr(), fds.len() as u64, left) };
+        loop {
+            let (fd, _) = match accept(survivor, 0) {
+                Ok(pair) => pair,
+                Err(err) if err.raw_os_error() == Some(EAGAIN) => break,
+                Err(err) => fail(format!("accept failed: {err}")),
+            };
+            let mut stream = TcpStream::from(fd);
+            must(stream.set_nonblocking(false), "blocking");
+            must(
+                stream.set_read_timeout(Some(Duration::from_secs(2))),
+                "read timeout",
+            );
+            let mut tag = [0u8; 2];
+            must(stream.read_exact(&mut tag), "read payload tag");
+            accepted.insert(u16::from_be_bytes(tag));
+        }
+        loop {
+            let pkt = match tun.read() {
+                Ok(pkt) => pkt,
+                Err(EAGAIN) => break,
+                Err(err) => fail(format!("read tun0 failed: {err}")),
+            };
+            if let Some(tcp) = parse_ipv4_tcp(&pkt) {
+                if tcp.src_port == server_port && (tcp.flags & TCP_RST) != 0 {
+                    rsts.insert(tcp.dst_port);
+                }
+            }
+        }
+    }
+    for port in &accepted {
+        if rsts.contains(port) {
+            fail(format!("port {port} was both accepted and reset"));
+        }
+    }
+    (accepted, rsts)
+}
+
 /// Deterministic half-open (in-handshake) migration test using a TUN device:
-/// 1. Send `TOTAL` raw SYNs and collect all `TOTAL` SYN-ACKs (proving every
+/// 1. Send `HALF_OPEN_TOTAL` raw SYNs and collect all SYN-ACKs (proving every
 ///    request is in `SYN_RECV` and none has completed the handshake).
 /// 2. Close `listeners[0]`.
 /// 3. Send the completing ACKs with a 2-byte tag.
 ///
-/// With `migrate = true`, all `TOTAL` connections are accepted on `listeners[1]`
-/// and no RST is emitted. With `migrate = false`, connections that hashed to
+/// With `migrate = true`, all connections are accepted on `listeners[1]` and no
+/// RST is emitted. With `migrate = false`, connections that hashed to
 /// `listeners[0]` receive RST while those on `listeners[1]` are accepted.
 fn half_open_case(migrate: bool) {
-    const TOTAL: u16 = 24;
-    const BASE_PORT: u16 = 41000;
-    const CLIENT_ISS: u32 = 0x1000_0000;
-
     let machine = Machine::new();
     let tun = machine.on(|| Tunnel::nonblocking("tun0", IFF_TUN | IFF_NO_PI));
     machine.address("tun0", "10.77.0.1/24");
@@ -468,32 +675,68 @@ fn half_open_case(migrate: bool) {
         let (addr, mut listeners) = reuseport_group(IpAddr::V4(TUN_LOCAL), 2, 128);
         let server_port = addr.port();
 
-        // Step 1: Send SYNs and read all SYN-ACKs.
-        for i in 0..TOTAL {
-            let syn = tcp_packet(
-                (TUN_PEER, BASE_PORT + i),
-                (TUN_LOCAL, server_port),
-                CLIENT_ISS + u32::from(i),
-                0,
-                TCP_SYN,
-                &[],
-            );
-            must(tun.write(&syn), "write SYN");
-        }
+        let (_, syn_acks) = send_half_open_syns(&tun, server_port, &listeners);
 
-        let mut syn_acks: BTreeMap<u16, u32> = BTreeMap::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while syn_acks.len() < usize::from(TOTAL) {
-            let left = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as i32;
-            if left <= 0 {
+        drop(listeners.remove(0));
+        let survivor = &listeners[0];
+
+        send_half_open_acks(&tun, server_port, &syn_acks);
+
+        if migrate {
+            verify_half_open_migrated(survivor, &tun, server_port);
+        } else {
+            let (accepted, rsts) = collect_half_open_post_ack(survivor, &tun, server_port);
+            if accepted.is_empty() || rsts.is_empty() {
                 fail(format!(
-                    "received only {}/{TOTAL} SYN-ACKs over tun0",
-                    syn_acks.len()
+                    "expected both accepted and RST half-open requests, got {} accepted and {} RST",
+                    accepted.len(),
+                    rsts.len()
                 ));
             }
-            let ready = must(poll_one(&tun.file, POLLIN, left), "poll tun0 for SYN-ACK");
+        }
+    });
+}
+
+/// Half-open SYN-ACK retransmit-timer test with `tcp_migrate_req = 1`:
+/// after `listeners[0]` closes, all `HALF_OPEN_TOTAL` connections must migrate
+/// on timer expiry and retransmit a SYN-ACK before their completing ACKs are
+/// sent; every ACK must then be accepted on the survivor with no RST.
+///
+/// Returns the elapsed duration from the initial SYN-ACKs until all connections
+/// retransmitted, so the `migrate = 0` case sizes its collection window to this
+/// kernel's actual initial SYN-ACK retransmit timeout.
+fn half_open_retransmit_migrate() -> Duration {
+    let machine = Machine::new();
+    let tun = machine.on(|| Tunnel::nonblocking("tun0", IFF_TUN | IFF_NO_PI));
+    machine.address("tun0", "10.77.0.1/24");
+    machine.raise("tun0");
+
+    machine.on(|| {
+        must(write_sysctl("1\n"), "enable tcp_migrate_req");
+        let (addr, mut listeners) = reuseport_group(IpAddr::V4(TUN_LOCAL), 2, 128);
+        let server_port = addr.port();
+
+        let (syn_acked_at, syn_acks) = send_half_open_syns(&tun, server_port, &listeners);
+
+        drop(listeners.remove(0));
+        let survivor = &listeners[0];
+
+        let mut retransmitted = BTreeSet::new();
+        let mut last_rtx = Duration::ZERO;
+        let deadline = syn_acked_at + Duration::from_secs(5);
+        while retransmitted.len() < usize::from(HALF_OPEN_TOTAL) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                fail(format!(
+                    "only {}/{HALF_OPEN_TOTAL} connections retransmitted SYN-ACK with migrate=1",
+                    retransmitted.len()
+                ));
+            }
+            let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let ready = must(
+                poll_one(&tun.file, POLLIN, ms),
+                "poll tun0 for retransmitted SYN-ACK",
+            );
             if ready & POLLIN == 0 {
                 continue;
             }
@@ -504,171 +747,140 @@ fn half_open_case(migrate: bool) {
                     Err(err) => fail(format!("read tun0 failed: {err}")),
                 };
                 if let Some(tcp) = parse_ipv4_tcp(&pkt) {
-                    if tcp.src_port == server_port
-                        && (tcp.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
-                    {
-                        if let Some(offset) = tcp.dst_port.checked_sub(BASE_PORT) {
-                            expect(
-                                tcp.ack,
-                                CLIENT_ISS + u32::from(offset) + 1,
-                                "SYN-ACK ack number",
-                            );
-                        }
-                        syn_acks.insert(tcp.dst_port, tcp.seq);
+                    if tcp.src_port != server_port {
+                        continue;
                     }
-                }
-            }
-        }
-
-        // Neither listener may have an established connection yet.
-        for (idx, listener) in listeners.iter().enumerate() {
-            match accept(listener, 0) {
-                Err(err) if err.raw_os_error() == Some(EAGAIN) => {}
-                other => fail(format!(
-                    "listener {idx} accepted before final ACK: {other:?}"
-                )),
-            }
-        }
-
-        // Step 2: Close listeners[0] while every connection is still in SYN_RECV.
-        drop(listeners.remove(0));
-        let survivor = &listeners[0];
-
-        // Step 3: Complete every handshake with ACK + 4-byte tag.
-        for i in 0..TOTAL {
-            let client_port = BASE_PORT + i;
-            let server_seq = syn_acks[&client_port];
-            let tag = client_port.to_be_bytes();
-            let ack = tcp_packet(
-                (TUN_PEER, client_port),
-                (TUN_LOCAL, server_port),
-                CLIENT_ISS + u32::from(i) + 1,
-                server_seq.wrapping_add(1),
-                TCP_ACK | TCP_PSH,
-                &tag,
-            );
-            must(tun.write(&ack), "write ACK");
-        }
-
-        if migrate {
-            let mut seen = BTreeSet::new();
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while seen.len() < usize::from(TOTAL) {
-                let left = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as i32;
-                if left <= 0 {
-                    fail(format!(
-                        "only {}/{TOTAL} half-open connections migrated to survivor",
-                        seen.len()
-                    ));
-                }
-                let ready = must(poll_one(survivor, POLLIN, left), "poll survivor");
-                if ready & POLLIN == 0 {
-                    continue;
-                }
-                loop {
-                    let (fd, _) = match accept(survivor, 0) {
-                        Ok(pair) => pair,
-                        Err(err) if err.raw_os_error() == Some(EAGAIN) => break,
-                        Err(err) => fail(format!("accept failed: {err}")),
-                    };
-                    let mut stream = TcpStream::from(fd);
-                    must(stream.set_nonblocking(false), "blocking");
-                    must(
-                        stream.set_read_timeout(Some(Duration::from_secs(2))),
-                        "read timeout",
-                    );
-                    let mut tag = [0u8; 2];
-                    must(stream.read_exact(&mut tag), "read payload tag");
-                    let port = u16::from_be_bytes(tag);
-                    if !seen.insert(port) {
-                        fail(format!("half-open connection {port} accepted twice"));
-                    }
-                }
-            }
-            // Drain tun0 briefly and verify no RST was emitted for any connection.
-            while let Ok(pkt) = tun.read() {
-                if let Some(tcp) = parse_ipv4_tcp(&pkt) {
-                    if tcp.src_port == server_port && (tcp.flags & TCP_RST) != 0 {
+                    if (tcp.flags & TCP_RST) != 0 {
                         fail(format!(
-                            "unexpected RST for migrated half-open port {}",
+                            "unexpected RST for port {} while waiting for SYN-ACK retransmit",
                             tcp.dst_port
                         ));
                     }
-                }
-            }
-        } else {
-            let mut accepted = BTreeSet::new();
-            let mut rsts = BTreeSet::new();
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while accepted.len() + rsts.len() < usize::from(TOTAL) {
-                let left = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as i32;
-                if left <= 0 {
-                    fail(format!(
-                        "half-open with migrate=0 accounted for {} accepted + {} RSTs out of {TOTAL}",
-                        accepted.len(),
-                        rsts.len()
-                    ));
-                }
-                let mut fds = [
-                    PollFd {
-                        fd: survivor.as_raw_fd(),
-                        events: POLLIN,
-                        revents: 0,
-                    },
-                    PollFd {
-                        fd: tun.file.as_raw_fd(),
-                        events: POLLIN,
-                        revents: 0,
-                    },
-                ];
-                // SAFETY: `fds` holds two valid pollfd entries.
-                let _ = unsafe { raw::poll(fds.as_mut_ptr(), fds.len() as u64, left) };
-                loop {
-                    let (fd, _) = match accept(survivor, 0) {
-                        Ok(pair) => pair,
-                        Err(err) if err.raw_os_error() == Some(EAGAIN) => break,
-                        Err(err) => fail(format!("accept failed: {err}")),
-                    };
-                    let mut stream = TcpStream::from(fd);
-                    must(stream.set_nonblocking(false), "blocking");
-                    must(
-                        stream.set_read_timeout(Some(Duration::from_secs(2))),
-                        "read timeout",
-                    );
-                    let mut tag = [0u8; 2];
-                    must(stream.read_exact(&mut tag), "read payload tag");
-                    accepted.insert(u16::from_be_bytes(tag));
-                }
-                loop {
-                    let pkt = match tun.read() {
-                        Ok(pkt) => pkt,
-                        Err(EAGAIN) => break,
-                        Err(err) => fail(format!("read tun0 failed: {err}")),
-                    };
-                    if let Some(tcp) = parse_ipv4_tcp(&pkt) {
-                        if tcp.src_port == server_port && (tcp.flags & TCP_RST) != 0 {
-                            rsts.insert(tcp.dst_port);
-                        }
+                    if (tcp.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
+                        && syn_acks.get(&tcp.dst_port) == Some(&tcp.seq)
+                    {
+                        last_rtx = syn_acked_at.elapsed();
+                        retransmitted.insert(tcp.dst_port);
                     }
                 }
             }
-            if accepted.is_empty() || rsts.is_empty() {
-                fail(format!(
-                    "expected both accepted and RST half-open requests, got {} accepted and {} RST",
-                    accepted.len(),
-                    rsts.len()
-                ));
+        }
+
+        match accept(survivor, 0) {
+            Err(err) if err.raw_os_error() == Some(EAGAIN) => {}
+            other => fail(format!(
+                "survivor accepted before final ACK after retransmit: {other:?}"
+            )),
+        }
+
+        send_half_open_acks(&tun, server_port, &syn_acks);
+        verify_half_open_migrated(survivor, &tun, server_port);
+        last_rtx
+    })
+}
+
+/// Half-open SYN-ACK retransmit-timer test with `tcp_migrate_req = 0`:
+/// connections belonging to the closed listener drop silently on timer expiry
+/// (no SYN-ACK, no RST), while those on the survivor retransmit their SYN-ACK.
+/// After sending all `HALF_OPEN_TOTAL` ACKs, the accepted set must equal the
+/// retransmitted set and every other port must receive an RST.
+fn half_open_retransmit_no_migrate(observed_rtx: Duration) {
+    let machine = Machine::new();
+    let tun = machine.on(|| Tunnel::nonblocking("tun0", IFF_TUN | IFF_NO_PI));
+    machine.address("tun0", "10.77.0.1/24");
+    machine.raise("tun0");
+
+    machine.on(|| {
+        must(write_sysctl("0\n"), "disable tcp_migrate_req");
+        let (addr, mut listeners) = reuseport_group(IpAddr::V4(TUN_LOCAL), 2, 128);
+        let server_port = addr.port();
+
+        let (syn_acked_at, syn_acks) = send_half_open_syns(&tun, server_port, &listeners);
+
+        drop(listeners.remove(0));
+        let survivor = &listeners[0];
+
+        // Size the fixed collection window from the initial SYN-ACK retransmit
+        // timeout observed on this kernel, leaving headroom for timer-wheel
+        // slack while staying well before SYN-ACK retries exhaust.
+        let window = observed_rtx + (observed_rtx / 2).max(Duration::from_millis(500));
+        let deadline = syn_acked_at + window;
+        let mut retransmitted = BTreeSet::new();
+        let mut handle_pkt = |pkt: &[u8]| {
+            if let Some(tcp) = parse_ipv4_tcp(pkt) {
+                if tcp.src_port != server_port {
+                    return;
+                }
+                if (tcp.flags & TCP_RST) != 0 {
+                    fail(format!(
+                        "unexpected RST for port {} during migrate=0 retransmit window",
+                        tcp.dst_port
+                    ));
+                }
+                if (tcp.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
+                    && syn_acks.get(&tcp.dst_port) == Some(&tcp.seq)
+                {
+                    retransmitted.insert(tcp.dst_port);
+                }
             }
-            for port in &accepted {
-                if rsts.contains(port) {
-                    fail(format!("port {port} was both accepted and reset"));
+        };
+
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let ready = must(
+                poll_one(&tun.file, POLLIN, ms),
+                "poll tun0 during migrate=0 retransmit window",
+            );
+            if ready & POLLIN == 0 {
+                continue;
+            }
+            loop {
+                match tun.read() {
+                    Ok(pkt) => handle_pkt(&pkt),
+                    Err(EAGAIN) => break,
+                    Err(err) => fail(format!("read tun0 failed: {err}")),
                 }
             }
         }
+        while let Ok(pkt) = tun.read() {
+            handle_pkt(&pkt);
+        }
+
+        if retransmitted.is_empty() || retransmitted.len() == usize::from(HALF_OPEN_TOTAL) {
+            fail(format!(
+                "expected partial SYN-ACK retransmit set with migrate=0, got {}/{HALF_OPEN_TOTAL}",
+                retransmitted.len()
+            ));
+        }
+
+        match accept(survivor, 0) {
+            Err(err) if err.raw_os_error() == Some(EAGAIN) => {}
+            other => fail(format!(
+                "survivor accepted before final ACK with migrate=0: {other:?}"
+            )),
+        }
+
+        send_half_open_acks(&tun, server_port, &syn_acks);
+        let (accepted, rsts) = collect_half_open_post_ack(survivor, &tun, server_port);
+
+        expect(
+            accepted,
+            retransmitted.clone(),
+            "accepted set must equal retransmitted set",
+        );
+        let expected_rsts: BTreeSet<u16> = (0..HALF_OPEN_TOTAL)
+            .map(|i| HALF_OPEN_BASE_PORT + i)
+            .filter(|port| !retransmitted.contains(port))
+            .collect();
+        expect(
+            rsts,
+            expected_rsts,
+            "every non-retransmitted port must receive RST",
+        );
     });
 }
 
@@ -737,4 +949,6 @@ fn main() {
     separate_groups_no_migrate();
     half_open_case(true);
     half_open_case(false);
+    let observed_rtx = half_open_retransmit_migrate();
+    half_open_retransmit_no_migrate(observed_rtx);
 }
