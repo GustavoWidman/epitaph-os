@@ -12,7 +12,7 @@ use crate::config::service::{KillMode, NotifyAccess, Restart, Service, Type};
 use crate::config::{Body, Dep, JobMode};
 use crate::load::Files;
 use crate::name::Name;
-use crate::value::{format_span, Exit, Usec, INFINITY, SIGCONT, SIGHUP, SIGKILL};
+use crate::value::{format_span, Exit, Usec, INFINITY, SEC, SIGCONT, SIGHUP, SIGKILL};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -97,6 +97,9 @@ pub(super) struct ServiceState {
     watchdog: Usec,
     watchdog_deadline: Option<Usec>,
     runtime_deadline: Option<Usec>,
+    bus_name: Option<String>,
+    bus_owned: bool,
+    bus_grace: Option<Usec>,
     pub restarts: u32,
     /// A `systemctl stop` is not undone by `Restart=`.
     stopped_on_purpose: bool,
@@ -137,6 +140,7 @@ impl ServiceState {
             Phase::StartPre => "start-pre",
             Phase::Start => "start",
             Phase::StartPost => "start-post",
+            Phase::Running if self.bus_grace.is_some() => "running-revalidating",
             Phase::Running => "running",
             Phase::Exited => "exited",
             Phase::Reload => "reload",
@@ -155,10 +159,15 @@ impl ServiceState {
     }
 
     pub fn deadline(&self) -> Option<Usec> {
-        [self.deadline, self.watchdog_deadline, self.runtime_deadline]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.deadline,
+            self.watchdog_deadline,
+            self.runtime_deadline,
+            self.bus_grace,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub fn will_restart(&self) -> bool {
@@ -186,6 +195,18 @@ impl ServiceState {
 }
 
 impl Phase {
+    fn has_main_program(self) -> bool {
+        matches!(
+            self,
+            Phase::Start
+                | Phase::StartPost
+                | Phase::Running
+                | Phase::Reload
+                | Phase::ReloadSignal
+                | Phase::ReloadNotify
+        )
+    }
+
     fn is_stopping(self) -> bool {
         matches!(
             self,
@@ -242,20 +263,96 @@ impl<F: Files> Manager<F> {
             INFINITY => None,
             timeout => Some(now.saturating_add(timeout)),
         };
-        if !matches!(
-            phase,
-            Phase::Start
-                | Phase::StartPost
-                | Phase::Running
-                | Phase::Reload
-                | Phase::ReloadSignal
-                | Phase::ReloadNotify
-        ) {
+        if !phase.has_main_program() {
             state.watchdog_deadline = None;
             state.runtime_deadline = None;
         }
-        let reloaded = !std::mem::take(&mut self.service_state_mut(unit).reload_failed);
+        if phase != Phase::Running {
+            state.bus_grace = None;
+        }
+        let reloaded = !std::mem::take(&mut state.reload_failed);
+        self.update_bus_watch(unit);
         self.changed(unit, before, reloaded);
+    }
+
+    /// The connection may come up long after the service started.
+    pub fn bus_names(&self) -> impl Iterator<Item = (UnitId, &str)> {
+        self.units.iter().enumerate().filter_map(|(unit, entry)| {
+            let State::Service(state) = &entry.state else {
+                return None;
+            };
+            Some((unit, state.bus_name.as_deref()?))
+        })
+    }
+
+    pub(super) fn update_bus_watch(&mut self, unit: UnitId) {
+        let entry = &mut self.units[unit];
+        let (State::Service(state), Body::Service(service)) = (&mut entry.state, &entry.unit.body)
+        else {
+            return;
+        };
+        let name = service
+            .bus_name
+            .as_ref()
+            .filter(|_| state.phase.has_main_program());
+        if service.kind != Type::Dbus {
+            state.bus_grace = None;
+        }
+        if name != state.bus_name.as_ref() {
+            state.bus_name = name.cloned();
+            state.bus_owned = false;
+            state.bus_grace = None;
+            self.actions.push(Action::WatchBusName {
+                unit,
+                name: name.cloned(),
+            });
+        }
+    }
+
+    pub(super) fn service_bus_name(
+        &mut self,
+        unit: UnitId,
+        owner: Option<String>,
+        from_signal: bool,
+    ) {
+        let state = self.service_state(unit);
+        if state.bus_name.is_none() {
+            return;
+        }
+        let phase = state.phase;
+        let need_pid = state.main.is_none();
+        let owned = owner.is_some();
+        self.service_state_mut(unit).bus_owned = owned;
+        if let Some(owner) = owner.filter(|_| need_pid) {
+            self.actions.push(Action::BusNamePid { unit, owner });
+        }
+        if self.service(unit).kind != Type::Dbus {
+            return;
+        }
+        match phase {
+            Phase::Start if owned => self.start_commands(unit, Phase::StartPost),
+            Phase::Running if owned => self.service_state_mut(unit).bus_grace = None,
+            Phase::Running if from_signal => self.exited_or_stop(unit),
+            Phase::Running => self.revalidate_bus_name(unit),
+            _ => {}
+        }
+    }
+
+    pub(super) fn service_bus_pid(&mut self, unit: UnitId, pid: Pid) {
+        let now = self.clock.monotonic;
+        let state = self.service_state_mut(unit);
+        if state.bus_owned && state.main.is_none() && state.control != Some(pid) {
+            state.main = Some(pid);
+            state.main_started = now;
+            state.main_exit = None;
+            state.main_exited = 0;
+        }
+    }
+
+    fn revalidate_bus_name(&mut self, unit: UnitId) {
+        // Repeated reconnects must not keep extending the grace period.
+        let until = self.clock.monotonic.saturating_add(2 * SEC);
+        self.service_state_mut(unit).bus_grace.get_or_insert(until);
     }
 
     // Starting.
@@ -464,7 +561,6 @@ impl<F: Files> Manager<F> {
         let now = self.clock.monotonic;
         self.note(unit, outcome);
         let service = self.service(unit);
-        let remain = service.remain_after_exit;
         let kind = service.kind;
         let runtime_max = service.runtime_max;
         let runs = self.main_lives(unit);
@@ -481,7 +577,17 @@ impl<F: Files> Manager<F> {
                 self.arm_watchdog(unit);
             }
             self.set_phase(unit, Phase::Running, INFINITY);
-        } else if remain {
+            // The name may have gone away during ExecStartPost or ExecReload.
+            if kind == Type::Dbus && !self.service_state(unit).bus_owned {
+                self.revalidate_bus_name(unit);
+            }
+        } else {
+            self.exited_or_stop(unit);
+        }
+    }
+
+    fn exited_or_stop(&mut self, unit: UnitId) {
+        if self.service(unit).remain_after_exit {
             self.set_phase(unit, Phase::Exited, INFINITY);
         } else {
             self.enter_stop(unit, Outcome::Success);
@@ -881,6 +987,7 @@ impl<F: Files> Manager<F> {
                     self.enter_signal(unit, Phase::StopSigterm, outcome);
                 }
             }
+            Phase::Start if kind == Type::Dbus => self.enter_running(unit, outcome),
             Phase::Start if matches!(kind, Type::Notify | Type::NotifyReload) => {
                 // Ended before it was ready.
                 if outcome == Outcome::Success {
@@ -1163,6 +1270,11 @@ impl<F: Files> Manager<F> {
         let state = self.service_state(unit);
         if due(state.watchdog_deadline) {
             self.watchdog_failed(unit);
+            return;
+        }
+        if due(state.bus_grace) {
+            self.log_unit(unit, 4, "bus name still unowned after 2s");
+            self.exited_or_stop(unit);
             return;
         }
         if due(state.runtime_deadline) {

@@ -323,7 +323,7 @@ fn service(entry: &Entry, view: View, all: &mut Vec<Property>) {
     let (Body::Service(service), State::Service(state)) = (&entry.unit.body, &entry.state) else {
         return;
     };
-    if view == View::Bus {
+    if view == View::Bus || service.bus_name.is_some() {
         all.push(property(
             "BusName",
             string(service.bus_name.as_deref().unwrap_or_default()),
