@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use unit::file;
 use unit::generate::{self, Generated};
+use unit::journal::{Id, Identity};
 use unit::load::Files;
 use unit::specifier::Host;
 use unit::words::{self, Environment};
@@ -119,29 +120,45 @@ fn variables(path: &str) -> Vec<(String, String)> {
     words::environment_file(&fs::read_to_string(path).unwrap_or_default())
 }
 
-/// An ID of 128 bits in hexadecimal digits, as the kernel makes them.
-fn random_id() -> String {
-    read_line("/proc/sys/kernel/random/uuid").replace('-', "")
+/// A random ID must be available even before the random pool is seeded.
+fn random_id() -> Option<Id> {
+    Id::random(&read_line("/proc/sys/kernel/random/uuid"), || {
+        let mut bytes = [0; 16];
+        // SAFETY: bytes is writable for the size passed to getrandom.
+        let count =
+            unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), libc::GRND_INSECURE) };
+        if count != bytes.len() as isize {
+            fs::File::open("/dev/urandom")
+                .ok()?
+                .read_exact(&mut bytes)
+                .ok()?;
+        }
+        Some(bytes)
+    })
 }
 
-/// Who this host is. The second value is whether it had no machine ID, as
-/// when it boots for the first time.
-pub fn host() -> (Host, bool) {
+/// The host and journal share the same checked IDs, including on first boot.
+pub fn host(problems: &mut Vec<String>) -> (Host, bool, Identity) {
     let name = read_line("/etc/hostname");
     if !name.is_empty() {
         // SAFETY: the pointer and length are those of `name`.
         unsafe { libc::sethostname(name.as_ptr().cast(), name.len() as _) };
     }
-    let mut machine_id = read_line("/etc/machine-id");
-    let first_boot = machine_id.len() != 32;
-    if first_boot {
-        machine_id = random_id();
-        // On a read-only `/etc` it lasts for this boot.
-        let _ = fs::write("/etc/machine-id", format!("{machine_id}\n"));
-    }
+    let existing = Id::parse(&read_line("/etc/machine-id"));
+    let identity = Identity::resolve(
+        sys::hostname(),
+        &read_line("/proc/sys/kernel/random/boot_id"),
+        existing,
+        random_id,
+        |id| {
+            fs::write("/etc/machine-id", format!("{id}\n")).is_ok()
+                && Id::parse(&read_line("/etc/machine-id")) == Some(id)
+        },
+        problems,
+    );
     let machine = variables("/etc/machine-info");
     let pretty = machine.iter().find(|(key, _)| key == "PRETTY_HOSTNAME");
-    let hostname = sys::hostname();
+    let hostname = identity.hostname.clone();
     let host = Host {
         architecture: match std::env::consts::ARCH {
             "x86_64" => "x86-64",
@@ -149,8 +166,8 @@ pub fn host() -> (Host, bool) {
             other => other,
         }
         .to_string(),
-        boot_id: read_line("/proc/sys/kernel/random/boot_id").replace('-', ""),
-        machine_id,
+        boot_id: identity.boot.to_string(),
+        machine_id: identity.machine.to_string(),
         pretty_hostname: pretty.map_or(hostname.clone(), |(_, name)| name.clone()),
         hostname,
         kernel_release: read_line("/proc/sys/kernel/osrelease"),
@@ -162,7 +179,7 @@ pub fn host() -> (Host, bool) {
             .unwrap_or(0),
         os_release: variables("/etc/os-release"),
     };
-    (host, first_boot)
+    (host, existing.is_none(), identity)
 }
 
 /// The memory of the machine, in bytes.

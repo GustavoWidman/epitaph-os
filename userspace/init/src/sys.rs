@@ -5,6 +5,7 @@ use std::io;
 use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
+use unit::journal::SourceTime;
 use unit::manager::{Clock, Pid};
 use unit::value::{Exit, Usec, SEC};
 
@@ -329,6 +330,7 @@ pub use unit::journal::Sender;
 pub struct Message {
     pub length: usize,
     pub truncated: bool,
+    pub source: SourceTime,
     pub sender: Option<Sender>,
     pub descriptors: Vec<OwnedFd>,
 }
@@ -361,6 +363,7 @@ pub fn receive(socket: &impl AsRawFd, buffer: &mut [u8]) -> io::Result<Message> 
     })?;
     let mut message = Message {
         length,
+        source: SourceTime::Unknown,
         truncated: header.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0,
         sender: None,
         descriptors: Vec::new(),
@@ -372,6 +375,18 @@ pub fn receive(socket: &impl AsRawFd, buffer: &mut [u8]) -> io::Result<Message> 
         while !next.is_null() {
             let data = libc::CMSG_DATA(next);
             match ((*next).cmsg_level, (*next).cmsg_type) {
+                (libc::SOL_SOCKET, libc::SCM_TIMESTAMP)
+                    if (*next).cmsg_len as usize
+                        >= libc::CMSG_LEN(mem::size_of::<libc::timeval>() as _) as usize =>
+                {
+                    let time = data.cast::<libc::timeval>().read_unaligned();
+                    if (0..1_000_000).contains(&time.tv_usec) {
+                        let stamp = (time.tv_sec as i128) * i128::from(SEC) + time.tv_usec as i128;
+                        if (1..1 << 55).contains(&stamp) {
+                            message.source = SourceTime::Socket(stamp as Usec);
+                        }
+                    }
+                }
                 (libc::SOL_SOCKET, libc::SCM_CREDENTIALS) => {
                     let sender = data.cast::<libc::ucred>().read_unaligned();
                     message.sender = Some(Sender {

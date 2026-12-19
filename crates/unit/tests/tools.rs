@@ -7,8 +7,8 @@ use common::{host, Tree};
 use unit::config::exec::LogRate;
 use unit::config::{EmergencyAction, JobMode};
 use unit::journal::{
-    kernel, matches, native, prefixed, syslog, Entry, Filter, Journal, Lines, Origin, Output,
-    Record, Sender, StreamHeader, Transport, LINE_MAX,
+    kernel, matches, native, prefixed, syslog, Entry, Filter, Id, Identity, Journal, Lines, Origin,
+    Output, Record, Sender, SourceTime, StreamHeader, Transport, LINE_MAX,
 };
 use unit::journalctl::Reading;
 use unit::manager::{Clock, Event, JobResult, Pid, Request};
@@ -16,6 +16,15 @@ use unit::name::Name;
 use unit::systemctl::{self, Call, Reply, System, Usage};
 use unit::tmpfiles::{self, path_matches, Kind, Scope};
 use unit::value::{DAY, SEC};
+
+fn identity() -> Identity {
+    Identity {
+        hostname: "box".into(),
+        boot: Id::from_bytes([0xab; 16]).unwrap(),
+        machine: Id::from_bytes([0xcd; 16]).unwrap(),
+        stable: true,
+    }
+}
 
 fn entry(unit: &str, priority: u8, message: &str) -> Entry {
     Entry {
@@ -80,7 +89,10 @@ fn a_unit_that_talks_too_much_is_cut_short() {
         if pid == 1 {
             entry = Entry::manager(entry.unit, 6, message.into());
         }
-        entry.clock.monotonic = at * SEC;
+        entry.clock = Clock {
+            monotonic: at * SEC,
+            realtime: (at + 1000) * SEC,
+        };
         journal.submit(entry.into(), |number, record| {
             sequences.push((number, record.entry.origin))
         });
@@ -172,7 +184,7 @@ fn entries_print_as_journalctl_prints_them() {
     let print = |output: &str, entry: &Entry| {
         let mut out = String::new();
         let output = Output::parse(output).unwrap();
-        output.print(entry, "box", "b00t", 9, false, &mut out);
+        output.print(entry, &identity(), 9, false, &mut out);
         out
     };
     let one = entry("a.service", 4, "say \"hi\"\tnow");
@@ -191,13 +203,13 @@ fn entries_print_as_journalctl_prints_them() {
     assert_eq!(print("cat", &one), "say \"hi\"\tnow\n");
     assert_eq!(
         print("json", &one),
-        "{\"__CURSOR\":\"s=b00t;i=a;b=b00t;m=16e360;t=662a4f7929000\",\
-         \"__SEQNUM\":\"10\",\"__SEQNUM_ID\":\"b00t\",\
+        "{\"__CURSOR\":\"s=abababababababababababababababab;i=a;b=abababababababababababababababab;m=16e360;t=662a4f7929000\",\
+         \"__SEQNUM\":\"10\",\"__SEQNUM_ID\":\"abababababababababababababababab\",\
          \"__REALTIME_TIMESTAMP\":\"1797310528000000\",\"__MONOTONIC_TIMESTAMP\":\"1500000\",\
-         \"_BOOT_ID\":\"b00t\",\"_HOSTNAME\":\"box\",\"_TRANSPORT\":\"stdout\",\
-         \"PRIORITY\":\"4\",\
-         \"_SYSTEMD_UNIT\":\"a.service\",\"SYSLOG_IDENTIFIER\":\"prog\",\"_PID\":\"42\",\"_UID\":\"12\",\"_GID\":\"34\",\
-         \"MESSAGE\":\"say \\\"hi\\\"\\tnow\"}\n"
+         \"_BOOT_ID\":\"abababababababababababababababab\",\"_MACHINE_ID\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\
+         \"_HOSTNAME\":\"box\",\"_RUNTIME_SCOPE\":\"system\",\"_TRANSPORT\":\"stdout\",\
+         \"_PID\":\"42\",\"_UID\":\"12\",\"_GID\":\"34\",\"_SYSTEMD_UNIT\":\"a.service\",\
+         \"PRIORITY\":\"4\",\"SYSLOG_IDENTIFIER\":\"prog\",\"MESSAGE\":\"say \\\"hi\\\"\\tnow\"}\n"
     );
     let binary = native(b"MESSAGE=\x01\xff\x00\n").unwrap().0;
     assert!(print("json", &binary.entry).ends_with("\"MESSAGE\":[1,255,0]}\n"));
@@ -254,7 +266,10 @@ fn messages_of_the_kernel_say_when_they_came_and_from_whom() {
         let who = (identifier, entry.syslog_pid);
         Some((
             number,
-            entry.clock.monotonic,
+            match entry.source {
+                SourceTime::Kernel(t) => t,
+                _ => panic!("missing source time"),
+            },
             entry.priority,
             who,
             String::from_utf8(entry.message).unwrap(),
@@ -311,7 +326,9 @@ fn native_messages_hold_fields_of_lines_and_of_bytes() {
 
 fn fields(record: &Record<'_>) -> Vec<Vec<u8>> {
     let mut fields = Vec::new();
-    record.fields(|name, value| fields.push([name.as_bytes(), b"=", value].concat()));
+    record.fields(&identity(), |name, value| {
+        fields.push([name.as_bytes(), b"=", value].concat())
+    });
     fields
 }
 
@@ -379,6 +396,10 @@ fn only_authenticated_metadata_can_identify_the_sender() {
             "UNIT=other",
             &format!("{name}=ok"),
             "PRIORITY=6",
+            "_BOOT_ID=abababababababababababababababab",
+            "_MACHINE_ID=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+            "_HOSTNAME=box",
+            "_RUNTIME_SCOPE=system",
             "_TRANSPORT=journal",
             "_PID=23",
             "_UID=24",
@@ -567,7 +588,7 @@ fn journalctl_follows_from_a_time_or_checkpoint_without_losing_the_backlog() {
 fn json_all_keeps_long_fields_and_identifies_the_sender_of_lifecycle_messages() {
     let print = |entry: &Entry, all| {
         let mut out = String::new();
-        Output::Json.print(entry, "box", "boot", 0, all, &mut out);
+        Output::Json.print(entry, &identity(), 0, all, &mut out);
         out
     };
     let long = entry("a.service", 6, &"x".repeat(4096 - "MESSAGE=".len()));
@@ -583,6 +604,7 @@ fn json_all_keeps_long_fields_and_identifies_the_sender_of_lifecycle_messages() 
 }
 
 struct Machine {
+    identity: Identity,
     journal: Journal,
     processes: Vec<(Pid, String)>,
 }
@@ -621,12 +643,8 @@ impl System for Machine {
         Some(&self.journal)
     }
 
-    fn boot_id(&self) -> &str {
-        "b00t"
-    }
-
-    fn hostname(&self) -> &str {
-        "box"
+    fn identity(&self) -> &Identity {
+        &self.identity
     }
 }
 
@@ -673,6 +691,7 @@ fn ask(world: &mut World, line: &str) -> Reply {
     journal.submit(entry("web.service", 6, "hello").into(), |_, _| {});
     journal.submit(entry("other.service", 6, "not mine").into(), |_, _| {});
     let machine = Machine {
+        identity: identity(),
         journal,
         processes: vec![(100, "/daemon -x".to_string()), (101, "worker".to_string())],
     };
@@ -1145,4 +1164,106 @@ fn tmpfiles_accepts_decimal_ids_without_an_account() {
     assert!(errors.is_empty());
     assert_eq!(items[0].user.as_ref().unwrap().name, "9987");
     assert!(items[0].group.as_ref().unwrap().if_new);
+}
+
+#[test]
+fn journal_ids_are_nonzero_with_one_canonical_form() {
+    let id = Id::uuid("00112233-4455-6677-8899-AABBCCDDEEFF").unwrap();
+    assert_eq!(id.to_string(), "00112233445566778899aabbccddeeff");
+    assert_eq!(Id::parse(&id.to_string()), Some(id));
+    assert_eq!(id.bytes(), std::array::from_fn(|i| i as u8 * 17));
+    for bad in [
+        "",
+        "00112233",
+        "00000000000000000000000000000000",
+        "g0112233445566778899aabbccddeeff",
+        "+0112233445566778899aabbccddeeff",
+    ] {
+        assert_eq!(Id::parse(bad), None);
+    }
+    assert_eq!(Id::uuid("0011223-34455-6677-8899-aabbccddeeff"), None);
+}
+
+#[test]
+fn a_kernel_backlog_keeps_source_times_in_admission_order() {
+    let mut journal = Journal::new(4096);
+    for (i, source) in [500, 100, 100].into_iter().enumerate() {
+        let (_, mut entry) = kernel(format!("6,{i},{source},-;log").as_bytes()).unwrap();
+        entry.clock = Clock {
+            monotonic: 900 + i as u64,
+            realtime: 1000 + i as u64,
+        };
+        journal.submit(entry.into(), |number, record| {
+            assert_eq!(number, i as u64 + 1);
+            for name in ["_SOURCE_BOOTTIME_TIMESTAMP", "_SOURCE_MONOTONIC_TIMESTAMP"] {
+                assert!(fields(record).contains(&format!("{name}={source}").into_bytes()));
+            }
+        });
+        assert_eq!(
+            journal.get(i as u64).unwrap().clock.monotonic,
+            900 + i as u64
+        );
+    }
+    for (realtime, monotonic) in [(0, 0), (1 << 55, 10), (1, 1 << 55)] {
+        let mut bad = entry("x.service", 6, "bad clock");
+        bad.clock = Clock {
+            monotonic,
+            realtime,
+        };
+        journal.submit(bad.into(), |_, _| panic!("invalid clock"));
+    }
+    assert_eq!(journal.range(), 0..3);
+}
+
+#[test]
+fn journal_identity_falls_back_without_losing_a_saved_machine_id() {
+    const UUID: &str = "00112233-4455-4677-8899-aabbccddeeff";
+    let machine = identity().machine;
+    for (boot, uuid, expected) in [
+        ("", UUID, Id::uuid(UUID).unwrap()),
+        (
+            "malformed",
+            "",
+            Id::parse("01010101010141018101010101010101").unwrap(),
+        ),
+    ] {
+        let mut problems = Vec::new();
+        let host = Identity::resolve(
+            "box".into(),
+            boot,
+            Some(machine),
+            || Id::random(uuid, || Some([1; 16])),
+            |_| panic!("existing machine ID rewritten"),
+            &mut problems,
+        );
+        assert_eq!(host.boot, expected);
+        assert_eq!(host.machine, machine);
+        assert!(!host.stable);
+        assert!(problems.iter().any(|p| p.contains("boot ID")));
+    }
+    for saved in [true, false] {
+        let mut problems = Vec::new();
+        let host = Identity::resolve(
+            "box".into(),
+            UUID,
+            None,
+            || Id::random("invalid", || Some([2; 16])),
+            |id| {
+                assert_eq!(id.to_string(), "02020202020242028202020202020202");
+                saved
+            },
+            &mut problems,
+        );
+        assert_eq!(host.stable, saved);
+        assert_eq!(problems.is_empty(), saved);
+    }
+    let host = Identity::resolve(
+        "box".into(),
+        "",
+        None,
+        || None,
+        |_| panic!("temporary ID persisted"),
+        &mut Vec::new(),
+    );
+    assert!(!host.stable);
 }

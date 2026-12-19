@@ -133,10 +133,9 @@ impl Client {
         let mut print = |number: u64| {
             let entry = journal.get(number);
             if let Some(entry) = entry.filter(|entry| reading.filter.admits(entry)) {
-                let (hostname, boot_id) = (&log.hostname, &log.boot_id);
                 reading
                     .output
-                    .print(entry, hostname, boot_id, number, reading.all, &mut text);
+                    .print(entry, &log.identity, number, reading.all, &mut text);
                 *last = Some((number, entry.clock));
             }
             text.len()
@@ -159,7 +158,7 @@ impl Client {
         }
         if done && reading.show_cursor {
             if let Some((number, clock)) = *last {
-                let cursor = unit::journal::cursor(&log.boot_id, number, clock);
+                let cursor = unit::journal::cursor(&log.identity.boot.to_string(), number, clock);
                 text.push_str(&format!("-- cursor: {cursor}\n"));
             }
         }
