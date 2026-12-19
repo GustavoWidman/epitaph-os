@@ -493,3 +493,33 @@ fn closing_many_descriptors_releases_each_file_once() {
     world.files.close_range(0, u32::MAX, false).unwrap();
     assert_eq!(releases(&world), 80);
 }
+
+#[test]
+fn fork_while_new_descriptor_runs_are_made() {
+    let world = world();
+    let table = FdTable::new(1 << 17);
+    let file = world.file(world.open("/f", RDONLY, 0).unwrap());
+    assert_eq!(table.insert(file.clone(), false), Ok(0));
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for bit in 4..17 {
+                start.wait();
+                assert_eq!(table.dup_min(0, 1 << bit, true), Ok(1 << bit));
+            }
+        });
+        for bit in 4..17 {
+            start.wait();
+            let copy = table.fork();
+            let fd = 1 << bit;
+            match copy.get(fd) {
+                Ok(found) => {
+                    assert!(Arc::ptr_eq(&found, &file));
+                    assert_eq!(copy.cloexec(fd), Ok(true));
+                }
+                Err(Errno::EBADF) => assert_eq!(copy.dup_min(0, fd, false), Ok(fd)),
+                Err(err) => panic!("lookup failed: {err:?}"),
+            }
+        }
+    });
+}

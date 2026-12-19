@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::OpenFlags;
-use spin::{Mutex, Once};
+use spin::{Mutex, MutexGuard, Once};
 
 use crate::cpus::Apart;
 use crate::{Errno, OpenFile, Result};
@@ -48,7 +48,7 @@ pub struct FdTable {
 #[repr(align(32))]
 struct Place(Mutex<Held>);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Held {
     file: Option<Arc<OpenFile>>,
     /// `execve` closes the descriptor.
@@ -175,6 +175,7 @@ impl Bits {
 #[must_use]
 pub struct Reserved<'a> {
     table: &'a FdTable,
+    place: &'a Place,
     fd: usize,
     filled: bool,
 }
@@ -187,8 +188,7 @@ impl Reserved<'_> {
     /// Opens the descriptor for `file`.
     pub fn fill(mut self, file: Arc<OpenFile>, cloexec: bool) -> i32 {
         let file = Some(file);
-        let place = self.table.place(self.fd).expect("a place that was made");
-        *place.0.lock() = Held { file, cloexec };
+        *self.place.0.lock() = Held { file, cloexec };
         self.filled = true;
         self.number()
     }
@@ -334,11 +334,11 @@ impl FdTable {
         let copy = FdTable::with(table.clone());
         let mut open = copy.inner.lock();
         for fd in table.open.all() {
-            let place = self.place(fd).expect("a place that was made");
-            let held = place.0.lock();
-            let (file, cloexec) = (held.file.clone(), held.cloexec);
-            match file {
-                Some(_) => *copy.place_made(fd).0.lock() = Held { file, cloexec },
+            // A reservation can still be making the run, or waiting
+            // for its file. Neither goes into the copy.
+            let held = self.place(fd).map(|place| place.0.lock().clone());
+            match held.filter(|held| held.file.is_some()) {
+                Some(held) => *copy.place_made(fd).0.lock() = held,
                 None => open.free(fd),
             }
         }
@@ -376,16 +376,19 @@ impl FdTable {
 
     /// Reserves the lowest free descriptor. `EMFILE` if there is none.
     pub fn reserve(&self) -> Result<Reserved<'_>> {
-        self.reserve_from(0, &mut self.inner.lock())
+        self.reserve_from(0, self.inner.lock())
     }
 
     /// Reserves the lowest free descriptor from `min` on.
-    fn reserve_from(&self, min: usize, table: &mut Table) -> Result<Reserved<'_>> {
+    fn reserve_from(&self, min: usize, mut table: MutexGuard<'_, Table>) -> Result<Reserved<'_>> {
         let fd = table.lowest_free(min)?;
         table.open.set(fd, true);
-        self.place_made(fd);
+        // The bit alone keeps the number ours. Find or make its place
+        // without holding up other opens and closes, then keep it for fill.
+        drop(table);
         Ok(Reserved {
             table: self,
+            place: self.place_made(fd),
             fd,
             filled: false,
         })
@@ -453,11 +456,9 @@ impl FdTable {
     /// above `min`.
     pub fn dup_min(&self, fd: i32, min: i32, cloexec: bool) -> Result<i32> {
         let file = self.get(fd)?;
-        let new = {
-            let mut table = self.inner.lock();
-            let min = u32::try_from(min).ok().filter(|&min| min < table.limit);
-            self.reserve_from(min.ok_or(Errno::EINVAL)? as usize, &mut table)?
-        };
+        let table = self.inner.lock();
+        let min = u32::try_from(min).ok().filter(|&min| min < table.limit);
+        let new = self.reserve_from(min.ok_or(Errno::EINVAL)? as usize, table)?;
         Ok(new.fill(file, cloexec))
     }
 
