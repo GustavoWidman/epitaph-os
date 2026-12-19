@@ -215,7 +215,11 @@ impl Init {
         };
         if let Some(call) = call.as_ref().filter(|m| m.header.kind == Kind::MethodCall) {
             let pid = peer.pid;
-            self.bus_call(token, pid, call);
+            let descriptors = std::mem::take(&mut peer.descriptors)
+                .into_iter()
+                .map(Rc::new)
+                .collect::<Vec<_>>();
+            self.bus_call(token, pid, call, &descriptors);
         }
         // A reply or a signal may already have overflowed the peer's queue.
         let Some(Source::BusPeer(peer)) = self.sources.get_mut(&token) else {
@@ -241,11 +245,12 @@ impl Init {
         }
     }
 
-    fn bus_call(&mut self, client: u64, pid: Pid, call: &Message) {
+    fn bus_call(&mut self, client: u64, pid: Pid, call: &Message, descriptors: &[Rc<OwnedFd>]) {
         self.catch_up();
         let caller = Caller {
             client,
             pid,
+            resolve: &|id| super::cgroups::resolve(id, descriptors),
             unit_of: &|manager, pid| unit_behind(&self.children, manager, pid),
             environment: self.programs.environment(),
             measure: &|name| {

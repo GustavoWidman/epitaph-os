@@ -4,12 +4,14 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Seek};
-use std::os::fd::{AsRawFd, RawFd};
+use std::io::{self, ErrorKind, Read, Seek, Write};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::rc::Rc;
 
+use unit::bus::{Error, ProcessId};
 use unit::config::resources::Resources;
 use unit::defaults::group_path;
-use unit::manager::{self, Pid};
+use unit::manager::{self, Pid, Process};
 use unit::name::Name;
 use unit::systemctl::Usage;
 use unit::value::SIGKILL;
@@ -17,6 +19,65 @@ use unit::value::SIGKILL;
 use crate::sys;
 
 pub const ROOT: &str = "/sys/fs/cgroup";
+
+fn pid_of(fd: &OwnedFd) -> Option<Pid> {
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("Pid:")?.trim().parse().ok())
+}
+
+/// Resolve the entire request before changing any group. The descriptor
+/// also lets us recognize a reused PID when the job finally runs.
+pub(super) fn resolve(
+    id: ProcessId,
+    descriptors: &[Rc<OwnedFd>],
+) -> Result<Process, (Error, String)> {
+    let missing = |pid| {
+        (
+            Error::UnixProcessIdUnknown,
+            format!("Process with ID {pid} does not exist."),
+        )
+    };
+    let invalid = || (Error::InvalidArgs, "Invalid process descriptor.".into());
+    let (pid, fd) = match id {
+        ProcessId::Pid(pid) => {
+            let fd = sys::pidfd_open(pid).map_err(|error| match error.raw_os_error() {
+                Some(libc::ESRCH) => missing(pid),
+                _ => (Error::Failed, error.to_string()),
+            })?;
+            (pid, Rc::new(fd))
+        }
+        ProcessId::PidFd(index) => {
+            let fd = descriptors.get(index as usize).ok_or_else(invalid)?;
+            let pid = pid_of(fd).ok_or_else(invalid)?;
+            if pid <= 0 {
+                return Err(missing(pid));
+            }
+            (pid, Rc::clone(fd))
+        }
+    };
+    // Field 9 is flags. The parenthesized comm can itself contain spaces,
+    // closing parentheses, newlines and bytes outside UTF-8.
+    let stat = fs::read(format!("/proc/{pid}/stat")).map_err(|_| missing(pid))?;
+    let fields = stat.rsplit(|b| *b == b')').next().unwrap_or_default();
+    let flags = fields
+        .split(u8::is_ascii_whitespace)
+        .filter(|s| !s.is_empty())
+        .nth(6)
+        .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u32>().ok())
+        .ok_or_else(invalid)?;
+    const PF_KTHREAD: u32 = 0x0020_0000;
+    if flags & PF_KTHREAD != 0 {
+        return Err((
+            Error::InvalidArgs,
+            format!("Process {pid} is a kernel thread, refusing."),
+        ));
+    }
+    Ok(Process {
+        pid,
+        pidfd: Some(fd),
+    })
+}
 
 struct Group {
     path: String,
@@ -120,6 +181,29 @@ impl Cgroups {
         File::options()
             .write(true)
             .open(format!("{path}/cgroup.procs"))
+    }
+
+    /// cgroup.procs accepts only numeric PIDs. Check each pidfd again as
+    /// close to the write as possible, skipping processes that have exited.
+    pub fn adopt(
+        &self,
+        unit: &Name,
+        subgroup: Option<&str>,
+        processes: &[Process],
+    ) -> io::Result<usize> {
+        let mut door = self.door(unit, subgroup)?;
+        let mut moved = 0;
+        for process in processes {
+            if process.pid <= 1 || process.pidfd.as_deref().and_then(pid_of) != Some(process.pid) {
+                continue;
+            }
+            match door.write_all(process.pid.to_string().as_bytes()) {
+                Ok(()) => moved += 1,
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(moved)
     }
 
     /// The directory of the group of a unit.
