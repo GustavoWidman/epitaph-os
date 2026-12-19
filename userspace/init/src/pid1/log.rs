@@ -8,8 +8,8 @@ use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
 
 use unit::journal::{
-    kernel, native, prefixed, syslog, Entry, Identity, Journal, Lines, Origin, Output, Record,
-    SourceTime, StreamHeader, Transport,
+    kernel, native, prefixed, syslog, Attribution, Entry, Identity, Journal, Lines, Origin, Output,
+    Record, SourceTime, StreamHeader, Transport,
 };
 use unit::manager::Pid;
 use unit::name::Name;
@@ -24,6 +24,7 @@ const KEPT: usize = 8 << 20;
 
 pub struct Log {
     pub journal: Journal,
+    pub(super) attribution: Attribution,
     pub(super) writer: Option<Supervisor>,
     pub identity: Identity,
     console: Option<File>,
@@ -123,6 +124,7 @@ impl Log {
             .open("/dev/console");
         Log {
             journal: Journal::new(KEPT),
+            attribution: Attribution::default(),
             writer: on("epitaph.journal-writer").then(|| Supervisor::new(true)),
             identity,
             console: console.ok(),
@@ -230,6 +232,15 @@ impl Log {
         true
     }
 
+    fn sender_unit(
+        &mut self,
+        sender: Sender,
+        unit_of: &dyn Fn(Pid) -> Option<Name>,
+    ) -> Option<Rc<str>> {
+        self.attribution
+            .unit(sender, sys::clock().monotonic, unit_of)
+    }
+
     pub fn read_syslog(
         &mut self,
         socket: &OwnedFd,
@@ -246,7 +257,7 @@ impl Log {
             entry.source = message.source;
             if let Some(sender) = message.sender.filter(|s| s.pid > 0) {
                 entry.origin = Origin::Process(sender);
-                entry.unit = unit_of(sender.pid).map(|unit| unit.as_str().into());
+                entry.unit = self.sender_unit(sender, unit_of);
             }
             self.add(entry.into());
         }
@@ -283,9 +294,7 @@ impl Log {
         if !message.truncated {
             let sender = message.sender.filter(|s| s.pid > 0);
             let source = message.source;
-            let unit = sender
-                .and_then(|s| unit_of(s.pid))
-                .map(|u| u.as_str().into());
+            let unit = sender.and_then(|s| self.sender_unit(s, unit_of));
             if message.descriptors.len() == 1 {
                 if length == 0 {
                     if let Some(sender) = sender {
@@ -393,11 +402,7 @@ impl Stream {
 
     /// A connection to `/run/systemd/journal/stdout`, which says first what
     /// it is for.
-    pub fn connected(
-        socket: OwnedFd,
-        sender: Option<Sender>,
-        unit_of: &dyn Fn(Pid) -> Option<Name>,
-    ) -> Stream {
+    pub fn connected(socket: OwnedFd, sender: Option<Sender>) -> Stream {
         let pid = sender.map(|sender| sender.pid);
         Stream {
             socket,
@@ -406,7 +411,7 @@ impl Stream {
             received: 0,
             fixed_unit: false,
             lines: Lines::default(),
-            unit: pid.and_then(unit_of).map(|unit| unit.as_str().into()),
+            unit: None,
             identifier: None,
             priority: 6,
             facility: None,
@@ -438,11 +443,9 @@ impl Stream {
                     return false;
                 }
                 self.sender = sender;
-                if !self.fixed_unit {
-                    self.unit = sender
-                        .and_then(|s| unit_of(s.pid))
-                        .map(|unit| unit.as_str().into());
-                }
+            }
+            if !self.fixed_unit {
+                self.unit = sender.and_then(|s| log.sender_unit(s, unit_of));
             }
             let mut valid = true;
             lines.push(&buffer[..message.length], |text| {

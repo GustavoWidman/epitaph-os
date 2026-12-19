@@ -411,8 +411,7 @@ fn remove(path: &str) -> io::Result<()> {
 /// The unit whose group a process is in.
 pub fn unit_of(pid: Pid) -> Option<Name> {
     // Read through the unified hierarchy line without statting procfs
-    // or reading again for EOF on each datagram. Always sample the live
-    // membership, since even a long-lived sender can move between units.
+    // or reading again for EOF. Only journal attribution caches a sample.
     let file = File::open(format!("/proc/{pid}/cgroup")).ok()?;
     let mut reader = BufReader::with_capacity(512, file);
     let mut line = String::new();

@@ -549,8 +549,7 @@ impl Init {
                 if let Ok(socket) = sys::accept(fd, libc::SOCK_NONBLOCK) {
                     let _ = sys::set_option(&socket, libc::SOL_SOCKET, libc::SO_PASSCRED, 1);
                     let sender = sys::peer(&socket).ok();
-                    let unit_of = |pid| unit_behind(&self.children, &self.manager, pid);
-                    let stream = Stream::connected(socket, sender, &unit_of);
+                    let stream = Stream::connected(socket, sender);
                     self.add_or_say(Source::Stream(Box::new(stream)));
                 }
             }
@@ -609,6 +608,7 @@ impl Init {
                     self.events.push_back(Event::Starved { unit });
                 }
                 if self.cgroups.is_empty(self.manager.name_of(unit)) {
+                    self.log.attribution.stopped(self.manager.name_of(unit));
                     self.events.push_back(Event::Empty { unit });
                 }
             }
@@ -676,6 +676,7 @@ impl Init {
     /// Takes in every child that has ended, after what it said before.
     fn reap(&mut self) {
         while let Some((pid, exit)) = sys::reap() {
+            self.log.attribution.forget(pid);
             if self.writer_reaped(pid, exit) {
                 continue;
             }
@@ -684,6 +685,8 @@ impl Init {
                 continue;
             };
             self.hear(pid);
+            // Draining the last stream data can sample the child again.
+            self.log.attribution.forget(pid);
             self.children.remove(&pid);
             if let Some(id) = self.utmp.remove(&pid) {
                 if let Err(error) = utmp::dead(id, pid, exit) {
