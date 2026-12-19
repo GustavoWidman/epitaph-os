@@ -77,12 +77,14 @@ impl Cache {
 
 pub struct Encoder {
     layout: Layout,
+    boot_field: String,
     cache: Cache,
 }
 
 impl Encoder {
     pub fn new(layout: Layout) -> Self {
         Self {
+            boot_field: format!("_BOOT_ID={}", layout.boot),
             layout,
             cache: Cache {
                 budget: 2 << 20,
@@ -121,11 +123,12 @@ impl Encoder {
         {
             return Err(Error::Regressed);
         }
-        let mut offsets = Vec::new();
+        let fields = fields.into_iter();
+        let mut offsets = Vec::with_capacity(fields.size_hint().0.min(1088) + 1);
         let mut remember = Vec::new();
         let mut xor = 0;
         let mut boot_seen = false;
-        let boot = format!("_BOOT_ID={}", self.layout.boot);
+        let boot = self.boot_field.as_bytes();
         let mut add = |bytes: &[u8]| -> Result<()> {
             // Allow room for trusted metadata in addition to the client's
             // 1024 fields. The compact offsets must fit the entry object.
@@ -148,7 +151,7 @@ impl Encoder {
         };
         for bytes in fields {
             if bytes.starts_with(b"_BOOT_ID=") {
-                if bytes != boot.as_bytes() {
+                if bytes != boot {
                     return Err(Error::Invalid);
                 }
                 boot_seen = true;
@@ -156,7 +159,7 @@ impl Encoder {
             add(bytes)?;
         }
         if !boot_seen {
-            add(boot.as_bytes())?;
+            add(boot)?;
         }
         offsets.sort_unstable();
         offsets.dedup();
@@ -182,7 +185,9 @@ impl Encoder {
             end: plan.changes.start + plan.changes.objects.len(),
             entry: entry as u32,
             arrays: Vec::new(),
-            writes: Vec::new(),
+            // Each existing DATA index usually needs a slot, a tail count
+            // and a reference count, followed by the main index and header.
+            writes: Vec::with_capacity(3 * offsets.len() + 8),
         };
         for data in offsets {
             let count = plan.word(data + 56);
