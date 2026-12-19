@@ -109,6 +109,13 @@ jobs:
             root: disk
             kernel: epitaph
             scale: 4
+          - arch: aarch64
+            root: disk
+            kernel: epitaph
+            scale: 4
+            suffix: " (server)"
+            filters: server-epitaph
+            key: "-server"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
@@ -125,7 +132,7 @@ jobs:
           cargo xtask test --arch ${{ matrix.arch }} --root ${{ matrix.root }}
           --kernel ${{ matrix.kernel }} --json build/test-results.json ${{ matrix.filters }}
       - name: Read every unit file of the NixOS machine
-        if: matrix.root == 'disk'
+        if: matrix.root == 'disk' && matrix.filters != 'server-epitaph'
         run: |
           system=$(nix build --no-link --print-out-paths .#nixos-${{ matrix.arch }})
           NIXOS_UNITS=$system/etc/systemd/system cargo test -p unit --test nixos --locked
