@@ -14,7 +14,7 @@ use crate::format::Layout;
 use crate::{Storage, WriteError, Writer};
 
 pub struct Mapping {
-    file: File,
+    pub(crate) file: File,
     base: NonNull<u8>,
     size: usize,
     // Reservation can succeed even if installing the larger mapping fails.

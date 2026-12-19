@@ -39,7 +39,7 @@ impl From<Error> for WriteError {
 }
 
 pub struct Writer<S> {
-    storage: S,
+    pub(crate) storage: S,
     encoder: Encoder,
     failed: bool,
     changed: bool,
@@ -119,6 +119,14 @@ impl<S: Storage> Writer<S> {
             self.changed = false;
         }
         Ok(())
+    }
+
+    /// Called after the directory entry of this file is durably archived.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn archive(mut self) -> io::Result<()> {
+        self.post_change()?;
+        self.storage.sync()?;
+        self.set_state(2)
     }
 
     /// First make all indexes durable. Only then can the OFFLINE byte

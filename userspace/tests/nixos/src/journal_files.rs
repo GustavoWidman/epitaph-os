@@ -65,6 +65,10 @@ fn main() {
         stable: true,
     };
     let directory = File::open(dir).unwrap();
+    if args.get(3).is_some_and(|mode| mode == "history") {
+        history(Path::new(dir), reader, &identity);
+        return;
+    }
     let path = Path::new(dir).join("system.journal");
     let file = format!("--file={}", path.display());
     let create = || {
@@ -170,4 +174,106 @@ fn main() {
             String::from_utf8_lossy(&export)
         );
     }
+}
+
+fn history(dir: &Path, reader: &str, identity: &Identity) {
+    use journal::directory::{Directory, Target};
+    use std::os::unix::fs::{symlink, MetadataExt};
+    let active = dir.join("system.journal");
+    let machine = identity.machine;
+    let fd = File::open(dir).unwrap();
+    let directory = Directory::new(fd.try_clone().unwrap(), machine).unwrap();
+    let create = |target: Target| {
+        Writer::create(&fd, &target.name(), machine, identity.boot, LIMIT).unwrap()
+    };
+    let inspect = |path: &Path| {
+        let file = format!("--file={}", path.display());
+        assert_eq!(run(reader, &[&file, "-o", "cat"]), b"from-systemd\n");
+        run(reader, &[&file, "--verify"]);
+    };
+    inspect(&active);
+    let before = fs::read(&active).unwrap();
+    assert_eq!(before[16], 0);
+    assert_ne!(before[12] & 11, 0);
+    let ino = active.metadata().unwrap().ino();
+    let domain = Id::from_bytes(before[72..88].try_into().unwrap()).unwrap();
+    let number = |at| u64::from_le_bytes(before[at..at + 8].try_into().unwrap());
+    let old = dir.join(format!(
+        "system@{domain}-{:016x}-{:016x}.journal",
+        number(168),
+        number(184)
+    ));
+    fs::write(&old, b"conflict").unwrap();
+    assert_eq!(
+        directory.take_over(10).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&old).unwrap(), b"conflict");
+    fs::remove_file(&old).unwrap();
+    let mut abandoned = create(Target::User(1000));
+    append(&mut abandoned, identity, 1, "KEY=test");
+    drop(abandoned);
+    let orphan = fs::read(dir.join("user-1000.journal")).unwrap();
+    drop(create(Target::User(1001)));
+    fs::write(dir.join("user-1002.journal"), &before[..100]).unwrap();
+    directory.take_over(10).unwrap();
+    assert_eq!(fs::read(&old).unwrap(), before);
+    assert_eq!(old.metadata().unwrap().ino(), ino);
+    inspect(&old);
+    let mut found = 0;
+    for e in fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        if path == old {
+            continue;
+        }
+        assert_eq!(path.extension().unwrap(), "journal~");
+        let bytes = fs::read(&path).unwrap();
+        if path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("user-1000@")
+        {
+            assert_eq!(bytes, orphan);
+        } else {
+            assert_eq!(bytes, &before[..100]);
+        }
+        found += 1;
+    }
+    assert_eq!(found, 2);
+    for at in [12, 40] {
+        let mut unknown = before.clone();
+        unknown[at] ^= 128;
+        fs::write(&active, &unknown).unwrap();
+        let ino = active.metadata().unwrap().ino();
+        directory.take_over(12).unwrap();
+        assert!(!active.exists());
+        let saved = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| e.metadata().unwrap().ino() == ino)
+            .unwrap()
+            .path();
+        assert_eq!(saved.extension().unwrap(), "journal~");
+        assert_eq!(fs::read(saved).unwrap(), unknown);
+    }
+    symlink(&old, &active).unwrap();
+    assert!(directory.take_over(14).is_err());
+    fs::remove_file(&active).unwrap();
+    fs::hard_link(&old, &active).unwrap();
+    assert!(directory.take_over(14).is_err());
+    fs::remove_file(&active).unwrap();
+    let mut writer = create(Target::System);
+    append(&mut writer, identity, 2, "KEY=test");
+    directory.rotate(Target::System, writer, 16).unwrap();
+    let rotated = dir.join(format!(
+        "system@{}-{:016x}-{:016x}.journal",
+        identity.boot, 4, 1_800_000_000_000_002u64
+    ));
+    assert_eq!(fs::read(&rotated).unwrap()[16], 2);
+    let file = format!("--file={}", rotated.display());
+    assert_eq!(run(reader, &[&file, "-o", "cat"]), b"item-2\n");
+    run(reader, &[&file, "--verify"]);
+    assert_eq!(fs::read(old).unwrap(), before);
 }
