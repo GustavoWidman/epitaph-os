@@ -1,0 +1,10 @@
+[package]
+name = "journal"
+description = "Compact systemd journal files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+siphasher = "1"
+unit = { path = "../../crates/unit" }
