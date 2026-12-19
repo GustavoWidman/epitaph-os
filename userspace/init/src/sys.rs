@@ -481,8 +481,21 @@ pub fn hostname() -> String {
 /// Keep the private socket owner-only from the moment it is bound. PID 1
 /// runs on one thread, so no other creation can see this mask.
 pub fn private_listener(bind: impl FnOnce() -> io::Result<OwnedFd>) -> io::Result<OwnedFd> {
+    listener_with_umask(0o177, bind)
+}
+
+/// Bind a world-accessible stream socket (mode 0666) before listening so
+/// unprivileged daemons such as `systemd-oomd` can connect immediately.
+pub fn public_listener(bind: impl FnOnce() -> io::Result<OwnedFd>) -> io::Result<OwnedFd> {
+    listener_with_umask(0o111, bind)
+}
+
+fn listener_with_umask(
+    mask: libc::mode_t,
+    bind: impl FnOnce() -> io::Result<OwnedFd>,
+) -> io::Result<OwnedFd> {
     // SAFETY: umask takes only permission bits.
-    let old = unsafe { libc::umask(0o177) };
+    let old = unsafe { libc::umask(mask) };
     let socket = bind();
     // SAFETY: restore the previous mask even if bind failed.
     unsafe { libc::umask(old) };
@@ -490,6 +503,29 @@ pub fn private_listener(bind: impl FnOnce() -> io::Result<OwnedFd>) -> io::Resul
     // SAFETY: the descriptor belongs to the bound socket.
     check(unsafe { libc::listen(socket.as_raw_fd(), libc::SOMAXCONN) })?;
     Ok(socket)
+}
+
+pub fn set_xattr(path: &str, name: &str, value: &[u8]) -> io::Result<()> {
+    let path = c_string(path);
+    let name = c_string(name);
+    // SAFETY: path and name are NUL-terminated C strings, and value is valid for value.len() bytes.
+    check(unsafe {
+        libc::lsetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    })
+    .map(drop)
+}
+
+pub fn remove_xattr(path: &str, name: &str) -> io::Result<()> {
+    let path = c_string(path);
+    let name = c_string(name);
+    // SAFETY: path and name are NUL-terminated C strings.
+    check(unsafe { libc::lremovexattr(path.as_ptr(), name.as_ptr()) }).map(drop)
 }
 
 /// Open one directory component without following a link. Keep its

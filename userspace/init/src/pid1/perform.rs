@@ -28,6 +28,7 @@ impl Init {
             | Action::UnitRemoved(_)
             | Action::UnitChanged(_)
             | Action::Reloading(_) => self.broadcast(&action, None),
+            Action::ManagedOomUpdate(unit) => self.notify_managed_oom(unit),
             Action::WriteUnit(file) => {
                 if let Err(error) = unit_files::write(&file) {
                     self.log
