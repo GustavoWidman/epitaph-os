@@ -4,7 +4,6 @@
 //! never runs with less confinement than its unit names.
 
 use std::borrow::Cow;
-use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -15,15 +14,16 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use unit::config::exec::{Command, Exec, Limit, Privileges, Stream};
-use unit::config::sandbox::{ProtectControlGroups, ProtectHostname};
+use unit::config::exec::{Command, Exec, Limit, Privileges, Stream, WorkingDirectory};
+use unit::config::sandbox::{PrivateUsers, ProtectControlGroups, ProtectHostname};
 use unit::manager::{Role, Spawn, Task};
 use unit::mounts::{Plan, Start};
 use unit::words::{self, Environment};
 
 use super::directories::{credentials, directories};
 use super::failure::*;
-use super::privileges::{self, Identity};
+use super::pam;
+use super::privileges::{self, Confinement, Identity};
 use super::programs::Programs;
 use super::{shared, stage};
 use crate::namespaces as ns;
@@ -68,6 +68,8 @@ pub fn run(
     mut handed: Handed,
     programs: &Programs,
     idle: Option<OwnedFd>,
+    complain_fd: RawFd,
+    report_fd: Option<RawFd>,
 ) -> Failure {
     let result = match &spawn.task {
         Task::Run(command) => join(&mut handed)
@@ -76,7 +78,7 @@ pub fn run(
                     sys::reset_signals(spawn.exec.ignore_sigpipe);
                     wait_idle(socket, &command.program);
                 }
-                command_line(spawn, command, handed, programs)
+                command_line(spawn, command, handed, programs, complain_fd, report_fd)
             })
             .map(|never| match never {}),
         Task::Mount {
@@ -92,6 +94,38 @@ pub fn run(
         status: 0,
         problem: String::new(),
     })
+}
+
+/// Resumes a service child after the external PAM helper opened its session.
+pub fn resume(arguments: &[String]) -> ! {
+    let (mut continuation, environment, complain, report) = match pam::load(arguments) {
+        Ok(loaded) => loaded,
+        Err(failure) => {
+            eprintln!("epitaph-pam-resume: {}", failure.problem);
+            sys::exit(failure.status);
+        }
+    };
+    let unit = continuation.unit.clone();
+    let failure = match sys::getgroups() {
+        Ok(groups) => {
+            continuation.identity.merge_groups(&groups);
+            continuation.confinement.ambient |= sys::ambient_capabilities();
+            match finish(continuation, environment) {
+                Ok(never) => match never {},
+                Err(failure) => failure,
+            }
+        }
+        Err(error) => Failure {
+            status: GROUP,
+            problem: format!("read supplementary groups after PAM: {error}"),
+        },
+    };
+    let text = format!("{unit}\n{}", failure.problem);
+    let _ = sys::write_all(complain.as_raw_fd(), text.as_bytes());
+    if let Some(report) = &report {
+        let _ = sys::write_all(report.as_raw_fd(), b"!");
+    }
+    sys::exit(failure.status);
 }
 
 /// Wait before taking the terminal. After five seconds, ask PID 1 to
@@ -185,31 +219,14 @@ fn mount(
 
 /// Replaces this process with a program. Returns only if that fails.
 fn execute(program: &str, arguments: &[String], environment: &Environment) -> Failure {
-    let pointers = |strings: &[CString]| -> Vec<*const libc::c_char> {
-        strings
-            .iter()
-            .map(|string| string.as_ptr())
-            .chain([std::ptr::null()])
-            .collect()
-    };
-    let arguments: Vec<CString> = arguments.iter().map(|text| c_string(text)).collect();
-    let environment: Vec<CString> = environment
+    let environment: Vec<String> = environment
         .iter()
-        .map(|(name, value)| c_string(&format!("{name}={value}")))
+        .map(|(name, value)| format!("{name}={value}"))
         .collect();
-    let path = c_string(program);
-    // SAFETY: both arrays end in a null pointer and, like their strings,
-    // outlive the call.
-    unsafe {
-        libc::execve(
-            path.as_ptr(),
-            pointers(&arguments).as_ptr(),
-            pointers(&environment).as_ptr(),
-        )
-    };
+    let error = sys::execve(program, arguments, &environment);
     Failure {
         status: EXEC,
-        problem: format!("run {program}: {}", io::Error::last_os_error()),
+        problem: format!("run {program}: {error}"),
     }
 }
 
@@ -230,11 +247,41 @@ fn possible(exec: &Exec) -> Cow<'_, Exec> {
     Cow::Owned(exec)
 }
 
+/// Everything needed to finish setting up and execing a service after PAM.
+pub struct Continuation {
+    pub unit: String,
+    pub namespaces: Namespaces,
+    pub cgroup_ns: bool,
+    pub inner_cgroup: Option<File>,
+    pub plan: Option<Plan>,
+    pub root_directory: Option<String>,
+    pub protect_hostname: ProtectHostname,
+    pub hostname: Option<String>,
+    pub confined: bool,
+    pub takes_user: bool,
+    pub identity: Identity,
+    pub private_users: PrivateUsers,
+    pub command_program: String,
+    pub command_arguments: Vec<String>,
+    pub command_literal: bool,
+    pub search_path: Vec<String>,
+    pub programs: Programs,
+    pub working_directory: Option<WorkingDirectory>,
+    pub descriptors: Vec<RawFd>,
+    pub sockets: usize,
+    pub non_blocking: bool,
+    pub connection: Option<OwnedFd>,
+    pub ignore_sigpipe: bool,
+    pub confinement: Confinement,
+}
+
 fn command_line(
     spawn: &Spawn,
     command: &Command,
     mut handed: Handed,
     programs: &Programs,
+    complain_fd: RawFd,
+    report_fd: Option<RawFd>,
 ) -> Result<Never, Failure> {
     let exec = &*possible(&spawn.exec);
     let unit = spawn.group.name.as_str();
@@ -262,14 +309,14 @@ fn command_line(
         var_tmp: var_tmp.as_deref(),
         notify: handed.notify,
     };
-    let mut plan = Plan::new(&start);
+    let plan = Plan::new(&start);
     let namespaces = Namespaces::open(exec, &handed)?;
 
     let mut environment = std::mem::take(&mut handed.environment);
     if let Some(socket) = start.notify_path() {
         environment.insert("NOTIFY_SOCKET".to_string(), socket.to_string());
     }
-    if exec.user.is_some() || exec.dynamic_user {
+    if exec.user.is_some() || exec.dynamic_user || exec.pam_name.is_some() {
         if let Some(user) = &identity.user {
             for (name, value) in [
                 ("USER", &user.name),
@@ -289,6 +336,7 @@ fn command_line(
         remote(connection, &mut environment);
     }
     streams(spawn, &handed, is_main, &mut environment)?;
+    handed.journal = None;
     scheduling(exec)?;
 
     let owner = (identity.uid().unwrap_or(0), identity.gid.unwrap_or(0));
@@ -349,61 +397,147 @@ fn command_line(
             eprintln!("{unit}: settings not applied: UtmpIdentifier ({error})");
         }
     }
-    namespaces.enter()?;
-    if confined && exec.sandbox.protect_control_groups.needs_namespace() {
+
+    let takes_user = command.privileges == Privileges::Unit;
+    let root_directory = exec
+        .sandbox
+        .root_directory
+        .clone()
+        .filter(|_| spawn.rooted && exec.sandbox.has_root());
+    let continuation = Continuation {
+        unit: unit.to_string(),
+        namespaces,
+        cgroup_ns: confined && exec.sandbox.protect_control_groups.needs_namespace(),
+        inner_cgroup: handed.cgroup.and_then(|cgroup| cgroup.inner),
+        plan,
+        root_directory,
+        protect_hostname: if confined {
+            exec.sandbox.protect_hostname
+        } else {
+            ProtectHostname::No
+        },
+        hostname: exec.sandbox.hostname.clone(),
+        confined,
+        takes_user,
+        identity,
+        private_users: exec.sandbox.private_users,
+        command_program: command.program.clone(),
+        command_arguments: command.arguments.clone(),
+        command_literal: command.literal,
+        search_path: exec.search_path.clone(),
+        programs: Programs::from_parts(
+            programs.own().to_string(),
+            programs.package().map(str::to_string),
+            programs.path_env().map(str::to_string),
+        ),
+        working_directory: exec.working_directory.clone(),
+        descriptors: handed.descriptors.into_iter().map(|(fd, _)| fd).collect(),
+        sockets: handed.sockets,
+        non_blocking: handed.non_blocking,
+        connection: handed.connection,
+        ignore_sigpipe: exec.ignore_sigpipe,
+        confinement: Confinement::from_exec(exec),
+    };
+
+    if let Some(pam_service) = exec.pam_name.as_deref().filter(|_| takes_user) {
+        let tty = pam_tty(exec);
+        return Err(pam::start(
+            pam_service,
+            tty.as_deref(),
+            &continuation,
+            &environment,
+            complain_fd,
+            report_fd,
+        ));
+    }
+
+    finish(continuation, environment)
+}
+
+fn pam_tty(exec: &Exec) -> Option<String> {
+    if !exec.tty_path_set && exec.stdin != Stream::Tty {
+        return None;
+    }
+    let tty = exec.tty_path.as_str();
+    if tty == "/dev/console" || tty == "console" {
+        return fs::read_to_string("/sys/class/tty/console/active")
+            .ok()
+            .and_then(|names| names.split_whitespace().next_back().map(str::to_string))
+            .map(|name| format!("/dev/{name}"));
+    }
+    Some(match tty.starts_with("/dev/") {
+        true => tty.to_string(),
+        false => format!("/dev/{tty}"),
+    })
+}
+
+fn finish(mut c: Continuation, environment: Environment) -> Result<Never, Failure> {
+    c.namespaces.enter()?;
+    if c.cgroup_ns {
         ns::unshare(libc::CLONE_NEWCGROUP)
             .step(NAMESPACE, || "make a cgroup namespace".to_string())?;
     }
-    if let Some(inner) = handed.cgroup.as_mut().and_then(|it| it.inner.as_mut()) {
+    if let Some(inner) = c.inner_cgroup.as_mut() {
         go_through(inner)?;
     }
-    match &mut plan {
+    match &mut c.plan {
         Some(plan) => stage::enter(plan).step(NAMESPACE, || "set up mounts for it".to_string())?,
-        None => change_root(exec, spawn.rooted)?,
+        None => change_root(c.root_directory.as_deref())?,
     }
-    if confined {
-        hostname(exec)?;
+    if c.confined {
+        hostname(c.protect_hostname, c.hostname.as_deref())?;
     }
-    let takes_user = command.privileges == Privileges::Unit;
-    if takes_user {
-        identity.enter_groups()?;
+    if c.takes_user {
+        c.identity.enter_groups()?;
     }
-    if confined {
-        namespaces.enter_users()?;
-        privileges::enter_user_namespace(exec.sandbox.private_users, &identity)?;
+    if c.confined {
+        c.namespaces.enter_users()?;
+        privileges::enter_user_namespace(c.private_users, &c.identity)?;
     }
-    drop(namespaces);
+    drop(c.namespaces);
 
-    let arguments = match command.literal {
-        true => command.arguments.clone(),
-        false => words::expand_arguments(&command.arguments, &environment).0,
+    let arguments = match c.command_literal {
+        true => c.command_arguments.clone(),
+        false => words::expand_arguments(&c.command_arguments, &environment).0,
     };
-    let program = programs
-        .find(&command.program, &exec.search_path)
+    let program = c
+        .programs
+        .find(&c.command_program, &c.search_path)
         .step(EXEC, || "start".to_string())?;
 
-    let user = identity.uid().filter(|_| takes_user);
-    let rights = match confined {
-        true => Some(privileges::give_up(exec, user)?),
+    let user = c.identity.uid().filter(|_| c.takes_user);
+    let rights = match c.confined {
+        true => Some(privileges::give_up(&c.confinement, user)?),
         false => None,
     };
-    working_directory(exec, &identity)?;
-    place_descriptors(&handed).step(FDS, || "pass descriptors".to_string())?;
-    sys::reset_signals(exec.ignore_sigpipe);
+    working_directory(c.working_directory.as_ref(), &c.identity)?;
+    place_descriptors(
+        &c.descriptors,
+        c.sockets,
+        c.non_blocking,
+        c.connection.as_ref(),
+    )
+    .step(FDS, || "pass descriptors".to_string())?;
+    sys::reset_signals(c.ignore_sigpipe);
     if let Some(rights) = rights {
-        privileges::lock(exec, &rights)?;
+        privileges::lock(&c.confinement, &rights)?;
     }
     Err(execute(&program, &arguments, &environment))
 }
 
 /// The namespaces a process goes into that are there already.
-struct Namespaces {
-    network: Option<OwnedFd>,
-    ipc: Option<OwnedFd>,
-    users: Option<OwnedFd>,
+pub struct Namespaces {
+    pub network: Option<OwnedFd>,
+    pub ipc: Option<OwnedFd>,
+    pub users: Option<OwnedFd>,
 }
 
 impl Namespaces {
+    pub(super) fn raw_fds(&self) -> impl Iterator<Item = RawFd> + '_ {
+        [&self.network, &self.ipc, &self.users]
+            .into_iter()
+            .filter_map(|fd| fd.as_ref().map(AsRawFd::as_raw_fd))
+    }
     /// Opens them by the paths that are right before the process has mounts
     /// of its own.
     fn open(exec: &Exec, handed: &Handed) -> Result<Namespaces, Failure> {
@@ -455,9 +589,8 @@ impl Namespaces {
 }
 
 /// `RootDirectory=` for a process that has no other mounts of its own.
-fn change_root(exec: &Exec, rooted: bool) -> Result<(), Failure> {
-    let root = exec.sandbox.root_directory.as_deref();
-    let Some(root) = root.filter(|_| rooted && exec.sandbox.has_root()) else {
+fn change_root(root: Option<&str>) -> Result<(), Failure> {
+    let Some(root) = root else {
         return Ok(());
     };
     let path = c_string(root);
@@ -468,16 +601,15 @@ fn change_root(exec: &Exec, rooted: bool) -> Result<(), Failure> {
 }
 
 /// Gives the process a host name nobody else sees it change.
-fn hostname(exec: &Exec) -> Result<(), Failure> {
-    let sandbox = &exec.sandbox;
-    if sandbox.protect_hostname == ProtectHostname::No {
+fn hostname(protect: ProtectHostname, name: Option<&str>) -> Result<(), Failure> {
+    if protect == ProtectHostname::No {
         return Ok(());
     }
     match ns::unshare(libc::CLONE_NEWUTS) {
         Err(error) if ns::is_unavailable(&error) => return Ok(()),
         made => made.step(NAMESPACE, || "make a UTS namespace".to_string())?,
     }
-    let Some(name) = &sandbox.hostname else {
+    let Some(name) = name else {
         return Ok(());
     };
     // SAFETY: the pointer and length are those of `name`.
@@ -499,17 +631,22 @@ fn remote(connection: &OwnedFd, environment: &mut Environment) {
 }
 
 /// Puts what the service is passed at descriptor 3 and up.
-fn place_descriptors(handed: &Handed) -> io::Result<()> {
-    let descriptors: Vec<RawFd> = match &handed.connection {
+fn place_descriptors(
+    descriptors: &[RawFd],
+    sockets: usize,
+    non_blocking: bool,
+    connection: Option<&OwnedFd>,
+) -> io::Result<()> {
+    let descriptors: Vec<RawFd> = match connection {
         Some(connection) => vec![connection.as_raw_fd()],
-        None => handed.descriptors.iter().map(|(fd, _)| *fd).collect(),
+        None => descriptors.to_vec(),
     };
-    let sockets = match &handed.connection {
+    let sockets = match connection {
         Some(_) => 1,
-        None => handed.sockets,
+        None => sockets,
     };
     for fd in &descriptors[..sockets] {
-        sys::set_non_blocking(*fd, handed.non_blocking)?;
+        sys::set_non_blocking(*fd, non_blocking)?;
     }
     let first = 3;
     let above = first + descriptors.len() as RawFd;
@@ -848,8 +985,11 @@ fn limits(exec: &Exec) -> Result<(), Failure> {
     }
 }
 
-fn working_directory(exec: &Exec, identity: &Identity) -> Result<(), Failure> {
-    let Some(wanted) = &exec.working_directory else {
+fn working_directory(
+    wanted: Option<&WorkingDirectory>,
+    identity: &Identity,
+) -> Result<(), Failure> {
+    let Some(wanted) = wanted else {
         return std::env::set_current_dir("/").step(CHDIR, || "change to /".to_string());
     };
     let path = match (wanted.path.as_str(), &identity.user) {

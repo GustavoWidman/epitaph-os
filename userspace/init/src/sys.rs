@@ -619,3 +619,108 @@ pub fn system_bus() -> io::Result<std::os::unix::net::UnixStream> {
     }
     Ok(fd.into())
 }
+
+/// Sets or clears `FD_CLOEXEC` on an open descriptor.
+pub fn set_cloexec(fd: RawFd, on: bool) -> io::Result<()> {
+    let flags = if on { libc::FD_CLOEXEC } else { 0 };
+    // SAFETY: `F_SETFD` takes only an integer flag.
+    check(unsafe { libc::fcntl(fd, libc::F_SETFD, flags) }).map(drop)
+}
+
+/// Claims ownership of a descriptor inherited across `execve` and restores
+/// `FD_CLOEXEC` on it. Fails with `EBADF` if `fd` is not open.
+pub fn inherited_fd(fd: RawFd) -> io::Result<OwnedFd> {
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    set_cloexec(fd, true)?;
+    // SAFETY: `set_cloexec` confirmed `fd` is open, and this process inherited
+    // sole ownership of the descriptor from the handoff.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Duplicates `fd` to the lowest free number at or above `min`, with `FD_CLOEXEC`.
+pub fn dup_above(fd: RawFd, min: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: `F_DUPFD_CLOEXEC` takes only a minimum descriptor number.
+    owned(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
+}
+
+/// Creates an anonymous in-memory file with `MFD_CLOEXEC`.
+pub fn memfd(name: &str) -> io::Result<OwnedFd> {
+    let name = c_string(name);
+    // SAFETY: `name` is a live NUL-terminated string.
+    owned(unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) })
+}
+
+/// Replaces this process image with `program`. Returns only on error.
+pub fn execve(program: &str, arguments: &[String], environment: &[String]) -> io::Error {
+    let pointers = |strings: &[CString]| -> Vec<*const libc::c_char> {
+        strings
+            .iter()
+            .map(|string| string.as_ptr())
+            .chain([std::ptr::null()])
+            .collect()
+    };
+    let path = c_string(program);
+    let arguments: Vec<CString> = arguments.iter().map(|text| c_string(text)).collect();
+    let environment: Vec<CString> = environment.iter().map(|text| c_string(text)).collect();
+    // SAFETY: `path`, `arguments`, `environment`, and both null-terminated
+    // pointer arrays outlive the `execve` call.
+    unsafe {
+        libc::execve(
+            path.as_ptr(),
+            pointers(&arguments).as_ptr(),
+            pointers(&environment).as_ptr(),
+        );
+    }
+    io::Error::last_os_error()
+}
+
+/// Returns the calling process's current supplementary group IDs.
+pub fn getgroups() -> io::Result<Vec<u32>> {
+    loop {
+        // SAFETY: passing size 0 queries the group count without dereferencing
+        // the pointer.
+        let count = check(unsafe { libc::getgroups(0, std::ptr::null_mut()) })? as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut groups = vec![0u32; count];
+        // SAFETY: `groups` holds room for `count` `gid_t` values.
+        match check(unsafe { libc::getgroups(count as libc::c_int, groups.as_mut_ptr()) }) {
+            Ok(read) => {
+                groups.truncate(read as usize);
+                return Ok(groups);
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Returns the bitmask of ambient capabilities currently raised on this process.
+pub fn ambient_capabilities() -> u64 {
+    let mut mask = 0u64;
+    for bit in 0..64u64 {
+        // SAFETY: `PR_CAP_AMBIENT_IS_SET` takes only integer capability arguments.
+        let raised = unsafe {
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_IS_SET as libc::c_ulong,
+                bit as libc::c_ulong,
+                0u64,
+                0u64,
+            )
+        };
+        if raised == 1 {
+            mask |= 1u64 << bit;
+        }
+    }
+    mask
+}
+
+/// Terminates this process immediately without running exit handlers.
+pub fn exit(status: i32) -> ! {
+    // SAFETY: `_exit` terminates the current process with `status`.
+    unsafe { libc::_exit(status) }
+}

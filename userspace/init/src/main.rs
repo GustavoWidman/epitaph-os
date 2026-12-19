@@ -21,6 +21,9 @@ fn main() -> ExitCode {
     let name = arguments.next().unwrap_or_default();
     let name = name.rsplit('/').next().unwrap_or_default();
     let arguments: Vec<String> = arguments.collect();
+    if name == pid1::PAM_RESUME {
+        pid1::resume_pam(&arguments);
+    }
     match tools::find(name) {
         Some(tool) => ExitCode::from(tool(name, &arguments) as u8),
         None => {

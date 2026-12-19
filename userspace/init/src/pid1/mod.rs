@@ -13,6 +13,7 @@ mod firewall;
 mod idle;
 mod leftovers;
 mod log;
+mod pam;
 mod paths;
 mod perform;
 mod privileges;
@@ -158,6 +159,14 @@ struct Init {
     paths: HashMap<UnitId, u64>,
     log: Log,
     end: Option<EmergencyAction>,
+}
+
+/// Internal `argv[0]` used when the PAM helper execs back into this binary.
+pub const PAM_RESUME: &str = pam::RESUME_NAME;
+
+/// Resumes a service child after the PAM helper opened its session.
+pub fn resume_pam(arguments: &[String]) -> ! {
+    child::resume(arguments);
 }
 
 /// Runs the system until it is switched off.
