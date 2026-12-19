@@ -156,7 +156,19 @@ impl World {
                 id, unit, result, ..
             } => self.job_events.push((id, unit, Some(result))),
             Action::JobReply { .. } | Action::Reply { .. } => {}
-            Action::UnitChanged(_) | Action::Reloading(_) => {}
+            Action::UnitNew(_)
+            | Action::UnitRemoved(_)
+            | Action::UnitChanged(_)
+            | Action::Reloading(_) => {}
+            Action::WriteUnit(file) => self.tree.file(&file.path, &file.text),
+            Action::RemoveTransient(name) => {
+                use unit::load::{Files, TRANSIENT};
+                let path = format!("{TRANSIENT}/{name}");
+                self.tree.remove(&path);
+                for file in self.tree.list(&format!("{path}.d")) {
+                    self.tree.remove(&format!("{path}.d/{file}"));
+                }
+            }
             Action::Spawn(spawn) => return Some(self.spawn(*spawn)),
             Action::Signal {
                 unit,

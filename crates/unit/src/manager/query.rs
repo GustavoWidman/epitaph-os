@@ -42,7 +42,7 @@ impl<F: Files> Manager<F> {
         &self.units[unit].unit.name
     }
 
-    /// The unit called `name`, if it was ever loaded.
+    /// The unit called `name`, if it is loaded.
     pub fn find(&self, name: &Name) -> Option<UnitId> {
         self.names.get(name).copied()
     }
@@ -134,7 +134,10 @@ impl<F: Files> Manager<F> {
         let shutdown = self.find(&Name::new("shutdown.target"));
         let stopping = shutdown
             .is_some_and(|unit| self.units[unit].job.is_some() || self.active(unit).is_up());
-        let failed = (0..self.units.len()).any(|unit| self.active(unit) == Active::Failed);
+        let failed = self
+            .names
+            .values()
+            .any(|&unit| self.active(unit) == Active::Failed);
         if stopping {
             "stopping"
         } else if !self.jobs.is_empty() {
@@ -149,7 +152,7 @@ impl<F: Files> Manager<F> {
     /// Every loaded unit, in name order.
     pub fn list(&self) -> Vec<UnitInfo> {
         let mut units: Vec<UnitInfo> = (0..self.units.len())
-            .filter(|unit| self.names.contains_key(&self.units[*unit].unit.name))
+            .filter(|unit| self.find(self.name_of(*unit)) == Some(*unit))
             .map(|unit| self.info(unit))
             .collect();
         units.sort_by(|a, b| a.name.cmp(&b.name));

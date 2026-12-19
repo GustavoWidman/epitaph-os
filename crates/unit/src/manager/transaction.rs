@@ -319,7 +319,7 @@ impl<F: Files> Manager<F> {
     }
 
     /// Looks for a unit's files again, without disturbing the others.
-    fn retry_load(&mut self, unit: UnitId) {
+    pub(super) fn retry_load(&mut self, unit: UnitId) {
         self.loader.rescan();
         let name = self.units[unit].unit.name.clone();
         if !self.loader.exists(&name) {
@@ -331,14 +331,8 @@ impl<F: Files> Manager<F> {
         self.units[unit].unit = fresh;
         self.report_load(unit);
         self.link(unit);
-        let mut next = first;
-        while next < self.units.len() {
-            self.link(next);
-            next += 1;
-        }
-        for unit in (first..self.units.len()).chain([unit]) {
-            self.order_target(unit);
-        }
+        self.link_new(first);
+        self.order_target(unit);
     }
 
     /// Adds a stop for every unit the plan does not mention.

@@ -15,9 +15,10 @@ mod refusal;
 mod service;
 mod socket;
 mod transaction;
+mod transient;
 mod trigger;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 
@@ -154,6 +155,11 @@ pub enum Whom {
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    /// Install a fragment or drop-in before the caller receives its reply.
+    WriteUnit(crate::config::Source),
+    RemoveTransient(Name),
+    UnitNew(Name),
+    UnitRemoved(Name),
     /// A job was installed. Merging another request does not announce it again.
     JobNew {
         id: JobId,
@@ -364,6 +370,20 @@ pub enum Event {
         name: Name,
         mode: JobMode,
     },
+    StartTransient {
+        client: u64,
+        units: Vec<bus::Transient>,
+        mode: JobMode,
+    },
+    SetProperties {
+        client: u64,
+        settings: bus::Settings,
+    },
+    Reference {
+        client: u64,
+        name: Name,
+        add: bool,
+    },
     CancelJob {
         client: u64,
         id: JobId,
@@ -518,6 +538,9 @@ pub struct Manager<F> {
     units: Vec<Entry>,
     names: HashMap<Name, UnitId>,
     jobs: BTreeMap<JobId, Job>,
+    references: HashMap<(UnitId, u64), u32>,
+    transient: BTreeSet<UnitId>,
+    retired: Vec<UnitId>,
     last_job: JobId,
     clock: Clock,
     startup: Clock,
@@ -541,6 +564,9 @@ impl<F: Files> Manager<F> {
             units: Vec::new(),
             names: HashMap::new(),
             jobs: BTreeMap::new(),
+            references: HashMap::new(),
+            transient: BTreeSet::new(),
+            retired: Vec::new(),
             last_job: 0,
             clock,
             startup: clock,
@@ -555,6 +581,7 @@ impl<F: Files> Manager<F> {
     }
 
     pub fn handle(&mut self, clock: Clock, event: Event) -> Vec<Action> {
+        self.clear_retired();
         self.clock = clock;
         self.on_event(event);
         self.expire();
@@ -567,6 +594,7 @@ impl<F: Files> Manager<F> {
                 None => {}
             }
         }
+        self.collect_transient();
         let actions = std::mem::take(&mut self.actions);
         for action in &actions {
             if let Action::UnitChanged(unit) = action {
@@ -620,12 +648,23 @@ impl<F: Files> Manager<F> {
                 mode,
             } => {
                 let result = self.queue_job(client, request, &name, mode);
-                // systemd flushes the anchor's JobNew before the method
-                // reply. Other new jobs are announced afterwards.
-                let at = self.actions.iter().position(|action| {
-                    matches!(action, Action::JobNew { id, .. } if result.as_ref() != Ok(id))
-                }).unwrap_or(self.actions.len());
-                self.actions.insert(at, Action::JobReply { client, result });
+                self.job_reply(client, result);
+            }
+            Event::StartTransient {
+                client,
+                units,
+                mode,
+            } => {
+                let result = self.start_transient(client, units, mode);
+                self.job_reply(client, result);
+            }
+            Event::SetProperties { client, settings } => {
+                let result = self.apply_settings(settings);
+                self.actions.push(Action::Reply { client, result });
+            }
+            Event::Reference { client, name, add } => {
+                let result = self.reference(client, &name, add);
+                self.actions.push(Action::Reply { client, result });
             }
             Event::CancelJob { client, id } => {
                 let result = if self.jobs.contains_key(&id) {
@@ -714,6 +753,19 @@ impl<F: Files> Manager<F> {
         }
     }
 
+    fn job_reply(&mut self, client: u64, result: Result<JobId, Refusal>) {
+        // systemd flushes the anchor's JobNew before the method
+        // reply. Other new jobs are announced afterwards.
+        let at = self
+            .actions
+            .iter()
+            .position(
+                |action| matches!(action, Action::JobNew { id, .. } if result.as_ref() != Ok(id)),
+            )
+            .unwrap_or(self.actions.len());
+        self.actions.insert(at, Action::JobReply { client, result });
+    }
+
     /// Lets every deadline that has passed take effect.
     fn expire(&mut self) {
         let now = self.clock.monotonic;
@@ -754,6 +806,11 @@ impl<F: Files> Manager<F> {
         self.loader.refresh();
         let first = self.units.len();
         let unit = self.add(name);
+        self.link_new(first);
+        unit
+    }
+
+    fn link_new(&mut self, first: UnitId) {
         // Every dependency needs an entry, for its ordering if nothing else,
         // and those entries have dependencies.
         let mut next = first;
@@ -764,7 +821,6 @@ impl<F: Files> Manager<F> {
         for unit in first..self.units.len() {
             self.order_target(unit);
         }
-        unit
     }
 
     /// Loads one unit without its dependencies.
@@ -800,8 +856,24 @@ impl<F: Files> Manager<F> {
         for name in aliases.into_iter().chain([name.clone(), canonical]) {
             self.names.insert(name, id);
         }
+        self.actions.push(Action::UnitNew(self.name(id)));
         self.report_load(id);
         id
+    }
+
+    /// Takes a finished instance out of the graph. Its slot stays.
+    fn forget(&mut self, unit: UnitId) {
+        self.references.retain(|&(id, _), _| id != unit);
+        for (dep, others) in std::mem::take(&mut self.units[unit].edges) {
+            for other in others {
+                if let Some(edges) = self.units[other].edges.get_mut(&dep.inverse()) {
+                    edges.retain(|edge| *edge != unit);
+                    self.unit_changed(other);
+                }
+            }
+        }
+        self.actions.push(Action::UnitRemoved(self.name(unit)));
+        self.names.retain(|_, known| *known != unit);
     }
 
     fn read(&self, name: &Name) -> Unit {
@@ -821,6 +893,11 @@ impl<F: Files> Manager<F> {
     }
 
     fn report_load(&mut self, unit: UnitId) {
+        if self.units[unit].unit.transient {
+            self.transient.insert(unit);
+        } else {
+            self.transient.remove(&unit);
+        }
         self.unit_changed(unit);
         let loaded = &self.units[unit].unit;
         let mut lines = Vec::new();
@@ -904,6 +981,9 @@ impl<F: Files> Manager<F> {
         let mut limits = Vec::new();
         let mut slice_filter_changed = false;
         for unit in 0..self.units.len() {
+            if self.find(self.name_of(unit)) != Some(unit) {
+                continue;
+            }
             self.unit_changed(unit);
             self.units[unit].edges.clear();
             let name = self.units[unit].unit.name.clone();
@@ -930,7 +1010,9 @@ impl<F: Files> Manager<F> {
         }
         let mut next = 0;
         while next < self.units.len() {
-            self.link(next);
+            if self.find(self.name_of(next)) == Some(next) {
+                self.link(next);
+            }
             next += 1;
         }
         for unit in 0..self.units.len() {
@@ -1220,7 +1302,9 @@ impl<F: Files> Manager<F> {
 
     fn reset_failed(&mut self, names: &[Name]) {
         let units: Vec<UnitId> = match names {
-            [] => (0..self.units.len()).collect(),
+            [] => (0..self.units.len())
+                .filter(|&id| self.find(self.name_of(id)) == Some(id))
+                .collect(),
             names => names.iter().map(|name| self.unit(name)).collect(),
         };
         for unit in units {

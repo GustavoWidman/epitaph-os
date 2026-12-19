@@ -9,7 +9,7 @@ use super::introspect::{
 };
 use super::path::{self, job_path, parse_job_path, parse_unit_path, unit_path};
 use super::properties::string;
-use super::{Error, Inputs, Object, Property};
+use super::{Error, Inputs, Object, Property, Settings, Transient};
 use crate::config::JobMode;
 use crate::load::Files;
 use crate::manager::{Action, Event, JobId, KillWhom, Manager, Pid, Refusal, Request, UnitId};
@@ -116,6 +116,13 @@ fn operation(client: u64, name: Name, member: &str, args: &[Value]) -> Result<Ev
                 signal: *signal,
             })
         }
+        ("Ref" | "Unref", []) => {
+            return Ok(Event::Reference {
+                client,
+                name,
+                add: member == "Ref",
+            })
+        }
         ("ResetFailed", []) => return Ok(Event::ResetFailed(vec![name])),
         ("Start", _) => Request::Start,
         ("Stop", _) => Request::Stop,
@@ -137,8 +144,10 @@ fn operation(client: u64, name: Name, member: &str, args: &[Value]) -> Result<Ev
 }
 
 impl<F: Files> Manager<F> {
-    /// Stop tracking a client's interest in jobs without cancelling any.
+    /// Release the peer's unit references and interest in jobs. The next
+    /// event collects units whose last reference disappeared.
     pub fn disconnect(&mut self, client: u64) {
+        self.references.retain(|&(_, owner), _| owner != client);
         for job in self.jobs.values_mut() {
             job.requesters.retain(|id| *id != client);
         }
@@ -238,6 +247,40 @@ impl<F: Files> Manager<F> {
             (MANAGER, "ResetFailed", _) => {
                 return Ok(Dispatch::Event(Event::ResetFailed(Vec::new())))
             }
+            (
+                MANAGER,
+                "StartTransientUnit",
+                [Str(name), Str(mode), Array(_, properties), Array(_, aux)],
+            ) => {
+                let mode = job_mode(mode)?;
+                let mut units = Vec::new();
+                for item in aux {
+                    let Struct(pair) = item else {
+                        return Err(invalid());
+                    };
+                    let [Str(id), Array(_, values)] = pair.as_slice() else {
+                        return Err(invalid());
+                    };
+                    units.push(Transient::parse(id, values)?);
+                }
+                units.push(Transient::parse(name, properties)?);
+                return Ok(Dispatch::Event(Event::StartTransient {
+                    client,
+                    units,
+                    mode,
+                }));
+            }
+            (MANAGER, "SetUnitProperties", [Str(name), Bool(runtime), Array(_, properties)]) => {
+                let name = self.bus_name(caller, name, member)?;
+                let id = self.look_up(&name);
+                return self.set_properties(client, id, *runtime, properties);
+            }
+            (UNIT, "SetProperties", [Bool(runtime), Array(_, properties)]) => {
+                let Object::Unit(id) = object else {
+                    return Err(unknown());
+                };
+                return self.set_properties(client, id, *runtime, properties);
+            }
             (MANAGER, method, [Str(name), rest @ ..]) => {
                 let name = self.bus_name(caller, name, method)?;
                 let id = match method {
@@ -269,6 +312,17 @@ impl<F: Files> Manager<F> {
             _ => return Err(unknown()),
         };
         Ok(answer(vec![result]))
+    }
+
+    fn set_properties(
+        &self,
+        client: u64,
+        id: UnitId,
+        runtime: bool,
+        properties: &[Value],
+    ) -> Result<Dispatch, Failure> {
+        let settings = Settings::parse(self.config(id), runtime, properties)?;
+        Ok(Dispatch::Event(Event::SetProperties { client, settings }))
     }
 
     fn loaded(&self, name: &Name) -> Result<UnitId, Failure> {
@@ -429,6 +483,14 @@ impl<F: Files> Manager<F> {
     pub fn bus_signals(&self, action: &Action) -> Vec<Message> {
         let signal = |member, body| Message::signal(1, path::MANAGER, MANAGER, member).body(body);
         match action {
+            Action::UnitNew(name) | Action::UnitRemoved(name) => {
+                let member = if matches!(action, Action::UnitNew(_)) {
+                    "UnitNew"
+                } else {
+                    "UnitRemoved"
+                };
+                vec![signal(member, vec![string(name.as_str()), unit_path(name)])]
+            }
             Action::JobNew { id, unit } | Action::JobRemoved { id, unit, .. } => {
                 let Some(entry) = self.units.get(*unit) else {
                     return Vec::new();
@@ -452,18 +514,27 @@ impl<F: Files> Manager<F> {
                 };
                 [specific(name.kind()), UNIT]
                     .into_iter()
-                    .filter_map(|interface| {
-                        let all = self
-                            .get_all(Object::Unit(*id), interface, &Inputs::default())
-                            .ok()?;
+                    .map(|interface| {
+                        // A final change can precede UnitRemoved in this
+                        // same batch, after the name left the lookup table.
+                        let all = if interface == UNIT {
+                            self.unit_properties(*id, super::View::Bus)
+                        } else {
+                            let mut all = Vec::new();
+                            self.type_properties(
+                                *id,
+                                super::View::Bus,
+                                &Inputs::default(),
+                                &mut all,
+                            );
+                            all
+                        };
                         let changed = all.into_iter().filter(|p| emits_change(interface, p.name));
-                        Some(
-                            Message::signal(1, &path, PROPERTIES, "PropertiesChanged").body(vec![
-                                string(interface),
-                                dictionary(changed),
-                                Array("s".into(), vec![]),
-                            ]),
-                        )
+                        Message::signal(1, &path, PROPERTIES, "PropertiesChanged").body(vec![
+                            string(interface),
+                            dictionary(changed),
+                            Array("s".into(), vec![]),
+                        ])
                     })
                     .collect()
             }

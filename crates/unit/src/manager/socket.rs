@@ -524,17 +524,4 @@ impl<F: Files> Manager<F> {
             self.socket_settled(unit);
         }
     }
-
-    /// Takes a finished instance out of the graph. Its slot stays.
-    fn forget(&mut self, unit: UnitId) {
-        for (dep, others) in std::mem::take(&mut self.units[unit].edges) {
-            for other in others {
-                if let Some(edges) = self.units[other].edges.get_mut(&dep.inverse()) {
-                    edges.retain(|edge| *edge != unit);
-                    self.unit_changed(other);
-                }
-            }
-        }
-        self.names.retain(|_, known| *known != unit);
-    }
 }

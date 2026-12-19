@@ -40,6 +40,10 @@ pub(super) fn methods(interface: &str) -> &'static [Method] {
             ("LoadUnit", &["s"], "o"),
             ("GetUnitByPID", &["u"], "o"),
             ("GetJob", &["u"], "o"),
+            ("StartTransientUnit", &["s", "s", "a(sv)", "a(sa(sv))"], "o"),
+            ("SetUnitProperties", &["s", "b", "a(sv)"], ""),
+            ("RefUnit", &["s"], ""),
+            ("UnrefUnit", &["s"], ""),
             ("StartUnit", &["s", "s"], "o"),
             ("StopUnit", &["s", "s"], "o"),
             ("RestartUnit", &["s", "s"], "o"),
@@ -60,6 +64,9 @@ pub(super) fn methods(interface: &str) -> &'static [Method] {
             ("Reexecute", &[], ""),
         ],
         UNIT => &[
+            ("SetProperties", &["b", "a(sv)"], ""),
+            ("Ref", &[], ""),
+            ("Unref", &[], ""),
             ("Start", &["s"], "o"),
             ("Stop", &["s"], "o"),
             ("Restart", &["s"], "o"),
@@ -85,6 +92,8 @@ pub(super) fn methods(interface: &str) -> &'static [Method] {
 fn signals(interface: &str) -> &'static [(&'static str, &'static [&'static str])] {
     match interface {
         MANAGER => &[
+            ("UnitNew", &["s", "o"]),
+            ("UnitRemoved", &["s", "o"]),
             ("JobNew", &["u", "o", "s"]),
             ("JobRemoved", &["u", "o", "s", "s"]),
             ("Reloading", &["b"]),
