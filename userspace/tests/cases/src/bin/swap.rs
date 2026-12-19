@@ -23,9 +23,9 @@ use cases::corefile::{self, CoreFile};
 use cases::groups::{spawn_in, Group};
 use cases::memory::{check, Region, MAP_ANONYMOUS, MAP_PRIVATE, PAGE, PROT_READ, PROT_RW};
 use cases::raw::{at, call, text, Sys};
-use cases::supervise::{close, end_with_parent, shared};
+use cases::supervise::{close, end_with_parent, shared, until};
 use cases::turns::is_epitaph;
-use cases::{fail, sys};
+use cases::{cpu, fail, sys};
 
 const MADV_WILLNEED: c_int = 3;
 const MADV_DONTNEED: c_int = 4;
@@ -319,11 +319,14 @@ fn swaps() -> Vec<Swaps> {
 
 /// The pagemap entries of `pages` of `region`.
 fn pagemap(region: &Region, pages: Range<usize>) -> Vec<u64> {
+    pagemap_at(region.page(pages.start) as u64, pages.len())
+}
+
+fn pagemap_at(first: u64, pages: usize) -> Vec<u64> {
     let file =
         File::open("/proc/self/pagemap").unwrap_or_else(|err| fail(format!("pagemap: {err}")));
-    let mut bytes = vec![0u8; pages.len() * 8];
-    let first = region.page(pages.start) as u64 / PAGE as u64;
-    file.read_exact_at(&mut bytes, first * 8)
+    let mut bytes = vec![0u8; pages * 8];
+    file.read_exact_at(&mut bytes, first / PAGE as u64 * 8)
         .unwrap_or_else(|err| fail(format!("reading pagemap: {err}")));
     bytes
         .chunks(8)
@@ -1840,7 +1843,7 @@ fn word_on_swap() -> Region {
     fill(&region, 0..1, 95);
     // SAFETY: the page is the region's.
     unsafe { region.at.cast::<u32>().write_volatile(UNTOUCHED) };
-    page_out(&region, 0..1);
+    swap_one(region.at as u64, PAGE as u64, "the word on swap");
     region
 }
 
@@ -1857,11 +1860,28 @@ fn first_word(region: &Region) -> u32 {
 /// `/proc/<pid>/cmdline` and `environ` show.
 fn reach(disk: &str) {
     let area = Area::on(disk, 0);
+    // Linux batches new pages per CPU. MADV_PAGEOUT drains only the
+    // local batch, so stay on the CPU that faults the words in and
+    // have hold-args inherit that affinity before exec fills its stack.
+    cpu::pin(cpu::current());
     cleared_at_exit();
     set_in_child();
     futex_words();
     arguments();
     area.off();
+}
+
+/// Put at least one page of this range on swap before the kernel reads
+/// it. MADV_PAGEOUT can skip a busy page. Ask again without touching
+/// the pages and faulting them in.
+fn swap_one(first: u64, len: u64, what: &str) {
+    until(what, || {
+        call(Sys::madvise, [first, len, MADV_PAGEOUT as u64])
+            .unwrap_or_else(|errno| fail(format!("MADV_PAGEOUT failed with {errno}")));
+        pagemap_at(first, len as usize / PAGE)
+            .iter()
+            .any(|entry| entry & SWAPPED != 0)
+    });
 }
 
 /// A thread whose `clear_child_tid` word is on swap ends: the word is 0.
@@ -1940,7 +1960,7 @@ fn futex_words() {
         ],
     );
     check("FUTEX_WAIT on a word on swap", waited, Err(ETIMEDOUT));
-    page_out(&region, 0..1);
+    swap_one(region.at as u64, PAGE as u64, "the word on swap");
     let requeued = call(
         Sys::futex,
         [
@@ -2026,22 +2046,7 @@ fn hold_args() {
             "arguments from {start:#x} to {end:#x} fill no page"
         ));
     }
-    call(Sys::madvise, [first, last - first, MADV_PAGEOUT as u64])
-        .unwrap_or_else(|errno| fail(format!("MADV_PAGEOUT failed with {errno}")));
-    let entries = {
-        let file =
-            File::open("/proc/self/pagemap").unwrap_or_else(|err| fail(format!("pagemap: {err}")));
-        let mut bytes = vec![0u8; ((last - first) / page * 8) as usize];
-        file.read_exact_at(&mut bytes, first / page * 8)
-            .unwrap_or_else(|err| fail(format!("reading pagemap: {err}")));
-        bytes
-            .chunks(8)
-            .filter(|entry| u64::from_ne_bytes((*entry).try_into().unwrap()) & SWAPPED != 0)
-            .count()
-    };
-    if entries == 0 {
-        fail("no page of the arguments went to swap");
-    }
+    swap_one(first, last - first, "a page of the arguments on swap");
     println!("ready");
     let _ = std::io::stdout().flush();
     let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
