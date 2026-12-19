@@ -234,7 +234,7 @@ const EARLY: &str = "/run/systemd/generator.early";
 const GENERATED: &str = "/run/systemd/generator";
 
 /// The journal and its sockets belong to PID 1 for the whole boot.
-pub const JOURNAL: &[&str] = &[
+const JOURNAL: &[&str] = &[
     "systemd-journald.service",
     "systemd-journald@.service",
     "systemd-journald@.socket",
@@ -243,14 +243,40 @@ pub const JOURNAL: &[&str] = &[
     "systemd-journald-dev-log.socket",
     "systemd-journald-audit.socket",
     "systemd-journalctl.socket",
-    "systemd-journal-flush.service",
     "systemd-journal-catalog-update.service",
     "systemd-journald-varlink@.socket",
+    FLUSH,
 ];
+
+const FLUSH: &str = "systemd-journal-flush.service";
+
+pub fn provided(writer: bool) -> &'static [&'static str] {
+    if writer {
+        &JOURNAL[..JOURNAL.len() - 1]
+    } else {
+        JOURNAL
+    }
+}
+
+const FLUSH_UNIT: &str = "[Unit]
+Description=Flush Journal to Persistent Storage
+DefaultDependencies=no
+ConditionPathExists=!/etc/initrd-release
+After=systemd-remount-fs.service systemd-quotacheck-root.service systemd-journald.service
+Wants=systemd-journald.service
+RequiresMountsFor=/var/log/journal
+Before=systemd-tmpfiles-setup.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=journalctl --flush
+ExecStop=journalctl --smart-relinquish-var
+TimeoutSec=90s
+";
 
 /// Writes the units that come from `/etc/fstab`, from the consoles and from
 /// the manager itself. Returns what was wrong in them.
-pub fn generate() -> Vec<String> {
+pub fn generate(writer: bool) -> Vec<String> {
     for directory in [EARLY, GENERATED] {
         let _ = fs::remove_dir_all(directory);
     }
@@ -258,6 +284,26 @@ pub fn generate() -> Vec<String> {
     let consoles = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
     let (mut units, mut problems) = generate::fstab(&fstab);
     units.extend(generate::getty(&consoles));
+    if writer {
+        // Prefer the installed unit, respecting administrative masks.
+        let installed = unit::load::SEARCH_PATH
+            .iter()
+            .map(|dir| Path::new(dir).join(FLUSH))
+            .find(|path| path.symlink_metadata().is_ok());
+        let target = if let Some(path) = installed {
+            path.display().to_string()
+        } else {
+            units.push(Generated::File {
+                path: FLUSH.into(),
+                text: FLUSH_UNIT.into(),
+            });
+            format!("{GENERATED}/{FLUSH}")
+        };
+        units.push(Generated::Link {
+            path: format!("sysinit.target.wants/{FLUSH}"),
+            target,
+        });
+    }
     // Without logind there is no one to spawn a getty on the first switch.
     let template = "/etc/systemd/system/getty@.service";
     if Path::new("/dev/tty0").exists() && Path::new(template).exists() {
