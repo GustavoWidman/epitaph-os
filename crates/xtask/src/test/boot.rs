@@ -223,6 +223,9 @@ impl Session {
             if let Some(host) = &host {
                 etc.push(("test-net", host.etc()));
             }
+            if boot.variant.journal.is_some() {
+                etc.push(("machine-id", "4171a4cd908c4112b8033784ff400513\n".into()));
+            }
             let etc: Vec<(&str, &[u8])> = etc
                 .iter()
                 .map(|(name, text)| (*name, text.as_bytes()))
@@ -245,6 +248,13 @@ impl Session {
                 flushes: image == Image::Bench,
                 ..data_drive(&disk)
             });
+            if let Some(volume) = &boot.variant.journal {
+                drives.push(Drive {
+                    id: "journal",
+                    flushes: true,
+                    ..data_drive(volume)
+                });
+            }
             let swap = work_dir.join("swap.img");
             let faulty = work_dir.join("faulty.img");
             let faulty_faults = work_dir.join("faulty-faults.conf");
@@ -444,6 +454,11 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(marker) = std::env::var_os("EPITAPH_VM_QUIET") {
+            while Path::new(&marker).exists() {
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
         let mut child = command
             .spawn()
             .map_err(|err| format!("failed to start qemu: {err}"))?;

@@ -397,6 +397,24 @@ pub(crate) fn write_table(image: &Path, block: u64) -> Result<(), String> {
     write_gpt(image, block, &root)
 }
 
+/// An independent log volume, retained while the system disk is replaced.
+pub(crate) fn journal_volume(image: &Path) -> Result<(), String> {
+    let bytes = 128 * MIB;
+    File::create(image)
+        .and_then(|file| file.set_len(bytes + 2 * GPT_BYTES))
+        .map_err(|e| e.to_string())?;
+    let part = Partition {
+        name: "journal",
+        kind: gpt::partition_types::LINUX_FS,
+        start: GPT_BYTES,
+        end: GPT_BYTES + bytes,
+        guid: None,
+    };
+    write_gpt(image, 512, &part)?;
+    make_filesystem(image, GPT_BYTES, bytes, &Tree::new(), &["-L", "journal"])?;
+    Ok(())
+}
+
 /// The spare disk: an ext4 filesystem without a partition around it, in
 /// which `/bad-read` has a block that does not read and `/bad-write` one
 /// that does not write. Both are [`BAD_FILE_BLOCKS`] long, with the

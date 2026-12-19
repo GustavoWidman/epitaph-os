@@ -10,6 +10,7 @@ mod catalog;
 mod crash;
 mod expect;
 mod hang;
+mod journal;
 mod net;
 mod profile;
 mod protocol;
@@ -182,7 +183,15 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         choice => choice.kernels(),
     };
     let scripts = catalog::scripts()?;
-    let suites = catalog::Suites::load()?;
+    let mut suites = catalog::Suites::load()?;
+    if options.filters == ["journal-reboot"] {
+        suites.nixos.push(catalog::UserTest::Script(
+            "journal_reboot".into(),
+            workspace_root().join("tests/journal/reboot.sh"),
+        ));
+        let boots = catalog::boots(&targets, &kernels, &scripts, &suites);
+        return journal::run(boots, &suites, flavor, options.list);
+    }
     let expected_failures = ExpectedFailures::load()?;
     let mut all = catalog::boots(&targets, &kernels, &scripts, &suites);
     if options.is_soak() {
