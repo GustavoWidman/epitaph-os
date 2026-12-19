@@ -619,6 +619,8 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::machined` runs `machinectl list`, checks that `systemd-machined` is an active service of type `dbus` and gives the `mymachines` name service two seconds to answer a lookup for an unknown machine.
 
+`nixos::pam` starts a confined service with `PAMName=` and `User=visitor`, checks that `pam_env` populates its environment, that `NoNewPrivileges`, `SystemCallFilter`, `CapabilityBoundingSet`, `ProtectSystem=strict`, and a clean descriptor table survive the handoff, that `(sd-pam)` runs as a `visitor`-owned child of `MainPID` in the unit's cgroup, that `/proc/<MainPID>/loginuid` matches where the kernel supports it, and that `pam_exec` runs at session close when the unit stops.
+
 Under systemd, `nixos-systemd::boot_waits` checks how long PID 1 takes to get to the generators and how long the mount of `/run/wrappers` waits after `local-fs-pre.target`. It allows for the speed of the machine by measuring how long the same boot spent running generators and loading units.
 
 ### Control group IP programs
