@@ -100,7 +100,7 @@ impl<'a> Message<'a> {
         if !valid_clock(clock) || priority > 7 {
             return Err(invalid());
         }
-        let mut fields = Vec::new();
+        let mut fields = Vec::with_capacity(16);
         while !bytes.is_empty() {
             let n = u32::from_le_bytes(array(&mut bytes)?) as usize;
             if n == 0 || fields.len() >= 1088 {

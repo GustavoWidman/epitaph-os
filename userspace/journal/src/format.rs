@@ -154,6 +154,10 @@ pub struct Changes {
     pub links: Vec<(usize, u64)>,
 }
 
+// Most entries patch only a few existing links. Search those in place,
+// then index larger plans to bound the cost of records with many fields.
+const SMALL_PLAN: usize = 16;
+
 /// Lookups see earlier objects in the same append. The overlay is bounded
 /// by the fields in this entry and is discarded when planning finishes.
 pub struct Plan<'a> {
@@ -187,8 +191,8 @@ impl<'a> Plan<'a> {
             image,
             changes: Changes {
                 start,
-                objects: Vec::new(),
-                links: Vec::new(),
+                objects: Vec::with_capacity(512),
+                links: Vec::with_capacity(SMALL_PLAN),
             },
             pending: HashMap::new(),
         })
@@ -207,8 +211,19 @@ impl<'a> Plan<'a> {
         }
     }
 
+    fn link_index(&self, at: usize) -> Option<usize> {
+        if self.pending.is_empty() {
+            self.changes
+                .links
+                .iter()
+                .position(|&(offset, _)| offset == at)
+        } else {
+            self.pending.get(&at).copied()
+        }
+    }
+
     fn word(&self, at: usize) -> u64 {
-        if let Some(&i) = self.pending.get(&at) {
+        if let Some(i) = self.link_index(at) {
             return self.changes.links[i].1;
         }
         get(self.read(at, 8), 0)
@@ -217,11 +232,22 @@ impl<'a> Plan<'a> {
     fn set(&mut self, at: usize, value: u64) {
         if at >= self.changes.start {
             put(&mut self.changes.objects, at - self.changes.start, value);
-        } else if let Some(&i) = self.pending.get(&at) {
+        } else if let Some(i) = self.link_index(at) {
             self.changes.links[i].1 = value;
         } else {
-            self.pending.insert(at, self.changes.links.len());
-            self.changes.links.push((at, value));
+            let links = &mut self.changes.links;
+            if links.len() == SMALL_PLAN {
+                self.pending.extend(
+                    links
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(offset, _))| (offset, i)),
+                );
+            }
+            if !self.pending.is_empty() {
+                self.pending.insert(at, links.len());
+            }
+            links.push((at, value));
         }
     }
 
@@ -447,6 +473,26 @@ mod tests {
         for bad in ["", "X", "=v", "0=v", "small=x", "__CURSOR=x"] {
             assert_eq!(plan.data(bad.as_bytes()), Err(Error::Invalid));
         }
+    }
+
+    #[test]
+    fn pending_links_remain_unique_across_the_index_transition() {
+        let layout = layout(1 << 20).unwrap();
+        let mut image = vec![0; layout.minimum()];
+        layout.initialize(&mut image).unwrap();
+        let mut plan = Plan::new(&layout, &image).unwrap();
+        for i in 0..SMALL_PLAN * 2 {
+            plan.set(DATA_TABLE + i * HASH_ITEM, i as u64 + 1);
+            plan.increment(DATA_TABLE);
+        }
+        for i in (0..SMALL_PLAN * 2).rev() {
+            let at = DATA_TABLE + i * HASH_ITEM;
+            let value = if i == 0 { SMALL_PLAN * 2 + 1 } else { i + 1 };
+            assert_eq!(plan.word(at), value as u64);
+            plan.set(at, 7);
+            assert_eq!(plan.word(at), 7);
+        }
+        assert_eq!(plan.finish().links.len(), SMALL_PLAN * 2);
     }
 
     #[test]
