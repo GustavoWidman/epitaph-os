@@ -168,7 +168,9 @@ The sandbox costs a start little. From the fork to the program, the best of four
 
 The system bus can start `systemd-machined` on demand. Its unit names `org.freedesktop.machine1` with `BusName=`, so the manager waits for that name before reporting the service active.
 
+The systemd package supplies `systemd-run`. It can run a command in a service and wait for the exit status with `--wait`, pass the caller's standard streams with `--pipe` or put the caller in a new scope with `--scope`. Use `systemctl set-environment NAME=value` to set a variable for later services and `systemctl unset-environment NAME` to remove the override.
+
 ## What does not work
 
-- The configuration still disables logind and lingering users.
+- The configuration still disables logind and lingering users. The NixOS program `switch-to-configuration` asks logind for the users whose units it should reload. Without logind the switch exits with status 4.
 - There are no user managers (`user@.service`), and the only generators are those for `/etc/fstab` and gettys.
