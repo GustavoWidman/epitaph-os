@@ -6,6 +6,7 @@
 //! from outside. Time passes only through the [`Clock`] of each call;
 //! [`Manager::deadline`] is when the next call is due at the latest.
 
+pub mod bus;
 mod job;
 mod mount;
 mod query;
