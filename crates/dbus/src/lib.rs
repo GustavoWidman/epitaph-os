@@ -2,6 +2,7 @@
 //! separately. A UnixFd value is an index into that list.
 #![forbid(unsafe_code)]
 
+pub mod auth;
 mod message;
 mod signature;
 mod wire;
@@ -35,6 +36,9 @@ pub enum Error {
     Field(u8),
     MissingField(u8),
     DuplicateField(u8),
+    AuthProtocol,
+    AuthRejected,
+    AuthLength,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

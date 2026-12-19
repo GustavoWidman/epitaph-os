@@ -867,6 +867,12 @@ The manager opens the journal sockets before it starts any units. It supplies th
 
 The tools speak to the manager over the socket `/run/systemd/manager`, where `SO_PEERCRED` says who asks: anybody may look, only root may change anything. At shutdown the manager stops units in the reverse of the order they started in, ends what processes are left, unmounts what can be, makes the root read-only and powers off. [nixos.md](nixos.md) describes how it boots a NixOS system.
 
+### D-Bus wire format
+
+The `dbus` crate works on bytes in memory. Its client and server take chunks of the EXTERNAL handshake and return the bytes to send and how much input they consumed. The server checks the identity against the uid the caller got from `SO_PEERCRED`. A read can contain both `BEGIN` and the first message.
+
+`Header::lengths` checks the first 16 bytes against the size limits before the caller allocates a frame. `Header::parse` reads the fields, including the signature and descriptor count, before the body arrives. `Message` reads and writes complete frames in either byte order. The caller owns the socket and passes the descriptors with `SCM_RIGHTS`. Only their indices travel in the body.
+
 ## Hardware discovery
 
 Both architectures discover hardware through ACPI, which OVMF and AAVMF provide. The loader passes the RSDP address. The MADT lists the CPUs: enabled or online-capable local APIC and x2APIC entries on `x86_64`, GIC CPU interface entries with their MPIDR on `aarch64`. `x86_64` uses the local APIC timer, the I/O APIC, and a 16550 UART, without which it boots too. `aarch64` uses GICv3, the generic timer, and a PL011 UART. The MCFG lists the PCI ECAM windows, and on `aarch64` the MADT also names the GIC ITS that translates message-signalled interrupts, or the GICv2m frame that takes them.
