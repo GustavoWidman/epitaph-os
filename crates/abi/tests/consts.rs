@@ -277,3 +277,18 @@ fn tracing_constants_match_both_headers() {
         file.check();
     }
 }
+
+#[test]
+fn landlock_masks_filesystem_rights_by_abi() {
+    use LandlockFs as Fs;
+    let v1 = Fs::v3_mask(1);
+    let refer = Fs::LANDLOCK_ACCESS_FS_REFER;
+    let truncate = Fs::LANDLOCK_ACCESS_FS_TRUNCATE;
+    assert_eq!(Fs::v3_mask(0), Fs::empty());
+    assert!(v1.contains(Fs::LANDLOCK_ACCESS_FS_READ_FILE | Fs::LANDLOCK_ACCESS_FS_MAKE_SYM));
+    assert!(!v1.intersects(refer | truncate));
+    assert_eq!(Fs::v3_mask(2), v1 | refer);
+    assert_eq!(Fs::v3_mask(3), v1 | refer | truncate);
+    assert_eq!(Fs::v3_mask(8), Fs::v3_mask(3));
+    assert!(!Fs::v3_mask(8).intersects(Fs::LANDLOCK_ACCESS_FS_IOCTL_DEV));
+}

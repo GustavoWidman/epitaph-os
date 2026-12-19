@@ -331,12 +331,13 @@ const COUNTED: usize = 512;
 /// The newest entries, as many as fit in a number of bytes. Each has a
 /// number of its own, counted from the first one ever added.
 pub struct Journal {
-    entries: VecDeque<Entry>,
+    entries: VecDeque<Option<Entry>>,
     /// Zero-based cursor position of the next commit, independent of eviction.
     next: u64,
     bytes: usize,
     limit: usize,
     added: HashMap<Rc<str>, Added>,
+    default_rate: LogRate,
 }
 
 impl Journal {
@@ -347,7 +348,31 @@ impl Journal {
             bytes: 0,
             limit,
             added: HashMap::new(),
+            default_rate: LogRate::default(),
         }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Do not renumber entries when applying the first storage policy
+    /// to the startup buffer. The writer already has those sequence IDs.
+    pub fn retain(&mut self, keep: impl Fn(&Entry) -> bool) {
+        for slot in &mut self.entries {
+            if let Some(entry) = slot.as_ref().filter(|e| !keep(e)) {
+                self.bytes -= entry.cost() - size_of::<Entry>();
+                *slot = None;
+            }
+        }
+        while matches!(self.entries.front(), Some(None)) {
+            self.entries.pop_front();
+            self.bytes -= size_of::<Entry>();
+        }
+    }
+
+    pub fn set_default_rate(&mut self, rate: LogRate) {
+        self.default_rate = rate;
     }
 
     pub fn set_rate(&mut self, unit: &str, rate: LogRate) {
@@ -391,13 +416,17 @@ impl Journal {
             if self.added.len() >= COUNTED {
                 self.added.retain(|_, added| {
                     added.rate != LogRate::default()
-                        || now.saturating_sub(added.since) < added.rate.interval
+                        || now.saturating_sub(added.since) < self.default_rate.interval
                 });
             }
             self.added.insert(unit.clone(), Added::default());
         }
         let added = self.added.get_mut(unit).expect("inserted above");
-        let LogRate { interval, burst } = added.rate;
+        let LogRate { interval, burst } = if added.rate == LogRate::default() {
+            self.default_rate
+        } else {
+            added.rate
+        };
         if interval == 0 || burst == 0 {
             return Admission::Accepted;
         }
@@ -431,10 +460,10 @@ impl Journal {
         entry.message.truncate(LINE_MAX);
         entry.message.shrink_to_fit();
         self.bytes += entry.cost();
-        self.entries.push_back(entry);
+        self.entries.push_back(Some(entry));
         while self.bytes > self.limit && self.entries.len() > 1 {
             let oldest = self.entries.pop_front().expect("more than one entry");
-            self.bytes -= oldest.cost();
+            self.bytes -= oldest.as_ref().map_or(size_of::<Entry>(), Entry::cost);
         }
     }
 
@@ -445,7 +474,7 @@ impl Journal {
 
     pub fn get(&self, number: u64) -> Option<&Entry> {
         let index = number.checked_sub(self.range().start)?;
-        self.entries.get(usize::try_from(index).ok()?)
+        self.entries.get(usize::try_from(index).ok()?)?.as_ref()
     }
 
     /// Where reading begins for the last `count` entries that `filter` lets

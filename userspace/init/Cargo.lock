@@ -29,7 +29,17 @@ dependencies = [
  "bpf",
  "dbus",
  "epitaph",
+ "journal",
  "libc",
+ "unit",
+]
+
+[[package]]
+name = "journal"
+version = "0.165.0"
+dependencies = [
+ "libc",
+ "siphasher",
  "unit",
 ]
 

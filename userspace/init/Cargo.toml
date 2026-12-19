@@ -11,6 +11,7 @@ bpf = { path = "../../crates/bpf" }
 dbus = { path = "../../crates/dbus" }
 epitaph = { path = "../epitaph" }
 libc = "0.2"
+journal = { path = "../journal" }
 unit = { path = "../../crates/unit" }
 
 [workspace]

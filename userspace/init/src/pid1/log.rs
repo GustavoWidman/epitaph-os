@@ -15,7 +15,9 @@ use unit::manager::Pid;
 use unit::name::Name;
 
 use super::sockets::unix;
+use super::writer::Supervisor;
 use crate::sys::{self, Message, Sender};
+use journal::handoff::Admission;
 
 /// How much the journal keeps.
 const KEPT: usize = 8 << 20;
@@ -24,6 +26,7 @@ const PASSED_MAX: u64 = 1 << 20;
 
 pub struct Log {
     pub journal: Journal,
+    pub(super) writer: Option<Supervisor>,
     pub identity: Identity,
     console: Option<File>,
     /// Entries of the manager's that the console shows: those at least this
@@ -115,6 +118,7 @@ impl Log {
             .open("/dev/console");
         Log {
             journal: Journal::new(KEPT),
+            writer: on("epitaph.journal-writer").then(Supervisor::new),
             identity,
             console: console.ok(),
             hide_status: false,
@@ -130,16 +134,41 @@ impl Log {
         }
     }
 
+    pub fn configure(&mut self, policy: Admission, first: bool) {
+        self.journal.set_default_rate(policy.rate);
+        if first || !policy.store {
+            self.journal
+                .retain(|e| policy.keeps(e.priority, e.transport == Transport::Kernel));
+        }
+    }
+
     /// Adds an entry as of this moment.
-    fn add(&mut self, mut record: Record<'_>) {
+    fn add(&mut self, record: Record<'_>) {
+        self.submit(record, true);
+    }
+
+    /// A storage failure cannot recursively generate more writer traffic.
+    pub fn writer_notice(&mut self, text: String) {
+        self.submit(Entry::manager(None, 4, text).into(), false);
+    }
+
+    fn submit(&mut self, mut record: Record<'_>, persist: bool) {
         record.entry.clock = sys::clock();
-        self.journal.submit(record, |sequence, record| {
+        let policy = self.writer.as_ref().and_then(Supervisor::policy);
+        if record.entry.transport == Transport::Kernel && policy.is_some_and(|p| !p.read_kmsg) {
+            return;
+        }
+        let mut forward = |sequence: u64, record: &Record<'_>| {
             let entry = &record.entry;
             let status = entry.origin == Origin::Manager
                 && !self.hide_status
                 && entry.priority <= self.status;
             // The console has what the kernel said.
-            if status || self.echo && entry.transport != Transport::Kernel {
+            if status
+                || (self.echo
+                    || policy.is_some_and(|p| p.console && entry.priority <= p.console_level))
+                    && entry.transport != Transport::Kernel
+            {
                 let mut line = String::new();
                 Output::ShortMonotonic.print(entry, &self.identity, sequence - 1, false, &mut line);
                 if let Some(console) = &mut self.console {
@@ -147,6 +176,16 @@ impl Log {
                     let _ = console.write_all(line.replace('\n', "\r\n").as_bytes());
                 }
             }
+        };
+        if policy.is_some_and(|p| !p.store || record.entry.priority > p.level) {
+            forward(self.journal.range().end.saturating_add(1), &record);
+            return;
+        }
+        self.journal.submit(record, |sequence, record| {
+            if let Some(writer) = self.writer.as_mut().filter(|_| persist) {
+                writer.enqueue(sequence, record, &self.identity);
+            }
+            forward(sequence, record);
         });
     }
 
@@ -180,10 +219,12 @@ impl Log {
         true
     }
 
-    pub fn read_syslog(&mut self, socket: &OwnedFd, unit_of: &dyn Fn(Pid) -> Option<Name>) -> bool {
-        let Ok(message) = sys::receive(socket, &mut self.buffer) else {
-            return false;
-        };
+    pub fn read_syslog(
+        &mut self,
+        socket: &OwnedFd,
+        unit_of: &dyn Fn(Pid) -> Option<Name>,
+    ) -> Option<usize> {
+        let message = sys::receive(socket, &mut self.buffer).ok()?;
         if !message.truncated {
             let mut entry = syslog(&self.buffer[..message.length]);
             entry.source = message.source;
@@ -193,19 +234,21 @@ impl Log {
             }
             self.add(entry.into());
         }
-        true
+        Some(message.length)
     }
 
     /// Takes at most one record, keeping the original attribution even if
     /// the sender exits before the rest of the packet is handled.
-    pub fn read_native(&mut self, socket: &OwnedFd, unit_of: &dyn Fn(Pid) -> Option<Name>) -> bool {
+    pub fn read_native(
+        &mut self,
+        socket: &OwnedFd,
+        unit_of: &dyn Fn(Pid) -> Option<Name>,
+    ) -> Option<usize> {
         if self.pending.is_some() {
-            self.next_native();
-            return true;
+            return Some(self.next_native());
         }
-        let Ok(message) = sys::receive(socket, &mut self.buffer) else {
-            return false;
-        };
+        let message = sys::receive(socket, &mut self.buffer).ok()?;
+        let length = message.length;
         if !message.truncated {
             let sender = message.sender.filter(|s| s.pid > 0);
             let source = message.source;
@@ -220,10 +263,10 @@ impl Log {
                     source,
                     unit,
                 });
-                self.next_native();
+                return Some(self.next_native());
             }
         }
-        true
+        Some(length)
     }
 
     fn payload(&self, mut message: Message) -> Option<Vec<u8>> {
@@ -248,10 +291,9 @@ impl Log {
         self.pending.is_some()
     }
 
-    fn next_native(&mut self) {
-        let Some(mut packet) = self.pending.take() else {
-            return;
-        };
+    fn next_native(&mut self) -> usize {
+        let mut packet = self.pending.take().expect("native packet");
+        let length = packet.data.len() - packet.offset;
         if let Some((mut record, rest)) = native(&packet.data[packet.offset..]) {
             record.entry.source = packet.source;
             if let Some(sender) = packet.sender {
@@ -261,9 +303,12 @@ impl Log {
             self.add(record);
             if !rest.is_empty() {
                 packet.offset = packet.data.len() - rest.len();
+                let used = length - rest.len();
                 self.pending = Some(packet);
+                return used;
             }
         }
+        length
     }
 }
 
