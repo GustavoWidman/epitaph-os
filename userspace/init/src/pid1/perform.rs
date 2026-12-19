@@ -361,7 +361,7 @@ impl Init {
             self.sources.remove(&token);
             self.account(name);
         }
-        self.cgroups.remove(name);
+        self.cgroups.remove(name, &self.epoll);
         let _ = fs::remove_dir_all(directories::credentials_directory(name.as_str()));
         for (kind, directory) in directories {
             directories::remove(*kind, directory);

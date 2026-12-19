@@ -52,6 +52,46 @@ fn append(writer: &mut Writer<Mapping>, identity: &Identity, i: u64, collision: 
         .to_string()
 }
 
+// An inherited descriptor can keep an epoll registration alive after
+// PID 1 has dropped the source. A reused file number alone is not a match.
+fn check_watches() {
+    use std::collections::BTreeSet;
+    fn stale() -> BTreeSet<(u64, u64)> {
+        let mut bad = BTreeSet::new();
+        let mut count = 0;
+        for entry in fs::read_dir("/proc/1/fdinfo").unwrap() {
+            let Ok(info) = fs::read_to_string(entry.unwrap().path()) else {
+                continue;
+            };
+            for row in info.lines().filter(|line| line.starts_with("tfd:")) {
+                let words: Vec<_> = row.split_whitespace().collect();
+                let ino = words.iter().find_map(|s| s.strip_prefix("ino:")).unwrap();
+                let ino = u64::from_str_radix(ino, 16).unwrap();
+                let token = u64::from_str_radix(words[5], 16).unwrap();
+                count += 1;
+                let current = fs::read_to_string(format!("/proc/1/fdinfo/{}", words[1]))
+                    .ok()
+                    .and_then(|s| {
+                        s.lines()
+                            .find_map(|s| s.strip_prefix("ino:")?.trim().parse::<u64>().ok())
+                    });
+                if current != Some(ino) {
+                    bad.insert((token, ino));
+                }
+            }
+        }
+        assert!(count > 0);
+        bad
+    }
+    let before = stale();
+    if !before.is_empty() {
+        // Allow PID 1 to finish handling any concurrent service exits.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let left = &before & &stale();
+        assert!(left.is_empty(), "stale epoll registrations: {left:?}");
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     let (dir, reader) = (&args[1], &args[2]);
@@ -69,6 +109,9 @@ fn main() {
     };
     let directory = File::open(dir).unwrap();
     if args.get(3).is_some_and(|mode| mode == "storage") {
+        if Path::new("/etc/epitaph/journalctl").exists() {
+            check_watches();
+        }
         storage::test(Path::new(dir), reader, &identity);
         return;
     }
