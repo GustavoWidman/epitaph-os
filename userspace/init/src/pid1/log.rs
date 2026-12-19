@@ -260,8 +260,18 @@ impl Log {
         socket: &OwnedFd,
         unit_of: &dyn Fn(Pid) -> Option<Name>,
     ) -> Option<usize> {
-        if self.pending.is_some() {
-            return Some(self.next_native());
+        if let Some(mut packet) = self.pending.take() {
+            let used = self.next_native(
+                &packet.data[packet.offset..],
+                packet.sender,
+                packet.source,
+                &packet.unit,
+            );
+            packet.offset += used;
+            if packet.offset < packet.data.len() {
+                self.pending = Some(packet);
+            }
+            return Some(used);
         }
         let message = sys::receive(socket, &mut self.buffer).ok()?;
         self.native_time = if let SourceTime::Socket(t) = message.source {
@@ -290,15 +300,21 @@ impl Log {
                     }
                 }
             } else if message.descriptors.is_empty() {
-                let data = self.buffer[..length].to_vec();
-                self.pending = Some(Packet {
-                    data,
-                    offset: 0,
-                    sender,
-                    source,
-                    unit,
-                });
-                return Some(self.next_native());
+                // Parse the first record in the receive buffer. Only a
+                // multi-record datagram needs storage across turns.
+                let buffer = std::mem::take(&mut self.buffer);
+                let used = self.next_native(&buffer[..length], sender, source, &unit);
+                if used < length {
+                    self.pending = Some(Packet {
+                        data: buffer[used..length].to_vec(),
+                        offset: 0,
+                        sender,
+                        source,
+                        unit,
+                    });
+                }
+                self.buffer = buffer;
+                return Some(used);
             }
         }
         Some(length)
@@ -308,24 +324,23 @@ impl Log {
         self.pending.is_some()
     }
 
-    fn next_native(&mut self) -> usize {
-        let mut packet = self.pending.take().expect("native packet");
-        let length = packet.data.len() - packet.offset;
-        if let Some((mut record, rest)) = native(&packet.data[packet.offset..]) {
-            record.entry.source = packet.source;
-            if let Some(sender) = packet.sender {
-                record.entry.origin = Origin::Process(sender);
-                record.entry.unit = packet.unit.clone();
-            }
-            self.add(record);
-            if !rest.is_empty() {
-                packet.offset = packet.data.len() - rest.len();
-                let used = length - rest.len();
-                self.pending = Some(packet);
-                return used;
-            }
+    fn next_native(
+        &mut self,
+        data: &[u8],
+        sender: Option<Sender>,
+        source: SourceTime,
+        unit: &Option<Rc<str>>,
+    ) -> usize {
+        let Some((mut record, rest)) = native(data) else {
+            return data.len();
+        };
+        record.entry.source = source;
+        if let Some(sender) = sender {
+            record.entry.origin = Origin::Process(sender);
+            record.entry.unit = unit.clone();
         }
-        length
+        self.add(record);
+        data.len() - rest.len()
     }
 }
 
