@@ -348,10 +348,14 @@ impl Ring {
         let mut state = self.submissions.lock();
         state.busy -= 1;
         if state.busy == 0 {
-            state.shown = state.head;
-            let head = self.rings.word(at::SQ_HEAD);
-            head.store(state.shown, Ordering::Release);
+            self.publish_head(&mut state);
         }
+    }
+
+    fn publish_head(&self, state: &mut Submissions) {
+        state.shown = state.head;
+        let head = self.rings.word(at::SQ_HEAD);
+        head.store(state.shown, Ordering::Release);
     }
 
     /// Submits the next `wanted` entries, or as many as there are when it
@@ -372,7 +376,10 @@ impl Ring {
             let mut stops = batch.count < BATCH || batch.is_cut;
             for (at, sqe) in batch.entries[..batch.count].iter().enumerate() {
                 submitted += u32::from(batch.slots[at]);
-                if self.submit_one(&files, &mut chain, sqe) || self.has(IORING_SETUP_SUBMIT_ALL) {
+                let last = at + 1 == batch.count && !batch.is_cut;
+                if self.submit_one(&files, &mut chain, sqe, last)
+                    || self.has(IORING_SETUP_SUBMIT_ALL)
+                {
                     continue;
                 }
                 let left = batch.slots[at + 1..batch.count]
@@ -399,10 +406,23 @@ impl Ring {
 
     /// Submits `sqe`, or adds it to `chain`. `false` if it asks for what
     /// cannot be, unless others are linked to it: they end with it.
-    fn submit_one(self: &Arc<Self>, files: &FdTable, chain: &mut Chain, sqe: &Sqe) -> bool {
+    fn submit_one(
+        self: &Arc<Self>,
+        files: &FdTable,
+        chain: &mut Chain,
+        sqe: &Sqe,
+        last: bool,
+    ) -> bool {
         let links = sqe.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK) != 0;
         let mut drains = false;
         let mut entry = self.read(chain, sqe, &mut drains);
+        // Only the poller takes entries on an SQPOLL ring. Once the last
+        // one is read, no part of this batch can be given back. Publish
+        // the head before the last completion lets a concurrent producer
+        // refill the queue and count these entries a second time.
+        if last && self.poller.is_some() {
+            self.publish_head(&mut self.submissions.lock());
+        }
         let is_whole = entry.action.is_ok();
         if chain.links.is_empty() && !links && !drains && is_whole && !self.is_draining() {
             match self.begin(files, &mut entry, true) {
