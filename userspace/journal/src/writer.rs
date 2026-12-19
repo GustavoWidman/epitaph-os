@@ -129,7 +129,17 @@ impl<S: Storage> Writer<S> {
         if append.end() > old {
             let layout = self.encoder.layout();
             let growth = old.min(8 << 20);
-            let size = (old + growth)
+            // Keep the header and first extension small for spares and
+            // quiet users. Once the file outgrows both, reserve a minimum
+            // file's worth of entries beyond the fixed tables. The table
+            // size must not eat into that headroom. Storage still limits
+            // speculation to available space.
+            let preferred = if old > layout.minimum() {
+                (old + growth).max(layout.minimum() + crate::policy::MIN_FILE as usize)
+            } else {
+                old + growth
+            };
+            let size = preferred
                 .max(append.end())
                 .next_multiple_of(layout.page_size())
                 .min(layout.limit());
@@ -370,6 +380,21 @@ mod tests {
             assert!(writer.offline().is_err());
             assert!(writer.append(2, CLOCK, [FIELD]).is_err());
         }
+    }
+
+    #[test]
+    fn only_a_repeated_extension_reserves_space_beyond_the_tables() {
+        let mut writer = Writer::new(Memory::default(), layout()).unwrap();
+        assert_eq!(writer.storage.image.len(), layout().minimum());
+        let first = format!("MESSAGE={}", "A".repeat(8192));
+        writer.append(1, CLOCK, [first.as_bytes()]).unwrap();
+        assert_eq!(writer.storage.image.len(), 2 * layout().minimum());
+        let next = format!("MESSAGE={}", "B".repeat(64 << 10));
+        writer.append(2, CLOCK, [next.as_bytes()]).unwrap();
+        assert_eq!(
+            writer.storage.image.len() - layout().minimum(),
+            crate::policy::MIN_FILE as usize
+        );
     }
 
     #[test]
