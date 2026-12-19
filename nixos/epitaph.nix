@@ -34,6 +34,34 @@ let
       substituteInPlace $file --replace-fail ${pkgs.systemd} $out
     done
   '';
+
+  # Dynamically linked PAM session helper for the static musl service manager.
+  # Compiled with the build host's clang and lld against the target's glibc
+  # and linux-pam so evaluation needs no Linux builder.
+  pamHelper =
+    let
+      llvm = pkgs.buildPackages.llvmPackages;
+      arch = pkgs.stdenv.hostPlatform.parsed.cpu.name;
+      glibc = pkgs.glibc;
+      pam = pkgs.linux-pam;
+      runtime = "${pkgs.llvmPackages.compiler-rt}/lib/linux/libclang_rt.builtins-${arch}.a";
+    in
+    pkgs.runCommandLocal "epitaph-pam-${arch}" { } ''
+      mkdir -p $out/bin
+      ${llvm.clang-unwrapped}/bin/clang \
+        --target=${arch}-unknown-linux-gnu \
+        -O2 -Wall -Wextra -Werror \
+        -nostdinc \
+        -isystem ${lib.getLib llvm.clang-unwrapped}/lib/clang/${lib.versions.major llvm.release_version}/include \
+        -isystem ${glibc.dev}/include \
+        -isystem ${lib.getDev pam}/include \
+        -nostdlib -no-pie --ld-path=${llvm.lld}/bin/ld.lld \
+        -Wl,-dynamic-linker,$(echo ${glibc}/lib/ld-linux-*.so.*),-rpath,${pam}/lib:${glibc}/lib \
+        ${glibc}/lib/crt1.o ${glibc}/lib/crti.o \
+        ${../userspace/init/pam.c} \
+        -L${pam}/lib -lpam -L${glibc}/lib -lc ${runtime} ${glibc}/lib/crtn.o \
+        -o $out/bin/epitaph-pam
+    '';
 in
 {
   imports = [ ./without-bus.nix ];
@@ -83,6 +111,8 @@ in
 
     # Journal directories supplied by the caller use systemd's disk format.
     environment.etc."epitaph/journalctl".source = "${pkgs.systemd}/bin/journalctl";
+    # Dynamically linked helper that opens PAM sessions for the static manager.
+    environment.etc."epitaph/pam".source = "${pamHelper}/bin/epitaph-pam";
 
     boot.systemdExecutable = manager;
     # With the attributes by which modules ask what systemd was built with.
