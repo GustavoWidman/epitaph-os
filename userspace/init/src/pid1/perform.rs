@@ -16,6 +16,7 @@ impl Init {
     /// one.
     pub(super) fn perform(&mut self, action: Action) -> Option<Event> {
         match action {
+            Action::UnitChanged(_) | Action::Reloading(_) => {}
             Action::Spawn(spawn) => {
                 let (unit, role) = (spawn.unit, spawn.role);
                 let pid = self.spawn(&spawn).map_err(|error| error.to_string());

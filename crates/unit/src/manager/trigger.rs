@@ -149,6 +149,7 @@ impl<F: Files> Manager<F> {
     }
 
     fn timer_state(&mut self, unit: UnitId) -> &mut TimerState {
+        self.unit_changed(unit);
         match &mut self.units[unit].state {
             State::Timer(state) => state,
             _ => unreachable!("not a timer"),
@@ -331,6 +332,7 @@ impl<F: Files> Manager<F> {
     }
 
     fn path_state(&mut self, unit: UnitId) -> &mut PathState {
+        self.unit_changed(unit);
         match &mut self.units[unit].state {
             State::Path(state) => state,
             _ => unreachable!("not a path"),

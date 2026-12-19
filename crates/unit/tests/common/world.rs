@@ -143,6 +143,7 @@ impl World {
 
     fn perform(&mut self, action: Action) -> Option<Event> {
         match action {
+            Action::UnitChanged(_) | Action::Reloading(_) => {}
             Action::Spawn(spawn) => return Some(self.spawn(*spawn)),
             Action::Signal {
                 unit,
