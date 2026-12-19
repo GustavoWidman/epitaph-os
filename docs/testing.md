@@ -589,6 +589,8 @@ QEMU hangs when an emulated CPU runs into a data watchpoint, whichever kernel th
 
 ### A service manager test
 
+`services::bus_private` uses two direct D-Bus connections to PID 1. The caller starts a service, reads its properties, signals it and tries to start a masked unit. The other peer sees the job finish and the service go away without subscribing. The test also checks that PID 1 closes passed descriptors and rejects a malformed frame, and that an ordinary user cannot connect.
+
 A shell script `userspace/tests/services/<name>.sh` is the test `services::<name>`. It runs as part of `tests.service` on the machine the manager runs, acts on the units of `userspace/tests/services/units` through `systemctl` and `journalctl`, and shares the functions of `userspace/tests/services/lib`. `/usr/lib/epitaph/peer`, from `userspace/tests/services/src/peer.rs`, is what the units run where a shell cannot play the service: it takes sockets, sends notifications and looks at its own credentials. `probe`, from `probe.rs` beside it, tries what a sandbox may forbid and prints what the kernel answered.
 
 `as_service <settings> <script>` of `lib` runs the script in a service with those settings and prints what it said, so a test of the sandbox is a list of settings and what a service sees and may do under them: `services::files`, `temporary` and `root` are about files, `kernel` about `Protect*=` and `PrivateDevices=`, `namespaces` about the other `Private*=` settings and the namespaces a unit joins, `calls` about those that refuse system calls, `schedule` about policies and processors, and `dynamic` about `DynamicUser=`. `services::bench` times the start of a service with nginx's hardening and without.

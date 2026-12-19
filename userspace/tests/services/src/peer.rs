@@ -9,6 +9,9 @@
 //!   starts with `/`, a Unix socket, sends the text, and prints the answer.
 //! - `peer keep` counts its starts in a file that the manager holds for it
 //!   from one to the next.
+//! - `peer bus <unit> <masked>` drives the manager over its private socket.
+
+mod bus;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -26,6 +29,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
+        ["bus", unit, masked] => bus::run(unit, masked),
+        ["bus", "denied"] => bus::denied(),
         ["tag"] => tag(0, io::stdout()),
         ["listen-tag"] => next(FIRST).and_then(|mut stream| {
             tag(FIRST, &mut stream)?;
@@ -42,7 +47,9 @@ fn main() -> ExitCode {
         ["ask", address] => ask(address, ""),
         ["ask", address, text] => ask(address, text),
         ["keep"] => keep(),
-        _ => Err(io::Error::other("usage: peer answer | room | ask | keep")),
+        _ => Err(io::Error::other(
+            "usage: peer answer | room | ask | keep | bus",
+        )),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -184,9 +191,13 @@ fn notify(text: &str, fd: RawFd) -> io::Result<()> {
     let socket = UnixDatagram::unbound()?;
     let address = std::env::var_os("NOTIFY_SOCKET").unwrap_or_default();
     socket.connect(address)?;
+    send_fd(&socket, text.as_bytes(), fd)
+}
+
+fn send_fd(socket: &impl AsRawFd, bytes: &[u8], fd: RawFd) -> io::Result<()> {
     let part = Part {
-        base: text.as_ptr(),
-        len: text.len(),
+        base: bytes.as_ptr(),
+        len: bytes.len(),
     };
     let control = Control {
         len: std::mem::offset_of!(Control, fd) + size_of::<RawFd>(),

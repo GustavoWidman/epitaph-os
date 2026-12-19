@@ -12,3 +12,6 @@ path = "src/peer.rs"
 [[bin]]
 name = "probe"
 path = "src/probe.rs"
+
+[dependencies]
+dbus = { path = "../../../crates/dbus" }

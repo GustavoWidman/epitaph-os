@@ -1,0 +1,194 @@
+//! Speak directly to PID 1. In particular, never register with a bus daemon
+//! or subscribe before waiting for signals.
+
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use dbus::auth::{Client, External, Status};
+use dbus::Value::{Array, DictEntry, ObjectPath, String as Str, Variant, I32, U32};
+use dbus::{field, Header, Kind, Limits, Message, Value};
+
+const SOCKET: &str = "/run/systemd/private";
+const ROOT: &str = "/org/freedesktop/systemd1";
+const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+const UNIT: &str = "org.freedesktop.systemd1.Unit";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+
+fn string(text: &str) -> Value {
+    Str(text.into())
+}
+
+fn protocol(e: dbus::Error) -> io::Error {
+    io::Error::other(format!("D-Bus: {e:?}"))
+}
+
+struct Peer(UnixStream);
+
+impl Peer {
+    fn connect() -> io::Result<Self> {
+        let mut socket = UnixStream::connect(SOCKET)?;
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut client = Client::new(External::Peer, true);
+        let mut step = client.feed(&[]).map_err(protocol)?;
+        loop {
+            socket.write_all(&step.send)?;
+            if let Status::Ready { unix_fd } = step.status {
+                assert!(unix_fd);
+                return Ok(Self(socket));
+            }
+            let mut byte = [0];
+            socket.read_exact(&mut byte)?;
+            step = client.feed(&byte).map_err(protocol)?;
+        }
+    }
+
+    fn receive(&mut self) -> io::Result<Message> {
+        let limits = Limits {
+            max_message: 4 * 1024 * 1024,
+            max_fds: 0,
+        };
+        let mut bytes = vec![0; 16];
+        self.0.read_exact(&mut bytes)?;
+        let (_, length) = Header::lengths(&bytes, limits).map_err(protocol)?;
+        bytes.resize(length, 0);
+        self.0.read_exact(&mut bytes[16..])?;
+        let message = Message::parse(&bytes, limits).map_err(protocol)?;
+        assert_eq!(
+            message.header.field(field::SENDER),
+            Some(&string("org.freedesktop.systemd1"))
+        );
+        Ok(message)
+    }
+
+    fn call(&mut self, call: Message) -> io::Result<Message> {
+        self.0
+            .write_all(&call.encode(Limits::default()).map_err(protocol)?)?;
+        loop {
+            let reply = self.receive()?;
+            if reply.header.kind != Kind::Signal {
+                assert_eq!(
+                    reply.header.field(field::REPLY_SERIAL),
+                    Some(&U32(call.header.serial))
+                );
+                return Ok(reply);
+            }
+        }
+    }
+
+    fn completed(&mut self, job: &Value, unit: &str) -> io::Result<()> {
+        loop {
+            let message = self.receive()?;
+            assert_eq!(message.header.kind, Kind::Signal);
+            if message.header.field(field::MEMBER) == Some(&string("JobRemoved")) {
+                if let [U32(_), path, name, result] = message.body.as_slice() {
+                    if path == job {
+                        assert_eq!(name, &string(unit));
+                        assert_eq!(result, &string("done"));
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn active(dict: &Value) -> Option<&str> {
+    let Array(_, entries) = dict else { return None };
+    entries.iter().find_map(|entry| {
+        let DictEntry(pair) = entry else { return None };
+        let (Str(key), Variant(value)) = pair.as_ref() else {
+            return None;
+        };
+        let Str(state) = value.as_ref() else {
+            return None;
+        };
+        (key == "ActiveState").then_some(state.as_str())
+    })
+}
+
+pub fn run(unit: &str, masked: &str) -> io::Result<()> {
+    check_framing()?;
+    let mut peer = Peer::connect()?;
+    let mut observer = Peer::connect()?;
+    // Wait for PID 1 to process the observer's BEGIN before submitting work.
+    let ping = Message::method_call(1, ROOT, "Ping").interface("org.freedesktop.DBus.Peer");
+    assert_eq!(observer.call(ping)?.header.kind, Kind::MethodReturn);
+    let method = |serial, name| Message::method_call(serial, ROOT, name).interface(MANAGER);
+    let start =
+        |serial, name| method(serial, "StartUnit").body(vec![string(name), string("replace")]);
+    let reply = peer.call(start(1, unit))?;
+    let [job @ ObjectPath(_)] = reply.body.as_slice() else {
+        return Err(io::Error::other(format!("StartUnit: {reply:?}")));
+    };
+    peer.completed(job, unit)?;
+    observer.completed(job, unit)?;
+
+    let reply = peer.call(method(2, "GetUnit").body(vec![string(unit)]))?;
+    let [ObjectPath(path)] = reply.body.as_slice() else {
+        return Err(io::Error::other(format!("GetUnit: {reply:?}")));
+    };
+    let get = Message::method_call(3, path, "GetAll")
+        .interface(PROPERTIES)
+        .body(vec![string("")]);
+    let all = peer.call(get)?;
+    assert_eq!(all.body.first().and_then(active), Some("active"));
+    let kill = method(4, "KillUnit").body(vec![string(unit), string("main"), I32(15)]);
+    assert_eq!(peer.call(kill)?.header.kind, Kind::MethodReturn);
+    loop {
+        let message = observer.receive()?;
+        assert_eq!(message.header.kind, Kind::Signal);
+        if message.header.field(field::MEMBER) == Some(&string("PropertiesChanged"))
+            && message.header.field(field::PATH) == Some(&ObjectPath(path.clone()))
+        {
+            if let [Str(i), values, _] = message.body.as_slice() {
+                if i == UNIT && matches!(active(values), Some("inactive" | "failed")) {
+                    break;
+                }
+            }
+        }
+    }
+    let reply = peer.call(start(5, masked))?;
+    assert_eq!(reply.header.kind, Kind::Error);
+    assert_eq!(
+        reply.header.field(field::ERROR_NAME),
+        Some(&string("org.freedesktop.systemd1.UnitMasked"))
+    );
+    Ok(())
+}
+
+pub fn denied() -> io::Result<()> {
+    match UnixStream::connect(SOCKET) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::other("non-root connection accepted")),
+    }
+}
+
+/// A negotiated but unused descriptor must be closed at the end of its
+/// message. Split the fixed header across writes and follow with a bad one.
+fn check_framing() -> io::Result<()> {
+    let mut peer = Peer::connect()?;
+    let (mut reader, writer) = UnixStream::pair()?;
+    reader.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let ping = Message::method_call(1, ROOT, "Ping")
+        .interface("org.freedesktop.DBus.Peer")
+        .unix_fds(1)
+        .encode(Limits {
+            max_fds: 1,
+            ..Limits::default()
+        })
+        .map_err(protocol)?;
+    super::send_fd(&peer.0, &ping[..1], writer.as_raw_fd())?;
+    drop(writer);
+    peer.0.write_all(&ping[1..])?;
+    assert_eq!(peer.receive()?.header.kind, Kind::MethodReturn);
+    assert_eq!(reader.read(&mut [0])?, 0);
+    peer.0.write_all(&[0; 16])?;
+    match peer.0.read(&mut [0]) {
+        Ok(0) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+        _ => Err(io::Error::other("malformed D-Bus frame accepted")),
+    }
+}
