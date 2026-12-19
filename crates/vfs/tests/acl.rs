@@ -112,6 +112,31 @@ fn model(entries: &[Entry], cred: &Cred, want: u16) -> bool {
 }
 
 #[test]
+fn access_and_open_see_each_change_of_list_and_mask() {
+    let (world, file) = file();
+    let reader = user(1000);
+    let check = |expected| {
+        let caller = world.as_user(&reader);
+        let opened = world.vfs.open(&caller, AT_FDCWD, b"/file", RDONLY, 0);
+        assert_eq!(opened.map(drop), expected);
+        assert_eq!(world.vfs.access(&file, &reader, Access::READ), expected);
+    };
+    for bits in [4, 0, 4] {
+        let acl = list(0o604, &[(USER, bits, 1000)], 4);
+        file.set_acl(&world.cred, Who, &acl).unwrap();
+        check(if bits == 4 {
+            Ok(())
+        } else {
+            Err(Errno::EACCES)
+        });
+    }
+    file.chmod(&world.cred, 0o600).unwrap();
+    check(Err(Errno::EACCES));
+    file.chmod(&world.cred, 0o640).unwrap();
+    check(Ok(()));
+}
+
+#[test]
 fn a_list_lets_everyone_do_what_acl_5_says() {
     let (world, file) = file();
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15);

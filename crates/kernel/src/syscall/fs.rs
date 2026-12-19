@@ -368,11 +368,10 @@ pub fn faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> Result {
     with_caller(|caller| {
         let location = vfs().lookup(caller, dirfd, &path, flags & !AtFlags::AT_EACCESS)?;
         if flags.contains(AtFlags::AT_EACCESS) {
-            location.access(caller.cred, access)
+            vfs().access(&location, caller.cred, access)
         } else {
-            location.access(&caller.cred.for_access(), access)
-        }?;
-        vfs().permit_device(&location.metadata(), access)
+            vfs().access(&location, &caller.cred.for_access(), access)
+        }
     })?;
     Ok(0)
 }
