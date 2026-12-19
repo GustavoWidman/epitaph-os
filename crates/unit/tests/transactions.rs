@@ -4,7 +4,8 @@ mod common;
 
 use common::world::World;
 use unit::config::JobMode;
-use unit::manager::{JobResult, Request};
+use unit::manager::{Action, Event, JobId, JobResult, Refusal, Request};
+use unit::name::Name;
 use unit::value::Exit;
 
 const DAEMON: &str = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\n";
@@ -597,4 +598,259 @@ fn files_that_appear_count_for_units_that_are_new() {
             "a.service: /daemon 1",
         ]
     );
+}
+
+fn queue(
+    world: &mut World,
+    client: u64,
+    request: Request,
+    name: &str,
+    mode: JobMode,
+) -> Vec<Action> {
+    world.manager.handle(
+        world.clock,
+        Event::QueueJob {
+            client,
+            request,
+            name: Name::new(name),
+            mode,
+        },
+    )
+}
+
+fn reply(actions: &[Action]) -> Result<JobId, Refusal> {
+    let mut replies = actions.iter().filter_map(|action| match action {
+        Action::JobReply { result, .. } => Some(result.clone()),
+        _ => None,
+    });
+    let result = replies.next().expect("a reply");
+    assert!(replies.next().is_none());
+    result
+}
+
+#[test]
+fn an_active_anchor_gets_a_job_but_its_active_dependencies_do_not() {
+    let mut world = World::new(&[
+        (
+            "all.target",
+            "[Unit]\nDefaultDependencies=no\nRequires=a.service",
+        ),
+        ("a.service", DAEMON),
+    ]);
+    world.start("all.target");
+    let unit = world.id("all.target");
+    let actions = queue(
+        &mut world,
+        7,
+        Request::Start,
+        "all.target",
+        JobMode::Replace,
+    );
+    let id = reply(&actions).unwrap();
+    let mut events = Vec::new();
+    for action in actions {
+        match action {
+            Action::UnitChanged(changed) => {
+                assert_eq!(changed, unit);
+                events.push("changed");
+            }
+            Action::JobNew {
+                id: new,
+                unit: owner,
+            } => {
+                assert_eq!((new, owner), (id, unit));
+                events.push("new");
+            }
+            Action::JobReply { client, .. } => {
+                assert_eq!(client, 7);
+                events.push("reply");
+            }
+            Action::JobRemoved {
+                id: ended,
+                unit: owner,
+                result,
+                requesters,
+            } => {
+                assert_eq!((ended, owner, result), (id, unit, JobResult::Done));
+                assert_eq!(requesters, [7]);
+                events.push("removed");
+            }
+            Action::Finished { .. } | Action::Refused { .. } => panic!("local reply"),
+            _ => {}
+        }
+    }
+    assert_eq!(events, ["changed", "new", "reply", "removed"]);
+}
+
+#[test]
+fn refusals_name_the_problem_before_any_job_is_installed() {
+    use unit::bus::Error;
+    let mut world = World::new(&[
+        (
+            "locked.service",
+            &service("RefuseManualStart=yes", "/daemon"),
+        ),
+        ("invalid.service", "[Service]\nType=nonsense"),
+        ("plain.service", DAEMON),
+    ]);
+    world
+        .tree
+        .link("/etc/systemd/system/masked.service", "/dev/null");
+    for (request, name, error) in [
+        (Request::Start, "missing.service", Error::NoSuchUnit),
+        (Request::Stop, "missing.service", Error::NoSuchUnit),
+        (Request::TryRestart, "missing.service", Error::NoSuchUnit),
+        (
+            Request::Restart,
+            "dev-wait.device",
+            Error::JobTypeNotApplicable,
+        ),
+        (Request::Stop, "system.slice", Error::JobTypeNotApplicable),
+        (Request::Start, "masked.service", Error::UnitMasked),
+        (Request::Start, "invalid.service", Error::BadUnitSetting),
+        (Request::Start, "locked.service", Error::OnlyByDependency),
+        (
+            Request::Reload,
+            "plain.service",
+            Error::JobTypeNotApplicable,
+        ),
+    ] {
+        let actions = queue(&mut world, 9, request, name, JobMode::Replace);
+        assert_eq!(reply(&actions).unwrap_err().error(), error, "{name}");
+        assert!(!actions
+            .iter()
+            .any(|action| matches!(action, Action::JobNew { .. })));
+    }
+    world.request(Request::TryRestart, "missing.service", JobMode::Replace);
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    world.start("dev-wait.device");
+    let actions = queue(
+        &mut world,
+        9,
+        Request::Stop,
+        "dev-wait.device",
+        JobMode::Fail,
+    );
+    assert!(matches!(reply(&actions), Err(Refusal::Destructive(..))));
+    assert_eq!(world.manager.jobs().len(), 1);
+}
+
+#[test]
+fn canceling_a_waiting_job_fails_its_dependents_and_reaches_every_requester() {
+    let mut world = World::new(&[
+        (
+            "top.target",
+            "[Unit]\nRequires=middle.target\nAfter=middle.target",
+        ),
+        (
+            "middle.target",
+            "[Unit]\nRequires=dev-wait.device\nAfter=dev-wait.device",
+        ),
+    ]);
+    let actions = queue(
+        &mut world,
+        1,
+        Request::Start,
+        "top.target",
+        JobMode::Replace,
+    );
+    let top = reply(&actions).unwrap();
+    let mut signals = actions
+        .iter()
+        .filter(|action| matches!(action, Action::JobNew { .. } | Action::JobReply { .. }));
+    assert!(matches!(signals.next(), Some(Action::JobNew { id, .. }) if *id == top));
+    assert!(matches!(
+        signals.next(),
+        Some(Action::JobReply { client: 1, .. })
+    ));
+    assert_eq!(signals.count(), 2);
+    let middle = world
+        .manager
+        .jobs()
+        .into_iter()
+        .find(|job| job.unit.as_str() == "middle.target")
+        .unwrap();
+    assert!(!middle.running);
+    for client in [2, 3, 2] {
+        let actions = queue(
+            &mut world,
+            client,
+            Request::Start,
+            "middle.target",
+            JobMode::Replace,
+        );
+        assert_eq!(reply(&actions), Ok(middle.id));
+        assert!(!actions
+            .iter()
+            .any(|action| matches!(action, Action::JobNew { .. })));
+    }
+    // A try-restart of a unit which is still down must leave its start pending.
+    let actions = queue(
+        &mut world,
+        4,
+        Request::TryRestart,
+        "middle.target",
+        JobMode::Fail,
+    );
+    let nop = reply(&actions).unwrap();
+    assert_ne!(nop, middle.id);
+    assert!(actions.iter().any(|action| matches!(action, Action::JobRemoved { id, result: JobResult::Done, .. } if *id == nop)));
+
+    let cancel = Event::CancelJob {
+        client: 5,
+        id: middle.id,
+    };
+    let actions = world.manager.handle(world.clock, cancel.clone());
+    let removed: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::JobRemoved {
+                id,
+                result,
+                requesters,
+                ..
+            } => Some((*id, *result, requesters.as_slice())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        removed,
+        [
+            (middle.id, JobResult::Canceled, &[2, 3][..]),
+            (top, JobResult::Dependency, &[1][..]),
+        ]
+    );
+    assert!(matches!(
+        actions.last(),
+        Some(Action::Reply {
+            client: 5,
+            result: Ok(())
+        })
+    ));
+    let again = world.manager.handle(world.clock, cancel);
+    assert!(
+        matches!(again.as_slice(), [Action::Reply { result: Err(Refusal::NoSuchJob(id)), .. }] if *id == middle.id)
+    );
+}
+
+#[test]
+fn canceling_a_running_device_job_ends_its_polling() {
+    let mut world = World::new(&[]);
+    world.start("dev-wait.device");
+    let id = world.manager.jobs()[0].id;
+    assert!(world.manager.deadline().is_some());
+    world.event(Event::CancelJob { client: 8, id });
+    assert_eq!(world.last_result(), Some(JobResult::Canceled));
+    assert_eq!(world.manager.deadline(), None);
+}
+
+#[test]
+fn reloading_an_inactive_service_is_invalid_but_the_local_tool_still_gets_failed() {
+    let mut world = World::new(&[("a.service", &format!("{DAEMON}ExecReload=/true\n"))]);
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    assert!(matches!(
+        world.job_events.last(),
+        Some((_, _, Some(JobResult::Invalid)))
+    ));
 }
