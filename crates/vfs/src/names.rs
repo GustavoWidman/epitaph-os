@@ -792,6 +792,14 @@ impl<'a> Rest<'a> {
     }
 }
 
+/// What the walk wants at the last component.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Goal {
+    Parent,
+    Follow,
+    NoFollow,
+}
+
 /// Where the table of names took a walk.
 pub(crate) enum Reached {
     Here,
@@ -803,15 +811,15 @@ pub(crate) enum Reached {
 /// Goes from `dir`, which `cred` may search, along `rest` for as long as the
 /// table knows the way. Returns where it got and what is left, or `ENOENT`.
 ///
-/// It stops at a mount and before a symlink, `..`, or a directory that
-/// `cred` may not plainly search. With `parent` the last name is left.
+/// It stops at a mount and before a symlink to follow, `..`, or a directory
+/// that `cred` may not plainly search. [`Goal::Parent`] leaves the last name.
 /// `owners` says that the mount shows other owners than the files have.
 pub(crate) fn run<'a>(
     dir: &Path,
     mut rest: Rest<'a>,
     cred: &Cred,
     owners: bool,
-    parent: bool,
+    goal: Goal,
 ) -> Result<(Reached, Rest<'a>)> {
     let Some((table, mut at)) = TABLE.get().zip(Spot::of(&dir.dentry)) else {
         return Ok((Reached::Here, rest));
@@ -822,7 +830,7 @@ pub(crate) fn run<'a>(
         let name = Name::read(rest.0);
         let (bytes, after) = rest.0.split_at(name.len);
         let (slash, after) = (!after.is_empty(), Rest::new(after));
-        if parent && after.is_empty() || bytes == b".." || name.len > NAME_MAX {
+        if goal == Goal::Parent && after.is_empty() || bytes == b".." || name.len > NAME_MAX {
             break;
         }
         if bytes == b"." {
@@ -848,6 +856,7 @@ pub(crate) fn run<'a>(
                 }
                 break;
             }
+            Kind::Symlink if !slash && goal == Goal::NoFollow => {}
             Kind::Other if !slash => {}
             _ => break,
         }
