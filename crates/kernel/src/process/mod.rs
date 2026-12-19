@@ -341,6 +341,9 @@ pub(crate) fn release(process: &Process) {
     process.give_up_numbers();
     PROCESSES.lock().remove(&process.pid);
     process.leave_group();
+    // Signals sent to the whole process stay charged until it is reaped.
+    let pending = process.pending.lock().close();
+    drop(pending);
     drop(process.counted.lock().take());
     process.reaped.store(true, Ordering::Release);
     process.ended.notify(PollEvents::HUP);
