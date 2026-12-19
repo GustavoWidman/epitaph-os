@@ -390,6 +390,10 @@ pub enum Event {
         client: u64,
         name: Name,
     },
+    Attach {
+        client: u64,
+        target: bus::Attachment,
+    },
     Adopted {
         unit: UnitId,
         client: Option<u64>,
@@ -684,6 +688,12 @@ impl<F: Files> Manager<F> {
                 let result = self.abandon(&name);
                 self.actions.push(Action::Reply { client, result });
             }
+            Event::Attach { client, target } => self.actions.push(Action::Adopt {
+                unit: target.unit,
+                processes: target.processes,
+                subgroup: target.subgroup,
+                client: Some(client),
+            }),
             Event::Adopted {
                 unit,
                 client,

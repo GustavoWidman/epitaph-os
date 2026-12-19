@@ -5,25 +5,43 @@ use dbus::Value::{Array, Bool, ObjectPath, String as Str, Struct, Variant, I32, 
 use dbus::{field, Message, Signature, Value};
 
 use super::introspect::{
-    methods, specific, DBUS, INTROSPECT, JOB, MANAGER, PEER, PROPERTIES, UNIT,
+    methods, specific, DBUS, INTROSPECT, JOB, MANAGER, PEER, PROPERTIES, SCOPE, UNIT,
 };
 use super::path::{self, job_path, parse_job_path, parse_unit_path, unit_path};
 use super::properties::string;
 use super::{Error, Inputs, Object, Property, Settings, Transient};
 use crate::config::JobMode;
 use crate::load::Files;
-use crate::manager::{Action, Event, JobId, KillWhom, Manager, Pid, Refusal, Request, UnitId};
-use crate::name::Name;
+use crate::manager::{
+    Action, Event, JobId, KillWhom, Manager, Pid, Process, Refusal, Request, UnitId,
+};
+use crate::name::{normalize_path, Name};
 use crate::systemctl::Usage;
 use crate::words::Environment;
+
+/// A numeric PID or an index into the call's negotiated descriptor list.
+#[derive(Clone, Copy, Debug)]
+pub enum ProcessId {
+    Pid(Pid),
+    PidFd(u32),
+}
 
 /// The connection identity and facts only the supervising program knows.
 pub struct Caller<'a, F: Files> {
     pub client: u64,
     pub pid: Pid,
+    pub resolve: &'a dyn Fn(ProcessId) -> Result<Process, (Error, String)>,
     pub unit_of: &'a dyn Fn(&Manager<F>, Pid) -> Option<Name>,
     pub environment: &'a Environment,
     pub measure: &'a dyn Fn(&Name) -> (Usage, usize),
+}
+
+/// A destination checked against the unit's delegation and current state.
+#[derive(Clone, Debug)]
+pub struct Attachment {
+    pub(in crate::manager) unit: UnitId,
+    pub(in crate::manager) subgroup: Option<String>,
+    pub(in crate::manager) processes: Vec<Process>,
 }
 
 pub enum Dispatch {
@@ -261,14 +279,42 @@ impl<F: Files> Manager<F> {
                     let [Str(id), Array(_, values)] = pair.as_slice() else {
                         return Err(invalid());
                     };
-                    units.push(Transient::parse(id, values)?);
+                    units.push(Transient::parse(id, values, caller)?);
                 }
-                units.push(Transient::parse(name, properties)?);
+                units.push(Transient::parse(name, properties, caller)?);
                 return Ok(Dispatch::Event(Event::StartTransient {
                     client,
                     units,
                     mode,
                 }));
+            }
+            (MANAGER, "AbandonScope", [Str(name)]) => {
+                let name = self.bus_name(caller, name, member)?;
+                return Ok(Dispatch::Event(Event::Abandon { client, name }));
+            }
+            (SCOPE, "Abandon", []) => {
+                let Object::Unit(id) = object else {
+                    return Err(unknown());
+                };
+                return Ok(Dispatch::Event(Event::Abandon {
+                    client,
+                    name: self.name(id),
+                }));
+            }
+            (MANAGER, "AttachProcessesToUnit", [Str(name), Str(subgroup), pids]) => {
+                let name = self.bus_name(caller, name, member)?;
+                let unit = self.loaded(&name)?;
+                let subgroup = self.attachment_path(unit, subgroup)?;
+                let processes = super::transient::processes(caller, "PIDs", pids)?;
+                if processes.is_empty() {
+                    return Ok(answer(vec![]));
+                }
+                let target = Attachment {
+                    unit,
+                    subgroup,
+                    processes,
+                };
+                return Ok(Dispatch::Event(Event::Attach { client, target }));
             }
             (MANAGER, "SetUnitProperties", [Str(name), Bool(runtime), Array(_, properties)]) => {
                 let name = self.bus_name(caller, name, member)?;
@@ -312,6 +358,39 @@ impl<F: Files> Manager<F> {
             _ => return Err(unknown()),
         };
         Ok(answer(vec![result]))
+    }
+
+    fn attachment_path(&self, unit: UnitId, path: &str) -> Result<Option<String>, Failure> {
+        if !path.is_empty() {
+            if !path.starts_with('/') {
+                return Err((
+                    Error::InvalidArgs,
+                    format!("Control group path is not absolute: {path}"),
+                ));
+            }
+            if path.len() >= 4096
+                || path.split('/').any(|part| part.len() > 255)
+                || normalize_path(path).as_deref() != Some(path)
+            {
+                return Err((
+                    Error::InvalidArgs,
+                    format!("Control group path is not normalized: {path}"),
+                ));
+            }
+        }
+        if self.config(unit).resources.delegate.is_none() {
+            return Err((
+                Error::InvalidArgs,
+                "Process migration not available on non-delegated units.".into(),
+            ));
+        }
+        if self.active(unit).is_down() {
+            return Err((Error::InvalidArgs, "Unit is not active, refusing.".into()));
+        }
+        // The bus path is absolute within the unit's group. Give the
+        // supervisor only the relative suffix below that directory.
+        let suffix = path.trim_start_matches('/');
+        Ok((!suffix.is_empty()).then(|| suffix.to_owned()))
     }
 
     fn set_properties(

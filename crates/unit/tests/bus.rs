@@ -131,6 +131,7 @@ fn signature(name: &str) -> &'static str {
         | "StopWhenUnneeded"
         | "DefaultDependencies"
         | "ConditionResult"
+        | "SendSIGHUP"
         | "RemainAfterExit"
         | "Accept"
         | "MemoryAccounting"
@@ -547,7 +548,10 @@ mod calls {
     const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
     fn wire(message: Message) -> Message {
-        let limits = Limits::default();
+        let limits = Limits {
+            max_fds: 64,
+            ..Limits::default()
+        };
         Message::parse(&message.encode(limits).unwrap(), limits).unwrap()
     }
 
@@ -563,6 +567,19 @@ mod calls {
         let caller = Caller {
             client: 31,
             pid: 100,
+            resolve: &|id| {
+                let pid = match id {
+                    bus::ProcessId::Pid(pid) => pid,
+                    bus::ProcessId::PidFd(index) => *world
+                        .pidfds
+                        .get(index as usize)
+                        .ok_or((Error::InvalidArgs, "No pidfd".into()))?,
+                };
+                if pid != 1 && !world.processes.iter().any(|p| p.pid == pid) {
+                    return Err((Error::UnixProcessIdUnknown, "Missing process".into()));
+                }
+                Ok(unit::manager::Process { pid, pidfd: None })
+            },
             unit_of: &|m, pid| m.owner(pid).map(|id| m.name_of(id).clone()),
             environment: &Environment::new(),
             measure: &|_| (Usage::default(), 0),
