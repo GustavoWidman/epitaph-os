@@ -38,10 +38,10 @@ pub(super) struct TimerState {
     started: Clock,
     /// The next times, on each clock.
     pub monotonic: Option<Usec>,
-    realtime: Option<Usec>,
-    /// When a calendar timer last elapsed, since the epoch.
-    pub last: Usec,
-    last_monotonic: Usec,
+    pub realtime: Option<Usec>,
+    /// Calendar search starts at activation until a stamp or an elapse.
+    pub last_trigger: Option<Usec>,
+    pub last_monotonic: Usec,
     waiting_for_stamp: bool,
 }
 
@@ -73,6 +73,10 @@ impl TimerState {
         self.failed = true;
     }
 
+    pub fn calendar_base(&self) -> Usec {
+        self.last_trigger.unwrap_or(self.started.realtime)
+    }
+
     /// When it is due next, on the monotonic clock.
     pub fn deadline(&self, clock: Clock) -> Option<Usec> {
         if !self.up || self.running {
@@ -89,7 +93,9 @@ impl TimerState {
     /// The same, since the epoch.
     pub fn next(&self, clock: Clock) -> Option<Usec> {
         let at = self.deadline(clock)?;
-        Some(clock.realtime + at.saturating_sub(clock.monotonic))
+        clock
+            .realtime
+            .checked_add(at.saturating_sub(clock.monotonic))
     }
 }
 
@@ -155,7 +161,6 @@ impl<F: Files> Manager<F> {
         *self.timer_state(unit) = TimerState {
             up: true,
             started: clock,
-            last: clock.realtime,
             waiting_for_stamp: persistent,
             ..TimerState::default()
         };
@@ -176,7 +181,7 @@ impl<F: Files> Manager<F> {
         };
         if std::mem::take(&mut state.waiting_for_stamp) {
             match realtime {
-                Some(last) => state.last = last.min(now),
+                Some(last) => state.last_trigger = Some(last.min(now)),
                 // From now on there is a time to compare with.
                 None => {
                     let name = self.name(unit);
@@ -237,7 +242,7 @@ impl<F: Files> Manager<F> {
             }
             monotonic = Some(monotonic.map_or(at, |other| other.min(at)));
         }
-        let after = (state.last / SEC) as i64;
+        let after = (state.calendar_base() / SEC) as i64;
         let realtime = timer
             .calendar
             .iter()
@@ -282,7 +287,7 @@ impl<F: Files> Manager<F> {
         let clock = self.clock;
         let persistent = self.timer(unit).persistent;
         let state = self.timer_state(unit);
-        state.last = clock.realtime;
+        state.last_trigger = Some(clock.realtime);
         state.last_monotonic = clock.monotonic;
         state.monotonic = None;
         state.realtime = None;

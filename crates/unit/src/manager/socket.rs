@@ -48,6 +48,8 @@ pub(super) struct SocketState {
     /// How many connections it accepted, and how many are open.
     pub accepted: u64,
     pub connections: u32,
+    /// Connections turned away by the per-source limit.
+    pub refused: u32,
     peers: HashMap<UnitId, Peer>,
     /// When it last started its service, against `TriggerLimitBurst=`.
     triggers: VecDeque<Usec>,
@@ -454,6 +456,8 @@ impl<F: Files> Manager<F> {
             if peer.is_none_or(|source| {
                 peers.values().filter(|p| **p == source).count() >= limit as usize
             }) {
+                let state = self.socket_state(unit);
+                state.refused = state.refused.wrapping_add(1);
                 self.log_unit(unit, 4, format!("refusing connection from {peer:?}"));
                 self.actions.push(Action::CloseConnection(connection));
                 return;

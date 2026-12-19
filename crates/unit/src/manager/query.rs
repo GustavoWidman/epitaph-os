@@ -272,7 +272,7 @@ impl<F: Files> Manager<F> {
         }
         if let State::Timer(state) = &entry.state {
             all.extend([
-                ("LastTriggerUSec", state.last.to_string()),
+                ("LastTriggerUSec", state.calendar_base().to_string()),
                 (
                     "NextElapseUSecMonotonic",
                     state.monotonic.unwrap_or(0).to_string(),
