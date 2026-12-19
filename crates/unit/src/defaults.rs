@@ -283,14 +283,20 @@ impl Unit {
         self.add_dep(Dep::After, slice);
     }
 
-    fn add_parent_slice(&mut self) {
-        let stem = self.name.stem();
-        if stem == "-" {
-            return;
+    /// The enclosing slice of a slice unit. The root has no parent.
+    pub(crate) fn parent_slice(&self) -> Option<Name> {
+        match self.name.stem() {
+            "-" => None,
+            stem => match stem.rsplit_once('-') {
+                Some((parent, _)) => Name::parse(&format!("{parent}.slice")),
+                None => Some(Name::new(ROOT_SLICE)),
+            },
         }
-        let parent = match stem.rsplit_once('-') {
-            Some((parent, _)) => Name::new(&format!("{parent}.slice")),
-            None => Name::new(ROOT_SLICE),
+    }
+
+    fn add_parent_slice(&mut self) {
+        let Some(parent) = self.parent_slice() else {
+            return;
         };
         self.add_dep(Dep::Requires, parent.clone());
         self.add_dep(Dep::After, parent);
