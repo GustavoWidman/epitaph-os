@@ -123,6 +123,29 @@ pub struct Decoder {
     partial: Option<(u64, usize, Vec<u8>)>,
 }
 
+/// Only complete data frames can join an urgent sync. Leave fragments,
+/// descriptor traffic and controls at their original batch boundaries.
+pub fn fits_batch(mut packet: &[u8], bytes: usize, mut records: usize) -> io::Result<bool> {
+    if packet.len() > FRAME.saturating_sub(bytes) || header(&mut packet)? != DATA {
+        return Ok(false);
+    }
+    while !packet.is_empty() {
+        if records >= BATCH {
+            return Ok(false);
+        }
+        let _sequence = take(&mut packet, 8)?;
+        let total = u32::from_le_bytes(array(&mut packet)?);
+        let offset = u32::from_le_bytes(array(&mut packet)?);
+        let size = u32::from_le_bytes(array(&mut packet)?);
+        if offset != 0 || size != total {
+            return Ok(false);
+        }
+        take(&mut packet, size as usize)?;
+        records += 1;
+    }
+    Ok(true)
+}
+
 impl Decoder {
     /// Return true only for a clean end-of-stream request. A protocol
     /// error tears down this connection and its partial record.
