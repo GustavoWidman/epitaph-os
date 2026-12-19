@@ -30,6 +30,9 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["bus", unit, masked] => bus::run(unit, masked),
+        ["bus", "transient"] => bus::transient(false),
+        ["bus", "transient-slice"] => bus::transient(true),
+        ["bus", "set-properties"] => bus::set_properties(),
         ["bus", "denied"] => bus::denied(),
         ["tag"] => tag(0, io::stdout()),
         ["listen-tag"] => next(FIRST).and_then(|mut stream| {

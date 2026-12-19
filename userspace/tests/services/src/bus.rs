@@ -192,3 +192,82 @@ fn check_framing() -> io::Result<()> {
         _ => Err(io::Error::other("malformed D-Bus frame accepted")),
     }
 }
+
+fn properties(values: Vec<(&str, Value)>) -> Value {
+    Array(
+        "(sv)".into(),
+        values
+            .into_iter()
+            .map(|(key, value)| Value::Struct(vec![string(key), Variant(Box::new(value))]))
+            .collect(),
+    )
+}
+
+/// Run the script as a oneshot. Its exit completes the job and releases the
+/// unit. In particular, the start reply alone says nothing about its success.
+pub fn transient(in_slice: bool) -> io::Result<()> {
+    let mut peer = Peer::connect()?;
+    let name = if in_slice {
+        "transient-slice.service"
+    } else {
+        "transient.service"
+    };
+    let slice = "batch-work.slice";
+    let mut settings = vec![("Type", string("oneshot"))];
+    let mut aux = Vec::new();
+    let script = if in_slice {
+        settings.push(("Slice", string(slice)));
+        aux.push(Value::Struct(vec![
+            string(slice),
+            properties(vec![("MemoryMax", Value::U64(64 << 20))]),
+        ]));
+        "cat /proc/self/cgroup > /run/transient-group && cat /sys/fs/cgroup/batch.slice/batch-work.slice/memory.max > /run/transient-limit"
+    } else {
+        "test -f /run/systemd/transient/transient.service && echo ran > /run/transient-result"
+    };
+    let argv = Array(
+        "s".into(),
+        vec![string("/bin/sh"), string("-c"), string(script)],
+    );
+    let command = Value::Struct(vec![string("/bin/sh"), argv, Value::Bool(false)]);
+    settings.push(("ExecStart", Array("(sasb)".into(), vec![command])));
+    let call = Message::method_call(1, ROOT, "StartTransientUnit")
+        .interface(MANAGER)
+        .body(vec![
+            string(name),
+            string("replace"),
+            properties(settings),
+            Array("(sa(sv))".into(), aux),
+        ]);
+    let reply = peer.call(call)?;
+    let [job @ ObjectPath(_)] = reply.body.as_slice() else {
+        return Err(io::Error::other(format!("StartTransientUnit: {reply:?}")));
+    };
+    peer.completed(job, name)?;
+    loop {
+        let message = peer.receive()?;
+        if message.header.field(field::MEMBER) == Some(&string("UnitRemoved"))
+            && message.body.first() == Some(&string(name))
+        {
+            assert!(matches!(message.body.get(1), Some(ObjectPath(_))));
+            break;
+        }
+    }
+    assert!(!std::fs::exists(format!("/run/systemd/transient/{name}"))?);
+    Ok(())
+}
+
+pub fn set_properties() -> io::Result<()> {
+    let call = Message::method_call(1, ROOT, "SetUnitProperties")
+        .interface(MANAGER)
+        .body(vec![
+            string("adjust.service"),
+            Value::Bool(true),
+            properties(vec![("MemoryMax", Value::U64(32 << 20))]),
+        ]);
+    let reply = Peer::connect()?.call(call)?;
+    if reply.header.kind != Kind::MethodReturn {
+        return Err(io::Error::other(format!("SetUnitProperties: {reply:?}")));
+    }
+    Ok(())
+}
