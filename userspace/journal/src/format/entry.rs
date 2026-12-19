@@ -52,6 +52,8 @@ struct Cache {
 }
 
 impl Cache {
+    const MAX_FIELD: usize = 512;
+
     fn remember(&mut self, image: &[u8], at: usize, xor: u64) {
         // The cache keys are uncompressed fields, never codec frames.
         if image[at + 1] != 0 {
@@ -59,7 +61,7 @@ impl Cache {
         }
         let size = get(image, at + 8) as usize;
         let bytes = &image[at + 72..at + size];
-        if bytes.len() > 512 || self.fields.contains_key(bytes) {
+        if bytes.len() > Self::MAX_FIELD || self.fields.contains_key(bytes) {
             return;
         }
         let cost = bytes.len() + 96;
@@ -135,12 +137,18 @@ impl Encoder {
             if offsets.len() >= 1088 {
                 return Err(Error::Invalid);
             }
-            let (at, hash) = match self.cache.fields.get(bytes) {
-                Some(&pair) => pair,
-                None => {
-                    let pair = (plan.data(bytes)?, hash::jenkins(bytes));
-                    remember.push(pair);
-                    pair
+            // Large binary values can never hit the short-field cache.
+            // Avoid hashing them a third time just to learn that.
+            let (at, hash) = if bytes.len() > Cache::MAX_FIELD {
+                (plan.data(bytes)?, hash::jenkins(bytes))
+            } else {
+                match self.cache.fields.get(bytes) {
+                    Some(&pair) => pair,
+                    None => {
+                        let pair = (plan.data(bytes)?, hash::jenkins(bytes));
+                        remember.push(pair);
+                        pair
+                    }
                 }
             };
             // Exact repetitions cancel in the cursor, even though only
