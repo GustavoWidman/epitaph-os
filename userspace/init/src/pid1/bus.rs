@@ -465,6 +465,12 @@ impl Init {
         let caller = Caller {
             client,
             pid,
+            stream: &|index, write| {
+                descriptors
+                    .get(index as usize)
+                    .filter(|fd| sys::stream_access(fd, write))
+                    .cloned()
+            },
             resolve: &|id| super::cgroups::resolve(id, &descriptors),
             unit_of: &|manager, pid| unit_behind(&self.children, manager, pid),
             environment: &self.environment,

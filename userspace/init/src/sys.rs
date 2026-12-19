@@ -277,14 +277,33 @@ pub fn bind_to_interface(fd: &impl AsRawFd, name: &str) -> io::Result<()> {
     .map(drop)
 }
 
+fn status_flags(fd: RawFd) -> io::Result<i32> {
+    // SAFETY: F_GETFL takes only the descriptor.
+    check(unsafe { libc::fcntl(fd, libc::F_GETFL) })
+}
+
+pub fn stream_access(fd: &OwnedFd, write: bool) -> bool {
+    let Ok(flags) = status_flags(fd.as_raw_fd()) else {
+        return false;
+    };
+    let mode = flags & libc::O_ACCMODE;
+    let wanted = if write {
+        libc::O_WRONLY
+    } else {
+        libc::O_RDONLY
+    };
+    flags & libc::O_PATH == 0
+        && (flags & libc::O_DIRECTORY == 0 || flags & libc::O_TMPFILE == libc::O_TMPFILE)
+        && (mode == libc::O_RDWR || mode == wanted)
+}
+
 pub fn set_non_blocking(fd: RawFd, on: bool) -> io::Result<()> {
-    // SAFETY: no pointers.
-    let flags = check(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
+    let flags = status_flags(fd)?;
     let wanted = match on {
         true => flags | libc::O_NONBLOCK,
         false => flags & !libc::O_NONBLOCK,
     };
-    // SAFETY: as above.
+    // SAFETY: F_SETFL takes an integer argument.
     check(unsafe { libc::fcntl(fd, libc::F_SETFL, wanted) }).map(drop)
 }
 

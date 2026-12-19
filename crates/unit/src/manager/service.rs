@@ -81,6 +81,7 @@ impl Outcome {
 #[derive(Debug, Default)]
 pub(super) struct ServiceState {
     pub phase: Phase,
+    pub streams: super::StandardStreams,
     pub outcome: Outcome,
     reload_failed: bool,
     pub main: Option<Pid>,
@@ -368,6 +369,7 @@ impl<F: Files> Manager<F> {
         let connection = state.connection.take();
         *state = ServiceState {
             phase: state.phase,
+            streams: std::mem::take(&mut state.streams),
             restarts,
             connection,
             watchdog,
@@ -465,6 +467,7 @@ impl<F: Files> Manager<F> {
             Task::Run(command),
             exec,
             SpawnWith {
+                streams: state.streams.clone(),
                 environment,
                 sockets,
                 connection,

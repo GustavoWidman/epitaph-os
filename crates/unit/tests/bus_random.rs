@@ -1019,6 +1019,7 @@ fn dispatch_and_check(
     let caller = Caller {
         client,
         pid,
+        stream: &|_, _| None,
         resolve: &|id| {
             let pid = match id {
                 ProcessId::Pid(pid) => pid,

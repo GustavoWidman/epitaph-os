@@ -288,7 +288,7 @@ fn command_line(
     if let Some(connection) = &handed.connection {
         remote(connection, &mut environment);
     }
-    streams(exec, &handed, is_main, &mut environment)?;
+    streams(spawn, &handed, is_main, &mut environment)?;
     scheduling(exec)?;
 
     let owner = (identity.uid().unwrap_or(0), identity.gid.unwrap_or(0));
@@ -530,11 +530,12 @@ fn place_descriptors(handed: &Handed) -> io::Result<()> {
 // The standard streams.
 
 fn streams(
-    exec: &Exec,
+    spawn: &Spawn,
     handed: &Handed,
     is_main: bool,
     environment: &mut Environment,
 ) -> Result<(), Failure> {
+    let exec = &spawn.exec;
     let open_terminal = || -> io::Result<OwnedFd> {
         let terminal = OpenOptions::new()
             .read(true)
@@ -569,24 +570,28 @@ fn streams(
         duplicate(fd)
     };
 
-    let input = match &exec.stdin {
-        Stream::Tty => {
-            if exec.tty_hangup {
-                if let Ok(terminal) = open_terminal() {
-                    hang_up(&terminal);
+    let input = if let Some(fd) = &spawn.streams[0] {
+        duplicate(fd.as_raw_fd())
+    } else {
+        match &exec.stdin {
+            Stream::Tty => {
+                if exec.tty_hangup {
+                    if let Ok(terminal) = open_terminal() {
+                        hang_up(&terminal);
+                    }
                 }
+                let terminal = open_terminal();
+                if let Ok(terminal) = &terminal {
+                    take_terminal(terminal, exec);
+                }
+                terminal
             }
-            let terminal = open_terminal();
-            if let Ok(terminal) = &terminal {
-                take_terminal(terminal, exec);
-            }
-            terminal
+            Stream::Socket => socket(),
+            Stream::Named(name) => named(name),
+            Stream::File(path) => File::open(path).map(OwnedFd::from),
+            Stream::Data => data(&exec.stdin_data),
+            _ => null(false),
         }
-        Stream::Socket => socket(),
-        Stream::Named(name) => named(name),
-        Stream::File(path) => File::open(path).map(OwnedFd::from),
-        Stream::Data => data(&exec.stdin_data),
-        _ => null(false),
     };
     place(input, 0).step(STDIN, || "set up standard input".to_string())?;
 
@@ -603,6 +608,11 @@ fn streams(
                 .open(path)?;
             Ok(file.into())
         };
+        if let Some(fd) = &spawn.streams[target as usize] {
+            place(duplicate(fd.as_raw_fd()), target)
+                .step(status, || format!("set up descriptor {target}"))?;
+            continue;
+        }
         let output = match stream {
             Stream::Inherit if target == 2 => duplicate(1),
             Stream::Inherit if shared_input => duplicate(0),

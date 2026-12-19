@@ -45,7 +45,7 @@ impl<F: Files> Manager<F> {
         let mut load = Vec::new();
         let mut files = Vec::new();
         for unit in units {
-            load.push((unit.name, unit.add_ref, unit.processes));
+            load.push((unit.name, unit.add_ref, unit.processes, unit.streams));
             files.push(unit.file);
         }
         self.loader.stage(files);
@@ -53,12 +53,10 @@ impl<F: Files> Manager<F> {
         // auxiliary can itself depend on a later one or on the main unit.
         let first = self.units.len();
         let mut existing = Vec::new();
-        let mut scopes = Vec::new();
-        for (name, add_ref, processes) in load {
+        let mut pending = Vec::new();
+        for (name, add_ref, processes, streams) in load {
             let id = self.add(&name);
-            if !processes.is_empty() {
-                scopes.push((id, processes));
-            }
+            pending.push((id, processes, streams));
             if id < first {
                 existing.push(id);
             }
@@ -70,9 +68,11 @@ impl<F: Files> Manager<F> {
         for id in existing {
             self.retry_load(id);
         }
-        for (id, processes) in scopes {
-            if let State::Scope(scope) = &mut self.units[id].state {
-                scope.pending = processes;
+        for (id, processes, streams) in pending {
+            match &mut self.units[id].state {
+                State::Scope(scope) => scope.pending = processes,
+                State::Service(service) => service.streams = streams,
+                _ => {}
             }
         }
         self.link_new(first);
@@ -147,12 +147,18 @@ impl<F: Files> Manager<F> {
         }
         let mut dead = BTreeSet::new();
         for &id in &self.transient {
-            let entry = &self.units[id];
-            if entry.job.is_none()
-                && entry.nop_job.is_none()
-                && (self.active(id) == Active::Inactive
-                    || entry.unit.collect_failed && self.active(id) == Active::Failed)
-            {
+            let active = self.active(id);
+            let entry = &mut self.units[id];
+            if entry.job.is_some() || entry.nop_job.is_some() || !active.is_down() {
+                continue;
+            }
+            // An automatic restart is still activating, and an explicit
+            // restart still has a job. A reference can keep the final
+            // status readable without keeping the client's pipes open.
+            if let State::Service(service) = &mut entry.state {
+                service.streams = Default::default();
+            }
+            if active == Active::Inactive || entry.unit.collect_failed {
                 dead.insert(id);
             }
         }

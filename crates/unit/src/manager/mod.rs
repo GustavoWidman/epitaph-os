@@ -121,6 +121,10 @@ pub struct Group {
     pub resources: Resources,
 }
 
+/// Standard input, output and error supplied with a transient service.
+/// Several streams can refer to the same descriptor in the call.
+pub type StandardStreams = [Option<Rc<std::os::fd::OwnedFd>>; 3];
+
 /// A process to start.
 #[derive(Clone, Debug)]
 pub struct Spawn {
@@ -128,6 +132,7 @@ pub struct Spawn {
     pub group: Group,
     pub role: Role,
     pub task: Task,
+    pub streams: StandardStreams,
     pub exec: Rc<Exec>,
     /// Variables of the manager's own, such as `MAINPID`.
     pub environment: Vec<(String, String)>,
@@ -1698,6 +1703,7 @@ impl<F: Files> Manager<F> {
             task,
             exec,
             environment,
+            streams: with.streams,
             sockets: with.sockets,
             connection: with.connection,
             non_blocking: with.non_blocking,
@@ -1771,6 +1777,7 @@ impl Unit {
 
 /// What a process gets beyond its unit's settings.
 struct SpawnWith {
+    streams: StandardStreams,
     environment: Vec<(String, String)>,
     sockets: Vec<Name>,
     connection: Option<u64>,
@@ -1785,6 +1792,7 @@ impl Default for SpawnWith {
     fn default() -> SpawnWith {
         SpawnWith {
             environment: Vec::new(),
+            streams: StandardStreams::default(),
             sockets: Vec::new(),
             connection: None,
             non_blocking: false,
