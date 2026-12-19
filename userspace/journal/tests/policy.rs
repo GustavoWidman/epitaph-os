@@ -58,7 +58,13 @@ fn config_shadowing_masks_errors_and_defaults() {
     assert_eq!(c.runtime.max_files, Some(0));
     assert_eq!(c.retention, 3602 * SEC);
     assert_eq!(c.sync_interval, 5 * MINUTE);
-    assert_eq!(c.max_file_age, 2_629_800 * SEC);
+    assert_eq!(c.max_file_age, 0);
+    write(
+        "etc/systemd/journald.conf.d/90-retention.conf",
+        "MaxRetentionSec=0",
+    );
+    assert_eq!(Config::read(&root, false).0.retention, 0);
+    assert_eq!(Config::default().max_file_age, 2_629_800 * SEC);
     assert_eq!(Config::read(&root, true).0.storage, Mode::Volatile);
     fs::remove_dir_all(root).unwrap();
 }

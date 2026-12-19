@@ -114,7 +114,7 @@ impl<S: Storage> Writer<S> {
         let w = |i: usize| u64::from_le_bytes(image[i..i + 8].try_into().unwrap());
         let tail = w(136);
         w(152) != 0
-            && (near(now.saturating_sub(w(184)), age)
+            && ((age != 0 && near(now.saturating_sub(w(184)), age))
                 || near(w(208), w(112) / 16 * 3 / 4)
                 || near(w(216), w(128) / 16 * 3 / 4)
                 || near(tail + w(tail as usize + 8), limit)
@@ -126,7 +126,7 @@ impl<S: Storage> Writer<S> {
         let image = self.storage.bytes();
         let w = |i: usize| u64::from_le_bytes(image[i..i + 8].try_into().unwrap());
         w(152) != 0
-            && (now.saturating_sub(w(184)) > age
+            && ((age != 0 && now.saturating_sub(w(184)) > age)
                 || w(208) * 4 > w(112) / 16 * 3
                 || w(216) * 4 > w(128) / 16 * 3
                 || w(240) > 100
