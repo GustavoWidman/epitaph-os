@@ -442,6 +442,10 @@ fn process_setting<'a>(
             }
             return Ok(format!("{key}={}", s.replace('%', "%%")));
         }
+        "PAMName" => {
+            let s = plain(string(value)?)?;
+            return Ok(format!("{key}={}", s.replace('%', "%%")));
+        }
         "WorkingDirectory" => {
             let path = plain(string(value)?)?;
             let dir = path.strip_prefix('-').unwrap_or(path);

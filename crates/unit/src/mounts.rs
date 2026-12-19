@@ -8,6 +8,7 @@
 //! end [`Plan::changes`] says which mounts to make read-only, and which not to
 //! run programs or set-user-ID programs from.
 
+use crate::codec::{Decoder, Encoder};
 use crate::config::exec::{DirectoryKind, Exec};
 use crate::config::sandbox::{
     Place, PrivateTmp, PrivateUsers, Propagation, ProtectControlGroups, ProtectHome,
@@ -815,6 +816,174 @@ impl Plan {
         }
         changes
     }
+
+    /// Serializes the mount plan for passing across an exec boundary.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Encoder::new();
+        out.opt_str(self.root.as_deref());
+        out.u32(self.entries.len() as u32);
+        for entry in &self.entries {
+            out.str(&entry.path);
+            encode_what(&mut out, &entry.what);
+            let flags = u8::from(entry.optional)
+                | (u8::from(entry.read_only) << 1)
+                | (u8::from(entry.no_suid) << 2)
+                | (u8::from(entry.no_exec) << 3)
+                | (u8::from(entry.exec) << 4);
+            out.u8(flags);
+            out.u8(match entry.state {
+                State::Pending => 0,
+                State::Mounted => 1,
+                State::Skipped => 2,
+            });
+            out.u32(entry.followed);
+        }
+        out.u32(self.links.len() as u32);
+        for link in &self.links {
+            out.str(&link.target);
+            out.str(&link.path);
+        }
+        out.u8(match self.propagation {
+            Propagation::Shared => 0,
+            Propagation::Slave => 1,
+            Propagation::Private => 2,
+        });
+        out.u8(u8::from(self.required) | (u8::from(self.no_suid) << 1));
+        out.into_bytes()
+    }
+
+    /// Reconstructs a mount plan produced by [`Plan::encode`].
+    pub fn decode(bytes: &[u8]) -> Option<Plan> {
+        let mut input = Decoder::new(bytes);
+        let root = input.opt_str()?;
+        let entry_count = input.u32()? as usize;
+        let mut entries = Vec::with_capacity(entry_count.min(4096));
+        for _ in 0..entry_count {
+            let path = input.str()?;
+            let what = decode_what(&mut input)?;
+            let flags = input.u8()?;
+            let state = match input.u8()? {
+                0 => State::Pending,
+                1 => State::Mounted,
+                2 => State::Skipped,
+                _ => return None,
+            };
+            let followed = input.u32()?;
+            entries.push(Entry {
+                path,
+                what,
+                optional: flags & 1 != 0,
+                read_only: flags & (1 << 1) != 0,
+                no_suid: flags & (1 << 2) != 0,
+                no_exec: flags & (1 << 3) != 0,
+                exec: flags & (1 << 4) != 0,
+                state,
+                followed,
+            });
+        }
+        let link_count = input.u32()? as usize;
+        let mut links = Vec::with_capacity(link_count.min(4096));
+        for _ in 0..link_count {
+            let target = input.str()?;
+            let path = input.str()?;
+            links.push(Link { target, path });
+        }
+        let propagation = match input.u8()? {
+            0 => Propagation::Shared,
+            1 => Propagation::Slave,
+            2 => Propagation::Private,
+            _ => return None,
+        };
+        let flags = input.u8()?;
+        input.finish()?;
+        Some(Plan {
+            root,
+            entries,
+            links,
+            propagation,
+            required: flags & 1 != 0,
+            no_suid: flags & (1 << 1) != 0,
+        })
+    }
+}
+
+fn encode_what(out: &mut Encoder, what: &What) {
+    match what {
+        What::Inaccessible => out.u8(0),
+        What::Bind {
+            source,
+            recursive,
+            make,
+        } => {
+            out.u8(1);
+            out.str(source);
+            out.bool(*recursive);
+            out.opt_u32(*make);
+        }
+        What::PrivateTmp { source } => {
+            out.u8(2);
+            out.str(source);
+        }
+        What::PrivateDevices => out.u8(3),
+        What::HostDevices => out.u8(4),
+        What::Empty => out.u8(5),
+        What::PrivateSysfs => out.u8(6),
+        What::HostSysfs => out.u8(7),
+        What::Proc { options } => {
+            out.u8(8);
+            out.str(options);
+        }
+        What::ControlGroups => out.u8(9),
+        What::ReadOnly => out.u8(10),
+        What::ReadWrite => out.u8(11),
+        What::NoExec => out.u8(12),
+        What::Exec => out.u8(13),
+        What::Tmpfs { flags, options } => {
+            out.u8(14);
+            out.u64(*flags);
+            out.str(options);
+        }
+        What::Run => out.u8(15),
+        What::Backing => out.u8(16),
+        What::Mqueue => out.u8(17),
+        What::Writable => out.u8(18),
+    }
+}
+
+fn decode_what(input: &mut Decoder<'_>) -> Option<What> {
+    Some(match input.u8()? {
+        0 => What::Inaccessible,
+        1 => What::Bind {
+            source: input.str()?,
+            recursive: input.bool()?,
+            make: input.opt_u32()?,
+        },
+        2 => What::PrivateTmp {
+            source: input.str()?,
+        },
+        3 => What::PrivateDevices,
+        4 => What::HostDevices,
+        5 => What::Empty,
+        6 => What::PrivateSysfs,
+        7 => What::HostSysfs,
+        8 => What::Proc {
+            options: input.str()?,
+        },
+        9 => What::ControlGroups,
+        10 => What::ReadOnly,
+        11 => What::ReadWrite,
+        12 => What::NoExec,
+        13 => What::Exec,
+        14 => What::Tmpfs {
+            flags: input.u64()?,
+            options: input.str()?,
+        },
+        15 => What::Run,
+        16 => What::Backing,
+        17 => What::Mqueue,
+        18 => What::Writable,
+        _ => return None,
+    })
 }
 
 /// What is left of `path` below `directory`, with its slash.

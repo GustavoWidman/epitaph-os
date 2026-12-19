@@ -311,6 +311,8 @@ pub struct Mount {
     pub options: String,
     pub timeout: Option<Usec>,
     pub directory_mode: Option<u32>,
+    pub kill: service::Kill,
+    pub exec: exec::Exec,
 }
 
 #[derive(Clone, Debug)]
@@ -819,8 +821,28 @@ impl Unit {
         let contradiction = match &self.body {
             Body::Service(service) => service.exec.contradiction(is_service),
             Body::Socket(socket) => socket.exec.contradiction(is_service),
+            Body::Mount(mount) => mount.exec.contradiction(is_service),
             _ => None,
-        };
+        }
+        .or_else(|| {
+            let (exec, kill) = match &self.body {
+                Body::Service(service) => (&service.exec, &service.kill),
+                Body::Socket(socket) => (&socket.exec, &socket.kill),
+                Body::Mount(mount) => (&mount.exec, &mount.kill),
+                _ => return None,
+            };
+            (exec.pam_name.is_some()
+                && !matches!(
+                    kill.mode,
+                    service::KillMode::ControlGroup | service::KillMode::Mixed
+                ))
+            .then(|| {
+                format!(
+                    "PAMName= requires KillMode=control-group or mixed, not {}",
+                    kill.mode.as_str()
+                )
+            })
+        });
         let name = &self.name;
         let problem = match &mut self.body {
             _ if contradiction.is_some() => contradiction,
@@ -869,7 +891,10 @@ impl Mount {
             "SloppyOptions" | "LazyUnmount" | "ReadWriteOnly" | "ForceUnmount" => {
                 return Ok(Outcome::NotApplied);
             }
-            _ => return exec::Exec::default().set(key, value, scope),
+            _ => match self.kill.set(key, value)? {
+                Outcome::Unknown => return self.exec.set(key, value, scope),
+                outcome => return Ok(outcome),
+            },
         }
         Ok(Outcome::Applied)
     }

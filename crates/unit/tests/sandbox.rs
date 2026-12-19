@@ -586,3 +586,33 @@ fn utmp_identifiers_use_the_last_four_bytes_of_the_expanded_name() {
     assert_eq!(exec("UtmpIdentifier=x").utmp_id, Some(*b"x\0\0\0"));
     assert_eq!(exec("UtmpIdentifier=tty1\nUtmpIdentifier=").utmp_id, None);
 }
+
+#[test]
+fn mount_plan_round_trips_through_binary_encoding() {
+    let exec = exec(
+        "ProtectSystem=strict\n\
+         ProtectHome=read-only\n\
+         PrivateTmp=yes\n\
+         PrivateDevices=yes\n\
+         ProtectProc=invisible\n\
+         ProtectControlGroups=strict\n\
+         TemporaryFileSystem=/mnt/tmp:size=4m\n\
+         BindPaths=/src:/dst\n\
+         InaccessiblePaths=/secret\n\
+         NoNewPrivileges=yes",
+    );
+    let plan = Plan::new(&Start {
+        unit: "pam.service",
+        exec: &exec,
+        confined: true,
+        rooted: true,
+        main: true,
+        tmp: Some("/tmp/systemd-private-tmp"),
+        var_tmp: Some("/var/tmp/systemd-private-var-tmp"),
+        notify: Some("/run/systemd/notify"),
+    })
+    .expect("mount plan");
+    let encoded = plan.encode();
+    assert_eq!(Plan::decode(&encoded), Some(plan));
+    assert_eq!(Plan::decode(&encoded[..encoded.len() - 1]), None);
+}

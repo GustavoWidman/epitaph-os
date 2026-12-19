@@ -675,6 +675,30 @@ fn status_tells_what_a_unit_is_doing() {
 }
 
 #[test]
+fn pam_name_is_not_listed_as_unapplied_in_status() {
+    let mut world = world(&[(
+        "session.service",
+        "[Service]\nExecStart=/daemon\nUser=visitor\nPAMName=login\nPrivateBPF=yes",
+    )]);
+    world.start("session.service");
+    let status = ask(&mut world, "status session.service");
+    assert_eq!(status.status, 0);
+    assert!(
+        status.out.contains("Not applied: PrivateBPF\n"),
+        "{}",
+        status.out
+    );
+    assert!(
+        !status.out.contains("PAMName"),
+        "PAMName should not be reported as unapplied: {}",
+        status.out
+    );
+    let show = ask(&mut world, "show session.service -p PAMName");
+    assert_eq!(show.status, 0);
+    assert_eq!(show.out, "PAMName=login\n");
+}
+
+#[test]
 fn show_prints_properties_and_cat_the_files() {
     let mut world = system();
     let reply = ask(&mut world, "show web -p ActiveState,MainPID");
