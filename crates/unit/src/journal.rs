@@ -10,6 +10,9 @@ use crate::config::exec::LogRate;
 use crate::manager::{Clock, Pid};
 use crate::value::{Usec, SEC};
 
+mod attribution;
+pub use attribution::Attribution;
+
 /// The longest message kept; the rest of a longer one is cut off.
 pub const LINE_MAX: usize = 48 * 1024;
 
