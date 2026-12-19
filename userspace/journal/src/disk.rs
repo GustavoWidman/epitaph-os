@@ -11,6 +11,8 @@ use std::slice;
 use unit::journal::Id;
 
 use crate::format::Layout;
+use crate::policy::Metrics;
+use crate::vacuum::{filesystem, page_size};
 use crate::{Storage, WriteError, Writer};
 
 pub struct Mapping {
@@ -19,6 +21,7 @@ pub struct Mapping {
     size: usize,
     // Reservation can succeed even if installing the larger mapping fails.
     allocated: usize,
+    metrics: Option<Metrics>,
 }
 
 impl Mapping {
@@ -89,6 +92,35 @@ impl Storage for Mapping {
         Ok(())
     }
 
+    fn reserve(&mut self, required: usize, preferred: usize) -> io::Result<()> {
+        let Some(metrics) = self.metrics else {
+            return self.grow(preferred);
+        };
+        let (_, available) = filesystem(&self.file)?;
+        let page = page_size()?;
+        let size = metrics
+            .growth(
+                self.size as u64,
+                required as u64,
+                preferred as u64,
+                available,
+                page,
+            )
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOSPC))?;
+        let minimum = required.next_multiple_of(page as usize);
+        match self.grow(size as usize) {
+            // Quotas and concurrent users may leave less than statvfs
+            // reported. Try just the pages needed by this complete plan.
+            Err(e)
+                if size as usize > minimum
+                    && matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) =>
+            {
+                self.grow(minimum)
+            }
+            result => result,
+        }
+    }
+
     fn sync(&self) -> io::Result<()> {
         self.file.sync_all()
     }
@@ -109,6 +141,18 @@ impl Writer<Mapping> {
         boot: Id,
         limit: u64,
     ) -> Result<Self, WriteError> {
+        Self::create_with(directory, name, machine, boot, limit, None, |_| Ok(()))
+    }
+
+    pub fn create_with(
+        directory: &File,
+        name: &str,
+        machine: Id,
+        boot: Id,
+        limit: u64,
+        metrics: Option<Metrics>,
+        prepare: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<Self, WriteError> {
         if name.contains('/') || !name.ends_with(".journal") {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         }
@@ -116,9 +160,9 @@ impl Writer<Mapping> {
         let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
         let file_id =
             Id::uuid(uuid.trim()).ok_or_else(|| io::Error::other("invalid random UUID"))?;
-        // SAFETY: sysconf takes no pointers.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let layout = Layout::new(file_id, machine, boot, limit, page as usize)?;
+        let limit = metrics.map_or(limit, |m| m.file_limit.min(limit));
+        let layout = Layout::new(file_id, machine, boot, limit, page_size()? as usize)?
+            .table_limit(metrics.map_or(limit, |m| m.table_limit));
         let temp = CString::new(format!(".{file_id}.tmp")).unwrap();
         let fd = directory.as_raw_fd();
         let flags =
@@ -135,8 +179,11 @@ impl Writer<Mapping> {
             base: NonNull::dangling(),
             size: 0,
             allocated: 0,
+            metrics,
         };
         let result = Self::new(mapping, layout).and_then(|writer| {
+            prepare(&writer.storage.file)?;
+            writer.storage.sync()?;
             // SAFETY: both names and the directory remain live across renameat2.
             let rc = unsafe {
                 libc::syscall(
