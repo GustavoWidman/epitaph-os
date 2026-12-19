@@ -50,12 +50,28 @@ pub struct Writer<S> {
 
 impl<S: Storage> Writer<S> {
     /// The caller may publish the file once its empty OFFLINE state is durable.
-    pub fn new(mut storage: S, layout: Layout) -> Result<Self, WriteError> {
+    pub fn new(storage: S, layout: Layout) -> Result<Self, WriteError> {
+        Self::prepare(storage, layout, false, |_| Ok(()))
+    }
+
+    /// While the name is still private, the header, access policy and
+    /// initial state can share a single durability fence. A store creating
+    /// a file for a pending append can start ONLINE immediately.
+    pub(crate) fn prepare(
+        mut storage: S,
+        layout: Layout,
+        for_append: bool,
+        prepare: impl FnOnce(&S) -> io::Result<()>,
+    ) -> Result<Self, WriteError> {
         if !storage.bytes().is_empty() {
             return Err(Error::Invalid.into());
         }
         storage.reserve(layout.minimum(), layout.minimum())?;
         layout.initialize(storage.bytes_mut())?;
+        if for_append {
+            storage.bytes_mut()[STATE] = ONLINE;
+        }
+        prepare(&storage)?;
         storage.sync()?;
         Ok(Self {
             storage,
@@ -255,6 +271,33 @@ mod tests {
                 Sync(OFFLINE, 3),
             ]
         );
+    }
+
+    #[test]
+    fn a_new_active_file_fences_its_access_and_online_header_before_the_first_entry() {
+        let mut writer = Writer::prepare(Memory::default(), layout(), true, |storage| {
+            assert_eq!(storage.image[STATE], ONLINE);
+            assert_eq!(*storage.events.borrow(), [Grow]);
+            Ok(())
+        })
+        .unwrap();
+        writer.append(1, CLOCK, [FIELD]).unwrap();
+        writer.offline().unwrap();
+        assert_eq!(
+            writer.storage.events.into_inner(),
+            [
+                Grow,
+                Sync(ONLINE, 0),
+                Notify,
+                Sync(ONLINE, 1),
+                Sync(OFFLINE, 1)
+            ]
+        );
+        let fail = Memory {
+            fail: Some(Sync(ONLINE, 0)),
+            ..Memory::default()
+        };
+        assert!(Writer::prepare(fail, layout(), true, |_| Ok(())).is_err());
     }
 
     #[test]
