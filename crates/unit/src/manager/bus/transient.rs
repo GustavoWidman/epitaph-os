@@ -178,11 +178,11 @@ impl Transient {
             }
         }
         let private = own_section(kind).ok_or_else(invalid)?;
-        let mut text = HEADER.to_string();
-        let mut section = "";
         let mut add_ref = false;
-        let mut commands = Vec::new();
+        let mut exec_reset = false;
         let mut devices = Vec::new();
+        let mut device_slot: Option<usize> = None;
+        let mut lines: Vec<(&'static str, Option<String>)> = Vec::new();
         for item in properties {
             let (key, value) = property(item)?;
             let mut next = "Unit";
@@ -205,34 +205,54 @@ impl Transient {
                     choice(value, &["inactive", "inactive-or-failed"])?
                 ),
                 "Requires" | "Wants" | "After" | "Before" | "RequiresMountsFor" => {
-                    let mut lines = Vec::new();
+                    let mut dep_lines = Vec::new();
                     for item in strings(value)? {
                         if key == "RequiresMountsFor" {
                             let path = normalize_path(plain(item)?).ok_or_else(invalid)?;
-                            lines.push(format!("{key}={path}"));
+                            dep_lines.push(format!("{key}={path}"));
                         } else {
                             let dep = Name::parse(item).ok_or_else(invalid)?;
-                            lines.push(format!("{key}={dep}"));
+                            dep_lines.push(format!("{key}={dep}"));
                         }
                     }
-                    if lines.is_empty() {
+                    if dep_lines.is_empty() {
                         continue;
                     }
-                    lines.join("\n")
+                    dep_lines.join("\n")
+                }
+                "DeviceAllow" => {
+                    update_device_allow(value, &mut devices)?;
+                    if let Some(prev) = device_slot {
+                        lines[prev].1 = None;
+                    }
+                    device_slot = Some(lines.len());
+                    lines.push((private, None));
+                    continue;
                 }
                 _ => {
                     next = private;
-                    if let Some(line) = resource(key, value, &mut devices)? {
+                    if let Some(line) = resource(key, value)? {
                         if line.is_empty() {
                             continue;
                         }
                         line
                     } else if matches!(kind, Kind::Service | Kind::Scope) {
-                        process_setting(kind, key, value, &mut commands)?
+                        process_setting(kind, key, value, &mut exec_reset)?
                     } else {
                         return Err(read_only(key));
                     }
                 }
+            };
+            lines.push((next, Some(line)));
+        }
+        if let Some(slot) = device_slot {
+            lines[slot].1 = Some(format_device_allow(&devices)?);
+        }
+        let mut text = HEADER.to_string();
+        let mut section = "";
+        for (next, line) in lines {
+            let Some(line) = line else {
+                continue;
             };
             if next != section {
                 if !section.is_empty() {
@@ -277,19 +297,35 @@ impl Settings {
             PERSISTENT_CONTROL
         };
         let section = own_section(name.kind()).ok_or_else(invalid)?;
-        let mut files = Vec::new();
+        let mut files: Vec<Source> = Vec::new();
         let mut devices = unit.resources.devices.allow.clone();
+        let mut device_changed = false;
         for item in properties {
             let (key, value) = property(item)?;
-            let line = resource(key, value, &mut devices)?.ok_or_else(|| read_only(key))?;
+            if key == "DeviceAllow" {
+                update_device_allow(value, &mut devices)?;
+                device_changed = true;
+                continue;
+            }
+            let line = resource(key, value)?.ok_or_else(|| read_only(key))?;
             if line.is_empty() {
                 continue;
             }
             // Only the canonical directive, chosen by resource(), can
             // become part of a file name.
             let (label, _) = line.split_once('=').ok_or_else(invalid)?;
+            let path = format!("{dir}/{name}.d/50-{label}.conf");
+            let text = format!("{DROP_IN}[{section}]\n{line}\n");
+            if let Some(existing) = files.iter_mut().find(|file| file.path == path) {
+                existing.text = text;
+            } else {
+                files.push(Source { path, text });
+            }
+        }
+        if device_changed {
+            let line = format_device_allow(&devices)?;
             files.push(Source {
-                path: format!("{dir}/{name}.d/50-{label}.conf"),
+                path: format!("{dir}/{name}.d/50-DeviceAllow.conf"),
                 text: format!("{DROP_IN}[{section}]\n{line}\n"),
             });
         }
@@ -301,7 +337,7 @@ fn process_setting(
     kind: Kind,
     key: &str,
     value: &Value,
-    commands: &mut Vec<String>,
+    exec_reset: &mut bool,
 ) -> Result<String, Failure> {
     let setting = match key {
         "Slice" => {
@@ -376,15 +412,13 @@ fn process_setting(
             if sig != if extended { "(sasas)" } else { "(sasb)" } {
                 return Err(invalid());
             }
-            if entries.is_empty() {
-                commands.clear();
+            let mut text = String::new();
+            if entries.is_empty() || !*exec_reset {
+                text.push_str("ExecStart=\n");
+                *exec_reset = true;
             }
             for entry in entries {
-                commands.push(command(entry, extended)?);
-            }
-            let mut text = String::from("ExecStart=\n");
-            for command in commands {
-                text.push_str(command);
+                text.push_str(&command(entry, extended)?);
             }
             return Ok(text);
         }
@@ -496,11 +530,7 @@ fn command(entry: &Value, extended: bool) -> Result<String, Failure> {
 
 // None means this isn't a resource property. Some deprecated accounting
 // switches are accepted by systemd without writing a setting.
-fn resource(
-    key: &str,
-    value: &Value,
-    devices: &mut Vec<DeviceRule>,
-) -> Result<Option<String>, Failure> {
+fn resource(key: &str, value: &Value) -> Result<Option<String>, Failure> {
     let line = match key {
         "Delegate" | "MemoryAccounting" | "TasksAccounting" | "IOAccounting" | "IPAccounting" => {
             format!("{key}={}", yes_no(value)?)
@@ -581,7 +611,6 @@ fn resource(
             format!("{key}=\n{key}={}", ranges(mask))
         }
         "DevicePolicy" => format!("{key}={}", choice(value, &["auto", "closed", "strict"])?),
-        "DeviceAllow" => device_allow(value, devices)?,
         _ => return Ok(None),
     };
     Ok(Some(line))
@@ -606,7 +635,7 @@ fn ranges(mask: &[u8]) -> String {
     ranges.join(" ")
 }
 
-fn device_allow(value: &Value, devices: &mut Vec<DeviceRule>) -> Result<String, Failure> {
+fn update_device_allow(value: &Value, devices: &mut Vec<DeviceRule>) -> Result<(), Failure> {
     let Array(sig, entries) = value else {
         return Err(invalid());
     };
@@ -624,6 +653,7 @@ fn device_allow(value: &Value, devices: &mut Vec<DeviceRule>) -> Result<String, 
             return Err(invalid());
         };
         let access = DeviceAccess::parse(rights).ok_or_else(invalid)?;
+        let path = plain(path)?;
         if path.contains(char::is_whitespace) || path.contains(['%', '\\', '"', '\'']) {
             return Err(invalid());
         }
@@ -646,6 +676,10 @@ fn device_allow(value: &Value, devices: &mut Vec<DeviceRule>) -> Result<String, 
             devices.push(DeviceRule { target, access });
         }
     }
+    Ok(())
+}
+
+fn format_device_allow(devices: &[DeviceRule]) -> Result<String, Failure> {
     let mut text = String::from("DeviceAllow=\n");
     for rule in devices.iter().rev() {
         let path = match &rule.target {
