@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use crate::access::Access;
 use crate::config::{Config, Mode};
-use crate::directory::{Directory, Target};
+use crate::directory::{Closing, Directory, Target};
 use crate::format::{Cursor, Error};
 use crate::permissions::component;
 use crate::policy::{Metrics, Timer};
@@ -44,6 +44,8 @@ pub struct Store {
     settings: Settings,
     metrics: Metrics,
     files: BTreeMap<Target, Active>,
+    // At most one archive may overlap writes, only within a single batch.
+    closing: Option<Closing>,
     timer: Timer,
     usage: Option<(Usage, SystemTime)>,
     acl_warning: Option<io::Error>,
@@ -120,6 +122,7 @@ impl Store {
             settings,
             metrics,
             files: BTreeMap::new(),
+            closing: None,
             timer: Timer::default(),
             usage: None,
             acl_warning: None,
@@ -136,7 +139,15 @@ impl Store {
         self.timer.wait(clock)
     }
 
+    fn finish_archive(&mut self) -> io::Result<()> {
+        if let Some(closing) = self.closing.take() {
+            closing.finish(&self.dir)?;
+        }
+        Ok(())
+    }
+
     pub fn vacuum(&mut self, now: u64) -> io::Result<()> {
+        self.finish_archive()?;
         self.usage = None;
         let retention = self.settings.config.retention;
         let usage = self.dir.vacuum(&self.metrics, now, retention, |_| false)?;
@@ -189,12 +200,18 @@ impl Store {
     }
 
     fn rotate_one(&mut self, target: Target, now: u64) -> io::Result<()> {
+        self.retire(target, now, false)
+    }
+
+    fn retire(&mut self, target: Target, now: u64, replacing: bool) -> io::Result<()> {
+        self.finish_archive()?;
         self.check_directory()?;
         if let Some(file) = self.files.remove(&target) {
             // A rename preserves both the file count and allocated blocks.
             // Empty files are removed. Retention needs the new archive age.
             let usage = self.usage.take();
-            self.dir.rotate(target, file.writer, now)?;
+            let overlap = replacing && self.location == Location::Persistent;
+            self.closing = self.dir.retire(target, file.writer, now, overlap)?;
             if file.last != 0 && self.settings.config.retention == 0 {
                 if let Some((usage, _)) = usage {
                     self.usage = Some((usage, self.dir.fd.metadata()?.modified()?));
@@ -205,6 +222,7 @@ impl Store {
     }
 
     pub fn rotate(&mut self, now: u64) -> io::Result<()> {
+        self.finish_archive()?;
         while let Some(&target) = self.files.keys().next() {
             self.rotate_one(target, now)?;
         }
@@ -286,12 +304,16 @@ impl Store {
         fields: impl IntoIterator<Item = &'a [u8]> + Clone,
     ) -> Result<Published, WriteError> {
         let mut done = self.append_in_batch(sequence, clock, priority, origin, fields)?;
-        done.maintenance = done.maintenance.and_then(|()| self.poll(clock));
+        done.maintenance = done
+            .maintenance
+            .and(self.finish_archive())
+            .and_then(|()| self.poll(clock));
         Ok(done)
     }
 
     /// Publish a member of a bounded batch. The caller must service the
     /// sync deadline at the batch boundary, before acknowledging urgency.
+    /// Finish every batch with post_change or sync to collect archive errors.
     pub fn append_in_batch<'a>(
         &mut self,
         sequence: u64,
@@ -318,7 +340,7 @@ impl Store {
             f.writer
                 .needs_rotation(now, self.settings.config.max_file_age)
         }) {
-            self.rotate_one(target, now)?;
+            self.retire(target, now, true)?;
         }
         let mut retried = false;
         loop {
@@ -359,7 +381,7 @@ impl Store {
                             || (rollover && self.files.get(&target).is_some_and(|f| f.last != 0)))
                     {
                         retried = true;
-                        self.rotate_one(target, now)?;
+                        self.retire(target, now, !space)?;
                         if space {
                             self.vacuum(now)?;
                         }
@@ -379,6 +401,9 @@ impl Store {
         now: u64,
         action: fn(&mut Writer<Mapping>) -> io::Result<()>,
     ) -> io::Result<()> {
+        // Publication and sync both complete a batch. A failed old file
+        // fence must reach the caller even if its replacement is healthy.
+        self.finish_archive()?;
         for (&target, active) in &mut self.files {
             if let Err(error) = action(&mut active.writer) {
                 self.isolate(target, now)?;
@@ -406,5 +431,13 @@ impl Store {
             self.vacuum(clock.realtime)?
         }
         Ok(())
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // An unrelated append error can discard this store before the
+        // batch ends. Never let a closer outlive the store on fallback.
+        let _ = self.finish_archive();
     }
 }

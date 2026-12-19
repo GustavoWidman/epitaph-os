@@ -30,6 +30,11 @@ pub struct Mapping {
     metrics: Option<Metrics>,
 }
 
+// SAFETY: the mapping owns its file and the entire mapped range. Access
+// borrows that owner, and neither the mapping nor its teardown is bound to
+// the creating thread. A rotation transfers sole ownership to the closer.
+unsafe impl Send for Mapping {}
+
 impl Mapping {
     fn unmap(&self) {
         if self.size != 0 {

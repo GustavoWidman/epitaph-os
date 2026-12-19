@@ -154,7 +154,7 @@ impl<S: Storage> Writer<S> {
     }
 
     /// Called after the directory entry of this file is durably archived.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn archive(mut self) -> io::Result<()> {
         self.post_change()?;
         // OFFLINE already fences all entries and indexes. Only the new
@@ -162,6 +162,8 @@ impl<S: Storage> Writer<S> {
         if self.storage.bytes()[STATE] == ONLINE {
             self.storage.sync_data()?;
         }
+        #[cfg(all(target_os = "linux", feature = "crash-test"))]
+        crate::crash_point("archive");
         self.set_state(2)
     }
 
@@ -305,6 +307,16 @@ mod tests {
             ..Memory::default()
         };
         assert!(Writer::prepare(fail, layout(), true, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn a_failed_data_or_archive_state_fence_fails_the_close() {
+        for fail in [Sync(ONLINE, 1), Sync(2, 1)] {
+            let mut writer = Writer::new(Memory::default(), layout()).unwrap();
+            writer.append(1, CLOCK, [FIELD]).unwrap();
+            writer.storage.fail = Some(fail);
+            assert!(writer.archive().is_err());
+        }
     }
 
     #[test]
