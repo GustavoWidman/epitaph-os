@@ -56,6 +56,17 @@ pub fn group(who: &str) -> Option<u32> {
     named.or_else(|| who.parse().ok())
 }
 
+/// The name of a group by number.
+pub fn group_name(gid: u32) -> Option<String> {
+    if gid == 0 {
+        return Some("root".to_string());
+    }
+    lines("/etc/group").into_iter().find_map(|fields| {
+        let number: u32 = fields.get(2)?.parse().ok()?;
+        (number == gid).then(|| fields.first().cloned())?
+    })
+}
+
 /// The groups that list `user` as a member.
 pub fn memberships(user: &str) -> Vec<u32> {
     lines("/etc/group")

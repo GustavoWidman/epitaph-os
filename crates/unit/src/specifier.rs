@@ -2,6 +2,43 @@
 
 use crate::name::{unescape, unescape_path, Name};
 
+/// The calling user's identity and XDG directories for user tmpfiles.
+pub struct User {
+    pub name: String,
+    pub uid: u32,
+    pub group: String,
+    pub gid: u32,
+    pub home: Option<String>,
+    pub runtime: Option<String>,
+    pub cache: Option<String>,
+    pub state: Option<String>,
+    pub data: Option<String>,
+}
+
+impl User {
+    fn value(&self, letter: char) -> Result<Option<String>, Error> {
+        let value = match letter {
+            'u' => Some(self.name.clone()),
+            'U' => Some(self.uid.to_string()),
+            'g' => Some(self.group.clone()),
+            'G' => Some(self.gid.to_string()),
+            'h' => self.home.clone(),
+            't' => self.runtime.clone(),
+            'C' => self.cache.clone(),
+            'S' => self.state.clone(),
+            'L' => self.state.as_ref().map(|path| format!("{path}/log")),
+            'D' => self.data.clone(),
+            // User tmpfiles share the system and temporary directory
+            // specifiers. Unit names and their fragments have no meaning here.
+            c if c.is_ascii_alphanumeric() && !"aAbBHlqmMovwWTV".contains(c) => {
+                return Err(Error::Unknown(c));
+            }
+            _ => return Ok(None),
+        };
+        value.map(Some).ok_or(Error::Unresolved(letter))
+    }
+}
+
 /// What the specifiers that do not depend on the unit stand for.
 #[derive(Clone, Debug, Default)]
 pub struct Host {
@@ -60,6 +97,18 @@ impl Context<'_> {
     /// Expands every specifier. A `%` with no letter or
     /// digit after it stays as it is.
     pub fn expand(&self, text: &str) -> Result<String, Error> {
+        self.expand_as(text, None)
+    }
+
+    pub(crate) fn expand_as(&self, text: &str, user: Option<&User>) -> Result<String, Error> {
+        let value = |letter| {
+            if let Some(user) = user {
+                if let Some(value) = user.value(letter)? {
+                    return Ok(Some(value));
+                }
+            }
+            self.value(letter)
+        };
         if !text.contains('%') {
             return Ok(text.to_string());
         }
@@ -68,7 +117,7 @@ impl Context<'_> {
         while let Some(at) = rest.find('%') {
             expanded.push_str(&rest[..at]);
             let mut chars = rest[at + 1..].chars();
-            match chars.next().map(|letter| self.value(letter)).transpose()? {
+            match chars.next().map(value).transpose()? {
                 Some(Some(value)) => {
                     expanded.push_str(&value);
                     rest = chars.as_str();

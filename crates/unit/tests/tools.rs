@@ -861,6 +861,31 @@ fn items(text: &str) -> (Vec<tmpfiles::Item>, Vec<String>) {
 }
 
 #[test]
+fn user_tmpfiles_skip_only_rules_that_need_a_missing_directory() {
+    let user = unit::specifier::User {
+        uid: 1000,
+        gid: 100,
+        name: "visitor".into(),
+        group: "users".into(),
+        home: Some("/home/visitor".into()),
+        runtime: None,
+        cache: None,
+        state: None,
+        data: None,
+    };
+    let text = "d %t/cache\nf %h/log - - - - %L\nf %h/id - - - - %%t:%u:%U:%g:%G\nd %n\n";
+    let (items, problems) =
+        tmpfiles::parse_as(&[("user.conf".into(), text.into())], &host(), Some(&user));
+    assert_eq!(problems, ["user.conf:4: unknown specifier %n"]);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].path, "/home/visitor/id");
+    assert_eq!(
+        items[0].argument.as_deref(),
+        Some("%t:visitor:1000:users:100")
+    );
+}
+
+#[test]
 fn tmpfiles_lines_give_their_fields() {
     let (items, problems) = items(
         "# a comment\n\

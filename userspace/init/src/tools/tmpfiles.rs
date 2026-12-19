@@ -12,7 +12,7 @@ use std::os::unix::fs::{
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use unit::specifier::Host;
+use unit::specifier::{Host, User};
 use unit::tmpfiles::{self, device, path_matches, Item, Kind, Scope, DIRECTORIES};
 use unit::words;
 
@@ -32,6 +32,7 @@ struct Request {
     remove: bool,
     /// Forgive what the kernel does not let it do.
     graceful: bool,
+    user: bool,
     scope: Scope,
     files: Vec<String>,
 }
@@ -44,7 +45,13 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
             return 1;
         }
     };
-    let (items, problems) = tmpfiles::parse(&read(&request.files), &host());
+    let user = request.user.then(current_user);
+    let directories = match &user {
+        Some(user) => user_directories(user),
+        None => DIRECTORIES.map(String::from).into(),
+    };
+    let files = read(&request.files, &directories);
+    let (items, problems) = tmpfiles::parse_as(&files, &host(), user.as_ref());
     let mut status = 0;
     for problem in &problems {
         eprintln!("<4>{problem}");
@@ -139,6 +146,7 @@ fn parse(arguments: &[String]) -> Result<Request, String> {
                 "--create" => request.create = true,
                 "--clean" => request.clean = true,
                 "--remove" => request.remove = true,
+                "--user" => request.user = true,
                 "--boot" => request.scope.boot = true,
                 "--graceful" => request.graceful = true,
                 "--no-pager" => {}
@@ -155,12 +163,61 @@ fn parse(arguments: &[String]) -> Result<Request, String> {
     }
 }
 
+fn absolute(variable: &str) -> Option<String> {
+    std::env::var(variable).ok().filter(|s| s.starts_with('/'))
+}
+
+fn home_dir(home: Option<&str>, variable: &str, suffix: &str) -> Option<String> {
+    absolute(variable).or_else(|| home.map(|h| format!("{}/{suffix}", h.trim_end_matches('/'))))
+}
+
+fn current_user() -> User {
+    let (uid, gid) = sys::ids();
+    let account = users::user(&uid.to_string());
+    let home = absolute("HOME").or_else(|| {
+        account
+            .as_ref()
+            .map(|u| u.home.clone())
+            .filter(|h| h.starts_with('/'))
+    });
+    User {
+        name: account.map(|u| u.name).unwrap_or_else(|| uid.to_string()),
+        uid,
+        group: users::group_name(gid).unwrap_or_else(|| gid.to_string()),
+        gid,
+        runtime: absolute("XDG_RUNTIME_DIR"),
+        cache: home_dir(home.as_deref(), "XDG_CACHE_HOME", ".cache"),
+        state: home_dir(home.as_deref(), "XDG_STATE_HOME", ".local/state"),
+        data: home_dir(home.as_deref(), "XDG_DATA_HOME", ".local/share"),
+        home,
+    }
+}
+
+/// As in systemd's user_config_paths, configuration takes precedence
+/// over the runtime directory, which takes precedence over data.
+fn user_directories(user: &User) -> Vec<String> {
+    let config = home_dir(user.home.as_deref(), "XDG_CONFIG_HOME", ".config");
+    let config_dirs = std::env::var("XDG_CONFIG_DIRS").unwrap_or_else(|_| "/etc".into());
+    let data_dirs =
+        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    config
+        .as_deref()
+        .into_iter()
+        .chain(config_dirs.split(':'))
+        .chain(user.runtime.as_deref())
+        .chain(user.data.as_deref())
+        .chain(data_dirs.split(':'))
+        .filter(|path| path.starts_with('/'))
+        .map(|path| format!("{}/user-tmpfiles.d", path.trim_end_matches('/')))
+        .collect()
+}
+
 /// The configuration: the files named, or all there are, where a file takes
 /// the place of those of the same name in later directories.
-fn read(named: &[String]) -> Vec<(String, String)> {
+fn read(named: &[String], directories: &[String]) -> Vec<(String, String)> {
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     if named.is_empty() {
-        for directory in DIRECTORIES {
+        for directory in directories {
             for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.ends_with(".conf") {
@@ -174,7 +231,7 @@ fn read(named: &[String]) -> Vec<(String, String)> {
     for name in named {
         let path = match name.contains('/') {
             true => Some(name.clone()),
-            false => DIRECTORIES
+            false => directories
                 .iter()
                 .map(|directory| format!("{directory}/{name}"))
                 .find(|path| Path::new(path).exists()),
