@@ -524,14 +524,25 @@ impl State {
         found
     }
 
-    /// Takes the front message into `buf`, cut to its size. `false` if there
-    /// is none.
-    fn read_message(&mut self, buf: &mut [u8], received: &mut Received) -> bool {
+    /// A consumed packet can give up its storage. A read directly into
+    /// the caller's slice copies just the part that fits instead.
+    fn read_message(
+        &mut self,
+        buf: &mut [u8],
+        received: &mut Received,
+        packet: Option<&mut Vec<u8>>,
+    ) -> bool {
         let Some(message) = self.pop() else {
             return false;
         };
         self.settings.consumed(message.data.len());
-        received.take(&message, 0, &self.settings, buf);
+        received.describe(&message, &self.settings);
+        received.length = message.data.len();
+        if let Some(packet) = packet {
+            *packet = message.data;
+        } else {
+            received.copy(&message.data, buf);
+        }
         received.rights = message.rights;
         received.sender = message.sender;
         received.from = message.from;
@@ -555,7 +566,9 @@ impl State {
             return false;
         };
         message.peeked = true;
-        received.take(message, skip, &self.settings, buf);
+        received.describe(message, &self.settings);
+        received.length = message.data.len() - skip;
+        received.copy(&message.data[skip..], buf);
         received.rights = message.rights.clone();
         received.sender = message.sender.clone();
         received.from = message.from.clone();
@@ -630,12 +643,7 @@ impl Received {
         count
     }
 
-    /// Copies the data of `message` from `skip` on, and what a socket with
-    /// `settings` tells of it.
-    fn take(&mut self, message: &Message, skip: usize, settings: &Settings, buf: &mut [u8]) {
-        let data = &message.data[skip..];
-        self.copy(data, buf);
-        self.length = data.len();
+    fn describe(&mut self, message: &Message, settings: &Settings) {
         self.passes = settings.passes;
         self.at = message.at;
         self.stamps = settings.stamps;
@@ -1261,6 +1269,38 @@ impl Socket {
     /// byte of it. On a stream it goes on until there are as many bytes as
     /// `SO_RCVLOWAT` says, or with `MSG_WAITALL` until the buffer is full.
     pub fn recv(&self, buf: &mut [u8], flags: Flags, nonblocking: bool) -> Result<Received, Errno> {
+        self.receive(buf, flags, nonblocking, None)
+    }
+
+    /// Receive into owned storage for a later copy to userspace. A large
+    /// receive limit need not allocate and clear a buffer for every small
+    /// datagram or unsuccessful nonblocking read.
+    pub fn recv_owned(
+        &self,
+        limit: usize,
+        flags: Flags,
+        nonblocking: bool,
+    ) -> Result<(Vec<u8>, Received), Errno> {
+        let mut data = Vec::new();
+        let received = if self.kind == Kind::Stream || flags.peek {
+            data.resize(limit, 0);
+            self.recv(&mut data, flags, nonblocking)?
+        } else {
+            let mut message = self.receive(&mut [], flags, nonblocking, Some(&mut data))?;
+            message.copied = limit.min(message.length);
+            message
+        };
+        data.truncate(received.copied);
+        Ok((data, received))
+    }
+
+    fn receive(
+        &self,
+        buf: &mut [u8],
+        flags: Flags,
+        nonblocking: bool,
+        mut packet: Option<&mut Vec<u8>>,
+    ) -> Result<Received, Errno> {
         let nonblocking = nonblocking || flags.dont_wait;
         let is_stream = self.kind == Kind::Stream;
         let settings = self.settings();
@@ -1272,7 +1312,15 @@ impl Socket {
         let mut received = Received::default();
         loop {
             let before = received.copied;
-            let take = || self.take(buf, flags, nonblocking, &mut received);
+            let take = || {
+                self.take(
+                    buf,
+                    flags,
+                    nonblocking,
+                    &mut received,
+                    packet.as_deref_mut(),
+                )
+            };
             match patience.wait(&self.head, READABLE, take) {
                 Err(err) if received.copied == 0 => return Err(err),
                 Err(_) => break,
@@ -1298,6 +1346,7 @@ impl Socket {
         flags: Flags,
         nonblocking: bool,
         received: &mut Received,
+        packet: Option<&mut Vec<u8>>,
     ) -> Result<Option<()>, Errno> {
         let mut state = self.state.lock();
         if matches!(state.role, Role::Unconnected | Role::Listening { .. }) {
@@ -1314,7 +1363,7 @@ impl Socket {
         let found = match (self.kind, flags.peek) {
             (Kind::Stream, false) => state.read_stream(buf, received),
             (Kind::Stream, true) => state.peek_stream(buf, received),
-            (_, false) => state.read_message(buf, received),
+            (_, false) => state.read_message(buf, received, packet),
             (_, true) => state.peek_message(buf, received),
         };
         if found {
