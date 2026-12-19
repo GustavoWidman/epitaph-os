@@ -5,11 +5,13 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
+use super::storage::Stores;
 use abi::{LandlockCreate, LandlockFs as Fs, LandlockRule};
 use journal::access::Access;
 use journal::config::{Config, Mode};
 use journal::handoff::{Ack, Admission, Decoder, Passed, Response, FRAME};
-use journal::store::{Location, Settings, Store};
+use journal::handoff::{Control, Operation};
+use journal::store::Settings;
 use journal::WriteError;
 use unit::journal::{Id, Identity};
 use unit::manager::Pid;
@@ -17,7 +19,11 @@ use unit::manager::Pid;
 use super::{input::Decoded, send, wait};
 use crate::sys;
 
-pub(super) fn spawn(identity: &Identity, enabled: bool) -> io::Result<(Pid, OwnedFd)> {
+pub(super) fn spawn(
+    identity: &Identity,
+    enabled: bool,
+    transition: u64,
+) -> io::Result<(Pid, OwnedFd)> {
     let (parent, child) = sys::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK)?;
     for fd in [&parent, &child] {
         sys::set_option(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, 2 * FRAME as i32)?;
@@ -33,7 +39,7 @@ pub(super) fn spawn(identity: &Identity, enabled: bool) -> io::Result<(Pid, Owne
     std::panic::set_hook(Box::new(|_| unsafe { libc::_exit(127) }));
     sys::reset_signals(false);
     let result = detach(child.as_raw_fd()).and_then(|fd| {
-        let result = run(&fd, identity, enabled);
+        let result = run(&fd, identity, enabled, transition);
         if let Err(error) = &result {
             let code = error.raw_os_error().unwrap_or(libc::EIO);
             let _ = send(&fd, &Response::Closed(code).encode());
@@ -84,16 +90,16 @@ fn detach(socket: i32) -> io::Result<OwnedFd> {
 
 /// Once config and the store are open, confine further file access to the
 /// active machine directory and the kernel's UUID generator.
-fn confine(machine: Id, enabled: bool) -> io::Result<()> {
+fn confine(machine: Id, enabled: bool, persistent: bool) -> io::Result<()> {
     // SAFETY: keep no_new_privs even when Landlock is unavailable.
     sys::check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })?;
-    match restrict_files(machine, enabled) {
+    match restrict_files(machine, enabled, persistent) {
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) => Ok(()),
         other => other,
     }
 }
 
-fn restrict_files(machine: Id, enabled: bool) -> io::Result<()> {
+fn restrict_files(machine: Id, enabled: bool, persistent: bool) -> io::Result<()> {
     // SAFETY: the version query takes no ruleset attribute.
     let version = sys::check(unsafe {
         libc::syscall(
@@ -133,15 +139,17 @@ fn restrict_files(machine: Id, enabled: bool) -> io::Result<()> {
     };
     if enabled {
         // Read/write, enumerate, remove and create regular files, truncate.
-        allow(
-            &format!("/run/log/journal/{machine}"),
-            Fs::LANDLOCK_ACCESS_FS_READ_FILE
-                | Fs::LANDLOCK_ACCESS_FS_WRITE_FILE
-                | Fs::LANDLOCK_ACCESS_FS_READ_DIR
-                | Fs::LANDLOCK_ACCESS_FS_REMOVE_FILE
-                | Fs::LANDLOCK_ACCESS_FS_MAKE_REG
-                | Fs::LANDLOCK_ACCESS_FS_TRUNCATE,
-        )?;
+        let files = Fs::LANDLOCK_ACCESS_FS_READ_FILE
+            | Fs::LANDLOCK_ACCESS_FS_WRITE_FILE
+            | Fs::LANDLOCK_ACCESS_FS_READ_DIR
+            | Fs::LANDLOCK_ACCESS_FS_REMOVE_FILE
+            | Fs::LANDLOCK_ACCESS_FS_MAKE_REG
+            | Fs::LANDLOCK_ACCESS_FS_TRUNCATE;
+        allow(&format!("/run/log/journal/{machine}"), files)?;
+        if persistent {
+            allow(&format!("/var/log/journal/{machine}"), files)?;
+            allow("/run/systemd/journal", Fs::LANDLOCK_ACCESS_FS_REMOVE_FILE)?;
+        }
         allow(
             "/proc/sys/kernel/random/uuid",
             Fs::LANDLOCK_ACCESS_FS_READ_FILE,
@@ -159,7 +167,7 @@ fn restrict_files(machine: Id, enabled: bool) -> io::Result<()> {
 fn respond(fd: &OwnedFd, result: Response) -> io::Result<()> {
     send_wait(fd, &result.encode())
 }
-fn send_wait(fd: &OwnedFd, data: &[u8]) -> io::Result<()> {
+pub(super) fn send_wait(fd: &OwnedFd, data: &[u8]) -> io::Result<()> {
     loop {
         match send(fd, data) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait(fd, libc::POLLOUT, -1)?,
@@ -168,14 +176,14 @@ fn send_wait(fd: &OwnedFd, data: &[u8]) -> io::Result<()> {
     }
 }
 
-fn errno(error: io::Error) -> i32 {
+pub(super) fn errno(error: io::Error) -> i32 {
     error.raw_os_error().unwrap_or(libc::EIO)
 }
 
-fn run(fd: &OwnedFd, identity: &Identity, enabled: bool) -> io::Result<()> {
+fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io::Result<()> {
     let root = Path::new("/");
     let (config, warnings) = if enabled {
-        Config::read(root, true)
+        Config::read(root, Path::new("/etc/initrd-release").exists())
     } else {
         (Config::default(), Vec::new())
     };
@@ -200,31 +208,75 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool) -> io::Result<()> {
         machine: identity.machine,
         boot: identity.boot,
     };
-    let mut store = if enabled {
-        Store::open(
-            &File::open(root)?,
-            Location::Runtime,
-            settings,
-            sys::clock().realtime,
-        )?
-    } else {
-        None
-    };
-    confine(identity.machine, store.is_some())?;
+    let (mut stores, error, retained) =
+        Stores::open(settings, enabled, identity.stable, transition)?;
+    confine(identity.machine, stores.active.is_some(), stores.persistent)?;
+    if error != 0 {
+        respond(
+            fd,
+            Response::Warning(format!(
+                "journal flush incomplete, retaining runtime history: {}",
+                io::Error::from_raw_os_error(error)
+            )),
+        )?;
+    } else if !retained.is_empty() {
+        respond(
+            fd,
+            Response::Warning(format!(
+                "journal flush left {} files in /run/log/journal/{}: {:?}",
+                retained.len(),
+                identity.machine,
+                retained
+            )),
+        )?;
+    }
+    if stores.active.as_ref().is_some_and(|s| s.sealing_keys) {
+        respond(
+            fd,
+            Response::Warning("journal sealing keys present, new files are unsealed".into()),
+        )?;
+    }
+    send_wait(
+        fd,
+        &Control {
+            id: transition,
+            op: Operation::Opened,
+            error,
+            persistent: stores.persistent,
+        }
+        .encode(),
+    )?;
     let mut decoded: Option<Decoded> = None;
     let mut decoder = Decoder::default();
     let mut buf = vec![0; FRAME];
     loop {
         let now = sys::clock();
         let mut timeout = -1;
-        if let Some(store) = &mut store {
-            store.poll(now)?;
-            if let Some(left) = store.wait(now) {
+        if let Some(store) = &mut stores.active {
+            if let Err(e) = store.poll(now) {
+                if !stores.persistent {
+                    return Err(e);
+                }
+                stores.fallback()?;
+                send_wait(
+                    fd,
+                    &Control {
+                        id: 0,
+                        op: Operation::Opened,
+                        error: errno(e),
+                        persistent: false,
+                    }
+                    .encode(),
+                )?;
+            } else if let Some(left) = store.wait(now) {
                 timeout = left.div_ceil(1000).min(i32::MAX as u64) as i32;
             }
         }
         wait(fd, libc::POLLIN, timeout)?;
-        let message = sys::receive(fd, &mut buf)?;
+        let message = match sys::receive(fd, &mut buf) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            other => other?,
+        };
         if message.truncated || message.length == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -255,8 +307,18 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool) -> io::Result<()> {
         if !message.descriptors.is_empty() {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        if let Some(request) = Control::parse(packet)? {
+            if stores.control(fd, request)? {
+                // Do not let SIGCHLD overtake the switch result. The parent
+                // releases the link as soon as it sees the acknowledgement.
+                wait(fd, libc::POLLIN, 5000)?;
+                return Ok(());
+            }
+            continue;
+        }
         let mut acks = Vec::new();
         let mut urgent = false;
+        let persistent = stores.persistent;
         let append = |record: journal::handoff::Message<'_>| {
             let mut ack = Ack {
                 sequence: record.sequence,
@@ -264,7 +326,8 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool) -> io::Result<()> {
                 synced: false,
                 errno: 0,
             };
-            if let Some(store) = &mut store {
+            let mut retry = stores.persistent;
+            while let Some(store) = &mut stores.active {
                 match store.append(
                     record.sequence,
                     record.clock,
@@ -280,9 +343,18 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool) -> io::Result<()> {
                         }
                     }
                     Err(WriteError::Format(_)) => ack.errno = libc::E2BIG,
+                    Err(WriteError::Io(e)) if retry => {
+                        retry = false;
+                        ack.errno = errno(e);
+                        if stores.fallback().is_ok() {
+                            continue;
+                        }
+                    }
                     Err(WriteError::Io(e)) => ack.errno = errno(e),
                 }
-            } else {
+                break;
+            }
+            if stores.active.is_none() {
                 ack.errno = libc::ENODEV
             }
             acks.push(ack);
@@ -300,13 +372,18 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool) -> io::Result<()> {
             decoder.receive(packet, append)?
         };
         if closed {
-            let result = store
+            let result = stores
+                .active
                 .as_mut()
                 .map_or(Ok(()), |s| s.sync(sys::clock().realtime));
             return respond(fd, Response::Closed(result.err().map_or(0, errno)));
         }
+        // A maintenance error after publication must not replay the entry.
+        if acks.iter().any(|a| a.published && a.errno != 0) {
+            stores.fallback()?;
+        }
         if let Some(last) = acks.last_mut() {
-            if let Some(store) = &mut store {
+            if let Some(store) = &mut stores.active {
                 let now = sys::clock().realtime;
                 let result = if urgent {
                     store.sync(now)
@@ -315,8 +392,29 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool) -> io::Result<()> {
                 };
                 match result {
                     Ok(()) => last.synced = urgent && last.published,
-                    Err(e) => last.errno = errno(e),
+                    Err(e) => {
+                        last.errno = errno(e);
+                        stores.fallback()?;
+                    }
                 }
+            }
+            if let Some(error) = stores.active.as_mut().and_then(|s| s.take_acl_warning()) {
+                respond(
+                    fd,
+                    Response::Warning(format!("journal ACL fallback: {error}")),
+                )?;
+            }
+            if persistent && !stores.persistent {
+                send_wait(
+                    fd,
+                    &Control {
+                        id: 0,
+                        op: Operation::Opened,
+                        error: libc::EIO,
+                        persistent: false,
+                    }
+                    .encode(),
+                )?;
             }
             respond(fd, Response::Batch(acks))?;
         }

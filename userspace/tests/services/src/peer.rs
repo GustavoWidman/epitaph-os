@@ -57,6 +57,9 @@ fn main() -> ExitCode {
         ["journal"] => journal(),
         ["writer"] => writer::run(),
         ["passed"] => writer::passed(),
+        ["barrier"] => writer::barrier(),
+        ["journal-permissions"] => writer::journal_parameters(false),
+        ["journal-slots"] => writer::user_slots(),
         ["shared"] => shared(),
         ["keep"] => keep(),
         _ => Err(io::Error::other(

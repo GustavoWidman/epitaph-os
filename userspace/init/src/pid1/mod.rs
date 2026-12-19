@@ -86,6 +86,7 @@ enum Source {
     VarlinkListener(OwnedFd),
     VarlinkPeer(Box<varlink::Peer>),
     Control(OwnedFd),
+    JournalListener(OwnedFd),
     Client(Box<Client>),
     /// A descriptor of a socket unit, which [`Init::sockets`] owns.
     Socket(UnitId),
@@ -328,6 +329,12 @@ impl Init {
         // SAFETY: no pointers.
         sys::check(unsafe { libc::listen(control.as_raw_fd(), 16) })?;
         self.add(Source::Control(control))?;
+        if self.log.writer.is_some() {
+            let path = "/run/systemd/journal/io.systemd.journal";
+            let listener = sys::public_listener(|| sockets::unix(path, libc::SOCK_STREAM))?;
+            fs::set_permissions(path, PermissionsExt::from_mode(0o666))?;
+            self.add(Source::JournalListener(listener))?;
+        }
         // The manager's own tools do not need the private socket, so a
         // failure to bind it leaves the system running without it.
         match bus::listen() {
@@ -369,6 +376,7 @@ impl Init {
             | Source::Streams(fd)
             | Source::BusListener(fd)
             | Source::VarlinkListener(fd)
+            | Source::JournalListener(fd)
             | Source::Control(fd)
             | Source::Executed { pipe: fd, .. } => (fd, libc::EPOLLIN),
             Source::Idle => (&self.idle.as_ref().expect("open").manager, libc::EPOLLIN),
@@ -432,6 +440,7 @@ impl Init {
         }
         self.catch_up();
         self.serve_readers();
+        self.drive_controls();
         self.drive_writer();
     }
 
@@ -489,6 +498,7 @@ impl Init {
             return;
         };
         let mut keep = true;
+        let journal_link = matches!(source, Source::JournalListener(_));
         match &mut source {
             Source::JournalWriter(fd) => keep = self.writer_ready(fd, events),
             Source::Signals(fd) => {
@@ -555,12 +565,13 @@ impl Init {
                 self.sources.insert(token, source);
                 return self.serve_varlink(token, events);
             }
-            Source::Control(fd) => {
+            Source::Control(fd) | Source::JournalListener(fd) => {
                 while let Ok(socket) = sys::accept(fd, libc::SOCK_NONBLOCK) {
                     if self.clients().count() >= CONNECTIONS_MAX {
                         continue;
                     }
-                    if let Ok(client) = Client::new(socket) {
+                    if let Ok(mut client) = Client::new(socket) {
+                        client.journal_link = journal_link;
                         self.add_or_say(Source::Client(Box::new(client)));
                     }
                 }
@@ -818,8 +829,29 @@ impl Init {
                 };
                 return client.answer(&reply);
             }
+            if let Some(writer) = self.log.writer.as_mut().filter(|w| w.enabled) {
+                use journal::handoff::Operation::*;
+                if let [arg] = arguments {
+                    let request = match arg.as_str() {
+                        "--sync" if !client.is_root => Some(Publish),
+                        "--sync" => Some(Sync),
+                        "--offline" if client.journal_link => Some(Sync),
+                        "--publish" if client.journal_link => Some(Publish),
+                        "--flush" => Some(Flush),
+                        "--rotate" => Some(Rotate),
+                        "--relinquish-var" | "--smart-relinquish-var" => Some(Relinquish),
+                        _ => None,
+                    };
+                    if let Some(op) = request {
+                        return writer.request(token, client, op);
+                    }
+                }
+            }
             match Reading::parse(arguments, &self.host.boot_id, sys::clock().realtime) {
                 Err(problem) => client.answer(&Reply::refused(problem)),
+                Ok(None) if self.log.writer.as_ref().is_some_and(|w| w.enabled) => {
+                    client.answer(&Reply::refused("Invalid parameter"))
+                }
                 Ok(None) => client.answer(&Reply::default()),
                 Ok(Some(_)) if !client.can_read_journal() => {
                     client.answer(&Reply::refused("Access denied: the journal requires root or membership in systemd-journal."));

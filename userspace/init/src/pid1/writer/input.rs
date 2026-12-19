@@ -36,6 +36,9 @@ pub(super) struct Inputs {
     reject: bool,
     admitting: Option<u64>,
     pub rejected: u64,
+    // Only queue overflow and interrupted admissions leave an unknown gap.
+    // Malformed descriptors are rejected before admission.
+    pub lost: u64,
 }
 
 impl Supervisor {
@@ -43,6 +46,7 @@ impl Supervisor {
         let inputs = &mut self.inputs;
         if inputs.pending.len() >= 8 || !self.queue.reserve(CHARGE) {
             inputs.rejected += 1;
+            inputs.lost += 1;
             return;
         }
         inputs.next += 1;
@@ -58,6 +62,7 @@ impl Supervisor {
 
     pub(super) fn cancel_inputs(&mut self) {
         self.inputs.rejected += self.inputs.pending.len() as u64;
+        self.inputs.lost += self.inputs.pending.len() as u64;
         for _ in self.inputs.pending.drain(..) {
             self.queue.release(CHARGE)
         }

@@ -29,6 +29,14 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
         println!("systemd 262 (262.2)\n+EPITAPH +SECCOMP default-hierarchy=unified");
         return 0;
     }
+    if name == "journalctl" && matches!(arguments, [arg] if arg == "--smart-relinquish-var") {
+        if let (Some(root), Some(journal)) = (mount_id(c"/"), mount_id(c"/var/log/journal")) {
+            if root == journal {
+                return 0;
+            }
+        }
+        return ask(name, &["--relinquish-var".into()]);
+    }
     // Only the default journal lives in PID 1. Let the packaged reader
     // open journal files with the caller's own credentials.
     if name == "journalctl"
@@ -72,4 +80,27 @@ fn systemctl(name: &str, arguments: &[String]) -> i32 {
         .chain(arguments.iter().cloned())
         .collect();
     ask("systemctl", &arguments)
+}
+
+/// Smart relinquish is a client decision. Only a separate journal mount
+/// needs to be released before the root filesystem goes away.
+fn mount_id(path: &std::ffi::CStr) -> Option<u64> {
+    const MOUNT: u32 = 0x1000;
+    let mut stat = std::mem::MaybeUninit::<abi::Statx>::zeroed();
+    // SAFETY: statx writes a complete fixed-size struct on success.
+    unsafe {
+        if libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            MOUNT,
+            stat.as_mut_ptr(),
+        ) != 0
+        {
+            return None;
+        }
+        let stat = stat.assume_init();
+        (stat.stx_mask & MOUNT != 0).then_some(stat.stx_mnt_id)
+    }
 }
