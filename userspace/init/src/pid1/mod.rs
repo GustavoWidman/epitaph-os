@@ -208,6 +208,7 @@ impl Init {
             libc::umask(0o022);
         }
         let mut problems = setup::mount_kernel_filesystems();
+        setup::datagram_queues();
         std::env::set_current_dir("/")?;
         // What a child inherits is /dev/null, or it has not set it up.
         let null = fs::OpenOptions::new()

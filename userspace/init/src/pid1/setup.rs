@@ -19,6 +19,16 @@ use super::directories::make_directories;
 use super::paths::is_mount_point;
 use crate::sys;
 
+/// Linux takes the datagram queue length at socket creation. The byte
+/// buffer alone does not let a burst of small notifications or journal
+/// records through. Leave larger limits and read-only systems alone.
+pub fn datagram_queues() {
+    const PATH: &str = "/proc/sys/net/unix/max_dgram_qlen";
+    if read_line(PATH).parse::<u32>().is_ok_and(|n| n < 512) {
+        let _ = fs::write(PATH, "512\n");
+    }
+}
+
 /// Mounts what the kernel offers, unless it is there already.
 pub fn mount_kernel_filesystems() -> Vec<String> {
     use libc::{MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_STRICTATIME};
