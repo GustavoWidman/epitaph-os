@@ -71,6 +71,12 @@ impl Layout {
         Ok(layout)
     }
 
+    /// Unlimited files use a finite sizing hint for the DATA table.
+    pub fn table_limit(mut self, bytes: u64) -> Self {
+        self.buckets = self.buckets.min((bytes / 576).max(2047) as usize);
+        self
+    }
+
     pub fn minimum(&self) -> usize {
         (DATA_TABLE + self.buckets * HASH_ITEM).next_multiple_of(self.page)
     }

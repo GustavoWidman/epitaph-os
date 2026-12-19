@@ -67,6 +67,9 @@ fn main() {
     let directory = File::open(dir).unwrap();
     if args.get(3).is_some_and(|mode| mode == "history") {
         history(Path::new(dir), reader, &identity);
+        let pressure = Path::new(dir).join("pressure");
+        fs::create_dir(&pressure).unwrap();
+        vacuum(&pressure, &identity);
         return;
     }
     let path = Path::new(dir).join("system.journal");
@@ -276,4 +279,90 @@ fn history(dir: &Path, reader: &str, identity: &Identity) {
     assert_eq!(run(reader, &[&file, "-o", "cat"]), b"item-2\n");
     run(reader, &[&file, "--verify"]);
     assert_eq!(fs::read(old).unwrap(), before);
+}
+
+fn vacuum(dir: &Path, identity: &Identity) {
+    use journal::config::Limits;
+    use journal::directory::{Directory, Target};
+    use journal::vacuum::{filesystem, page_size};
+    use std::os::unix::fs::MetadataExt;
+    let fd = File::open(dir).unwrap();
+    let directory = Directory::new(fd.try_clone().unwrap(), identity.machine).unwrap();
+    let (total, available) = filesystem(&fd).unwrap();
+    assert!(total >= available && available > LIMIT);
+    let mut metrics = Limits {
+        max_files: Some(2),
+        max_size: Some(LIMIT),
+        ..Limits::default()
+    }
+    .resolve(total, 0, page_size().unwrap());
+    let create = || {
+        Writer::create_with(
+            &fd,
+            "system.journal",
+            identity.machine,
+            identity.boot,
+            LIMIT,
+            Some(metrics),
+            |_| Ok(()),
+        )
+        .unwrap()
+    };
+    let archive = |n, t| {
+        dir.join(format!(
+            "system@{}-{n:016x}-{t:016x}.journal",
+            identity.boot
+        ))
+    };
+    for (n, t) in [(1, 12), (2, 10), (3, 11)] {
+        let mut file = create();
+        file.append(
+            n,
+            Clock {
+                realtime: t,
+                monotonic: n,
+            },
+            [b"MESSAGE=x".as_slice()],
+        )
+        .unwrap();
+        assert!(!file.needs_rotation(t + 5, 5));
+        assert!(file.needs_rotation(t + 6, 5));
+        directory.rotate(Target::System, file, t).unwrap();
+    }
+    let active = create();
+    let bytes: u64 = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().blocks() * 512)
+        .sum();
+    assert_eq!(directory.usage().unwrap().used, bytes);
+    assert!(bytes > 0);
+    let first = archive(1, 12);
+    let second = archive(2, 10);
+    let third = archive(3, 11);
+    let usage = directory
+        .vacuum(&metrics, 12, 10, |name| first.file_name().unwrap() == name)
+        .unwrap();
+    assert_eq!(usage.files, 2);
+    assert!(first.exists() && !second.exists() && !third.exists());
+    assert_eq!(
+        directory
+            .vacuum(&metrics, 12, 10, |_| false)
+            .unwrap()
+            .next_expiry,
+        Some(23)
+    );
+    assert_eq!(
+        directory.vacuum(&metrics, 23, 10, |_| false).unwrap().files,
+        1
+    );
+    assert!(!first.exists());
+    drop(active);
+    let active = dir.join("system.journal");
+    fs::write(dir.join("unrecognized.journal"), b"keep").unwrap();
+    metrics.max_files = 1;
+    assert_eq!(
+        directory.vacuum(&metrics, 100, 1, |_| false).unwrap().files,
+        2
+    );
+    assert!(active.exists());
 }

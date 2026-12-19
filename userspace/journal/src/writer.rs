@@ -16,6 +16,9 @@ pub trait Storage {
     fn bytes(&self) -> &[u8];
     fn bytes_mut(&mut self) -> &mut [u8];
     fn grow(&mut self, size: usize) -> io::Result<()>;
+    fn reserve(&mut self, _required: usize, preferred: usize) -> io::Result<()> {
+        self.grow(preferred)
+    }
     fn sync(&self) -> io::Result<()>;
     fn notify(&self) -> io::Result<()>;
 }
@@ -51,7 +54,7 @@ impl<S: Storage> Writer<S> {
         if !storage.bytes().is_empty() {
             return Err(Error::Invalid.into());
         }
-        storage.grow(layout.minimum())?;
+        storage.reserve(layout.minimum(), layout.minimum())?;
         layout.initialize(storage.bytes_mut())?;
         storage.sync()?;
         Ok(Self {
@@ -103,7 +106,7 @@ impl<S: Storage> Writer<S> {
                 .max(append.end())
                 .next_multiple_of(layout.page_size())
                 .min(layout.limit());
-            self.storage.grow(size)?;
+            self.storage.reserve(append.end(), size)?;
         }
         let cursor = self.encoder.publish(self.storage.bytes_mut(), append)?;
         self.changed = true;
