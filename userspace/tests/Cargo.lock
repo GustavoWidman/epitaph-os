@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.154.0"
+version = "0.155.0"
 
 [[package]]
 name = "bitflags"
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "dbus"
-version = "0.154.0"
+version = "0.155.0"
 
 [[package]]
 name = "debug"
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "epitaph"
-version = "0.154.0"
+version = "0.155.0"
 dependencies = [
  "abi",
 ]
