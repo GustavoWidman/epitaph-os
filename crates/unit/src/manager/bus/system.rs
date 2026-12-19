@@ -261,6 +261,16 @@ impl SystemBus {
         self.senders.values().map(|s| s.client)
     }
 
+    /// A client such as systemd-run can hold a unit with AddRef and
+    /// listen for its changes without subscribing to the whole manager.
+    pub fn tracks<F: Files>(&self, manager: &Manager<F>, action: &Action) -> bool {
+        let Action::UnitChanged(id) = action else {
+            return false;
+        };
+        self.clients()
+            .any(|client| manager.references.contains_key(&(*id, client)))
+    }
+
     pub fn wants(&self, action: &Action, requester: Option<u64>) -> bool {
         !self.subscribers.is_empty()
             || match action {
