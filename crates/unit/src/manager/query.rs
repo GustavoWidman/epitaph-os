@@ -389,6 +389,10 @@ fn limits(resources: &Resources) -> Vec<(&'static str, String)> {
         ("MemoryMax", limit(resources.memory_max)),
         ("TasksAccounting", flag(resources.tasks_accounting)),
         ("TasksMax", limit(resources.tasks_max.unwrap_or(INFINITY))),
+        (
+            "DevicePolicy",
+            resources.devices.policy.as_str().to_string(),
+        ),
         ("OOMPolicy", resources.oom_policy().as_str().to_string()),
         ("Delegate", flag(resources.delegate.is_some())),
         ("DelegateControllers", delegated.join(" ")),

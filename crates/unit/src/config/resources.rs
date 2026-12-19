@@ -1,10 +1,11 @@
 //! What a unit may use of the machine: the settings `systemd.resource-control(5)`
 //! describes, which the kernel keeps through the unit's cgroup.
 
-use super::{flag, span, Outcome};
-use crate::name::Kind;
+use super::{flag, span, Outcome, Scope};
+use crate::name::{normalize_path, Kind};
 use crate::specifier::Host;
 use crate::value::{self, Usec, INFINITY, MSEC, SEC};
+use crate::words;
 
 /// A part of the kernel that limits and counts one kind of resource. A group
 /// has one if every group above hands it down.
@@ -53,6 +54,7 @@ pub struct Resources {
     /// The part of the CPUs it gets when others want them too, of 100 each.
     pub cpu_weight: Option<u64>,
     pub ip: IpFilter,
+    pub devices: DeviceFilter,
     /// The CPU time it gets per second.
     pub cpu_quota: Usec,
     /// How often it gets its part of that.
@@ -78,6 +80,7 @@ impl Default for Resources {
         Resources {
             cpu_weight: None,
             ip: IpFilter::default(),
+            devices: DeviceFilter::default(),
             cpu_quota: INFINITY,
             cpu_period: 100 * MSEC,
             memory_high: INFINITY,
@@ -106,8 +109,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "DefaultMemoryLow",
     "DefaultMemoryMin",
     "DelegateNamespaces",
-    "DeviceAllow",
-    "DevicePolicy",
     "DisableControllers",
     "IOAccounting",
     "IODeviceLatencyTargetSec",
@@ -152,8 +153,9 @@ impl Resources {
         key: &str,
         value: &str,
         kind: Kind,
-        host: &Host,
+        scope: &Scope<'_>,
     ) -> Result<Outcome, String> {
+        let host = scope.host();
         if NOT_APPLIED.binary_search(&key).is_ok() {
             return Ok(match super::asks_nothing(value) {
                 true => Outcome::Applied,
@@ -167,6 +169,15 @@ impl Resources {
             None => Err("not an amount of memory".to_string()),
         };
         match key {
+            "DevicePolicy" => {
+                self.devices.policy = match value {
+                    "auto" => DevicePolicy::Auto,
+                    "closed" => DevicePolicy::Closed,
+                    "strict" => DevicePolicy::Strict,
+                    _ => return Err("not auto, closed or strict".to_string()),
+                };
+            }
+            "DeviceAllow" => return self.set_device_allow(value, scope),
             "IPAddressDeny" | "IPAddressAllow" => {
                 let list = if key == "IPAddressDeny" {
                     &mut self.ip.deny
@@ -278,6 +289,44 @@ impl Resources {
                 self.subgroup = Some(value.to_string()).filter(|name| !name.is_empty());
             }
             _ => return Ok(Outcome::Unknown),
+        }
+        Ok(Outcome::Applied)
+    }
+
+    fn set_device_allow(&mut self, value: &str, scope: &Scope<'_>) -> Result<Outcome, String> {
+        if value.is_empty() {
+            self.devices.allow.clear();
+            return Ok(Outcome::Applied);
+        }
+        let mut words = words::Words::new(value);
+        let Some(first) = words.next_word().map_err(|error| error.to_string())? else {
+            self.devices.allow.clear();
+            return Ok(Outcome::Applied);
+        };
+        let resolved = scope.expand(&first.text)?;
+        let target = if let Some(name) = resolved.strip_prefix("block-") {
+            DeviceTarget::Block(name.to_string())
+        } else if let Some(name) = resolved.strip_prefix("char-") {
+            DeviceTarget::Char(name.to_string())
+        } else {
+            let path = normalize_path(&resolved)
+                .filter(|path| {
+                    path.starts_with("/dev/") || path.starts_with("/run/systemd/inaccessible/")
+                })
+                .ok_or("not a device node path")?;
+            DeviceTarget::Path(path)
+        };
+        let rights = words.rest().trim_start();
+        let access = DeviceAccess::parse(rights).ok_or("not device rights (r, w, m)")?;
+        if let Some(existing) = self
+            .devices
+            .allow
+            .iter_mut()
+            .find(|rule| rule.target == target)
+        {
+            existing.access = access;
+        } else {
+            self.devices.allow.push(DeviceRule { target, access });
         }
         Ok(Outcome::Applied)
     }
@@ -407,6 +456,102 @@ fn amount(value: &str, all: u64) -> Option<u64> {
 pub struct IpFilter {
     pub allow: Vec<(std::net::IpAddr, u8)>,
     pub deny: Vec<(std::net::IpAddr, u8)>,
+}
+
+/// `DevicePolicy=`: how a unit's cgroup filters device access.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DevicePolicy {
+    /// Allows all devices unless `DeviceAllow=` is set, in which case the
+    /// implicit pseudo-devices and the allow list apply.
+    #[default]
+    Auto,
+    /// Allows the implicit pseudo-devices and any `DeviceAllow=` entries.
+    Closed,
+    /// Allows only what `DeviceAllow=` lists.
+    Strict,
+}
+
+impl DevicePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DevicePolicy::Auto => "auto",
+            DevicePolicy::Closed => "closed",
+            DevicePolicy::Strict => "strict",
+        }
+    }
+}
+
+/// Device access permissions, matching Linux's `BPF_DEVCG_ACC_*` bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceAccess(u8);
+
+impl DeviceAccess {
+    pub const MKNOD: u8 = 1;
+    pub const READ: u8 = 2;
+    pub const WRITE: u8 = 4;
+    pub const ALL: DeviceAccess = DeviceAccess(Self::MKNOD | Self::READ | Self::WRITE);
+
+    pub const fn from_bits(bits: u8) -> DeviceAccess {
+        DeviceAccess(bits & Self::ALL.0)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub fn is_all(self) -> bool {
+        self.0 == Self::ALL.0
+    }
+
+    /// Parses a combination of `r`, `w`, and `m`. An empty string means all
+    /// three (`rwm`), as in systemd's `DeviceAllow=`.
+    pub fn parse(text: &str) -> Option<DeviceAccess> {
+        if text.is_empty() {
+            return Some(DeviceAccess::ALL);
+        }
+        let mut bits = 0u8;
+        for byte in text.bytes() {
+            match byte {
+                b'r' => bits |= Self::READ,
+                b'w' => bits |= Self::WRITE,
+                b'm' => bits |= Self::MKNOD,
+                _ => return None,
+            }
+        }
+        Some(DeviceAccess(bits))
+    }
+}
+
+/// What a `DeviceAllow=` entry names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceTarget {
+    /// A normalized path under `/dev/` or `/run/systemd/inaccessible/`.
+    Path(String),
+    /// `char-<pattern>`: `*`, a major number, or a `/proc/devices` pattern.
+    Char(String),
+    /// `block-<pattern>`: `*`, a major number, or a `/proc/devices` pattern.
+    Block(String),
+}
+
+/// One `DeviceAllow=` rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceRule {
+    pub target: DeviceTarget,
+    pub access: DeviceAccess,
+}
+
+/// `DevicePolicy=` and `DeviceAllow=` settings of a unit's cgroup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceFilter {
+    pub policy: DevicePolicy,
+    pub allow: Vec<DeviceRule>,
+}
+
+impl DeviceFilter {
+    /// Whether this unit needs a cgroup device BPF program.
+    pub fn is_active(&self) -> bool {
+        self.policy != DevicePolicy::Auto || !self.allow.is_empty()
+    }
 }
 
 fn prefix_address(word: &str) -> Option<(std::net::IpAddr, u8)> {
