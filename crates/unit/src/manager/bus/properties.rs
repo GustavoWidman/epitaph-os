@@ -200,7 +200,11 @@ impl<F: Files> Manager<F> {
         if let Some(env) = inputs.environment {
             all.push(property(
                 "Environment",
-                strings(env.iter().map(|(key, value)| format!("{key}={value}"))),
+                strings(
+                    self.service_environment(env)
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}")),
+                ),
             ));
         }
         all

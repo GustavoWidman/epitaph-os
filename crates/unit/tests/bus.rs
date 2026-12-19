@@ -663,6 +663,54 @@ mod calls {
     }
 
     #[test]
+    fn environment_changes_are_atomic_and_overlay_service_defaults() {
+        let mut world = worker();
+        let defaults = Environment::from([("LANG".into(), "C".into())]);
+        let get = Message::method_call(8, ROOT, "Get")
+            .interface(PROPERTIES)
+            .body(vec![string(MANAGER), string("Environment")]);
+        let set = manager(
+            "SetEnvironment",
+            vec![strings(&["LANG=en", "X=a=b", "LISTEN_PID=1"])],
+        );
+        assert_eq!(answer(&mut world, set).header.kind, Kind::MethodReturn);
+        assert_eq!(
+            answer(&mut world, get.clone()).body,
+            [Value::Variant(Box::new(strings(&["LANG=en", "X=a=b"])))]
+        );
+        for bad in [&["X=one", "X=two"][..], &["invalid-name=v"], &["Y"]] {
+            error(
+                &mut world,
+                manager(
+                    "UnsetAndSetEnvironment",
+                    vec![strings(&["LANG"]), strings(bad)],
+                ),
+                Error::InvalidArgs,
+            );
+        }
+        error(
+            &mut world,
+            manager("UnsetEnvironment", vec![strings(&["X", "X"])]),
+            Error::InvalidArgs,
+        );
+        assert_eq!(world.manager.service_environment(&defaults)["LANG"], "en");
+        let unset = manager("UnsetEnvironment", vec![strings(&["LANG", "X=a"])]);
+        assert_eq!(answer(&mut world, unset).header.kind, Kind::MethodReturn);
+        assert_eq!(world.manager.service_environment(&defaults)["LANG"], "C");
+        assert_eq!(world.manager.service_environment(&defaults)["X"], "a=b");
+        let both = manager(
+            "UnsetAndSetEnvironment",
+            vec![strings(&["X=a=b", "Y"]), strings(&["Y="])],
+        );
+        assert_eq!(answer(&mut world, both).header.kind, Kind::MethodReturn);
+        answer(&mut world, manager("Reload", vec![]));
+        assert_eq!(
+            answer(&mut world, get).body,
+            [Value::Variant(Box::new(strings(&["Y="])))]
+        );
+    }
+
+    #[test]
     fn job_reply_precedes_completion_and_changes_carry_values() {
         let mut world = worker();
         let name = string("worker.service");

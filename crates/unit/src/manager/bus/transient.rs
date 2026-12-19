@@ -56,7 +56,7 @@ fn string(value: &Value) -> Result<&str, Failure> {
     Ok(s)
 }
 
-fn strings(value: &Value) -> Result<Vec<&str>, Failure> {
+pub(super) fn strings(value: &Value) -> Result<Vec<&str>, Failure> {
     let Array(sig, values) = value else {
         return Err(invalid());
     };

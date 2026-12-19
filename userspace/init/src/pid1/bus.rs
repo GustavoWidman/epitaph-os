@@ -467,7 +467,7 @@ impl Init {
             pid,
             resolve: &|id| super::cgroups::resolve(id, &descriptors),
             unit_of: &|manager, pid| unit_behind(&self.children, manager, pid),
-            environment: self.programs.environment(),
+            environment: &self.environment,
             measure: &|name| {
                 (
                     self.cgroups.usage(name),

@@ -7,6 +7,7 @@
 //! [`Manager::deadline`] is when the next call is due at the latest.
 
 pub mod bus;
+mod environment;
 mod job;
 mod kill;
 mod mount;
@@ -585,6 +586,7 @@ struct Entry {
 
 pub struct Manager<F> {
     loader: Loader<F>,
+    client_environment: crate::words::Environment,
     units: Vec<Entry>,
     names: HashMap<Name, UnitId>,
     jobs: BTreeMap<JobId, Job>,
@@ -611,6 +613,7 @@ impl<F: Files> Manager<F> {
     pub fn new(loader: Loader<F>, clock: Clock, seed: u64) -> Manager<F> {
         Manager {
             loader,
+            client_environment: BTreeMap::new(),
             units: Vec::new(),
             names: HashMap::new(),
             jobs: BTreeMap::new(),

@@ -584,6 +584,20 @@ fn systemctl_reads_verbs_names_and_options() {
         Ok(Call::System(EmergencyAction::RebootForce))
     );
     assert_eq!(call("reset-failed"), Ok(Call::ResetFailed(Vec::new())));
+    for (line, unset) in [
+        ("set-environment X=y", false),
+        ("unset-environment X=y", true),
+    ] {
+        let command = call(line).unwrap();
+        assert!(command.changes_state());
+        assert_eq!(
+            command,
+            Call::Environment {
+                unset,
+                items: vec!["X=y".into()]
+            }
+        );
+    }
     assert_eq!(call("daemon-reload"), Ok(Call::DaemonReload));
     for (line, problem) in [
         ("start", "Too few arguments."),
