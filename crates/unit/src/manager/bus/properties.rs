@@ -245,7 +245,7 @@ impl<F: Files> Manager<F> {
         if view == View::Bus {
             all.extend([
                 property("Following", string("")),
-                property("Transient", Bool(false)),
+                property("Transient", Bool(config.transient)),
                 property("RefuseManualStart", Bool(config.refuse_manual_start)),
                 property("RefuseManualStop", Bool(config.refuse_manual_stop)),
             ]);

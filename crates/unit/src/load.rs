@@ -8,9 +8,16 @@ use crate::config::{Body, Dep, Load, Source, Unit};
 use crate::name::{Kind, Name};
 use crate::specifier::Host;
 
+pub const PERSISTENT_CONTROL: &str = "/etc/systemd/system.control";
+pub const RUNTIME_CONTROL: &str = "/run/systemd/system.control";
+pub const TRANSIENT: &str = "/run/systemd/transient";
+
 /// The directories unit files are in, the first winning. What generators
 /// write comes before, between and after the units people and packages wrote.
-pub const SEARCH_PATH: [&str; 8] = [
+pub const SEARCH_PATH: [&str; 11] = [
+    PERSISTENT_CONTROL,
+    RUNTIME_CONTROL,
+    TRANSIENT,
     "/run/systemd/generator.early",
     "/etc/systemd/system",
     "/run/systemd/system",
@@ -38,6 +45,8 @@ pub struct Loader<F> {
     host: Host,
     paths: Vec<String>,
     index: OnceCell<Index>,
+    /// Files the manager is about to ask the supervisor to write.
+    staged: Vec<Source>,
     provided: &'static [&'static str],
 }
 
@@ -61,6 +70,7 @@ impl<F: Files> Loader<F> {
             host,
             paths,
             index: OnceCell::new(),
+            staged: Vec::new(),
             provided: &[],
         }
     }
@@ -101,6 +111,28 @@ impl<F: Files> Loader<F> {
         }
     }
 
+    /// Read a whole batch together, including dependencies between files
+    /// in the batch. After loading, give the files back to the supervisor.
+    pub(crate) fn stage(&mut self, files: Vec<Source>) -> Vec<Source> {
+        self.rescan();
+        std::mem::replace(&mut self.staged, files)
+    }
+
+    fn list(&self, path: &str) -> Vec<String> {
+        let mut names = self.files.list(path);
+        if !self.staged.is_empty() {
+            let prefix = format!("{path}/");
+            for file in &self.staged {
+                if let Some(rest) = file.path.strip_prefix(&prefix) {
+                    names.push(rest.split_once('/').map_or(rest, |(name, _)| name).into());
+                }
+            }
+            names.sort_unstable();
+            names.dedup();
+        }
+        names
+    }
+
     fn stamps(&self) -> Vec<u128> {
         self.paths
             .iter()
@@ -117,7 +149,7 @@ impl<F: Files> Loader<F> {
                 aliases: HashMap::new(),
             };
             for (dir, path) in self.paths.iter().enumerate() {
-                for name in self.files.list(path) {
+                for name in self.list(path) {
                     index.entries.entry(name).or_default().push(dir);
                 }
             }
@@ -132,6 +164,9 @@ impl<F: Files> Loader<F> {
                     continue;
                 }
                 let path = format!("{}/{name}", self.paths[dirs[0]]);
+                if self.staged.iter().any(|file| file.path == path) {
+                    continue;
+                }
                 let Some(target) = self.files.link(&path) else {
                     continue;
                 };
@@ -257,6 +292,9 @@ impl<F: Files> Loader<F> {
     }
 
     fn read(&self, path: &str) -> Option<String> {
+        if let Some(file) = self.staged.iter().rev().find(|file| file.path == path) {
+            return Some(file.text.clone());
+        }
         if self.files.link(path).as_deref() == Some("/dev/null") {
             return Some(String::new());
         }
@@ -303,7 +341,7 @@ impl<F: Files> Loader<F> {
         for dir in dirs {
             for &root in entries.get(&dir).into_iter().flatten() {
                 let path = format!("{}/{dir}", self.paths[root]);
-                for file in self.files.list(&path) {
+                for file in self.list(&path) {
                     if file.ends_with(".conf") {
                         let path = format!("{path}/{file}");
                         found.entry(file).or_insert(path);
