@@ -480,3 +480,16 @@ fn ranges_and_forks_keep_holes_and_reservations_across_bitmap_words() {
     table.close_range(129, u32::MAX, false).unwrap();
     assert_eq!(table.open_files().len(), 3);
 }
+
+#[test]
+fn closing_many_descriptors_releases_each_file_once() {
+    let world = world();
+    for fd in 0..80 {
+        assert_eq!(world.open("/null", RDONLY, 0), Ok(fd));
+    }
+    world.files.close_range(7, 74, false).unwrap();
+    assert_eq!(releases(&world), 68);
+    assert_eq!(world.files.open_files().len(), 12);
+    world.files.close_range(0, u32::MAX, false).unwrap();
+    assert_eq!(releases(&world), 80);
+}
