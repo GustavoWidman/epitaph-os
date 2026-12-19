@@ -1,9 +1,10 @@
-# Leaves out the daemons that ask the service manager for things over D-Bus,
-# an interface Epitaph's does not have: logind, which would have it make a
-# scope for each login and keep the login waiting for an answer, and oomd.
+# Leaves out logind, which asks the service manager for a scope for each
+# login, and lingering users, which need user managers. systemd-oomd stays
+# enabled: it subscribes to PID 1 over the io.systemd.ManagedOOM Varlink
+# socket, and its ConditionPathExists=/proc/pressure/* checks keep it off on
+# Epitaph, whose kernel has no pressure stall information.
 { lib, ... }:
 {
   systemd.services.systemd-logind.enable = false;
-  systemd.oomd.enable = false;
   users.manageLingering = lib.mkDefault false;
 }
