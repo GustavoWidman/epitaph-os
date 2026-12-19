@@ -91,6 +91,8 @@ impl Store {
                 let n = left.min(CHUNK as u64) as usize;
                 from.read_exact(&mut buf[..n])?;
                 file.write_all(&buf[..n])?;
+                #[cfg(feature = "crash-test")]
+                crate::crash_point("copy");
                 left -= n as u64;
             }
             file.sync_all()?;

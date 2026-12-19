@@ -12,10 +12,22 @@ pub(super) fn run(
     suites: &Suites,
     flavor: Flavor,
     list: bool,
+    cut: bool,
 ) -> Result<(), String> {
     boots.retain(|b| matches!(b.kind, BootKind::Image(Image::Nixos | Image::NixosSystemd)));
+    if cut {
+        boots.retain(|b| b.kind == BootKind::Image(Image::Nixos));
+    }
     for b in &mut boots {
-        narrow(b, &["journal_reboot".into()]);
+        narrow(
+            b,
+            &[if cut {
+                "journal_crash"
+            } else {
+                "journal_reboot"
+            }
+            .into()],
+        );
     }
     boots.sort_by_key(|b| {
         (
@@ -26,7 +38,11 @@ pub(super) fn run(
     if !list {
         build::build(&boots, suites, flavor)?;
     }
-    let base = workspace_root().join("build/journal-reboot");
+    let base = workspace_root().join(if cut {
+        "build/journal-crash"
+    } else {
+        "build/journal-reboot"
+    });
     let mut passed = 0;
     for first in &boots {
         for second in &boots {
@@ -53,6 +69,16 @@ pub(super) fn run(
                 machine.variant.options = Some(format!("journal.phase={phase}"));
                 let work = root.join(phase);
                 let log = root.join(format!("{phase}.log"));
+                if cut && phase == "write" {
+                    machine.variant.options = Some("journal.phase=cut".into());
+                    let seed = 1
+                        + u64::from(first.kernel == Kernel::Linux)
+                        + 2 * u64::from(second.kernel == Kernel::Linux);
+                    super::crash::cut_journal(&machine, &work, &log, seed)?;
+                    disk::recover_copy(&volume, &work)?;
+                    fs::remove_dir_all(&work).map_err(|e| e.to_string())?;
+                    continue;
+                }
                 let result = boot::run(&machine, &work, &log);
                 if result.interrupted
                     || result.results.is_empty()

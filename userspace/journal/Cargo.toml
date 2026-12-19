@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+crash-test = []
+
 [dependencies]
 siphasher = "1"
 unit = { path = "../../crates/unit" }

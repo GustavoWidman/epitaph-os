@@ -114,6 +114,8 @@ impl<S: Storage> Writer<S> {
                 .min(layout.limit());
             self.storage.reserve(append.end(), size)?;
         }
+        #[cfg(all(target_os = "linux", feature = "crash-test"))]
+        crate::crash_point("append");
         let cursor = self.encoder.publish(self.storage.bytes_mut(), append)?;
         self.changed = true;
         Ok(cursor)
