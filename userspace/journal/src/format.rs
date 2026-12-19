@@ -368,6 +368,22 @@ mod tests {
     }
 
     #[test]
+    fn incompressible_binary_data_keeps_the_original_payload() {
+        let mut layout = layout(1 << 20).unwrap();
+        layout.compress = Some(512);
+        let mut image = vec![0; layout.minimum()];
+        layout.initialize(&mut image).unwrap();
+        let mut plan = Plan::new(&layout, &image).unwrap();
+        // Consecutive words give the block no repeated four-byte runs.
+        let mut field = b"BLOB=".to_vec();
+        field.extend((0..2048u16).flat_map(u16::to_le_bytes));
+        let at = plan.data(&field).unwrap();
+        assert_eq!(plan.read(at + 1, 1), [0]);
+        assert_eq!(plan.read(at + 72, field.len()), field.as_slice());
+        assert_eq!(plan.data(&field).unwrap(), at);
+    }
+
+    #[test]
     fn empty_compact_header_and_tables() {
         let layout = layout(1 << 20).unwrap();
         let mut file = vec![0xff; layout.minimum()];
