@@ -1,8 +1,8 @@
-# What the `server` boot adds to the machine: the services of a server that
-# watches others and runs containers, under systemd with its message bus.
+# What the server boots add to the machine: the services of a server that
+# watches others and runs containers, with a system message bus.
 # Nothing checks their settings before the boot, as that takes programs of the
 # server's on the host that puts it together.
-{ lib, pkgs, ... }:
+{ config, lib, pkgs, ... }:
 {
   networking.useDHCP = lib.mkForce true;
   networking.resolvconf.enable = lib.mkForce true;
@@ -147,7 +147,19 @@
     enable = true;
     disableUpstreamLogging = true;
   };
-  virtualisation.podman.enable = true;
+  virtualisation.podman = {
+    enable = true;
+    # NixOS puts the configured systemd on Podman's PATH for systemd-run.
+    # Both managers use the same systemd-run. Keep its original store path
+    # so the binary cache has the wrapped Podman even with Epitaph as PID 1.
+    package = pkgs.podman // {
+      override = args: pkgs.podman.override (args // {
+        extraPackages = map
+          (pkg: if pkg == config.systemd.package then pkgs.systemd else pkg)
+          args.extraPackages;
+      });
+    };
+  };
   virtualisation.docker.enable = true;
   # A user who runs containers has a range of ids for those inside.
   users.users.visitor.autoSubUidGidRange = true;

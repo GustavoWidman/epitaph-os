@@ -84,7 +84,8 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Nixos
             | Image::NixosLogin
             | Image::NixosSystemd
-            | Image::Server,
+            | Image::Server
+            | Image::ServerEpitaph,
         )
         | BootKind::Crash(_) => (KernelBuild::Default, Initramfs::Disk),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
@@ -245,6 +246,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                         System::Epitaph => Image::Nixos,
                         System::Systemd => Image::NixosSystemd,
                         System::Server => Image::Server,
+                        System::ServerEpitaph => Image::ServerEpitaph,
                     };
                     let tests = files(suites.of(image), &binaries);
                     nixos::build_test_disk(

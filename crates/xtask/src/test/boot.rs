@@ -305,7 +305,11 @@ impl Session {
         let card = match image {
             // For udev to name. What its services ask of the world would
             // leave the host otherwise.
-            Image::Nixos | Image::NixosLogin | Image::NixosSystemd | Image::Server => Some(Card {
+            Image::Nixos
+            | Image::NixosLogin
+            | Image::NixosSystemd
+            | Image::Server
+            | Image::ServerEpitaph => Some(Card {
                 isolated: true,
                 ..Card::default()
             }),

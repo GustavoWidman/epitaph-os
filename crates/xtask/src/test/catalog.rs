@@ -119,12 +119,14 @@ pub(crate) enum Image {
     /// of its own, under systemd. A service of it runs the tests under
     /// `userspace/tests/server`. Only runs when a filter names it.
     Server,
+    /// The server under Epitaph's manager, with the container and monitoring tests.
+    ServerEpitaph,
     /// What a user boots.
     Default,
 }
 
 impl Image {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -150,6 +152,7 @@ impl Image {
         Self::NixosLogin,
         Self::NixosSystemd,
         Self::Server,
+        Self::ServerEpitaph,
         Self::Default,
     ];
 
@@ -180,6 +183,7 @@ impl Image {
             Self::NixosLogin => "nixos-login",
             Self::NixosSystemd => System::Systemd.suite(),
             Self::Server => System::Server.suite(),
+            Self::ServerEpitaph => System::ServerEpitaph.suite(),
             Self::Default => "default",
         }
     }
@@ -209,7 +213,9 @@ impl Image {
             Self::Apps => Some("apps"),
             Self::Debug => Some("debug"),
             Self::Services => Some("services"),
-            Self::Nixos | Self::NixosSystemd | Self::Server => Some(self.as_str()),
+            Self::Nixos | Self::NixosSystemd | Self::Server | Self::ServerEpitaph => {
+                Some(self.as_str())
+            }
             Self::Default | Self::NixosLogin => None,
         }
     }
@@ -225,6 +231,7 @@ impl Image {
                 | Self::NixosLogin
                 | Self::NixosSystemd
                 | Self::Server
+                | Self::ServerEpitaph
         )
     }
 
@@ -270,7 +277,7 @@ impl Image {
             | Self::NixosLogin
             | Self::NixosSystemd => "2G".to_string(),
             Self::User => "1G".to_string(),
-            Self::Server => "3G".to_string(),
+            Self::Server | Self::ServerEpitaph => "3G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             Self::Swap => format!("{SWAP_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
@@ -286,7 +293,9 @@ impl Image {
                 Duration::from_secs(120)
             }
             Self::Hello => Duration::from_secs(660),
-            Self::Apps | Self::Server | Self::Swap => Duration::from_secs(300),
+            Self::Apps | Self::Server | Self::ServerEpitaph | Self::Swap => {
+                Duration::from_secs(300)
+            }
             _ => Duration::from_secs(60),
         }
     }
@@ -302,7 +311,7 @@ impl Image {
             Self::Pressure => Duration::from_secs(30),
             Self::Swap => Duration::from_secs(60),
             Self::Hello => Duration::from_secs(600),
-            Self::Apps | Self::Server => Duration::from_secs(60),
+            Self::Apps | Self::Server | Self::ServerEpitaph => Duration::from_secs(60),
             _ => Duration::from_secs(10),
         }
     }
@@ -312,7 +321,9 @@ impl Image {
     /// last.
     pub(crate) fn idle_timeout(self) -> Duration {
         match self {
-            Self::Nixos | Self::NixosSystemd | Self::Server => Duration::from_secs(90),
+            Self::Nixos | Self::NixosSystemd | Self::Server | Self::ServerEpitaph => {
+                Duration::from_secs(90)
+            }
             _ => self.test_deadline() + Duration::from_secs(5),
         }
     }
@@ -322,8 +333,8 @@ impl Image {
     /// that may be busy.
     pub(crate) fn shutdown_timeout(self) -> Duration {
         match self {
-            // systemd stops every unit of the system first.
-            Self::NixosSystemd | Self::Server => Duration::from_secs(60),
+            // Loki takes about 40 seconds to stop on either server.
+            Self::NixosSystemd | Self::Server | Self::ServerEpitaph => Duration::from_secs(60),
             _ => Duration::from_secs(20),
         }
     }
@@ -350,6 +361,7 @@ impl Image {
             Self::NixosLogin => Some(store_image_path(target, self.as_str())),
             Self::NixosSystemd => Some(nixos::disk_path(target, System::Systemd)),
             Self::Server => Some(nixos::disk_path(target, System::Server)),
+            Self::ServerEpitaph => Some(nixos::disk_path(target, System::ServerEpitaph)),
             Self::Ktest | Self::User | Self::Rust | Self::Nix | Self::Services | Self::Default => {
                 None
             }
@@ -396,6 +408,7 @@ impl Image {
             Self::Services => &[SHUTDOWN_TEST],
             Self::Nixos => &["nixos::fsck"],
             Self::Server => &["server::fsck"],
+            Self::ServerEpitaph => &["server-epitaph::fsck"],
             _ => &[],
         }
     }
@@ -921,6 +934,8 @@ pub(crate) struct Suites {
     pub(crate) nixos: Vec<UserTest>,
     /// The scripts of `userspace/tests/server`.
     pub(crate) server: Vec<UserTest>,
+    /// The scripts of `userspace/tests/server-epitaph`.
+    pub(crate) server_epitaph: Vec<UserTest>,
     /// The scripts of `userspace/tests/services`.
     pub(crate) services: Vec<UserTest>,
 }
@@ -944,6 +959,7 @@ impl Suites {
             debug: suite(None, &dir.join("debug"))?,
             nixos: suite(None, &dir.join("nixos"))?,
             server: suite(None, &dir.join("server"))?,
+            server_epitaph: suite(None, &dir.join("server-epitaph"))?,
             services: suite(None, &dir.join("services"))?,
         })
     }
@@ -963,6 +979,7 @@ impl Suites {
             Image::Services => &self.services,
             Image::Nixos | Image::NixosSystemd => &self.nixos,
             Image::Server => &self.server,
+            Image::ServerEpitaph => &self.server_epitaph,
             Image::Ktest
             | Image::Scsi
             | Image::Nvme
