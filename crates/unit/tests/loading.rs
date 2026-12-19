@@ -537,6 +537,16 @@ fn what_is_unknown_or_has_no_effect_is_said() {
 }
 
 #[test]
+fn skipping_pressure_watches_needs_no_controller() {
+    for resource in ["Memory", "CPU", "IO"] {
+        let key = format!("{resource}PressureWatch");
+        assert!(parse(&format!("{key}=skip")).not_applied().is_empty());
+        assert_eq!(parse(&format!("{key}=yes")).not_applied(), [key]);
+    }
+    assert_eq!(parse("IOWeight=skip").not_applied(), ["IOWeight"]);
+}
+
+#[test]
 fn every_setting_without_effect_is_found() {
     // The table is searched by halves, so it has to be in order.
     for keys in [

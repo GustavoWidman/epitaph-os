@@ -247,7 +247,10 @@ impl Resources {
     ) -> Result<Outcome, String> {
         let host = scope.host();
         if NOT_APPLIED.binary_search(&key).is_ok() {
-            return Ok(match super::asks_nothing(value) {
+            // user@.service sets each pressure watch to skip, which
+            // asks us to leave the pressure environment variables unset.
+            let skip = key.ends_with("PressureWatch") && value == "skip";
+            return Ok(match skip || super::asks_nothing(value) {
                 true => Outcome::Applied,
                 false => Outcome::NotApplied,
             });
