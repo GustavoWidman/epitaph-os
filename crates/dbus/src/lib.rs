@@ -2,9 +2,11 @@
 //! separately. A UnixFd value is an index into that list.
 #![forbid(unsafe_code)]
 
+mod message;
 mod signature;
 mod wire;
 
+pub use message::{field, Header, Kind, Limits, Message};
 pub use signature::Signature;
 pub use wire::{ByteOrder, Reader, Value, Writer};
 
@@ -27,6 +29,12 @@ pub enum Error {
     MessageLength,
     TypeMismatch,
     FdIndex,
+    FdCount,
+    Header,
+    Serial,
+    Field(u8),
+    MissingField(u8),
+    DuplicateField(u8),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
