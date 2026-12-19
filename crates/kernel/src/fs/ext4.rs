@@ -1552,6 +1552,9 @@ impl Unsaved {
 struct Node {
     shared: Arc<Shared>,
     ino: u32,
+    /// The type stays with the inode for its lifetime. A walk asks about
+    /// directories even when it needs nothing else from the transaction.
+    directory: bool,
     /// The inode as the running transaction has it. A regular file's size
     /// there covers only data that reached the disk; `size` is the one
     /// programs see.
@@ -1666,6 +1669,7 @@ impl Node {
         let node = Arc::new_cyclic(|me| Node {
             shared: shared.clone(),
             ino,
+            directory: raw.file_type() == ext4::FileType::Directory,
             size: AtomicU64::new(raw.size),
             raw: SpinLock::new(raw),
             mtime: SpinLock::new(None),
@@ -2011,12 +2015,8 @@ impl Node {
         self.size().div_ceil(PAGE)
     }
 
-    fn is_dir(&self) -> bool {
-        self.raw.lock().file_type() == ext4::FileType::Directory
-    }
-
     fn dir(&self) -> Result<(), Errno> {
-        match self.is_dir() {
+        match self.directory {
             true => Ok(()),
             false => Err(Errno::ENOTDIR),
         }
@@ -2920,7 +2920,7 @@ impl Inode for Node {
     }
 
     fn known(&self) -> Option<&Known> {
-        self.dir().is_ok().then_some(&self.known)
+        self.directory.then_some(&self.known)
     }
 
     fn file_flags(&self) -> Option<u32> {

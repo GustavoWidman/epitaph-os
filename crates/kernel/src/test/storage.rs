@@ -730,6 +730,19 @@ fn ext4_read_write() -> TestResult {
     let file = dir
         .create(b"data", new_node(vfs::NodeKind::Regular))
         .map_err(|_| "creating a file failed")?;
+    check(
+        root.known().is_some() && dir.known().is_some() && file.known().is_none(),
+        "only directories should take part in the table of names",
+    )?;
+    dir.setattr(&vfs::SetAttr {
+        perm: Some(0o700),
+        ..vfs::SetAttr::default()
+    })
+    .map_err(|_| "chmod of a directory failed")?;
+    check(
+        dir.known().is_some() && file.lookup(b"child").err() == Some(Errno::ENOTDIR),
+        "an inode changed type after chmod",
+    )?;
     let data = pattern(3, LEN);
     file.write_at(vfs::WriteAt::Offset(0), &data)
         .map_err(|_| "writing failed")?;
