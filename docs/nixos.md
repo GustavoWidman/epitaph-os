@@ -71,7 +71,6 @@ Builds for either architecture run in Nix's sandbox with its syscall filter on. 
 | `nixos/epitaph.nix` | Boots a configuration under Epitaph's service manager, registers the store paths and configures Nix for the translator. |
 | `nixos/run.nix` | Combines the modules given to `run --nixos` with `epitaph.nix` and the settings for the root disk and network. |
 | `nixos/server.nix` | What the `server` and `server-epitaph` boots add: databases, monitoring, logs, a VPN and containers. |
-| `nixos/without-bus.nix` | Turns off lingering users. `systemd-oomd` stays enabled; on Epitaph its conditions keep it off while the kernel has no `/proc/pressure`. `epitaph.nix` imports it. |
 | `nixos/tests.nix` | A user to log in as, and the service that runs the tests of `userspace/tests/nixos`. |
 | `nixos/host-builders.nix` | The packages of a Linux system, put together by the host that evaluates it. |
 
@@ -171,7 +170,14 @@ The system bus can start `systemd-machined` on demand. Its unit names `org.freed
 
 The systemd package supplies `systemd-run`. It can run a command in a service and wait for the exit status with `--wait`, pass the caller's standard streams with `--pipe` or put the caller in a new scope with `--scope`. Use `systemctl set-environment NAME=value` to set a variable for later services and `systemctl unset-environment NAME` to remove the override.
 
+### Logins and lingering
+
+Log in over SSH and run `loginctl session-status` to see the session. The user manager runs systemd from nixpkgs. Use `systemctl --user` to manage its units and `systemd-run --user` to start a transient service. Epitaph's `systemctl` runs the packaged client at `/etc/epitaph/systemctl` for `--user` and `--machine` (`-M`). User activation reads `user-tmpfiles.d` with `systemd-tmpfiles --user`.
+
+Set `users.users.alice.linger = true;` to start Alice's manager at boot and keep it running after logout. With the option unset, root can use `loginctl enable-linger alice` and `loginctl disable-linger alice`.
+
+`systemd-oomd` stays enabled and subscribes to PID 1 over the ManagedOOM socket. Its `ConditionPathExists=/proc/pressure/*` checks keep it off on Epitaph, whose kernel has no pressure stall information.
+
 ## What does not work
 
-- Lingering is disabled. After a login, `switch-to-configuration` can fail when it tries to reload the units of a user without a running user manager.
-- There are no user managers (`user@.service`), and the only generators are those for `/etc/fstab` and gettys.
+The only generators are those for `/etc/fstab` and gettys.
