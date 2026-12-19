@@ -217,6 +217,21 @@ impl Store {
         origin: Origin,
         fields: impl IntoIterator<Item = &'a [u8]> + Clone,
     ) -> Result<Published, WriteError> {
+        let mut done = self.append_in_batch(sequence, clock, priority, origin, fields)?;
+        done.maintenance = done.maintenance.and_then(|()| self.poll(clock));
+        Ok(done)
+    }
+
+    /// Publish a member of a bounded batch. The caller must service the
+    /// sync deadline at the batch boundary, before acknowledging urgency.
+    pub fn append_in_batch<'a>(
+        &mut self,
+        sequence: u64,
+        clock: Clock,
+        priority: u8,
+        origin: Origin,
+        fields: impl IntoIterator<Item = &'a [u8]> + Clone,
+    ) -> Result<Published, WriteError> {
         let mut target = if self.location == Location::Persistent && self.settings.config.split_uid
         {
             self.settings
@@ -257,9 +272,7 @@ impl Store {
                             self.settings.config.sync_interval,
                         );
                     }
-                    let maintenance =
-                        self.poll(clock)
-                            .and_then(|()| if grew { self.vacuum(now) } else { Ok(()) });
+                    let maintenance = if grew { self.vacuum(now) } else { Ok(()) };
                     return Ok(Published {
                         target,
                         cursor,

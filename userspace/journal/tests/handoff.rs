@@ -338,3 +338,19 @@ fn a_sync_separates_batches_and_preserves_a_failed_fence() {
         .unwrap();
     q.acknowledge(ack(3)).unwrap();
 }
+
+#[test]
+fn urgent_lookahead_respects_packet_and_record_limits() {
+    use journal::handoff::fits_batch;
+    let mut queue = Queue::default();
+    push(&mut queue, 1, 32, 6);
+    push(&mut queue, 2, 32, 2);
+    let frame = packet(&mut queue);
+    assert!(fits_batch(&frame, FRAME - frame.len(), 126).unwrap());
+    assert!(!fits_batch(&frame, FRAME - frame.len() + 1, 126).unwrap());
+    assert!(!fits_batch(&frame, 0, 127).unwrap());
+    assert!(!fits_batch(&stop(), 0, 0).unwrap());
+    push(&mut queue, 3, FRAME, 2);
+    assert!(!fits_batch(&packet(&mut queue), 0, 0).unwrap());
+    assert!(!fits_batch(&packet(&mut queue), 0, 0).unwrap());
+}

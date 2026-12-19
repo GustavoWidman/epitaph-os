@@ -249,6 +249,7 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
     let mut decoded: Option<Decoded> = None;
     let mut decoder = Decoder::default();
     let mut buf = vec![0; FRAME];
+    let mut pending = None;
     loop {
         let now = sys::clock();
         let mut timeout = -1;
@@ -272,10 +273,14 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
                 timeout = left.div_ceil(1000).min(i32::MAX as u64) as i32;
             }
         }
-        wait(fd, libc::POLLIN, timeout)?;
-        let message = match sys::receive(fd, &mut buf) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            other => other?,
+        let message = if let Some(message) = pending.take() {
+            message
+        } else {
+            wait(fd, libc::POLLIN, timeout)?;
+            match sys::receive(fd, &mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                other => other?,
+            }
         };
         if message.truncated || message.length == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -319,49 +324,50 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
         let mut acks = Vec::new();
         let mut urgent = false;
         let persistent = stores.persistent;
-        let append = |record: journal::handoff::Message<'_>| {
-            let mut ack = Ack {
-                sequence: record.sequence,
-                published: false,
-                synced: false,
-                errno: 0,
-            };
-            let mut retry = stores.persistent;
-            while let Some(store) = &mut stores.active {
-                match store.append(
-                    record.sequence,
-                    record.clock,
-                    record.priority,
-                    record.origin,
-                    record.fields.iter().copied(),
-                ) {
-                    Ok(done) => {
-                        ack.published = true;
-                        urgent |= record.priority <= 2;
-                        if let Err(e) = done.maintenance {
+        let mut append =
+            |record: journal::handoff::Message<'_>, urgent: &mut bool, acks: &mut Vec<Ack>| {
+                let mut ack = Ack {
+                    sequence: record.sequence,
+                    published: false,
+                    synced: false,
+                    errno: 0,
+                };
+                let mut retry = stores.persistent;
+                while let Some(store) = &mut stores.active {
+                    match store.append_in_batch(
+                        record.sequence,
+                        record.clock,
+                        record.priority,
+                        record.origin,
+                        record.fields.iter().copied(),
+                    ) {
+                        Ok(done) => {
+                            ack.published = true;
+                            *urgent |= record.priority <= 2;
+                            if let Err(e) = done.maintenance {
+                                ack.errno = errno(e);
+                            }
+                        }
+                        Err(WriteError::Format(_)) => ack.errno = libc::E2BIG,
+                        Err(WriteError::Io(e)) if retry => {
+                            retry = false;
                             ack.errno = errno(e);
+                            if stores.fallback().is_ok() {
+                                continue;
+                            }
                         }
+                        Err(WriteError::Io(e)) => ack.errno = errno(e),
                     }
-                    Err(WriteError::Format(_)) => ack.errno = libc::E2BIG,
-                    Err(WriteError::Io(e)) if retry => {
-                        retry = false;
-                        ack.errno = errno(e);
-                        if stores.fallback().is_ok() {
-                            continue;
-                        }
-                    }
-                    Err(WriteError::Io(e)) => ack.errno = errno(e),
+                    break;
                 }
-                break;
-            }
-            if stores.active.is_none() {
-                ack.errno = libc::ENODEV
-            }
-            acks.push(ack);
-        };
+                if stores.active.is_none() {
+                    ack.errno = libc::ENODEV
+                }
+                acks.push(ack);
+            };
         let closed = if let Some(decision) = side {
             let input = decoded.as_mut().ok_or(io::ErrorKind::InvalidData)?;
-            input.decide(decision, identity, append)?;
+            input.decide(decision, identity, |r| append(r, &mut urgent, &mut acks))?;
             let next = input.projection();
             if matches!(next, Passed::Release { .. }) {
                 decoded = None
@@ -369,7 +375,7 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
             send_wait(fd, &next.encode())?;
             false
         } else {
-            decoder.receive(packet, append)?
+            decoder.receive(packet, |r| append(r, &mut urgent, &mut acks))?
         };
         if closed {
             let result = stores
@@ -378,8 +384,28 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
                 .map_or(Ok(()), |s| s.sync(sys::clock().realtime));
             return respond(fd, Response::Closed(result.err().map_or(0, errno)));
         }
+        // Drain only what is already queued. A fence or a descriptor
+        // consumed by the lookahead is the first packet of the next turn.
+        let mut bytes = packet.len();
+        while urgent && bytes < FRAME && acks.iter().all(|a| a.errno == 0) {
+            let next = match sys::receive(fd, &mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                other => other?,
+            };
+            if next.truncated
+                || next.length == 0
+                || !next.descriptors.is_empty()
+                || !journal::handoff::fits_batch(&buf[..next.length], bytes, acks.len())?
+            {
+                pending = Some(next);
+                break;
+            }
+            bytes += next.length;
+            decoder.receive(&buf[..next.length], |r| append(r, &mut urgent, &mut acks))?;
+        }
         // A maintenance error after publication must not replay the entry.
         if acks.iter().any(|a| a.published && a.errno != 0) {
+            urgent = false;
             stores.fallback()?;
         }
         if let Some(last) = acks.last_mut() {
@@ -391,7 +417,9 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
                     store.post_change(now)
                 };
                 match result {
-                    Ok(()) => last.synced = urgent && last.published,
+                    Ok(()) => {
+                        last.synced = urgent && last.published && persistent == stores.persistent
+                    }
                     Err(e) => {
                         last.errno = errno(e);
                         stores.fallback()?;
