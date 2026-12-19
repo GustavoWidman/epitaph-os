@@ -27,7 +27,7 @@ enum Phase {
 pub(super) struct MountState {
     phase: Phase,
     /// Whether it is in the kernel's table.
-    present: bool,
+    pub(super) present: bool,
     failed: bool,
     pub control: Option<Pid>,
     pub deadline: Option<Usec>,
