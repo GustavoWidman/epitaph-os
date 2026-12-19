@@ -1,6 +1,7 @@
 //! The service manager: an event loop that performs what
 //! [`unit::manager::Manager`] asks for and tells it what comes of it.
 
+mod bus;
 mod cgroups;
 mod checks;
 mod child;
@@ -75,6 +76,8 @@ enum Source {
     Kernel(File),
     Streams(OwnedFd),
     Stream(Box<Stream>),
+    BusListener(OwnedFd),
+    BusPeer(Box<bus::Peer>),
     Control(OwnedFd),
     Client(Box<Client>),
     /// A descriptor of a socket unit, which [`Init::sockets`] owns.
@@ -125,6 +128,7 @@ struct Init {
     epoll: Epoll,
     sources: HashMap<u64, Source>,
     last_token: u64,
+    bus: bus::Bus,
     idle: Option<idle::Idle>,
     console: Option<String>,
     /// What happened and the manager has not heard of yet.
@@ -227,6 +231,7 @@ impl Init {
             epoll: Epoll::new()?,
             sources: HashMap::new(),
             last_token: 0,
+            bus: bus::Bus::default(),
             idle: None,
             console: fs::read_to_string("/sys/class/tty/console/active")
                 .ok()
@@ -301,6 +306,17 @@ impl Init {
         // SAFETY: no pointers.
         sys::check(unsafe { libc::listen(control.as_raw_fd(), 16) })?;
         self.add(Source::Control(control))?;
+        // The manager's own tools do not need the private socket, so a
+        // failure to bind it leaves the system running without it.
+        match bus::listen() {
+            Ok(listener) => {
+                self.add_or_say(Source::BusListener(listener));
+            }
+            Err(error) => {
+                let text = format!("cannot listen on the private D-Bus socket: {error}");
+                self.log.say(None, 3, text);
+            }
+        }
         if let Ok(mounts) = File::open("/proc/self/mountinfo") {
             // Where the table cannot be waited on it is read when asked for.
             let _ = self.add(Source::Mounts(mounts));
@@ -319,10 +335,12 @@ impl Init {
             | Source::Syslog(fd)
             | Source::Native(fd)
             | Source::Streams(fd)
+            | Source::BusListener(fd)
             | Source::Control(fd)
             | Source::Executed { pipe: fd, .. } => (fd, libc::EPOLLIN),
             Source::Idle => (&self.idle.as_ref().expect("open").manager, libc::EPOLLIN),
             Source::Stream(stream) => (&stream.socket, libc::EPOLLIN),
+            Source::BusPeer(peer) => (&peer.socket, libc::EPOLLIN),
             Source::Client(client) => (&client.socket, libc::EPOLLIN),
             Source::Paths(_, paths) => (paths.descriptor(), libc::EPOLLIN),
             Source::Kernel(file) => (file, libc::EPOLLIN),
@@ -456,6 +474,11 @@ impl Init {
                 }
             }
             Source::Stream(stream) => keep = stream.read(&mut self.log),
+            Source::BusListener(fd) => self.accept_bus(fd),
+            Source::BusPeer(_) => {
+                self.sources.insert(token, source);
+                return self.serve_bus(token, events);
+            }
             Source::Control(fd) => {
                 while let Ok(socket) = sys::accept(fd, libc::SOCK_NONBLOCK) {
                     if self.clients().count() >= CONNECTIONS_MAX {
