@@ -13,6 +13,31 @@ let
       }
     ];
   };
+
+  pamEnvConf = pkgs.writeText "pam-test-env.conf" ''
+    EPITAPH_PAM_ENV DEFAULT=from-pam-env
+  '';
+
+  pamCloseHook = pkgs.writeShellScript "pam-test-close" ''
+    if [ "$PAM_TYPE" = "close_session" ]; then
+      printf 'closed %s %s %s\n' "$PAM_SERVICE" "$PAM_USER" "$(${pkgs.coreutils}/bin/id -u)" >> /tmp/pam-test-closed
+    fi
+  '';
+
+  pamServiceScript = pkgs.writeShellScript "pam-test-service" ''
+    printf 'pid=%s uid=%s user=%s pam_env=%s\n' \
+      "$$" "$(${pkgs.coreutils}/bin/id -u)" "''${USER:-}" "''${EPITAPH_PAM_ENV:-}" \
+      > /tmp/pam-test-started.tmp
+    ${pkgs.coreutils}/bin/mv /tmp/pam-test-started.tmp /tmp/pam-test-started
+    exec -a sleep ${pkgs.coreutils}/bin/sleep 600
+  '';
+
+  pamStopScript = pkgs.writeShellScript "pam-test-stop" ''
+    kill -TERM "$MAINPID" 2>/dev/null || true
+    while kill -0 "$MAINPID" 2>/dev/null; do
+      ${pkgs.coreutils}/bin/sleep 0.01
+    done
+  '';
 in
 {
   # Exercise broker activation even on machines without logind to pull in the socket.
@@ -41,6 +66,29 @@ in
   users.users.visitor = {
     isNormalUser = true;
     uid = 1000;
+  };
+
+  security.pam.services.pam-test.text = ''
+    account required ${pkgs.linux-pam}/lib/security/pam_permit.so
+    session required ${pkgs.linux-pam}/lib/security/pam_env.so conffile=${pamEnvConf} readenv=0
+    session required ${pkgs.linux-pam}/lib/security/pam_loginuid.so
+    session required ${pkgs.linux-pam}/lib/security/pam_exec.so ${pamCloseHook}
+  '';
+
+  systemd.services.pam-test = {
+    description = "PAM session test service";
+    serviceConfig = {
+      Type = "exec";
+      User = "visitor";
+      PAMName = "pam-test";
+      NoNewPrivileges = true;
+      SystemCallFilter = [ "@system-service" ];
+      CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
+      ProtectSystem = "strict";
+      ReadWritePaths = [ "/tmp" ];
+      ExecStart = "${pamServiceScript}";
+      ExecStop = "+${pamStopScript}";
+    };
   };
 
   systemd.services.journal-reader = {
