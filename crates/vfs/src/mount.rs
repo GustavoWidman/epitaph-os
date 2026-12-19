@@ -497,6 +497,26 @@ impl Mount {
             .and_then(|above| above.mount.upgrade())
     }
 
+    /// Like [`Mount::on`] for a directory from the name table. Its
+    /// dentry number is unique across all trees and never reused. A bind
+    /// mount may show the same dentry with different mounts on it.
+    /// Recheck the name with this mount's children held still.
+    pub(crate) fn on_directory(
+        &self,
+        number: u64,
+        current: impl FnOnce() -> bool,
+    ) -> Option<Arc<Mount>> {
+        if number == 0 {
+            return None;
+        }
+        let above = self.above.read();
+        let found = above.iter().find(|above| above.on.number() == number)?;
+        if !current() {
+            return None;
+        }
+        found.mount.upgrade()
+    }
+
     /// The mounts that sit on this one.
     pub(crate) fn children(&self) -> Vec<Arc<Mount>> {
         self.above

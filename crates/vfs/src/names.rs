@@ -1,6 +1,6 @@
 //! The table of names: what lookups found last, so that a walk goes along a
 //! path that was walked before without asking a filesystem, taking a lock or
-//! counting a reference on the way.
+//! counting a reference on the way, until the next mount.
 //!
 //! An entry says what a name below a dentry is: a file, with its dentry, or
 //! nothing. The table is a fixed number of buckets, each with a few entries,
@@ -36,6 +36,8 @@ use core::sync::atomic::{fence, AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
 use crate::dentry::Dentry;
+use crate::mount::Mount;
+use crate::path::Path;
 use crate::{Access, AclKind, Cred, Errno, FileType, Inode, Result};
 
 /// The entries of a bucket.
@@ -662,11 +664,17 @@ struct Place {
 }
 
 impl Place {
+    fn current(&self) -> bool {
+        self.bucket.ways[self.way].count.load(Ordering::Acquire) == self.count
+    }
+
     /// The dentry of the entry, unless the entry has changed since.
     fn dentry(&self) -> Option<Arc<Dentry>> {
         let held = self.bucket.held.lock();
-        let same = self.bucket.ways[self.way].count.load(Ordering::Relaxed) == self.count;
-        held.dentries[self.way].clone().filter(|_| same)
+        if !self.current() {
+            return None;
+        }
+        held.dentries[self.way].clone()
     }
 }
 
@@ -784,23 +792,29 @@ impl<'a> Rest<'a> {
     }
 }
 
+/// Where the table of names took a walk.
+pub(crate) enum Reached {
+    Here,
+    Child(Arc<Dentry>),
+    /// The walk still has to check the crossing and any mounts on top.
+    Mounted(Arc<Mount>),
+}
+
 /// Goes from `dir`, which `cred` may search, along `rest` for as long as the
-/// table knows the way: to the dentry it comes to, or `None` if that is
-/// `dir` still, and what is left of the path from there, or to `ENOENT`.
+/// table knows the way. Returns where it got and what is left, or `ENOENT`.
 ///
-/// It stops before what a walk has to look at: a symlink, a mount point,
-/// `..`, and a directory that `cred` may not plainly search. With `parent`
-/// the last name is left. `owners` says that the mount shows other owners
-/// than the files have.
+/// It stops at a mount and before a symlink, `..`, or a directory that
+/// `cred` may not plainly search. With `parent` the last name is left.
+/// `owners` says that the mount shows other owners than the files have.
 pub(crate) fn run<'a>(
-    dir: &Dentry,
+    dir: &Path,
     mut rest: Rest<'a>,
     cred: &Cred,
     owners: bool,
     parent: bool,
-) -> Result<(Option<Arc<Dentry>>, Rest<'a>)> {
-    let Some((table, mut at)) = TABLE.get().zip(Spot::of(dir)) else {
-        return Ok((None, rest));
+) -> Result<(Reached, Rest<'a>)> {
+    let Some((table, mut at)) = TABLE.get().zip(Spot::of(&dir.dentry)) else {
+        return Ok((Reached::Here, rest));
     };
     let start = rest;
     let mut place: Option<Place> = None;
@@ -823,6 +837,17 @@ pub(crate) fn run<'a>(
             Kind::Directory if after.is_empty() || about.lets_search(cred, owners) => {
                 at = about.below;
             }
+            Kind::Covered => {
+                // Take the mount from this tree, never from the table.
+                // Without one here, look again by name as usual.
+                if let Some(mount) = dir
+                    .mount
+                    .on_directory(about.below.dentry, || there.current())
+                {
+                    return Ok((Reached::Mounted(mount), after));
+                }
+                break;
+            }
             Kind::Other if !slash => {}
             _ => break,
         }
@@ -830,11 +855,11 @@ pub(crate) fn run<'a>(
         rest = after;
     }
     let Some(place) = place else {
-        return Ok((None, rest));
+        return Ok((Reached::Here, rest));
     };
     Ok(match place.dentry() {
-        Some(dentry) => (Some(dentry), rest),
-        None => (None, start),
+        Some(dentry) => (Reached::Child(dentry), rest),
+        None => (Reached::Here, start),
     })
 }
 
