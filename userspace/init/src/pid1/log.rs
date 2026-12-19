@@ -273,6 +273,10 @@ pub struct Stream {
     /// The process it was made for.
     pub pid: Option<Pid>,
     lines: Lines,
+    /// Credentials of the bytes still in `lines`, including at EOF.
+    sender: Option<Sender>,
+    /// Only PID 1's own service socketpairs have a fixed unit.
+    fixed_unit: bool,
     unit: Option<Rc<str>>,
     identifier: Option<Rc<str>>,
     priority: u8,
@@ -295,6 +299,8 @@ impl Stream {
         Stream {
             socket,
             pid: None,
+            sender: None,
+            fixed_unit: true,
             lines: Lines::default(),
             unit: Some(unit.as_str().into()),
             identifier: Some(identifier.into()),
@@ -317,6 +323,8 @@ impl Stream {
         Stream {
             socket,
             pid,
+            sender,
+            fixed_unit: false,
             lines: Lines::default(),
             unit: pid.and_then(unit_of).map(|unit| unit.as_str().into()),
             identifier: None,
@@ -330,28 +338,37 @@ impl Stream {
 
     /// Reads what is there, up to a limit so that others get their turn.
     /// Returns whether more can come.
-    pub fn read(&mut self, log: &mut Log) -> bool {
+    pub fn read(&mut self, log: &mut Log, unit_of: &dyn Fn(Pid) -> Option<Name>) -> bool {
         let mut buffer = [0; 16 << 10];
         for _ in 0..16 {
             let message = match sys::receive(&self.socket, &mut buffer) {
                 Ok(message) => message,
                 Err(error) => return error.kind() == io::ErrorKind::WouldBlock,
             };
-            let ended = message.length == 0;
-            let mut lines = Vec::new();
-            let mut line = |text: &[u8]| lines.push(text.to_vec());
-            match ended {
-                true => self.lines.finish(&mut line),
-                false => self.lines.push(&buffer[..message.length], &mut line),
+            let mut lines = std::mem::take(&mut self.lines);
+            if message.truncated {
+                return false;
             }
-            // Processes of the unit share the stream.
             let sender = message.sender.filter(|s| s.pid > 0);
-            for line in lines {
-                if !self.line(&line, sender, log) {
+            if message.length == 0 || sender != self.sender {
+                let mut valid = true;
+                lines.finish(|text| valid = self.line(text, log));
+                if !valid || message.length == 0 {
                     return false;
                 }
+                self.sender = sender;
+                if !self.fixed_unit {
+                    self.unit = sender
+                        .and_then(|s| unit_of(s.pid))
+                        .map(|unit| unit.as_str().into());
+                }
             }
-            if ended {
+            let mut valid = true;
+            lines.push(&buffer[..message.length], |text| {
+                valid = valid && self.line(text, log);
+            });
+            self.lines = lines;
+            if !valid {
                 return false;
             }
         }
@@ -359,7 +376,7 @@ impl Stream {
     }
 
     /// Returns whether the line makes sense where it stands.
-    fn line(&mut self, text: &[u8], sender: Option<Sender>, log: &mut Log) -> bool {
+    fn line(&mut self, text: &[u8], log: &mut Log) -> bool {
         if let Some(header) = &mut self.header {
             header.push(String::from_utf8_lossy(text).into_owned());
             if header.len() == StreamHeader::LINES {
@@ -386,7 +403,7 @@ impl Stream {
                     priority,
                     unit: self.unit.clone(),
                     identifier: self.identifier.clone(),
-                    origin: sender.map_or(Origin::Unknown, Origin::Process),
+                    origin: self.sender.map_or(Origin::Unknown, Origin::Process),
                     facility: own.filter(|n| *n > 7).map(|n| n >> 3).or(self.facility),
                     transport: Transport::Stdout,
                     message: text.to_vec(),
