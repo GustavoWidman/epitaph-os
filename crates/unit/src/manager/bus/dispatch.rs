@@ -1,6 +1,9 @@
 //! Translate a direct peer's call into a query or one manager event. The
 //! connection assigns outgoing serials and handles the no-reply flag.
 
+use std::os::fd::OwnedFd;
+use std::rc::Rc;
+
 use dbus::Value::{Array, Bool, ObjectPath, String as Str, Struct, Variant, I32, U32};
 use dbus::{field, Message, Signature, Value};
 
@@ -31,6 +34,8 @@ pub enum ProcessId {
 pub struct Caller<'a, F: Files> {
     pub client: u64,
     pub pid: Pid,
+    /// Resolve a descriptor index and check access for input or output.
+    pub stream: &'a dyn Fn(u32, bool) -> Option<Rc<OwnedFd>>,
     pub resolve: &'a dyn Fn(ProcessId) -> Result<Process, (Error, String)>,
     pub unit_of: &'a dyn Fn(&Manager<F>, Pid) -> Option<Name>,
     pub environment: &'a Environment,

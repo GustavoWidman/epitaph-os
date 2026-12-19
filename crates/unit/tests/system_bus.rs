@@ -220,6 +220,7 @@ fn signals_follow_subscribers_and_requesters() {
         let caller = Caller {
             client: *client,
             pid: 0,
+            stream: &|_, _| None,
             resolve: &|_| unreachable!(),
             unit_of: &|_, _| None,
             environment: &Environment::new(),

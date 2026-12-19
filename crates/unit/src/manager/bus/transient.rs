@@ -1,6 +1,8 @@
 //! Translate D-Bus properties to the unit file syntax used by systemd.
 //! Validate the whole call before making any of its files visible.
 
+use std::collections::HashSet;
+
 use dbus::Value;
 use dbus::Value::{Array, Bool, Bytes, String as Str, Struct, Variant, I32, U32, U64};
 
@@ -11,7 +13,7 @@ use crate::config::resources::{
 };
 use crate::config::{own_section, Source, Unit};
 use crate::load::{Files, PERSISTENT_CONTROL, RUNTIME_CONTROL, TRANSIENT};
-use crate::manager::{Pid, Process};
+use crate::manager::{Pid, Process, StandardStreams};
 use crate::name::{normalize_path, Kind, Name};
 use crate::value::{precise_span, scale_to_permyriad, signal_name, INFINITY, SEC, SIGRTMAX};
 use crate::words;
@@ -25,6 +27,7 @@ pub struct Transient {
     pub(in crate::manager) name: Name,
     pub(in crate::manager) file: Source,
     pub(in crate::manager) add_ref: bool,
+    pub(in crate::manager) streams: StandardStreams,
     pub(in crate::manager) processes: Vec<Process>,
 }
 
@@ -110,7 +113,7 @@ pub(super) fn processes<F: Files>(
         return Err(invalid());
     }
     let mut processes = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for item in values {
         let id = match (key, item) {
             ("PIDs", Value::U32(0)) => ProcessId::Pid(caller.pid),
@@ -167,6 +170,7 @@ impl Transient {
         }
         // Process references belong to the start job, never to a fragment
         // that could be read again after those PIDs have been reused.
+        let mut streams = StandardStreams::default();
         let mut members = Vec::new();
         if kind == Kind::Scope {
             for item in properties {
@@ -181,7 +185,7 @@ impl Transient {
         }
         let private = own_section(kind).ok_or_else(invalid)?;
         let mut add_ref = false;
-        let mut exec_reset = false;
+        let mut exec_reset = HashSet::new();
         let mut devices = Vec::new();
         let mut device_slot: Option<usize> = None;
         let mut lines: Vec<(&'static str, Option<String>)> = Vec::new();
@@ -196,6 +200,25 @@ impl Transient {
                     ))
                 }
                 "PIDs" | "PIDFDs" if kind == Kind::Scope => continue,
+                "StandardInputFileDescriptor"
+                | "StandardOutputFileDescriptor"
+                | "StandardErrorFileDescriptor"
+                    if kind == Kind::Service =>
+                {
+                    let Value::UnixFd(index) = value else {
+                        return Err(invalid());
+                    };
+                    let target = match key {
+                        "StandardInputFileDescriptor" => 0,
+                        "StandardOutputFileDescriptor" => 1,
+                        _ => 2,
+                    };
+                    let fd = (caller.stream)(*index, target != 0).ok_or_else(|| {
+                        (Error::InvalidArgs, format!("Invalid descriptor for {key}."))
+                    })?;
+                    streams[target] = Some(fd);
+                    continue;
+                }
                 "AddRef" => {
                     add_ref = boolean(value)?;
                     continue;
@@ -277,6 +300,7 @@ impl Transient {
             file,
             add_ref,
             processes: members,
+            streams,
         })
     }
 }
@@ -335,12 +359,13 @@ impl Settings {
     }
 }
 
-fn process_setting(
+fn process_setting<'a>(
     kind: Kind,
-    key: &str,
+    key: &'a str,
     value: &Value,
-    exec_reset: &mut bool,
+    exec_reset: &mut HashSet<&'a str>,
 ) -> Result<String, Failure> {
+    let directive = key.strip_suffix("Ex").unwrap_or(key);
     let setting = match key {
         "Slice" => {
             let name = string(value)?;
@@ -372,6 +397,24 @@ fn process_setting(
         "OOMPolicy" => choice(value, &["continue", "stop", "kill"])?,
         _ if kind == Kind::Scope => return Err(read_only(key)),
         "RemainAfterExit" => yes_no(value)?,
+        "Restart" => choice(
+            value,
+            &[
+                "no",
+                "always",
+                "on-success",
+                "on-failure",
+                "on-abnormal",
+                "on-abort",
+                "on-watchdog",
+            ],
+        )?,
+        "RestartUSec" => {
+            let U64(delay) = value else {
+                return Err(invalid());
+            };
+            return Ok(format!("RestartSec={}", precise_span(*delay)));
+        }
         "Type" => choice(
             value,
             &[
@@ -414,21 +457,30 @@ fn process_setting(
             }
             return Ok(format!("{key}={}", quoted(&vars, false, true)));
         }
-        "ExecStart" | "ExecStartEx" => {
+        _ if matches!(
+            directive,
+            "ExecCondition"
+                | "ExecStartPre"
+                | "ExecStart"
+                | "ExecStartPost"
+                | "ExecReload"
+                | "ExecStop"
+                | "ExecStopPost"
+        ) =>
+        {
             let Array(sig, entries) = value else {
                 return Err(invalid());
             };
-            let extended = key == "ExecStartEx";
+            let extended = key != directive;
             if sig != if extended { "(sasas)" } else { "(sasb)" } {
                 return Err(invalid());
             }
             let mut text = String::new();
-            if entries.is_empty() || !*exec_reset {
-                text.push_str("ExecStart=\n");
-                *exec_reset = true;
+            if exec_reset.insert(directive) || entries.is_empty() {
+                text.push_str(&format!("{directive}=\n"));
             }
             for entry in entries {
-                text.push_str(&command(entry, extended)?);
+                text.push_str(&command(directive, entry, extended)?);
             }
             return Ok(text);
         }
@@ -437,8 +489,8 @@ fn process_setting(
     Ok(format!("{key}={setting}"))
 }
 
-// The file parser expands specifiers even in quotes. ExecStart additionally
-// expands dollars unless ':' was requested. Environment uses C escaping.
+// The file parser expands specifiers even in quotes. Commands additionally
+// expand dollars unless ':' was requested. Environment uses C escaping.
 fn escape(text: &str, dollars: bool, environment: bool) -> String {
     let mut result = String::new();
     for c in text.chars() {
@@ -473,7 +525,7 @@ fn quoted(args: &[&str], dollars: bool, environment: bool) -> String {
         .join(" ")
 }
 
-fn command(entry: &Value, extended: bool) -> Result<String, Failure> {
+fn command(directive: &str, entry: &Value, extended: bool) -> Result<String, Failure> {
     let Struct(fields) = entry else {
         return Err(invalid());
     };
@@ -533,7 +585,7 @@ fn command(entry: &Value, extended: bool) -> Result<String, Failure> {
         }
     }
     Ok(format!(
-        "ExecStart={prefix}{}\n",
+        "{directive}={prefix}{}\n",
         quoted(args, dollars, false)
     ))
 }

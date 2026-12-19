@@ -576,6 +576,7 @@ mod calls {
         let caller = Caller {
             client: 31,
             pid: 100,
+            stream: &|_, _| None,
             resolve: &|id| {
                 let pid = match id {
                     bus::ProcessId::Pid(pid) => pid,
@@ -1293,6 +1294,128 @@ mod calls {
     }
 
     #[test]
+    fn transient_streams_follow_each_command_across_restarts() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::rc::Rc;
+
+        let mut world = worker();
+        let (read, write) = UnixStream::pair().unwrap();
+        let input = Rc::new(OwnedFd::from(read));
+        let output = Rc::new(OwnedFd::from(write));
+        let caller = Caller {
+            client: 31,
+            pid: 100,
+            stream: &|index, write| match (index, write) {
+                (0, false) => Some(input.clone()),
+                (1, true) => Some(output.clone()),
+                _ => None,
+            },
+            resolve: &|_| unreachable!(),
+            unit_of: &|_, _| None,
+            environment: &Environment::new(),
+            measure: &|_| (Usage::default(), 0),
+        };
+        let command = |path: &str| {
+            Array(
+                "(sasb)".into(),
+                vec![Struct(vec![string(path), strings(&[path]), Bool(false)])],
+            )
+        };
+        let start = |err| {
+            let mut props = daemon();
+            props.extend([
+                ("AddRef", Bool(true)),
+                ("ExecStartPre", command("/pre")),
+                ("ExecStopPost", command("/post")),
+                ("Restart", string("on-failure")),
+                ("RestartUSec", U64(SEC)),
+                ("StandardInputFileDescriptor", Value::UnixFd(0)),
+                ("StandardOutputFileDescriptor", Value::UnixFd(1)),
+                ("StandardErrorFileDescriptor", err),
+            ]);
+            wire(start_transient("pipe.service", props, vec![]).unix_fds(2))
+        };
+        for err in [U32(1), Value::UnixFd(0)] {
+            assert!(matches!(world.manager.dispatch(&start(err), &caller),
+                Dispatch::Reply(reply) if reply.header.kind == Kind::Error));
+            assert_eq!(Rc::strong_count(&input), 1);
+            assert_eq!(Rc::strong_count(&output), 1);
+        }
+        let Dispatch::Event(event) = world.manager.dispatch(&start(Value::UnixFd(1)), &caller)
+        else {
+            panic!()
+        };
+        let mut spawned = Vec::new();
+        let mut watch =
+            |_: &unit::manager::Manager<crate::common::Tree>, action: &Action| match action {
+                Action::WriteUnit(file) => assert!(!file.text.contains("FileDescriptor")),
+                Action::Spawn(spawn) => {
+                    spawned.push(spawn.command().unwrap().program.clone());
+                    for (stream, expected) in spawn.streams.iter().zip([&input, &output, &output]) {
+                        assert!(Rc::ptr_eq(stream.as_ref().unwrap(), expected));
+                    }
+                }
+                _ => {}
+            };
+        world.observe(event, &mut watch);
+        let unit = world.id("pipe.service");
+        for result in [Exit::Status(1), Exit::SUCCESS] {
+            for exit in [Exit::SUCCESS, result, Exit::SUCCESS] {
+                let pid = world.processes.remove(0).pid;
+                world.observe(
+                    Event::Exited {
+                        unit,
+                        pid,
+                        exit,
+                        starved: false,
+                    },
+                    &mut watch,
+                );
+            }
+            if result != Exit::SUCCESS {
+                assert_eq!(world.state("pipe.service"), "activating (auto-restart)");
+                assert_eq!(Rc::strong_count(&input), 2);
+                world.clock.monotonic += SEC;
+                world.clock.realtime += SEC;
+                world.observe(Event::Tick, &mut watch);
+            }
+        }
+        assert_eq!(
+            spawned,
+            ["/pre", "/daemon", "/post", "/pre", "/daemon", "/post"]
+        );
+        // AddRef keeps the object but must not hold the pipes open.
+        assert_eq!(world.state("pipe.service"), "inactive (dead)");
+        assert_eq!(Rc::strong_count(&input), 1);
+        assert_eq!(Rc::strong_count(&output), 1);
+
+        // Failed units remain inspectable even without AddRef.
+        let mut props = daemon();
+        props.push(("StandardInputFileDescriptor", Value::UnixFd(0)));
+        let call = wire(start_transient("failed.service", props, vec![]).unix_fds(1));
+        let Dispatch::Event(event) = world.manager.dispatch(&call, &caller) else {
+            panic!()
+        };
+        world.event(event);
+        world.exit("failed.service", Exit::Status(1));
+        assert_eq!(world.state("failed.service"), "failed (failed)");
+        assert_eq!(Rc::strong_count(&input), 1);
+
+        // An auxiliary that nobody starts must release its descriptors too.
+        let mut props = daemon();
+        props.push(("StandardInputFileDescriptor", Value::UnixFd(0)));
+        let aux = Struct(vec![string("unused.service"), settings(props)]);
+        let call = wire(start_transient("main.service", daemon(), vec![aux]).unix_fds(1));
+        let Dispatch::Event(event) = world.manager.dispatch(&call, &caller) else {
+            panic!()
+        };
+        world.event(event);
+        assert!(world.manager.find(&Name::new("unused.service")).is_none());
+        assert_eq!(Rc::strong_count(&input), 1);
+    }
+
+    #[test]
     fn transient_fragment_uses_systemd_sections_escapes_and_resets() {
         let mut world = World::new(&[("base.target", "[Unit]\nDefaultDependencies=no")]);
         let settings = vec![
@@ -1867,6 +1990,7 @@ CollectMode=inactive-or-failed
         let caller = Caller {
             client: 31,
             pid: 100,
+            stream: &|_, _| None,
             resolve: &|_| Err((Error::InvalidArgs, "unused".into())),
             unit_of: &|m, pid| m.owner(pid).map(|id| m.name_of(id).clone()),
             environment: &Environment::new(),
