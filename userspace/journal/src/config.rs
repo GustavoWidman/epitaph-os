@@ -177,12 +177,9 @@ impl Config {
         if initrd && matches!(config.storage, Mode::Auto | Mode::Persistent) {
             config.storage = Mode::Volatile
         }
-        // The nonzero merge in journald 262 selects the defaults here.
+        // A zero sync interval selects the default. A zero age disables rotation by time.
         if config.sync_interval == 0 {
             config.sync_interval = Self::default().sync_interval
-        }
-        if config.max_file_age == 0 {
-            config.max_file_age = Self::default().max_file_age
         }
         (config, notices)
     }

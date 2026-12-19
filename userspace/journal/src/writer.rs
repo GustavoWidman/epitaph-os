@@ -265,6 +265,8 @@ mod tests {
         assert!(writer.near_rotation(now + 80, 100, limit));
         assert!(!writer.needs_rotation(now + 80, 100));
         assert!(writer.needs_rotation(now + 101, 100));
+        assert!(!writer.near_rotation(u64::MAX, 0, limit));
+        assert!(!writer.needs_rotation(u64::MAX, 0));
         for (at, buckets) in [(208, 2047), (216, 1023)] {
             let max = buckets * 3u64 / 4;
             let original = writer.storage.image[at..at + 8].to_vec();
@@ -273,6 +275,7 @@ mod tests {
                 writer.storage.image[at..at + 8].copy_from_slice(&used.to_le_bytes());
                 assert_eq!(writer.near_rotation(now, 100, limit), used >= mark);
                 assert_eq!(writer.needs_rotation(now, 100), used > max);
+                assert_eq!(writer.needs_rotation(u64::MAX, 0), used > max);
             }
             writer.storage.image[at..at + 8].copy_from_slice(&original);
         }
