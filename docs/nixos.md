@@ -71,7 +71,7 @@ Builds for either architecture run in Nix's sandbox with its syscall filter on. 
 | `nixos/epitaph.nix` | Boots a configuration under Epitaph's service manager, registers the store paths and configures Nix for the translator. |
 | `nixos/run.nix` | Combines the modules given to `run --nixos` with `epitaph.nix` and the settings for the root disk and network. |
 | `nixos/server.nix` | What the `server` and `server-epitaph` boots add: databases, monitoring, logs, a VPN and containers. |
-| `nixos/without-bus.nix` | Turns off logind and lingering users. `systemd-oomd` stays enabled; on Epitaph its conditions keep it off while the kernel has no `/proc/pressure`. `epitaph.nix` imports it. |
+| `nixos/without-bus.nix` | Turns off lingering users. `systemd-oomd` stays enabled; on Epitaph its conditions keep it off while the kernel has no `/proc/pressure`. `epitaph.nix` imports it. |
 | `nixos/tests.nix` | A user to log in as, and the service that runs the tests of `userspace/tests/nixos`. |
 | `nixos/host-builders.nix` | The packages of a Linux system, put together by the host that evaluates it. |
 
@@ -171,5 +171,5 @@ The systemd package supplies `systemd-run`. It can run a command in a service an
 
 ## What does not work
 
-- The configuration still disables logind and lingering users. The NixOS program `switch-to-configuration` asks logind for the users whose units it should reload. Without logind the switch exits with status 4.
+- Lingering is disabled. After a login, `switch-to-configuration` can fail when it tries to reload the units of a user without a running user manager.
 - There are no user managers (`user@.service`), and the only generators are those for `/etc/fstab` and gettys.
