@@ -15,7 +15,12 @@ pub use writer::{Storage, WriteError, Writer};
 pub mod directory;
 pub mod history;
 
+pub mod access;
 pub mod config;
+#[cfg(target_os = "linux")]
+mod permissions;
 pub mod policy;
+#[cfg(target_os = "linux")]
+pub mod store;
 #[cfg(target_os = "linux")]
 pub mod vacuum;

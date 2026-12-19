@@ -48,6 +48,7 @@ impl std::fmt::Display for Cursor {
 struct Cache {
     fields: HashMap<Box<[u8]>, (usize, u64)>,
     bytes: usize,
+    budget: usize,
 }
 
 impl Cache {
@@ -58,7 +59,10 @@ impl Cache {
             return;
         }
         let cost = bytes.len() + 96;
-        if self.bytes + cost > 2 << 20 {
+        if cost > self.budget {
+            return;
+        }
+        if self.bytes + cost > self.budget {
             self.fields.clear();
             self.bytes = 0;
         }
@@ -76,8 +80,18 @@ impl Encoder {
     pub fn new(layout: Layout) -> Self {
         Self {
             layout,
-            cache: Cache::default(),
+            cache: Cache {
+                budget: 2 << 20,
+                ..Cache::default()
+            },
         }
+    }
+
+    pub(crate) fn set_cache_budget(&mut self, bytes: usize) {
+        self.cache = Cache {
+            budget: bytes,
+            ..Cache::default()
+        };
     }
 
     pub fn layout(&self) -> &Layout {
