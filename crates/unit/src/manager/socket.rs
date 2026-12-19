@@ -42,7 +42,7 @@ pub enum Peer {
 pub(super) struct SocketState {
     phase: Phase,
     failed: Option<&'static str>,
-    control: Option<Pid>,
+    pub control: Option<Pid>,
     command: usize,
     pub deadline: Option<Usec>,
     /// How many connections it accepted, and how many are open.

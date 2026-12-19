@@ -156,12 +156,16 @@ impl World {
                 unit,
                 name,
                 whom,
+                request,
                 signal,
                 ..
             } => {
                 self.signals.push((name.to_string(), signal));
                 let any = self.signal(unit, &whom, signal);
-                return Some(Event::Signalled { unit, any });
+                return Some(match request {
+                    Some(request) => Event::KillResult { request, any },
+                    None => Event::Signalled { unit, any },
+                });
             }
             Action::Check {
                 unit,

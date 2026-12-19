@@ -657,6 +657,7 @@ impl<F: Files> Manager<F> {
             whom,
             signal,
             then,
+            request: None,
         });
     }
 

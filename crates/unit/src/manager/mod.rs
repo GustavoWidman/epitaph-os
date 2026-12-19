@@ -8,6 +8,7 @@
 
 pub mod bus;
 mod job;
+mod kill;
 mod mount;
 mod query;
 mod refusal;
@@ -31,6 +32,7 @@ use crate::value::{Exit, Usec, INFINITY};
 
 use self::job::{Job, JobState};
 pub use self::job::{JobId, JobKind, JobResult, Request};
+pub use self::kill::{KillRequest, KillWhom};
 use self::mount::MountState;
 pub use self::query::{JobInfo, UnitInfo};
 pub use self::refusal::Refusal;
@@ -182,14 +184,15 @@ pub enum Action {
     Reloading(bool),
     /// Answered by [`Event::Spawned`].
     Spawn(Box<Spawn>),
-    /// Sends `signal`, then each of `then`, and is answered by
-    /// [`Event::Signalled`].
+    /// Sends `signal`, then each of `then`. Answer a client request with
+    /// [`Event::KillResult`] and an internal signal with [`Event::Signalled`].
     Signal {
         unit: UnitId,
         name: Name,
         whom: Whom,
         signal: i32,
         then: Vec<i32>,
+        request: Option<KillRequest>,
     },
     /// Answered by [`Event::Checked`]. Whoever checks logs what does not hold.
     Check {
@@ -364,6 +367,16 @@ pub enum Event {
     CancelJob {
         client: u64,
         id: JobId,
+    },
+    KillUnit {
+        client: u64,
+        name: Name,
+        whom: KillWhom,
+        signal: i32,
+    },
+    KillResult {
+        request: KillRequest,
+        any: bool,
     },
     ResetFailed(Vec<Name>),
     DaemonReload,
@@ -623,6 +636,21 @@ impl<F: Files> Manager<F> {
                 };
                 self.actions.push(Action::Reply { client, result });
             }
+            Event::KillUnit {
+                client,
+                name,
+                whom,
+                signal,
+            } => {
+                let action =
+                    self.kill_unit(client, &name, whom, signal)
+                        .unwrap_or_else(|problem| Action::Reply {
+                            client,
+                            result: Err(problem),
+                        });
+                self.actions.push(action);
+            }
+            Event::KillResult { request, any } => self.actions.push(request.reply(any)),
             Event::ResetFailed(names) => self.reset_failed(&names),
             Event::DaemonReload => {
                 self.actions.push(Action::Reloading(true));

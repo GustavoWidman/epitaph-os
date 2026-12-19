@@ -30,12 +30,16 @@ impl Init {
                 unit,
                 name,
                 whom,
+                request,
                 signal,
                 then,
             } => {
                 let signals: Vec<i32> = [signal].into_iter().chain(then).collect();
                 let any = self.signal(unit, &name, &whom, &signals);
-                return Some(Event::Signalled { unit, any });
+                return Some(match request {
+                    Some(request) => Event::KillResult { request, any },
+                    None => Event::Signalled { unit, any },
+                });
             }
             Action::Check {
                 unit,
