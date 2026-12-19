@@ -37,6 +37,7 @@ use core::{
 };
 
 use abi::{Errno, Ioctl, Signal, Ucred};
+use buffer::Bytes;
 use cred::Capability;
 use landlock::{Domain, Scope};
 use vfs::{FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
@@ -202,7 +203,7 @@ impl Drop for Charge {
 
 /// One message in a receive queue.
 struct Message {
-    data: Vec<u8>,
+    data: Bytes,
     /// How much of `data` a stream reader has taken.
     taken: usize,
     /// Somebody has peeked at it, so that the next peek at an offset goes
@@ -530,7 +531,7 @@ impl State {
         &mut self,
         buf: &mut [u8],
         received: &mut Received,
-        packet: Option<&mut Vec<u8>>,
+        packet: Option<&mut Bytes>,
     ) -> bool {
         let Some(message) = self.pop() else {
             return false;
@@ -1086,6 +1087,19 @@ impl Socket {
         flags: Flags,
         nonblocking: bool,
     ) -> Result<usize, Errno> {
+        self.send_owned(Bytes::copy_from(data), ancillary, to, flags, nonblocking)
+    }
+
+    /// The system call already gathered the payload into a private buffer.
+    /// Pass that buffer on to the queue when it fits in one message.
+    pub fn send_owned(
+        &self,
+        data: Bytes,
+        ancillary: Ancillary,
+        to: Option<Arc<Socket>>,
+        flags: Flags,
+        nonblocking: bool,
+    ) -> Result<usize, Errno> {
         if self.kind != Kind::Stream {
             self.autobind();
         }
@@ -1136,9 +1150,9 @@ impl Socket {
         }
     }
 
-    fn message(data: &[u8], ancillary: Ancillary, from: Address) -> Message {
+    fn message(data: Bytes, ancillary: Ancillary, from: Address) -> Message {
         Message {
-            data: data.to_vec(),
+            data,
             taken: 0,
             peeked: false,
             rights: ancillary.rights,
@@ -1162,7 +1176,7 @@ impl Socket {
 
     fn send_stream(
         &self,
-        data: &[u8],
+        mut data: Bytes,
         mut ancillary: Ancillary,
         nonblocking: bool,
     ) -> Result<usize, Errno> {
@@ -1173,8 +1187,9 @@ impl Socket {
         let settings = self.settings();
         let limit = settings.send_buffer;
         let patience = Patience::new(nonblocking, settings.send_timeout);
+        let length = data.len();
         let mut sent = 0;
-        while sent < data.len() {
+        while sent < length {
             // Takes as much of the rest as the peer's queue has room for.
             let push = || -> Result<Option<usize>, Errno> {
                 let named = self.writer()?;
@@ -1184,7 +1199,7 @@ impl Socket {
                 }
                 let room = limit.saturating_sub(state.queued + MESSAGE_OVERHEAD);
                 state.admit(&ancillary.rights)?;
-                let chunk = (data.len() - sent).min(STREAM_CHUNK).min(room);
+                let chunk = (length - sent).min(STREAM_CHUNK).min(room);
                 if chunk == 0 {
                     return Ok(None);
                 }
@@ -1194,7 +1209,13 @@ impl Socket {
                     ..Ancillary::default()
                 };
                 let ancillary = core::mem::replace(&mut ancillary, rest);
-                let part = &data[sent..sent + chunk];
+                // A short prefix must not pin a larger allocation than
+                // the queue charges. Only transfer a whole write.
+                let part = if chunk == length {
+                    core::mem::take(&mut data)
+                } else {
+                    Bytes::copy_from(&data[sent..sent + chunk])
+                };
                 state.push(Self::message(part, ancillary, Address::Unnamed), named);
                 Ok(Some(chunk))
             };
@@ -1214,13 +1235,14 @@ impl Socket {
     fn send_message(
         &self,
         target: &Arc<Socket>,
-        data: &[u8],
+        data: Bytes,
         ancillary: Ancillary,
         nonblocking: bool,
     ) -> Result<usize, Errno> {
         let settings = self.settings();
         let limit = settings.send_buffer;
-        if data.len() > limit.saturating_sub(32) {
+        let length = data.len();
+        if length > limit.saturating_sub(32) {
             return Err(Errno::EMSGSIZE);
         }
         let mut message = Self::message(data, ancillary, self.address());
@@ -1262,7 +1284,7 @@ impl Socket {
         let patience = Patience::new(nonblocking, settings.send_timeout);
         patience.wait(&target.head, WRITABLE, push)?;
         target.head.notify(READABLE);
-        Ok(data.len())
+        Ok(length)
     }
 
     /// `recv` into `buf`, which waits for a message even without room for a
@@ -1272,26 +1294,26 @@ impl Socket {
         self.receive(buf, flags, nonblocking, None)
     }
 
-    /// Receive into owned storage for a later copy to userspace. A large
-    /// receive limit need not allocate and clear a buffer for every small
-    /// datagram or unsuccessful nonblocking read.
-    pub fn recv_owned(
+    /// Copy out after releasing the queue lock. A consumed packet can
+    /// supply its own storage even for a large receive limit.
+    pub fn recv_to(
         &self,
         limit: usize,
         flags: Flags,
         nonblocking: bool,
-    ) -> Result<(Vec<u8>, Received), Errno> {
-        let mut data = Vec::new();
-        let received = if self.kind == Kind::Stream || flags.peek {
-            data.resize(limit, 0);
-            self.recv(&mut data, flags, nonblocking)?
-        } else {
-            let mut message = self.receive(&mut [], flags, nonblocking, Some(&mut data))?;
-            message.copied = limit.min(message.length);
-            message
-        };
-        data.truncate(received.copied);
-        Ok((data, received))
+        copy: impl FnOnce(&[u8]) -> Result<(), Errno>,
+    ) -> Result<Received, Errno> {
+        if self.kind == Kind::Stream || flags.peek {
+            let mut data = alloc::vec![0; limit];
+            let received = self.recv(&mut data, flags, nonblocking)?;
+            copy(&data[..received.copied])?;
+            return Ok(received);
+        }
+        let mut data = Bytes::default();
+        let mut received = self.receive(&mut [], flags, nonblocking, Some(&mut data))?;
+        received.copied = limit.min(received.length);
+        copy(&data[..received.copied])?;
+        Ok(received)
     }
 
     fn receive(
@@ -1299,7 +1321,7 @@ impl Socket {
         buf: &mut [u8],
         flags: Flags,
         nonblocking: bool,
-        mut packet: Option<&mut Vec<u8>>,
+        mut packet: Option<&mut Bytes>,
     ) -> Result<Received, Errno> {
         let nonblocking = nonblocking || flags.dont_wait;
         let is_stream = self.kind == Kind::Stream;
@@ -1346,7 +1368,7 @@ impl Socket {
         flags: Flags,
         nonblocking: bool,
         received: &mut Received,
-        packet: Option<&mut Vec<u8>>,
+        packet: Option<&mut Bytes>,
     ) -> Result<Option<()>, Errno> {
         let mut state = self.state.lock();
         if matches!(state.role, Role::Unconnected | Role::Listening { .. }) {
@@ -1796,7 +1818,11 @@ impl FileOps for Socket {
     }
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
-        self.send(
+        self.write_owned(file, Bytes::copy_from(buf))
+    }
+
+    fn write_owned(&self, file: &OpenFile, buf: Bytes) -> vfs::Result<usize> {
+        self.send_owned(
             buf,
             Ancillary::default(),
             None,
