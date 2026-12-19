@@ -27,6 +27,7 @@ mod stage;
 mod unit_files;
 mod utmp;
 mod varlink;
+mod writer;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
@@ -69,6 +70,7 @@ const CONNECTIONS_MAX: usize = 128;
 /// What a descriptor in the event loop is for.
 enum Source {
     Signals(OwnedFd),
+    JournalWriter(OwnedFd),
     /// An idle child asks the manager to release all of them.
     Idle,
     Notify(OwnedFd),
@@ -105,7 +107,10 @@ impl Source {
     fn rank(&self) -> u8 {
         match self {
             Source::Executed { .. } => 0,
-            Source::Complaints(_) | Source::Stream(_) | Source::Notify(_) => 1,
+            Source::Complaints(_)
+            | Source::Stream(_)
+            | Source::Notify(_)
+            | Source::JournalWriter(_) => 1,
             Source::Signals(_) => 2,
             Source::Group(_) => 4,
             _ => 3,
@@ -188,6 +193,7 @@ pub fn run() -> ! {
     loop {
         init.turn();
         if let Some(action) = init.end {
+            init.drain_writer();
             shutdown::end(action, &mut init.log);
         }
     }
@@ -269,6 +275,7 @@ impl Init {
             end: None,
         };
         init.open_sources(complaints)?;
+        init.drive_writer();
         let kernel = &init.host.kernel_release;
         let started = format!("the service manager runs on Linux {kernel}");
         init.log.say(None, 6, started);
@@ -354,6 +361,7 @@ impl Init {
         let token = self.last_token;
         let (fd, events): (&dyn AsRawFd, i32) = match &source {
             Source::Signals(fd)
+            | Source::JournalWriter(fd)
             | Source::Notify(fd)
             | Source::Complaints(fd)
             | Source::Syslog(fd)
@@ -389,6 +397,12 @@ impl Init {
             .deadline()
             .into_iter()
             .chain(self.bus.deadline())
+            .chain(
+                self.log
+                    .writer
+                    .as_ref()
+                    .and_then(writer::Supervisor::deadline),
+            )
             .min();
         let timeout = match (self.events.is_empty() && !self.log.pending(), deadline) {
             (false, _) => 0,
@@ -418,6 +432,7 @@ impl Init {
         }
         self.catch_up();
         self.serve_readers();
+        self.drive_writer();
     }
 
     /// Deals with everything that has happened.
@@ -475,6 +490,7 @@ impl Init {
         };
         let mut keep = true;
         match &mut source {
+            Source::JournalWriter(fd) => keep = self.writer_ready(fd, events),
             Source::Signals(fd) => {
                 for signal in sys::read_signals(fd) {
                     self.signalled(signal);
@@ -495,12 +511,17 @@ impl Init {
                     ..
                 } = self;
                 let unit_of = |pid| unit_behind(children, manager, pid);
+                // Yield after 64 records or a quarter MiB, whichever
+                // comes first. Always finish the current record.
+                let mut bytes = 0;
                 for _ in 0..64 {
-                    let any = match token == log.native_token {
+                    let read = match token == log.native_token {
                         true => log.read_native(fd, &unit_of),
                         false => log.read_syslog(fd, &unit_of),
                     };
-                    if !any {
+                    let Some(length) = read else { break };
+                    bytes += length;
+                    if bytes >= 256 << 10 {
                         break;
                     }
                 }
@@ -641,6 +662,9 @@ impl Init {
     /// Takes in every child that has ended, after what it said before.
     fn reap(&mut self) {
         while let Some((pid, exit)) = sys::reap() {
+            if self.writer_reaped(pid, exit) {
+                continue;
+            }
             let Some(unit) = self.children.get(&pid).copied() else {
                 // An orphan: its unit's group tells when it was the last.
                 continue;
@@ -783,6 +807,17 @@ impl Init {
             [] => ("", arguments),
         };
         if tool == "journalctl" {
+            if matches!(arguments, [flag] if flag == "--writer-state") {
+                let reply = match &self.log.writer {
+                    Some(writer) if client.is_root => Reply {
+                        out: writer.status(self.log.journal.bytes()),
+                        ..Reply::default()
+                    },
+                    Some(_) => Reply::refused("Access denied"),
+                    None => Reply::refused("journal writer disabled"),
+                };
+                return client.answer(&reply);
+            }
             match Reading::parse(arguments, &self.host.boot_id, sys::clock().realtime) {
                 Err(problem) => client.answer(&Reply::refused(problem)),
                 Ok(None) => client.answer(&Reply::default()),

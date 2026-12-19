@@ -872,6 +872,24 @@ constants! {
 }
 bitflags!(LandlockFs);
 
+impl LandlockFs {
+    /// Filesystem rights through ABI 3 that this kernel understands.
+    pub fn v3_mask(version: u32) -> Self {
+        if version == 0 {
+            return Self::empty();
+        }
+        // ABI 1 uses all bits below REFER.
+        let mut mask = Self(Self::LANDLOCK_ACCESS_FS_REFER.0 - 1);
+        if version >= 2 {
+            mask |= Self::LANDLOCK_ACCESS_FS_REFER;
+        }
+        if version >= 3 {
+            mask |= Self::LANDLOCK_ACCESS_FS_TRUNCATE;
+        }
+        mask
+    }
+}
+
 constants! {
     /// `LANDLOCK_ACCESS_NET_*`: what a Landlock rule lets programs do with
     /// ports.

@@ -1,0 +1,401 @@
+//! Supervision of the optional journal process. Unit dispatch never waits
+//! for a send, an acknowledgement, startup or the death of this process.
+mod process;
+
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+use journal::handoff::{stop, Admission, Queue, Response};
+use unit::journal::{Identity, Record};
+use unit::manager::Pid;
+use unit::value::{Exit, MSEC, SEC};
+
+use super::{Init, Source};
+use crate::sys::{self, Epoll};
+
+const FIRST_DELAY: u64 = 100 * MSEC;
+const LAST_DELAY: u64 = 30 * SEC;
+const SEND_PACKETS: usize = 4;
+const RECEIVE_PACKETS: usize = 16;
+
+fn send(fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
+    // SAFETY: the kernel reads the live packet for this call only.
+    let n = unsafe {
+        libc::send(
+            fd.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n as usize != bytes.len() {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    Ok(())
+}
+
+fn receive<'a>(fd: &OwnedFd, buf: &'a mut [u8]) -> io::Result<Option<&'a [u8]>> {
+    // SAFETY: buf is writable over the given length. MSG_TRUNC reports
+    // the full datagram length if the peer violated the frame limit.
+    let n = unsafe {
+        libc::recv(
+            fd.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::MSG_DONTWAIT | libc::MSG_TRUNC,
+        )
+    };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        return if e.kind() == io::ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(e)
+        };
+    }
+    if n == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    buf.get(..n as usize)
+        .map(Some)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+fn wait(fd: &OwnedFd, events: i16, timeout: i32) -> io::Result<()> {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    // SAFETY: poll receives one live pollfd.
+    sys::check(unsafe { libc::poll(&mut poll, 1, timeout) }).map(drop)
+}
+
+#[derive(Default)]
+struct Updates {
+    config: Option<Admission>,
+    warnings: Vec<String>,
+}
+
+pub(super) struct Supervisor {
+    queue: Queue,
+    pid: Option<Pid>,
+    token: Option<u64>,
+    ready: bool,
+    writable: bool,
+    watching: bool,
+    policy: Option<Admission>,
+    started: u64,
+    restart: u64,
+    delay: u64,
+    starts: u64,
+    last_exit: i32,
+    reported: u64,
+    notice_at: u64,
+}
+
+impl Supervisor {
+    pub fn new() -> Self {
+        Self {
+            queue: Queue::default(),
+            pid: None,
+            token: None,
+            ready: false,
+            writable: false,
+            watching: false,
+            policy: None,
+            started: 0,
+            restart: 0,
+            delay: FIRST_DELAY,
+            starts: 0,
+            last_exit: 0,
+            reported: 0,
+            notice_at: 0,
+        }
+    }
+
+    pub fn policy(&self) -> Option<Admission> {
+        self.policy
+    }
+
+    pub fn enqueue(&mut self, sequence: u64, record: &Record<'_>, identity: &Identity) {
+        self.queue.push(sequence, record, identity);
+    }
+
+    fn recovering(&self) -> bool {
+        self.ready && self.queue.loss.records > self.reported && self.queue.charged() < 1 << 20
+    }
+
+    pub fn deadline(&self) -> Option<u64> {
+        if self.pid.is_none() {
+            Some(self.restart)
+        } else if self.ready && self.queue.pending() && !self.watching {
+            Some(0)
+        } else {
+            self.recovering().then_some(self.notice_at)
+        }
+    }
+
+    fn backoff(&mut self, now: u64) {
+        self.queue.disconnect();
+        self.pid = None;
+        self.ready = false;
+        self.restart = now.saturating_add(self.delay);
+        self.delay = (self.delay * 2).min(LAST_DELAY);
+    }
+
+    fn lost_link(&mut self, error: io::Error) {
+        self.queue.last_errno = error.raw_os_error().unwrap_or(libc::EPIPE);
+        self.queue.disconnect();
+        self.ready = false;
+        self.token = None;
+        // Keep the PID until waitpid confirms exit. In particular a
+        // stuck filesystem must never acquire a second live writer.
+        if let Some(pid) = self.pid {
+            let _ = sys::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    fn read(&mut self, fd: &OwnedFd, updates: &mut Updates) -> io::Result<()> {
+        let mut buf = [0u8; 2048];
+        for _ in 0..RECEIVE_PACKETS {
+            let Some(bytes) = receive(fd, &mut buf)? else {
+                break;
+            };
+            match Response::parse(bytes)? {
+                Response::Ready(policy) if !self.ready => {
+                    self.ready = true;
+                    self.queue.configure(policy);
+                    self.policy = Some(policy);
+                    updates.config = Some(policy);
+                }
+                Response::Warning(text) if self.ready => updates.warnings.push(text),
+                Response::Closed(errno) if errno > 0 => {
+                    return Err(io::Error::from_raw_os_error(errno))
+                }
+                Response::Batch(acks) if self.ready => {
+                    for ack in acks {
+                        self.queue.acknowledge(ack)?
+                    }
+                }
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, fd: &OwnedFd) -> io::Result<()> {
+        for _ in 0..SEND_PACKETS {
+            if !self.queue.pending() {
+                break;
+            }
+            if let Err(e) = self.queue.transmit(|bytes| send(fd, bytes)) {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    self.writable = false;
+                    break;
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn drive(&mut self, fd: &OwnedFd, epoll: &Epoll, token: u64) -> io::Result<()> {
+        if self.ready && self.writable {
+            self.flush(fd)?
+        }
+        let watch = self.ready && self.queue.pending();
+        if self.watching != watch {
+            let events = libc::EPOLLIN | if watch { libc::EPOLLOUT } else { 0 };
+            epoll.modify(fd, events, token)?;
+            self.watching = watch;
+        }
+        Ok(())
+    }
+
+    /// Called only after shutdown jobs are complete, before kill-all.
+    fn drain(&mut self, fd: &OwnedFd) -> io::Result<()> {
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut sent = false;
+        while Instant::now() < until {
+            let mut buf = [0; 2048];
+            for _ in 0..RECEIVE_PACKETS {
+                let Some(bytes) = receive(fd, &mut buf)? else {
+                    break;
+                };
+                match Response::parse(bytes)? {
+                    Response::Ready(policy) => {
+                        self.ready = true;
+                        self.queue.configure(policy);
+                    }
+                    Response::Warning(_) => {}
+                    Response::Batch(acks) => {
+                        for ack in acks {
+                            self.queue.acknowledge(ack)?
+                        }
+                    }
+                    Response::Closed(0) if sent && self.queue.count() == 0 => return Ok(()),
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                }
+            }
+            if self.ready && !sent {
+                self.flush(fd)?;
+                if !self.queue.pending() {
+                    match send(fd, &stop()) {
+                        Ok(()) => sent = true,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            let events = libc::POLLIN
+                | if self.ready && !sent {
+                    libc::POLLOUT
+                } else {
+                    0
+                };
+            wait(fd, events, 10)?;
+        }
+        Err(io::ErrorKind::TimedOut.into())
+    }
+
+    pub fn status(&self, ring: usize) -> String {
+        let q = &self.queue;
+        let loss = q.loss;
+        let storage = match self.policy {
+            None => "starting",
+            Some(p) if !p.store => "none",
+            Some(_) => "runtime",
+        };
+        format!(
+            concat!(
+                "pid={} ready={} starts={} exit={} storage={} queued={} bytes={} flight={} ring={} ",
+                "lost={} lost_bytes={} urgent={} uncertain={} first={} last={} published={} ",
+                "synced={} errno={} warnings={}\n"
+            ),
+            self.pid.unwrap_or(0),
+            u8::from(self.ready),
+            self.starts,
+            self.last_exit,
+            storage,
+            q.count(),
+            q.charged(),
+            q.in_flight(),
+            ring,
+            loss.records,
+            loss.bytes,
+            loss.urgent,
+            loss.uncertain,
+            loss.first,
+            loss.last,
+            q.published,
+            q.synced,
+            q.last_errno,
+            self.policy.map_or(0, |p| p.warnings)
+        )
+    }
+}
+
+impl Init {
+    pub(super) fn drive_writer(&mut self) {
+        let Some(writer) = self.log.writer.as_mut() else {
+            return;
+        };
+        let now = sys::clock().monotonic;
+        if writer.pid.is_none() && now >= writer.restart {
+            let (pid, fd) = match process::spawn(&self.log.identity) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    writer.queue.last_errno = e.raw_os_error().unwrap_or(libc::EIO);
+                    writer.backoff(now);
+                    return;
+                }
+            };
+            writer.pid = Some(pid);
+            writer.started = now;
+            writer.starts += 1;
+            writer.writable = true;
+            writer.watching = false;
+            let token = self.add(Source::JournalWriter(fd));
+            let writer = self.log.writer.as_mut().unwrap();
+            match token {
+                Ok(token) => writer.token = Some(token),
+                Err(e) => writer.lost_link(e),
+            }
+            return;
+        }
+        let Some(token) = writer.token else { return };
+        let Some(Source::JournalWriter(fd)) = self.sources.get(&token) else {
+            return;
+        };
+        if let Err(e) = writer.drive(fd, &self.epoll, token) {
+            self.sources.remove(&token);
+            writer.lost_link(e);
+            return;
+        }
+        if writer.recovering() && now >= writer.notice_at {
+            let delta = writer.queue.loss.records - writer.reported;
+            writer.reported = writer.queue.loss.records;
+            writer.notice_at = now.saturating_add(SEC);
+            self.log.writer_notice(format!(
+                "journal writer lost or could not confirm {delta} records"
+            ));
+        }
+    }
+
+    pub(super) fn writer_ready(&mut self, fd: &OwnedFd, events: u32) -> bool {
+        let writer = self.log.writer.as_mut().unwrap();
+        if events & libc::EPOLLOUT as u32 != 0 {
+            writer.writable = true
+        }
+        let first = writer.policy.is_none();
+        let mut updates = Updates::default();
+        // Startup and a store-open error may arrive in the same turn.
+        // Preserve the policy and all warnings preceding the error.
+        let result = writer.read(fd, &mut updates);
+        let keep = result.is_ok();
+        if let Err(error) = result {
+            writer.lost_link(error);
+        }
+        if let Some(policy) = updates.config {
+            self.log.configure(policy, first);
+        }
+        for warning in updates.warnings {
+            self.log.writer_notice(warning);
+        }
+        keep
+    }
+
+    pub(super) fn writer_reaped(&mut self, pid: Pid, exit: Exit) -> bool {
+        let Some(writer) = self.log.writer.as_mut().filter(|w| w.pid == Some(pid)) else {
+            return false;
+        };
+        if let Some(token) = writer.token.take() {
+            self.sources.remove(&token);
+        }
+        writer.last_exit = match exit {
+            Exit::Status(status) => status,
+            Exit::Signal { signal, .. } => -signal,
+        };
+        let now = sys::clock().monotonic;
+        if now.saturating_sub(writer.started) >= LAST_DELAY {
+            writer.delay = FIRST_DELAY
+        }
+        writer.backoff(now);
+        true
+    }
+
+    pub(super) fn drain_writer(&mut self) {
+        if let Some(mut writer) = self.log.writer.take() {
+            if let Some(Source::JournalWriter(fd)) =
+                writer.token.and_then(|t| self.sources.remove(&t))
+            {
+                let _ = writer.drain(&fd);
+            }
+        }
+    }
+}

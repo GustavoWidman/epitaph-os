@@ -56,6 +56,32 @@ fn messages(journal: &Journal, filter: &Filter, from: u64) -> Vec<String> {
 }
 
 #[test]
+fn startup_filter_preserves_cursors_and_charges_skipped_slots() {
+    let mut journal = Journal::new(4096);
+    for priority in [6, 2, 7, 3] {
+        journal.submit(entry("a.service", priority, "test").into(), |_, _| {});
+    }
+    let before = journal.bytes();
+    journal.retain(|e| e.priority <= 3);
+    assert_eq!(journal.range(), 1..4);
+    assert_eq!(journal.get(1).unwrap().priority, 2);
+    assert!(journal.get(2).is_none());
+    assert_eq!(journal.get(3).unwrap().priority, 3);
+    assert!(journal.bytes() < before && journal.bytes() > before / 2);
+    journal.retain(|_| false);
+    assert_eq!(journal.bytes(), 0);
+    assert_eq!(journal.range(), 4..4);
+    journal.set_default_rate(LogRate {
+        interval: SEC,
+        burst: 1,
+    });
+    for _ in 0..2 {
+        journal.submit(entry("b.service", 6, "test").into(), |_, _| {});
+    }
+    assert_eq!(journal.range(), 4..5);
+}
+
+#[test]
 fn the_journal_keeps_the_newest_entries_within_its_size() {
     let mut journal = Journal::new(4096);
     for number in 0..100 {
