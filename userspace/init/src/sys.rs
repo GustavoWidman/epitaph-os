@@ -22,6 +22,12 @@ pub fn owned(result: libc::c_int) -> io::Result<OwnedFd> {
     check(result).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Hold a process identity while the manager starts its dependencies.
+pub fn pidfd_open(pid: Pid) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a numeric PID and flags, with no pointers.
+    owned(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as libc::c_int)
+}
+
 /// Makes a call again for as long as a signal interrupts it.
 pub fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {

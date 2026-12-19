@@ -39,6 +39,35 @@ impl Init {
             }
             Action::JobReply { client, result } => self.bus_reply(client, result.map(Some)),
             Action::Reply { client, result } => self.bus_reply(client, result.map(|()| None)),
+            Action::Adopt {
+                unit,
+                processes,
+                subgroup,
+                client,
+            } => {
+                let group = self.manager.group(unit);
+                let result = self
+                    .prepare_group(unit, &group)
+                    .and_then(|()| {
+                        self.cgroups
+                            .adopt(&group.name, subgroup.as_deref(), &processes)
+                    })
+                    .and_then(|count| {
+                        if count == 0 && client.is_none() {
+                            Err(io::Error::other(
+                                "No PIDs left to attach to the scope's control group, refusing.",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .map_err(|error| unit::manager::Refusal::AttachFailed(error.to_string()));
+                return Some(Event::Adopted {
+                    unit,
+                    client,
+                    result,
+                });
+            }
             Action::Spawn(spawn) => {
                 let (unit, role) = (spawn.unit, spawn.role);
                 let pid = self.spawn(&spawn).map_err(|error| error.to_string());
@@ -636,11 +665,7 @@ impl Init {
     /// Makes the unit's group and says how a process joins it.
     fn join(&mut self, spawn: &Spawn) -> io::Result<child::Membership> {
         let (name, resources) = (&spawn.group.name, &spawn.group.resources);
-        if !self.groups.contains_key(name) {
-            let token = self.add(Source::Group(spawn.unit))?;
-            self.groups.insert(name.clone(), token);
-        }
-        self.limit(&spawn.group)?;
+        self.prepare_group(spawn.unit, &spawn.group)?;
         let below = resources.subgroup(spawn.role == unit::manager::Role::Main);
         // A cgroup namespace begins at the unit's own group.
         let protect = spawn.exec.sandbox.protect_control_groups;
@@ -662,6 +687,14 @@ impl Init {
             inner,
             delegated,
         })
+    }
+
+    fn prepare_group(&mut self, unit: UnitId, group: &Group) -> io::Result<()> {
+        if group.name.kind() != Kind::Slice && !self.groups.contains_key(&group.name) {
+            let token = self.add(Source::Group(unit))?;
+            self.groups.insert(group.name.clone(), token);
+        }
+        self.limit(group)
     }
 
     /// Makes a unit's group if it has none, and sets its limits.
