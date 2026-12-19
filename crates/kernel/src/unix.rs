@@ -160,13 +160,24 @@ impl Kind {
 
 /// A socket name as a program spells it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Address {
+pub enum Address<T = Vec<u8>> {
     #[default]
     Unnamed,
     /// A filesystem path, without its NUL.
-    Path(Vec<u8>),
+    Path(T),
     /// A name in the abstract namespace, without the leading NUL.
-    Abstract(Vec<u8>),
+    Abstract(T),
+}
+
+impl Address<&[u8]> {
+    /// Only binding keeps the address beyond the call.
+    pub fn owned(self) -> Address {
+        match self {
+            Self::Unnamed => Address::Unnamed,
+            Self::Path(path) => Address::Path(path.to_vec()),
+            Self::Abstract(name) => Address::Abstract(name.to_vec()),
+        }
+    }
 }
 
 /// Where a bound socket is found.
@@ -1614,7 +1625,7 @@ impl Socket {
 /// The socket bound at `address`, for `connect` and `sendto` on `from`.
 pub fn find(
     from: &Socket,
-    address: &Address,
+    address: Address<&[u8]>,
     lookup: impl FnOnce(&[u8]) -> Result<Path, Errno>,
 ) -> Result<Arc<Socket>, Errno> {
     let (key, path) = match address {

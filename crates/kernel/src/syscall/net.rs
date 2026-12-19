@@ -186,7 +186,7 @@ impl AnySocket {
             AnySocket::Link(socket) => return link::bind(&socket, name),
             AnySocket::Unix(socket) => socket,
         };
-        socket.bind(address_in(name)?, |path| {
+        socket.bind(address_in(name)?.owned(), |path| {
             with_caller(|caller| {
                 // Takes the umask also where a default access control list
                 // has its place.
@@ -219,7 +219,7 @@ impl AnySocket {
             socket.disconnect();
             return Ok(0);
         }
-        let target = find(&socket, &address_in(name)?)?;
+        let target = find(&socket, address_in(name)?)?;
         socket.connect(target, file.nonblocking())?;
         Ok(0)
     }
@@ -463,7 +463,7 @@ impl AnySocket {
                 };
                 let ancillary = read_control(control)?;
                 let data = source.gather(0, source.len().min(CHUNK))?;
-                send(file, socket, data, ancillary, to.as_ref(), raw_flags)
+                send(file, socket, data, ancillary, to, raw_flags)
             }
         }
     }
@@ -621,7 +621,7 @@ pub fn socketpair(domain: u32, raw_type: u32, protocol: u32, fds: u64) -> Result
 }
 
 /// What the `sockaddr_un` in `bytes` names.
-fn address_in(bytes: &[u8]) -> Result<Address> {
+fn address_in(bytes: &[u8]) -> Result<Address<&[u8]>> {
     if !(PATH_OFFSET..=SOCKADDR_UN).contains(&bytes.len()) {
         return Err(Errno::EINVAL);
     }
@@ -631,13 +631,13 @@ fn address_in(bytes: &[u8]) -> Result<Address> {
     let name = &bytes[PATH_OFFSET..];
     Ok(match name {
         [] => Address::Unnamed,
-        [0, rest @ ..] => Address::Abstract(rest.to_vec()),
+        [0, rest @ ..] => Address::Abstract(rest),
         path => {
             let end = path
                 .iter()
                 .position(|&byte| byte == 0)
                 .unwrap_or(path.len());
-            Address::Path(path[..end].to_vec())
+            Address::Path(&path[..end])
         }
     })
 }
@@ -658,7 +658,7 @@ fn write_address(address: u64, length: u64, name: &Address) -> Result<()> {
 
 /// The socket bound at `address` for `from`; connecting to a path takes write
 /// permission on its socket inode.
-fn find(from: &Socket, address: &Address) -> Result<Arc<Socket>> {
+fn find(from: &Socket, address: Address<&[u8]>) -> Result<Arc<Socket>> {
     unix::find(from, address, |path| {
         with_caller(|caller| {
             let node = vfs().lookup(caller, AT_FDCWD, path, AtFlags::empty())?;
@@ -936,7 +936,7 @@ fn send(
     socket: &Socket,
     data: Bytes,
     ancillary: Ancillary,
-    to: Option<&Address>,
+    to: Option<Address<&[u8]>>,
     raw_flags: u32,
 ) -> Result {
     let flags = flags(raw_flags)?;

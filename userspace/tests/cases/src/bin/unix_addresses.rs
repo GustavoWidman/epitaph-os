@@ -7,6 +7,7 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 
 fn main() {
+    path_lookup();
     for _ in 0..10 {
         for kind in KINDS {
             let end = socket(AF_UNIX, kind).unwrap();
@@ -43,5 +44,25 @@ fn main() {
         assert!(table.lines().any(|line| line.ends_with(" @unix-binary@x@")));
         b.send_to_addr(b"x", &short).unwrap();
         assert_eq!(recv(&a, &mut [0], MSG_DONTWAIT).unwrap(), 1);
+    }
+}
+
+fn path_lookup() {
+    let path = "/tmp/unix-address-lookup";
+    let tx = UnixDatagram::unbound().unwrap();
+    let first = UnixDatagram::bind(path).unwrap();
+    let mut address = [0x5au8; 110];
+    address[..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
+    address[2..2 + path.len()].copy_from_slice(path.as_bytes());
+    address[2 + path.len()] = 0;
+    assert_eq!(send_to_raw(&tx, b"1", &address).unwrap(), 1);
+    std::fs::remove_file(path).unwrap();
+    let second = UnixDatagram::bind(path).unwrap();
+    assert_eq!(send_to_raw(&tx, b"2", &address).unwrap(), 1);
+    std::fs::remove_file(path).unwrap();
+    for (rx, byte) in [(first, b'1'), (second, b'2')] {
+        let mut buf = [0];
+        assert_eq!(recv(&rx, &mut buf, MSG_DONTWAIT).unwrap(), 1);
+        assert_eq!(buf, [byte]);
     }
 }
