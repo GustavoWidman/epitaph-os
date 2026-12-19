@@ -21,6 +21,7 @@ nix develop -c cargo xtask test services nixos         # the service manager, an
 nix develop -c cargo xtask test nixos-login            # log in to the example for run --nixos
 nix develop -c cargo xtask test nixos nixos-systemd --release  # time to nginx listening, next to systemd
 nix develop -c cargo xtask test server --release       # NixOS as a server, under systemd, only on request
+nix develop -c cargo xtask test server-epitaph --arch aarch64 --kernel both --release
 nix develop -c cargo xtask test user --cpus 1          # only the boots with one CPU
 nix develop -c cargo xtask test --list                 # what would run
 nix develop -c cargo xtask test user::call_bench --profile --arch aarch64  # where its time goes
@@ -49,7 +50,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--vary-smp` | | Rotate each soak round through 1, 2, 4 and 8 CPUs, capped at the host CPU count. Requires `--repeat` or `--for` and conflicts with `--cpus` |
 | `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::wake_bench`, `user::sched_bench`, `user::share_bench`, `user::random_bench`, `user::map_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `services::bench`, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
-The `rust`, `fsbench`, `hello`, `apps`, `nixos-login`, `nixos-systemd` and `server` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
+The `rust`, `fsbench`, `hello`, `apps`, `nixos-login`, `nixos-systemd`, `server` and `server-epitaph` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
 `--skip boot::swap` leaves the whole swap boot out. With `swap --skip swap::touch` the boot still runs, but xtask omits `swap::touch` from the list and results. A skipped test can still run inside the guest, so other tests keep their prerequisites. A skip that matches nothing has no effect. An empty selection is an error.
 
@@ -242,6 +243,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `nixos` | Epitaph, Linux | 4 | The NixOS system of `nixos/` on an ext4 disk, under Epitaph's service manager; see [nixos.md](nixos.md). A service of it runs the scripts of `userspace/tests/nixos` once the system is up. The machine has 2 GiB and a virtio network card, which gets an address from QEMU and reaches neither the host nor the internet. |
 | `nixos-login` | Epitaph | 4 | The [example machine](nixos.md#boot-your-own-machine) built as for `run --nixos`, with Vector reading the journal into a file. The console script logs in, checks both architectures with `uname -m`, stops Vector, logs 24 messages and checks that its journald source resumes at the saved cursor before powering off. Only on request. |
 | `nixos-systemd` | Epitaph, Linux | 4 | The same system under systemd. Only on request. |
+| `server-epitaph` | Epitaph, Linux | 4 | The server under Epitaph's manager with 3 GiB, running `userspace/tests/server-epitaph`. Only on request. |
 | `server` | Epitaph, Linux | 4 | The same system under systemd as a server that watches others and runs containers, with the scripts of `userspace/tests/server`. The machine has 3 GiB. Only on request. |
 | `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
 | `exception::<kind>` | Epitaph | 4 | The `ktest` kernel, which `probe` on its command line has wait. xtask patches a faulting instruction in through the QEMU gdbstub, with the machine stopped, then sets the byte that lets the kernel's loop call it: until then no CPU runs the instructions the patch replaces, so none can resume in the middle of the new one. It checks the exception report on the console. The kernel stands still after any report of a panic or an exception, so another one fails the test as soon as its line is complete, with the calls behind it in the log. The machine has a screen, which must show the report too: xtask has QEMU take a picture and reads the text off it by the glyphs of the kernel's font. |
@@ -643,6 +645,10 @@ A shell script `userspace/tests/server/<name>.sh` is the test `server::<name>`. 
 
 `server::metrics` also checks that Prometheus sees online processors, carrier changes, the cumulative fork count, open file descriptions and the clock source. The smaller tests `user::sysfs_tree`, `user::proc_forks` and `user::file_nr` read the kernel files directly.
 
+The `server-epitaph` boot runs the same Docker, Podman and metrics scripts with Epitaph as PID 1. Only `server::podman` also runs the container as an ordinary user. That part needs a PAM login and a user manager, which the configuration with Epitaph as PID 1 leaves out.
+
+`server-epitaph::scopes` starts each engine's container in the host cgroup namespace so an exec can report its full path. It compares the scope's `ControlGroup`, the initial process's membership and the exec's, checks that the container cannot open a bind-mounted disk device, and waits for both the scope and its cgroup to disappear after a stop.
+
 With `--keep` the journal of the machine stays on `build/test-runs/<boot>/`, and comparing Epitaph's with Linux's shows what a service of either did without.
 
 #### Comparing the node exporter
@@ -740,7 +746,7 @@ Exception tests sit in `crates/xtask/src/commands/qemu/exception.rs` and `crates
 
 ## Timeouts
 
-A boot may run for 60 seconds, each of a crash test's two boots too, and the `user`, `disk`, `store` and `nixos` boots, which do the most, for 120. A userspace test may run for 10, one of the store's for 20, and a console may stay silent for 5 more than that while records are due, that of a `nixos` boot for 90. A machine has 20 seconds to power off once its suite has ended, and 60 under systemd. An `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its hosts are slow and emulate `aarch64`.
+A boot may run for 60 seconds, each of a crash test's two boots too, and the `user`, `disk`, `store` and `nixos` boots, which do the most, for 120. A userspace test may run for 10, one of the store's for 20, and a console may stay silent for 5 more than that while records are due, that of a `nixos` boot for 90. A machine has 20 seconds to power off once its suite has ended, and 60 under systemd or on either server because Loki takes about 40 seconds to stop. An `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its hosts are slow and emulate `aarch64`.
 
 `EPITAPH_SHARED_HOST=1` tells the tests that the host's cores are shared, as on a CI runner with fewer cores than the boots it runs at once have vCPUs. xtask then puts `/etc/test-shared-host` in the test images, and a test that compares wall-clock times, such as `user::smp_speedup`, skips with its measurements instead of failing (`cases::shared_host`). CI sets it.
 
