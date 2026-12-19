@@ -134,7 +134,9 @@ pub(crate) fn build_services_initramfs(
     const UNITS: &str = "etc/systemd/system";
     let mut extra = test_files(SUITE, deadline, manager, tests, None)?;
     add_service_manager(&mut extra, manager)?;
-    for dir in [PROGRAMS, "etc/systemd", UNITS] {
+    // Linux leaves the initramfs root at 01777 without an explicit entry.
+    // Journal storage requires a trusted path from the root down.
+    for dir in [".", PROGRAMS, "etc/systemd", UNITS] {
         extra.insert(dir.to_string(), Node::directory(0o755));
     }
     let files = programs
