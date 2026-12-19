@@ -69,6 +69,10 @@ impl Endpoints {
             let path = format!("/run/systemd/journal/{name}");
             let socket = unix(&path, kind)?;
             std::fs::set_permissions(&path, PermissionsExt::from_mode(0o666))?;
+            // Match ReceiveBuffer=8M on the journal socket units. A
+            // container may only be allowed the normal unprivileged limit.
+            let receive = |option| sys::set_option(&socket, libc::SOL_SOCKET, option, 8 << 20);
+            receive(libc::SO_RCVBUFFORCE).or_else(|_| receive(libc::SO_RCVBUF))?;
             sys::set_option(&socket, libc::SOL_SOCKET, libc::SO_PASSCRED, 1)?;
             if kind == libc::SOCK_DGRAM {
                 let _ = sys::set_option(&socket, libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1);
