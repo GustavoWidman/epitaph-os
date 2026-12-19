@@ -29,7 +29,7 @@ pub(super) struct MountState {
     /// Whether it is in the kernel's table.
     present: bool,
     failed: bool,
-    control: Option<Pid>,
+    pub control: Option<Pid>,
     pub deadline: Option<Usec>,
 }
 
