@@ -73,3 +73,12 @@ journalctl -t records -o json > /tmp/records
 same "complete records" "$(wc -l < /tmp/records)" 131
 same "authenticated uid" "$(grep -c '"_UID":"1000"' /tmp/records)" 131
 same "claimed unit" "$(journalctl -u talk -t records -o json)" ""
+same "reception times" "$(grep -c '"_SOURCE_REALTIME_TIMESTAMP":"[0-9]*"' /tmp/records)" 131
+boot=$(tr -d '-' < /proc/sys/kernel/random/boot_id)
+machine=$(cat /etc/machine-id)
+grep -Fq "\"_BOOT_ID\":\"$boot\"" /tmp/records || fail "wrong boot ID"
+grep -Fq "\"_MACHINE_ID\":\"$machine\"" /tmp/records || fail "wrong machine ID"
+journalctl -k -t writer -o json > /tmp/kernel-entry
+for clock in BOOTTIME MONOTONIC; do
+    grep -q "\"_SOURCE_${clock}_TIMESTAMP\":\"[0-9]*\"" /tmp/kernel-entry || fail "missing kernel $clock"
+done

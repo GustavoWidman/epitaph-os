@@ -10,7 +10,7 @@ use dbus::Value;
 use crate::bus::{Property, View};
 use crate::config::resources::Resources;
 use crate::config::{EmergencyAction, JobMode, Load};
-use crate::journal::{matches, Filter, Journal, Output};
+use crate::journal::{matches, Filter, Identity, Journal, Output};
 use crate::load::Files;
 use crate::manager::{Active, JobResult, Manager, Pid, Request, UnitId};
 use crate::name::{Kind, Name};
@@ -119,8 +119,7 @@ pub trait System {
     /// How many descriptors are held for a unit.
     fn stored(&self, unit: &Name) -> usize;
     fn journal(&self) -> Option<&Journal>;
-    fn boot_id(&self) -> &str;
-    fn hostname(&self) -> &str;
+    fn identity(&self) -> &Identity;
 }
 
 /// The local socket only reaches PID 1. Leave calls to another manager
@@ -675,7 +674,7 @@ impl Query {
             let _ = write!(
                 reply.out,
                 "● {}\n    State: {}\n    Units: {} loaded\n     Jobs: {} queued\n   Failed: {} units\n",
-                system.hostname(),
+                system.identity().hostname,
                 state, units, jobs, failed
             );
             return reply;
@@ -829,14 +828,7 @@ impl Query {
         for number in journal.tail(&filter, lines)..journal.range().end {
             let entry = journal.get(number).filter(|entry| filter.admits(entry));
             if let Some(entry) = entry {
-                Output::Short.print(
-                    entry,
-                    system.hostname(),
-                    system.boot_id(),
-                    number,
-                    false,
-                    &mut log,
-                );
+                Output::Short.print(entry, system.identity(), number, false, &mut log);
             }
         }
         if !log.is_empty() {

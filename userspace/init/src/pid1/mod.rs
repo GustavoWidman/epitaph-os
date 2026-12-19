@@ -38,7 +38,7 @@ use std::time::SystemTime;
 
 use unit::config::exec::{DirectoryKind, Stream as Output};
 use unit::config::{Condition, EmergencyAction, JobMode};
-use unit::journal::Journal;
+use unit::journal::{Identity, Journal};
 use unit::journalctl::Reading;
 use unit::load::{Loader, SEARCH_PATH};
 use unit::manager::{
@@ -221,7 +221,7 @@ impl Init {
             let _ = directories::make_directories(directory);
         }
         // Says that a manager with systemd's interfaces runs this system.
-        let (host, first_boot) = setup::host();
+        let (host, first_boot, identity) = setup::host(&mut problems);
         if let Err(error) = setup::install_translator(&host) {
             problems.push(format!("cannot install the translator: {error}"));
         }
@@ -238,7 +238,7 @@ impl Init {
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
         let mut init = Init {
             manager: Manager::new(loader, sys::clock(), seed),
-            log: Log::new(host.hostname.clone(), host.boot_id.clone(), &command_line),
+            log: Log::new(identity, &command_line),
             host,
             first_boot,
             command_line,
@@ -780,7 +780,7 @@ impl Init {
             [] => ("", arguments),
         };
         if tool == "journalctl" {
-            match Reading::parse(arguments, &self.log.boot_id, sys::clock().realtime) {
+            match Reading::parse(arguments, &self.host.boot_id, sys::clock().realtime) {
                 Err(problem) => client.answer(&Reply::refused(problem)),
                 Ok(None) => client.answer(&Reply::default()),
                 Ok(Some(_)) if !client.can_read_journal() => {
@@ -965,12 +965,8 @@ impl systemctl::System for Machine<'_> {
         self.client.can_read_journal().then_some(&self.log.journal)
     }
 
-    fn boot_id(&self) -> &str {
-        &self.log.boot_id
-    }
-
-    fn hostname(&self) -> &str {
-        &self.log.hostname
+    fn identity(&self) -> &Identity {
+        &self.log.identity
     }
 }
 

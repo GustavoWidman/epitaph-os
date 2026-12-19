@@ -8,8 +8,8 @@ use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
 
 use unit::journal::{
-    kernel, native, prefixed, syslog, Entry, Journal, Lines, Origin, Output, Record, StreamHeader,
-    Transport,
+    kernel, native, prefixed, syslog, Entry, Identity, Journal, Lines, Origin, Output, Record,
+    SourceTime, StreamHeader, Transport,
 };
 use unit::manager::Pid;
 use unit::name::Name;
@@ -24,8 +24,7 @@ const PASSED_MAX: u64 = 1 << 20;
 
 pub struct Log {
     pub journal: Journal,
-    pub hostname: String,
-    pub boot_id: String,
+    pub identity: Identity,
     console: Option<File>,
     /// Entries of the manager's that the console shows: those at least this
     /// important.
@@ -48,6 +47,7 @@ struct Packet {
     data: Vec<u8>,
     offset: usize,
     sender: Option<Sender>,
+    source: SourceTime,
     unit: Option<Rc<str>>,
 }
 
@@ -66,6 +66,9 @@ impl Endpoints {
             let socket = unix(&path, kind)?;
             std::fs::set_permissions(&path, PermissionsExt::from_mode(0o666))?;
             sys::set_option(&socket, libc::SOL_SOCKET, libc::SO_PASSCRED, 1)?;
+            if kind == libc::SOCK_DGRAM {
+                let _ = sys::set_option(&socket, libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1);
+            }
             Ok(socket)
         };
         let endpoints = Endpoints {
@@ -98,7 +101,7 @@ pub fn open_kernel() -> Option<File> {
 }
 
 impl Log {
-    pub fn new(hostname: String, boot_id: String, command_line: &str) -> Log {
+    pub fn new(identity: Identity, command_line: &str) -> Log {
         let has = |word: &str| command_line.split_whitespace().any(|held| held == word);
         let on = |option: &str| {
             has(option)
@@ -112,8 +115,7 @@ impl Log {
             .open("/dev/console");
         Log {
             journal: Journal::new(KEPT),
-            hostname,
-            boot_id,
+            identity,
             console: console.ok(),
             hide_status: false,
             status: match on("systemd.show_status") {
@@ -131,10 +133,6 @@ impl Log {
     /// Adds an entry as of this moment.
     fn add(&mut self, mut record: Record<'_>) {
         record.entry.clock = sys::clock();
-        self.keep(record);
-    }
-
-    fn keep(&mut self, record: Record<'_>) {
         self.journal.submit(record, |sequence, record| {
             let entry = &record.entry;
             let status = entry.origin == Origin::Manager
@@ -143,14 +141,7 @@ impl Log {
             // The console has what the kernel said.
             if status || self.echo && entry.transport != Transport::Kernel {
                 let mut line = String::new();
-                Output::ShortMonotonic.print(
-                    entry,
-                    &self.hostname,
-                    &self.boot_id,
-                    sequence - 1,
-                    false,
-                    &mut line,
-                );
+                Output::ShortMonotonic.print(entry, &self.identity, sequence - 1, false, &mut line);
                 if let Some(console) = &mut self.console {
                     // A console that takes nothing must not hold up the system.
                     let _ = console.write_all(line.replace('\n', "\r\n").as_bytes());
@@ -177,7 +168,7 @@ impl Log {
             // The next one is gone. A read goes on with what is left.
             Err(error) => return error.raw_os_error() == Some(libc::EPIPE),
         };
-        let Some((number, mut entry)) = kernel(&self.buffer[..length]) else {
+        let Some((number, entry)) = kernel(&self.buffer[..length]) else {
             return length > 0;
         };
         let missed = number.saturating_sub(self.kernel_next);
@@ -185,10 +176,7 @@ impl Log {
         if missed > 0 {
             self.say(None, 4, format!("missed {missed} messages of the kernel"));
         }
-        let now = sys::clock();
-        let ago = now.monotonic.saturating_sub(entry.clock.monotonic);
-        entry.clock.realtime = now.realtime.saturating_sub(ago);
-        self.keep(entry.into());
+        self.add(entry.into());
         true
     }
 
@@ -198,6 +186,7 @@ impl Log {
         };
         if !message.truncated {
             let mut entry = syslog(&self.buffer[..message.length]);
+            entry.source = message.source;
             if let Some(sender) = message.sender.filter(|s| s.pid > 0) {
                 entry.origin = Origin::Process(sender);
                 entry.unit = unit_of(sender.pid).map(|unit| unit.as_str().into());
@@ -219,6 +208,7 @@ impl Log {
         };
         if !message.truncated {
             let sender = message.sender.filter(|s| s.pid > 0);
+            let source = message.source;
             if let Some(data) = self.payload(message) {
                 let unit = sender
                     .and_then(|s| unit_of(s.pid))
@@ -227,6 +217,7 @@ impl Log {
                     data,
                     offset: 0,
                     sender,
+                    source,
                     unit,
                 });
                 self.next_native();
@@ -262,6 +253,7 @@ impl Log {
             return;
         };
         if let Some((mut record, rest)) = native(&packet.data[packet.offset..]) {
+            record.entry.source = packet.source;
             if let Some(sender) = packet.sender {
                 record.entry.origin = Origin::Process(sender);
                 record.entry.unit = packet.unit.clone();

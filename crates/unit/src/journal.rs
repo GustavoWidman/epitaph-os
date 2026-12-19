@@ -13,6 +13,113 @@ use crate::value::{Usec, SEC};
 /// The longest message kept; the rest of a longer one is cut off.
 pub const LINE_MAX: usize = 48 * 1024;
 
+/// Journal IDs have the same byte order in the file and in their hex form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Id([u8; 16]);
+
+impl Id {
+    pub fn from_bytes(bytes: [u8; 16]) -> Option<Self> {
+        (bytes != [0; 16]).then_some(Self(bytes))
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Self::from_bytes(u128::from_str_radix(text, 16).ok()?.to_be_bytes())
+    }
+
+    pub fn uuid(text: &str) -> Option<Self> {
+        if text.len() != 36 || [8, 13, 18, 23].iter().any(|&i| text.as_bytes()[i] != b'-') {
+            return None;
+        }
+        Self::parse(&text.replace('-', ""))
+    }
+
+    /// Prefer the kernel's UUID, falling back to random bytes in UUIDv4 form.
+    pub fn random(uuid: &str, bytes: impl FnOnce() -> Option<[u8; 16]>) -> Option<Self> {
+        Self::uuid(uuid).or_else(|| {
+            let mut bytes = bytes()?;
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            Some(Self(bytes))
+        })
+    }
+
+    pub fn bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Id {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", u128::from_be_bytes(self.0))
+    }
+}
+
+pub struct Identity {
+    pub hostname: String,
+    pub boot: Id,
+    pub machine: Id,
+    /// Persistent history requires both the kernel boot ID and a saved machine ID.
+    pub stable: bool,
+}
+
+impl Identity {
+    /// A substitute boot ID is local to this manager. Even a stable machine
+    /// ID cannot make that sequence domain suitable for persistent history.
+    pub fn resolve(
+        hostname: String,
+        boot_id: &str,
+        machine_id: Option<Id>,
+        mut random: impl FnMut() -> Option<Id>,
+        save: impl FnOnce(Id) -> bool,
+        problems: &mut Vec<String>,
+    ) -> Self {
+        let kernel = Id::uuid(boot_id);
+        let boot = kernel.unwrap_or_else(|| {
+            problems.push("Missing or invalid kernel boot ID, using a temporary ID and runtime journal storage".into());
+            // Even without a random source, keep PID 1 running. This last
+            // resort is never written to disk.
+            random().unwrap_or_else(|| {
+                problems.push("No random ID available, using a temporary boot timestamp".into());
+                let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default().as_nanos();
+                Id((time | 1).to_be_bytes())
+            })
+        });
+        let (machine, saved) = match machine_id {
+            Some(id) => (id, true),
+            None => match random() {
+                Some(id) => (id, save(id)),
+                None => (boot, false),
+            },
+        };
+        if !saved {
+            problems.push("No stable machine ID, limiting the journal to runtime storage".into());
+        }
+        Self {
+            hostname,
+            boot,
+            machine,
+            stable: kernel.is_some() && saved,
+        }
+    }
+}
+
+/// Bounds of timestamps in journal entries. Zero is valid only since boot.
+pub fn valid_clock(clock: Clock) -> bool {
+    (1..1 << 55).contains(&clock.realtime) && clock.monotonic < 1 << 55
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SourceTime {
+    #[default]
+    Unknown,
+    Kernel(Usec),
+    Socket(Usec),
+}
+
 /// The credentials delivered by the socket, independent of any textual tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sender {
@@ -47,6 +154,7 @@ impl Origin {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     pub clock: Clock,
+    pub source: SourceTime,
     pub priority: u8,
     /// The sender's unit, or the unit a manager message concerns.
     pub unit: Option<Rc<str>>,
@@ -77,7 +185,7 @@ impl From<Entry> for Record<'_> {
 
 impl Record<'_> {
     /// Visits each field in full, including multiple values of a name.
-    pub fn fields(&self, mut emit: impl FnMut(&str, &[u8])) {
+    pub fn fields(&self, identity: &Identity, mut emit: impl FnMut(&str, &[u8])) {
         let entry = &self.entry;
         for &(name, value) in &self.native {
             emit(name, value);
@@ -97,18 +205,39 @@ impl Record<'_> {
         if !self.native.iter().any(|(name, _)| *name == "PRIORITY") {
             emit("PRIORITY", entry.priority.to_string().as_bytes());
         }
-        emit("_TRANSPORT", entry.transport.name().as_bytes());
-        if let Some(sender) = entry.origin.sender() {
+        entry.metadata(identity, emit);
+    }
+}
+
+impl Entry {
+    fn metadata(&self, identity: &Identity, mut emit: impl FnMut(&str, &[u8])) {
+        emit("_BOOT_ID", identity.boot.to_string().as_bytes());
+        emit("_MACHINE_ID", identity.machine.to_string().as_bytes());
+        emit("_HOSTNAME", identity.hostname.as_bytes());
+        emit("_RUNTIME_SCOPE", b"system");
+        emit("_TRANSPORT", self.transport.name().as_bytes());
+        match self.source {
+            SourceTime::Unknown => {}
+            SourceTime::Kernel(time) => {
+                let time = time.to_string();
+                emit("_SOURCE_BOOTTIME_TIMESTAMP", time.as_bytes());
+                emit("_SOURCE_MONOTONIC_TIMESTAMP", time.as_bytes());
+            }
+            SourceTime::Socket(time) => {
+                emit("_SOURCE_REALTIME_TIMESTAMP", time.to_string().as_bytes())
+            }
+        }
+        if let Some(sender) = self.origin.sender() {
             emit("_PID", sender.pid.to_string().as_bytes());
             emit("_UID", sender.uid.to_string().as_bytes());
             emit("_GID", sender.gid.to_string().as_bytes());
         }
-        if entry.origin == Origin::Manager {
+        if self.origin == Origin::Manager {
             emit("_SYSTEMD_UNIT", b"init.scope");
-            if let Some(unit) = &entry.unit {
+            if let Some(unit) = &self.unit {
                 emit("UNIT", unit.as_bytes());
             }
-        } else if let Some(unit) = &entry.unit {
+        } else if let Some(unit) = &self.unit {
             emit("_SYSTEMD_UNIT", unit.as_bytes());
         }
     }
@@ -238,6 +367,9 @@ impl Journal {
     /// An admitted record can have a suppression notice immediately before it.
     /// Both go through the same handoff, with independent sequence numbers.
     pub fn submit(&mut self, record: Record<'_>, mut handoff: impl FnMut(u64, &Record<'_>)) {
+        if !valid_clock(record.entry.clock) {
+            return;
+        }
         match self.admit(&record.entry) {
             Admission::Suppressed => return,
             Admission::Accepted => {}
@@ -454,8 +586,7 @@ impl Output {
     pub fn print(
         self,
         entry: &Entry,
-        hostname: &str,
-        boot_id: &str,
+        identity: &Identity,
         number: u64,
         all: bool,
         out: &mut String,
@@ -467,7 +598,7 @@ impl Output {
                 out.push('\n');
                 return;
             }
-            Output::Json => return json(entry, hostname, boot_id, number, all, out),
+            Output::Json => return json(entry, identity, number, all, out),
             Output::Short => {
                 let (_, month, day, hour, minute, second) = broken_down(realtime);
                 let month = MONTHS[month as usize - 1];
@@ -485,6 +616,7 @@ impl Output {
                 let _ = write!(out, "[{:5}.{:06}]", monotonic / SEC, monotonic % SEC);
             }
         }
+        let hostname = &identity.hostname;
         let start = out.len();
         let _ = write!(
             out,
@@ -535,56 +667,39 @@ pub fn cursor(boot_id: &str, number: u64, clock: Clock) -> String {
 }
 
 /// One object a line, with the names journald gives the fields.
-fn json(entry: &Entry, hostname: &str, boot_id: &str, number: u64, all: bool, out: &mut String) {
-    let realtime = entry.clock.realtime.to_string();
-    let monotonic = entry.clock.monotonic.to_string();
-    let priority = entry.priority.to_string();
-    let sender = entry.origin.sender();
-    let pid = sender.map(|s| s.pid.to_string());
-    let uid = sender.map(|s| s.uid.to_string());
-    let gid = sender.map(|s| s.gid.to_string());
-    let tag_pid = entry.syslog_pid.map(|pid| pid.to_string());
-    let facility = entry.facility.map(|f| f.to_string());
-    let cursor = cursor(boot_id, number, entry.clock);
-    let seq = (number + 1).to_string();
-    let manager = entry.origin == Origin::Manager;
-    let fields = [
-        ("__CURSOR", Some(cursor.as_str())),
-        ("__SEQNUM", Some(seq.as_str())),
-        ("__SEQNUM_ID", Some(boot_id)),
-        ("__REALTIME_TIMESTAMP", Some(realtime.as_str())),
-        ("__MONOTONIC_TIMESTAMP", Some(&monotonic)),
-        ("_BOOT_ID", Some(boot_id)),
-        ("_HOSTNAME", Some(hostname)),
-        ("_TRANSPORT", Some(entry.transport.name())),
-        ("PRIORITY", Some(&priority)),
-        (
-            "_SYSTEMD_UNIT",
-            if manager {
-                Some("init.scope")
-            } else {
-                entry.unit.as_deref()
-            },
-        ),
-        ("UNIT", entry.unit.as_deref().filter(|_| manager)),
-        ("SYSLOG_IDENTIFIER", entry.identifier.as_deref()),
-        ("SYSLOG_PID", tag_pid.as_deref()),
-        ("SYSLOG_FACILITY", facility.as_deref()),
-        ("_PID", pid.as_deref()),
-        ("_UID", uid.as_deref()),
-        ("_GID", gid.as_deref()),
-    ];
-    let present = fields
-        .iter()
-        .filter_map(|(name, value)| Some((name, (*value)?)));
-    for (index, (name, value)) in present.enumerate() {
-        out.push_str(if index == 0 { "{" } else { "," });
+fn json(entry: &Entry, identity: &Identity, number: u64, all: bool, out: &mut String) {
+    let boot = identity.boot.to_string();
+    let cursor = cursor(&boot, number, entry.clock);
+    out.push_str("{\"__CURSOR\":");
+    quote(&cursor, out);
+    let mut emit = |name: &str, value: &[u8]| {
+        out.push(',');
         quote(name, out);
         out.push(':');
-        json_value(name, value.as_bytes(), all, out);
+        json_value(name, value, all, out);
+    };
+    emit("__SEQNUM", (number + 1).to_string().as_bytes());
+    emit("__SEQNUM_ID", boot.as_bytes());
+    emit(
+        "__REALTIME_TIMESTAMP",
+        entry.clock.realtime.to_string().as_bytes(),
+    );
+    emit(
+        "__MONOTONIC_TIMESTAMP",
+        entry.clock.monotonic.to_string().as_bytes(),
+    );
+    entry.metadata(identity, &mut emit);
+    emit("PRIORITY", entry.priority.to_string().as_bytes());
+    if let Some(name) = &entry.identifier {
+        emit("SYSLOG_IDENTIFIER", name.as_bytes());
     }
-    out.push_str(",\"MESSAGE\":");
-    json_value("MESSAGE", &entry.message, all, out);
+    if let Some(pid) = entry.syslog_pid {
+        emit("SYSLOG_PID", pid.to_string().as_bytes());
+    }
+    if let Some(facility) = entry.facility {
+        emit("SYSLOG_FACILITY", facility.to_string().as_bytes());
+    }
+    emit("MESSAGE", &entry.message);
     out.push_str("}\n");
 }
 
@@ -673,21 +788,17 @@ pub fn syslog(datagram: &[u8]) -> Entry {
 
 /// Reads a message of the kernel's log, as `/dev/kmsg` gives it:
 /// `6,339,5140900,-;text`, with bytes of the text as `\x0a`. Lines about the
-/// device it is from follow. Returns its number, too, and the entry's clock
-/// has only the time since boot. `None` if it is malformed.
+/// device it is from follow. Keep the source time separate from admission.
 pub fn kernel(message: &[u8]) -> Option<(u64, Entry)> {
     let text = String::from_utf8_lossy(message);
     let (head, text) = text.split_once(';')?;
     let mut fields = head.split(',');
     let priority: u16 = fields.next()?.parse().ok()?;
     let number = fields.next()?.parse().ok()?;
-    let monotonic = fields.next()?.parse().ok()?;
+    let monotonic = fields.next()?.parse().ok().filter(|t: &u64| *t < 1 << 55)?;
     let is_kernels = priority >> 3 == 0;
     let mut entry = Entry {
-        clock: Clock {
-            monotonic,
-            realtime: 0,
-        },
+        source: SourceTime::Kernel(monotonic),
         priority: (priority & 7) as u8,
         unit: None,
         identifier: is_kernels.then(|| "kernel".into()),
