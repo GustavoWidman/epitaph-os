@@ -250,6 +250,29 @@ fn a_walk_goes_on_from_where_a_target_ends() {
 }
 
 #[test]
+fn nofollow_stops_only_at_the_end_of_the_whole_path() {
+    let world = tree();
+    world.symlink("a/b", "/to-dir").unwrap();
+    world.symlink("to-dir", "/via").unwrap();
+    world.symlink("file", "/a/b/link").unwrap();
+    let link = world.lstat("/a/b/link").unwrap().ino;
+    let file = world.stat("/a/b/file").unwrap().ino;
+    for _ in 0..3 {
+        assert_eq!(world.lstat("/via/link").unwrap().ino, link);
+        assert_eq!(world.stat("/via/link").unwrap().ino, file);
+        assert_eq!(world.lstat("/via/link/").err(), Some(Errno::ENOTDIR));
+        assert_eq!(
+            world.lstat("/via/").unwrap().ino,
+            world.stat("/a/b").unwrap().ino
+        );
+    }
+    world.unlink("/a/b/link").unwrap();
+    assert_eq!(world.lstat("/via/link").err(), Some(Errno::ENOENT));
+    world.write_file("/a/b/link", b"replacement");
+    assert_eq!(world.lstat("/via/link").unwrap().size, 11);
+}
+
+#[test]
 fn o_nofollow_refuses_only_a_final_symlink() {
     let world = tree();
     world.symlink("/a/b/file", "/link").unwrap();
