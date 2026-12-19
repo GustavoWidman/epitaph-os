@@ -1,0 +1,571 @@
+//! Translate D-Bus properties to the unit file syntax used by systemd.
+//! Validate the whole call before making any of its files visible.
+
+use dbus::Value;
+use dbus::Value::{Array, Bool, Bytes, String as Str, Struct, Variant, I32, U64};
+
+use super::dispatch::{invalid, Failure};
+use super::Error;
+use crate::config::resources::{DeviceAccess, DeviceRule, DeviceTarget};
+use crate::config::{own_section, Source, Unit};
+use crate::load::{PERSISTENT_CONTROL, RUNTIME_CONTROL, TRANSIENT};
+use crate::name::{normalize_path, Kind, Name};
+use crate::value::{precise_span, signal_name, INFINITY, SIGRTMAX};
+use crate::words;
+
+const HEADER: &str =
+    "# This is a transient unit file, created programmatically via the systemd API. Do not edit.\n";
+const DROP_IN: &str = "# This is a drop-in unit file extension, created via \"systemctl set-property\"\n# or an equivalent operation. Do not edit.\n";
+
+#[derive(Clone, Debug)]
+pub struct Transient {
+    pub(in crate::manager) name: Name,
+    pub(in crate::manager) file: Source,
+    pub(in crate::manager) add_ref: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub(in crate::manager) name: Name,
+    pub(in crate::manager) files: Vec<Source>,
+}
+
+fn property(value: &Value) -> Result<(&str, &Value), Failure> {
+    let Struct(pair) = value else {
+        return Err(invalid());
+    };
+    let [Str(key), Variant(value)] = pair.as_slice() else {
+        return Err(invalid());
+    };
+    Ok((key, value))
+}
+
+fn read_only(key: &str) -> Failure {
+    (
+        Error::PropertyReadOnly,
+        format!("Cannot set property {key}, or unknown property."),
+    )
+}
+
+fn string(value: &Value) -> Result<&str, Failure> {
+    let Str(s) = value else { return Err(invalid()) };
+    Ok(s)
+}
+
+fn strings(value: &Value) -> Result<Vec<&str>, Failure> {
+    let Array(sig, values) = value else {
+        return Err(invalid());
+    };
+    if sig != "s" {
+        return Err(invalid());
+    }
+    values.iter().map(string).collect()
+}
+
+fn boolean(value: &Value) -> Result<bool, Failure> {
+    let Bool(b) = value else {
+        return Err(invalid());
+    };
+    Ok(*b)
+}
+
+fn yes_no(value: &Value) -> Result<&'static str, Failure> {
+    Ok(if boolean(value)? { "yes" } else { "no" })
+}
+
+/// Unquoted settings must neither introduce nor continue a line.
+fn plain(s: &str) -> Result<&str, Failure> {
+    if s.contains(['\n', '\r', '\0']) || s.ends_with('\\') {
+        return Err(invalid());
+    }
+    Ok(s)
+}
+
+fn choice<'a>(value: &'a Value, options: &[&str]) -> Result<&'a str, Failure> {
+    let s = string(value)?;
+    options.contains(&s).then_some(s).ok_or_else(invalid)
+}
+
+fn slice(s: &str) -> bool {
+    Name::parse(s).is_some_and(|name| {
+        name.kind() == Kind::Slice
+            && !s.contains('@')
+            && (name.stem() == "-" || name.stem().split('-').all(|part| !part.is_empty()))
+    })
+}
+
+impl Transient {
+    pub(super) fn parse(id: &str, properties: &[Value]) -> Result<Self, Failure> {
+        let name = Name::parse(id)
+            .filter(|name| !name.is_template())
+            .ok_or_else(invalid)?;
+        let kind = name.kind();
+        match kind {
+            Kind::Service => {}
+            Kind::Slice if slice(id) => {}
+            Kind::Slice => return Err(invalid()),
+            _ => {
+                return Err((
+                    Error::InvalidArgs,
+                    format!(
+                        "Unit type {} does not support transient units.",
+                        kind.suffix()
+                    ),
+                ))
+            }
+        }
+        let private = own_section(kind).ok_or_else(invalid)?;
+        let mut text = HEADER.to_string();
+        let mut section = "";
+        let mut add_ref = false;
+        let mut commands = Vec::new();
+        let mut devices = Vec::new();
+        for item in properties {
+            let (key, value) = property(item)?;
+            let mut next = "Unit";
+            let line = match key {
+                "Slice" if kind == Kind::Slice => {
+                    return Err((
+                        Error::InvalidArgs,
+                        "Slice may not be set for slice units.".into(),
+                    ))
+                }
+                "AddRef" => {
+                    add_ref = boolean(value)?;
+                    continue;
+                }
+                "Description" => format!("{key}={}", plain(string(value)?)?.replace('%', "%%")),
+                "DefaultDependencies" => format!("{key}={}", yes_no(value)?),
+                "CollectMode" => format!(
+                    "{key}={}",
+                    choice(value, &["inactive", "inactive-or-failed"])?
+                ),
+                "Requires" | "Wants" | "After" | "Before" | "RequiresMountsFor" => {
+                    let mut lines = Vec::new();
+                    for item in strings(value)? {
+                        if key == "RequiresMountsFor" {
+                            let path = normalize_path(plain(item)?).ok_or_else(invalid)?;
+                            lines.push(format!("{key}={path}"));
+                        } else {
+                            let dep = Name::parse(item).ok_or_else(invalid)?;
+                            lines.push(format!("{key}={dep}"));
+                        }
+                    }
+                    if lines.is_empty() {
+                        continue;
+                    }
+                    lines.join("\n")
+                }
+                _ => {
+                    next = private;
+                    if let Some(line) = resource(key, value, &mut devices)? {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        line
+                    } else if kind == Kind::Service {
+                        service(key, value, &mut commands)?
+                    } else {
+                        return Err(read_only(key));
+                    }
+                }
+            };
+            if next != section {
+                if !section.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("[{next}]\n"));
+                section = next;
+            }
+            text.push_str(&line);
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+        let file = Source {
+            path: format!("{TRANSIENT}/{name}"),
+            text,
+        };
+        Ok(Self {
+            name,
+            file,
+            add_ref,
+        })
+    }
+}
+
+impl Settings {
+    pub(super) fn parse(unit: &Unit, runtime: bool, properties: &[Value]) -> Result<Self, Failure> {
+        let name = unit.name.clone();
+        // Leave room for ".d" in the directory component.
+        if name.is_template()
+            || name.as_str().len() + 2 > 255
+            || !(name.kind() == Kind::Service || slice(name.as_str()))
+        {
+            return Err(invalid());
+        }
+        let dir = if unit.transient {
+            TRANSIENT
+        } else if runtime {
+            RUNTIME_CONTROL
+        } else {
+            PERSISTENT_CONTROL
+        };
+        let section = own_section(name.kind()).ok_or_else(invalid)?;
+        let mut files = Vec::new();
+        let mut devices = unit.resources.devices.allow.clone();
+        for item in properties {
+            let (key, value) = property(item)?;
+            let line = resource(key, value, &mut devices)?.ok_or_else(|| read_only(key))?;
+            if line.is_empty() {
+                continue;
+            }
+            // Only the canonical directive, chosen by resource(), can
+            // become part of a file name.
+            let (label, _) = line.split_once('=').ok_or_else(invalid)?;
+            files.push(Source {
+                path: format!("{dir}/{name}.d/50-{label}.conf"),
+                text: format!("{DROP_IN}[{section}]\n{line}\n"),
+            });
+        }
+        Ok(Self { name, files })
+    }
+}
+
+fn service(key: &str, value: &Value, commands: &mut Vec<String>) -> Result<String, Failure> {
+    let setting = match key {
+        "Slice" => {
+            let name = string(value)?;
+            if !slice(name) {
+                return Err(invalid());
+            }
+            name
+        }
+        "KillMode" => choice(value, &["control-group", "mixed", "process", "none"])?,
+        "KillSignal" => {
+            let I32(n @ 1..=SIGRTMAX) = value else {
+                return Err(invalid());
+            };
+            return Ok(format!(
+                "{key}={}",
+                signal_name(*n).trim_start_matches("SIG")
+            ));
+        }
+        "SendSIGHUP" | "RemainAfterExit" => yes_no(value)?,
+        "OOMPolicy" => choice(value, &["continue", "stop", "kill"])?,
+        "Type" => choice(
+            value,
+            &[
+                "simple",
+                "exec",
+                "forking",
+                "oneshot",
+                "notify",
+                "notify-reload",
+                "idle",
+            ],
+        )?,
+        "User" | "Group" => {
+            let s = plain(string(value)?)?;
+            if s.contains(['/', ':']) || s.contains(char::is_whitespace) {
+                return Err(invalid());
+            }
+            return Ok(format!("{key}={}", s.replace('%', "%%")));
+        }
+        "WorkingDirectory" => {
+            let path = plain(string(value)?)?;
+            let dir = path.strip_prefix('-').unwrap_or(path);
+            if !matches!(dir, "" | "~") && normalize_path(dir).is_none() {
+                return Err(invalid());
+            }
+            return Ok(format!("{key}={}", path.replace('%', "%%")));
+        }
+        "Environment" => {
+            let vars = strings(value)?;
+            if vars.iter().any(|s| words::variable(s).is_none()) {
+                return Err(invalid());
+            }
+            return Ok(format!("{key}={}", quoted(&vars, false, true)));
+        }
+        "ExecStart" | "ExecStartEx" => {
+            let Array(sig, entries) = value else {
+                return Err(invalid());
+            };
+            let extended = key == "ExecStartEx";
+            if sig != if extended { "(sasas)" } else { "(sasb)" } {
+                return Err(invalid());
+            }
+            if entries.is_empty() {
+                commands.clear();
+            }
+            for entry in entries {
+                commands.push(command(entry, extended)?);
+            }
+            let mut text = String::from("ExecStart=\n");
+            for command in commands {
+                text.push_str(command);
+            }
+            return Ok(text);
+        }
+        _ => return Err(read_only(key)),
+    };
+    Ok(format!("{key}={setting}"))
+}
+
+// The file parser expands specifiers even in quotes. ExecStart additionally
+// expands dollars unless ':' was requested. Environment uses C escaping.
+fn escape(text: &str, dollars: bool, environment: bool) -> String {
+    let mut result = String::new();
+    for c in text.chars() {
+        match c {
+            '%' => result.push_str("%%"),
+            '$' if dollars => result.push_str("$$"),
+            '\\' => result.push_str("\\\\"),
+            '"' => result.push_str("\\\""),
+            '\'' if environment => result.push_str("\\'"),
+            '\x07' => result.push_str("\\a"),
+            '\x08' => result.push_str("\\b"),
+            '\x0b' => result.push_str("\\v"),
+            '\x0c' => result.push_str("\\f"),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            c if c.is_ascii_control() || environment && !c.is_ascii() => {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    result.push_str(&format!("\\{byte:03o}"));
+                }
+            }
+            _ => result.push(c),
+        }
+    }
+    result
+}
+
+fn quoted(args: &[&str], dollars: bool, environment: bool) -> String {
+    args.iter()
+        .map(|s| format!("\"{}\"", escape(s, dollars, environment)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn command(entry: &Value, extended: bool) -> Result<String, Failure> {
+    let Struct(fields) = entry else {
+        return Err(invalid());
+    };
+    let [Str(path), argv, options] = fields.as_slice() else {
+        return Err(invalid());
+    };
+    let args = strings(argv)?;
+    let flags = if extended {
+        strings(options)?
+    } else if boolean(options)? {
+        vec!["ignore-failure"]
+    } else {
+        Vec::new()
+    };
+    let mut prefix = String::new();
+    let mut known = 0;
+    for (flag, c) in [
+        ("ignore-failure", '-'),
+        ("no-env-expand", ':'),
+        ("privileged", '+'),
+        ("no-setuid", '!'),
+        ("via-shell", '|'),
+    ] {
+        if flags.contains(&flag) {
+            prefix.push(c);
+            known += 1;
+        }
+    }
+    if known != flags.len() {
+        return Err(invalid());
+    }
+    let dollars = !prefix.contains(':');
+    let mut args = args.as_slice();
+    if prefix.contains('|') {
+        if let Some((first, rest)) = args.split_first() {
+            if first.starts_with('-') {
+                prefix.push('@');
+            }
+            args = rest;
+        }
+    } else {
+        let Some(first) = args.first() else {
+            return Err(invalid());
+        };
+        if matches!(path.as_str(), "" | "." | "..")
+            || path.ends_with('/')
+            || (!path.starts_with('/') && path.contains('/'))
+            || path.starts_with(['-', '@', ':', '+', '!', '|'])
+        {
+            return Err(invalid());
+        }
+        if path != first {
+            if path.contains(char::is_whitespace) || path.contains([';', '\'']) {
+                return Err(invalid());
+            }
+            prefix.push_str(&format!("@{} ", escape(path, dollars, false)));
+        }
+    }
+    Ok(format!(
+        "ExecStart={prefix}{}\n",
+        quoted(args, dollars, false)
+    ))
+}
+
+// None means this isn't a resource property. Some deprecated accounting
+// switches are accepted by systemd without writing a setting.
+fn resource(
+    key: &str,
+    value: &Value,
+    devices: &mut Vec<DeviceRule>,
+) -> Result<Option<String>, Failure> {
+    let line = match key {
+        "Delegate" | "MemoryAccounting" | "TasksAccounting" | "IOAccounting" | "IPAccounting" => {
+            format!("{key}={}", yes_no(value)?)
+        }
+        "CPUAccounting" | "BlockIOAccounting" => {
+            boolean(value)?;
+            String::new()
+        }
+        "MemoryMax"
+        | "MemoryHigh"
+        | "MemoryLow"
+        | "MemoryMin"
+        | "MemorySwapMax"
+        | "MemoryZSwapMax"
+        | "TasksMax"
+        | "StartupMemoryMax"
+        | "StartupMemoryHigh"
+        | "StartupMemoryLow"
+        | "StartupMemorySwapMax"
+        | "StartupMemoryZSwapMax" => {
+            let U64(n) = value else { return Err(invalid()) };
+            match *n {
+                0 if matches!(
+                    key,
+                    "TasksMax"
+                        | "MemoryMax"
+                        | "MemoryHigh"
+                        | "StartupMemoryMax"
+                        | "StartupMemoryHigh"
+                ) =>
+                {
+                    return Err(invalid())
+                }
+                INFINITY => format!("{key}=infinity"),
+                n => format!("{key}={n}"),
+            }
+        }
+        "CPUWeight" | "IOWeight" | "StartupCPUWeight" | "StartupIOWeight" => match value {
+            U64(INFINITY) => format!("{key}="),
+            U64(0) if key.ends_with("CPUWeight") => format!("{key}=idle"),
+            U64(n @ 1..=10_000) => format!("{key}={n}"),
+            _ => return Err(invalid()),
+        },
+        "CPUQuotaPerSecUSec" => match value {
+            U64(INFINITY) => "CPUQuota=".into(),
+            U64(n) if *n > 0 => format!("CPUQuota={}.{:02}%", n / 10000, n % 10000 / 100),
+            _ => return Err(invalid()),
+        },
+        "CPUQuotaPeriodUSec" => match value {
+            U64(INFINITY) => "CPUQuotaPeriodSec=".into(),
+            U64(n) => format!("CPUQuotaPeriodSec={}", precise_span(*n)),
+            _ => return Err(invalid()),
+        },
+        "AllowedCPUs"
+        | "AllowedMemoryNodes"
+        | "StartupAllowedCPUs"
+        | "StartupAllowedMemoryNodes" => {
+            let Bytes(mask) = value else {
+                return Err(invalid());
+            };
+            format!("{key}=\n{key}={}", ranges(mask))
+        }
+        "DevicePolicy" => format!("{key}={}", choice(value, &["auto", "closed", "strict"])?),
+        "DeviceAllow" => device_allow(value, devices)?,
+        _ => return Ok(None),
+    };
+    Ok(Some(line))
+}
+
+fn ranges(mask: &[u8]) -> String {
+    let mut bits = (0..mask.len() * 8)
+        .filter(|bit| mask[bit / 8] & (1 << (bit % 8)) != 0)
+        .peekable();
+    let mut ranges = Vec::new();
+    while let Some(start) = bits.next() {
+        let mut end = start;
+        while bits.next_if_eq(&(end + 1)).is_some() {
+            end += 1;
+        }
+        ranges.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}-{end}")
+        });
+    }
+    ranges.join(" ")
+}
+
+fn device_allow(value: &Value, devices: &mut Vec<DeviceRule>) -> Result<String, Failure> {
+    let Array(sig, entries) = value else {
+        return Err(invalid());
+    };
+    if sig != "(ss)" {
+        return Err(invalid());
+    }
+    if entries.is_empty() {
+        devices.clear();
+    }
+    for entry in entries {
+        let Struct(fields) = entry else {
+            return Err(invalid());
+        };
+        let [Str(path), Str(rights)] = fields.as_slice() else {
+            return Err(invalid());
+        };
+        let access = DeviceAccess::parse(rights).ok_or_else(invalid)?;
+        if path.contains(char::is_whitespace) || path.contains(['%', '\\', '"', '\'']) {
+            return Err(invalid());
+        }
+        let target = if let Some(pattern) = path.strip_prefix("char-") {
+            DeviceTarget::Char(pattern.into())
+        } else if let Some(pattern) = path.strip_prefix("block-") {
+            DeviceTarget::Block(pattern.into())
+        } else {
+            DeviceTarget::Path(
+                normalize_path(path)
+                    .filter(|s| {
+                        s.starts_with("/dev/") || s.starts_with("/run/systemd/inaccessible/")
+                    })
+                    .ok_or_else(invalid)?,
+            )
+        };
+        if let Some(rule) = devices.iter_mut().find(|r| r.target == target) {
+            rule.access = access;
+        } else {
+            devices.push(DeviceRule { target, access });
+        }
+    }
+    let mut text = String::from("DeviceAllow=\n");
+    for rule in devices.iter().rev() {
+        let path = match &rule.target {
+            DeviceTarget::Char(pattern) => format!("char-{pattern}"),
+            DeviceTarget::Block(pattern) => format!("block-{pattern}"),
+            DeviceTarget::Path(path) => path.clone(),
+        };
+        text.push_str(&format!("DeviceAllow={} ", plain(&path)?));
+        for (bit, c) in [
+            (DeviceAccess::READ, 'r'),
+            (DeviceAccess::WRITE, 'w'),
+            (DeviceAccess::MKNOD, 'm'),
+        ] {
+            if rule.access.bits() & bit != 0 {
+                text.push(c);
+            }
+        }
+        text.push('\n');
+    }
+    Ok(text)
+}
