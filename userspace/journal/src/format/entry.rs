@@ -53,6 +53,10 @@ struct Cache {
 
 impl Cache {
     fn remember(&mut self, image: &[u8], at: usize, xor: u64) {
+        // The cache keys are uncompressed fields, never codec frames.
+        if image[at + 1] != 0 {
+            return;
+        }
         let size = get(image, at + 8) as usize;
         let bytes = &image[at + 72..at + size];
         if bytes.len() > 512 || self.fields.contains_key(bytes) {

@@ -41,6 +41,7 @@ fn append(writer: &mut Writer<Mapping>, identity: &Identity, i: u64, collision: 
     record.fields(identity, |key, value| {
         fields.push([key.as_bytes(), b"=", value].concat())
     });
+    fields.push([b"LARGE=".as_slice(), &[0xff; 4096]].concat());
     let clock = Clock {
         realtime: 1_800_000_000_000_000 + i,
         monotonic: 1000 + i,
@@ -167,7 +168,12 @@ fn main() {
     blob.extend((BINARY.len() as u64).to_le_bytes());
     blob.extend(BINARY);
     blob.push(b'\n');
+    let mut large = b"LARGE\n".to_vec();
+    large.extend(4096u64.to_le_bytes());
+    large.extend([0xff; 4096]);
+    large.push(b'\n');
     for field in [
+        large,
         blob,
         format!("__CURSOR={}\n", cursors[69]).into_bytes(),
         b"KIND=common\n".to_vec(),
@@ -308,8 +314,11 @@ fn vacuum(dir: &Path, identity: &Identity) {
             "system.journal",
             identity.machine,
             identity.boot,
-            LIMIT,
-            Some(metrics),
+            journal::FileOptions {
+                limit: LIMIT,
+                metrics: Some(metrics),
+                compress: None,
+            },
             |_| Ok(()),
         )
         .unwrap()

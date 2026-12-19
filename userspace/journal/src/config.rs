@@ -25,6 +25,7 @@ pub struct Limits {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
+    pub compress: Option<u64>,
     pub storage: Mode,
     pub split_uid: bool,
     pub system: Limits,
@@ -42,6 +43,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            compress: Some(512),
             storage: Mode::Persistent,
             split_uid: true,
             system: Limits::default(),
@@ -77,7 +79,14 @@ impl Config {
                     _ => return None,
                 }
             }
-            "Compress" | "Seal" if boolean(v) == Some(false) => {}
+            "Compress" => {
+                self.compress = match boolean(v) {
+                    Some(false) => None,
+                    Some(true) => Self::default().compress,
+                    None => Some(size(v)?.max(8)),
+                }
+            }
+            "Seal" if boolean(v) == Some(false) => {}
             "ReadKMsg" => self.read_kmsg = boolean(v)?,
             "MaxLevelStore" => self.max_level_store = priority(v).ok()?,
             "ForwardToConsole" => self.forward_console = boolean(v)?,

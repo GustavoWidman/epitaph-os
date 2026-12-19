@@ -171,8 +171,11 @@ impl Store {
             &target.name(),
             self.settings.machine,
             self.settings.boot,
-            self.metrics.file_limit,
-            Some(self.metrics),
+            crate::FileOptions {
+                limit: self.metrics.file_limit,
+                metrics: Some(self.metrics),
+                compress: self.settings.config.compress,
+            },
             |file| {
                 self.settings
                     .access
