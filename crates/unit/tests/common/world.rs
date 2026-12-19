@@ -120,6 +120,11 @@ impl World {
     /// Hands the manager an event, performs what it asks for, and goes on
     /// until nothing is left to do at this time.
     pub fn event(&mut self, event: Event) {
+        self.observe(event, |_, _| {});
+    }
+
+    /// Observe each action at the point a real supervisor would perform it.
+    pub fn observe(&mut self, event: Event, mut observe: impl FnMut(&Manager<Tree>, &Action)) {
         self.external.push_back(event);
         while let Some(event) = self.external.pop_front() {
             self.events += 1;
@@ -129,6 +134,7 @@ impl World {
             }
             let mut actions = VecDeque::from(self.manager.handle(self.clock, event));
             while let Some(action) = actions.pop_front() {
+                observe(&self.manager, &action);
                 if let Some(answer) = self.perform(action) {
                     self.events += 1;
                     assert!(

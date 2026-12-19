@@ -9,3 +9,6 @@ abi.workspace = true
 bpf.workspace = true
 dbus = { path = "../dbus" }
 siphasher = "1"
+
+[dev-dependencies]
+roxmltree = { version = "0.20", default-features = false }
