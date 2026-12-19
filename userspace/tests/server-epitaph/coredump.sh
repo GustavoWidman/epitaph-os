@@ -1,0 +1,1 @@
+../server/coredump.sh

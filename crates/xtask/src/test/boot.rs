@@ -386,8 +386,11 @@ impl Session {
         let more = boot.variant.options.clone();
         let options = root.into_iter().chain(tests).chain(without);
         // Enable the private writer only in the manager test fixtures.
-        let journal = matches!(boot.kind, BootKind::Image(Image::Services | Image::Nixos))
-            .then(|| "epitaph.journal-writer=1".to_string());
+        let journal = matches!(
+            boot.kind,
+            BootKind::Image(Image::Services | Image::Nixos | Image::ServerEpitaph)
+        )
+        .then(|| "epitaph.journal-writer=1".to_string());
         let options = options
             .chain(emulated)
             .chain(terminal)
