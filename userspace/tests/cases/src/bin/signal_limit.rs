@@ -7,6 +7,7 @@ use std::time::Duration;
 use cases::identity::{become_user, expect, isolated, must};
 use cases::raw::{call, Sys, EAGAIN};
 use cases::signals::{block, pending, take, take_within};
+use cases::supervise::WEXITED;
 use cases::sys;
 
 const RLIMIT_SIGPENDING: u64 = 11;
@@ -90,5 +91,22 @@ fn main() {
         });
         expect(sys::exit_code(sys::wait(child)), Some(0), "the child");
         expect(queue(), "0/3".into(), "the queue once it is gone");
+
+        // A zombie has given back its thread's signals. Those sent to the
+        // whole process still count until the parent reaps it.
+        let child = sys::spawn(|| {
+            let pid = u64::from(std::process::id());
+            must(call(Sys::tgkill, [pid, pid, FIRST as u64]), "tgkill");
+            must(call(Sys::kill, [pid, SECOND as u64]), "kill");
+            expect(queue(), "2/3".into(), "both queues");
+            0
+        });
+        const P_PID: u64 = 1;
+        const WNOWAIT: u64 = 0x0100_0000;
+        let args = [P_PID, child as u64, 0, WEXITED | WNOWAIT, 0];
+        must(call(Sys::waitid, args), "waitid with WNOWAIT");
+        expect(queue(), "1/3".into(), "the zombie's shared queue");
+        expect(sys::exit_code(sys::wait(child)), Some(0), "the zombie");
+        expect(queue(), "0/3".into(), "the shared queue after wait");
     });
 }

@@ -162,6 +162,7 @@ pub enum Fate {
 #[derive(Default)]
 pub struct Pending {
     set: u64,
+    closed: bool,
     /// What they say, but for one that is past the limit of its receiver.
     queue: VecDeque<Queued>,
 }
@@ -206,6 +207,27 @@ impl Queued {
 impl Pending {
     pub fn set(&self) -> u64 {
         self.set
+    }
+
+    /// Detaches the queue so its charges can be dropped outside the lock.
+    /// A sender that found the receiver before it exited may still arrive.
+    pub(super) fn close(&mut self) -> Self {
+        core::mem::replace(
+            self,
+            Self {
+                closed: true,
+                ..Self::default()
+            },
+        )
+    }
+
+    /// Checks that the queue is still open before charging the receiver.
+    fn send(&mut self, message: Message, receiver: &Process) -> Result<Fate, Errno> {
+        if self.closed {
+            return Ok(Fate::Ignored);
+        }
+        self.add(Queued::new(message, receiver))?;
+        Ok(Fate::Queued)
     }
 
     /// Adds a signal; a standard one already pending absorbs it. That of a
@@ -697,8 +719,10 @@ fn generate(
             if !keeps && !traced && ignores(process, signal) {
                 return Ok(Fate::Ignored);
             }
-            let queued = Queued::new(message, process);
-            user.with_signals(|signals| signals.pending.add(queued))?;
+            let sent = user.with_signals(|signals| signals.pending.send(message, process))?;
+            if sent == Fate::Ignored {
+                return Ok(sent);
+            }
             process.signal_head().notify(QUEUED);
             // A thread that unblocked the signal meanwhile may have looked
             // for it before it was there.
@@ -718,8 +742,9 @@ fn generate(
             if !keeps && !traced && ignores(process, signal) {
                 return Ok(Fate::Ignored);
             }
-            let queued = Queued::new(message, process);
-            process.pending.lock().add(queued)?;
+            if process.pending.lock().send(message, process)? == Fate::Ignored {
+                return Ok(Fate::Ignored);
+            }
             process.signal_head().notify(QUEUED);
             // As above, for any of the threads.
             if let Some(task) = target.or_else(unblocked) {
