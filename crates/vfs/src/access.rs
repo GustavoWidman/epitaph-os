@@ -155,7 +155,12 @@ impl Path {
     /// says: `EROFS` for changes to a filesystem that takes none, `EACCES`
     /// where [`Path::permits`] says no.
     pub fn access(&self, cred: &Cred, access: Access) -> Result<()> {
-        let meta = self.metadata();
+        self.access_with(&self.metadata(), cred, access)
+    }
+
+    /// As [`Path::access`], using the same view of the file as the other
+    /// checks in this call, with ownership as shown through this mount.
+    pub(crate) fn access_with(&self, meta: &Metadata, cred: &Cred, access: Access) -> Result<()> {
         let stored = matches!(
             meta.file_type,
             FileType::Regular | FileType::Directory | FileType::Symlink
@@ -170,7 +175,7 @@ impl Path {
         {
             return Err(Errno::EACCES);
         }
-        match self.permits(&**self.inode(), &meta, cred, access) {
+        match self.permits(&**self.inode(), meta, cred, access) {
             Err(Errno::EACCES) if self.inode().grants(access) => {}
             checked => checked?,
         }

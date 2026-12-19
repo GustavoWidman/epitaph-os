@@ -345,7 +345,7 @@ impl Vfs {
             if access.writable() || truncate {
                 wanted = wanted | Access::WRITE;
             }
-            target.access(caller.cred, wanted)?;
+            target.access_with(&meta, caller.cred, wanted)?;
             if (truncate || access.writable() && !flags.contains(OpenFlags::O_APPEND))
                 && target.has_flag(crate::flags::APPEND)
             {
@@ -454,6 +454,13 @@ impl Vfs {
         let file = OpenFile::open_inode(file, access, flags)?.with_rights(rights);
         file.opened();
         Ok(opened(file, caller))
+    }
+
+    /// The file and device checks of `faccessat`.
+    pub fn access(&self, target: &Path, cred: &Cred, access: Access) -> Result<()> {
+        let meta = target.metadata();
+        target.access_with(&meta, cred, access)?;
+        self.permit_device(&meta, access)
     }
 
     /// Whether the caller may have `access` to the file that `meta` is of as
