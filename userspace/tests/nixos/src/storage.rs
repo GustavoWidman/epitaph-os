@@ -134,6 +134,7 @@ pub fn test(dir: &Path, reader: &str, identity: &Identity) {
         run(reader, &[&file, "--verify"]);
     }
     drop(store);
+    rollover(dir, settings);
     pressure(dir, settings);
     let mut private = settings;
     private.access.group = None;
@@ -204,6 +205,32 @@ fn deny_acl_writes() {
             0
         );
     }
+}
+
+fn rollover(dir: &Path, mut settings: Settings) {
+    let base = dir.join("rollover");
+    fs::create_dir(&base).unwrap();
+    let root = File::open(&base).unwrap();
+    let tree = base
+        .join("var/log/journal")
+        .join(settings.machine.to_string());
+    settings.config.storage = Mode::Persistent;
+    settings.config.system.max_files = Some(2);
+    settings.config.retention = 0;
+    let mut store = Store::open(&root, Location::Persistent, settings, 1)
+        .unwrap()
+        .unwrap();
+    for i in 1..=4 {
+        write(&mut store, i, 5, Origin::Manager, Target::System);
+        store.rotate(clock(i).realtime).unwrap();
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), i.min(2) as usize);
+    }
+    // A foreign file counts toward the limit but cannot be reclaimed.
+    let foreign = tree.join("kept.journal");
+    fs::write(&foreign, b"foreign").unwrap();
+    store.rotate(clock(5).realtime).unwrap();
+    assert_eq!(fs::read_dir(&tree).unwrap().count(), 2);
+    assert_eq!(fs::read(foreign).unwrap(), b"foreign");
 }
 
 fn pressure(dir: &Path, mut settings: Settings) {

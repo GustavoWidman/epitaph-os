@@ -136,7 +136,11 @@ impl<S: Storage> Writer<S> {
     #[cfg(target_os = "linux")]
     pub(crate) fn archive(mut self) -> io::Result<()> {
         self.post_change()?;
-        self.storage.sync()?;
+        // OFFLINE already fences all entries and indexes. Only the new
+        // ARCHIVED state needs to reach disk after the rename.
+        if self.storage.bytes()[STATE] == ONLINE {
+            self.storage.sync()?;
+        }
         self.set_state(2)
     }
 

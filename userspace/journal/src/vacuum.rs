@@ -86,7 +86,7 @@ fn earliest(meta: &Metadata, mut time: u64) -> u64 {
     time
 }
 
-fn charge(meta: &Metadata) -> u64 {
+pub(crate) fn charge(meta: &Metadata) -> u64 {
     meta.blocks().saturating_mul(512)
 }
 
