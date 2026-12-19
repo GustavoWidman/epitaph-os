@@ -354,3 +354,15 @@ fn urgent_lookahead_respects_packet_and_record_limits() {
     assert!(!fits_batch(&packet(&mut queue), 0, 0).unwrap());
     assert!(!fits_batch(&packet(&mut queue), 0, 0).unwrap());
 }
+
+#[test]
+fn dropped_records_account_for_all_payload_and_frame_bytes() {
+    let mut q = Queue::default();
+    push(&mut q, 1, 170000, 5);
+    let charge = q.charged();
+    assert!(q.reserve(1700000));
+    push(&mut q, 2, 170000, 5);
+    assert_eq!(q.loss.records, 1);
+    assert_eq!(q.loss.bytes, charge as u64);
+    assert_eq!(q.charged(), charge + 1700000);
+}

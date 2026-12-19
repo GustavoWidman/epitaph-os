@@ -73,30 +73,23 @@ impl Queue {
         self.sent + usize::from(self.offset != 0)
     }
 
-    fn fits(&self, charge: usize, urgent: bool) -> bool {
+    fn available(&self, urgent: bool) -> Option<usize> {
         let (budget, slots) = if urgent {
             (BYTES, RECORDS)
         } else {
             (BYTES - RESERVE, RECORDS - URGENT_SLOTS)
         };
-        self.count() < slots && charge <= budget.saturating_sub(self.charged)
+        (self.count() < slots).then(|| budget.saturating_sub(self.charged))
     }
 
     pub fn push(&mut self, sequence: u64, record: &Record<'_>, identity: &Identity) {
         let entry = &record.entry;
         let urgent = entry.priority <= 2;
-        let mut len = MESSAGE;
-        record.fields(identity, |key, value| {
-            len = len.saturating_add(5 + key.len() + value.len())
-        });
-        let charge = len
-            .saturating_add(len.div_ceil(PAYLOAD) * (HEADER + PART))
-            .saturating_add(size_of::<Pending>());
-        if !self.fits(charge, urgent) {
-            self.loss.add(sequence, charge, urgent, false);
-            return;
-        }
-        let mut bytes = Vec::with_capacity(len);
+        // Emit fields once, including PID and clock formatting. When a
+        // record cannot fit, keep counting for the loss report without
+        // copying its remaining payload.
+        let available = self.available(urgent).unwrap_or(0);
+        let mut bytes = Vec::with_capacity((entry.message.len() + 384).min(available).max(MESSAGE));
         bytes.extend(entry.clock.realtime.to_le_bytes());
         bytes.extend(entry.clock.monotonic.to_le_bytes());
         bytes.push(entry.priority);
@@ -112,12 +105,23 @@ impl Queue {
                 bytes.extend([0; 12]);
             }
         }
+        let mut len = MESSAGE;
         record.fields(identity, |key, value| {
-            bytes.extend(((key.len() + 1 + value.len()) as u32).to_le_bytes());
-            bytes.extend(key.as_bytes());
-            bytes.push(b'=');
-            bytes.extend(value);
+            len = len.saturating_add(5 + key.len() + value.len());
+            if len <= available {
+                bytes.extend(((key.len() + 1 + value.len()) as u32).to_le_bytes());
+                bytes.extend(key.as_bytes());
+                bytes.push(b'=');
+                bytes.extend(value);
+            }
         });
+        let charge = len
+            .saturating_add(len.div_ceil(PAYLOAD) * (HEADER + PART))
+            .saturating_add(size_of::<Pending>());
+        if charge > available {
+            self.loss.add(sequence, charge, urgent, false);
+            return;
+        }
         self.charged += charge;
         self.items.push_back(Pending {
             sequence,
@@ -132,7 +136,7 @@ impl Queue {
 
     /// Keep room for the descriptor, its attribution and a rejection.
     pub fn reserve(&mut self, charge: usize) -> bool {
-        if !self.fits(charge, false) {
+        if self.available(false).is_none_or(|n| charge > n) {
             return false;
         }
         self.reserved += 1;
@@ -157,7 +161,7 @@ impl Queue {
         .into_boxed_slice();
         let charge = bytes.len() + size_of::<Pending>();
         let urgent = entry.priority <= 2;
-        if !self.fits(charge, urgent) {
+        if self.available(urgent).is_none_or(|n| charge > n) {
             self.loss.add(sequence, charge, urgent, false);
             return false;
         }
