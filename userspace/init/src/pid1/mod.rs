@@ -341,7 +341,7 @@ impl Init {
             | Source::Executed { pipe: fd, .. } => (fd, libc::EPOLLIN),
             Source::Idle => (&self.idle.as_ref().expect("open").manager, libc::EPOLLIN),
             Source::Stream(stream) => (&stream.socket, libc::EPOLLIN),
-            Source::BusPeer(peer) => (&peer.socket, libc::EPOLLIN),
+            Source::BusPeer(peer) => (&peer.socket, peer.interest()),
             Source::Client(client) => (&client.socket, libc::EPOLLIN),
             Source::Paths(_, paths) => (paths.descriptor(), libc::EPOLLIN),
             Source::Kernel(file) => (file, libc::EPOLLIN),
@@ -359,7 +359,13 @@ impl Init {
 
     /// Waits for something to happen and deals with it.
     fn turn(&mut self) {
-        let timeout = match (self.events.is_empty(), self.manager.deadline()) {
+        let deadline = self
+            .manager
+            .deadline()
+            .into_iter()
+            .chain(self.bus.deadline())
+            .min();
+        let timeout = match (self.events.is_empty(), deadline) {
             (false, _) => 0,
             (true, None) => -1,
             (true, Some(at)) => {
@@ -368,6 +374,7 @@ impl Init {
             }
         };
         let mut ready = self.epoll.wait(timeout);
+        self.expire_bus();
         ready.sort_by_key(|(token, _)| self.sources.get(token).map_or(u8::MAX, Source::rank));
         // What is due does not wait for everybody else to fall silent.
         let due = self.manager.deadline();
@@ -398,8 +405,17 @@ impl Init {
             _ => None,
         };
         let mut actions = VecDeque::from(self.manager.handle(sys::clock(), event));
+        // JobNew precedes JobReply, even for a job already finished by
+        // the time handle returns. Identify its requester from this batch.
+        let anchor = actions.iter().find_map(|a| match a {
+            Action::JobReply {
+                client,
+                result: Ok(id),
+            } => Some((*id, *client)),
+            _ => None,
+        });
         while let Some(action) = actions.pop_front() {
-            if let Some(answer) = self.perform(action) {
+            if let Some(answer) = self.perform(action, anchor) {
                 actions.extend(self.manager.handle(sys::clock(), answer));
             }
         }

@@ -540,3 +540,27 @@ pub fn remove_at(parent: &impl AsRawFd, name: &str, directory: bool) -> io::Resu
     // SAFETY: name and the borrowed directory stay live for unlinkat.
     check(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
 }
+
+/// The daemon may have gone away while its socket is still listening.
+/// Never wait for a place on the accept queue.
+pub fn system_bus() -> io::Result<std::os::unix::net::UnixStream> {
+    let flags = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    // SAFETY: socket takes no pointers.
+    let fd = owned(unsafe { libc::socket(libc::AF_UNIX, flags, 0) })?;
+    // SAFETY: zeroes initialize the unused part and terminate the path.
+    let mut address: libc::sockaddr_un = unsafe { mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as _;
+    let path = b"/run/dbus/system_bus_socket";
+    for (slot, &byte) in address.sun_path.iter_mut().zip(path) {
+        *slot = byte as _;
+    }
+    let len = mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1;
+    // SAFETY: the initialized address covers len bytes and lives through connect.
+    let result = unsafe { libc::connect(fd.as_raw_fd(), (&raw const address).cast(), len as _) };
+    if let Err(error) = check(result) {
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(error);
+        }
+    }
+    Ok(fd.into())
+}

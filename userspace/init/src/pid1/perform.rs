@@ -14,14 +14,20 @@ use crate::namespaces as ns;
 impl Init {
     /// Does what the manager asks for. Returns the answer, if it waits for
     /// one.
-    pub(super) fn perform(&mut self, action: Action) -> Option<Event> {
+    pub(super) fn perform(
+        &mut self,
+        action: Action,
+        anchor: Option<(unit::manager::JobId, u64)>,
+    ) -> Option<Event> {
         match action {
-            Action::JobNew { .. }
-            | Action::JobRemoved { .. }
+            Action::JobNew { id, .. } => {
+                self.broadcast(&action, anchor.filter(|a| a.0 == id).map(|a| a.1))
+            }
+            Action::JobRemoved { .. }
             | Action::UnitNew(_)
             | Action::UnitRemoved(_)
             | Action::UnitChanged(_)
-            | Action::Reloading(_) => self.broadcast(&action),
+            | Action::Reloading(_) => self.broadcast(&action, None),
             Action::WriteUnit(file) => {
                 if let Err(error) = unit_files::write(&file) {
                     self.log
