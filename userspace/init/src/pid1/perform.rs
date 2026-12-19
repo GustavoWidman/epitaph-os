@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use unit::config::exec::Exec;
+use unit::config::resources::DevicePolicy;
 use unit::config::socket::Socket;
 
 use super::privileges::Identity;
@@ -651,6 +652,26 @@ impl Init {
                 4,
                 format!("settings not applied: IPAddressDeny ({error})"),
             );
+        }
+        if let Some(error) = made.devices_error {
+            let mut refused = Vec::new();
+            if let Some(id) = self.manager.find(&group.name) {
+                if group.resources.devices.policy != DevicePolicy::Auto {
+                    self.manager.refused(id, "DevicePolicy");
+                    refused.push("DevicePolicy");
+                }
+                if !group.resources.devices.allow.is_empty() {
+                    self.manager.refused(id, "DeviceAllow");
+                    refused.push("DeviceAllow");
+                }
+            }
+            if !refused.is_empty() {
+                self.log.say(
+                    Some(&group.name),
+                    4,
+                    format!("settings not applied: {} ({error})", refused.join(", ")),
+                );
+            }
         }
         for problem in made.problems {
             self.log.say(Some(&group.name), 4, problem);

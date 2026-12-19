@@ -12,9 +12,9 @@ use unit::config::resources::IpFilter;
 use crate::sys;
 
 // The first words of union bpf_attr, zero through the last supported field.
-type Attr = [u32; 36];
+pub(super) type Attr = [u32; 36];
 
-fn bpf(command: u32, attr: &Attr) -> io::Result<i32> {
+pub(super) fn bpf(command: u32, attr: &Attr) -> io::Result<i32> {
     // SAFETY: attr is readable for size_of::<Attr>(); each command below
     // keeps the buffers named by its pointer fields alive for the call.
     sys::check(unsafe {
@@ -22,7 +22,7 @@ fn bpf(command: u32, attr: &Attr) -> io::Result<i32> {
     })
 }
 
-fn pointer(attr: &mut Attr, word: usize, pointer: usize) {
+pub(super) fn pointer(attr: &mut Attr, word: usize, pointer: usize) {
     attr[word] = pointer as u32;
     attr[word + 1] = (pointer >> 32) as u32;
 }
