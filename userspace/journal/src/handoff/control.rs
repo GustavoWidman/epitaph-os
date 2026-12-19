@@ -38,6 +38,11 @@ pub struct Control {
 impl Control {
     pub fn encode(self) -> Vec<u8> {
         let mut v = start(CONTROL);
+        self.append(&mut v);
+        finish(v)
+    }
+
+    pub(super) fn append(self, v: &mut Vec<u8>) {
         v.extend(self.id.to_le_bytes());
         v.extend([self.op as u8, self.persistent as u8]);
         v.extend(self.error.to_le_bytes());
@@ -51,16 +56,24 @@ impl Control {
         ] {
             v.extend(value.to_le_bytes());
         }
-        finish(v)
     }
+
     pub fn parse(mut bytes: &[u8]) -> io::Result<Option<Self>> {
         if header(&mut bytes)? != CONTROL {
             return Ok(None);
         }
-        let id = u64::from_le_bytes(array(&mut bytes)?);
-        let [kind, flag] = array(&mut bytes)?;
-        let error = i32::from_le_bytes(array(&mut bytes)?);
-        let mut next = || array(&mut bytes).map(u64::from_le_bytes);
+        let control = Self::read(&mut bytes)?;
+        if !bytes.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Some(control))
+    }
+
+    pub(super) fn read(bytes: &mut &[u8]) -> io::Result<Self> {
+        let id = u64::from_le_bytes(array(bytes)?);
+        let [kind, flag] = array(bytes)?;
+        let error = i32::from_le_bytes(array(bytes)?);
+        let mut next = || array(bytes).map(u64::from_le_bytes);
         let stats = RotationStats {
             rotations: next()?,
             spare_hits: next()?,
@@ -68,19 +81,19 @@ impl Control {
             archive_joins: next()?,
             join_ns: next()?,
         };
-        if flag > 1 || error < 0 || !bytes.is_empty() {
+        if flag > 1 || error < 0 {
             return Err(invalid());
         }
         use Operation::*;
         let op = *[Publish, Sync, Rotate, Flush, Relinquish, Switch, Opened]
             .get(kind as usize)
             .ok_or_else(invalid)?;
-        Ok(Some(Self {
+        Ok(Self {
             id,
             op,
             persistent: flag != 0,
             stats,
             error,
-        }))
+        })
     }
 }

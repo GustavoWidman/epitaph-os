@@ -329,7 +329,9 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
             return Err(io::ErrorKind::InvalidData.into());
         }
         if let Some(request) = Control::parse(packet)? {
-            if stores.control(fd, request)? {
+            let reply = stores.control(request)?;
+            send_wait(fd, &reply.encode())?;
+            if reply.op == Operation::Switch && reply.error == 0 {
                 // Do not let SIGCHLD overtake the switch result. The parent
                 // releases the link as soon as it sees the acknowledgement.
                 wait(fd, libc::POLLIN, 5000)?;
@@ -401,24 +403,26 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
                 .map_or(Ok(()), |s| s.sync(sys::clock().realtime));
             return respond(fd, Response::Closed(result.err().map_or(0, errno)));
         }
-        // Drain only what is already queued. A fence or a descriptor
-        // consumed by the lookahead is the first packet of the next turn.
+        // Never wait for another frame. If a sync immediately follows
+        // these records, one reply can carry both results. Other controls,
+        // fragments and descriptors retain their place on the next turn.
+        let mut sync = None;
         let mut bytes = packet.len();
-        while (data || urgent)
-            && !acks.is_empty()
-            && bytes < FRAME
-            && acks.iter().all(|a| a.errno == 0)
-        {
+        while (data || urgent) && !acks.is_empty() && acks.iter().all(|a| a.errno == 0) {
             let next = match sys::receive(fd, &mut buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 other => other?,
             };
-            if next.truncated
-                || next.length == 0
-                || !next.descriptors.is_empty()
-                || !journal::handoff::fits_batch(&buf[..next.length], bytes, acks.len())?
-            {
+            if next.truncated || next.length == 0 || !next.descriptors.is_empty() {
                 pending = Some(next);
+                break;
+            }
+            let frame = &buf[..next.length];
+            if !journal::handoff::fits_batch(frame, bytes, acks.len())? {
+                sync = Control::parse(frame)?.filter(|c| c.op == Operation::Sync);
+                if sync.is_none() {
+                    pending = Some(next);
+                }
                 break;
             }
             bytes += next.length;
@@ -466,7 +470,8 @@ fn run(fd: &OwnedFd, identity: &Identity, enabled: bool, transition: u64) -> io:
                     .encode(),
                 )?;
             }
-            respond(fd, Response::Batch(acks))?;
+            let sync = sync.map(|request| stores.control(request)).transpose()?;
+            respond(fd, Response::Batch { acks, sync })?;
         }
     }
 }

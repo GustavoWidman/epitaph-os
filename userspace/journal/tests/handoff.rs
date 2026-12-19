@@ -181,7 +181,10 @@ fn only_complete_ordered_messages_cross_the_link() {
         assert!(Decoder::default().receive(&bad, |_| panic!()).is_err());
     }
     for response in [
-        Response::Batch(vec![ack(1), ack(2)]),
+        Response::Batch {
+            acks: vec![ack(1), ack(2)],
+            sync: None,
+        },
         Response::Closed(0),
         Response::Warning("/etc/systemd/journald.conf:10: bad setting".into()),
         Response::Ready(Admission {
@@ -333,6 +336,20 @@ fn a_sync_separates_batches_and_preserves_a_failed_fence() {
         persistent: false,
         error: 5,
     };
+    let batch = |control| Response::Batch {
+        acks: vec![ack(1), ack(2)],
+        sync: Some(control),
+    };
+    let combined = batch(result).encode();
+    assert_eq!(Response::parse(&combined).unwrap(), batch(result));
+    for n in 0..combined.len() {
+        assert!(Response::parse(&combined[..n]).is_err());
+    }
+    let rotate = Control {
+        op: Operation::Rotate,
+        ..result
+    };
+    assert!(Response::parse(&batch(rotate).encode()).is_err());
     let reply = result.encode();
     assert_eq!(Control::parse(&reply).unwrap(), Some(result));
     for n in 0..reply.len() {

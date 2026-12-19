@@ -24,6 +24,7 @@ const RESULT: u16 = 3;
 const READY: u16 = 4;
 const CLOSED: u16 = 5;
 const WARNING: u16 = 6;
+const SYNC_RESULT: u16 = 12;
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -233,7 +234,10 @@ pub struct Ack {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Response {
     Ready(Admission),
-    Batch(Vec<Ack>),
+    Batch {
+        acks: Vec<Ack>,
+        sync: Option<Control>,
+    },
     Closed(i32),
     Warning(String),
 }
@@ -242,7 +246,7 @@ impl Response {
     pub fn encode(&self) -> Vec<u8> {
         let mut bytes = match self {
             Self::Ready(_) => start(READY),
-            Self::Batch(_) => start(RESULT),
+            Self::Batch { sync, .. } => start(if sync.is_some() { SYNC_RESULT } else { RESULT }),
             Self::Closed(_) => start(CLOSED),
             Self::Warning(_) => start(WARNING),
         };
@@ -259,7 +263,10 @@ impl Response {
                 bytes.extend(a.rate.burst.to_le_bytes());
                 bytes.extend(a.warnings.to_le_bytes());
             }
-            Self::Batch(acks) => {
+            Self::Batch { acks, sync } => {
+                if let Some(reply) = sync {
+                    reply.append(&mut bytes);
+                }
                 for ack in acks {
                     bytes.extend(ack.sequence.to_le_bytes());
                     bytes.extend([ack.published as u8, ack.synced as u8]);
@@ -295,7 +302,19 @@ impl Response {
                     warnings: u32::from_le_bytes(array(&mut bytes)?),
                 })
             }
-            RESULT if !bytes.is_empty() => {
+            kind @ (RESULT | SYNC_RESULT) => {
+                let sync = if kind == SYNC_RESULT {
+                    let control = Control::read(&mut bytes)?;
+                    if control.op != Operation::Sync {
+                        return Err(invalid());
+                    }
+                    Some(control)
+                } else {
+                    None
+                };
+                if bytes.is_empty() {
+                    return Err(invalid());
+                }
                 let mut acks = Vec::new();
                 while !bytes.is_empty() {
                     let sequence = u64::from_le_bytes(array(&mut bytes)?);
@@ -316,7 +335,7 @@ impl Response {
                         errno,
                     });
                 }
-                Self::Batch(acks)
+                Self::Batch { acks, sync }
             }
             WARNING if bytes.len() <= 2000 => {
                 let text = str::from_utf8(bytes).map_err(|_| invalid())?;

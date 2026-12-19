@@ -221,12 +221,17 @@ impl Supervisor {
                 Response::Closed(errno) if errno > 0 => {
                     return Err(io::Error::from_raw_os_error(errno))
                 }
-                Response::Batch(acks) if self.ready => {
+                Response::Batch { acks, sync } if self.ready => {
                     for ack in acks {
                         if ack.published && ack.errno != 0 {
                             self.controls.failure = ack.errno;
                         }
                         self.queue.acknowledge(ack)?
+                    }
+                    // Apply all publication errors and losses before the
+                    // barrier can complete or advance the synced sequence.
+                    if let Some(reply) = sync {
+                        self.control_reply(reply)?;
                     }
                 }
                 _ => return Err(io::ErrorKind::InvalidData.into()),

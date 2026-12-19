@@ -1,6 +1,6 @@
 //! Open /var only at a flush boundary or on recovery of a committed switch.
 //! A fresh child can add the new machine directory to its Landlock ruleset.
-use super::process::{errno, send_wait};
+use super::process::errno;
 use crate::sys;
 use journal::config::Mode;
 use journal::handoff::{Control, Operation};
@@ -8,7 +8,6 @@ use journal::store::{Location, Settings, Store};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 
 const MARK: &str = "/run/systemd/journal/flushed";
@@ -125,7 +124,7 @@ impl Stores {
         Ok(())
     }
 
-    pub fn control(&mut self, fd: &OwnedFd, mut request: Control) -> io::Result<bool> {
+    pub fn control(&mut self, mut request: Control) -> io::Result<Control> {
         use Operation::*;
         let now = sys::clock().realtime;
         let result = match (&mut self.active, request.op) {
@@ -148,7 +147,6 @@ impl Stores {
         }
         request.persistent = self.persistent;
         request.stats = self.active.as_ref().map(Store::stats).unwrap_or_default();
-        send_wait(fd, &request.encode())?;
-        Ok(request.op == Switch && request.error == 0)
+        Ok(request)
     }
 }
