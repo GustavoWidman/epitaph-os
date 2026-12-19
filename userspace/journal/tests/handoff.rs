@@ -1,0 +1,231 @@
+use journal::handoff::{stop, Ack, Admission, Decoder, Queue, Response, FRAME};
+use std::io;
+use unit::journal::{Entry, Id, Identity, Origin, Sender};
+use unit::manager::Clock;
+
+fn push(q: &mut Queue, seq: u64, n: usize, priority: u8) {
+    let id = Id::from_bytes([3; 16]).unwrap();
+    let identity = Identity {
+        boot: id,
+        machine: id,
+        hostname: "here".into(),
+        stable: true,
+    };
+    let entry = Entry {
+        clock: Clock {
+            realtime: 100,
+            monotonic: 22,
+        },
+        priority,
+        origin: Origin::Process(Sender {
+            pid: 3,
+            uid: 1030,
+            gid: 100,
+        }),
+        message: vec![0xff; n],
+        ..Entry::default()
+    };
+    q.push(seq, &entry.into(), &identity);
+}
+
+fn packet(q: &mut Queue) -> Vec<u8> {
+    let mut out = Vec::new();
+    q.transmit(|data| {
+        out.extend(data);
+        Ok(())
+    })
+    .unwrap();
+    assert!(out.len() <= FRAME);
+    out
+}
+
+fn ack(sequence: u64) -> Ack {
+    Ack {
+        sequence,
+        published: true,
+        synced: false,
+        errno: 0,
+    }
+}
+
+#[test]
+fn failed_sends_do_not_consume_fragments() {
+    let mut q = Queue::default();
+    push(&mut q, 9, 170000, 5);
+    push(&mut q, 10, 6, 2);
+    push(&mut q, 11, 7, 4);
+    let mut first = Vec::new();
+    q.transmit(|packet| {
+        first.extend_from_slice(packet);
+        Err(io::ErrorKind::WouldBlock.into())
+    })
+    .unwrap_err();
+    assert_eq!(q.in_flight(), 0);
+    let mut decoder = Decoder::default();
+    let mut seen = Vec::new();
+    let mut frames = 0;
+    while q.pending() {
+        let frame = packet(&mut q);
+        if frames == 0 {
+            assert_eq!(frame, first)
+        }
+        frames += 1;
+        decoder
+            .receive(&frame, |message| {
+                seen.push(message.sequence);
+                assert_eq!(
+                    message.origin,
+                    Origin::Process(Sender {
+                        pid: 3,
+                        uid: 1030,
+                        gid: 100
+                    })
+                );
+                if message.sequence == 9 {
+                    assert_eq!(
+                        message.fields[0],
+                        [b"MESSAGE=".as_slice(), &vec![0xff; 170000]].concat()
+                    )
+                }
+            })
+            .unwrap();
+    }
+    assert_eq!(frames, 5);
+    assert_eq!(seen, [9, 10, 11]);
+    assert!(decoder.receive(&stop(), |_| panic!()).unwrap());
+    assert!(q.acknowledge(ack(10)).is_err());
+    q.acknowledge(ack(9)).unwrap();
+    q.disconnect();
+    assert_eq!(
+        (q.count(), q.charged(), q.loss.uncertain, q.loss.urgent),
+        (0, 0, 2, 1)
+    );
+}
+
+#[test]
+fn reconnect_restarts_a_partial_record_before_unsent_records() {
+    let mut q = Queue::default();
+    push(&mut q, 1, FRAME, 4);
+    push(&mut q, 2, 0, 3);
+    let first = packet(&mut q);
+    let mut decoder = Decoder::default();
+    decoder.receive(&first, |_| panic!()).unwrap();
+    assert!(decoder.receive(&stop(), |_| panic!()).is_err());
+    assert!(decoder.receive(&first, |_| panic!()).is_err());
+    let charge = q.charged();
+    q.disconnect();
+    assert_eq!((q.count(), q.in_flight(), q.charged()), (2, 0, charge));
+    assert_eq!((q.loss.records, q.loss.uncertain, q.loss.bytes), (0, 0, 0));
+    let mut decoder = Decoder::default();
+    let retry = packet(&mut q);
+    assert_eq!(retry, first);
+    decoder.receive(&retry, |_| panic!()).unwrap();
+    decoder
+        .receive(&packet(&mut q), |m| {
+            assert_eq!(m.sequence, 1);
+            assert_eq!(
+                m.fields[0],
+                [b"MESSAGE=".as_slice(), &vec![0xff; FRAME]].concat()
+            );
+        })
+        .unwrap();
+    q.acknowledge(ack(1)).unwrap();
+    decoder
+        .receive(&packet(&mut q), |m| assert_eq!(m.sequence, 2))
+        .unwrap();
+    q.acknowledge(Ack {
+        published: false,
+        errno: 28,
+        ..ack(2)
+    })
+    .unwrap();
+    assert_eq!((q.last_errno, q.loss.records, q.loss.uncertain), (28, 1, 0));
+    assert_eq!((q.loss.first, q.loss.last, q.charged()), (2, 2, 0));
+}
+
+#[test]
+fn both_queue_limits_keep_an_urgent_reserve() {
+    for size in [1, 16384] {
+        let mut q = Queue::default();
+        for i in 1..=5000 {
+            push(&mut q, i, size, 6)
+        }
+        let normal = q.count();
+        assert!(normal <= 4032 && q.charged() <= (2 << 20) - (128 << 10));
+        assert_eq!(q.loss.records, 5000 - normal as u64);
+        for i in 5001..=5500 {
+            push(&mut q, i, size, 2)
+        }
+        assert!(q.count() > normal && q.loss.urgent > 0);
+        assert!(q.count() <= 4096 && q.charged() <= 2 << 20);
+        let mut decoder = Decoder::default();
+        let mut batch = 0;
+        decoder.receive(&packet(&mut q), |_| batch += 1).unwrap();
+        assert!(batch > 1 && batch <= 128);
+    }
+}
+
+#[test]
+fn only_complete_ordered_messages_cross_the_link() {
+    let mut q = Queue::default();
+    push(&mut q, 1, 1, 5);
+    let frame = packet(&mut q);
+    for n in 0..frame.len() {
+        assert!(Decoder::default()
+            .receive(&frame[..n], |_| panic!())
+            .is_err())
+    }
+    for i in [0, 2, 4, 19, 20, 24] {
+        let mut bad = frame.clone();
+        bad[i] ^= 128;
+        assert!(Decoder::default().receive(&bad, |_| panic!()).is_err());
+    }
+    for response in [
+        Response::Batch(vec![ack(1), ack(2)]),
+        Response::Closed(0),
+        Response::Warning("/etc/systemd/journald.conf:10: bad setting".into()),
+        Response::Ready(Admission {
+            store: true,
+            read_kmsg: true,
+            console: false,
+            level: 7,
+            console_level: 6,
+            rate: Default::default(),
+            warnings: 0,
+        }),
+    ] {
+        let data = response.encode();
+        assert_eq!(Response::parse(&data).unwrap(), response);
+        for n in 0..data.len() {
+            assert!(Response::parse(&data[..n]).is_err())
+        }
+    }
+}
+
+#[test]
+fn first_policy_filters_pending_records_without_renumbering() {
+    let mut q = Queue::default();
+    push(&mut q, 1, 1, 6);
+    push(&mut q, 2, 1, 3);
+    let policy = Admission {
+        store: true,
+        read_kmsg: false,
+        level: 3,
+        console: false,
+        console_level: 6,
+        rate: Default::default(),
+        warnings: 0,
+    };
+    q.configure(policy);
+    assert_eq!(q.count(), 1);
+    Decoder::default()
+        .receive(&packet(&mut q), |m| assert_eq!(m.sequence, 2))
+        .unwrap();
+    q.acknowledge(ack(2)).unwrap();
+    push(&mut q, 3, 1, 2);
+    q.configure(Admission {
+        store: false,
+        ..policy
+    });
+    assert_eq!((q.count(), q.charged(), q.loss.records), (0, 0, 0));
+}
