@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
@@ -410,8 +410,21 @@ fn remove(path: &str) -> io::Result<()> {
 
 /// The unit whose group a process is in.
 pub fn unit_of(pid: Pid) -> Option<Name> {
-    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+    // Read through the unified hierarchy line without statting procfs
+    // or reading again for EOF on each datagram. Always sample the live
+    // membership, since even a long-lived sender can move between units.
+    let file = File::open(format!("/proc/{pid}/cgroup")).ok()?;
+    let mut reader = BufReader::with_capacity(512, file);
+    let mut line = String::new();
+    let path = loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if let Some(path) = line.strip_prefix("0::") {
+            break path.trim_end_matches('\n');
+        }
+    };
     // The first component that is no slice: what is below belongs to it.
     let unit = path
         .split('/')
