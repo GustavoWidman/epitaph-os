@@ -276,14 +276,28 @@ impl Resources {
                     _ => return Err("not continue, stop or kill".to_string()),
                 });
             }
-            "Delegate" if kind == Kind::Service => return self.set_delegate(value),
-            "DelegateSubgroup" if kind == Kind::Service => {
-                let taken = ["cgroup", "cpu", "memory", "pids", "io", "irq", "misc"];
-                let prefix = value.split_once('.').map(|(prefix, _)| prefix);
-                let valid = !value.contains('/')
-                    && !matches!(value, "." | ".." | CONTROL)
-                    && !prefix.is_some_and(|prefix| taken.contains(&prefix));
-                if !valid {
+            "Delegate" | "DelegateSubgroup" if matches!(kind, Kind::Service | Kind::Scope) => {
+                return self.set_delegation(key, value)
+            }
+            _ => return Ok(Outcome::Unknown),
+        }
+        Ok(Outcome::Applied)
+    }
+
+    pub(crate) fn valid_subgroup(value: &str) -> bool {
+        let taken = ["cgroup", "cpu", "memory", "pids", "io", "irq", "misc"];
+        let prefix = value.split_once('.').map(|(prefix, _)| prefix);
+        value.len() <= 255
+            && !value.contains('/')
+            && !matches!(value, "." | ".." | CONTROL)
+            && !prefix.is_some_and(|prefix| taken.contains(&prefix))
+    }
+
+    pub(super) fn set_delegation(&mut self, key: &str, value: &str) -> Result<Outcome, String> {
+        match key {
+            "Delegate" => return self.set_delegate(value),
+            "DelegateSubgroup" => {
+                if !Self::valid_subgroup(value) {
                     return Err("not the name of a group".to_string());
                 }
                 self.subgroup = Some(value.to_string()).filter(|name| !name.is_empty());
@@ -331,7 +345,7 @@ impl Resources {
         Ok(Outcome::Applied)
     }
 
-    pub(super) fn set_delegate(&mut self, value: &str) -> Result<Outcome, String> {
+    fn set_delegate(&mut self, value: &str) -> Result<Outcome, String> {
         if value.is_empty() {
             self.delegate = Some(Vec::new());
             return Ok(Outcome::Applied);
