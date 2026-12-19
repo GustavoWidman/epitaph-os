@@ -22,10 +22,17 @@ pub(crate) enum System {
     Systemd,
     /// The server, under systemd.
     Server,
+    /// The server, under Epitaph's service manager.
+    ServerEpitaph,
 }
 
 impl System {
-    pub(crate) const ALL: [Self; 3] = [Self::Epitaph, Self::Systemd, Self::Server];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Epitaph,
+        Self::Systemd,
+        Self::Server,
+        Self::ServerEpitaph,
+    ];
 
     /// The suite the tests report, and the name of the disk image.
     pub(crate) fn suite(self) -> &'static str {
@@ -33,6 +40,7 @@ impl System {
             Self::Epitaph => "nixos",
             Self::Systemd => "nixos-systemd",
             Self::Server => "server",
+            Self::ServerEpitaph => "server-epitaph",
         }
     }
 
@@ -42,6 +50,7 @@ impl System {
             Self::Epitaph => "",
             Self::Systemd => "-systemd",
             Self::Server => "-server",
+            Self::ServerEpitaph => "-server-epitaph",
         };
         format!("nixos-{}{suffix}", target.as_str())
     }
