@@ -165,7 +165,7 @@ fn test_qemu_gdbstub_exception(
             b"Epitaph kernel entered",
         )?;
 
-        let patch_point = resolve_patch_point(kernel)?;
+        let ProbeSymbols { patch_point, armed } = resolve_probe_symbols(kernel)?;
         let mut client = GdbClient::connect(&gdb, Duration::from_secs(5))?;
         let stop_reply = client.interrupt()?;
         if !stop_reply.starts_with('T') && !stop_reply.starts_with('S') {
@@ -173,7 +173,10 @@ fn test_qemu_gdbstub_exception(
                 "gdbstub returned unexpected stop reply: {stop_reply}"
             ));
         }
+        // The probe loop calls the patch point only once armed, so no CPU
+        // stands between two of the instructions the patch replaces.
         client.write_memory(patch_point, &case.patch_bytes())?;
+        client.write_memory(armed, &[1])?;
         client.continue_exec()?;
 
         // The second line has the calls: at least the probe's loop.
@@ -224,8 +227,18 @@ fn wait_for_screen(
 /// How often the screen is looked at.
 const SCREEN_POLL: Duration = Duration::from_millis(100);
 
-fn resolve_patch_point(kernel: &Path) -> Result<u64, String> {
+/// Where the kernel's probe loop has the instructions a test replaces, and
+/// the byte that lets the loop run them.
+struct ProbeSymbols {
+    patch_point: u64,
+    armed: u64,
+}
+
+fn resolve_probe_symbols(kernel: &Path) -> Result<ProbeSymbols, String> {
     let bytes =
         fs::read(kernel).map_err(|err| format!("failed to read {}: {err}", kernel.display()))?;
-    resolve_kernel_symbol(&bytes, "gdbstub_exception_patch_point")
+    Ok(ProbeSymbols {
+        patch_point: resolve_kernel_symbol(&bytes, "gdbstub_exception_patch_point")?,
+        armed: resolve_kernel_symbol(&bytes, "gdbstub_exception_armed")?,
+    })
 }
