@@ -72,6 +72,9 @@ fn journal_metrics(side: &str) -> Vec<(String, &'static str)> {
         }
     }
     for profile in ["plain", "default"] {
+        for role in ["pid1", "journal", "combined"] {
+            metrics.push((format!("{profile}.idle.{role}"), "cpu-ms/s"));
+        }
         for load in ["idle", "busy"] {
             for action in ["start", "stop"] {
                 for p in [50, 99] {
@@ -306,6 +309,17 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     }
     let _ = fs::remove_dir_all(&runs);
     println!("\n{}", table.text());
+    if journal {
+        for row in &table.rows {
+            if let Some(pass) = row.journal_idle() {
+                let verdict = if pass { "pass" } else { "miss" };
+                println!(
+                    "{} {verdict} (epitaph-init vs linux-systemd + 10 cpu-ms/s)",
+                    row.name
+                );
+            }
+        }
+    }
     if let Some(path) = &options.json {
         fs::write(path, table.json())
             .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
@@ -379,9 +393,19 @@ struct Row {
 }
 
 impl Row {
+    // One extra USER_HZ tick per process over two seconds. A ratio is
+    // meaningless when the reference sleeps for the entire window.
+    fn journal_idle(&self) -> Option<bool> {
+        if self.unit != "cpu-ms/s" || !self.name.ends_with(".combined") {
+            return None;
+        }
+        let reference = median(self.values.get("linux-systemd")?);
+        Some(median(self.values.get("epitaph-init")?) <= reference + 10.0)
+    }
+
     /// How many times as good as `first` is `other`, by their medians.
     fn gain(&self, first: &str, other: &str) -> Option<f64> {
-        if matches!(self.unit.as_str(), "events" | "wait-ns") {
+        if matches!(self.unit.as_str(), "events" | "wait-ns" | "cpu-ms/s") {
             return None;
         }
         let middle = |side| self.values.get(side).map(|values| median(values));
@@ -429,7 +453,7 @@ impl Table {
                 let Some(row) = self.rows.iter().find(|r| r.name == name && r.unit == unit) else {
                     return Err(format!("missing journal benchmark metric {name} ({unit})"));
                 };
-                let counter = matches!(unit, "events" | "wait-ns");
+                let counter = matches!(unit, "events" | "wait-ns" | "cpu-ms/s");
                 let values = row.values.get(side).map(Vec::as_slice).unwrap_or_default();
                 if values.len() != rounds
                     || values
@@ -529,7 +553,7 @@ mod tests {
         for side in super::JOURNAL_SIDES {
             assert!(table.check_journal(1).is_err());
             for (name, unit) in super::journal_metrics(side) {
-                let value = if matches!(unit, "events" | "wait-ns") {
+                let value = if matches!(unit, "events" | "wait-ns" | "cpu-ms/s") {
                     0.
                 } else {
                     10.
@@ -554,6 +578,20 @@ mod tests {
         table.sides = sides;
         table.add("linux-systemd", "default.native1.total", 10., "ns");
         assert!(table.check_journal(1).is_err());
+    }
+
+    #[test]
+    fn idle_cpu_uses_an_absolute_margin_even_when_the_reference_sleeps() {
+        let mut table = Table::default();
+        for (side, value) in [("linux-systemd", 0.), ("epitaph-init", 10.)] {
+            table.add(side, "plain.idle.combined", value, "cpu-ms/s");
+        }
+        let row = &mut table.rows[0];
+        assert_eq!(row.journal_idle(), Some(true));
+        assert_eq!(row.gain("linux-systemd", "epitaph-init"), None);
+        row.values
+            .insert("epitaph-init".into(), vec![0., 950., 990.]);
+        assert_eq!(row.journal_idle(), Some(false));
     }
 
     #[test]

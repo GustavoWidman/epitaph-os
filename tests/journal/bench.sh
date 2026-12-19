@@ -49,10 +49,10 @@ restart() {
 }
 printf '[Journal]\nCompress=no\nSeal=no\n' >"$config"
 restart
-"$bench" plain "$root/$machine"
+"$bench" plain "$root/$machine" "$current"
 rm "$config"
 restart
-"$bench" default "$root/$machine"
+"$bench" default "$root/$machine" "$current"
 restart
 printf 'restarted\n' | systemd-cat -t bench-restart
 journalctl --sync

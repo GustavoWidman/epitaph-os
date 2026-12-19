@@ -413,6 +413,40 @@ fn units(dir: &str, profile: &str, busy: bool) {
     }
 }
 
+// Process totals include all threads. Do not charge PID 1 for reaped
+// children or count a journal worker thread a second time.
+fn cpu(pid: u32) -> (u64, u64) {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    // comm can contain spaces and closing parentheses. State is field 3.
+    let mut fields = stat.rsplit_once(')').unwrap().1.split_ascii_whitespace();
+    let mut field = |skip| fields.nth(skip).unwrap().parse::<u64>().unwrap();
+    let ticks = field(14 - 3) + field(0);
+    let start = field(22 - 16);
+    (start, ticks)
+}
+
+fn idle_cpu(profile: &str, journal: u32) {
+    assert!(journal > 1);
+    // SAFETY: sysconf takes only the clock tick selector.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    assert!(hz > 0);
+    let pids = [1, journal];
+    let before = pids.map(cpu);
+    let start = Instant::now();
+    thread::sleep(Duration::from_secs(2));
+    let elapsed = start.elapsed().as_secs_f64();
+    let after = pids.map(cpu);
+    let [manager, daemon] = [0, 1].map(|i| {
+        assert_eq!(before[i].0, after[i].0, "process replaced during idle");
+        let ticks = after[i].1.checked_sub(before[i].1).unwrap();
+        ticks as f64 * 1000.0 / hz as f64 / elapsed
+    });
+    let label = format!("{profile}.idle");
+    report(&label, "pid1", manager, "cpu-ms/s");
+    report(&label, "journal", daemon, "cpu-ms/s");
+    report(&label, "combined", manager + daemon, "cpu-ms/s");
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     let (profile, dir) = (&args[1], &args[2]);
@@ -435,4 +469,5 @@ fn main() {
     for busy in [false, true] {
         units(dir, profile, busy);
     }
+    idle_cpu(profile, args[3].parse().unwrap());
 }

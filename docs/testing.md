@@ -168,6 +168,8 @@ Use `cargo xtask test nixos::journal_bench --arch aarch64 --profile` to collect 
 
 The unit timings include `systemctl` and the manager's response. They report the median and 99th percentile of 32 starts and stops of an unrelated oneshot unit, first idle and then while a producer logs in the background. `restart.pss` is the writer's proportional set size from `smaps_rollup` after a late restart and a verified synced entry.
 
+After each persistent profile's unit tests the producer sleeps for two seconds. The idle rows give CPU milliseconds per wall second for PID 1, the journal writer or systemd-journald, and their sum. They use the changes in user and system ticks from each process's `/proc/<pid>/stat`. A full CPU is 1,000 ms/s. Compare the combined medians separately from the timing ratios, allowing 10 ms/s above the reference for tick rounding (one 10 ms tick per process over two seconds).
+
 ### Cairn
 
 ```sh
