@@ -20,7 +20,10 @@
 //! `now` the microseconds since the machine started.
 
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
+use std::fs::OpenOptions;
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
 use std::ptr::null_mut;
 
@@ -28,6 +31,7 @@ extern "C" {
     fn clock_gettime(clock: c_int, time: *mut [i64; 2]) -> c_int;
     fn clock_settime(clock: c_int, time: *const [i64; 2]) -> c_int;
     fn chmod(path: *const c_char, mode: u32) -> c_int;
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn klogctl(action: c_int, buffer: *mut c_char, length: c_int) -> c_int;
     fn mmap(
         at: *mut c_void,
@@ -181,6 +185,48 @@ fn attempt(what: &str) -> io::Result<i64> {
                 let path = CString::new(value)?;
                 chmod(path.as_ptr(), 0o4755).into()
             }
+            "open" => {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(0o400)
+                    .open(value)?;
+                0
+            }
+            "openw" => {
+                OpenOptions::new()
+                    .write(true)
+                    .custom_flags(0o400)
+                    .open(value)?;
+                0
+            }
+            "openrw" => {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(0o400)
+                    .open(value)?;
+                0
+            }
+            "pty" => {
+                const TIOCGPTN: c_ulong = 0x8004_5430;
+                const TIOCSPTLCK: c_ulong = 0x4004_5431;
+                const O_NOCTTY: c_int = 0o400;
+                let master = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(O_NOCTTY)
+                    .open("/dev/ptmx")?;
+                let unlock: c_int = 0;
+                check(ioctl(master.as_raw_fd(), TIOCSPTLCK, &unlock).into())?;
+                let mut number: u32 = 0;
+                check(ioctl(master.as_raw_fd(), TIOCGPTN, &mut number).into())?;
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(O_NOCTTY)
+                    .open(format!("/dev/pts/{number}"))?;
+                0
+            }
             "leave" => {
                 const CREATE: c_int = 0o1600;
                 let key = std::process::id() as c_int;
@@ -202,6 +248,8 @@ fn main() -> ExitCode {
             Ok(_) => "ok".to_string(),
             Err(error) => match error.raw_os_error() {
                 Some(1) => "EPERM".to_string(),
+                Some(2) => "ENOENT".to_string(),
+                Some(6) => "ENXIO".to_string(),
                 Some(12) => "ENOMEM".to_string(),
                 Some(13) => "EACCES".to_string(),
                 Some(22) => "EINVAL".to_string(),
