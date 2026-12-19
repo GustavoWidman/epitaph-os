@@ -3961,6 +3961,9 @@ impl Inode for Node {
         if raw.file_type() != ext4::FileType::Symlink {
             return Err(Errno::EINVAL);
         }
+        if let Some(target) = raw.fast_symlink(self.shared.block_size).map_err(report)? {
+            return Ok(target.to_vec());
+        }
         self.shared.fs.read().read_link(&raw).map_err(report)
     }
 

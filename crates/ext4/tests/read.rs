@@ -277,6 +277,24 @@ fn symlinks_read_their_targets() {
 }
 
 #[test]
+fn only_a_valid_fast_symlink_can_be_read_from_the_inode() {
+    both_sizes(|sample| {
+        let fs = open(&sample.image);
+        let block = u64::from(fs.block_size());
+        let mut fast = fs.inode(sample.ino("fast-link")).unwrap();
+        let slow = fs.inode(sample.ino("slow-link")).unwrap();
+        assert_eq!(fast.fast_symlink(block).unwrap(), Some(&b"hello.txt"[..]));
+        assert_eq!(slow.fast_symlink(block).unwrap(), None);
+        assert!(fs.root().unwrap().fast_symlink(block).is_err());
+        for size in [0, 60, block] {
+            fast.size = size;
+            assert!(matches!(fast.fast_symlink(block), Err(Error::Corrupt(_))));
+            assert!(matches!(fs.read_link(&fast), Err(Error::Corrupt(_))));
+        }
+    });
+}
+
+#[test]
 fn device_nodes_carry_their_numbers() {
     both_sizes(|sample| {
         let fs = open(&sample.image);

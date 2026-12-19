@@ -46,6 +46,37 @@ enum Step {
     },
 }
 
+impl Inode {
+    /// A symlink whose target fills `i_block`: no blocks besides an
+    /// extended attribute block.
+    fn is_fast_symlink(&self, block_size: u64) -> bool {
+        let xattr_sectors = if self.file_acl != 0 {
+            block_size / 512
+        } else {
+            0
+        };
+        self.file_type() == FileType::Symlink && !self.is_inline() && self.blocks == xattr_sectors
+    }
+
+    /// Checks the symlink and borrows its target when it lives in
+    /// `i_block`. Only other targets need a read through the filesystem.
+    pub fn fast_symlink(&self, block_size: u64) -> Result<Option<&[u8]>, Error> {
+        if self.file_type() != FileType::Symlink {
+            return Err(Error::Corrupt("not a symlink"));
+        }
+        if self.size == 0 || self.size >= block_size {
+            return Err(Error::Corrupt("symlink size"));
+        }
+        if !self.is_fast_symlink(block_size) {
+            return Ok(None);
+        }
+        if self.size >= BLOCK_LEN as u64 {
+            return Err(Error::Corrupt("symlink size"));
+        }
+        Ok(Some(&self.block[..self.size as usize]))
+    }
+}
+
 impl<S: BlockSource> Filesystem<S> {
     /// The mapping of logical block `block` of a regular file, directory or
     /// slow symlink: where it lives on disk and how many blocks after it
@@ -182,36 +213,12 @@ impl<S: BlockSource> Filesystem<S> {
     /// A symlink's target: from `i_block` for a fast symlink, from inline
     /// data, or from the first block of a slow one.
     pub fn read_link(&self, inode: &Inode) -> Result<Vec<u8>, Error> {
-        if inode.file_type() != FileType::Symlink {
-            return Err(Error::Corrupt("not a symlink"));
+        if let Some(target) = inode.fast_symlink(u64::from(self.sb.block_size))? {
+            return Ok(target.to_vec());
         }
-        let size = inode.size;
-        if size == 0 || size >= self.sb.block_size as u64 {
-            return Err(Error::Corrupt("symlink size"));
-        }
-        let mut target = alloc::vec![0; size as usize];
-        if self.is_fast_symlink(inode) {
-            if size >= BLOCK_LEN as u64 {
-                return Err(Error::Corrupt("symlink size"));
-            }
-            target.copy_from_slice(&inode.block[..size as usize]);
-        } else {
-            self.read(inode, 0, &mut target)?;
-        }
+        let mut target = alloc::vec![0; inode.size as usize];
+        self.read(inode, 0, &mut target)?;
         Ok(target)
-    }
-
-    /// A symlink whose target fills `i_block`: no blocks besides an
-    /// extended attribute block.
-    fn is_fast_symlink(&self, inode: &Inode) -> bool {
-        let xattr_sectors = if inode.file_acl != 0 {
-            self.sb.block_size as u64 / 512
-        } else {
-            0
-        };
-        inode.file_type() == FileType::Symlink
-            && !inode.is_inline()
-            && inode.blocks == xattr_sectors
     }
 
     /// Whether `inode`'s data lives in blocks it maps.
@@ -220,7 +227,7 @@ impl<S: BlockSource> Filesystem<S> {
             inode.file_type(),
             FileType::Regular | FileType::Directory | FileType::Symlink
         ) && !inode.is_inline()
-            && !self.is_fast_symlink(inode)
+            && !inode.is_fast_symlink(u64::from(self.sb.block_size))
     }
 
     /// A data block number: inside the filesystem and past its first
