@@ -14,9 +14,10 @@ use cases::identity::{expect, install, must};
 use cases::memory::{Region, MAP_PRIVATE};
 use cases::raw::{call, Sys};
 use cases::supervise::until;
-use cases::trace::{kill, status_field};
+use cases::trace::{kill, raise, state_of, status_field, task_flags};
 use cases::{fail, sys};
 
+const PF_DUMPCORE: u32 = 0x200;
 const PIPE_LIMIT: &str = "/proc/sys/kernel/core_pipe_limit";
 const PROGRAM: &str = "/tmp/core-pipe-program";
 const CORE: &str = "/tmp/core-pipe.core";
@@ -78,6 +79,14 @@ fn program(task: &str, arguments: &[String]) {
             leave(FACTS, facts.join("\n").as_bytes());
             thread::sleep(Duration::from_millis(30));
             leave(DONE, b"");
+        }
+        "threads" => {
+            let (pid, tid) = (&arguments[0], &arguments[1]);
+            assert_ne!(pid, tid);
+            let dumping =
+                |id: &str| task_flags(&format!("/proc/{pid}/task/{id}/stat")) & PF_DUMPCORE != 0;
+            leave(FACTS, &[dumping(pid) as u8, dumping(tid) as u8]);
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
         }
         "pidfd" => {
             assert_eq!(arguments[0], "3");
@@ -274,8 +283,18 @@ fn main() {
     clean();
     set(PIPE_LIMIT, "1");
     set(PATTERN, &format!("|{PROGRAM} pidfd %F %P"));
-    assert_eq!(sys::wait(abort()), SIGABRT | DUMPED);
+    let pid = abort();
+    until("the dump ends", || state_of(pid) == 'Z');
+    assert_ne!(task_flags(&format!("/proc/{pid}/stat")) & PF_DUMPCORE, 0);
+    assert_eq!(sys::wait(pid), SIGABRT | DUMPED);
     assert_eq!(fs::read(DONE).unwrap(), b"pidfd");
+    set(PATTERN, &format!("|{PROGRAM} threads %P %I"));
+    let pid = sys::spawn(|| {
+        thread::spawn(|| raise(SIGABRT)).join().unwrap();
+        1
+    });
+    assert_eq!(sys::wait(pid), SIGABRT | DUMPED);
+    expect(fs::read(FACTS).unwrap(), vec![0, 1], "PF_DUMPCORE");
     collects(0);
     collects(4);
     refused();

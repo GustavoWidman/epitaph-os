@@ -16,7 +16,10 @@ use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
     exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded},
     fs, futex,
-    mm::user::{layout::Layout, FileObject, MemoryObject},
+    mm::user::{
+        layout::{Layout, RANDOMIZE},
+        FileObject, MemoryObject,
+    },
     sched::{self, Task},
     sync::SpinLock,
     syscall::mount::may_give_privileges,
@@ -43,6 +46,7 @@ pub fn execve(
     let confined = thread.no_new_privs();
     let Program {
         image,
+        randomized,
         executed: Executed { cred, secure },
         seal,
         readable,
@@ -111,6 +115,7 @@ pub fn execve(
     thread
         .own_files(|files| Ok(files.fork()))
         .expect("no descriptor ceiling");
+    process.state.lock().randomized = randomized;
     process.did_exec.store(true, Ordering::Relaxed);
     thread.files().close_on_exec();
     // Not before what the old program kept to itself is gone.
@@ -163,6 +168,7 @@ fn tell_tracer(current: &Current, frame: &mut TrapFrame, old_tid: Pid) {
 /// A program loaded and ready to run.
 struct Program<'a> {
     image: Image,
+    randomized: bool,
     executed: Executed,
     /// Holds while the thread does not have its new credentials yet, if the
     /// file says what they are.
@@ -304,7 +310,9 @@ fn load<'a>(
             secure,
         };
         let stack_limit = super::stack_limit(secure);
-        let layout = match fixed_addresses() && !secure {
+        let fixed = fixed_addresses() && !secure;
+        let randomized = !fixed && RANDOMIZE.load(Ordering::Relaxed) != 0;
+        let layout = match fixed {
             true => Layout::fixed(stack_limit),
             false => Layout::new(stack_limit),
         };
@@ -340,6 +348,7 @@ fn load<'a>(
                 let (executed, seal) = executed?;
                 return Ok(Program {
                     image: *image,
+                    randomized,
                     executed,
                     seal,
                     readable: readable.get(),
