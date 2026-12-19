@@ -27,6 +27,7 @@ pub const USER: i32 = 217;
 pub const CAPABILITIES: i32 = 218;
 pub const CGROUP: i32 = 219;
 pub const STDERR: i32 = 222;
+pub const PAM: i32 = 224;
 pub const NETWORK: i32 = 225;
 pub const NAMESPACE: i32 = 226;
 pub const NO_NEW_PRIVILEGES: i32 = 227;

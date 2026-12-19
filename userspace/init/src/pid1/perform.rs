@@ -647,7 +647,15 @@ impl Init {
         let pid = forked?;
         if pid == 0 {
             let idle = self.take_idle().filter(|_| spawn.idle);
-            let failure = child::run(spawn, handed, &self.programs, idle);
+            let report_fd = report.as_ref().map(AsRawFd::as_raw_fd);
+            let failure = child::run(
+                spawn,
+                handed,
+                &self.programs,
+                idle,
+                self.complain.as_raw_fd(),
+                report_fd,
+            );
             if failure.status != 0 {
                 let text = format!("{}\n{}", spawn.group.name, failure.problem);
                 let _ = sys::write_all(self.complain.as_raw_fd(), text.as_bytes());

@@ -34,6 +34,30 @@ impl Programs {
         }
     }
 
+    pub fn from_parts(own: String, package: Option<String>, path: Option<String>) -> Programs {
+        let mut environment = Environment::new();
+        if let Some(path) = path {
+            environment.insert("PATH".to_string(), path);
+        }
+        Programs {
+            own,
+            package,
+            environment,
+        }
+    }
+
+    pub fn own(&self) -> &str {
+        &self.own
+    }
+
+    pub fn package(&self) -> Option<&str> {
+        self.package.as_deref()
+    }
+
+    pub fn path_env(&self) -> Option<&str> {
+        self.environment.get("PATH").map(String::as_str)
+    }
+
     pub fn environment(&self) -> &Environment {
         &self.environment
     }
