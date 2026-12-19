@@ -290,6 +290,7 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     }
     let persona = thread.persona.load(Ordering::Relaxed);
     child.persona.store(persona, Ordering::Relaxed);
+    *child.login.lock() = *thread.login.lock();
     child.set_comm(&thread.comm());
     let policy = thread.policy.load(Ordering::Relaxed);
     child.policy.store(policy, Ordering::Relaxed);

@@ -503,6 +503,8 @@ pub struct Process {
     counted: IrqSpinLock<Option<Counted>>,
     /// What its first thread was called, once that has gone.
     last_comm: IrqSpinLock<[u8; COMM_LEN]>,
+    /// The first thread's audit identity, still visible until reap.
+    last_login: SpinLock<cred::Login>,
     state: IrqSpinLock<State>,
     /// Signals sent to the process rather than to one of its threads.
     pending: IrqSpinLock<Pending>,
@@ -636,6 +638,7 @@ impl Process {
             membership: Membership::new(),
             counted: IrqSpinLock::new(None),
             last_comm: IrqSpinLock::new([0; COMM_LEN]),
+            last_login: SpinLock::new(cred::Login::UNSET),
             state: IrqSpinLock::new(State {
                 life: Life::Running,
                 notice: None,
@@ -1344,6 +1347,7 @@ pub struct Thread {
     tid: AtomicI32,
     process: Arc<Process>,
     cred: work::DropInTask<cred::Slot>,
+    login: SpinLock<cred::Login>,
     no_new_privs: AtomicBool,
     keyrings: SpinLock<keys::Held>,
     seccomp: Seccomp,
@@ -1441,6 +1445,7 @@ impl Thread {
             },
             process,
             cred: cred::Slot::new(cred).into(),
+            login: SpinLock::new(cred::Login::UNSET),
             no_new_privs: AtomicBool::new(false),
             keyrings: SpinLock::new(keys::Held::default()),
             seccomp: Seccomp::new(),

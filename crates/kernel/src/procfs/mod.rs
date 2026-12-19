@@ -426,7 +426,7 @@ impl Node {
     }
 
     /// The text of a file, with processes as `view` numbers them.
-    fn text(self, view: &PidNs) -> Result<Vec<u8>> {
+    fn text(self, view: &PidNs, opener: &Cred) -> Result<Vec<u8>> {
         match self {
             Node::File(File::NextId { whose, .. }) => Ok(whose.text().into_bytes()),
             Node::File(File::System { text, .. }) => Ok(text().into_bytes()),
@@ -446,7 +446,7 @@ impl Node {
                 let (net, text) = (pid::net(pid)?, system::NET[index].1);
                 Ok(text(&net).into_bytes())
             }
-            Node::File(File::Pid(pid, file)) => pid::read(pid, file, view),
+            Node::File(File::Pid(pid, file)) => pid::read(pid, file, view, opener),
             Node::File(File::FdInfo(pid, fd)) => pid::fdinfo(pid, fd),
             Node::File(File::Trigger { .. } | File::Own { .. }) => Err(Errno::EIO),
             _ => Err(Errno::EISDIR),
@@ -579,8 +579,7 @@ impl Inode for ProcInode {
         })))
     }
 
-    /// Only the truncation of opening a control file for writing, which
-    /// changes nothing.
+    /// Truncating a control file leaves its value alone.
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
         let truncation = SetAttr {
             size: attr.size,
@@ -853,9 +852,28 @@ impl FileOps for Opened {
         Some(0)
     }
 
+    // pam_loginuid reads the old UID, rewinds and truncates the file
+    // before it writes the new UID.
+    fn allows_truncate(&self) -> bool {
+        matches!(
+            self.inode.node,
+            Node::File(File::Pid(_, pid::File::LoginUid))
+        )
+    }
+
+    // Linux's proc_loginuid_write checks the position but leaves it alone.
+    fn advances_on_write(&self) -> bool {
+        !matches!(
+            self.inode.node,
+            Node::File(File::Pid(_, pid::File::LoginUid))
+        )
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         self.text.read_at(offset, buf, || {
-            self.inode.live()?.text(&self.inode.view.namespace)
+            self.inode
+                .live()?
+                .text(&self.inode.view.namespace, &self.opener)
         })
     }
 

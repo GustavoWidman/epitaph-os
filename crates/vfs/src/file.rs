@@ -75,6 +75,12 @@ pub trait FileOps: Send + Sync + Any {
         None
     }
 
+    /// Whether `ftruncate` may set the size through the inode even though
+    /// the file supplies its own reads and writes.
+    fn allows_truncate(&self) -> bool {
+        false
+    }
+
     /// `lseek` on a file without a size, which a stream refuses.
     fn seek(&self, _offset: i64, _whence: Whence) -> Result<u64> {
         Err(Errno::ESPIPE)
@@ -100,6 +106,12 @@ pub trait FileOps: Send + Sync + Any {
     /// Writes at `offset` of a file that has a [`FileOps::size`].
     fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<usize> {
         Err(Errno::ESPIPE)
+    }
+
+    /// Whether a successful `write_at` advances the position for `write`.
+    /// Some control files take a whole value at offset zero every time.
+    fn advances_on_write(&self) -> bool {
+        true
     }
 
     /// The logical block size for direct transfers, if this device takes them.
@@ -1153,7 +1165,9 @@ impl OpenFile {
             Io::Ops(_, ops) if ops.size().is_some() => {
                 let offset = *self.offset.lock();
                 let written = self.write_device(flags, &**ops, offset, buf)?;
-                *self.offset.lock() = offset + written as u64;
+                if ops.advances_on_write() {
+                    *self.offset.lock() = offset + written as u64;
+                }
                 Ok(written)
             }
             Io::Ops(_, ops) => ops.write(self, buf),
@@ -1477,7 +1491,8 @@ impl OpenFile {
     pub fn truncate(&self, size: i64) -> Result<()> {
         match &self.io {
             Io::Path => Err(Errno::EBADF),
-            Io::Inode(access) if access.writable() => {
+            Io::Ops(_, ops) if !ops.allows_truncate() => Err(Errno::EINVAL),
+            Io::Inode(access) | Io::Ops(access, _) if access.writable() => {
                 let path = self.path.as_ref().ok_or(Errno::EBADF)?;
                 if path.metadata().file_type != FileType::Regular {
                     return Err(Errno::EINVAL);

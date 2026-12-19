@@ -92,6 +92,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
 
         if thread.tid() == process.pid {
             *process.last_comm.lock() = thread.padded_comm();
+            *process.last_login.lock() = *thread.login.lock();
         }
         trace::retire(current.task());
         let lingers = trace::end(thread, status);

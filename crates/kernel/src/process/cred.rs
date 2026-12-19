@@ -11,8 +11,23 @@ use abi::Errno;
 use cred::{Capability, Cred, UserNs};
 use landlock::Domain;
 
-use super::{coredump::Dumpable, current, with_thread, Process, Thread};
+use super::{coredump::Dumpable, current, with_thread, Current, Pid, Process, Thread};
 use crate::sync::{IrqSpinLock, Own, SpinLock};
+
+/// The login a thread belongs to, independent of later changes of user
+/// and of the session for job control.
+#[derive(Clone, Copy)]
+pub struct Login {
+    pub uid: u32,
+    pub session: u32,
+}
+
+impl Login {
+    pub(super) const UNSET: Self = Self {
+        uid: u32::MAX,
+        session: u32::MAX,
+    };
+}
 
 /// Where a thread or a process has its credentials.
 pub(super) struct Slot {
@@ -248,6 +263,31 @@ pub fn acting_as<T>(cred: Option<&Arc<Cred>>, call: impl FnOnce() -> T) -> T {
     result
 }
 
+impl Current {
+    /// A thread may start its first login without privilege. Each later
+    /// assignment, even of the same user, begins another audit session.
+    pub fn set_loginuid(&self, uid: u32) -> Result<(), Errno> {
+        static SESSION: AtomicU32 = AtomicU32::new(0);
+
+        let mut login = self.thread().login.lock();
+        if login.uid != u32::MAX {
+            require(Capability::AuditControl)?;
+        }
+        if uid == u32::MAX {
+            *login = Login::UNSET;
+            return Ok(());
+        }
+        // Skip the reserved session number when the counter wraps.
+        loop {
+            let session = SESSION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if session != u32::MAX {
+                *login = Login { uid, session };
+                return Ok(());
+            }
+        }
+    }
+}
+
 impl Thread {
     /// Those it acts with, which may be borrowed: see [`acting_as`].
     pub fn cred(&self) -> Arc<Cred> {
@@ -322,6 +362,17 @@ impl Thread {
 }
 
 impl Process {
+    /// The leader's login remains readable after the leader exits.
+    pub fn login(&self, tid: Pid) -> Result<Login, Errno> {
+        if let Some(task) = self.thread(tid) {
+            return Ok(*task.user().ok_or(Errno::ESRCH)?.login.lock());
+        }
+        if tid == self.pid() {
+            return Ok(*self.last_login.lock());
+        }
+        Err(Errno::ESRCH)
+    }
+
     /// The credentials of the process's first thread, which stand for the
     /// process where others look at it, after that thread is gone too.
     pub fn cred(&self) -> Arc<Cred> {
