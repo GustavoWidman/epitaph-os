@@ -104,6 +104,7 @@ impl<F: Files> Manager<F> {
     }
 
     fn socket_state(&mut self, unit: UnitId) -> &mut SocketState {
+        self.unit_changed(unit);
         match &mut self.units[unit].state {
             State::Socket(state) => state,
             _ => unreachable!("not a socket"),
@@ -530,6 +531,7 @@ impl<F: Files> Manager<F> {
             for other in others {
                 if let Some(edges) = self.units[other].edges.get_mut(&dep.inverse()) {
                     edges.retain(|edge| *edge != unit);
+                    self.unit_changed(other);
                 }
             }
         }

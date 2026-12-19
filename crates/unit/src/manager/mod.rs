@@ -152,6 +152,11 @@ pub enum Whom {
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    /// The unit's properties may have changed. At most once per handle,
+    /// before any job signal that refers to the change.
+    UnitChanged(UnitId),
+    /// True before rereading the unit files and false once done.
+    Reloading(bool),
     /// Answered by [`Event::Spawned`].
     Spawn(Box<Spawn>),
     /// Sends `signal`, then each of `then`, and is answered by
@@ -440,6 +445,7 @@ struct Entry {
     state: State,
     job: Option<JobId>,
     nop_job: Option<JobId>,
+    change_queued: bool,
     times: Timestamps,
     /// The starts that count against `StartLimitBurst=`.
     starts: VecDeque<Usec>,
@@ -513,7 +519,22 @@ impl<F: Files> Manager<F> {
                 None => {}
             }
         }
-        std::mem::take(&mut self.actions)
+        let actions = std::mem::take(&mut self.actions);
+        for action in &actions {
+            if let Action::UnitChanged(unit) = action {
+                self.units[*unit].change_queued = false;
+            }
+        }
+        actions
+    }
+
+    /// Record the first change in place, so each observer can read all
+    /// properties together when the event has settled.
+    fn unit_changed(&mut self, unit: UnitId) {
+        if !self.units[unit].change_queued {
+            self.units[unit].change_queued = true;
+            self.actions.push(Action::UnitChanged(unit));
+        }
     }
 
     /// When something is due though no event comes, on the monotonic clock.
@@ -545,7 +566,11 @@ impl<F: Files> Manager<F> {
                 mode,
             } => self.request(client, request, &units, mode),
             Event::ResetFailed(names) => self.reset_failed(&names),
-            Event::DaemonReload => self.reload_files(),
+            Event::DaemonReload => {
+                self.actions.push(Action::Reloading(true));
+                self.reload_files();
+                self.actions.push(Action::Reloading(false));
+            }
             Event::Spawned { unit, role, pid } => self.spawned(unit, role, pid),
             Event::Executed { unit, pid } => self.service_executed(unit, pid),
             Event::Exited {
@@ -675,6 +700,7 @@ impl<F: Files> Manager<F> {
             edges: BTreeMap::new(),
             job: None,
             nop_job: None,
+            change_queued: false,
             times: Timestamps::default(),
             starts: VecDeque::new(),
             limited: false,
@@ -709,6 +735,7 @@ impl<F: Files> Manager<F> {
     }
 
     fn report_load(&mut self, unit: UnitId) {
+        self.unit_changed(unit);
         let loaded = &self.units[unit].unit;
         let mut lines = Vec::new();
         if let Load::Bad(problem) = &loaded.load {
@@ -745,6 +772,7 @@ impl<F: Files> Manager<F> {
             let edges = self.units[from].edges.entry(dep).or_default();
             if !edges.contains(&to) {
                 edges.push(to);
+                self.unit_changed(from);
             }
         }
     }
@@ -790,6 +818,7 @@ impl<F: Files> Manager<F> {
         let mut limits = Vec::new();
         let mut slice_filter_changed = false;
         for unit in 0..self.units.len() {
+            self.unit_changed(unit);
             self.units[unit].edges.clear();
             let name = self.units[unit].unit.name.clone();
             let fresh = self.read(&name);
@@ -906,6 +935,7 @@ impl<F: Files> Manager<F> {
     /// fails its job, and lets the change spread to the units tied to it.
     /// `reloaded` says whether a reload that ended went well.
     fn changed(&mut self, unit: UnitId, before: Active, reloaded: bool) {
+        self.unit_changed(unit);
         let after = self.active(unit);
         let clock = self.clock;
         let times = &mut self.units[unit].times;
@@ -1108,6 +1138,7 @@ impl<F: Files> Manager<F> {
             names => names.iter().map(|name| self.unit(name)).collect(),
         };
         for unit in units {
+            self.unit_changed(unit);
             self.units[unit].starts.clear();
             self.units[unit].limited = false;
             let before = self.active(unit);
@@ -1205,6 +1236,7 @@ impl<F: Files> Manager<F> {
 
     fn checked(&mut self, unit: UnitId, conditions: bool, asserts: bool) {
         self.units[unit].checking = false;
+        self.unit_changed(unit);
         self.units[unit].conditions = Some(conditions);
         let Some(job) = self.units[unit].job else {
             return;
@@ -1225,6 +1257,7 @@ impl<F: Files> Manager<F> {
     }
 
     fn start_body(&mut self, unit: UnitId) -> Result<(), JobResult> {
+        self.unit_changed(unit);
         self.units[unit].refused.clear();
         self.report_not_applied(unit);
         self.new_invocation(unit);

@@ -493,3 +493,42 @@ fn a_slice_with_an_empty_parent_prefix_has_no_parent_name() {
     world.manager.look_up(&Name::new("-app.slice"));
     assert_eq!(unit(&world, "-app.slice", "Slice")["Slice"], string(""));
 }
+
+#[test]
+fn property_changes_include_status_without_a_state_transition_and_file_reloads() {
+    use unit::manager::{Action, Event, Notification};
+
+    let name = "worker.service";
+    let mut world = World::new(&[(
+        name,
+        "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\nNotifyAccess=main",
+    )]);
+    world.start(name);
+    let unit = world.id(name);
+    let pid = world.main_pid(name);
+    let changed = |actions: &[Action]| {
+        actions
+            .iter()
+            .filter(|action| matches!(action, Action::UnitChanged(id) if *id == unit))
+            .count()
+    };
+    for status in ["STATUS=working", "STATUS=ready"] {
+        let event = Event::Notified {
+            unit,
+            pid,
+            message: Notification::parse(status),
+        };
+        let actions = world.manager.handle(world.clock, event);
+        assert_eq!(changed(&actions), 1);
+    }
+    assert_eq!(changed(&world.manager.handle(world.clock, Event::Tick)), 0);
+
+    world.tree.unit(
+        name,
+        "[Unit]\nDefaultDependencies=no\nAfter=other.target\n[Service]\nExecStart=/daemon",
+    );
+    let actions = world.manager.handle(world.clock, Event::DaemonReload);
+    assert!(matches!(actions.first(), Some(Action::Reloading(true))));
+    assert_eq!(changed(&actions), 1);
+    assert!(matches!(actions.last(), Some(Action::Reloading(false))));
+}

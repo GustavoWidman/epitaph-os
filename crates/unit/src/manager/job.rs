@@ -302,6 +302,7 @@ impl<F: Files> Manager<F> {
         if kind != JobKind::Nothing {
             self.units[unit].job = Some(id);
         }
+        self.unit_changed(unit);
         self.queue.push_back(id);
         id
     }
@@ -488,6 +489,7 @@ impl<F: Files> Manager<F> {
             self.units[unit].job = None;
             self.units[unit].checking = false;
         }
+        self.unit_changed(unit);
         self.reconsider_deferred = true;
         let verb = match job.kind {
             JobKind::Start | JobKind::VerifyActive | JobKind::ReloadOrStart => "started",

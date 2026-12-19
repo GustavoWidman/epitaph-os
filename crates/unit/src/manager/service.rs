@@ -216,6 +216,7 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn service_state_mut(&mut self, unit: UnitId) -> &mut ServiceState {
+        self.unit_changed(unit);
         match &mut self.units[unit].state {
             State::Service(state) => state,
             _ => unreachable!("not a service"),
