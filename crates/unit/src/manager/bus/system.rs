@@ -128,6 +128,11 @@ fn needs_pid(call: &Message) -> bool {
             (text(call, field::MEMBER), call.body.as_slice()),
             ("GetUnitByPID", [U32(0)])
         )
+        || matches!(
+            (text(call, field::MEMBER), call.body.as_slice()),
+            ("AttachProcessesToUnit", [_, _, Value::Array(_, pids)])
+                if pids.contains(&U32(0))
+        )
         || matches!(call.header.field(field::PATH), Some(ObjectPath(p)) if p == MANAGER)
             && matches!(call.body.first(), Some(Str(s)) if s.is_empty())
 }
@@ -136,6 +141,7 @@ pub enum Delivery {
     Send(Message),
     Call {
         client: u64,
+        uid: Option<u32>,
         pid: Pid,
         message: Message,
         descriptors: Vec<OwnedFd>,
@@ -155,7 +161,7 @@ pub enum Delivery {
 
 struct Sender {
     client: u64,
-    root: Option<bool>,
+    uid: Option<u32>,
     pid: Option<Pid>,
 }
 
@@ -434,7 +440,7 @@ impl SystemBus {
                     sender.into(),
                     Sender {
                         client: *last_client,
-                        root: None,
+                        uid: None,
                         pid: None,
                     },
                 );
@@ -500,7 +506,16 @@ impl SystemBus {
             _ => None,
         };
         match query.credential {
-            Credential::Uid => sender.root = Some(value == Some(0)),
+            Credential::Uid => {
+                let Some(uid) = value.filter(|&uid| uid != u32::MAX) else {
+                    return query
+                        .calls
+                        .iter()
+                        .flat_map(|c| reject(&c.message, Error::AccessDenied))
+                        .collect();
+                };
+                sender.uid = Some(uid);
+            }
             Credential::Pid => {
                 sender.pid = value.and_then(|n| Pid::try_from(n).ok()).filter(|&n| n > 0);
                 if sender.pid.is_none() {
@@ -524,8 +539,14 @@ impl SystemBus {
         let Some(sender) = self.senders.get(name) else {
             return vec![];
         };
-        let credential = match sender.root {
-            Some(false) if !unprivileged(&call.message) => {
+        // The user manager asks PID 1 to move processes across the
+        // delegation boundary. Dispatch checks ownership of the whole batch.
+        let credential = match sender.uid {
+            Some(uid)
+                if uid != 0
+                    && !unprivileged(&call.message)
+                    && text(&call.message, field::MEMBER) != "AttachProcessesToUnit" =>
+            {
                 return reject(&call.message, Error::AccessDenied)
             }
             None if !unprivileged(&call.message) => Credential::Uid,
@@ -533,6 +554,7 @@ impl SystemBus {
             _ => {
                 return vec![Delivery::Call {
                     client: sender.client,
+                    uid: sender.uid,
                     pid: sender.pid.unwrap_or(0),
                     message: call.message,
                     descriptors: call.descriptors,

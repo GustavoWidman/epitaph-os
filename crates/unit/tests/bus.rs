@@ -591,6 +591,9 @@ mod calls {
                 }
                 Ok(unit::manager::Process { pid, pidfd: None })
             },
+            uid: Some(0),
+            unit_uid: &|_| unreachable!(),
+            owns: &|_, _| unreachable!(),
             unit_of: &|m, pid| m.owner(pid).map(|id| m.name_of(id).clone()),
             environment: &Environment::new(),
             measure: &|_| (Usage::default(), 0),
@@ -1485,6 +1488,53 @@ mod calls {
     }
 
     #[test]
+    fn attachment_checks_every_process_against_both_users_before_moving_any() {
+        let mut world = scope(vec![("Delegate", Bool(true))]);
+        let call = manager(
+            "AttachProcessesToUnit",
+            vec![
+                string("test.scope"),
+                string("/app.slice"),
+                pids(&[100, 101]),
+            ],
+        );
+        for (sender, owner, allowed) in [
+            (None, Some(1000), false),
+            (Some(1000), None, false),
+            (Some(1000), Some(1000), true),
+            (Some(1000), Some(2000), false),
+            (Some(2000), Some(1000), false),
+            (Some(0), None, true),
+        ] {
+            let caller = Caller {
+                client: 31,
+                pid: 100,
+                uid: sender,
+                unit_uid: &|_| owner,
+                owns: &|pid, uid| Ok(pid == 100 || uid == 1000),
+                stream: &|_, _| None,
+                resolve: &|id| {
+                    let bus::ProcessId::Pid(pid) = id else {
+                        unreachable!()
+                    };
+                    Ok(unit::manager::Process { pid, pidfd: None })
+                },
+                unit_of: &|_, _| None,
+                environment: &Environment::new(),
+                measure: &|_| (Usage::default(), 0),
+            };
+            match world.manager.dispatch(&call, &caller) {
+                Dispatch::Event(Event::Attach { .. }) if allowed => {}
+                Dispatch::Reply(reply) if !allowed => assert_eq!(
+                    reply.header.field(field::ERROR_NAME),
+                    Some(&string(Error::AccessDenied.name()))
+                ),
+                _ => panic!("unexpected attachment result for {sender:?} and {owner:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn attach_requires_a_delegated_live_group_and_a_normalized_path() {
         let attach = |path| {
             manager(
@@ -1552,6 +1602,9 @@ mod calls {
                 _ => None,
             },
             resolve: &|_| unreachable!(),
+            uid: Some(0),
+            unit_uid: &|_| unreachable!(),
+            owns: &|_, _| unreachable!(),
             unit_of: &|_, _| None,
             environment: &Environment::new(),
             measure: &|_| (Usage::default(), 0),
@@ -2234,6 +2287,9 @@ CollectMode=inactive-or-failed
             pid: 100,
             stream: &|_, _| None,
             resolve: &|_| Err((Error::InvalidArgs, "unused".into())),
+            uid: Some(0),
+            unit_uid: &|_| unreachable!(),
+            owns: &|_, _| unreachable!(),
             unit_of: &|m, pid| m.owner(pid).map(|id| m.name_of(id).clone()),
             environment: &Environment::new(),
             measure: &|_| (Usage::default(), 0),

@@ -1032,6 +1032,9 @@ fn dispatch_and_check(
             }
             Ok(Process { pid, pidfd: None })
         },
+        uid: Some(0),
+        unit_uid: &|_| unreachable!(),
+        owns: &|_, _| unreachable!(),
         unit_of: &|m, pid| m.owner(pid).map(|id| m.name_of(id).clone()),
         environment: &Environment::new(),
         measure: &|_| (Usage::default(), 0),

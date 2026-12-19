@@ -199,6 +199,61 @@ fn only_the_driver_can_authorize_parked_calls() {
 }
 
 #[test]
+fn attachment_uses_the_drivers_uid_and_resolves_a_zero_pid() {
+    let mut bus = registered();
+    let attach = || {
+        call(
+            ":1.7",
+            "AttachProcessesToUnit",
+            vec![
+                string("user@1000.service"),
+                string("/app.slice/test.scope"),
+                Value::Array("u".into(), vec![U32(0)]),
+            ],
+        )
+    };
+    let request = |messages: Vec<Delivery>, member: &str| {
+        let [Delivery::Send(query)] = messages.as_slice() else {
+            panic!()
+        };
+        assert_eq!(query.header.field(field::MEMBER), Some(&string(member)));
+        query.header.serial
+    };
+    let serial = request(receive(&mut bus, attach()), "GetConnectionUnixUser");
+    let denied = receive(
+        &mut bus,
+        from(
+            DRIVER,
+            Message::error(1, serial, Error::AccessDenied.name()),
+        ),
+    );
+    let [Delivery::Send(error)] = denied.as_slice() else {
+        panic!()
+    };
+    assert_eq!(
+        error.header.field(field::ERROR_NAME),
+        Some(&string(Error::AccessDenied.name()))
+    );
+    let serial = request(receive(&mut bus, attach()), "GetConnectionUnixUser");
+    let serial = request(
+        receive(&mut bus, answer(serial, 1000)),
+        "GetConnectionUnixProcessID",
+    );
+    assert!(matches!(
+        receive(&mut bus, answer(serial, 321)).as_slice(),
+        [Delivery::Call {
+            uid: Some(1000),
+            pid: 321,
+            ..
+        }]
+    ));
+    assert!(
+        matches!(receive(&mut bus, start(":1.7")).as_slice(), [Delivery::Send(error)]
+        if error.header.field(field::ERROR_NAME) == Some(&string(Error::AccessDenied.name())))
+    );
+}
+
+#[test]
 fn a_reference_tracks_exit_properties_without_subscribe() {
     use unit::name::Name;
     use unit::value::Exit;
@@ -286,6 +341,9 @@ fn signals_follow_subscribers_and_requesters() {
             pid: 0,
             stream: &|_, _| None,
             resolve: &|_| unreachable!(),
+            uid: Some(0),
+            unit_uid: &|_| unreachable!(),
+            owns: &|_, _| unreachable!(),
             unit_of: &|_, _| None,
             environment: &Environment::new(),
             measure: &|_| (Usage::default(), 0),
