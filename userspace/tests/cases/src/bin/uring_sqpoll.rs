@@ -51,10 +51,16 @@ fn wake(ring: &Ring) {
 fn without_a_call() {
     let ring = polled(2000, 0);
     let (reader, mut writer) = pipe();
+    let check_head = cases::turns::is_epitaph();
     for round in 0..200u64 {
         ring.push_all(&[Sqe::nop(round), Sqe::nop(round + 1000)]);
         wake(&ring);
         watch("two nops", || ring.ready() == 2);
+        if check_head {
+            // The next submission counts from the shared head. The two
+            // completed entries must no longer contribute to that count.
+            expect(ring.unsubmitted(), 0, "both completed slots are reusable");
+        }
         let want = vec![(round, 0), (round + 1000, 0)];
         expect(ring.results(2), want, "two nops");
     }
