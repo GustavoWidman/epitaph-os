@@ -620,6 +620,11 @@ impl Unit {
         keys
     }
 
+    /// Whether this unit can be monitored by `systemd-oomd`.
+    pub fn can_set_managed_oom(&self) -> bool {
+        resources::can_set_managed_oom(self.name.kind()) && !matches!(self.body, Body::Provided)
+    }
+
     pub fn deps(&self, dep: Dep) -> &[Name] {
         self.deps.get(&dep).map_or(&[], Vec::as_slice)
     }

@@ -119,8 +119,16 @@ fn signature(name: &str) -> &'static str {
         | "DevicePolicy"
         | "DelegateSubgroup"
         | "Slice"
-        | "OOMPolicy" => "s",
-        "Environment" | "Names" | "Documentation" | "DropInPaths" | "DelegateControllers" => "as",
+        | "OOMPolicy"
+        | "ManagedOOMSwap"
+        | "ManagedOOMMemoryPressure"
+        | "ManagedOOMPreference" => "s",
+        "Environment"
+        | "Names"
+        | "Documentation"
+        | "DropInPaths"
+        | "DelegateControllers"
+        | "OOMRules" => "as",
         "CanStart"
         | "CanStop"
         | "RefuseManualStart"
@@ -147,7 +155,8 @@ fn signature(name: &str) -> &'static str {
         | "NFileDescriptorStore"
         | "NAccepted"
         | "NConnections"
-        | "NRefused" => "u",
+        | "NRefused"
+        | "ManagedOOMMemoryPressureLimit" => "u",
         "KillSignal" | "ExecMainCode" | "ExecMainStatus" => "i",
         "CPUWeight"
         | "MemoryHigh"
@@ -1835,6 +1844,117 @@ CollectMode=inactive-or-failed
                 .resources
                 .memory_max,
             200 << 20
+        );
+    }
+
+    #[test]
+    fn managed_oom_properties_on_scope_and_set_unit_properties() {
+        let mut world = scope(vec![
+            ("ManagedOOMSwap", string("kill")),
+            ("ManagedOOMMemoryPressure", string("kill")),
+            ("ManagedOOMMemoryPressureLimit", U32(u32::MAX / 2 + 1)),
+            ("ManagedOOMMemoryPressureDurationUSec", U64(15 * SEC)),
+            ("ManagedOOMPreference", string("avoid")),
+            ("OOMRules", strings(&["rule-a", "rule-b", "rule-a"])),
+        ]);
+        let props = unit(&world, "test.scope", "Scope");
+        assert_eq!(props["ManagedOOMSwap"], string("kill"));
+        assert_eq!(props["ManagedOOMMemoryPressure"], string("kill"));
+        assert_eq!(
+            props["ManagedOOMMemoryPressureLimit"],
+            U32(u32::MAX / 2 + 1)
+        );
+        assert_eq!(props["ManagedOOMMemoryPressureDurationUSec"], U64(15 * SEC));
+        assert_eq!(props["ManagedOOMPreference"], string("avoid"));
+        assert_eq!(props["OOMRules"], strings(&["rule-a", "rule-b"]));
+
+        // Reset duration via INFINITY, update OOMRules with deduplication, and
+        // reject sub-second durations or unsafe rule names.
+        let reply = answer(
+            &mut world,
+            manager(
+                "SetUnitProperties",
+                vec![
+                    string("test.scope"),
+                    Bool(true),
+                    settings(vec![
+                        ("ManagedOOMMemoryPressureDurationUSec", U64(INFINITY)),
+                        ("ManagedOOMPreference", string("omit")),
+                        ("OOMRules", strings(&["rule-c", "rule-c", "rule-d"])),
+                    ]),
+                ],
+            ),
+        );
+        assert_eq!(reply.header.kind, Kind::MethodReturn);
+        let props = unit(&world, "test.scope", "Scope");
+        assert_eq!(props["ManagedOOMMemoryPressureDurationUSec"], U64(INFINITY));
+        assert_eq!(props["ManagedOOMPreference"], string("omit"));
+        assert_eq!(props["OOMRules"], strings(&["rule-c", "rule-d"]));
+
+        // Empty array clears OOMRules.
+        let clear = answer(
+            &mut world,
+            manager(
+                "SetUnitProperties",
+                vec![
+                    string("test.scope"),
+                    Bool(true),
+                    settings(vec![("OOMRules", strings(&[]))]),
+                ],
+            ),
+        );
+        assert_eq!(clear.header.kind, Kind::MethodReturn);
+        assert_eq!(
+            unit(&world, "test.scope", "Scope")["OOMRules"],
+            strings(&[])
+        );
+
+        error(
+            &mut world,
+            manager(
+                "SetUnitProperties",
+                vec![
+                    string("test.scope"),
+                    Bool(true),
+                    settings(vec![("ManagedOOMMemoryPressureDurationUSec", U64(500))]),
+                ],
+            ),
+            Error::InvalidArgs,
+        );
+
+        for unsafe_rule in [
+            "", ".", "..", "a/b", "bad*", "bad?", "bad[0]", r"a\b", "a\"b",
+        ] {
+            error(
+                &mut world,
+                manager(
+                    "SetUnitProperties",
+                    vec![
+                        string("test.scope"),
+                        Bool(true),
+                        settings(vec![("OOMRules", strings(&[unsafe_rule]))]),
+                    ],
+                ),
+                Error::InvalidArgs,
+            );
+        }
+
+        // Socket units cannot set OOMRules via SetUnitProperties.
+        world.tree.unit(
+            "s.socket",
+            "[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream=/run/s\n",
+        );
+        error(
+            &mut world,
+            manager(
+                "SetUnitProperties",
+                vec![
+                    string("s.socket"),
+                    Bool(true),
+                    settings(vec![("OOMRules", strings(&["rule-a"]))]),
+                ],
+            ),
+            Error::InvalidArgs,
         );
     }
 }

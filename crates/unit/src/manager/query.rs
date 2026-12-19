@@ -213,9 +213,16 @@ impl Property {
             Value::I32(n) => n.to_string(),
             Value::U32(n) => n.to_string(),
             Value::U64(n) => match name {
-                "RestartUSec" | "TimeoutStartUSec" | "TimeoutStopUSec" | "RuntimeMaxUSec"
-                | "WatchdogUSec" | "JobTimeoutUSec" | "CPUQuotaPerSecUSec"
-                | "CPUQuotaPeriodUSec" => format_span(*n),
+                "ManagedOOMMemoryPressureDurationUSec" if *n == INFINITY => "[not set]".into(),
+                "RestartUSec"
+                | "TimeoutStartUSec"
+                | "TimeoutStopUSec"
+                | "RuntimeMaxUSec"
+                | "WatchdogUSec"
+                | "JobTimeoutUSec"
+                | "CPUQuotaPerSecUSec"
+                | "CPUQuotaPeriodUSec"
+                | "ManagedOOMMemoryPressureDurationUSec" => format_span(*n),
                 "CPUWeight" if *n == INFINITY => "[not set]".into(),
                 "MemoryHigh" | "MemoryMax" | "TasksMax" if *n == INFINITY => "infinity".into(),
                 _ if name.ends_with("Timestamp") => timestamp(*n),

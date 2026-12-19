@@ -442,6 +442,7 @@ fn mount(entry: &Entry, all: &mut Vec<Property>) {
 fn cgroup(config: &Unit, view: View, all: &mut Vec<Property>) {
     let resources = &config.resources;
     let delegated = resources.delegate.as_deref().unwrap_or_default();
+    let moom = &resources.managed_oom;
     all.extend([
         property("ControlGroup", string(config.group_path())),
         property("CPUWeight", U64(resources.cpu_weight.unwrap_or(INFINITY))),
@@ -462,6 +463,21 @@ fn cgroup(config: &Unit, view: View, all: &mut Vec<Property>) {
             "DelegateSubgroup",
             string(resources.subgroup.as_deref().unwrap_or_default()),
         ),
+        property("ManagedOOMSwap", string(moom.swap.as_str())),
+        property(
+            "ManagedOOMMemoryPressure",
+            string(moom.memory_pressure.as_str()),
+        ),
+        property(
+            "ManagedOOMMemoryPressureLimit",
+            U32(moom.memory_pressure_limit),
+        ),
+        property(
+            "ManagedOOMMemoryPressureDurationUSec",
+            U64(moom.memory_pressure_duration),
+        ),
+        property("ManagedOOMPreference", string(moom.preference.as_str())),
+        property("OOMRules", strings(&moom.rules)),
     ]);
     if config.name.kind() != Kind::Slice {
         all.push(property("Slice", string(config.slice().as_str())));

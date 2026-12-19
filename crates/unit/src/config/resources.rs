@@ -48,6 +48,100 @@ impl OomPolicy {
     }
 }
 
+/// `ManagedOOMSwap=` and `ManagedOOMMemoryPressure=`: whether `systemd-oomd`
+/// monitors this unit's cgroup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ManagedOomMode {
+    #[default]
+    Auto,
+    Kill,
+}
+
+impl ManagedOomMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ManagedOomMode::Auto => "auto",
+            ManagedOomMode::Kill => "kill",
+        }
+    }
+}
+
+/// `ManagedOOMPreference=`: how `systemd-oomd` ranks this unit's cgroup as a
+/// kill candidate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ManagedOomPreference {
+    #[default]
+    None,
+    Avoid,
+    Omit,
+}
+
+impl ManagedOomPreference {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ManagedOomPreference::None => "none",
+            ManagedOomPreference::Avoid => "avoid",
+            ManagedOomPreference::Omit => "omit",
+        }
+    }
+}
+
+/// `ManagedOOM*=` and `OOMRules=` settings reported to `systemd-oomd` and
+/// applied via cgroup extended attributes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedOom {
+    pub swap: ManagedOomMode,
+    pub memory_pressure: ManagedOomMode,
+    /// Memory pressure threshold scaled so `u32::MAX` == 100%, or `0` to use
+    /// `oomd.conf`'s default.
+    pub memory_pressure_limit: u32,
+    /// Memory pressure duration in microseconds, or [`INFINITY`] to use
+    /// `oomd.conf`'s default.
+    pub memory_pressure_duration: Usec,
+    pub preference: ManagedOomPreference,
+    pub rules: Vec<String>,
+}
+
+impl Default for ManagedOom {
+    fn default() -> ManagedOom {
+        ManagedOom {
+            swap: ManagedOomMode::Auto,
+            memory_pressure: ManagedOomMode::Auto,
+            memory_pressure_limit: 0,
+            memory_pressure_duration: INFINITY,
+            preference: ManagedOomPreference::None,
+            rules: Vec::new(),
+        }
+    }
+}
+
+impl ManagedOom {
+    /// Whether `systemd-oomd` should actively monitor this unit's cgroup.
+    pub fn is_monitored(&self) -> bool {
+        self.swap == ManagedOomMode::Kill
+            || self.memory_pressure == ManagedOomMode::Kill
+            || !self.rules.is_empty()
+    }
+}
+
+/// Unit types that systemd allows to configure `ManagedOOMSwap=`,
+/// `ManagedOOMMemoryPressure=`, `ManagedOOMMemoryPressureLimit=`,
+/// `ManagedOOMMemoryPressureDurationSec=` and `OOMRules=`.
+pub const fn can_set_managed_oom(kind: Kind) -> bool {
+    matches!(kind, Kind::Service | Kind::Slice | Kind::Scope)
+}
+
+/// Validates an `OOMRules=` rule name against systemd's
+/// `string_is_safe(STRING_FILENAME)`.
+pub fn valid_oom_rule(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !matches!(name, "." | "..")
+        && !name.bytes().any(|b| {
+            b < 0x20 || b == 0x7f || matches!(b, b'\\' | b'"' | b'\'' | b'*' | b'?' | b'[' | b'/')
+        })
+}
+
 /// The limits of a unit's cgroup. [`INFINITY`] is none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resources {
@@ -72,6 +166,7 @@ pub struct Resources {
     pub delegate: Option<Vec<Controller>>,
     /// The group below its own that its main process is put in.
     pub subgroup: Option<String>,
+    pub managed_oom: ManagedOom,
     oom_policy: Option<OomPolicy>,
 }
 
@@ -90,6 +185,7 @@ impl Default for Resources {
             tasks_accounting: true,
             delegate: None,
             subgroup: None,
+            managed_oom: ManagedOom::default(),
             oom_policy: None,
         }
     }
@@ -123,17 +219,11 @@ pub const NOT_APPLIED: &[&str] = &[
     "IPAccounting",
     "IPEgressFilterPath",
     "IPIngressFilterPath",
-    "ManagedOOMMemoryPressure",
-    "ManagedOOMMemoryPressureDurationSec",
-    "ManagedOOMMemoryPressureLimit",
-    "ManagedOOMPreference",
-    "ManagedOOMSwap",
     "MemoryLow",
     "MemoryMin",
     "MemoryPressureThresholdSec",
     "MemoryPressureWatch",
     "NFTSet",
-    "OOMRules",
     "RestrictNetworkInterfaces",
     "SocketBindAllow",
     "SocketBindDeny",
@@ -268,6 +358,81 @@ impl Resources {
                 };
             }
             "TasksAccounting" => self.tasks_accounting = flag(value)?,
+            "ManagedOOMSwap" | "ManagedOOMMemoryPressure" => {
+                if !can_set_managed_oom(kind) {
+                    return Err("not supported for this unit type".to_string());
+                }
+                let mode = match value {
+                    "" | "auto" => ManagedOomMode::Auto,
+                    "kill" => ManagedOomMode::Kill,
+                    _ => return Err("not auto or kill".to_string()),
+                };
+                if key == "ManagedOOMSwap" {
+                    self.managed_oom.swap = mode;
+                } else {
+                    self.managed_oom.memory_pressure = mode;
+                }
+            }
+            "ManagedOOMMemoryPressureLimit" => {
+                if !can_set_managed_oom(kind) {
+                    return Err("not supported for this unit type".to_string());
+                }
+                self.managed_oom.memory_pressure_limit = match value {
+                    "" => 0,
+                    _ => value::permyriad(value)
+                        .map(value::scale_from_permyriad)
+                        .ok_or("not a percentage from 0% to 100%")?,
+                };
+            }
+            "ManagedOOMMemoryPressureDurationSec" => {
+                if !can_set_managed_oom(kind) {
+                    return Err("not supported for this unit type".to_string());
+                }
+                self.managed_oom.memory_pressure_duration = match value {
+                    "" => INFINITY,
+                    _ => {
+                        let usec = span(value)?;
+                        if usec < SEC || usec == INFINITY {
+                            return Err("must be at least 1s and less than infinity".to_string());
+                        }
+                        usec
+                    }
+                };
+            }
+            "ManagedOOMPreference" => {
+                self.managed_oom.preference = match value {
+                    "" | "none" => ManagedOomPreference::None,
+                    "avoid" => ManagedOomPreference::Avoid,
+                    "omit" => ManagedOomPreference::Omit,
+                    _ => return Err("not none, avoid or omit".to_string()),
+                };
+            }
+            "OOMRules" => {
+                if !can_set_managed_oom(kind) {
+                    return Err("not supported for this unit type".to_string());
+                }
+                if value.is_empty() {
+                    self.managed_oom.rules.clear();
+                    return Ok(Outcome::Applied);
+                }
+                let parsed = words::split(value).map_err(|error| error.to_string())?;
+                let mut invalid = Vec::new();
+                for word in parsed {
+                    if !valid_oom_rule(&word) {
+                        invalid.push(word);
+                        continue;
+                    }
+                    if !self.managed_oom.rules.contains(&word) {
+                        self.managed_oom.rules.push(word);
+                    }
+                }
+                if !invalid.is_empty() {
+                    return Ok(Outcome::Partly(format!(
+                        "invalid rule names: {}",
+                        invalid.join(" ")
+                    )));
+                }
+            }
             "OOMPolicy" if matches!(kind, Kind::Service | Kind::Scope) => {
                 self.oom_policy = Some(match value {
                     "continue" => OomPolicy::Continue,
