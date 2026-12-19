@@ -54,6 +54,7 @@ fn main() -> ExitCode {
         ["ask", address] => ask(address, ""),
         ["ask", address, text] => ask(address, text),
         ["journal"] => journal(),
+        ["shared"] => shared(),
         ["keep"] => keep(),
         _ => Err(io::Error::other(
             "usage: peer answer | room | ask | keep | bus",
@@ -66,6 +67,24 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// A partial line on each side of a credentials change, including at EOF.
+fn shared() -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut out = io::stdout().lock();
+    out.write_all(b"before")?;
+    out.flush()?;
+    let status = Command::new("/bin/sh")
+        .args(["-c", "printf middle"])
+        .gid(1000)
+        .uid(1000)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("shared stream child failed"));
+    }
+    out.write_all(b"after")?;
+    out.flush()
 }
 
 /// Several turns of records in a single datagram. The final message is

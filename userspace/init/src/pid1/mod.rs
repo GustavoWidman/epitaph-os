@@ -520,7 +520,10 @@ impl Init {
                     self.add_or_say(Source::Stream(Box::new(stream)));
                 }
             }
-            Source::Stream(stream) => keep = stream.read(&mut self.log),
+            Source::Stream(stream) => {
+                let unit_of = |pid| unit_behind(&self.children, &self.manager, pid);
+                keep = stream.read(&mut self.log, &unit_of);
+            }
             Source::BusListener(fd) => self.accept_bus(fd),
             Source::BusPeer(_) => {
                 self.sources.insert(token, source);

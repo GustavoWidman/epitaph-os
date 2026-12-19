@@ -82,3 +82,48 @@ journalctl -k -t writer -o json > /tmp/kernel-entry
 for clock in BOOTTIME MONOTONIC; do
     grep -q "\"_SOURCE_${clock}_TIMESTAMP\":\"[0-9]*\"" /tmp/kernel-entry || fail "missing kernel $clock"
 done
+
+# The child inherits the same output descriptor. Each write ends without
+# a newline, including the last one before EOF.
+cat > /run/systemd/system/shared.service <<'UNIT'
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/epitaph/peer shared
+SyslogIdentifier=shared
+SyslogFacility=local2
+UNIT
+systemctl daemon-reload
+systemctl start shared
+until_ sh -c 'journalctl -u shared -t shared -o cat | grep -q after'
+same "lines split at sender changes" "$(journalctl -u shared -t shared -o cat)" "before
+middle
+after"
+journalctl -u shared -t shared -o json > /tmp/shared
+for pair in before:0 middle:1000 after:0; do
+    grep -F "\"MESSAGE\":\"${pair%:*}\"" /tmp/shared | grep -Fq "\"_UID\":\"${pair#*:}\",\"_GID\":\"${pair#*:}\"" ||
+        fail "wrong credentials for $pair: $(cat /tmp/shared)"
+done
+same "stream facility" "$(grep -c '"SYSLOG_FACILITY":"18"' /tmp/shared)" 3
+
+# Unit jobs still run while a stopped writer holds a partial line open.
+cat > /run/systemd/system/partial.service <<'UNIT'
+[Service]
+ExecStart=/bin/sh -c 'printf unfinished; kill -STOP $$$$; echo finished'
+SyslogIdentifier=partial
+UNIT
+cat > /run/systemd/system/unrelated.service <<'UNIT'
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=:true
+UNIT
+systemctl daemon-reload
+systemctl start partial
+pid=$(systemctl show -P MainPID partial)
+until_ grep -q '^State:.*T' "/proc/$pid/status"
+systemctl start unrelated || fail "cannot start unrelated unit"
+property unrelated ActiveState active
+systemctl stop unrelated || fail "cannot stop unrelated unit"
+property unrelated ActiveState inactive
+kill -CONT "$pid"
+until_ sh -c 'journalctl -t partial -o cat | grep -qx unfinishedfinished'
