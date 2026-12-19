@@ -1705,4 +1705,136 @@ CollectMode=inactive-or-failed
         world.event(Event::DaemonReload);
         assert_eq!(world.manager.find(&dependency), None);
     }
+
+    #[test]
+    fn repeated_exec_start_and_device_allow_stay_linear() {
+        let mut world = worker();
+        world.start("worker.service");
+
+        // One large ExecStart followed by many small ExecStart properties, plus
+        // repeated DeviceAllow properties, must stay linear in input size rather
+        // than re-emitting all prior entries on every property.
+        let big_arg = "a".repeat(12 * 1024);
+        let mut props = vec![
+            ("DefaultDependencies", Bool(false)),
+            ("AddRef", Bool(true)),
+            ("Type", string("oneshot")),
+            (
+                "ExecStart",
+                Array(
+                    "(sasb)".into(),
+                    vec![Struct(vec![
+                        string("/true"),
+                        strings(&["/true", &big_arg]),
+                        Bool(false),
+                    ])],
+                ),
+            ),
+        ];
+        for _ in 0..200 {
+            props.push((
+                "ExecStart",
+                Array(
+                    "(sasb)".into(),
+                    vec![Struct(vec![
+                        string("/true"),
+                        strings(&["/true"]),
+                        Bool(false),
+                    ])],
+                ),
+            ));
+        }
+        let initial_devices: Vec<Value> = (0..100)
+            .map(|i| Struct(vec![string(&format!("/dev/d{i}")), string("rw")]))
+            .collect();
+        props.push(("DeviceAllow", Array("(ss)".into(), initial_devices)));
+        for i in 0..200 {
+            props.push((
+                "DeviceAllow",
+                Array(
+                    "(ss)".into(),
+                    vec![Struct(vec![
+                        string(&format!("/dev/d{}", i % 100)),
+                        string("r"),
+                    ])],
+                ),
+            ));
+        }
+        let call = start_transient("kept.service", props, vec![]);
+        let wire_len = call.encode(Limits::default()).unwrap().len();
+        let reply = answer(&mut world, call);
+        assert_eq!(reply.header.kind, Kind::MethodReturn, "{reply:?}");
+        let fragment = world
+            .tree
+            .read("/run/systemd/transient/kept.service")
+            .unwrap();
+        assert!(
+            fragment.len() < wire_len * 2,
+            "fragment grew to {} bytes for {} byte call",
+            fragment.len(),
+            wire_len
+        );
+        let id = world.id("kept.service");
+        assert_eq!(world.manager.config(id).resources.devices.allow.len(), 100);
+        if let unit::config::Body::Service(svc) = &world.manager.config(id).body {
+            assert_eq!(svc.start.len(), 201);
+        } else {
+            panic!("expected service body");
+        }
+
+        // Repeated DeviceAllow and MemoryMax in SetUnitProperties must emit only
+        // one drop-in file per directive instead of one per property entry.
+        let mut updates = Vec::new();
+        let seed_devices: Vec<Value> = (0..100)
+            .map(|i| Struct(vec![string(&format!("/dev/d{i}")), string("rw")]))
+            .collect();
+        updates.push(("DeviceAllow", Array("(ss)".into(), seed_devices)));
+        for i in 0..200u64 {
+            updates.push((
+                "DeviceAllow",
+                Array(
+                    "(ss)".into(),
+                    vec![Struct(vec![
+                        string(&format!("/dev/d{}", i % 100)),
+                        string("r"),
+                    ])],
+                ),
+            ));
+            updates.push(("MemoryMax", U64((i + 1) << 20)));
+        }
+        let call = manager(
+            "SetUnitProperties",
+            vec![string("worker.service"), Bool(true), settings(updates)],
+        );
+        let mut writes = Vec::new();
+        let caller = Caller {
+            client: 31,
+            pid: 100,
+            resolve: &|_| Err((Error::InvalidArgs, "unused".into())),
+            unit_of: &|m, pid| m.owner(pid).map(|id| m.name_of(id).clone()),
+            environment: &Environment::new(),
+            measure: &|_| (Usage::default(), 0),
+        };
+        let Dispatch::Event(event) = world.manager.dispatch(&call, &caller) else {
+            panic!("expected SetProperties event");
+        };
+        world.observe(event, |_, action| {
+            if let Action::WriteUnit(file) = action {
+                writes.push((file.path.clone(), file.text.len()));
+            }
+        });
+        assert_eq!(
+            writes.len(),
+            2,
+            "expected one write per drop-in: {writes:?}"
+        );
+        assert_eq!(
+            world
+                .manager
+                .config(world.id("worker.service"))
+                .resources
+                .memory_max,
+            200 << 20
+        );
+    }
 }
