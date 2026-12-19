@@ -1,16 +1,18 @@
 //! Translate a direct peer's call into a query or one manager event. The
 //! connection assigns outgoing serials and handles the no-reply flag.
 
-use dbus::Value::{Array, ObjectPath, String as Str, Struct, Variant, I32, U32};
+use dbus::Value::{Array, Bool, ObjectPath, String as Str, Struct, Variant, I32, U32};
 use dbus::{field, Message, Signature, Value};
 
-use super::introspect::{methods, DBUS, INTROSPECT, JOB, MANAGER, PEER, PROPERTIES, UNIT};
+use super::introspect::{
+    methods, specific, DBUS, INTROSPECT, JOB, MANAGER, PEER, PROPERTIES, UNIT,
+};
 use super::path::{self, job_path, parse_job_path, parse_unit_path, unit_path};
 use super::properties::string;
 use super::{Error, Inputs, Object, Property};
 use crate::config::JobMode;
 use crate::load::Files;
-use crate::manager::{Event, JobId, KillWhom, Manager, Pid, Refusal, Request, UnitId};
+use crate::manager::{Action, Event, JobId, KillWhom, Manager, Pid, Refusal, Request, UnitId};
 use crate::name::Name;
 use crate::systemctl::Usage;
 use crate::words::Environment;
@@ -421,5 +423,75 @@ impl<F: Files> Manager<F> {
             }
         }
         Ok(Array("(ssssssouso)".into(), rows))
+    }
+
+    /// Signals for one manager action, in delivery order.
+    pub fn bus_signals(&self, action: &Action) -> Vec<Message> {
+        let signal = |member, body| Message::signal(1, path::MANAGER, MANAGER, member).body(body);
+        match action {
+            Action::JobNew { id, unit } | Action::JobRemoved { id, unit, .. } => {
+                let Some(entry) = self.units.get(*unit) else {
+                    return Vec::new();
+                };
+                let mut body = vec![U32(*id), job_path(*id), string(entry.unit.name.as_str())];
+                if let Action::JobRemoved { result, .. } = action {
+                    body.push(string(result.as_str()));
+                    vec![signal("JobRemoved", body)]
+                } else {
+                    vec![signal("JobNew", body)]
+                }
+            }
+            Action::Reloading(on) => vec![signal("Reloading", vec![Bool(*on)])],
+            Action::UnitChanged(id) => {
+                let Some(entry) = self.units.get(*id) else {
+                    return Vec::new();
+                };
+                let name = &entry.unit.name;
+                let ObjectPath(path) = unit_path(name) else {
+                    return Vec::new();
+                };
+                [specific(name.kind()), UNIT]
+                    .into_iter()
+                    .filter_map(|interface| {
+                        let all = self
+                            .get_all(Object::Unit(*id), interface, &Inputs::default())
+                            .ok()?;
+                        let changed = all.into_iter().filter(|p| emits_change(interface, p.name));
+                        Some(
+                            Message::signal(1, &path, PROPERTIES, "PropertiesChanged").body(vec![
+                                string(interface),
+                                dictionary(changed),
+                                Array("s".into(), vec![]),
+                            ]),
+                        )
+                    })
+                    .collect()
+            }
+            _ => vec![],
+        }
+    }
+}
+
+fn emits_change(interface: &str, name: &str) -> bool {
+    match name {
+        "ActiveState"
+        | "SubState"
+        | "LoadState"
+        | "ConditionResult"
+        | "Job"
+        | "InvocationID"
+        | "MainPID"
+        | "ControlPID"
+        | "StatusText"
+        | "Result"
+        | "NRestarts"
+        | "LastTriggerUSec"
+        | "LastTriggerUSecMonotonic"
+        | "NextElapseUSecMonotonic"
+        | "NextElapseUSecRealtime"
+        | "What"
+        | "Options" => true,
+        "Type" => interface == "org.freedesktop.systemd1.Mount",
+        _ => name.starts_with("ExecMain") || name.contains("Timestamp"),
     }
 }
