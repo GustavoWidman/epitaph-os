@@ -5,10 +5,11 @@ use dbus::Value;
 use dbus::Value::{Array, Bool, Bytes, String as Str, Struct, Variant, I32, U64};
 
 use super::dispatch::{invalid, Failure};
-use super::Error;
+use super::{Caller, Error, ProcessId};
 use crate::config::resources::{Controller, DeviceAccess, DeviceRule, DeviceTarget, Resources};
 use crate::config::{own_section, Source, Unit};
-use crate::load::{PERSISTENT_CONTROL, RUNTIME_CONTROL, TRANSIENT};
+use crate::load::{Files, PERSISTENT_CONTROL, RUNTIME_CONTROL, TRANSIENT};
+use crate::manager::{Pid, Process};
 use crate::name::{normalize_path, Kind, Name};
 use crate::value::{precise_span, signal_name, INFINITY, SIGRTMAX};
 use crate::words;
@@ -22,6 +23,7 @@ pub struct Transient {
     pub(in crate::manager) name: Name,
     pub(in crate::manager) file: Source,
     pub(in crate::manager) add_ref: bool,
+    pub(in crate::manager) processes: Vec<Process>,
 }
 
 #[derive(Clone, Debug)]
@@ -94,14 +96,61 @@ fn slice(s: &str) -> bool {
     })
 }
 
+pub(super) fn processes<F: Files>(
+    caller: &Caller<'_, F>,
+    key: &str,
+    value: &Value,
+) -> Result<Vec<Process>, Failure> {
+    let Array(sig, values) = value else {
+        return Err(invalid());
+    };
+    if sig != if key == "PIDs" { "u" } else { "h" } {
+        return Err(invalid());
+    }
+    let mut processes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in values {
+        let id = match (key, item) {
+            ("PIDs", Value::U32(0)) => ProcessId::Pid(caller.pid),
+            ("PIDs", Value::U32(pid)) => {
+                ProcessId::Pid(Pid::try_from(*pid).map_err(|_| invalid())?)
+            }
+            ("PIDFDs", Value::UnixFd(index)) => ProcessId::PidFd(*index),
+            _ => return Err(invalid()),
+        };
+        let process = (caller.resolve)(id)?;
+        match process.pid {
+            1 => {
+                return Err((
+                    Error::InvalidArgs,
+                    "Process 1 is a manager process, refusing.".into(),
+                ))
+            }
+            ..=0 => {
+                return Err((
+                    Error::InvalidArgs,
+                    "Process identifier is not valid.".into(),
+                ))
+            }
+            pid if seen.insert(pid) => processes.push(process),
+            _ => {}
+        }
+    }
+    Ok(processes)
+}
+
 impl Transient {
-    pub(super) fn parse(id: &str, properties: &[Value]) -> Result<Self, Failure> {
+    pub(super) fn parse<F: Files>(
+        id: &str,
+        properties: &[Value],
+        caller: &Caller<'_, F>,
+    ) -> Result<Self, Failure> {
         let name = Name::parse(id)
             .filter(|name| !name.is_template())
             .ok_or_else(invalid)?;
         let kind = name.kind();
         match kind {
-            Kind::Service => {}
+            Kind::Service | Kind::Scope => {}
             Kind::Slice if slice(id) => {}
             Kind::Slice => return Err(invalid()),
             _ => {
@@ -112,6 +161,20 @@ impl Transient {
                         kind.suffix()
                     ),
                 ))
+            }
+        }
+        // Process references belong to the start job, never to a fragment
+        // that could be read again after those PIDs have been reused.
+        let mut members = Vec::new();
+        if kind == Kind::Scope {
+            for item in properties {
+                let (key, value) = property(item)?;
+                if matches!(key, "PIDs" | "PIDFDs") {
+                    members.extend(processes(caller, key, value)?);
+                }
+            }
+            if members.is_empty() {
+                return Err((Error::InvalidArgs, "Scope has no PIDs. Refusing.".into()));
             }
         }
         let private = own_section(kind).ok_or_else(invalid)?;
@@ -130,6 +193,7 @@ impl Transient {
                         "Slice may not be set for slice units.".into(),
                     ))
                 }
+                "PIDs" | "PIDFDs" if kind == Kind::Scope => continue,
                 "AddRef" => {
                     add_ref = boolean(value)?;
                     continue;
@@ -163,8 +227,8 @@ impl Transient {
                             continue;
                         }
                         line
-                    } else if kind == Kind::Service {
-                        service(key, value, &mut commands)?
+                    } else if matches!(kind, Kind::Service | Kind::Scope) {
+                        process_setting(kind, key, value, &mut commands)?
                     } else {
                         return Err(read_only(key));
                     }
@@ -190,6 +254,7 @@ impl Transient {
             name,
             file,
             add_ref,
+            processes: members,
         })
     }
 }
@@ -200,7 +265,7 @@ impl Settings {
         // Leave room for ".d" in the directory component.
         if name.is_template()
             || name.as_str().len() + 2 > 255
-            || !(name.kind() == Kind::Service || slice(name.as_str()))
+            || !(matches!(name.kind(), Kind::Service | Kind::Scope) || slice(name.as_str()))
         {
             return Err(invalid());
         }
@@ -232,7 +297,12 @@ impl Settings {
     }
 }
 
-fn service(key: &str, value: &Value, commands: &mut Vec<String>) -> Result<String, Failure> {
+fn process_setting(
+    kind: Kind,
+    key: &str,
+    value: &Value,
+    commands: &mut Vec<String>,
+) -> Result<String, Failure> {
     let setting = match key {
         "Slice" => {
             let name = string(value)?;
@@ -251,8 +321,19 @@ fn service(key: &str, value: &Value, commands: &mut Vec<String>) -> Result<Strin
                 signal_name(*n).trim_start_matches("SIG")
             ));
         }
-        "SendSIGHUP" | "RemainAfterExit" => yes_no(value)?,
+        "SendSIGHUP" => yes_no(value)?,
+        "RuntimeMaxUSec" | "TimeoutStopUSec" if kind == Kind::Scope => {
+            let U64(n) = value else { return Err(invalid()) };
+            let setting = if key == "RuntimeMaxUSec" {
+                "RuntimeMaxSec"
+            } else {
+                "TimeoutStopSec"
+            };
+            return Ok(format!("{setting}={}", precise_span(*n)));
+        }
         "OOMPolicy" => choice(value, &["continue", "stop", "kill"])?,
+        _ if kind == Kind::Scope => return Err(read_only(key)),
+        "RemainAfterExit" => yes_no(value)?,
         "Type" => choice(
             value,
             &[

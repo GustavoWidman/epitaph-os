@@ -9,7 +9,7 @@ mod transient;
 
 pub use transient::{Settings, Transient};
 
-pub use dispatch::{reply, Caller, Dispatch};
+pub use dispatch::{reply, Attachment, Caller, Dispatch, ProcessId};
 pub use error::Error;
 pub(crate) use properties::View;
 pub use properties::{Inputs, Object, Property};

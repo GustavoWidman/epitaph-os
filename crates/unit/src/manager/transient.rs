@@ -45,7 +45,7 @@ impl<F: Files> Manager<F> {
         let mut load = Vec::new();
         let mut files = Vec::new();
         for unit in units {
-            load.push((unit.name, unit.add_ref));
+            load.push((unit.name, unit.add_ref, unit.processes));
             files.push(unit.file);
         }
         self.loader.stage(files);
@@ -53,8 +53,12 @@ impl<F: Files> Manager<F> {
         // auxiliary can itself depend on a later one or on the main unit.
         let first = self.units.len();
         let mut existing = Vec::new();
-        for (name, add_ref) in load {
+        let mut scopes = Vec::new();
+        for (name, add_ref, processes) in load {
             let id = self.add(&name);
+            if !processes.is_empty() {
+                scopes.push((id, processes));
+            }
             if id < first {
                 existing.push(id);
             }
@@ -65,6 +69,11 @@ impl<F: Files> Manager<F> {
         }
         for id in existing {
             self.retry_load(id);
+        }
+        for (id, processes) in scopes {
+            if let State::Scope(scope) = &mut self.units[id].state {
+                scope.pending = processes;
+            }
         }
         self.link_new(first);
         self.write_staged();

@@ -7,6 +7,7 @@ use crate::manager::Manager;
 use crate::name::Kind;
 
 pub(super) const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+pub(super) const SCOPE: &str = "org.freedesktop.systemd1.Scope";
 pub(super) const UNIT: &str = "org.freedesktop.systemd1.Unit";
 pub(super) const JOB: &str = "org.freedesktop.systemd1.Job";
 pub(super) const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
@@ -26,7 +27,7 @@ pub(super) fn specific(kind: Kind) -> &'static str {
         Kind::Timer => "org.freedesktop.systemd1.Timer",
         Kind::Path => "org.freedesktop.systemd1.Path",
         Kind::Slice => "org.freedesktop.systemd1.Slice",
-        Kind::Scope => "org.freedesktop.systemd1.Scope",
+        Kind::Scope => SCOPE,
     }
 }
 
@@ -42,6 +43,8 @@ pub(super) fn methods(interface: &str) -> &'static [Method] {
             ("GetJob", &["u"], "o"),
             ("StartTransientUnit", &["s", "s", "a(sv)", "a(sa(sv))"], "o"),
             ("SetUnitProperties", &["s", "b", "a(sv)"], ""),
+            ("AbandonScope", &["s"], ""),
+            ("AttachProcessesToUnit", &["s", "s", "au"], ""),
             ("RefUnit", &["s"], ""),
             ("UnrefUnit", &["s"], ""),
             ("StartUnit", &["s", "s"], "o"),
@@ -76,6 +79,7 @@ pub(super) fn methods(interface: &str) -> &'static [Method] {
             ("Kill", &["s", "i"], ""),
             ("ResetFailed", &[], ""),
         ],
+        SCOPE => &[("Abandon", &[], "")],
         JOB => &[("Cancel", &[], "")],
         PROPERTIES => &[
             ("Get", &["s", "s"], "v"),
