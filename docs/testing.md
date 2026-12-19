@@ -601,7 +601,7 @@ A shell script `userspace/tests/services/<name>.sh` is the test `services::<name
 
 `services::limits` compares the files of the cgroups with the units, `services::divided` has a service divide its group as a user, and `services::starve` runs services out of memory under each `OOMPolicy=`. `services::shutdown` is xtask's: it checks that two ordered units said on the console that they stopped in the reverse of their order.
 
-What needs no kernel belongs in the host tests of the `unit` crate, `cargo test -p unit`: grammar, loading, transactions, the states of services, sockets, timers and paths, and the output of the tools. They drive the manager through the simulated world of `crates/unit/tests/common/world.rs`. The bus tests compare transient fragments and resource drop-ins with systemd's unit file syntax, exercise refusals and reloads, and keep units alive across process exits with references from different clients.
+What needs no kernel belongs in the host tests of the `unit` crate, `cargo test -p unit`: grammar, loading, transactions, the states of services, sockets, timers and paths, and the output of the tools. They drive the manager through the simulated world of `crates/unit/tests/common/world.rs`. The bus tests compare transient fragments and resource drop-ins with systemd's unit file syntax, exercise refusals and reloads, and keep units alive across process exits with references from different clients. Seeded random tests in `cargo test -p dbus --test random` and `cargo test -p unit --test bus_random` exercise wire parsing, signatures, EXTERNAL authentication and method dispatch; set `EPITAPH_DBUS_CASES` to raise the per-test case count for longer runs and `EPITAPH_DBUS_SEED` to replay a single seed.
 
 ### A NixOS test
 
