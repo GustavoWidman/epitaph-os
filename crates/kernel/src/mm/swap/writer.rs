@@ -1,7 +1,7 @@
 //! The writer: a thread that sends pages of programs to swap ahead of the
 //! shortage, and the reclaim that a thread short of memory runs itself.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{sync::Weak, vec::Vec};
 use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     time::Duration,
@@ -136,18 +136,24 @@ pub fn reclaim(account: Option<&Account>, pages: u64) -> u64 {
     if freed >= pages {
         return freed;
     }
-    let mut spaces: Vec<Arc<Mm>> = Vec::new();
-    process::for_each_mm(|mm| spaces.push(mm.clone()));
+    // Weak, and each held only for one scan: an address space that its
+    // program let go of meanwhile goes with its slots in swap then, not
+    // when this reclaim ends, after it waited for writes.
+    let spaces: Vec<Weak<Mm>> = process::spaces();
     if spaces.is_empty() {
         return freed;
     }
     let first = NEXT.fetch_add(1, Ordering::Relaxed) % spaces.len();
     let mut out = Vec::new();
     'spaces: for at in 0..spaces.len() {
-        let mm = &spaces[(first + at) % spaces.len()];
+        let weak = &spaces[(first + at) % spaces.len()];
         let mut wraps = 0;
         while wraps < 2 {
+            let Some(mm) = weak.upgrade() else {
+                break;
+            };
             let scanned = mm.with(|space| space.scan(SCAN, account, &mut out));
+            drop(mm);
             wraps += usize::from(scanned.wrapped);
             if out.len() >= WRITE_AT_ONCE || scanned.full || scanned.wrapped {
                 freed += write(core::mem::take(&mut out));

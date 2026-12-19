@@ -267,21 +267,30 @@ fn register(mm: &Arc<Mm>) {
     }
 }
 
-/// Calls `f` once on every address space, with no lock held.
-pub fn for_each_mm(mut f: impl FnMut(&Arc<Mm>)) {
-    let mut spaces: Vec<Arc<Mm>> = Vec::new();
+/// Every address space that [`SPACES`] knows, some of which may be gone.
+/// Weak, so that what walks them keeps none alive past the moment it
+/// looks at it: an address space that a thread let go of by `exec` or
+/// `exit` goes, with its pages and its slots in swap, when that thread
+/// lets go of it, and not when a walk that happened to run ends.
+pub fn spaces() -> Vec<Weak<Mm>> {
+    let mut spaces: Vec<Weak<Mm>> = Vec::new();
     loop {
         let known = SPACES.lock().len();
         spaces.reserve(known);
         let list = SPACES.lock();
         if list.len() <= spaces.capacity() {
             // Within the room reserved above: nothing allocates.
-            spaces.extend(list.iter().filter_map(Weak::upgrade));
-            break;
+            spaces.extend(list.iter().cloned());
+            return spaces;
         }
     }
-    for mm in &spaces {
-        f(mm);
+}
+
+/// Calls `f` once on every address space that is still there when its
+/// turn comes, with no lock held, keeping only that one alive meanwhile.
+pub fn for_each_mm(mut f: impl FnMut(&Arc<Mm>)) {
+    for mm in spaces().iter().filter_map(Weak::upgrade) {
+        f(&mm);
     }
 }
 
