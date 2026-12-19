@@ -16,6 +16,7 @@ const NOBODY: [u32; 3] = [0, 65534, 65534];
 fn main() {
     for kind in KINDS {
         order(kind);
+        many_files(kind);
         ended(kind);
         late(kind);
         cut(kind);
@@ -67,6 +68,24 @@ fn order(kind: i32) {
     assert_eq!(ids(&messages[0].1), [std::process::id(), 0, 0]);
     assert_eq!(files(&messages[1].1).len(), 1);
     assert_eq!(files(&messages[2].1).len(), 1);
+}
+
+/// The credentials and four files fit in exactly 64 bytes. The next
+/// descriptor needs both a longer buffer and another slot in SCM_RIGHTS.
+fn many_files(kind: i32) {
+    let [a, b] = pair(kind);
+    turn_on(&b, &[SO_PASSCRED]);
+    for (room, kept) in [(63, 3), (64, 4), (67, 4), (68, 5), (72, 5)] {
+        send_files(&a, b"m", &[&a; 5]);
+        let (count, flags, messages) = receive_control(&b, &mut [0], room);
+        assert_eq!(count, 1);
+        assert_eq!(flags & MSG_CTRUNC != 0, kept < 5);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].0, SCM_CREDENTIALS);
+        assert_eq!(ids(&messages[0].1), [std::process::id(), 0, 0]);
+        assert_eq!(messages[1].0, SCM_RIGHTS);
+        assert_eq!(files(&messages[1].1).len(), kept);
+    }
 }
 
 /// The process has gone when its message is read, and the descriptor is of

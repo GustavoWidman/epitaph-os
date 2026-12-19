@@ -43,6 +43,8 @@ const ADDRESS_ROOM: usize = SOCKADDR_UN + 1;
 const MAX_BACKLOG: usize = 4096;
 /// Linux's `optmem_max`: the most control data one message takes.
 const MAX_CONTROL: usize = 20480;
+/// Room for SCM_CREDENTIALS and a timestamp including both headers.
+const SHORT_CONTROL: usize = 64;
 /// The most bytes a socket call moves through a kernel buffer at a time.
 const CHUNK: usize = 1 << 20;
 /// `UIO_MAXIOV`, also the most messages `sendmmsg` and `recvmmsg` take.
@@ -998,9 +1000,17 @@ fn read_control(Control { address, length }: Control) -> Result<Ancillary> {
     if length as usize > MAX_CONTROL {
         return Err(Errno::ENOBUFS);
     }
-    let mut bytes = vec![0u8; length as usize];
-    uaccess::copy_from_user(address, &mut bytes)?;
-    let files = current().thread().files();
+    let mut short = [0; SHORT_CONTROL];
+    let mut long;
+    let bytes = match short.get_mut(..length as usize) {
+        Some(bytes) => bytes,
+        None => {
+            long = vec![0; length as usize];
+            &mut long[..]
+        }
+    };
+    uaccess::copy_from_user(address, bytes)?;
+    let mut files = None;
     let header = size_of::<Cmsghdr>();
     let mut at = 0;
     while at + header <= bytes.len() {
@@ -1019,8 +1029,9 @@ fn read_control(Control { address, length }: Control) -> Result<Ancillary> {
                     if ancillary.rights.len() + count > SCM_MAX_FD {
                         return Err(Errno::EINVAL);
                     }
+                    let table = files.get_or_insert_with(|| current().thread().files());
                     for fd in i32::all_from(data) {
-                        let file = files.get(fd)?;
+                        let file = table.get(fd)?;
                         if uring::is_ring(&file) {
                             return Err(Errno::EINVAL);
                         }
@@ -1097,7 +1108,9 @@ pub fn sendmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32) -> Result {
 
 /// The control messages a receive returns, in what room there is for them.
 struct ControlRoom {
-    bytes: Vec<u8>,
+    short: [u8; SHORT_CONTROL],
+    long: Vec<u8>,
+    used: usize,
     room: usize,
     /// Some of them did not fit.
     cut: bool,
@@ -1107,7 +1120,15 @@ impl ControlRoom {
     const HEADER: usize = size_of::<Cmsghdr>();
 
     fn left(&self) -> usize {
-        self.room - self.bytes.len()
+        self.room - self.used
+    }
+
+    fn bytes(&self) -> &[u8] {
+        if self.used <= SHORT_CONTROL {
+            &self.short[..self.used]
+        } else {
+            &self.long
+        }
     }
 
     /// Adds a message of `kind`, cut to what there is room for.
@@ -1123,10 +1144,20 @@ impl ControlRoom {
             cmsg_level: SocketOption::SOL_SOCKET.0 as i32,
             cmsg_type: kind,
         };
-        self.bytes.extend_from_slice(head.as_bytes());
-        self.bytes.extend_from_slice(data);
-        let end = cmsg_align(self.bytes.len()).min(self.room);
-        self.bytes.resize(end, 0);
+        let start = self.used;
+        let end = start + Self::HEADER + data.len();
+        self.used = cmsg_align(end).min(self.room);
+        let out = if self.used <= SHORT_CONTROL {
+            &mut self.short[..]
+        } else {
+            self.long.resize(self.used, 0);
+            if start <= SHORT_CONTROL {
+                self.long[..start].copy_from_slice(&self.short[..start]);
+            }
+            &mut self.long[..]
+        };
+        out[start..start + Self::HEADER].copy_from_slice(head.as_bytes());
+        out[start + Self::HEADER..end].copy_from_slice(data);
     }
 
     /// Adds `files` as new descriptors, as many as fit.
@@ -1175,7 +1206,9 @@ fn write_control(
     inq: Option<i32>,
 ) -> Result<(usize, bool)> {
     let mut control = ControlRoom {
-        bytes: Vec::new(),
+        short: [0; SHORT_CONTROL],
+        long: Vec::new(),
+        used: 0,
         room: match header.msg_control {
             0 => 0,
             _ => header.msg_controllen as usize,
@@ -1196,10 +1229,10 @@ fn write_control(
     if let Some(left) = inq {
         control.put(SocketOption::SO_INQ.0 as i32, &left.to_ne_bytes());
     }
-    if !control.bytes.is_empty() {
-        uaccess::copy_to_user(header.msg_control, &control.bytes)?;
+    if control.used != 0 {
+        uaccess::copy_to_user(header.msg_control, control.bytes())?;
     }
-    Ok((control.bytes.len(), control.cut))
+    Ok((control.used, control.cut))
 }
 
 fn receive_message(
