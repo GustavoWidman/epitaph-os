@@ -264,6 +264,30 @@ fn blocks_of(fs: &Filesystem<Mem>, ino: u32) -> BTreeSet<u64> {
 }
 
 #[test]
+fn a_same_second_rename_does_not_log_an_unchanged_superblock() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    rig.create(ROOT, b"a", NodeKind::Regular).unwrap();
+    rig.commit();
+    let mut rename = |from: &[u8], to: &[u8], same_second: bool| {
+        if same_second {
+            rig.clock -= 1;
+        }
+        rig.rename(ROOT, from, ROOT, to, ext4::Rename::Replace)
+            .unwrap();
+        let start = rig.dev.events.borrow().len();
+        rig.commit();
+        rig.dev.events.borrow()[start..]
+            .iter()
+            .filter(|event| matches!(event, Event::Write(..)))
+            .count()
+    };
+    let repeated = rename(b"a", b"b", true);
+    let later = rename(b"b", b"a", false);
+    assert_eq!(repeated + 1, later);
+    rig.finish();
+}
+
+#[test]
 fn a_revoke_keeps_old_metadata_off_reused_blocks() {
     let base = ext4_image(32 * MIB, &[]);
     let mut rig = Rig::mount(base.clone());

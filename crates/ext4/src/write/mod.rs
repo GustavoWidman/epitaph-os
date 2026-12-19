@@ -279,6 +279,24 @@ impl<S: BlockSource> Filesystem<S> {
         let (free_blocks, free_inodes) = (self.free_blocks, self.free_inodes);
         let is_64bit = self.sb.is_64bit;
         let csum = self.sb.csum_seed.is_some();
+        // The superblock records whole seconds. Successive commits can
+        // share its last logged copy when the counters also stayed put.
+        // Always finish a block the transaction itself touched, including
+        // orphan list and recovery flag changes that need a new checksum.
+        let block = superblock::OFFSET >> self.sb.block_shift;
+        let at = (superblock::OFFSET - (block << self.sb.block_shift)) as usize;
+        let state = self.state()?;
+        if !state.txn.blocks.contains_key(&block)
+            && state.committed.get(&block).is_some_and(|bytes| {
+                let sb = &bytes[at..];
+                le32(sb, 0x30) == now.sec as u32
+                    && le32(sb, 0x0C) == free_blocks as u32
+                    && (!is_64bit || le32(sb, 0x158) == (free_blocks >> 32) as u32)
+                    && le32(sb, 0x10) == free_inodes
+            })
+        {
+            return Ok(());
+        }
         let sb = self.sb_mut()?;
         set32(sb, 0x0C, free_blocks as u32);
         if is_64bit {
