@@ -871,6 +871,14 @@ The manager opens the journal sockets before it starts any units. It supplies th
 
 The tools speak to the manager over the socket `/run/systemd/manager`, where `SO_PEERCRED` says who asks: anybody may look, only root may change anything. At shutdown the manager stops units in the reverse of the order they started in, ends what processes are left, unmounts what can be, makes the root read-only and powers off. [nixos.md](nixos.md) describes how it boots a NixOS system.
 
+### The private D-Bus socket
+
+Before starting any unit PID 1 listens on `/run/systemd/private`, a Unix stream socket with mode 0600. It checks for uid 0 with `SO_PEERCRED` and authenticates each connection with EXTERNAL. The peer talks directly to `org.freedesktop.systemd1` without a bus daemon, a name or a `Hello` exchange. The credentials also identify the caller for the object `/org/freedesktop/systemd1/unit/self`.
+
+`unit::bus` checks calls against the method signatures it uses for introspection. Clients can look up and list units and jobs, read their properties, queue or cancel jobs, send signals, reset failures and reload the unit files. `Reexecute` does the same as `Reload`. The program returns the job path to the caller and sends job announcements, reloads and property changes to every authenticated peer, even one that never called `Subscribe`. A unit's type properties go first, followed by those of `Unit`, with the new state and condition result in the signal.
+
+The listener and up to 4096 peers share the manager's epoll loop. PID 1 reads one frame at a time, up to 64 KiB and 64 descriptors. It closes the descriptors after the call. Each connection can have up to 4 MiB waiting to be written. A protocol error or a full queue closes that connection and leaves its jobs running.
+
 ### D-Bus wire format
 
 The `dbus` crate works on bytes in memory. Its client and server take chunks of the EXTERNAL handshake and return the bytes to send and how much input they consumed. The server checks the identity against the uid the caller got from `SO_PEERCRED`. A read can contain both `BEGIN` and the first message.
