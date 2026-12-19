@@ -40,6 +40,7 @@ pub(super) struct Requests {
     delay: u64,
     pub transition: u64,
     pub persistent: bool,
+    pub stats: journal::handoff::RotationStats,
 }
 
 struct Snapshot {
@@ -143,6 +144,7 @@ impl Supervisor {
         send(
             fd,
             &Control {
+                stats: Default::default(),
                 id: r.id,
                 op: r.op,
                 persistent: false,
@@ -185,6 +187,7 @@ impl Supervisor {
     fn storage_result(&mut self, reply: Control) {
         let previous = self.controls.persistent;
         self.controls.persistent = reply.persistent;
+        self.controls.stats = reply.stats;
         if reply.error == 0 {
             if reply.persistent || reply.op == Operation::Relinquish {
                 self.controls.retry = None;

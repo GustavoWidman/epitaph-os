@@ -273,6 +273,7 @@ impl Supervisor {
     pub fn status(&self, ring: usize) -> String {
         let q = &self.queue;
         let loss = q.loss;
+        let stats = self.controls.stats;
         let storage = match self.policy {
             None => "starting",
             Some(p) if !p.store => "none",
@@ -283,7 +284,8 @@ impl Supervisor {
             concat!(
                 "pid={} ready={} starts={} exit={} storage={} queued={} bytes={} flight={} ring={} ",
                 "lost={} lost_bytes={} urgent={} uncertain={} first={} last={} published={} ",
-                "synced={} errno={} warnings={} rejected={}\n"
+                "synced={} errno={} warnings={} rejected={} ",
+                "rotations={} spare_hits={} spare_misses={} archive_joins={} join_ns={}\n"
             ),
             self.pid.unwrap_or(0),
             u8::from(self.ready),
@@ -303,7 +305,8 @@ impl Supervisor {
             q.published,
             q.synced,
             q.last_errno,
-            self.policy.map_or(0, |p| p.warnings), self.inputs.rejected
+            self.policy.map_or(0, |p| p.warnings), self.inputs.rejected,
+            stats.rotations, stats.spare_hits, stats.spare_misses, stats.archive_joins, stats.join_ns
         )
     }
 }
