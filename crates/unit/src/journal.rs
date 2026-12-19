@@ -49,6 +49,15 @@ impl Id {
         })
     }
 
+    fn hex(self) -> [u8; 32] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut dst = [0; 32];
+        for (pair, byte) in dst.as_chunks_mut::<2>().0.iter_mut().zip(self.0) {
+            *pair = [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]];
+        }
+        dst
+    }
+
     pub fn bytes(self) -> [u8; 16] {
         self.0
     }
@@ -186,10 +195,21 @@ impl From<Entry> for Record<'_> {
     }
 }
 
+// Journal numbers are at most a u64 in decimal. A visitor consumes the
+// bytes before the next field, so the entire record can share scratch space.
+fn decimal(buf: &mut [u8; 20], value: impl std::fmt::Display) -> &[u8] {
+    use std::io::Write;
+    let mut dst = &mut buf[..];
+    write!(dst, "{value}").expect("integer fits");
+    let used = 20 - dst.len();
+    &buf[..used]
+}
+
 impl Record<'_> {
     /// Visits each field in full, including multiple values of a name.
     pub fn fields(&self, identity: &Identity, mut emit: impl FnMut(&str, &[u8])) {
         let entry = &self.entry;
+        let mut buf = [0; 20];
         for &(name, value) in &self.native {
             emit(name, value);
         }
@@ -199,14 +219,14 @@ impl Record<'_> {
                 emit("SYSLOG_IDENTIFIER", name.as_bytes());
             }
             if let Some(pid) = entry.syslog_pid {
-                emit("SYSLOG_PID", pid.to_string().as_bytes());
+                emit("SYSLOG_PID", decimal(&mut buf, pid));
             }
             if let Some(facility) = entry.facility {
-                emit("SYSLOG_FACILITY", facility.to_string().as_bytes());
+                emit("SYSLOG_FACILITY", decimal(&mut buf, facility));
             }
         }
         if !self.native.iter().any(|(name, _)| *name == "PRIORITY") {
-            emit("PRIORITY", entry.priority.to_string().as_bytes());
+            emit("PRIORITY", decimal(&mut buf, entry.priority));
         }
         entry.metadata(identity, emit);
     }
@@ -214,26 +234,25 @@ impl Record<'_> {
 
 impl Entry {
     fn metadata(&self, identity: &Identity, mut emit: impl FnMut(&str, &[u8])) {
-        emit("_BOOT_ID", identity.boot.to_string().as_bytes());
-        emit("_MACHINE_ID", identity.machine.to_string().as_bytes());
+        let mut buf = [0; 20];
+        emit("_BOOT_ID", &identity.boot.hex());
+        emit("_MACHINE_ID", &identity.machine.hex());
         emit("_HOSTNAME", identity.hostname.as_bytes());
         emit("_RUNTIME_SCOPE", b"system");
         emit("_TRANSPORT", self.transport.name().as_bytes());
         match self.source {
             SourceTime::Unknown => {}
             SourceTime::Kernel(time) => {
-                let time = time.to_string();
-                emit("_SOURCE_BOOTTIME_TIMESTAMP", time.as_bytes());
-                emit("_SOURCE_MONOTONIC_TIMESTAMP", time.as_bytes());
+                let time = decimal(&mut buf, time);
+                emit("_SOURCE_BOOTTIME_TIMESTAMP", time);
+                emit("_SOURCE_MONOTONIC_TIMESTAMP", time);
             }
-            SourceTime::Socket(time) => {
-                emit("_SOURCE_REALTIME_TIMESTAMP", time.to_string().as_bytes())
-            }
+            SourceTime::Socket(time) => emit("_SOURCE_REALTIME_TIMESTAMP", decimal(&mut buf, time)),
         }
         if let Some(sender) = self.origin.sender() {
-            emit("_PID", sender.pid.to_string().as_bytes());
-            emit("_UID", sender.uid.to_string().as_bytes());
-            emit("_GID", sender.gid.to_string().as_bytes());
+            emit("_PID", decimal(&mut buf, sender.pid));
+            emit("_UID", decimal(&mut buf, sender.uid));
+            emit("_GID", decimal(&mut buf, sender.gid));
         }
         if self.origin == Origin::Manager {
             emit("_SYSTEMD_UNIT", b"init.scope");
@@ -283,24 +302,18 @@ impl Entry {
 
     /// Takes the sender's name off the front of the message, and its process
     /// if it is there: `name[123]: text`.
-    fn take_tag(&mut self) {
-        let Some(end) = self.message.iter().position(|b| *b == b':') else {
-            return;
-        };
-        let Ok(tag) = std::str::from_utf8(&self.message[..end]) else {
-            return;
-        };
+    fn tag(message: &[u8]) -> Option<(&str, Option<Pid>, usize)> {
+        let end = message.iter().position(|b| *b == b':')?;
+        let tag = std::str::from_utf8(&message[..end]).ok()?;
         let (name, pid) = match tag.split_once('[') {
             Some((name, pid)) => (name, pid.strip_suffix(']').and_then(|pid| pid.parse().ok())),
             None => (tag, None),
         };
         if name.is_empty() || tag.contains(char::is_whitespace) {
-            return;
+            return None;
         }
-        self.identifier = Some(name.into());
-        self.syslog_pid = pid;
-        let space = self.message.get(end + 1) == Some(&b' ');
-        self.message.drain(..end + 1 + usize::from(space));
+        let space = message.get(end + 1) == Some(&b' ');
+        Some((name, pid, end + 1 + usize::from(space)))
     }
 
     fn cost(&self) -> usize {
@@ -415,16 +428,13 @@ impl Journal {
             return Admission::Accepted;
         };
         let now = entry.clock.monotonic;
-        if !self.added.contains_key(unit) {
-            if self.added.len() >= COUNTED {
-                self.added.retain(|_, added| {
-                    added.rate != LogRate::default()
-                        || now.saturating_sub(added.since) < self.default_rate.interval
-                });
-            }
-            self.added.insert(unit.clone(), Added::default());
+        if self.added.len() >= COUNTED && !self.added.contains_key(unit) {
+            self.added.retain(|_, added| {
+                added.rate != LogRate::default()
+                    || now.saturating_sub(added.since) < self.default_rate.interval
+            });
         }
-        let added = self.added.get_mut(unit).expect("inserted above");
+        let added = self.added.entry(unit.clone()).or_default();
         let LogRate { interval, burst } = if added.rate == LogRate::default() {
             self.default_rate
         } else {
@@ -806,16 +816,22 @@ pub fn syslog(datagram: &[u8]) -> Entry {
         .map_or(0, |i| i + 1);
     let (priority, rest) = prefixed(&datagram[..end]);
     let rest = without_date(rest);
-    let mut entry = Entry {
+    // Copy just the body into the ring, without moving it or shrinking a
+    // second allocation after removing the tag.
+    let (identifier, syslog_pid, offset) = Entry::tag(rest)
+        .map_or((None, None, 0), |(name, pid, offset)| {
+            (Some(name.into()), pid, offset)
+        });
+    Entry {
+        identifier,
+        syslog_pid,
         clock: Clock::default(),
         priority: (priority.unwrap_or(5) & 7) as u8,
         facility: priority.map(|p| p >> 3),
         transport: Transport::Syslog,
-        message: rest.to_vec(),
+        message: rest[offset..].to_vec(),
         ..Default::default()
-    };
-    entry.take_tag();
-    entry
+    }
 }
 
 /// Reads a message of the kernel's log, as `/dev/kmsg` gives it:
@@ -840,7 +856,11 @@ pub fn kernel(message: &[u8]) -> Option<(u64, Entry)> {
         ..Default::default()
     };
     if !is_kernels {
-        entry.take_tag();
+        if let Some((name, pid, offset)) = Entry::tag(&entry.message) {
+            entry.identifier = Some(name.into());
+            entry.syslog_pid = pid;
+            entry.message.drain(..offset);
+        }
     }
     Some((number, entry))
 }
@@ -953,6 +973,10 @@ impl Lines {
     /// than [`LINE_MAX`] comes in pieces.
     pub fn push(&mut self, bytes: &[u8], mut line: impl FnMut(&[u8])) {
         for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if self.rest.is_empty() && piece.ends_with(b"\n") {
+                line(Self::trim(piece));
+                continue;
+            }
             self.rest.extend_from_slice(piece);
             if self.rest.ends_with(b"\n") || self.rest.len() >= LINE_MAX {
                 self.finish(&mut line);
@@ -965,11 +989,15 @@ impl Lines {
         if self.rest.is_empty() {
             return;
         }
-        while matches!(self.rest.last(), Some(b'\n' | b'\r')) {
-            self.rest.pop();
-        }
-        line(&self.rest);
+        line(Self::trim(&self.rest));
         self.rest.clear();
+    }
+
+    fn trim(mut line: &[u8]) -> &[u8] {
+        while matches!(line.last(), Some(b'\n' | b'\r')) {
+            line = &line[..line.len() - 1];
+        }
+        line
     }
 }
 
