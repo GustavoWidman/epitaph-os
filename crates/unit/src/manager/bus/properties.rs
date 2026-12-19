@@ -4,12 +4,13 @@
 use dbus::Value::{Bool, I32, U32, U64};
 use dbus::{Signature, Value};
 
-use super::path::job_path;
+use super::introspect::{specific, JOB, MANAGER, UNIT};
+use super::path::{job_path, unit_path};
 use super::Error;
 use crate::config::socket::Listen;
 use crate::config::{Body, Dep, Load, Unit};
 use crate::load::Files;
-use crate::manager::{Active, Clock, Entry, Manager, State, UnitId};
+use crate::manager::{Active, Clock, Entry, JobId, JobState, Manager, State, UnitId};
 use crate::name::Kind;
 use crate::systemctl::Usage;
 use crate::value::{Exit, INFINITY};
@@ -19,6 +20,7 @@ use crate::words::Environment;
 pub enum Object {
     Manager,
     Unit(UnitId),
+    Job(JobId),
 }
 
 /// The local tools print a subset of the bus properties and a few
@@ -59,7 +61,7 @@ fn property(name: &'static str, value: Value) -> Property {
     Property { name, value }
 }
 
-fn string(value: impl Into<String>) -> Value {
+pub(super) fn string(value: impl Into<String>) -> Value {
     Value::String(value.into())
 }
 
@@ -76,28 +78,39 @@ impl<F: Files> Manager<F> {
         interface: &str,
         inputs: &Inputs<'_>,
     ) -> Result<Vec<Property>, Error> {
-        let Object::Unit(unit) = object else {
-            return match interface {
-                "" | "org.freedesktop.systemd1.Manager" => Ok(self.manager_properties(inputs)),
-                _ => Err(Error::UnknownInterface),
-            };
+        let unit = match object {
+            Object::Manager => {
+                return match interface {
+                    "" | MANAGER => Ok(self.manager_properties(inputs)),
+                    _ => Err(Error::UnknownInterface),
+                }
+            }
+            Object::Job(id) => {
+                let job = self.jobs.get(&id).ok_or(Error::UnknownObject)?;
+                if !matches!(interface, "" | JOB) {
+                    return Err(Error::UnknownInterface);
+                }
+                let name = self.name_of(job.unit);
+                return Ok(vec![
+                    property("Id", U32(id)),
+                    property(
+                        "Unit",
+                        Value::Struct(vec![string(name.as_str()), unit_path(name)]),
+                    ),
+                    property("JobType", string(job.kind.as_str())),
+                    property("State", string(job.state.as_str())),
+                ]);
+            }
+            Object::Unit(unit) => unit,
         };
         let entry = self.units.get(unit).ok_or(Error::UnknownObject)?;
         // An accepted connection's service loses its names when it ends.
         if self.find(&entry.unit.name) != Some(unit) {
             return Err(Error::UnknownObject);
         }
-        let kind = entry.unit.name.kind();
-        let specific = match kind {
-            Kind::Service => "org.freedesktop.systemd1.Service",
-            Kind::Socket => "org.freedesktop.systemd1.Socket",
-            Kind::Timer => "org.freedesktop.systemd1.Timer",
-            Kind::Mount => "org.freedesktop.systemd1.Mount",
-            Kind::Slice => "org.freedesktop.systemd1.Slice",
-            _ => "",
-        };
+        let specific = specific(entry.unit.name.kind());
         let mut all = match interface {
-            "" | "org.freedesktop.systemd1.Unit" => self.unit_properties(unit, View::Bus),
+            "" | UNIT => self.unit_properties(unit, View::Bus),
             name if name == specific => Vec::new(),
             _ => return Err(Error::UnknownInterface),
         };
@@ -462,5 +475,14 @@ impl Usage {
             ("TasksCurrent", self.tasks),
         ]
         .map(|(name, value)| (name, value.map(U64)))
+    }
+}
+
+impl JobState {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+        }
     }
 }
