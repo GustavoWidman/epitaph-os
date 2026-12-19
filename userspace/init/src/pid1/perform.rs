@@ -18,8 +18,25 @@ impl Init {
         match action {
             Action::JobNew { .. }
             | Action::JobRemoved { .. }
+            | Action::UnitNew(_)
+            | Action::UnitRemoved(_)
             | Action::UnitChanged(_)
             | Action::Reloading(_) => self.broadcast(&action),
+            Action::WriteUnit(file) => {
+                if let Err(error) = unit_files::write(&file) {
+                    self.log
+                        .say(None, 3, format!("cannot write {}: {error}", file.path));
+                }
+            }
+            Action::RemoveTransient(name) => {
+                if let Err(error) = unit_files::remove(&name) {
+                    self.log.say(
+                        Some(&name),
+                        4,
+                        format!("cannot remove transient files: {error}"),
+                    );
+                }
+            }
             Action::JobReply { client, result } => self.bus_reply(client, result.map(Some)),
             Action::Reply { client, result } => self.bus_reply(client, result.map(|()| None)),
             Action::Spawn(spawn) => {

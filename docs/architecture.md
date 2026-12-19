@@ -877,6 +877,12 @@ Before starting any unit PID 1 listens on `/run/systemd/private`, a Unix stream 
 
 `unit::bus` checks calls against the method signatures it uses for introspection. Clients can look up and list units and jobs, read their properties, queue or cancel jobs, send signals, reset failures and reload the unit files. `Reexecute` does the same as `Reload`. The program returns the job path to the caller and sends job announcements, reloads and property changes to every authenticated peer, even one that never called `Subscribe`. A unit's type properties go first, followed by those of `Unit`, with the new state and condition result in the signal.
 
+`StartTransientUnit` supplies a service or slice and any auxiliary units as arrays of typed properties. The manager turns them into unit files under `/run/systemd/transient`. The loader sees the whole batch in memory while PID 1 still has the writes to do. The same parser, drop-ins and dependencies apply as at `daemon-reload`, including a slice without a file and the parents its name gives it. PID 1 opens each directory without following links and replaces each file by renaming a new one over it.
+
+`SetUnitProperties` and a unit's `SetProperties` write a drop-in per resource setting. The search path begins with `/etc/systemd/system.control` for persistent changes, `/run/systemd/system.control` for runtime changes, then `/run/systemd/transient`, where transient units keep both kinds of changes. The manager reads the unit again and applies its limits to the running group.
+
+A peer can hold a unit with `AddRef` at creation or `Ref` afterwards. Each `Unref` releases one reference and disconnecting releases all the peer's references. An inactive transient unit without jobs, references or dependents is collected, as is a failed one with `CollectMode=inactive-or-failed`. Its slot stays so that late events cannot reach a new unit of the same name. Peers see `UnitNew` when a unit loads and `UnitRemoved` after PID 1 removes its transient files.
+
 The listener and up to 4096 peers share the manager's epoll loop. PID 1 reads one frame at a time, up to 64 KiB and 64 descriptors. It closes the descriptors after the call. Each connection can have up to 4 MiB waiting to be written. A protocol error or a full queue closes that connection and leaves its jobs running.
 
 ### D-Bus wire format

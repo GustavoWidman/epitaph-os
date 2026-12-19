@@ -485,3 +485,52 @@ pub fn private_listener(bind: impl FnOnce() -> io::Result<OwnedFd>) -> io::Resul
     check(unsafe { libc::listen(socket.as_raw_fd(), libc::SOMAXCONN) })?;
     Ok(socket)
 }
+
+/// Open one directory component without following a link. Keep its
+/// descriptor through the next lookup, even if the directory is renamed.
+pub fn directory_at(parent: &impl AsRawFd, name: &str, create: bool) -> io::Result<OwnedFd> {
+    let fd = parent.as_raw_fd();
+    let name = c_string(name);
+    if create {
+        // SAFETY: name is a live C string and parent owns fd.
+        let result = check(unsafe { libc::mkdirat(fd, name.as_ptr(), 0o755) });
+        if let Err(e) = result {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+    }
+    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: name and fd remain live and no mode is needed without O_CREAT.
+    owned(unsafe { libc::openat(fd, name.as_ptr(), flags) })
+}
+
+/// Replace a file in a pinned directory. Never open the destination for
+/// writing, since even a regular file might be linked elsewhere.
+pub fn replace_at(parent: &impl AsRawFd, name: &str, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    let fd = parent.as_raw_fd();
+    let name = c_string(name);
+    let temp = c_string(&format!(".#unit-{}", clock().monotonic));
+    let flags = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC;
+    // SAFETY: temp is a live C string, fd is borrowed, and O_CREAT has a mode.
+    let file = owned(unsafe { libc::openat(fd, temp.as_ptr(), flags, 0o644) })?;
+    let result = std::fs::File::from(file)
+        .write_all(text.as_bytes())
+        .and_then(|()| {
+            // SAFETY: both names and the directory descriptor live through renameat.
+            check(unsafe { libc::renameat(fd, temp.as_ptr(), fd, name.as_ptr()) }).map(drop)
+        });
+    if result.is_err() {
+        // SAFETY: temp is a live C string and fd is still borrowed.
+        unsafe { libc::unlinkat(fd, temp.as_ptr(), 0) };
+    }
+    result
+}
+
+pub fn remove_at(parent: &impl AsRawFd, name: &str, directory: bool) -> io::Result<()> {
+    let name = c_string(name);
+    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+    // SAFETY: name and the borrowed directory stay live for unlinkat.
+    check(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
+}

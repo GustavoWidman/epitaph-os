@@ -23,6 +23,7 @@ mod shared;
 mod shutdown;
 mod sockets;
 mod stage;
+mod unit_files;
 mod utmp;
 
 use std::collections::{HashMap, VecDeque};
