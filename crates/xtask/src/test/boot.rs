@@ -375,7 +375,14 @@ impl Session {
         .then(|| "systemd.tty.term.console=dumb".to_string());
         let more = boot.variant.options.clone();
         let options = root.into_iter().chain(tests).chain(without);
-        let options = options.chain(emulated).chain(terminal).chain(more);
+        // Only the service-manager fixture opts into the private writer.
+        let journal = matches!(boot.kind, BootKind::Image(Image::Services))
+            .then(|| "epitaph.journal-writer=1".to_string());
+        let options = options
+            .chain(emulated)
+            .chain(terminal)
+            .chain(journal)
+            .chain(more);
         let options: Vec<String> = options.collect();
         let options = options.join(" ");
         let mut command = match kernel {

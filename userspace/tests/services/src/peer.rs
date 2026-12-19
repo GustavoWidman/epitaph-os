@@ -13,6 +13,7 @@
 
 mod bus;
 mod varlink;
+mod writer;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -54,6 +55,7 @@ fn main() -> ExitCode {
         ["ask", address] => ask(address, ""),
         ["ask", address, text] => ask(address, text),
         ["journal"] => journal(),
+        ["writer"] => writer::run(),
         ["shared"] => shared(),
         ["keep"] => keep(),
         _ => Err(io::Error::other(
