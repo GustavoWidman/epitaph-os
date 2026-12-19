@@ -165,6 +165,8 @@ The sandbox costs a start little. From the fork to the program, the best of four
 
 `cargo test -p unit --test nixos` with `NIXOS_UNITS` set to the `etc/systemd/system` of a built system loads every unit file in it, fails on a key the manager does not know, and prints those it does not apply.
 
+As under systemd on NixOS, a bare command name in an `ExecStart=` or other `Exec` line is looked up only in the systemd package's `bin/` unless the unit sets `ExecSearchPath=`. Use an absolute path for other programs.
+
 The system bus can start `systemd-machined` on demand. Its unit names `org.freedesktop.machine1` with `BusName=`, so the manager waits for that name before reporting the service active.
 
 The systemd package supplies `systemd-run`. It can run a command in a service and wait for the exit status with `--wait`, pass the caller's standard streams with `--pipe` or put the caller in a new scope with `--scope`. Use `systemctl set-environment NAME=value` to set a variable for later services and `systemctl unset-environment NAME` to remove the override.

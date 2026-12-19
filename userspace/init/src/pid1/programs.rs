@@ -20,8 +20,7 @@ pub struct Programs {
 }
 
 impl Programs {
-    /// `environment` is the manager's, whose `PATH` bare names are looked up
-    /// in.
+    /// Internal helpers use the manager's PATH.
     pub fn new(environment: Environment) -> Programs {
         let path = |path: &str| {
             let path = fs::canonicalize(path).ok()?;
@@ -62,14 +61,13 @@ impl Programs {
         &self.environment
     }
 
-    /// The file to run for `program`, a path or a bare name. `first` is where
-    /// to look a name up before anywhere else.
+    /// The file to run for an Exec line, a path or a bare name.
     ///
     /// A tool of systemd's that this binary is too talks to the manager in
     /// another way, so a unit that names systemd's gets this one.
     pub fn find(&self, program: &str, first: &[String]) -> io::Result<String> {
         let (directory, name) = program.rsplit_once('/').unwrap_or(("", program));
-        let systemds = directory.is_empty()
+        let systemds = (directory.is_empty() && (self.package.is_none() || first.is_empty()))
             || directory.starts_with(PACKAGE)
             || self
                 .package
@@ -81,6 +79,16 @@ impl Programs {
         if !directory.is_empty() || program.is_empty() {
             return Ok(program.to_string());
         }
+        if let Some(package) = &self.package {
+            return unit::config::exec::find_command(name, first, package, is_executable)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound));
+        }
+        self.find_helper(name, first)
+    }
+
+    /// Internal helpers and images without a systemd package use the
+    /// manager's PATH and the standard directories of the image.
+    pub fn find_helper(&self, name: &str, first: &[String]) -> io::Result<String> {
         let path = self.environment.get("PATH").map_or("", String::as_str);
         let usual = [
             "/run/current-system/systemd/bin",

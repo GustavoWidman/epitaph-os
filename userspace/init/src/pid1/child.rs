@@ -200,7 +200,7 @@ fn mount(
     let direct = unit::mount::options(options).filter(|_| !kind.is_empty() && kind != "auto");
     let Some(direct) = direct else {
         // Only the `mount` program knows what to make of these.
-        let program = programs.find("mount", &[]).step(EXEC, doing)?;
+        let program = programs.find_helper("mount", &[]).step(EXEC, doing)?;
         let mut arguments = vec!["mount", what, place];
         for (flag, value) in [("-t", kind), ("-o", options)] {
             if !value.is_empty() {

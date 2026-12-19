@@ -20,6 +20,25 @@ pub struct Command {
     pub privileges: Privileges,
 }
 
+/// Look up a bare command name as the NixOS systemd package does.
+/// An explicit ExecSearchPath replaces the compiled-in default.
+pub fn find_command(
+    name: &str,
+    search: &[String],
+    package: &str,
+    available: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if search.is_empty() {
+        let path = format!("{package}/bin/{name}");
+        return available(&path).then_some(path);
+    }
+    search
+        .iter()
+        .filter(|dir| dir.starts_with('/'))
+        .map(|dir| format!("{dir}/{name}"))
+        .find(|path| available(path))
+}
+
 /// How many entries a unit's processes may add to the log in how long.
 /// Nothing is refused if either is 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
