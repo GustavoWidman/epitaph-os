@@ -2,7 +2,7 @@
 //! sockets of `syslog(3)` and of journald, and the manager's own messages.
 
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
@@ -16,13 +16,11 @@ use unit::name::Name;
 
 use super::sockets::unix;
 use super::writer::Supervisor;
-use crate::sys::{self, Message, Sender};
+use crate::sys::{self, Sender};
 use journal::handoff::Admission;
 
 /// How much the journal keeps.
 const KEPT: usize = 8 << 20;
-/// How much is taken of a native message too large for a datagram.
-const PASSED_MAX: u64 = 1 << 20;
 
 pub struct Log {
     pub journal: Journal,
@@ -118,7 +116,7 @@ impl Log {
             .open("/dev/console");
         Log {
             journal: Journal::new(KEPT),
-            writer: on("epitaph.journal-writer").then(Supervisor::new),
+            writer: on("epitaph.journal-writer").then(|| Supervisor::new(true)),
             identity,
             console: console.ok(),
             hide_status: false,
@@ -143,7 +141,7 @@ impl Log {
     }
 
     /// Adds an entry as of this moment.
-    fn add(&mut self, record: Record<'_>) {
+    pub(super) fn add(&mut self, record: Record<'_>) {
         self.submit(record, true);
     }
 
@@ -252,10 +250,24 @@ impl Log {
         if !message.truncated {
             let sender = message.sender.filter(|s| s.pid > 0);
             let source = message.source;
-            if let Some(data) = self.payload(message) {
-                let unit = sender
-                    .and_then(|s| unit_of(s.pid))
-                    .map(|u| u.as_str().into());
+            let unit = sender
+                .and_then(|s| unit_of(s.pid))
+                .map(|u| u.as_str().into());
+            if message.descriptors.len() == 1 {
+                if length == 0 {
+                    if let Some(sender) = sender {
+                        self.writer
+                            .get_or_insert_with(|| Supervisor::new(false))
+                            .pass(
+                                message.descriptors.into_iter().next().unwrap(),
+                                sender,
+                                source,
+                                unit,
+                            );
+                    }
+                }
+            } else if message.descriptors.is_empty() {
+                let data = self.buffer[..length].to_vec();
                 self.pending = Some(Packet {
                     data,
                     offset: 0,
@@ -267,24 +279,6 @@ impl Log {
             }
         }
         Some(length)
-    }
-
-    fn payload(&self, mut message: Message) -> Option<Vec<u8>> {
-        match (message.length, message.descriptors.len()) {
-            (length, 0) => Some(self.buffer[..length].to_vec()),
-            (0, 1) => {
-                let mut file = File::from(message.descriptors.pop()?);
-                let metadata = file.metadata().ok()?;
-                if !metadata.is_file() || metadata.len() > PASSED_MAX {
-                    return None;
-                }
-                file.rewind().ok()?;
-                let mut data = Vec::new();
-                file.take(PASSED_MAX + 1).read_to_end(&mut data).ok()?;
-                (data.len() as u64 == metadata.len()).then_some(data)
-            }
-            _ => None,
-        }
     }
 
     pub fn pending(&self) -> bool {

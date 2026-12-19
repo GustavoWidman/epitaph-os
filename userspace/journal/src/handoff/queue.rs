@@ -36,6 +36,7 @@ impl Loss {
 struct Pending {
     sequence: u64,
     urgent: bool,
+    external: bool,
     kernel: bool,
     priority: u8,
     bytes: Box<[u8]>,
@@ -45,6 +46,7 @@ struct Pending {
 #[derive(Default)]
 pub struct Queue {
     items: VecDeque<Pending>,
+    reserved: usize,
     sent: usize,
     offset: usize,
     charged: usize,
@@ -59,13 +61,22 @@ impl Queue {
         self.charged
     }
     pub fn count(&self) -> usize {
-        self.items.len()
+        self.items.len() + self.reserved
     }
     pub fn pending(&self) -> bool {
         self.sent < self.items.len()
     }
     pub fn in_flight(&self) -> usize {
         self.sent + usize::from(self.offset != 0)
+    }
+
+    fn fits(&self, charge: usize, urgent: bool) -> bool {
+        let (budget, slots) = if urgent {
+            (BYTES, RECORDS)
+        } else {
+            (BYTES - RESERVE, RECORDS - URGENT_SLOTS)
+        };
+        self.count() < slots && charge <= budget.saturating_sub(self.charged)
     }
 
     pub fn push(&mut self, sequence: u64, record: &Record<'_>, identity: &Identity) {
@@ -78,12 +89,7 @@ impl Queue {
         let charge = len
             .saturating_add(len.div_ceil(PAYLOAD) * (HEADER + PART))
             .saturating_add(size_of::<Pending>());
-        let (budget, slots) = if urgent {
-            (BYTES, RECORDS)
-        } else {
-            (BYTES - RESERVE, RECORDS - URGENT_SLOTS)
-        };
-        if self.items.len() >= slots || charge > budget.saturating_sub(self.charged) {
+        if !self.fits(charge, urgent) {
             self.loss.add(sequence, charge, urgent, false);
             return;
         }
@@ -113,11 +119,56 @@ impl Queue {
         self.items.push_back(Pending {
             sequence,
             urgent,
+            external: false,
             kernel: entry.transport == Transport::Kernel,
             priority: entry.priority,
             charge,
             bytes: bytes.into_boxed_slice(),
         });
+    }
+
+    /// Keep room for the descriptor, its attribution and a rejection.
+    pub fn reserve(&mut self, charge: usize) -> bool {
+        if !self.fits(charge, false) {
+            return false;
+        }
+        self.reserved += 1;
+        self.charged += charge;
+        true
+    }
+    pub fn release(&mut self, charge: usize) {
+        self.reserved -= 1;
+        self.charged -= charge;
+    }
+    pub fn boundary(&self) -> bool {
+        self.offset == 0
+    }
+
+    pub fn accept(&mut self, token: u64, sequence: u64, entry: &unit::journal::Entry) -> bool {
+        let bytes = Passed::Decide {
+            token,
+            sequence,
+            clock: entry.clock,
+        }
+        .encode()
+        .into_boxed_slice();
+        let charge = bytes.len() + size_of::<Pending>();
+        let urgent = entry.priority <= 2;
+        if !self.fits(charge, urgent) {
+            self.loss.add(sequence, charge, urgent, false);
+            return false;
+        }
+        self.charged += charge;
+        self.items.push_back(Pending {
+            sequence,
+            urgent,
+            priority: entry.priority,
+            kernel: false,
+            external: true,
+            bytes,
+            charge,
+        });
+        true
     }
 
     /// Commit offsets only after a complete atomic packet send. Never
@@ -130,6 +181,14 @@ impl Queue {
         let mut offset = self.offset;
         let mut sent = self.sent;
         for item in self.items.iter().skip(self.sent).take(BATCH) {
+            if item.external {
+                if sent != self.sent {
+                    break;
+                }
+                send(&item.bytes)?;
+                self.sent += 1;
+                return Ok(());
+            }
             let size = item.bytes.len();
             if sent != self.sent && frame.len() + PART + size > FRAME {
                 break;
@@ -190,6 +249,15 @@ impl Queue {
             let item = self.pop();
             self.loss.add(item.sequence, item.charge, item.urgent, true);
         }
+        // An unsent acceptance refers to data owned by the dead child.
+        self.items.retain(|item| {
+            if item.external {
+                self.loss
+                    .add(item.sequence, item.charge, item.urgent, false);
+                self.charged -= item.charge;
+            }
+            !item.external
+        });
         self.sent = 0;
         self.offset = 0;
     }

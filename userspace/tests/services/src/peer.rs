@@ -56,6 +56,7 @@ fn main() -> ExitCode {
         ["ask", address, text] => ask(address, text),
         ["journal"] => journal(),
         ["writer"] => writer::run(),
+        ["passed"] => writer::passed(),
         ["shared"] => shared(),
         ["keep"] => keep(),
         _ => Err(io::Error::other(

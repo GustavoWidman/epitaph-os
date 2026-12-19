@@ -927,7 +927,11 @@ pub fn native(mut rest: &[u8]) -> Option<(Record<'_>, &[u8])> {
                     entry.priority = (level - b'0') & 7;
                 }
             }
-            "SYSLOG_IDENTIFIER" => entry.identifier = Some(String::from_utf8_lossy(value).into()),
+            "SYSLOG_IDENTIFIER" => {
+                // Only the display name needs a copy. Keep the complete field below.
+                entry.identifier =
+                    Some(String::from_utf8_lossy(&value[..value.len().min(4096)]).into())
+            }
             _ => {}
         }
         native.push((name, value));
