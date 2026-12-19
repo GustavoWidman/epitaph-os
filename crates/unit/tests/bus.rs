@@ -960,6 +960,264 @@ mod calls {
         )
     }
 
+    fn pids(ids: &[u32]) -> Value {
+        Array("u".into(), ids.iter().copied().map(U32).collect())
+    }
+
+    fn scope(mut properties: Vec<(&str, Value)>) -> World {
+        let mut world = worker();
+        world.start("worker.service");
+        properties.push(("PIDs", pids(&[0])));
+        let reply = answer(
+            &mut world,
+            start_transient("test.scope", properties, vec![]),
+        );
+        assert_eq!(reply.header.kind, Kind::MethodReturn, "{reply:?}");
+        assert_eq!(world.state("test.scope"), "active (running)");
+        world
+    }
+
+    #[test]
+    fn scope_adopts_once_and_lives_until_empty_and_unreferenced() {
+        let mut world = scope(vec![
+            ("AddRef", Bool(true)),
+            ("Slice", string("test-1.slice")),
+            ("RuntimeMaxUSec", U64(SEC)),
+            ("MemoryMax", U64(64 << 20)),
+        ]);
+        assert_eq!(world.adopted, [(100, None)]);
+        world.event(Event::DaemonReload);
+        let usage = Usage {
+            tasks: Some(1),
+            memory: Some(4096),
+            ..Usage::default()
+        };
+        let properties = get_all(
+            &world,
+            Object::Unit(world.id("test.scope")),
+            "org.freedesktop.systemd1.Scope",
+            &Inputs {
+                usage: Some(&usage),
+                ..Inputs::default()
+            },
+        );
+        assert_eq!(properties["TasksCurrent"], U64(1));
+        assert_eq!(properties["MemoryCurrent"], U64(4096));
+        assert_eq!(
+            properties["ControlGroup"],
+            string("/test.slice/test-1.slice/test.scope")
+        );
+        assert_eq!(properties["RuntimeMaxUSec"], U64(SEC));
+        assert_eq!(properties["KillMode"], string("control-group"));
+        assert_eq!(properties["KillSignal"], I32(15));
+        assert_eq!(properties["MemoryMax"], U64(64 << 20));
+        assert_eq!(properties["Result"], string("success"));
+        let name = string("test.scope");
+        let call =
+            Message::method_call(5, "/org/freedesktop/systemd1/unit/test_2escope", "Abandon")
+                .interface("org.freedesktop.systemd1.Scope");
+        let messages = exchange(&mut world, call);
+        assert!(messages.iter().any(|m| {
+            let [interface, values, _] = m.body.as_slice() else {
+                return false;
+            };
+            interface == &string(UNIT)
+                && dict(values).get("SubState").copied() == Some(&string("abandoned"))
+        }));
+        let abandon = manager("AbandonScope", vec![name.clone()]);
+        assert_eq!(
+            answer(&mut world, abandon.clone()).header.kind,
+            Kind::MethodReturn
+        );
+        world.pass(2.);
+        assert_eq!(world.state("test.scope"), "active (abandoned)");
+        world.exit_pid(100, Exit::Status(1));
+        assert_eq!(world.state("test.scope"), "inactive (dead)");
+        error(&mut world, abandon, Error::ScopeNotRunning);
+        let messages = exchange(&mut world, manager("UnrefUnit", vec![name.clone()]));
+        assert!(messages.iter().any(|m| m.header.field(field::MEMBER)
+            == Some(&string("UnitRemoved"))
+            && m.body.first() == Some(&name)));
+        assert!(world.manager.find(&Name::new("test.scope")).is_none());
+    }
+
+    #[test]
+    fn scope_stops_the_group_and_escalates_after_the_deadline() {
+        use unit::value::{SIGCONT, SIGHUP, SIGKILL, SIGTERM};
+        let mut world = scope(vec![
+            ("SendSIGHUP", Bool(true)),
+            ("TimeoutStopUSec", U64(SEC)),
+        ]);
+        world.processes[0].command = "/stubborn".into();
+        let mut signals = Vec::new();
+        world.observe(
+            Event::QueueJob {
+                client: 31,
+                request: unit::manager::Request::Stop,
+                name: Name::new("test.scope"),
+                mode: unit::config::JobMode::Replace,
+            },
+            |_, action| {
+                if let Action::Signal { signal, then, .. } = action {
+                    signals.push(*signal);
+                    signals.extend_from_slice(then);
+                }
+            },
+        );
+        assert_eq!(world.state("test.scope"), "deactivating (stop-sigterm)");
+        assert_eq!(signals, [SIGTERM, SIGHUP, SIGCONT]);
+        world.unkillable.push("test.scope".into());
+        world.pass(1.);
+        assert_eq!(world.state("test.scope"), "deactivating (stop-sigkill)");
+        assert_eq!(world.signals.last().unwrap().1, SIGKILL);
+        world.exit_pid(100, Exit::Status(0));
+        assert_eq!(world.state("test.scope"), "failed (failed)");
+        assert_eq!(world.result("test.scope"), "timeout");
+    }
+
+    #[test]
+    fn scope_runtime_and_oom_failures_preserve_the_first_cause() {
+        let mut world = scope(vec![("RuntimeMaxUSec", U64(SEC)), ("KillSignal", I32(2))]);
+        world.pass(1.);
+        assert_eq!(world.signals[0].1, 2);
+        assert_eq!(world.result("test.scope"), "timeout");
+        let mut world = scope(vec![("OOMPolicy", string("kill"))]);
+        world.starve(100);
+        assert_eq!(world.result("test.scope"), "oom-kill");
+        let mut world = scope(vec![("Delegate", Bool(true))]);
+        world.event(Event::Starved {
+            unit: world.id("test.scope"),
+        });
+        assert_eq!(world.state("test.scope"), "active (running)");
+    }
+
+    #[test]
+    fn scope_resolves_pidfds_before_staging_and_rejects_missing_processes() {
+        let mut world = worker();
+        let start = |settings| start_transient("test.scope", settings, vec![]);
+        assert_eq!(
+            answer(&mut world, start(vec![])).body,
+            [string("Scope has no PIDs. Refusing.")]
+        );
+        for pid in [1, u32::MAX] {
+            error(
+                &mut world,
+                start(vec![("PIDs", pids(&[pid]))]),
+                Error::InvalidArgs,
+            );
+        }
+        error(
+            &mut world,
+            start(vec![("PIDs", pids(&[940]))]),
+            Error::UnixProcessIdUnknown,
+        );
+        let call = start(vec![("PIDFDs", Array("h".into(), vec![Value::UnixFd(0)]))]).unix_fds(1);
+        error(&mut world, call.clone(), Error::InvalidArgs);
+        assert!(world.tree.list("/run/systemd/transient").is_empty());
+        world.start("worker.service");
+        world.pidfds.push(100);
+        assert_eq!(answer(&mut world, call).header.kind, Kind::MethodReturn);
+        assert_eq!(world.adopted, [(100, None)]);
+        world.exit_pid(100, Exit::Status(0));
+        assert!(world.manager.find(&Name::new("test.scope")).is_none());
+        world.tree.file(
+            "/run/systemd/transient/stale.scope",
+            "[Scope]\nKillSignal=INT",
+        );
+        assert!(matches!(
+            world.tree.load("stale.scope").load,
+            unit::config::Load::Bad(_)
+        ));
+        world.tree.unit("disk.scope", "[Scope]\nKillSignal=INT");
+        assert!(matches!(
+            world.tree.load("disk.scope").load,
+            unit::config::Load::Bad(_)
+        ));
+    }
+
+    #[test]
+    fn delegated_slice_accepts_processes_below_its_own_group() {
+        let mut world = worker();
+        world.start("worker.service");
+        let call = start_transient(
+            "batch.slice",
+            vec![
+                ("DelegateControllers", strings(&["memory"])),
+                ("DelegateSubgroup", string("main")),
+            ],
+            vec![],
+        );
+        assert_eq!(answer(&mut world, call).header.kind, Kind::MethodReturn);
+        let properties = unit(&world, "batch.slice", "Slice");
+        assert_eq!(properties["Delegate"], Bool(true));
+        assert_eq!(properties["DelegateControllers"], strings(&["memory"]));
+        assert_eq!(properties["DelegateSubgroup"], string("main"));
+        let call = manager(
+            "AttachProcessesToUnit",
+            vec![string("batch.slice"), string("/other"), pids(&[100])],
+        );
+        assert_eq!(answer(&mut world, call).header.kind, Kind::MethodReturn);
+        assert_eq!(world.adopted, [(100, Some("other".into()))]);
+    }
+
+    #[test]
+    fn scope_waits_for_dependencies_and_fails_if_the_process_exits_first() {
+        let mut world = worker();
+        world.tree.unit(
+            "gate.service",
+            "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/sleep 1",
+        );
+        world.start("worker.service");
+        let call = start_transient(
+            "wait.scope",
+            vec![
+                ("After", strings(&["gate.service"])),
+                ("Requires", strings(&["gate.service"])),
+                ("PIDs", pids(&[100])),
+            ],
+            vec![],
+        );
+        assert_eq!(answer(&mut world, call).header.kind, Kind::MethodReturn);
+        assert!(world.adopted.is_empty());
+        world.exit_pid(100, Exit::Status(0));
+        world.pass(1.);
+        assert_eq!(world.state("wait.scope"), "failed (failed)");
+        assert_eq!(world.result("wait.scope"), "resources");
+        assert!(world.adopted.is_empty());
+    }
+
+    #[test]
+    fn attach_requires_a_delegated_live_group_and_a_normalized_path() {
+        let attach = |path| {
+            manager(
+                "AttachProcessesToUnit",
+                vec![string("test.scope"), string(path), pids(&[100, 100])],
+            )
+        };
+        let mut world = scope(vec![]);
+        error(&mut world, attach("/worker"), Error::InvalidArgs);
+        let mut world = scope(vec![
+            ("DelegateControllers", strings(&["memory", "pids"])),
+            ("DelegateSubgroup", string("leader")),
+            ("AddRef", Bool(true)),
+        ]);
+        assert_eq!(world.adopted, [(100, Some("leader".into()))]);
+        for path in ["worker", "/../other", "/x/./y", "/a//b"] {
+            error(&mut world, attach(path), Error::InvalidArgs);
+        }
+        assert_eq!(
+            answer(&mut world, attach("/worker/one")).header.kind,
+            Kind::MethodReturn
+        );
+        assert_eq!(&world.adopted[1..], [(100, Some("worker/one".into()))]);
+        world.exit_pid(100, Exit::Status(0));
+        let call = attach("");
+        assert_eq!(
+            answer(&mut world, call).body,
+            [string("Unit is not active, refusing.")]
+        );
+    }
+
     fn daemon() -> Vec<(&'static str, Value)> {
         vec![
             ("DefaultDependencies", Bool(false)),
