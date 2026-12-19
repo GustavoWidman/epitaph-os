@@ -299,7 +299,7 @@ pub fn finished(problems: &[String], results: &[(Name, JobResult)], quiet: bool)
             }
             JobResult::Timeout => format!("Job for {name} timed out."),
             JobResult::Assert => format!("Assertion failed on job for {name}."),
-            JobResult::Failed | JobResult::Again => format!(
+            _ => format!(
                 "Job for {name} failed.\nSee \"systemctl status {name}\" and \
                  \"journalctl -xeu {name}\" for details."
             ),

@@ -504,9 +504,8 @@ impl<F: Files> Manager<F> {
         };
         match state.phase {
             Phase::Running | Phase::Exited => {}
-            _ if self.active(unit) == Active::Reloading => return Ok(()),
-            _ if self.active(unit) == Active::Activating => return Err(JobResult::Again),
-            _ => return Err(JobResult::Failed),
+            _ if self.active(unit) == Active::Reloading => return Err(JobResult::Again),
+            _ => return Err(JobResult::Invalid),
         }
         let service = self.service(unit);
         let timeout = service.start_timeout();

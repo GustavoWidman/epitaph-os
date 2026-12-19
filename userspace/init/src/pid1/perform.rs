@@ -16,6 +16,10 @@ impl Init {
     /// one.
     pub(super) fn perform(&mut self, action: Action) -> Option<Event> {
         match action {
+            Action::JobNew { .. }
+            | Action::JobReply { .. }
+            | Action::JobRemoved { .. }
+            | Action::Reply { .. } => {}
             Action::UnitChanged(_) | Action::Reloading(_) => {}
             Action::Spawn(spawn) => {
                 let (unit, role) = (spawn.unit, spawn.role);
