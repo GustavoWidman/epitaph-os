@@ -2,16 +2,18 @@
 //! Validate the whole call before making any of its files visible.
 
 use dbus::Value;
-use dbus::Value::{Array, Bool, Bytes, String as Str, Struct, Variant, I32, U64};
+use dbus::Value::{Array, Bool, Bytes, String as Str, Struct, Variant, I32, U32, U64};
 
 use super::dispatch::{invalid, Failure};
 use super::{Caller, Error, ProcessId};
-use crate::config::resources::{Controller, DeviceAccess, DeviceRule, DeviceTarget, Resources};
+use crate::config::resources::{
+    valid_oom_rule, Controller, DeviceAccess, DeviceRule, DeviceTarget, Resources,
+};
 use crate::config::{own_section, Source, Unit};
 use crate::load::{Files, PERSISTENT_CONTROL, RUNTIME_CONTROL, TRANSIENT};
 use crate::manager::{Pid, Process};
 use crate::name::{normalize_path, Kind, Name};
-use crate::value::{precise_span, signal_name, INFINITY, SIGRTMAX};
+use crate::value::{precise_span, scale_to_permyriad, signal_name, INFINITY, SEC, SIGRTMAX};
 use crate::words;
 
 const HEADER: &str =
@@ -619,6 +621,50 @@ fn resource(key: &str, value: &Value) -> Result<Option<String>, Failure> {
             format!("{key}=\n{key}={}", ranges(mask))
         }
         "DevicePolicy" => format!("{key}={}", choice(value, &["auto", "closed", "strict"])?),
+        "ManagedOOMSwap" | "ManagedOOMMemoryPressure" => {
+            format!("{key}={}", choice(value, &["auto", "kill"])?)
+        }
+        "ManagedOOMMemoryPressureLimit" => {
+            let U32(v) = value else { return Err(invalid()) };
+            let permyriad = scale_to_permyriad(*v);
+            format!(
+                "ManagedOOMMemoryPressureLimit={}.{:02}%",
+                permyriad / 100,
+                permyriad % 100
+            )
+        }
+        "ManagedOOMMemoryPressureDurationUSec" => match value {
+            U64(INFINITY) => "ManagedOOMMemoryPressureDurationSec=".into(),
+            U64(n) if *n >= SEC => {
+                format!("ManagedOOMMemoryPressureDurationSec={}", precise_span(*n))
+            }
+            _ => return Err(invalid()),
+        },
+        "ManagedOOMPreference" => format!("{key}={}", choice(value, &["none", "avoid", "omit"])?),
+        "OOMRules" => {
+            let names = strings(value)?;
+            let mut deduped = Vec::with_capacity(names.len());
+            for name in names {
+                if !valid_oom_rule(name) {
+                    return Err(invalid());
+                }
+                if !deduped.contains(&name) {
+                    deduped.push(name);
+                }
+            }
+            let joined = deduped
+                .into_iter()
+                .map(|name| {
+                    if name.chars().any(char::is_whitespace) {
+                        format!("\"{name}\"")
+                    } else {
+                        name.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("OOMRules=\nOOMRules={joined}")
+        }
         _ => return Ok(None),
     };
     Ok(Some(line))

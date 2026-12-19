@@ -181,6 +181,49 @@ pub fn share(text: &str) -> Option<u64> {
     whole.checked_mul(100)?.checked_add(part)
 }
 
+/// A fraction between 0% and 100% in permyriad (0..=10000), accepting `%`
+/// (up to two decimal places), `‰` (up to one decimal place) and `‱` (whole).
+pub fn permyriad(text: &str) -> Option<u32> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let (number, scale, max_places) = if let Some(n) = text.strip_suffix('‱') {
+        (n, 1u32, 0usize)
+    } else if let Some(n) = text.strip_suffix('‰') {
+        (n, 10u32, 1usize)
+    } else {
+        (text.strip_suffix('%')?, 100u32, 2usize)
+    };
+    let (whole, frac) = match number.split_once('.') {
+        Some((w, f)) if max_places > 0 && (1..=max_places).contains(&f.len()) => (w, f),
+        Some(_) => return None,
+        None => (number, ""),
+    };
+    if !digits(whole) || (!frac.is_empty() && !digits(frac)) {
+        return None;
+    }
+    let whole: u32 = whole.parse().ok()?;
+    let mut frac_val = 0u32;
+    let mut place = scale;
+    for byte in frac.bytes() {
+        place /= 10;
+        frac_val += u32::from(byte - b'0') * place;
+    }
+    let value = whole.checked_mul(scale)?.checked_add(frac_val)?;
+    (value <= 10_000).then_some(value)
+}
+
+/// Scales a permyriad value (0..=10000) to `0..=u32::MAX`, rounding to closest,
+/// matching systemd's `UINT32_SCALE_FROM_PERMYRIAD`.
+pub fn scale_from_permyriad(permyriad: u32) -> u32 {
+    let clamped = u64::from(permyriad.min(10_000));
+    ((clamped * u64::from(u32::MAX) + 5_000) / 10_000) as u32
+}
+
+/// Scales a `0..=u32::MAX` fraction back to permyriad (0..=10000), rounding to
+/// closest, matching systemd's `UINT32_SCALE_TO_PERMYRIAD`.
+pub fn scale_to_permyriad(scale: u32) -> u32 {
+    ((u64::from(scale) * 10_000 + u64::from(u32::MAX) / 2) / u64::from(u32::MAX)) as u32
+}
+
 /// An octal file mode.
 pub fn mode(text: &str) -> Option<u32> {
     u32::from_str_radix(text, 8)

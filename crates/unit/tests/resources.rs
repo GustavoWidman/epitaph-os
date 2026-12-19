@@ -5,10 +5,12 @@ mod common;
 
 use common::world::World;
 use common::Tree;
-use unit::config::resources::{Controller, OomPolicy};
-use unit::config::{Load, NoticeKind, Unit};
+use unit::config::resources::{Controller, ManagedOomMode, ManagedOomPreference, OomPolicy};
+use unit::config::{Dep, Load, NoticeKind, Unit};
 use unit::manager::{Active, Event};
-use unit::value::{format_size, share, INFINITY};
+use unit::value::{
+    format_size, permyriad, scale_from_permyriad, scale_to_permyriad, share, INFINITY, MSEC, SEC,
+};
 
 fn parse(settings: &str) -> Unit {
     let text = format!("[Service]\nExecStart=/daemon\n{settings}\n");
@@ -317,4 +319,306 @@ fn ip_filters_collect_both_families_and_inherit_slice_rules() {
     let rules = world.manager.group(world.id("a.service")).resources.ip;
     assert_eq!(rules.deny.len(), 2);
     assert_eq!(rules.allow.len(), 2);
+}
+
+#[test]
+fn managed_oom_settings_parse_and_validate() {
+    let default = parse("");
+    assert_eq!(default.resources.managed_oom.swap, ManagedOomMode::Auto);
+    assert_eq!(
+        default.resources.managed_oom.memory_pressure,
+        ManagedOomMode::Auto
+    );
+    assert_eq!(default.resources.managed_oom.memory_pressure_limit, 0);
+    assert_eq!(
+        default.resources.managed_oom.memory_pressure_duration,
+        INFINITY
+    );
+    assert_eq!(
+        default.resources.managed_oom.preference,
+        ManagedOomPreference::None
+    );
+
+    let full = parse(
+        "ManagedOOMSwap=kill\n\
+         ManagedOOMMemoryPressure=kill\n\
+         ManagedOOMMemoryPressureLimit=50%\n\
+         ManagedOOMMemoryPressureDurationSec=20s\n\
+         ManagedOOMPreference=avoid",
+    );
+    assert_eq!(full.load, Load::Loaded);
+    assert!(full.notices.is_empty(), "{:?}", full.notices);
+    assert!(full.not_applied().is_empty());
+    assert_eq!(full.resources.managed_oom.swap, ManagedOomMode::Kill);
+    assert_eq!(
+        full.resources.managed_oom.memory_pressure,
+        ManagedOomMode::Kill
+    );
+    assert_eq!(
+        full.resources.managed_oom.memory_pressure_limit,
+        u32::MAX / 2 + 1
+    );
+    assert_eq!(
+        full.resources.managed_oom.memory_pressure_duration,
+        20 * SEC
+    );
+    assert_eq!(
+        full.resources.managed_oom.preference,
+        ManagedOomPreference::Avoid
+    );
+
+    // Empty assignments reset back to defaults.
+    let reset = parse(
+        "ManagedOOMSwap=kill\nManagedOOMSwap=\n\
+         ManagedOOMMemoryPressure=kill\nManagedOOMMemoryPressure=\n\
+         ManagedOOMMemoryPressureLimit=60%\nManagedOOMMemoryPressureLimit=\n\
+         ManagedOOMMemoryPressureDurationSec=5s\nManagedOOMMemoryPressureDurationSec=\n\
+         ManagedOOMPreference=omit\nManagedOOMPreference=",
+    );
+    assert!(reset.notices.is_empty(), "{:?}", reset.notices);
+    assert_eq!(reset.resources.managed_oom, default.resources.managed_oom);
+
+    // Permyriad forms (%, ‰, ‱) and sub-second precision on duration >= 1s.
+    for (setting, expected_limit) in [
+        ("ManagedOOMMemoryPressureLimit=0%", 0),
+        ("ManagedOOMMemoryPressureLimit=100%", u32::MAX),
+        (
+            "ManagedOOMMemoryPressureLimit=55.53%",
+            scale_from_permyriad(5553),
+        ),
+        (
+            "ManagedOOMMemoryPressureLimit=555.5‰",
+            scale_from_permyriad(5555),
+        ),
+        ("ManagedOOMMemoryPressureLimit=1000.0‰", u32::MAX),
+        (
+            "ManagedOOMMemoryPressureLimit=555‱",
+            scale_from_permyriad(555),
+        ),
+    ] {
+        let unit = parse(setting);
+        assert!(unit.notices.is_empty(), "{setting}: {:?}", unit.notices);
+        assert_eq!(
+            unit.resources.managed_oom.memory_pressure_limit, expected_limit,
+            "{setting}"
+        );
+    }
+    let dur = parse("ManagedOOMMemoryPressureDurationSec=1500ms");
+    assert!(dur.notices.is_empty(), "{:?}", dur.notices);
+    assert_eq!(
+        dur.resources.managed_oom.memory_pressure_duration,
+        1500 * MSEC
+    );
+
+    // Invalid values leave defaults untouched and emit Invalid notices.
+    for bad in [
+        "ManagedOOMSwap=yes",
+        "ManagedOOMSwap=none",
+        "ManagedOOMMemoryPressure=always",
+        "ManagedOOMMemoryPressureLimit=50",
+        "ManagedOOMMemoryPressureLimit=-1%",
+        "ManagedOOMMemoryPressureLimit=100.01%",
+        "ManagedOOMMemoryPressureLimit=101%",
+        "ManagedOOMMemoryPressureLimit=3.212%",
+        "ManagedOOMMemoryPressureLimit=3.22‰",
+        "ManagedOOMMemoryPressureLimit=3.2‱",
+        "ManagedOOMMemoryPressureLimit=10001‱",
+        "ManagedOOMMemoryPressureLimit=%",
+        "ManagedOOMMemoryPressureDurationSec=0",
+        "ManagedOOMMemoryPressureDurationSec=999ms",
+        "ManagedOOMMemoryPressureDurationSec=999999us",
+        "ManagedOOMMemoryPressureDurationSec=infinity",
+        "ManagedOOMMemoryPressureDurationSec=bogus",
+        "ManagedOOMPreference=kill",
+        "ManagedOOMPreference=auto",
+    ] {
+        let unit = parse(bad);
+        let kinds: Vec<NoticeKind> = unit.notices.iter().map(|it| it.kind).collect();
+        assert_eq!(kinds, [NoticeKind::Invalid], "{bad}");
+        assert_eq!(
+            unit.resources.managed_oom, default.resources.managed_oom,
+            "{bad}"
+        );
+    }
+
+    // Section support: Slice and Scope support all five; Socket supports only
+    // ManagedOOMPreference; Timer rejects all as unknown.
+    let tree = Tree::units(&[
+        (
+            "watched.slice",
+            "[Slice]\nManagedOOMSwap=kill\nManagedOOMMemoryPressure=kill\n\
+             ManagedOOMMemoryPressureLimit=75%\nManagedOOMMemoryPressureDurationSec=10s\n\
+             ManagedOOMPreference=omit",
+        ),
+        (
+            "sock.socket",
+            "[Socket]\nListenStream=/run/sock\nManagedOOMPreference=avoid\nManagedOOMSwap=kill",
+        ),
+        ("t.timer", "[Timer]\nOnBootSec=1\nManagedOOMPreference=omit"),
+    ]);
+    let slice = tree.load("watched.slice");
+    assert!(slice.notices.is_empty(), "{:?}", slice.notices);
+    assert!(slice.not_applied().is_empty());
+    assert_eq!(slice.resources.managed_oom.swap, ManagedOomMode::Kill);
+    assert_eq!(
+        slice.resources.managed_oom.preference,
+        ManagedOomPreference::Omit
+    );
+    let mut slice_with_defaults = slice.clone();
+    slice_with_defaults.add_defaults(&|_| false);
+    assert!(slice_with_defaults
+        .deps(Dep::Wants)
+        .iter()
+        .any(|d| d.as_str() == "systemd-oomd.service"));
+    assert!(slice_with_defaults
+        .deps(Dep::After)
+        .iter()
+        .any(|d| d.as_str() == "systemd-oomd.service"));
+
+    let sock = tree.load("sock.socket");
+    assert_eq!(
+        sock.resources.managed_oom.preference,
+        ManagedOomPreference::Avoid
+    );
+    assert_eq!(sock.resources.managed_oom.swap, ManagedOomMode::Auto);
+    assert_eq!(sock.notices.len(), 1);
+    assert_eq!(sock.notices[0].kind, NoticeKind::Invalid);
+    assert_eq!(sock.notices[0].key, "ManagedOOMSwap");
+
+    let timer = tree.load("t.timer");
+    assert_eq!(timer.notices[0].kind, NoticeKind::Unknown);
+
+    // Every permyriad value 0..=10000 round-trips cleanly through u32 scaling.
+    for p in 0..=10_000 {
+        assert_eq!(scale_to_permyriad(scale_from_permyriad(p)), p);
+    }
+    assert_eq!(permyriad("0%"), Some(0));
+    assert_eq!(permyriad("100%"), Some(10_000));
+    assert_eq!(permyriad("100.00%"), Some(10_000));
+    assert_eq!(permyriad("100.01%"), None);
+}
+
+#[test]
+fn managed_oom_properties_appear_in_show() {
+    let mut world = World::new(&[
+        ("plain.slice", "[Unit]\nDefaultDependencies=no\n[Slice]\n"),
+        (
+            "watched.slice",
+            "[Unit]\nDefaultDependencies=no\n[Slice]\n\
+             ManagedOOMSwap=kill\n\
+             ManagedOOMMemoryPressure=kill\n\
+             ManagedOOMMemoryPressureLimit=50%\n\
+             ManagedOOMMemoryPressureDurationSec=20s\n\
+             ManagedOOMPreference=omit\n",
+        ),
+    ]);
+    world.start("plain.slice");
+    world.start("watched.slice");
+    let prop = |world: &World, unit: &str, key: &str| {
+        world
+            .manager
+            .properties(world.id(unit))
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+            .unwrap()
+    };
+    assert_eq!(prop(&world, "plain.slice", "ManagedOOMSwap"), "auto");
+    assert_eq!(
+        prop(&world, "plain.slice", "ManagedOOMMemoryPressure"),
+        "auto"
+    );
+    assert_eq!(
+        prop(&world, "plain.slice", "ManagedOOMMemoryPressureLimit"),
+        "0"
+    );
+    assert_eq!(
+        prop(
+            &world,
+            "plain.slice",
+            "ManagedOOMMemoryPressureDurationUSec"
+        ),
+        "[not set]"
+    );
+    assert_eq!(prop(&world, "plain.slice", "ManagedOOMPreference"), "none");
+
+    assert_eq!(prop(&world, "watched.slice", "ManagedOOMSwap"), "kill");
+    assert_eq!(
+        prop(&world, "watched.slice", "ManagedOOMMemoryPressure"),
+        "kill"
+    );
+    assert_eq!(
+        prop(&world, "watched.slice", "ManagedOOMMemoryPressureLimit"),
+        (u32::MAX / 2 + 1).to_string()
+    );
+    assert_eq!(
+        prop(
+            &world,
+            "watched.slice",
+            "ManagedOOMMemoryPressureDurationUSec"
+        ),
+        "20s"
+    );
+    assert_eq!(
+        prop(&world, "watched.slice", "ManagedOOMPreference"),
+        "omit"
+    );
+    assert_eq!(prop(&world, "watched.slice", "SettingsNotApplied"), "");
+}
+
+#[test]
+fn oom_rules_parse_dedupe_reset_and_skip_invalid() {
+    let parsed = parse("OOMRules=alpha \"beta\" alpha\nOOMRules=beta gamma");
+    assert!(parsed.notices.is_empty(), "{:?}", parsed.notices);
+    assert!(parsed.not_applied().is_empty());
+    assert_eq!(
+        parsed.resources.managed_oom.rules,
+        ["alpha", "beta", "gamma"]
+    );
+
+    // Empty assignment resets the accumulated list.
+    let reset = parse("OOMRules=alpha beta\nOOMRules=\nOOMRules=delta");
+    assert!(reset.notices.is_empty(), "{:?}", reset.notices);
+    assert_eq!(reset.resources.managed_oom.rules, ["delta"]);
+
+    // Unsafe rule names are skipped with a notice while valid ones on the same
+    // line still apply.
+    let partly = parse("OOMRules=good-1 ../bad a/b star* good-2 . .. q?mark br[k");
+    assert_eq!(partly.resources.managed_oom.rules, ["good-1", "good-2"]);
+    assert_eq!(partly.notices.len(), 1);
+    assert_eq!(partly.notices[0].kind, NoticeKind::Invalid);
+    assert_eq!(partly.notices[0].key, "OOMRules");
+
+    // Non-empty OOMRules pulls in systemd-oomd.service when DefaultDependencies=yes.
+    let mut with_defaults = parsed.clone();
+    with_defaults.add_defaults(&|_| false);
+    assert!(with_defaults
+        .deps(Dep::Wants)
+        .iter()
+        .any(|d| d.as_str() == "systemd-oomd.service"));
+    assert!(with_defaults
+        .deps(Dep::After)
+        .iter()
+        .any(|d| d.as_str() == "systemd-oomd.service"));
+
+    // Only Service, Slice and Scope accept OOMRules.
+    let tree = Tree::units(&[
+        ("ruled.slice", "[Slice]\nOOMRules=high-mem"),
+        (
+            "sock.socket",
+            "[Socket]\nListenStream=/run/sock\nOOMRules=high-mem",
+        ),
+        ("t.timer", "[Timer]\nOnBootSec=1\nOOMRules=high-mem"),
+    ]);
+    let slice = tree.load("ruled.slice");
+    assert!(slice.notices.is_empty(), "{:?}", slice.notices);
+    assert_eq!(slice.resources.managed_oom.rules, ["high-mem"]);
+
+    let sock = tree.load("sock.socket");
+    assert!(sock.resources.managed_oom.rules.is_empty());
+    assert_eq!(sock.notices[0].kind, NoticeKind::Invalid);
+    assert_eq!(sock.notices[0].key, "OOMRules");
+
+    let timer = tree.load("t.timer");
+    assert_eq!(timer.notices[0].kind, NoticeKind::Unknown);
 }

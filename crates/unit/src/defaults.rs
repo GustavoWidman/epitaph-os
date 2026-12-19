@@ -120,6 +120,11 @@ impl Unit {
         if defaults && matches!(self.name.kind(), Kind::Target | Kind::Slice | Kind::Scope) {
             self.until_shutdown();
         }
+        if defaults && self.can_set_managed_oom() && self.resources.managed_oom.is_monitored() {
+            let oomd = Name::new("systemd-oomd.service");
+            self.add_dep(Dep::Wants, oomd.clone());
+            self.add_dep(Dep::After, oomd);
+        }
         for path in paths {
             self.add_mounts(&path, Dep::Requires, exists);
         }
