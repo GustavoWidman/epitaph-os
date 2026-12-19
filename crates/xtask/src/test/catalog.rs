@@ -943,6 +943,16 @@ pub(crate) struct Suites {
 }
 
 impl Suites {
+    /// Keep the socket timings out of ordinary test boots. The profiler
+    /// and the benchmark runner use the same guest executable.
+    pub(crate) fn for_filters(filters: &[String]) -> Result<Self, String> {
+        let mut suites = Self::load()?;
+        if filters == ["nixos::unix_ipc"] {
+            suites.nixos.push(UserTest::Program("unix_ipc".into()));
+        }
+        Ok(suites)
+    }
+
     pub(crate) fn load() -> Result<Self, String> {
         let dir = userspace_dir();
         Ok(Self {

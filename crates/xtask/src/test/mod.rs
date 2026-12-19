@@ -183,7 +183,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         choice => choice.kernels(),
     };
     let scripts = catalog::scripts()?;
-    let mut suites = catalog::Suites::load()?;
+    let mut suites = catalog::Suites::for_filters(&options.filters)?;
     let cut = options.filters == ["journal-crash"];
     if cut || options.filters == ["journal-reboot"] {
         suites.nixos.push(catalog::UserTest::Script(

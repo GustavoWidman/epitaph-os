@@ -114,6 +114,24 @@ It boots Linux, Epitaph and each kernel named with `--against` in turn for `--ro
 
 A range that overlaps that of the other side is no difference. Linux guards system calls and switches against the side channels of CPUs, which costs it time and which Epitaph does not do: `--linux-options mitigations=off` compares like with like.
 
+### Unix sockets
+
+```sh
+nix develop -c cargo xtask bench nixos::unix_ipc --arch aarch64 --kernel both --rounds 7 --json build/unix-ipc.json
+nix develop -c cargo xtask test nixos::unix_ipc --arch aarch64 --profile
+```
+
+Both commands run the same guest binary. Each boot reports the median of
+1,001 batches of 32 messages of 100 bytes. Times are nanoseconds per call,
+per complete exchange for the datagram round trip and per 32 messages for
+a call to `sendmmsg` or `recvmmsg`. The first two sends use the same bound
+pathname, first with `sendto` and then with `send` after connecting. A second
+thread drains these and the stream writes, or echoes each round trip.
+The other cases fill a socketpair queue and drain it in the same thread,
+timing each direction separately. The control case sends explicit
+credentials and checks both credentials and a timestamp on receipt.
+Use an otherwise idle host for timings and a separate run for the profile.
+
 ### Journal files
 
 The `services`, `nixos` and `server-epitaph` fixtures enable the [journal writer](nixos.md#journal-files). Two separate tests use a fresh system disk on each boot and carry a second ext4 volume and a machine ID from one boot to the next.
