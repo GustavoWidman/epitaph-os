@@ -918,4 +918,516 @@ mod calls {
                 && node.attribute("type") == Some(signature)));
         }
     }
+
+    use unit::load::Files;
+
+    fn settings(items: Vec<(&str, Value)>) -> Value {
+        Array(
+            "(sv)".into(),
+            items
+                .into_iter()
+                .map(|(key, value)| Struct(vec![string(key), Value::Variant(Box::new(value))]))
+                .collect(),
+        )
+    }
+
+    fn start_transient(name: &str, items: Vec<(&str, Value)>, aux: Vec<Value>) -> Message {
+        manager(
+            "StartTransientUnit",
+            vec![
+                string(name),
+                string("replace"),
+                settings(items),
+                Array("(sa(sv))".into(), aux),
+            ],
+        )
+    }
+
+    fn daemon() -> Vec<(&'static str, Value)> {
+        vec![
+            ("DefaultDependencies", Bool(false)),
+            (
+                "ExecStart",
+                Array(
+                    "(sasb)".into(),
+                    vec![Struct(vec![
+                        string("/daemon"),
+                        strings(&["/daemon"]),
+                        Bool(false),
+                    ])],
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn transient_fragment_uses_systemd_sections_escapes_and_resets() {
+        let mut world = World::new(&[("base.target", "[Unit]\nDefaultDependencies=no")]);
+        let settings = vec![
+            ("Description", string("100% ready")),
+            ("DefaultDependencies", Bool(false)),
+            ("Requires", strings(&["base.target"])),
+            ("Wants", strings(&["a.target", "b.target"])),
+            ("After", strings(&["base.target"])),
+            ("Before", strings(&["end.target"])),
+            ("RequiresMountsFor", strings(&["/data", "/other"])),
+            ("Slice", string("work-red-web.slice")),
+            ("KillMode", string("mixed")),
+            ("KillSignal", I32(15)),
+            ("SendSIGHUP", Bool(true)),
+            ("OOMPolicy", string("kill")),
+            ("Delegate", Bool(true)),
+            ("MemoryMax", U64(1 << 20)),
+            ("MemoryHigh", U64(INFINITY)),
+            ("MemoryLow", U64(4096)),
+            ("MemoryMin", U64(0)),
+            ("MemorySwapMax", U64(0)),
+            ("TasksMax", U64(31)),
+            ("CPUWeight", U64(123)),
+            ("CPUQuotaPerSecUSec", U64(123456)),
+            ("CPUQuotaPeriodUSec", U64(25001)),
+            ("IOWeight", U64(123)),
+            ("CPUAccounting", Bool(true)),
+            ("MemoryAccounting", Bool(true)),
+            ("TasksAccounting", Bool(false)),
+            ("IPAccounting", Bool(true)),
+            ("IOAccounting", Bool(false)),
+            ("AllowedCPUs", Bytes(vec![0x87, 1])),
+            ("AllowedMemoryNodes", Bytes(vec![2])),
+            ("DevicePolicy", string("closed")),
+            (
+                "DeviceAllow",
+                Array(
+                    "(ss)".into(),
+                    vec![
+                        Struct(vec![string("/dev/zero"), string("")]),
+                        Struct(vec![string("char-pts"), string("wr")]),
+                    ],
+                ),
+            ),
+            ("Type", string("simple")),
+            ("RemainAfterExit", Bool(false)),
+            ("User", string("user")),
+            ("Group", string("users")),
+            ("WorkingDirectory", string("/srv/%i")),
+            (
+                "Environment",
+                strings(&["TEST=a b", "NAME=%n", "QUOTES=\"", "LANGUAGE=é"]),
+            ),
+            (
+                "ExecStart",
+                Array(
+                    "(sasb)".into(),
+                    vec![Struct(vec![
+                        string("/daemon"),
+                        strings(&["other", "$HOME", "a b", "%n", "a\nb"]),
+                        Bool(true),
+                    ])],
+                ),
+            ),
+            ("CollectMode", string("inactive-or-failed")),
+            ("AddRef", Bool(true)),
+        ];
+        let reply = answer(
+            &mut world,
+            start_transient("sample.service", settings, vec![]),
+        );
+        assert_eq!(reply.header.kind, Kind::MethodReturn, "{reply:?}");
+        // systemd 262 writes the settings in message order and starts a
+        // section only when the next property changes it.
+        assert_eq!(
+            world
+                .tree
+                .read("/run/systemd/transient/sample.service")
+                .unwrap(),
+            r#"# This is a transient unit file, created programmatically via the systemd API. Do not edit.
+[Unit]
+Description=100%% ready
+DefaultDependencies=no
+Requires=base.target
+Wants=a.target
+Wants=b.target
+After=base.target
+Before=end.target
+RequiresMountsFor=/data
+RequiresMountsFor=/other
+
+[Service]
+Slice=work-red-web.slice
+KillMode=mixed
+KillSignal=TERM
+SendSIGHUP=yes
+OOMPolicy=kill
+Delegate=yes
+MemoryMax=1048576
+MemoryHigh=infinity
+MemoryLow=4096
+MemoryMin=0
+MemorySwapMax=0
+TasksMax=31
+CPUWeight=123
+CPUQuota=12.34%
+CPUQuotaPeriodSec=25.001ms
+IOWeight=123
+MemoryAccounting=yes
+TasksAccounting=no
+IPAccounting=yes
+IOAccounting=no
+AllowedCPUs=
+AllowedCPUs=0-2 7-8
+AllowedMemoryNodes=
+AllowedMemoryNodes=1
+DevicePolicy=closed
+DeviceAllow=
+DeviceAllow=char-pts rw
+DeviceAllow=/dev/zero rwm
+Type=simple
+RemainAfterExit=no
+User=user
+Group=users
+WorkingDirectory=/srv/%%i
+Environment="TEST=a b" "NAME=%%n" "QUOTES=\"" "LANGUAGE=\303\251"
+ExecStart=
+ExecStart=-@/daemon "other" "$$HOME" "a b" "%%n" "a\nb"
+
+[Unit]
+CollectMode=inactive-or-failed
+"#
+        );
+        let id = world.id("sample.service");
+        assert_eq!(world.manager.config(id).description, "100% ready");
+        assert_eq!(world.manager.config(id).resources.cpu_quota, 123400);
+        assert_eq!(world.manager.config(id).resources.cpu_period, 25001);
+        for slice in ["work.slice", "work-red.slice", "work-red-web.slice"] {
+            assert_eq!(world.active(slice), unit::manager::Active::Active);
+        }
+        assert_eq!(
+            unit(&world, "sample.service", "Unit")["Transient"],
+            Bool(true)
+        );
+    }
+
+    #[test]
+    fn auxiliary_slice_precedes_the_service_and_survives_reload() {
+        let mut world = World::new(&[]);
+        let mut props = daemon();
+        props.push(("Slice", string("aux.slice")));
+        let slice = Struct(vec![
+            string("aux.slice"),
+            settings(vec![("MemoryMax", U64(1048576)), ("Delegate", Bool(true))]),
+        ]);
+        let call = start_transient("worker.service", props, vec![slice]);
+        let messages = exchange(&mut world, call.clone());
+        let added: Vec<_> = messages
+            .iter()
+            .filter(|m| m.header.field(field::MEMBER) == Some(&string("UnitNew")))
+            .map(|m| m.body[0].clone())
+            .collect();
+        assert_eq!(added.first(), Some(&string("aux.slice")));
+        assert!(added.contains(&string("worker.service")));
+        let pid = world.main_pid("worker.service");
+        assert_eq!(world.tree.read("/run/systemd/transient/aux.slice").unwrap(), "# This is a transient unit file, created programmatically via the systemd API. Do not edit.\n[Slice]\nMemoryMax=1048576\nDelegate=yes\n");
+        error(&mut world, call, Error::UnitExists);
+        world.event(Event::DaemonReload);
+        assert_eq!(world.main_pid("worker.service"), pid);
+        assert!(world
+            .manager
+            .config(world.id("aux.slice"))
+            .resources
+            .delegate
+            .is_some());
+        assert_eq!(unit(&world, "aux.slice", "Unit")["Transient"], Bool(true));
+        assert_eq!(
+            unit(&world, "aux.slice", "Slice")["MemoryMax"],
+            U64(1048576)
+        );
+        assert_eq!(
+            unit(&world, "worker.service", "Unit")["Transient"],
+            Bool(true)
+        );
+    }
+
+    #[test]
+    fn refused_transient_calls_leave_no_files() {
+        let mut world = worker();
+        error(
+            &mut world,
+            start_transient("worker.service", daemon(), vec![]),
+            Error::UnitExists,
+        );
+        for name in [
+            "../other.service",
+            "a.scope",
+            "x.timer",
+            "bad@.service",
+            "x--y.slice",
+        ] {
+            error(
+                &mut world,
+                start_transient(name, daemon(), vec![]),
+                Error::InvalidArgs,
+            );
+        }
+        let aux = Struct(vec![string("aux.slice"), settings(vec![])]);
+        let reply = answer(
+            &mut world,
+            start_transient("new.service", vec![("Unsupported", Bool(false))], vec![aux]),
+        );
+        assert_eq!(
+            reply.header.field(field::ERROR_NAME),
+            Some(&string(Error::PropertyReadOnly.name()))
+        );
+        assert_eq!(
+            reply.body,
+            [string(
+                "Cannot set property Unsupported, or unknown property."
+            )]
+        );
+        for item in [
+            ("Description", string("a\n[Service]\nExecStart=/other")),
+            ("MemoryMax", I32(4096)),
+            ("Slice", string("../x.slice")),
+            (
+                "ExecStart",
+                Array(
+                    "(sasb)".into(),
+                    vec![Struct(vec![string("/bad"), strings(&[]), Bool(true)])],
+                ),
+            ),
+        ] {
+            error(
+                &mut world,
+                start_transient("new.service", vec![item], vec![]),
+                Error::InvalidArgs,
+            );
+        }
+        assert!(world.tree.list("/run/systemd/transient").is_empty());
+    }
+
+    #[test]
+    fn extended_commands_and_collection_after_the_job() {
+        let mut world = World::new(&[]);
+        let call = start_transient(
+            "worker.service",
+            vec![
+                ("DefaultDependencies", Bool(false)),
+                (
+                    "ExecStartEx",
+                    Array(
+                        "(sasas)".into(),
+                        vec![Struct(vec![
+                            string("/daemon"),
+                            strings(&["/daemon", "$X"]),
+                            strings(&["no-env-expand", "ignore-failure"]),
+                        ])],
+                    ),
+                ),
+            ],
+            vec![],
+        );
+        let path = "/run/systemd/transient/worker.service";
+        for _ in 0..2 {
+            let reply = answer(&mut world, call.clone());
+            assert_eq!(reply.header.kind, Kind::MethodReturn);
+            assert!(world
+                .tree
+                .read(path)
+                .unwrap()
+                .ends_with("ExecStart=\nExecStart=-:\"/daemon\" \"$X\"\n"));
+            let name = string("worker.service");
+            let messages = exchange(
+                &mut world,
+                manager("KillUnit", vec![name.clone(), string("main"), I32(15)]),
+            );
+            assert!(messages
+                .iter()
+                .any(|msg| msg.header.kind == Kind::MethodReturn));
+            world.settle();
+            assert!(world.tree.read(path).is_none());
+            assert!(world.manager.find(&Name::new("worker.service")).is_none());
+            world.event(Event::DaemonReload);
+        }
+    }
+
+    #[test]
+    fn references_belong_to_the_caller_and_drop_on_disconnect() {
+        let mut world = World::new(&[]);
+        let mut props = daemon();
+        props.push(("AddRef", Bool(true)));
+        let name = Name::new("worker.service");
+        let start = start_transient(name.as_str(), props, vec![]);
+        answer(&mut world, start.clone());
+        let method = |member| Message::method_call(88, WORKER, member).interface(UNIT);
+        answer(&mut world, method("Ref"));
+        world.exit(name.as_str(), Exit::SUCCESS);
+        world.event(Event::Reference {
+            client: 45,
+            name: name.clone(),
+            add: true,
+        });
+        answer(&mut world, method("Unref"));
+        answer(
+            &mut world,
+            manager("UnrefUnit", vec![string(name.as_str())]),
+        );
+        error(&mut world, method("Unref"), Error::NotReferenced);
+        assert!(world.manager.find(&name).is_some());
+        world.manager.disconnect(45);
+        let mut signals = Vec::new();
+        world.observe(Event::Tick, |m, action| {
+            signals.extend(m.bus_signals(action))
+        });
+        assert!(signals.iter().any(|m| m.header.field(field::MEMBER)
+            == Some(&string("UnitRemoved"))
+            && m.body == [string(name.as_str()), unit_path(&name)]));
+        assert!(world.manager.find(&name).is_none());
+        answer(&mut world, start);
+        world.manager.disconnect(31);
+        world.event(Event::Tick);
+        assert!(world.manager.find(&name).is_some());
+        world.exit(name.as_str(), Exit::SUCCESS);
+        assert!(world.manager.find(&name).is_none());
+    }
+
+    #[test]
+    fn failed_units_follow_collect_mode() {
+        for collect in [true, false] {
+            let mut world = World::new(&[]);
+            let mut props = daemon();
+            if collect {
+                props.push(("CollectMode", string("inactive-or-failed")));
+            }
+            answer(&mut world, start_transient("worker.service", props, vec![]));
+            world.exit("worker.service", Exit::Status(1));
+            assert_eq!(
+                world.manager.find(&Name::new("worker.service")).is_none(),
+                collect
+            );
+            world.event(Event::ResetFailed(vec![]));
+            assert!(world.manager.find(&Name::new("worker.service")).is_none());
+        }
+    }
+
+    #[test]
+    fn set_properties_rereads_only_its_unit_and_reapplies_limits() {
+        for (runtime, dir) in [
+            (true, "/run/systemd/system.control"),
+            (false, "/etc/systemd/system.control"),
+        ] {
+            let mut world = worker();
+            world.start("worker.service");
+            let pid = world.main_pid("worker.service");
+            let props = settings(vec![
+                ("MemoryMax", U64(1048576)),
+                ("CPUQuotaPerSecUSec", U64(500000)),
+            ]);
+            let reply = answer(
+                &mut world,
+                manager(
+                    "SetUnitProperties",
+                    vec![string("worker.service"), Bool(runtime), props],
+                ),
+            );
+            assert_eq!(reply.header.kind, Kind::MethodReturn);
+            assert_eq!(world.main_pid("worker.service"), pid);
+            let limits = &world.limited.last().unwrap().1;
+            assert_eq!(limits.memory_max, 1048576);
+            assert_eq!(limits.cpu_quota, 500000);
+            let path = format!("{dir}/worker.service.d/50-CPUQuota.conf");
+            assert_eq!(world.tree.read(&path).unwrap(), "# This is a drop-in unit file extension, created via \"systemctl set-property\"\n# or an equivalent operation. Do not edit.\n[Service]\nCPUQuota=50.00%\n");
+            world.event(Event::DaemonReload);
+            assert_eq!(
+                world
+                    .manager
+                    .config(world.id("worker.service"))
+                    .resources
+                    .memory_max,
+                1048576
+            );
+        }
+    }
+
+    #[test]
+    fn transient_drop_ins_are_collected_with_the_fragment() {
+        let mut world = World::new(&[]);
+        answer(
+            &mut world,
+            start_transient("worker.service", daemon(), vec![]),
+        );
+        let set = |items| {
+            Message::method_call(88, WORKER, "SetProperties")
+                .interface(UNIT)
+                .body(vec![Bool(false), settings(items)])
+        };
+        error(
+            &mut world,
+            set(vec![("MemoryHigh", U64(65536)), ("ExecStart", Bool(true))]),
+            Error::PropertyReadOnly,
+        );
+        let dir = "/run/systemd/transient/worker.service.d";
+        assert!(world.tree.list(dir).is_empty());
+        let reply = answer(&mut world, set(vec![("MemoryHigh", U64(65536))]));
+        assert_eq!(reply.header.kind, Kind::MethodReturn);
+        assert_eq!(world.tree.list(dir), ["50-MemoryHigh.conf"]);
+        world.exit("worker.service", Exit::SUCCESS);
+        assert!(world.tree.list(dir).is_empty());
+    }
+
+    #[test]
+    fn control_directories_win_even_during_a_property_change() {
+        let mut world = worker();
+        let name = "worker.service";
+        world.tree.file(
+            "/run/systemd/transient/worker.service.d/50-MemoryMax.conf",
+            "[Service]\nMemoryMax=1M",
+        );
+        world.tree.unit(
+            "worker.service.d/50-MemoryMax.conf",
+            "[Service]\nMemoryMax=2M",
+        );
+        world.start(name);
+        let id = world.id(name);
+        assert_eq!(world.manager.config(id).resources.memory_max, 1 << 20);
+        for (runtime, limit, expected) in [(true, 3, 3), (false, 4, 4), (true, 5, 4)] {
+            let reply = answer(
+                &mut world,
+                manager(
+                    "SetUnitProperties",
+                    vec![
+                        string(name),
+                        Bool(runtime),
+                        settings(vec![("MemoryMax", U64(limit << 20))]),
+                    ],
+                ),
+            );
+            assert_eq!(reply.header.kind, Kind::MethodReturn);
+            assert_eq!(
+                world.manager.config(id).resources.memory_max,
+                expected << 20
+            );
+            assert_eq!(world.limited.last().unwrap().1.memory_max, expected << 20);
+        }
+    }
+
+    #[test]
+    fn a_missing_dependency_can_become_transient_and_outlive_its_process() {
+        let mut world = World::new(&[]);
+        let dependency = Name::new("helper.service");
+        let old = world.manager.look_up(&dependency);
+        let mut props = daemon();
+        props.push(("Requires", strings(&[dependency.as_str()])));
+        let aux = Struct(vec![string(dependency.as_str()), settings(daemon())]);
+        let reply = answer(
+            &mut world,
+            start_transient("worker.service", props, vec![aux]),
+        );
+        assert_eq!(reply.header.kind, Kind::MethodReturn);
+        assert_eq!(world.id(dependency.as_str()), old);
+        world.exit(dependency.as_str(), Exit::SUCCESS);
+        assert_eq!(world.manager.find(&dependency), Some(old));
+        world.exit("worker.service", Exit::SUCCESS);
+        assert_eq!(world.manager.find(&dependency), None);
+        world.event(Event::DaemonReload);
+        assert_eq!(world.manager.find(&dependency), None);
+    }
 }
