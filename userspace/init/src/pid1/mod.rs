@@ -310,8 +310,8 @@ impl Init {
         sys::set_option(&notify, libc::SOL_SOCKET, libc::SO_PASSCRED, 1)?;
         self.add(Source::Notify(notify))?;
         let endpoints = Endpoints::open()?;
-        self.log.syslog_token = self.add(Source::Syslog(endpoints.syslog))?;
-        self.add(Source::Native(endpoints.native))?;
+        self.add(Source::Syslog(endpoints.syslog))?;
+        self.log.native_token = self.add(Source::Native(endpoints.native))?;
         self.add(Source::Streams(endpoints.streams))?;
         if let Some(kernel) = log::open_kernel() {
             self.add(Source::Kernel(kernel))?;
@@ -390,7 +390,7 @@ impl Init {
             .into_iter()
             .chain(self.bus.deadline())
             .min();
-        let timeout = match (self.events.is_empty(), deadline) {
+        let timeout = match (self.events.is_empty() && !self.log.pending(), deadline) {
             (false, _) => 0,
             (true, None) => -1,
             (true, Some(at)) => {
@@ -399,6 +399,11 @@ impl Init {
             }
         };
         let mut ready = self.epoll.wait(timeout);
+        // A native packet may still have records after its fd goes quiet.
+        let native = self.log.native_token;
+        if self.log.pending() && !ready.iter().any(|&(token, _)| token == native) {
+            ready.push((native, libc::EPOLLIN as u32));
+        }
         self.expire_bus();
         ready.sort_by_key(|(token, _)| self.sources.get(token).map_or(u8::MAX, Source::rank));
         // What is due does not wait for everybody else to fall silent.
@@ -491,9 +496,9 @@ impl Init {
                 } = self;
                 let unit_of = |pid| unit_behind(children, manager, pid);
                 for _ in 0..64 {
-                    let any = match token == log.syslog_token {
-                        true => log.read_syslog(fd, &unit_of),
-                        false => log.read_native(fd, &unit_of),
+                    let any = match token == log.native_token {
+                        true => log.read_native(fd, &unit_of),
+                        false => log.read_syslog(fd, &unit_of),
                     };
                     if !any {
                         break;

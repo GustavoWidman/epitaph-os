@@ -42,3 +42,34 @@ same "nothing past the end" "$(journalctl -p err -u talk --after-cursor="$cursor
 systemctl start talk.service
 until_ sh -c "journalctl -p err -u talk --after-cursor='$cursor' -o cat | grep -q grave"
 same "one new entry" "$(journalctl -p err -u talk --after-cursor="$cursor" -o cat)" grave
+
+# The notice precedes the first accepted line in the next interval.
+cat > /run/systemd/system/limited-log.service <<'UNIT'
+[Service]
+Type=oneshot
+LogRateLimitIntervalSec=100ms
+LogRateLimitBurst=1
+ExecStart=/bin/sh -c 'echo first; echo second; sleep 0.3; echo third'
+SyslogIdentifier=limited-log
+UNIT
+systemctl daemon-reload
+systemctl start limited-log
+same "rate limited output" "$(journalctl -t limited-log -o cat)" "first
+third"
+journalctl -u limited-log -o cat | grep -qx 'Suppressed 1 messages from limited-log.service' ||
+    fail "missing suppression notice"
+
+# A sender cannot claim another unit, even with UNIT or _PID.
+cat > /run/systemd/system/records.service <<'UNIT'
+[Service]
+Type=oneshot
+User=user
+ExecStart=/usr/lib/epitaph/peer journal
+UNIT
+systemctl daemon-reload
+systemctl start records.service
+until_ sh -c 'journalctl -t records -o json | grep -Fq "\"MESSAGE\":[97,10,0,98]"'
+journalctl -t records -o json > /tmp/records
+same "complete records" "$(wc -l < /tmp/records)" 131
+same "authenticated uid" "$(grep -c '"_UID":"1000"' /tmp/records)" 131
+same "claimed unit" "$(journalctl -u talk -t records -o json)" ""

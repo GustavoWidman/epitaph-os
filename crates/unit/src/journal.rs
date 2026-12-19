@@ -13,18 +13,105 @@ use crate::value::{Usec, SEC};
 /// The longest message kept; the rest of a longer one is cut off.
 pub const LINE_MAX: usize = 48 * 1024;
 
-/// What an entry costs beyond its message.
-const OVERHEAD: usize = 128;
+/// The credentials delivered by the socket, independent of any textual tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sender {
+    pub pid: Pid,
+    pub uid: u32,
+    pub gid: u32,
+}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Origin {
+    Manager,
+    Process(Sender),
+    #[default]
+    Unknown,
+}
+
+impl Origin {
+    fn sender(self) -> Option<Sender> {
+        match self {
+            Self::Manager => Some(Sender {
+                pid: 1,
+                uid: 0,
+                gid: 0,
+            }),
+            Self::Process(sender) => Some(sender),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// The part kept for status, the console and the in-memory reader.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     pub clock: Clock,
     pub priority: u8,
+    /// The sender's unit, or the unit a manager message concerns.
     pub unit: Option<Rc<str>>,
     pub identifier: Option<Rc<str>>,
-    pub pid: Option<Pid>,
+    pub origin: Origin,
+    pub syslog_pid: Option<Pid>,
+    pub facility: Option<u16>,
     pub transport: Transport,
     pub message: Vec<u8>,
+}
+
+/// Native fields borrow the input through admission. For other transports
+/// the entry itself holds the full message until it goes into the ring.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Record<'a> {
+    pub entry: Entry,
+    native: Vec<(&'a str, &'a [u8])>,
+}
+
+impl From<Entry> for Record<'_> {
+    fn from(entry: Entry) -> Self {
+        Self {
+            entry,
+            native: Vec::new(),
+        }
+    }
+}
+
+impl Record<'_> {
+    /// Visits each field in full, including multiple values of a name.
+    pub fn fields(&self, mut emit: impl FnMut(&str, &[u8])) {
+        let entry = &self.entry;
+        for &(name, value) in &self.native {
+            emit(name, value);
+        }
+        if self.native.is_empty() {
+            emit("MESSAGE", &entry.message);
+            if let Some(name) = &entry.identifier {
+                emit("SYSLOG_IDENTIFIER", name.as_bytes());
+            }
+            if let Some(pid) = entry.syslog_pid {
+                emit("SYSLOG_PID", pid.to_string().as_bytes());
+            }
+            if let Some(facility) = entry.facility {
+                emit("SYSLOG_FACILITY", facility.to_string().as_bytes());
+            }
+        }
+        if !self.native.iter().any(|(name, _)| *name == "PRIORITY") {
+            emit("PRIORITY", entry.priority.to_string().as_bytes());
+        }
+        emit("_TRANSPORT", entry.transport.name().as_bytes());
+        if let Some(sender) = entry.origin.sender() {
+            emit("_PID", sender.pid.to_string().as_bytes());
+            emit("_UID", sender.uid.to_string().as_bytes());
+            emit("_GID", sender.gid.to_string().as_bytes());
+        }
+        if entry.origin == Origin::Manager {
+            emit("_SYSTEMD_UNIT", b"init.scope");
+            if let Some(unit) = &entry.unit {
+                emit("UNIT", unit.as_bytes());
+            }
+        } else if let Some(unit) = &entry.unit {
+            emit("_SYSTEMD_UNIT", unit.as_bytes());
+        }
+    }
 }
 
 /// The way an entry came, as `_TRANSPORT` names it.
@@ -56,9 +143,9 @@ impl Entry {
             priority,
             unit,
             identifier: Some("systemd".into()),
-            pid: Some(1),
-            transport: Transport::Journal,
+            origin: Origin::Manager,
             message: message.into_bytes(),
+            ..Default::default()
         }
     }
 
@@ -79,14 +166,25 @@ impl Entry {
             return;
         }
         self.identifier = Some(name.into());
-        self.pid = pid;
+        self.syslog_pid = pid;
         let space = self.message.get(end + 1) == Some(&b' ');
         self.message.drain(..end + 1 + usize::from(space));
     }
 
     fn cost(&self) -> usize {
-        OVERHEAD + self.message.len()
+        // Charge shared names to every entry, including both Rc headers.
+        let name = |name: &Rc<str>| name.len() + 2 * size_of::<usize>();
+        size_of::<Self>()
+            + self.message.capacity()
+            + self.unit.as_ref().map_or(0, name)
+            + self.identifier.as_ref().map_or(0, name)
     }
+}
+
+enum Admission {
+    Suppressed,
+    Accepted,
+    WithNotice(Entry),
 }
 
 /// What a unit added since `since`.
@@ -105,8 +203,8 @@ const COUNTED: usize = 512;
 /// number of its own, counted from the first one ever added.
 pub struct Journal {
     entries: VecDeque<Entry>,
-    /// The number of the oldest entry kept.
-    first: u64,
+    /// Zero-based cursor position of the next commit, independent of eviction.
+    next: u64,
     bytes: usize,
     limit: usize,
     added: HashMap<Rc<str>, Added>,
@@ -116,7 +214,7 @@ impl Journal {
     pub fn new(limit: usize) -> Journal {
         Journal {
             entries: VecDeque::new(),
-            first: 0,
+            next: 0,
             bytes: 0,
             limit,
             added: HashMap::new(),
@@ -137,18 +235,31 @@ impl Journal {
         }
     }
 
-    /// Counts an entry against its unit's rate. Returns whether it may be
-    /// added. The first that may be after others were refused has a note of
-    /// how many put before it. What the manager says is not counted.
-    pub fn admits(&mut self, entry: &Entry) -> bool {
-        let Some(unit) = entry.unit.as_ref().filter(|_| entry.pid != Some(1)) else {
-            return true;
+    /// An admitted record can have a suppression notice immediately before it.
+    /// Both go through the same handoff, with independent sequence numbers.
+    pub fn submit(&mut self, record: Record<'_>, mut handoff: impl FnMut(u64, &Record<'_>)) {
+        match self.admit(&record.entry) {
+            Admission::Suppressed => return,
+            Admission::Accepted => {}
+            Admission::WithNotice(note) => self.commit(note.into(), &mut handoff),
+        }
+        self.commit(record, &mut handoff);
+    }
+
+    fn admit(&mut self, entry: &Entry) -> Admission {
+        let Some(unit) = entry
+            .unit
+            .as_ref()
+            .filter(|_| entry.origin != Origin::Manager)
+        else {
+            return Admission::Accepted;
         };
         let now = entry.clock.monotonic;
         if !self.added.contains_key(unit) {
             if self.added.len() >= COUNTED {
                 self.added.retain(|_, added| {
-                    added.rate != LogRate::default() || now - added.since < added.rate.interval
+                    added.rate != LogRate::default()
+                        || now.saturating_sub(added.since) < added.rate.interval
                 });
             }
             self.added.insert(unit.clone(), Added::default());
@@ -156,8 +267,9 @@ impl Journal {
         let added = self.added.get_mut(unit).expect("inserted above");
         let LogRate { interval, burst } = added.rate;
         if interval == 0 || burst == 0 {
-            return true;
+            return Admission::Accepted;
         }
+        let mut admission = Admission::Accepted;
         if added.count == 0 || now.saturating_sub(added.since) >= interval {
             added.since = now;
             added.count = 0;
@@ -166,19 +278,24 @@ impl Journal {
                 let text = format!("Suppressed {refused} messages from {unit}");
                 let mut note = Entry::manager(Some(unit.clone()), 4, text);
                 note.clock = entry.clock;
-                self.add(note);
+                admission = Admission::WithNotice(note);
             }
         }
-        let added = self.added.get_mut(unit).expect("inserted above");
         if added.count >= burst {
-            added.refused += 1;
-            return false;
+            added.refused = added.refused.saturating_add(1);
+            return Admission::Suppressed;
         }
         added.count += 1;
-        true
+        admission
     }
 
-    pub fn add(&mut self, mut entry: Entry) {
+    fn commit(&mut self, record: Record<'_>, handoff: &mut impl FnMut(u64, &Record<'_>)) {
+        let Some(sequence) = self.next.checked_add(1) else {
+            return;
+        };
+        self.next = sequence;
+        handoff(sequence, &record);
+        let mut entry = record.entry;
         entry.message.truncate(LINE_MAX);
         entry.message.shrink_to_fit();
         self.bytes += entry.cost();
@@ -186,17 +303,16 @@ impl Journal {
         while self.bytes > self.limit && self.entries.len() > 1 {
             let oldest = self.entries.pop_front().expect("more than one entry");
             self.bytes -= oldest.cost();
-            self.first += 1;
         }
     }
 
     /// The numbers of the entries kept.
     pub fn range(&self) -> std::ops::Range<u64> {
-        self.first..self.first + self.entries.len() as u64
+        self.next - self.entries.len() as u64..self.next
     }
 
     pub fn get(&self, number: u64) -> Option<&Entry> {
-        let index = number.checked_sub(self.first)?;
+        let index = number.checked_sub(self.range().start)?;
         self.entries.get(usize::try_from(index).ok()?)
     }
 
@@ -375,7 +491,7 @@ impl Output {
             " {hostname} {}",
             entry.identifier.as_deref().unwrap_or("unknown")
         );
-        if let Some(pid) = entry.pid {
+        if let Some(pid) = entry.origin.sender().map(|s| s.pid).or(entry.syslog_pid) {
             let _ = write!(out, "[{pid}]");
         }
         out.push_str(": ");
@@ -423,10 +539,15 @@ fn json(entry: &Entry, hostname: &str, boot_id: &str, number: u64, all: bool, ou
     let realtime = entry.clock.realtime.to_string();
     let monotonic = entry.clock.monotonic.to_string();
     let priority = entry.priority.to_string();
-    let pid = entry.pid.map(|pid| pid.to_string());
+    let sender = entry.origin.sender();
+    let pid = sender.map(|s| s.pid.to_string());
+    let uid = sender.map(|s| s.uid.to_string());
+    let gid = sender.map(|s| s.gid.to_string());
+    let tag_pid = entry.syslog_pid.map(|pid| pid.to_string());
+    let facility = entry.facility.map(|f| f.to_string());
     let cursor = cursor(boot_id, number, entry.clock);
     let seq = (number + 1).to_string();
-    let manager = entry.pid == Some(1);
+    let manager = entry.origin == Origin::Manager;
     let fields = [
         ("__CURSOR", Some(cursor.as_str())),
         ("__SEQNUM", Some(seq.as_str())),
@@ -447,7 +568,11 @@ fn json(entry: &Entry, hostname: &str, boot_id: &str, number: u64, all: bool, ou
         ),
         ("UNIT", entry.unit.as_deref().filter(|_| manager)),
         ("SYSLOG_IDENTIFIER", entry.identifier.as_deref()),
+        ("SYSLOG_PID", tag_pid.as_deref()),
+        ("SYSLOG_FACILITY", facility.as_deref()),
         ("_PID", pid.as_deref()),
+        ("_UID", uid.as_deref()),
+        ("_GID", gid.as_deref()),
     ];
     let present = fields
         .iter()
@@ -510,7 +635,7 @@ fn quote(text: &str, out: &mut String) {
 
 /// Takes a `<n>` priority, or a syslog facility and priority, off the front
 /// of a line.
-pub fn prefixed(line: &[u8]) -> (Option<u8>, &[u8]) {
+pub fn prefixed(line: &[u8]) -> (Option<u16>, &[u8]) {
     let parse = || {
         let line = line.strip_prefix(b"<")?;
         let end = line.iter().take(4).position(|b| *b == b'>')?;
@@ -519,7 +644,7 @@ pub fn prefixed(line: &[u8]) -> (Option<u8>, &[u8]) {
             return None;
         }
         let number = std::str::from_utf8(number).ok()?.parse::<u16>().ok()?;
-        Some((Some((number & 7) as u8), rest))
+        Some((Some(number), rest))
     };
     parse().unwrap_or((None, line))
 }
@@ -536,12 +661,11 @@ pub fn syslog(datagram: &[u8]) -> Entry {
     let rest = without_date(rest);
     let mut entry = Entry {
         clock: Clock::default(),
-        priority: priority.unwrap_or(5),
-        unit: None,
-        identifier: None,
-        pid: None,
+        priority: (priority.unwrap_or(5) & 7) as u8,
+        facility: priority.map(|p| p >> 3),
         transport: Transport::Syslog,
         message: rest.to_vec(),
+        ..Default::default()
     };
     entry.take_tag();
     entry
@@ -567,9 +691,10 @@ pub fn kernel(message: &[u8]) -> Option<(u64, Entry)> {
         priority: (priority & 7) as u8,
         unit: None,
         identifier: is_kernels.then(|| "kernel".into()),
-        pid: None,
+        facility: Some(priority >> 3),
         transport: Transport::Kernel,
         message: unescape(text.split('\n').next()?),
+        ..Default::default()
     };
     if !is_kernels {
         entry.take_tag();
@@ -612,51 +737,62 @@ fn without_date(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// Reads a message of journald's own protocol: fields as `KEY=value` lines,
-/// or as `KEY`, a newline, the length in eight bytes and the value. `None` if
-/// it is malformed or has no `MESSAGE`.
-///
-/// `trusted` is whether the sender may speak for a unit, with `UNIT=`.
-pub fn native(datagram: &[u8], trusted: bool) -> Option<Entry> {
+/// Reads one native record and leaves the following records for later.
+/// A broken length or terminator makes the rest of the packet unusable.
+pub fn native(mut rest: &[u8]) -> Option<(Record<'_>, &[u8])> {
+    let mut native = Vec::new();
+    let mut count = 0;
     let mut entry = Entry {
-        clock: Clock::default(),
         priority: 6,
-        unit: None,
-        identifier: None,
-        pid: None,
-        transport: Transport::Journal,
-        message: Vec::new(),
+        ..Default::default()
     };
-    let mut found = false;
-    let mut rest = datagram;
     while !rest.is_empty() {
-        let end = rest.iter().position(|byte| *byte == b'\n');
-        let line = &rest[..end.unwrap_or(rest.len())];
-        rest = end.map_or(&[], |end| &rest[end + 1..]);
+        let end = rest.iter().position(|byte| *byte == b'\n')?;
+        let line = &rest[..end];
+        rest = &rest[end + 1..];
+        if line.is_empty() {
+            if !native.is_empty() {
+                break;
+            }
+            count = 0;
+            continue;
+        }
+        count += 1;
+        if count > 1024 {
+            return None;
+        }
         let (key, value) = match line.iter().position(|byte| *byte == b'=') {
             Some(at) => (&line[..at], &line[at + 1..]),
-            None if line.is_empty() => continue,
             None => {
                 let (length, after) = rest.split_first_chunk::<8>()?;
                 let length = usize::try_from(u64::from_le_bytes(*length)).ok()?;
-                let value = after.get(..length)?;
-                rest = after.get(length + 1..).unwrap_or(&[]);
+                let (value, after) = after.split_at_checked(length)?;
+                rest = after.strip_prefix(b"\n")?;
                 (line, value)
             }
         };
-        let text = || String::from_utf8_lossy(value).into_owned();
-        match key {
-            b"MESSAGE" => {
-                entry.message = value.to_vec();
-                found = true;
+        if !(1..=64).contains(&key.len())
+            || !key[0].is_ascii_uppercase()
+            || !key
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+        {
+            continue;
+        }
+        let name = std::str::from_utf8(key).ok()?;
+        match name {
+            "MESSAGE" => entry.message = value[..value.len().min(LINE_MAX)].to_vec(),
+            "PRIORITY" => {
+                if let [level @ b'0'..=b'9'] = value {
+                    entry.priority = (level - b'0') & 7;
+                }
             }
-            b"PRIORITY" => entry.priority = text().parse().ok().filter(|level| *level < 8)?,
-            b"SYSLOG_IDENTIFIER" => entry.identifier = Some(text().into()),
-            b"UNIT" if trusted => entry.unit = Some(text().into()),
+            "SYSLOG_IDENTIFIER" => entry.identifier = Some(String::from_utf8_lossy(value).into()),
             _ => {}
         }
+        native.push((name, value));
     }
-    found.then_some(entry)
+    (!native.is_empty()).then_some((Record { entry, native }, rest))
 }
 
 /// The lines of a byte stream such as a service's output.
@@ -696,6 +832,7 @@ pub struct StreamHeader {
     pub identifier: Option<String>,
     pub unit: Option<String>,
     pub priority: u8,
+    pub facility: Option<u16>,
     /// Lines may begin with a priority of their own.
     pub prefixed: bool,
 }
@@ -710,12 +847,13 @@ impl StreamHeader {
         };
         let text = |text: &String| Some(text.clone()).filter(|text| !text.is_empty());
         // The user manager sends the facility and level together. As in
-        // journald-stream.c, accept up to 999. Our journal keeps only the level.
+        // journald-stream.c, accept up to 999.
         let priority = priority.parse::<u16>().ok().filter(|level| *level <= 999)?;
         Some(StreamHeader {
             identifier: text(identifier),
             unit: text(unit),
             priority: (priority & 7) as u8,
+            facility: (priority > 7).then_some(priority >> 3),
             prefixed: prefixed != "0",
         })
     }
