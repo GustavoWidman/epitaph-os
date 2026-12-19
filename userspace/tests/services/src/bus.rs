@@ -65,6 +65,10 @@ impl Peer {
     fn call(&mut self, call: Message) -> io::Result<Message> {
         self.0
             .write_all(&call.encode(Limits::default()).map_err(protocol)?)?;
+        self.reply(&call)
+    }
+
+    fn reply(&mut self, call: &Message) -> io::Result<Message> {
         loop {
             let reply = self.receive()?;
             if reply.header.kind != Kind::Signal {
@@ -244,6 +248,10 @@ pub fn transient(in_slice: bool) -> io::Result<()> {
         return Err(io::Error::other(format!("StartTransientUnit: {reply:?}")));
     };
     peer.completed(job, name)?;
+    removed(&mut peer, name)
+}
+
+fn removed(peer: &mut Peer, name: &str) -> io::Result<()> {
     loop {
         let message = peer.receive()?;
         if message.header.field(field::MEMBER) == Some(&string("UnitRemoved"))
@@ -270,4 +278,100 @@ pub fn set_properties() -> io::Result<()> {
         return Err(io::Error::other(format!("SetUnitProperties: {reply:?}")));
     }
     Ok(())
+}
+
+/// The client stays outside the scope so it can check the child's exit
+/// and the manager's final broadcast on the same connection.
+pub fn scope(mode: &str) -> io::Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    let mut peer = Peer::connect()?;
+    let name = "test-1.scope";
+    let slice = "test-1.slice";
+    let path = "/test.slice/test-1.slice";
+    let sleeper = || Command::new("/bin/sleep").arg("60").spawn();
+    let mut child = sleeper()?;
+    let pid = child.id();
+    let mut settings = vec![
+        ("Slice", string(slice)),
+        ("Delegate", Value::Bool(mode == "attach")),
+    ];
+    if mode == "scope-pidfd" {
+        settings.push(("PIDFDs", Array("h".into(), vec![Value::UnixFd(0)])));
+    } else {
+        settings.push(("PIDs", Array("u".into(), vec![U32(pid)])));
+    }
+    let aux = Value::Struct(vec![
+        string(slice),
+        properties(vec![("MemoryMax", Value::U64(64 << 20))]),
+    ]);
+    let method = |serial, member| Message::method_call(serial, ROOT, member).interface(MANAGER);
+    let start = method(1, "StartTransientUnit").body(vec![
+        string(name),
+        string("replace"),
+        properties(settings),
+        Array("(sa(sv))".into(), vec![aux]),
+    ]);
+    let reply = if mode == "scope-pidfd" {
+        let call = start.unix_fds(1);
+        let bytes = call
+            .encode(Limits {
+                max_fds: 1,
+                ..Limits::default()
+            })
+            .map_err(protocol)?;
+        let fd =
+            cases::supervise::pidfd_open(pid as i32, 0).map_err(io::Error::from_raw_os_error)?;
+        let sent = super::send_fd(&peer.0, &bytes[..1], fd);
+        cases::supervise::close(fd);
+        sent?;
+        peer.0.write_all(&bytes[1..])?;
+        peer.reply(&call)?
+    } else {
+        peer.call(start)?
+    };
+    let [job @ ObjectPath(_)] = reply.body.as_slice() else {
+        return Err(io::Error::other(format!("StartTransientUnit: {reply:?}")));
+    };
+    peer.completed(job, name)?;
+    let group = |pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
+    assert_eq!(group(pid)?.trim(), format!("0::{path}/{name}"));
+    let limit = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max"))?;
+    assert_eq!(limit.trim(), "67108864");
+    if mode == "scope" {
+        let status = Command::new("systemctl").args(["status", name]).output()?;
+        assert!(status.status.success());
+        assert!(String::from_utf8_lossy(&status.stdout).contains(&format!("{path}/{name}")));
+        let tasks = Command::new("systemctl")
+            .args(["show", "-P", "TasksCurrent", name])
+            .output()?;
+        assert_eq!(String::from_utf8_lossy(&tasks.stdout).trim(), "1");
+    }
+    let mut extra = None;
+    if mode == "attach" {
+        let other = sleeper()?;
+        let call = method(2, "AttachProcessesToUnit").body(vec![
+            string(name),
+            string("/worker"),
+            Array("u".into(), vec![U32(other.id())]),
+        ]);
+        let reply = peer.call(call)?;
+        assert_eq!(reply.header.kind, Kind::MethodReturn, "{reply:?}");
+        assert_eq!(
+            group(other.id())?.trim(),
+            format!("0::{path}/{name}/worker")
+        );
+        extra = Some(other);
+    }
+    let reply = peer.call(method(3, "StopUnit").body(vec![string(name), string("replace")]))?;
+    let [job @ ObjectPath(_)] = reply.body.as_slice() else {
+        return Err(io::Error::other(format!("StopUnit: {reply:?}")));
+    };
+    peer.completed(job, name)?;
+    assert_eq!(child.wait()?.signal(), Some(15));
+    if let Some(mut other) = extra {
+        assert_eq!(other.wait()?.signal(), Some(15));
+    }
+    removed(&mut peer, name)
 }

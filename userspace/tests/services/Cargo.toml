@@ -14,4 +14,5 @@ name = "probe"
 path = "src/probe.rs"
 
 [dependencies]
+cases = { path = "../cases" }
 dbus = { path = "../../../crates/dbus" }

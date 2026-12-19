@@ -32,6 +32,7 @@ fn main() -> ExitCode {
         ["bus", unit, masked] => bus::run(unit, masked),
         ["bus", "transient"] => bus::transient(false),
         ["bus", "transient-slice"] => bus::transient(true),
+        ["bus", mode @ ("scope" | "scope-pidfd" | "attach")] => bus::scope(mode),
         ["bus", "set-properties"] => bus::set_properties(),
         ["bus", "denied"] => bus::denied(),
         ["tag"] => tag(0, io::stdout()),
