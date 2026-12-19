@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 
 use unit::bus::{Error, ProcessId};
@@ -77,6 +78,41 @@ pub(super) fn resolve(
         pid,
         pidfd: Some(fd),
     })
+}
+
+/// As in systemd's process_is_owned_by_uid, the real UID or the owner
+/// of a containing user namespace may move a process. The pidfd is
+/// checked again before writing cgroup.procs.
+pub(super) fn owned_by(pid: Pid, uid: u32) -> io::Result<bool> {
+    let status = fs::read(format!("/proc/{pid}/status"))?;
+    let real: u32 = status
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| {
+            let ids = std::str::from_utf8(line.strip_prefix(b"Uid:")?).ok()?;
+            ids.split_whitespace().next()?.parse().ok()
+        })
+        .ok_or(ErrorKind::InvalidData)?;
+    if real == uid {
+        return Ok(true);
+    }
+
+    let ours = fs::metadata("/proc/self/ns/user")?;
+    let mut namespace = File::open(format!("/proc/{pid}/ns/user"))?;
+    for _ in 0..=17 {
+        let here = namespace.metadata()?;
+        if (here.dev(), here.ino()) == (ours.dev(), ours.ino()) {
+            return Ok(false);
+        }
+        if sys::namespace_owner(&namespace)? == uid {
+            return Ok(true);
+        }
+        namespace = match sys::parent_user_namespace(&namespace) {
+            Ok(parent) => parent.into(),
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+    }
+    Err(io::Error::from_raw_os_error(libc::ELOOP))
 }
 
 struct Group {

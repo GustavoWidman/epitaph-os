@@ -370,7 +370,7 @@ impl Init {
                 self.system_message(token, message, descriptors);
             }
         } else if let Some(call) = message.filter(|m| m.header.kind == Kind::MethodCall) {
-            self.bus_call(token, token, pid, call, descriptors);
+            self.bus_call(token, token, Some(0), pid, call, descriptors);
         }
         // A reply or a signal may already have overflowed the peer's queue.
         let Some(Source::BusPeer(peer)) = self.sources.get_mut(&token) else {
@@ -416,10 +416,11 @@ impl Init {
                 Delivery::Send(message) => self.send_bus(token, message),
                 Delivery::Call {
                     client,
+                    uid,
                     pid,
                     message,
                     descriptors,
-                } => self.bus_call(token, client, pid, message, descriptors),
+                } => self.bus_call(token, client, uid, pid, message, descriptors),
                 Delivery::Owner {
                     unit,
                     owner,
@@ -457,6 +458,7 @@ impl Init {
         &mut self,
         token: u64,
         client: u64,
+        uid: Option<u32>,
         pid: Pid,
         call: Message,
         descriptors: Vec<OwnedFd>,
@@ -472,6 +474,16 @@ impl Init {
                     .cloned()
             },
             resolve: &|id| super::cgroups::resolve(id, &descriptors),
+            uid,
+            unit_uid: &|name| Some(self.owners.get(name)?[0]?.0),
+            owns: &|pid, uid| {
+                super::cgroups::owned_by(pid, uid).map_err(|error| {
+                    (
+                        bus::Error::Failed,
+                        format!("Cannot check owner of process {pid}: {error}"),
+                    )
+                })
+            },
             unit_of: &|manager, pid| unit_behind(&self.children, manager, pid),
             environment: &self.environment,
             measure: &|name| {

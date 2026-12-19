@@ -27,6 +27,18 @@ pub fn ids() -> (u32, u32) {
     unsafe { (libc::getuid(), libc::getgid()) }
 }
 
+pub fn namespace_owner(namespace: &impl AsRawFd) -> io::Result<u32> {
+    let mut uid: libc::uid_t = 0;
+    // SAFETY: NS_GET_OWNER_UID writes one uid_t to the supplied pointer.
+    check(unsafe { libc::ioctl(namespace.as_raw_fd(), libc::NS_GET_OWNER_UID, &mut uid) })?;
+    Ok(uid)
+}
+
+pub fn parent_user_namespace(namespace: &impl AsRawFd) -> io::Result<OwnedFd> {
+    // SAFETY: NS_GET_USERNS takes no pointer and returns a new descriptor.
+    owned(unsafe { libc::ioctl(namespace.as_raw_fd(), libc::NS_GET_USERNS) })
+}
+
 /// Hold a process identity while the manager starts its dependencies.
 pub fn pidfd_open(pid: Pid) -> io::Result<OwnedFd> {
     // SAFETY: pidfd_open takes a numeric PID and flags, with no pointers.

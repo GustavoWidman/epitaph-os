@@ -34,12 +34,42 @@ pub enum ProcessId {
 pub struct Caller<'a, F: Files> {
     pub client: u64,
     pub pid: Pid,
+    /// Only read-only calls may omit the bus driver's credentials.
+    pub uid: Option<u32>,
+    pub unit_uid: &'a dyn Fn(&Name) -> Option<u32>,
+    pub owns: &'a dyn Fn(Pid, u32) -> Result<bool, (Error, String)>,
     /// Resolve a descriptor index and check access for input or output.
     pub stream: &'a dyn Fn(u32, bool) -> Option<Rc<OwnedFd>>,
     pub resolve: &'a dyn Fn(ProcessId) -> Result<Process, (Error, String)>,
     pub unit_of: &'a dyn Fn(&Manager<F>, Pid) -> Option<Name>,
     pub environment: &'a Environment,
     pub measure: &'a dyn Fn(&Name) -> (Usage, usize),
+}
+
+impl<F: Files> Caller<'_, F> {
+    /// A non-root sender and the service's user must both own every
+    /// process, either directly or through its user namespace.
+    fn check_ownership(&self, target: &Name, processes: &[Process]) -> Result<(), Failure> {
+        if self.uid == Some(0) {
+            return Ok(());
+        }
+        let (Some(sender), Some(owner)) = (self.uid, (self.unit_uid)(target)) else {
+            return Err((
+                Error::AccessDenied,
+                "Unknown sender or unit credentials.".into(),
+            ));
+        };
+        for process in processes {
+            let pid = process.pid;
+            if !(self.owns)(pid, sender)? || (owner != sender && !(self.owns)(pid, owner)?) {
+                return Err((
+                    Error::AccessDenied,
+                    format!("Process {pid} is not owned by both the sender and {target}."),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A destination checked against the unit's delegation and current state.
@@ -324,6 +354,7 @@ impl<F: Files> Manager<F> {
                 let unit = self.loaded(&name)?;
                 let subgroup = self.attachment_path(unit, subgroup)?;
                 let processes = super::transient::processes(caller, "PIDs", pids)?;
+                caller.check_ownership(self.name_of(unit), &processes)?;
                 if processes.is_empty() {
                     return Ok(answer(vec![]));
                 }
