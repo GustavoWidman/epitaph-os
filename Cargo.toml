@@ -54,7 +54,7 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 license = "MIT OR Apache-2.0"
-version = "0.148.1"
+version = "0.148.2"
 
 [workspace.dependencies]
 abi = { path = "crates/abi" }
