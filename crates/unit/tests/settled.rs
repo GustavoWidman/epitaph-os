@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::world::World;
 use unit::config::JobMode;
 use unit::manager::{Active, Event, JobInfo, Request};
@@ -315,6 +317,20 @@ fn no_sequence_of_events_leaves_a_job() {
             explain(&world);
             panic!("seed {seed}: {job:?} is left");
         }
+        let mut live = BTreeMap::new();
+        for (id, unit, result) in world.job_events {
+            if let Some(result) = result {
+                assert_ne!(result, unit::manager::JobResult::Again, "seed {seed}");
+                assert_eq!(live.remove(&id), Some(unit), "seed {seed}, removed {id}");
+            } else {
+                assert_ne!(id, 0, "seed {seed}");
+                assert_eq!(live.insert(id, unit), None, "seed {seed}, installed {id}");
+            }
+        }
+        assert!(
+            live.is_empty(),
+            "seed {seed}: missing removals for {live:?}"
+        );
     }
 }
 
