@@ -312,7 +312,33 @@ fn services_need_something_to_run() {
         Load::Loaded
     );
     refused("Type=oneshot\nRestart=always");
-    refused("Type=dbus\nBusName=a.b");
+    refused("Type=dbus");
+}
+
+#[test]
+fn a_bus_name_selects_dbus_unless_the_type_is_explicit() {
+    for bad in ["", ".a", "a", "a.", "a..b", "a.1b", "a.b'", "a.é"] {
+        refused(&format!("Type=dbus\nBusName={bad}"));
+    }
+    refused(&format!("Type=dbus\nBusName=a.{}", "b".repeat(254)));
+    for (settings, kind, socket) in [
+        ("BusName=org.example.a-b_1", Type::Dbus, true),
+        ("Type=dbus\nBusName=a.b", Type::Dbus, true),
+        ("Type=notify\nBusName=a.b", Type::Notify, false),
+        (
+            "BusName=a.b\n[Unit]\nDefaultDependencies=no",
+            Type::Dbus,
+            true,
+        ),
+    ] {
+        let mut unit = parse(settings);
+        assert_eq!(unit.load, Load::Loaded);
+        assert_eq!(service(&unit).kind, kind);
+        unit.add_defaults(&|_| false);
+        for dep in [Dep::Requires, Dep::After] {
+            assert_eq!(names(&unit, dep).contains(&"dbus.socket"), socket);
+        }
+    }
 }
 
 #[test]

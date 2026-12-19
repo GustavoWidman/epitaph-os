@@ -7,7 +7,7 @@ mod message;
 mod signature;
 mod wire;
 
-pub use message::{field, Header, Kind, Limits, Message};
+pub use message::{field, valid_bus_name, Header, Kind, Limits, Message};
 pub use signature::Signature;
 pub use wire::{ByteOrder, Reader, Value, Writer};
 
