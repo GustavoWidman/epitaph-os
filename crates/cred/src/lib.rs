@@ -26,6 +26,7 @@ mod quota;
 mod sets;
 mod user_ns;
 
+use alloc::borrow::Cow;
 use alloc::sync::Arc;
 
 use landlock::{Domain, Scope};
@@ -153,18 +154,25 @@ impl Cred {
     /// What `access` and `faccessat` without `AT_EACCESS` check with: the
     /// real ids in place of the filesystem ids, and the capabilities the
     /// real user would have in effect.
-    pub fn for_access(&self) -> Cred {
-        let mut cred = self.clone();
-        cred.fsuid = self.uid;
-        cred.fsgid = self.gid;
-        if !self.securebits.has(Securebits::NO_SETUID_FIXUP) {
-            cred.effective = if self.is_root(self.uid) {
-                self.permitted
-            } else {
-                CapSet::EMPTY
-            };
+    pub fn for_access(&self) -> Cow<'_, Cred> {
+        let effective = if self.securebits.has(Securebits::NO_SETUID_FIXUP) {
+            self.effective
+        } else if self.is_root(self.uid) {
+            self.permitted
+        } else {
+            CapSet::EMPTY
+        };
+        // A check with the same credentials needs no new references to
+        // the groups, user namespace or Landlock domain.
+        if (self.fsuid, self.fsgid, self.effective) == (self.uid, self.gid, effective) {
+            return Cow::Borrowed(self);
         }
-        cred
+        Cow::Owned(Cred {
+            fsuid: self.uid,
+            fsgid: self.gid,
+            effective,
+            ..self.clone()
+        })
     }
 
     /// Whether the caller may look into a process with credentials

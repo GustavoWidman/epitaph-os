@@ -239,6 +239,32 @@ fn access_checks_with_the_real_user() {
 }
 
 #[test]
+fn access_borrows_only_unchanged_credentials() {
+    use std::borrow::Cow;
+
+    for mut cred in [Cred::root(), Cred::user(1000, 1001)] {
+        assert!(matches!(cred.for_access(), Cow::Borrowed(_)));
+        cred.fsgid = 2000;
+        assert_eq!(cred.for_access().fsgid, cred.gid);
+        assert_eq!(cred.fsgid, 2000);
+        cred.fsgid = cred.gid;
+        let expected = cred.effective;
+        cred.effective = if cred.uid == 0 {
+            CapSet::EMPTY
+        } else {
+            CapSet::FULL
+        };
+        assert_eq!(cred.for_access().effective, expected);
+    }
+    let mut cred = Cred::root();
+    cred.set_securebits(Securebits::NO_SETUID_FIXUP.bits().into())
+        .unwrap();
+    cred.setuid(1000).unwrap();
+    assert_eq!(cred.for_access().effective, CapSet::FULL);
+    assert!(matches!(cred.for_access(), Cow::Borrowed(_)));
+}
+
+#[test]
 fn who_may_act_on_whom() {
     let (alice, bob) = (Cred::user(1000, 1000), Cred::user(1001, 1001));
     let root = Cred::root();
