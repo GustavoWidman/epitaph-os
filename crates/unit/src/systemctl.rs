@@ -123,6 +123,39 @@ pub trait System {
     fn hostname(&self) -> &str;
 }
 
+/// The local socket only reaches PID 1. Leave calls to another manager
+/// to systemd's client, including options the local parser need not know.
+pub fn other_manager(arguments: &[String]) -> bool {
+    let mut rest = arguments.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--" => break,
+            "--user" | "--machine" => return true,
+            "--property" | "--type" | "--state" | "--lines" | "--job-mode" => {
+                rest.next();
+            }
+            _ if arg.starts_with("--machine=") => return true,
+            _ if arg.starts_with('-') && !arg.starts_with("--") => {
+                // In -qMbox, M names a machine. In -pMainPID it is data.
+                let mut flags = arg[1..].chars();
+                while let Some(flag) = flags.next() {
+                    if flag == 'M' {
+                        return true;
+                    }
+                    if "CHtpPsno".contains(flag) {
+                        if flags.as_str().is_empty() {
+                            rest.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Reads the arguments of `systemctl`, without its own name.
 pub fn parse(arguments: &[String]) -> Result<Call, String> {
     let (options, words) = options(arguments)?;
