@@ -7,6 +7,9 @@ use unit::journal::Id;
 
 use crate::hash;
 
+mod entry;
+pub use entry::{Append, Cursor, Encoder};
+
 pub const HEADER: usize = 272;
 pub const STATE: usize = 16;
 const ARENA: usize = 96;
@@ -20,6 +23,7 @@ const DATA_TABLE: usize = FIELD_TABLE + FIELD_BUCKETS * HASH_ITEM + 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Full,
+    Regressed,
     Invalid,
 }
 
