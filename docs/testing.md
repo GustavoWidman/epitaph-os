@@ -114,6 +114,30 @@ It boots Linux, Epitaph and each kernel named with `--against` in turn for `--ro
 
 A range that overlaps that of the other side is no difference. Linux guards system calls and switches against the side channels of CPUs, which costs it time and which Epitaph does not do: `--linux-options mitigations=off` compares like with like.
 
+### Journal files
+
+The `services`, `nixos` and `server-epitaph` fixtures enable the [journal writer](nixos.md#journal-files). Two separate tests use a fresh system disk on each boot and carry a second ext4 volume and a machine ID from one boot to the next.
+
+```sh
+nix develop -c cargo xtask test journal-reboot --kernel both
+nix develop -c cargo xtask test journal-crash --kernel both
+```
+
+`journal-reboot` crosses kernels with Epitaph as PID 1 and crosses managers on each kernel. The second boot checks both boot IDs, the history under `-b -1`, a saved cursor, archive checksums and file verification. `journal-crash` builds the writer with three one-shot test hooks. It kills the writer while appending, rotating and copying a runtime segment. The guest checks the acknowledged records and verifies the files after restart. The host then cuts power during a stream of uncommitted entries, checks a copy of the filesystem with e2fsck and boots the original. A torn tail may be quarantined. The last synced marker must remain readable. Both commands accept `--arch` and `--list`. Their serial logs are under `build/journal-reboot` and `build/journal-crash`.
+
+To compare the two kernels and the two managers together, select both benchmark tests in one command.
+
+```sh
+nix develop -c cargo xtask bench nixos::journal_bench nixos-systemd::journal_bench \
+    --arch aarch64 --kernel both --rounds 7 --json build/journal-bench.json
+```
+
+Use the host's native architecture and keep other guests idle. If `EPITAPH_VM_QUIET` names a file, the harness waits for it to disappear before starting each VM. Each round starts a different pair first. `linux-systemd` is the reference. `epitaph-init` uses Epitaph for both kernel and manager. `linux-init` and `epitaph-systemd` measure the other combinations. The command rejects an incomplete round.
+
+The same guest program warms and syncs each journal. `volatile` measures runtime files. On a fresh 128 MiB ext4 volume, `plain` disables compression and sealing and `default` uses the installed settings. The number after the transport is the number of concurrent clients. The workload includes native and syslog datagrams, stdout streams, 4 KiB binary messages, an idle-to-burst transition, critical priority, explicit rotation and a live file follower. `send` and `total` are nanoseconds per record through the last send and through privileged sync respectively. `drain` is the entire remaining interval after the last send and includes rotation in that case. After timing, the packaged reader checks every payload against the expected set in the selected directory.
+
+The unit timings include `systemctl` and the manager's response. They report the median and 99th percentile of 32 starts and stops of an unrelated oneshot unit, first idle and then while a producer logs in the background. `restart.pss` is the writer's proportional set size from `smaps_rollup` after a late restart and a verified synced entry.
+
 ### Cairn
 
 ```sh
@@ -653,9 +677,11 @@ A shell script `userspace/tests/server/<name>.sh` is the test `server::<name>`. 
 
 `server::metrics` also checks that Prometheus sees online processors, carrier changes, the cumulative fork count, open file descriptions and the clock source. The smaller tests `user::sysfs_tree`, `user::proc_forks` and `user::file_nr` read the kernel files directly.
 
-The `server-epitaph` boot runs the same SSH session, Docker, Podman and metrics scripts with Epitaph as PID 1. Both boots run Podman as root and as an ordinary user in a PAM session with a delegated cgroup.
+The `server-epitaph` boot runs the same SSH session, Docker, Podman, metrics, coredump and log scripts with Epitaph as PID 1. Both boots run Podman as root and as an ordinary user in a PAM session with a delegated cgroup.
 
 `server-epitaph::scopes` starts each engine's container in the host cgroup namespace so an exec can report its full path. It compares the scope's `ControlGroup`, the initial process's membership and the exec's, checks that the container cannot open a bind-mounted disk device, and waits for both the scope and its cgroup to disappear after a stop.
+
+Both server boots check that Vector resumes at its saved cursor through a rotation and that Loki receives each test message once. The coredump test reads a full external dump and a small inline dump containing registers and ELF headers with `coredumpctl`, checks the ELF header and verifies how a removed external file is reported.
 
 With `--keep` the journal of the machine stays on `build/test-runs/<boot>/`, and comparing Epitaph's with Linux's shows what a service of either did without.
 

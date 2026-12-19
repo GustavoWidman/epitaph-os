@@ -86,6 +86,38 @@ The flake's `lib.nixos` evaluates any module list the same way, on any host:
 
 The manager lives at `/usr/lib/epitaph/init`, outside the store, so a change to it does not change the system. `epitaph.nix` links `systemctl`, `journalctl`, `poweroff`, `reboot`, `halt`, `systemd-notify` and `systemd-tmpfiles` to it in a copy of the systemd package whose other programs are systemd's own. It also builds a small dynamically linked PAM helper against `linux-pam` and installs it at `/etc/epitaph/pam` for units that set `PAMName=`.
 
+## Journal files
+
+Add `epitaph.journal-writer=1` to the kernel command line to enable journal files with Epitaph as PID 1. Omit it to use the in-memory log. To read earlier boots, keep the same `/etc/machine-id` and the same filesystem under `/var/log/journal`. The example test disks are disposable.
+
+The writer reads the `[Journal]` section of `journald.conf` and the files in `journald.conf.d` under `/etc/systemd`, `/run/systemd`, `/usr/local/lib/systemd` and `/usr/lib/systemd`. It uses the first main file and takes drop-ins in filename order. For equal names the first directory wins. For example, to limit persistent storage, put this in `/etc/systemd/journald.conf.d/limits.conf` before booting.
+
+```ini
+[Journal]
+Storage=persistent
+SystemMaxUse=256M
+SystemMaxFileSize=16M
+SyncIntervalSec=1min
+```
+
+`Storage=persistent` creates the persistent directory. It is the default. `auto` uses it only if it exists, `volatile` keeps files under `/run`, and `none` disables file storage. The `System` and `Runtime` limits each accept `MaxUse`, `KeepFree`, `MaxFileSize` and `MaxFiles`. `MaxFileSec` and `MaxRetentionSec` control age. `SplitMode=uid` gives regular users access to their own persistent files. `SplitMode=none` uses the system file. The writer accepts `Compress=no` and `Seal=no`. It warns and ignores requests to compress or seal files.
+
+Run these controls as root.
+
+| Command | Effect |
+| --- | --- |
+| `journalctl --writer-state` | Show the child PID, readiness, storage location, queue depth, losses and last error. |
+| `journalctl --flush` | Request migration from runtime storage to persistent storage. The flush unit normally does this at boot. |
+| `journalctl --sync` | Drain pending messages and sync the active store. An error can report dropped records since the previous sync. |
+| `journalctl --rotate` | Close and archive the active files. |
+| `journalctl --relinquish-var` | Switch back to runtime files before unmounting persistent storage. |
+
+For a durable checkpoint check that `storage=persistent`, rotate and sync successfully. A sync under `/run` cannot survive power loss. A later interrupted append can leave the active file with a torn tail. The writer preserves that file for inspection and opens a new one.
+
+With the writer enabled, ordinary `journalctl` queries use the packaged reader. Use `journalctl --list-boots` to find boot IDs, `journalctl -b -1` for the previous boot, `journalctl -f` to follow entries and `journalctl --verify` to check files. Programs such as `coredumpctl` and Vector can read the same journal.
+
+For large core dumps, use external storage so the journal holds the metadata and a filename. The manager discards truncated native datagrams. Its receive buffer holds 256 KiB including all fields. The native protocol also supports passing a file descriptor for a larger record.
+
 ## No Linux builder
 
 A NixOS system is mostly packages, which the binary cache has, held together by files that exist only for one configuration: unit files, scripts and trees of links. `nixos/host-builders.nix` keeps every package the target's and runs the trivial builders, `writeText`, `runCommand`, `buildEnv` and the like, on the host. So macOS puts an `x86_64-linux` or `aarch64-linux` system together as well as Linux does, and xtask passes `--builders ''` so that nix asks nobody else.
