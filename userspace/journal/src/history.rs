@@ -171,6 +171,23 @@ pub fn inspect(bytes: &[u8], len: u64, machine: Id) -> State {
     })
 }
 
+/// Only the fixed fields identifying a renamed ONLINE file are usable.
+/// Its tail and the offsets it contains may never have reached disk.
+#[cfg(target_os = "linux")]
+pub(crate) fn interrupted(bytes: &[u8], machine: Id) -> Option<Head> {
+    if bytes.len() < 208
+        || &bytes[..8] != b"LPKSHHRH"
+        || bytes[40..56] != machine.bytes()
+        || bytes[STATE] != 1
+        || small(bytes, 8) & !7 != 0
+        || small(bytes, 12) & !31 != 0
+    {
+        return None;
+    }
+    let first = head(bytes).ok()?;
+    (first.sequence != 0 && first.realtime != 0).then_some(first)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn head(image: &[u8]) -> io::Result<Head> {
     Ok(Head {

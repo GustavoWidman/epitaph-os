@@ -56,7 +56,7 @@ fn number(text: &str) -> Option<u64> {
         .flatten()
 }
 
-fn parse(name: &str) -> Option<([u8; 16], u64, u64)> {
+pub(crate) fn parse(name: &str) -> Option<([u8; 16], u64, u64)> {
     let (stem, suffix) = name.split_once('@')?;
     Target::parse(stem)?;
     if let Some(s) = suffix.strip_suffix(".journal~") {
@@ -100,7 +100,13 @@ impl Directory {
             if !bytes.ends_with(b".journal") && !bytes.ends_with(b".journal~") {
                 continue;
             }
-            let meta = entry.metadata()?;
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                // A concurrent vacuum can remove an archive between
+                // readdir and stat, including during the opening scan.
+                Err(_) if name.to_str().and_then(parse).is_some() => continue,
+                Err(e) => return Err(e),
+            };
             if !meta.is_file() {
                 continue;
             }
@@ -136,7 +142,11 @@ impl Directory {
                 return Ok(());
             }
             let time = earliest(&meta, time);
-            let state = self.state(&name, &meta)?;
+            // An unreadable header still counts against usage, but it
+            // cannot establish that this file is safe to delete.
+            let Ok(state) = self.state(&name, &meta) else {
+                return Ok(());
+            };
             match state {
                 State::Foreign => return Ok(()),
                 State::Suspect if domain != [0; 16] => return Ok(()),
