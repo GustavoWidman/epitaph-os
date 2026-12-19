@@ -86,8 +86,18 @@ fn device(of: &Path, link: &Path) {
 }
 
 fn devices() {
+    let classes = names(&path("class"));
+    for class in ["hwmon", "power_supply", "powercap", "watchdog"] {
+        // The x86_64 Linux guest builds watchdog as a module outside the initramfs.
+        if class == "watchdog" && cfg!(target_arch = "x86_64") && !cases::turns::is_epitaph() {
+            assert!(!path("class/watchdog").exists());
+            continue;
+        }
+        assert!(classes.iter().any(|name| name == class), "missing {class}");
+        expect(names(&path("class").join(class)), Vec::new(), class);
+    }
     let mut found = 0;
-    for class in names(&path("class")) {
+    for class in classes {
         let of = path("class").join(class);
         for name in names(&of) {
             let link = of.join(&name);
