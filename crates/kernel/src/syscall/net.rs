@@ -10,6 +10,7 @@ use abi::{
     socket::*, AtFlags, Cmsghdr, Errno, Iovec, Mmsghdr, Msghdr, OpenFlags, Pod, SocketOption,
     Ucred, AT_FDCWD,
 };
+use buffer::Bytes;
 use cred::{Capability, OVERFLOW_ID};
 use vfs::{Access, Dev, FileOps, OpenFile, OwnedInode};
 
@@ -460,7 +461,7 @@ impl AnySocket {
                 };
                 let ancillary = read_control(control)?;
                 let data = source.gather(0, source.len().min(CHUNK))?;
-                send(file, socket, &data, ancillary, to.as_ref(), raw_flags)
+                send(file, socket, data, ancillary, to.as_ref(), raw_flags)
             }
         }
     }
@@ -510,12 +511,12 @@ impl AnySocket {
             }
             AnySocket::Unix(socket) => socket,
         };
-        let (data, received) = socket.recv_owned(
+        let received = socket.recv_to(
             (length as usize).min(CHUNK),
             flags(raw_flags)?,
             file.nonblocking(),
+            |data| uaccess::copy_to_user(buf, data),
         )?;
-        uaccess::copy_to_user(buf, &data)?;
         if address != 0 {
             match socket.sender_name(&received) {
                 // Not even the bytes of its family.
@@ -931,7 +932,7 @@ fn flags(raw: u32) -> Result<Flags> {
 fn send(
     file: &OpenFile,
     socket: &Socket,
-    data: &[u8],
+    data: Bytes,
     ancillary: Ancillary,
     to: Option<&Address>,
     raw_flags: u32,
@@ -942,7 +943,7 @@ fn send(
         Some(_) => return Err(Errno::EISCONN),
         None => None,
     };
-    let sent = socket.send(data, ancillary, target, flags, file.nonblocking())?;
+    let sent = socket.send_owned(data, ancillary, target, flags, file.nonblocking())?;
     Ok(sent as u64)
 }
 
@@ -1210,16 +1211,17 @@ fn receive_message(
 ) -> Result {
     let flags = flags(raw_flags)?;
     let total = vectors.iter().map(|v| v.iov_len).sum::<u64>() as usize;
-    let (data, received) = socket.recv_owned(total.min(CHUNK), flags, file.nonblocking())?;
-    let mut rest = data.as_slice();
-    for vector in vectors {
-        if rest.is_empty() {
-            break;
+    let received = socket.recv_to(total.min(CHUNK), flags, file.nonblocking(), |mut rest| {
+        for vector in vectors {
+            if rest.is_empty() {
+                break;
+            }
+            let take = rest.len().min(vector.iov_len as usize);
+            uaccess::copy_to_user(vector.iov_base, &rest[..take])?;
+            rest = &rest[take..];
         }
-        let take = rest.len().min(vector.iov_len as usize);
-        uaccess::copy_to_user(vector.iov_base, &rest[..take])?;
-        rest = &rest[take..];
-    }
+        Ok(())
+    })?;
     let length = reported_length(&received, raw_flags);
     let mut out_flags = 0;
     if received.length > received.copied {
