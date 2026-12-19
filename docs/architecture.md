@@ -897,6 +897,10 @@ Calls go through the same dispatcher as private calls. Anyone may read propertie
 
 A subscription makes PID 1 broadcast changes on the bus, where the broker delivers them according to each client's matches. A job's requester also causes its job signals to go out. When a unique name leaves, PID 1 forgets its credentials, subscriptions, waiting calls, job interest and unit references. Losing the connection or stopping the bus drops all of them and leaves the jobs running. A later unit change can bring the connection back.
 
+A service with `BusName=` and no explicit type gets `Type=dbus`. Such a service requires `dbus.socket` and starts after it, even with `DefaultDependencies=no`. After spawning `ExecStart=`, the manager waits for the name to have an owner before running `ExecStartPost=`. The start timeout covers the wait, including any time before the bus comes up. Other types keep their own readiness rules. If the service has no known main process, PID 1 asks the driver for the owner's PID and checks that it belongs to the unit.
+
+PID 1 matches `NameOwnerChanged` for each watched name and immediately asks `GetNameOwner` in case the service already acquired it. It repeats both steps on every connection. A signal that the name lost its owner stops a running `Type=dbus` service. Losing the connection leaves it running. If the lookup on reconnect finds no owner, the service stays active in `running-revalidating` for up to two seconds. Reclaiming the name cancels the deadline. Further negative lookups leave it in place.
+
 The broker's launcher asks for units through `StartUnit`. A driver that sends `ActivationRequest` instead gets a start job in mode `replace`. If the manager refuses the job it sends `ActivationFailure` to the driver with the unit name, error name and reason. A pending stop of the socket or daemon makes that error `ShuttingDown`.
 
 ### D-Bus wire format

@@ -258,6 +258,8 @@ impl Init {
                     self.log.say(Some(&name), 4, text);
                 }
             }
+            Action::WatchBusName { unit, name } => self.watch_bus_name(unit, name),
+            Action::BusNamePid { unit, owner } => self.bus_name_pid(unit, &owner),
             Action::ReadPidFile { unit, path } => {
                 let pid = self.pid_file(unit, &path);
                 return Some(Event::PidFile { unit, pid });
@@ -518,11 +520,17 @@ impl Init {
         }
     }
 
-    /// The process a daemon wrote to its PID file. One that is not of the
-    /// unit could be anybody's, so it does not count.
     fn pid_file(&mut self, unit: UnitId, path: &str) -> Option<Pid> {
         let text = fs::read_to_string(path).ok()?;
-        let pid: Pid = text.trim().parse().ok().filter(|pid| *pid > 1)?;
+        self.daemon_pid(unit, text.trim().parse().ok()?)
+    }
+
+    /// A PID from a file or a bus name could be anybody's. Only take a
+    /// process that belongs to this unit.
+    pub(super) fn daemon_pid(&mut self, unit: UnitId, pid: Pid) -> Option<Pid> {
+        if pid <= 1 {
+            return None;
+        }
         let name = self.manager.name_of(unit);
         if cgroups::unit_of(pid).as_ref() != Some(name) {
             return None;
