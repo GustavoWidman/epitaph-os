@@ -1,0 +1,208 @@
+//! Charge whole records from admission until acknowledgement. A stalled
+//! child can fill the queue but cannot grow it or hold up the manager.
+use super::*;
+use std::collections::VecDeque;
+use unit::journal::{Identity, Record, Transport};
+
+pub(super) const BYTES: usize = 2 << 20;
+const RESERVE: usize = 128 << 10;
+const RECORDS: usize = 4096;
+const URGENT_SLOTS: usize = 64;
+const PAYLOAD: usize = FRAME - HEADER - PART;
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Loss {
+    pub records: u64,
+    pub bytes: u64,
+    pub urgent: u64,
+    pub uncertain: u64,
+    pub first: u64,
+    pub last: u64,
+}
+
+impl Loss {
+    fn add(&mut self, seq: u64, size: usize, urgent: bool, uncertain: bool) {
+        if self.records == 0 || seq < self.first {
+            self.first = seq
+        }
+        self.last = self.last.max(seq);
+        self.bytes = self.bytes.saturating_add(size as u64);
+        self.records += 1;
+        self.urgent += u64::from(urgent);
+        self.uncertain += u64::from(uncertain);
+    }
+}
+
+struct Pending {
+    sequence: u64,
+    urgent: bool,
+    kernel: bool,
+    priority: u8,
+    bytes: Box<[u8]>,
+    charge: usize,
+}
+
+#[derive(Default)]
+pub struct Queue {
+    items: VecDeque<Pending>,
+    sent: usize,
+    offset: usize,
+    charged: usize,
+    pub loss: Loss,
+    pub published: u64,
+    pub synced: u64,
+    pub last_errno: i32,
+}
+
+impl Queue {
+    pub fn charged(&self) -> usize {
+        self.charged
+    }
+    pub fn count(&self) -> usize {
+        self.items.len()
+    }
+    pub fn pending(&self) -> bool {
+        self.sent < self.items.len()
+    }
+    pub fn in_flight(&self) -> usize {
+        self.sent + usize::from(self.offset != 0)
+    }
+
+    pub fn push(&mut self, sequence: u64, record: &Record<'_>, identity: &Identity) {
+        let entry = &record.entry;
+        let urgent = entry.priority <= 2;
+        let mut len = MESSAGE;
+        record.fields(identity, |key, value| {
+            len = len.saturating_add(5 + key.len() + value.len())
+        });
+        let charge = len
+            .saturating_add(len.div_ceil(PAYLOAD) * (HEADER + PART))
+            .saturating_add(size_of::<Pending>());
+        let (budget, slots) = if urgent {
+            (BYTES, RECORDS)
+        } else {
+            (BYTES - RESERVE, RECORDS - URGENT_SLOTS)
+        };
+        if self.items.len() >= slots || charge > budget.saturating_sub(self.charged) {
+            self.loss.add(sequence, charge, urgent, false);
+            return;
+        }
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend(entry.clock.realtime.to_le_bytes());
+        bytes.extend(entry.clock.monotonic.to_le_bytes());
+        bytes.push(entry.priority);
+        match entry.origin {
+            Origin::Process(sender) => {
+                bytes.push(2);
+                bytes.extend(sender.pid.to_le_bytes());
+                bytes.extend(sender.uid.to_le_bytes());
+                bytes.extend(sender.gid.to_le_bytes());
+            }
+            origin => {
+                bytes.push(u8::from(origin == Origin::Manager));
+                bytes.extend([0; 12]);
+            }
+        }
+        record.fields(identity, |key, value| {
+            bytes.extend(((key.len() + 1 + value.len()) as u32).to_le_bytes());
+            bytes.extend(key.as_bytes());
+            bytes.push(b'=');
+            bytes.extend(value);
+        });
+        self.charged += charge;
+        self.items.push_back(Pending {
+            sequence,
+            urgent,
+            kernel: entry.transport == Transport::Kernel,
+            priority: entry.priority,
+            charge,
+            bytes: bytes.into_boxed_slice(),
+        });
+    }
+
+    /// Commit offsets only after a complete atomic packet send. Never
+    /// interleave fragments, and end the batch at an urgent record.
+    pub fn transmit(&mut self, send: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        if !self.pending() {
+            return Ok(());
+        }
+        let mut frame = start(DATA);
+        let mut offset = self.offset;
+        let mut sent = self.sent;
+        for item in self.items.iter().skip(self.sent).take(BATCH) {
+            let size = item.bytes.len();
+            if sent != self.sent && frame.len() + PART + size > FRAME {
+                break;
+            }
+            let n = (size - offset).min(PAYLOAD);
+            frame.extend(item.sequence.to_le_bytes());
+            for value in [size, offset, n] {
+                frame.extend((value as u32).to_le_bytes());
+            }
+            frame.extend(&item.bytes[offset..offset + n]);
+            offset += n;
+            if offset < size {
+                break;
+            }
+            offset = 0;
+            sent += 1;
+            if size > PAYLOAD || item.urgent {
+                break;
+            }
+        }
+        send(&finish(frame))?;
+        self.sent = sent;
+        self.offset = offset;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Pending {
+        let item = self.items.pop_front().unwrap();
+        self.charged -= item.charge;
+        item
+    }
+
+    pub fn acknowledge(&mut self, ack: Ack) -> io::Result<()> {
+        if self.sent == 0 || self.items[0].sequence != ack.sequence {
+            return Err(invalid());
+        }
+        let item = self.pop();
+        self.sent -= 1;
+        if ack.published {
+            self.published = ack.sequence
+        } else {
+            self.loss
+                .add(item.sequence, item.charge, item.urgent, false)
+        }
+        if ack.synced {
+            self.synced = ack.sequence
+        }
+        if ack.errno != 0 {
+            self.last_errno = ack.errno
+        }
+        Ok(())
+    }
+
+    pub fn disconnect(&mut self) {
+        // Only complete records could have been published. The next
+        // decoder needs the entire partial record, starting at offset zero.
+        for _ in 0..self.sent {
+            let item = self.pop();
+            self.loss.add(item.sequence, item.charge, item.urgent, true);
+        }
+        self.sent = 0;
+        self.offset = 0;
+    }
+
+    /// Apply the first admission policy before sending any buffered data.
+    pub fn configure(&mut self, policy: Admission) {
+        debug_assert_eq!(self.in_flight(), 0);
+        self.items.retain(|item| {
+            if policy.keeps(item.priority, item.kernel) {
+                return true;
+            }
+            self.charged -= item.charge;
+            false
+        });
+    }
+}

@@ -17,6 +17,7 @@ pub mod history;
 
 pub mod access;
 pub mod config;
+pub mod handoff;
 #[cfg(target_os = "linux")]
 mod permissions;
 pub mod policy;
