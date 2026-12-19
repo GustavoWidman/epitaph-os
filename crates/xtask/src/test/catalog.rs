@@ -947,7 +947,7 @@ impl Suites {
     /// and the benchmark runner use the same guest executable.
     pub(crate) fn for_filters(filters: &[String]) -> Result<Self, String> {
         let mut suites = Self::load()?;
-        for name in ["unix_ipc", "path_walk"] {
+        for name in ["unix_ipc", "path_walk", "fd_table"] {
             if filters == [format!("nixos::{name}")] {
                 suites.nixos.push(UserTest::Program(name.into()));
             }

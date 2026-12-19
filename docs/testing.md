@@ -114,6 +114,29 @@ It boots Linux, Epitaph and each kernel named with `--against` in turn for `--ro
 
 A range that overlaps that of the other side is no difference. Linux guards system calls and switches against the side channels of CPUs, which costs it time and which Epitaph does not do: `--linux-options mitigations=off` compares like with like.
 
+### File descriptors
+
+```sh
+nix develop -c cargo xtask bench nixos::fd_table --arch aarch64 --kernel both --rounds 7 --json build/fd-table.json
+nix develop -c cargo xtask test nixos::fd_table --arch aarch64 --profile
+```
+
+One or four threads use either the same descriptor table or a copy made
+with `unshare(CLONE_FILES)`. They time `openat` with `close` on an ext4
+file, through a symlink to the same file, and through a symlink in a
+separate directory per thread. The other cases time `dup` with `close`,
+`fcntl(F_DUPFD_CLOEXEC)` from 64, `close_range` over eight open descriptors,
+`fstat`, a zero-byte pipe read and `epoll_ctl` MOD. Both `fstat` and the
+pipe read use either one inherited descriptor or a separate file or pipe
+per worker. Each worker modifies its own epoll instance.
+
+Each boot reports the median nanoseconds per operation across the workers'
+127 batches after one warm-up batch. Most batches have 256 calls. The
+`fcntl` case makes 64 copies and closes them outside the timer. The range
+case prepares eight disjoint ranges per worker and times eight calls.
+Workers synchronize before timing and before cleanup. Profile separately
+and collect timings on an idle host.
+
 ### Path resolution
 
 ```sh

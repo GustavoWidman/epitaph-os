@@ -33,3 +33,7 @@ path = "src/unix_ipc.rs"
 [[bin]]
 name = "path_walk"
 path = "src/path_walk.rs"
+
+[[bin]]
+name = "fd_table"
+path = "src/fd_table.rs"
