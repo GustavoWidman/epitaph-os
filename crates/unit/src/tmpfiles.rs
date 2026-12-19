@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::journal::matches;
 use crate::name::{normalize_path, Name};
-use crate::specifier::{Context, Host};
+use crate::specifier::{self, Context, Host, User};
 use crate::value::{span, Usec};
 use crate::words::{self, Words};
 
@@ -116,6 +116,16 @@ pub struct Item {
 /// Reads the configuration files in the order they apply. Returns the items,
 /// with each directory ahead of what is in it, and what was wrong.
 pub fn parse(files: &[(String, String)], host: &Host) -> (Vec<Item>, Vec<String>) {
+    parse_as(files, host, None)
+}
+
+/// In user mode a missing directory (for instance %t before login) skips
+/// just the rules that need it.
+pub fn parse_as(
+    files: &[(String, String)],
+    host: &Host,
+    user: Option<&User>,
+) -> (Vec<Item>, Vec<String>) {
     let name = Name::new("systemd-tmpfiles.service");
     let mut items: Vec<Item> = Vec::new();
     let mut made: HashSet<String> = HashSet::new();
@@ -130,7 +140,7 @@ pub fn parse(files: &[(String, String)], host: &Host) -> (Vec<Item>, Vec<String>
             if line.trim().is_empty() || line.trim_start().starts_with('#') {
                 continue;
             }
-            match item(line, &context) {
+            match item(line, &context, user) {
                 // What makes a path makes it once: the first line wins.
                 Ok(item) if !item.kind.globs() && !made.insert(item.path.clone()) => {
                     let same = items.contains(&item);
@@ -140,7 +150,10 @@ pub fn parse(files: &[(String, String)], host: &Host) -> (Vec<Item>, Vec<String>
                     }
                 }
                 Ok(item) => items.push(item),
-                Err(problem) => problems.push(format!("{file}:{number}: {problem}")),
+                Err(ItemError::Unavailable) => {}
+                Err(ItemError::Invalid(problem)) => {
+                    problems.push(format!("{file}:{number}: {problem}"))
+                }
             }
         }
     }
@@ -152,7 +165,24 @@ pub fn parse(files: &[(String, String)], host: &Host) -> (Vec<Item>, Vec<String>
     (items, problems)
 }
 
-fn item(line: &str, context: &Context<'_>) -> Result<Item, String> {
+enum ItemError {
+    Invalid(String),
+    Unavailable,
+}
+
+impl From<String> for ItemError {
+    fn from(problem: String) -> Self {
+        Self::Invalid(problem)
+    }
+}
+
+impl From<&str> for ItemError {
+    fn from(problem: &str) -> Self {
+        Self::Invalid(problem.into())
+    }
+}
+
+fn item(line: &str, context: &Context<'_>, account: Option<&User>) -> Result<Item, ItemError> {
     let mut words = Words::new(line);
     let mut next = || {
         let word = words.next_word().map_err(|error| error.to_string())?;
@@ -163,7 +193,14 @@ fn item(line: &str, context: &Context<'_>) -> Result<Item, String> {
     let path = next()?.ok_or("it has no path")?;
     let (mode, user, group, age) = (next()?, next()?, next()?, next()?);
     let argument = words.rest().trim();
-    let expand = |text: &str| context.expand(text).map_err(|error| error.to_string());
+    let expand = |text: &str| {
+        context
+            .expand_as(text, account)
+            .map_err(|error| match error {
+                specifier::Error::Unresolved(_) if account.is_some() => ItemError::Unavailable,
+                _ => ItemError::Invalid(error.to_string()),
+            })
+    };
 
     let mut letters = action.chars();
     let letter = letters.next().ok_or("it has no type")?;
@@ -185,7 +222,7 @@ fn item(line: &str, context: &Context<'_>) -> Result<Item, String> {
         'z' => Kind::Adjust,
         'Z' => Kind::AdjustTree,
         't' | 'T' | 'h' | 'H' | 'a' | 'A' => Kind::Attributes(letter),
-        _ => return Err(format!("no such type: {letter}")),
+        _ => return Err(format!("no such type: {letter}").into()),
     };
     let path = expand(&path)?;
     let path = normalize_path(&path).ok_or_else(|| format!("not an absolute path: {path}"))?;
@@ -199,14 +236,8 @@ fn item(line: &str, context: &Context<'_>) -> Result<Item, String> {
         if_target: false,
         credential: false,
         mode: mode.as_deref().map(parse_mode).transpose()?,
-        user: user
-            .as_deref()
-            .map(|text| owner(text, &expand))
-            .transpose()?,
-        group: group
-            .as_deref()
-            .map(|text| owner(text, &expand))
-            .transpose()?,
+        user: user.as_deref().map(owner),
+        group: group.as_deref().map(owner),
         age: None,
         keep_first_level: false,
         argument: None,
@@ -220,10 +251,10 @@ fn item(line: &str, context: &Context<'_>) -> Result<Item, String> {
             '?' => item.if_target = true,
             '^' => item.credential = true,
             // Encoded contents would be written wrong.
-            '~' => return Err("base64 contents are not supported".to_string()),
+            '~' => return Err("base64 contents are not supported".into()),
             // For `--purge`, which nothing here asks for.
             '$' => {}
-            _ => return Err(format!("no such modifier: {modifier}")),
+            _ => return Err(format!("no such modifier: {modifier}").into()),
         }
     }
     if let Some(age) = age {
@@ -247,10 +278,10 @@ fn item(line: &str, context: &Context<'_>) -> Result<Item, String> {
     }
     match (kind, &item.argument) {
         (Kind::Write | Kind::Device { .. } | Kind::Attributes(_), None) => {
-            Err("it needs an argument".to_string())
+            Err("it needs an argument".into())
         }
         (Kind::Device { .. }, Some(numbers)) if device(numbers).is_none() => {
-            Err(format!("not a device number: {numbers}"))
+            Err(format!("not a device number: {numbers}").into())
         }
         _ => Ok(item),
     }
@@ -269,12 +300,13 @@ fn parse_mode(text: &str) -> Result<Mode, String> {
     })
 }
 
-fn owner(text: &str, expand: &dyn Fn(&str) -> Result<String, String>) -> Result<Owner, String> {
+// Only paths and arguments take specifiers. Owner fields are literal.
+fn owner(text: &str) -> Owner {
     let name = text.strip_prefix(':');
-    Ok(Owner {
-        name: expand(name.unwrap_or(text))?,
+    Owner {
+        name: name.unwrap_or(text).into(),
         if_new: name.is_some(),
-    })
+    }
 }
 
 /// The `major:minor` of a device.

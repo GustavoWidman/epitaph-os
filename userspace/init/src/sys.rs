@@ -22,6 +22,11 @@ pub fn owned(result: libc::c_int) -> io::Result<OwnedFd> {
     check(result).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+pub fn ids() -> (u32, u32) {
+    // SAFETY: neither call takes pointers or can fail.
+    unsafe { (libc::getuid(), libc::getgid()) }
+}
+
 /// Hold a process identity while the manager starts its dependencies.
 pub fn pidfd_open(pid: Pid) -> io::Result<OwnedFd> {
     // SAFETY: pidfd_open takes a numeric PID and flags, with no pointers.
