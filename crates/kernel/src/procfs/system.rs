@@ -1295,9 +1295,32 @@ fn filesystems() -> String {
 
 /// Device majors with names for the drivers that have them.
 fn devices() -> String {
-    let mut out = String::from(
-        "Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n 10 misc\n\nBlock devices:\n",
-    );
+    let serial = crate::terminal::console::NAMES;
+    let serial_name = serial
+        .terminal
+        .trim_end_matches(|c: char| c.is_ascii_digit());
+    let mut character = [
+        (1, "mem"),
+        (4, "/dev/vc/0"),
+        (4, "tty"),
+        (5, "/dev/tty"),
+        (5, "/dev/console"),
+        (5, "/dev/ptmx"),
+        (7, "vcs"),
+        (10, "misc"),
+        (13, "input"),
+        (crate::terminal::pty::MAJOR, "pts"),
+        (crate::dev::USB_MAJOR, "usb_device"),
+        (serial.number.0, serial_name),
+    ];
+    // Order by major and, within one major, by minor range (matching Linux's
+    // chrdev_show); the serial port's minor (64) follows lower minors on major 4.
+    character.sort_by_key(|&(major, _)| major);
+    let mut out = String::from("Character devices:\n");
+    for (major, name) in character {
+        let _ = writeln!(out, "{major:3} {name}");
+    }
+    out.push_str("\nBlock devices:\n");
     let _ = writeln!(out, "{:3} loop", block::loop_device::MAJOR);
     for major in block::SCSI_MAJORS {
         let _ = writeln!(out, "{major:3} sd");
