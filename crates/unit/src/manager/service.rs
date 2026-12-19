@@ -81,6 +81,7 @@ impl Outcome {
 #[derive(Debug, Default)]
 pub(super) struct ServiceState {
     pub phase: Phase,
+    pub streams: super::StandardStreams,
     pub outcome: Outcome,
     reload_failed: bool,
     pub main: Option<Pid>,
@@ -368,6 +369,7 @@ impl<F: Files> Manager<F> {
         let connection = state.connection.take();
         *state = ServiceState {
             phase: state.phase,
+            streams: std::mem::take(&mut state.streams),
             restarts,
             connection,
             watchdog,
@@ -458,6 +460,13 @@ impl<F: Files> Manager<F> {
             _ => Vec::new(),
         };
         let rooted = !exec.sandbox.root_start_only || state.phase == Phase::Start;
+        // Transfer the call's descriptors to ExecStart, including the
+        // control process of a forking service. No copy survives a restart.
+        let streams = if state.phase == Phase::Start {
+            std::mem::take(&mut self.service_state_mut(unit).streams)
+        } else {
+            Default::default()
+        };
         let non_blocking = self.service(unit).non_blocking;
         self.spawn(
             unit,
@@ -465,6 +474,7 @@ impl<F: Files> Manager<F> {
             Task::Run(command),
             exec,
             SpawnWith {
+                streams,
                 environment,
                 sockets,
                 connection,

@@ -11,7 +11,7 @@ use crate::config::resources::{
 };
 use crate::config::{own_section, Source, Unit};
 use crate::load::{Files, PERSISTENT_CONTROL, RUNTIME_CONTROL, TRANSIENT};
-use crate::manager::{Pid, Process};
+use crate::manager::{Pid, Process, StandardStreams};
 use crate::name::{normalize_path, Kind, Name};
 use crate::value::{precise_span, scale_to_permyriad, signal_name, INFINITY, SEC, SIGRTMAX};
 use crate::words;
@@ -25,6 +25,7 @@ pub struct Transient {
     pub(in crate::manager) name: Name,
     pub(in crate::manager) file: Source,
     pub(in crate::manager) add_ref: bool,
+    pub(in crate::manager) streams: StandardStreams,
     pub(in crate::manager) processes: Vec<Process>,
 }
 
@@ -167,6 +168,7 @@ impl Transient {
         }
         // Process references belong to the start job, never to a fragment
         // that could be read again after those PIDs have been reused.
+        let mut streams = StandardStreams::default();
         let mut members = Vec::new();
         if kind == Kind::Scope {
             for item in properties {
@@ -196,6 +198,25 @@ impl Transient {
                     ))
                 }
                 "PIDs" | "PIDFDs" if kind == Kind::Scope => continue,
+                "StandardInputFileDescriptor"
+                | "StandardOutputFileDescriptor"
+                | "StandardErrorFileDescriptor"
+                    if kind == Kind::Service =>
+                {
+                    let Value::UnixFd(index) = value else {
+                        return Err(invalid());
+                    };
+                    let target = match key {
+                        "StandardInputFileDescriptor" => 0,
+                        "StandardOutputFileDescriptor" => 1,
+                        _ => 2,
+                    };
+                    let fd = (caller.stream)(*index, target != 0).ok_or_else(|| {
+                        (Error::InvalidArgs, format!("Invalid descriptor for {key}."))
+                    })?;
+                    streams[target] = Some(fd);
+                    continue;
+                }
                 "AddRef" => {
                     add_ref = boolean(value)?;
                     continue;
@@ -277,6 +298,7 @@ impl Transient {
             file,
             add_ref,
             processes: members,
+            streams,
         })
     }
 }

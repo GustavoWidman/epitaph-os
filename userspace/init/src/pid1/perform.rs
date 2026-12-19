@@ -577,7 +577,11 @@ impl Init {
         }
         let wants_journal = [&spawn.exec.stdout, &spawn.exec.stderr]
             .iter()
-            .any(|stream| matches!(stream, Output::Journal | Output::Kmsg | Output::Console));
+            .zip(&spawn.streams[1..])
+            .any(|(stream, passed)| {
+                passed.is_none()
+                    && matches!(stream, Output::Journal | Output::Kmsg | Output::Console)
+            });
         let (ours, theirs) = match is_program && wants_journal {
             true => {
                 let (ours, theirs) = sys::socket_pair(libc::SOCK_STREAM)?;
