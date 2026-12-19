@@ -39,6 +39,7 @@ pub(super) enum File {
     GidMap,
     Io,
     Limits,
+    LoginUid,
     Maps,
     Mem,
     Mountinfo,
@@ -48,6 +49,7 @@ pub(super) enum File {
     OomScoreAdj,
     PageMap,
     Personality,
+    SessionId,
     Setgroups,
     Smaps,
     SmapsRollup,
@@ -99,6 +101,7 @@ const ENTRIES: &[(&str, Kind)] = &[
     ("gid_map", Kind::File(File::GidMap)),
     ("io", Kind::File(File::Io)),
     ("limits", Kind::File(File::Limits)),
+    ("loginuid", Kind::File(File::LoginUid)),
     ("maps", Kind::File(File::Maps)),
     ("mem", Kind::File(File::Mem)),
     ("mountinfo", Kind::File(File::Mountinfo)),
@@ -111,6 +114,7 @@ const ENTRIES: &[(&str, Kind)] = &[
     ("pagemap", Kind::File(File::PageMap)),
     ("personality", Kind::File(File::Personality)),
     ("root", Kind::Link(Link::Root)),
+    ("sessionid", Kind::File(File::SessionId)),
     ("setgroups", Kind::File(File::Setgroups)),
     ("smaps", Kind::File(File::Smaps)),
     ("smaps_rollup", Kind::File(File::SmapsRollup)),
@@ -465,7 +469,7 @@ fn traceable<R>(pid: Pid, f: impl Fn(&Arc<Process>, &Arc<Task>) -> Result<R>) ->
 
 /// What `file` of process or thread `pid` says, with processes as `view`
 /// numbers them.
-pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
+pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<Vec<u8>> {
     match file {
         File::Auxv => {
             let mm = mm_for(pid, file)?;
@@ -485,6 +489,14 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
             })
         }),
         File::Limits => Ok(thread::limits(&*process(pid)?).into_bytes()),
+        File::LoginUid | File::SessionId => {
+            let login = process(pid)?.login(pid)?;
+            let value = match file {
+                File::LoginUid => opener.user_ns.local_uid(login.uid).unwrap_or(u32::MAX),
+                _ => login.session,
+            };
+            Ok(format!("{value}").into_bytes())
+        }
         File::Mem | File::PageMap => Err(Errno::EIO),
         File::Personality => traceable(pid, |_, task| {
             let thread = task.user().ok_or(Errno::ENOENT)?;
@@ -571,6 +583,7 @@ pub(super) fn writable(file: File) -> bool {
         file,
         File::Comm
             | File::CoreFilter
+            | File::LoginUid
             | File::OomScoreAdj
             | File::UidMap
             | File::GidMap
@@ -614,6 +627,22 @@ pub(super) fn write(pid: Pid, file: File, data: &[u8], writing: Writing) -> Resu
             whole(PAGE_SIZE)?;
             time_for_children(pid)?.set_offsets(data, writing.opener)
         }
+        File::LoginUid => {
+            let caller = current();
+            let target = caller.process().thread(pid);
+            if !target.is_some_and(|task| Arc::ptr_eq(&task, caller.task())) {
+                return Err(Errno::EPERM);
+            }
+            if writing.offset != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let ns = &writing.opener.user_ns;
+            let uid = match loginuid(data)? {
+                u32::MAX => u32::MAX,
+                uid => ns.global_uid(uid).ok_or(Errno::EINVAL)?,
+            };
+            caller.set_loginuid(uid)
+        }
         File::UidMap => map(IdKind::User),
         File::GidMap => map(IdKind::Group),
         File::Setgroups => {
@@ -645,6 +674,20 @@ pub(super) fn write(pid: Pid, file: File, data: &[u8], writing: Writing) -> Resu
         }
         _ => Err(Errno::EINVAL),
     }
+}
+
+/// Linux's `kstrtou32_from_user` copies room for a sign, 32 binary
+/// digits and a newline. For loginuid it takes the digits in decimal.
+fn loginuid(data: &[u8]) -> Result<u32> {
+    let data = &data[..data.len().min(34)];
+    let data = data.split(|&byte| byte == 0).next().unwrap_or_default();
+    let data = data.strip_suffix(b"\n").unwrap_or(data);
+    let text = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
+    let number = text.parse::<u64>().map_err(|err| match err.kind() {
+        core::num::IntErrorKind::PosOverflow => Errno::ERANGE,
+        _ => Errno::EINVAL,
+    })?;
+    u32::try_from(number).map_err(|_| Errno::ERANGE)
 }
 
 /// The bytes of the range `range` picks out of the image, read from the
