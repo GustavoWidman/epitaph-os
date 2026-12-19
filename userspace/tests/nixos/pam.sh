@@ -1,8 +1,7 @@
 # A unit with PAMName= opens a PAM session in its main process, keeps an
 # (sd-pam) child owned by the service user in its cgroup, passes the PAM
 # environment, preserves confinement and mounts across the handoff without
-# leaking descriptors, sets loginuid where supported, and closes the session
-# on stop.
+# leaking descriptors, sets loginuid, and closes the session on stop.
 set -eu
 export PATH=/run/current-system/sw/bin:$PATH
 
@@ -82,12 +81,7 @@ same "(sd-pam) uid" "$sd_pam_uid" "$visitor_uid $visitor_uid $visitor_uid $visit
 sd_pam_cgroup=$(cat "/proc/$sd_pam_pid/cgroup")
 same "(sd-pam) cgroup" "$sd_pam_cgroup" "$main_cgroup"
 
-# Verify loginuid where the kernel implements /proc/<pid>/loginuid.
-if [ -r "/proc/$main_pid/loginuid" ]; then
-    same "MainPID loginuid" "$(cat "/proc/$main_pid/loginuid")" "$visitor_uid"
-else
-    echo "skipping loginuid check: kernel does not expose /proc/$main_pid/loginuid"
-fi
+same "MainPID loginuid" "$(cat "/proc/$main_pid/loginuid")" "$visitor_uid"
 
 # Stop the unit and verify pam_exec ran at close_session.
 systemctl stop pam-test.service
