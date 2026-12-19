@@ -152,6 +152,29 @@ pub enum Whom {
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    /// A job was installed. Merging another request does not announce it again.
+    JobNew {
+        id: JobId,
+        unit: UnitId,
+    },
+    /// The answer to QueueJob, after JobNew and before the job runs.
+    JobReply {
+        client: u64,
+        result: Result<JobId, Refusal>,
+    },
+    /// Sent once, including to clients that asked for this job without
+    /// subscribing to changes in general.
+    JobRemoved {
+        id: JobId,
+        unit: UnitId,
+        result: JobResult,
+        requesters: Vec<u64>,
+    },
+    /// The answer to a request with no return value.
+    Reply {
+        client: u64,
+        result: Result<(), Refusal>,
+    },
     /// The unit's properties may have changed. At most once per handle,
     /// before any job signal that refers to the change.
     UnitChanged(UnitId),
@@ -329,6 +352,18 @@ pub enum Event {
         request: Request,
         units: Vec<Name>,
         mode: JobMode,
+    },
+    /// Ask for the anchor's identity immediately, even if it finishes in
+    /// this event. The client is also a recipient of its JobRemoved.
+    QueueJob {
+        client: u64,
+        request: Request,
+        name: Name,
+        mode: JobMode,
+    },
+    CancelJob {
+        client: u64,
+        id: JobId,
     },
     ResetFailed(Vec<Name>),
     DaemonReload,
@@ -565,6 +600,29 @@ impl<F: Files> Manager<F> {
                 units,
                 mode,
             } => self.request(client, request, &units, mode),
+            Event::QueueJob {
+                client,
+                request,
+                name,
+                mode,
+            } => {
+                let result = self.queue_job(client, request, &name, mode);
+                // systemd flushes the anchor's JobNew before the method
+                // reply. Other new jobs are announced afterwards.
+                let at = self.actions.iter().position(|action| {
+                    matches!(action, Action::JobNew { id, .. } if result.as_ref() != Ok(id))
+                }).unwrap_or(self.actions.len());
+                self.actions.insert(at, Action::JobReply { client, result });
+            }
+            Event::CancelJob { client, id } => {
+                let result = if self.jobs.contains_key(&id) {
+                    self.finish_job(id, JobResult::Canceled);
+                    Ok(())
+                } else {
+                    Err(Refusal::NoSuchJob(id))
+                };
+                self.actions.push(Action::Reply { client, result });
+            }
             Event::ResetFailed(names) => self.reset_failed(&names),
             Event::DaemonReload => {
                 self.actions.push(Action::Reloading(true));

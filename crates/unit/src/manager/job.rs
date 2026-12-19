@@ -2,9 +2,9 @@
 //! them.
 
 use super::{Action, Active, Manager, Refusal, State, UnitId};
-use crate::config::{Dep, EmergencyAction, JobMode};
+use crate::config::{Dep, EmergencyAction, JobMode, Load};
 use crate::load::Files;
-use crate::name::Name;
+use crate::name::{Kind, Name};
 use crate::value::{Usec, INFINITY};
 
 pub type JobId = u32;
@@ -57,9 +57,8 @@ impl JobKind {
         match self {
             JobKind::Start | JobKind::VerifyActive => active.is_up(),
             JobKind::Stop => active.is_down(),
-            JobKind::Reload => active == Active::Reloading,
             JobKind::Nothing => true,
-            JobKind::Restart | JobKind::ReloadOrStart => false,
+            JobKind::Reload | JobKind::Restart | JobKind::ReloadOrStart => false,
         }
     }
 
@@ -86,7 +85,7 @@ pub enum Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobResult {
     Done,
-    /// Another job took its place.
+    /// Withdrawn explicitly or replaced by another job.
     Canceled,
     Timeout,
     Failed,
@@ -94,7 +93,13 @@ pub enum JobResult {
     Dependency,
     /// The unit cannot do this.
     Skipped,
+    Invalid,
     Assert,
+    Unsupported,
+    Collected,
+    Once,
+    Frozen,
+    Concurrency,
     /// Not an end: the job has to wait some more.
     Again,
 }
@@ -108,7 +113,13 @@ impl JobResult {
             JobResult::Failed => "failed",
             JobResult::Dependency => "dependency",
             JobResult::Skipped => "skipped",
+            JobResult::Invalid => "invalid",
             JobResult::Assert => "assert",
+            JobResult::Unsupported => "unsupported",
+            JobResult::Collected => "collected",
+            JobResult::Once => "once",
+            JobResult::Frozen => "frozen",
+            JobResult::Concurrency => "concurrency",
             JobResult::Again => "waiting",
         }
     }
@@ -129,6 +140,8 @@ pub(super) struct Job {
     pub deadline: Option<Usec>,
     /// The clients that wait for it.
     pub clients: Vec<u64>,
+    /// Clients that received this job's ID, separate from local waiters.
+    pub requesters: Vec<u64>,
 }
 
 impl<F: Files> Manager<F> {
@@ -174,6 +187,60 @@ impl<F: Files> Manager<F> {
                 results: Vec::new(),
             });
         }
+    }
+
+    pub(super) fn queue_job(
+        &mut self,
+        client: u64,
+        request: Request,
+        name: &Name,
+        mode: JobMode,
+    ) -> Result<JobId, Refusal> {
+        if name.is_template() {
+            return Err(Refusal::InvalidArgs(
+                "Unit name is missing the instance name.",
+            ));
+        }
+        let unit = self.unit(name);
+        // A running unit can still be stopped after its file disappears.
+        if request == Request::Stop
+            && self.active(unit) == Active::Inactive
+            && matches!(self.units[unit].unit.load, Load::NotFound | Load::Bad(_))
+        {
+            return Err(Refusal::NoSuchUnit(name.clone()));
+        }
+        if mode == JobMode::Isolate && request != Request::Start {
+            return Err(Refusal::InvalidArgs("Isolate is only valid for start."));
+        }
+        let kind = self.kind_for(unit, request);
+        // Reload-or-restart on a reloadable unit never stops it. Only
+        // the start half of reload-or-start needs manual start permission.
+        let manual = match (request, kind) {
+            (Request::ReloadOrRestart, JobKind::Reload) => Request::Reload,
+            (Request::ReloadOrRestart, JobKind::Start) => Request::Start,
+            _ => request,
+        };
+        self.allow(unit, manual, mode)?;
+        // The bus validates even a no-op. The local try-restart command
+        // has always left an absent unit alone.
+        if kind == JobKind::Nothing {
+            self.validate_load(unit, true)?;
+        }
+        let canonical = self.name_of(unit);
+        let perpetual = matches!(canonical.as_str(), "-.slice" | "system.slice" | "-.mount");
+        // A start can wait for an external device, but the manager has
+        // no way to restart one or to stop a perpetual unit.
+        if kind.is_stop() && perpetual
+            || kind == JobKind::Restart && canonical.kind() == Kind::Device
+        {
+            return Err(Refusal::NotApplicable(canonical.clone(), kind));
+        }
+        let id = self.plan(unit, kind, mode)?;
+        let job = self.jobs.get_mut(&id).ok_or(Refusal::NoSuchJob(id))?;
+        if !job.requesters.contains(&client) {
+            job.requesters.push(client);
+        }
+        Ok(id)
     }
 
     /// Whether somebody outside may ask this of a unit.
@@ -267,7 +334,9 @@ impl<F: Files> Manager<F> {
                 Some(merged) => {
                     let job = self.jobs.get_mut(&old).expect("installed");
                     let changed = merged != job.kind;
-                    if changed {
+                    // A reload already running may have read the old files.
+                    // Run it again under the same job number.
+                    if changed || kind == JobKind::Reload {
                         job.kind = merged;
                         job.state = JobState::Waiting;
                     }
@@ -297,12 +366,14 @@ impl<F: Files> Manager<F> {
                 ignore_order,
                 deadline,
                 clients: Vec::new(),
+                requesters: Vec::new(),
             },
         );
         if kind != JobKind::Nothing {
             self.units[unit].job = Some(id);
         }
         self.unit_changed(unit);
+        self.actions.push(Action::JobNew { id, unit });
         self.queue.push_back(id);
         id
     }
@@ -456,7 +527,10 @@ impl<F: Files> Manager<F> {
                     &[Dep::RequiredBy, Dep::RequisiteOf, Dep::BoundBy],
                     &[JobKind::Start, JobKind::VerifyActive],
                 ),
-                JobKind::Stop => (&[Dep::ConflictedBy], &[JobKind::Start]),
+                JobKind::Stop => (
+                    &[Dep::ConflictedBy],
+                    &[JobKind::Start, JobKind::VerifyActive],
+                ),
                 _ => (&[], &[]),
             };
             for other in self.related(unit, deps) {
@@ -488,8 +562,19 @@ impl<F: Files> Manager<F> {
         } else {
             self.units[unit].job = None;
             self.units[unit].checking = false;
+            // Only the job needs to poll. It may be canceled or replaced
+            // before the device appears or its timeout elapses.
+            if let State::Device { look_at, .. } = &mut self.units[unit].state {
+                *look_at = None;
+            }
         }
         self.unit_changed(unit);
+        self.actions.push(Action::JobRemoved {
+            id,
+            unit,
+            result,
+            requesters: job.requesters,
+        });
         self.reconsider_deferred = true;
         let verb = match job.kind {
             JobKind::Start | JobKind::VerifyActive | JobKind::ReloadOrStart => "started",
@@ -518,7 +603,14 @@ impl<F: Files> Manager<F> {
         for client in job.clients {
             self.actions.push(Action::Finished {
                 client,
-                results: vec![(name.clone(), result)],
+                results: vec![(
+                    name.clone(),
+                    match result {
+                        // The local protocol reports an inactive reload as a failure.
+                        JobResult::Invalid => JobResult::Failed,
+                        other => other,
+                    },
+                )],
             });
         }
         self.doubts.push_back(unit);
@@ -544,10 +636,6 @@ impl<F: Files> Manager<F> {
         let unit = job.unit;
         let action = self.units[unit].unit.job_timeout_action;
         self.log_unit(unit, 4, "its job took too long");
-        // A device that did not appear is not waited for any more.
-        if let State::Device { look_at, .. } = &mut self.units[unit].state {
-            *look_at = None;
-        }
         self.finish_job(id, JobResult::Timeout);
         if action != EmergencyAction::None {
             self.emergency(unit, action, "had a job that took too long");

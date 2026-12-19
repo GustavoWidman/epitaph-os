@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, VecDeque};
 use unit::config::resources::Resources;
 use unit::config::JobMode;
 use unit::manager::{
-    Action, Active, Clock, Event, JobResult, Manager, Mounted, Notification, Pid, Request, Role,
-    Spawn, Task, UnitId, Whom,
+    Action, Active, Clock, Event, JobId, JobResult, Manager, Mounted, Notification, Pid, Request,
+    Role, Spawn, Task, UnitId, Whom,
 };
 use unit::name::Name;
 use unit::value::{Exit, Usec, SEC, SIGHUP, SIGKILL, SIGTERM};
@@ -44,6 +44,7 @@ pub struct World {
     /// Commands in the order they were started, as `unit: command`.
     pub started: Vec<String>,
     pub log: Vec<String>,
+    pub job_events: Vec<(JobId, UnitId, Option<JobResult>)>,
     pub finished: Vec<(u64, String, JobResult)>,
     /// Whether each tested path, and everything else a condition asks of,
     /// holds.
@@ -91,6 +92,7 @@ impl World {
             unkillable: Vec::new(),
             started: Vec::new(),
             log: Vec::new(),
+            job_events: Vec::new(),
             finished: Vec::new(),
             holds: true,
             devices: Vec::new(),
@@ -143,6 +145,11 @@ impl World {
 
     fn perform(&mut self, action: Action) -> Option<Event> {
         match action {
+            Action::JobNew { id, unit } => self.job_events.push((id, unit, None)),
+            Action::JobRemoved {
+                id, unit, result, ..
+            } => self.job_events.push((id, unit, Some(result))),
+            Action::JobReply { .. } | Action::Reply { .. } => {}
             Action::UnitChanged(_) | Action::Reloading(_) => {}
             Action::Spawn(spawn) => return Some(self.spawn(*spawn)),
             Action::Signal {
