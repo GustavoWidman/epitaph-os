@@ -52,6 +52,15 @@ fn get(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
+// Short compact entries can fill the DATA table with less than half
+// the file in use. Above 1 MiB, let the minimum table grow by at most
+// one byte per 16 additional bytes, up to one more 32 KiB table.
+// Large journals already have enough slots under the usual sizing rule.
+fn data_buckets(bytes: u64) -> usize {
+    let extra = bytes.saturating_sub(1 << 20) / (16 * HASH_ITEM as u64);
+    (bytes / 576).max(2047 + extra.min(2048)) as usize
+}
+
 impl Layout {
     pub fn new(file: Id, machine: Id, boot: Id, limit: u64, page: usize) -> Result<Self> {
         if !page.is_power_of_two() || !(8..=u32::MAX as usize).contains(&page) {
@@ -63,7 +72,7 @@ impl Layout {
             machine,
             boot,
             compress: None,
-            buckets: (limit / 576).max(2047),
+            buckets: data_buckets(limit as u64),
             page,
             limit: limit - limit % page,
         };
@@ -75,7 +84,7 @@ impl Layout {
 
     /// Unlimited files use a finite sizing hint for the DATA table.
     pub fn table_limit(mut self, bytes: u64) -> Self {
-        self.buckets = self.buckets.min((bytes / 576).max(2047) as usize);
+        self.buckets = self.buckets.min(data_buckets(bytes));
         self
     }
 
@@ -407,6 +416,27 @@ mod tests {
         assert_eq!(plan.read(at + 1, 1), [0]);
         assert_eq!(plan.read(at + 72, field.len()), field.as_slice());
         assert_eq!(plan.data(&field).unwrap(), at);
+    }
+
+    #[test]
+    fn compact_table_growth_is_bounded_by_the_sizing_hint() {
+        let size = 2 << 20;
+        let normal = layout(size).unwrap();
+        let base = layout(1 << 20).unwrap();
+        assert_eq!(base.buckets, 2047);
+        let medium = layout(5 << 18).unwrap();
+        assert_eq!((medium.buckets - base.buckets) * HASH_ITEM, (1 << 18) / 16);
+        assert_eq!((normal.buckets - base.buckets) * HASH_ITEM, 32 << 10);
+        assert_eq!(layout(128 << 20).unwrap().buckets, (128 << 20) / 576);
+        assert_eq!(
+            layout(128 << 20).unwrap().table_limit(size).buckets,
+            normal.buckets
+        );
+        assert_eq!(
+            layout(size).unwrap().table_limit(u64::MAX).buckets,
+            normal.buckets
+        );
+        assert_eq!(layout(size).unwrap().table_limit(0).buckets, 2047);
     }
 
     #[test]
