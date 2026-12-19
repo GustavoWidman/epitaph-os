@@ -606,7 +606,9 @@ impl Init {
             .bus
             .system
             .as_ref()
-            .filter(|s| s.protocol.wants(action, requester))
+            .filter(|s| {
+                s.protocol.wants(action, requester) || s.protocol.tracks(&self.manager, action)
+            })
             .map(|s| s.token);
         if self.bus.peers.is_empty() && system.is_none() {
             return;
