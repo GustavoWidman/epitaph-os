@@ -794,6 +794,8 @@ pub(crate) struct Boot<'a> {
 /// What sets a boot apart from that of the catalog.
 #[derive(Clone, Default)]
 pub(crate) struct Variant {
+    /// Reused across the two journal boots.
+    pub(super) journal: Option<PathBuf>,
     /// Epitaph's image, if not the one built for the boot's kind.
     pub(crate) image: Option<PathBuf>,
     /// More for the kernel's command line.
