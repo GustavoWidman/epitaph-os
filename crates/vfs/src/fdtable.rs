@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use abi::OpenFlags;
 use spin::{Mutex, Once};
 
+use crate::cpus::Apart;
 use crate::{Errno, OpenFile, Result};
 
 /// The `RLIMIT_NOFILE` soft limit a new table starts with.
@@ -36,7 +37,9 @@ const RUNS: usize = (i32::BITS - 1 - FIRST.ilog2()) as usize;
 pub struct FdTable {
     first: [Place; FIRST],
     more: Once<Box<Runs>>,
-    inner: Mutex<Table>,
+    /// Keep the allocation lock and the data it protects together,
+    /// apart from the run pointers and hooks that lookups and closes read.
+    inner: Apart<Mutex<Table>>,
     close_hook: Once<CloseHook>,
 }
 
@@ -201,7 +204,7 @@ impl FdTable {
         FdTable {
             first: Default::default(),
             more: Once::new(),
-            inner: Mutex::new(table),
+            inner: Apart(Mutex::new(table)),
             close_hook: Once::new(),
         }
     }
@@ -483,7 +486,7 @@ fn apart(at: usize, count: usize) -> usize {
 
 impl Drop for FdTable {
     fn drop(&mut self) {
-        let open = core::mem::take(&mut self.inner.get_mut().open);
+        let open = core::mem::take(&mut self.inner.0.get_mut().open);
         let files = open
             .all()
             .filter_map(|fd| self.place(fd)?.0.lock().file.take());
