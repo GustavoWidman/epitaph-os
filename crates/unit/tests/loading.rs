@@ -13,6 +13,29 @@ use unit::value::{MINUTE, SEC};
 
 const SYSTEM: &str = "/etc/systemd/system";
 
+#[test]
+fn nixos_commands_search_only_the_package_or_the_explicit_directories() {
+    let find = |name, search: &[String]| {
+        unit::config::exec::find_command(name, search, "/systemd", |path| {
+            matches!(
+                path,
+                "/systemd/bin/systemctl" | "/run/current-system/sw/bin/echo"
+            )
+        })
+    };
+    assert_eq!(find("echo", &[]), None);
+    assert_eq!(
+        find("systemctl", &[]).as_deref(),
+        Some("/systemd/bin/systemctl")
+    );
+    let explicit = ["/run/current-system/sw/bin".into()];
+    assert_eq!(
+        find("echo", &explicit).as_deref(),
+        Some("/run/current-system/sw/bin/echo")
+    );
+    assert_eq!(find("systemctl", &explicit), None);
+}
+
 fn names(unit: &Unit, dep: Dep) -> Vec<&str> {
     unit.deps(dep).iter().map(Name::as_str).collect()
 }
