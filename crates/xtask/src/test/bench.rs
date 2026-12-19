@@ -58,7 +58,7 @@ pub(crate) struct Options {
     json: Option<PathBuf>,
 }
 
-fn journal_metrics() -> Vec<(String, &'static str)> {
+fn journal_metrics(side: &str) -> Vec<(String, &'static str)> {
     let mut metrics = vec![("restart.pss".into(), "KiB")];
     for part in ["send", "total", "drain"] {
         metrics.push((format!("volatile.native1.{part}"), "ns"));
@@ -78,6 +78,37 @@ fn journal_metrics() -> Vec<(String, &'static str)> {
                     metrics.push((format!("{profile}.{load}.{action}.p{p}"), "ns"));
                 }
             }
+        }
+    }
+    let mut workloads = Vec::new();
+    for profile in ["plain", "default"] {
+        workloads.extend(["idle", "busy"].map(|load| format!("{profile}.{load}")));
+    }
+    workloads.extend(
+        metrics
+            .iter()
+            .filter_map(|(name, _)| name.strip_suffix(".send"))
+            .map(str::to_owned),
+    );
+    for label in workloads {
+        for part in [
+            "rotations",
+            "stalls",
+            "stall_ns",
+            "spare_hits",
+            "spare_misses",
+            "archive_joins",
+            "join_ns",
+        ] {
+            if side.ends_with("-systemd") && !matches!(part, "rotations" | "stalls" | "stall_ns") {
+                continue;
+            }
+            let unit = if part.ends_with("_ns") {
+                "wait-ns"
+            } else {
+                "events"
+            };
+            metrics.push((format!("{label}.{part}"), unit));
         }
     }
     metrics
@@ -350,6 +381,9 @@ struct Row {
 impl Row {
     /// How many times as good as `first` is `other`, by their medians.
     fn gain(&self, first: &str, other: &str) -> Option<f64> {
+        if matches!(self.unit.as_str(), "events" | "wait-ns") {
+            return None;
+        }
         let middle = |side| self.values.get(side).map(|values| median(values));
         let (first, other) = (middle(first)?, middle(other)?);
         let gain = match less_is_better(&self.unit) {
@@ -390,13 +424,18 @@ impl Table {
         if self.sides != JOURNAL_SIDES {
             return Err("missing or pooled journal benchmark sides".into());
         }
-        for (name, unit) in journal_metrics() {
-            let Some(row) = self.rows.iter().find(|r| r.name == name && r.unit == unit) else {
-                return Err(format!("missing journal benchmark metric {name} ({unit})"));
-            };
-            for side in JOURNAL_SIDES {
+        for side in JOURNAL_SIDES {
+            for (name, unit) in journal_metrics(side) {
+                let Some(row) = self.rows.iter().find(|r| r.name == name && r.unit == unit) else {
+                    return Err(format!("missing journal benchmark metric {name} ({unit})"));
+                };
+                let counter = matches!(unit, "events" | "wait-ns");
                 let values = row.values.get(side).map(Vec::as_slice).unwrap_or_default();
-                if values.len() != rounds || values.iter().any(|v| !v.is_finite() || *v <= 0.) {
+                if values.len() != rounds
+                    || values
+                        .iter()
+                        .any(|v| !v.is_finite() || *v < 0. || (!counter && *v == 0.))
+                {
                     return Err(format!(
                         "invalid sample for {side} {} in round {rounds}",
                         row.name
@@ -428,6 +467,9 @@ impl Table {
             for side in &self.sides {
                 let Some(values) = row.values.get(side) else {
                     let _ = write!(text, "  {:>32}", "-");
+                    if side != first {
+                        let _ = write!(text, " {:>7}", "-");
+                    }
                     continue;
                 };
                 let least = values.iter().copied().fold(f64::INFINITY, f64::min);
@@ -486,10 +528,25 @@ mod tests {
         let mut table = Table::default();
         for side in super::JOURNAL_SIDES {
             assert!(table.check_journal(1).is_err());
-            for (name, unit) in super::journal_metrics() {
-                table.add(side, &name, 10., unit);
+            for (name, unit) in super::journal_metrics(side) {
+                let value = if matches!(unit, "events" | "wait-ns") {
+                    0.
+                } else {
+                    10.
+                };
+                table.add(side, &name, value, unit);
             }
         }
+        table.check_journal(1).unwrap();
+        let row = table
+            .rows
+            .iter_mut()
+            .find(|r| r.name == "default.binary1.join_ns")
+            .unwrap();
+        assert_eq!(row.values.len(), 2);
+        row.values.remove("epitaph-init");
+        assert!(table.check_journal(1).is_err());
+        table.add("epitaph-init", "default.binary1.join_ns", 0., "wait-ns");
         table.check_journal(1).unwrap();
         assert!(table.check_journal(2).is_err());
         let sides = std::mem::replace(&mut table.sides, vec!["linux".into(), "epitaph".into()]);

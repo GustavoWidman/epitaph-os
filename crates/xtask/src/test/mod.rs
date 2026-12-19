@@ -184,6 +184,13 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     };
     let scripts = catalog::scripts()?;
     let mut suites = catalog::Suites::for_filters(&options.filters)?;
+    let journal_profile = options.profile && options.filters == ["nixos::journal_bench"];
+    if journal_profile {
+        suites.nixos.push(catalog::UserTest::Script(
+            "journal_bench".into(),
+            workspace_root().join("tests/journal/bench.sh"),
+        ));
+    }
     let cut = options.filters == ["journal-crash"];
     if cut || options.filters == ["journal-reboot"] {
         suites.nixos.push(catalog::UserTest::Script(
@@ -301,6 +308,13 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
             .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
     }
 
+    if journal_profile {
+        for boot in &mut boots {
+            let volume = runs.join(format!("{}-journal.img", boot.id()));
+            crate::disk::journal_volume(&volume)?;
+            boot.variant.journal = Some(volume);
+        }
+    }
     let jobs = options
         .jobs
         .or(options.profile.then_some(1))
