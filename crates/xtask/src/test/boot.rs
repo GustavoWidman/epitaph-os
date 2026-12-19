@@ -375,8 +375,8 @@ impl Session {
         .then(|| "systemd.tty.term.console=dumb".to_string());
         let more = boot.variant.options.clone();
         let options = root.into_iter().chain(tests).chain(without);
-        // Only the service-manager fixture opts into the private writer.
-        let journal = matches!(boot.kind, BootKind::Image(Image::Services))
+        // Enable the private writer only in the manager test fixtures.
+        let journal = matches!(boot.kind, BootKind::Image(Image::Services | Image::Nixos))
             .then(|| "epitaph.journal-writer=1".to_string());
         let options = options
             .chain(emulated)

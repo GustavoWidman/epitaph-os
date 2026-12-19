@@ -232,20 +232,22 @@ impl Init {
         if let Err(error) = setup::install_translator(&host) {
             problems.push(format!("cannot install the translator: {error}"));
         }
-        problems.extend(setup::generate());
         let command_line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let log = Log::new(identity, &command_line);
+        let writer = log.writer.is_some();
+        problems.extend(setup::generate(writer));
         let environments = setup::environments();
         for (name, value) in &environments.manager {
             std::env::set_var(name, value);
         }
 
         let paths = SEARCH_PATH.map(str::to_string).to_vec();
-        let loader = Loader::new(Disk, host.clone(), paths).providing(setup::JOURNAL);
+        let loader = Loader::new(Disk, host.clone(), paths).providing(setup::provided(writer));
         let seed = u64::from_str_radix(host.boot_id.get(..16).unwrap_or("0"), 16).unwrap_or(0);
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
         let mut init = Init {
             manager: Manager::new(loader, sys::clock(), seed),
-            log: Log::new(identity, &command_line),
+            log,
             host,
             first_boot,
             command_line,
@@ -664,7 +666,7 @@ impl Init {
     }
 
     fn reload(&mut self) {
-        for problem in setup::generate() {
+        for problem in setup::generate(self.log.writer.as_ref().is_some_and(|w| w.enabled)) {
             self.log.say(None, 4, problem);
         }
         self.events.push_back(Event::DaemonReload);

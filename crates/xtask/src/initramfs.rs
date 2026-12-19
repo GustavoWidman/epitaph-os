@@ -139,6 +139,10 @@ pub(crate) fn build_services_initramfs(
     for dir in [".", PROGRAMS, "etc/systemd", UNITS] {
         extra.insert(dir.to_string(), Node::directory(0o755));
     }
+    extra.insert(
+        "etc/systemd/journald.conf".into(),
+        Node::file(0o644, b"[Journal]\nStorage=volatile\n".to_vec()),
+    );
     let files = programs
         .iter()
         .map(|(name, file)| (format!("{PROGRAMS}/{name}"), file.as_path(), 0o755))

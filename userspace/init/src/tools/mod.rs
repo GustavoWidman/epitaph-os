@@ -37,23 +37,31 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
         }
         return ask(name, &["--relinquish-var".into()]);
     }
-    // Only the default journal lives in PID 1. Let the packaged reader
-    // open journal files with the caller's own credentials.
-    if name == "journalctl"
-        && arguments.iter().any(|arg| {
+    // A file-backed query runs with the caller's credentials. A missing
+    // historical record must never be replaced by the manager's ring.
+    if name == "journalctl" {
+        let control = matches!(arguments, [flag] if matches!(flag.as_str(),
+            "--flush" | "--sync" | "--rotate" | "--relinquish-var" | "--writer-state"));
+        let installed = std::path::Path::new("/etc/epitaph").is_dir();
+        let enabled = std::path::Path::new("/run/systemd/journal/io.systemd.journal").exists();
+        let external = arguments.iter().any(|arg| {
             arg.starts_with("--directory=")
                 || arg == "--directory"
                 || arg.starts_with("-D")
+                || arg.starts_with("--file=")
+                || arg == "--file"
+                || arg == "--verify"
                 || arg
                     .strip_prefix("--namespace=")
                     .is_some_and(|ns| !matches!(ns, "" | "*") && !ns.starts_with('+'))
-        })
-    {
-        let error = Command::new("/etc/epitaph/journalctl")
-            .args(arguments)
-            .exec();
-        eprintln!("journalctl: cannot open an external journal: {error}");
-        return 1;
+        });
+        if !control && (external || (installed && enabled)) {
+            let error = Command::new("/etc/epitaph/journalctl")
+                .args(arguments)
+                .exec();
+            eprintln!("journalctl: cannot open an external journal: {error}");
+            return 1;
+        }
     }
     if name == "systemctl" && unit::systemctl::other_manager(arguments) {
         let error = Command::new("/etc/epitaph/systemctl")
