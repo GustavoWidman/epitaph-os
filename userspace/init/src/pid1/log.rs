@@ -38,6 +38,9 @@ pub struct Log {
     pub native_token: u64,
     /// The number of the kernel's next message.
     kernel_next: u64,
+    pub boot_time: u64,
+    pub native_time: u64,
+    pub syslog_time: u64,
     /// What the last message of a socket went into.
     buffer: Vec<u8>,
     /// A multi-record packet can span several turns of the event loop.
@@ -127,6 +130,9 @@ impl Log {
             echo: on("systemd.journald.forward_to_console"),
             native_token: 0,
             kernel_next: 0,
+            boot_time: 0,
+            native_time: 0,
+            syslog_time: 0,
             buffer: vec![0; 256 << 10],
             pending: None,
         }
@@ -208,6 +214,9 @@ impl Log {
         let Some((number, entry)) = kernel(&self.buffer[..length]) else {
             return length > 0;
         };
+        if let SourceTime::Kernel(t) = entry.source {
+            self.boot_time = t
+        }
         let missed = number.saturating_sub(self.kernel_next);
         self.kernel_next = number.saturating_add(1);
         if missed > 0 {
@@ -223,6 +232,11 @@ impl Log {
         unit_of: &dyn Fn(Pid) -> Option<Name>,
     ) -> Option<usize> {
         let message = sys::receive(socket, &mut self.buffer).ok()?;
+        self.syslog_time = if let SourceTime::Socket(t) = message.source {
+            t
+        } else {
+            0
+        };
         if !message.truncated {
             let mut entry = syslog(&self.buffer[..message.length]);
             entry.source = message.source;
@@ -246,6 +260,11 @@ impl Log {
             return Some(self.next_native());
         }
         let message = sys::receive(socket, &mut self.buffer).ok()?;
+        self.native_time = if let SourceTime::Socket(t) = message.source {
+            t
+        } else {
+            0
+        };
         let length = message.length;
         if !message.truncated {
             let sender = message.sender.filter(|s| s.pid > 0);
@@ -316,6 +335,7 @@ pub struct Stream {
     sender: Option<Sender>,
     /// Only PID 1's own service socketpairs have a fixed unit.
     fixed_unit: bool,
+    pub received: u64,
     unit: Option<Rc<str>>,
     identifier: Option<Rc<str>>,
     priority: u8,
@@ -339,6 +359,7 @@ impl Stream {
             socket,
             pid: None,
             sender: None,
+            received: 0,
             fixed_unit: true,
             lines: Lines::default(),
             unit: Some(unit.as_str().into()),
@@ -363,6 +384,7 @@ impl Stream {
             socket,
             pid,
             sender,
+            received: 0,
             fixed_unit: false,
             lines: Lines::default(),
             unit: pid.and_then(unit_of).map(|unit| unit.as_str().into()),
@@ -384,6 +406,7 @@ impl Stream {
                 Ok(message) => message,
                 Err(error) => return error.kind() == io::ErrorKind::WouldBlock,
             };
+            self.received = self.received.saturating_add(message.length as u64);
             let mut lines = std::mem::take(&mut self.lines);
             if message.truncated {
                 return false;

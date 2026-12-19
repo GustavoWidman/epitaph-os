@@ -5,6 +5,8 @@ use unit::config::exec::LogRate;
 use unit::journal::{valid_clock, Origin, Sender};
 use unit::manager::Clock;
 
+mod control;
+pub use control::{Control, Operation};
 mod passed;
 mod queue;
 pub use passed::Passed;

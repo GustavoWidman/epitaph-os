@@ -18,6 +18,7 @@ const AHEAD: usize = 64 * 1024;
 pub struct Client {
     pub socket: OwnedFd,
     pub is_root: bool,
+    pub journal_link: bool,
     gid: u32,
     input: Vec<u8>,
     output: Vec<u8>,
@@ -27,6 +28,7 @@ pub struct Client {
 pub enum State {
     /// The request has not arrived in full.
     Asking,
+    Journal,
     /// Its jobs have not all ended.
     Waiting {
         problems: Vec<String>,
@@ -51,6 +53,7 @@ impl Client {
         Ok(Client {
             socket,
             is_root: peer.uid == 0,
+            journal_link: false,
             gid: peer.gid,
             input: Vec::new(),
             output: Vec::new(),
@@ -82,6 +85,19 @@ impl Client {
             }
         }
         match self.state {
+            State::Asking if self.journal_link => {
+                let Some(end) = self.input.iter().position(|b| *b == 0) else {
+                    return Ok(None);
+                };
+                let request = unit::varlink::Request::parse(&self.input[..end]);
+                match request.ok().as_ref().and_then(journal_method) {
+                    Some(method) => Ok(Some(vec!["journalctl".into(), method.into()])),
+                    None => {
+                        self.journal_result(libc::EINVAL);
+                        Ok(None)
+                    }
+                }
+            }
             State::Asking => wire::parse_request(&self.input),
             _ => Ok(None),
         }
@@ -90,6 +106,26 @@ impl Client {
     /// Whether it has not taken all that was made for it.
     pub fn is_blocked(&self) -> bool {
         !self.output.is_empty()
+    }
+
+    pub fn journal_result(&mut self, error: i32) {
+        if !self.journal_link {
+            let reply = match error {
+                0 => Reply::default(),
+                libc::EACCES => Reply::refused("Access denied"),
+                code => Reply::refused(io::Error::from_raw_os_error(code).to_string()),
+            };
+            return self.answer(&reply);
+        }
+        let response = match error {
+            0 => r#"{"parameters":{}}"#.into(),
+            libc::EACCES | libc::EPERM => r#"{"error":"io.systemd.PermissionDenied"}"#.into(),
+            libc::EINVAL => r#"{"error":"org.varlink.service.InvalidParameter","parameters":{"parameter":"parameters"}}"#.into(),
+            code => format!(r#"{{"error":"io.systemd.System","parameters":{{"errno":{code}}}}}"#),
+        };
+        self.output.extend(response.as_bytes());
+        self.output.push(0);
+        self.state = State::Answered;
     }
 
     pub fn answer(&mut self, reply: &Reply) {
@@ -201,5 +237,25 @@ impl Client {
                 },
             }
         }
+    }
+}
+
+fn journal_method(request: &unit::varlink::Request) -> Option<&'static str> {
+    use unit::json::Value;
+    if request.more || request.oneway || request.upgrade {
+        return None;
+    }
+    match (
+        request.method.strip_prefix("io.systemd.Journal.")?,
+        request.parameters.as_slice(),
+    ) {
+        ("FlushToVar", []) => Some("--flush"),
+        ("Rotate", []) => Some("--rotate"),
+        ("RelinquishVar", []) => Some("--relinquish-var"),
+        ("Synchronize", []) => Some("--sync"),
+        ("Synchronize", [(key, Value::Bool(value))]) if key == "offline" => {
+            Some(if *value { "--offline" } else { "--publish" })
+        }
+        _ => None,
     }
 }

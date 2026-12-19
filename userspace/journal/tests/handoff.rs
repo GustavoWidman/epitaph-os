@@ -300,3 +300,41 @@ fn passed_records_have_bounded_tokens_and_ordered_decisions() {
     }
     assert_eq!(q.charged(), 0);
 }
+
+#[test]
+fn a_sync_separates_batches_and_preserves_a_failed_fence() {
+    use journal::handoff::{Control, Operation};
+    let mut q = Queue::default();
+    push(&mut q, 1, FRAME + 1, 5);
+    push(&mut q, 2, 10, 5);
+    q.through = Some(2);
+    push(&mut q, 3, 10, 2);
+    let mut decoder = Decoder::default();
+    let mut seen = Vec::new();
+    while q.pending() {
+        decoder
+            .receive(&packet(&mut q), |m| seen.push(m.sequence))
+            .unwrap();
+    }
+    assert_eq!(seen, [1, 2]);
+    for sequence in seen {
+        q.acknowledge(ack(sequence)).unwrap();
+    }
+    let result = Control {
+        id: 9,
+        op: Operation::Sync,
+        persistent: false,
+        error: 5,
+    };
+    let reply = result.encode();
+    assert_eq!(Control::parse(&reply).unwrap(), Some(result));
+    for n in 0..reply.len() {
+        assert!(Control::parse(&reply[..n]).is_err());
+    }
+    assert_eq!((q.published, q.synced, q.count()), (2, 0, 1));
+    q.through = None;
+    decoder
+        .receive(&packet(&mut q), |m| assert_eq!(m.sequence, 3))
+        .unwrap();
+    q.acknowledge(ack(3)).unwrap();
+}

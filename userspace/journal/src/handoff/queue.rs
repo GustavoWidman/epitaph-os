@@ -50,6 +50,7 @@ pub struct Queue {
     sent: usize,
     offset: usize,
     charged: usize,
+    pub through: Option<u64>,
     pub loss: Loss,
     pub published: u64,
     pub synced: u64,
@@ -64,7 +65,9 @@ impl Queue {
         self.items.len() + self.reserved
     }
     pub fn pending(&self) -> bool {
-        self.sent < self.items.len()
+        self.items
+            .get(self.sent)
+            .is_some_and(|p| self.through.is_none_or(|last| p.sequence <= last))
     }
     pub fn in_flight(&self) -> usize {
         self.sent + usize::from(self.offset != 0)
@@ -181,6 +184,9 @@ impl Queue {
         let mut offset = self.offset;
         let mut sent = self.sent;
         for item in self.items.iter().skip(self.sent).take(BATCH) {
+            if self.through.is_some_and(|last| item.sequence > last) {
+                break;
+            }
             if item.external {
                 if sent != self.sent {
                     break;

@@ -1,7 +1,9 @@
 //! Supervision of the optional journal process. Unit dispatch never waits
 //! for a send, an acknowledgement, startup or the death of this process.
+mod controls;
 mod input;
 mod process;
+mod storage;
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -81,12 +83,14 @@ struct Updates {
     config: Option<Admission>,
     warnings: Vec<String>,
     passed: Option<Passed>,
+    closed: bool,
 }
 
 pub(super) struct Supervisor {
     queue: Queue,
     pub enabled: bool,
     inputs: input::Inputs,
+    controls: controls::Requests,
     pid: Option<Pid>,
     token: Option<u64>,
     ready: bool,
@@ -108,6 +112,7 @@ impl Supervisor {
             queue: Queue::default(),
             enabled,
             inputs: Default::default(),
+            controls: Default::default(),
             pid: None,
             token: None,
             ready: false,
@@ -139,10 +144,16 @@ impl Supervisor {
     }
 
     fn pending(&self) -> bool {
-        self.queue.pending() || self.can_send_input()
+        self.queue.pending()
+            || self.fence_pending()
+            || (self.queue.through.is_none() && self.can_send_input())
     }
     pub fn deadline(&self) -> Option<u64> {
-        self.wakeup().into_iter().chain(self.input_deadline()).min()
+        self.wakeup()
+            .into_iter()
+            .chain(self.input_deadline())
+            .chain(self.control_deadline())
+            .min()
     }
     fn wakeup(&self) -> Option<u64> {
         if self.pid.is_none() {
@@ -155,6 +166,7 @@ impl Supervisor {
     }
 
     fn backoff(&mut self, now: u64) {
+        self.fail_controls();
         self.cancel_inputs();
         self.queue.disconnect();
         self.pid = None;
@@ -165,6 +177,7 @@ impl Supervisor {
 
     fn lost_link(&mut self, error: io::Error) {
         self.queue.last_errno = error.raw_os_error().unwrap_or(libc::EPIPE);
+        self.fail_controls();
         self.cancel_inputs();
         self.queue.disconnect();
         self.ready = false;
@@ -182,6 +195,13 @@ impl Supervisor {
             let Some(bytes) = receive(fd, &mut buf)? else {
                 break;
             };
+            if let Some(reply) = journal::handoff::Control::parse(bytes)? {
+                self.control_reply(reply)?;
+                if self.controls.transition != 0 {
+                    break;
+                }
+                continue;
+            }
             if let Some(passed) = Passed::parse(bytes)? {
                 updates.passed = Some(passed);
                 break;
@@ -194,11 +214,18 @@ impl Supervisor {
                     updates.config = Some(policy);
                 }
                 Response::Warning(text) if self.ready => updates.warnings.push(text),
+                Response::Closed(0) => {
+                    updates.closed = true;
+                    break;
+                }
                 Response::Closed(errno) if errno > 0 => {
                     return Err(io::Error::from_raw_os_error(errno))
                 }
                 Response::Batch(acks) if self.ready => {
                     for ack in acks {
+                        if ack.published && ack.errno != 0 {
+                            self.controls.failure = ack.errno;
+                        }
                         self.queue.acknowledge(ack)?
                     }
                 }
@@ -210,10 +237,12 @@ impl Supervisor {
 
     fn flush(&mut self, fd: &OwnedFd) -> io::Result<()> {
         for _ in 0..SEND_PACKETS {
-            let result = if self.can_send_input() {
+            let result = if self.queue.through.is_none() && self.can_send_input() {
                 self.send_input(fd)
             } else if self.queue.pending() {
                 self.queue.transmit(|bytes| send(fd, bytes))
+            } else if self.fence_pending() {
+                self.send_fence(fd)
             } else {
                 break;
             };
@@ -241,58 +270,13 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Called only after shutdown jobs are complete, before kill-all.
-    fn drain(&mut self, fd: &OwnedFd) -> io::Result<()> {
-        let until = Instant::now() + Duration::from_secs(2);
-        let mut sent = false;
-        while Instant::now() < until {
-            let mut buf = [0; 2048];
-            for _ in 0..RECEIVE_PACKETS {
-                let Some(bytes) = receive(fd, &mut buf)? else {
-                    break;
-                };
-                match Response::parse(bytes)? {
-                    Response::Ready(policy) => {
-                        self.ready = true;
-                        self.queue.configure(policy);
-                    }
-                    Response::Warning(_) => {}
-                    Response::Batch(acks) => {
-                        for ack in acks {
-                            self.queue.acknowledge(ack)?
-                        }
-                    }
-                    Response::Closed(0) if sent && self.queue.count() == 0 => return Ok(()),
-                    _ => return Err(io::ErrorKind::InvalidData.into()),
-                }
-            }
-            if self.ready && !sent {
-                self.flush(fd)?;
-                if !self.queue.pending() {
-                    match send(fd, &stop()) {
-                        Ok(()) => sent = true,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            let events = libc::POLLIN
-                | if self.ready && !sent {
-                    libc::POLLOUT
-                } else {
-                    0
-                };
-            wait(fd, events, 10)?;
-        }
-        Err(io::ErrorKind::TimedOut.into())
-    }
-
     pub fn status(&self, ring: usize) -> String {
         let q = &self.queue;
         let loss = q.loss;
         let storage = match self.policy {
             None => "starting",
             Some(p) if !p.store => "none",
+            Some(_) if self.controls.persistent => "persistent",
             Some(_) => "runtime",
         };
         format!(
@@ -337,7 +321,11 @@ impl Init {
             writer.lost_link(io::Error::from_raw_os_error(libc::ETIMEDOUT));
         }
         if writer.pid.is_none() && now >= writer.restart {
-            let (pid, fd) = match process::spawn(&self.log.identity, writer.enabled) {
+            let (pid, fd) = match process::spawn(
+                &self.log.identity,
+                writer.enabled,
+                writer.controls.transition,
+            ) {
                 Ok(pair) => pair,
                 Err(e) => {
                     writer.queue.last_errno = e.raw_os_error().unwrap_or(libc::EIO);
@@ -345,6 +333,7 @@ impl Init {
                     return;
                 }
             };
+            writer.controls.transition = 0;
             writer.pid = Some(pid);
             writer.started = now;
             writer.starts += 1;
@@ -386,8 +375,14 @@ impl Init {
         let mut updates = Updates::default();
         // Startup and a store-open error may arrive in the same turn.
         // Preserve the policy and all warnings preceding the error.
-        let result = writer.read(fd, &mut updates);
-        let keep = result.is_ok();
+        let result = writer.read(fd, &mut updates).and_then(|()| {
+            if updates.closed {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            } else {
+                Ok(())
+            }
+        });
+        let keep = result.is_ok() && writer.controls.transition == 0;
         if let Err(error) = result {
             writer.lost_link(error);
         }
@@ -418,6 +413,11 @@ impl Init {
             Exit::Signal { signal, .. } => -signal,
         };
         let now = sys::clock().monotonic;
+        if writer.controls.transition != 0 && writer.last_exit == 0 {
+            writer.pid = None;
+            writer.restart = now;
+            return true;
+        }
         if now.saturating_sub(writer.started) >= LAST_DELAY {
             writer.delay = FIRST_DELAY
         }
@@ -425,17 +425,54 @@ impl Init {
         true
     }
 
+    /// Unit jobs have finished. Resolve pending descriptor admissions and
+    /// wait for the final offline acknowledgement under one shared deadline.
     pub(super) fn drain_writer(&mut self) {
-        if let Some(mut writer) = self.log.writer.take() {
-            if writer.has_inputs() {
-                // Shutdown still has a finite deadline if a read stalls.
-                writer.cancel_inputs();
+        let Some(writer) = self.log.writer.as_mut() else {
+            return;
+        };
+        let Some(Source::JournalWriter(fd)) = writer.token.and_then(|t| self.sources.remove(&t))
+        else {
+            return;
+        };
+        writer.fail_controls();
+        let _ = self.finish_writer(&fd);
+    }
+
+    fn finish_writer(&mut self, fd: &OwnedFd) -> io::Result<()> {
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut sent = false;
+        while Instant::now() < until {
+            let writer = self.log.writer.as_mut().unwrap();
+            let mut updates = Updates::default();
+            writer.read(fd, &mut updates)?;
+            if updates.closed {
+                return if sent && writer.queue.count() == 0 {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::InvalidData.into())
+                };
             }
-            if let Some(Source::JournalWriter(fd)) =
-                writer.token.and_then(|t| self.sources.remove(&t))
-            {
-                let _ = writer.drain(&fd);
+            if let Some(passed) = updates.passed {
+                self.log.projected(passed)?;
             }
+            let writer = self.log.writer.as_mut().unwrap();
+            let mut events = libc::POLLIN;
+            if writer.ready && !sent {
+                writer.flush(fd)?;
+                if !writer.queue.pending() && !writer.has_inputs() {
+                    match send(fd, &stop()) {
+                        Ok(()) => sent = true,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                if !sent && (writer.pending() || !writer.has_inputs()) {
+                    events |= libc::POLLOUT;
+                }
+            }
+            wait(fd, events, 10)?;
         }
+        Err(io::ErrorKind::TimedOut.into())
     }
 }
