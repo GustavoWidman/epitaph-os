@@ -8,7 +8,8 @@ use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
 
 use unit::journal::{
-    kernel, native, prefixed, syslog, Entry, Journal, Lines, Output, StreamHeader, Transport,
+    kernel, native, prefixed, syslog, Entry, Journal, Lines, Origin, Output, Record, StreamHeader,
+    Transport,
 };
 use unit::manager::Pid;
 use unit::name::Name;
@@ -33,12 +34,21 @@ pub struct Log {
     pub hide_status: bool,
     /// The console shows every entry.
     echo: bool,
-    /// Which source in the event loop is the socket of `syslog(3)`.
-    pub syslog_token: u64,
+    /// The native socket stays ready while a packet has more records.
+    pub native_token: u64,
     /// The number of the kernel's next message.
     kernel_next: u64,
     /// What the last message of a socket went into.
     buffer: Vec<u8>,
+    /// A multi-record packet can span several turns of the event loop.
+    pending: Option<Packet>,
+}
+
+struct Packet {
+    data: Vec<u8>,
+    offset: usize,
+    sender: Option<Sender>,
+    unit: Option<Rc<str>>,
 }
 
 /// The sockets programs log to.
@@ -111,41 +121,42 @@ impl Log {
                 false => 3,
             },
             echo: on("systemd.journald.forward_to_console"),
-            syslog_token: 0,
+            native_token: 0,
             kernel_next: 0,
-            buffer: vec![0; 64 << 10],
+            buffer: vec![0; 256 << 10],
+            pending: None,
         }
     }
 
     /// Adds an entry as of this moment.
-    pub fn add(&mut self, mut entry: Entry) {
-        entry.clock = sys::clock();
-        self.keep(entry);
+    fn add(&mut self, mut record: Record<'_>) {
+        record.entry.clock = sys::clock();
+        self.keep(record);
     }
 
-    fn keep(&mut self, entry: Entry) {
-        if !self.journal.admits(&entry) {
-            return;
-        }
-        let is_managers = entry.pid == Some(1);
-        // The console has what the kernel said.
-        let echo = self.echo && entry.transport != Transport::Kernel;
-        if echo || is_managers && !self.hide_status && entry.priority <= self.status {
-            let mut line = String::new();
-            Output::ShortMonotonic.print(
-                &entry,
-                &self.hostname,
-                &self.boot_id,
-                self.journal.range().end,
-                false,
-                &mut line,
-            );
-            if let Some(console) = &mut self.console {
-                // A console that takes nothing must not hold up the system.
-                let _ = console.write_all(line.replace('\n', "\r\n").as_bytes());
+    fn keep(&mut self, record: Record<'_>) {
+        self.journal.submit(record, |sequence, record| {
+            let entry = &record.entry;
+            let status = entry.origin == Origin::Manager
+                && !self.hide_status
+                && entry.priority <= self.status;
+            // The console has what the kernel said.
+            if status || self.echo && entry.transport != Transport::Kernel {
+                let mut line = String::new();
+                Output::ShortMonotonic.print(
+                    entry,
+                    &self.hostname,
+                    &self.boot_id,
+                    sequence - 1,
+                    false,
+                    &mut line,
+                );
+                if let Some(console) = &mut self.console {
+                    // A console that takes nothing must not hold up the system.
+                    let _ = console.write_all(line.replace('\n', "\r\n").as_bytes());
+                }
             }
-        }
-        self.journal.add(entry);
+        });
     }
 
     /// Adds a message of the manager's own.
@@ -155,7 +166,7 @@ impl Log {
             Some(unit) => format!("{unit}: {}", text.into()),
             None => text.into(),
         };
-        self.add(Entry::manager(name, priority, text));
+        self.add(Entry::manager(name, priority, text).into());
     }
 
     /// Takes one message of the kernel's log. Returns whether there may be
@@ -170,64 +181,96 @@ impl Log {
             return length > 0;
         };
         let missed = number.saturating_sub(self.kernel_next);
-        self.kernel_next = number + 1;
+        self.kernel_next = number.saturating_add(1);
         if missed > 0 {
             self.say(None, 4, format!("missed {missed} messages of the kernel"));
         }
-        // What this process says is here by another way.
-        if entry.pid != Some(1) {
-            let now = sys::clock();
-            let ago = now.monotonic.saturating_sub(entry.clock.monotonic);
-            entry.clock.realtime = now.realtime.saturating_sub(ago);
-            self.keep(entry);
-        }
+        let now = sys::clock();
+        let ago = now.monotonic.saturating_sub(entry.clock.monotonic);
+        entry.clock.realtime = now.realtime.saturating_sub(ago);
+        self.keep(entry.into());
         true
-    }
-
-    /// Takes one datagram of a socket. `None` if none is left.
-    fn receive(&mut self, socket: &OwnedFd) -> Option<(Message, Vec<u8>)> {
-        let message = sys::receive(socket, &mut self.buffer).ok()?;
-        let data = self.buffer[..message.length].to_vec();
-        Some((message, data))
     }
 
     pub fn read_syslog(&mut self, socket: &OwnedFd, unit_of: &dyn Fn(Pid) -> Option<Name>) -> bool {
-        let Some((message, data)) = self.receive(socket) else {
+        let Ok(message) = sys::receive(socket, &mut self.buffer) else {
             return false;
         };
-        let mut entry = syslog(&data);
-        attribute(&mut entry, message.sender, unit_of);
-        self.add(entry);
+        if !message.truncated {
+            let mut entry = syslog(&self.buffer[..message.length]);
+            if let Some(sender) = message.sender.filter(|s| s.pid > 0) {
+                entry.origin = Origin::Process(sender);
+                entry.unit = unit_of(sender.pid).map(|unit| unit.as_str().into());
+            }
+            self.add(entry.into());
+        }
         true
     }
 
+    /// Takes at most one record, keeping the original attribution even if
+    /// the sender exits before the rest of the packet is handled.
     pub fn read_native(&mut self, socket: &OwnedFd, unit_of: &dyn Fn(Pid) -> Option<Name>) -> bool {
-        let Some((message, mut data)) = self.receive(socket) else {
+        if self.pending.is_some() {
+            self.next_native();
+            return true;
+        }
+        let Ok(message) = sys::receive(socket, &mut self.buffer) else {
             return false;
         };
-        // A large message comes as a file with its fields.
-        if let (true, Some(file)) = (data.is_empty(), message.descriptors.into_iter().next()) {
-            let mut file = File::from(file);
-            let is_file = file.metadata().is_ok_and(|found| found.is_file());
-            if is_file && file.rewind().is_ok() {
-                let _ = file.take(PASSED_MAX).read_to_end(&mut data);
+        if !message.truncated {
+            let sender = message.sender.filter(|s| s.pid > 0);
+            if let Some(data) = self.payload(message) {
+                let unit = sender
+                    .and_then(|s| unit_of(s.pid))
+                    .map(|u| u.as_str().into());
+                self.pending = Some(Packet {
+                    data,
+                    offset: 0,
+                    sender,
+                    unit,
+                });
+                self.next_native();
             }
         }
-        let trusted = message.sender.is_some_and(|sender| sender.uid == 0);
-        if let Some(mut entry) = native(&data, trusted) {
-            attribute(&mut entry, message.sender, unit_of);
-            self.add(entry);
-        }
         true
     }
-}
 
-/// Says who sent an entry, where the kernel knows better than the message.
-fn attribute(entry: &mut Entry, sender: Option<Sender>, unit_of: &dyn Fn(Pid) -> Option<Name>) {
-    if let Some(sender) = sender.filter(|sender| sender.pid > 0) {
-        entry.pid = Some(sender.pid);
-        if entry.unit.is_none() {
-            entry.unit = unit_of(sender.pid).map(|unit| unit.as_str().into());
+    fn payload(&self, mut message: Message) -> Option<Vec<u8>> {
+        match (message.length, message.descriptors.len()) {
+            (length, 0) => Some(self.buffer[..length].to_vec()),
+            (0, 1) => {
+                let mut file = File::from(message.descriptors.pop()?);
+                let metadata = file.metadata().ok()?;
+                if !metadata.is_file() || metadata.len() > PASSED_MAX {
+                    return None;
+                }
+                file.rewind().ok()?;
+                let mut data = Vec::new();
+                file.take(PASSED_MAX + 1).read_to_end(&mut data).ok()?;
+                (data.len() as u64 == metadata.len()).then_some(data)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn next_native(&mut self) {
+        let Some(mut packet) = self.pending.take() else {
+            return;
+        };
+        if let Some((mut record, rest)) = native(&packet.data[packet.offset..]) {
+            if let Some(sender) = packet.sender {
+                record.entry.origin = Origin::Process(sender);
+                record.entry.unit = packet.unit.clone();
+            }
+            self.add(record);
+            if !rest.is_empty() {
+                packet.offset = packet.data.len() - rest.len();
+                self.pending = Some(packet);
+            }
         }
     }
 }
@@ -241,6 +284,7 @@ pub struct Stream {
     unit: Option<Rc<str>>,
     identifier: Option<Rc<str>>,
     priority: u8,
+    facility: Option<u16>,
     prefixed: bool,
     /// The least important priority kept.
     most: u8,
@@ -263,6 +307,7 @@ impl Stream {
             unit: Some(unit.as_str().into()),
             identifier: Some(identifier.into()),
             priority: exec.syslog_level,
+            facility: Some(exec.syslog_facility),
             prefixed: exec.syslog_prefix,
             most: exec.log_level_max,
             header: None,
@@ -284,6 +329,7 @@ impl Stream {
             unit: pid.and_then(unit_of).map(|unit| unit.as_str().into()),
             identifier: None,
             priority: 6,
+            facility: None,
             prefixed: false,
             most: 7,
             header: Some(Vec::new()),
@@ -307,10 +353,9 @@ impl Stream {
                 false => self.lines.push(&buffer[..message.length], &mut line),
             }
             // Processes of the unit share the stream.
-            let sender = message.sender.map(|sender| sender.pid);
-            let pid = sender.filter(|pid| *pid > 0).or(self.pid);
+            let sender = message.sender.filter(|s| s.pid > 0);
             for line in lines {
-                if !self.line(&line, pid, log) {
+                if !self.line(&line, sender, log) {
                     return false;
                 }
             }
@@ -322,7 +367,7 @@ impl Stream {
     }
 
     /// Returns whether the line makes sense where it stands.
-    fn line(&mut self, text: &[u8], pid: Option<Pid>, log: &mut Log) -> bool {
+    fn line(&mut self, text: &[u8], sender: Option<Sender>, log: &mut Log) -> bool {
         if let Some(header) = &mut self.header {
             header.push(String::from_utf8_lossy(text).into_owned());
             if header.len() == StreamHeader::LINES {
@@ -331,6 +376,7 @@ impl Stream {
                 };
                 self.identifier = header.identifier.map(Rc::from);
                 self.priority = header.priority;
+                self.facility = header.facility;
                 self.prefixed = header.prefixed;
                 self.header = None;
             }
@@ -340,17 +386,22 @@ impl Stream {
             true => prefixed(text),
             false => (None, text),
         };
-        let priority = own.unwrap_or(self.priority);
+        let priority = own.map_or(self.priority, |n| (n & 7) as u8);
         if !text.is_empty() && priority <= self.most {
-            log.add(Entry {
-                clock: Default::default(),
-                priority,
-                unit: self.unit.clone(),
-                identifier: self.identifier.clone(),
-                pid,
-                transport: Transport::Stdout,
-                message: text.to_vec(),
-            });
+            log.add(
+                Entry {
+                    clock: Default::default(),
+                    priority,
+                    unit: self.unit.clone(),
+                    identifier: self.identifier.clone(),
+                    origin: sender.map_or(Origin::Unknown, Origin::Process),
+                    facility: own.filter(|n| *n > 7).map(|n| n >> 3).or(self.facility),
+                    transport: Transport::Stdout,
+                    message: text.to_vec(),
+                    ..Default::default()
+                }
+                .into(),
+            );
         }
         true
     }

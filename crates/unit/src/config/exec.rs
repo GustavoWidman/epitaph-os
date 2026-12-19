@@ -463,6 +463,7 @@ pub struct Exec {
     pub syslog_identifier: Option<String>,
     /// The priority of lines without one of their own.
     pub syslog_level: u8,
+    pub syslog_facility: u16,
     pub syslog_prefix: bool,
     pub log_level_max: u8,
     pub log_rate: LogRate,
@@ -546,6 +547,7 @@ impl Default for Exec {
             tty_hangup: false,
             syslog_identifier: None,
             syslog_level: 6,
+            syslog_facility: 3,
             syslog_prefix: true,
             log_level_max: 7,
             log_rate: LogRate::default(),
@@ -865,7 +867,7 @@ impl Exec {
             }
             "SyslogLevel" => self.syslog_level = priority(value)?,
             "SyslogLevelPrefix" => self.syslog_prefix = flag(value)?,
-            "SyslogFacility" => {}
+            "SyslogFacility" => self.syslog_facility = facility(value)?,
             "LogLevelMax" => self.log_level_max = priority(value)?,
             "LogRateLimitIntervalSec" => self.log_rate.interval = span(value)?,
             "LogRateLimitBurst" => {
@@ -1091,6 +1093,41 @@ fn stream(value: &str, scope: &Scope<'_>) -> Result<Stream, String> {
             _ => return Err("not a standard stream".to_string()),
         },
     })
+}
+
+fn facility(value: &str) -> Result<u16, String> {
+    const FACILITIES: [&str; 24] = [
+        "kern",
+        "user",
+        "mail",
+        "daemon",
+        "auth",
+        "syslog",
+        "lpr",
+        "news",
+        "uucp",
+        "cron",
+        "authpriv",
+        "ftp",
+        "ntp",
+        "security",
+        "console",
+        "solaris-cron",
+        "local0",
+        "local1",
+        "local2",
+        "local3",
+        "local4",
+        "local5",
+        "local6",
+        "local7",
+    ];
+    FACILITIES
+        .iter()
+        .position(|name| *name == value)
+        .or_else(|| value.parse().ok().filter(|n| *n < FACILITIES.len()))
+        .map(|n| n as u16)
+        .ok_or_else(|| "not a log facility".to_string())
 }
 
 /// The syslog priorities, in order.

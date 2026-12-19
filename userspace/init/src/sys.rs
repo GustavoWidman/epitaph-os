@@ -324,13 +324,7 @@ pub fn set_non_blocking(fd: RawFd, on: bool) -> io::Result<()> {
     check(unsafe { libc::fcntl(fd, libc::F_SETFL, wanted) }).map(drop)
 }
 
-/// Who sent a message, as the kernel says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sender {
-    pub pid: Pid,
-    pub uid: u32,
-    pub gid: u32,
-}
+pub use unit::journal::Sender;
 
 pub struct Message {
     pub length: usize,
@@ -367,7 +361,7 @@ pub fn receive(socket: &impl AsRawFd, buffer: &mut [u8]) -> io::Result<Message> 
     })?;
     let mut message = Message {
         length,
-        truncated: header.msg_flags & libc::MSG_CTRUNC != 0,
+        truncated: header.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0,
         sender: None,
         descriptors: Vec::new(),
     };

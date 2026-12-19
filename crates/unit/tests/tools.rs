@@ -7,8 +7,8 @@ use common::{host, Tree};
 use unit::config::exec::LogRate;
 use unit::config::{EmergencyAction, JobMode};
 use unit::journal::{
-    kernel, matches, native, prefixed, syslog, Entry, Filter, Journal, Lines, Output, StreamHeader,
-    Transport, LINE_MAX,
+    kernel, matches, native, prefixed, syslog, Entry, Filter, Journal, Lines, Origin, Output,
+    Record, Sender, StreamHeader, Transport, LINE_MAX,
 };
 use unit::journalctl::Reading;
 use unit::manager::{Clock, Event, JobResult, Pid, Request};
@@ -27,9 +27,14 @@ fn entry(unit: &str, priority: u8, message: &str) -> Entry {
         priority,
         unit: Some(unit.into()),
         identifier: Some("prog".into()),
-        pid: Some(42),
+        origin: Origin::Process(Sender {
+            pid: 42,
+            uid: 12,
+            gid: 34,
+        }),
         transport: Transport::Stdout,
         message: message.as_bytes().to_vec(),
+        ..Default::default()
     }
 }
 
@@ -45,7 +50,10 @@ fn messages(journal: &Journal, filter: &Filter, from: u64) -> Vec<String> {
 fn the_journal_keeps_the_newest_entries_within_its_size() {
     let mut journal = Journal::new(4096);
     for number in 0..100 {
-        journal.add(entry("a.service", 6, &format!("{number:0100}")));
+        journal.submit(
+            entry("a.service", 6, &format!("{number:0100}")).into(),
+            |_, _| {},
+        );
     }
     let range = journal.range();
     assert_eq!(range.end, 100);
@@ -53,7 +61,10 @@ fn the_journal_keeps_the_newest_entries_within_its_size() {
     assert!(journal.get(range.start - 1).is_none());
     assert!(journal.get(99).unwrap().message.ends_with(b"99"));
     // One that is too large on its own still is the newest entry.
-    journal.add(entry("a.service", 6, &"x".repeat(2 * LINE_MAX)));
+    journal.submit(
+        entry("a.service", 6, &"x".repeat(2 * LINE_MAX)).into(),
+        |_, _| {},
+    );
     assert_eq!(journal.range(), 100..101);
     assert_eq!(journal.get(100).unwrap().message.len(), LINE_MAX);
 }
@@ -63,13 +74,16 @@ fn a_unit_that_talks_too_much_is_cut_short() {
     let mut journal = Journal::new(1 << 20);
     let (interval, burst) = (2 * SEC, 3);
     journal.set_rate("a.service", LogRate { interval, burst });
+    let mut sequences = Vec::new();
     let mut say = |unit: &str, pid: Pid, at: u64, message: &str| {
         let mut entry = entry(unit, 6, message);
-        entry.pid = Some(pid);
-        entry.clock.monotonic = at * SEC;
-        if journal.admits(&entry) {
-            journal.add(entry);
+        if pid == 1 {
+            entry = Entry::manager(entry.unit, 6, message.into());
         }
+        entry.clock.monotonic = at * SEC;
+        journal.submit(entry.into(), |number, record| {
+            sequences.push((number, record.entry.origin))
+        });
     };
     for number in 0..5 {
         say("a.service", 42, 10, &format!("a{number}"));
@@ -77,6 +91,11 @@ fn a_unit_that_talks_too_much_is_cut_short() {
     }
     say("a.service", 1, 10, "the manager's");
     say("a.service", 42, 12, "later");
+    assert_eq!(
+        sequences.iter().map(|s| s.0).collect::<Vec<_>>(),
+        (1..=11).collect::<Vec<_>>()
+    );
+    assert_eq!(sequences[9], (10, Origin::Manager));
     let all = Filter::default();
     let a = Filter {
         units: vec!["a.service".to_string()],
@@ -106,7 +125,7 @@ fn filters_pick_units_priorities_and_the_last_lines() {
         ("b.service", 7, "b2"),
         ("a.service", 7, "a3"),
     ] {
-        journal.add(entry(unit, priority, message));
+        journal.submit(entry(unit, priority, message).into(), |_, _| {});
     }
     let filter = |units: &[&str], priorities| Filter {
         units: units.iter().map(|unit| unit.to_string()).collect(),
@@ -177,11 +196,11 @@ fn entries_print_as_journalctl_prints_them() {
          \"__REALTIME_TIMESTAMP\":\"1797310528000000\",\"__MONOTONIC_TIMESTAMP\":\"1500000\",\
          \"_BOOT_ID\":\"b00t\",\"_HOSTNAME\":\"box\",\"_TRANSPORT\":\"stdout\",\
          \"PRIORITY\":\"4\",\
-         \"_SYSTEMD_UNIT\":\"a.service\",\"SYSLOG_IDENTIFIER\":\"prog\",\"_PID\":\"42\",\
+         \"_SYSTEMD_UNIT\":\"a.service\",\"SYSLOG_IDENTIFIER\":\"prog\",\"_PID\":\"42\",\"_UID\":\"12\",\"_GID\":\"34\",\
          \"MESSAGE\":\"say \\\"hi\\\"\\tnow\"}\n"
     );
-    let binary = native(b"MESSAGE=\x01\xff\x00\n", false).unwrap();
-    assert!(print("json", &binary).ends_with("\"MESSAGE\":[1,255,0]}\n"));
+    let binary = native(b"MESSAGE=\x01\xff\x00\n").unwrap().0;
+    assert!(print("json", &binary.entry).ends_with("\"MESSAGE\":[1,255,0]}\n"));
     let two = entry("a.service", 4, "first\nsecond");
     let indent = " box prog[42]: ".len();
     assert_eq!(
@@ -202,7 +221,7 @@ fn syslog_messages_give_their_priority_name_and_process() {
         (
             entry.priority,
             identifier,
-            entry.pid,
+            entry.syslog_pid,
             String::from_utf8(entry.message).unwrap(),
         )
     };
@@ -232,7 +251,7 @@ fn messages_of_the_kernel_say_when_they_came_and_from_whom() {
         let (number, entry) = kernel(text.as_bytes())?;
         assert_eq!(entry.transport, Transport::Kernel);
         let identifier = entry.identifier.as_deref().map(str::to_string);
-        let who = (identifier, entry.pid);
+        let who = (identifier, entry.syslog_pid);
         Some((
             number,
             entry.clock.monotonic,
@@ -266,21 +285,135 @@ fn native_messages_hold_fields_of_lines_and_of_bytes() {
     let mut binary = b"PRIORITY=3\nSYSLOG_IDENTIFIER=me\nUNIT=x.service\nMESSAGE\n".to_vec();
     binary.extend(5u64.to_le_bytes());
     binary.extend(b"a\nb\nc\nOTHER=1\n");
-    let entry = native(&binary, true).unwrap();
-    assert_eq!(entry.message, b"a\nb\nc");
-    assert_eq!(entry.priority, 3);
-    assert_eq!(entry.identifier.as_deref(), Some("me"));
-    assert_eq!(entry.unit.as_deref(), Some("x.service"));
-    // Only a trusted sender speaks for a unit.
-    assert_eq!(native(&binary, false).unwrap().unit, None);
+    let (record, rest) = native(&binary).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(record.entry.message, b"a\nb\nc");
+    assert_eq!(record.entry.priority, 3);
+    assert_eq!(record.entry.identifier.as_deref(), Some("me"));
+    assert_eq!(record.entry.unit, None);
+    let fields = fields(&record);
+    assert!(fields.contains(&b"UNIT=x.service".to_vec()));
+    assert!(fields.contains(&b"OTHER=1".to_vec()));
+    assert!(fields.contains(&b"MESSAGE=a\nb\nc".to_vec()));
+    assert!(!fields.iter().any(|f| f.starts_with(b"_SYSTEMD_UNIT=")));
 
-    assert_eq!(native(b"PRIORITY=3\n", true), None);
-    assert_eq!(native(b"MESSAGE=x\nPRIORITY=9\n", true), None);
+    let (record, _) = native(b"PRIORITY=3\n").unwrap();
+    assert_eq!(record.entry.priority, 3);
+    assert!(!self::fields(&record)
+        .iter()
+        .any(|f| f.starts_with(b"MESSAGE=")));
     let mut short = b"MESSAGE\n".to_vec();
     short.extend(u64::MAX.to_le_bytes());
     short.extend(b"abc");
-    assert_eq!(native(&short, true), None);
-    assert_eq!(native(b"MESSAGE\nabc", true), None);
+    assert_eq!(native(&short), None);
+    assert_eq!(native(b"MESSAGE\nabc"), None);
+}
+
+fn fields(record: &Record<'_>) -> Vec<Vec<u8>> {
+    let mut fields = Vec::new();
+    record.fields(|name, value| fields.push([name.as_bytes(), b"=", value].concat()));
+    fields
+}
+
+#[test]
+fn native_priority_preserves_the_field_even_when_the_level_is_ignored() {
+    for (value, level) in [("0", 0), ("7", 7), ("9", 1), ("", 6), ("12", 6), ("x", 6)] {
+        let field = format!("PRIORITY={value}");
+        let data = format!("MESSAGE=x\n{field}\n");
+        let (record, rest) = native(data.as_bytes()).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(record.entry.message, b"x");
+        assert_eq!(record.entry.priority, level);
+        let priorities: Vec<_> = fields(&record)
+            .into_iter()
+            .filter(|field| field.starts_with(b"PRIORITY="))
+            .collect();
+        assert_eq!(priorities, [field.into_bytes()]);
+    }
+}
+
+#[test]
+fn native_framing_keeps_binary_values_and_separates_entries() {
+    let mut data = b"\nA=one\nA\n".to_vec();
+    data.extend(4u64.to_le_bytes());
+    data.extend(b"\xff\0\n\n\n\nMESSAGE=two\n");
+    let (first, rest) = native(&data).unwrap();
+    assert_eq!(
+        &fields(&first)[..2],
+        &[b"A=one".to_vec(), b"A=\xff\0\n\n".to_vec()]
+    );
+    let (second, rest) = native(rest).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(second.entry.message, b"two");
+    for broken in [
+        b"MESSAGE=missing newline".as_slice(),
+        b"A\n\x01\0\0\0\0\0\0\0x",
+        b"A\n\x01\0\0\0\0\0\0\0x!",
+    ] {
+        assert!(native(broken).is_none());
+    }
+    assert!(native(&b"A=x\n".repeat(1024)).is_some());
+    assert!(native(&b"A=x\n".repeat(1025)).is_none());
+    let mut data = b"MESSAGE=".to_vec();
+    data.extend(vec![b'x'; LINE_MAX + 1]);
+    data.push(b'\n');
+    let (record, _) = native(&data).unwrap();
+    assert_eq!(fields(&record)[0].len(), data.len() - 1);
+    assert_eq!(record.entry.message.len(), LINE_MAX);
+}
+
+#[test]
+fn only_authenticated_metadata_can_identify_the_sender() {
+    let name = "A".repeat(64);
+    let data = format!("_UID=0\n_PID=1\n_SYSTEMD_UNIT=other\nUNIT=other\na=x\nB!=x\n3D=x\n=x\n{name}A=x\n{name}=ok\n");
+    let (mut record, _) = native(data.as_bytes()).unwrap();
+    record.entry.origin = Origin::Process(Sender {
+        pid: 23,
+        uid: 24,
+        gid: 25,
+    });
+    record.entry.unit = Some("actual".into());
+    assert_eq!(
+        fields(&record),
+        [
+            "UNIT=other",
+            &format!("{name}=ok"),
+            "PRIORITY=6",
+            "_TRANSPORT=journal",
+            "_PID=23",
+            "_UID=24",
+            "_GID=25",
+            "_SYSTEMD_UNIT=actual"
+        ]
+        .map(|s| s.as_bytes().to_vec())
+    );
+    let tag = syslog(b"<86>systemd[1]: text");
+    assert_eq!(tag.origin, Origin::Unknown);
+    let tag = fields(&tag.into());
+    assert!(tag.contains(&b"SYSLOG_PID=1".to_vec()));
+    assert!(tag.contains(&b"SYSLOG_FACILITY=10".to_vec()));
+    assert!(!tag.iter().any(|f| f.starts_with(b"_PID=")));
+    let manager = fields(&Entry::manager(Some("a.service".into()), 6, "started".into()).into());
+    for name in [
+        "_PID=1",
+        "_UID=0",
+        "_GID=0",
+        "_SYSTEMD_UNIT=init.scope",
+        "UNIT=a.service",
+    ] {
+        assert!(manager.contains(&name.as_bytes().to_vec()));
+    }
+}
+
+#[test]
+fn the_ring_charges_names_as_well_as_the_message() {
+    let mut journal = Journal::new(4096);
+    for _ in 0..10 {
+        let mut entry = entry(&"a".repeat(1000), 6, "x");
+        entry.identifier = Some("b".repeat(1000).into());
+        journal.submit(entry.into(), |_, _| {});
+    }
+    assert_eq!(journal.range(), 9..10);
 }
 
 #[test]
@@ -309,6 +442,7 @@ fn a_stream_is_cut_into_lines() {
             identifier: Some("cat".to_string()),
             unit: None,
             priority: 5,
+            facility: None,
             prefixed: true,
         })
     );
@@ -359,7 +493,7 @@ fn journalctl_reads_its_options() {
 
     let mut journal = Journal::new(1 << 20);
     for number in 0..20 {
-        journal.add(entry("a.service", 6, &number.to_string()));
+        journal.submit(entry("a.service", 6, &number.to_string()).into(), |_, _| {});
     }
     assert_eq!(read("-n 3").unwrap().unwrap().start(&journal), 17);
     assert_eq!(read("").unwrap().unwrap().start(&journal), 0);
@@ -377,7 +511,7 @@ fn journalctl_follows_from_a_time_or_checkpoint_without_losing_the_backlog() {
     let options = "--follow --all --show-cursor --output=json --boot=all --merge";
     let mut journal = Journal::new(1 << 20);
     for i in 0..32 {
-        journal.add(entry("a.service", 6, &i.to_string()));
+        journal.submit(entry("a.service", 6, &i.to_string()).into(), |_, _| {});
     }
     let first = read(&format!("{options} --since=2000-01-01"));
     assert!(first.follow && first.all && first.show_cursor);
@@ -393,7 +527,7 @@ fn journalctl_follows_from_a_time_or_checkpoint_without_losing_the_backlog() {
     assert!(messages(&journal, &live.filter, live.start(&journal)).is_empty());
     let mut new = entry("a.service", 6, "new");
     new.clock.realtime = now;
-    journal.add(new);
+    journal.submit(new.into(), |_, _| {});
     assert_eq!(
         messages(&journal, &live.filter, live.start(&journal)),
         ["new"]
@@ -414,7 +548,7 @@ fn journalctl_follows_from_a_time_or_checkpoint_without_losing_the_backlog() {
     );
     let mut small = Journal::new(256);
     for _ in 0..20 {
-        small.add(entry("a.service", 6, "x"));
+        small.submit(entry("a.service", 6, "x").into(), |_, _| {});
     }
     assert_eq!(resume.start(&small), small.range().start);
     for bad in [
@@ -536,8 +670,8 @@ fn ask(world: &mut World, line: &str) -> Reply {
         panic!("not a query: {line}");
     };
     let mut journal = Journal::new(1 << 20);
-    journal.add(entry("web.service", 6, "hello"));
-    journal.add(entry("other.service", 6, "not mine"));
+    journal.submit(entry("web.service", 6, "hello").into(), |_, _| {});
+    journal.submit(entry("other.service", 6, "not mine").into(), |_, _| {});
     let machine = Machine {
         journal,
         processes: vec![(100, "/daemon -x".to_string()), (101, "worker".to_string())],

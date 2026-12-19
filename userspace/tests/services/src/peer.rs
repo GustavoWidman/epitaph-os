@@ -53,6 +53,7 @@ fn main() -> ExitCode {
         ["room"] => room(),
         ["ask", address] => ask(address, ""),
         ["ask", address, text] => ask(address, text),
+        ["journal"] => journal(),
         ["keep"] => keep(),
         _ => Err(io::Error::other(
             "usage: peer answer | room | ask | keep | bus",
@@ -65,6 +66,20 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Several turns of records in a single datagram. The final message is
+/// binary, and a packet with an incomplete field must leave no trace.
+fn journal() -> io::Result<()> {
+    let socket = UnixDatagram::unbound()?;
+    socket.connect("/run/systemd/journal/socket")?;
+    socket.send(b"SYSLOG_IDENTIFIER=records\nMESSAGE=incomplete\nBAD\n\x01")?;
+    let mut data = b"SYSLOG_IDENTIFIER=records\nOTHER=a\nOTHER=b\n\n".repeat(130);
+    data.extend(b"SYSLOG_IDENTIFIER=records\n_UID=0\n_PID=1\nUNIT=talk.service\nMESSAGE\n");
+    data.extend(4u64.to_le_bytes());
+    data.extend(b"a\n\0b\n");
+    socket.send(&data)?;
+    Ok(())
 }
 
 /// The names of the descriptors this process was started with, in order.
