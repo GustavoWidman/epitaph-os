@@ -225,6 +225,13 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             if journal_bench {
                 bins.push("journal-bench");
             }
+            let fences = suites
+                .nixos
+                .iter()
+                .any(|test| test.name() == "journal_fences");
+            if fences {
+                bins.push("journal-fences");
+            }
             let crash = suites
                 .nixos
                 .iter()
@@ -254,6 +261,9 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 let mut programs = programs(&["runner", "listening", "journal-files"]);
                 if journal_bench {
                     programs.push(("journal-bench".into(), binaries.join("journal-bench")));
+                }
+                if fences {
+                    programs.push(("journal-fences".into(), binaries.join("journal-fences")));
                 }
                 programs.push(("init".to_string(), init));
                 for system in systems {
