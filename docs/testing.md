@@ -623,6 +623,8 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::machined` runs `machinectl list`, checks that `systemd-machined` is an active service of type `dbus` and gives the `mymachines` name service two seconds to answer a lookup for an unknown machine.
 
+`nixos::linger` enables lingering for `visitor` before any login, checks the runtime directory and the user manager, then disables lingering and waits for the manager to stop. `nixos::tmpfiles_user` compares the user configuration search order and specifiers with systemd's tmpfiles as the same user.
+
 `nixos::pam` starts a confined service with `PAMName=` and `User=visitor`, checks that `pam_env` populates its environment, that `NoNewPrivileges`, `SystemCallFilter`, `CapabilityBoundingSet`, `ProtectSystem=strict`, and a clean descriptor table survive the handoff, that `(sd-pam)` runs as a `visitor`-owned child of `MainPID` in the unit's cgroup, that `/proc/<MainPID>/loginuid` gives the UID of `visitor`, and that `pam_exec` runs at session close when the unit stops.
 
 Under systemd, `nixos-systemd::boot_waits` checks how long PID 1 takes to get to the generators and how long the mount of `/run/wrappers` waits after `local-fs-pre.target`. It allows for the speed of the machine by measuring how long the same boot spent running generators and loading units.
@@ -651,7 +653,7 @@ A shell script `userspace/tests/server/<name>.sh` is the test `server::<name>`. 
 
 `server::metrics` also checks that Prometheus sees online processors, carrier changes, the cumulative fork count, open file descriptions and the clock source. The smaller tests `user::sysfs_tree`, `user::proc_forks` and `user::file_nr` read the kernel files directly.
 
-The `server-epitaph` boot runs the same Docker, Podman and metrics scripts with Epitaph as PID 1. Only `server::podman` also runs the container as an ordinary user. That part needs a PAM login and a user manager, which the configuration with Epitaph as PID 1 leaves out.
+The `server-epitaph` boot runs the same SSH session, Docker, Podman and metrics scripts with Epitaph as PID 1. Both boots run Podman as root and as an ordinary user in a PAM session with a delegated cgroup.
 
 `server-epitaph::scopes` starts each engine's container in the host cgroup namespace so an exec can report its full path. It compares the scope's `ControlGroup`, the initial process's membership and the exec's, checks that the container cannot open a bind-mounted disk device, and waits for both the scope and its cgroup to disappear after a stop.
 
