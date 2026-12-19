@@ -93,7 +93,7 @@ impl Directory {
         self.fd.sync_all()
     }
 
-    fn move_file(&self, name: &str, meta: &Metadata, to: &str) -> io::Result<()> {
+    pub(crate) fn move_file(&self, name: &str, meta: &Metadata, to: &str) -> io::Result<()> {
         if !same(meta, &fs::symlink_metadata(self.path().join(name))?) {
             return Err(io::ErrorKind::InvalidData.into());
         }
