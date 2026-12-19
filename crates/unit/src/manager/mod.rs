@@ -983,9 +983,9 @@ impl<F: Files> Manager<F> {
     /// Whether a mount without a file is there, so that what needs its path
     /// is ordered with it.
     fn is_mounted(&self, name: &Name) -> bool {
-        self.names
-            .get(name)
-            .is_some_and(|unit| matches!(self.units[*unit].state, State::Mount(_)))
+        self.names.get(name).is_some_and(
+            |unit| matches!(&self.units[*unit].state, State::Mount(mount) if mount.present),
+        )
     }
 
     fn report_load(&mut self, unit: UnitId) {

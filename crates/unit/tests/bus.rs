@@ -1150,6 +1150,45 @@ mod calls {
     }
 
     #[test]
+    fn login_scope_requires_only_real_mounts_above_the_home_directory() {
+        let mut world = worker();
+        world.set_mounts(&["/"]);
+        // An ordering edge or an earlier lookup can leave a missing mount
+        // in the unit table even when /home is part of the root filesystem.
+        world.manager.look_up(&Name::new("home.mount"));
+        world.tree.unit(
+            "user-runtime-dir@.service",
+            "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/runtime",
+        );
+        world.start("worker.service");
+        world.pidfds.push(100);
+        // logind's StartTransientUnit for an SSH session.
+        let properties = vec![
+            ("Slice", string("user-1000.slice")),
+            ("Description", string("Session c1 of User visitor")),
+            ("Requires", strings(&["user-runtime-dir@1000.service"])),
+            ("After", strings(&["user-runtime-dir@1000.service"])),
+            ("Wants", strings(&["user@1000.service"])),
+            ("After", strings(&["user@1000.service"])),
+            ("After", strings(&["systemd-logind.service"])),
+            ("After", strings(&["systemd-user-sessions.service"])),
+            ("RequiresMountsFor", strings(&["/home/visitor"])),
+            ("SendSIGHUP", Bool(true)),
+            ("PIDFDs", Array("h".into(), vec![Value::UnixFd(0)])),
+            ("OOMPolicy", string("continue")),
+            ("TasksMax", U64(INFINITY)),
+        ];
+        let mut call = start_transient("session-c1.scope", properties, vec![]).unix_fds(1);
+        call.body[1] = string("fail");
+        let reply = answer(&mut world, call);
+        assert_eq!(reply.header.kind, Kind::MethodReturn, "{reply:?}");
+        assert_eq!(world.adopted, [(100, None)]);
+        let scope = world.manager.config(world.id("session-c1.scope"));
+        assert!(scope.deps(Dep::Requires).contains(&Name::new("-.mount")));
+        assert!(!scope.deps(Dep::Requires).contains(&Name::new("home.mount")));
+    }
+
+    #[test]
     fn scope_resolves_pidfds_before_staging_and_rejects_missing_processes() {
         let mut world = worker();
         let start = |settings| start_transient("test.scope", settings, vec![]);
