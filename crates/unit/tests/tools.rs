@@ -1293,3 +1293,25 @@ fn journal_identity_falls_back_without_losing_a_saved_machine_id() {
     );
     assert!(!host.stable);
 }
+
+#[test]
+fn numeric_journal_fields_use_only_their_own_digits() {
+    let entry = Entry {
+        source: SourceTime::Socket(u64::MAX),
+        origin: Origin::Process(Sender {
+            pid: i32::MAX,
+            uid: 0,
+            gid: u32::MAX,
+        }),
+        ..Entry::default()
+    };
+    let encoded = fields(&entry.into());
+    for field in [
+        "_SOURCE_REALTIME_TIMESTAMP=18446744073709551615",
+        "_PID=2147483647",
+        "_UID=0",
+        "_GID=4294967295",
+    ] {
+        assert!(encoded.iter().any(|value| value == field.as_bytes()));
+    }
+}
