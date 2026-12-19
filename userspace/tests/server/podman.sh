@@ -21,11 +21,6 @@ if ! said=$(bash /tmp/podman.sh 2>&1) || [ "$said" != "$want" ]; then
     echo "as root: $said"
     failed=1
 fi
-# The rootless run needs a PAM login and a user manager. Only the
-# systemd boot has logind and user managers.
-if [ "$(cat /etc/test-suite)" = server-epitaph ]; then
-    exit "$failed"
-fi
 said=$(systemd-run --quiet --wait --pipe --uid=visitor --property=PAMName=login --property=Delegate=yes \
     --setenv=PATH="$PATH" bash /tmp/podman.sh 2>&1)
 [ "$said" = "$want" ] || { echo "as a user: $said"; failed=1; }
