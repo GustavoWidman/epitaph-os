@@ -11,7 +11,7 @@ use spin::{Mutex, Once};
 
 use crate::dentry::Dentry;
 use crate::hold::{holders, Member};
-use crate::mount::{cover, Mount, MountFlags, Mounted, TREE};
+use crate::mount::{cover, tree, Mount, MountFlags, Mounted, NsRef};
 use crate::propagation::{self, Copied, Echo, Propagation, Tree, Unbindable};
 use crate::{
     Dev, DirEntry, Errno, FileSystem, FileType, FsContext, Inode, Metadata, Path, Result, SetAttr,
@@ -113,7 +113,8 @@ impl From<MountFlags> for NewMount {
 }
 
 /// What is out of the trees, for who changed them to drop once it let go of
-/// [`TREE`]: the last of a filesystem may write to a disk.
+/// [`TREE`](crate::mount::TREE): the last of a filesystem may write to a
+/// disk.
 #[derive(Default)]
 struct Gone {
     mounts: Vec<Arc<Mount>>,
@@ -310,7 +311,7 @@ impl MountNs {
     /// Attaches the new tree `new` at `to`.
     fn graft(&self, new: Tree, to: &Path) -> Result<()> {
         let mut gone = Gone::default();
-        let tree = TREE.lock();
+        let tree = tree();
         let grafted = self.graft_locked(&new, to, &mut gone);
         if grafted.is_err() {
             gone.dissolve(new);
@@ -358,7 +359,7 @@ impl MountNs {
             }
         };
         let places = core::iter::once(&to).chain(echoes.iter().map(|echo| &echo.at));
-        let spaces: Result<Vec<Arc<MountNs>>> = places.map(|at| room(at, tree.len())).collect();
+        let spaces: Result<Vec<NsRef>> = places.map(|at| room(at, tree.len())).collect();
         let spaces = match spaces {
             Ok(spaces) => spaces,
             Err(err) => {
@@ -405,7 +406,7 @@ impl MountNs {
             return Err(Errno::ENOENT);
         }
         let copy = {
-            let _tree = TREE.lock();
+            let _tree = tree();
             self.copied(from, recursive, Copied::Alike)?
         };
         self.graft(copy, to)
@@ -462,7 +463,7 @@ impl MountNs {
     /// which is a tree no more then.
     pub fn move_mount(&self, from: &Path, to: &Path) -> Result<()> {
         let mut gone = Gone::default();
-        let tree = TREE.lock();
+        let tree = tree();
         let moved = self.move_locked(from, cover(to.clone()), &mut gone);
         drop(tree);
         moved
@@ -476,7 +477,7 @@ impl MountNs {
     /// on top of either mount.
     pub fn move_beneath(&self, from: &Path, over: &Path, root: &Path) -> Result<()> {
         let mut gone = Gone::default();
-        let tree = TREE.lock();
+        let tree = tree();
         let moved =
             beneath(from, over, root).and_then(|place| self.move_locked(from, place, &mut gone));
         drop(tree);
@@ -567,7 +568,7 @@ impl MountNs {
         let at = cover(at);
         let mut gone = Gone::default();
         {
-            let _tree = TREE.lock();
+            let _tree = tree();
             let mount = &at.mount;
             if mount.mountpoint().is_none() || mount.is_locked() {
                 return Err(Errno::EINVAL);
@@ -603,7 +604,7 @@ impl MountNs {
         if !at.is_mount_root() {
             return Err(Errno::EINVAL);
         }
-        let _tree = TREE.lock();
+        let _tree = tree();
         self.check_changeable(at)?;
         for mount in part(&at.mount, recursive) {
             propagation::change(&mount, to);
@@ -629,7 +630,7 @@ impl MountNs {
         if !at.is_mount_root() {
             return Err(Errno::EINVAL);
         }
-        let _tree = TREE.lock();
+        let _tree = tree();
         let anonymous = self.check_changeable(at)?;
         let mounts = part(&at.mount, recursive);
         if !mounts.iter().all(|it| it.may_set_flags(change(it.flags()))) {
@@ -671,7 +672,7 @@ impl MountNs {
         fs: &FsContext,
     ) -> Arc<MountNs> {
         let ns = MountNs::new(&self.family, inode, owner, Some(counted));
-        let _tree = TREE.lock();
+        let _tree = tree();
         let old = self.root.get().and_then(Weak::upgrade);
         let old = old.expect("a namespace in use has its root");
         let privileged = ns.owner == self.owner;
@@ -734,7 +735,7 @@ impl MountNs {
         ns: Arc<MountNs>,
         reset: Option<&Cred>,
     ) -> Result<(Path, Arc<MountNs>)> {
-        let _tree = TREE.lock();
+        let _tree = tree();
         let how = if ns.owner != self.owner {
             Copied::Slave
         } else if reset.is_some() {
@@ -786,7 +787,7 @@ impl MountNs {
         }
         let all = self.family.all();
         let mut gone = Gone::default();
-        let tree = TREE.lock();
+        let tree = tree();
         for ns in &all {
             let on = |mount: &&Arc<Mount>| mount.sits_on(&path.dentry);
             let mounts = ns.mounts.lock();
@@ -815,7 +816,7 @@ impl MountNs {
             return Err(Errno::ENOTDIR);
         }
         let mut gone = Gone::default();
-        let tree = TREE.lock();
+        let tree = tree();
         let pivoted = self.pivot_locked(root, new, old, &mut gone);
         drop(tree);
         pivoted
@@ -869,7 +870,7 @@ impl MountNs {
     /// that must stay, but for empty directories. Who may not mount
     /// anything may mount one of those, which shows nothing new.
     pub fn shows_all_of(&self, name: &str, flags: MountFlags) -> bool {
-        let _tree = TREE.lock();
+        let _tree = tree();
         let mounts = self.mounts.lock();
         mounts.iter().any(|mount| {
             mount.fs.name() == name
@@ -887,7 +888,7 @@ impl Drop for MountNs {
     fn drop(&mut self) {
         let mounts = core::mem::take(self.mounts.get_mut());
         let mut gone = Gone::default();
-        let tree = TREE.lock();
+        let tree = tree();
         gone.dissolve(mounts.iter().map(|it| Arc::clone(it)).collect());
         drop(tree);
     }
@@ -1006,7 +1007,7 @@ impl Gone {
     /// moves down to its place.
     fn take_out(&mut self, doomed: Vec<Arc<Mount>>) {
         let goes = |mount: &Arc<Mount>| doomed.iter().any(|one| Arc::ptr_eq(one, mount));
-        let mut spaces: Vec<Arc<MountNs>> = Vec::new();
+        let mut spaces: Vec<NsRef> = Vec::new();
         for mount in &doomed {
             if let Some(ns) = mount.ns() {
                 if !spaces.iter().any(|known| Arc::ptr_eq(known, &ns)) {
