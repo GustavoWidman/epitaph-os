@@ -71,7 +71,7 @@ Builds for either architecture run in Nix's sandbox with its syscall filter on. 
 | `nixos/epitaph.nix` | Boots a configuration under Epitaph's service manager, registers the store paths and configures Nix for the translator. |
 | `nixos/run.nix` | Combines the modules given to `run --nixos` with `epitaph.nix` and the settings for the root disk and network. |
 | `nixos/server.nix` | What the `server` boot adds under systemd: databases, monitoring, logs, a VPN and containers. |
-| `nixos/without-bus.nix` | Turns off logind, oomd and lingering users, which ask the service manager for things over D-Bus. `epitaph.nix` imports it. |
+| `nixos/without-bus.nix` | Turns off logind, oomd and lingering users. `epitaph.nix` imports it. |
 | `nixos/tests.nix` | A user to log in as, and the service that runs the tests of `userspace/tests/nixos`. |
 | `nixos/host-builders.nix` | The packages of a Linux system, put together by the host that evaluates it. |
 
@@ -168,5 +168,5 @@ The sandbox costs a start little. From the fork to the program, the best of four
 
 ## What does not work
 
-- There is no D-Bus interface, so services of `Type=dbus` do not load, and programs that start units over the bus, such as logind, cannot.
+- The manager serves the system bus but does not watch for a service to acquire its bus name. Services of `Type=dbus`, including those with a `BusName=` and no explicit type, do not load.
 - There are no user managers (`user@.service`), and the only generators are those for `/etc/fstab` and gettys.

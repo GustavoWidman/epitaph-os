@@ -889,6 +889,16 @@ A peer can hold a unit with `AddRef` at creation or `Ref` afterwards. Each `Unre
 
 The listener and up to 4096 peers share the manager's epoll loop. PID 1 reads one frame at a time, up to 64 KiB and 64 descriptors. It closes unused descriptors after the call and releases the pidfds of a scope when adoption finishes or the scope is discarded. Each connection can have up to 4 MiB waiting to be written. A protocol error or a full queue closes that connection and leaves its jobs running.
 
+### The system bus
+
+When a unit changes state, PID 1 checks that `dbus.socket` is up and the service named by `dbus.service` is running or reloading. The name can be an alias for `dbus-broker.service`. Only then does PID 1 connect to `/run/dbus/system_bus_socket`. The connection shares the private peers' framing, queue limits and epoll loop. It waits for a writable socket, authenticates with EXTERNAL as uid 0, negotiates descriptor passing and sends `Hello`. It requests `org.freedesktop.systemd1` with replacement allowed in both directions and installs matches for activation requests and changes of name owner. Registration, a query to the driver or a write queue that stops draining can each wait at most 25 seconds.
+
+Calls go through the same dispatcher as private calls. Anyone may read properties, list units and subscribe. Before changing a unit, PID 1 asks the bus driver for the uid behind the caller's unique name. Up to 64 calls and 64 descriptors can wait for answers while other work continues. Only uid 0 may make changes. A lookup of the caller's own unit uses the caller's PID from the driver. Replies name the caller as their destination.
+
+A subscription makes PID 1 broadcast changes on the bus, where the broker delivers them according to each client's matches. A job's requester also causes its job signals to go out. When a unique name leaves, PID 1 forgets its credentials, subscriptions, waiting calls, job interest and unit references. Losing the connection or stopping the bus drops all of them and leaves the jobs running. A later unit change can bring the connection back.
+
+The broker's launcher asks for units through `StartUnit`. A driver that sends `ActivationRequest` instead gets a start job in mode `replace`. If the manager refuses the job it sends `ActivationFailure` to the driver with the unit name, error name and reason. A pending stop of the socket or daemon makes that error `ShuttingDown`.
+
 ### D-Bus wire format
 
 The `dbus` crate works on bytes in memory. Its client and server take chunks of the EXTERNAL handshake and return the bytes to send and how much input they consumed. The server checks the identity against the uid the caller got from `SO_PEERCRED`. A read can contain both `BEGIN` and the first message.
