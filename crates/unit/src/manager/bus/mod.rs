@@ -2,5 +2,7 @@
 
 mod error;
 pub mod path;
+mod properties;
 
 pub use error::Error;
+pub use properties::{Inputs, Object, Property};
