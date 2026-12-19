@@ -137,18 +137,31 @@ impl Bits {
         from.max(self.words * WORD)
     }
 
+    /// The words overlapping the inclusive range.
+    fn covering(&self, first: usize, last: usize) -> core::ops::Range<usize> {
+        first / WORD..self.words.min(last / WORD + 1)
+    }
+
+    /// A snapshot of this word, so a caller can clear bits as it goes.
+    fn in_word(&self, at: usize, first: usize, last: usize) -> impl Iterator<Item = usize> {
+        let mut left = self.word(at);
+        if at == first / WORD {
+            left &= u64::MAX << (first % WORD);
+        }
+        if at == last / WORD {
+            left &= u64::MAX >> (WORD - 1 - last % WORD);
+        }
+        core::iter::from_fn(move || {
+            let bit = left.trailing_zeros() as usize;
+            left &= left.checked_sub(1)?;
+            Some(at * WORD + bit)
+        })
+    }
+
     /// Those from `first` to `last`, both included, in order.
     fn within(&self, first: usize, last: usize) -> impl Iterator<Item = usize> + '_ {
-        (first / WORD..self.words.min(last / WORD + 1))
-            .flat_map(|at| {
-                let mut left = self.word(at);
-                core::iter::from_fn(move || {
-                    let bit = left.trailing_zeros() as usize;
-                    left &= left.checked_sub(1)?;
-                    Some(at * WORD + bit)
-                })
-            })
-            .filter(move |fd| (first..=last).contains(fd))
+        self.covering(first, last)
+            .flat_map(move |at| self.in_word(at, first, last))
     }
 
     fn all(&self) -> impl Iterator<Item = usize> + '_ {
@@ -401,20 +414,34 @@ impl FdTable {
     /// Closes every open descriptor from `first` to `last`, both included,
     /// or with `cloexec_only` marks them close-on-exec instead.
     pub fn close_range(&self, first: u32, last: u32, cloexec_only: bool) -> Result<()> {
-        let removed: Vec<Arc<OpenFile>> = {
+        // Keep small batches on the stack. The close hook and the last
+        // reference to a file must both wait until we let go of the lock.
+        let mut removed = [const { None }; FIRST];
+        let mut slots = removed.iter_mut();
+        let mut more = Vec::new();
+        {
             let mut table = self.inner.lock();
-            let range = table.open.within(first as usize, last as usize);
-            let range: Vec<usize> = range.collect();
+            let (first, last) = (first as usize, last as usize);
             if cloexec_only {
-                for place in range.into_iter().filter_map(|fd| self.place(fd)) {
-                    place.0.lock().cloexec = true;
+                for fd in table.open.within(first, last) {
+                    if let Some(place) = self.place(fd) {
+                        place.0.lock().cloexec = true;
+                    }
                 }
                 return Ok(());
             }
-            let taken = range.into_iter().filter_map(|fd| self.take(&mut table, fd));
-            taken.collect()
-        };
-        self.closed(removed);
+            for at in table.open.covering(first, last) {
+                for fd in table.open.in_word(at, first, last) {
+                    if let Some(file) = self.take(&mut table, fd) {
+                        match slots.next() {
+                            Some(slot) => *slot = Some(file),
+                            None => more.push(file),
+                        }
+                    }
+                }
+            }
+        }
+        self.closed(removed.into_iter().flatten().chain(more));
         Ok(())
     }
 
