@@ -15,6 +15,23 @@ fn queued(end: &impl AsRawFd) -> Result<i32, i32> {
 }
 
 fn main() {
+    const SO_INQ: i32 = 84;
+    const ENOPROTOOPT: i32 = 92;
+    for kind in [SOCK_DGRAM, SOCK_SEQPACKET] {
+        let [a, b] = pair(kind);
+        must_fail(
+            set_int(&b, SOL_SOCKET, SO_INQ, 1),
+            ENOPROTOOPT,
+            "SO_INQ on a packet socket",
+        );
+        send(&a, b"p", 0).unwrap();
+        send(&a, b"q", 0).unwrap();
+        let (count, flags, control) = receive_control(&b, &mut [0], 24);
+        assert_eq!((count, flags), (1, 0));
+        assert!(control.is_empty());
+        assert_eq!(queued(&b), Ok(1));
+    }
+
     for _ in 0..10 {
         for kind in KINDS {
             let [a, b] = pair(kind);
