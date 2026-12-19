@@ -23,7 +23,7 @@ use cases::corefile::{self, CoreFile};
 use cases::groups::{spawn_in, Group};
 use cases::memory::{check, Region, MAP_ANONYMOUS, MAP_PRIVATE, PAGE, PROT_READ, PROT_RW};
 use cases::raw::{at, call, text, Sys};
-use cases::supervise::{close, end_with_parent, shared, until};
+use cases::supervise::{close, end_with_parent, shared, until, PATIENCE};
 use cases::turns::is_epitaph;
 use cases::{cpu, fail, sys};
 
@@ -1367,11 +1367,24 @@ fn cgroup(disk: &str) {
     if peak > 8 * MIB as u64 {
         fail(format!("memory.swap.peak is {peak} past memory.swap.max"));
     }
-    let current = group.number("memory.swap.current", "");
-    if current > 2 * MIB as u64 {
-        fail(format!(
-            "memory.swap.current is {current} with nothing in the group"
-        ));
+    // A swap slot can stay charged after wait when its page was still
+    // being written. Let reclaim release it once writeback finishes.
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let current = group.number("memory.swap.current", "");
+        if current <= 2 * MIB as u64 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            fail(format!(
+                "memory.swap.current is {current} with nothing in the group"
+            ));
+        }
+        match group.write("memory.reclaim", current) {
+            Ok(()) | Err(EAGAIN) => {}
+            Err(errno) => fail(format!("memory.reclaim failed with {errno}")),
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 
     // Without the limit: a group's pages go to swap and come back.
