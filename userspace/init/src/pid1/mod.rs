@@ -24,6 +24,7 @@ mod shared;
 mod shutdown;
 mod sockets;
 mod stage;
+mod udev;
 mod unit_files;
 mod utmp;
 mod varlink;
@@ -100,6 +101,7 @@ enum Source {
     Group(UnitId),
     Paths(UnitId, Box<Paths>),
     Mounts(File),
+    Udev(Box<Paths>),
 }
 
 impl Source {
@@ -294,6 +296,7 @@ impl Init {
             .filter_map(Name::parse)
             .next_back();
         init.events.push_back(Event::Mounts(mounts()));
+        init.events.push_back(udev::snapshot());
         init.events.push_back(Event::Request {
             client: None,
             request: Request::Start,
@@ -358,6 +361,18 @@ impl Init {
                 self.log.say(None, 3, text);
             }
         }
+        match Paths::new(vec![(
+            unit::config::trigger::Watch::Changed,
+            udev::DATA.into(),
+        )]) {
+            Ok(paths) => {
+                self.add_or_say(Source::Udev(Box::new(paths)));
+            }
+            Err(error) => {
+                self.log
+                    .say(None, 4, format!("cannot watch the udev database: {error}"));
+            }
+        }
         if let Ok(mounts) = File::open("/proc/self/mountinfo") {
             // Where the table cannot be waited on it is read when asked for.
             let _ = self.add(Source::Mounts(mounts));
@@ -387,7 +402,7 @@ impl Init {
             Source::BusPeer(peer) => (&peer.socket, peer.interest()),
             Source::VarlinkPeer(peer) => (&peer.socket, libc::EPOLLIN),
             Source::Client(client) => (&client.socket, libc::EPOLLIN),
-            Source::Paths(_, paths) => (paths.descriptor(), libc::EPOLLIN),
+            Source::Paths(_, paths) | Source::Udev(paths) => (paths.descriptor(), libc::EPOLLIN),
             Source::Kernel(file) => (file, libc::EPOLLIN),
             Source::Mounts(file) => (file, libc::EPOLLPRI),
             // Their owners add them.
@@ -624,6 +639,11 @@ impl Init {
                     holds: paths.holds(),
                     changed,
                 });
+            }
+            Source::Udev(paths) => {
+                if paths.read() {
+                    self.events.push_back(udev::snapshot());
+                }
             }
             Source::Mounts(_) => self.events.push_back(Event::Mounts(mounts())),
         }
