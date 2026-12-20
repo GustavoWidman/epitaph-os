@@ -540,8 +540,25 @@ fn what_is_unknown_or_has_no_effect_is_said() {
 fn skipping_pressure_watches_needs_no_controller() {
     for resource in ["Memory", "CPU", "IO"] {
         let key = format!("{resource}PressureWatch");
-        assert!(parse(&format!("{key}=skip")).not_applied().is_empty());
-        assert_eq!(parse(&format!("{key}=yes")).not_applied(), [key]);
+        for (value, expected) in [
+            ("skip", "skip"),
+            ("yes", "yes"),
+            ("off", "no"),
+            ("auto", "auto"),
+        ] {
+            let unit = parse(&format!(
+                "{key}={value}\n{resource}PressureThresholdSec=31ms"
+            ));
+            assert!(unit.not_applied().is_empty());
+            let (_, pressure, _) = unit
+                .resources
+                .pressure_watches()
+                .into_iter()
+                .find(|(name, _, _)| resource.eq_ignore_ascii_case(name))
+                .unwrap();
+            assert_eq!(pressure.watch.as_str(), expected);
+            assert_eq!(pressure.threshold, 31_000);
+        }
     }
     assert_eq!(parse("IOWeight=skip").not_applied(), ["IOWeight"]);
 }

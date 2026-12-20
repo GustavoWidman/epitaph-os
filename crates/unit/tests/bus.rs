@@ -121,6 +121,9 @@ fn signature(name: &str) -> &'static str {
         | "DelegateSubgroup"
         | "Slice"
         | "OOMPolicy"
+        | "MemoryPressureWatch"
+        | "CPUPressureWatch"
+        | "IOPressureWatch"
         | "ManagedOOMSwap"
         | "ManagedOOMMemoryPressure"
         | "ManagedOOMPreference" => "s",
@@ -2315,6 +2318,22 @@ CollectMode=inactive-or-failed
                 .memory_max,
             200 << 20
         );
+    }
+
+    #[test]
+    fn pressure_properties_use_microseconds_and_canonical_watch_names() {
+        let world = scope(vec![
+            ("MemoryPressureWatch", string("on")),
+            ("CPUPressureWatch", string("off")),
+            ("IOPressureWatch", string("skip")),
+            ("IOPressureThresholdUSec", U64(112_233)),
+        ]);
+        let props = unit(&world, "test.scope", "Scope");
+        assert_eq!(props["MemoryPressureWatch"], string("yes"));
+        assert_eq!(props["CPUPressureWatch"], string("no"));
+        assert_eq!(props["IOPressureWatch"], string("skip"));
+        assert_eq!(props["MemoryPressureThresholdUSec"], U64(200_000));
+        assert_eq!(props["IOPressureThresholdUSec"], U64(112_233));
     }
 
     #[test]

@@ -724,6 +724,7 @@ impl Init {
             .map(|(path, below)| format!("{path}/{below}"));
         let delegated = path.map(str::to_string).into_iter().chain(below).collect();
         Ok(child::Membership {
+            path: self.cgroups.path(name).expect("prepared group").to_string(),
             door,
             inner,
             delegated,

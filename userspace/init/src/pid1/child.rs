@@ -54,6 +54,7 @@ pub struct Handed {
 
 /// The cgroup a process joins.
 pub struct Membership {
+    pub path: String,
     /// Where to write its ID.
     pub door: File,
     /// The same for a group below that one, which the process goes to once
@@ -310,7 +311,7 @@ fn command_line(
         var_tmp: var_tmp.as_deref(),
         notify: handed.notify,
     };
-    let plan = Plan::new(&start);
+    let mut plan = Plan::new(&start);
     let namespaces = Namespaces::open(exec, &handed)?;
 
     let mut environment = std::mem::take(&mut handed.environment);
@@ -343,6 +344,19 @@ fn command_line(
     let owner = (identity.uid().unwrap_or(0), identity.gid.unwrap_or(0));
     if let Some(cgroup) = &handed.cgroup {
         delegate(&cgroup.delegated, owner)?;
+        let protect = if confined {
+            exec.sandbox.protect_control_groups
+        } else {
+            ProtectControlGroups::No
+        };
+        super::pressure::setup(
+            &cgroup.path,
+            &spawn.group.resources,
+            owner,
+            protect,
+            plan.as_mut(),
+            &mut environment,
+        );
     }
     directories(exec, owner, plan.is_some(), &mut environment)?;
     if !spawn.fresh_credentials {
