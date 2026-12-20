@@ -43,7 +43,7 @@ impl Threshold {
         };
         let threshold = number()?;
         let window = number()?;
-        if !(500_000..=10_000_000).contains(&window)
+        if !(1..=10_000_000).contains(&window)
             || !privileged && window % 2_000_000 != 0
             || !(1..=window).contains(&threshold)
         {
