@@ -249,7 +249,7 @@ impl<F: Files> Manager<F> {
                 entry.unit.ignore_on_isolate = true;
                 entry.unit.add_defaults(self.barriers, &|_| false);
                 self.unit_changed(unit);
-                self.link(unit);
+                self.link_existing(unit);
             }
             present.push(unit);
         }
@@ -273,9 +273,7 @@ impl<F: Files> Manager<F> {
                 });
                 self.units[unit].unit = config;
                 self.unit_changed(unit);
-                let first = self.units.len();
-                self.link(unit);
-                self.link_new(first);
+                self.link_existing(unit);
             }
             // An externally activated device may precede its udev record.
             if what.starts_with("/dev/") {
