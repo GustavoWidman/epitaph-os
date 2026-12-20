@@ -286,7 +286,8 @@ fn missing_and_additional_fields() {
         "groups":[{"name":"shadow", "future": 1}],
         "users":[{"name":"root", "future": {}, "subUidRanges":[{"startGid":false}]}],
         "future":false,
-    })).unwrap();
+    }))
+    .unwrap();
     assert!(!spec.mutable_users);
     assert!(spec.groups[0].members.is_empty());
     let root = &spec.users[0];
@@ -294,4 +295,68 @@ fn missing_and_additional_fields() {
     assert!(root.uid.is_none());
     assert!(root.description.is_empty());
     assert!(root.sub_uid_ranges[0].start_uid.is_none());
+}
+
+#[test]
+fn local_rows_and_linked_homes() {
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!("activation-local-{}", std::process::id()));
+    fs::create_dir_all(base.join("etc")).unwrap();
+    fs::create_dir_all(base.join("data/home")).unwrap();
+    fs::create_dir(base.join("data/linked")).unwrap();
+    symlink("data/home", base.join("home")).unwrap();
+    symlink("../linked", base.join("home/alice")).unwrap();
+    fs::write(base.join("home/bob"), "keep").unwrap();
+    fs::write(
+        base.join("etc/passwd"),
+        "\ninvalid:x:bad:0\nshort:x:0701\nlocal:x:702:45::/here:/sh:extra\n",
+    )
+    .unwrap();
+    fs::write(
+        base.join("etc/group"),
+        "bad:x:bad\nlocal:x:045:alice:extra\npartial:x:46\n",
+    )
+    .unwrap();
+    fs::write(base.join("etc/shadow"), "\nlocal:kept:7:::::::ignored\n\n").unwrap();
+    let mut root = user("root");
+    root["uid"] = json!(0);
+    let spec: Spec = serde_json::from_value(
+        json!({"mutableUsers":true, "users":[root,user("alice"),user("bob"),user("carol")],
+        "groups":[{"name":"staff"}, {"name":"shadow","gid":42}]}),
+    )
+    .unwrap();
+    let mut problems = Vec::new();
+    let out = Output {
+        root: &base,
+        chown: |_, _, _| Ok(()),
+    };
+    out.home("/home", 0, 0, "755", &mut problems);
+    spec.update(&out, &mut problems).unwrap();
+    assert_eq!(problems.len(), 4, "{problems:?}");
+    assert!(problems.iter().any(|p| p.contains("home/bob")));
+    assert!(read(&base, "/etc/group")
+        .unwrap()
+        .contains("local:x:45:alice\npartial:x:46:\n"));
+    assert!(read(&base, "/etc/passwd")
+        .unwrap()
+        .contains("short:x:701::::\nlocal:x:702:45::/here:/sh\n"));
+    assert!(read(&base, "/etc/shadow")
+        .unwrap()
+        .starts_with("local:kept:7::::::\n"));
+    assert_eq!(fs::read_to_string(base.join("home/bob")).unwrap(), "keep");
+    for dir in ["data/linked", "data/home/carol"] {
+        assert_eq!(
+            base.join(dir).metadata().unwrap().permissions().mode() & 0o7777,
+            0o710
+        );
+    }
+    assert_eq!(
+        crate::identity::Lookup::new(&base)
+            .credentials("carol")
+            .unwrap()
+            .0,
+        1002
+    );
+    fs::remove_dir_all(base).unwrap();
 }

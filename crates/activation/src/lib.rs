@@ -388,8 +388,7 @@ impl Plan {
                     }
                 }
             }
-            // The stock users snippet resets /root and /home on every boot.
-            if changed || (name == "users" && self.accounts.is_some()) {
+            if changed {
                 if name == "etc" || self.steps.is_empty() {
                     self.clean_etc(root)?;
                 }

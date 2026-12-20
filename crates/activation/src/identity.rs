@@ -18,7 +18,7 @@ pub(crate) enum Id {
 
 #[derive(Default)]
 struct Database {
-    users: BTreeMap<String, (u32, u32)>,
+    users: BTreeMap<String, (u32, Option<u32>)>,
     groups: BTreeMap<String, u32>,
     memberships: BTreeMap<String, BTreeSet<u32>>,
 }
@@ -41,19 +41,16 @@ impl<'a> Lookup<'a> {
             return Ok(db);
         }
         let mut db = Database::default();
-        let number = |text: &str| {
-            text.parse::<u32>()
-                .map_err(|_| invalid("invalid account ID"))
-        };
         for line in fs::read_to_string(self.root.join("etc/passwd"))?.lines() {
             if let [name, _, uid, gid, ..] = line.split(':').collect::<Vec<_>>().as_slice() {
-                db.users
-                    .insert(name.to_string(), (number(uid)?, number(gid)?));
+                if let Ok(uid) = uid.parse() {
+                    db.users.insert(name.to_string(), (uid, gid.parse().ok()));
+                }
             }
         }
         for line in fs::read_to_string(self.root.join("etc/group"))?.lines() {
             if let [name, _, gid, members] = line.split(':').collect::<Vec<_>>().as_slice() {
-                let gid = number(gid)?;
+                let Ok(gid) = gid.parse() else { continue };
                 db.groups.insert(name.to_string(), gid);
                 for name in members.split(',').filter(|m| !m.is_empty()) {
                     db.memberships
@@ -96,6 +93,7 @@ impl<'a> Lookup<'a> {
             .users
             .get(user)
             .ok_or_else(|| invalid(&format!("unknown user {user}")))?;
+        let gid = gid.ok_or_else(|| invalid(&format!("invalid primary group for {user}")))?;
         let mut groups = db.memberships.get(user).cloned().unwrap_or_default();
         groups.insert(gid);
         Ok((
