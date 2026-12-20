@@ -12,4 +12,13 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
     grep -q '/bash$' /activation-interpreters
     grep -q '/perl' /activation-interpreters
     test "$(cat /run/activation-checked)" = clean
+
+    snapshots() {
+        journalctl -b --no-pager -o cat | grep -Fc "using the generation's unit snapshot"
+    }
+    before=$(snapshots)
+    test "$before" -gt 0
+    systemctl daemon-reload
+    test "$(snapshots)" -gt "$before"
+    systemctl is-active nginx.service
 fi
