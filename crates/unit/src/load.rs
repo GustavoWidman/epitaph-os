@@ -166,7 +166,8 @@ impl<F: Files> Loader<F> {
                 let Some(unit) = Name::parse(name) else {
                     continue;
                 };
-                if self.provides(&unit) {
+                // A swap's name must match its own What=, even for links.
+                if unit.kind() == Kind::Swap || self.provides(&unit) {
                     continue;
                 }
                 let path = format!("{}/{name}", self.paths[dirs[0]]);

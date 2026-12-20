@@ -1048,6 +1048,7 @@ dependencies = [
  "roxmltree",
  "serde",
  "siphasher",
+ "swap",
 ]
 
 [[package]]

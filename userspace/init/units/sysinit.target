@@ -2,3 +2,5 @@
 Description=System is set up
 DefaultDependencies=no
 Conflicts=shutdown.target
+Wants=swap.target
+After=swap.target

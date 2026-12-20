@@ -112,6 +112,13 @@ pub enum Task {
     Unmount {
         place: String,
     },
+    Swapon {
+        what: String,
+        flags: u32,
+    },
+    Swapoff {
+        what: String,
+    },
 }
 
 /// The cgroup of a unit.
@@ -543,6 +550,8 @@ pub enum Event {
         pid: Option<Pid>,
     },
     Mounts(Vec<Mounted>),
+    /// Paths and priorities from /proc/swaps.
+    Swaps(Vec<(String, i32)>),
 }
 
 /// What is special to a unit's type about where it stands.
@@ -866,6 +875,7 @@ impl<F: Files> Manager<F> {
             Event::BusNamePid { unit, pid } => self.service_bus_pid(unit, pid),
             Event::PidFile { unit, pid } => self.service_pid_file(unit, pid),
             Event::Mounts(mounts) => self.mounts_changed(&mounts),
+            Event::Swaps(swaps) => self.swaps_changed(swaps),
         }
     }
 
@@ -1217,7 +1227,7 @@ impl<F: Files> Manager<F> {
             State::Service(service) => service.sub_state(),
             State::Scope(scope) => scope.sub_state(),
             State::Socket(socket) => socket.sub_state(),
-            State::Mount(mount) => mount.sub_state(),
+            State::Mount(mount) => mount.sub_state(self.name_of(unit).kind()),
             State::Timer(timer) => timer.sub_state(),
             State::Path(path) => path.sub_state(),
         }
@@ -1830,7 +1840,7 @@ impl State {
             Body::Service(_) => State::Service(Box::default()),
             Body::Scope(_) => State::Scope(Box::default()),
             Body::Socket(_) => State::Socket(Box::default()),
-            Body::Mount(_) => State::Mount(Box::default()),
+            Body::Mount(_) | Body::Swap(_) => State::Mount(Box::default()),
             Body::Timer(_) => State::Timer(Box::default()),
             Body::Path(_) => State::Path(Box::default()),
             Body::Plain if unit.name.kind() == Kind::Device => State::Device {

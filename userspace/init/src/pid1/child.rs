@@ -82,6 +82,10 @@ pub fn run(
             options,
             directory_mode,
         } => mount(what, place, kind, options, *directory_mode, programs),
+        Task::Swapon { what, flags } => {
+            sys::swapon(what, *flags).step(1, || format!("swapon {what}"))
+        }
+        Task::Swapoff { what } => sys::swapoff(what).step(1, || format!("swapoff {what}")),
         Task::Unmount { place } => sys::unmount(place, 0).step(32, || format!("unmount {place}")),
     };
     result.err().unwrap_or(Failure {

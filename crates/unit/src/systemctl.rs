@@ -763,6 +763,14 @@ impl Query {
             }
         }
         line("Active", &active);
+        if info.name.kind() == Kind::Swap {
+            for key in ["What", "Priority", "Options", "ControlPID"] {
+                let text = property(key);
+                if !(text.is_empty() || key == "ControlPID" && text == "0") {
+                    line(key, &text);
+                }
+            }
+        }
         if value("ConditionResult") == Some(&Value::Bool(false)) && info.active == Active::Inactive
         {
             line("Condition", "start condition unmet");

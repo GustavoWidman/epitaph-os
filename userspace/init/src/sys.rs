@@ -229,6 +229,18 @@ pub fn mount(
     .map(drop)
 }
 
+pub fn swapon(what: &str, flags: u32) -> io::Result<()> {
+    let what = c_string(what);
+    // SAFETY: the path outlives the call.
+    check(unsafe { libc::swapon(what.as_ptr(), flags as i32) }).map(drop)
+}
+
+pub fn swapoff(what: &str) -> io::Result<()> {
+    let what = c_string(what);
+    // SAFETY: the path outlives the call.
+    check(unsafe { libc::swapoff(what.as_ptr()) }).map(drop)
+}
+
 pub fn unmount(place: &str, flags: i32) -> io::Result<()> {
     let place = c_string(place);
     // SAFETY: `place` outlives the call.
