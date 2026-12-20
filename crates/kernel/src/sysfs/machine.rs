@@ -21,6 +21,159 @@ use crate::{
     percpu::{self, MAX_CPUS},
 };
 
+/// Linux names for facilities linked into the kernel. These have no load
+/// address, sections, reference count or unload operation.
+const BUILTINS: &[&str] = &[
+    "8021q",
+    "af_packet",
+    "ahci",
+    "arpt_mangle",
+    "br_netfilter",
+    "bridge",
+    "cdc_ether",
+    "cdrom",
+    "configfs",
+    "e1000e",
+    "ebt_802_3",
+    "ebt_among",
+    "ebt_arp",
+    "ebt_arpreply",
+    "ebt_dnat",
+    "ebt_ip",
+    "ebt_ip6",
+    "ebt_limit",
+    "ebt_mark",
+    "ebt_mark_m",
+    "ebt_nflog",
+    "ebt_pkttype",
+    "ebt_redirect",
+    "ebt_snat",
+    "ebt_stp",
+    "ebt_vlan",
+    "evdev",
+    "ext4",
+    "hid",
+    "hid_generic",
+    "igb",
+    "inet_diag",
+    "ip6t_REJECT",
+    "ip6t_rpfilter",
+    "ip_set",
+    "ip_set_bitmap_ip",
+    "ip_set_bitmap_ipmac",
+    "ip_set_bitmap_port",
+    "ip_set_hash_ip",
+    "ip_set_hash_ipmark",
+    "ip_set_hash_ipport",
+    "ip_set_hash_ipportip",
+    "ip_set_hash_ipportnet",
+    "ip_set_hash_mac",
+    "ip_set_hash_net",
+    "ip_set_hash_netiface",
+    "ip_set_hash_netnet",
+    "ip_set_hash_netport",
+    "ip_set_list_set",
+    "ipt_REJECT",
+    "ipt_rpfilter",
+    "ipv6",
+    "jbd2",
+    "libahci",
+    "libata",
+    "loop",
+    "macvlan",
+    "nf_conncount",
+    "nf_conntrack",
+    "nf_conntrack_bridge",
+    "nf_conntrack_netlink",
+    "nf_dup_netdev",
+    "nf_log_syslog",
+    "nf_nat",
+    "nf_reject_ipv4",
+    "nf_reject_ipv6",
+    "nf_socket_ipv4",
+    "nf_socket_ipv6",
+    "nf_tables",
+    "nfnetlink_log",
+    "nft_chain_nat",
+    "nft_compat",
+    "nft_connlimit",
+    "nft_ct",
+    "nft_dup_netdev",
+    "nft_fib",
+    "nft_fib_inet",
+    "nft_fib_ipv4",
+    "nft_fib_ipv6",
+    "nft_fwd_netdev",
+    "nft_hash",
+    "nft_limit",
+    "nft_log",
+    "nft_masq",
+    "nft_meta_bridge",
+    "nft_nat",
+    "nft_numgen",
+    "nft_quota",
+    "nft_redir",
+    "nft_reject",
+    "nft_reject_bridge",
+    "nft_reject_inet",
+    "nft_socket",
+    "nvme",
+    "nvme_core",
+    "overlay",
+    "rndis_host",
+    "sch_codel",
+    "sch_fq",
+    "sch_fq_codel",
+    "sch_prio",
+    "sch_tbf",
+    "scsi_mod",
+    "sd_mod",
+    "sr_mod",
+    "tcp_diag",
+    "tun",
+    "udp_diag",
+    "usb_storage",
+    "usbcore",
+    "usbhid",
+    "usbnet",
+    "veth",
+    "virtio_blk",
+    "virtio_net",
+    "virtio_pci",
+    "virtio_pci_modern_dev",
+    "virtio_scsi",
+    "x_tables",
+    "xhci_hcd",
+    "xhci_pci",
+    "xt_CT",
+    "xt_LOG",
+    "xt_MASQUERADE",
+    "xt_NETMAP",
+    "xt_NFLOG",
+    "xt_REDIRECT",
+    "xt_TCPMSS",
+    "xt_addrtype",
+    "xt_comment",
+    "xt_connmark",
+    "xt_conntrack",
+    "xt_iprange",
+    "xt_length",
+    "xt_limit",
+    "xt_mac",
+    "xt_mark",
+    "xt_multiport",
+    "xt_nat",
+    "xt_owner",
+    "xt_physdev",
+    "xt_pkttype",
+    "xt_set",
+    "xt_state",
+    "xt_statistic",
+    "xt_tcpudp",
+];
+
+const CONFIGFS: Table<()> = table("module/configfs", &[File::fixed("version", "0.0.2\n")]);
+
 const PROCESSORS: &[File<()>] = &[
     File::fixed("isolated", "\n"),
     File::text("kernel_max", |_| Ok(format!("{}\n", MAX_CPUS - 1))),
@@ -95,7 +248,7 @@ const fn table(directory: &'static str, files: &'static [File<()>]) -> Table<'st
     }
 }
 
-/// The `uevent` file of a bus or a driver, through which a program has the
+/// The `uevent` file of a built-in module, bus or driver, through which a program has the
 /// kernel tell of it.
 struct Uevent<'a> {
     directory: &'a str,
@@ -136,6 +289,7 @@ impl Files for Uevent<'_> {
 pub fn with_files<R>(at: &str, then: impl FnOnce(&[&dyn Files]) -> R) -> R {
     let mut parts = at.split('/');
     let subsystem = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("module"), Some(_), None, None) => "module",
         (Some("bus"), Some(_), None, None) => "bus",
         (Some("bus"), Some(_), Some("drivers"), Some(_)) => "drivers",
         _ => {
@@ -143,10 +297,15 @@ pub fn with_files<R>(at: &str, then: impl FnOnce(&[&dyn Files]) -> R) -> R {
             return then(&tables);
         }
     };
-    then(&[&Uevent {
+    let event = Uevent {
         directory: at,
         subsystem,
-    }])
+    };
+    if at == CONFIGFS.directory {
+        then(&[&event, &CONFIGFS])
+    } else {
+        then(&[&event])
+    }
 }
 
 /// The directories in the directory `at` that are there whatever is in them.
@@ -157,7 +316,7 @@ pub fn directories(at: &str) -> Vec<String> {
             "power",
         ],
         "kernel" => &["config", "debug", "tracing"],
-        "module" => &["br_netfilter", "nf_conntrack_bridge"],
+        "module" => BUILTINS,
         "bus" => &Subsystem::BUSES,
         "class" => &Subsystem::CLASSES,
         "dev" => &["block", "char"],
