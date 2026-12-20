@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 
+from accounts import check_accounts
 from agenix import compile_agenix
 from snippets import groups
 from sysctl import compile_sysctl
@@ -240,6 +241,7 @@ def files(name, compile_step):
 
 
 def user_files():
+    check_accounts(spec["usersSpec"])
     directory("/root", 0o700)
     directory("/home")
     # Opening the allocation maps creates missing parents. Leave

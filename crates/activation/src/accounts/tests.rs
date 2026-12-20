@@ -279,3 +279,19 @@ fn multiple_ranges_survive_a_switch() {
     }
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn missing_and_additional_fields() {
+    let spec: Spec = serde_json::from_value(json!({
+        "groups":[{"name":"shadow", "future": 1}],
+        "users":[{"name":"root", "future": {}, "subUidRanges":[{"startGid":false}]}],
+        "future":false,
+    })).unwrap();
+    assert!(!spec.mutable_users);
+    assert!(spec.groups[0].members.is_empty());
+    let root = &spec.users[0];
+    assert!(!root.create_home);
+    assert!(root.uid.is_none());
+    assert!(root.description.is_empty());
+    assert!(root.sub_uid_ranges[0].start_uid.is_none());
+}

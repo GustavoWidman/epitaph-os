@@ -338,12 +338,14 @@ let
     cp ${./tmpfiles.py} nixos/tmpfiles.py
     cp ${./snippets.py} nixos/snippets.py
     cp ${../tests/nixos/test_snippets.py} test_snippets.py
+    cp ${./accounts.py} nixos/accounts.py
+    cp ${../tests/nixos/test_accounts.py} test_accounts.py
     cp ${./activation.py} nixos/activation.py
     cp ${../tests/nixos/test_tmpfiles.py} test_tmpfiles.py
     cp ${./agenix.py} nixos/agenix.py
     cp ${../tests/nixos/test_sysctl.py} test_sysctl.py
     cp ${../tests/nixos/test_agenix.py} test_agenix.py
-    PYTHONPATH=nixos python3 -m unittest test_tmpfiles test_sysctl test_agenix test_snippets
+    PYTHONPATH=nixos python3 -m unittest test_accounts test_tmpfiles test_sysctl test_agenix test_snippets
     python3 nixos/activation.py "$spec" "$out" "$report" "$scripts"
   '';
 in
