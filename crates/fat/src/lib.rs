@@ -87,27 +87,36 @@ pub struct Filesystem<D> {
     page: CodePage,
 }
 
-impl<D: BlockDevice> Filesystem<D> {
-    pub fn mount(device: D, writable: bool, short: ShortName) -> Result<Self> {
-        if device.bytes() < 512 {
-            return Err(Error::Invalid);
-        }
-        let mut b = vec![0; 512];
-        device.read(0, &mut b)?;
-        let sector = word(&b, 11) as usize;
+struct Layout {
+    sector: usize,
+    per: u32,
+    reserved: u32,
+    copies: u8,
+    fixed_root: usize,
+    fat32: bool,
+    data_sector: u32,
+    clusters: u32,
+    bits: usize,
+    root: u32,
+    fat_bytes: u64,
+}
+
+impl Layout {
+    fn parse(b: &[u8], bytes: u64, logical: u32) -> Result<Self> {
+        let sector = word(b, 11) as usize;
         let per = b[13] as u32;
-        let reserved = word(&b, 14) as u32;
+        let reserved = word(b, 14) as u32;
         let copies = b[16];
-        let fixed_root = word(&b, 17) as usize * 32;
-        let small_fat = word(&b, 22) as u32;
+        let fixed_root = word(b, 17) as usize * 32;
+        let small_fat = word(b, 22) as u32;
         let fat32 = small_fat == 0;
-        let fat = if fat32 { long(&b, 36) } else { small_fat };
-        let total = match word(&b, 19) {
-            0 => long(&b, 32),
+        let fat = if fat32 { long(b, 36) } else { small_fat };
+        let total = match word(b, 19) {
+            0 => long(b, 32),
             n => n as u32,
         };
         if !matches!(sector, 512 | 1024 | 2048 | 4096)
-            || sector < device.logical() as usize
+            || sector < logical as usize
             || !per.is_power_of_two()
             || reserved == 0
             || copies == 0
@@ -115,7 +124,7 @@ impl<D: BlockDevice> Filesystem<D> {
             || !(b[21] == 0xf0 || b[21] >= 0xf8)
             || !fixed_root.is_multiple_of(sector)
             || fat32 != (fixed_root == 0)
-            || u64::from(total) * sector as u64 > device.bytes()
+            || u64::from(total) * sector as u64 > bytes
         {
             return Err(Error::Invalid);
         }
@@ -131,7 +140,7 @@ impl<D: BlockDevice> Filesystem<D> {
         } else {
             16
         };
-        let root = if fat32 { long(&b, 44) } else { 0 };
+        let root = if fat32 { long(b, 44) } else { 0 };
         let fat_bytes = u64::from(fat) * sector as u64;
         if clusters == 0
             || clusters > 0x0fff_fff5
@@ -141,6 +150,104 @@ impl<D: BlockDevice> Filesystem<D> {
         {
             return Err(Error::Invalid);
         }
+        Ok(Self {
+            sector,
+            per,
+            reserved,
+            copies,
+            fixed_root,
+            fat32,
+            data_sector,
+            clusters,
+            bits,
+            root,
+            fat_bytes,
+        })
+    }
+}
+
+/// Read the serial and volume entry without mounting or loading the FAT.
+/// The boot sector's label can be stale after a rename.
+pub fn identity(
+    boot: &[u8; 512],
+    bytes: u64,
+    logical: u32,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<(u32, [u8; 11])> {
+    let layout = Layout::parse(boot, bytes, logical)?;
+    let serial = if layout.fat32 {
+        long(boot, 67)
+    } else if matches!(boot[38], 0x28 | 0x29) {
+        long(boot, 39)
+    } else {
+        0
+    };
+    let sector = layout.sector as u64;
+    let cluster = sector * u64::from(layout.per);
+    let data = sector * u64::from(layout.data_sector);
+    let mut next = layout.root;
+    let mut buf = [0; 512];
+    // Bound I/O even if a corrupt FAT sends us around a cycle.
+    for _ in 0..99 {
+        let (start, size) = if layout.fat32 {
+            if !(2..layout.clusters + 2).contains(&next) {
+                break;
+            }
+            (data + u64::from(next - 2) * cluster, cluster)
+        } else {
+            let size = layout.fixed_root as u64;
+            (data - size, size)
+        };
+        for at in (start..start + size).step_by(512) {
+            read(at, &mut buf)?;
+            for entry in buf.as_chunks::<32>().0 {
+                if entry[0] == 0 {
+                    return Ok((serial, [0; 11]));
+                }
+                if entry[0] != 0xe5
+                    && entry[11] & 0x18 == 8
+                    && entry[11] & 0x3f != 0x0f
+                    && word(entry, 20) == 0
+                    && word(entry, 26) == 0
+                {
+                    let mut name: [u8; 11] = entry[..11].try_into().unwrap();
+                    if name[0] == 5 {
+                        name[0] = 0xe5;
+                    }
+                    return Ok((serial, name));
+                }
+            }
+        }
+        if !layout.fat32 {
+            break;
+        }
+        let at = sector * u64::from(layout.reserved) + u64::from(next) * 4;
+        read(at, &mut buf[..4])?;
+        next = long(&buf, 0) & 0x0fff_ffff;
+    }
+    Ok((serial, [0; 11]))
+}
+
+impl<D: BlockDevice> Filesystem<D> {
+    pub fn mount(device: D, writable: bool, short: ShortName) -> Result<Self> {
+        if device.bytes() < 512 {
+            return Err(Error::Invalid);
+        }
+        let mut b = vec![0; 512];
+        device.read(0, &mut b)?;
+        let Layout {
+            sector,
+            per,
+            reserved,
+            copies,
+            fixed_root,
+            fat32,
+            data_sector,
+            clusters,
+            bits,
+            root,
+            fat_bytes,
+        } = Layout::parse(&b, device.bytes(), device.logical())?;
         // Only keep sectors that can address data. An oversized BPB must
         // not make a mount consume all the kernel's memory.
         let len = ((clusters as usize + 2) * bits).div_ceil(8 * sector) * sector;
