@@ -271,7 +271,7 @@ def groups(snippets, residual):
         if "users" in reasons:
             for name in ("etc", "agenixChown"):
                 if name in names:
-                    reasons.setdefault(name, "accounts assigned at boot")
+                    reasons.setdefault(name, "users runs in Bash")
         for start, end, key in spans:
             if names[start] in reasons or names[end] in reasons:
                 cuts.difference_update(range(start + 1, end + 1))

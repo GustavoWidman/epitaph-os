@@ -1,5 +1,5 @@
 # Compile only the legacy file activator of Home Manager's NixOS module.
-{ config, options, lib, pkgs, utils, dynamic, lateMounts, keepOrdering }:
+{ config, options, lib, pkgs, utils, lateMounts, keepOrdering }:
 let
   cfg = config.boot.epitaph.compiled;
   hm = config.home-manager;
@@ -90,13 +90,9 @@ let
       ];
 
       account = config.users.users.${name};
-      inherit (account) uid;
-      gid = config.users.groups.${account.group}.gid;
-      groups = lib.unique ([ gid ] ++ map (g: g.gid) (lib.filter
-        (g: builtins.elem account.name g.members) (lib.attrValues config.users.groups)));
       service = "home-manager-${utils.escapeSystemdPath account.name}";
       generation = toString home.activationPackage;
-      pending = "/run/epitaph-home-${toString uid}-${baseNameOf generation}";
+      pending = "/run/epitaph-home-${account.name}-${baseNameOf generation}";
       files = lib.lists.sortOn (f: lib.stringLength f.target)
         (lib.filter (f: f.enable) (lib.attrValues home.file));
       script = data: toString (pkgs.writeShellScript "home-manager-after-boot" ''
@@ -159,14 +155,12 @@ let
           # A diagnostic may name the defining module in a different
           # source tree. The boot report needs only the entry.
           builtins.head (lib.splitString " in /" failed.message)
-        else if dynamic then "accounts assigned at boot"
         else if late != null then "home uses later mount ${late}"
         else null;
       manifest = {
-        inherit uid gid generation pending;
+        inherit generation pending;
         name = account.name;
         unit = "${service}.service";
-        groups = lib.concatMapStringsSep "," toString groups;
         setpriv = lib.getExe' pkgs.util-linux "setpriv";
         plan = toString plan;
       };

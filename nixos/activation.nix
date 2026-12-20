@@ -4,14 +4,15 @@
 let
   cfg = config.boot.epitaph.compiled;
   home = import ./home.nix {
-    inherit config options lib pkgs utils dynamic;
+    inherit config options lib pkgs utils;
     # If the parser later pulls users into a shell, the full service
     # must still precede login. A fully native generation can drop it.
     keepOrdering = removeAttrs additional deferredNames != { }
-      || (scripts ? users && changed "users");
-    lateMounts = lib.subtractLists ([ "/" "/nix/store" ] ++ map (fs: fs.mountPoint) early)
-      (map (fs: fs.mountPoint) (lib.attrValues config.fileSystems) ++ map (m: m.where) config.systemd.mounts);
+      || usersSpec == null || changed "users" || lateAccounts != null;
+    lateMounts = homeMounts;
   };
+  homeMounts = lib.subtractLists ([ "/" "/nix/store" ] ++ map (fs: fs.mountPoint) early)
+      (map (fs: fs.mountPoint) (lib.attrValues config.fileSystems) ++ map (m: m.where) config.systemd.mounts);
   users = lib.filter (u: u.enable) (lib.attrValues config.users.users);
   groups = lib.attrValues config.users.groups;
   scripts = removeAttrs config.system.activationScripts [ "script" ];
@@ -82,14 +83,14 @@ let
   afterBootScript = (options.system.userActivationScripts.apply (lib.listToAttrs ordered)).script;
 
   # Owners and groups are names or numbers, as chown takes them.
-  ids = kind: attrs: name: if builtins.match "[0-9]+" name != null then lib.toIntBase10 name
-    else attrs.${name}.${kind} or null;
+  identity = attrs: name: if builtins.match "[0-9]+" name != null then lib.toIntBase10 name
+    else if attrs ? ${name} then name else null;
   age = config.age;
   secrets = map (s: {
     inherit (s) name path symlink mode;
     file = "${s.file}";
-    uid = ids "uid" config.users.users s.owner;
-    gid = ids "gid" config.users.groups s.group;
+    uid = identity (lib.filterAttrs (_: u: u.enable) config.users.users) s.owner;
+    gid = identity config.users.groups s.group;
     inherit (s) owner group;
   }) (lib.filter (s: s.enable) (lib.attrValues age.secrets));
   agenix = options ? age.secrets && scripts ? agenixInstall;
@@ -203,15 +204,33 @@ let
   changed = name: lib.any (d: !(builtins.elem d.file known.${name}) && hasCode d.value)
     (textDefinitions name);
   deferredNames = lib.intersectLists (lib.attrNames additional) cfg.afterBoot;
-  dynamic = config.users.mutableUsers || lib.any (u: u.uid == null) users
-    || lib.any (g: g.gid == null) groups;
+  # Match both the complete body and the source of the Perl program.
+  # Its store name is content-addressed. Only the JSON path varies
+  # between machines using the same Perl environment.
+  usersSpec = let
+    perl = pkgs.perl.withPackages (p: [ p.FileSlurp p.JSON ]);
+    prefix = ''
+      install -m 0700 -d /root
+      install -m 0755 -d /home
+
+      ${perl}/bin/perl \
+      -w ${builtins.storeDir}/dyx8qsmgnsz2csfzwn723gbd2jvp0j7g-update-users-groups.pl'' + " ";
+    body = lib.trim (textOf (scripts.users or ""));
+    path = lib.removePrefix prefix body;
+  in if lib.hasPrefix prefix body && builtins.match "/nix/store/[a-z0-9]{32}-users-groups[.]json" path != null
+    then path else null;
+  lateAccounts = lib.findFirst (path: lib.any (mount: path == mount || lib.hasPrefix (mount + "/") path)
+    homeMounts) null ([ "/root" "/home" "/var" "/var/lib" "/var/lib/nixos" ]
+      ++ map (u: u.home) (lib.filter (u: u.createHome) users));
+
   snippets = map (name: let
     text = textOf scripts.${name};
     native = known ? ${name} && !(changed name);
   in {
     inherit text name native;
     reason = if !native then (if known ? ${name} then "modified snippet" else "additional snippet")
-      else if name == "users" && dynamic then "mutable accounts or IDs assigned at boot"
+      else if name == "users" && usersSpec == null then "unrecognized users snippet"
+      else if name == "users" && lateAccounts != null then "account path ${lateAccounts} uses a later mount"
       else if name == "binsh" && !(config.environment ? createBinSh) then "legacy /bin/sh layout"
       else if !cfg.stage2 && name == "usrbinenv" && inputs.env == null then "remove an existing link"
       else null;
@@ -251,12 +270,9 @@ let
       exec ${shell} ${localCommands}
     '';
     inherit (home) homes;
-    users = map (u: {
-      inherit (u) name uid group home homeMode createHome description expires
-        hashedPassword hashedPasswordFile password autoSubUidGidRange subUidRanges subGidRanges;
-      shell = utils.toShellPath u.shell;
-    }) users;
-    inherit groups;
+    inherit usersSpec;
+    users = map (u: { inherit (u) name home createHome; }) users;
+    groups = map (g: { inherit (g) name; }) groups;
     inherit (cfg) runtimeTmpfiles runtimeSysctl;
     vendorSysctl = "${config.systemd.package}/lib/sysctl.d";
     sysctl = "${config.systemd.package}/lib/systemd/systemd-sysctl";
@@ -279,7 +295,7 @@ let
       identities = map toString age.identityPaths;
       secretsDir = toString age.secretsDir;
       locale = config.i18n.defaultLocale or "C";
-      keys = config.users.groups.keys.gid;
+      keys = "keys";
       secrets = map (s: removeAttrs s [ "owner" "group" ]) secrets;
       createIdentities = cfg.agenix.createIdentities;
     };
@@ -312,7 +328,7 @@ let
   };
   manifest = pkgs.runCommandLocal "epitaph-activation" {
     outputs = [ "out" "report" "scripts" ];
-    nativeBuildInputs = with pkgs.buildPackages; [ python3 coreutils openssl shfmt ];
+    nativeBuildInputs = with pkgs.buildPackages; [ python3 coreutils shfmt ];
     # Allow evaluation-only inspection without realising the target closure.
     passthru.activationInputs = inputs;
     spec = pkgs.writeText "activation.json" (builtins.toJSON inputs);
