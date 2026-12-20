@@ -137,6 +137,9 @@ in
     system.systemBuilderCommands = ''
       ln -s ${manifest} "$out/epitaph-activation"
     '';
+    # The two /dev services normally pull in this passive target. Their
+    # completed start jobs no longer do so on a fully compiled boot.
+    systemd.targets.local-fs.wants = [ "local-fs-pre.target" ];
     systemd.services.systemd-tmpfiles-setup-dev-early =
       residual "--prefix=/dev --create --boot --graceful";
     systemd.services.systemd-tmpfiles-setup-dev =

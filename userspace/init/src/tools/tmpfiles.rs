@@ -12,7 +12,8 @@ use std::os::unix::fs::{
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use unit::specifier::{Host, User};
+use unit::name::{normalize_path, Name};
+use unit::specifier::{Context, Host, User};
 use unit::tmpfiles::{self, device, path_matches, Item, Kind, Scope, DIRECTORIES};
 use unit::words;
 
@@ -116,24 +117,88 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
             continue;
         }
         for item in &items {
-            let result = match step {
-                Step::Remove => run.remove(item),
-                Step::Clean => run.clean(item),
-                Step::Create => run.create(item),
-            };
-            if let Err(error) = result {
-                let forgiven = item.may_fail
-                    || request.graceful && error.kind() == io::ErrorKind::Unsupported
-                    || error.raw_os_error() == Some(libc::EROFS);
-                let level = if forgiven { 6 } else { 3 };
-                eprintln!("<{level}>{}: {error}", item.path);
-                if !forgiven {
-                    status = NOT_MADE;
-                }
+            if let Err(error) = run.step(item, step, request.graceful) {
+                eprintln!("<3>{}: {error}", item.path);
+                status = NOT_MADE;
             }
         }
     }
     status
+}
+
+/// The manifest contains the same items as the command, with fixed
+/// specifiers and account names already resolved. The remaining specifiers
+/// use the identity PID 1 selected, even on the first boot.
+pub(crate) fn boot(mut items: Vec<Item>, host: &Host, problems: &mut Vec<String>) {
+    boot_at(&mut items, host, Path::new("/"), problems)
+}
+
+fn boot_at(items: &mut Vec<Item>, host: &Host, root: &Path, problems: &mut Vec<String>) {
+    let name = Name::new("systemd-tmpfiles.service");
+    let context = Context {
+        host,
+        name: &name,
+        source: "",
+    };
+    let mut users = HashMap::new();
+    let mut groups = HashMap::new();
+    let mut resolve = |item: &mut Item| -> Result<(), String> {
+        for (owner, ids) in [(&item.user, &mut users), (&item.group, &mut groups)] {
+            if let Some(owner) = owner {
+                let id = tmpfiles::numeric_id(&owner.name)
+                    .ok_or_else(|| format!("invalid compiled ID {}", owner.name))?;
+                ids.insert(owner.name.clone(), id);
+            }
+        }
+        if item.path.contains('%') {
+            let path = context.expand(&item.path).map_err(|e| e.to_string())?;
+            item.path = normalize_path(&path).ok_or_else(|| format!("invalid path {path}"))?;
+        }
+        if let Some(arg) = &mut item.argument {
+            if arg.contains('%') {
+                *arg = context.expand(arg).map_err(|e| e.to_string())?;
+            }
+        }
+        if root != Path::new("/") {
+            item.path = format!("{}{}", root.display(), item.path);
+            if item.kind == Kind::Copy {
+                if let Some(source) = &mut item.argument {
+                    *source = format!("{}{source}", root.display());
+                }
+            }
+        }
+        Ok(())
+    };
+    items.retain_mut(|item| {
+        if let Err(error) = resolve(item) {
+            problems.push(format!("tmpfiles: {}: {error}", item.path));
+            return false;
+        }
+        true
+    });
+
+    let mut run = Run {
+        items,
+        users,
+        groups,
+    };
+    let devices = root.join("dev");
+    // Both device passes are create-only. In particular, don't remove
+    // devices or empty /dev directories. A w+ rule runs in both passes.
+    for (dev, step, graceful) in [
+        (true, Step::Create, true),
+        (true, Step::Create, false),
+        (false, Step::Remove, false),
+        (false, Step::Create, false),
+    ] {
+        for item in items.iter() {
+            if Path::new(&item.path).starts_with(&devices) == dev {
+                if let Err(error) = run.step(item, step, graceful) {
+                    problems.push(format!("tmpfiles: {}: {error}", item.path));
+                }
+            }
+        }
+    }
 }
 
 fn parse(arguments: &[String]) -> Result<Request, String> {
@@ -327,6 +392,25 @@ fn created<T>(
 }
 
 impl Run<'_> {
+    fn step(&mut self, item: &Item, step: Step, graceful: bool) -> io::Result<()> {
+        let result = match step {
+            Step::Remove => self.remove(item),
+            Step::Clean => self.clean(item),
+            Step::Create => self.create(item),
+        };
+        match result {
+            Err(error)
+                if item.may_fail
+                    || graceful && error.kind() == io::ErrorKind::Unsupported
+                    || error.raw_os_error() == Some(libc::EROFS) =>
+            {
+                eprintln!("<6>{}: {error}", item.path);
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     fn matches(&self, item: &Item) -> Vec<String> {
         match item.kind.globs() {
             true => sys::glob(&item.path),
@@ -459,8 +543,8 @@ impl Run<'_> {
                 if fs::read_link(path).is_ok_and(|held| held == Path::new(target)) {
                     return self.adjust(item, path, false, 0);
                 }
-                if fs::symlink_metadata(path).is_ok() {
-                    if !item.force {
+                if let Ok(found) = fs::symlink_metadata(path) {
+                    if !item.force && (!item.replace || found.is_symlink()) {
                         return Ok(());
                     }
                     remove_tree(path)?;
@@ -478,6 +562,10 @@ impl Run<'_> {
                 }
                 let place = Place::find(path, true)?;
                 let path = &place.path;
+                if item.replace {
+                    let kind = fs::symlink_metadata(source)?.file_type();
+                    self.make_way(item, path, |found| *found == kind)?;
+                }
                 let mut owner = item.clone();
                 owner.mode = None;
                 self.copy(&owner, Path::new(source), path)?;

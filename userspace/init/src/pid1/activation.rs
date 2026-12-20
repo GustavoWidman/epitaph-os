@@ -15,7 +15,8 @@ const STORE: &str = "/nix/store";
 
 const DELETIONS: &str = "/run/nftables/deletions.nft";
 
-pub(super) struct Firewall {
+pub(super) struct Pending {
+    pub tmpfiles: Option<activation::Tmpfiles>,
     directory: PathBuf,
     child: io::Result<Child>,
 }
@@ -23,7 +24,7 @@ pub(super) struct Firewall {
 /// Apply the manifest and load the firewall from the same generation.
 /// A failed installation is retried on the next boot. Still attempt the
 /// firewall, since it decides whether it is safe to start units.
-pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Firewall>> {
+pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some("--epitaph-activation".as_ref()) {
         return Ok(None);
@@ -35,16 +36,24 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Firewall
         .parent()
         .ok_or_else(|| io::Error::other("missing system profile"))?;
     let system = fs::canonicalize(profile)?;
-    if let Err(error) = apply(&system, Path::new(&path), problems) {
-        problems.push(format!("cannot activate the system: {error}"));
-    }
+    let tmpfiles = match apply(&system, Path::new(&path), problems) {
+        Ok(tmpfiles) => tmpfiles,
+        Err(error) => {
+            problems.push(format!("cannot activate the system: {error}"));
+            None
+        }
+    };
     let directory = system.join("epitaph-firewall");
     let child = load(&directory, "ruleset.nft");
     // Preserve the current generation's cleanup for the first reload.
     if let Err(error) = save_deletions(&directory) {
         problems.push(format!("cannot save nftables deletions: {error}"));
     }
-    Ok(Some(Firewall { directory, child }))
+    Ok(Some(Pending {
+        directory,
+        child,
+        tmpfiles,
+    }))
 }
 
 fn load(directory: &Path, file: &str) -> io::Result<Child> {
@@ -73,7 +82,7 @@ impl Init {
         Ok(())
     }
 
-    pub(super) fn record_firewall(&mut self, pending: Firewall) -> io::Result<()> {
+    pub(super) fn record_firewall(&mut self, pending: Pending) -> io::Result<()> {
         let name = Name::new("nftables.service");
         let result = self.wait_firewall(&name, pending.child);
         if !self.manager.completed_oneshot(&name, result.is_ok()) {
@@ -114,7 +123,11 @@ fn save_fallback() -> io::Result<()> {
     file.write_all(b"\ntable inet epitaph-fallback\ndelete table inet epitaph-fallback\n")
 }
 
-fn apply(system: &Path, path: &Path, problems: &mut Vec<String>) -> io::Result<()> {
+fn apply(
+    system: &Path,
+    path: &Path,
+    problems: &mut Vec<String>,
+) -> io::Result<Option<activation::Tmpfiles>> {
     let manifest = fs::read_to_string(path)?;
     let (digest, mut plan) = activation::parse(&manifest)?;
     // A direct boot starts with devtmpfs alone. Mount proc first so we
@@ -170,7 +183,8 @@ fn apply(system: &Path, path: &Path, problems: &mut Vec<String>) -> io::Result<(
         "",
         libc::MS_REMOUNT | libc::MS_BIND | store.flags,
         &store.data,
-    )
+    )?;
+    Ok(plan.tmpfiles)
 }
 
 fn options(list: &[String]) -> io::Result<mount::Options> {
