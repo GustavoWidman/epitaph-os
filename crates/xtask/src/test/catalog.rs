@@ -38,7 +38,7 @@ impl Kernel {
     }
 }
 
-/// What a boot runs: a kernel build and an initramfs, as one image.
+/// What a boot runs: a kernel build and an optional initramfs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Image {
     /// The `ktest` kernel, which runs the kernel tests and powers off.
@@ -107,9 +107,8 @@ pub(crate) enum Image {
     /// manager, which is the `/init` of the image. One of them runs the
     /// tests beside them.
     Services,
-    /// The NixOS system of `nixos/` on a disk of its own, booted under
-    /// Epitaph's service manager by the disk image's initramfs. A service
-    /// of it runs the tests under `userspace/tests/nixos`.
+    /// The compiled NixOS system of `nixos/`. Epitaph mounts its disk
+    /// directly. A service runs the tests under `userspace/tests/nixos`.
     Nixos,
     /// A second copy of the compiled disk with a rejected firewall batch.
     NixosFallback,
@@ -749,6 +748,17 @@ pub(crate) enum BootKind {
     Exception(ExceptionKind),
     /// Two boots of one disk with a kill between them.
     Crash(Crash),
+}
+
+impl BootKind {
+    /// The compiled systems have a known root driver and activation manifest.
+    pub(super) fn direct_root(self, kernel: Kernel) -> bool {
+        kernel == Kernel::Epitaph
+            && matches!(
+                self,
+                Self::Image(Image::Nixos | Image::NixosFallback | Image::ServerEpitaph)
+            )
+    }
 }
 
 /// This test boots with the display as its only console.

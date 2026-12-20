@@ -23,7 +23,7 @@ pub(crate) fn image_with(target: Target, flavor: Flavor, initramfs: &Path) -> Re
     assemble(
         target,
         &target.kernel_output_path(flavor),
-        initramfs,
+        Some(initramfs),
         &target.image_path(),
     )
 }
@@ -33,7 +33,7 @@ pub(crate) fn image_with(target: Target, flavor: Flavor, initramfs: &Path) -> Re
 pub(crate) fn assemble(
     target: Target,
     kernel: &Path,
-    initramfs: &Path,
+    initramfs: Option<&Path>,
     image_path: &Path,
 ) -> Result<(), String> {
     let build_dir = build_dir(target);
@@ -47,10 +47,9 @@ pub(crate) fn assemble(
         systemd_boot.as_path(),
         &target.loader_output_path(),
         &loadable,
-        initramfs,
     ];
     let mut content_bytes = 0;
-    for file in files {
+    for file in files.into_iter().chain(initramfs) {
         content_bytes += fs::metadata(file)
             .map_err(|err| format!("failed to stat {}: {err}", file.display()))?
             .len();
@@ -73,11 +72,13 @@ pub(crate) fn assemble(
         &loadable,
         &format!("::/EFI/epitaph/{}", target.kernel_binary_name()),
     )?;
-    copy_into_image(
-        image_path,
-        initramfs,
-        &format!("::/EFI/epitaph/{}", target.initramfs_binary_name()),
-    )?;
+    if let Some(initramfs) = initramfs {
+        copy_into_image(
+            image_path,
+            initramfs,
+            &format!("::/EFI/epitaph/{}", target.initramfs_binary_name()),
+        )?;
+    }
 
     let generated_loader_conf = build_dir.join("loader.conf");
     let generated_entry_conf = build_dir.join("epitaph.conf");
