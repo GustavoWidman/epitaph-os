@@ -424,9 +424,8 @@ impl Init {
 
     /// Waits for something to happen and deals with it.
     fn turn(&mut self) {
-        let deadline = self
-            .manager
-            .deadline()
+        let due = self.manager.deadline();
+        let deadline = due
             .into_iter()
             .chain(self.bus.deadline())
             .chain(
@@ -453,7 +452,6 @@ impl Init {
         self.expire_bus();
         ready.sort_by_key(|(token, _)| self.sources.get(token).map_or(u8::MAX, Source::rank));
         // What is due does not wait for everybody else to fall silent.
-        let due = self.manager.deadline();
         if ready.is_empty() && self.events.is_empty()
             || due.is_some_and(|due| due <= sys::clock().monotonic)
         {
