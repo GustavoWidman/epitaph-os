@@ -327,9 +327,14 @@ impl<F: Files> Manager<F> {
                     let [Str(id), Array(_, values)] = pair.as_slice() else {
                         return Err(invalid());
                     };
-                    units.push(Transient::parse(id, values, caller)?);
+                    units.push(Transient::parse(id, values, self.loader.host(), caller)?);
                 }
-                units.push(Transient::parse(name, properties, caller)?);
+                units.push(Transient::parse(
+                    name,
+                    properties,
+                    self.loader.host(),
+                    caller,
+                )?);
                 return Ok(Dispatch::Event(Event::StartTransient {
                     client,
                     units,

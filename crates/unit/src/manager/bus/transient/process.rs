@@ -5,6 +5,7 @@ pub(super) fn process_setting<'a>(
     key: &'a str,
     value: &Value,
     exec_reset: &mut HashSet<&'a str>,
+    context: &mut exec::Context,
 ) -> Result<String, Failure> {
     let directive = key.strip_suffix("Ex").unwrap_or(key);
     let setting = match key {
@@ -16,29 +17,62 @@ pub(super) fn process_setting<'a>(
             name
         }
         "KillMode" => choice(value, &["control-group", "mixed", "process", "none"])?,
-        "KillSignal" => {
-            let I32(n @ 1..=SIGRTMAX) = value else {
-                return Err(invalid());
-            };
+        "KillSignal" | "FinalKillSignal" | "RestartKillSignal" | "WatchdogSignal"
+        | "ReloadSignal"
+            if key != "ReloadSignal" || kind == Kind::Service =>
+        {
+            let I32(n) = value else { return Err(invalid()) };
+            if !(1..=SIGRTMAX).contains(n) {
+                return Err(bad(format!("Invalid {key} setting: {n}")));
+            }
             return Ok(format!(
                 "{key}={}",
                 signal_name(*n).trim_start_matches("SIG")
             ));
         }
-        "SendSIGHUP" => yes_no(value)?,
-        "RuntimeMaxUSec" | "TimeoutStopUSec" if kind == Kind::Scope => {
-            let U64(n) = value else { return Err(invalid()) };
-            let setting = if key == "RuntimeMaxUSec" {
-                "RuntimeMaxSec"
-            } else {
-                "TimeoutStopSec"
-            };
-            return Ok(format!("{setting}={}", precise_span(*n)));
+        "SendSIGHUP" | "SendSIGKILL" => yes_no(value)?,
+        "RuntimeMaxUSec" | "TimeoutStopUSec" if matches!(kind, Kind::Service | Kind::Scope) => {
+            return duration(key, value)
         }
-        "OOMPolicy" => choice(value, &["continue", "stop", "kill"])?,
+        "OOMPolicy" if matches!(kind, Kind::Service | Kind::Scope) => {
+            option(key, value, &["continue", "stop", "kill"])?
+        }
         _ if kind == Kind::Scope => return Err(read_only(key)),
-        "RemainAfterExit" => yes_no(value)?,
-        "Restart" => choice(
+        "RemainAfterExit" | "RootDirectoryStartOnly" if kind == Kind::Service => yes_no(value)?,
+        "RestartSteps" | "FileDescriptorStoreMax" if kind == Kind::Service => {
+            return unsigned(key, value)
+        }
+        "RestartMaxDelayUSec" | "TimeoutStartUSec" | "TimeoutAbortUSec" | "WatchdogUSec"
+            if kind == Kind::Service =>
+        {
+            return duration(key, value)
+        }
+        "NotifyAccess" if kind == Kind::Service => {
+            option(key, value, &["none", "main", "exec", "all"])?
+        }
+        "FileDescriptorStorePreserve" if kind == Kind::Service => {
+            option(key, value, &["no", "yes", "restart"])?
+        }
+        "PIDFile" if kind == Kind::Service => {
+            let path = plain(string(value)?)?;
+            if path.is_empty() {
+                return Ok("PIDFile=".into());
+            }
+            let path = if path.starts_with('/') {
+                path.to_owned()
+            } else {
+                format!("/run/{path}")
+            };
+            let normalized = normalize_path(&path)
+                .ok_or_else(|| bad(format!("PIDFile= path '{path}' is not valid")))?;
+            return Ok(format!("PIDFile={}", literal(&normalized)?));
+        }
+        "SuccessExitStatus" | "RestartForceExitStatus" | "RestartPreventExitStatus"
+            if kind == Kind::Service =>
+        {
+            return exit_status(key, value)
+        }
+        "Restart" if kind == Kind::Service => choice(
             value,
             &[
                 "no",
@@ -50,13 +84,13 @@ pub(super) fn process_setting<'a>(
                 "on-watchdog",
             ],
         )?,
-        "RestartUSec" => {
+        "RestartUSec" if kind == Kind::Service => {
             let U64(delay) = value else {
                 return Err(invalid());
             };
             return Ok(format!("RestartSec={}", precise_span(*delay)));
         }
-        "Type" => choice(
+        "Type" if kind == Kind::Service => choice(
             value,
             &[
                 "simple",
@@ -69,7 +103,7 @@ pub(super) fn process_setting<'a>(
                 "idle",
             ],
         )?,
-        "BusName" => {
+        "BusName" if kind == Kind::Service => {
             let name = string(value)?;
             if !dbus::valid_bus_name(name) {
                 return Err(invalid());
@@ -129,7 +163,7 @@ pub(super) fn process_setting<'a>(
             }
             return Ok(text);
         }
-        _ => return Err(read_only(key)),
+        _ => return context.setting(key, value),
     };
     Ok(format!("{key}={setting}"))
 }
@@ -233,4 +267,33 @@ fn command(directive: &str, entry: &Value, extended: bool) -> Result<String, Fai
         "{directive}={prefix}{}\n",
         quoted(args, dollars, false)
     ))
+}
+
+fn exit_status(key: &str, value: &Value) -> Result<String, Failure> {
+    let [codes, signals] = fields(value)? else {
+        return Err(invalid());
+    };
+    let mut lines = Vec::new();
+    for status in array(codes, "i")? {
+        let I32(n) = status else {
+            return Err(invalid());
+        };
+        if !(0..=255).contains(n) {
+            return Err(bad(format!("Invalid status code in {key}: {n}")));
+        }
+        lines.push(format!("{key}={n}"));
+    }
+    for signal in array(signals, "i")? {
+        let I32(n) = signal else {
+            return Err(invalid());
+        };
+        if !(1..=SIGRTMAX).contains(n) {
+            return Err(bad(format!("Invalid signal in {key}: {n}")));
+        }
+        lines.push(format!(
+            "{key}={}",
+            signal_name(*n).trim_start_matches("SIG")
+        ));
+    }
+    Ok(lines_or_reset(key, lines))
 }
