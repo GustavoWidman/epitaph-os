@@ -18,6 +18,7 @@ mod log;
 mod pam;
 mod paths;
 mod perform;
+mod prefetch;
 mod pressure;
 mod privileges;
 mod processes;
@@ -81,6 +82,7 @@ enum Source {
     Complaints(OwnedFd),
     Syslog(OwnedFd),
     Native(OwnedFd),
+    Prefetch(File),
     Kernel(File),
     Streams(OwnedFd),
     Stream(Box<Stream>),
@@ -463,7 +465,7 @@ impl Init {
             Source::VarlinkPeer(peer) => (&peer.socket, libc::EPOLLIN),
             Source::Client(client) => (&client.socket, libc::EPOLLIN),
             Source::Paths(_, paths) | Source::Udev(paths) => (paths.descriptor(), libc::EPOLLIN),
-            Source::Kernel(file) => (file, libc::EPOLLIN),
+            Source::Kernel(file) | Source::Prefetch(file) => (file, libc::EPOLLIN),
             Source::Mounts(file) | Source::Swaps(file) => (file, libc::EPOLLPRI),
             // Their owners add them.
             Source::Socket(_) | Source::Group(_) => {
@@ -631,6 +633,15 @@ impl Init {
                         break;
                     }
                 }
+            }
+            Source::Prefetch(file) => {
+                use std::io::Read;
+                let mut message = String::new();
+                let _ = file.read_to_string(&mut message);
+                if !message.is_empty() {
+                    self.say(None, 6, message);
+                }
+                keep = false;
             }
             Source::Kernel(file) => {
                 let mut left = 64;

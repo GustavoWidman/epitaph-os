@@ -23,6 +23,7 @@ pub(super) const SYSCTL: &str = "systemd-sysctl.service";
 pub(super) struct Pending {
     pub sysctl: Option<Sysctl>,
     pub tmpfiles: Option<activation::Tmpfiles>,
+    prefetch: Option<fs::File>,
     directory: PathBuf,
     child: io::Result<Child>,
 }
@@ -42,13 +43,21 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
         .parent()
         .ok_or_else(|| io::Error::other("missing system profile"))?;
     let system = fs::canonicalize(profile)?;
-    let (tmpfiles, sysctl) = match apply(&system, Path::new(&path), problems) {
+    let prefetch = super::prefetch::start(&system).ok();
+    // Use the same resolved profile for both reads, even across a switch.
+    let manifest = system.join(
+        Path::new(&path)
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing manifest name"))?,
+    );
+    let (tmpfiles, sysctl) = match apply(&system, &manifest, problems) {
         Ok(rules) => rules,
         Err(error) => {
             problems.push(format!("cannot activate the system: {error}"));
             (None, None)
         }
     };
+    let prefetch = prefetch.map(super::prefetch::Pending::activated);
     let directory = system.join("epitaph-firewall");
     let child = load(&directory, "ruleset.nft");
     // Preserve the current generation's cleanup for the first reload.
@@ -56,6 +65,7 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
         problems.push(format!("cannot save nftables deletions: {error}"));
     }
     Ok(Some(Pending {
+        prefetch,
         directory,
         child,
         tmpfiles,
@@ -137,6 +147,9 @@ impl Init {
     }
 
     pub(super) fn record_firewall(&mut self, pending: Pending) -> io::Result<()> {
+        if let Some(reader) = pending.prefetch {
+            let _ = self.add(super::Source::Prefetch(reader));
+        }
         let name = Name::new("nftables.service");
         let result = self.wait_firewall(&name, pending.child);
         if !self.manager.completed_oneshot(&name, result.is_ok()) {
