@@ -95,6 +95,12 @@ fn default_limit(host: &dyn Host) -> u64 {
 }
 
 impl Tmpfs {
+    /// Remove a devtmpfs link only while it still has the expected target.
+    /// A concurrent rename by udev cannot intervene between check and unlink.
+    pub fn unlink_symlink(&self, dir: &Arc<dyn Inode>, name: &[u8], target: &[u8]) -> Result<()> {
+        self.root.downcast(dir)?.unlink_if(name, Some(target))
+    }
+
     /// A filesystem with an empty root directory owned by root.
     pub fn new(dev: Dev, host: Arc<dyn Host>, root_perm: u32) -> Arc<Tmpfs> {
         Tmpfs::named("tmpfs", dev, host, root_perm)
@@ -782,6 +788,26 @@ impl Node {
         Ok(done)
     }
 
+    fn unlink_if(&self, name: &[u8], target: Option<&[u8]>) -> Result<()> {
+        let _changing = self.known.changing(name);
+        let _namespace = self.fs.namespace.lock();
+        let node = self.child(name)?;
+        if let Some(target) = target {
+            if node.readlink()? != target {
+                return Err(Errno::ENOENT);
+            }
+        }
+        if node.file_type == FileType::Directory {
+            return Err(Errno::EISDIR);
+        }
+        self.with_dir(|dir| dir.remove(name))?;
+        let now = self.now();
+        node.loses_name();
+        node.link_changed(|nlink| nlink - 1, now);
+        self.dir_changed(0, now);
+        Ok(())
+    }
+
     fn downcast(&self, inode: &Arc<dyn Inode>) -> Result<Arc<Node>> {
         let any: Arc<dyn Any + Send + Sync> = inode.clone();
         let node = any.downcast::<Node>().map_err(|_| Errno::EXDEV)?;
@@ -1259,18 +1285,7 @@ impl Inode for Node {
     }
 
     fn unlink(&self, name: &[u8]) -> Result<()> {
-        let _changing = self.known.changing(name);
-        let _namespace = self.fs.namespace.lock();
-        let node = self.child(name)?;
-        if node.file_type == FileType::Directory {
-            return Err(Errno::EISDIR);
-        }
-        self.with_dir(|dir| dir.remove(name))?;
-        let now = self.now();
-        node.loses_name();
-        node.link_changed(|nlink| nlink - 1, now);
-        self.dir_changed(0, now);
-        Ok(())
+        self.unlink_if(name, None)
     }
 
     fn rmdir(&self, name: &[u8]) -> Result<()> {
