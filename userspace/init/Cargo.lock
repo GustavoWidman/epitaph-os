@@ -148,6 +148,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
+name = "swap"
+version = "0.200.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -173,6 +180,7 @@ dependencies = [
  "dbus",
  "serde",
  "siphasher",
+ "swap",
 ]
 
 [[package]]

@@ -113,6 +113,19 @@ impl Unit {
                     self.add_dep(Dep::Before, Name::new("paths.target"));
                 }
             }
+            Body::Swap(swap) => {
+                if swap.what.starts_with("/dev/") {
+                    if let Some(device) = Name::from_path(&swap.what, Kind::Device) {
+                        self.add_dep(Dep::BindsTo, device.clone());
+                        self.add_dep(Dep::After, device);
+                    }
+                } else {
+                    paths.push(swap.what);
+                }
+                if defaults {
+                    self.add_mount_order("swap", &swap.options);
+                }
+            }
             Body::Mount(mount) => {
                 if mount.place != "/" {
                     paths.push(parent(&mount.place));
@@ -252,7 +265,7 @@ impl Unit {
         self.add_dep(Dep::Before, umount.clone());
         self.add_dep(Dep::Conflicts, umount);
         // Nothing waits for a mount that may fail.
-        let required = !has("nofail");
+        let required = kind == "swap" || !has("nofail");
         if is_network(kind, options) {
             for after in [
                 "remote-fs-pre.target",
@@ -265,6 +278,8 @@ impl Unit {
             if required {
                 self.add_dep(Dep::Before, Name::new("remote-fs.target"));
             }
+        } else if kind == "swap" {
+            self.add_dep(Dep::Before, Name::new("swap.target"));
         } else {
             self.add_dep(Dep::After, Name::new("local-fs-pre.target"));
             if required {

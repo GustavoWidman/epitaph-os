@@ -1,12 +1,13 @@
-//! The state machine of a mount. What the kernel's table says goes, however
-//! a mount got there.
+//! Mounts and swap areas share a control process, a timeout and a table
+//! maintained by the kernel that also records changes made by others.
 
 use std::rc::Rc;
 
+use super::service::Outcome;
 use super::{Active, Manager, Mounted, Pid, Role, SpawnWith, State, Task, UnitId, Whom};
 use crate::config::exec::Exec;
 use crate::config::service::DEFAULT_TIMEOUT;
-use crate::config::{Body, Load, Mount};
+use crate::config::{Body, Load, Unit};
 use crate::load::Files;
 use crate::name::{Kind, Name};
 use crate::value::{Exit, Usec, INFINITY, SIGKILL};
@@ -28,7 +29,9 @@ pub(super) struct MountState {
     phase: Phase,
     /// Whether it is in the kernel's table.
     pub(super) present: bool,
-    failed: bool,
+    pub outcome: Outcome,
+    /// Priority reported by the kernel while a swap area is active.
+    pub priority: Option<i32>,
     pub control: Option<Pid>,
     pub deadline: Option<Usec>,
 }
@@ -44,9 +47,13 @@ impl MountState {
         }
     }
 
-    pub fn sub_state(&self) -> &'static str {
+    pub fn sub_state(&self, kind: Kind) -> &'static str {
         match self.phase {
             Phase::Dead => "dead",
+            Phase::Mounting if kind == Kind::Swap => "activating",
+            Phase::Mounted if kind == Kind::Swap => "active",
+            Phase::Unmounting if kind == Kind::Swap => "deactivating",
+            Phase::Killing if kind == Kind::Swap => "deactivating-sigkill",
             Phase::Mounting => "mounting",
             Phase::Mounted => "mounted",
             Phase::Unmounting => "unmounting",
@@ -59,18 +66,11 @@ impl MountState {
         if self.phase == Phase::Failed {
             self.phase = Phase::Dead;
         }
-        self.failed = false;
+        self.outcome = Outcome::Success;
     }
 }
 
 impl<F: Files> Manager<F> {
-    fn mount(&self, unit: UnitId) -> &Mount {
-        match &self.units[unit].unit.body {
-            Body::Mount(mount) => mount,
-            _ => unreachable!("{} is no mount", self.units[unit].unit.name),
-        }
-    }
-
     fn mount_state(&mut self, unit: UnitId) -> &mut MountState {
         match &mut self.units[unit].state {
             State::Mount(state) => state,
@@ -80,7 +80,12 @@ impl<F: Files> Manager<F> {
 
     fn set_mount_phase(&mut self, unit: UnitId, phase: Phase) {
         let before = self.active(unit);
-        let timeout = self.mount(unit).timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let timeout = match &self.units[unit].unit.body {
+            Body::Mount(mount) => mount.timeout,
+            Body::Swap(swap) => swap.timeout,
+            _ => unreachable!(),
+        }
+        .unwrap_or(DEFAULT_TIMEOUT);
         let timed = matches!(phase, Phase::Mounting | Phase::Unmounting | Phase::Killing);
         let now = self.clock.monotonic;
         let state = self.mount_state(unit);
@@ -90,21 +95,27 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn mount_start(&mut self, unit: UnitId) {
-        let mount = self.mount(unit).clone();
-        self.mount_state(unit).failed = false;
-        self.set_mount_phase(unit, Phase::Mounting);
-        let task = Task::Mount {
-            what: mount.what,
-            place: mount.place,
-            kind: mount.kind,
-            options: mount.options,
-            directory_mode: mount.directory_mode.unwrap_or(0o755),
+        let task = match &self.units[unit].unit.body {
+            Body::Mount(mount) => Task::Mount {
+                what: mount.what.clone(),
+                place: mount.place.clone(),
+                kind: mount.kind.clone(),
+                options: mount.options.clone(),
+                directory_mode: mount.directory_mode.unwrap_or(0o755),
+            },
+            Body::Swap(swap) => Task::Swapon {
+                what: swap.what.clone(),
+                flags: swap.flags(),
+            },
+            _ => unreachable!(),
         };
+        self.mount_state(unit).outcome = Outcome::Success;
+        self.set_mount_phase(unit, Phase::Mounting);
         self.run_mount(unit, task);
     }
 
     pub(super) fn mount_limited(&mut self, unit: UnitId) {
-        self.mount_state(unit).failed = true;
+        self.mount_state(unit).outcome = Outcome::StartLimit;
         self.set_mount_phase(unit, Phase::Failed);
     }
 
@@ -118,9 +129,18 @@ impl<F: Files> Manager<F> {
             self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
             return;
         }
-        let place = self.mount(unit).place.clone();
+        let task = match &self.units[unit].unit.body {
+            Body::Mount(mount) => Task::Unmount {
+                place: mount.place.clone(),
+            },
+            Body::Swap(swap) => Task::Swapoff {
+                what: swap.what.clone(),
+            },
+            _ => unreachable!(),
+        };
+        self.mount_state(unit).outcome = Outcome::Success;
         self.set_mount_phase(unit, Phase::Unmounting);
-        self.run_mount(unit, Task::Unmount { place });
+        self.run_mount(unit, task);
     }
 
     fn run_mount(&mut self, unit: UnitId, task: Task) {
@@ -132,7 +152,7 @@ impl<F: Files> Manager<F> {
         let state = self.mount_state(unit);
         state.control = pid;
         if pid.is_none() {
-            state.failed = true;
+            state.outcome = Outcome::Resources;
             self.mount_settled(unit);
         }
     }
@@ -146,13 +166,18 @@ impl<F: Files> Manager<F> {
         let good = exit == Exit::SUCCESS;
         match state.phase {
             // The kernel's table may take its time to show up here.
-            Phase::Mounting => state.present = good,
-            Phase::Unmounting => state.present = !good,
+            Phase::Mounting if good => state.present = true,
+            Phase::Unmounting if good => state.present = false,
             _ => {}
         }
         if !good && state.phase != Phase::Killing {
-            state.failed = true;
-            self.log_unit(unit, 3, format!("mount process exited, {exit}"));
+            state.outcome = match exit {
+                Exit::Status(_) => Outcome::ExitCode,
+                Exit::Signal { core: true, .. } => Outcome::CoreDump,
+                Exit::Signal { .. } => Outcome::Signal,
+            };
+            let kind = self.name_of(unit).kind().suffix();
+            self.log_unit(unit, 3, format!("{kind} process exited, {exit}"));
         }
         self.mount_settled(unit);
     }
@@ -166,7 +191,7 @@ impl<F: Files> Manager<F> {
             directories: Vec::new(),
         });
         let state = self.mount_state(unit);
-        let phase = match (state.present, state.failed) {
+        let phase = match (state.present, state.outcome != Outcome::Success) {
             (true, _) => Phase::Mounted,
             (false, true) => Phase::Failed,
             (false, false) => Phase::Dead,
@@ -182,9 +207,10 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn mount_timeout(&mut self, unit: UnitId) {
-        self.log_unit(unit, 4, "mounting or unmounting took too long");
+        let kind = self.name_of(unit).kind().suffix();
+        self.log_unit(unit, 4, format!("{kind} operation took too long"));
         let state = self.mount_state(unit);
-        state.failed = true;
+        state.outcome = Outcome::Timeout;
         match (state.phase, state.control) {
             (Phase::Mounting | Phase::Unmounting, Some(pid)) => {
                 self.set_mount_phase(unit, Phase::Killing);
@@ -206,7 +232,7 @@ impl<F: Files> Manager<F> {
             let entry = &mut self.units[unit];
             if entry.unit.load == Load::NotFound {
                 // Mounted by somebody else, or before the manager ran.
-                entry.unit = crate::config::Unit::empty(name);
+                entry.unit = Unit::empty(name);
                 if let Body::Mount(mount) = &mut entry.unit.body {
                     mount.what = mounted.what.clone();
                     mount.kind = mounted.kind.clone();
@@ -227,14 +253,64 @@ impl<F: Files> Manager<F> {
             }
             present.push(unit);
         }
-        for unit in 0..self.units.len() {
-            let State::Mount(state) = &mut self.units[unit].state else {
+        self.update_table(Kind::Mount, &present);
+    }
+
+    pub(super) fn swaps_changed(&mut self, swaps: Vec<(String, i32)>) {
+        let mut present = Vec::new();
+        for (what, priority) in swaps {
+            let Some(name) = Name::from_path(&what, Kind::Swap) else {
                 continue;
             };
+            let unit = self.unit(&name);
+            if self.units[unit].unit.load == Load::NotFound {
+                let mut config = Unit::empty(name);
+                if let Body::Swap(swap) = &mut config.body {
+                    swap.what = what.clone();
+                }
+                config.add_defaults(self.barriers, &|name| {
+                    self.loader.exists(name) || self.is_mounted(name)
+                });
+                self.units[unit].unit = config;
+                self.unit_changed(unit);
+                let first = self.units.len();
+                self.link(unit);
+                self.link_new(first);
+            }
+            // An externally activated device may precede its udev record.
+            if what.starts_with("/dev/") {
+                if let Some(device) = Name::from_path(&what, Kind::Device) {
+                    if !self.devices.contains_key(&device) {
+                        let id = self.unit(&device);
+                        self.device_found(id, true);
+                    }
+                }
+            }
+            self.mount_state(unit).priority = Some(priority);
+            present.push(unit);
+        }
+        self.update_table(Kind::Swap, &present);
+    }
+
+    fn update_table(&mut self, kind: Kind, present: &[UnitId]) {
+        for unit in 0..self.units.len() {
+            let entry = &mut self.units[unit];
+            let State::Mount(state) = &mut entry.state else {
+                continue;
+            };
+            if entry.unit.name.kind() != kind {
+                continue;
+            }
             let here = present.contains(&unit);
             state.present = here;
+            if !here {
+                state.priority = None;
+            }
             match state.phase {
-                Phase::Dead | Phase::Failed if here => self.set_mount_phase(unit, Phase::Mounted),
+                Phase::Dead | Phase::Failed if here => {
+                    state.outcome = Outcome::Success;
+                    self.set_mount_phase(unit, Phase::Mounted);
+                }
                 Phase::Mounted if !here => self.set_mount_phase(unit, Phase::Dead),
                 _ => {}
             }

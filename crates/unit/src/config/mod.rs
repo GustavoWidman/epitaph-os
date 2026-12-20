@@ -9,7 +9,9 @@ pub mod resources;
 pub mod sandbox;
 pub mod service;
 pub mod socket;
+mod swap_unit;
 pub mod trigger;
+pub use swap_unit::Swap;
 
 use std::collections::BTreeMap;
 
@@ -342,6 +344,7 @@ pub enum Body {
     Scope(Box<ScopeConfig>),
     Socket(Box<Socket>),
     Mount(Box<Mount>),
+    Swap(Box<Swap>),
     Timer(Box<Timer>),
     Path(Box<PathWatch>),
     /// Targets, slices and devices, which have no settings of their own, and
@@ -446,6 +449,7 @@ impl Unit {
                 place: name.path().unwrap_or_default(),
                 ..Mount::default()
             })),
+            Kind::Swap => Body::Swap(Box::default()),
             Kind::Timer => Body::Timer(Box::default()),
             Kind::Path => Body::Path(Box::default()),
             _ => Body::Plain,
@@ -765,6 +769,7 @@ impl Unit {
             Body::Socket(socket) => socket.set(key, value, scope),
             Body::Timer(timer) => timer.set(key, value, scope),
             Body::Path(path) => path.set(key, value, scope),
+            Body::Swap(swap) => swap.set(key, value, scope),
             Body::Mount(mount) => mount.set(key, value, scope),
             Body::Provided | Body::Plain => Ok(Outcome::Unknown),
         }
@@ -784,7 +789,7 @@ impl Unit {
                 self.resources.set(key, value, kind, scope)
             }
             // What mounts and unmounts runs in the manager's own group.
-            Kind::Mount => match Resources::default().set(key, value, kind, scope)? {
+            Kind::Mount | Kind::Swap => match Resources::default().set(key, value, kind, scope)? {
                 Outcome::Applied if !asks_nothing(value) => Ok(Outcome::NotApplied),
                 outcome => Ok(outcome),
             },
@@ -859,6 +864,7 @@ impl Unit {
             Body::Socket(socket) => socket.check(),
             Body::Timer(timer) => timer.check(),
             Body::Path(path) => path.check(),
+            Body::Swap(swap) => swap.check(name),
             Body::Mount(mount) => match name.path() {
                 _ if mount.what.is_empty() => Some("no What=".to_string()),
                 Some(path) if path == mount.place => None,
@@ -868,7 +874,7 @@ impl Unit {
                 )),
             },
             Body::Provided | Body::Plain => match name.kind() {
-                Kind::Automount | Kind::Swap => {
+                Kind::Automount => {
                     Some(format!("{} units are not supported", name.kind().suffix()))
                 }
                 _ => None,

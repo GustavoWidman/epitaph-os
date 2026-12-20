@@ -360,6 +360,8 @@ impl World {
     fn spawn(&mut self, spawn: Spawn) -> Event {
         let command = match &spawn.task {
             Task::Run(command) => command.arguments.join(" "),
+            Task::Swapon { what, flags } => format!("swapon {what} {flags:#x}"),
+            Task::Swapoff { what } => format!("swapoff {what}"),
             Task::Mount { place, .. } => {
                 self.mounts.push(place.clone());
                 "/true".to_string()

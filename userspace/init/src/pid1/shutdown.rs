@@ -31,6 +31,13 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
     }
     // SAFETY: no pointers.
     unsafe { libc::sync() };
+    // A forced shutdown may have skipped umount.target. Release any
+    // remaining areas while their backing files are still reachable.
+    for (what, _) in super::swaps().unwrap_or_default() {
+        if let Err(error) = sys::swapoff(&what) {
+            log.say(manager, None, 3, format!("swapoff {what}: {error}"));
+        }
+    }
     unmount_all(log, manager);
 
     let (command, what) = match action {

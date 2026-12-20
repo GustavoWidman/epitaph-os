@@ -103,6 +103,7 @@ enum Source {
     Group(UnitId),
     Paths(UnitId, Box<Paths>),
     Mounts(File),
+    Swaps(File),
     Udev(Box<Paths>),
 }
 
@@ -350,6 +351,7 @@ impl Init {
         activation_watch::before_units()?;
         init.events.push_back(Event::Mounts(mounts()));
         init.events.push_back(init.devices.snapshot(None));
+        init.read_swaps();
         init.events.push_back(Event::Request {
             client: None,
             request: Request::Start,
@@ -429,6 +431,9 @@ impl Init {
             // Where the table cannot be waited on it is read when asked for.
             let _ = self.add(Source::Mounts(mounts));
         }
+        if let Ok(swaps) = File::open("/proc/swaps") {
+            self.add_or_say(Source::Swaps(swaps));
+        }
         Ok(())
     }
 
@@ -455,7 +460,7 @@ impl Init {
             Source::Client(client) => (&client.socket, libc::EPOLLIN),
             Source::Paths(_, paths) | Source::Udev(paths) => (paths.descriptor(), libc::EPOLLIN),
             Source::Kernel(file) => (file, libc::EPOLLIN),
-            Source::Mounts(file) => (file, libc::EPOLLPRI),
+            Source::Mounts(file) | Source::Swaps(file) => (file, libc::EPOLLPRI),
             // Their owners add them.
             Source::Socket(_) | Source::Group(_) => {
                 self.sources.insert(token, source);
@@ -702,10 +707,35 @@ impl Init {
                 }
             }
             Source::Mounts(_) => self.events.push_back(Event::Mounts(mounts())),
+            Source::Swaps(_) => self.read_swaps(),
         }
         if keep {
             self.sources.insert(token, source);
         }
+    }
+
+    fn read_swaps(&mut self) {
+        let Ok(mut areas) = swaps() else {
+            return;
+        };
+        if !areas.is_empty() {
+            // The kernel prints the resolved device, while fstab may name
+            // a link under /dev/disk. Keep a single unit for the area.
+            for name in self.manager.loader().known() {
+                if name.kind() != Kind::Swap {
+                    continue;
+                }
+                let Some(path) = name.path() else { continue };
+                let Ok(real) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if let Some((what, _)) = areas.iter_mut().find(|(what, _)| Path::new(what) == real)
+                {
+                    *what = path;
+                }
+            }
+        }
+        self.events.push_back(Event::Swaps(areas));
     }
 
     fn add_or_say(&mut self, source: Source) -> Option<u64> {
@@ -1137,6 +1167,19 @@ impl systemctl::System for Machine<'_> {
     fn identity(&self) -> &Identity {
         &self.log.identity
     }
+}
+
+/// The first field of /proc/swaps uses the same octal escapes as mountinfo.
+fn swaps() -> io::Result<Vec<(String, i32)>> {
+    let table = fs::read_to_string("/proc/swaps")?;
+    Ok(table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((unescape(fields.next()?), fields.nth(3)?.parse().ok()?))
+        })
+        .collect())
 }
 
 /// The kernel's table of mounts.

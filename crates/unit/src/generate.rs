@@ -124,7 +124,7 @@ fn mount(name: &Name, what: &str, place: &str, kind: &str, options: &str) -> Vec
 }
 
 /// `LABEL=root` and its like as the link udev makes for it.
-fn source(what: &str) -> String {
+pub(crate) fn source(what: &str) -> String {
     for (tag, dir) in [
         ("LABEL=", "by-label"),
         ("UUID=", "by-uuid"),

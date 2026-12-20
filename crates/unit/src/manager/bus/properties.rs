@@ -169,6 +169,26 @@ impl<F: Files> Manager<F> {
             Kind::Socket => socket(entry, view, all),
             Kind::Timer => timer(entry, view, self.clock, all),
             Kind::Mount => mount(entry, all),
+            Kind::Swap => {
+                if let (Body::Swap(swap), State::Mount(state)) = (&entry.unit.body, &entry.state) {
+                    all.extend([
+                        property("What", string(&swap.what)),
+                        property(
+                            "Priority",
+                            I32(state.priority.or(swap.priority).unwrap_or(-1)),
+                        ),
+                        property("Options", string(&swap.options)),
+                        property(
+                            "TimeoutUSec",
+                            U64(swap
+                                .timeout
+                                .unwrap_or(crate::config::service::DEFAULT_TIMEOUT)),
+                        ),
+                        property("ControlPID", U32(state.control.unwrap_or(0) as u32)),
+                        property("Result", string(state.outcome.as_str())),
+                    ]);
+                }
+            }
             _ => {}
         }
         if key.is_some_and(|key| all.iter().any(|p| p.name == key)) {
@@ -177,7 +197,7 @@ impl<F: Files> Manager<F> {
         if matches!(
             kind,
             Kind::Service | Kind::Scope | Kind::Socket | Kind::Slice
-        ) || (kind == Kind::Mount && view == View::Bus)
+        ) || (matches!(kind, Kind::Mount | Kind::Swap) && view == View::Bus)
         {
             cgroup(&entry.unit, view, all);
             if let (Kind::Service, Some(count)) = (kind, inputs.stored) {

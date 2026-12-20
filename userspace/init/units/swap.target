@@ -1,0 +1,5 @@
+[Unit]
+Description=Swaps
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target

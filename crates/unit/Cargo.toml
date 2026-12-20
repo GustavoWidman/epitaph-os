@@ -10,6 +10,7 @@ bpf.workspace = true
 dbus = { path = "../dbus" }
 serde = { version = "1", features = ["derive"], optional = true }
 siphasher = "1"
+swap = { path = "../swap" }
 
 [dev-dependencies]
 roxmltree = { version = "0.20", default-features = false }
