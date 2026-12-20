@@ -113,14 +113,18 @@ in
     };
 
     # Start and reload can remove the previous rules, even on failure.
-    # The manager stops a command list at the first error. Keep the
-    # fallback on stop, including the stop half of a generation switch.
+    # The manager stops a command list at the first error. A switch
+    # reloads a changed service, but stops one that is going away.
     systemd.services.firewall = lib.mkIf (!compiled.stage2 && iptables) {
       serviceConfig = lib.mkMerge [
         {
           ExecStartPre = [ protect ];
           ExecStartPost = [ release ];
-          ExecStop = lib.mkBefore [ protect ];
+          # Stop should open the machine even after a failed reload. Add
+          # and delete in one batch so a missing table is also a success.
+          ExecStop = lib.mkAfter [
+            ''${firewall}/nft "add table inet epitaph-fallback; delete table inet epitaph-fallback"''
+          ];
           ExecReload = lib.mkBefore [ protect ];
         }
         { ExecReload = lib.mkAfter [ release ]; }
