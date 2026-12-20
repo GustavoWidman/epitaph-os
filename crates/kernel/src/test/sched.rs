@@ -86,6 +86,7 @@ pub(super) const TESTS: &[Test] = &[
     ("many_timers", many_timers),
     ("pressure_states", pressure_states),
     ("pressure_idle_wakes", pressure_idle_wakes),
+    ("io_waits_count", io_waits_count),
 ];
 
 /// User and system time share what a task ran as its ticks do, add up to it,
@@ -639,5 +640,41 @@ fn pressure_idle_wakes() -> TestResult {
     check(
         some >= stage * 8 / 10,
         "a thread that waits behind the one that woke after it is not under CPU pressure",
+    )
+}
+
+/// A thread asleep waiting for I/O is blocked in Linux's `D` state, and
+/// counts among the tasks that `procs_blocked` and the load averages take
+/// in, until it wakes.
+fn io_waits_count() -> TestResult {
+    let asleep = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    let task = {
+        let asleep = asleep.clone();
+        join.spawn_on(CpuSet::ALL, move || {
+            sched::io_wait(|| {
+                asleep.store(true, Ordering::Release);
+                sched::sleep(SLEEP_LIMIT);
+            });
+            Ok(())
+        })?
+    };
+    while !asleep.load(Ordering::Acquire) {
+        sched::sleep(Duration::from_millis(1));
+    }
+    // Kernel threads are not preempted: it blocks before another CPU
+    // sees much of this.
+    sched::sleep(Duration::from_millis(10));
+    let blocked = matches!(task.state(), sched::State::Blocked) && task.waits_for_io();
+    let counted = sched::load::tasks().waiting_for_io;
+    join.wait(1)?;
+    check(blocked, "a thread asleep waiting for I/O is not in D state")?;
+    check(
+        !task.waits_for_io(),
+        "a thread that woke from I/O still waits for it",
+    )?;
+    check(
+        !pressure::kept() || counted >= 1,
+        "a thread asleep waiting for I/O is not counted as blocked",
     )
 }
