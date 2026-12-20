@@ -4,15 +4,15 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.193.0"
+version = "0.194.0"
 
 [[package]]
 name = "arm-host"
-version = "0.193.0"
+version = "0.194.0"
 
 [[package]]
 name = "epitaph"
-version = "0.193.0"
+version = "0.194.0"
 dependencies = [
  "abi",
 ]
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "translate"
-version = "0.193.0"
+version = "0.194.0"
 
 [[package]]
 name = "translator"
