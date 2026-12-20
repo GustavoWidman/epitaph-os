@@ -80,6 +80,18 @@ impl Machine {
         secrets: &[&str],
         helper: &Path,
     ) -> (Vec<String>, Vec<String>) {
+        self.install_creating(identities, &[], secrets, helper)
+    }
+
+    /// `install`, with `created` among the identities to create, each with
+    /// its public key beside it.
+    fn install_creating(
+        &self,
+        identities: &[&str],
+        created: &[&str],
+        secrets: &[&str],
+        helper: &Path,
+    ) -> (Vec<String>, Vec<String>) {
         let secrets: Vec<_> = secrets
             .iter()
             .map(|name| {
@@ -89,14 +101,21 @@ impl Machine {
             })
             .collect();
         let identities: Vec<_> = identities.iter().map(|i| format!("/keys/{i}")).collect();
-        let agenix: Agenix = serde_json::from_value(json!({
+        let mut agenix = json!({
             "mount": {"device": "none", "mountPoint": "/run/agenix.d", "fsType": "tmpfs",
                       "options": []},
             "age": self.root.join("age"), "identities": identities,
             "secretsDir": "/run/agenix", "locale": "C.UTF-8", "keys": self.gid,
             "secrets": secrets,
-        }))
-        .unwrap();
+        });
+        if !created.is_empty() {
+            let created: Vec<_> = created
+                .iter()
+                .map(|c| json!({"path": format!("/keys/{c}"), "publicKey": format!("/keys/{c}.pub")}))
+                .collect();
+            agenix["createIdentities"] = json!(created);
+        }
+        let agenix: Agenix = serde_json::from_value(agenix).unwrap();
         let _ = fs::remove_file(self.root.join("calls"));
         let mut problems = Vec::new();
         agenix.install(&self.root, 3, helper, |_| Ok(()), &mut problems);
@@ -298,4 +317,245 @@ fn no_identity_opens() {
     assert_eq!(calls, ["classic"]);
     assert_eq!(problems.len(), 2, "{problems:?}");
     assert!(problems[0].ends_with("broken exit status: 3: broken"));
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+/// The identity in `key`, checked to be in the format of `age-keygen -pq`,
+/// with `public` holding its recipient.
+fn created_identity(key: &Path, public: &Path) -> age::pq::Identity {
+    let contents = fs::read_to_string(key).unwrap();
+    let lines: Vec<&str> = contents.lines().collect();
+    assert!(contents.ends_with('\n'));
+    assert_eq!(lines.len(), 3, "{} lines", lines.len());
+    let created = lines[0].strip_prefix("# created: ").unwrap();
+    assert_eq!(created.len(), "2026-01-01T00:00:00Z".len());
+    assert!(created.ends_with('Z'));
+    assert_eq!(&created[4..5], "-");
+    assert_eq!(&created[10..11], "T");
+    let identity: age::pq::Identity = lines[2].parse().unwrap();
+    assert!(lines[2].starts_with("AGE-SECRET-KEY-PQ-1"));
+    let recipient = identity.to_public().to_string();
+    assert_eq!(lines[1], format!("# public key: {recipient}"));
+    assert_eq!(
+        fs::read_to_string(public).unwrap(),
+        format!("{recipient}\n")
+    );
+    // age takes the public key file as a recipient.
+    let parsed: age::pq::Recipient = fs::read_to_string(public).unwrap().trim().parse().unwrap();
+    assert_eq!(parsed.to_string(), recipient);
+    assert_eq!((mode(key), mode(public)), (0o400, 0o444));
+    identity
+}
+
+#[test]
+fn creates_a_missing_identity() {
+    let machine = Machine::new("create");
+    let key = machine.root.join("keys/own/host_key");
+    let public = machine.root.join("keys/own/host_key.pub");
+    machine.secret("plain", b"plain secret");
+
+    // age makes no identities.
+    let missing = machine.root.join("agenix-decrypt");
+    let (problems, calls) =
+        machine.install_creating(&["own/host_key"], &["own/host_key"], &["plain"], &missing);
+    assert_eq!(
+        problems,
+        [
+            format!(
+                "agenix: cannot create identities without {}",
+                missing.display()
+            ),
+            "agenix: no readable identities found".into(),
+        ]
+    );
+    assert_eq!(calls, ["plain"]);
+    assert!(!machine.root.join("keys/own").exists());
+
+    let helper = Path::new(HELPER);
+    let (problems, calls) =
+        machine.install_creating(&["own/host_key"], &["own/host_key"], &[], helper);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(calls.is_empty(), "age ran for {calls:?}");
+    assert_eq!(mode(&machine.root.join("keys/own")), 0o755);
+    let identity = created_identity(&key, &public);
+    let mut names: Vec<_> = fs::read_dir(machine.root.join("keys/own"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["host_key", "host_key.pub"]);
+
+    // The next boot decrypts with it.
+    machine.secret("own", &seal(&identity.to_public(), b"own secret", false));
+    let (problems, calls) =
+        machine.install_creating(&["own/host_key"], &["own/host_key"], &["own"], helper);
+    assert!(
+        problems.is_empty() && calls.is_empty(),
+        "{problems:?} {calls:?}"
+    );
+    assert_eq!(machine.read("own"), b"own secret");
+    machine.no_leftovers();
+}
+
+#[test]
+fn replaces_an_empty_identity() {
+    let machine = Machine::new("empty-key");
+    let key = machine.root.join("keys/host_key");
+    let public = machine.root.join("keys/host_key.pub");
+    fs::write(&key, "").unwrap();
+    let helper = Path::new(HELPER);
+    let (problems, _) = machine.install_creating(&["host_key"], &["host_key"], &[], helper);
+    assert!(problems.is_empty(), "{problems:?}");
+    created_identity(&key, &public);
+}
+
+#[test]
+fn keeps_an_existing_identity() {
+    let machine = Machine::new("existing");
+    let key = machine.root.join("keys/host_key");
+    let public = machine.root.join("keys/host_key.pub");
+    let identity = age::pq::Identity::generate();
+    let recipient = format!("{}\n", identity.to_public());
+    let contents = format!(
+        "# created: 2020-01-01T00:00:00+01:00\n# public key: {}\n{}\n",
+        identity.to_public(),
+        identity.to_string().expose_secret()
+    );
+    fs::write(&key, &contents).unwrap();
+    fs::set_permissions(&key, Permissions::from_mode(0o600)).unwrap();
+    let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+    let before = inode(&key);
+    machine.secret("own", &seal(&identity.to_public(), b"own secret", true));
+    let helper = Path::new(HELPER);
+    let install = || {
+        let (problems, calls) =
+            machine.install_creating(&["host_key"], &["host_key"], &["own"], helper);
+        assert!(
+            problems.is_empty() && calls.is_empty(),
+            "{problems:?} {calls:?}"
+        );
+        assert_eq!(machine.read("own"), b"own secret");
+        assert_eq!(fs::read_to_string(&key).unwrap(), contents);
+        assert_eq!((inode(&key), mode(&key)), (before, 0o600));
+        assert_eq!(fs::read_to_string(&public).unwrap(), recipient);
+        assert_eq!(mode(&public), 0o444);
+    };
+    // A missing public key is written.
+    install();
+    // A right one stays as it is.
+    let written = inode(&public);
+    install();
+    assert_eq!(inode(&public), written);
+    // A wrong one is replaced.
+    fs::remove_file(&public).unwrap();
+    fs::write(&public, "age1pq1wrong\n").unwrap();
+    install();
+    machine.no_leftovers();
+}
+
+/// The helper reads the public key once the key is in place. Here that is
+/// a FIFO, which holds it there while the test seals a secret to the new
+/// recipient: the helper decrypts that secret with the key it just made.
+#[test]
+fn decrypts_with_a_new_identity() {
+    let machine = Machine::new("new");
+    let key = machine.root.join("keys/host_key");
+    let public = machine.root.join("keys/host_key.pub");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&public)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    machine.secret("fresh", b"placeholder");
+    let sealed = machine.root.join("secrets/fresh.age");
+    let sealer = {
+        let (key, public, sealed) = (key.clone(), public.clone(), sealed.clone());
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while !key.exists() {
+                assert!(started.elapsed().as_secs() < 60, "no key appeared");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let contents = fs::read_to_string(&key).unwrap();
+            let identity: age::pq::Identity = contents.lines().nth(2).unwrap().parse().unwrap();
+            let temporary = sealed.with_extension("new");
+            fs::write(
+                &temporary,
+                seal(&identity.to_public(), b"fresh secret", false),
+            )
+            .unwrap();
+            fs::rename(&temporary, &sealed).unwrap();
+            // Opening blocks until the helper reads.
+            fs::write(&public, "stale\n").unwrap();
+        })
+    };
+    let helper = Path::new(HELPER);
+    let (problems, calls) =
+        machine.install_creating(&["host_key"], &["host_key"], &["fresh"], helper);
+    sealer.join().unwrap();
+    assert!(
+        problems.is_empty() && calls.is_empty(),
+        "{problems:?} {calls:?}"
+    );
+    assert_eq!(machine.read("fresh"), b"fresh secret");
+    created_identity(&key, &public);
+    machine.no_leftovers();
+}
+
+#[test]
+fn unwritable_directory() {
+    let machine = Machine::new("locked");
+    let locked = machine.root.join("keys/locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, Permissions::from_mode(0o555)).unwrap();
+    let classic = classic();
+    machine.identity(
+        "classic",
+        &identity_file(classic.to_string().expose_secret()),
+    );
+    machine.secret(
+        "classic",
+        &seal(&classic.to_public(), b"classic secret", false),
+    );
+    let helper = Path::new(HELPER);
+    let (problems, calls) = machine.install_creating(
+        &["locked/host_key", "classic"],
+        &["locked/host_key"],
+        &["classic"],
+        helper,
+    );
+    fs::set_permissions(&locked, Permissions::from_mode(0o755)).unwrap();
+    assert!(calls.is_empty(), "age ran for {calls:?}");
+    let key = locked.join("host_key");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let expected = format!("agenix: cannot create {}: ", key.display());
+    assert!(problems[0].starts_with(&expected), "{problems:?}");
+    assert!(!problems[0].contains("AGE-SECRET-KEY"));
+    assert_eq!(fs::read_dir(&locked).unwrap().count(), 0);
+    assert_eq!(machine.read("classic"), b"classic secret");
+    machine.no_leftovers();
+}
+
+/// A key that holds no identity is reported by line, never by content.
+#[test]
+fn unreadable_identity() {
+    let machine = Machine::new("garbage");
+    let key = machine.root.join("keys/host_key");
+    fs::write(&key, "AGE-SECRET-KEY-PQ-1NOTAKEY\n").unwrap();
+    let helper = Path::new(HELPER);
+    let (problems, _) = machine.install_creating(&["host_key"], &["host_key"], &[], helper);
+    assert_eq!(
+        problems,
+        [
+            format!(
+                "agenix: cannot read {}: identity file contains non-identity data on line 1",
+                key.display()
+            ),
+            "agenix: no readable identities found".into(),
+        ]
+    );
+    assert!(!machine.root.join("keys/host_key.pub").exists());
 }
