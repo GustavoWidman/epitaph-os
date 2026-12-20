@@ -9,8 +9,9 @@ let
     echo hello | age -r "$(age-keygen -y "$out/key")" -o "$out/message.age"
   '';
 in {
-  imports = [ "${agenix}/modules/age.nix" ];
+  imports = [ "${agenix}/modules/age.nix" ./iptables-tests.nix ];
   boot.epitaph.compiled.enable = true;
+  boot.epitaph.compiled.prefetch = true;
   users.groups.readers = { };
   users.groups.from-members.members = [ "reader" ];
   users.groups.from-extra = { };

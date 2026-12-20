@@ -455,7 +455,10 @@ impl Image {
     pub(crate) fn etc(self, expected: &[String]) -> Vec<(&'static str, String)> {
         let suite = self.as_str();
         match self {
-            Self::NixosMixed => vec![("test-run", "native_accounts /bin/sh /etc/test-mixed-activation\n".into())],
+            Self::NixosMixed => vec![(
+                "test-run",
+                "native_accounts /bin/sh /etc/test-mixed-activation\niptables /bin/sh /etc/test-iptables\n".into(),
+            )],
             Self::NixosMixedBash => vec![("test-run", "mixed_activation /bin/sh /etc/test-mixed-activation\n".into())],
             // Inject the conflict only into this disposable copy, after
             // the build has checked the ordinary rules. The second create
@@ -598,7 +601,7 @@ impl Image {
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
     fn own_tests(self) -> Vec<String> {
         match self {
-            Self::NixosMixed => vec!["nixos::native_accounts".into()],
+            Self::NixosMixed => vec!["nixos::native_accounts".into(), "nixos::iptables".into()],
             Self::NixosMixedBash => vec!["nixos::mixed_activation".into()],
             Self::NixosFallback => vec![
                 "nixos::firewall_fallback".into(),

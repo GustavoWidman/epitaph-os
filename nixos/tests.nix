@@ -5,6 +5,7 @@
 let
   # Exercise both backends regardless of which one protected the boot.
   compiled = config.boot.epitaph.compiled.enable or false;
+  nativeFirewall = compiled && config.networking.nftables.enable;
   iptables = extendModules {
     modules = [ { boot.epitaph.compiled.enable = lib.mkForce false; } ];
   };
@@ -68,16 +69,17 @@ in
   };
   # The programs that start it, a line each.
   environment.etc."reference-tmpfiles".source = "${pkgs.systemd}/bin/systemd-tmpfiles";
-  environment.etc."firewall-nftables".text =
-    lib.concatLines (if compiled then config else other.config).systemd.services.nftables.serviceConfig.ExecStart;
+  environment.etc."firewall-nftables" = lib.mkIf (!compiled || nativeFirewall) {
+    text = lib.concatLines (if compiled then config else other.config).systemd.services.nftables.serviceConfig.ExecStart;
+  };
   # Only the fallback test disk carries a matching file. Its deliberately
   # conflicting commands are added after the ordinary ruleset check.
-  networking.nftables.extraDeletions = lib.mkIf compiled ''
+  networking.nftables.extraDeletions = lib.mkIf nativeFirewall ''
     include "/etc/test-firewall-*.nft"
   '';
   # Install the iptables unit for the test to start by hand, with no
   # sysinit.target.wants link on the compiled disk.
-  systemd.units."firewall.service" = lib.mkIf compiled {
+  systemd.units."firewall.service" = lib.mkIf nativeFirewall {
     inherit (iptables.config.systemd.units."firewall.service") text;
   };
 
