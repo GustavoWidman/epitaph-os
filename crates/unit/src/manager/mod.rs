@@ -7,6 +7,7 @@
 //! [`Manager::deadline`] is when the next call is due at the latest.
 
 pub mod bus;
+mod device;
 mod environment;
 mod job;
 mod kill;
@@ -372,6 +373,13 @@ impl Notification {
     }
 }
 
+/// One name for a device in udev's database. Only its sysfs name has wants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub ready: bool,
+    pub wants: Vec<Name>,
+}
+
 /// A mount in the kernel's table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mounted {
@@ -383,6 +391,8 @@ pub struct Mounted {
 
 #[derive(Clone, Debug)]
 pub enum Event {
+    /// The names currently tagged by udev, including those not yet ready.
+    Udev(BTreeMap<Name, Device>),
     /// Nothing but time passed.
     Tick,
     /// A request for jobs. [`Action::Finished`] with the same `client`
@@ -594,6 +604,7 @@ pub struct Manager<F> {
     client_environment: crate::words::Environment,
     units: Vec<Entry>,
     names: HashMap<Name, UnitId>,
+    devices: BTreeMap<Name, Device>,
     jobs: BTreeMap<JobId, Job>,
     references: HashMap<(UnitId, u64), u32>,
     transient: BTreeSet<UnitId>,
@@ -621,6 +632,7 @@ impl<F: Files> Manager<F> {
             client_environment: BTreeMap::new(),
             units: Vec::new(),
             names: HashMap::new(),
+            devices: BTreeMap::new(),
             jobs: BTreeMap::new(),
             references: HashMap::new(),
             transient: BTreeSet::new(),
@@ -826,6 +838,7 @@ impl<F: Files> Manager<F> {
                 changed,
             } => self.path_changed(unit, holds, changed),
             Event::Unwatched { unit, problem } => self.path_unwatched(unit, &problem),
+            Event::Udev(devices) => self.update_devices(devices),
             Event::Device { unit, present } => self.device_found(unit, present),
             Event::Stamp { unit, realtime } => self.timer_stamp(unit, realtime),
             Event::BusName {
@@ -1015,6 +1028,7 @@ impl<F: Files> Manager<F> {
     /// Turns a unit's dependencies into edges, with their inverses, loading
     /// the units at the other end.
     fn link(&mut self, unit: UnitId) {
+        self.link_device(unit);
         for (dep, names) in self.units[unit].unit.deps.clone() {
             for name in names {
                 let other = self.add(&name);
@@ -1643,29 +1657,6 @@ impl<F: Files> Manager<F> {
             State::Path(_) => self.path_stop(unit),
         }
         Ok(())
-    }
-
-    fn find_device(&mut self, unit: UnitId) {
-        let next = self.clock.monotonic + DEVICE_POLL;
-        if let State::Device { look_at, .. } = &mut self.units[unit].state {
-            *look_at = Some(next);
-        }
-        if let Some(path) = self.units[unit].unit.name.path() {
-            self.actions.push(Action::FindDevice { unit, path });
-        }
-    }
-
-    fn device_found(&mut self, unit: UnitId, found: bool) {
-        let before = self.active(unit);
-        if let State::Device { present, look_at } = &mut self.units[unit].state {
-            *present = found;
-            if found {
-                *look_at = None;
-            }
-        }
-        if found {
-            self.changed(unit, before, true);
-        }
     }
 
     /// Fold slice rules into the leaf so a local allow can override a

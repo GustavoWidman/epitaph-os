@@ -4,7 +4,7 @@ mod common;
 
 use common::world::World;
 use unit::config::JobMode;
-use unit::manager::{Action, Event, JobId, JobResult, Refusal, Request};
+use unit::manager::{Action, Device, Event, JobId, JobResult, Refusal, Request};
 use unit::name::Name;
 use unit::value::Exit;
 
@@ -542,6 +542,46 @@ fn a_device_that_appears_lets_its_units_go_on() {
     world.devices.push("/dev/sda".to_string());
     world.pass(0.1);
     assert_eq!(world.state("a.service"), "active (running)");
+}
+
+#[test]
+fn udev_readiness_releases_jobs_and_removal_stops_bound_units() {
+    let mut world = World::new(&[
+        (
+            "watch.service",
+            &service("BindsTo=dev-x.device\nAfter=dev-x.device", "/daemon"),
+        ),
+        ("probe.service", DAEMON),
+        ("late.service", DAEMON),
+    ]);
+    let update = |ready: bool, wants: &[&str]| {
+        let device = Device {
+            ready,
+            wants: wants.iter().map(|s| Name::new(s)).collect(),
+        };
+        Event::Udev([(Name::new("dev-x.device"), device)].into())
+    };
+    world.event(update(false, &[]));
+    world.devices.push("/dev/x".into());
+    world.start("watch.service");
+    world.pass(1.0);
+    assert!(world.started.is_empty());
+    world.event(update(true, &["probe.service"]));
+    world.assert_idle();
+    assert_eq!(world.state("watch.service"), "active (running)");
+    assert_eq!(world.state("probe.service"), "active (running)");
+    world.event(update(true, &["late.service"]));
+    assert_eq!(world.state("late.service"), "inactive (dead)");
+    world.event(Event::DaemonReload);
+    let device = world.id("dev-x.device");
+    assert_eq!(
+        world.manager.dependencies(device, false),
+        [world.id("late.service")]
+    );
+    world.event(Event::Udev(Default::default()));
+    world.settle();
+    assert!(world.manager.dependencies(device, false).is_empty());
+    assert_eq!(world.state("watch.service"), "inactive (dead)");
 }
 
 #[test]
