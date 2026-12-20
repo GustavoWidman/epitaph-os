@@ -149,7 +149,9 @@ const OWN: &[File<Link>] = &[
         Ok(format!("{state}\n"))
     }),
     File::fixed("proto_down", "0\n"),
-    File::text("speed", |link| pace(link).map(|(speed, _)| speed.into())),
+    File::text("speed", |link| {
+        pace(link).map(|(speed, _)| format!("{speed}\n"))
+    }),
     File::setting(
         "tx_queue_len",
         |link| Ok(format!("{}\n", link.queue_len)),
@@ -193,30 +195,22 @@ const OF_TUN: &[File<Link>] = &[
     }),
 ];
 
-/// `speed` and `duplex`: of a link that exists only here, what Linux says of
-/// such ones, and of others that nobody knows.
-fn pace(link: &Link) -> Result<(&'static str, &'static str)> {
+/// `speed` is signed here: ethtool's SPEED_UNKNOWN reads as -1.
+fn pace(link: &Link) -> Result<(i32, &'static str)> {
     if !link.is_up() {
         return Err(Errno::EINVAL);
     }
     match link.interface.what() {
-        What::Veth | What::Tun(_) => Ok(("10000\n", "full\n")),
-        What::Card if link.interface.kind == Kind::Ethernet => {
-            let Some((speed, full)) = link.interface.device().and_then(|d| d.speed_duplex()) else {
-                return Ok(("-1\n", "unknown\n"));
-            };
-            let rate = match speed {
-                10 => "10\n",
-                100 => "100\n",
-                1000 => "1000\n",
-                2500 => "2500\n",
-                _ => "-1\n",
-            };
-            Ok((rate, if full { "full\n" } else { "half\n" }))
-        }
-        What::Bridge(_) => Ok(("-1\n", "unknown\n")),
-        _ => Err(Errno::EINVAL),
+        What::Veth => return Ok((10_000, "full\n")),
+        What::Bridge(_) => return Ok((-1, "unknown\n")),
+        What::Tun(_) => {}
+        What::Card if link.interface.kind == Kind::Ethernet => {}
+        _ => return Err(Errno::EINVAL),
     }
+    let Some((speed, full)) = link.interface.device().and_then(|d| d.speed_duplex()) else {
+        return Ok((-1, "unknown\n"));
+    };
+    Ok((speed as i32, if full { "full\n" } else { "half\n" }))
 }
 
 /// `statistics`, of which the counts nothing here counts are zero.
