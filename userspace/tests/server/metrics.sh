@@ -15,7 +15,9 @@ is() {
         sleep 0.5
     done
 }
+started=$(date +%s%N)
 curl -sSf http://127.0.0.1:9100/metrics > /tmp/metrics || exit 1
+echo "node exporter answered in $((($(date +%s%N) - started) / 1000000)) ms"
 grep '^node_scrape_collector_success{.*} 0$' /tmp/metrics
 failed=0
 is 'up{job="node"}' 1 || failed=1
@@ -35,6 +37,10 @@ is 'node_forks_total > bool node_processes_pids' 1 || failed=1
 is 'node_filefd_allocated > bool 0' 1 || failed=1
 is 'node_filefd_maximum > bool node_filefd_allocated' 1 || failed=1
 is 'node_time_clocksource_current_info' 1 || failed=1
+# A series that vanishes after it was seen means a later scrape failed:
+# say why.
+[ $failed = 0 ] || curl -sS http://127.0.0.1:9090/api/v1/targets \
+    | jq -c '.data.activeTargets[] | {job: .labels.job, health, lastError, lastScrapeDuration}'
 
 for probe in module=http\&target=127.0.0.1:80 module=icmp\&target=127.0.0.1; do
     curl -sSf "http://127.0.0.1:9115/probe?$probe&debug=true" > /tmp/probe || failed=1
