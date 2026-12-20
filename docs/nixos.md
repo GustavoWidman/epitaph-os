@@ -107,6 +107,18 @@ An extra `system.activationScripts` entry fails the build by name. For work that
 
 Leave compiled activation off, its default, for mutable accounts, the NixOS `/etc` overlay, sysusers, userborn, `boot.postBootCommands` or activation scripts required before services start.
 
+### Firewall
+
+Compiled activation enables `networking.nftables.enable`. The generation's `epitaph-firewall/ruleset.nft` comes from the NixOS nftables module. It includes the firewall's `inet nixos-fw` table when the firewall is enabled, the enabled `networking.nftables.tables` and `networking.nftables.ruleset`. On Linux build hosts the usual NixOS ruleset check runs by default. Other hosts can check the structure of the generated file but cannot run the Linux Kernel Library check.
+
+Replace iptables shell commands in `networking.firewall.extraCommands` and `extraStopCommands` before enabling compiled activation. Use `networking.firewall.extraInputRules`, `extraForwardRules` or `extraReversePathFilterRules` for rules in the firewall's chains. For separate tables use `networking.nftables.tables` so NixOS removes them on reload and stop.
+
+On every boot, even when the activation stamp matches, PID 1 starts `nft -f` directly after activation. While it runs, the manager prepares its filesystems, sockets and unit dependency graph. Before dispatching any unit the manager collects the exit status and logs both output streams. On success it records `nftables.service` as active (exited). Neither firewall service needs a start job. PID 1 saves the generation's deletion commands in `/run/nftables/deletions.nft` so `systemctl reload nftables` and `nixos-rebuild switch` use the normal NixOS service commands. The usual `networking.nftables.flushRuleset` setting still applies. Leave it off to preserve unrelated tables on reload.
+
+If the configured rules fail, PID 1 logs the error, marks `nftables.service` failed and loads `epitaph-firewall/fallback.nft`. The `inet epitaph-fallback` table drops forwarded traffic and new inbound connections. It accepts loopback and established or related traffic, and leaves outbound traffic unrestricted. Boot continues with local login and logging available. Repair the configuration from the console and run `systemctl start nftables` once the corrected unit is installed. NixOS removes the fallback table in the same transaction that loads the replacement rules, so an unsuccessful retry leaves protection in place.
+
+If neither ruleset can be installed, PID 1 retains its local control sockets and journal but refuses all unit starts for that boot. Even a service with no network dependencies can open a port. This also prevents login services from starting. Boot a working generation to recover.
+
 ## Journal files
 
 Add `epitaph.journal-writer=1` to the kernel command line to enable journal files with Epitaph as PID 1. Omit it to use the in-memory log. To read earlier boots, keep the same `/etc/machine-id` and the same filesystem under `/var/log/journal`. The example test disks are disposable.
