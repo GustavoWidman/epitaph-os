@@ -169,6 +169,34 @@ fn interchange() {
             fs.write(&mut fill, available, &[1], now),
             Err(Error::NoSpace)
         );
+        let cluster = u64::from(fs.stats().cluster_bytes);
+        let old = available - cluster - 8;
+        fs.write(&mut fill, old, &[9; 8], now).unwrap();
+        fs.truncate(&mut fill, old, now).unwrap();
+        assert_eq!(
+            fs.truncate(&mut fill, available + 1, now),
+            Err(Error::NoSpace)
+        );
+        assert_eq!(
+            fs.write(&mut fill, available, &[1], now),
+            Err(Error::NoSpace)
+        );
+        assert_eq!(fill.size(), old);
+        assert_eq!(fs.stats().free, 1);
+        let n = fs.write(&mut fill, available - 4, b"abcdef", now).unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(fill.size(), available);
+        assert_eq!(fs.stats().free, 0);
+        data.check_state(bits, true, 0);
+        assert_eq!(
+            fs.write(&mut fill, available, &[1], now),
+            Err(Error::NoSpace)
+        );
+        let saved = fs.open(&fs.lookup(root, "fill").unwrap()).unwrap();
+        let mut tail = vec![1; (available - old) as usize];
+        assert_eq!(fs.read(&saved, old, &mut tail).unwrap(), tail.len());
+        assert!(tail[..tail.len() - 4].iter().all(|&b| b == 0));
+        assert_eq!(&tail[tail.len() - 4..], b"abcd");
         fs.remove(root, "fill", false).unwrap();
         fs.release(fill).unwrap();
         fs.unmount().unwrap();

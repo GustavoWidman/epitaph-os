@@ -541,8 +541,8 @@ impl Inode for Node {
                 WriteAt::Offset(n) => n,
                 WriteAt::End => file.size(),
             };
-            fs.write(file, offset, buf, now())?;
-            Ok((buf.len(), offset + buf.len() as u64))
+            let n = fs.write(file, offset, buf, now())?;
+            Ok((n, offset + n as u64))
         })
     }
     fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> Result<()> {
