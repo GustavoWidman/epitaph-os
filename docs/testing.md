@@ -751,6 +751,8 @@ A shell script `userspace/tests/services/<name>.sh` is the test `services::<name
 
 `services::tmpfiles_race` runs six `systemd-tmpfiles --create` on one configuration of 1200 directories, FIFOs, links and files at once and checks that all succeed.
 
+`services::swap` gets a blank 16 MiB virtio disk at `/dev/vda`, and skips on a Linux kernel whose `virtio_blk` is a module, since the services initramfs carries no modules. It checks the error for a missing header, runs `mkswap`, starts and stops the unit and checks that PID 1 notices an external `swapon` and `swapoff`.
+
 `services::udev` replaces a device record, checks that the new alias takes the place of the old and watches an unrelated record with inotify to catch a full rescan.
 
 `services::pressure` checks each pressure watch mode and the encoded thresholds. An unprivileged service programs all three triggers under `ProtectControlGroups=yes` and checks the write restriction at the root of a private cgroup namespace. Two threads pinned to one CPU cause the CPU trigger to wake a poller.
@@ -764,6 +766,8 @@ What needs no kernel belongs in the host tests of the `unit` crate, `cargo test 
 ### A NixOS test
 
 A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, run by the `tests` service that `nixos/tests.nix` adds, with the system's own programs. What the tests need of the machine goes in `nixos/tests.nix`. `nixos::oomd` checks that `systemd-oomd.service` stays up on both kernels, runs `oomctl` and checks the journal for pressure watch errors. Without `/proc/pressure` it checks that the unit was skipped. `nixos::sandbox` compares the privileges, namespaces and files of nginx with its unit, and fails when a unit of the system names a setting as not applied that is not on its list; it passes under systemd too. `nixos::firewall` tries open and closed ports from a network namespace at the end of a `veth` pair, with both iptables and nftables. On compiled disks it also checks the input policy captured before the first unit, tests the boot firewall and reloads it while preserving an unrelated table. `nixos::firewall_fallback` boots a second copy with a conflicting nftables batch, checks local access and inbound filtering, then repairs and starts the firewall. `nixos::udev` looks for the links udev makes to the disk of the root, for the name it gives the network card, and for a device it failed at. After the boot, `nixos::fsck` has `e2fsck` look at the disk. `NIXOS_UNITS=$(nix build --no-link --print-out-paths .#nixos-aarch64)/etc/systemd/system cargo test -p unit --test nixos` loads every unit file of the system on the host; CI runs it for both arches.
+
+`nixos::swap` checks that the file in `swapDevices` is active at boot with the configured priority. It compares the unit with `/proc/swaps`, stops it and starts it again.
 
 `nixos::device_units` checks that the root disk is plugged under its node, sysfs path and every link, and each network card under its sysfs name. A udev rule then tags a veth interface with an alias and a templated want and holds it back with `SYSTEMD_READY=0`. Once ready, the device and the alias are plugged and the wanted service runs, and when the interface goes, the names unplug and the service stops. `nixos::modules` checks the `uevent` files of built-in modules and the `version` of `configfs`, and that `modprobe@configfs.service` skips its start.
 
