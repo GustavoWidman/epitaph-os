@@ -489,3 +489,6 @@ pub(super) fn update(root: &Path, path: &str, problems: &mut Vec<String>) -> io:
         problems,
     )
 }
+
+#[cfg(test)]
+mod tests;
