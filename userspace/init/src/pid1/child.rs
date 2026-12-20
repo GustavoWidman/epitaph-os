@@ -32,6 +32,7 @@ use crate::sys::{self, c_string, check};
 /// What the manager hands a new process.
 pub struct Handed {
     pub cgroup: Option<Membership>,
+    pub credential_pipe: Option<OwnedFd>,
     /// The unit's stream to the journal.
     pub journal: Option<OwnedFd>,
     /// Descriptors to pass on, with their names for `LISTEN_FDNAMES`.
@@ -344,7 +345,14 @@ fn command_line(
         delegate(&cgroup.delegated, owner)?;
     }
     directories(exec, owner, plan.is_some(), &mut environment)?;
-    credentials(unit, exec, owner, &mut environment)?;
+    if !spawn.fresh_credentials {
+        if let Some(pipe) = handed.credential_pipe.take() {
+            // The main child closes the write end after populating the directory.
+            sys::receive_byte(&pipe);
+        }
+    }
+    credentials(unit, spawn.fresh_credentials, exec, owner, &mut environment)?;
+    drop(handed.credential_pipe.take());
 
     let passed = handed.descriptors.len() + usize::from(handed.connection.is_some());
     let names: Vec<&str> = match &handed.connection {

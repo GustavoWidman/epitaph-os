@@ -747,7 +747,9 @@ A shell script `userspace/tests/services/<name>.sh` is the test `services::<name
 
 `as_service <settings> <script>` of `lib` runs the script in a service with those settings and prints what it said, so a test of the sandbox is a list of settings and what a service sees and may do under them: `services::files`, `temporary` and `root` are about files, `kernel` about `Protect*=` and `PrivateDevices=`, `namespaces` about the other `Private*=` settings and the namespaces a unit joins, `calls` about those that refuse system calls, `schedule` about policies and processors, and `dynamic` about `DynamicUser=`. `services::bench` times the start of a service with nginx's hardening and without.
 
-`services::credentials` loads credentials by name from the stores in their order of precedence and from the manager's own, renames them, loads a directory tree, lets the last setting of an ID win and falls back to `SetCredential=`. `services::tmpfiles_race` runs six `systemd-tmpfiles --create` on one configuration of 1200 directories, FIFOs, links and files at once and checks that all succeed.
+`services::credentials` loads credentials by name from the stores in their order of precedence and from the manager's own, renames them, loads a directory tree, lets the last setting of an ID win and falls back to `SetCredential=`. `services::credential_lifetime` changes the source and reads the original credential in a loop while post-start and reload commands run. It checks the stop command and removal of the directory for both `Type=simple` and `Type=exec`.
+
+`services::tmpfiles_race` runs six `systemd-tmpfiles --create` on one configuration of 1200 directories, FIFOs, links and files at once and checks that all succeed.
 
 `services::udev` replaces a device record, checks that the new alias takes the place of the old and watches an unrelated record with inotify to catch a full rescan.
 
