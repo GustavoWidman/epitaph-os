@@ -1,6 +1,7 @@
 # agenix with secrets of every kind it installs, for the nixos disks under
-# both service managers. The identities are throwaway keys in the store.
-{ config, extendModules, lib, pkgs, ... }:
+# both service managers. The identities are throwaway keys in the store,
+# but for one that the compiled disk makes for itself at its first boot.
+{ config, extendModules, lib, options, pkgs, ... }:
 let
   agenix = builtins.fetchTarball {
     url = "https://github.com/ryantm/agenix/archive/60b6a60f2503f93d131b74c2f7f8600dc6ffbb28.tar.gz";
@@ -72,7 +73,13 @@ in
 
   system.checks = lib.mkIf compiled (builtins.seq tests [ ]);
 
-  age.identityPaths = [ "${fixtures}/empty" "${fixtures}/x25519" "${fixtures}/pq" "${fixtures}/ssh" ];
+  age.identityPaths = [ "${fixtures}/empty" "${fixtures}/x25519" "${fixtures}/pq" "${fixtures}/ssh" ]
+    ++ lib.optional compiled "/etc/age/test_key";
+  # The disk image has no /etc/age.
+  boot = lib.optionalAttrs (options ? boot.epitaph.compiled.agenix) {
+    epitaph.compiled.agenix.createIdentities = [ { path = "/etc/age/test_key"; } ];
+  };
+  environment.systemPackages = lib.mkIf compiled [ pkgs.age ];
   age.secrets = {
     default = secret "default" { };
     copied = secret "copied" {
