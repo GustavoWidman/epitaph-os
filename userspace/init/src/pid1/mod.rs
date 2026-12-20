@@ -309,6 +309,11 @@ impl Init {
         let kernel = &init.host.kernel_release;
         let started = format!("the service manager runs on Linux {kernel}");
         init.say(None, 6, started);
+        if let Ok(Some(activation)) = &mut pending {
+            if let Some(timing) = activation.timing.take() {
+                init.say(None, 6, timing);
+            }
+        }
         for problem in problems {
             init.say(None, 4, problem);
         }
