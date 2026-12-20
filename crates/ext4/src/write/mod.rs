@@ -33,7 +33,6 @@ mod xattr;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use crate::crc::crc32c;
 use crate::journal::{Block, Journal};
@@ -147,6 +146,16 @@ enum InFlight {
     Checkpoint,
 }
 
+/// The superblock names the first orphan and each inode names the next
+/// in its deletion time. Keep the reverse links too, so releasing files
+/// in arbitrary order need not scan or shift the rest of the list.
+#[derive(Default)]
+struct Orphans {
+    head: u32,
+    /// Zero marks the head. No entry means the inode is not an orphan.
+    previous: BTreeMap<u32, u32>,
+}
+
 /// What a mounted filesystem keeps besides the transaction.
 pub(crate) struct State {
     pub(crate) txn: Txn,
@@ -160,8 +169,7 @@ pub(crate) struct State {
     /// Groups whose bitmaps changed, for their checksums.
     dirty_groups: BTreeSet<u32>,
     journal: Option<Journal>,
-    /// The orphan list as on disk, head first.
-    orphans: Vec<u32>,
+    orphans: Orphans,
     /// The generation the next inode gets.
     generation: u32,
     /// The time of the latest change, for the commit block.

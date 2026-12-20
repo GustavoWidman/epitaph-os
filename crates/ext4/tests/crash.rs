@@ -186,3 +186,42 @@ fn a_freed_inode_takes_no_name() {
     assert!(matches!(linked, Err(Error::NotFound)), "{linked:?}");
     rig.finish();
 }
+
+/// Releasing a file and giving one a name can each splice the list in
+/// the middle. Recovery must find every remaining file after both.
+#[test]
+fn orphan_removals_out_of_order_survive_replay() {
+    let mut rig = Rig::mount(ext4_image(16 * MIB, &[]));
+    let now = rig.now();
+    let files = [(); 64].map(|()| {
+        rig.fs
+            .create_unnamed(2, Rig::new_node(NodeKind::Regular), now)
+            .unwrap()
+            .ino
+    });
+    rig.fs.commit().unwrap();
+    for i in [0, 31, 63, 32, 62, 1] {
+        rig.fs.orphan(files[i]).unwrap();
+        rig.fs.release(files[i], now).unwrap();
+    }
+    let kept = [2, 30, 33, 61];
+    for i in kept {
+        let name = format!("kept-{i}");
+        rig.fs.link(2, name.as_bytes(), files[i], now).unwrap();
+    }
+    rig.fs.commit().unwrap();
+
+    let dev = Mem::new(rig.dev.bytes());
+    let mut fs = Filesystem::mount(dev.clone(), rw::at(1_800_000_000)).unwrap();
+    let root = fs.root().unwrap();
+    for (i, ino) in files.into_iter().enumerate() {
+        assert_eq!(fs.inode(ino).is_ok(), kept.contains(&i), "inode {ino}");
+        if kept.contains(&i) {
+            let name = format!("kept-{i}");
+            let entry = fs.lookup(&root, name.as_bytes()).unwrap().unwrap();
+            assert_eq!(entry.ino, ino);
+        }
+    }
+    fs.unmount().unwrap();
+    rw::assert_clean(&dev.bytes());
+}
