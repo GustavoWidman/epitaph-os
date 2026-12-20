@@ -199,8 +199,8 @@ let
     inherit text name native;
     reason = if !native then (if known ? ${name} then "modified snippet" else "additional snippet")
       else if name == "users" && dynamic then "mutable accounts or IDs assigned at boot"
-      else if !cfg.stage2 && ((name == "binsh" && inputs.sh == null) || (name == "usrbinenv" && inputs.env == null))
-        then "remove an existing link"
+      else if name == "binsh" && !(config.environment ? createBinSh) then "legacy /bin/sh layout"
+      else if !cfg.stage2 && name == "usrbinenv" && inputs.env == null then "remove an existing link"
       else null;
     # Identity creation is a boot-only extension. If agenix goes to
     # Bash, ask the same helper to prepare the keys before age runs.
@@ -243,8 +243,7 @@ let
     architecture = if pkgs.stdenv.hostPlatform.isAarch64 then "arm64" else "x86-64";
     capabilities = "${pkgs.linuxHeaders}/include/linux/capability.h";
     etc = "${config.system.build.etc}/etc";
-    sh = if config.environment.createBinSh then config.environment.binsh else null;
-    env = if config.environment.createUsrBinEnv then config.environment.usrbinenv else null;
+    inherit (import ./activation-links.nix config.environment) sh env;
     modprobe = if scripts ? modprobe then "${pkgs.kmod}/bin/modprobe" else null;
     firmware = if scripts ? udevd then "${config.hardware.firmware}/lib/firmware" else null;
     store = config.boot.nixStoreMountOpts;

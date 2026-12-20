@@ -92,6 +92,25 @@ let
   activationTests = lib.debug.throwTestFailures {
     description = "compiled activation tests";
     failures = lib.runTests (homeTests // {
+      testActivationLinks = let
+        paths = { binsh = "/shell"; usrbinenv = "/env"; };
+        managed = paths // { createBinSh = true; createUsrBinEnv = true; };
+      in {
+        expr = map (import ./activation-links.nix) [
+          paths
+          (paths // { usrbinenv = null; })
+          managed
+          (managed // { usrbinenv = null; })
+          (paths // { createBinSh = false; createUsrBinEnv = false; })
+        ];
+        expected = [
+          { sh = null; env = "/env"; }
+          { sh = null; env = null; }
+          { sh = "/shell"; env = "/env"; }
+          { sh = "/shell"; env = null; }
+          { sh = null; env = null; }
+        ];
+      };
       testOrderingOnly = expectFailures [
         needsPrerequisite
         { system.activationScripts.myPrerequisite = ""; }
