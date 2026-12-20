@@ -783,6 +783,15 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::after_boot` restarts the compiled system's `epitaph-after-boot.service` with a directory in `/run` that triggers a failing command. It checks that the rest of the snippet and the following snippet both write their markers, that the service fails and that the journal names the failed snippet. It then removes the directory and restarts the service.
 
+`nixos::mixed_activation` boots a separate compiled disk on each kernel. Two snippets share an unexported variable across agenix's generation setup. The guest checks the order of the markers and decryption, the ID assigned at boot on a secret and a tmpfiles directory, and the ordinary Home Manager service for a user with an extra entry. One snippet deliberately fails a command. The guest checks its continuation, the later marker, the manager warning and the groups in `/run/current-system/epitaph-activation-report`. The original `nixos::activation` disk checks that the report lists no Bash group or stage 2 fallback and watches for any Bash or Perl interpreter during native activation.
+
+```sh
+nix develop -c cargo xtask test nixos::mixed_activation --arch aarch64
+nix develop -c cargo xtask test nixos nixos-systemd --arch aarch64 --jobs 3
+```
+
+The generation builder runs `tests/nixos/test_snippets.py` with the build platform's shfmt. It checks independent snippets, variable and function dependencies, the special parameter `$_`, and how far a shell must extend for unknown reads, writes and changes to the execution environment. The tests for rejected configurations set `boot.epitaph.compiled.strict = true;`.
+
 `nixos::home_manager` and `nixos-systemd::home_manager` check the Home Manager links against the generation, including recursive and executable files, backups, hook output, the SSH directory, profile and GC root. They run bat and check that its cache stays in place. On the compiled disk, `homeAfterBoot` defers creation of `.ssh/control` to the user's service. The compiled disk also compares its installation with a fresh activation by Home Manager's own driver and checks that login has no ordering dependency on the unit. `nixos::switch_home` and `nixos-systemd::switch_home` change the home through a NixOS specialisation, check the regular service invocation, the removed directory and the single hook run, then switch back and check that the hook ran again.
 
 The activation crate tests that deferred entries run in plan order after changed hooks and run again with the same generation even when no hook runs. The NixOS build checks the diagnostics for unknown and modified entries, the regular service fallback, invalid deferrals and ordering conflicts. It also checks that a late mount cannot hide the home, current-generation link, profile or bat cache.

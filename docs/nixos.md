@@ -100,7 +100,7 @@ At boot and on `daemon-reload` the manager reads the swap entries in `/etc/fstab
 
 ### Default boot ordering
 
-`boot.epitaph.barriers` defaults to `"narrow"` when `boot.epitaph.compiled.enable` is set and to `"systemd"` otherwise. Set it explicitly to override that choice for a generation. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`.
+`boot.epitaph.barriers` defaults to `"narrow"` on direct compiled boots and to `"systemd"` on stage 2 boots. Set it explicitly to override that choice for a generation. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`.
 
 With `"systemd"`, services, sockets, timers and paths with default dependencies require and wait for `sysinit.target`. Services also wait for `basic.target`. With `"narrow"`, those defaults become ordering alone after `local-fs.target`, `systemd-tmpfiles-setup.service`, `systemd-sysctl.service` and `systemd-modules-load.service`. A unit waits for whichever of these have jobs and does not pull them in. It can start while udev is still starting or before unrelated sockets are listening.
 
@@ -114,36 +114,37 @@ systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
 
 ## Compiled activation
 
-Add these settings to a machine that imports `nixos/epitaph.nix` and give every enabled user a `uid` and every group a `gid`. That includes accounts which services add. The build names any that still need a number. Keep the numbers of existing accounts on a disk you intend to reuse.
+Set `boot.epitaph.compiled.enable = true;` on a machine that imports `nixos/epitaph.nix`. The build writes a manifest, `epitaph-activation`, and a table, `epitaph-activation-report`, in the system profile. To see how the current generation boots, run
 
-```nix
-{
-  boot.epitaph.compiled.enable = true;
-  users.mutableUsers = false;
-}
+```sh
+cat /run/current-system/epitaph-activation-report
 ```
 
-The build puts the manifest at `epitaph-activation` in the system profile. On this disk `/init` points straight at the service manager. The manager takes the manifest path after `--epitaph-activation`. Before starting units the manager applies the manifest with system calls. The Bash and Perl activation programs stay available to `switch-to-configuration`.
+Each row gives the snippet, Home Manager user or operation, how it runs and why. PID 1 logs the Bash groups and the report path at boot. The generation also keeps its ordinary `activate` for `switch-to-configuration`.
 
-On each boot the manager mounts the special filesystems, makes the links in `/run`, installs the privileged wrappers on their own tmpfs, sets the kernel helper paths and bind mounts the store with `boot.nixStoreMountOpts`. The default store mount is read-only, nodev and nosuid. The build supplies the account databases and the links and copies under `/etc`. The manager installs those and makes the home and state directories when the manifest hash differs from the one in `/.epitaph-activation`. Removing that stamp requests a fresh installation on the next boot. A step that fails goes to the manager's log, the boot goes on, and since no new stamp is written the next boot installs again. `/.epitaph-etc` lists the managed files so a change can remove obsolete entries and leave other files alone.
+The build walks `system.activationScripts` in NixOS dependency order. Empty and whitespace-only snippets still order their dependants. The manager handles familiar snippets directly. Additional snippets and changes to a familiar snippet run in Bash at their place in that order. The build uses NixOS's own activation header, helper library, per-snippet error handling and exit status. If a command fails, the stock wrapper prints the snippet name and status. The shell normally goes on to the following commands. PID 1 logs a warning for a failed group and continues with the next step.
+
+The build parses the snippets with shfmt. A variable assignment or function definition and a later use share a shell if either needs Bash. So does everything between them. The build repeats this check until no more snippets have to move into Bash. An indirect read can reach back to any earlier writer. A write to an unknown variable can reach forward to any later reader. Changes to options, traps, the working directory or umask keep all subsequent snippets in the same shell. Code such as `eval` can do all three. If the parser cannot read a snippet, the whole activation stays in Bash.
+
+To compile the accounts, set `users.mutableUsers = false;` and give every enabled user a `uid` and every group a `gid`, including accounts which services add. Keep the numbers of existing accounts on a disk you intend to reuse. With mutable accounts, missing numbers or a residual `users` snippet, NixOS installs the accounts at boot. The agenix and `etc` snippets then run in Bash too. Wrappers, tmpfiles and Home Manager use their regular services, so all three get the IDs that were actually assigned.
+
+On a direct boot the manager mounts the special filesystems and binds the store with `boot.nixStoreMountOpts`. It makes the links in `/run` after activation. On a fully native boot it installs persistent files when the manifest hash differs from `/.epitaph-activation`. Removing that stamp requests a fresh installation. Mixed boots repeat the file operations since scripts can change their results. `/.epitaph-etc` lists managed files so a change can remove obsolete entries and leave other files alone.
+
+Generations with the NixOS `/etc` overlay, sysusers, userborn, `boot.postBootCommands`, host resolvconf, or early mounts that need helpers or propagation changes use NixOS stage 2. The manifest selects that path before the manager changes any files. Stage 2 runs activation and starts the manager with the regular boot services.
+
+Set `boot.epitaph.compiled.strict = true;` to reject automatic fallbacks at build time. Explicit service exceptions and valid deferrals remain available in strict mode.
 
 For a password supplied at boot, set `users.users.<name>.hashedPasswordFile` to the absolute path of a file containing one hash. It must already be readable when the manager starts, unless it is one of the [agenix](#agenix) secrets. Only its path goes into the manifest. The manager reads it even when the stamp matches and replaces `/etc/shadow` if the contents changed. While the file is missing or holds anything but one hash, the user stays locked and the manager's log says why.
-
-The manager implements a fixed set of NixOS activation snippets, including `users` and `etc`. Another module can add `deps` to one of these snippets. If it adds code, the build fails and names the file and the snippet. Any text containing a non-whitespace character counts as code, even a shell comment.
-
-An additional `system.activationScripts` entry whose merged text is empty or all whitespace is an ordering anchor. It runs nothing and needs no further configuration. Anything that depends on the anchor also depends on its prerequisites.
 
 For additional snippets with code that can wait until after `multi-user.target`, list their names in `boot.epitaph.compiled.afterBoot`. They run together once in `epitaph-after-boot.service`, in dependency order. Nothing starting before that target can depend on their effects.
 
 If a command fails, the service continues with the rest of the snippet and the snippets that follow, as in NixOS activation. The service logs each failed snippet's name and exit status in the journal and exits with status 1 at the end if any snippet failed.
 
-Compiled snippets run before the first service starts. If `users` depends on an additional snippet with code, directly or through an anchor, the build fails even if you list that snippet in `afterBoot`. Remove the dependency if it is unnecessary. Otherwise, arrange for the result to be available before activation and remove the dependency, or leave compiled activation off.
-
-Leave compiled activation off, its default, for mutable accounts, the NixOS `/etc` overlay, sysusers, userborn, `boot.postBootCommands` or activation scripts required before services start.
+Only defer a snippet if everything that needs its results can wait for the service. Strict mode rejects dependencies from compiled snippets to these deferrals, including those through an empty anchor.
 
 ### agenix
 
-[agenix](https://github.com/ryantm/agenix) works with compiled activation. With sysusers and userborn off, as compiled activation requires, its NixOS module adds the activation snippets `agenixNewGeneration`, `agenixInstall`, `agenixChown` and the anchor `agenix`. The build compiles them when the module that declares `age.secrets` defines them, whatever path it was imported from. It resolves `age.ageBin`, `age.identityPaths`, `age.secretsDir`, `age.secretsMountPoint`, `i18n.defaultLocale` and, for each enabled secret, `name`, `file`, `path`, `symlink`, `mode`, `owner` and `group`. `chmod` turns a symbolic mode into a number as it would act on the freshly decrypted 0400 file. Owners and groups become numeric IDs. `age.verbosity` does not apply: the manager logs no progress messages.
+[agenix](https://github.com/ryantm/agenix) works with compiled activation. With sysusers and userborn off, its NixOS module adds the activation snippets `agenixNewGeneration`, `agenixInstall`, `agenixChown` and the anchor `agenix`. The build compiles them when the module that declares `age.secrets` defines them, whatever path it was imported from. It resolves `age.ageBin`, `age.identityPaths`, `age.secretsDir`, `age.secretsMountPoint`, `i18n.defaultLocale` and, for each enabled secret, `name`, `file`, `path`, `symlink`, `mode`, `owner` and `group`. `chmod` turns a symbolic mode into a number as it would act on the freshly decrypted 0400 file. Owners and groups become numeric IDs. `age.verbosity` does not apply: the manager logs no progress messages.
 
 Before it installs the accounts, the manager does what agenix's script does on a boot. It makes the mount point with mode 0751 and mounts a tmpfs there with `nodev,nosuid,mode=0751,noswap`, or a ramfs where agenix would, in a container or with a `boot.kernelPackages` kernel older than 6.4. It makes generation 1 with mode 0751 and gives the mount point and the generation the group `keys`. Only identity files that can be read and are not empty are used.
 
@@ -151,7 +152,7 @@ The manager then starts `agenix-decrypt`, which xtask puts beside it in `/usr/li
 
 `switch-to-configuration` runs the generation's regular activation script, and with it agenix's own snippets. They make the next generation on the same mount, point the secrets directory at it, remove the boot's generation and change the owners.
 
-The build fails when another module adds code to one of agenix's snippets, when a secret's owner or group is a name that no user or group has, and when a secret, the mount point, the secrets directory or an identity lies below a filesystem from `fileSystems` that is mounted only after activation. Keep those on the root filesystem. It also fails when `agenixInstall` depends on an additional snippet with code, directly or through an anchor, since the secrets are decrypted before any such snippet could run. A machine that creates its own identity with a snippet, for example:
+An identity can come from another activation snippet. For example,
 
 ```nix
 {
@@ -160,7 +161,7 @@ The build fails when another module adds code to one of agenix's snippets, when 
 }
 ```
 
-fails with `Compiled activation snippet 'agenixInstall' depends on 'hostKey' (declared in <file>), which compiled activation can't run before it.` Listing `hostKey` in `afterBoot` does not help. Put the identity on the root filesystem before the first compiled boot, for instance when installing the machine, and drop the dependency, or have the manager make an age identity, as below. A dependency on an empty anchor and an anchor or `afterBoot` snippet that depends on `agenix` are fine.
+runs `hostKey` before decryption. If a secret needs an ID assigned at boot, agenix's three snippets share a Bash invocation with `users` so that the generation number survives until the final ownership changes. The same fallback handles modified agenix snippets. Keep the mount point, identities and secret paths available during activation. A later mount can hide a secret even when its script succeeds.
 
 #### Identities the machine makes
 
@@ -175,13 +176,13 @@ A machine can keep a post-quantum age identity of its own and give out only its 
 }
 ```
 
-This replaces the usual snippet that runs `age-keygen -pq` when the key is missing and writes `age-keygen -y` of it to `$key.pub`. The build cannot make the key: everything a build makes lands in the store, which every user of the machine can read. It knows the rest, so the operation is data in the manifest. The build fails with `boot.epitaph.compiled.agenix.createIdentities: <path> is not in age.identityPaths.` when a path is missing from `age.identityPaths`, since agenix would not decrypt with the key otherwise. Each entry is a set rather than a path so that the public key can live elsewhere.
+This replaces the usual snippet that runs `age-keygen -pq` when the key is missing and writes `age-keygen -y` of it to `$key.pub`. The build cannot make the key: everything a build makes lands in the store, which every user of the machine can read. It knows the rest, so the operation is data in the manifest. In strict mode the build fails with `boot.epitaph.compiled.agenix.createIdentities: <path> is not in age.identityPaths.` when a path is missing from `age.identityPaths`, since agenix would not decrypt with the key otherwise. Each entry is a set rather than a path so that the public key can live elsewhere.
 
 At boot `agenix-decrypt` opens each key before it decrypts. A key that is there is read once, kept as it is and decrypts along with the other identities; the manager itself does not look at it. When the key is missing or empty, the helper makes its directory with mode 0755 if needed and writes a new identity in the format of `age-keygen -pq`, a `# created:` line in UTC, a `# public key:` line and the secret key, to a temporary file in the same directory, created with mode 0400. It syncs that file, renames it into place and decrypts with the new key in the same run. Then it compares the public key file with the key's recipient and a newline. If the file is missing or differs, the helper writes it through a temporary file with mode 0444 and renames it into place. A key that cannot be made or read, or a public key that cannot be written, goes to the manager's log as a warning, without key material, and the other identities still decrypt. Without the helper no key is made, and the log says so once. These identities need agenix to have secrets on the machine, and they apply only to compiled boots: `switch-to-configuration` runs the regular activation script, where agenix uses the key the boot made. An identity added to the configuration by a switch is made at the next boot.
 
 ### Home Manager
 
-Compiled activation also installs homes managed by the [Home Manager NixOS module](https://github.com/nix-community/home-manager). Use `home-manager.useUserPackages = true` and `home-manager.useGlobalPkgs = true`. All inputs must be available before units start. The build rejects a home directory, current-generation link, Home Manager profile or bat cache under a mount from `fileSystems` that comes up only after activation. The error names the user, path and mount. Move the path or keep the regular service for that user with `boot.epitaph.compiled.homeManagerServices`.
+Compiled activation also installs homes managed by the [Home Manager NixOS module](https://github.com/nix-community/home-manager). Use `home-manager.useUserPackages = true` and `home-manager.useGlobalPkgs = true`. All inputs must be available before units start. A home directory, current-generation link, profile or bat cache under a later mount keeps that user's regular service and its ordering before login.
 
 The build checks the names and merged text of the activation entries against the supported Home Manager sources. It expands the generation's `home-files` tree, including recursive directories and files with a changed executable bit. It records the link targets, forced paths, backup names, hooks and account IDs. For `programs.bat` the build runs bat against the generation's configuration and packages the syntax and theme caches with the version in `metadata.yaml`.
 
@@ -195,11 +196,11 @@ When there is work to finish, `epitaph-home-manager-<user>.service` runs as the 
 boot.epitaph.compiled.homeAfterBoot = [ "refreshIndex" ];
 ```
 
-The list defaults to empty. For each compiled user, the build ignores names absent from that user's activation and orders the remaining entries by Home Manager's dependency graph. These entries run even on an unchanged boot. Each entry and hook runs in a separate Bash script with Home Manager's shell library, the variables of a live activation without `VERBOSE` such as `VERBOSE_ARG` and `DRY_RUN_CMD`, `HOME`, `USER`, `newGenPath` and, if there was a previous generation, `oldGenPath`. The build rejects a listed entry that compiled activation already handles, or a dependency that would require a compiled entry to run after a listed one.
+The list defaults to empty. For each compiled user, the build ignores names absent from that user's activation and orders the remaining entries by Home Manager's dependency graph. These entries run even on an unchanged boot. Each entry and hook runs in a separate Bash script with Home Manager's shell library, the variables of a live activation without `VERBOSE` such as `VERBOSE_ARG` and `DRY_RUN_CMD`, `HOME`, `USER`, `newGenPath` and, if there was a previous generation, `oldGenPath`. A listed compiled entry or a dependency that would require compiled work to run after a listed entry sends the user to the regular service.
 
-The ordinary `home-manager-<user>.service` stays in the system. Its boot job takes the result for that generation once, without executing the activation script or ordering login after the job. A restart or a switch to a changed generation runs the original Home Manager command.
+The ordinary `home-manager-<user>.service` stays in the system. Its boot job takes the result for that generation once without executing the activation script. A fully native generation also omits the ordering dependency from login. A restart or a switch to a changed generation runs the original Home Manager command.
 
-An unlisted extra entry or a modified compiled entry fails the build and reports its user, name and source. A new Home Manager version that changes the supported modules can also require review. To keep the ordinary service and its ordering for selected users, set
+An unlisted extra entry, a changed entry or an unsupported Home Manager implementation keeps the ordinary service for that user. Strict mode reports these as build errors. To keep the ordinary service and its ordering for selected users, set
 
 ```nix
 boot.epitaph.compiled.homeManagerServices = [ "alice" "bob" ];
@@ -261,7 +262,7 @@ PID 1 applies the settings when the first transaction reaches `systemd-sysctl.se
 
 On success the service is active (exited) with `ExecMainPID=0`. A manual restart, a generation switch that changes the files and udev’s per-interface calls use the packaged `systemd-sysctl`. If PID 1 finds a local configuration file or cannot verify the installed inputs, the boot job runs that command too.
 
-An unsupported line fails the build with its filename and line number. To defer a file, set `boot.epitaph.compiled.runtimeSysctl = [ "local.conf" ];`. The compiler still checks the other files. A deferred file can override a setting or exclude a glob match in another file, so the boot job runs the packaged command once on the whole configuration.
+An unsupported line sends the whole configuration to the packaged command. Strict mode fails the build with its filename and line number. To defer a file, set `boot.epitaph.compiled.runtimeSysctl = [ "local.conf" ];`. The compiler still checks the other files. A deferred file can override a setting or exclude a glob match in another file, so the boot job runs the packaged command once on the whole configuration.
 
 ### Boot-time tmpfiles
 
@@ -269,17 +270,17 @@ The generation compiler reads the system's `tmpfiles.d` files in filename order.
 
 PID 1 applies these rules on every boot after mounting the special filesystems, installing accounts and selecting the machine ID. This runs while the firewall loads, before the first service transaction. It repeats the two create-only passes for `/dev`, then removes and creates outside `/dev`. Rechecking persistent paths even when the activation stamp matches restores missing state and permissions before services use them. It also runs boot-only removal and truncation rules on every boot.
 
-The build rejects a compiled rule at or below a mount point in `fileSystems` or `systemd.mounts` that becomes available later. Otherwise the mount would hide the result. For globs the compiler checks the literal prefix before the first pattern character. Defer the named file with `boot.epitaph.compiled.runtimeTmpfiles` to let the regular setup service process it after `local-fs.target`. The build also rejects activation targets on later mounts, including the directories activation creates at `/var`, `/var/lib` and `/home`. The tmpfiles exception covers only rule files. Activation targets need their filesystem in place during activation.
+A rule under a later mount sends the set to the regular tmpfiles services, which can wait for that mount. For globs the compiler checks the literal prefix before the first pattern character. In strict mode such a rule or an activation target hidden by a later mount fails the build.
 
 The compiler resolves account names, architecture, OS release and fixed directory specifiers. PID 1 supplies the boot and machine IDs, hostname and kernel release. The compiled rules support directories (including subvolumes as directories), files, writes, copies, links, FIFOs, devices, removal, owner and mode changes, ACLs and inode flags. Cleaning exclusions (`x` and `X`) and ages stay in the source files for `systemd-tmpfiles-clean`. User tmpfiles and switch-time setup still run separately.
 
-Unsupported rules fail the build with the filename and line. To leave an entire file to systemd's packaged tool, list its basename, for example `boot.epitaph.compiled.runtimeTmpfiles = [ "provision.conf" ];`. Keep interdependent rules in the same pass. The three original setup services process only the listed files with their usual prefix filters. With an empty list, PID 1 records the services as active (exited) without starting a command. Their ordering, status and manual restart commands remain available.
+To leave selected files to the original three services, list them by basename, for example `boot.epitaph.compiled.runtimeTmpfiles = [ "provision.conf" ];`. Keep interdependent rules in the same pass. An unsupported rule outside that list sends the whole configuration to the packaged tool. In strict mode it fails the build with the filename and line. When everything is compiled, PID 1 records the services as active (exited) without starting a command.
 
 ### Firewall
 
-Compiled activation enables `networking.nftables.enable`. The generation's `epitaph-firewall/ruleset.nft` comes from the NixOS nftables module. It includes the firewall's `inet nixos-fw` table when the firewall is enabled, the enabled `networking.nftables.tables` and `networking.nftables.ruleset`. On Linux build hosts the usual NixOS ruleset check runs by default. Other hosts can check the structure of the generated file but cannot run the Linux Kernel Library check.
+Compiled activation defaults to nftables. A machine with iptables commands or another firewall backend uses stage 2 and the usual firewall service. The generation's `epitaph-firewall/ruleset.nft` comes from the NixOS nftables module. It includes the firewall's `inet nixos-fw` table when the firewall is enabled, the enabled `networking.nftables.tables` and `networking.nftables.ruleset`. On Linux build hosts the usual NixOS ruleset check runs by default. Other hosts can check the structure of the generated file but cannot run the Linux Kernel Library check.
 
-Replace iptables shell commands in `networking.firewall.extraCommands` and `extraStopCommands` before enabling compiled activation. Use `networking.firewall.extraInputRules`, `extraForwardRules` or `extraReversePathFilterRules` for rules in the firewall's chains. For separate tables use `networking.nftables.tables` so NixOS removes them on reload and stop.
+For a direct boot, replace iptables shell commands in `networking.firewall.extraCommands` and `extraStopCommands`. Use `networking.firewall.extraInputRules`, `extraForwardRules` or `extraReversePathFilterRules` for rules in the firewall's chains. For separate tables use `networking.nftables.tables` so NixOS removes them on reload and stop.
 
 On every boot, even when the activation stamp matches, PID 1 starts `nft -f` directly after activation. While it runs, the manager prepares its filesystems, sockets and unit dependency graph. Before dispatching any unit the manager collects the exit status and logs both output streams. On success it records `nftables.service` as active (exited). Neither firewall service needs a start job. PID 1 saves the generation's deletion commands in `/run/nftables/deletions.nft` so `systemctl reload nftables` and `nixos-rebuild switch` use the normal NixOS service commands. The usual `networking.nftables.flushRuleset` setting still applies. Leave it off to preserve unrelated tables on reload.
 
@@ -331,11 +332,11 @@ Two things are lost on a host that is not Linux. Checks that need a Linux progra
 
 ## The disk
 
-`cargo xtask test nixos` builds `build/<arch>/nixos.img`, a GPT disk with one ext4 partition. It holds the closure of the system under `/nix/store`, the system profile, `/init`, the manager and its `agenix-decrypt` helper under `/usr/lib/epitaph` and the tests. The `nixos` and `server-epitaph` test disks use compiled activation. The two systemd disks use the usual NixOS activation script.
+`cargo xtask test nixos` builds `build/<arch>/nixos.img`, a GPT disk with one ext4 partition. It holds the closure of the system under `/nix/store`, the system profile, `/init`, the manager and its `agenix-decrypt` helper under `/usr/lib/epitaph` and the tests. The `nixos`, `nixos-mixed` and `server-epitaph` test disks use compiled activation. The two systemd disks use the usual NixOS activation script.
 
 On a machine with Nix enabled, xtask also writes the store registration of the whole closure to `/nix-path-registration`. After stage 2 starts the manager, `register-nix-paths.service` imports it with `nix-store --load-db` before the daemon socket opens, then removes the file. The system profile keeps the closure alive across garbage collection. The test machines in `nixos/configuration.nix` disable Nix and skip this step.
 
-The disk carries no kernel. Epitaph starts from its EFI system partition. For `nixos`, `nixos-fallback` and `server-epitaph`, xtask omits the initramfs and supplies these [kernel options](boot.md#root-filesystem-and-pid-1).
+The disk carries no kernel. Epitaph starts from its EFI system partition. For `nixos`, `nixos-fallback`, `nixos-mixed` and `server-epitaph`, xtask omits the initramfs and supplies these [kernel options](boot.md#root-filesystem-and-pid-1).
 
 ```text
 root=LABEL=epitaph-root rw init=/usr/lib/epitaph/init -- --epitaph-activation /nix/var/nix/profiles/system/epitaph-activation
