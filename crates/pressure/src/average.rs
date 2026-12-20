@@ -48,12 +48,19 @@ impl Totals {
         for (cpu, last) in self.last.iter_mut().enumerate() {
             let current = read(cpu);
             held |= current.states;
-            let weight = (current.time(State::NonIdle) - last[STALLS]) / TICK;
+            // A state that holds counts up to the reader's clock, and the
+            // CPU that ends it reads its own clock before it takes the
+            // sequence count: what it records can fall short of what was
+            // read. Time past the most that was read counts once.
+            let grown = |i: usize| current.times[i].saturating_sub(last[i]);
+            let weight = grown(STALLS) / TICK;
             ticks += weight;
             for (i, value) in sum.iter_mut().enumerate() {
-                *value += u128::from(current.times[i] - last[i]) * u128::from(weight);
+                *value += u128::from(grown(i)) * u128::from(weight);
             }
-            *last = current.times;
+            for (last, time) in last.iter_mut().zip(current.times) {
+                *last = (*last).max(time);
+            }
         }
         for (total, value) in self.ns.iter_mut().zip(sum) {
             *total += (value / u128::from(ticks.max(1))) as u64;

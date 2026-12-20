@@ -173,6 +173,18 @@ fn each_busy_cpu_weighs_once() {
 }
 
 #[test]
+fn time_read_past_what_a_cpu_records_counts_once() {
+    // The reader saw a stall go on until its own clock, and the CPU ended
+    // it by an earlier one.
+    let mut total = Totals::new(1);
+    total.collect(|_| stalled(100 * MS, 50 * MS));
+    total.collect(|_| stalled(200 * MS, 40 * MS));
+    assert_eq!(total.time(State::CpuSome), 50 * MS);
+    total.collect(|_| stalled(300 * MS, 90 * MS));
+    assert_eq!(total.time(State::CpuSome), 90 * MS);
+}
+
+#[test]
 fn averaging_clock_does_not_count_itself() {
     let cpu = Cpu::new();
     cpu.change(Flags::NONE, Flags::RUNNING | Flags::ONCPU, 0, true, false);
