@@ -27,11 +27,24 @@ pub struct Plan {
     system_links: Vec<String>,
     persistent: Vec<Entry>,
     volatile: Vec<Entry>,
-    shadow: Shadow,
+    shadow: Option<Shadow>,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    #[serde(default)]
+    pub stage2: bool,
+    #[serde(default)]
+    pub residual: Vec<String>,
     secrets: BTreeMap<String, String>,
     pub agenix: Option<agenix::Agenix>,
     #[serde(default)]
     pub homes: Vec<home::Home>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Step {
+    pub name: String,
+    pub script: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +65,8 @@ pub struct Mount {
 
 #[derive(Deserialize)]
 struct Entry {
+    #[serde(default)]
+    step: String,
     path: String,
     #[serde(flatten)]
     action: Action,
@@ -261,9 +276,9 @@ impl Plan {
     /// The shadow file, with each password hash that lives in a file filled
     /// in. A user whose file is missing or holds no single hash stays locked,
     /// and `problems` says why.
-    fn shadow(&self, problems: &mut Vec<String>) -> io::Result<String> {
+    fn shadow(&self, shadow: &Shadow, problems: &mut Vec<String>) -> io::Result<String> {
         let mut output = String::new();
-        for line in self.shadow.data.lines() {
+        for line in shadow.data.lines() {
             let (user, rest) = line
                 .split_once(':')
                 .ok_or_else(|| invalid("invalid shadow entry"))?;
@@ -314,12 +329,28 @@ impl Plan {
         capabilities: &Capabilities<'_>,
         problems: &mut Vec<String>,
     ) -> io::Result<bool> {
+        self.apply_steps(root, system, digest, capabilities, problems, |_, _| Ok(()))
+    }
+
+    /// Run each snippet at its position in the generation. The caller
+    /// supplies the operations that require the boot environment.
+    pub fn apply_steps(
+        &self,
+        root: &Path,
+        system: &Path,
+        digest: &str,
+        capabilities: &Capabilities<'_>,
+        problems: &mut Vec<String>,
+        mut run: impl FnMut(&Step, &mut Vec<String>) -> io::Result<()>,
+    ) -> io::Result<bool> {
         let stamp = root.join(".epitaph-activation");
         let changed = match fs::read_to_string(&stamp) {
             Ok(old) => old != digest,
             Err(e) if e.kind() == io::ErrorKind::NotFound => true,
             Err(e) => return Err(e),
         };
+        // Bash can change even the persistent files of this generation.
+        let changed = changed || self.steps.iter().any(|s| s.script.is_some());
         let install = |entry: &Entry| {
             entry
                 .apply(root, capabilities)
@@ -327,45 +358,67 @@ impl Plan {
         };
         if changed {
             remove(&stamp)?;
-            // Keep a list of managed leaves. Never sweep unrelated files
-            // such as host keys, machine-id or the machine's configuration.
-            let index = root.join(".epitaph-etc");
-            let names: BTreeSet<_> = self
-                .persistent
-                .iter()
-                .filter(|e| e.path.starts_with("/etc/") && !matches!(e.action, Action::Dir(_)))
-                .map(|e| e.path.as_str())
-                .collect();
-            if index.try_exists()? {
-                let previous: Vec<String> = serde_json::from_slice(&fs::read(&index)?)?;
-                for old in previous {
-                    if old.starts_with("/etc/") && !names.contains(old.as_str()) {
-                        remove(&destination(root, &old)?)?;
+        }
+        let phase = |name: &str, problems: &mut Vec<String>| -> io::Result<()> {
+            if changed {
+                if name == "etc" || self.steps.is_empty() {
+                    self.clean_etc(root)?;
+                }
+                for entry in self.persistent.iter().filter(|e| e.step == name) {
+                    install(entry)?;
+                }
+            }
+            for entry in self.volatile.iter().filter(|e| e.step == name) {
+                install(entry)?;
+            }
+            if let Some(shadow) = &self.shadow {
+                if (name == "users" || self.steps.is_empty())
+                    && (changed || !self.secrets.is_empty())
+                {
+                    let path = destination(root, &shadow.path)?;
+                    let data = self.shadow(shadow, problems)?;
+                    if changed || fs::read_to_string(&path).ok().as_deref() != Some(data.as_str()) {
+                        write(&path, data.as_bytes(), Some(&shadow.owner))?;
                     }
                 }
             }
-            for entry in &self.persistent {
-                install(entry)?;
+            Ok(())
+        };
+        phase("", problems)?;
+        for step in &self.steps {
+            run(step, problems)?;
+            if step.script.is_none() {
+                phase(&step.name, problems)?;
             }
-            write(&index, &serde_json::to_vec(&names)?, None)?;
-        }
-        for entry in &self.volatile {
-            install(entry)?;
         }
         for name in &self.system_links {
             replace(&destination(root, name)?, |tmp| symlink(system, tmp))?;
-        }
-        if changed || !self.secrets.is_empty() {
-            let path = destination(root, &self.shadow.path)?;
-            let shadow = self.shadow(problems)?;
-            if changed || fs::read_to_string(&path).ok().as_deref() != Some(shadow.as_str()) {
-                write(&path, shadow.as_bytes(), Some(&self.shadow.owner))?;
-            }
         }
         if changed {
             write(&stamp, digest.as_bytes(), None)?;
         }
         Ok(changed)
+    }
+
+    // Keep a list of managed leaves. Never sweep unrelated files such as
+    // host keys, machine-id or the machine's configuration.
+    fn clean_etc(&self, root: &Path) -> io::Result<()> {
+        let index = root.join(".epitaph-etc");
+        let names: BTreeSet<_> = self
+            .persistent
+            .iter()
+            .filter(|e| e.path.starts_with("/etc/") && !matches!(e.action, Action::Dir(_)))
+            .map(|e| e.path.as_str())
+            .collect();
+        if index.try_exists()? {
+            let previous: Vec<String> = serde_json::from_slice(&fs::read(&index)?)?;
+            for old in previous {
+                if old.starts_with("/etc/") && !names.contains(old.as_str()) {
+                    remove(&destination(root, &old)?)?;
+                }
+            }
+        }
+        write(&index, &serde_json::to_vec(&names)?, None)
     }
 }
 

@@ -89,7 +89,6 @@ impl Place<'_> {
     fn install(&self) -> io::Result<()> {
         let secret = self.secret;
         fs::set_permissions(&self.temporary, Permissions::from_mode(secret.mode))?;
-        chown(&self.temporary, Some(secret.uid), Some(secret.gid))?;
         fs::rename(&self.temporary, &self.target)
     }
 }
@@ -152,6 +151,18 @@ impl Agenix {
                 return;
             }
         };
+        self.install_generation(root, generation, workers, helper, problems);
+        self.chown(root, generation, problems);
+    }
+
+    pub fn install_generation(
+        &self,
+        root: &Path,
+        generation: u64,
+        workers: usize,
+        helper: &Path,
+        problems: &mut Vec<String>,
+    ) {
         let found = self.identities(root, problems);
         let mut places = Vec::new();
         for secret in &self.secrets {
@@ -180,7 +191,7 @@ impl Agenix {
     }
 
     /// One past the generation the secrets directory names, or 1.
-    fn generation(
+    pub fn generation(
         &self,
         root: &Path,
         mount: impl FnOnce(&Mount) -> io::Result<()>,
@@ -203,10 +214,31 @@ impl Agenix {
         let current = point.join(generation.to_string());
         fs::create_dir_all(&current)?;
         fs::set_permissions(&current, Permissions::from_mode(0o751))?;
-        for directory in [&point, &current] {
-            chown(directory, None, Some(self.keys))?;
-        }
         Ok(generation)
+    }
+
+    /// agenixChown runs after users. Snippets between decryption and
+    /// account creation still see the files as root's.
+    pub fn chown(&self, root: &Path, generation: u64, problems: &mut Vec<String>) {
+        let point = at(root, &self.mount.mount_point);
+        let current = point.join(generation.to_string());
+        for directory in [&point, &current] {
+            if let Err(e) = chown(directory, None, Some(self.keys)) {
+                problems.push(format!("agenix: cannot chown {}: {e}", directory.display()));
+            }
+        }
+        for secret in &self.secrets {
+            let path = if secret.symlink {
+                current.join(&secret.name)
+            } else {
+                at(root, &secret.path)
+            };
+            if let Err(e) = chown(&path, Some(secret.uid), Some(secret.gid)) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    problems.push(format!("agenix: cannot chown {}: {e}", path.display()));
+                }
+            }
+        }
     }
 
     /// The identity files that can be read and are not empty, but for
