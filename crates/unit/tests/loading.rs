@@ -679,7 +679,12 @@ fn fstab_becomes_mounts() {
     assert!(find("data.mount").is_some_and(|text| text.contains("Requires=a.service")));
     assert!(find("local-fs.target.requires/data.mount").is_none());
     assert!(find("remote-fs.target.requires/net.mount").is_some());
-    assert_eq!(problems.len(), 2);
+    assert_eq!(problems, ["too few fields: broken"]);
+    assert!(find("swapfile.swap").is_some_and(|text| text.contains("What=/swapfile")));
+    assert_eq!(
+        find("swap.target.requires/swapfile.swap"),
+        Some("../swapfile.swap")
+    );
     // What is written loads as it is meant.
     let tree = Tree::default();
     for it in &generated {
