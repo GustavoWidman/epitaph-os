@@ -143,6 +143,8 @@
           builtins.unsafeDiscardStringContext (toString kernel.modules);
         imagePackages = [
           pkgs.qemu
+          # The unit tests run the same snapshot builder as the image.
+          pkgs.python3
           bootAssets
           pkgs.dosfstools
           pkgs.mtools
