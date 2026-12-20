@@ -8,6 +8,7 @@ use unit::value::{SIGKILL, SIGTERM};
 
 use super::log::Log;
 use super::paths::unescape;
+use super::Units;
 use crate::sys;
 
 /// How long the last processes have to end by themselves.
@@ -18,7 +19,7 @@ const KEPT: [&str; 5] = ["/", "/proc", "/sys", "/dev", "/run"];
 
 /// Ends every process, unmounts every filesystem and switches the machine
 /// off, or starts it again.
-pub fn end(action: EmergencyAction, log: &mut Log) -> ! {
+pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
     for (signal, patience) in [(SIGTERM, PATIENCE), (SIGKILL, PATIENCE)] {
         if sys::kill(-1, signal).is_err() {
             break;
@@ -30,7 +31,7 @@ pub fn end(action: EmergencyAction, log: &mut Log) -> ! {
     }
     // SAFETY: no pointers.
     unsafe { libc::sync() };
-    unmount_all(log);
+    unmount_all(log, manager);
 
     let (command, what) = match action {
         EmergencyAction::Reboot | EmergencyAction::RebootForce => {
@@ -41,7 +42,7 @@ pub fn end(action: EmergencyAction, log: &mut Log) -> ! {
         }
         _ => (libc::RB_POWER_OFF, "powering off"),
     };
-    log.say(None, 5, what);
+    log.say(manager, None, 5, what);
     // SAFETY: no pointers. The kernel does not return from it, unless it
     // cannot do what it is asked, when nothing is left to do but wait.
     unsafe {
@@ -62,7 +63,7 @@ fn any_left() -> bool {
 
 /// Unmounts what can be, the newest mount first, and makes the root
 /// filesystem read-only, which writes out all it holds.
-fn unmount_all(log: &mut Log) {
+fn unmount_all(log: &mut Log, manager: &Units) {
     // What one mount hides may show once it is gone.
     for _ in 0..4 {
         let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
@@ -80,6 +81,7 @@ fn unmount_all(log: &mut Log) {
     let result = sys::mount("", "/", "", libc::MS_REMOUNT | libc::MS_RDONLY, "");
     if let Err(error) = result {
         log.say(
+            manager,
             None,
             3,
             format!("the root filesystem stays writable: {error}"),

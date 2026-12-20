@@ -301,10 +301,11 @@ impl Entry {
     }
 
     /// Keep manager messages off a busy console, even when forwarding
-    /// journal entries. The console already has the kernel's messages.
-    pub fn show_on_console(&self, status: u8, busy: bool, forward: bool) -> bool {
+    /// journal entries. Only check ownership for a message we would print.
+    /// The console already has the kernel's messages.
+    pub fn show_on_console(&self, status: u8, forward: bool, busy: impl FnOnce() -> bool) -> bool {
         if self.origin == Origin::Manager {
-            !busy && (self.priority <= status || forward)
+            (self.priority <= status || forward) && !busy()
         } else {
             forward && self.transport != Transport::Kernel
         }

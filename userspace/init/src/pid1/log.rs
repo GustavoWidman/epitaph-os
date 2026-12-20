@@ -16,6 +16,7 @@ use unit::name::Name;
 
 use super::sockets::unix;
 use super::writer::Supervisor;
+use super::Units;
 use crate::sys::{self, Sender};
 use journal::handoff::Admission;
 
@@ -31,8 +32,7 @@ pub struct Log {
     /// Entries of the manager's that the console shows: those at least this
     /// important.
     status: u8,
-    /// A running unit uses the manager's console.
-    pub hide_status: bool,
+    console_name: Option<String>,
     /// The console shows every entry.
     echo: bool,
     /// The native socket stays ready while a packet has more records.
@@ -128,7 +128,9 @@ impl Log {
             writer: on("epitaph.journal-writer").then(|| Supervisor::new(true)),
             identity,
             console: console.ok(),
-            hide_status: false,
+            console_name: std::fs::read_to_string("/sys/class/tty/console/active")
+                .ok()
+                .and_then(|names| names.split_whitespace().next_back().map(str::to_owned)),
             status: match on("systemd.show_status") {
                 true => 6,
                 false => 3,
@@ -153,32 +155,35 @@ impl Log {
     }
 
     /// Adds an entry as of this moment.
-    pub(super) fn add(&mut self, record: Record<'_>) {
-        self.submit(record, true);
+    pub(super) fn add(&mut self, manager: &Units, record: Record<'_>) {
+        self.submit(manager, record, true);
     }
 
     /// A storage failure cannot recursively generate more writer traffic.
-    pub fn writer_notice(&mut self, text: String) {
-        self.submit(Entry::manager(None, 4, text).into(), false);
+    pub fn writer_notice(&mut self, manager: &Units, text: String) {
+        self.submit(manager, Entry::manager(None, 4, text).into(), false);
     }
 
-    fn submit(&mut self, mut record: Record<'_>, persist: bool) {
+    fn submit(&mut self, manager: &Units, mut record: Record<'_>, persist: bool) {
         record.entry.clock = sys::clock();
         let policy = self.writer.as_ref().and_then(Supervisor::policy);
         if record.entry.transport == Transport::Kernel && policy.is_some_and(|p| !p.read_kmsg) {
             return;
         }
         let mut forward = |sequence: u64, record: &Record<'_>| {
+            let Some(console) = &mut self.console else {
+                return;
+            };
             let entry = &record.entry;
             let forward =
                 self.echo || policy.is_some_and(|p| p.console && entry.priority <= p.console_level);
-            if entry.show_on_console(self.status, self.hide_status, forward) {
+            if entry.show_on_console(self.status, forward, || {
+                manager.uses_console(self.console_name.as_deref())
+            }) {
                 let mut line = String::new();
                 Output::ShortMonotonic.print(entry, &self.identity, sequence - 1, false, &mut line);
-                if let Some(console) = &mut self.console {
-                    // A console that takes nothing must not hold up the system.
-                    let _ = console.write_all(line.replace('\n', "\r\n").as_bytes());
-                }
+                // A console that takes nothing must not hold up the system.
+                let _ = console.write_all(line.replace('\n', "\r\n").as_bytes());
             }
         };
         if policy.is_some_and(|p| !p.store || record.entry.priority > p.level) {
@@ -194,18 +199,24 @@ impl Log {
     }
 
     /// Adds a message of the manager's own.
-    pub fn say(&mut self, unit: Option<&Name>, priority: u8, text: impl Into<String>) {
+    pub fn say(
+        &mut self,
+        manager: &Units,
+        unit: Option<&Name>,
+        priority: u8,
+        text: impl Into<String>,
+    ) {
         let name: Option<Rc<str>> = unit.map(|unit| unit.as_str().into());
         let text = match unit {
             Some(unit) => format!("{unit}: {}", text.into()),
             None => text.into(),
         };
-        self.add(Entry::manager(name, priority, text).into());
+        self.add(manager, Entry::manager(name, priority, text).into());
     }
 
     /// Takes one message of the kernel's log. Returns whether there may be
     /// more.
-    pub fn read_kernel(&mut self, log: &mut File) -> bool {
+    pub fn read_kernel(&mut self, manager: &Units, log: &mut File) -> bool {
         let length = match log.read(&mut self.buffer) {
             Ok(length) => length,
             // The next one is gone. A read goes on with what is left.
@@ -220,9 +231,14 @@ impl Log {
         let missed = number.saturating_sub(self.kernel_next);
         self.kernel_next = number.saturating_add(1);
         if missed > 0 {
-            self.say(None, 4, format!("missed {missed} messages of the kernel"));
+            self.say(
+                manager,
+                None,
+                4,
+                format!("missed {missed} messages of the kernel"),
+            );
         }
-        self.add(entry.into());
+        self.add(manager, entry.into());
         true
     }
 
@@ -237,6 +253,7 @@ impl Log {
 
     pub fn read_syslog(
         &mut self,
+        manager: &Units,
         socket: &OwnedFd,
         unit_of: &dyn Fn(Pid) -> Option<Name>,
     ) -> Option<usize> {
@@ -253,7 +270,7 @@ impl Log {
                 entry.origin = Origin::Process(sender);
                 entry.unit = self.sender_unit(sender, unit_of);
             }
-            self.add(entry.into());
+            self.add(manager, entry.into());
         }
         Some(message.length)
     }
@@ -262,11 +279,13 @@ impl Log {
     /// the sender exits before the rest of the packet is handled.
     pub fn read_native(
         &mut self,
+        manager: &Units,
         socket: &OwnedFd,
         unit_of: &dyn Fn(Pid) -> Option<Name>,
     ) -> Option<usize> {
         if let Some(mut packet) = self.pending.take() {
             let used = self.next_native(
+                manager,
                 &packet.data[packet.offset..],
                 packet.sender,
                 packet.source,
@@ -306,7 +325,7 @@ impl Log {
                 // Parse the first record in the receive buffer. Only a
                 // multi-record datagram needs storage across turns.
                 let buffer = std::mem::take(&mut self.buffer);
-                let used = self.next_native(&buffer[..length], sender, source, &unit);
+                let used = self.next_native(manager, &buffer[..length], sender, source, &unit);
                 if used < length {
                     self.pending = Some(Packet {
                         data: buffer[used..length].to_vec(),
@@ -329,6 +348,7 @@ impl Log {
 
     fn next_native(
         &mut self,
+        manager: &Units,
         data: &[u8],
         sender: Option<Sender>,
         source: SourceTime,
@@ -342,7 +362,7 @@ impl Log {
             record.entry.origin = Origin::Process(sender);
             record.entry.unit = unit.clone();
         }
-        self.add(record);
+        self.add(manager, record);
         data.len() - rest.len()
     }
 }
@@ -417,7 +437,12 @@ impl Stream {
 
     /// Reads what is there, up to a limit so that others get their turn.
     /// Returns whether more can come.
-    pub fn read(&mut self, log: &mut Log, unit_of: &dyn Fn(Pid) -> Option<Name>) -> bool {
+    pub fn read(
+        &mut self,
+        log: &mut Log,
+        manager: &Units,
+        unit_of: &dyn Fn(Pid) -> Option<Name>,
+    ) -> bool {
         let mut buffer = [0; 16 << 10];
         for _ in 0..16 {
             let message = match sys::receive(&self.socket, &mut buffer) {
@@ -432,7 +457,7 @@ impl Stream {
             let sender = message.sender.filter(|s| s.pid > 0);
             if message.length == 0 || sender != self.sender {
                 let mut valid = true;
-                lines.finish(|text| valid = self.line(text, log));
+                lines.finish(|text| valid = self.line(text, log, manager));
                 if !valid || message.length == 0 {
                     return false;
                 }
@@ -443,7 +468,7 @@ impl Stream {
             }
             let mut valid = true;
             lines.push(&buffer[..message.length], |text| {
-                valid = valid && self.line(text, log);
+                valid = valid && self.line(text, log, manager);
             });
             self.lines = lines;
             if !valid {
@@ -454,7 +479,7 @@ impl Stream {
     }
 
     /// Returns whether the line makes sense where it stands.
-    fn line(&mut self, text: &[u8], log: &mut Log) -> bool {
+    fn line(&mut self, text: &[u8], log: &mut Log, manager: &Units) -> bool {
         if let Some(header) = &mut self.header {
             header.push(String::from_utf8_lossy(text).into_owned());
             if header.len() == StreamHeader::LINES {
@@ -476,6 +501,7 @@ impl Stream {
         let priority = own.map_or(self.priority, |n| (n & 7) as u8);
         if !text.is_empty() && priority <= self.most {
             log.add(
+                manager,
                 Entry {
                     clock: Default::default(),
                     priority,
