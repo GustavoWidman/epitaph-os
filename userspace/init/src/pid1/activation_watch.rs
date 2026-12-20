@@ -1,5 +1,5 @@
-//! Test disks only. Keep the kernel's open events across switch_root and
-//! both execs. Even an interpreter which has already exited leaves an event.
+//! Test disks only. Arm the watch at PID 1 entry or inherit it across
+//! switch_root. Even an interpreter which has already exited leaves an event.
 
 use crate::sys;
 use std::fs;
@@ -8,15 +8,27 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 pub fn arm() -> io::Result<()> {
-    if std::env::args_os().nth(1).as_deref() != Some("--watch-activation".as_ref()) {
-        return Ok(());
-    }
+    let root = match std::env::args_os().nth(1).as_deref() {
+        Some(arg) if arg == "--watch-activation" => "/newroot",
+        Some(arg)
+            if arg == "--epitaph-activation"
+                && std::env::var_os("EPITAPH_ACTIVATION_WATCH").is_none()
+                && std::path::Path::new("/activation-interpreters").try_exists()? =>
+        {
+            ""
+        }
+        _ => return Ok(()),
+    };
     // SAFETY: no pointers. Deliberately inherited across exec.
     let fd = sys::check(unsafe { libc::inotify_init1(libc::IN_NONBLOCK) })?;
-    for name in fs::read_to_string("/newroot/activation-interpreters")?.lines() {
-        let path = sys::c_string(&format!("/newroot/{name}"));
+    for name in fs::read_to_string(format!("{root}/activation-interpreters"))?.lines() {
+        let path = sys::c_string(&format!("{root}/{name}"));
         // SAFETY: path lives through the call.
         sys::check(unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN) })?;
+    }
+    if root.is_empty() {
+        std::env::set_var("EPITAPH_ACTIVATION_WATCH", fd.to_string());
+        return Ok(());
     }
     Err(Command::new("switch_root")
         .args(std::env::args_os().skip(2))
