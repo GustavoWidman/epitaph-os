@@ -1,6 +1,6 @@
 //! Device units from the records udev publishes after applying its rules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -103,20 +103,63 @@ fn record(devices: &mut BTreeMap<Name, Device>, key: &str, data: &str) {
     devices.insert(primary, Device { ready, wants });
 }
 
-/// Rescan after a batch of renames and removals. That also catches an alias
-/// disappearing on a change event with the device still present.
-pub fn snapshot() -> Event {
-    let mut devices = BTreeMap::new();
-    if let Ok(entries) = fs::read_dir(DATA) {
-        for file in entries.flatten() {
-            let key = file.file_name();
-            let Some(key) = key.to_str().filter(|key| !key.starts_with('.')) else {
+/// Keep the names of each tagged record together. Replacing one record
+/// drops its old aliases without dropping another device's claim on a link.
+#[derive(Default)]
+pub struct Database {
+    records: BTreeMap<String, BTreeMap<Name, Device>>,
+}
+
+impl Database {
+    pub fn changed(&mut self, paths: &mut super::Paths) -> Option<Event> {
+        let mut keys = Some(BTreeSet::new());
+        paths
+            .read_with(|name| match name {
+                None => keys = None,
+                Some(name) => {
+                    if let Some(keys) = &mut keys {
+                        keys.insert(name.to_string());
+                    }
+                }
+            })
+            .then(|| self.snapshot(keys))
+    }
+
+    pub fn snapshot(&mut self, keys: Option<BTreeSet<String>>) -> Event {
+        // Enumerate at startup, when the directory appears, or after overflow.
+        let keys = keys.unwrap_or_else(|| {
+            self.records.clear();
+            fs::read_dir(DATA)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        });
+        for key in keys {
+            if key.starts_with('.') {
                 continue;
-            };
-            if let Ok(data) = fs::read_to_string(file.path()) {
-                record(&mut devices, key, &data);
+            }
+            let mut devices = BTreeMap::new();
+            if let Ok(data) = fs::read_to_string(PathBuf::from(DATA).join(&key)) {
+                record(&mut devices, &key, &data);
+            }
+            if devices.is_empty() {
+                self.records.remove(&key);
+            } else {
+                self.records.insert(key, devices);
             }
         }
+        let mut devices = BTreeMap::<Name, Device>::new();
+        for (name, device) in self.records.values().flatten() {
+            devices
+                .entry(name.clone())
+                .and_modify(|other| {
+                    other.ready |= device.ready;
+                    other.wants.extend(device.wants.iter().cloned());
+                })
+                .or_insert_with(|| device.clone());
+        }
+        Event::Udev(devices)
     }
-    Event::Udev(devices)
 }

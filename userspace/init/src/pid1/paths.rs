@@ -108,10 +108,17 @@ impl Paths {
     /// Takes in what happened. Returns whether a path changed that the unit
     /// watches for changes.
     pub fn read(&mut self) -> bool {
+        self.read_with(|_| {})
+    }
+
+    /// Report the names changed inside a watched directory. None indicates
+    /// that the directory itself changed or the queue lost events.
+    pub fn read_with(&mut self, mut changed: impl FnMut(Option<&str>)) -> bool {
         #[repr(C, align(8))]
         struct Buffer([u8; 4096]);
         let mut buffer = Buffer([0; 4096]);
         let mut touched = Vec::new();
+        let mut overflow = false;
         loop {
             let fd = self.inotify.as_raw_fd();
             // SAFETY: the pointer and length are those of `buffer`.
@@ -131,7 +138,19 @@ impl Paths {
                         .read_unaligned()
                 };
                 touched.push(event.wd);
-                at += mem::size_of::<libc::inotify_event>() + event.len as usize;
+                at += mem::size_of::<libc::inotify_event>();
+                let end = at + event.len as usize;
+                if event.mask & libc::IN_Q_OVERFLOW != 0 {
+                    overflow = true;
+                    changed(None);
+                } else if self.targets.iter().any(|&(wd, _)| wd == event.wd) {
+                    let name = buffer.0[at..end]
+                        .split(|&b| b == 0)
+                        .next()
+                        .unwrap_or_default();
+                    changed(std::str::from_utf8(name).ok().filter(|s| !s.is_empty()));
+                }
+                at = end;
             }
         }
         let before = mem::take(&mut self.present);
@@ -143,10 +162,14 @@ impl Paths {
             .collect();
         self.arm();
         self.present = self.look();
-        self.paths.iter().enumerate().any(|(index, (watch, _))| {
-            matches!(watch, Watch::Changed | Watch::Modified)
-                && (hit.contains(&index) || before[index] != self.present[index])
-        })
+        if before != self.present {
+            changed(None);
+        }
+        overflow
+            || self.paths.iter().enumerate().any(|(index, (watch, _))| {
+                matches!(watch, Watch::Changed | Watch::Modified)
+                    && (hit.contains(&index) || before[index] != self.present[index])
+            })
     }
 }
 
