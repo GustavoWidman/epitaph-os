@@ -23,15 +23,18 @@ pub enum File {
     Kill,
     MaxDepth,
     MaxDescendants,
+    Pressure,
     Procs,
     Stat,
     SubtreeControl,
     Threads,
     Type,
     CpuMax,
+    CpuPressure,
     CpuStat,
     CpuWeight,
     CpuWeightNice,
+    IoPressure,
     MemoryCurrent,
     MemoryEvents,
     MemoryEventsLocal,
@@ -39,6 +42,7 @@ pub enum File {
     MemoryMax,
     MemoryOomGroup,
     MemoryPeak,
+    MemoryPressure,
     MemoryReclaim,
     MemoryStat,
     MemorySwapCurrent,
@@ -55,22 +59,25 @@ pub enum File {
 impl File {
     /// Each with its name, by which they are in order, and its permission
     /// bits.
-    const NAMED: [(File, &'static str, u32); 33] = [
+    const NAMED: [(File, &'static str, u32); 37] = [
         (File::Controllers, "cgroup.controllers", 0o444),
         (File::Events, "cgroup.events", 0o444),
         (File::Freeze, "cgroup.freeze", 0o644),
         (File::Kill, "cgroup.kill", 0o200),
         (File::MaxDepth, "cgroup.max.depth", 0o644),
         (File::MaxDescendants, "cgroup.max.descendants", 0o644),
+        (File::Pressure, "cgroup.pressure", 0o644),
         (File::Procs, "cgroup.procs", 0o644),
         (File::Stat, "cgroup.stat", 0o444),
         (File::SubtreeControl, "cgroup.subtree_control", 0o644),
         (File::Threads, "cgroup.threads", 0o644),
         (File::Type, "cgroup.type", 0o644),
         (File::CpuMax, "cpu.max", 0o644),
+        (File::CpuPressure, "cpu.pressure", 0o644),
         (File::CpuStat, "cpu.stat", 0o444),
         (File::CpuWeight, "cpu.weight", 0o644),
         (File::CpuWeightNice, "cpu.weight.nice", 0o644),
+        (File::IoPressure, "io.pressure", 0o644),
         (File::MemoryCurrent, "memory.current", 0o444),
         (File::MemoryEvents, "memory.events", 0o444),
         (File::MemoryEventsLocal, "memory.events.local", 0o444),
@@ -78,6 +85,7 @@ impl File {
         (File::MemoryMax, "memory.max", 0o644),
         (File::MemoryOomGroup, "memory.oom.group", 0o644),
         (File::MemoryPeak, "memory.peak", 0o644),
+        (File::MemoryPressure, "memory.pressure", 0o644),
         (File::MemoryReclaim, "memory.reclaim", 0o200),
         (File::MemoryStat, "memory.stat", 0o444),
         (File::MemorySwapCurrent, "memory.swap.current", 0o444),
@@ -208,7 +216,11 @@ impl<T: Clone> Tree<T> {
             File::Kill | File::MemoryReclaim => return Err(Errno::EINVAL),
             File::MaxDepth => limit(group.max_depth),
             File::MaxDescendants => limit(group.max_descendants),
-            File::Procs
+            File::Pressure
+            | File::CpuPressure
+            | File::MemoryPressure
+            | File::IoPressure
+            | File::Procs
             | File::Threads
             | File::CpuStat
             | File::MemoryCurrent

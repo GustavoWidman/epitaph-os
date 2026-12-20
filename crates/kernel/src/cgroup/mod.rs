@@ -123,8 +123,22 @@ fn members(id: Id, threads: bool) -> String {
     text
 }
 
+fn pressure(id: Id) -> Result<Arc<crate::psi::Monitor>, Errno> {
+    with_tree(|tree| tree.find(id))
+        .and_then(|dir| dir.pressure.clone())
+        .ok_or(Errno::ENODEV)
+}
+
 /// What `file` of group `id` says.
 fn read(id: Id, file: File) -> Result<String, Errno> {
+    if file == File::Pressure {
+        return Ok(if pressure(id)?.enabled() {
+            "1\n"
+        } else {
+            "0\n"
+        }
+        .into());
+    }
     let text = with_tree(|tree| tree.read(id, file))?;
     Ok(text.unwrap_or_else(|| match file {
         File::CpuStat => cpu_stat(id),
@@ -238,6 +252,13 @@ fn write(id: Id, file: File, data: &[u8], doer: &Doer) -> Result<(), Errno> {
     }
     if id == doer.from && id != ROOT && files::delegates() && !file.is_delegated() {
         return Err(Errno::EPERM);
+    }
+    if file == File::Pressure {
+        let value = cgroup::number::int(cgroup::number::trimmed(data)?)?;
+        if !(0..=1).contains(&value) {
+            return Err(Errno::ERANGE);
+        }
+        return pressure(id)?.keep(value == 1);
     }
     let mut account = None;
     let (effect, within) = with_tree(|tree| {

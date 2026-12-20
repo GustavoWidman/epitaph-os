@@ -199,6 +199,7 @@ pub struct Dir {
     id: Id,
     /// The group as the scheduler has it.
     cpu: Arc<sched::Group>,
+    pub(super) pressure: Option<Arc<crate::psi::Monitor>>,
     /// What its memory is charged to while that is counted.
     memory: IrqSpinLock<Option<Arc<Account>>>,
     attributes: Attributes,
@@ -225,10 +226,19 @@ impl Dir {
             })
         };
         let above = above.filter(|above| above.id != ROOT);
+        let cpu = sched::Group::new(id, above.map(|above| above.cpu.clone()));
+        let pressure = sched::pressure::kept().then(|| {
+            if id == ROOT {
+                crate::psi::machine().clone()
+            } else {
+                crate::psi::Monitor::new(id, Some(cpu.clone()))
+            }
+        });
         Arc::new(Dir {
             packets: Once::new(),
             id,
-            cpu: sched::Group::new(id, above.map(|above| above.cpu.clone())),
+            cpu,
+            pressure,
             memory: IrqSpinLock::new(None),
             attributes: Attributes::new(perm, uid, gid),
             xattrs: IrqSpinLock::new(Xattrs::new()),
@@ -261,6 +271,14 @@ impl Dir {
     pub fn count_memory(&self, count: bool, above: Option<Arc<Account>>) -> Option<Arc<Account>> {
         let account = count.then(|| memory::open(self.id, above)).flatten();
         core::mem::replace(&mut *self.memory.lock(), account)
+    }
+
+    fn visible(&self, file: File) -> bool {
+        match file {
+            File::Pressure => self.pressure.is_some(),
+            _ if resource(file).is_some() => self.pressure.as_ref().is_some_and(|p| p.enabled()),
+            _ => true,
+        }
     }
 
     fn file(&self, file: File) -> &Arc<Node> {
@@ -325,7 +343,7 @@ impl Inode for Dir {
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
         let file = File::named(name);
         with_tree(|tree| {
-            if let Some(file) = file.filter(|&file| tree.has(self.id, file)) {
+            if let Some(file) = file.filter(|&file| self.visible(file) && tree.has(self.id, file)) {
                 return Ok(self.file(file).clone() as Arc<dyn Inode>);
             }
             let child = tree.child(self.id, name).ok_or(Errno::ENOENT)?;
@@ -341,7 +359,11 @@ impl Inode for Dir {
         }
         let file = File::named(name);
         let child = with_tree(|tree| {
-            if file.is_some_and(|file| tree.has(self.id, file)) {
+            // Keep names reserved while cgroup.pressure temporarily
+            // hides the resource files.
+            if file.is_some_and(|file| {
+                (self.visible(file) || self.pressure.is_some()) && tree.has(self.id, file)
+            }) {
                 return Err(Errno::EEXIST);
             }
             let child = tree.create(self.id, name, |id| {
@@ -366,18 +388,23 @@ impl Inode for Dir {
     }
 
     fn rmdir(&self, name: &[u8]) -> Result<()> {
-        with_tree(|tree| {
+        let removed = with_tree(|tree| {
             let child = tree.child(self.id, name);
             tree.remove(self.id, name)?;
-            if let Some(child) = child {
+            if let Some(child) = &child {
                 child.cpu.retire();
                 if let Some(account) = child.count_memory(false, None) {
                     memory::close(&account);
                 }
             }
             self.children.fetch_sub(1, Ordering::Relaxed);
-            Ok::<_, Errno>(())
+            Ok::<_, Errno>(child)
         })?;
+        if let Some(child) = removed {
+            if let Some(pressure) = &child.pressure {
+                pressure.remove(child.id);
+            }
+        }
         self.attributes.modified();
         Ok(())
     }
@@ -399,7 +426,7 @@ impl Inode for Dir {
             let files: Vec<&Arc<Node>> = self
                 .files
                 .iter()
-                .filter(|node| tree.has(self.id, node.file))
+                .filter(|node| self.visible(node.file) && tree.has(self.id, node.file))
                 .collect();
             let children: BTreeMap<Id, Vec<u8>> = tree
                 .children(self.id)
@@ -452,6 +479,15 @@ impl Inode for Dir {
     }
 }
 
+fn resource(file: File) -> Option<pressure::Resource> {
+    match file {
+        File::CpuPressure => Some(pressure::Resource::Cpu),
+        File::IoPressure => Some(pressure::Resource::Io),
+        File::MemoryPressure => Some(pressure::Resource::Memory),
+        _ => None,
+    }
+}
+
 /// A file of a group.
 struct Node {
     group: Id,
@@ -485,6 +521,12 @@ impl Inode for Node {
     }
 
     fn open(&self, cred: &Cred) -> Result<Option<Arc<dyn FileOps>>> {
+        if let Some(resource) = resource(self.file) {
+            let monitor = super::pressure(self.group)?;
+            let delegated =
+                self.group != ROOT && delegates() && CgroupNs::current().root() == self.group;
+            return monitor.open(resource, cred, delegated).map(Some);
+        }
         Ok(Some(Arc::new(Opened {
             node: self.this.upgrade().expect("somebody opens it"),
             cred: cred.clone(),
