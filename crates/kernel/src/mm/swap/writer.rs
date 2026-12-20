@@ -105,19 +105,24 @@ fn run() {
             HOPELESS.store(false, Ordering::Relaxed);
         }
         ASKED.store(false, Ordering::Release);
-        let goal = 4 * frame::kept();
-        loop {
-            let free = frame::free_pages();
-            if free >= goal {
-                break;
-            }
-            let want = (goal - free) as u64;
-            if memory::reclaim_files(want) > 0 {
-                continue;
-            }
-            if reclaim(None, want.min(WRITE_AT_ONCE as u64)) == 0 {
-                break;
-            }
+        sched::memory_stall(make_room);
+    }
+}
+
+/// Frees memory until there is room again, or nothing more can go.
+fn make_room() {
+    let goal = 4 * frame::kept();
+    loop {
+        let free = frame::free_pages();
+        if free >= goal {
+            break;
+        }
+        let want = (goal - free) as u64;
+        if memory::reclaim_files(want) > 0 {
+            continue;
+        }
+        if reclaim(None, want.min(WRITE_AT_ONCE as u64)) == 0 {
+            break;
         }
     }
 }

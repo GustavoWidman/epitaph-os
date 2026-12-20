@@ -43,6 +43,7 @@ use super::{
     tlb::{self, Batch, Root, Scope},
     PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
 };
+use crate::sched;
 
 /// The lowest address a mapping may take, Linux's default `mmap_min_addr`.
 pub const MMAP_MIN: u64 = 0x1_0000;
@@ -143,14 +144,19 @@ impl Missing {
     pub fn resolve(&self) -> Result<(), Fault> {
         let (object, index) = match &self.from {
             From::Object(object, index) => (object, *index),
+            // Without a record of which pages were in use when they went,
+            // each that comes back counts as a stall, which under pressure
+            // most are.
             From::Swap(entry) => {
-                return match self.need {
-                    Need::Idle => {
-                        swap_space::wait_idle(*entry);
-                        Ok(())
-                    }
-                    _ => swap_space::read(*entry),
-                };
+                return sched::memory_stall(|| {
+                    sched::io_wait(|| match self.need {
+                        Need::Idle => {
+                            swap_space::wait_idle(*entry);
+                            Ok(())
+                        }
+                        _ => swap_space::read(*entry),
+                    })
+                });
             }
         };
         match self.need {

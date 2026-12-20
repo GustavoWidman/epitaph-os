@@ -37,7 +37,7 @@ use crate::{
     device::{self, Device, What},
     kprintln, log,
     mm::PAGE_SIZE,
-    sched::WaitQueue,
+    sched::{self, WaitQueue},
     sync::{IrqSpinLock, Mutex},
 };
 
@@ -509,7 +509,7 @@ impl Completion {
 
     /// Blocks until every request finished: `EIO` if any failed.
     pub fn wait(&self) -> Result<(), Errno> {
-        self.waiters.wait_until(|| self.is_done().then_some(()));
+        sched::io_wait(|| self.waiters.wait_until(|| self.is_done().then_some(())));
         match self.failed.load(Ordering::Relaxed) {
             true => Err(Errno::EIO),
             false => Ok(()),

@@ -818,8 +818,13 @@ enum Room {
 
 /// Makes room for `pages` more in `short`, which has too little memory:
 /// takes back what it has cached, or else ends a process. `busy` says that
-/// the caller may hold something that others wait for.
+/// the caller may hold something that others wait for. The caller is
+/// stalled on memory meanwhile.
 fn make_room(short: Short, pages: u64, busy: bool) -> Room {
+    sched::memory_stall(|| room_for(short, pages, busy))
+}
+
+fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     short.empty_stocks();
     if short.excess(pages) == 0 {
         return Room::Made;
@@ -933,15 +938,20 @@ pub fn enforce(account: &Account) {
     empty_stocks(account);
     let excess = account.pages().saturating_sub(account.high());
     if excess > 0 {
-        reclaim(Short::Group(account), excess, 0, false);
+        sched::memory_stall(|| reclaim(Short::Group(account), excess, 0, false));
     }
     let _ = relieve(process::current().thread(), Short::Group(account));
 }
 
 /// Slows `thread`, the caller, down for being in a group past
 /// `memory.high`, once the group gave back what it could: by more the
-/// further the group is past it, as Linux does.
+/// further the group is past it, as Linux does. It is stalled on memory
+/// meanwhile.
 fn slow_down(thread: &Thread, account: &Account) {
+    sched::memory_stall(|| slow_down_now(thread, account));
+}
+
+fn slow_down_now(thread: &Thread, account: &Account) {
     const LONGEST: u64 = 2000;
     const SHORTEST: u64 = 10;
 
