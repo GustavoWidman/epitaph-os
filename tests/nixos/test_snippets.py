@@ -37,6 +37,29 @@ class Snippets(unittest.TestCase):
                              [["0"], ["1", "2", "3"]], text)
         self.assertEqual(self.plan("true", "(cd /; exit 0)", "true"), [["0"], ["1"], ["2"]])
 
+    def test_subshell_export(self):
+        self.assertEqual(self.plan("x=one", "y=two", "(export HOME=/var/empty PATH='')", 'echo "$HOME"'),
+                         [["0"], ["1"], ["2"], ["3"]])
+        for text in ('(export z="$x")', "(export x)", "(export x+=more)"):
+            self.assertEqual(self.plan("unrelated=1", "x=one", text, "true"),
+                             [["0"], ["1", "2"], ["3"]], text)
+
+    def test_declarations(self):
+        self.assertEqual(self.plan("x=one", "y=two", 'f() { local z="$y"; echo "$z"; }', "f"),
+                         [["0"], ["1", "2", "3"]])
+        self.assertEqual(self.plan("declare a=1 b=2", 'echo "$c"', "true"),
+                         [["0"], ["1"], ["2"]])
+        self.assertEqual(self.plan("declare a=1 b=2", "true", 'echo "$b"'), [["0", "1", "2"]])
+        for text in ("export x=one", "declare -x x=one"):
+            self.assertEqual(self.plan("unrelated=1", text, "true", "true"),
+                             [["0"], ["1", "2", "3"]], text)
+
+    def test_unknown_declarations(self):
+        for text in ("declare -n ref=value", 'declare "$name=1"', "declare -i value=other",
+                     "declare -p", "declare x[0]=one"):
+            self.assertEqual(self.plan("a=one", "true", text, 'echo "$b"'),
+                             [["0", "1", "2", "3"]], text)
+
     def test_unknown_write(self):
         for text in ('read "$name"', 'printf -v "$name" value'):
             self.assertEqual(self.plan(text, "echo middle", 'echo "$x"', "true"),
