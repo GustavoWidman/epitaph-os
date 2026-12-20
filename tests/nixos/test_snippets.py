@@ -46,3 +46,20 @@ class Snippets(unittest.TestCase):
 
     def test_parse_failure(self):
         self.assertEqual(self.plan("x=true", "echo middle", "if"), [["0", "1", "2"]])
+
+    def test_transitive(self):
+        snippets = [
+            dict(name="first", native=True, text="x=first"),
+            dict(name="second", native=True, text='y="$x"'),
+            dict(name="reader", native=False, text='echo "$y"'),
+            dict(name="alone", native=False, text='echo "$systemConfig"'),
+        ]
+        ordered, _ = groups(snippets, {"reader": "extra", "alone": "extra"})
+        self.assertEqual(ordered, [["first", "second", "reader"], ["alone"]])
+
+    def test_accounts(self):
+        names = ["agenixNewGeneration", "agenixInstall", "users", "agenixChown", "binsh", "etc"]
+        snippets = [dict(name=name, native=True, text="true") for name in names]
+        ordered, reasons = groups(snippets, {"users": "mutable"})
+        self.assertEqual(ordered, [names[:4], ["binsh"], ["etc"]])
+        self.assertEqual(set(reasons), set(names) - {"binsh"})

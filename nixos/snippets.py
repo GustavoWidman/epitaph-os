@@ -221,6 +221,10 @@ def groups(snippets, residual):
     requires Bash when one of its endpoints needs Bash.
     """
     names = [s["name"] for s in snippets]
+    # Even a replacement body that no longer mentions the generation
+    # variable must retire the corresponding native operations together.
+    age = [names.index(key) for key in ("agenixNewGeneration", "agenixInstall", "agenixChown")
+           if key in names]
     states = [effects(s["text"], s["name"] if s["native"] else None) for s in snippets]
     reasons = {k: v for k, v in residual.items() if k in names}
     for name, state in zip(names, states):
@@ -233,6 +237,12 @@ def groups(snippets, residual):
     cuts = set(range(len(names)))
     while True:
         before = len(reasons)
+        if any(names[i] in reasons for i in age):
+            for i in age:
+                reasons.setdefault(names[i], "agenix generation shared with Bash")
+            for i in range(min(age), max(age) + 1):
+                reasons.setdefault(names[i], "between agenix steps")
+            cuts.difference_update(range(min(age) + 1, max(age) + 1))
         if "users" in reasons:
             for name in ("etc", "agenixChown"):
                 if name in names:
