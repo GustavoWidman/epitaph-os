@@ -142,6 +142,10 @@ enum File {
         write: Control,
         ino: u64,
     },
+    Pressure {
+        resource: pressure::Resource,
+        ino: u64,
+    },
     /// A file for root to read, whose openings have operations of their own.
     Own {
         open: Open,
@@ -211,6 +215,7 @@ enum Entry {
     /// A file that takes nothing but writes.
     Trigger(Control),
     Own(Open),
+    Pressure(pressure::Resource),
     NextId(NextId),
     Name(WhichName),
     NetSetting(fn(&Net) -> String, NetControl),
@@ -220,6 +225,11 @@ enum Entry {
 }
 
 impl Table {
+    fn visible(&self, index: usize) -> bool {
+        !matches!(self.entries[index].1, Entry::Dir(table) if core::ptr::eq(table, &system::PRESSURE))
+            || crate::sched::pressure::kept()
+    }
+
     /// The node of entry `index`.
     fn node(&self, index: usize) -> Node {
         match self.entries[index].1 {
@@ -239,6 +249,10 @@ impl Table {
             }),
             Entry::Trigger(write) => Node::File(File::Trigger {
                 write,
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::Pressure(resource) => Node::File(File::Pressure {
+                resource,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::Own(open) => Node::File(File::Own {
@@ -371,6 +385,7 @@ impl Node {
                 File::System { ino, .. }
                 | File::Command { ino, .. }
                 | File::Trigger { ino, .. }
+                | File::Pressure { ino, .. }
                 | File::Own { ino, .. }
                 | File::Limit { ino, .. }
                 | File::NextId { ino, .. }
@@ -404,6 +419,7 @@ impl Node {
             Node::File(File::System { write, .. }) => write.is_some(),
             Node::File(
                 File::Trigger { .. }
+                | File::Pressure { .. }
                 | File::Command { .. }
                 | File::Limit { .. }
                 | File::NextId { .. }
@@ -476,6 +492,7 @@ impl Inode for ProcInode {
             Node::Dir(_) => (0o555, 2),
             Node::File(File::Pid(_, file)) => (pid::permissions(file), 1),
             Node::File(File::NextId { whose, .. }) => (whose.permissions(), 1),
+            Node::File(File::Pressure { .. }) => (0o666, 1),
             Node::File(File::Own { .. }) => (0o400, 1),
             Node::File(File::Trigger { .. }) => (0o200, 1),
             _ if node.writable() => (0o644, 1),
@@ -576,8 +593,11 @@ impl Inode for ProcInode {
         }
     }
 
-    fn open(&self, _cred: &Cred) -> Result<Option<Arc<dyn FileOps>>> {
+    fn open(&self, cred: &Cred) -> Result<Option<Arc<dyn FileOps>>> {
         match self.node {
+            Node::File(File::Pressure { resource, .. }) => {
+                return crate::psi::machine().open(resource, cred, false).map(Some)
+            }
             Node::File(File::Own { open, .. }) => return open().map(Some),
             Node::File(File::Pid(pid, pid::File::Mem)) => {
                 return Ok(Some(Arc::new(pid::open_memory(pid)?)));
@@ -963,17 +983,20 @@ fn table_entry(table: &Table, name: &[u8]) -> Result<Node> {
         .entries
         .iter()
         .position(|(entry, _)| entry.as_bytes() == name)
+        .filter(|&index| table.visible(index))
         .map(|index| table.node(index))
         .ok_or(Errno::ENOENT)
 }
 
 fn table_entries(table: &'static Table) -> impl Iterator<Item = (Vec<u8>, Node)> {
-    (0..table.entries.len()).map(|index| {
-        (
-            table.entries[index].0.as_bytes().to_vec(),
-            table.node(index),
-        )
-    })
+    (0..table.entries.len())
+        .filter(|&i| table.visible(i))
+        .map(|index| {
+            (
+                table.entries[index].0.as_bytes().to_vec(),
+                table.node(index),
+            )
+        })
 }
 
 /// A wall-clock time from nanoseconds since the epoch.
