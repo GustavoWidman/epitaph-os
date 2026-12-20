@@ -30,8 +30,13 @@ pub struct Plan {
     system_links: Vec<String>,
     persistent: Vec<Entry>,
     volatile: Vec<Entry>,
+    // The disk's PID 1 can boot an older profile after a rollback. Those
+    // manifests carry a shadow template and password file paths.
     shadow: Option<Shadow>,
-    accounts: Option<String>,
+    #[serde(default)]
+    secrets: BTreeMap<String, String>,
+    pub accounts: Option<String>,
+    users_fallback: Option<String>,
     #[serde(default)]
     pub steps: Vec<Step>,
     post_boot: Option<Step>,
@@ -39,7 +44,6 @@ pub struct Plan {
     pub stage2: bool,
     #[serde(default)]
     pub residual: Vec<String>,
-    secrets: BTreeMap<String, String>,
     pub agenix: Option<agenix::Agenix>,
     #[serde(default)]
     pub homes: Vec<home::Home>,
@@ -339,7 +343,12 @@ impl Plan {
         capabilities: &Capabilities<'_>,
         problems: &mut Vec<String>,
     ) -> io::Result<bool> {
-        self.apply_steps(root, system, digest, capabilities, problems, |_, _| Ok(()))
+        self.apply_steps(root, system, digest, capabilities, problems, |step, _| {
+            if step.script.is_some() {
+                return Err(invalid("activation script needs a runner"));
+            }
+            Ok(())
+        })
     }
 
     /// Run each snippet at its position in the generation. The caller
@@ -362,16 +371,17 @@ impl Plan {
         // Bash can change even the persistent files of this generation.
         let changed =
             changed || self.post_boot.is_some() || self.steps.iter().any(|s| s.script.is_some());
-        let ids = Lookup::new(root);
-        let install = |entry: &Entry| {
-            entry
-                .apply(root, capabilities, &ids)
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", entry.path)))
-        };
         if changed {
             remove(&stamp)?;
         }
         let phase = |name: &str, problems: &mut Vec<String>| -> io::Result<()> {
+            // Each phase can change the account files, including in Bash.
+            let ids = Lookup::new(root);
+            let install = |entry: &Entry| {
+                entry
+                    .apply(root, capabilities, &ids)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", entry.path)))
+            };
             // Recheck ownership on every boot, even when the generation
             // is unchanged. A local account may have moved to another ID.
             if !changed && self.accounts.is_some() && name == "etc" {
@@ -399,11 +409,6 @@ impl Plan {
             for entry in self.volatile.iter().filter(|e| e.step == name) {
                 install(entry)?;
             }
-            if name == "users" {
-                if let Some(spec) = &self.accounts {
-                    accounts::update(root, spec, problems)?;
-                }
-            }
             if let Some(shadow) = &self.shadow {
                 if (name == "users" || self.steps.is_empty())
                     && (changed || !self.secrets.is_empty())
@@ -422,6 +427,21 @@ impl Plan {
             run(step, problems)?;
             if step.script.is_none() {
                 phase(&step.name, problems)?;
+                if let Some(spec) = self.accounts.as_ref().filter(|_| step.name == "users") {
+                    if let Err(error) = accounts::update(root, spec, problems) {
+                        let Some(script) = &self.users_fallback else {
+                            return Err(error);
+                        };
+                        problems.push(format!(
+                            "native users failed: {error}, running stock users snippet in Bash"
+                        ));
+                        let fallback = Step {
+                            name: step.name.clone(),
+                            script: Some(script.clone()),
+                        };
+                        run(&fallback, problems)?;
+                    }
+                }
             }
         }
         for name in &self.system_links {
@@ -478,6 +498,61 @@ mod tests {
         }
         assert!(serde_json::from_str::<Entry>(r#"{"op":"unknown","path":"/etc"}"#).is_err());
         assert!(destination(Path::new("/"), "/../tmp").is_err());
+    }
+
+    #[test]
+    fn owners_follow_users_and_shell_steps() {
+        let root = std::env::temp_dir().join(format!("activation-owners-{}", std::process::id()));
+        fs::create_dir_all(root.join("etc")).unwrap();
+        let meta = root.metadata().unwrap();
+        let (uid, gid) = (meta.uid(), meta.gid());
+        let account = |name: &str| {
+            fs::write(
+                root.join("etc/passwd"),
+                format!("{name}:x:{uid}:{gid}::/:/bin/sh\n"),
+            )
+            .unwrap();
+            fs::write(root.join("etc/group"), format!("{name}:x:{gid}:\n")).unwrap();
+        };
+        account("early");
+        let spec = root.join("users.json");
+        fs::write(&spec, r#"{"users":false}"#).unwrap();
+        let entry = |name: &str| {
+            json!({"op":"text", "path":format!("/{name}"),
+            "uid":name, "gid":name, "mode":420, "data":"ok", "step":name})
+        };
+        let plan: Plan = serde_json::from_value(json!({
+            "version":1, "mounts":[], "store":[], "parameters":{}, "systemLinks":[],
+            "persistent":[], "volatile":[entry("early"), entry("later"), entry("last")],
+            "accounts":spec, "usersFallback":"stock-users",
+            "steps":[{"name":"early"},{"name":"users"},{"name":"later"},
+                     {"name":"rewrite","script":"rewrite"},{"name":"last"}]
+        }))
+        .unwrap();
+        let mut problems = Vec::new();
+        plan.apply_steps(
+            &root,
+            Path::new("/system"),
+            "digest",
+            &|_, _| panic!(),
+            &mut problems,
+            |step, _| {
+                match step.script.as_deref() {
+                    Some("stock-users") => account("later"),
+                    Some("rewrite") => account("last"),
+                    Some(_) => panic!(),
+                    None => {}
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("running stock users snippet in Bash"));
+        for name in ["early", "later", "last"] {
+            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), "ok");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
