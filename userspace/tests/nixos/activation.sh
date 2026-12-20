@@ -13,6 +13,12 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
     test "$(readlink /init)" = /usr/lib/epitaph/init
     test "$(readlink /run/booted-system)" = "$(readlink /run/current-system)"
     test "$(cat /.epitaph-activation)" = "$(head -1 /run/current-system/epitaph-activation)"
+    report=/run/current-system/epitaph-activation-report
+    test -s "$report"
+    if cut -f2 "$report" | grep -E '^(Bash |stage2$)'; then
+        echo "expected native activation"
+        exit 1
+    fi
     grep -q '/bash$' /activation-interpreters
     grep -q '/perl' /activation-interpreters
     test "$(cat /run/activation-checked)" = clean

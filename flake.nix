@@ -36,6 +36,7 @@
         };
       # The machine of the `nixos` boot, under Epitaph's service manager and,
       # to compare it with, under systemd.
+      mixedTests = [ home-manager.nixosModules.home-manager ./nixos/epitaph.nix ./nixos/mixed-tests.nix ];
       homeTests = [ home-manager.nixosModules.home-manager ./nixos/home-tests.nix ];
       tested = system: arch: modules:
         (nixos {
@@ -201,6 +202,8 @@
         packages = {
           nixos-x86_64 = tested system "x86_64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ]);
           nixos-aarch64 = tested system "aarch64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ]);
+          nixos-x86_64-mixed = tested system "x86_64" mixedTests;
+          nixos-aarch64-mixed = tested system "aarch64" mixedTests;
           nixos-x86_64-systemd = tested system "x86_64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ]);
           nixos-aarch64-systemd = tested system "aarch64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ]);
           nixos-x86_64-server = tested system "x86_64" [ ./nixos/server.nix ];

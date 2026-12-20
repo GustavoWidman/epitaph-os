@@ -18,6 +18,8 @@ use crate::utils::{build_dir, path_as_str};
 pub(crate) enum System {
     /// The small machine under Epitaph's service manager.
     Epitaph,
+    /// A mixture of native and shell activation.
+    Mixed,
     /// The small machine under systemd.
     Systemd,
     /// The server, under systemd.
@@ -27,8 +29,9 @@ pub(crate) enum System {
 }
 
 impl System {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Epitaph,
+        Self::Mixed,
         Self::Systemd,
         Self::Server,
         Self::ServerEpitaph,
@@ -38,6 +41,7 @@ impl System {
     pub(crate) fn suite(self) -> &'static str {
         match self {
             Self::Epitaph => "nixos",
+            Self::Mixed => "nixos-mixed",
             Self::Systemd => "nixos-systemd",
             Self::Server => "server",
             Self::ServerEpitaph => "server-epitaph",
@@ -48,6 +52,7 @@ impl System {
     fn package(self, target: Target) -> String {
         let suffix = match self {
             Self::Epitaph => "",
+            Self::Mixed => "-mixed",
             Self::Systemd => "-systemd",
             Self::Server => "-server",
             Self::ServerEpitaph => "-server-epitaph",
@@ -106,7 +111,12 @@ pub(crate) fn build_test_disk(
         tree.insert("home/reader".into(), Node::directory(0o700));
         tree.insert("home/reader/note".into(), Node::file(0o644, "original"));
     }
-    add_tests(&mut tree, system.suite(), deadline, tests)?;
+    let suite = if system == System::Mixed {
+        System::Epitaph
+    } else {
+        system
+    };
+    add_tests(&mut tree, suite.suite(), deadline, tests)?;
     build_disk(
         target,
         &disk_path(target, system),
