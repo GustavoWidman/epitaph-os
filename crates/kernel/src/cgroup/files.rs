@@ -525,7 +525,9 @@ impl Inode for Node {
             let monitor = super::pressure(self.group)?;
             let delegated =
                 self.group != ROOT && delegates() && CgroupNs::current().root() == self.group;
-            return monitor.open(resource, cred, delegated).map(Some);
+            return monitor
+                .open(resource, cred, crate::psi::Interface::Cgroup { delegated })
+                .map(Some);
         }
         Ok(Some(Arc::new(Opened {
             node: self.this.upgrade().expect("somebody opens it"),

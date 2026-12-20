@@ -105,6 +105,12 @@ pub fn machine() -> &'static Arc<Monitor> {
     MACHINE.call_once(|| Monitor::new(ROOT, None))
 }
 
+/// Root cgroup and procfs share counters but accept different writes.
+pub enum Interface {
+    Proc,
+    Cgroup { delegated: bool },
+}
+
 pub struct Monitor {
     group: Option<Arc<Group>>,
     enabled: AtomicBool,
@@ -240,7 +246,9 @@ impl Monitor {
         let mut interval = u64::MAX;
         for t in data.triggers.iter().filter(|t| t.fast) {
             states |= States::of(t.trigger.limit.state);
-            interval = interval.min(t.trigger.limit.interval());
+            // Accept even a 1 µs window. Floor the wakeup interval at
+            // 1 ms so a sub-microsecond deadline cannot spin the sampler.
+            interval = interval.min(t.trigger.limit.interval().max(1_000_000));
         }
         let watch = self.watch();
         let poll =
@@ -301,14 +309,14 @@ impl Monitor {
         self: &Arc<Self>,
         resource: Resource,
         cred: &Cred,
-        delegated: bool,
+        interface: Interface,
     ) -> Result<Arc<dyn FileOps>> {
         self.live()?;
         Ok(Arc::new(Opened {
             monitor: self.clone(),
             resource,
             text: Text::default(),
-            delegated,
+            interface,
             fast: cred.capable(Capability::SysResource),
             installed: AtomicBool::new(false),
             signal: Arc::new(Signal {
@@ -339,7 +347,7 @@ struct Opened {
     resource: Resource,
     text: Text,
     fast: bool,
-    delegated: bool,
+    interface: Interface,
     installed: AtomicBool,
     signal: Arc<Signal>,
 }
@@ -376,13 +384,17 @@ impl FileOps for Opened {
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize> {
         let mut data = self.monitor.data.lock();
         self.monitor.live()?;
-        if self.delegated {
-            return Err(Errno::EPERM);
-        }
+        let input = match self.interface {
+            Interface::Cgroup { delegated: true } => return Err(Errno::EPERM),
+            Interface::Cgroup { delegated: false } => buf,
+            // Linux psi_write copies at most 32 bytes and replaces the
+            // last byte copied with NUL, even without a line terminator.
+            Interface::Proc => &buf[..buf.len().min(32).saturating_sub(1)],
+        };
         if self.installed.load(Ordering::Relaxed) {
             return Err(Errno::EBUSY);
         }
-        let limit = Threshold::parse(self.resource, buf, self.fast).ok_or(Errno::EINVAL)?;
+        let limit = Threshold::parse(self.resource, input, self.fast).ok_or(Errno::EINVAL)?;
         let at = now();
         let value = if self.fast {
             if self.monitor.enabled() {

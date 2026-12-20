@@ -596,7 +596,9 @@ impl Inode for ProcInode {
     fn open(&self, cred: &Cred) -> Result<Option<Arc<dyn FileOps>>> {
         match self.node {
             Node::File(File::Pressure { resource, .. }) => {
-                return crate::psi::machine().open(resource, cred, false).map(Some)
+                return crate::psi::machine()
+                    .open(resource, cred, crate::psi::Interface::Proc)
+                    .map(Some)
             }
             Node::File(File::Own { open, .. }) => return open().map(Some),
             Node::File(File::Pid(pid, pid::File::Mem)) => {
