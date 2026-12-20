@@ -117,11 +117,11 @@ Add these settings to a machine that imports `nixos/epitaph.nix` and give every 
 }
 ```
 
-The build puts the manifest at `epitaph-activation` in the system profile. On this disk `/init` points straight at the service manager. The initramfs switches to it with `--epitaph-activation`. Before starting units the manager applies the manifest with system calls. The Bash and Perl activation programs stay available to `switch-to-configuration`.
+The build puts the manifest at `epitaph-activation` in the system profile. On this disk `/init` points straight at the service manager. The manager takes the manifest path after `--epitaph-activation`. Before starting units the manager applies the manifest with system calls. The Bash and Perl activation programs stay available to `switch-to-configuration`.
 
 On each boot the manager mounts the special filesystems, makes the links in `/run`, installs the privileged wrappers on their own tmpfs, sets the kernel helper paths and bind mounts the store with `boot.nixStoreMountOpts`. The default store mount is read-only, nodev and nosuid. The build supplies the account databases and the links and copies under `/etc`. The manager installs those and makes the home and state directories when the manifest hash differs from the one in `/.epitaph-activation`. Removing that stamp requests a fresh installation on the next boot. A step that fails goes to the manager's log, the boot goes on, and since no new stamp is written the next boot installs again. `/.epitaph-etc` lists the managed files so a change can remove obsolete entries and leave other files alone.
 
-For a password supplied at boot, set `users.users.<name>.hashedPasswordFile` to the absolute path of a file containing one hash. It must already be readable when the initramfs hands over. Only its path goes into the manifest. The manager reads it even when the stamp matches and replaces `/etc/shadow` if the contents changed. While the file is missing or holds anything but one hash, the user stays locked and the manager's log says why.
+For a password supplied at boot, set `users.users.<name>.hashedPasswordFile` to the absolute path of a file containing one hash. It must already be readable when the manager starts. Only its path goes into the manifest. The manager reads it even when the stamp matches and replaces `/etc/shadow` if the contents changed. While the file is missing or holds anything but one hash, the user stays locked and the manager's log says why.
 
 An extra `system.activationScripts` entry fails the build by name. For work that can wait until after `multi-user.target`, list the snippet by name in `boot.epitaph.compiled.afterBoot`. The listed snippets run together once in `epitaph-after-boot.service`, in dependency order. Nothing starting before that target can depend on their effects.
 
@@ -213,7 +213,15 @@ Two things are lost on a host that is not Linux. Checks that need a Linux progra
 
 On a machine with Nix enabled, xtask also writes the store registration of the whole closure to `/nix-path-registration`. After stage 2 starts the manager, `register-nix-paths.service` imports it with `nix-store --load-db` before the daemon socket opens, then removes the file. The system profile keeps the closure alive across garbage collection. The test machines in `nixos/configuration.nix` disable Nix and skip this step.
 
-The disk carries no kernel. Epitaph starts from its EFI system partition and Linux by QEMU's `-kernel`, both with the disk boot's initramfs, which mounts the partition `root=` names and runs `switch_root` to `/init`. On a NixOS disk the initramfs moves `/proc`, `/sys`, `/dev` and `/run` into the new root before the switch. With compiled activation off, `/init` links to the profile’s stage 2. Stage 2 reads `/proc/cmdline` before it checks for `/proc/1`, whose presence tells it that stage 1 has set up all the early mounts. It then activates the system and starts the service manager.
+The disk carries no kernel. Epitaph starts from its EFI system partition. For `nixos`, `nixos-fallback` and `server-epitaph`, xtask omits the initramfs and supplies these [kernel options](boot.md#root-filesystem-and-pid-1).
+
+```text
+root=LABEL=epitaph-root rw init=/usr/lib/epitaph/init -- --epitaph-activation /nix/var/nix/profiles/system/epitaph-activation
+```
+
+The kernel mounts the disk and devtmpfs, then runs the manager directly. The manager mounts `/proc` first to discover existing mounts, applies the manifest's special filesystems in dependency order and creates the descriptor links under `/dev`. The compiled test machines declare a tmpfs at `fileSystems."/tmp"`, which supplies `tmp.mount` through the usual fstab generator. On other machines the NixOS configuration decides whether `/tmp` has a separate mount.
+
+Linux starts through QEMU's `-kernel` with the disk initramfs. Epitaph also uses that initramfs for the other disk boots. It mounts the partition `root=` names and runs `switch_root` to `/init`. On a NixOS disk the initramfs moves `/proc`, `/sys`, `/dev` and `/run` into the new root before the switch. With compiled activation off, `/init` links to the profile’s stage 2. Stage 2 reads `/proc/cmdline` before it checks for `/proc/1`, whose presence tells it that stage 1 has set up all the early mounts. It then activates the system and starts the service manager.
 
 With `nixos/epitaph.nix`, xtask puts the machine's [translator](translators.md) at `/usr/lib/epitaph/translator` beside the manager. On Epitaph the manager registers it before starting services, so an aarch64 machine can run x86_64 programs and an x86_64 machine can run aarch64 programs. Dynamically linked programs still need their own loader and libraries. On Linux the manager skips registration.
 
@@ -246,7 +254,7 @@ The same on the Mac's own CPUs, under Apple's hypervisor, aarch64, median of fiv
 | Epitaph's | 146 ms | 350 ms |
 | systemd | 234 ms | 491 ms |
 
-The time includes mounting the root in the initramfs and NixOS's activation, which are the same for both service managers.
+These measurements include the disk initramfs and NixOS activation on both kernels.
 
 Two settings keep systemd from waiting for two more seconds. `SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST` in `nixos/configuration.nix` lets it handle the mounts of a boot without a pause. `systemd.tty.term.console=dumb`, which xtask puts on the command line of its boots, says that nobody answers on the serial console. Without it systemd asks the terminal for its type and size three times, for a third of a second each.
 
