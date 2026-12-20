@@ -988,7 +988,7 @@ impl<F: Files> Manager<F> {
         }
     }
 
-    fn main_exited(&mut self, unit: UnitId, exit: Exit, starved: bool) {
+    pub(super) fn main_exited(&mut self, unit: UnitId, exit: Exit, starved: bool) {
         let service = self.service(unit);
         let kind = service.kind;
         let index = self.service_state(unit).command;

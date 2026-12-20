@@ -210,7 +210,7 @@ pub enum Action {
     ManagedOomUpdate(UnitId),
     /// True before rereading the unit files and false once done.
     Reloading(bool),
-    /// Answered by [`Event::Spawned`].
+    /// Answered by [`Event::Spawned`] or [`Event::OneshotFinished`].
     Spawn(Box<Spawn>),
     /// Move existing processes. A scope start waits for Adopted, an explicit
     /// attachment also carries the client waiting for its reply.
@@ -462,6 +462,11 @@ pub enum Event {
     },
     ResetFailed(Vec<Name>),
     DaemonReload,
+    /// The executor ran a oneshot's main command in process.
+    OneshotFinished {
+        unit: UnitId,
+        success: bool,
+    },
     Spawned {
         unit: UnitId,
         role: Role,
@@ -810,6 +815,9 @@ impl<F: Files> Manager<F> {
                 self.actions.push(Action::Reloading(true));
                 self.reload_files();
                 self.actions.push(Action::Reloading(false));
+            }
+            Event::OneshotFinished { unit, success } => {
+                self.main_exited(unit, Exit::Status(i32::from(!success)), false);
             }
             Event::Spawned { unit, role, pid } => self.spawned(unit, role, pid),
             Event::Executed { unit, pid } => self.service_executed(unit, pid),
