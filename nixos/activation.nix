@@ -83,14 +83,14 @@ let
   afterBootScript = (options.system.userActivationScripts.apply (lib.listToAttrs ordered)).script;
 
   # Owners and groups are names or numbers, as chown takes them.
-  identity = attrs: name: if builtins.match "[0-9]+" name != null then lib.toIntBase10 name
-    else if attrs ? ${name} then name else null;
+  identity = accounts: name: if builtins.match "[0-9]+" name != null then lib.toIntBase10 name
+    else if lib.any (a: a.name == name) accounts then name else null;
   age = config.age;
   secrets = map (s: {
     inherit (s) name path symlink mode;
     file = "${s.file}";
-    uid = identity (lib.filterAttrs (_: u: u.enable) config.users.users) s.owner;
-    gid = identity config.users.groups s.group;
+    uid = identity users s.owner;
+    gid = identity groups s.group;
     inherit (s) owner group;
   }) (lib.filter (s: s.enable) (lib.attrValues age.secrets));
   agenix = options ? age.secrets && scripts ? agenixInstall;
@@ -165,10 +165,10 @@ let
     }) users ++ map (g: {
       assertion = g.gid != null;
       message = "Compiled activation requires a fixed GID for ${g.name}.";
-    }) groups ++ lib.concatMap (s: lib.optional (s.uid == null && !(config.users.users.${s.owner}.enable or false)) {
+    }) groups ++ lib.concatMap (s: lib.optional (s.uid == null) {
       assertion = false;
       message = "Compiled activation can't find the owner '${s.owner}' of agenix secret '${s.name}'. Declare the user or give a numeric ID.";
-    } ++ lib.optional (s.gid == null && !(config.users.groups ? ${s.group})) {
+    } ++ lib.optional (s.gid == null) {
       assertion = false;
       message = "Compiled activation can't find the group '${s.group}' of agenix secret '${s.name}'. Declare the group or give a numeric ID.";
     }) (lib.optionals agenix secrets) ++ lib.concatMap (name: map (d: {
