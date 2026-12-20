@@ -235,3 +235,29 @@ fn interchange() {
     }
     fs::remove_dir_all(temp).unwrap();
 }
+
+#[test]
+fn identity_follows_the_fat32_root_instead_of_the_boot_label() {
+    let mut boot = [0; 512];
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = 1;
+    boot[14] = 1;
+    boot[16] = 1;
+    boot[19] = 8;
+    boot[21] = 0xf8;
+    boot[36] = 1;
+    boot[44] = 2;
+    boot[66] = 0x29;
+    boot[67..71].copy_from_slice(&0x1234abcdu32.to_le_bytes());
+    boot[71..82].copy_from_slice(b"OLD NAME   ");
+    boot[510..].copy_from_slice(&[0x55, 0xaa]);
+    let mut image = vec![0; 4096];
+    image[520] = 4;
+    image[1024..1536].fill(0xe5);
+    image[2048..2060].copy_from_slice(b"NEW NAME   \x08");
+    let data = Memory(RefCell::new(image));
+    let probe = || fat::identity(&boot, (&data).bytes(), 512, |at, buf| (&data).read(at, buf));
+    assert_eq!(probe(), Ok((0x1234abcd, *b"NEW NAME   ")));
+    data.0.borrow_mut()[2048] = 0;
+    assert_eq!(probe(), Ok((0x1234abcd, [0; 11])));
+}
