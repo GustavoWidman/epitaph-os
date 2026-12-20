@@ -216,6 +216,13 @@ impl Session {
             disks = null_drive_args(boot.target);
             disks.extend(RNG_ARGS.map(str::to_string));
         }
+        if image == Image::Services && boot.expected.iter().any(|name| name == "services::swap") {
+            // The services root is an initramfs. Give mkswap a scratch
+            // device before the firmware disk, just as in the swap boot.
+            let swap = work_dir.join("swap.img");
+            blank_file(&swap, 16 << 20)?;
+            disks = drive_args(boot.target, DiskDevice::VirtioBlk, &[data_drive(&swap)])?;
+        }
         if let Some(disk) = image.disk_path(boot.target) {
             let disk = copy_disk(boot, &disk, work_dir)?;
             let mut etc = image.etc(&boot.expected);
