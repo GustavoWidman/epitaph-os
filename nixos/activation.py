@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 
+from agenix import compile_agenix
 from sysctl import compile_sysctl
 from tmpfiles import check_mount, compile_rules
 
@@ -204,10 +205,11 @@ for entry in persistent + volatile:
         seen.add(entry["path"])
 tmpfiles = compile_rules(Path(spec["etc"]).parent, Path(spec["vendorTmpfiles"]),
                          spec["runtimeTmpfiles"], spec["architecture"], uids, gids, late_mounts)
+agenix = spec["agenix"] and compile_agenix(spec["agenix"], late_mounts, Path("agenix-mode"))
 sysctl = compile_sysctl(Path(spec["etc"]).parent, Path(spec["vendorSysctl"]),
                         spec["runtimeSysctl"], spec["sysctl"], persistent)
 plan = dict(version=1, sysctl=sysctl, tmpfiles=tmpfiles, persistent=persistent, volatile=volatile, mounts=mounts,
-            store=spec["store"], parameters=parameters, shadow=shadow, secrets=secrets,
+            store=spec["store"], parameters=parameters, shadow=shadow, secrets=secrets, agenix=agenix,
             systemLinks=["/run/current-system", "/run/booted-system"])
 data = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
 Path(sys.argv[2]).write_bytes(hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
