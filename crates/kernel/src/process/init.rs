@@ -15,23 +15,22 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, User},
-    exec, fs, inotify, log,
+    cmdline, exec, fs, inotify, log,
     mm::paging::MapError,
     namespace::{Identity, Namespaces},
     percpu::CpuSet,
     sched::{self, Task},
 };
 
-const INIT_PATH: &[u8] = b"/init";
 const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 
-/// Mounts the root filesystem and starts `/init` as pid 1 on a new task,
+/// Mounts the root filesystem and starts PID 1 on a new task,
 /// with descriptors 0, 1 and 2 open on the console. As on Linux, the
 /// console is nobody's controlling terminal until a session leader asks
 /// for it with `TIOCSCTTY`.
 pub fn start_init() {
     work::start_orphans();
-    let vfs = fs::init();
+    let (vfs, rdinit) = fs::init();
     inotify::init();
     let number = pid::allocate().expect("no process has taken an id");
     debug_assert_eq!(number.get(), 1);
@@ -53,7 +52,9 @@ pub fn start_init() {
         }
     }
     let namespaces = Namespaces::initial(vfs.mounts().clone());
-    match orphan(&number, files, fs_context, namespaces, run_init) {
+    match orphan(&number, files, fs_context, namespaces, move || {
+        run_init(rdinit)
+    }) {
         Ok((process, task)) => {
             process.publish();
             process.threads.lock().push(task.clone());
@@ -104,10 +105,17 @@ pub(crate) fn orphan(
     Ok((process, task))
 }
 
-fn run_init() -> sched::Next {
-    execute(vec![INIT_PATH.to_vec()], &INIT_ENV, |result| {
+fn run_init(rdinit: Option<&'static str>) -> sched::Next {
+    let path = rdinit
+        .or_else(|| cmdline::value("init"))
+        .unwrap_or("/sbin/init");
+    let mut arguments = vec![path.as_bytes().to_vec()];
+    if rdinit.is_none() {
+        arguments.extend(cmdline::init_args(cmdline::text()).map(|arg| arg.as_bytes().to_vec()));
+    }
+    execute(arguments, &INIT_ENV, |result| {
         if let Err(err) = result {
-            log!(Emergency, "Epitaph init failed: cannot run /init: {err:?}");
+            log!(Emergency, "Epitaph init failed: cannot run {path}: {err:?}");
         }
     })
 }

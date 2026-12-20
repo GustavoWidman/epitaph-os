@@ -44,7 +44,7 @@ use crate::{
 pub use cache::Cache;
 pub use file::BlockFile;
 use partition::partitions;
-pub use partition::Partition;
+pub use partition::{uuid, Partition};
 
 /// The unit sectors are counted in, whatever the disk's logical block is.
 pub const SECTOR_SIZE: u64 = 512;
