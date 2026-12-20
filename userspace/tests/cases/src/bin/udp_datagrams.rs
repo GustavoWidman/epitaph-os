@@ -80,11 +80,26 @@ fn cork(any: SocketAddr) {
     empty();
 }
 
+/// A program can bind one socket before it knows it wants a second.
+fn share_after_bind(any: SocketAddr) {
+    let family = if any.is_ipv4() { AF_INET } else { AF_INET6 };
+    for option in [SO_REUSEPORT, SO_REUSEADDR] {
+        let first = must(UdpSocket::bind(any), "first bind");
+        let second = must(socket(family, SOCK_DGRAM), "second socket");
+        must(set_int(&second, SOL_SOCKET, option, 1), "reuse before bind");
+        let addr = addr_of(&first);
+        must_fail(bind(&second, addr), EADDRINUSE, "port still exclusive");
+        must(set_int(&first, SOL_SOCKET, option, 1), "reuse after bind");
+        must(bind(&second, addr), "sharing the port");
+    }
+}
+
 fn main() {
     for any in [
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
     ] {
+        share_after_bind(any);
         cork(any);
         let a = must(UdpSocket::bind(any), &format!("bind to {any}"));
         let b = must(UdpSocket::bind(any), &format!("bind to {any}"));

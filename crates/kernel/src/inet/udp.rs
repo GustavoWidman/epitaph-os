@@ -915,7 +915,16 @@ impl UdpSocket {
         let mut state = self.state.lock();
         state.local_path = None;
         let id = state.options.stamps.id();
+        let reuse = (state.options.reuseaddr, state.options.reuseport);
         change(&mut state.options);
+        // A program can decide to share a port after binding it. Both
+        // bind and receive look at the copy in the port table.
+        let current = (state.options.reuseaddr, state.options.reuseport);
+        if let Some(local) = state.local.filter(|_| current != reuse) {
+            let _ = self.net.inet.udp.update(local.port(), self, |entry| {
+                (entry.reuseaddr, entry.reuseport) = current;
+            });
+        }
         if !id && state.options.stamps.id() {
             state.next_id = 0;
         }
