@@ -316,6 +316,7 @@ impl Session {
             // For udev to name. What its services ask of the world would
             // leave the host otherwise.
             Image::Nixos
+            | Image::NixosFallback
             | Image::NixosLogin
             | Image::NixosSystemd
             | Image::Server
@@ -388,7 +389,9 @@ impl Session {
         // Enable the private writer only in the manager test fixtures.
         let journal = matches!(
             boot.kind,
-            BootKind::Image(Image::Services | Image::Nixos | Image::ServerEpitaph)
+            BootKind::Image(
+                Image::Services | Image::Nixos | Image::NixosFallback | Image::ServerEpitaph
+            )
         )
         .then(|| "epitaph.journal-writer=1".to_string());
         let options = options

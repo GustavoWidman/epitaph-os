@@ -34,10 +34,37 @@ guards() {
     ping -c 1 -W 2 10.91.0.2 > /dev/null || fail "$1: the answer to a ping is lost"
 }
 
+if [ "${1:-}" = fallback ]; then
+    systemctl is-failed nftables
+    systemctl is-active systemd-udevd
+    nft list table inet epitaph-fallback
+    ! nft list table inet conflict 2>/dev/null || fail "partial transaction"
+    connects 80 || fail "loopback blocked"
+    ping -c 1 -W 2 10.91.0.2 > /dev/null || fail "fallback blocked a reply"
+    ! limit=0.5 connects 80 "$over" || fail "fallback exposed port 80"
+    ! systemctl start nftables || fail "conflicting rules accepted on retry"
+    nft list table inet epitaph-fallback
+    # A repaired start should remove the fallback in the same batch.
+    rm /etc/test-firewall-conflict.nft
+    systemctl start nftables
+    ! nft list table inet epitaph-fallback 2>/dev/null || fail "fallback survived repair"
+    guards "repaired firewall"
+    exit 0
+fi
+
 compiled() { [ "$(cat /etc/test-suite)" = nixos ]; }
 if compiled; then
+    grep -q 'hook input .*policy drop' /run/activation-firewall
     systemctl is-active nftables
     guards "nftables at boot"
+    # The first live reload must replace the boot rules and preserve
+    # tables owned by other programs.
+    nft add table inet unrelated
+    nft delete table inet nixos-fw
+    systemctl reload nftables
+    nft list table inet unrelated
+    nft delete table inet unrelated
+    guards "nftables after reload"
     systemctl stop nftables
     connects 8081 "$over" || fail "the firewall outlived nftables.service"
     systemctl start firewall
