@@ -1,6 +1,7 @@
 //! The file operations of a compiled NixOS generation. Mounts and extended
 //! attributes are supplied by PID 1 so the same installer runs in host tests.
 
+pub mod agenix;
 pub mod prefetch;
 pub mod sysctl;
 
@@ -27,6 +28,7 @@ pub struct Plan {
     volatile: Vec<Entry>,
     shadow: Shadow,
     secrets: BTreeMap<String, String>,
+    pub agenix: Option<agenix::Agenix>,
 }
 
 #[derive(Deserialize)]

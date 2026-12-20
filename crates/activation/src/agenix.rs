@@ -1,0 +1,383 @@
+//! The secrets of agenix's NixOS module, installed as its activation
+//! snippets install them: a new numbered generation on a memory filesystem,
+//! one `age --decrypt` per secret, and the secrets directory pointed at the
+//! generation. The build resolved every name, mode and path.
+
+use crate::{remove, replace, Mount};
+use serde::Deserialize;
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io;
+use std::os::unix::fs::{chown, symlink, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Agenix {
+    pub mount: Mount,
+    age: String,
+    identities: Vec<String>,
+    secrets_dir: String,
+    locale: String,
+    /// The group of the mount point and of each generation.
+    keys: u32,
+    secrets: Vec<Secret>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Secret {
+    name: String,
+    file: String,
+    path: String,
+    symlink: bool,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+/// A decryption under way.
+struct Job<'a> {
+    secret: &'a Secret,
+    target: PathBuf,
+    temporary: PathBuf,
+    child: io::Result<Child>,
+}
+
+/// `path` of the installed system, under `root`.
+fn at(root: &Path, path: &str) -> PathBuf {
+    root.join(path.trim_start_matches('/'))
+}
+
+fn parent(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(parent) => fs::create_dir_all(parent),
+        None => Ok(()),
+    }
+}
+
+impl Agenix {
+    /// Decrypt each secret with at most `workers` at once and wait for all
+    /// of them. As with agenix, a secret that fails stays absent while the
+    /// others go on, and `problems` says why. `mount` puts the filesystem of
+    /// `self.mount` in place unless it already is.
+    pub fn install(
+        &self,
+        root: &Path,
+        workers: usize,
+        mount: impl FnOnce(&Mount) -> io::Result<()>,
+        problems: &mut Vec<String>,
+    ) {
+        let generation = match self.generation(root, mount, problems) {
+            Ok(generation) => generation,
+            Err(error) => {
+                problems.push(format!("agenix: cannot make a new generation: {error}"));
+                return;
+            }
+        };
+        let identities = self.identities(root, problems);
+        let mut running = VecDeque::new();
+        for secret in &self.secrets {
+            if running.len() >= workers.max(1) {
+                self.finish(root, running.pop_front().unwrap(), problems);
+            }
+            match self.start(root, generation, secret, &identities) {
+                Ok(job) => running.push_back(job),
+                Err(error) => {
+                    problems.push(format!("agenix: cannot decrypt {}: {error}", secret.name));
+                    self.link(root, secret, problems);
+                }
+            }
+        }
+        while let Some(job) = running.pop_front() {
+            self.finish(root, job, problems);
+        }
+        let point = Path::new(&self.mount.mount_point);
+        let current = point.join(generation.to_string());
+        if let Err(error) = replace(&at(root, &self.secrets_dir), |tmp| symlink(&current, tmp)) {
+            problems.push(format!("agenix: cannot link {}: {error}", self.secrets_dir));
+        }
+        if generation > 1 {
+            let old = at(root, &self.mount.mount_point).join((generation - 1).to_string());
+            match fs::remove_dir_all(old) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    problems.push(format!("agenix: cannot remove the old generation: {error}"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// One past the generation the secrets directory names, or 1.
+    fn generation(
+        &self,
+        root: &Path,
+        mount: impl FnOnce(&Mount) -> io::Result<()>,
+        problems: &mut Vec<String>,
+    ) -> io::Result<u64> {
+        let previous = fs::read_link(at(root, &self.secrets_dir))
+            .ok()
+            .and_then(|link| link.file_name()?.to_str()?.parse::<u64>().ok())
+            .unwrap_or(0);
+        let generation = previous + 1;
+        let point = at(root, &self.mount.mount_point);
+        fs::create_dir_all(&point)?;
+        if let Err(error) = mount(&self.mount) {
+            let place = &self.mount.mount_point;
+            problems.push(format!("agenix: cannot mount {place}: {error}"));
+        }
+        // Set the mode on what is mounted too, as not every ramfs takes
+        // the mode option.
+        fs::set_permissions(&point, Permissions::from_mode(0o751))?;
+        let current = point.join(generation.to_string());
+        fs::create_dir_all(&current)?;
+        fs::set_permissions(&current, Permissions::from_mode(0o751))?;
+        for directory in [&point, &current] {
+            chown(directory, None, Some(self.keys))?;
+        }
+        Ok(generation)
+    }
+
+    /// The identity files that can be read and are not empty.
+    fn identities(&self, root: &Path, problems: &mut Vec<String>) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for identity in &self.identities {
+            let path = at(root, identity);
+            let size = fs::metadata(&path).map(|m| (m.is_file(), m.len()));
+            if !size.as_ref().is_ok_and(|(file, _)| *file) {
+                problems.push(format!("agenix: identity {identity} is not present"));
+            }
+            if size.is_ok_and(|(_, len)| len > 0) && File::open(&path).is_ok() {
+                found.push(path);
+            }
+        }
+        if found.is_empty() {
+            problems.push("agenix: no readable identities found".into());
+        }
+        found
+    }
+
+    fn default_path(&self, secret: &Secret) -> bool {
+        secret.path == format!("{}/{}", self.secrets_dir, secret.name)
+    }
+
+    fn start<'a>(
+        &self,
+        root: &Path,
+        generation: u64,
+        secret: &'a Secret,
+        identities: &[PathBuf],
+    ) -> io::Result<Job<'a>> {
+        let target = if secret.symlink {
+            let point = at(root, &self.mount.mount_point);
+            point.join(generation.to_string()).join(&secret.name)
+        } else {
+            at(root, &secret.path)
+        };
+        let mut temporary = target.clone().into_os_string();
+        temporary.push(".tmp");
+        let temporary = PathBuf::from(temporary);
+        parent(&target)?;
+        if !self.default_path(secret) {
+            parent(&at(root, &secret.path))?;
+        }
+        if !Path::new(&secret.file).is_file() {
+            let file = &secret.file;
+            return Err(io::Error::other(format!("{file} does not exist")));
+        }
+        // agenix decrypts under umask u=r,g=,o=. Making the file first
+        // keeps it private just the same while age writes to it.
+        remove(&temporary)?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&temporary)?;
+        let mut age = Command::new(&self.age);
+        age.arg("--decrypt");
+        for identity in identities {
+            age.arg("-i").arg(identity);
+        }
+        let child = age
+            .arg("-o")
+            .arg(&temporary)
+            .arg(&secret.file)
+            .env("LANG", &self.locale)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn();
+        Ok(Job {
+            secret,
+            target,
+            temporary,
+            child,
+        })
+    }
+
+    fn finish(&self, root: &Path, job: Job<'_>, problems: &mut Vec<String>) {
+        let Job {
+            secret,
+            target,
+            temporary,
+            child,
+        } = job;
+        let installed = child.and_then(Child::wait_with_output).and_then(|output| {
+            if !output.status.success() {
+                let message = String::from_utf8_lossy(&output.stderr);
+                let message = message.trim().replace('\n', "; ");
+                return Err(io::Error::other(format!(
+                    "age {}: {message}",
+                    output.status
+                )));
+            }
+            fs::set_permissions(&temporary, Permissions::from_mode(secret.mode))?;
+            chown(&temporary, Some(secret.uid), Some(secret.gid))?;
+            fs::rename(&temporary, &target)
+        });
+        if let Err(error) = installed {
+            let _ = remove(&temporary);
+            problems.push(format!("agenix: cannot decrypt {}: {error}", secret.name));
+        }
+        self.link(root, secret, problems);
+    }
+
+    /// agenix makes the link whether or not the secret could be decrypted.
+    fn link(&self, root: &Path, secret: &Secret, problems: &mut Vec<String>) {
+        if !secret.symlink || self.default_path(secret) {
+            return;
+        }
+        let source = Path::new(&self.secrets_dir).join(&secret.name);
+        if let Err(error) = replace(&at(root, &secret.path), |tmp| symlink(&source, tmp)) {
+            problems.push(format!("agenix: cannot link {}: {error}", secret.path));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::MetadataExt;
+
+    // Records each call and copies its input, unless that says "bad". The
+    // output must already be there, private, and root could write to it.
+    const AGE: &str = r#"#!/bin/sh
+echo "$LANG $*" >> "${0%/*}/calls"
+while [ $# -gt 1 ]; do
+    [ "$1" = -o ] && { out=$2; shift; }
+    shift
+done
+[ "$(cat "$1")" = bad ] && { echo "age: error: no identity matched" >&2; exit 1; }
+[ -f "$out" ] && [ ! -w "$out" ] || exit 2
+chmod u+w "$out" && cat "$1" > "$out"
+"#;
+
+    #[test]
+    fn generations() {
+        let root = std::env::temp_dir().join(format!("agenix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("keys")).unwrap();
+        fs::create_dir_all(root.join("run")).unwrap();
+        let meta = root.metadata().unwrap();
+        let (uid, gid) = (meta.uid(), meta.gid());
+        let age = root.join("age");
+        fs::write(&age, AGE).unwrap();
+        fs::set_permissions(&age, Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("keys/one"), "key").unwrap();
+        fs::write(root.join("keys/empty"), "").unwrap();
+        for (name, data) in [("default", "first"), ("copied", "second"), ("bad", "bad")] {
+            fs::write(root.join(format!("{name}.age")), data).unwrap();
+        }
+        let file = |name: &str| root.join(format!("{name}.age"));
+        let secret = |name: &str, path: &str, symlink: bool, mode: u32| {
+            json!({"name": name, "file": file(name), "path": path, "symlink": symlink,
+                   "mode": mode, "uid": uid, "gid": gid})
+        };
+        let agenix: Agenix = serde_json::from_value(json!({
+            "mount": {"device": "none", "mountPoint": "/run/agenix.d", "fsType": "tmpfs",
+                      "options": ["nodev", "nosuid", "mode=0751", "noswap"]},
+            "age": age, "identities": ["/keys/missing", "/keys/empty", "/keys/one"],
+            "secretsDir": "/run/agenix", "locale": "C.UTF-8", "keys": gid,
+            "secrets": [
+                secret("default", "/run/agenix/default", true, 0o400),
+                secret("copied", "/var/lib/copied", false, 0o440),
+                secret("linked", "/etc/linked", true, 0o400),
+                secret("bad", "/etc/bad", true, 0o400),
+            ],
+        }))
+        .unwrap();
+        fs::write(file("linked"), "third").unwrap();
+        let install = || {
+            let mut problems = Vec::new();
+            let mut mounted = None;
+            let mount = |m: &Mount| {
+                mounted = Some(m.mount_point.clone());
+                Ok(())
+            };
+            agenix.install(&root, 2, mount, &mut problems);
+            assert_eq!(mounted.as_deref(), Some("/run/agenix.d"));
+            problems
+        };
+        let mode = |path: &str| fs::symlink_metadata(root.join(path)).unwrap().mode() & 0o7777;
+        let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+        let link = |path: &str| fs::read_link(root.join(path)).unwrap();
+
+        let problems = install();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("/keys/missing is not present"));
+        assert!(problems[1].contains("cannot decrypt bad: age exit status: 1: age: error"));
+        assert_eq!(link("run/agenix"), Path::new("/run/agenix.d/1"));
+        assert_eq!(
+            (mode("run/agenix.d"), mode("run/agenix.d/1")),
+            (0o751, 0o751)
+        );
+        assert_eq!(read("run/agenix.d/1/default"), "first");
+        assert_eq!(mode("run/agenix.d/1/default"), 0o400);
+        assert_eq!(
+            (read("var/lib/copied"), mode("var/lib/copied")),
+            ("second".into(), 0o440)
+        );
+        assert_eq!(link("etc/linked"), Path::new("/run/agenix/linked"));
+        assert_eq!(read("run/agenix.d/1/linked"), "third");
+        // Like agenix, a failed secret leaves only a dangling link.
+        assert_eq!(link("etc/bad"), Path::new("/run/agenix/bad"));
+        assert!(!root.join("run/agenix.d/1/bad").exists());
+        assert!(!root.join("run/agenix.d/1/bad.tmp").exists());
+        let calls = read("calls");
+        assert_eq!(calls.lines().count(), 4);
+        let one = root.join("keys/one");
+        let expected = format!(
+            "C.UTF-8 --decrypt -i {} -o {}",
+            one.display(),
+            root.display()
+        );
+        assert!(
+            calls.lines().all(|line| line.starts_with(&expected)),
+            "{calls}"
+        );
+
+        // A switch or another boot with the link in place moves on.
+        fs::remove_file(file("copied")).unwrap();
+        fs::write(file("default"), "changed").unwrap();
+        let problems = install();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.ends_with("copied.age does not exist")),
+            "{problems:?}"
+        );
+        assert_eq!(link("run/agenix"), Path::new("/run/agenix.d/2"));
+        assert!(!root.join("run/agenix.d/1").exists());
+        assert_eq!(read("run/agenix.d/2/default"), "changed");
+        assert_eq!(read("var/lib/copied"), "second");
+
+        fs::remove_file(root.join("keys/one")).unwrap();
+        let problems = install();
+        assert!(problems
+            .iter()
+            .any(|p| p.ends_with("no readable identities found")));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
