@@ -58,6 +58,11 @@ fn parent(path: &Path) -> io::Result<()> {
 }
 
 impl Agenix {
+    /// The number of secrets to install.
+    pub fn secrets(&self) -> usize {
+        self.secrets.len()
+    }
+
     /// Decrypt each secret with at most `workers` at once and wait for all
     /// of them. As with agenix, a secret that fails stays absent while the
     /// others go on, and `problems` says why. `mount` puts the filesystem of

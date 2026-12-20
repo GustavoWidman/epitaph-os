@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 use unit::config::{service::Type, Body};
 use unit::manager::Role;
 use unit::mount;
@@ -23,6 +24,8 @@ pub(super) const SYSCTL: &str = "systemd-sysctl.service";
 pub(super) struct Pending {
     pub sysctl: Option<Sysctl>,
     pub tmpfiles: Option<activation::Tmpfiles>,
+    /// How long the manifest took to apply, for the log.
+    pub timing: Option<String>,
     prefetch: Option<fs::File>,
     directory: PathBuf,
     child: io::Result<Child>,
@@ -50,11 +53,13 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
             .file_name()
             .ok_or_else(|| io::Error::other("missing manifest name"))?,
     );
-    let (tmpfiles, sysctl) = match apply(&system, &manifest, problems) {
-        Ok(rules) => rules,
+    let started = Instant::now();
+    let mut secrets = None;
+    let (tmpfiles, sysctl, timing) = match apply(&system, &manifest, &mut secrets, problems) {
+        Ok((tmpfiles, sysctl)) => (tmpfiles, sysctl, Some(timing(started.elapsed(), secrets))),
         Err(error) => {
             problems.push(format!("cannot activate the system: {error}"));
-            (None, None)
+            (None, None, None)
         }
     };
     let prefetch = prefetch.map(super::prefetch::Pending::activated);
@@ -65,12 +70,27 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
         problems.push(format!("cannot save nftables deletions: {error}"));
     }
     Ok(Some(Pending {
+        timing,
         prefetch,
         directory,
         child,
         tmpfiles,
         sysctl,
     }))
+}
+
+/// `secrets` is the number of agenix secrets and the time their
+/// installation took, which `total` includes.
+fn timing(total: Duration, secrets: Option<(usize, Duration)>) -> String {
+    let ms = |time: Duration| time.as_secs_f64() * 1e3;
+    match secrets {
+        Some((count, agenix)) => format!(
+            "installed {count} agenix secrets in {:.2} ms and the rest of the activation manifest in {:.2} ms",
+            ms(agenix),
+            ms(total.saturating_sub(agenix)),
+        ),
+        None => format!("applied the activation manifest in {:.2} ms", ms(total)),
+    }
 }
 
 fn load(directory: &Path, file: &str) -> io::Result<Child> {
@@ -192,6 +212,7 @@ fn save_fallback() -> io::Result<()> {
 fn apply(
     system: &Path,
     path: &Path,
+    secrets: &mut Option<(usize, Duration)>,
     problems: &mut Vec<String>,
 ) -> io::Result<(Option<activation::Tmpfiles>, Option<Sysctl>)> {
     let manifest = fs::read_to_string(path)?;
@@ -239,8 +260,10 @@ fn apply(
     }
     // The account step below reads password files among these secrets.
     if let Some(agenix) = &plan.agenix {
+        let started = Instant::now();
         let workers = std::thread::available_parallelism().map_or(1, usize::from);
         agenix.install(Path::new("/"), workers, mount_secrets, problems);
+        *secrets = Some((agenix.secrets(), started.elapsed()));
     }
     let capabilities = |path: &Path, caps: &[u8]| {
         sys::set_xattr(path.to_str().unwrap(), "security.capability", caps)
