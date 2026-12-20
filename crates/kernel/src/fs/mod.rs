@@ -9,6 +9,7 @@ pub mod nsfs;
 mod pseudo;
 pub(crate) mod root;
 pub mod text;
+pub mod vfat;
 
 use alloc::{format, sync::Arc};
 use core::{
@@ -363,6 +364,7 @@ pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
             pseudo::check(kind, text, &process::cred())
         }
         b"ext4" => ext4::check_options(text),
+        b"vfat" => vfat::Options::parse(text).map(drop),
         b"tmpfs" | b"devtmpfs" => Tmpfs::check_options(text, &process::cred(), &Kernel),
         b"proc" => procfs::check_options(text),
         b"devpts" => devpts::DevPts::check_options(text),
@@ -408,7 +410,7 @@ pub const TYPES: [&str; 13] = [
 
 /// Whether there are filesystems of the type `name`, on a disk or without.
 pub fn has_type(name: &[u8]) -> bool {
-    name == b"ext4" || TYPES.iter().any(|known| known.as_bytes() == name)
+    matches!(name, b"ext4" | b"vfat") || TYPES.iter().any(|known| known.as_bytes() == name)
 }
 
 /// Lets go of what walks keep of the names they looked up, which holds the

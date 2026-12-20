@@ -265,9 +265,14 @@ fn filesystem(
     cred.require_in(&owner_of(kind, &cred), Capability::SysAdmin)?;
     match kind {
         b"ext4" => fs::ext4::check_options(options)?,
+        b"vfat" => (),
         b"overlay" => return fs::overlay(Asked::parse(options, &layer)?, &cred),
         _ => return fs::filesystem(kind, options),
     }
+    let fat = (kind == b"vfat")
+        .then(|| fs::vfat::Options::parse(options))
+        .transpose()?;
+    let read_only = read_only || fat.as_ref().is_some_and(|options| options.read_only);
     let source = source.ok_or(Errno::EINVAL)?;
     let device = named(AT_FDCWD, source, AtFlags::empty())?;
     let meta = device.metadata();
@@ -281,6 +286,9 @@ fn filesystem(
     fs::vfs().permit_device(&meta, access)?;
     let device = crate::block::device(meta.rdev).ok_or(Errno::ENXIO)?;
     let name = String::from_utf8_lossy(source).into_owned();
+    if let Some(options) = fat {
+        return fs::vfat::mount(device, name, read_only, options);
+    }
     Ok(fs::ext4::mount(device, name, read_only)?)
 }
 
