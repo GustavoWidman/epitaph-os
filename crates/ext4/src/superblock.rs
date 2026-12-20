@@ -393,6 +393,16 @@ pub(crate) struct Group {
 }
 
 impl Group {
+    pub(crate) fn check_counts(&self, sb: &Superblock) -> Result<(), Error> {
+        if self.free_blocks > sb.blocks_per_group
+            || self.free_inodes > sb.inodes_per_group
+            || self.itable_unused > sb.inodes_per_group
+        {
+            return Err(Error::Corrupt("group descriptor counts"));
+        }
+        Ok(())
+    }
+
     /// Whether inode `within` of the group may be in use. Only checksummed
     /// descriptors' `INODE_UNINIT` flag and unused count are trusted.
     pub(crate) fn holds(&self, within: u32, sb: &Superblock) -> bool {
@@ -439,6 +449,11 @@ impl Superblock {
 impl<S: BlockSource> Filesystem<S> {
     /// Group descriptor `group`, its checksum and table locations checked.
     pub(crate) fn group(&self, group: u32) -> Result<Group, Error> {
+        if let Some(state) = &self.state {
+            if let Some(g) = state.dirty_groups.get(&group) {
+                return Ok(g.clone());
+            }
+        }
         let sb = &self.sb;
         let (block, within) = sb.desc_location(group)?;
         let offset = (block << sb.block_shift) + within as u64;
@@ -484,13 +499,7 @@ impl<S: BlockSource> Filesystem<S> {
         {
             return Err(Error::Corrupt("group descriptor tables"));
         }
-        if free_blocks > sb.blocks_per_group
-            || free_inodes > sb.inodes_per_group
-            || itable_unused > sb.inodes_per_group
-        {
-            return Err(Error::Corrupt("group descriptor counts"));
-        }
-        Ok(Group {
+        let descriptor = Group {
             block_bitmap,
             inode_bitmap,
             inode_table,
@@ -499,6 +508,8 @@ impl<S: BlockSource> Filesystem<S> {
             free_inodes,
             used_dirs,
             itable_unused,
-        })
+        };
+        descriptor.check_counts(sb)?;
+        Ok(descriptor)
     }
 }

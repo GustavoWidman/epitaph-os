@@ -31,12 +31,12 @@ mod inode;
 mod ops;
 mod xattr;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 
 use crate::crc::crc32c;
 use crate::journal::{Block, Journal};
-use crate::superblock::{self, INCOMPAT_RECOVER};
+use crate::superblock::{self, Group, INCOMPAT_RECOVER};
 use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Options};
 use crate::{Time, Xattr};
 use bitmap::Runs;
@@ -166,8 +166,9 @@ pub(crate) struct State {
     /// Blocks the running transaction freed.
     freed: Runs,
     in_flight: Option<InFlight>,
-    /// Groups whose bitmaps changed, for their checksums.
-    dirty_groups: BTreeSet<u32>,
+    /// Descriptors written in this transaction, until their bitmap
+    /// checksums are finalized. Inode lookups reuse the parsed fields.
+    pub(crate) dirty_groups: BTreeMap<u32, Group>,
     journal: Option<Journal>,
     orphans: Orphans,
     /// The generation the next inode gets.
@@ -298,7 +299,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let groups = core::mem::take(&mut state.dirty_groups);
         let now = state.now;
-        for group in groups {
+        for group in groups.into_keys() {
             self.update_bitmap_checksums(group)?;
         }
         let (free_blocks, free_inodes) = (self.free_blocks, self.free_inodes);
@@ -416,7 +417,7 @@ impl<S: BlockDevice> Filesystem<S> {
             committed: BTreeMap::new(),
             freed: Runs::default(),
             in_flight: None,
-            dirty_groups: BTreeSet::new(),
+            dirty_groups: BTreeMap::new(),
             journal,
             orphans,
             generation: (now.sec as u32) ^ now.nsec.rotate_left(16),

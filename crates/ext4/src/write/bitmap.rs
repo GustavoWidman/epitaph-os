@@ -74,7 +74,10 @@ impl<S: BlockSource> Filesystem<S> {
     /// Writes `g`'s counts, flags and unused count into group `group`'s
     /// descriptor and its checksum, and marks the group's bitmaps for their
     /// checksums at commit.
-    pub(crate) fn put_group(&mut self, group: u32, g: &Group) -> Result<(), Error> {
+    fn put_group(&mut self, group: u32, g: &Group) -> Result<(), Error> {
+        // Only counts and flags change. The table locations were checked
+        // when the descriptor first came from disk.
+        g.check_counts(&self.sb)?;
         let (block, at) = self.sb.desc_location(group)?;
         let size = self.sb.desc_size as usize;
         let wide = size >= 64;
@@ -91,7 +94,7 @@ impl<S: BlockSource> Filesystem<S> {
             set16(d, 0x32, (g.itable_unused >> 16) as u16);
         }
         self.seal_group(group)?;
-        self.state()?.dirty_groups.insert(group);
+        self.state()?.dirty_groups.insert(group, g.clone());
         Ok(())
     }
 
@@ -99,10 +102,12 @@ impl<S: BlockSource> Filesystem<S> {
     fn seal_group(&mut self, group: u32) -> Result<(), Error> {
         let (block, at) = self.sb.desc_location(group)?;
         let size = self.sb.desc_size as usize;
-        let mut copy = self.block_mut(block)?[at..at + size].to_vec();
-        if let Some(sum) = desc_checksum(&self.sb, group, &copy) {
-            set16(&mut copy, DESC_CHECKSUM_AT, sum);
-            self.block_mut(block)?[at..at + size].copy_from_slice(&copy);
+        let sum = {
+            let bytes = self.read_block(block)?;
+            desc_checksum(&self.sb, group, &bytes[at..at + size])
+        };
+        if let Some(sum) = sum {
+            set16(self.block_mut(block)?, at + DESC_CHECKSUM_AT, sum);
         }
         Ok(())
     }
