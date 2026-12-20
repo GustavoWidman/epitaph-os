@@ -60,6 +60,7 @@ fn main() -> ExitCode {
         ["barrier"] => writer::barrier(),
         ["journal-permissions"] => writer::journal_parameters(false),
         ["journal-slots"] => writer::user_slots(),
+        ["udev"] => udev(),
         ["shared"] => shared(),
         ["keep"] => keep(),
         _ => Err(io::Error::other(
@@ -73,6 +74,26 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Watch one record while PID 1 processes an atomic replacement of another.
+fn udev() -> io::Result<()> {
+    use cases::watches::{Inotify, IN_OPEN};
+    let watch = Inotify::open();
+    watch.add("n999", IN_OPEN);
+    std::fs::write(".new", "G:systemd\nE:SYSTEMD_ALIAS=/dev/second\n")?;
+    std::fs::rename(".new", "n1")?;
+    loop {
+        let state = Command::new("systemctl")
+            .args(["is-active", "dev-second.device"])
+            .output()?;
+        if state.status.success() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(watch.events().is_empty(), "an unrelated device was reread");
+    Ok(())
 }
 
 /// A partial line on each side of a credentials change, including at EOF.

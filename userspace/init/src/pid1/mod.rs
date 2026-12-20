@@ -134,6 +134,7 @@ struct Listening {
 type Claim = (u32, bool);
 
 struct Init {
+    devices: udev::Database,
     manager: Manager<Disk>,
     host: Host,
     first_boot: bool,
@@ -249,6 +250,7 @@ impl Init {
         let seed = u64::from_str_radix(host.boot_id.get(..16).unwrap_or("0"), 16).unwrap_or(0);
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
         let mut init = Init {
+            devices: udev::Database::default(),
             manager: Manager::new(loader, sys::clock(), seed),
             log,
             host,
@@ -296,7 +298,7 @@ impl Init {
             .filter_map(Name::parse)
             .next_back();
         init.events.push_back(Event::Mounts(mounts()));
-        init.events.push_back(udev::snapshot());
+        init.events.push_back(init.devices.snapshot(None));
         init.events.push_back(Event::Request {
             client: None,
             request: Request::Start,
@@ -641,8 +643,8 @@ impl Init {
                 });
             }
             Source::Udev(paths) => {
-                if paths.read() {
-                    self.events.push_back(udev::snapshot());
+                if let Some(event) = self.devices.changed(paths) {
+                    self.events.push_back(event);
                 }
             }
             Source::Mounts(_) => self.events.push_back(Event::Mounts(mounts())),
