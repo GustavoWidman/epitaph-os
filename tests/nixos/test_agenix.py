@@ -36,6 +36,19 @@ class Agenix(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "identity .* mounted only after activation"):
                 compile_agenix(plan(), ["/etc/ssh"], probe)
 
+    def test_created_identities(self):
+        with tempfile.TemporaryDirectory() as name:
+            probe = Path(name) / "probe"
+            self.assertNotIn("createIdentities", compile_agenix(plan(), [], probe))
+            key = dict(path="/etc/ssh/ssh_host_ed25519_key", publicKey="/etc/age/key.pub")
+            compiled = compile_agenix(dict(plan(), createIdentities=[key]), [], probe)
+            self.assertEqual(compiled["createIdentities"], [key])
+            for changes, late in ((dict(path="/etc/age/key"), []),
+                                  (dict(publicKey="relative"), []),
+                                  (dict(publicKey="/srv/key.pub"), ["/srv"])):
+                with self.assertRaises(ValueError, msg=changes):
+                    compile_agenix(dict(plan(), createIdentities=[dict(key, **changes)]), late, probe)
+
 
 if __name__ == "__main__":
     unittest.main()

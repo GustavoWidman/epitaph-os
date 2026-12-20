@@ -32,6 +32,14 @@ def compile_agenix(agenix, late_mounts, probe):
             if PurePosixPath(absolute(identity)).is_relative_to(mount):
                 raise ValueError(f"agenix: identity {identity} is on {mount}, "
                                  "which is mounted only after activation")
+    created = agenix.pop("createIdentities", [])
+    for identity in created:
+        if identity["path"] not in agenix["identities"]:
+            raise ValueError(f'agenix: identity {identity["path"]} to create is not in age.identityPaths')
+        check_mount(absolute(identity["publicKey"]), late_mounts)
+    if created:
+        # Left out when empty, so that other manifests stay as they were.
+        agenix["createIdentities"] = created
     secrets = []
     for secret in agenix["secrets"]:
         name = PurePosixPath(secret["name"])

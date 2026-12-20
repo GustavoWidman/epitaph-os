@@ -135,6 +135,7 @@ let
       locale = config.i18n.defaultLocale or "C";
       keys = config.users.groups.keys.gid;
       secrets = map (s: removeAttrs s [ "owner" "group" ]) secrets;
+      createIdentities = cfg.agenix.createIdentities;
     };
     mountPoints = map (fs: fs.mountPoint) (lib.attrValues config.fileSystems)
       ++ map (m: m.where) config.systemd.mounts;
@@ -191,6 +192,28 @@ in
       default = [ ];
       description = "Additional activation snippets to run once after multi-user.target.";
     };
+    agenix.createIdentities = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule ({ config, ... }: {
+        options = {
+          path = lib.mkOption {
+            type = lib.types.strMatching "/.+";
+            description = "The identity file, which must also be in age.identityPaths.";
+          };
+          publicKey = lib.mkOption {
+            type = lib.types.strMatching "/.+";
+            default = "${config.path}.pub";
+            defaultText = lib.literalExpression ''"''${path}.pub"'';
+            description = "The file that holds the identity's recipient.";
+          };
+        };
+      }));
+      default = [ ];
+      description = ''
+        Post-quantum age identities that the machine makes for itself at
+        boot, before agenix decrypts, when they are missing or empty, as
+        `age-keygen -pq` would. The recipient goes to the public key file.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -244,7 +267,11 @@ in
       assertion = anchors ? ${name} || builtins.elem name cfg.afterBoot
         || lib.any (edge: edge.key == name) conflicts;
       message = "Unsupported activation snippet '${name}'. To run it after boot, add it to boot.epitaph.compiled.afterBoot.";
-    }) (lib.attrNames additional) ++ map (name: {
+    }) (lib.attrNames additional) ++ map (identity: {
+      assertion = builtins.elem identity.path (map toString (config.age.identityPaths or [ ]));
+      message = "boot.epitaph.compiled.agenix.createIdentities: ${identity.path} is not in age.identityPaths. "
+        + "Add it there so that agenix decrypts with it.";
+    }) cfg.agenix.createIdentities ++ map (name: {
       assertion = builtins.hasAttr name scripts && !(builtins.hasAttr name known);
       message = "afterBoot expects an additional activation snippet, got '${name}'.";
     }) cfg.afterBoot;
