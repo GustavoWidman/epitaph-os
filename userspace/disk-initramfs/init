@@ -79,6 +79,9 @@ fi
 # Absolute profile links only resolve after the switch.
 if [ -L /newroot/init ] && [ "$(readlink /newroot/init)" = /usr/lib/epitaph/init ]; then
     set -- /newroot /init --epitaph-activation /nix/var/nix/profiles/system/epitaph-activation
+    if [ -f /newroot/activation-interpreters ]; then
+        exec /newroot/usr/lib/epitaph/init --watch-activation "$@"
+    fi
     exec switch_root "$@"
 fi
 exec switch_root /newroot /init

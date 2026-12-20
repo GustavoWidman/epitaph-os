@@ -76,6 +76,8 @@ impl Init {
                 });
             }
             Action::Spawn(spawn) => {
+                #[cfg(feature = "activation-test")]
+                super::activation_watch::before_spawn();
                 let (unit, role) = (spawn.unit, spawn.role);
                 let pid = self.spawn(&spawn).map_err(|error| error.to_string());
                 return Some(Event::Spawned { unit, role, pid });

@@ -2,6 +2,8 @@
 //! [`unit::manager::Manager`] asks for and tells it what comes of it.
 
 mod activation;
+#[cfg(feature = "activation-test")]
+mod activation_watch;
 mod bus;
 mod cgroups;
 mod checks;
@@ -214,6 +216,8 @@ impl Init {
             libc::setsid();
             libc::umask(0o022);
         }
+        #[cfg(feature = "activation-test")]
+        activation_watch::arm()?;
         let activated = activation::activate();
         let mut problems = setup::mount_kernel_filesystems();
         problems.extend(activated);

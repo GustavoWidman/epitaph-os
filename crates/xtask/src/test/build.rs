@@ -655,6 +655,7 @@ pub(super) fn build_programs(
     }
 
     let (mut service, init) = service_manager(target);
+    service.args(["--features", "activation-test"]);
     if journal_crash {
         service.args(["--features", "journal/crash-test"]);
     }

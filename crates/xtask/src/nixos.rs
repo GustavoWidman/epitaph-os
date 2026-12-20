@@ -219,6 +219,21 @@ fn build_disk(
             path_as_str(&path)?.trim_start_matches('/'),
         )?;
     }
+    if compiled && tree.contains_key("tests/activation.sh") {
+        // Watch the actual interpreter inodes, including versioned copies.
+        // A shebang or a symlink to one opens the same inode.
+        let mut paths = String::new();
+        for (name, node) in &tree {
+            let base = name.rsplit('/').next().unwrap();
+            if matches!(node, Node::File { data, .. } if data.starts_with(b"\x7fELF"))
+                && (matches!(base, "bash" | "sh" | "perl") || base.starts_with("perl5"))
+            {
+                paths.push_str(name);
+                paths.push('\n');
+            }
+        }
+        tree.insert("activation-interpreters".into(), Node::file(0o444, paths));
+    }
     // Leave room for the 256 MiB file, the journal and deferred frees.
     let room = if tree.contains_key("tests/fs_ops") {
         512 * MIB
