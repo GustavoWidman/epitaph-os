@@ -49,6 +49,9 @@ for storage in external journal; do
         journalctl MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1 "COREDUMP_PID=$crashed" -o cat --output-fields="$1"
     }
     test "$(match COREDUMP_SIGNAL)" = 11
+    # The signal went to the only thread. With the socket protocol the
+    # handler finds it by PF_DUMPCORE in /proc/PID/task/TID/stat.
+    test "$(match COREDUMP_TID)" = "$crashed"
     coredumpctl dump "$crashed" --no-pager --output="$out" >/dev/null 2>&1
     cmp "$out.before" "$out"
     test "$(od -An -c -N4 "$out" | tr -d ' ')" = '177ELF'
@@ -61,3 +64,8 @@ for storage in external journal; do
         test -z "$(match COREDUMP_FILENAME)"
     fi
 done
+
+journal=$(journalctl -b --no-pager) || exit 1
+if printf '%s\n' "$journal" | grep -F 'Failed to get crashing TID'; then
+    exit 1
+fi
