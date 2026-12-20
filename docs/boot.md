@@ -10,13 +10,30 @@ The image layout is:
 
 - `/EFI/BOOT/BOOTX64.EFI` or `/EFI/BOOT/BOOTAA64.EFI`: systemd-boot
 - `/EFI/epitaph/loader-<arch>.efi`: Epitaph loader
-- `/EFI/epitaph/initramfs-<arch>.cpio`: the initramfs, a `newc` cpio archive built by `cargo xtask initramfs <arch>` from static busybox, the service manager and the files in `userspace/rootfs/` and `userspace/console/`, or the one of the disk boot, as under `cargo xtask run --with`
+- `/EFI/epitaph/initramfs-<arch>.cpio`: the optional initramfs, a `newc` cpio archive built by `cargo xtask initramfs <arch>` from static busybox, the service manager and the files in `userspace/rootfs/` and `userspace/console/`, or the one of the disk boot, as under `cargo xtask run --with`
 - `/loader/loader.conf`
 - `/loader/entries/epitaph.conf`
 
 `cargo xtask run <arch> --screen` opens a window on the firmware display and selects `console=tty0`. Headless runs select `console=ttyS0,115200` on x86_64 and `console=ttyAMA0` on aarch64. With both the screen and serial port named, the kernel writes to both and the last one supplies `/dev/console`. With neither named it uses the screen if available, otherwise the serial port. See `/proc/consoles` and `/sys/class/tty/console/active` for the devices in use.
 
 An `options` line in `epitaph.conf` is the kernel's command line, which `/proc/cmdline` shows. The kernel takes `panic=` from it, the seconds from a panic to a reset, and the options of [its log](architecture.md#the-kernels-log). `/init` of the disk boot's initramfs reads `root=` in it, which names the root partition as a device (`/dev/sda1`), by the GUID of its GPT entry (`PARTUUID=`), or by the UUID or label of its filesystem (`UUID=`, `LABEL=`). `/init` of `cargo xtask run`'s images reads `TERM=` and `terminal=ROWSxCOLUMNS`, the type and the size of the terminal xtask runs on.
+
+## Root filesystem and PID 1
+
+The kernel looks for an executable `rdinit=` path in the initramfs, then for `/init`. If it finds one, that program runs as PID 1 and decides what to mount. The disk initramfs uses this path for machines that need modules or have to wait for a device.
+
+Without an executable in the archive, including when the archive is absent, the kernel mounts a disk directly. For example, a loader entry can use this line.
+
+```text
+options root=LABEL=epitaph-root rootfstype=ext4 rw init=/sbin/init -- --verbose
+```
+
+- `root=` names a block device such as `/dev/vda1`, a GPT partition by `PARTUUID=`, or an ext4 filesystem by `LABEL=` or `UUID=`. Labels are case-sensitive. UUIDs accept either case.
+- `rootfstype=` defaults to `ext4`, the only disk root supported. `rootflags=` accepts the same comma-separated options as an ext4 mount.
+- `ro` mounts the root read-only and `rw` mounts it read-write. The last one wins. The default is `ro`.
+- `init=` selects the executable on the disk, defaulting to `/sbin/init`. Each word after the first standalone `--` becomes one argument. The line above runs `/sbin/init --verbose`.
+
+The PCI drivers for virtio-blk, virtio-scsi, NVMe and AHCI publish their disks and partitions before root lookup. The kernel checks once. If no device matches, it lists the block devices and their identifiers, reports the requested root and stops. The disk must have a `/dev` directory. The kernel mounts devtmpfs there before opening `/dev/console` for descriptors 0, 1 and 2. PID 1 mounts the other filesystems.
 
 ## Loader handoff
 
