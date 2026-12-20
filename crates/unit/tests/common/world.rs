@@ -25,7 +25,6 @@ pub struct Process {
     pub environment: Vec<(String, String)>,
     pub sockets: Vec<Name>,
     ends: Option<(Usec, Exit)>,
-    idle_since: Option<Usec>,
 }
 
 /// What processes do, by the first word of their command:
@@ -160,7 +159,6 @@ impl World {
                     actions.extend(self.manager.handle(self.clock, answer));
                 }
             }
-            self.release_idle();
         }
     }
 
@@ -360,7 +358,6 @@ impl World {
     }
 
     fn spawn(&mut self, spawn: Spawn) -> Event {
-        let now = self.clock.monotonic;
         let command = match &spawn.task {
             Task::Run(command) => command.arguments.join(" "),
             Task::Mount { place, .. } => {
@@ -390,11 +387,8 @@ impl World {
             environment: spawn.environment,
             sockets: spawn.sockets,
             ends: None,
-            idle_since: spawn.idle.then_some(now),
         });
-        if !spawn.idle {
-            self.execute(self.processes.len() - 1);
-        }
+        self.execute(self.processes.len() - 1);
         if spawn.report_exec {
             self.external.push_back(Event::Executed {
                 unit: spawn.unit,
@@ -405,38 +399,6 @@ impl World {
             unit: spawn.unit,
             role: spawn.role,
             pid: Ok(pid),
-        }
-    }
-
-    /// PID 1 listens for timeout requests when a unit needs the console.
-    /// Otherwise a child waits out the extra second for an answer.
-    fn idle_deadline(&self) -> Option<Usec> {
-        let first = self.processes.iter().filter_map(|p| p.idle_since).min()?;
-        let seconds = if self.manager.uses_console(None) {
-            5
-        } else {
-            6
-        };
-        Some(first + seconds * SEC)
-    }
-
-    fn release_idle(&mut self) {
-        let Some(deadline) = self.idle_deadline() else {
-            return;
-        };
-        let now = self.clock.monotonic;
-        if self.manager.has_jobs() && now < deadline {
-            return;
-        }
-        let all = !self.manager.has_jobs() || self.manager.uses_console(None);
-        for i in 0..self.processes.len() {
-            if self.processes[i]
-                .idle_since
-                .is_some_and(|at| all || now >= at + 6 * SEC)
-            {
-                self.processes[i].idle_since = None;
-                self.execute(i);
-            }
         }
     }
 
@@ -485,12 +447,11 @@ impl World {
             any = true;
             let resists = match signal {
                 SIGKILL => self.unkillable.contains(&process.name),
-                SIGTERM => process.idle_since.is_none() && process.command.starts_with("/stubborn"),
+                SIGTERM => process.command.starts_with("/stubborn"),
                 SIGHUP => true,
                 _ => false,
             };
             if !resists {
-                process.idle_since = None;
                 process.ends = Some((
                     now,
                     Exit::Signal {
@@ -554,7 +515,6 @@ impl World {
             let ends = self.processes.iter().filter_map(|it| it.ends);
             let next = ends
                 .map(|(at, _)| at)
-                .chain(self.idle_deadline())
                 .chain(self.manager.deadline())
                 .min()
                 .filter(|at| *at <= end);

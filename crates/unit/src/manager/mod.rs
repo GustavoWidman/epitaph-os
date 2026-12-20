@@ -149,8 +149,6 @@ pub struct Spawn {
     pub report_exec: bool,
     /// Read the configured credentials again before running this command.
     pub fresh_credentials: bool,
-    /// Fork at once, but wait for the job queue to empty before exec.
-    pub idle: bool,
     /// Whether it runs in `RootDirectory=`.
     pub rooted: bool,
     /// The units whose private namespaces and directories it may share.
@@ -1725,7 +1723,6 @@ impl<F: Files> Manager<F> {
             notify: with.notify,
             report_exec: with.report_exec,
             fresh_credentials: with.fresh_credentials,
-            idle: with.idle,
             rooted: with.rooted,
             joins: self.joins(unit),
         })));
@@ -1801,7 +1798,6 @@ struct SpawnWith {
     notify: bool,
     report_exec: bool,
     fresh_credentials: bool,
-    idle: bool,
     rooted: bool,
 }
 
@@ -1816,7 +1812,6 @@ impl Default for SpawnWith {
             notify: false,
             report_exec: false,
             fresh_credentials: true,
-            idle: false,
             rooted: true,
         }
     }

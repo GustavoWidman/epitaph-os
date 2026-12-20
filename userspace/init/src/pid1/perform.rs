@@ -614,9 +614,6 @@ impl Init {
             }
             identity = Some(found);
         }
-        if spawn.idle {
-            self.prepare_idle();
-        }
         // Type=simple and idle can run a control command before the main
         // process has even reached credential setup. Only that child waits.
         let credential_pipe = if spawn.exec.credentials.is_empty() {
@@ -662,13 +659,11 @@ impl Init {
         }
         let pid = forked?;
         if pid == 0 {
-            let idle = self.take_idle().filter(|_| spawn.idle);
             let report_fd = report.as_ref().map(AsRawFd::as_raw_fd);
             let failure = child::run(
                 spawn,
                 handed,
                 &self.programs,
-                idle,
                 self.complain.as_raw_fd(),
                 report_fd,
             );

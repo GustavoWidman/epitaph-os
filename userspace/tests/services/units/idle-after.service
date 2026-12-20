@@ -3,4 +3,5 @@ After=idle.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c "systemctl show -P MainPID idle.service > /run/idle-pid; sleep 0.1"
+ExecStart=/bin/sh -c 'systemctl show -P MainPID idle.service > /run/idle-pid; until test -s /run/idle; do sleep 0.01; done'
+TimeoutStartSec=8s

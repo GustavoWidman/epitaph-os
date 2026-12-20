@@ -13,7 +13,6 @@ mod devices;
 mod directories;
 mod failure;
 mod firewall;
-mod idle;
 mod leftovers;
 mod log;
 mod pam;
@@ -77,8 +76,6 @@ const CONNECTIONS_MAX: usize = 128;
 enum Source {
     Signals(OwnedFd),
     JournalWriter(OwnedFd),
-    /// An idle child asks the manager to release all of them.
-    Idle,
     Notify(OwnedFd),
     /// New processes say here why they cannot become their program.
     Complaints(OwnedFd),
@@ -150,7 +147,6 @@ struct Init {
     last_token: u64,
     bus: bus::Bus,
     varlink: varlink::Varlink,
-    idle: Option<idle::Idle>,
     console: Option<String>,
     /// What happened and the manager has not heard of yet.
     events: VecDeque<Event>,
@@ -282,7 +278,6 @@ impl Init {
             last_token: 0,
             bus: bus::Bus::default(),
             varlink: varlink::Varlink::default(),
-            idle: None,
             console: fs::read_to_string("/sys/class/tty/console/active")
                 .ok()
                 .and_then(|names| names.split_whitespace().next_back().map(str::to_owned)),
@@ -458,7 +453,6 @@ impl Init {
             | Source::JournalListener(fd)
             | Source::Control(fd)
             | Source::Executed { pipe: fd, .. } => (fd, libc::EPOLLIN),
-            Source::Idle => (&self.idle.as_ref().expect("open").manager, libc::EPOLLIN),
             Source::Stream(stream) => (&stream.socket, libc::EPOLLIN),
             Source::BusPeer(peer) => (&peer.socket, peer.interest()),
             Source::VarlinkPeer(peer) => (&peer.socket, libc::EPOLLIN),
@@ -571,7 +565,6 @@ impl Init {
                 actions.extend(self.dispatch(answer));
             }
         }
-        self.update_idle();
         if let Some(token) = asked {
             self.planned(token);
         }
@@ -603,10 +596,6 @@ impl Init {
                 for signal in sys::read_signals(fd) {
                     self.signalled(signal);
                 }
-            }
-            Source::Idle => {
-                self.idle = None;
-                keep = false;
             }
             Source::Notify(fd) => while self.read_notification(fd) {},
             Source::Complaints(fd) => self.read_complaints(fd),
