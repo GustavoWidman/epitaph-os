@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+use unit::defaults::Barriers;
 use unit::file;
 use unit::generate::{self, Generated};
 use unit::journal::{Id, Identity};
@@ -346,6 +347,18 @@ pub fn generate(writer: bool) -> Vec<String> {
         }
     }
     problems
+}
+
+/// Read only the settings this manager understands so a running manager
+/// can reload a generation built by a newer version.
+pub fn barriers() -> Result<Barriers, String> {
+    let path = "/run/current-system/epitaph-manager";
+    let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    match text.lines().find_map(|line| line.strip_prefix("barriers=")) {
+        Some("narrow") => Ok(Barriers::Narrow),
+        Some("systemd") => Ok(Barriers::Systemd),
+        _ => Err(format!("{path}: missing or invalid barriers setting")),
+    }
 }
 
 pub fn units() -> Snapshot<Disk> {
