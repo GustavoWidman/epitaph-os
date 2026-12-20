@@ -7,10 +7,12 @@
 extern crate alloc;
 
 pub mod ioprio;
+mod load;
 mod policy;
 mod realtime;
 
 pub use self::{
+    load::Loads,
     policy::{may_set_nice, Policy, Rank, Request, Rights, Scheduling},
     realtime::{Queue, Relief, RELIEF},
 };
