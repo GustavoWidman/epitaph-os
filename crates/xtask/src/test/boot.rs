@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -216,12 +216,30 @@ impl Session {
             disks = null_drive_args(boot.target);
             disks.extend(RNG_ARGS.map(str::to_string));
         }
-        if image == Image::Services && boot.expected.iter().any(|name| name == "services::swap") {
+        if image == Image::Services
+            && boot
+                .expected
+                .iter()
+                .any(|name| matches!(name.as_str(), "services::swap" | "services::disk_links"))
+        {
             // The services root is an initramfs. Give mkswap a scratch
             // device before the firmware disk, just as in the swap boot.
             let swap = work_dir.join("swap.img");
             blank_file(&swap, 16 << 20)?;
-            disks = drive_args(boot.target, DiskDevice::VirtioBlk, &[data_drive(&swap)])?;
+            let mut drives = vec![data_drive(&swap)];
+            let esp = work_dir.join("esp.img");
+            if boot
+                .expected
+                .iter()
+                .any(|name| name == "services::disk_links")
+            {
+                disk::test_esp(&esp)?;
+                drives.push(Drive {
+                    id: "test-esp",
+                    ..data_drive(&esp)
+                });
+            }
+            disks = drive_args(boot.target, DiskDevice::VirtioBlk, &drives)?;
         }
         if let Some(disk) = image.disk_path(boot.target) {
             let disk = copy_disk(boot, &disk, work_dir)?;
@@ -311,6 +329,12 @@ impl Session {
         if image == Image::Usb {
             let stick = work_dir.join("hotplug.img");
             copy_file(&spare_image_path(boot.target), &stick)?;
+            crate::utils::run_command(
+                Command::new("tune2fs")
+                    .args(["-L", "USB stick"])
+                    .arg(&stick),
+                "label the removable disk",
+            )?;
             disks.extend([
                 "-drive".to_string(),
                 format!(
