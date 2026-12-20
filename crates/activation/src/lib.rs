@@ -4,16 +4,18 @@
 mod accounts;
 pub mod agenix;
 pub mod home;
+mod identity;
 pub mod prefetch;
 pub mod sysctl;
 
+use identity::{Id, Lookup};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{fchown, symlink, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{fchown, symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -106,8 +108,8 @@ struct Shadow {
 
 #[derive(Deserialize)]
 struct Owner {
-    uid: u32,
-    gid: u32,
+    uid: Id,
+    gid: Id,
     mode: u32,
 }
 
@@ -155,8 +157,8 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
 }
 
 impl Owner {
-    fn apply(&self, file: &File) -> io::Result<()> {
-        fchown(file, Some(self.uid), Some(self.gid))?;
+    fn apply(&self, file: &File, ids: &Lookup<'_>) -> io::Result<()> {
+        fchown(file, Some(ids.uid(&self.uid)?), Some(ids.gid(&self.gid)?))?;
         file.set_permissions(Permissions::from_mode(self.mode))
     }
 }
@@ -175,7 +177,7 @@ fn replace(path: &Path, create: impl FnOnce(&Path) -> io::Result<()>) -> io::Res
     fs::rename(temp, path)
 }
 
-fn write(path: &Path, bytes: &[u8], owner: Option<&Owner>) -> io::Result<()> {
+fn write(path: &Path, bytes: &[u8], owner: Option<(&Owner, &Lookup<'_>)>) -> io::Result<()> {
     replace(path, |tmp| {
         let mut file = OpenOptions::new()
             .write(true)
@@ -183,8 +185,8 @@ fn write(path: &Path, bytes: &[u8], owner: Option<&Owner>) -> io::Result<()> {
             .mode(0o600)
             .open(tmp)?;
         file.write_all(bytes)?;
-        if let Some(owner) = owner {
-            owner.apply(&file)?;
+        if let Some((owner, ids)) = owner {
+            owner.apply(&file, ids)?;
         }
         Ok(())
     })
@@ -245,15 +247,20 @@ fn exchange(one: &Path, other: &Path) -> io::Result<()> {
 type Capabilities<'a> = dyn Fn(&Path, &[u8]) -> io::Result<()> + 'a;
 
 impl Entry {
-    fn apply(&self, root: &Path, capabilities: &Capabilities<'_>) -> io::Result<()> {
+    fn apply(
+        &self,
+        root: &Path,
+        capabilities: &Capabilities<'_>,
+        ids: &Lookup<'_>,
+    ) -> io::Result<()> {
         let path = destination(root, &self.path)?;
         match &self.action {
             Action::Dir(owner) => {
                 ensure_dir(&path)?;
-                owner.apply(&File::open(path)?)
+                owner.apply(&File::open(path)?, ids)
             }
             Action::Link { source } => link(&path, source),
-            Action::Text { data, owner } => write(&path, data.as_bytes(), Some(owner)),
+            Action::Text { data, owner } => write(&path, data.as_bytes(), Some((owner, ids))),
             Action::Copy {
                 source,
                 owner,
@@ -265,7 +272,7 @@ impl Entry {
                     .mode(0o600)
                     .open(tmp)?;
                 io::copy(&mut File::open(source)?, &mut file)?;
-                owner.apply(&file)?;
+                owner.apply(&file, ids)?;
                 if !caps.is_empty() {
                     capabilities(tmp, caps)?;
                 }
@@ -355,15 +362,32 @@ impl Plan {
         // Bash can change even the persistent files of this generation.
         let changed =
             changed || self.post_boot.is_some() || self.steps.iter().any(|s| s.script.is_some());
+        let ids = Lookup::new(root);
         let install = |entry: &Entry| {
             entry
-                .apply(root, capabilities)
+                .apply(root, capabilities, &ids)
                 .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", entry.path)))
         };
         if changed {
             remove(&stamp)?;
         }
         let phase = |name: &str, problems: &mut Vec<String>| -> io::Result<()> {
+            // Recheck ownership on every boot, even when the generation
+            // is unchanged. A local account may have moved to another ID.
+            if !changed && self.accounts.is_some() && name == "etc" {
+                for entry in self.persistent.iter().filter(|e| e.step == name) {
+                    if let Action::Copy { owner, .. } = &entry.action {
+                        let path = destination(root, &entry.path)?;
+                        let uid = ids.uid(&owner.uid)?;
+                        let gid = ids.gid(&owner.gid)?;
+                        if !fs::symlink_metadata(&path)
+                            .is_ok_and(|m| m.is_file() && m.uid() == uid && m.gid() == gid)
+                        {
+                            install(entry)?;
+                        }
+                    }
+                }
+            }
             if changed {
                 if name == "etc" || self.steps.is_empty() {
                     self.clean_etc(root)?;
@@ -387,7 +411,7 @@ impl Plan {
                     let path = destination(root, &shadow.path)?;
                     let data = self.shadow(shadow, problems)?;
                     if changed || fs::read_to_string(&path).ok().as_deref() != Some(data.as_str()) {
-                        write(&path, data.as_bytes(), Some(&shadow.owner))?;
+                        write(&path, data.as_bytes(), Some((&shadow.owner, &ids)))?;
                     }
                 }
             }

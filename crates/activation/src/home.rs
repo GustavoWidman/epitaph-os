@@ -4,6 +4,7 @@
 mod files;
 pub use files::activate;
 
+use crate::identity::Lookup;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,29 +18,33 @@ pub struct Home {
     unit: String,
     generation: String,
     setpriv: String,
+    // Older manifests supplied all three fields.
+    #[serde(default = "unresolved")]
     uid: u32,
+    #[serde(default = "unresolved")]
     gid: u32,
+    #[serde(default)]
     groups: String,
     plan: String,
     pending: String,
 }
 
+fn unresolved() -> u32 {
+    u32::MAX
+}
+
 impl Home {
-    fn start(&self) -> io::Result<Child> {
+    fn start(&self, ids: &Lookup<'_>) -> io::Result<Child> {
+        let (uid, gid, groups) =
+            if self.uid == u32::MAX || self.gid == u32::MAX || self.groups.is_empty() {
+                ids.credentials(&self.name)?
+            } else {
+                (self.uid, self.gid, self.groups.clone())
+            };
         Command::new(&self.setpriv)
             .env_clear()
-            .args([
-                "--reuid",
-                &self.uid.to_string(),
-                "--regid",
-                &self.gid.to_string(),
-            ])
-            .args([
-                "--groups",
-                &self.groups,
-                "--",
-                "/usr/lib/epitaph/home-activate",
-            ])
+            .args(["--reuid", &uid.to_string(), "--regid", &gid.to_string()])
+            .args(["--groups", &groups, "--", "/usr/lib/epitaph/home-activate"])
             .arg(&self.plan)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -70,7 +75,8 @@ impl Home {
 pub type Results = BTreeMap<String, (String, bool)>;
 
 pub fn install(homes: Vec<Home>, problems: &mut Vec<String>) -> Results {
-    let children: Vec<_> = homes.iter().map(Home::start).collect();
+    let ids = Lookup::new(std::path::Path::new("/"));
+    let children: Vec<_> = homes.iter().map(|h| h.start(&ids)).collect();
     homes
         .into_iter()
         .zip(children)
