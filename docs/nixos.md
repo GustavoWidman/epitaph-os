@@ -135,6 +135,8 @@ An additional `system.activationScripts` entry whose merged text is empty or all
 
 For additional snippets with code that can wait until after `multi-user.target`, list their names in `boot.epitaph.compiled.afterBoot`. They run together once in `epitaph-after-boot.service`, in dependency order. Nothing starting before that target can depend on their effects.
 
+If a command fails, the service continues with the rest of the snippet and the snippets that follow, as in NixOS activation. The service logs each failed snippet's name and exit status in the journal and exits with status 1 at the end if any snippet failed.
+
 Compiled snippets run before the first service starts. If `users` depends on an additional snippet with code, directly or through an anchor, the build fails even if you list that snippet in `afterBoot`. Remove the dependency if it is unnecessary. Otherwise, arrange for the result to be available before activation and remove the dependency, or leave compiled activation off.
 
 Leave compiled activation off, its default, for mutable accounts, the NixOS `/etc` overlay, sysusers, userborn, `boot.postBootCommands` or activation scripts required before services start.

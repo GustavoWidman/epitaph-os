@@ -58,10 +58,19 @@ let
   conflicts = lib.concatMap (name: map (edge: edge // { inherit name; })
     (prerequisites name)) compiled;
 
+  # The user activation builder shares NixOS's snippet wrappers and ERR
+  # trap without updating /run/current-system. It visits names in lexical
+  # order, so give each snippet its predecessor in the requested closure.
   deferred = lib.genAttrs cfg.afterBoot (name: {
-    text = if anchors ? ${name} then "" else textOf scripts.${name};
+    text = name;
     deps = lib.intersectLists cfg.afterBoot (map (edge: edge.key) (prerequisites name));
   });
+  order = lib.textClosureList deferred cfg.afterBoot;
+  ordered = lib.zipListsWith (name: previous: lib.nameValuePair name {
+    text = if anchors ? ${name} then "" else textOf scripts.${name};
+    deps = lib.optional (previous != null) previous;
+  }) order ([ null ] ++ order);
+  afterBootScript = (options.system.userActivationScripts.apply (lib.listToAttrs ordered)).script;
 
   # Owners and groups are names or numbers, as chown takes them.
   ids = kind: attrs: name: if builtins.match "[0-9]+" name != null then lib.toIntBase10 name
@@ -271,7 +280,8 @@ in
       script = ''
         source ${pkgs.writeText "lib.sh" (builtins.readFile "${modulesPath}/system/activation/lib/lib.sh")}
         systemConfig=$(readlink -f /run/current-system)
-        ${lib.concatLines (lib.textClosureList deferred cfg.afterBoot)}
+        set +e
+        ${afterBootScript}
       '';
     };
   };
