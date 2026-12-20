@@ -88,6 +88,7 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Nixos
             | Image::NixosFallback
             | Image::NixosMixed
+            | Image::NixosMixedBash
             | Image::NixosLogin
             | Image::NixosSystemd
             | Image::Server
@@ -288,6 +289,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     let image = match system {
                         System::Epitaph => Image::Nixos,
                         System::Mixed => Image::NixosMixed,
+                        System::MixedBash => Image::NixosMixedBash,
                         System::Systemd => Image::NixosSystemd,
                         System::Server => Image::Server,
                         System::ServerEpitaph => Image::ServerEpitaph,

@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ bashAccounts, config, lib, pkgs, ... }:
 let
   agenix = import ./test-agenix-source.nix;
   fixture = pkgs.runCommandLocal "mixed-secret" {
@@ -11,16 +11,27 @@ let
 in {
   imports = [ "${agenix}/modules/age.nix" ];
   boot.epitaph.compiled.enable = true;
-  users.users.reader.isNormalUser = true;
+  users.groups.readers = { };
+  users.groups.from-members.members = [ "reader" ];
+  users.groups.from-extra = { };
+  users.users.reader = {
+    isNormalUser = true;
+    group = "readers";
+    extraGroups = [ "from-extra" ];
+  };
+  # Keep a single automatic range so Perl's hash iteration cannot
+  # permute the lines when the generation replays its users snippet.
+  users.users.visitor.autoSubUidGidRange = false;
   users.allowNoPasswordLogin = true;
   age.identityPaths = [ "${fixture}/key" ];
   age.secrets.message = {
     file = "${fixture}/message.age";
     owner = "reader";
-    group = "users";
+    group = "readers";
   };
-  systemd.tmpfiles.rules = [ "d /run/reader 0700 reader users -" ];
+  systemd.tmpfiles.rules = [ "d /run/reader 0700 reader readers -" ];
   system.activationScripts = {
+    users.text = lib.mkIf bashAccounts (lib.mkAfter "touch /run/bash-users");
     beforeSecrets = ''
       if ! test -e /run/agenix.d; then echo first > /run/order; fi
       shared=second
@@ -30,7 +41,7 @@ in {
       deps = [ "agenixNewGeneration" ];
       text = ''
         if test -d /run/agenix.d/1 && ! test -e /run/agenix; then
-          echo "$shared" >> /run/order
+          echo ${if bashAccounts then "$shared" else "second"} >> /run/order
         fi
       '';
     };
@@ -72,9 +83,19 @@ in {
       home.stateVersion = "26.05";
       manual.manpages.enable = false;
       xdg.mime.enable = false;
-      home.activation.extra = "echo active > ~/activated";
+      home.activation.extra = lib.mkIf bashAccounts "echo active > ~/activated";
+      home.file.note.text = "native";
     };
   };
-  environment.etc."test-mixed-activation".source = ../tests/nixos/mixed.sh;
+  environment.etc."test-mixed-activation".source =
+    if bashAccounts then ../tests/nixos/mixed.sh else ../tests/nixos/accounts.sh;
+  environment.etc."test-stock-users".source = pkgs.writeShellScript "stock-users"
+    config.system.activationScripts.users.text;
+  environment.etc."test-owner" = {
+    text = "owned";
+    mode = "0640";
+    user = "reader";
+    group = "readers";
+  };
   systemd.services.tests.after = [ "home-manager-reader.service" ];
 }

@@ -20,6 +20,8 @@ pub(crate) enum System {
     Epitaph,
     /// A mixture of native and shell activation.
     Mixed,
+    /// The same machine with a modified users snippet.
+    MixedBash,
     /// The small machine under systemd.
     Systemd,
     /// The server, under systemd.
@@ -29,9 +31,10 @@ pub(crate) enum System {
 }
 
 impl System {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Epitaph,
         Self::Mixed,
+        Self::MixedBash,
         Self::Systemd,
         Self::Server,
         Self::ServerEpitaph,
@@ -42,6 +45,7 @@ impl System {
         match self {
             Self::Epitaph => "nixos",
             Self::Mixed => "nixos-mixed",
+            Self::MixedBash => "nixos-mixed-bash",
             Self::Systemd => "nixos-systemd",
             Self::Server => "server",
             Self::ServerEpitaph => "server-epitaph",
@@ -53,6 +57,7 @@ impl System {
         let suffix = match self {
             Self::Epitaph => "",
             Self::Mixed => "-mixed",
+            Self::MixedBash => "-mixed-bash",
             Self::Systemd => "-systemd",
             Self::Server => "-server",
             Self::ServerEpitaph => "-server-epitaph",
@@ -111,7 +116,7 @@ pub(crate) fn build_test_disk(
         tree.insert("home/reader".into(), Node::directory(0o700));
         tree.insert("home/reader/note".into(), Node::file(0o644, "original"));
     }
-    let suite = if system == System::Mixed {
+    let suite = if matches!(system, System::Mixed | System::MixedBash) {
         System::Epitaph
     } else {
         system
