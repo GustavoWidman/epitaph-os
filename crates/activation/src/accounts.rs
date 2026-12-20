@@ -7,7 +7,7 @@ use sha_crypt::{PasswordHasher, ShaCrypt};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::{fchown, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 #[derive(Default, Deserialize)]
@@ -80,7 +80,18 @@ struct Output<'a> {
 
 impl Output<'_> {
     fn save(&self, path: &str, data: &str, shadow: Option<(u32, u32)>) -> io::Result<()> {
-        replace(&destination(self.root, path)?, |tmp| {
+        let target = destination(self.root, path)?;
+        // Replace links rather than comparing the file they point to.
+        if fs::symlink_metadata(&target).is_ok_and(|meta| {
+            meta.is_file()
+                && shadow.is_none_or(|(uid, gid)| {
+                    meta.uid() == uid && meta.gid() == gid && meta.mode() & 0o7777 == 0o640
+                })
+        }) && fs::read(&target).is_ok_and(|bytes| bytes == data.as_bytes())
+        {
+            return Ok(());
+        }
+        replace(&target, |tmp| {
             let mut file = OpenOptions::new()
                 .create_new(true)
                 .write(true)
