@@ -37,6 +37,7 @@ is 'node_forks_total > bool node_processes_pids' 1 || failed=1
 is 'node_filefd_allocated > bool 0' 1 || failed=1
 is 'node_filefd_maximum > bool node_filefd_allocated' 1 || failed=1
 is 'node_time_clocksource_current_info' 1 || failed=1
+is 'count(node_schedstat_running_seconds_total) == bool count(count by (cpu) (node_cpu_seconds_total))' 1 || failed=1
 # A series that vanishes after it was seen means a later scrape failed:
 # say why.
 [ $failed = 0 ] || curl -sS http://127.0.0.1:9090/api/v1/targets \
