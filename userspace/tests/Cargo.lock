@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.209.0"
+version = "0.210.0"
 
 [[package]]
 name = "bitflags"
@@ -14,7 +14,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "bpf"
-version = "0.209.0"
+version = "0.210.0"
 
 [[package]]
 name = "cairn-loads"
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "dbus"
-version = "0.209.0"
+version = "0.210.0"
 
 [[package]]
 name = "debug"
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "epitaph"
-version = "0.209.0"
+version = "0.210.0"
 dependencies = [
  "abi",
 ]
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "journal"
-version = "0.209.0"
+version = "0.210.0"
 dependencies = [
  "libc",
  "lz4_flex",
@@ -142,14 +142,14 @@ checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "swap"
-version = "0.209.0"
+version = "0.210.0"
 dependencies = [
  "abi",
 ]
 
 [[package]]
 name = "unit"
-version = "0.209.0"
+version = "0.210.0"
 dependencies = [
  "abi",
  "bpf",
