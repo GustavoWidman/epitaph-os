@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, options, pkgs, ... }:
 let
   tree = pkgs.runCommandLocal "recursive-home-files" { } ''
     mkdir -p "$out/sub"
@@ -13,6 +13,9 @@ in
     isNormalUser = true;
     uid = 1001;
     extraGroups = [ "audio" ];
+  };
+  boot = lib.optionalAttrs (options ? boot.epitaph.compiled.homeAfterBoot) {
+    epitaph.compiled.homeAfterBoot = [ "createControlPath" ];
   };
   home-manager = {
     useGlobalPkgs = true;
