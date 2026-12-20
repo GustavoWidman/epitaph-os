@@ -1,6 +1,7 @@
 //! The file operations of a compiled NixOS generation. Mounts and extended
 //! attributes are supplied by PID 1 so the same installer runs in host tests.
 
+mod accounts;
 pub mod agenix;
 pub mod home;
 pub mod prefetch;
@@ -28,6 +29,7 @@ pub struct Plan {
     persistent: Vec<Entry>,
     volatile: Vec<Entry>,
     shadow: Option<Shadow>,
+    accounts: Option<String>,
     #[serde(default)]
     pub steps: Vec<Step>,
     post_boot: Option<Step>,
@@ -373,6 +375,11 @@ impl Plan {
             for entry in self.volatile.iter().filter(|e| e.step == name) {
                 install(entry)?;
             }
+            if name == "users" {
+                if let Some(spec) = &self.accounts {
+                    accounts::update(root, spec, problems)?;
+                }
+            }
             if let Some(shadow) = &self.shadow {
                 if (name == "users" || self.steps.is_empty())
                     && (changed || !self.secrets.is_empty())
@@ -418,6 +425,13 @@ impl Plan {
         if index.try_exists()? {
             let previous: Vec<String> = serde_json::from_slice(&fs::read(&index)?)?;
             for old in previous {
+                // Older manifests included the account files in this index.
+                if matches!(
+                    old.as_str(),
+                    "/etc/passwd" | "/etc/group" | "/etc/shadow" | "/etc/subuid" | "/etc/subgid"
+                ) {
+                    continue;
+                }
                 if old.starts_with("/etc/") && !names.contains(old.as_str()) {
                     remove(&destination(root, &old)?)?;
                 }
