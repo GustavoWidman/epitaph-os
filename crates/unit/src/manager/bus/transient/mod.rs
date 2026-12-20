@@ -1,8 +1,12 @@
 //! Translate D-Bus properties to the unit file syntax used by systemd.
 //! Validate the whole call before making any of its files visible.
 
+mod credentials;
+mod exec;
 mod process;
 mod resources;
+mod sandbox;
+mod unit;
 
 use process::process_setting;
 use resources::{format_device_allow, resource, update_device_allow};
@@ -153,6 +157,7 @@ impl Transient {
     pub(super) fn parse<F: Files>(
         id: &str,
         properties: &[Value],
+        host: &crate::specifier::Host,
         caller: &Caller<'_, F>,
     ) -> Result<Self, Failure> {
         let name = Name::parse(id)
@@ -191,12 +196,13 @@ impl Transient {
         let private = own_section(kind).ok_or_else(invalid)?;
         let mut add_ref = false;
         let mut exec_reset = HashSet::new();
+        let mut context = exec::Context::default();
+        let mut credential_slots: [Vec<usize>; 2] = Default::default();
         let mut devices = Vec::new();
         let mut device_slot: Option<usize> = None;
         let mut lines: Vec<(&'static str, Option<String>)> = Vec::new();
         for item in properties {
             let (key, value) = property(item)?;
-            let mut next = "Unit";
             let line = match key {
                 "Slice" if kind == Kind::Slice => {
                     return Err((
@@ -228,27 +234,22 @@ impl Transient {
                     add_ref = boolean(value)?;
                     continue;
                 }
-                "Description" => format!("{key}={}", plain(string(value)?)?.replace('%', "%%")),
-                "DefaultDependencies" => format!("{key}={}", yes_no(value)?),
-                "CollectMode" => format!(
-                    "{key}={}",
-                    choice(value, &["inactive", "inactive-or-failed"])?
-                ),
-                "Requires" | "Wants" | "After" | "Before" | "RequiresMountsFor" => {
-                    let mut dep_lines = Vec::new();
-                    for item in strings(value)? {
-                        if key == "RequiresMountsFor" {
-                            let path = normalize_path(plain(item)?).ok_or_else(invalid)?;
-                            dep_lines.push(format!("{key}={path}"));
-                        } else {
-                            let dep = Name::parse(item).ok_or_else(invalid)?;
-                            dep_lines.push(format!("{key}={dep}"));
+                "LoadCredential" | "SetCredential" if kind == Kind::Service => {
+                    let line = credentials::setting(key, value)?;
+                    let index = usize::from(key == "SetCredential");
+                    // The file reader clears both lists for an empty assignment.
+                    // Drop just this list's previous lines on a mixed reset.
+                    if matches!(value, Array(_, items) if items.is_empty()) {
+                        for slot in credential_slots[index].drain(..) {
+                            lines[slot].1 = None;
+                        }
+                        if !credential_slots[1 - index].is_empty() {
+                            continue;
                         }
                     }
-                    if dep_lines.is_empty() {
-                        continue;
-                    }
-                    dep_lines.join("\n")
+                    credential_slots[index].push(lines.len());
+                    lines.push((private, Some(line)));
+                    continue;
                 }
                 "DeviceAllow" => {
                     update_device_allow(value, &mut devices)?;
@@ -260,20 +261,27 @@ impl Transient {
                     continue;
                 }
                 _ => {
-                    next = private;
+                    if let Some(line) = unit::setting(key, value)? {
+                        if !line.is_empty() {
+                            lines.push(("Unit", Some(line)));
+                        }
+                        continue;
+                    }
                     if let Some(line) = resource(key, value)? {
                         if line.is_empty() {
                             continue;
                         }
                         line
                     } else if matches!(kind, Kind::Service | Kind::Scope) {
-                        process_setting(kind, key, value, &mut exec_reset)?
+                        process_setting(kind, key, value, &mut exec_reset, &mut context)?
                     } else {
                         return Err(read_only(key));
                     }
                 }
             };
-            lines.push((next, Some(line)));
+            if !line.is_empty() {
+                lines.push((private, Some(line)));
+            }
         }
         if let Some(slot) = device_slot {
             lines[slot].1 = Some(format_device_allow(&devices)?);
@@ -300,6 +308,19 @@ impl Transient {
             path: format!("{TRANSIENT}/{name}"),
             text,
         };
+        // Unit files normally skip malformed assignments. A bus setter must
+        // report them before any fragment or auxiliary unit becomes visible.
+        for notice in Unit::parse(name.clone(), Some(&file), &[], host).notices {
+            match notice.kind {
+                crate::config::NoticeKind::NotApplied => continue,
+                crate::config::NoticeKind::Unknown
+                    if notice.key.starts_with("Condition") || notice.key.starts_with("Assert") =>
+                {
+                    return Err(bad(format!("Invalid condition type: {}", notice.key)))
+                }
+                _ => return Err(invalid()),
+            }
+        }
         Ok(Self {
             name,
             file,
@@ -362,4 +383,96 @@ impl Settings {
         }
         Ok(Self { name, files })
     }
+}
+
+fn bad(text: impl Into<String>) -> Failure {
+    (Error::InvalidArgs, text.into())
+}
+
+fn array<'a>(value: &'a Value, expected: &str) -> Result<&'a [Value], Failure> {
+    match value {
+        Array(sig, values) if sig == expected => Ok(values),
+        _ => Err(invalid()),
+    }
+}
+
+fn fields(value: &Value) -> Result<&[Value], Failure> {
+    match value {
+        Struct(items) => Ok(items),
+        _ => Err(invalid()),
+    }
+}
+
+fn pairs(value: &Value) -> Result<Vec<(&str, &str)>, Failure> {
+    array(value, "(ss)")?
+        .iter()
+        .map(|item| match fields(item)? {
+            [Str(a), Str(b)] => Ok((a.as_str(), b.as_str())),
+            _ => Err(invalid()),
+        })
+        .collect()
+}
+
+fn lines_or_reset(key: &str, lines: Vec<String>) -> String {
+    if lines.is_empty() {
+        format!("{key}=")
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn literal(text: &str) -> Result<String, Failure> {
+    Ok(plain(text)?.replace('%', "%%"))
+}
+
+fn absolute(path: &str) -> Result<String, Failure> {
+    if !path.starts_with('/') {
+        return Err(bad(format!("Path {path} is not absolute")));
+    }
+    if path.contains("//")
+        || normalize_path(path).is_none()
+        || path.split('/').any(|part| part == ".")
+        || path.len() >= 4096
+        || path.split('/').any(|p| p.len() > 255)
+    {
+        return Err(bad(format!("Path {path} is not normalized")));
+    }
+    literal(path)
+}
+
+fn path_setting(key: &str, value: &Value) -> Result<String, Failure> {
+    let s = string(value)?;
+    if !s.is_empty() && !s.starts_with('/') {
+        return Err(bad(format!("Invalid {key} setting: {s}")));
+    }
+    Ok(format!("{key}={}", literal(s)?))
+}
+
+fn unsigned(key: &str, value: &Value) -> Result<String, Failure> {
+    let U32(n) = value else { return Err(invalid()) };
+    Ok(format!("{key}={n}"))
+}
+
+fn mode(key: &str, value: &Value) -> Result<String, Failure> {
+    let U32(n @ 0..=0o7777) = value else {
+        return Err(invalid());
+    };
+    Ok(format!("{key}={n:04o}"))
+}
+
+fn duration(key: &str, value: &Value) -> Result<String, Failure> {
+    let U64(n) = value else { return Err(invalid()) };
+    Ok(format!(
+        "{}Sec={}",
+        key.trim_end_matches("USec"),
+        precise_span(*n)
+    ))
+}
+
+fn option<'a>(key: &str, value: &'a Value, options: &[&str]) -> Result<&'a str, Failure> {
+    let s = string(value)?;
+    options
+        .contains(&s)
+        .then_some(s)
+        .ok_or_else(|| bad(format!("Invalid {key} setting: {s}")))
 }
