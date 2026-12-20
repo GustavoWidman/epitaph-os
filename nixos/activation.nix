@@ -217,10 +217,10 @@ in
     }) users ++ map (g: {
       assertion = g.gid != null;
       message = "Compiled activation requires a fixed GID for ${g.name}.";
-    }) groups ++ lib.concatMap (s: lib.optional (s.uid == null) {
+    }) groups ++ lib.concatMap (s: lib.optional (s.uid == null && !(config.users.users.${s.owner}.enable or false)) {
       assertion = false;
       message = "Compiled activation can't find the owner '${s.owner}' of agenix secret '${s.name}'. Declare the user or give a numeric ID.";
-    } ++ lib.optional (s.gid == null) {
+    } ++ lib.optional (s.gid == null && !(config.users.groups ? ${s.group})) {
       assertion = false;
       message = "Compiled activation can't find the group '${s.group}' of agenix secret '${s.name}'. Declare the group or give a numeric ID.";
     }) (lib.optionals agenix secrets) ++ lib.concatMap (name: map (d: {
