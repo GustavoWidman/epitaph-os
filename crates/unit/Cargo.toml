@@ -8,6 +8,7 @@ license.workspace = true
 abi.workspace = true
 bpf.workspace = true
 dbus = { path = "../dbus" }
+serde = { version = "1", features = ["derive"], optional = true }
 siphasher = "1"
 
 [dev-dependencies]

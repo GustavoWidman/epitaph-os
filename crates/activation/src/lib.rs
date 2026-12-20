@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 pub struct Plan {
     version: u32,
     pub mounts: Vec<Mount>,
+    pub tmpfiles: Option<Tmpfiles>,
     pub store: Vec<String>,
     pub parameters: BTreeMap<String, String>,
     system_links: Vec<String>,
@@ -22,6 +23,13 @@ pub struct Plan {
     volatile: Vec<Entry>,
     shadow: Shadow,
     secrets: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Tmpfiles {
+    pub items: Vec<unit::tmpfiles::Item>,
+    pub residual: bool,
 }
 
 #[derive(Deserialize)]

@@ -13,6 +13,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "unit",
 ]
 
 [[package]]
@@ -169,6 +170,7 @@ dependencies = [
  "abi",
  "bpf",
  "dbus",
+ "serde",
  "siphasher",
 ]
 
