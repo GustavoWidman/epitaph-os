@@ -136,16 +136,23 @@ pub(super) fn process_setting<'a>(
             }
             return Ok(format!("{key}={}", quoted(&vars, false, true)));
         }
-        _ if matches!(
-            directive,
-            "ExecCondition"
-                | "ExecStartPre"
-                | "ExecStart"
-                | "ExecStartPost"
-                | "ExecReload"
-                | "ExecStop"
-                | "ExecStopPost"
-        ) =>
+        _ if match kind {
+            Kind::Service => matches!(
+                directive,
+                "ExecCondition"
+                    | "ExecStartPre"
+                    | "ExecStart"
+                    | "ExecStartPost"
+                    | "ExecReload"
+                    | "ExecStop"
+                    | "ExecStopPost"
+            ),
+            Kind::Socket => matches!(
+                directive,
+                "ExecStartPre" | "ExecStartPost" | "ExecStopPre" | "ExecStopPost"
+            ),
+            _ => false,
+        } =>
         {
             let Array(sig, entries) = value else {
                 return Err(invalid());
