@@ -4,6 +4,7 @@
 use super::{Event, Init, Spawn, Task};
 use crate::sys;
 use activation::sysctl::Sysctl;
+use activation::Firewall;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::symlink;
@@ -33,6 +34,7 @@ pub(super) struct Pending {
     pub timing: Option<String>,
     pub residual: Option<String>,
     prefetch: Option<fs::File>,
+    pub firewall: Firewall,
     directory: PathBuf,
     child: io::Result<Child>,
 }
@@ -109,16 +111,23 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
     };
     let prefetch = prefetch.map(super::prefetch::Pending::activated);
     let directory = system.join("epitaph-firewall");
-    let child = load(&directory, "ruleset.nft");
-    // Preserve the current generation's cleanup for the first reload.
-    if let Err(error) = save_deletions(&directory) {
-        problems.push(format!("cannot save nftables deletions: {error}"));
-    }
+    let child = match plan.firewall {
+        Firewall::Iptables => load(&directory, "fallback.nft"),
+        Firewall::Nftables => {
+            let child = load(&directory, "ruleset.nft");
+            // Preserve the current generation's cleanup for the first reload.
+            if let Err(error) = save_deletions(&directory) {
+                problems.push(format!("cannot save nftables deletions: {error}"));
+            }
+            child
+        }
+    };
     Ok(Some(Pending {
         timing,
         residual,
         homes,
         prefetch,
+        firewall: plan.firewall,
         directory,
         child,
         tmpfiles,
@@ -235,6 +244,11 @@ impl Init {
     pub(super) fn record_firewall(&mut self, pending: Pending) -> io::Result<()> {
         if let Some(reader) = pending.prefetch {
             let _ = self.add(super::Source::Prefetch(reader));
+        }
+        if pending.firewall == Firewall::Iptables {
+            // Only the temporary policy is in force. Leave the start job
+            // and all its dependencies to the normal boot transaction.
+            return self.wait_firewall(&Name::new("firewall.service"), pending.child);
         }
         let name = Name::new("nftables.service");
         let result = self.wait_firewall(&name, pending.child);

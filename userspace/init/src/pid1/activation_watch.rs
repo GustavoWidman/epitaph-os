@@ -42,10 +42,14 @@ pub fn before_spawn() {
 }
 
 /// Query the kernel before handing the manager its first event.
-pub fn before_units() -> io::Result<()> {
+pub fn before_units(firewall: activation::Firewall) -> io::Result<()> {
+    let table = match firewall {
+        activation::Firewall::Iptables => "epitaph-fallback",
+        activation::Firewall::Nftables => "nixos-fw",
+    };
     if std::env::var_os("EPITAPH_ACTIVATION_WATCH").is_some() {
         let chain = Command::new("/run/current-system/epitaph-firewall/nft")
-            .args(["list", "chain", "inet", "nixos-fw", "input"])
+            .args(["list", "chain", "inet", table, "input"])
             .output()?;
         if chain.status.success() {
             fs::write("/run/activation-firewall", chain.stdout)?;
