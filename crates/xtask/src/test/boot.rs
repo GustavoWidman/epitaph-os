@@ -287,6 +287,7 @@ impl Session {
                     | Image::Nixos
                     | Image::NixosSystemd
                     | Image::NixosMixed
+                    | Image::NixosMixedBash
                     | Image::NixosFallback
             ) {
                 disk::test_esp(&esp)?;
@@ -364,6 +365,7 @@ impl Session {
             Image::Nixos
             | Image::NixosFallback
             | Image::NixosMixed
+            | Image::NixosMixedBash
             | Image::NixosLogin
             | Image::NixosSystemd
             | Image::Server
@@ -441,6 +443,7 @@ impl Session {
                     | Image::Nixos
                     | Image::NixosFallback
                     | Image::NixosMixed
+                    | Image::NixosMixedBash
                     | Image::ServerEpitaph
             )
         )

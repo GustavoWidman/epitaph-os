@@ -114,6 +114,7 @@ pub(crate) enum Image {
     NixosFallback,
     /// The activation compiler hands part of this boot to Bash.
     NixosMixed,
+    NixosMixedBash,
     /// A login on the serial console of a machine built as by run --nixos.
     NixosLogin,
     /// The NixOS test system under systemd. Only runs when a filter names it.
@@ -129,7 +130,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 30] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -154,6 +155,7 @@ impl Image {
         Self::Nixos,
         Self::NixosFallback,
         Self::NixosMixed,
+        Self::NixosMixedBash,
         Self::NixosLogin,
         Self::NixosSystemd,
         Self::Server,
@@ -187,6 +189,7 @@ impl Image {
             Self::Nixos => System::Epitaph.suite(),
             Self::NixosFallback => "nixos-fallback",
             Self::NixosMixed => System::Mixed.suite(),
+            Self::NixosMixedBash => System::MixedBash.suite(),
             Self::NixosLogin => "nixos-login",
             Self::NixosSystemd => System::Systemd.suite(),
             Self::Server => System::Server.suite(),
@@ -220,7 +223,9 @@ impl Image {
             Self::Apps => Some("apps"),
             Self::Debug => Some("debug"),
             Self::Services => Some("services"),
-            Self::NixosFallback | Self::NixosMixed => Some(System::Epitaph.suite()),
+            Self::NixosFallback | Self::NixosMixed | Self::NixosMixedBash => {
+                Some(System::Epitaph.suite())
+            }
             Self::Nixos | Self::NixosSystemd | Self::Server | Self::ServerEpitaph => {
                 Some(self.as_str())
             }
@@ -284,6 +289,7 @@ impl Image {
             | Self::Nixos
             | Self::NixosFallback
             | Self::NixosMixed
+            | Self::NixosMixedBash
             | Self::NixosLogin
             | Self::NixosSystemd => "2G".to_string(),
             Self::User => "1G".to_string(),
@@ -369,6 +375,7 @@ impl Image {
             }
             Self::Nixos | Self::NixosFallback => Some(nixos::disk_path(target, System::Epitaph)),
             Self::NixosMixed => Some(nixos::disk_path(target, System::Mixed)),
+            Self::NixosMixedBash => Some(nixos::disk_path(target, System::MixedBash)),
             Self::NixosLogin => Some(store_image_path(target, self.as_str())),
             Self::NixosSystemd => Some(nixos::disk_path(target, System::Systemd)),
             Self::Server => Some(nixos::disk_path(target, System::Server)),
@@ -448,7 +455,8 @@ impl Image {
     pub(crate) fn etc(self, expected: &[String]) -> Vec<(&'static str, String)> {
         let suite = self.as_str();
         match self {
-            Self::NixosMixed => vec![("test-run", "mixed_activation /bin/sh /etc/test-mixed-activation\n".into())],
+            Self::NixosMixed => vec![("test-run", "native_accounts /bin/sh /etc/test-mixed-activation\n".into())],
+            Self::NixosMixedBash => vec![("test-run", "mixed_activation /bin/sh /etc/test-mixed-activation\n".into())],
             // Inject the conflict only into this disposable copy, after
             // the build has checked the ordinary rules. The second create
             // fails with EEXIST and must roll back the whole batch.
@@ -588,7 +596,8 @@ impl Image {
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
     fn own_tests(self) -> Vec<String> {
         match self {
-            Self::NixosMixed => vec!["nixos::mixed_activation".into()],
+            Self::NixosMixed => vec!["nixos::native_accounts".into()],
+            Self::NixosMixedBash => vec!["nixos::mixed_activation".into()],
             Self::NixosFallback => vec!["nixos::firewall_fallback".into()],
             Self::UsbNet => vec!["usbnet::traffic".into(), "usbnet::unplug".into()],
             Self::Pressure => [PRESSURE_TEST, LOOP_TEST, OUT_OF_MEMORY_TEST]
@@ -770,7 +779,11 @@ impl BootKind {
             && matches!(
                 self,
                 Self::Image(
-                    Image::Nixos | Image::NixosFallback | Image::NixosMixed | Image::ServerEpitaph
+                    Image::Nixos
+                        | Image::NixosFallback
+                        | Image::NixosMixed
+                        | Image::NixosMixedBash
+                        | Image::ServerEpitaph
                 )
             )
     }
@@ -1047,6 +1060,7 @@ impl Suites {
             | Image::NixosLogin
             | Image::NixosFallback
             | Image::NixosMixed
+            | Image::NixosMixedBash
             | Image::Default => &[],
         }
     }
