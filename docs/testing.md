@@ -809,13 +809,12 @@ Run `server::metrics` on both kernels. To compare the two copies of `/tmp/metric
 awk -F'[ {]' '/^[a-zA-Z_:]/ { print $1 }' /tmp/metrics | sort -u
 ```
 
-On four aarch64 CPUs the exporter reports 264 distinct `node_` names on Linux 7.3.9 and 250 on Epitaph. All 43 names outside `node_` match. No name occurs only on Epitaph. The 14 names present only on Linux come from these sources.
+On four aarch64 CPUs the exporter reports 265 distinct `node_` names on Linux 7.3.9 and 254 on Epitaph. All 43 names outside `node_` match. No name occurs only on Epitaph. The 11 names present only on Linux come from these sources.
 
 | Metric prefix | Names | What the exporter lacks on Epitaph |
 | --- | ---: | --- |
 | `node_memory_` | 9 | `Active`, `Inactive`, the anonymous and file parts of both, `Mapped`, `Mlocked` and `Unevictable`. These need page activity, map and lock counts for individual frames. |
 | `node_pressure_irq_stalled_seconds_total` | 1 | IRQ stall time from `/proc/pressure/irq` |
-| `node_schedstat_` | 3 | Per-CPU running time, waiting time and timeslices from `/proc/schedstat` |
 | `node_kernel_hung_tasks_total` | 1 | Hung task detections from `/proc/sys/kernel/hung_task_detect_count` |
 
 The comparison checks names. To check values, `user::vmstat` reserves memory and touches it, `user::cgroup_memory` provokes an OOM kill and the `diskstats` tests keep direct reads in flight on virtio-blk, SCSI and NVMe. `disk::write_bytes` dirties a file and cancels the write by truncation. `user::interrupts` checks timer and network activity. `user::ip_counters` sends IPv4 and IPv6 datagrams, `user::connections` forces a NAT collision, `user::socket_memory` queues and releases unread datagrams and `user::socket_filters` loses a SYN and checks the retransmission and timeout counts.
