@@ -141,6 +141,7 @@ type Claim = (u32, bool);
 type Units = Manager<Snapshot<Disk>>;
 
 struct Init {
+    homes: ::activation::home::Results,
     sysctl: Option<::activation::sysctl::Sysctl>,
     devices: udev::Database,
     manager: Units,
@@ -247,8 +248,10 @@ impl Init {
         // Says that a manager with systemd's interfaces runs this system.
         let (host, first_boot, identity) = setup::host(&mut problems);
         let mut tmpfiles_done = false;
+        let mut homes = ::activation::home::Results::new();
         let mut sysctl = None;
         if let Ok(Some(activation)) = &mut pending {
+            homes = std::mem::take(&mut activation.homes);
             sysctl = activation.sysctl.take();
             if let Some(rules) = activation.tmpfiles.take() {
                 crate::tools::tmpfiles::boot(rules.items, &host, &mut problems);
@@ -273,6 +276,7 @@ impl Init {
         let seed = u64::from_str_radix(host.boot_id.get(..16).unwrap_or("0"), 16).unwrap_or(0);
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
         let mut init = Init {
+            homes,
             sysctl,
             devices: udev::Database::default(),
             manager: Manager::new(loader, sys::clock(), seed),
@@ -542,6 +546,7 @@ impl Init {
     /// answers going back before anything else.
     fn handle(&mut self, event: Event) {
         if matches!(event, Event::DaemonReload) {
+            self.homes.clear();
             self.read_settings();
         }
         let asked = match &event {

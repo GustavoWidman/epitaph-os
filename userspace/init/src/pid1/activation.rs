@@ -25,6 +25,7 @@ const DECRYPT: &str = "/usr/lib/epitaph/agenix-decrypt";
 pub(super) const SYSCTL: &str = "systemd-sysctl.service";
 
 pub(super) struct Pending {
+    pub homes: activation::home::Results,
     pub sysctl: Option<Sysctl>,
     pub tmpfiles: Option<activation::Tmpfiles>,
     /// How long the manifest took to apply, for the log.
@@ -58,8 +59,22 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
     );
     let started = Instant::now();
     let mut secrets = None;
+    let mut homes = activation::home::Results::new();
     let (tmpfiles, sysctl, timing) = match apply(&system, &manifest, &mut secrets, problems) {
-        Ok((tmpfiles, sysctl)) => (tmpfiles, sysctl, Some(timing(started.elapsed(), secrets))),
+        Ok(plan) => {
+            let start = Instant::now();
+            homes = activation::home::install(plan.homes, problems);
+            let elapsed = start.elapsed();
+            let mut text = timing(started.elapsed(), secrets);
+            if !homes.is_empty() {
+                text.push_str(&format!(
+                    ", including Home Manager ({} accounts) in {:.2} ms",
+                    homes.len(),
+                    elapsed.as_secs_f64() * 1e3
+                ));
+            }
+            (plan.tmpfiles, plan.sysctl, Some(text))
+        }
         Err(error) => {
             problems.push(format!("cannot activate the system: {error}"));
             (None, None, None)
@@ -74,6 +89,7 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
     }
     Ok(Some(Pending {
         timing,
+        homes,
         prefetch,
         directory,
         child,
@@ -107,6 +123,25 @@ fn load(directory: &Path, file: &str) -> io::Result<Child> {
 }
 
 impl Init {
+    // Consume the result of pre-dispatch activation only for the original
+    // oneshot and generation. A switch restarts the service normally.
+    pub(super) fn boot_home(&mut self, spawn: &Spawn) -> Option<Event> {
+        if spawn.role != Role::Main {
+            return None;
+        }
+        let (generation, success) = self.homes.remove(spawn.group.name.as_str())?;
+        let Task::Run(command) = &spawn.task else {
+            return None;
+        };
+        if command.arguments.len() != 2 || command.arguments[1] != generation {
+            return None;
+        }
+        Some(Event::OneshotFinished {
+            unit: spawn.unit,
+            success,
+        })
+    }
+
     /// Intercept only the packaged no-argument command of the initial job.
     /// Conditions, ordering and the rest of the service lifecycle stay with
     /// the manager. A restart always gets the real executable.
@@ -217,7 +252,7 @@ fn apply(
     path: &Path,
     secrets: &mut Option<(usize, Duration)>,
     problems: &mut Vec<String>,
-) -> io::Result<(Option<activation::Tmpfiles>, Option<Sysctl>)> {
+) -> io::Result<activation::Plan> {
     let manifest = fs::read_to_string(path)?;
     let (digest, mut plan) = activation::parse(&manifest)?;
     // A direct boot starts with devtmpfs alone. Mount proc first so we
@@ -282,7 +317,7 @@ fn apply(
         libc::MS_REMOUNT | libc::MS_BIND | store.flags,
         &store.data,
     )?;
-    Ok((plan.tmpfiles, plan.sysctl))
+    Ok(plan)
 }
 
 /// Like agenix, keep a filesystem of the same type already in place.
