@@ -326,13 +326,10 @@ impl<F: Files> Manager<F> {
             return;
         }
         let fresh = self.read(&name);
-        let first = self.units.len();
         self.units[unit].state = super::State::initial(&fresh);
         self.units[unit].unit = fresh;
         self.report_load(unit);
-        self.link(unit);
-        self.link_new(first);
-        self.order_target(unit);
+        self.link_existing(unit);
     }
 
     /// Adds a stop for every unit the plan does not mention.

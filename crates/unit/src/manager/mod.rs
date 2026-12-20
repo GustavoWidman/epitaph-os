@@ -945,12 +945,21 @@ impl<F: Files> Manager<F> {
         unit
     }
 
+    /// A missing unit now has a configuration. Follow any new dependencies
+    /// and order targets that already referred to it while it was missing.
+    fn link_existing(&mut self, unit: UnitId) {
+        let first = self.units.len();
+        self.link_one(unit);
+        self.link_new(first);
+        self.order_target(unit);
+    }
+
     fn link_new(&mut self, first: UnitId) {
         // Every dependency needs an entry, for its ordering if nothing else,
         // and those entries have dependencies.
         let mut next = first;
         while next < self.units.len() {
-            self.link(next);
+            self.link_one(next);
             next += 1;
         }
         for unit in first..self.units.len() {
@@ -1064,7 +1073,7 @@ impl<F: Files> Manager<F> {
 
     /// Turns a unit's dependencies into edges, with their inverses, loading
     /// the units at the other end.
-    fn link(&mut self, unit: UnitId) {
+    fn link_one(&mut self, unit: UnitId) {
         self.link_device(unit);
         for (dep, names) in self.units[unit].unit.deps.clone() {
             for name in names {
@@ -1164,7 +1173,7 @@ impl<F: Files> Manager<F> {
         let mut next = 0;
         while next < self.units.len() {
             if self.find(self.name_of(next)) == Some(next) {
-                self.link(next);
+                self.link_one(next);
             }
             next += 1;
         }
