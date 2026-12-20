@@ -812,3 +812,127 @@ fn pam_name_loads_and_validates() {
         assert_eq!(mount.load, Load::Loaded, "mount {mode}");
     }
 }
+
+#[test]
+fn dependency_names_keep_their_escapes() {
+    let device = r"dev-disk-by\x2dlabel-x.device";
+    for (key, dep) in [
+        ("Requires", Dep::Requires),
+        ("Requisite", Dep::Requisite),
+        ("Wants", Dep::Wants),
+        ("BindsTo", Dep::BindsTo),
+        ("PartOf", Dep::PartOf),
+        ("Upholds", Dep::Upholds),
+        ("Conflicts", Dep::Conflicts),
+        ("Before", Dep::Before),
+        ("After", Dep::After),
+        ("OnFailure", Dep::OnFailure),
+        ("OnSuccess", Dep::OnSuccess),
+        ("PropagatesReloadTo", Dep::PropagatesReloadTo),
+        ("ReloadPropagatedFrom", Dep::ReloadPropagatedFrom),
+        ("PropagatesStopTo", Dep::PropagatesStopTo),
+        ("StopPropagatedFrom", Dep::StopPropagatedFrom),
+        ("JoinsNamespaceOf", Dep::JoinsNamespaceOf),
+        ("BindTo", Dep::BindsTo),
+        ("PropagateReloadTo", Dep::PropagatesReloadTo),
+        ("PropagateReloadFrom", Dep::ReloadPropagatedFrom),
+    ] {
+        let text = format!("[Unit]\n{key}={device} job@%i.service");
+        let name = r"test@a\x2db.target";
+        let unit = Tree::units(&[(name, &text)]).load(name);
+        assert!(unit.notices.is_empty(), "{key}: {:?}", unit.notices);
+        assert_eq!(names(&unit, dep), [device, r"job@a\x2db.service"], "{key}");
+    }
+
+    // The quotes are part of a bad unit name. Later names still apply.
+    let unit =
+        Tree::units(&[("a.target", "[Unit]\nAfter=\"bad.target\" good.target")]).load("a.target");
+    assert_eq!(names(&unit, Dep::After), ["good.target"]);
+    assert_eq!(unit.notices[0].kind, NoticeKind::Invalid);
+}
+
+#[test]
+fn install_lists_unquote_but_keep_unit_name_escapes() {
+    let unit = parse(
+        r#"[Install]
+WantedBy='one\x2dtwo.target' three.target
+RequiredBy="four\x2dfive.target"
+UpheldBy=six\x2dseven.target
+Alias=other\x2dname.service
+Also=one\x2dtwo.service three\\x2dfour.service"#,
+    );
+    assert!(unit.notices.is_empty(), "{:?}", unit.notices);
+    assert_eq!(
+        unit.install.wanted_by,
+        [r"one\x2dtwo.target", "three.target"]
+    );
+    assert_eq!(unit.install.required_by, [r"four\x2dfive.target"]);
+    assert_eq!(unit.install.upheld_by, [r"six\x2dseven.target"]);
+    assert_eq!(unit.install.alias, [r"other\x2dname.service"]);
+    // Also= strips one level of backslashes without decoding C escapes.
+    assert_eq!(
+        unit.install.also,
+        ["onex2dtwo.service", r"three\x2dfour.service"]
+    );
+
+    let swap = Tree::units(&[(
+        "file.swap",
+        "[Swap]\nWhat=/file\n[Install]\nAlias=other.swap",
+    )])
+    .load("file.swap");
+    assert!(swap.install.alias.is_empty());
+    assert_eq!(swap.notices[0].kind, NoticeKind::Invalid);
+}
+
+#[test]
+fn sockets_strip_one_backslash_and_leave_quotes_literal() {
+    let unit = parse(
+        r#"Sockets=one\x2dtwo.socket "bad.socket" three\\x2dfour.socket
+Sockets="#,
+    );
+    assert_eq!(
+        service(&unit).sockets,
+        ["onex2dtwo.socket", r"three\x2dfour.socket"]
+    );
+    assert_eq!(unit.notices[0].kind, NoticeKind::Invalid);
+}
+
+#[test]
+fn single_unit_names_keep_their_escapes() {
+    let target = r"one\x2dtwo.service";
+    for (name, settings) in [
+        ("a.timer", "[Timer]\nOnBootSec=1\nUnit="),
+        ("a.path", "[Path]\nPathExists=/x\nUnit="),
+        ("a.socket", "[Socket]\nListenStream=/run/x\nService="),
+    ] {
+        let unit = Tree::units(&[(name, &format!("{settings}{target}"))]).load(name);
+        assert_eq!(unit.triggered(), Some(Name::new(target)));
+    }
+    assert_eq!(
+        parse(r"Slice=one\x2dtwo.slice").slice(),
+        Name::new(r"one\x2dtwo.slice")
+    );
+}
+
+#[test]
+fn fstab_dependencies_distinguish_devices_from_mounts() {
+    let (files, problems) = generate::fstab(
+        "tmpfs /data tmpfs x-systemd.requires=/dev/disk/by-label/x,x-systemd.wants=/sys/devices/a-b,x-systemd.after=/var/my-data",
+    );
+    assert!(problems.is_empty());
+    let tree = Tree::default();
+    for file in files {
+        if let Generated::File { path, text } = file {
+            tree.file(&format!("/run/systemd/generator/{path}"), &text);
+        }
+    }
+    let unit = tree.load("data.mount");
+    let device = r"dev-disk-by\x2dlabel-x.device";
+    let sysfs = r"sys-devices-a\x2db.device";
+    assert_eq!(names(&unit, Dep::Requires), [device]);
+    assert_eq!(names(&unit, Dep::Wants), [sysfs]);
+    assert_eq!(
+        names(&unit, Dep::After),
+        [device, sysfs, r"var-my\x2ddata.mount"]
+    );
+}

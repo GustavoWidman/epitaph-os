@@ -21,9 +21,24 @@ impl std::fmt::Display for Error {
 /// Splits at whitespace. Quotes, single or double, hold whitespace in a word
 /// and may start anywhere in it; backslash escapes are C's.
 pub fn split(text: &str) -> Result<Vec<String>, Error> {
+    split_with(text, Syntax::C)
+}
+
+/// How a setting treats quotes and backslashes when extracting words.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Syntax {
+    /// Remove quotes and decode C escapes.
+    C,
+    /// Remove quotes but keep backslashes, as in WantedBy=.
+    Unquote,
+    /// Only a backslash quotes the next character, as in Sockets=.
+    Backslash,
+}
+
+pub(crate) fn split_with(text: &str, syntax: Syntax) -> Result<Vec<String>, Error> {
     let mut words = Words::new(text);
     let mut all = Vec::new();
-    while let Some(word) = words.next_word()? {
+    while let Some(word) = words.next_with(syntax)? {
         all.push(word.text);
     }
     Ok(all)
@@ -54,6 +69,10 @@ impl<'a> Words<'a> {
     }
 
     pub fn next_word(&mut self) -> Result<Option<Word>, Error> {
+        self.next_with(Syntax::C)
+    }
+
+    fn next_with(&mut self, syntax: Syntax) -> Result<Option<Word>, Error> {
         self.rest = self.rest.trim_ascii_start();
         if self.rest.is_empty() {
             return Ok(None);
@@ -64,12 +83,18 @@ impl<'a> Words<'a> {
         while let [byte, tail @ ..] = self.rest {
             self.rest = tail;
             match (*byte, quote) {
-                (b'\\', _) => {
+                (b'\\', _) if syntax != Syntax::Unquote => {
                     bare = false;
-                    self.rest = escape(tail, &mut word)?;
+                    if syntax == Syntax::Backslash {
+                        let (next, rest) = tail.split_first().ok_or(Error::BadEscape)?;
+                        word.push(*next);
+                        self.rest = rest;
+                    } else {
+                        self.rest = escape(tail, &mut word)?;
+                    }
                 }
                 (byte, Some(open)) if byte == open => quote = None,
-                (b'"' | b'\'', None) => {
+                (b'"' | b'\'', None) if syntax != Syntax::Backslash => {
                     bare = false;
                     quote = Some(*byte);
                 }

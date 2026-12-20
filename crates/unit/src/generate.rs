@@ -102,12 +102,16 @@ fn entry(name: &Name, what: &str, place: &str, kind: &str, options: &str) -> Vec
                 continue;
             }
         };
-        let other = match Name::parse(value) {
-            Some(name) => name,
-            None => match normalize_path(value).and_then(|p| Name::from_path(&p, Kind::Mount)) {
-                Some(name) => name,
-                None => continue,
-            },
+        let Some(other) = Name::parse(value).or_else(|| {
+            let path = normalize_path(value)?;
+            let kind = if path.starts_with("/dev/") || path.starts_with("/sys/") {
+                Kind::Device
+            } else {
+                Kind::Mount
+            };
+            Name::from_path(&path, kind)
+        }) else {
+            continue;
         };
         unit.push_str(&format!("{dependency}={other}\n"));
         if dependency == "Requires" || dependency == "Wants" {

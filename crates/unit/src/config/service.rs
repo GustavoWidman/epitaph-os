@@ -1,9 +1,10 @@
 //! `[Service]`: `systemd.service(5)` and the killing of `systemd.kill(5)`.
 
 use super::exec::{commands, Command, Exec};
-use super::{flag, list, number, span, timeout, EmergencyAction, Outcome, Scope};
+use super::{flag, number, span, timeout, EmergencyAction, Outcome, Scope};
 use crate::name::{Kind, Name};
 use crate::value::{self, ExitSet, Usec, INFINITY, MSEC, SEC, SIGABRT, SIGHUP, SIGKILL, SIGTERM};
+use crate::words::{self, Syntax};
 
 /// `DefaultTimeoutStartSec=` and `DefaultTimeoutStopSec=`.
 pub const DEFAULT_TIMEOUT: Usec = 90 * SEC;
@@ -362,7 +363,25 @@ impl Service {
             "ReloadSignal" => {
                 self.reload_signal = value::signal(value).ok_or("not a signal")?;
             }
-            "Sockets" => list(&mut self.sockets, value, scope)?,
+            "Sockets" => {
+                let mut invalid = Vec::new();
+                for word in
+                    words::split_with(value, Syntax::Backslash).map_err(|e| e.to_string())?
+                {
+                    match scope.unit_name(&word) {
+                        Ok(name) if name.kind() == Kind::Socket => {
+                            self.sockets.push(name.to_string())
+                        }
+                        _ => invalid.push(word),
+                    }
+                }
+                if !invalid.is_empty() {
+                    return Ok(Outcome::Partly(format!(
+                        "invalid socket units: {}",
+                        invalid.join(" ")
+                    )));
+                }
+            }
             "FileDescriptorStoreMax" => {
                 self.fd_store_max = number(value, 0, i32::MAX)? as u32;
             }
