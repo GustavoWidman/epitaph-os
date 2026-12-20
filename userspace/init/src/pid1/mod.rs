@@ -363,7 +363,11 @@ impl Init {
                         }
                     }
                 }
+                #[cfg(feature = "activation-test")]
+                let firewall = pending.firewall;
                 init.record_firewall(pending)?;
+                #[cfg(feature = "activation-test")]
+                activation_watch::before_units(firewall)?;
             }
             Ok(())
         }) {
@@ -376,8 +380,6 @@ impl Init {
             return Ok(init);
         }
 
-        #[cfg(feature = "activation-test")]
-        activation_watch::before_units()?;
         init.events.push_back(Event::Mounts(mounts()));
         init.events.push_back(init.devices.snapshot(None));
         init.read_swaps();

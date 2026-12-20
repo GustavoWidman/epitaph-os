@@ -18,6 +18,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{fchown, symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+/// Older direct generations always provided a complete nftables batch.
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Firewall {
+    #[default]
+    Nftables,
+    Iptables,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Plan {
@@ -42,6 +51,8 @@ pub struct Plan {
     post_boot: Option<Step>,
     #[serde(default)]
     pub stage2: bool,
+    #[serde(default)]
+    pub firewall: Firewall,
     #[serde(default)]
     pub residual: Vec<String>,
     pub agenix: Option<agenix::Agenix>,
