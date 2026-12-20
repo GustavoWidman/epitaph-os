@@ -327,6 +327,8 @@ impl Init {
             return Ok(init);
         }
 
+        #[cfg(feature = "activation-test")]
+        activation_watch::before_units()?;
         init.events.push_back(Event::Mounts(mounts()));
         init.events.push_back(init.devices.snapshot(None));
         init.events.push_back(Event::Request {

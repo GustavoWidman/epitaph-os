@@ -29,6 +29,19 @@ pub fn before_spawn() {
     FIRST.call_once(|| check().expect("check activation interpreter watch"));
 }
 
+/// Query the kernel before handing the manager its first event.
+pub fn before_units() -> io::Result<()> {
+    if std::env::var_os("EPITAPH_ACTIVATION_WATCH").is_some() {
+        let chain = Command::new("/run/current-system/epitaph-firewall/nft")
+            .args(["list", "chain", "inet", "nixos-fw", "input"])
+            .output()?;
+        if chain.status.success() {
+            fs::write("/run/activation-firewall", chain.stdout)?;
+        }
+    }
+    Ok(())
+}
+
 fn check() -> io::Result<()> {
     let Ok(number) = std::env::var("EPITAPH_ACTIVATION_WATCH") else {
         return Ok(());

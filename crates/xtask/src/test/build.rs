@@ -82,6 +82,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Apps
             | Image::Debug
             | Image::Nixos
+            | Image::NixosFallback
             | Image::NixosLogin
             | Image::NixosSystemd
             | Image::Server

@@ -111,6 +111,8 @@ pub(crate) enum Image {
     /// Epitaph's service manager by the disk image's initramfs. A service
     /// of it runs the tests under `userspace/tests/nixos`.
     Nixos,
+    /// A second copy of the compiled disk with a rejected firewall batch.
+    NixosFallback,
     /// A login on the serial console of a machine built as by run --nixos.
     NixosLogin,
     /// The NixOS test system under systemd. Only runs when a filter names it.
@@ -126,7 +128,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 28] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -149,6 +151,7 @@ impl Image {
         Self::Debug,
         Self::Services,
         Self::Nixos,
+        Self::NixosFallback,
         Self::NixosLogin,
         Self::NixosSystemd,
         Self::Server,
@@ -180,6 +183,7 @@ impl Image {
             Self::Debug => "debug",
             Self::Services => "services",
             Self::Nixos => System::Epitaph.suite(),
+            Self::NixosFallback => "nixos-fallback",
             Self::NixosLogin => "nixos-login",
             Self::NixosSystemd => System::Systemd.suite(),
             Self::Server => System::Server.suite(),
@@ -213,6 +217,7 @@ impl Image {
             Self::Apps => Some("apps"),
             Self::Debug => Some("debug"),
             Self::Services => Some("services"),
+            Self::NixosFallback => Some(System::Epitaph.suite()),
             Self::Nixos | Self::NixosSystemd | Self::Server | Self::ServerEpitaph => {
                 Some(self.as_str())
             }
@@ -274,6 +279,7 @@ impl Image {
             | Self::Apps
             | Self::Debug
             | Self::Nixos
+            | Self::NixosFallback
             | Self::NixosLogin
             | Self::NixosSystemd => "2G".to_string(),
             Self::User => "1G".to_string(),
@@ -357,7 +363,7 @@ impl Image {
             Self::Store | Self::Hello | Self::Apps | Self::Debug => {
                 Some(store_image_path(target, self.as_str()))
             }
-            Self::Nixos => Some(nixos::disk_path(target, System::Epitaph)),
+            Self::Nixos | Self::NixosFallback => Some(nixos::disk_path(target, System::Epitaph)),
             Self::NixosLogin => Some(store_image_path(target, self.as_str())),
             Self::NixosSystemd => Some(nixos::disk_path(target, System::Systemd)),
             Self::Server => Some(nixos::disk_path(target, System::Server)),
@@ -432,6 +438,13 @@ impl Image {
     pub(crate) fn etc(self, expected: &[String]) -> Vec<(&'static str, String)> {
         let suite = self.as_str();
         match self {
+            // Inject the conflict only into this disposable copy, after
+            // the build has checked the ordinary rules. The second create
+            // fails with EEXIST and must roll back the whole batch.
+            Self::NixosFallback => vec![
+                ("test-firewall-conflict.nft", "create table inet conflict\ncreate table inet conflict\n".into()),
+                ("test-run", "firewall_fallback /bin/sh /tests/firewall.sh fallback\n".into()),
+            ],
             Self::Bench | Self::Net | Self::E1000e | Self::Igb | Self::UsbNet => {
                 let mut scripts: Vec<&str> = expected
                     .iter()
@@ -564,6 +577,7 @@ impl Image {
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
     fn own_tests(self) -> Vec<String> {
         match self {
+            Self::NixosFallback => vec!["nixos::firewall_fallback".into()],
             Self::UsbNet => vec!["usbnet::traffic".into(), "usbnet::unplug".into()],
             Self::Pressure => [PRESSURE_TEST, LOOP_TEST, OUT_OF_MEMORY_TEST]
                 .iter()
@@ -1006,6 +1020,7 @@ impl Suites {
             | Image::Pressure
             | Image::Swap
             | Image::NixosLogin
+            | Image::NixosFallback
             | Image::Default => &[],
         }
     }
