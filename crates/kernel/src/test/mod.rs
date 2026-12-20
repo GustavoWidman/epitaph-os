@@ -16,6 +16,7 @@ mod mm;
 pub(crate) mod net;
 mod process;
 mod random;
+mod root;
 mod sched;
 mod smp;
 mod storage;
@@ -44,6 +45,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("process", process::TESTS),
     ("cgroup", cgroup::TESTS),
     ("random", random::TESTS),
+    ("root", root::TESTS),
     ("sched", sched::TESTS),
     ("smp", smp::TESTS),
     ("storage", storage::TESTS),
