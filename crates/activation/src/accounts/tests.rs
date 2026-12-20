@@ -360,3 +360,34 @@ fn local_rows_and_linked_homes() {
     );
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn unchanged_files_keep_their_inodes() {
+    let base = std::env::temp_dir().join(format!("activation-repeat-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let meta = base.metadata().unwrap();
+    let data = json!({"users":[{"name":"root","uid":meta.uid(),"group":"shadow"}],
+        "groups":[{"name":"shadow","gid":meta.gid()}]});
+    let out = Output {
+        root: &base,
+        chown: |_, _, _| Ok(()),
+    };
+    let run = || {
+        serde_json::from_value::<Spec>(data.clone())
+            .unwrap()
+            .update(&out, &mut vec![])
+            .unwrap();
+        FILES.map(|path| base.join(path).metadata().unwrap().ino())
+    };
+    let before = run();
+    assert_eq!(run(), before);
+    let shadow = base.join("etc/shadow");
+    fs::set_permissions(&shadow, Permissions::from_mode(0o644)).unwrap();
+    let after = run();
+    assert_ne!(before[2], after[2]);
+    assert_eq!(shadow.metadata().unwrap().mode() & 0o7777, 0o640);
+    let mut changed = before;
+    changed[2] = after[2];
+    assert_eq!(after, changed);
+    fs::remove_dir_all(base).unwrap();
+}
