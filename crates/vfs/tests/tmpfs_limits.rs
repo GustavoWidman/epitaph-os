@@ -172,6 +172,24 @@ fn a_remount_moves_the_limits() {
 }
 
 #[test]
+fn noswap_is_set_only_at_mount() {
+    let root = Cred::root();
+    let fs = mounted("noswap,mode=0700,uid=1,gid=2");
+    assert_eq!(fs.options(), ",mode=700,uid=1,gid=2,noswap");
+    assert_eq!(fs.reconfigure(b"noswap", &root), Ok(()));
+    assert_eq!(fs.reconfigure(b"size=8k", &root), Ok(()));
+    assert_eq!(fs.reconfigure(b"swap", &root), Err(Errno::EINVAL));
+    assert_eq!(fs.options(), ",size=8k,mode=700,uid=1,gid=2,noswap");
+
+    let fs = mounted("");
+    assert_eq!(fs.reconfigure(b"size=8k,noswap", &root), Err(Errno::EINVAL));
+    assert_eq!(fs.options(), "");
+    let check = |option, cred| Tmpfs::check_options(option, cred, &Small);
+    assert_eq!(check(b"noswap=0", &root), Err(Errno::EINVAL));
+    assert_eq!(check(b"noswap", &Cred::user(1, 2)), Err(Errno::EINVAL));
+}
+
+#[test]
 fn ramfs_shows_only_a_nondefault_mode() {
     let dev = Dev::new(0, 9);
     let cred = Cred::user(10, 20);
