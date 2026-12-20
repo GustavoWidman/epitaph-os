@@ -3,6 +3,7 @@
 { config, lib, modulesPath, options, pkgs, utils, ... }:
 let
   cfg = config.boot.epitaph.compiled;
+  home = import ./home.nix { inherit config options lib pkgs utils; };
   users = lib.filter (u: u.enable) (lib.attrValues config.users.users);
   groups = lib.attrValues config.users.groups;
   scripts = removeAttrs config.system.activationScripts [ "script" ];
@@ -104,6 +105,7 @@ let
       && !(config.boot.specialFileSystems ? "/tmp")) tmp;
   mounts = lib.toposort utils.fsBefore early;
   inputs = {
+    inherit (home) homes;
     users = map (u: {
       inherit (u) name uid group home homeMode createHome description expires
         hashedPassword hashedPasswordFile password autoSubUidGidRange subUidRanges subGidRanges;
@@ -177,6 +179,16 @@ in
 {
   options.boot.epitaph.compiled = {
     enable = lib.mkEnableOption "booting directly into the manager with compiled activation";
+    homeAfterBoot = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Additional Home Manager entries to run as each user after multi-user.target.";
+    };
+    homeManagerServices = lib.mkOption {
+      type = lib.types.either (lib.types.enum [ "all" ]) (lib.types.listOf lib.types.str);
+      default = [ ];
+      description = "Home Manager users to activate with their regular service, or all.";
+    };
     runtimeSysctl = lib.mkOption {
       type = lib.types.listOf (lib.types.strMatching "[a-zA-Z0-9_.][a-zA-Z0-9_.+-]*[.]conf");
       default = [ ];
@@ -217,7 +229,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [
+    assertions = home.assertions ++ [
       {
         assertion = !config.users.mutableUsers;
         message = "Compiled activation requires users.mutableUsers = false.";
@@ -276,10 +288,6 @@ in
       message = "afterBoot expects an additional activation snippet, got '${name}'.";
     }) cfg.afterBoot;
 
-    systemd.services.systemd-sysctl.restartTriggers = map (file: "${file.target}=${file.source}")
-      (lib.filter (file: file.enable && lib.hasPrefix "sysctl.d/" file.target)
-        (lib.attrValues config.environment.etc));
-
     system.build.epitaphActivation = manifest;
     system.systemBuilderCommands = ''
       ln -s ${manifest} "$out/epitaph-activation"
@@ -287,29 +295,36 @@ in
     # The two /dev services normally pull in this passive target. Their
     # completed start jobs no longer do so on a fully compiled boot.
     systemd.targets.local-fs.wants = [ "local-fs-pre.target" ];
-    systemd.services.systemd-tmpfiles-setup-dev-early =
-      residual "--prefix=/dev --create --boot --graceful";
-    systemd.services.systemd-tmpfiles-setup-dev =
-      residual "--prefix=/dev --create --boot";
-    systemd.services.systemd-tmpfiles-setup =
-      residual "--create --remove --boot --exclude-prefix=/dev";
-    systemd.services.suid-sgid-wrappers.enable = false;
-    systemd.services.epitaph-after-boot = lib.mkIf (cfg.afterBoot != [ ]) {
-      description = "Run additional activation snippets";
-      wantedBy = [ "multi-user.target" ];
-      after = [ "multi-user.target" ];
-      unitConfig.DefaultDependencies = false;
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
+
+    systemd.services = lib.mkMerge [ home.services {
+      systemd-sysctl.restartTriggers = map (file: "${file.target}=${file.source}")
+        (lib.filter (file: file.enable && lib.hasPrefix "sysctl.d/" file.target)
+          (lib.attrValues config.environment.etc));
+
+      systemd-tmpfiles-setup-dev-early =
+        residual "--prefix=/dev --create --boot --graceful";
+      systemd-tmpfiles-setup-dev =
+        residual "--prefix=/dev --create --boot";
+      systemd-tmpfiles-setup =
+        residual "--create --remove --boot --exclude-prefix=/dev";
+      suid-sgid-wrappers.enable = false;
+      epitaph-after-boot = lib.mkIf (cfg.afterBoot != [ ]) {
+        description = "Run additional activation snippets";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "multi-user.target" ];
+        unitConfig.DefaultDependencies = false;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        path = with pkgs; [ coreutils gnugrep findutils getent shadow util-linux ];
+        script = ''
+          source ${pkgs.writeText "lib.sh" (builtins.readFile "${modulesPath}/system/activation/lib/lib.sh")}
+          systemConfig=$(readlink -f /run/current-system)
+          set +e
+          ${afterBootScript}
+        '';
       };
-      path = with pkgs; [ coreutils gnugrep findutils getent shadow util-linux ];
-      script = ''
-        source ${pkgs.writeText "lib.sh" (builtins.readFile "${modulesPath}/system/activation/lib/lib.sh")}
-        systemConfig=$(readlink -f /run/current-system)
-        set +e
-        ${afterBootScript}
-      '';
-    };
+    } ];
   };
 }

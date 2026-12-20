@@ -26,9 +26,70 @@ let
   dependencyError = "Compiled activation snippet 'users' depends on 'myPrerequisite' "
     + "(declared in ordering.nix), which compiled activation can't run before it. "
     + "Drop the dependency or provide its result before activation.";
+  unsupported = {
+    _file = "extra.nix";
+    home.activation.extra = "echo extra";
+  };
+  changed = {
+    _file = "modified.nix";
+    home.activation.installPackages = lib.mkForce "echo different";
+  };
+  homeErrors = module: settings:
+    let
+      machine = extendModules {
+        modules = [
+          { home-manager.users.reader = module; }
+          settings
+        ];
+      };
+    in map (a: a.message) (lib.filter (a: !a.assertion) machine.config.assertions);
+  homeTests = lib.optionalAttrs (config ? home-manager.users.reader) {
+    testUnknownHomeEntry = {
+      expr = homeErrors unsupported { };
+      expected = [
+        ("Unsupported Home Manager activation for 'reader': 'extra' in extra.nix. "
+          + "Add 'extra' to boot.epitaph.compiled.homeAfterBoot to run it after boot, or add "
+          + "'reader' to boot.epitaph.compiled.homeManagerServices to keep the regular service.")
+      ];
+    };
+    testCompiledAfterDeferred = {
+      expr = homeErrors {
+        home.activation.extra = {
+          data = "echo prepare";
+          before = [ "linkGeneration" ];
+          after = [ ];
+        };
+      } { boot.epitaph.compiled.homeAfterBoot = [ "extra" ]; };
+      expected = [
+        ("Home Manager activation for 'reader': compiled entry 'linkGeneration' depends on "
+          + "'extra' in boot.epitaph.compiled.homeAfterBoot. Remove the dependency or keep "
+          + "the regular service with boot.epitaph.compiled.homeManagerServices.")
+      ];
+    };
+    testDeferredCompiledEntry = {
+      expr = homeErrors { } { boot.epitaph.compiled.homeAfterBoot = [ "linkGeneration" ]; };
+      expected = [
+        ("Home Manager activation for 'reader': boot.epitaph.compiled.homeAfterBoot "
+          + "cannot defer compiled entry 'linkGeneration'.")
+      ];
+    };
+    testModifiedHomeEntry = {
+      expr = map (message: lib.hasInfix "'reader': 'installPackages'" message
+        && lib.hasInfix "modified.nix" message) (homeErrors changed { });
+      expected = [ true ];
+    };
+    testHomeService = {
+      expr = homeErrors unsupported { boot.epitaph.compiled.homeManagerServices = [ "reader" ]; };
+      expected = [ ];
+    };
+    testAllHomeServices = {
+      expr = homeErrors changed { boot.epitaph.compiled.homeManagerServices = "all"; };
+      expected = [ ];
+    };
+  };
   activationTests = lib.debug.throwTestFailures {
     description = "compiled activation tests";
-    failures = lib.runTests {
+    failures = lib.runTests (homeTests // {
       testOrderingOnly = expectFailures [
         needsPrerequisite
         { system.activationScripts.myPrerequisite = ""; }
@@ -87,7 +148,7 @@ let
           "exit $_status"
         ];
       };
-    };
+    });
   };
 
   server = config.virtualisation.podman.enable;
@@ -130,6 +191,27 @@ in
   environment.etc."test-prefetch".text =
     if config.boot.epitaph.compiled.prefetch then "on" else "off";
   system.checks = lib.mkIf config.boot.epitaph.compiled.enable (builtins.seq activationTests [
+    (lib.mkIf (config ? home-manager.users.reader) (pkgs.runCommandLocal "test-home-mounts" {
+      nativeBuildInputs = with pkgs.buildPackages; [ python3 openssl jq ];
+      spec = config.system.build.epitaphActivation.spec;
+    } ''
+      # Use the real compiler inputs, adding one late mount at a time.
+      check() {
+        jq --arg mount "$1" '.mountPoints += [$mount]' "$spec" > late.json
+        if python3 ${./.}/activation.py late.json result 2>error; then
+          echo "unexpected success for mount $1"
+          exit 1
+        fi
+        grep -F "Home Manager for reader: target $2 would be hidden by later mount $1." error |
+          grep -F boot.epitaph.compiled.homeManagerServices
+      }
+      cd "$TMPDIR"
+      check /home /home/reader
+      check /home/reader/.local/state/home-manager /home/reader/.local/state/home-manager/gcroots/current-home
+      check /home/reader/.local/state/nix /home/reader/.local/state/nix/profiles/home-manager
+      check /home/reader/.cache /home/reader/.cache/bat
+      touch "$out"
+    ''))
     (pkgs.runCommandLocal "test-prefetch" {
       nativeBuildInputs = [ (pkgs.buildPackages.python3.withPackages (p: [ p.pyelftools ])) ];
       PREFETCH_NFT = "${pkgs.nftables}/bin/nft";

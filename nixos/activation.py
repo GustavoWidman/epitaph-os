@@ -195,6 +195,18 @@ if spec["wrappers"]:
 # Include the wrapper tmpfs in the early set before checking targets.
 early_mounts = {m["mountPoint"] for m in mounts} | {"/", "/nix/store"}
 late_mounts = sorted(set(spec["mountPoints"]) - early_mounts)
+# Check homes before the generic directory pass so a late home mount
+# identifies the affected account and the service that can wait for it.
+for user in spec["homes"]:
+    home = json.loads(Path(user["plan"]).read_text())
+    cache = home["cache"]
+    for path in (home["home"], home["current"], home["profile"], cache and cache["target"]):
+        if path is not None:
+            try:
+                check_mount(path, late_mounts)
+            except ValueError as error:
+                raise ValueError(f'Home Manager for {user["name"]}: {error}. Add the user to '
+                                 'boot.epitaph.compiled.homeManagerServices.') from error
 check_mount(shadow["path"], late_mounts)
 seen = {shadow["path"]}
 for entry in persistent + volatile:
@@ -208,7 +220,7 @@ tmpfiles = compile_rules(Path(spec["etc"]).parent, Path(spec["vendorTmpfiles"]),
 agenix = spec["agenix"] and compile_agenix(spec["agenix"], late_mounts, Path("agenix-mode"))
 sysctl = compile_sysctl(Path(spec["etc"]).parent, Path(spec["vendorSysctl"]),
                         spec["runtimeSysctl"], spec["sysctl"], persistent)
-plan = dict(version=1, sysctl=sysctl, tmpfiles=tmpfiles, persistent=persistent, volatile=volatile, mounts=mounts,
+plan = dict(version=1, homes=spec["homes"], sysctl=sysctl, tmpfiles=tmpfiles, persistent=persistent, volatile=volatile, mounts=mounts,
             store=spec["store"], parameters=parameters, shadow=shadow, secrets=secrets, agenix=agenix,
             systemLinks=["/run/current-system", "/run/booted-system"])
 data = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
