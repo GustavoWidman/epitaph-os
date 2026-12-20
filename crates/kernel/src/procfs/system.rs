@@ -77,6 +77,7 @@ pub(super) static ROOT: Table = Table {
         ("pressure", Entry::Dir(&PRESSURE)),
         #[cfg(feature = "profile")]
         ("profile", Entry::Control(String::new, profile::control)),
+        ("schedstat", Entry::File(schedstat)),
         ("softirqs", Entry::File(crate::irq::count::softirqs)),
         ("stat", Entry::File(stat)),
         ("swaps", Entry::File(swaps)),
@@ -1339,6 +1340,25 @@ fn meminfo() -> String {
             " kB"
         };
         let _ = writeln!(out, "{:<16}{value:>8}{unit}", format!("{name}:"));
+    }
+    out
+}
+
+/// Linux's version 17 of the scheduler's counts: for each CPU that is up,
+/// the nanoseconds it ran tasks, the nanoseconds tasks waited in its queue
+/// before they ran, and how many times one did. The five counts before
+/// them, which Linux keeps only while `kernel.sched_schedstats` is set,
+/// are zero as they are there by default. There are no scheduling domains
+/// to list.
+fn schedstat() -> String {
+    let mut out = format!("version 17\ntimestamp {}\n", time::jiffies());
+    for cpu in percpu::all() {
+        let times = sched::queue_times(cpu);
+        let _ = writeln!(
+            out,
+            "cpu{} 0 0 0 0 0 0 {} {} {}",
+            cpu.id, times.ran, times.waited, times.runs
+        );
     }
     out
 }

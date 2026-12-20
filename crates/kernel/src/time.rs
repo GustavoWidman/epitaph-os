@@ -17,6 +17,13 @@ use crate::{
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 /// The clock ticks in a second, the unit of `clock_t`.
 pub const USER_HZ: u64 = 100;
+/// The rate of Linux's `jiffies` in the usual configuration of a kernel
+/// for this architecture, for the few files that show them.
+pub const HZ: u64 = if cfg!(target_arch = "aarch64") {
+    250
+} else {
+    1000
+};
 
 /// A point on the monotonic clock (CLOCK_MONOTONIC), in nanoseconds since
 /// `init`.
@@ -221,6 +228,13 @@ pub fn ticks_at(instant: Instant) -> u64 {
     let nanos = instant.as_nanos().saturating_sub(params.base_nanos);
     let ticks = (u128::from(nanos) << 32).div_ceil(u128::from(params.nanos_per_tick));
     params.base_ticks.saturating_add(ticks as u64)
+}
+
+/// Linux's `jiffies`: ticks of [`HZ`] since boot, counted from where Linux
+/// starts them, five minutes before 32 bits of them wrap.
+pub fn jiffies() -> u64 {
+    let initial = (1 << 32) - 300 * HZ;
+    initial + now().as_nanos() / (NANOS_PER_SECOND / HZ)
 }
 
 /// `nanos` in ticks of `USER_HZ`.

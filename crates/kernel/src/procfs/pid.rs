@@ -49,6 +49,7 @@ pub(super) enum File {
     OomScoreAdj,
     PageMap,
     Personality,
+    Schedstat,
     SessionId,
     Setgroups,
     Smaps,
@@ -114,6 +115,7 @@ const ENTRIES: &[(&str, Kind)] = &[
     ("pagemap", Kind::File(File::PageMap)),
     ("personality", Kind::File(File::Personality)),
     ("root", Kind::Link(Link::Root)),
+    ("schedstat", Kind::File(File::Schedstat)),
     ("sessionid", Kind::File(File::SessionId)),
     ("setgroups", Kind::File(File::Setgroups)),
     ("smaps", Kind::File(File::Smaps)),
@@ -508,6 +510,13 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
         }
         File::Syscall => traceable(pid, |process, task| {
             Ok(thread::syscall(process, task).into_bytes())
+        }),
+        // The task's time on a CPU, its waits in run queues, and the runs
+        // that ended a wait.
+        File::Schedstat => with_task(pid, |_, task| {
+            let (waited, runs) = task.queue_waits();
+            let ran = task.time_charged().ran;
+            Ok(format!("{ran} {waited} {runs}\n").into_bytes())
         }),
         File::Wchan => with_task(pid, |process, task| {
             Ok(match process.check_inspect() {
