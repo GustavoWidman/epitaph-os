@@ -580,7 +580,8 @@ fn exclude<'a>(boots: &mut Vec<Boot>, filters: &'a [String], skip: &[String]) ->
 
 /// Tests that run only together: what the host does, and the guest's end of
 /// it.
-const PAIRS: [[&str; 2]; 5] = [
+const PAIRS: [[&str; 2]; 6] = [
+    ["disk::vfat_host", "disk::vfat"],
     ["usbnet::hostfwd_host", "usbnet::hostfwd"],
     ["e1000e::hostfwd_host", "e1000e::hostfwd"],
     ["igb::hostfwd_host", "igb::hostfwd"],

@@ -398,7 +398,12 @@ impl Image {
     /// of the disk the boot leaves or of what it printed on its way down.
     pub(crate) fn host_checks(self) -> &'static [&'static str] {
         match self {
-            Self::Disk => &["disk::fsck", "disk::written", "disk::metadata"],
+            Self::Disk => &[
+                "disk::fsck",
+                "disk::written",
+                "disk::metadata",
+                "disk::vfat_host",
+            ],
             Self::Scsi => &["scsi::fsck", "scsi::written"],
             Self::Nvme => &["nvme::fsck", "nvme::written"],
             Self::Sata => &["sata::fsck", "sata::written"],

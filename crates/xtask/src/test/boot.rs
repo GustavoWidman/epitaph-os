@@ -262,6 +262,14 @@ impl Session {
                     ..data_drive(volume)
                 });
             }
+            let esp = work_dir.join("esp.img");
+            if image == Image::Disk {
+                disk::test_esp(&esp)?;
+                drives.push(Drive {
+                    id: "test-esp",
+                    ..data_drive(&esp)
+                });
+            }
             let swap = work_dir.join("swap.img");
             let faulty = work_dir.join("faulty.img");
             let faulty_faults = work_dir.join("faulty-faults.conf");
@@ -876,7 +884,9 @@ fn check_disk(boot: &Boot, work_dir: &Path) -> Vec<Raw> {
         .filter(|&&name| boot.expected.iter().any(|expected| expected == name))
         .map(|&name| {
             let start = Instant::now();
-            let checked = if name.ends_with("::fsck") {
+            let checked = if name == "disk::vfat_host" {
+                disk::check_esp(work_dir)
+            } else if name.ends_with("::fsck") {
                 disk::fsck(&disk)
             } else if name.ends_with("::metadata") {
                 disk::check_meta(&disk, &work_dir.join("meta"))

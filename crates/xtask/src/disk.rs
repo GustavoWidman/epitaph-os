@@ -1065,6 +1065,79 @@ pub(crate) fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
     fs::write(path, data).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
+/// A separate EFI system partition keeps the root disk and its fixtures
+/// identical across boots. Format just the partition, leaving both GPTs intact.
+pub(crate) fn test_esp(image: &Path) -> Result<(), String> {
+    let bytes = 64 * MIB;
+    let file = File::create(image).map_err(|e| e.to_string())?;
+    file.set_len(bytes + GPT_BYTES).map_err(|e| e.to_string())?;
+    run_command(
+        Command::new("mkfs.fat")
+            .args(["-F", "32", "-n", "TESTESP", "--offset"])
+            .arg((GPT_BYTES / 512).to_string())
+            .arg(image),
+        "format the test ESP",
+    )?;
+    file.set_len(bytes + 2 * GPT_BYTES)
+        .map_err(|e| e.to_string())?;
+    write_gpt(
+        image,
+        512,
+        &Partition {
+            name: "Test ESP",
+            kind: gpt::partition_types::EFI,
+            start: GPT_BYTES,
+            end: GPT_BYTES + bytes,
+            guid: None,
+        },
+    )
+}
+
+pub(crate) fn check_esp(work: &Path) -> Result<(), String> {
+    let partition = work.join("esp.fat");
+    extract_partition(&work.join("esp.img"), &partition)?;
+    run_command(
+        Command::new("fsck.fat").arg("-n").arg(&partition),
+        "check the ESP",
+    )?;
+    let root = work.join("boot");
+    fs::create_dir(&root).map_err(|e| e.to_string())?;
+    run_command(
+        Command::new("mcopy")
+            .args(["-s", "-i"])
+            .arg(&partition)
+            .arg("::/*")
+            .arg(&root),
+        "read the ESP",
+    )?;
+    let payload: Vec<u8> = (0..4 * MIB / 8)
+        .flat_map(|i| splitmix64(RANDOM_SEED.wrapping_add(i)).to_le_bytes())
+        .collect();
+    for (name, want) in [
+        (
+            "loader/loader.conf",
+            b"default generation-*.conf\n".as_slice(),
+        ),
+        (
+            "loader/entries/generation-123.conf",
+            b"title Generation 123\n",
+        ),
+        ("EFI/systemd/kernel.efi", &payload),
+        ("EFI/BOOT/BOOT.EFI", &payload),
+    ] {
+        let got = fs::read(root.join(name)).map_err(|e| format!("ESP {name}: {e}"))?;
+        if got != want {
+            return Err(format!("ESP {name}: contents differ"));
+        }
+    }
+    for name in ["obsolete", "loader/new-entry.tmp"] {
+        if root.join(name).exists() {
+            return Err(format!("ESP still has {name}"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
