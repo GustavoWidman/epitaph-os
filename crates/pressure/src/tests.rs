@@ -230,13 +230,16 @@ fn pressure_trigger_limits_and_rate() {
     for data in [
         "some 0 500000",
         "full 500001 500000",
-        "some 1 499999",
+        "some 1 0",
         "full 1 10000001",
         "other 1 500000",
     ] {
         assert!(parse(data.as_bytes(), true).is_none());
     }
     assert!(parse(b"some 1 500000", false).is_none());
+    assert!(parse(b"some 1 499999", true).is_some());
+    assert_eq!(parse(b"some 1 1", true).unwrap().interval(), 100);
+    assert!(parse(b"some 1 1", false).is_none());
     assert!(parse(b"some 1 10000000\0", false).is_some());
     let limit = parse(b"full 100000 500000\n", true).unwrap();
     assert_eq!(limit.state, State::MemFull);
