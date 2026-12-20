@@ -146,6 +146,30 @@
     };
   };
 
+  # Headscale requires a region even when the nodes can connect directly.
+  # Its own relay and STUN server keep discovery inside the guest.
+  services.headscale = {
+    address = "127.0.0.1";
+    enable = true;
+    port = 8085;
+    settings = {
+      server_url = "http://127.0.0.1:8085";
+      dns.magic_dns = false;
+      dns.override_local_dns = false;
+      derp.urls = [ ];
+      derp.auto_update_enabled = false;
+      derp.server = {
+        enabled = true;
+        region_id = 999;
+        region_code = "guest";
+        region_name = "Guest";
+        stun_listen_addr = "127.0.0.1:3478";
+        ipv4 = "127.0.0.1";
+      };
+    };
+  };
+  # Both daemons reach the relay on the control server's HTTP port.
+  systemd.services.tailscaled.environment.TS_DEBUG_USE_DERP_HTTP = "true";
   services.tailscale = {
     enable = true;
     disableUpstreamLogging = true;

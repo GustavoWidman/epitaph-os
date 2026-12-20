@@ -94,6 +94,7 @@ let
     loki = 905;
     node-exporter = 906;
     redis-cache = 907;
+    headscale = 911;
   };
 in
 {
