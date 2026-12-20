@@ -157,6 +157,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
     targets.sort();
     targets.dedup();
     for target in targets {
+        fs::create_dir_all(test_dir(target))
+            .map_err(|err| format!("failed to create {}: {err}", test_dir(target).display()))?;
         let boots: Vec<&Boot> = boots.iter().filter(|boot| boot.target == target).collect();
         let needs = |initramfs, kernel: Option<Kernel>| {
             boots.iter().any(|boot| {
@@ -534,8 +536,6 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             continue;
         }
         build_loader(target)?;
-        fs::create_dir_all(test_dir(target))
-            .map_err(|err| format!("failed to create {}: {err}", test_dir(target).display()))?;
         let mut built = Vec::new();
         for &kind in &epitaph {
             let (kernel, _) = parts(Kernel::Epitaph, kind);
@@ -714,4 +714,37 @@ fn units(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
             ))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_disks_share_an_efi_image_without_an_archive() {
+        let target = Target::Aarch64;
+        let direct = image_path(target, BootKind::Image(Image::Nixos));
+        for image in [Image::Nixos, Image::NixosFallback, Image::ServerEpitaph] {
+            let kind = BootKind::Image(image);
+            assert_eq!(image_path(target, kind), direct);
+            assert!(initramfs_path(target, Kernel::Epitaph, kind).is_none());
+            assert_eq!(
+                initramfs_path(target, Kernel::Linux, kind),
+                Some(test_initramfs_path(target, "disk-linux"))
+            );
+        }
+        for image in [
+            Image::Disk,
+            Image::NixosLogin,
+            Image::NixosSystemd,
+            Image::Server,
+        ] {
+            let kind = BootKind::Image(image);
+            assert_ne!(image_path(target, kind), direct);
+            assert_eq!(
+                initramfs_path(target, Kernel::Epitaph, kind),
+                Some(test_initramfs_path(target, "disk"))
+            );
+        }
+    }
 }
