@@ -151,7 +151,7 @@ The manager then starts `agenix-decrypt`, which xtask puts beside it in `/usr/li
 
 `switch-to-configuration` runs the generation's regular activation script, and with it agenix's own snippets. They make the next generation on the same mount, point the secrets directory at it, remove the boot's generation and change the owners.
 
-The build fails when another module adds code to one of agenix's snippets, when a secret's owner or group is a name that no user or group has, and when a secret, the mount point, the secrets directory or an identity lies below a filesystem from `fileSystems` that is mounted only after activation. Keep those on the root filesystem. It also fails when `agenixInstall` depends on an additional snippet with code, directly or through an anchor, since the secrets are decrypted before any such snippet could run. A machine that creates its own identity, for example:
+The build fails when another module adds code to one of agenix's snippets, when a secret's owner or group is a name that no user or group has, and when a secret, the mount point, the secrets directory or an identity lies below a filesystem from `fileSystems` that is mounted only after activation. Keep those on the root filesystem. It also fails when `agenixInstall` depends on an additional snippet with code, directly or through an anchor, since the secrets are decrypted before any such snippet could run. A machine that creates its own identity with a snippet, for example:
 
 ```nix
 {
@@ -160,7 +160,24 @@ The build fails when another module adds code to one of agenix's snippets, when 
 }
 ```
 
-fails with `Compiled activation snippet 'agenixInstall' depends on 'hostKey' (declared in <file>), which compiled activation can't run before it.` Listing `hostKey` in `afterBoot` does not help. Put the identity on the root filesystem before the first compiled boot, for instance when installing the machine, and drop the dependency. A dependency on an empty anchor and an anchor or `afterBoot` snippet that depends on `agenix` are fine.
+fails with `Compiled activation snippet 'agenixInstall' depends on 'hostKey' (declared in <file>), which compiled activation can't run before it.` Listing `hostKey` in `afterBoot` does not help. Put the identity on the root filesystem before the first compiled boot, for instance when installing the machine, and drop the dependency, or have the manager make an age identity, as below. A dependency on an empty anchor and an anchor or `afterBoot` snippet that depends on `agenix` are fine.
+
+#### Identities the machine makes
+
+A machine can keep a post-quantum age identity of its own and give out only its recipient. List it in `boot.epitaph.compiled.agenix.createIdentities`, and in `age.identityPaths`:
+
+```nix
+{
+  age.identityPaths = [ "/etc/age/host_key" ];
+  boot.epitaph.compiled.agenix.createIdentities = [
+    { path = "/etc/age/host_key"; }  # publicKey defaults to "/etc/age/host_key.pub"
+  ];
+}
+```
+
+This replaces the usual snippet that runs `age-keygen -pq` when the key is missing and writes `age-keygen -y` of it to `$key.pub`. The build cannot make the key: everything a build makes lands in the store, which every user of the machine can read. It knows the rest, so the operation is data in the manifest. The build fails with `boot.epitaph.compiled.agenix.createIdentities: <path> is not in age.identityPaths.` when a path is missing from `age.identityPaths`, since agenix would not decrypt with the key otherwise. Each entry is a set rather than a path so that the public key can live elsewhere.
+
+At boot `agenix-decrypt` opens each key before it decrypts. A key that is there is read once, kept as it is and decrypts along with the other identities; the manager itself does not look at it. When the key is missing or empty, the helper makes its directory with mode 0755 if needed and writes a new identity in the format of `age-keygen -pq`, a `# created:` line in UTC, a `# public key:` line and the secret key, to a temporary file in the same directory, created with mode 0400. It syncs that file, renames it into place and decrypts with the new key in the same run. Then it compares the public key file with the key's recipient and a newline. If the file is missing or differs, the helper writes it through a temporary file with mode 0444 and renames it into place. A key that cannot be made or read, or a public key that cannot be written, goes to the manager's log as a warning, without key material, and the other identities still decrypt. Without the helper no key is made, and the log says so once. These identities need agenix to have secrets on the machine, and they apply only to compiled boots: `switch-to-configuration` runs the regular activation script, where agenix uses the key the boot made. An identity added to the configuration by a switch is made at the next boot.
 
 ### Executable prefetch
 
