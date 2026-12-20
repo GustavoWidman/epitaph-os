@@ -19,6 +19,13 @@
 
 #![no_std]
 
+extern crate alloc;
+
+mod average;
+mod trigger;
+pub use average::{Averages, Line, Totals, PERIOD};
+pub use trigger::{Resource, Threshold, Trigger};
+
 #[cfg(test)]
 mod tests;
 

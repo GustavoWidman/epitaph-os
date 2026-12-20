@@ -145,3 +145,104 @@ fn a_reader_never_sees_a_change_half_made() {
         );
     }
 }
+
+fn stalled(busy: u64, stalled: u64) -> Reading {
+    let mut reading = Reading::default();
+    reading.times[State::NonIdle as usize] = busy;
+    reading.times[State::CpuSome as usize] = stalled;
+    reading
+}
+
+#[test]
+fn each_busy_cpu_weighs_once() {
+    let mut total = Totals::new(3);
+    total.collect(|cpu| match cpu {
+        0 => stalled(800 * MS, 300 * MS),
+        1 => stalled(400 * MS, 120 * MS),
+        _ => Reading::default(),
+    });
+    assert_eq!(total.time(State::CpuSome), 240 * MS);
+    total.collect(|cpu| match cpu {
+        0 => stalled(800 * MS, 300 * MS),
+        1 => stalled(800 * MS, 400 * MS),
+        _ => Reading::default(),
+    });
+    assert_eq!(total.time(State::CpuSome), 520 * MS);
+}
+
+#[test]
+fn averaging_clock_does_not_count_itself() {
+    let cpu = Cpu::new();
+    cpu.change(Flags::NONE, Flags::RUNNING | Flags::ONCPU, 0, true, false);
+    assert!(!cpu.read(0).busy(true));
+    assert!(cpu.read(0).busy(false));
+    cpu.change(Flags::NONE, Flags::IOWAIT, 0, true, false);
+    assert!(cpu.read(0).busy(true));
+}
+
+#[test]
+fn linux_averages_and_reads_between_ticks() {
+    let mut avg = Averages::new(1, 0);
+    avg.update(100 * MS, |_| stalled(100 * MS, 100 * MS));
+    assert_eq!(
+        std::format!("{}", avg.line(State::CpuSome)),
+        "avg10=0.00 avg60=0.00 avg300=0.00 total=100000"
+    );
+    for i in 1..=5 {
+        avg.update(i * PERIOD, |_| stalled(i * PERIOD, i * PERIOD));
+    }
+    assert_eq!(
+        std::format!("{}", avg.line(State::CpuSome)),
+        std::format!(
+            "avg10=63.18 avg60=15.32 avg300=3.37 total={}",
+            5 * PERIOD / 1000
+        )
+    );
+}
+
+#[test]
+fn delayed_clock_decays_zeroes_and_carries_excess() {
+    let mut avg = Averages::new(1, 0);
+    avg.update(PERIOD, |_| stalled(PERIOD, PERIOD));
+    avg.update(4 * PERIOD, |_| stalled(PERIOD, PERIOD));
+    assert_eq!(
+        std::format!("{}", avg.line(State::CpuSome)),
+        std::format!("avg10=9.94 avg60=2.95 avg300=0.66 total={}", PERIOD / 1000)
+    );
+    let mut avg = Averages::new(1, 0);
+    avg.update(PERIOD, |_| stalled(2 * PERIOD, 2 * PERIOD));
+    avg.update(2 * PERIOD, |_| stalled(2 * PERIOD, 2 * PERIOD));
+    let mut regular = Averages::new(1, 0);
+    for i in 1..=2 {
+        regular.update(i * PERIOD, |_| stalled(i * PERIOD, i * PERIOD));
+    }
+    assert_eq!(
+        std::format!("{}", avg.line(State::CpuSome)),
+        std::format!("{}", regular.line(State::CpuSome))
+    );
+}
+
+#[test]
+fn pressure_trigger_limits_and_rate() {
+    let parse = |data: &[u8], privileged| Threshold::parse(Resource::Memory, data, privileged);
+    for data in [
+        "some 0 500000",
+        "full 500001 500000",
+        "some 1 499999",
+        "full 1 10000001",
+        "other 1 500000",
+    ] {
+        assert!(parse(data.as_bytes(), true).is_none());
+    }
+    assert!(parse(b"some 1 500000", false).is_none());
+    assert!(parse(b"some 1 10000000\0", false).is_some());
+    let limit = parse(b"full 100000 500000\n", true).unwrap();
+    assert_eq!(limit.state, State::MemFull);
+    let mut t = Trigger::new(limit, 0, 0);
+    assert!(!t.update(50 * MS, 50 * MS));
+    assert!(t.update(100 * MS, 100 * MS));
+    assert!(!t.update(300 * MS, 200 * MS));
+    assert_eq!(t.pending(), Some(600 * MS));
+    assert!(t.update(600 * MS, 200 * MS));
+    assert!(!t.update(1200 * MS, 200 * MS));
+}
