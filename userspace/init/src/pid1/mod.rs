@@ -161,6 +161,8 @@ struct Init {
     last_connection: u64,
     /// What services stored with `FDSTORE=1`.
     stored: HashMap<Name, Vec<(OwnedFd, String)>>,
+    /// A control command can start while the main child still sets up.
+    credential_readers: HashMap<Name, OwnedFd>,
     /// What the processes of each unit have in common.
     shared: HashMap<Name, shared::Handle>,
     /// The users and groups of the units that run.
@@ -278,6 +280,7 @@ impl Init {
             last_connection: 0,
             stored: HashMap::new(),
             shared: HashMap::new(),
+            credential_readers: HashMap::new(),
             owners: HashMap::new(),
             paths: HashMap::new(),
             end: None,

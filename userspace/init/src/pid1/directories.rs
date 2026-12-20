@@ -142,6 +142,7 @@ pub fn remove(kind: DirectoryKind, path: &str) {
 
 pub fn credentials(
     unit: &str,
+    fresh: bool,
     exec: &Exec,
     (uid, gid): (u32, u32),
     environment: &mut Environment,
@@ -150,6 +151,10 @@ pub fn credentials(
         return Ok(());
     }
     let place = credentials_directory(unit);
+    environment.insert("CREDENTIALS_DIRECTORY".to_string(), place.clone());
+    if !fresh {
+        return Ok(());
+    }
     let mut values = Credentials::default();
     // A later setting of an ID replaces an earlier one of the same kind.
     let mut loaded = BTreeSet::new();
@@ -179,7 +184,7 @@ pub fn credentials(
         }
     }
 
-    // Do not expose a stale optional credential from an earlier command.
+    // Do not expose a stale optional credential from a previous setup.
     match fs::remove_dir_all(&place) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
@@ -196,7 +201,6 @@ pub fn credentials(
         chown(&path, Some(uid), Some(gid))?;
     }
     chown(&place, Some(uid), Some(gid))?;
-    environment.insert("CREDENTIALS_DIRECTORY".to_string(), place);
     Ok(())
 }
 

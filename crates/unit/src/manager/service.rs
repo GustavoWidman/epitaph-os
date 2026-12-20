@@ -460,6 +460,19 @@ impl<F: Files> Manager<F> {
             _ => Vec::new(),
         };
         let rooted = !exec.sandbox.root_start_only || state.phase == Phase::Start;
+        // Each pre-command may update the sources for the next. The first
+        // ExecStart fixes their contents for the rest of the activation.
+        let fresh_credentials = match state.phase {
+            Phase::Condition | Phase::Start => state.command == 0,
+            Phase::StartPre => true,
+            Phase::StartPost => {
+                state.command == 0
+                    && service.start.is_empty()
+                    && service.start_pre.is_empty()
+                    && service.condition.is_empty()
+            }
+            _ => false,
+        };
         let non_blocking = self.service(unit).non_blocking;
         self.spawn(
             unit,
@@ -474,6 +487,7 @@ impl<F: Files> Manager<F> {
                 non_blocking,
                 notify,
                 report_exec,
+                fresh_credentials,
                 idle,
                 rooted,
             },

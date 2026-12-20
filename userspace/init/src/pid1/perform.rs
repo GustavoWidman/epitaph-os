@@ -362,6 +362,7 @@ impl Init {
             self.account(name);
         }
         self.cgroups.remove(name, &self.epoll);
+        self.credential_readers.remove(name);
         let _ = fs::remove_dir_all(directories::credentials_directory(name.as_str()));
         for (kind, directory) in directories {
             directories::remove(*kind, directory);
@@ -614,6 +615,17 @@ impl Init {
         if spawn.idle {
             self.prepare_idle();
         }
+        // Type=simple and idle can run a control command before the main
+        // process has even reached credential setup. Only that child waits.
+        let credential_pipe = if spawn.exec.credentials.is_empty() {
+            None
+        } else if spawn.fresh_credentials && is_main && !spawn.report_exec {
+            let (read, write) = sys::pipe()?;
+            self.credential_readers.insert(name.clone(), read);
+            Some(write)
+        } else {
+            self.credential_readers.remove(name)
+        };
         // The first process of a PID namespace is made into it, and the
         // manager's next one is not.
         let sandbox = &spawn.exec.sandbox;
@@ -626,6 +638,7 @@ impl Init {
             false => None,
         };
         let handed = child::Handed {
+            credential_pipe,
             cgroup,
             journal: theirs,
             descriptors,
