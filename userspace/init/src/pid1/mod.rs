@@ -1,6 +1,7 @@
 //! The service manager: an event loop that performs what
 //! [`unit::manager::Manager`] asks for and tells it what comes of it.
 
+mod activation;
 mod bus;
 mod cgroups;
 mod checks;
@@ -213,7 +214,9 @@ impl Init {
             libc::setsid();
             libc::umask(0o022);
         }
+        let activated = activation::activate();
         let mut problems = setup::mount_kernel_filesystems();
+        problems.extend(activated);
         setup::datagram_queues();
         std::env::set_current_dir("/")?;
         // What a child inherits is /dev/null, or it has not set it up.

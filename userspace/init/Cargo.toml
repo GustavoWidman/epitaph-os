@@ -6,6 +6,7 @@ version = "0.1.0"
 publish = false
 
 [dependencies]
+activation = { path = "../../crates/activation" }
 abi = { path = "../../crates/abi" }
 bpf = { path = "../../crates/bpf" }
 dbus = { path = "../../crates/dbus" }
