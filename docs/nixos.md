@@ -86,6 +86,27 @@ The flake's `lib.nixos` evaluates any module list the same way, on any host:
 
 The manager lives at `/usr/lib/epitaph/init`, outside the store, so a change to it does not change the system. `epitaph.nix` links `systemctl`, `journalctl`, `poweroff`, `reboot`, `halt`, `systemd-notify` and `systemd-tmpfiles` to it in a copy of the systemd package whose other programs are systemd's own. It also builds a small dynamically linked PAM helper against `linux-pam` and installs it at `/etc/epitaph/pam` for units that set `PAMName=`.
 
+## Compiled activation
+
+Add these settings to a machine that imports `nixos/epitaph.nix` and give every enabled user a `uid` and every group a `gid`. That includes accounts which services add. The build names any that still need a number. Keep the numbers of existing accounts on a disk you intend to reuse.
+
+```nix
+{
+  boot.epitaph.compiled.enable = true;
+  users.mutableUsers = false;
+}
+```
+
+The build puts the manifest at `epitaph-activation` in the system profile. On this disk `/init` points straight at the service manager. The initramfs switches to it with `--epitaph-activation`. Before starting units the manager applies the manifest with system calls. The Bash and Perl activation programs stay available to `switch-to-configuration`.
+
+On each boot the manager mounts the special filesystems, makes the links in `/run`, installs the privileged wrappers on their own tmpfs, sets the kernel helper paths and bind mounts the store with `boot.nixStoreMountOpts`. The default store mount is read-only, nodev and nosuid. The build supplies the account databases and the links and copies under `/etc`. The manager installs those and makes the home and state directories when the manifest hash differs from the one in `/.epitaph-activation`. Removing that stamp requests a fresh installation on the next boot. A step that fails goes to the manager's log, the boot goes on, and since no new stamp is written the next boot installs again. `/.epitaph-etc` lists the managed files so a change can remove obsolete entries and leave other files alone.
+
+For a password supplied at boot, set `users.users.<name>.hashedPasswordFile` to the absolute path of a file containing one hash. It must already be readable when the initramfs hands over. Only its path goes into the manifest. The manager reads it even when the stamp matches and replaces `/etc/shadow` if the contents changed. While the file is missing or holds anything but one hash, the user stays locked and the manager's log says why.
+
+An extra `system.activationScripts` entry fails the build by name. For work that can wait until after `multi-user.target`, list the snippet by name in `boot.epitaph.compiled.afterBoot`. The listed snippets run together once in `epitaph-after-boot.service`, in dependency order. Nothing starting before that target can depend on their effects.
+
+Leave compiled activation off, its default, for mutable accounts, the NixOS `/etc` overlay, sysusers, userborn, `boot.postBootCommands` or activation scripts required before services start.
+
 ## Journal files
 
 Add `epitaph.journal-writer=1` to the kernel command line to enable journal files with Epitaph as PID 1. Omit it to use the in-memory log. To read earlier boots, keep the same `/etc/machine-id` and the same filesystem under `/var/log/journal`. The example test disks are disposable.
@@ -130,11 +151,11 @@ Two things are lost on a host that is not Linux. Checks that need a Linux progra
 
 ## The disk
 
-`cargo xtask test nixos` builds `build/<arch>/nixos.img`, a GPT disk with one ext4 partition. It holds the closure of the system under `/nix/store`, the system profile, `/init`, a link to the profile's, the manager under `/usr/lib/epitaph` and the tests. Activation makes the rest at boot, as on any NixOS machine.
+`cargo xtask test nixos` builds `build/<arch>/nixos.img`, a GPT disk with one ext4 partition. It holds the closure of the system under `/nix/store`, the system profile, `/init`, the manager under `/usr/lib/epitaph` and the tests. The `nixos` and `server-epitaph` test disks use compiled activation. The two systemd disks use the usual NixOS activation script.
 
 On a machine with Nix enabled, xtask also writes the store registration of the whole closure to `/nix-path-registration`. After stage 2 starts the manager, `register-nix-paths.service` imports it with `nix-store --load-db` before the daemon socket opens, then removes the file. The system profile keeps the closure alive across garbage collection. The test machines in `nixos/configuration.nix` disable Nix and skip this step.
 
-The disk carries no kernel. Epitaph starts from its EFI system partition and Linux by QEMU's `-kernel`, both with the disk boot's initramfs, which mounts the partition `root=` names and runs `switch_root` to `/init`. On a NixOS disk the initramfs moves `/proc`, `/sys`, `/dev` and `/run` into the new root before the switch. Stage 2 reads `/proc/cmdline` before it checks for `/proc/1`, whose presence tells it that stage 1 has set up all the early mounts. It then activates the system and starts the service manager.
+The disk carries no kernel. Epitaph starts from its EFI system partition and Linux by QEMU's `-kernel`, both with the disk boot's initramfs, which mounts the partition `root=` names and runs `switch_root` to `/init`. On a NixOS disk the initramfs moves `/proc`, `/sys`, `/dev` and `/run` into the new root before the switch. With compiled activation off, `/init` links to the profile’s stage 2. Stage 2 reads `/proc/cmdline` before it checks for `/proc/1`, whose presence tells it that stage 1 has set up all the early mounts. It then activates the system and starts the service manager.
 
 With `nixos/epitaph.nix`, xtask puts the machine's [translator](translators.md) at `/usr/lib/epitaph/translator` beside the manager. On Epitaph the manager registers it before starting services, so an aarch64 machine can run x86_64 programs and an x86_64 machine can run aarch64 programs. Dynamically linked programs still need their own loader and libraries. On Linux the manager skips registration.
 
