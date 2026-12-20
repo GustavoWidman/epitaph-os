@@ -92,6 +92,12 @@ Every generation built with `nixos/epitaph.nix` packs the unit directory into `e
 
 The snapshot preserves the link names and targets as well as the contents of unit files and drop-ins in the store. A missing name in that tree stays missing until the generation changes. The manager still reads generators, transient units, control directories and links to mutable files from disk.
 
+### Swap
+
+Set `swapDevices` as usual, for example `swapDevices = [ { device = "/var/lib/swapfile"; size = 256; priority = 10; } ];` for a 256 MiB file on the ext4 root. NixOS supplies a service to create the file. A device given by `label` must already have a swap header and needs its udev link under `/dev/disk/by-label`.
+
+At boot and on `daemon-reload` the manager reads the swap entries in `/etc/fstab` in both activation modes. `swap.target` requires each local area unless it has `nofail`, which makes it wanted, or `noauto`, which leaves it out. Check the example with `systemctl status var-lib-swapfile.swap` and `swapon --show`. Both kernels accept priority and discard flags. Epitaph does not yet issue discards for swap.
+
 ### Default boot ordering
 
 `boot.epitaph.barriers` defaults to `"narrow"` when `boot.epitaph.compiled.enable` is set and to `"systemd"` otherwise. Set it explicitly to override that choice for a generation. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`.
