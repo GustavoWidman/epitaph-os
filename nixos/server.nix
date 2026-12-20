@@ -60,7 +60,10 @@
   services.prometheus = {
     enable = true;
     checkConfig = false;
-    globalConfig.scrape_interval = "1s";
+    # Each scrape asks the service manager about every unit and reads every
+    # process. On an emulated CPU that takes over a second, and scraping
+    # back to back starves the rest of the machine.
+    globalConfig.scrape_interval = "5s";
     scrapeConfigs = [
       {
         job_name = "node";
