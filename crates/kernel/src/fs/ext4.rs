@@ -308,10 +308,125 @@ fn ext4_time(time: Timespec) -> ext4::Time {
     }
 }
 
+/// A name change checks space before taking the write lock and the size
+/// of the transaction after letting it go. Only writers change these
+/// counts. Publishing before unlock gives either check the counts of the
+/// last completed writer. A concurrent change can still get ahead of the
+/// caller, just as it could after the caller dropped a read guard.
+mod mounted {
+    use core::ops::{Deref, DerefMut};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use ext4::Filesystem;
+
+    use super::{Source, NAME_CHANGE_BLOCKS};
+    use crate::sync::{ReadGuard, RwLock, WriteGuard};
+
+    pub(super) struct Mounted {
+        fs: RwLock<Filesystem<Source>>,
+        space: AtomicU64,
+        pending: AtomicUsize,
+        limit: AtomicUsize,
+    }
+
+    /// The available count and whether a commit can return blocks must
+    /// come from the same writer. Even the byte size fits in a u64, so
+    /// the high bit of the block count is spare.
+    pub(super) struct Space(u64);
+
+    impl Space {
+        const UNCOMMITTED: u64 = 1 << 63;
+
+        pub(super) fn new(stats: &ext4::Stats) -> Self {
+            let available = stats.free_blocks - stats.uncommitted_blocks;
+            Self(if stats.uncommitted_blocks == 0 {
+                available
+            } else {
+                available | Self::UNCOMMITTED
+            })
+        }
+
+        pub(super) fn fits(&self, promised: u64) -> bool {
+            (promised == 0 && self.0 & Self::UNCOMMITTED == 0)
+                || promised + NAME_CHANGE_BLOCKS <= self.0 & !Self::UNCOMMITTED
+        }
+    }
+
+    impl Mounted {
+        pub(super) fn new(fs: Filesystem<Source>) -> Self {
+            Self {
+                space: AtomicU64::new(Space::new(&fs.stats()).0),
+                pending: AtomicUsize::new(fs.pending_blocks()),
+                limit: AtomicUsize::new(fs.transaction_limit()),
+                fs: RwLock::new(fs),
+            }
+        }
+
+        pub(super) fn read(&self) -> ReadGuard<'_, Filesystem<Source>> {
+            self.fs.read()
+        }
+
+        pub(super) fn write(&self) -> Writer<'_> {
+            Writer {
+                mounted: self,
+                fs: self.fs.write(),
+            }
+        }
+
+        pub(super) fn space(&self) -> Space {
+            Space(self.space.load(Ordering::Acquire))
+        }
+
+        pub(super) fn full(&self) -> bool {
+            self.pending.load(Ordering::Acquire) > self.limit.load(Ordering::Relaxed)
+        }
+    }
+
+    pub(super) struct Writer<'a> {
+        mounted: &'a Mounted,
+        fs: WriteGuard<'a, Filesystem<Source>>,
+    }
+
+    impl Writer<'_> {
+        /// Journal capacity is fixed until a read-write remount.
+        pub(super) fn replace(&mut self, fs: Filesystem<Source>) {
+            self.mounted
+                .limit
+                .store(fs.transaction_limit(), Ordering::Relaxed);
+            *self.fs = fs;
+        }
+    }
+
+    impl Deref for Writer<'_> {
+        type Target = Filesystem<Source>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.fs
+        }
+    }
+
+    impl DerefMut for Writer<'_> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.fs
+        }
+    }
+
+    impl Drop for Writer<'_> {
+        fn drop(&mut self) {
+            self.mounted
+                .space
+                .store(Space::new(&self.stats()).0, Ordering::Release);
+            self.mounted
+                .pending
+                .store(self.pending_blocks(), Ordering::Release);
+        }
+    }
+}
+
 struct Shared {
     /// The bytes of a block, at most a page.
     block_size: u64,
-    fs: RwLock<Filesystem<Source>>,
+    fs: mounted::Mounted,
     device: Arc<BlockDevice>,
     /// Held through the last unmount, including the final checkpoint.
     claim: Mutex<Option<BlockFile>>,
@@ -563,11 +678,7 @@ impl Shared {
     /// Commits when the transaction nears what the journal holds. Called
     /// with no lock held, after a change.
     fn after_change(&self) {
-        let full = {
-            let fs = self.fs.read();
-            fs.pending_blocks() > fs.transaction_limit()
-        };
-        if full {
+        if self.fs.full() {
             let _ = self.commit();
         }
     }
@@ -619,16 +730,16 @@ impl Shared {
     /// Makes sure a change of names finds the few blocks it may need beside
     /// those promised to pages, or fails with `ENOSPC`.
     fn room_for_names(&self) -> Result<(), Errno> {
+        if self.fs.space().fits(self.reserved.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
         self.with_room(|fs| {
             let stats = fs.stats();
             let promised = self.reserved.load(Ordering::Relaxed);
-            let needed = promised + NAME_CHANGE_BLOCKS;
-            if promised + stats.uncommitted_blocks == 0
-                || needed <= stats.free_blocks - stats.uncommitted_blocks
-            {
+            if mounted::Space::new(&stats).fits(promised) {
                 return Ok(Some(()));
             }
-            self.after_commit(&stats, needed)
+            self.after_commit(&stats, promised + NAME_CHANGE_BLOCKS)
         })
     }
 
@@ -1095,7 +1206,7 @@ fn start(
 ) -> Result<Arc<Ext4Fs>, Errno> {
     let shared = Arc::new(Shared {
         block_size: u64::from(fs.block_size()),
-        fs: RwLock::new(fs),
+        fs: mounted::Mounted::new(fs),
         device: claim.device.clone(),
         claim: Mutex::new(Some(claim)),
         nodes: SpinLock::new(BTreeMap::new()),
@@ -1330,7 +1441,7 @@ impl FileSystem for Ext4Fs {
         }
         let mut fs = shared.fs.write();
         if !fs.writable() {
-            *fs = Filesystem::mount(shared.source(), now()).map_err(report)?;
+            fs.replace(Filesystem::mount(shared.source(), now()).map_err(report)?);
         }
         shared.read_only.store(false, Ordering::Relaxed);
         Ok(())
