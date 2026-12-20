@@ -1,9 +1,10 @@
 //! An empty huge page pool still permits creating hugetlbfs files.
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 
 use cases::pseudo::Mount;
-use cases::raw::{call, Sys, EINVAL, ENOMEM};
+use cases::raw::{call, Sys, EINVAL, ENOMEM, EPERM};
 
 const HUGE: u64 = 2 << 20;
 const COUNT: &str = "/proc/sys/vm/nr_hugepages";
@@ -43,6 +44,21 @@ fn main() {
                 .unwrap()
         };
         assert_eq!(count(), 0);
+        let mut inherited = fs::File::create(COUNT).unwrap();
+        cases::identity::isolated(|| {
+            cases::identity::become_user(1000, 1000, &[]);
+            assert_eq!(
+                inherited.write_all(b"1").unwrap_err().raw_os_error(),
+                Some(EPERM)
+            );
+        });
+        for bad in ["-1", "+1", "08", "invalid"] {
+            assert_eq!(
+                fs::write(COUNT, bad).unwrap_err().raw_os_error(),
+                Some(EINVAL)
+            );
+        }
+        fs::write(COUNT, "0x0").unwrap();
         fs::write(COUNT, "1").unwrap();
         let reserved = count();
         fs::write(COUNT, "0").unwrap();
