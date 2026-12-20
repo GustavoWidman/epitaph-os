@@ -8,6 +8,13 @@ let
 in
 {
   imports = [ ./register.nix ];
+  systemd.services.tests.after = lib.mkIf (config.boot.epitaph.compiled.enable or false)
+    [ "epitaph-home-manager-reader.service" ];
+  specialisation.home-change.configuration.home-manager.users.reader.home.file = {
+    "old/deep/file".enable = false;
+    "added".text = "new";
+    watched.text = lib.mkForce "second";
+  };
   nix.enable = lib.mkForce true;
   users.users.reader = {
     isNormalUser = true;
@@ -28,7 +35,7 @@ in
       xdg.mime.enable = false;
       home.file = {
         note.text = "managed";
-        "tree" = { source = tree; recursive = true; };
+        tree = { source = tree; recursive = true; };
         "bin/example" = { text = "#!/bin/sh\necho example\n"; executable = true; };
         "old/deep/file".text = "obsolete";
         watched = {
@@ -37,6 +44,18 @@ in
         };
       };
       programs.bat.enable = true;
+      # A fallback to bat's builtin assets must be observable.
+      programs.bat.syntaxes.example.src = pkgs.writeText "example.sublime-syntax" ''
+        %YAML 1.2
+        ---
+        name: EpitaphExample
+        file_extensions: [epexample]
+        scope: source.epexample
+        contexts:
+          main:
+            - match: 'example'
+              scope: keyword.control.example
+      '';
       home.activation.createControlPath = {
         after = [ "writeBoundary" ];
         before = [ ];
