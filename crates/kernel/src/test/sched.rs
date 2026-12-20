@@ -443,28 +443,47 @@ fn many_timers() -> TestResult {
     }
 
     const TIMERS: u64 = 600;
+    /// From the first deadline to the last.
+    const SPREAD: Duration = Duration::from_micros(TIMERS * 20);
     let join = Join::new();
     join.spawn_on(CpuSet(1), || {
-        let log = Arc::new(Log::default());
-        let start = time::now() + Duration::from_millis(20);
-        let mut armed: Vec<TimerKey> = (0..TIMERS)
-            .map(|at| {
-                let delay = Duration::from_micros(at * 7919 % TIMERS * 20);
-                timer::arm(start + delay, log.clone())
-            })
-            .collect();
-        let mut kept = Vec::new();
-        for (at, key) in armed.drain(..).enumerate() {
-            match at % 3 {
-                0 => check(timer::cancel(key), "an armed timer was not there")?,
-                _ => kept.push(key),
+        // The first timer is due `slack` after arming begins. An emulated
+        // CPU may take longer than that to arm and cancel them all, and a
+        // timer that ran before its cancel is rightly not there: then try
+        // again with twice the time.
+        let mut slack = Duration::from_millis(20);
+        loop {
+            let log = Arc::new(Log::default());
+            let start = time::now() + slack;
+            let armed: Vec<TimerKey> = (0..TIMERS)
+                .map(|at| {
+                    let delay = Duration::from_micros(at * 7919 % TIMERS * 20);
+                    timer::arm(start + delay, log.clone())
+                })
+                .collect();
+            let mut kept = Vec::new();
+            let mut missing = false;
+            for (at, key) in armed.into_iter().enumerate() {
+                match at % 3 {
+                    0 => missing |= !timer::cancel(key),
+                    _ => kept.push(key),
+                }
             }
+            if time::now() >= start {
+                for &key in &kept {
+                    timer::cancel(key);
+                }
+                check(slack < Duration::from_secs(1), "arming took over a second")?;
+                slack *= 2;
+                continue;
+            }
+            check(!missing, "an armed timer was not there")?;
+            kept.sort_by_key(|key| key.deadline());
+            sched::sleep(slack + SPREAD + Duration::from_millis(28));
+            let ran = log.0.lock().clone();
+            check(!kept.iter().any(|&key| timer::cancel(key)), "one never ran")?;
+            return check(ran == kept, "they ran out of order");
         }
-        kept.sort_by_key(|key| key.deadline());
-        sched::sleep(Duration::from_millis(60));
-        let ran = log.0.lock().clone();
-        check(!kept.iter().any(|&key| timer::cancel(key)), "one never ran")?;
-        check(ran == kept, "they ran out of order")
     })?;
     join.wait(1)
 }
