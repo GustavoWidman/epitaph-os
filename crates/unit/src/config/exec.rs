@@ -279,7 +279,7 @@ pub enum Preserve {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Credential {
-    /// The contents of a file, or of what a socket there sends.
+    /// An absolute file, directory or socket path, or a name in the credential stores.
     Load {
         id: String,
         path: String,
@@ -979,7 +979,10 @@ impl Exec {
         }
         let (id, rest) = value.split_once(':').unwrap_or((value, ""));
         let id = scope.expand(id)?;
-        if id.is_empty() || id.contains('/') {
+        let valid = |name: &str| {
+            !matches!(name, "" | "." | "..") && name.len() <= 255 && !name.contains(['/', '\0'])
+        };
+        if !valid(&id) {
             return Err("not a credential name".to_string());
         }
         self.credentials.push(if key == "SetCredential" {
@@ -990,7 +993,14 @@ impl Exec {
                 value: words.concat().into_bytes(),
             }
         } else {
-            let path = scope.expand(if rest.is_empty() { &id } else { rest })?;
+            let path = if rest.is_empty() {
+                id.clone()
+            } else {
+                scope.expand(rest)?
+            };
+            if !path.starts_with('/') && !valid(&path) {
+                return Err("not a credential name or absolute path".to_string());
+            }
             Credential::Load { id, path }
         });
         Ok(Outcome::Applied)

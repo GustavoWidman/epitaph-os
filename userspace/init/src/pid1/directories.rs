@@ -1,9 +1,12 @@
 //! What a unit has the manager keep for it: the directories of
 //! `StateDirectory=` and its siblings, and its credentials.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{
+    chown, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
 use std::path::Path;
 
 use unit::config::exec::{Credential, DirectoryKind, Exec};
@@ -147,35 +150,53 @@ pub fn credentials(
         return Ok(());
     }
     let place = credentials_directory(unit);
-    let fill = || -> Result<(), Failure> {
-        match fs::DirBuilder::new().mode(0o700).create(&place) {
-            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error.into()),
-            _ => {}
+    let mut values = Credentials::default();
+    // A later setting of an ID replaces an earlier one of the same kind.
+    let mut loaded = BTreeSet::new();
+    for credential in exec.credentials.iter().rev() {
+        if let Credential::Load { id, path } = credential {
+            if !loaded.insert(id) {
+                continue;
+            }
+            let result = values.load(id, Path::new(path));
+            if result
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                && exec
+                    .credentials
+                    .iter()
+                    .any(|c| matches!(c, Credential::Set { id: fallback, .. } if fallback == id))
+            {
+                continue;
+            }
+            result.step(CREDENTIALS, || format!("load {path}"))?;
         }
-        for credential in &exec.credentials {
-            let (id, value) = match credential {
-                Credential::Set { id, value } => (id, value.clone()),
-                Credential::Load { id, path } => {
-                    let value = load(path).step(CREDENTIALS, || format!("load {path}"))?;
-                    (id, value)
-                }
-            };
-            let path = format!("{place}/{id}");
-            // Another command of the unit may have left it.
-            let _ = fs::remove_file(&path);
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o400)
-                .open(&path)?;
-            file.write_all(&value)?;
-            chown(&path, Some(uid), Some(gid))?;
+    }
+    // SetCredential supplies a default, independent of declaration order.
+    for credential in exec.credentials.iter().rev() {
+        if let Credential::Set { id, value } = credential {
+            values.insert(id, value.as_slice())?;
         }
-        chown(&place, Some(uid), Some(gid))?;
-        Ok(())
-    };
-    fill()?;
-    environment.insert("CREDENTIALS_DIRECTORY".to_string(), place.clone());
+    }
+
+    // Do not expose a stale optional credential from an earlier command.
+    match fs::remove_dir_all(&place) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    fs::DirBuilder::new().mode(0o700).create(&place)?;
+    for (id, value) in values.files {
+        let path = Path::new(&place).join(id);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&path)?;
+        file.write_all(&value)?;
+        chown(&path, Some(uid), Some(gid))?;
+    }
+    chown(&place, Some(uid), Some(gid))?;
+    environment.insert("CREDENTIALS_DIRECTORY".to_string(), place);
     Ok(())
 }
 
@@ -188,18 +209,90 @@ impl From<io::Error> for Failure {
     }
 }
 
-/// The contents of a file, or what a socket sends.
-fn load(path: &str) -> io::Result<Vec<u8>> {
-    use std::os::unix::fs::FileTypeExt;
-    const MOST: u64 = 1 << 20;
-    let is_socket = fs::metadata(path)?.file_type().is_socket();
-    let mut value = Vec::new();
-    match is_socket {
-        true => {
-            let socket = std::os::unix::net::UnixStream::connect(path)?;
-            socket.take(MOST).read_to_end(&mut value)?
+#[derive(Default)]
+struct Credentials {
+    files: BTreeMap<String, Vec<u8>>,
+    size: usize,
+}
+
+impl Credentials {
+    fn insert(&mut self, id: &str, source: impl Read) -> io::Result<()> {
+        if self.files.contains_key(id) {
+            return Ok(());
         }
-        false => File::open(path)?.take(MOST).read_to_end(&mut value)?,
-    };
-    Ok(value)
+        const LIMIT: usize = 1 << 20;
+        let mut value = Vec::new();
+        source
+            .take((LIMIT - self.size + 1) as u64)
+            .read_to_end(&mut value)?;
+        self.size += value.len() + id.len();
+        if self.size > LIMIT {
+            return Err(io::Error::from_raw_os_error(libc::E2BIG));
+        }
+        self.files.insert(id.to_owned(), value);
+        Ok(())
+    }
+
+    fn load(&mut self, id: &str, path: &Path) -> io::Result<()> {
+        if !path.is_absolute() {
+            // A name may be inherited from PID 1 or installed in a store.
+            // Missing names are optional. Only ENOENT permits falling through.
+            let inherited = std::env::var_os("CREDENTIALS_DIRECTORY")
+                .filter(|path| Path::new(path).is_absolute())
+                .unwrap_or_else(|| "/run/credentials/@system".into());
+            for dir in [
+                Path::new(&inherited),
+                Path::new("/etc/credstore"),
+                Path::new("/run/credstore"),
+                Path::new("/usr/lib/credstore"),
+            ] {
+                match File::open(dir.join(path)) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    file => return self.insert(id, file?),
+                }
+            }
+            return Ok(());
+        }
+        let kind = fs::metadata(path)?.file_type();
+        if kind.is_dir() {
+            self.directory(id, &held::Held::from(File::open(path)?))
+        } else if kind.is_socket() {
+            self.insert(id, std::os::unix::net::UnixStream::connect(path)?)
+        } else {
+            self.insert(id, File::open(path)?)
+        }
+    }
+
+    /// Flatten the relative path into the ID. A link to the source is
+    /// allowed, but links within the tree must never be followed.
+    fn directory(&mut self, prefix: &str, dir: &held::Held) -> io::Result<()> {
+        let mut entries = dir.entries()?;
+        entries.sort();
+        for path in entries {
+            let file = match held::Held::open(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                file => file?,
+            };
+            let kind = file.metadata()?.file_type();
+            if !(kind.is_dir() || kind.is_file() || kind.is_socket()) {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let id = format!("{prefix}_{name}");
+            if id.len() > 255 {
+                return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+            }
+            if kind.is_dir() {
+                self.directory(&id, &file)?;
+            } else if kind.is_socket() {
+                self.insert(&id, std::os::unix::net::UnixStream::connect(&path)?)?;
+            } else {
+                self.insert(&id, File::open(file.path())?)?;
+            }
+        }
+        Ok(())
+    }
 }
