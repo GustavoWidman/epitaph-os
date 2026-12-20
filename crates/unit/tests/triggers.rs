@@ -187,6 +187,41 @@ fn a_mount_and_what_needs_it() {
 }
 
 #[test]
+fn the_target_starts_required_mounts_after_mount_discovery() {
+    let mut world = World::new(&[
+        (
+            "local-fs.target",
+            "[Unit]\nDefaultDependencies=no\nRequires=boot.mount",
+        ),
+        ("boot.mount", "[Mount]\nWhat=tmpfs\nWhere=/boot\nType=tmpfs"),
+    ]);
+    world.set_mounts(&["/existing"]);
+    world.start("local-fs.target");
+    assert_eq!(world.mounts, ["/existing", "/boot"]);
+}
+
+#[test]
+fn mount_discovery_and_target_lookup_give_the_same_graph_in_either_order() {
+    let target = "local-fs.target";
+    let files = [
+        (target, "[Unit]\nRequires=ready.target"),
+        ("ready.target", "[Unit]\nDescription=Ready"),
+    ];
+    let mut lookup_first = World::new(&files);
+    lookup_first.manager.look_up(&unit::name::Name::new(target));
+    lookup_first.set_mounts(&["/existing"]);
+    let mut mount_first = World::new(&files);
+    mount_first.set_mounts(&["/existing"]);
+    mount_first.manager.look_up(&unit::name::Name::new(target));
+    for dep in ["Requires", "After"] {
+        assert_eq!(
+            mount_first.property(target, dep),
+            lookup_first.property(target, dep)
+        );
+    }
+}
+
+#[test]
 fn the_kernels_table_decides_about_mounts() {
     let mut world = World::new(&[
         (
