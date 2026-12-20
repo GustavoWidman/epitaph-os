@@ -19,6 +19,7 @@ use core::{
     time::Duration,
 };
 
+use ::pressure::{Cpu as Pressure, Watch};
 use cgroup::{
     cpu::{Pool, Settings, Share, SLICE as PORTION},
     Id,
@@ -26,7 +27,7 @@ use cgroup::{
 
 use super::{
     cputime::Counter,
-    current, schedule,
+    current, pressure, schedule,
     timer::{self, Expiry, TimerKey},
     CpuSched, Sample, Split, State, Task, WaitQueue, SLICE,
 };
@@ -56,6 +57,11 @@ pub struct Group {
     gone: IrqSpinLock<Sample>,
     /// What the group was last said to have used.
     shown: IrqSpinLock<Split>,
+    /// Whether the group keeps the time of its pressure states, which
+    /// `cgroup.pressure` says.
+    keeps_pressure: AtomicBool,
+    /// The pressure states of the group that someone watches.
+    pressure_watch: Watch,
 }
 
 /// What a CPU has of a group.
@@ -66,6 +72,8 @@ struct Part {
     /// The nanoseconds the group and those below it may still run here.
     /// Only the CPU takes from it.
     left: AtomicI64,
+    /// The pressure of the group and those below it here.
+    pressure: Pressure,
 }
 
 struct Budget {
@@ -89,6 +97,7 @@ impl Group {
         let part = |_| Part {
             time: Counter::new(),
             left: AtomicI64::new(0),
+            pressure: Pressure::new(),
         };
         Arc::new(Group {
             id,
@@ -103,7 +112,34 @@ impl Group {
             stopped: WaitQueue::new(),
             gone: IrqSpinLock::new(Sample::default()),
             shown: IrqSpinLock::new(Split::default()),
+            keeps_pressure: AtomicBool::new(true),
+            pressure_watch: Watch::new(),
         })
+    }
+
+    /// The group above, unless that is the root.
+    pub fn above(&self) -> Option<&Group> {
+        self.above.as_deref()
+    }
+
+    /// The pressure of the group on `cpu`.
+    pub(super) fn pressure(&self, cpu: usize) -> &Pressure {
+        &self.parts[cpu].pressure
+    }
+
+    /// Whether the group keeps the time of its pressure states.
+    pub fn keeps_pressure(&self) -> bool {
+        self.keeps_pressure.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn keep_pressure(&self, kept: bool) {
+        self.keeps_pressure.store(kept, Ordering::Relaxed);
+    }
+
+    /// The pressure states of the group that someone watches, and whether
+    /// they were told.
+    pub fn pressure_watch(&self) -> &Watch {
+        &self.pressure_watch
     }
 
     /// Runs the group by `settings` from now on. A limit that is set begins
@@ -458,7 +494,7 @@ pub fn set_place(task: &Arc<Task>, place: Option<Place>) {
         } else if task.state() == State::Runnable {
             queued = sched.remove(task);
         }
-        task.change_place(place);
+        pressure::moved(cpu.id, task, now, || task.change_place(place));
         if runs {
             sched.join(task);
             // Its next tick finds out what limits the task has now.
@@ -492,9 +528,12 @@ pub(super) fn stop_if_starved() {
             continue;
         };
         let released = || group.budget.lock().pool.releases() != releases;
+        // It waits for time to run, as a runnable task waits for a CPU.
+        task.stalls.hold(true);
         group
             .stopped
             .wait_until(|| (ends() || released()).then_some(()));
+        task.stalls.hold(false);
         if ends() {
             return;
         }

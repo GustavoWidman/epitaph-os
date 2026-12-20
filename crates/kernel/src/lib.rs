@@ -128,6 +128,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     CurrentArch::init_platform(&madt);
     time::init();
     vdso::init();
+    sched::pressure::init();
     sched::init_cpu();
     kprintln!(
         "Epitaph cpu {} up hardware_id={:#x} clock_hz={} realtime_s={}",
