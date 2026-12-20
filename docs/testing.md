@@ -634,6 +634,8 @@ Programs share what they check with through the `cases` library. `cases::supervi
 
 `user::overlay_model` changes an overlay of one lower layer, then two, against a model of its names, files and open descriptors. It checks the merged tree before and after a fresh mount, the whiteouts and opaque directories in the upper layer, and that the counts of descriptors, mounts and free inodes return to where they began. `user::overlay_threads` does the same on two lower layers from three threads, each in a directory of its own, all changing and listing a fourth. Both print their seed on the console and take it again from `OVERLAY_SEED` at build time.
 
+`user::psi_cpu` pins two busy tasks in one cgroup to the same CPU for ten seconds. It checks the pressure averages and totals, watches thresholds with poll and epoll, and disables and resumes accounting. `disk::psi_stalls` checks the I/O and memory stall totals after direct reads and throttling at `memory.high`.
+
 `user::wake_bench` prints how late a timer fires and how long a request through a pipe takes to be answered, as the median, the 99th percentile and the worst, on a machine that has nothing else to do, one busy thread for each CPU, and two, and how much the busy threads get done meanwhile. Its last line, `wake_messages`, is the time many senders and receivers take to pass their messages.
 
 `user::share_bench` prints what nineteen calls cost, from `getppid` to mapping a page, for one thread alone, for each of four threads that make them at once (`_threads`), and for each of four processes (`_processes`). Every thread has files, sockets and memory of its own, so where the second number is above the first the threads wait for something the kernel keeps for all of them, and where the third is, for something it keeps for the whole system.
@@ -745,7 +747,7 @@ What needs no kernel belongs in the host tests of the `unit` crate, `cargo test 
 
 ### A NixOS test
 
-A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, run by the `tests` service that `nixos/tests.nix` adds, with the system's own programs. What the tests need of the machine goes in `nixos/tests.nix`. `nixos::oomd` checks that `systemd-oomd.service` stays active and running on Linux and stays inactive without `/proc/pressure` on Epitaph. `nixos::sandbox` compares the privileges, namespaces and files of nginx with its unit, and fails when a unit of the system names a setting as not applied that is not on its list; it passes under systemd too. `nixos::firewall` tries open and closed ports from a network namespace at the end of a `veth` pair, with the firewall of iptables that the system started, then with that of nftables, which `nixos/tests.nix` builds beside it. `nixos::udev` looks for the links udev makes to the disk of the root, for the name it gives the network card, and for a device it failed at. After the boot, `nixos::fsck` has `e2fsck` look at the disk. `NIXOS_UNITS=$(nix build --no-link --print-out-paths .#nixos-aarch64)/etc/systemd/system cargo test -p unit --test nixos` loads every unit file of the system on the host; CI runs it for both arches.
+A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, run by the `tests` service that `nixos/tests.nix` adds, with the system's own programs. What the tests need of the machine goes in `nixos/tests.nix`. `nixos::oomd` checks that `systemd-oomd.service` stays up on both kernels, runs `oomctl` and checks the journal for pressure watch errors. Without `/proc/pressure` it checks that the unit was skipped. `nixos::sandbox` compares the privileges, namespaces and files of nginx with its unit, and fails when a unit of the system names a setting as not applied that is not on its list; it passes under systemd too. `nixos::firewall` tries open and closed ports from a network namespace at the end of a `veth` pair, with the firewall of iptables that the system started, then with that of nftables, which `nixos/tests.nix` builds beside it. `nixos::udev` looks for the links udev makes to the disk of the root, for the name it gives the network card, and for a device it failed at. After the boot, `nixos::fsck` has `e2fsck` look at the disk. `NIXOS_UNITS=$(nix build --no-link --print-out-paths .#nixos-aarch64)/etc/systemd/system cargo test -p unit --test nixos` loads every unit file of the system on the host; CI runs it for both arches.
 
 `nixos::run` uses nixpkgs' `systemd-run` to check the exit status of short and longer commands, collection after failure, input and output through pipes, a scope and the environment inherited from `systemctl set-environment`.
 
@@ -801,12 +803,12 @@ Run `server::metrics` on both kernels. To compare the two copies of `/tmp/metric
 awk -F'[ {]' '/^[a-zA-Z_:]/ { print $1 }' /tmp/metrics | sort -u
 ```
 
-On four aarch64 CPUs, Linux 7.3.9 gave 264 distinct `node_` names and Epitaph gave 245. All 43 names outside `node_` matched. No name occurred only on Epitaph. The 19 names present only on Linux came from these sources.
+Before Epitaph added pressure stall information, on four aarch64 CPUs Linux 7.3.9 gave 264 distinct `node_` names and Epitaph gave 245. All 43 names outside `node_` matched. No name occurred only on Epitaph. The 19 names present only on Linux came from these sources.
 
-| Metric prefix | Names | What the exporter lacks on Epitaph |
+| Metric prefix | Names | What the exporter lacked on Epitaph |
 | --- | ---: | --- |
 | `node_memory_` | 9 | `Active`, `Inactive`, the anonymous and file parts of both, `Mapped`, `Mlocked` and `Unevictable`. These need page activity, map and lock counts for individual frames. |
-| `node_pressure_` | 6 | CPU, I/O, IRQ and memory stall times from `/proc/pressure` |
+| `node_pressure_` | 6 | CPU, I/O, IRQ and memory stall times from `/proc/pressure`. Only IRQ time is still unavailable. |
 | `node_schedstat_` | 3 | Per-CPU running time, waiting time and timeslices from `/proc/schedstat` |
 | `node_kernel_hung_tasks_total` | 1 | Hung task detections from `/proc/sys/kernel/hung_task_detect_count` |
 
