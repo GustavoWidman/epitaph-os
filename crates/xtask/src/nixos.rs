@@ -185,7 +185,13 @@ fn build_disk(
         tree.insert(name.to_string(), Node::directory(permissions));
     }
     tree.insert(PROFILE.to_string(), Node::symlink(path_as_str(&profile)?));
-    tree.insert("init".into(), Node::symlink(format!("/{PROFILE}/init")));
+    let compiled = profile.join("epitaph-activation").is_file();
+    let init = if compiled {
+        format!("/{PROGRAMS}/init")
+    } else {
+        format!("/{PROFILE}/init")
+    };
+    tree.insert("init".into(), Node::symlink(init));
     for (name, file) in programs {
         tree.insert(format!("{PROGRAMS}/{name}"), Node::file(0o755, read(file)?));
     }

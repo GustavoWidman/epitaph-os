@@ -2,7 +2,7 @@
 # /init of the disk boot's initramfs. It loads the modules under
 # /lib/modules when the kernel takes modules, mounts the partition that
 # root= on the kernel's command line names read-write, and switches to it,
-# where /init is the runner or NixOS stage 2. The name is a device, or
+# where /init is the runner, the manager or NixOS stage 2. The name is a device, or
 # PARTUUID=, UUID= or LABEL= with the partition or filesystem identifier. A
 # step that fails aborts the disk suite in the result protocol of
 # docs/testing.md and powers off, so the boot fails at once with the reason.
@@ -56,7 +56,7 @@ done
 mount -t ext4 "$device" /newroot || abort "cannot mount $device as ext4"
 mount -t tmpfs tmpfs /newroot/tmp || abort "cannot mount a tmpfs on /newroot/tmp"
 
-# On a NixOS disk /init links to the system profile. Stage 2 reads
+# On a NixOS disk /init is a link. The usual stage 2 reads
 # /proc/cmdline first and skips all its early mounts if /proc/1 exists.
 if [ -L /newroot/init ]; then
     mkdir -p /dev/pts /dev/shm /run || abort "cannot make early mount points"
@@ -75,6 +75,11 @@ if [ -L /newroot/init ]; then
 else
     # The test runner mounts devtmpfs, devpts and proc itself.
     umount /proc
+fi
+# Absolute profile links only resolve after the switch.
+if [ -L /newroot/init ] && [ "$(readlink /newroot/init)" = /usr/lib/epitaph/init ]; then
+    set -- /newroot /init --epitaph-activation /nix/var/nix/profiles/system/epitaph-activation
+    exec switch_root "$@"
 fi
 exec switch_root /newroot /init
 abort "switch_root to /newroot failed"
