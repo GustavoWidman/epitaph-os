@@ -163,6 +163,16 @@ Only `Type=oneshot` can have several start commands. Each phase stops at the fir
 
 For a single final `exec`, Bash already replaces itself with the program. For an ordinary simple or exec service, `MainPID` now identifies the program directly. A stop under the default `KillMode=control-group` still signals the program and its descendants. Signals sent to the main PID alone now reach the program directly, and the manager can observe a terminating signal directly instead of a shell exit status. The build keeps the Bash parent for `KillMode=process`, `mixed` or `none` and for service types that use a startup protocol, unless the script already replaces itself. A oneshot with several commands has a new main PID for each command.
 
+### Boot-time tmpfiles
+
+The generation compiler reads the system's `tmpfiles.d` files in filename order. For each name the first file wins in `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` and the systemd package's `lib` directory. A link to `/dev/null` masks a lower-priority file. NixOS collects package rules and `systemd.tmpfiles.rules` under `/etc/tmpfiles.d`. Only files supplied by the generation are available at build time. Files written later under `/run` or added by hand do not change the compiled plan.
+
+PID 1 applies these rules on every boot after mounting the special filesystems, installing accounts and selecting the machine ID. This runs while the firewall loads, before the first service transaction. It repeats the two create-only passes for `/dev`, then removes and creates outside `/dev`. Rechecking persistent paths even when the activation stamp matches restores missing state and permissions before services use them. It also runs boot-only removal and truncation rules on every boot.
+
+The compiler resolves account names, architecture, OS release and fixed directory specifiers. PID 1 supplies the boot and machine IDs, hostname and kernel release. The compiled rules support directories (including subvolumes as directories), files, writes, copies, links, FIFOs, devices, removal, owner and mode changes, ACLs and inode flags. Cleaning exclusions (`x` and `X`) and ages stay in the source files for `systemd-tmpfiles-clean`. User tmpfiles and switch-time setup still run separately.
+
+Unsupported rules fail the build with the filename and line. To leave an entire file to systemd's packaged tool, list its basename, for example `boot.epitaph.compiled.runtimeTmpfiles = [ "provision.conf" ];`. Keep interdependent rules in the same pass. The three original setup services process only the listed files with their usual prefix filters. With an empty list, PID 1 records the services as active (exited) without starting a command. Their ordering, status and manual restart commands remain available.
+
 ### Firewall
 
 Compiled activation enables `networking.nftables.enable`. The generation's `epitaph-firewall/ruleset.nft` comes from the NixOS nftables module. It includes the firewall's `inet nixos-fw` table when the firewall is enabled, the enabled `networking.nftables.tables` and `networking.nftables.ruleset`. On Linux build hosts the usual NixOS ruleset check runs by default. Other hosts can check the structure of the generated file but cannot run the Linux Kernel Library check.
@@ -229,7 +239,7 @@ The disk carries no kernel. Epitaph starts from its EFI system partition. For `n
 root=LABEL=epitaph-root rw init=/usr/lib/epitaph/init -- --epitaph-activation /nix/var/nix/profiles/system/epitaph-activation
 ```
 
-The kernel mounts the disk and devtmpfs, then runs the manager directly. The manager mounts `/proc` first to discover existing mounts, applies the manifest's special filesystems in dependency order and creates the descriptor links under `/dev`. The compiled test machines declare a tmpfs at `fileSystems."/tmp"`, which supplies `tmp.mount` through the usual fstab generator. On other machines the NixOS configuration decides whether `/tmp` has a separate mount.
+The kernel mounts the disk and devtmpfs, then runs the manager directly. The manager mounts `/proc` first to discover existing mounts, applies the manifest's special filesystems in dependency order and creates the descriptor links under `/dev`. The compiled test machines declare a tmpfs at `fileSystems."/tmp"`. PID 1 mounts that tmpfs before applying tmpfiles and the usual fstab generator supplies `tmp.mount`. On other machines the NixOS configuration decides whether `/tmp` has a separate mount.
 
 Linux starts through QEMU's `-kernel` with the disk initramfs. Epitaph also uses that initramfs for the other disk boots. It mounts the partition `root=` names and runs `switch_root` to `/init`. On a NixOS disk the initramfs moves `/proc`, `/sys`, `/dev` and `/run` into the new root before the switch. With compiled activation off, `/init` links to the profile’s stage 2. Stage 2 reads `/proc/cmdline` before it checks for `/proc/1`, whose presence tells it that stage 1 has set up all the early mounts. It then activates the system and starts the service manager.
 
@@ -293,6 +303,8 @@ The sandbox costs a start little. From the fork to the program, the best of four
 `services::bench` measures them.
 
 `cargo test -p unit --test nixos` with `NIXOS_UNITS` set to the `etc/systemd/system` of a built system loads every unit file in it, fails on a key the manager does not know, and prints those it does not apply.
+
+On Linux, set `NIXOS_TMPFILES` to a colon-separated list of built system profiles and run `cargo test --manifest-path userspace/init/Cargo.toml compiled_tmpfiles -- --nocapture`. The comparison needs root to change owners and `systemd-tmpfiles` on PATH. It runs both implementations twice on separate scratch trees in `/dev/shm` and compares file types, modes, owners, contents and link targets. Run `bash tests/nixos/tmpfiles.sh` to check strict builds and runtime exceptions.
 
 As under systemd on NixOS, a bare command name in an `ExecStart=` or other `Exec` line is looked up only in the systemd package's `bin/` unless the unit sets `ExecSearchPath=`. Use an absolute path for other programs.
 
