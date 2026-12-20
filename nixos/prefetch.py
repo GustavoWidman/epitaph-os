@@ -238,7 +238,7 @@ def unit_programs(system, plan, barriers):
     completed = set()
     if plan.get("sysctl") is not None:
         completed.add("systemd-sysctl.service")
-    if not plan["tmpfiles"]["residual"]:
+    if plan["tmpfiles"] and not plan["tmpfiles"]["residual"]:
         completed.update(f"systemd-tmpfiles-setup{suffix}.service"
                          for suffix in ("", "-dev", "-dev-early"))
     scripts = []

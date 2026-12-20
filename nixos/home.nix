@@ -1,10 +1,11 @@
 # Compile only the legacy file activator of Home Manager's NixOS module.
-{ config, options, lib, pkgs, utils }:
+{ config, options, lib, pkgs, utils, dynamic, lateMounts, keepOrdering }:
 let
   cfg = config.boot.epitaph.compiled;
   hm = config.home-manager;
-  enabled = if !(options ? home-manager.users) || cfg.homeManagerServices == "all"
-    then { } else removeAttrs hm.users cfg.homeManagerServices;
+  all = if options ? home-manager.users then hm.users else { };
+  enabled = if cfg.homeManagerServices == "all" || cfg.stage2
+    then { } else removeAttrs all cfg.homeManagerServices;
 
   compile = name: user:
     let
@@ -147,6 +148,20 @@ let
       '';
     in {
       inherit checks;
+      reason = let
+        paths = [ account.home "${state}/home-manager/gcroots/current-home" ]
+          ++ lib.optional hm.enableLegacyProfileManagement "${state}/nix/profiles/home-manager"
+          ++ lib.optional (activation ? batCache) "${xdg.cacheHome}/bat";
+        late = lib.findFirst (m: lib.any (path: path == m || lib.hasPrefix (m + "/") path) paths)
+          null lateMounts;
+        failed = lib.findFirst (a: !a.assertion) null checks;
+      in if failed != null then
+          # A diagnostic may name the defining module in a different
+          # source tree. The boot report needs only the entry.
+          builtins.head (lib.splitString " in /" failed.message)
+        else if dynamic then "accounts assigned at boot"
+        else if late != null then "home uses later mount ${late}"
+        else null;
       manifest = {
         inherit uid gid generation pending;
         name = account.name;
@@ -156,7 +171,7 @@ let
         plan = toString plan;
       };
       services = {
-        ${service}.before = lib.mkForce [ ];
+        ${service}.before = lib.mkIf (!keepOrdering) (lib.mkForce [ ]);
         "epitaph-${service}" = {
           description = "Finish Home Manager activation for ${account.name}";
           wantedBy = [ "multi-user.target" ];
@@ -175,9 +190,12 @@ let
         };
       };
     };
-  users = lib.mapAttrsToList compile enabled;
+  users = lib.mapAttrs compile enabled;
+  native = lib.filterAttrs (_: u: cfg.strict || u.reason == null) users;
 in {
-  assertions = lib.concatMap (u: u.checks) users;
-  homes = map (u: u.manifest) users;
-  services = lib.mkMerge (map (u: u.services) users);
+  assertions = lib.concatMap (u: u.checks) (lib.attrValues users);
+  servicesReport = lib.mapAttrs (name: _: users.${name}.reason or "regular service requested")
+    (removeAttrs all (lib.attrNames native));
+  homes = map (u: u.manifest) (lib.attrValues native);
+  services = lib.mkMerge (map (u: u.services) (lib.attrValues native));
 }

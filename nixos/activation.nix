@@ -1,9 +1,17 @@
-# The inputs to stage 2, with names and paths resolved while building the
-# generation. The manager never runs the activation script at boot.
+# Choose the boot path while building the generation. Switches still
+# use the complete NixOS activation script.
 { config, lib, modulesPath, options, pkgs, utils, ... }:
 let
   cfg = config.boot.epitaph.compiled;
-  home = import ./home.nix { inherit config options lib pkgs utils; };
+  home = import ./home.nix {
+    inherit config options lib pkgs utils dynamic;
+    # If the parser later pulls users into a shell, the full service
+    # must still precede login. A fully native generation can drop it.
+    keepOrdering = removeAttrs additional deferredNames != { }
+      || (scripts ? users && changed "users");
+    lateMounts = lib.subtractLists ([ "/" "/nix/store" ] ++ map (fs: fs.mountPoint) early)
+      (map (fs: fs.mountPoint) (lib.attrValues config.fileSystems) ++ map (m: m.where) config.systemd.mounts);
+  };
   users = lib.filter (u: u.enable) (lib.attrValues config.users.users);
   groups = lib.attrValues config.users.groups;
   scripts = removeAttrs config.system.activationScripts [ "script" ];
@@ -62,11 +70,11 @@ let
   # The user activation builder shares NixOS's snippet wrappers and ERR
   # trap without updating /run/current-system. It visits names in lexical
   # order, so give each snippet its predecessor in the requested closure.
-  deferred = lib.genAttrs cfg.afterBoot (name: {
+  deferred = lib.genAttrs deferredNames (name: {
     text = name;
-    deps = lib.intersectLists cfg.afterBoot (map (edge: edge.key) (prerequisites name));
+    deps = lib.intersectLists deferredNames (map (edge: edge.key) (prerequisites name));
   });
-  order = lib.textClosureList deferred cfg.afterBoot;
+  order = lib.textClosureList deferred deferredNames;
   ordered = lib.zipListsWith (name: previous: lib.nameValuePair name {
     text = if anchors ? ${name} then "" else textOf scripts.${name};
     deps = lib.optional (previous != null) previous;
@@ -84,7 +92,7 @@ let
     gid = ids "gid" config.users.groups s.group;
     inherit (s) owner group;
   }) (lib.filter (s: s.enable) (lib.attrValues age.secrets));
-  agenix = scripts ? agenixInstall;
+  agenix = options ? age.secrets && scripts ? agenixInstall;
   # The same choice as agenix's own mount command.
   ageTmpfs = !(config.boot.isContainer or false)
     && lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.4.0";
@@ -104,7 +112,123 @@ let
     (tmp != null && tmp.fsType == "tmpfs" && !(builtins.elem "noauto" tmp.options)
       && !(config.boot.specialFileSystems ? "/tmp")) tmp;
   mounts = lib.toposort utils.fsBefore early;
-  inputs = {
+  stageChecks = [
+      {
+        assertion = !config.system.etc.overlay.enable && !config.systemd.sysusers.enable
+          && !config.services.userborn.enable;
+        message = "Compiled activation manages /etc and users directly. Disable the /etc overlay, sysusers and userborn.";
+      }
+      {
+        assertion = config.boot.postBootCommands == "" && !(config.networking.resolvconf.enable
+          && config.networking.useHostResolvConf);
+        message = "Compiled activation does not support boot.postBootCommands or networking.useHostResolvConf.";
+      }
+      {
+        assertion = lib.all (opt: !(builtins.elem (builtins.head (lib.splitString "=" opt))
+          [ "loop" "offset" "sizelimit" "private" "shared" "slave" "unbindable"
+            "rprivate" "rshared" "rslave" "runbindable" ]))
+          (lib.concatMap (lib.splitString ",")
+            (config.boot.nixStoreMountOpts ++ lib.concatMap (fs: fs.options) early));
+        message = "Compiled activation cannot use mount helpers or change mount propagation.";
+      }
+      {
+        assertion = mounts ? result;
+        message = "Cycle in boot.specialFileSystems.";
+      }
+    ] ++ lib.optional (!config.networking.nftables.enable || config.networking.firewall.backend != "nftables") {
+      assertion = false;
+      message = "Compiled activation requires the nftables firewall backend.";
+    };
+  stageReasons = map (a: a.message) (lib.filter (a: !a.assertion) stageChecks);
+  checks = home.assertions ++ [
+      {
+        assertion = !config.users.mutableUsers;
+        message = "Compiled activation requires users.mutableUsers = false.";
+      }
+    ] ++ stageChecks ++ map (u: {
+      assertion = u.uid != null;
+      message = "Compiled activation requires a fixed UID for ${u.name}.";
+    }) users ++ map (g: {
+      assertion = g.gid != null;
+      message = "Compiled activation requires a fixed GID for ${g.name}.";
+    }) groups ++ lib.concatMap (s: lib.optional (s.uid == null && !(config.users.users.${s.owner}.enable or false)) {
+      assertion = false;
+      message = "Compiled activation can't find the owner '${s.owner}' of agenix secret '${s.name}'. Declare the user or give a numeric ID.";
+    } ++ lib.optional (s.gid == null && !(config.users.groups ? ${s.group})) {
+      assertion = false;
+      message = "Compiled activation can't find the group '${s.group}' of agenix secret '${s.name}'. Declare the group or give a numeric ID.";
+    }) (lib.optionals agenix secrets) ++ lib.concatMap (name: map (d: {
+      assertion = builtins.elem d.file known.${name} || !hasCode d.value;
+      message = "${d.file} added code to compiled activation snippet '${name}'. Remove the added code or disable compiled activation.";
+    }) (textDefinitions name)) compiled ++ map (edge: {
+      assertion = false;
+      message = "Compiled activation snippet '${edge.name}' depends on '${edge.key}' "
+        + "(declared in ${edge.file}), which compiled activation can't run before it. "
+        + "Drop the dependency or provide its result before activation.";
+    }) conflicts ++ map (name: {
+      assertion = anchors ? ${name} || builtins.elem name cfg.afterBoot
+        || lib.any (edge: edge.key == name) conflicts;
+      message = "Unsupported activation snippet '${name}'. To run it after boot, add it to boot.epitaph.compiled.afterBoot.";
+    }) (lib.attrNames additional) ++ map (identity: {
+      assertion = builtins.elem identity.path (map toString (config.age.identityPaths or [ ]));
+      message = "boot.epitaph.compiled.agenix.createIdentities: ${identity.path} is not in age.identityPaths. "
+        + "Add it there so that agenix decrypts with it.";
+    }) cfg.agenix.createIdentities ++ map (name: {
+      assertion = builtins.hasAttr name scripts && !(builtins.hasAttr name known);
+      message = "afterBoot expects an additional activation snippet, got '${name}'.";
+    }) cfg.afterBoot;
+
+  # Ask the system builder itself for the prologue and individual
+  # wrappers. Keep the original dependency graph, even across anchors
+  # and snippets that are explicitly deferred.
+  normalized = lib.mapAttrs (name: s: {
+    text = name;
+    deps = s.deps or [ ];
+  }) scripts;
+  names = lib.textClosureList normalized
+    (lib.attrNames (lib.filterAttrs (_: s: textOf s != "") scripts));
+  changed = name: lib.any (d: !(builtins.elem d.file known.${name}) && hasCode d.value)
+    (textDefinitions name);
+  deferredNames = lib.intersectLists (lib.attrNames additional) cfg.afterBoot;
+  dynamic = config.users.mutableUsers || lib.any (u: u.uid == null) users
+    || lib.any (g: g.gid == null) groups;
+  snippets = map (name: let
+    text = textOf scripts.${name};
+    native = known ? ${name} && !(changed name);
+  in {
+    inherit text name native;
+    reason = if !native then (if known ? ${name} then "modified snippet" else "additional snippet")
+      else if name == "users" && dynamic then "mutable accounts or IDs assigned at boot"
+      else if !cfg.stage2 && ((name == "binsh" && inputs.sh == null) || (name == "usrbinenv" && inputs.env == null))
+        then "remove an existing link"
+      else null;
+    # Identity creation is a boot-only extension. If agenix goes to
+    # Bash, ask the same helper to prepare the keys before age runs.
+    wrapped = (opt.apply {
+      ${name} = lib.optionalString (name == "agenixInstall" && cfg.agenix.createIdentities != [ ]) (
+        "/usr/lib/epitaph/agenix-decrypt 1 "
+        + lib.escapeShellArgs (lib.concatMap (id: [ "--create" id.path id.publicKey ])
+          cfg.agenix.createIdentities) + " -- >/dev/null\n"
+      ) + text;
+    }).script;
+  }) (lib.filter (name: hasCode (textOf scripts.${name}) && !(builtins.elem name deferredNames)) names);
+  common = {
+    inherit (cfg) strict;
+    inherit stageReasons snippets;
+    afterBoot = deferredNames;
+    anchors = lib.filter (name: !hasCode (textOf scripts.${name})) (lib.attrNames scripts);
+    # Use the same outer script as NixOS's activatable-system.nix.
+    template = lib.getExe (pkgs.writeShellApplication {
+      name = "activation-template";
+      text = "@snippets@";
+      checkPhase = "";
+      bashOptions = [ ];
+    });
+    stock = deferredNames == [ ] && cfg.agenix.createIdentities == [ ];
+    emptyScript = (opt.apply { }).script;
+    inherit (home) servicesReport;
+  };
+  inputs = common // lib.optionalAttrs (!cfg.stage2) {
     inherit (home) homes;
     users = map (u: {
       inherit (u) name uid group home homeMode createHome description expires
@@ -154,31 +278,47 @@ let
   };
   # Retain the upstream unit ordering and its two create-only device
   # passes. The real systemd tool can interpret rules outside our subset.
-  residual = flags: lib.mkIf (cfg.runtimeTmpfiles != [ ]) {
+  residual = flags: let
+    filtered = cfg.runtimeTmpfiles != [ ];
+    files = if cfg.strict then lib.concatStringsSep " " cfg.runtimeTmpfiles else "$EPITAPH_TMPFILES";
+  in lib.mkIf (!cfg.stage2 && (!cfg.strict || filtered)) {
+    # When the rest could not be compiled, omit the filter so the
+    # service handles all files. The unit is itself an input to /etc.
+    serviceConfig.EnvironmentFile = lib.mkIf (filtered && !cfg.strict) "-/run/epitaph-tmpfiles.env";
     serviceConfig.ExecStart = [
       ""
-      "${pkgs.systemd}/bin/systemd-tmpfiles ${flags} ${lib.concatStringsSep " " cfg.runtimeTmpfiles}"
+      "${pkgs.systemd}/bin/systemd-tmpfiles ${flags}${lib.optionalString filtered (" " + files)}"
     ];
   };
   manifest = pkgs.runCommandLocal "epitaph-activation" {
-    nativeBuildInputs = with pkgs.buildPackages; [ python3 coreutils openssl ];
+    outputs = [ "out" "report" "scripts" ];
+    nativeBuildInputs = with pkgs.buildPackages; [ python3 coreutils openssl shfmt ];
     spec = pkgs.writeText "activation.json" (builtins.toJSON inputs);
   } ''
     mkdir nixos
     cp ${./sysctl.py} nixos/sysctl.py
     cp ${./tmpfiles.py} nixos/tmpfiles.py
+    cp ${./snippets.py} nixos/snippets.py
+    cp ${../tests/nixos/test_snippets.py} test_snippets.py
     cp ${./activation.py} nixos/activation.py
     cp ${../tests/nixos/test_tmpfiles.py} test_tmpfiles.py
     cp ${./agenix.py} nixos/agenix.py
     cp ${../tests/nixos/test_sysctl.py} test_sysctl.py
     cp ${../tests/nixos/test_agenix.py} test_agenix.py
-    PYTHONPATH=nixos python3 -m unittest test_tmpfiles test_sysctl test_agenix
-    python3 nixos/activation.py "$spec" "$out"
+    PYTHONPATH=nixos python3 -m unittest test_tmpfiles test_sysctl test_agenix test_snippets
+    python3 nixos/activation.py "$spec" "$out" "$report" "$scripts"
   '';
 in
 {
   options.boot.epitaph.compiled = {
     enable = lib.mkEnableOption "booting directly into the manager with compiled activation";
+    strict = lib.mkEnableOption "rejecting activation work without a native implementation";
+    stage2 = lib.mkOption {
+      type = lib.types.bool;
+      internal = true;
+      default = false;
+      description = "Whether this generation requires NixOS stage 2.";
+    };
     homeAfterBoot = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -229,77 +369,32 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = home.assertions ++ [
-      {
-        assertion = !config.users.mutableUsers;
-        message = "Compiled activation requires users.mutableUsers = false.";
-      }
-      {
-        assertion = !config.system.etc.overlay.enable && !config.systemd.sysusers.enable
-          && !config.services.userborn.enable;
-        message = "Compiled activation manages /etc and users directly. Disable the /etc overlay, sysusers and userborn.";
-      }
-      {
-        assertion = config.boot.postBootCommands == "" && !(config.networking.resolvconf.enable
-          && config.networking.useHostResolvConf);
-        message = "Compiled activation does not support boot.postBootCommands or networking.useHostResolvConf.";
-      }
-      {
-        assertion = lib.all (opt: !(builtins.elem (builtins.head (lib.splitString "=" opt))
-          [ "loop" "offset" "sizelimit" "private" "shared" "slave" "unbindable"
-            "rprivate" "rshared" "rslave" "runbindable" ]))
-          (config.boot.nixStoreMountOpts ++ lib.concatMap (fs: fs.options) early);
-        message = "Compiled activation cannot use mount helpers or change mount propagation.";
-      }
-      {
-        assertion = mounts ? result;
-        message = "Cycle in boot.specialFileSystems.";
-      }
-    ] ++ map (u: {
-      assertion = u.uid != null;
-      message = "Compiled activation requires a fixed UID for ${u.name}.";
-    }) users ++ map (g: {
-      assertion = g.gid != null;
-      message = "Compiled activation requires a fixed GID for ${g.name}.";
-    }) groups ++ lib.concatMap (s: lib.optional (s.uid == null && !(config.users.users.${s.owner}.enable or false)) {
-      assertion = false;
-      message = "Compiled activation can't find the owner '${s.owner}' of agenix secret '${s.name}'. Declare the user or give a numeric ID.";
-    } ++ lib.optional (s.gid == null && !(config.users.groups ? ${s.group})) {
-      assertion = false;
-      message = "Compiled activation can't find the group '${s.group}' of agenix secret '${s.name}'. Declare the group or give a numeric ID.";
-    }) (lib.optionals agenix secrets) ++ lib.concatMap (name: map (d: {
-      assertion = builtins.elem d.file known.${name} || !hasCode d.value;
-      message = "${d.file} added code to compiled activation snippet '${name}'. Remove the added code or disable compiled activation.";
-    }) (textDefinitions name)) compiled ++ map (edge: {
-      assertion = false;
-      message = "Compiled activation snippet '${edge.name}' depends on '${edge.key}' "
-        + "(declared in ${edge.file}), which compiled activation can't run before it. "
-        + "Drop the dependency or provide its result before activation.";
-    }) conflicts ++ map (name: {
-      assertion = anchors ? ${name} || builtins.elem name cfg.afterBoot
-        || lib.any (edge: edge.key == name) conflicts;
-      message = "Unsupported activation snippet '${name}'. To run it after boot, add it to boot.epitaph.compiled.afterBoot.";
-    }) (lib.attrNames additional) ++ map (identity: {
-      assertion = builtins.elem identity.path (map toString (config.age.identityPaths or [ ]));
-      message = "boot.epitaph.compiled.agenix.createIdentities: ${identity.path} is not in age.identityPaths. "
-        + "Add it there so that agenix decrypts with it.";
-    }) cfg.agenix.createIdentities ++ map (name: {
-      assertion = builtins.hasAttr name scripts && !(builtins.hasAttr name known);
-      message = "afterBoot expects an additional activation snippet, got '${name}'.";
-    }) cfg.afterBoot;
-
+    assertions = lib.optionals cfg.strict checks;
+    boot.epitaph.compiled.stage2 = stageReasons != [ ];
     system.build.epitaphActivation = manifest;
     system.systemBuilderCommands = ''
       ln -s ${manifest} "$out/epitaph-activation"
+      ln -s ${manifest.report} "$out/epitaph-activation-report"
+      for script in ${manifest.scripts}/*; do
+        test -f "$script" || continue
+        dest="$out/$(basename "$script")"
+        substitute "$script" "$dest" --replace-quiet '@out@' "$out"
+        chmod +x "$dest"
+      done
+    '' + lib.optionalString cfg.stage2 ''
+      substitute ${config.system.build.bootStage2} "$out/epitaph-stage-2" \
+        --subst-var-by systemConfig "$out" \
+        ${lib.optionalString (!common.stock) "--replace-fail '$systemConfig/activate' '$systemConfig/epitaph-activate-0'"}
+      chmod +x "$out/epitaph-stage-2"
     '';
     # The two /dev services normally pull in this passive target. Their
     # completed start jobs no longer do so on a fully compiled boot.
-    systemd.targets.local-fs.wants = [ "local-fs-pre.target" ];
+    systemd.targets.local-fs.wants = lib.mkIf (!cfg.stage2) [ "local-fs-pre.target" ];
 
     systemd.services = lib.mkMerge [ home.services {
-      systemd-sysctl.restartTriggers = map (file: "${file.target}=${file.source}")
+      systemd-sysctl.restartTriggers = lib.mkIf (!cfg.stage2) (map (file: "${file.target}=${file.source}")
         (lib.filter (file: file.enable && lib.hasPrefix "sysctl.d/" file.target)
-          (lib.attrValues config.environment.etc));
+          (lib.attrValues config.environment.etc)));
 
       systemd-tmpfiles-setup-dev-early =
         residual "--prefix=/dev --create --boot --graceful";
@@ -307,8 +402,10 @@ in
         residual "--prefix=/dev --create --boot";
       systemd-tmpfiles-setup =
         residual "--create --remove --boot --exclude-prefix=/dev";
-      suid-sgid-wrappers.enable = false;
-      epitaph-after-boot = lib.mkIf (cfg.afterBoot != [ ]) {
+      suid-sgid-wrappers = lib.mkIf (security.enableWrappers && !cfg.stage2) {
+        unitConfig.ConditionPathExists = "!/run/epitaph-wrappers";
+      };
+      epitaph-after-boot = lib.mkIf (deferredNames != [ ]) {
         description = "Run additional activation snippets";
         wantedBy = [ "multi-user.target" ];
         after = [ "multi-user.target" ];

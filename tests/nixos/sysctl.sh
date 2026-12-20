@@ -13,6 +13,7 @@ build() {
           modules = [
             ./nixos/configuration.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix
             {
+              boot.epitaph.compiled.strict = true;
               environment.etc."sysctl.d/deferred.conf".text =
                 "kernel.sysrq=1\nunsupported line\n";
               boot.epitaph.compiled.runtimeSysctl = [ '"$1"' ];
