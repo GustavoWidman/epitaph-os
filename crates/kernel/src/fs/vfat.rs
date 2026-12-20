@@ -15,7 +15,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fat::{CodePage, Entry, Error, File, Filesystem, ShortName};
 use vfs::{
     Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata, NewNode,
@@ -23,6 +23,11 @@ use vfs::{
 };
 
 pub struct Options {
+    pub read_only: bool,
+    settings: Settings,
+}
+
+struct Settings {
     uid: u32,
     gid: u32,
     fmask: u32,
@@ -33,14 +38,14 @@ pub struct Options {
     quiet: bool,
     noatime: bool,
     flush: bool,
-    pub read_only: bool,
 }
 
 impl Options {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let cred = process::cred();
         let mask = process::current().thread().fs().umask();
-        let mut opts = Self {
+        let mut read_only = false;
+        let mut opts = Settings {
             uid: cred.fsuid,
             gid: cred.fsgid,
             fmask: mask,
@@ -51,7 +56,6 @@ impl Options {
             quiet: false,
             noatime: false,
             flush: false,
-            read_only: false,
         };
         let mut utime = None;
         let text = core::str::from_utf8(bytes).map_err(|_| Errno::EINVAL)?;
@@ -90,15 +94,20 @@ impl Options {
                 ("flush", "") => opts.flush = true,
                 ("quiet", "") => opts.quiet = true,
                 ("noatime", "") => opts.noatime = true,
-                ("ro", "") => opts.read_only = true,
-                ("rw", "") => opts.read_only = false,
+                ("ro", "") => read_only = true,
+                ("rw", "") => read_only = false,
                 _ => return Err(Errno::EINVAL),
             }
         }
         opts.allow_utime = utime.unwrap_or(!opts.dmask) & 0o22;
-        Ok(opts)
+        Ok(Self {
+            read_only,
+            settings: opts,
+        })
     }
+}
 
+impl Settings {
     fn mode(&self, dir: bool, ro: bool) -> u32 {
         if dir {
             0o777 & !self.dmask
@@ -217,13 +226,26 @@ impl State {
 
 struct Shared {
     state: Mutex<State>,
-    opts: Options,
+    opts: Settings,
     cluster: u32,
+    /// The volume's writable state for callers that must not sleep, such
+    /// as walks of the mount table. It changes only under `state`.
+    read_only: AtomicBool,
 }
+
+impl Shared {
+    fn read_only(&self) -> bool {
+        self.read_only.load(Ordering::Relaxed)
+    }
+    fn publish(&self, fs: &Filesystem<Source>) {
+        self.read_only.store(!fs.writable(), Ordering::Relaxed);
+    }
+}
+
 struct Volume {
     root: Arc<Node>,
     source: String,
-    dev: Dev,
+    device: Arc<BlockDevice>,
 }
 struct Node {
     shared: Arc<Shared>,
@@ -238,15 +260,18 @@ pub fn mount(
     device: Arc<BlockDevice>,
     source: String,
     ro: bool,
-    mut opts: Options,
+    options: Options,
 ) -> Result<Arc<dyn FileSystem>> {
     if !ro && device.read_only() {
         return Err(Errno::EACCES);
     }
-    opts.read_only = ro;
-    let dev = device.dev;
-    let mut fs = Filesystem::mount(Source(BlockFile::open(device, true)?), !ro, opts.short)
-        .map_err(errno)?;
+    let opts = options.settings;
+    let mut fs = Filesystem::mount(
+        Source(BlockFile::open(device.clone(), true)?),
+        !ro,
+        opts.short,
+    )
+    .map_err(errno)?;
     fs.set_code_page(opts.page);
     let root = fs.root();
     let mut meta = Metadata::kept_by_kernel(1, FileType::Directory, opts.mode(true, false));
@@ -256,6 +281,7 @@ pub fn mount(
     meta.blocks = meta.size / 512;
     let shared = Arc::new(Shared {
         cluster: fs.stats().cluster_bytes,
+        read_only: AtomicBool::new(ro),
         opts,
         state: Mutex::new(State {
             fs,
@@ -272,7 +298,11 @@ pub fn mount(
         file: None,
         usage: FileUsage::default(),
     });
-    Ok(Arc::new(Volume { root, source, dev }))
+    Ok(Arc::new(Volume {
+        root,
+        source,
+        device,
+    }))
 }
 
 impl FileSystem for Volume {
@@ -280,7 +310,7 @@ impl FileSystem for Volume {
         self.root.clone()
     }
     fn dev(&self) -> Dev {
-        self.dev
+        self.device.dev
     }
     fn name(&self) -> &'static str {
         "vfat"
@@ -289,7 +319,7 @@ impl FileSystem for Volume {
         Some(self.source.clone())
     }
     fn read_only(&self) -> bool {
-        self.root.shared.opts.read_only
+        self.root.shared.read_only()
     }
     fn stats(&self) -> Option<FsStats> {
         let mut state = self.root.shared.state.lock();
@@ -311,10 +341,20 @@ impl FileSystem for Volume {
         self.root.fsync(false)
     }
     fn remount(&self, ro: bool) -> Result<()> {
-        if ro != self.read_only() {
-            return Err(Errno::EOPNOTSUPP);
+        let mut state = self.root.shared.state.lock();
+        if ro {
+            state.reap(false)?;
+            // Even a reader can hold the last reference to an unlinked
+            // file. Its chain must be freed before the volume goes clean.
+            if !state.unlinked.is_empty() {
+                return Err(Errno::EBUSY);
+            }
+        } else if self.device.read_only() {
+            return Err(Errno::EACCES);
         }
-        Ok(())
+        let result = state.fs.remount(!ro).map_err(errno);
+        self.root.shared.publish(&state.fs);
+        result
     }
     fn reconfigure(&self, bytes: &[u8], _: &Cred) -> Result<()> {
         Options::parse(bytes).map(drop)
@@ -324,6 +364,7 @@ impl FileSystem for Volume {
         if state.reap(true).is_ok() {
             let _ = state.fs.unmount();
         }
+        self.root.shared.publish(&state.fs);
     }
 }
 
@@ -435,7 +476,7 @@ impl Inode for Node {
         opts.allow_utime & if cred.in_group(opts.gid) { 0o20 } else { 2 } != 0
     }
     fn awaits_access(&self) -> bool {
-        !self.shared.opts.noatime && !self.shared.opts.read_only && self.file.is_some()
+        !self.shared.opts.noatime && self.file.is_some() && !self.shared.read_only()
     }
     fn accessed(&self) {
         let today = now() / 86400 * 86400;
@@ -445,7 +486,7 @@ impl Inode for Node {
     }
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
         let opts = &self.shared.opts;
-        if opts.read_only {
+        if self.shared.read_only() {
             return Err(Errno::EROFS);
         }
         if attr.uid.is_some_and(|uid| uid != opts.uid)
