@@ -517,6 +517,22 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         self.take_from(found, fits)
     }
 
+    /// A waiting task that `is`, which stays in the queue.
+    pub fn find(&self, is: impl Fn(&T) -> bool) -> Option<&T> {
+        self.find_from(None, &is)
+    }
+
+    /// A task that `is` of those that wait at `at` and below it.
+    fn find_from(&self, at: At, is: &impl Fn(&T) -> bool) -> Option<&T> {
+        let node = self.node(at);
+        let own = node.tasks.iter().map(|(_, task)| task);
+        let idlers = node.idlers.iter().map(|task| &**task);
+        own.chain(idlers).find(|task| is(task)).or_else(|| {
+            let mut below = node.below.iter();
+            below.find_map(|&below| self.find_from(Some(below), is))
+        })
+    }
+
     /// Takes the waiting task of `group` that `is` the one meant. It leaves
     /// the queue.
     pub fn remove(&mut self, group: Option<&Arc<G>>, is: impl Fn(&T) -> bool) -> Option<Arc<T>> {

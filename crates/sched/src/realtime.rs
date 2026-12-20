@@ -46,6 +46,11 @@ impl<T> Queue<T> {
         self.take(|_| true)
     }
 
+    /// A waiting task that `is`, which stays in the queue.
+    pub fn find(&self, is: impl Fn(&T) -> bool) -> Option<&T> {
+        self.lists.values().flatten().find(|task| is(task))
+    }
+
     /// Takes the task that would run next of those that `fit`.
     pub fn take(&mut self, fits: impl Fn(&T) -> bool) -> Option<T> {
         let found = self.lists.iter().rev().find_map(|(&rank, tasks)| {
@@ -177,6 +182,16 @@ mod tests {
             (queue.pop(), queue.pop(), queue.pop()),
             (Some(3), Some(2), None)
         );
+    }
+
+    #[test]
+    fn a_task_is_found_where_it_waits() {
+        let mut queue = Queue::new();
+        queue.push_back(LOW, 1);
+        queue.push_back(HIGH, 2);
+        assert_eq!(queue.find(|&task| task == 1), Some(&1));
+        assert_eq!(queue.find(|&task| task > 2), None);
+        assert_eq!(queue.len(), 2);
     }
 
     #[test]
