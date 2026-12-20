@@ -65,6 +65,8 @@ def fields(line):
 
 def identity(name, ids):
     number = int(name) if re.fullmatch("0|[1-9][0-9]*", name) else ids.get(name)
+    if isinstance(number, str):
+        return number
     if number is None or number == 65535 or not 0 <= number < 2**32 - 1:
         raise ValueError(f"unknown or invalid identity {name!r}")
     return str(number)

@@ -1,6 +1,5 @@
 """Compile NixOS activation into file and mount operations on the build host."""
 
-import datetime
 import hashlib
 import json
 import os
@@ -16,13 +15,12 @@ from sysctl import compile_sysctl
 from tmpfiles import check_mount, compile_rules
 
 spec = json.loads(Path(sys.argv[1]).read_text())
-uids = {u["name"]: u["uid"] for u in spec.get("users", [])}
-gids = {g["name"]: g["gid"] for g in spec.get("groups", [])}
+uids = {u["name"]: u["name"] for u in spec.get("users", [])}
+gids = {g["name"]: g["name"] for g in spec.get("groups", [])}
 persistent = []
 volatile = []
 mounts = spec.get("mounts", [])
 parameters = {}
-secrets = {}
 
 
 def identity(name, ids):
@@ -46,59 +44,6 @@ def text(path, data):
 
 def link(path, source):
     persistent.append(dict(op="link", path=path, source=source))
-
-
-def accounts():
-    passwd, group, shadow, subuid, subgid = [], [], [], [], []
-    automatic = {}
-    for g in sorted(spec["groups"], key=lambda g: g["gid"]):
-        members = ",".join(sorted(set(g["members"])))
-        group.append(f'{g["name"]}:x:{g["gid"]}:{members}\n')
-    for u in sorted(spec["users"], key=lambda u: u["uid"]):
-        name, uid, gid = u["name"], u["uid"], gids[u["group"]]
-        passwd.append(f'{name}:x:{uid}:{gid}:{u["description"]}:{u["home"]}:{u["shell"]}\n')
-        if u["createHome"]:
-            directory(u["home"], int(u["homeMode"], 8), uid, gid)
-        password = u["hashedPassword"]
-        if u["hashedPasswordFile"] is not None:
-            secrets[name] = u["hashedPasswordFile"]
-            password = "!"
-        elif u["password"] is not None:
-            # Like NixOS, only for configurations already putting a password in the store.
-            password = subprocess.check_output(
-                ["openssl", "passwd", "-6", "-stdin"], input=u["password"] + "\n", text=True
-            ).strip()
-        expires = ""
-        if u["expires"]:
-            expires = (datetime.date.fromisoformat(u["expires"]) - datetime.date(1970, 1, 1)).days
-        shadow.append(f'{name}:{password if password is not None else "!"}:1:::::{expires}:\n')
-        for r in u["subUidRanges"]:
-            subuid.append(f'{name}:{r["startUid"]}:{r["count"]}\n')
-        for r in u["subGidRanges"]:
-            subgid.append(f'{name}:{r["startGid"]}:{r["count"]}\n')
-        if u["autoSubUidGidRange"]:
-            # Stable across additions/removals of other users.
-            if not 1000 <= uid < 30000:
-                raise ValueError(f"{name}: set explicit subordinate ranges outside UIDs 1000..29999")
-            automatic[name] = 100000 + (uid - 1000) * 65536
-            for lines in (subuid, subgid):
-                lines.append(f"{name}:{automatic[name]}:65536\n")
-    for lines in (subuid, subgid):
-        ranges = []
-        for line in lines:
-            name, start, count = line.split(":")
-            ranges.append((int(start), int(start) + int(count), name))
-        ranges.sort()
-        for left, right in zip(ranges, ranges[1:]):
-            if left[1] > right[0]:
-                raise ValueError(f"overlapping subordinate ranges for {left[2]} and {right[2]}")
-    for name, lines in (("passwd", passwd), ("group", group), ("subuid", subuid), ("subgid", subgid)):
-        text("/etc/" + name, "".join(lines))
-    for kind, ids in (("users", uids), ("groups", gids)):
-        text("/var/lib/nixos/declarative-" + kind, " ".join(sorted(ids)))
-    for kind, ids in (("uid", uids), ("gid", gids), ("auto-subuid", automatic)):
-        text("/var/lib/nixos/" + kind + "-map", json.dumps(ids, sort_keys=True))
-    return dict(path="/etc/shadow", data="".join(shadow), **metadata(0o640, gid=gids["shadow"]))
 
 
 def etc():
@@ -230,7 +175,7 @@ def finish(plan):
 
 
 plan = dict(version=1, persistent=persistent, volatile=volatile, mounts=mounts,
-            store=spec.get("store", []), parameters=parameters, secrets=secrets,
+            store=spec.get("store", []), parameters=parameters, secrets={},
             systemLinks=["/run/current-system", "/run/booted-system"], residual=[], steps=[])
 if spec["stageReasons"]:
     names = [s["name"] for s in snippets]
@@ -270,7 +215,7 @@ def attempt(name, compile_step):
         return None
 
 
-targets = {"/etc/shadow"}
+targets = {"/etc/" + name for name in ("passwd", "group", "shadow", "subuid", "subgid")}
 
 
 def files(name, compile_step):
@@ -298,13 +243,16 @@ def user_files():
     directory("/root", 0o700)
     for path in ("/home", "/var", "/var/lib", "/var/lib/nixos"):
         directory(path)
-    return accounts()
+    for user in spec["users"]:
+        if user["createHome"]:
+            check_mount(user["home"], late)
+    return spec["usersSpec"]
 
 
 def age_files():
     age = spec["agenix"]
     if age["keys"] is None or any(s[k] is None for s in age["secrets"] for k in ("uid", "gid")):
-        raise ValueError("secret IDs assigned at boot")
+        raise ValueError("unknown secret owner or group")
     return compile_agenix(age, late, Path("agenix-mode"))
 
 
@@ -324,7 +272,7 @@ if spec["modprobe"]:
 if spec["firmware"]:
     parameters["/proc/sys/kernel/hotplug"] = "\n"
     parameters["/sys/module/firmware_class/parameters/path"] = spec["firmware"]
-shadow = files("users", user_files)
+accounts = files("users", user_files)
 if "users" not in reasons:
     files("etc", etc)
 agenix = spec["agenix"] and attempt("agenixChown", age_files)
@@ -335,19 +283,18 @@ if strict and reasons:
 for entries in (persistent, volatile):
     entries[:] = [e for e in entries if e.get("step") not in reasons]
 if "users" in reasons:
-    secrets.clear()
     for name in ("wrappers", "tmpfiles"):
-        reasons[name] = "accounts assigned at boot"
+        reasons[name] = "users runs in Bash"
     for user in spec["homes"]:
-        spec["servicesReport"][user["name"]] = "accounts assigned at boot"
+        spec["servicesReport"][user["name"]] = "users runs in Bash"
 else:
-    plan["shadow"] = shadow
+    plan["accounts"] = accounts
 if "agenixInstall" not in reasons:
     plan["agenix"] = agenix
 
 plan["homes"] = [u for u in spec["homes"] if u["name"] not in spec["servicesReport"]]
 for user in plan["homes"]:
-    record("Home Manager " + user["name"], "native", "supported entries and fixed IDs")
+    record("Home Manager " + user["name"], "native", "supported entries with boot account lookup")
 
 
 def boot_step(name, path, reason):
@@ -376,7 +323,7 @@ for group in ordered:
             record(member, "Bash " + label, reasons[member])
     else:
         plan["steps"].append(dict(name=name))
-        record(name, "native", "supported snippet")
+        record(name, "native", "NixOS account specification" if name == "users" else "supported snippet")
 
 if spec["postBoot"]:
     plan["postBoot"] = boot_step("boot.postBootCommands", spec["postBoot"],
