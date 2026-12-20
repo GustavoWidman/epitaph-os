@@ -773,7 +773,7 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::run` uses nixpkgs' `systemd-run` to check the exit status of short and longer commands, collection after failure, input and output through pipes, a scope and the environment inherited from `systemctl set-environment`.
 
-`nixos::switch` applies the running system again with `switch-to-configuration test`. It checks for failed units and compares the invocation IDs of all previously active units except `local-fs.target` and `remote-fs.target`, which nixpkgs marks for a stop on every switch.
+`nixos::agenix` checks the secrets that the [agenix](nixos.md#agenix) module of both NixOS machines decrypts at boot with an X25519 and a post-quantum identity: the tmpfs and its options, the generation and its link, each secret's contents, mode, owner and link, and the password hash it gives a user in `/etc/shadow`. `nixos::switch` applies the running system again with `switch-to-configuration test`. It checks that agenix's own snippets moved the secrets to the next generation, checks for failed units and compares the invocation IDs of all previously active units except `local-fs.target` and `remote-fs.target`, which nixpkgs marks for a stop on every switch.
 
 `nixos::bus` checks that PID 1 owns `org.freedesktop.systemd1` on dbus-broker. It runs `hostnamectl hostname` and `timedatectl show -p CanNTP` to exercise activation and unit property reads. `nixos::bus_access` runs `busctl` as the test user, looks up nginx and checks that `StartUnit` returns `org.freedesktop.DBus.Error.AccessDenied`.
 

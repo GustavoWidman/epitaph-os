@@ -127,7 +127,7 @@ The build puts the manifest at `epitaph-activation` in the system profile. On th
 
 On each boot the manager mounts the special filesystems, makes the links in `/run`, installs the privileged wrappers on their own tmpfs, sets the kernel helper paths and bind mounts the store with `boot.nixStoreMountOpts`. The default store mount is read-only, nodev and nosuid. The build supplies the account databases and the links and copies under `/etc`. The manager installs those and makes the home and state directories when the manifest hash differs from the one in `/.epitaph-activation`. Removing that stamp requests a fresh installation on the next boot. A step that fails goes to the manager's log, the boot goes on, and since no new stamp is written the next boot installs again. `/.epitaph-etc` lists the managed files so a change can remove obsolete entries and leave other files alone.
 
-For a password supplied at boot, set `users.users.<name>.hashedPasswordFile` to the absolute path of a file containing one hash. It must already be readable when the manager starts. Only its path goes into the manifest. The manager reads it even when the stamp matches and replaces `/etc/shadow` if the contents changed. While the file is missing or holds anything but one hash, the user stays locked and the manager's log says why.
+For a password supplied at boot, set `users.users.<name>.hashedPasswordFile` to the absolute path of a file containing one hash. It must already be readable when the manager starts, unless it is one of the [agenix](#agenix) secrets. Only its path goes into the manifest. The manager reads it even when the stamp matches and replaces `/etc/shadow` if the contents changed. While the file is missing or holds anything but one hash, the user stays locked and the manager's log says why.
 
 The manager implements a fixed set of NixOS activation snippets, including `users` and `etc`. Another module can add `deps` to one of these snippets. If it adds code, the build fails and names the file and the snippet. Any text containing a non-whitespace character counts as code, even a shell comment.
 
@@ -138,6 +138,25 @@ For additional snippets with code that can wait until after `multi-user.target`,
 Compiled snippets run before the first service starts. If `users` depends on an additional snippet with code, directly or through an anchor, the build fails even if you list that snippet in `afterBoot`. Remove the dependency if it is unnecessary. Otherwise, arrange for the result to be available before activation and remove the dependency, or leave compiled activation off.
 
 Leave compiled activation off, its default, for mutable accounts, the NixOS `/etc` overlay, sysusers, userborn, `boot.postBootCommands` or activation scripts required before services start.
+
+### agenix
+
+[agenix](https://github.com/ryantm/agenix) works with compiled activation. With sysusers and userborn off, as compiled activation requires, its NixOS module adds the activation snippets `agenixNewGeneration`, `agenixInstall`, `agenixChown` and the anchor `agenix`. The build compiles them when the module that declares `age.secrets` defines them, whatever path it was imported from. It resolves `age.ageBin`, `age.identityPaths`, `age.secretsDir`, `age.secretsMountPoint`, `i18n.defaultLocale` and, for each enabled secret, `name`, `file`, `path`, `symlink`, `mode`, `owner` and `group`. `chmod` turns a symbolic mode into a number as it would act on the freshly decrypted 0400 file. Owners and groups become numeric IDs. `age.verbosity` does not apply: the manager logs only what fails.
+
+Before it installs the accounts, the manager does what agenix's script does on a boot. It makes the mount point with mode 0751 and mounts a tmpfs there with `nodev,nosuid,mode=0751,noswap`, or a ramfs where agenix would, in a container or with a `boot.kernelPackages` kernel older than 6.4. It makes generation 1 with mode 0751, gives the mount point and the generation the group `keys`, and starts `age --decrypt -i <identity>... -o <path>.tmp <file>` with `LANG` set to the locale, for every secret, as many at once as there are CPUs. Only identity files that can be read and are not empty go on the command line. Each output file is created with mode 0400 before age writes to it. Once age succeeds, the manager sets the mode and owner, renames the file into place and makes the secret's link. Last, it points `age.secretsDir` at the generation. A missing identity or encrypted file, a failed decryption or a failed change of owner goes to the manager's log as a warning, that secret stays absent and the boot goes on, as with agenix. A `hashedPasswordFile` among the secrets is read once they are in place. Epitaph accepts `noswap` without listing it in `/proc/mounts`, since it never swaps the pages of a tmpfs.
+
+`switch-to-configuration` runs the generation's regular activation script, and with it agenix's own snippets. They make the next generation on the same mount, point the secrets directory at it, remove the boot's generation and change the owners.
+
+The build fails when another module adds code to one of agenix's snippets, when a secret's owner or group is a name that no user or group has, and when a secret, the mount point, the secrets directory or an identity lies below a filesystem from `fileSystems` that is mounted only after activation. Keep those on the root filesystem. It also fails when `agenixInstall` depends on an additional snippet with code, directly or through an anchor, since the secrets are decrypted before any such snippet could run. A machine that creates its own identity, for example:
+
+```nix
+{
+  system.activationScripts.hostKey = "ssh-keygen -A";
+  system.activationScripts.agenixInstall.deps = [ "hostKey" ];
+}
+```
+
+fails with `Compiled activation snippet 'agenixInstall' depends on 'hostKey' (declared in <file>), which compiled activation can't run before it.` Listing `hostKey` in `afterBoot` does not help. Put the identity on the root filesystem before the first compiled boot, for instance when installing the machine, and drop the dependency. A dependency on an empty anchor and an anchor or `afterBoot` snippet that depends on `agenix` are fine.
 
 ### Executable prefetch
 
