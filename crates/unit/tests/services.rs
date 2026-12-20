@@ -450,6 +450,38 @@ fn stopping_an_idle_service_cancels_its_waiting_program() {
 // The commands around the main one.
 
 #[test]
+fn control_commands_stop_at_the_first_unignored_failure() {
+    for phase in [
+        "ExecStartPre",
+        "ExecStartPost",
+        "ExecReload",
+        "ExecStop",
+        "ExecStopPost",
+    ] {
+        let mut world = started(&format!(
+            "Type=oneshot\nRemainAfterExit=yes\nExecStart=/true\n\
+             {phase}=-/false ignored\n{phase}=/false fatal\n{phase}=/true skipped"
+        ));
+        match phase {
+            "ExecReload" => world.request(Request::Reload, "a.service", JobMode::Replace),
+            "ExecStop" | "ExecStopPost" => world.stop("a.service"),
+            _ => {}
+        }
+        let commands: Vec<_> = world
+            .started
+            .iter()
+            .filter(|line| *line != "a.service: /true")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            commands,
+            ["a.service: /false ignored", "a.service: /false fatal"],
+            "{phase}"
+        );
+    }
+}
+
+#[test]
 fn commands_run_in_order() {
     let mut world = started(
         "ExecCondition=/true cond\nExecStartPre=/true pre1\nExecStartPre=-/false pre2\n\
