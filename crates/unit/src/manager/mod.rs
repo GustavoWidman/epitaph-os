@@ -567,8 +567,7 @@ enum State {
     },
     Device {
         present: bool,
-        /// When to look for it next, if a job waits for it.
-        look_at: Option<Usec>,
+        watching: bool,
     },
     Service(Box<ServiceState>),
     Scope(Box<ScopeState>),
@@ -722,7 +721,6 @@ impl<F: Files> Manager<F> {
             State::Socket(socket) => socket.deadline,
             State::Mount(mount) => mount.deadline,
             State::Timer(timer) => timer.deadline(self.clock),
-            State::Device { look_at, .. } => *look_at,
             _ => None,
         });
         let jobs = self.jobs.values().filter_map(|job| job.deadline);
@@ -870,10 +868,20 @@ impl<F: Files> Manager<F> {
                 unit,
                 holds,
                 changed,
-            } => self.path_changed(unit, holds, changed),
-            Event::Unwatched { unit, problem } => self.path_unwatched(unit, &problem),
+            } => match self.units[unit].state {
+                State::Device { watching: true, .. } if holds => self.device_found(unit, true),
+                // A job may have ended or udev taken over since the event was queued.
+                State::Device { .. } => {}
+                _ => self.path_changed(unit, holds, changed),
+            },
+            Event::Unwatched { unit, problem } => match self.units[unit].state {
+                State::Device { .. } => {
+                    self.log_unit(unit, 3, format!("cannot watch its node: {problem}"))
+                }
+                _ => self.path_unwatched(unit, &problem),
+            },
             Event::Udev(devices) => self.update_devices(devices),
-            Event::Device { unit, present } => self.device_found(unit, present),
+            Event::Device { unit, present } => self.device_node(unit, present),
             Event::Stamp { unit, realtime } => self.timer_stamp(unit, realtime),
             Event::BusName {
                 unit,
@@ -915,7 +923,6 @@ impl<F: Files> Manager<F> {
                 State::Socket(socket) if due(socket.deadline) => self.socket_timeout(unit),
                 State::Mount(mount) if due(mount.deadline) => self.mount_timeout(unit),
                 State::Timer(timer) if due(timer.deadline(self.clock)) => self.timer_elapsed(unit),
-                State::Device { look_at, .. } if due(*look_at) => self.find_device(unit),
                 _ => {}
             }
         }
@@ -1694,7 +1701,7 @@ impl<F: Files> Manager<F> {
                 let before = self.active(unit);
                 self.units[unit].state = State::Device {
                     present: false,
-                    look_at: None,
+                    watching: false,
                 };
                 self.changed(unit, before, true);
             }
@@ -1848,9 +1855,6 @@ impl Default for SpawnWith {
 const FAVOUR_BURST: usize = 16;
 const FAVOUR_INTERVAL: Usec = 10 * crate::value::SEC;
 
-/// How often a device that has not appeared is looked for.
-const DEVICE_POLL: Usec = 50 * crate::value::MSEC;
-
 impl State {
     fn initial(unit: &Unit) -> State {
         match &unit.body {
@@ -1862,7 +1866,7 @@ impl State {
             Body::Path(_) => State::Path(Box::default()),
             Body::Plain if unit.name.kind() == Kind::Device => State::Device {
                 present: false,
-                look_at: None,
+                watching: false,
             },
             Body::Provided => State::Plain { up: true },
             Body::Plain => State::Plain { up: false },
