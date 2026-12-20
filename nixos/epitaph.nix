@@ -74,8 +74,9 @@ in
 
   options.boot.epitaph.barriers = lib.mkOption {
     type = lib.types.enum [ "systemd" "narrow" ];
-    default = if config.boot.epitaph.compiled.enable && !config.boot.epitaph.compiled.stage2 then "narrow" else "systemd";
-    defaultText = lib.literalExpression ''if config.boot.epitaph.compiled.enable && !config.boot.epitaph.compiled.stage2 then "narrow" else "systemd"'';
+    default = with config.boot.epitaph.compiled;
+      if enable && !stage2 && !iptables then "narrow" else "systemd";
+    defaultText = lib.literalExpression ''"narrow" for direct nftables boots, "systemd" otherwise'';
     description = "Which early boot units services, sockets, timers and paths wait for by default.";
   };
 

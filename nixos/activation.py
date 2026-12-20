@@ -186,6 +186,7 @@ if spec["stageReasons"]:
     finish(dict(plan, stage2=True))
     sys.exit()
 
+plan["firewall"] = spec["firewall"]
 early = {m["mountPoint"] for m in mounts} | {"/", "/nix/store"}
 if spec["wrappers"]:
     early.add(str(Path(spec["wrappers"]["wrapperDir"]).parent))
@@ -363,7 +364,12 @@ plan["sysctl"] = attempt("sysctl", lambda: compile_sysctl(
 if spec["runtimeSysctl"]:
     reasons["sysctl"] = "runtime files requested"
 for name in ("mounts", "store", "wrappers", "tmpfiles", "sysctl", "firewall"):
-    if name == "wrappers" and not spec["wrappers"]:
+    if name == "firewall":
+        if plan["firewall"] == "iptables":
+            record(name, "service", "stock nft-backed iptables firewall.service after temporary protection")
+        else:
+            record(name, "native", "nftables ruleset loaded before dispatch")
+    elif name == "wrappers" and not spec["wrappers"]:
         record(name, "disabled", "no privileged wrappers")
     elif name == "tmpfiles" and plan["tmpfiles"] and spec["runtimeTmpfiles"]:
         record(name, "native + service", "runtime files requested")

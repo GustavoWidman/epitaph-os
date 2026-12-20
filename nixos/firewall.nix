@@ -1,7 +1,7 @@
 # Use the very same rules as nftables.service. At boot there is no
 # previous generation to clean up. Save this one's deletions for the
 # service to use on the first reload or stop.
-{ config, extendModules, lib, pkgs, ... }:
+{ config, extendModules, lib, modulesPath, pkgs, ... }:
 let
   cfg = config.networking.firewall;
   compiled = config.boot.epitaph.compiled;
@@ -17,18 +17,54 @@ let
   service = config.systemd.services.nftables.serviceConfig;
   rules = builtins.elemAt service.ExecStart 1;
   nft = config.networking.nftables;
+  # Check the original definitions before adding lifecycle commands.
+  # Evaluating the merged commands here would depend on stage2 itself.
+  unguarded = extendModules {
+    modules = [ {
+      boot.epitaph.compiled.stage2 = lib.mkForce false;
+      boot.epitaph.compiled.iptables = lib.mkForce false;
+    } ];
+  };
+  definitions = option: name: map (d: d.file)
+    (lib.modules.mergeDefinitions (option.loc ++ [ name ]) option.type.nestedTypes.elemType
+      (lib.concatMap (d: lib.optional (d.value ? ${name}) {
+        inherit (d) file;
+        value = d.value.${name};
+      }) option.definitionsWithLocations)).defsFinal;
+  unit = unguarded.config.systemd.services.firewall;
+  commands = unit.serviceConfig;
+  stock = definitions unguarded.options.systemd.services "firewall"
+      == [ "${modulesPath}/services/networking/firewall-iptables.nix" ]
+    && definitions unguarded.options.systemd.units "firewall.service"
+      == [ "${modulesPath}/system/boot/systemd.nix" ]
+    && unit.enable && unit.wantedBy == [ "sysinit.target" ]
+    && unit.unitConfig.DefaultDependencies == false
+    && commands.Type == "oneshot" && commands.RemainAfterExit
+    && lib.all (key: builtins.isString (commands.${key} or null))
+      [ "ExecStart" "ExecReload" "ExecStop" ];
+  iptables = compiled.iptables;
+  supported = !compiled.strict && !nft.enable && cfg.enable && cfg.backend == "iptables"
+    && cfg.package.outPath == pkgs.iptables.outPath
+    && !(builtins.elem "--disable-nftables" (cfg.package.configureFlags or [ ]))
+    && stock;
+  protect = "${firewall}/nft -f ${firewall}/fallback.nft";
+  release = "${firewall}/nft delete table inet epitaph-fallback";
   firewall = pkgs.runCommandLocal "epitaph-firewall" { } ''
     mkdir "$out"
     ln -s ${pkgs.nftables}/bin/nft "$out/nft"
-    # Both includes are private to the NixOS module. Check the preamble
-    # before removing the runtime include, leaving user rules untouched.
-    head -n 5 ${rules} > header
-    grep -Fx '#! ${pkgs.nftables}/bin/nft -f' header
-    test "$(sed -n '3p' header)" = 'include "/run/nftables/deletions.nft"'
-    deletions=$(sed -n '5s|^include "\(/nix/store/[^/]*-nftables-deletions\)"$|\1|p' header)
-    cp "$deletions" "$out/deletions.nft"
-    sed '3d' ${rules} > "$out/ruleset.nft"
+    ${lib.optionalString (!iptables) ''
+      # Both includes are private to the NixOS module. Check the preamble
+      # before removing the runtime include, leaving user rules untouched.
+      head -n 5 ${rules} > header
+      grep -Fx '#! ${pkgs.nftables}/bin/nft -f' header
+      test "$(sed -n '3p' header)" = 'include "/run/nftables/deletions.nft"'
+      deletions=$(sed -n '5s|^include "\(/nix/store/[^/]*-nftables-deletions\)"$|\1|p' header)
+      cp "$deletions" "$out/deletions.nft"
+      sed '3d' ${rules} > "$out/ruleset.nft"
+    ''}
     cat > "$out/fallback.nft" <<'EOF'
+    table inet epitaph-fallback
+    delete table inet epitaph-fallback
     table inet epitaph-fallback {
       chain input {
         type filter hook input priority filter; policy drop;
@@ -49,7 +85,15 @@ let
   '';
 in
 {
+  options.boot.epitaph.compiled.iptables = lib.mkOption {
+    internal = true;
+    type = lib.types.bool;
+    default = false;
+    description = "Whether the stock iptables service can protect a direct boot.";
+  };
+
   config = lib.mkIf compiled.enable {
+    boot.epitaph.compiled.iptables = lib.mkDefault supported;
     networking.nftables = {
       enable = lib.mkDefault (compiled.strict || (probe.extraCommands == "" && probe.extraStopCommands == ""));
       # nixpkgs checks the file with nft and the Linux Kernel Library.
@@ -64,6 +108,21 @@ in
     system.systemBuilderCommands = lib.mkIf (!compiled.stage2) ''
       ln -s ${firewall} "$out/epitaph-firewall"
     '';
-    systemd.services.nftables.wantedBy = lib.mkIf (!compiled.stage2) (lib.mkForce [ ]);
+    systemd.services.nftables.wantedBy = lib.mkIf (!compiled.stage2 && !iptables) (lib.mkForce [ ]);
+
+    # Start and reload can remove the previous rules, even on failure.
+    # The manager stops a command list at the first error. Keep the
+    # fallback on stop, including the stop half of a generation switch.
+    systemd.services.firewall = lib.mkIf (!compiled.stage2 && iptables) {
+      serviceConfig = lib.mkMerge [
+        {
+          ExecStartPre = [ protect ];
+          ExecStartPost = [ release ];
+          ExecStop = lib.mkBefore [ protect ];
+          ExecReload = lib.mkBefore [ protect ];
+        }
+        { ExecReload = lib.mkAfter [ release ]; }
+      ];
+    };
   };
 }
