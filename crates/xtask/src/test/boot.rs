@@ -263,7 +263,10 @@ impl Session {
                 });
             }
             let esp = work_dir.join("esp.img");
-            if image == Image::Disk {
+            if matches!(
+                image,
+                Image::Disk | Image::Nixos | Image::NixosSystemd | Image::NixosFallback
+            ) {
                 disk::test_esp(&esp)?;
                 drives.push(Drive {
                     id: "test-esp",
