@@ -1,6 +1,8 @@
 //! The file operations of a compiled NixOS generation. Mounts and extended
 //! attributes are supplied by PID 1 so the same installer runs in host tests.
 
+pub mod sysctl;
+
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
@@ -16,6 +18,7 @@ pub struct Plan {
     version: u32,
     pub mounts: Vec<Mount>,
     pub tmpfiles: Option<Tmpfiles>,
+    pub sysctl: Option<sysctl::Sysctl>,
     pub store: Vec<String>,
     pub parameters: BTreeMap<String, String>,
     system_links: Vec<String>,

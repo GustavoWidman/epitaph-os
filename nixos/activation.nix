@@ -80,7 +80,9 @@ let
       shell = utils.toShellPath u.shell;
     }) users;
     inherit groups;
-    inherit (cfg) runtimeTmpfiles;
+    inherit (cfg) runtimeTmpfiles runtimeSysctl;
+    vendorSysctl = "${config.systemd.package}/lib/sysctl.d";
+    sysctl = "${config.systemd.package}/lib/systemd/systemd-sysctl";
     vendorTmpfiles = "${pkgs.systemd}/lib/tmpfiles.d";
     architecture = if pkgs.stdenv.hostPlatform.isAarch64 then "arm64" else "x86-64";
     capabilities = "${pkgs.linuxHeaders}/include/linux/capability.h";
@@ -116,16 +118,23 @@ let
     spec = pkgs.writeText "activation.json" (builtins.toJSON inputs);
   } ''
     mkdir nixos
+    cp ${./sysctl.py} nixos/sysctl.py
     cp ${./tmpfiles.py} nixos/tmpfiles.py
     cp ${./activation.py} nixos/activation.py
     cp ${../tests/nixos/test_tmpfiles.py} test_tmpfiles.py
-    python3 -m unittest test_tmpfiles
+    cp ${../tests/nixos/test_sysctl.py} test_sysctl.py
+    python3 -m unittest test_tmpfiles test_sysctl
     python3 nixos/activation.py "$spec" "$out"
   '';
 in
 {
   options.boot.epitaph.compiled = {
     enable = lib.mkEnableOption "booting directly into the manager with compiled activation";
+    runtimeSysctl = lib.mkOption {
+      type = lib.types.listOf (lib.types.strMatching "[a-zA-Z0-9_.][a-zA-Z0-9_.+-]*[.]conf");
+      default = [ ];
+      description = "Sysctl files to leave uncompiled. Any exception runs systemd-sysctl on the full set at boot.";
+    };
     runtimeTmpfiles = lib.mkOption {
       type = lib.types.listOf (lib.types.strMatching "[a-zA-Z0-9_.][a-zA-Z0-9_.+-]*[.]conf");
       default = [ ];
@@ -187,6 +196,10 @@ in
       assertion = builtins.hasAttr name scripts && !(builtins.hasAttr name known);
       message = "afterBoot expects an additional activation snippet, got '${name}'.";
     }) cfg.afterBoot;
+
+    systemd.services.systemd-sysctl.restartTriggers = map (file: "${file.target}=${file.source}")
+      (lib.filter (file: file.enable && lib.hasPrefix "sysctl.d/" file.target)
+        (lib.attrValues config.environment.etc));
 
     system.build.epitaphActivation = manifest;
     system.systemBuilderCommands = ''
