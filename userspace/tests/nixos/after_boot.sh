@@ -21,5 +21,6 @@ if systemctl restart "$unit"; then
 fi
 systemctl is-failed "$unit"
 test "$(cat "$dir/marker")" = "$(printf 'continued\nfinished')"
+journalctl --sync
 journalctl -b -u "$unit" --no-pager -o cat |
     grep -Fx "Activation script snippet 'testFailure' failed (1)"

@@ -47,9 +47,12 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
     snapshots() {
         journalctl -b --no-pager -o cat | grep -Fc "using the generation's unit snapshot"
     }
+    # The journal files trail the manager's answers until a sync.
+    journalctl --sync
     before=$(snapshots)
     test "$before" -gt 0
     systemctl daemon-reload
+    journalctl --sync
     test "$(snapshots)" -gt "$before"
     narrow
     systemctl is-active nginx.service
