@@ -2,6 +2,7 @@
 //! attributes are supplied by PID 1 so the same installer runs in host tests.
 
 pub mod agenix;
+pub mod home;
 pub mod prefetch;
 pub mod sysctl;
 
@@ -29,6 +30,8 @@ pub struct Plan {
     shadow: Shadow,
     secrets: BTreeMap<String, String>,
     pub agenix: Option<agenix::Agenix>,
+    #[serde(default)]
+    pub homes: Vec<home::Home>,
 }
 
 #[derive(Deserialize)]
