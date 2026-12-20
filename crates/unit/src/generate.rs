@@ -11,8 +11,7 @@ pub enum Generated {
     Link { path: String, target: String },
 }
 
-/// The mount units of an fstab. Lines for swap and those that make no sense
-/// come back as problems.
+/// The mount and swap units of an fstab, and any malformed lines.
 pub fn fstab(text: &str) -> (Vec<Generated>, Vec<String>) {
     let mut generated = Vec::new();
     let mut problems = Vec::new();
@@ -26,23 +25,27 @@ pub fn fstab(text: &str) -> (Vec<Generated>, Vec<String>) {
             problems.push(format!("too few fields: {line}"));
             continue;
         };
-        if kind == "swap" {
-            problems.push(format!("swap is not supported: {what}"));
-            continue;
-        }
-        let unit = normalize_path(place)
-            .and_then(|place| Some((Name::from_path(&place, Kind::Mount)?, place)));
-        let Some((name, place)) = unit else {
-            problems.push(format!("not a mount point: {place}"));
+        let what = source(what);
+        let (path, unit_kind) = if kind == "swap" {
+            (&what, Kind::Swap)
+        } else {
+            (place, Kind::Mount)
+        };
+        let Some((name, path)) =
+            normalize_path(path).and_then(|path| Some((Name::from_path(&path, unit_kind)?, path)))
+        else {
+            problems.push(format!("not a {} path: {path}", unit_kind.suffix()));
             continue;
         };
         let options = rest.first().map_or("defaults", String::as_str);
-        generated.extend(mount(&name, what, &place, kind, options));
+        generated.extend(entry(&name, &what, &path, kind, options));
     }
     (generated, problems)
 }
 
-fn mount(name: &Name, what: &str, place: &str, kind: &str, options: &str) -> Vec<Generated> {
+fn entry(name: &Name, what: &str, place: &str, kind: &str, options: &str) -> Vec<Generated> {
+    let swap = name.kind() == Kind::Swap;
+    let mut generated = Vec::new();
     let mut kept = Vec::new();
     let mut unit = String::from("[Unit]\nSourcePath=/etc/fstab\n");
     let (mut automatic, mut required) = (true, true);
@@ -54,13 +57,36 @@ fn mount(name: &Name, what: &str, place: &str, kind: &str, options: &str) -> Vec
                 automatic = false;
                 continue;
             }
-            "auto" | "defaults" | "" => continue,
+            "auto" => {
+                automatic = true;
+                continue;
+            }
+            "defaults" | "" => continue,
             "nofail" => {
                 required = false;
                 kept.push(option);
                 continue;
             }
-            "fail" => continue,
+            "fail" => {
+                required = true;
+                kept.retain(|s| *s != "nofail");
+                continue;
+            }
+            "x-systemd.device-timeout" if swap && what.starts_with("/dev/") => {
+                if let Some(device) = Name::from_path(what, Kind::Device) {
+                    generated.push(Generated::File {
+                        path: format!("{device}.d/50-device-timeout.conf"),
+                        text: format!("[Unit]\nJobTimeoutSec={value}\n"),
+                    });
+                }
+                continue;
+            }
+            "x-systemd.makefs" if swap && what.starts_with("/dev/") => {
+                let instance = name.stem().replace('\\', "\\\\");
+                let helper = format!("systemd-mkswap@{instance}.service");
+                unit.push_str(&format!("Requires={helper}\nAfter={helper}\n"));
+                continue;
+            }
             "x-systemd.requires" => "Requires",
             "x-systemd.wants" => "Wants",
             "x-systemd.after" => "After",
@@ -90,29 +116,34 @@ fn mount(name: &Name, what: &str, place: &str, kind: &str, options: &str) -> Vec
     }
     let target = if network {
         "remote-fs.target"
+    } else if swap {
+        "swap.target"
     } else {
         "local-fs.target"
     };
-    // Nothing waits for a mount that may fail.
-    if required && place != "/" {
-        unit.push_str(&format!("Before={target}\n"));
-    }
-    let what = source(what);
-    unit.push_str(&format!(
-        "\n[Mount]\nWhat={}\nWhere={}\n",
-        what.replace('%', "%%"),
-        place.replace('%', "%%")
-    ));
-    if kind != "auto" {
-        unit.push_str(&format!("Type={kind}\n"));
+    if swap {
+        unit.push_str(&format!("\n[Swap]\nWhat={}\n", place.replace('%', "%%")));
+    } else {
+        // Nothing waits for a mount that may fail.
+        if required && place != "/" {
+            unit.push_str(&format!("Before={target}\n"));
+        }
+        unit.push_str(&format!(
+            "\n[Mount]\nWhat={}\nWhere={}\n",
+            what.replace('%', "%%"),
+            place.replace('%', "%%")
+        ));
+        if kind != "auto" {
+            unit.push_str(&format!("Type={kind}\n"));
+        }
     }
     if !kept.is_empty() {
         unit.push_str(&format!("Options={}\n", kept.join(",").replace('%', "%%")));
     }
-    let mut generated = vec![Generated::File {
+    generated.push(Generated::File {
         path: name.to_string(),
         text: unit,
-    }];
+    });
     if automatic {
         let relation = if required { "requires" } else { "wants" };
         generated.push(Generated::Link {
