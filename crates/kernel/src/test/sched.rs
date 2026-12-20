@@ -13,7 +13,7 @@ use crate::{
     mm::{self, PAGE_SIZE},
     percpu::{self, CpuSet},
     sched::{
-        self,
+        self, pressure,
         timer::{self, Expiry, TimerKey},
         Group, Place, Sample, Split, Task, WaitQueue,
     },
@@ -84,6 +84,7 @@ pub(super) const TESTS: &[Test] = &[
     ("moves_between_groups", moves_between_groups),
     ("lifted_quota", lifted_quota),
     ("many_timers", many_timers),
+    ("pressure_states", pressure_states),
 ];
 
 /// User and system time share what a task ran as its ticks do, add up to it,
@@ -246,6 +247,12 @@ fn moves_between_groups() -> TestResult {
     }
     set_policy(&sched::current(), Policy::Other, 0);
     let counts = (outer.tasks(), inner.tasks());
+    let now = time::now().as_nanos();
+    let stalled = percpu::all().any(|cpu| {
+        [&outer, &inner]
+            .into_iter()
+            .any(|group| pressure::read(Some(group), cpu.id, now).tasks != [0; 4])
+    });
     let (inside, all) = (outer.time().ran + inner.time().ran, ran() - before);
     over.store(true, Ordering::Release);
     join.wait(MOVED)?;
@@ -256,6 +263,7 @@ fn moves_between_groups() -> TestResult {
         counts == ((0, 0), (0, 0)),
         "a group counts tasks it has not",
     )?;
+    check(!stalled, "the pressure of a group counts tasks it has not")?;
     check(inside > 0, "no thread ran in a group")?;
     check(inside <= all, "the groups have more than the threads ran")
 }
@@ -457,4 +465,104 @@ fn many_timers() -> TestResult {
         check(ran == kept, "they ran out of order")
     })?;
     join.wait(1)
+}
+
+/// How long one stage of [`pressure_states`] lasts.
+const STAGE: Duration = Duration::from_millis(60);
+
+/// Two threads of a group that share one CPU keep it under CPU pressure but
+/// never full; a thread that sleeps waiting for I/O, or that is stalled on
+/// memory running or asleep, puts it under full pressure of that; and the
+/// group counts no task once they are gone. Kernel threads are not
+/// preempted, so one spins while the other waits, then the other spins
+/// while the first sleeps: five stages in which the group is not idle.
+fn pressure_states() -> TestResult {
+    use ::pressure::State;
+
+    let cpu = percpu::online().iter().last().unwrap_or(0);
+    let group = Group::new(u64::MAX - 2, None);
+    let place = Some(Place {
+        group: group.clone(),
+        weighed: None,
+    });
+    let go = Arc::new(AtomicUsize::new(0));
+    let join = Join::new();
+    let spin = |time: Duration| {
+        let end = time::now() + time;
+        while time::now() < end {
+            black_box(0);
+        }
+    };
+    let mut tasks = Vec::new();
+    for number in 0..2 {
+        let go = go.clone();
+        tasks.push(join.spawn_on(CpuSet(1 << cpu), move || {
+            while go.load(Ordering::Acquire) == 0 {
+                sched::sleep(Duration::from_millis(1));
+            }
+            spin(STAGE);
+            if number == 0 {
+                // The other spins meanwhile.
+                sched::sleep(STAGE);
+                sched::io_wait(|| sched::sleep(STAGE));
+                sched::memory_stall(|| spin(STAGE));
+                sched::memory_stall(|| sched::sleep(STAGE));
+            }
+            Ok(())
+        })?);
+    }
+    for task in &tasks {
+        sched::set_place(task, place.clone());
+    }
+    let read = || pressure::read(Some(&group), cpu, time::now().as_nanos());
+    let start = read();
+    go.store(1, Ordering::Release);
+    join.wait(2)?;
+    // They count until they have switched away for good.
+    let counts = || {
+        let now = time::now().as_nanos();
+        percpu::all().any(|cpu| pressure::read(Some(&group), cpu.id, now).tasks != [0; 4])
+    };
+    let mut waits = 0;
+    while counts() && waits < 100 {
+        sched::sleep(Duration::from_millis(1));
+        waits += 1;
+    }
+    let gone = !counts();
+    let end = read();
+    let lasted = |state: State| end.time(state) - start.time(state);
+    let stage = STAGE.as_nanos() as u64;
+    let about = |state: State, stages: u64| {
+        let time = lasted(state);
+        time >= stages * stage * 8 / 10 && time <= stages * stage * 13 / 10
+    };
+    group.retire();
+    if !pressure::kept() {
+        return check(lasted(State::NonIdle) == 0, "pressure is kept with psi=0");
+    }
+    check(gone, "the pressure of a group counts tasks it has not")?;
+    check(
+        about(State::CpuSome, 1),
+        "two threads on one CPU are not under CPU pressure",
+    )?;
+    check(
+        lasted(State::CpuFull) < stage / 5,
+        "a group that runs is under full CPU pressure",
+    )?;
+    check(
+        about(State::IoFull, 1),
+        "a thread that waits for I/O is not under I/O pressure",
+    )?;
+    check(
+        about(State::MemFull, 2),
+        "a stalled thread is not under full memory pressure",
+    )?;
+    check(
+        about(State::MemSome, 2),
+        "a stalled thread is not under memory pressure",
+    )?;
+    check(
+        about(State::NonIdle, 5),
+        "the group is not busy as long as its threads",
+    )
 }

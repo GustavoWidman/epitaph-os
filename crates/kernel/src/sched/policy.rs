@@ -19,7 +19,8 @@ use ::sched::{Policy, Queue, Rank, Relief, Scheduling};
 use abi::Errno;
 
 use super::{
-    choose_cpu, enqueue, schedule, with_current, CpuSched, State, Task, SHORT_SLICE, SLICE,
+    choose_cpu, enqueue, pressure, schedule, with_current, CpuSched, State, Task, SHORT_SLICE,
+    SLICE,
 };
 use crate::{
     percpu::{self, CpuSet, PerCpu},
@@ -255,16 +256,20 @@ pub(super) fn spread(cpu: &PerCpu) {
     let online = percpu::online();
     let others = CpuSet(online.0 & !(1 << cpu.id));
     let target = Cell::new(None);
-    let sent = cpu.sched.lock().take_realtime(|task| {
-        let found = lowest(task.affinity().intersect(others), cpu.id);
-        let found = found.filter(|&(_, rank)| rank < task.rank());
-        target.set(found.and_then(|(id, _)| percpu::get(id)));
-        let goes = target.get().is_some();
-        if let Some(target) = target.get() {
+    let sent = {
+        let mut sched = cpu.sched.lock();
+        let sent = sched.take_realtime(|task| {
+            let found = lowest(task.affinity().intersect(others), cpu.id);
+            let found = found.filter(|&(_, rank)| rank < task.rank());
+            target.set(found.and_then(|(id, _)| percpu::get(id)));
+            target.get().is_some()
+        });
+        if let (Some(task), Some(target)) = (&sent, target.get()) {
+            pressure::dequeued(cpu.id, task, time::now());
             task.set_cpu(target.id);
         }
-        goes
-    });
+        sent
+    };
     if let (Some(task), Some(target)) = (sent, target.get()) {
         enqueue(target, task);
     }
@@ -285,6 +290,7 @@ fn pull_from(cpu: &PerCpu, others: CpuSet) -> bool {
         let mut sched = other.sched.lock();
         let task = sched
             .take_realtime(|task| task.affinity().contains(cpu.id) && task.rank() > cpu.rank())?;
+        pressure::dequeued(other.id, &task, time::now());
         task.set_cpu(cpu.id);
         Some(task)
     });
@@ -365,6 +371,7 @@ pub fn set_scheduling(
                 smp::kick(cpu);
             }
         } else if let Some(task) = queued {
+            pressure::dequeued(cpu.id, &task, now);
             sched.show(cpu);
             drop(sched);
             let target = choose_cpu(&task, cpu.id);

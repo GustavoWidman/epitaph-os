@@ -11,7 +11,7 @@ use core::{
     time::Duration,
 };
 
-use super::{on_kick, policy, schedule, steal, IDLE};
+use super::{on_kick, policy, pressure, schedule, steal, IDLE};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     percpu::{self, PerCpu},
@@ -145,7 +145,9 @@ fn find_work(cpu: &PerCpu) -> bool {
     let stolen = steal(cpu);
     let found = stolen.is_some();
     if let Some(task) = stolen {
-        cpu.sched.lock().add(task);
+        let mut sched = cpu.sched.lock();
+        pressure::queued(cpu.id, &task, time::now());
+        sched.add(task);
     }
     found
 }

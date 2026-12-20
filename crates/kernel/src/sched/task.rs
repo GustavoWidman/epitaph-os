@@ -11,7 +11,7 @@ use ::{
     sched::{Rank, Scheduling},
 };
 
-use super::{cputime::Counter, group::Place};
+use super::{cputime::Counter, group::Place, pressure::Stalls};
 use crate::{
     arch::{Context, CurrentArch, TrapFrame},
     mm::stack::KernelStack,
@@ -113,6 +113,8 @@ pub struct Task {
     /// Whether there is a `place`, so that a task without one takes no
     /// lock to find out.
     placed: AtomicBool,
+    /// What the task counts as in the pressure of its groups.
+    pub(super) stalls: Stalls,
     pub(crate) work: TaskWork,
     user: Option<Thread>,
 }
@@ -176,6 +178,7 @@ impl Task {
             busy: AtomicBool::new(false),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
+            stalls: Stalls::new(),
             work: TaskWork::new(),
             user,
         }
@@ -207,6 +210,7 @@ impl Task {
             busy: AtomicBool::new(false),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
+            stalls: Stalls::new(),
             work: TaskWork::new(),
             user: None,
         }

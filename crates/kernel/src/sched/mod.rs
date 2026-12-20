@@ -23,6 +23,7 @@ mod cputime;
 mod group;
 mod idle;
 mod policy;
+pub mod pressure;
 pub(crate) mod report;
 mod task;
 pub mod timer;
@@ -42,6 +43,7 @@ pub use group::{set_place, Group, Place, Throttling};
 pub use idle::idle;
 pub(crate) use idle::Idle;
 pub use policy::{set_scheduling, ROUND};
+pub use pressure::{io_wait, memory_stall};
 pub use task::{State, Switches, Task, TaskId};
 pub use wait::WaitQueue;
 
@@ -384,6 +386,12 @@ pub fn interrupt(task: &Arc<Task>) {
 
 /// Does what [`wake`] says; reports whether the task was blocked.
 fn rouse(task: &Arc<Task>) -> bool {
+    let roused = rouse_locked(task);
+    pressure::tell();
+    roused
+}
+
+fn rouse_locked(task: &Arc<Task>) -> bool {
     let _waking = task.wake_lock.lock();
     // Orders the waker's change to what the task waits for before this
     // read of its state; `prepare_to_block` has the matching barrier.
@@ -399,6 +407,9 @@ fn rouse(task: &Arc<Task>) -> bool {
             // It has not switched away yet, and will not now.
             task.set_state(State::Running);
             return true;
+        }
+        if pressure::counts_asleep(task) {
+            pressure::dequeued(home, task, time::now());
         }
     }
     let target = percpu::get(choose_cpu(task, home)).expect("chose a CPU that is not up");
@@ -436,6 +447,10 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     task.set_state(State::Runnable);
     let was_empty = !sched.waits();
     let (rank, running) = (task.rank(), cpu.rank());
+    match running == Rank::NOTHING && was_empty {
+        true => pressure::queued_on_idle(&task),
+        false => pressure::queued(cpu.id, &task, time::now()),
+    }
     let allowed = task.affinity();
     let tell = if running == Rank::NOTHING {
         // The next task that wakes up goes to another one.
@@ -778,6 +793,19 @@ fn switch(yields: bool) {
     let waiting = sched.waits();
 
     let goes_on = Arc::ptr_eq(&prev, &next);
+    if !goes_on {
+        let left = match prev_state {
+            State::Running if stays => pressure::Left::Queued,
+            State::Running => pressure::Left::Moved,
+            State::Dead => pressure::Left::Died,
+            _ => pressure::Left::Slept,
+        };
+        let (from, to) = (
+            (!prev_idle).then_some(&*prev),
+            (!next_idle).then_some(&*next),
+        );
+        pressure::switched(cpu.id, from, left, to, now);
+    }
     let save = prev.saved_sp();
     let next = Arc::into_raw(next);
     cpu.current.store(next.cast_mut(), Ordering::Relaxed);
@@ -872,6 +900,7 @@ fn finish_switch() {
         let target = percpu::get(choose_cpu(&task, home)).expect("chose a CPU that is not up");
         enqueue(target, task.clone());
     }
+    pressure::tell();
 }
 
 /// Takes a runnable task that may run on `cpu` from the back of another
@@ -892,6 +921,7 @@ fn steal(cpu: &PerCpu) -> Option<Arc<Task>> {
         let mut sched = other.sched.lock();
         let fits = |task: &Task| task.affinity().contains(cpu.id);
         if let Some(task) = sched.queue.steal(fits) {
+            pressure::dequeued(other.id, &task, time::now());
             task.set_cpu(cpu.id);
             sched.show(other);
             return Some(task);
@@ -932,10 +962,14 @@ fn balance(cpu: &PerCpu) {
             let fits = |task: &Task| task.affinity().contains(cpu.id);
             let taken = sched.queue.take_lighter(room, fits);
             sched.show(other);
-            taken.inspect(|task| task.set_cpu(cpu.id))
+            taken.inspect(|task| {
+                pressure::dequeued(other.id, task, time::now());
+                task.set_cpu(cpu.id);
+            })
         };
         if let Some(task) = taken {
             let mut sched = cpu.sched.lock();
+            pressure::queued(cpu.id, &task, time::now());
             sched.add(task);
             sched.show(cpu);
             sched.arm();
