@@ -2,6 +2,7 @@
 exclude = ["userspace/tests/cairn-loads", "crates/cairn/fuzz"]
 members = [
   "crates/abi",
+  "crates/activation",
   "crates/ata",
   "crates/backtrace",
   "crates/boot",
