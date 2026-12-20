@@ -210,6 +210,9 @@ impl<D: BlockDevice> Filesystem<D> {
     pub fn root(&self) -> u32 {
         self.root
     }
+    pub fn writable(&self) -> bool {
+        self.writable
+    }
     fn check_write(&self) -> Result<()> {
         if self.writable {
             Ok(())
@@ -248,13 +251,23 @@ impl<D: BlockDevice> Filesystem<D> {
         self.persist()?;
         self.device.flush()
     }
-    pub fn unmount(&mut self) -> Result<()> {
-        if self.writable {
-            self.sync()?;
-            self.mark_clean(true)?;
-            self.writable = false;
+    pub fn remount(&mut self, writable: bool) -> Result<()> {
+        if writable == self.writable {
+            return Ok(());
         }
+        if !writable {
+            self.sync()?;
+        }
+        if let Err(error) = self.mark_clean(!writable) {
+            // A failed flush may have left only some of the markers changed.
+            let _ = self.mark_clean(!self.writable);
+            return Err(error);
+        }
+        self.writable = writable;
         Ok(())
+    }
+    pub fn unmount(&mut self) -> Result<()> {
+        self.remount(false)
     }
 
     fn persist(&mut self) -> Result<()> {

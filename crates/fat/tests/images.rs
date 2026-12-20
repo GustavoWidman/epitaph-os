@@ -135,6 +135,13 @@ fn interchange() {
             .map(|i| i as u8)
             .collect();
         fs.write(&mut file, 0, &payload, now).unwrap();
+        fs.remount(false).unwrap();
+        assert!(!fs.writable());
+        data.check_state(bits, false, fs.stats().free);
+        assert_eq!(fs.write(&mut file, 0, b"x", now), Err(Error::ReadOnly));
+        fs.remount(true).unwrap();
+        assert!(fs.writable());
+        data.check_state(bits, true, fs.stats().free);
         fs.truncate(&mut file, 1000, now).unwrap();
         fs.write(&mut file, 2048, &payload[2048..], now).unwrap();
         let name = "Épitaph generation 🚀.efi";
@@ -192,6 +199,9 @@ fn interchange() {
         // A volume found dirty stays marked for fsck after a clean unmount.
         data.0.borrow_mut()[if bits == "32" { 65 } else { 37 }] |= 1;
         let mut fs = Filesystem::mount(&data, true, ShortName::Mixed).unwrap();
+        fs.remount(false).unwrap();
+        data.check_state(bits, true, fs.stats().free);
+        fs.remount(true).unwrap();
         fs.unmount().unwrap();
         data.check_state(bits, true, fs.stats().free);
     }
