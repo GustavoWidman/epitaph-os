@@ -208,7 +208,7 @@ Log in over SSH and run `loginctl session-status` to see the session. The user m
 
 Set `users.users.alice.linger = true;` to start Alice's manager at boot and keep it running after logout. With the option unset, root can use `loginctl enable-linger alice` and `loginctl disable-linger alice`.
 
-`systemd-oomd` stays enabled and subscribes to PID 1 over the ManagedOOM socket. Its `ConditionPathExists=/proc/pressure/*` checks keep it off on Epitaph, whose kernel has no pressure stall information.
+`systemd-oomd` stays enabled and subscribes to PID 1 over the ManagedOOM socket. Read `/proc/pressure/{cpu,io,memory}` for machine-wide stall times and `cpu.pressure`, `io.pressure` or `memory.pressure` in a cgroup for that group's stalls. Writing `0` to `cgroup.pressure` hides those three files and stops their counters until you write `1`. Booting with `psi=0` omits the pressure files altogether, so the unit's `ConditionPathExists` checks skip it.
 
 ## What does not work
 
