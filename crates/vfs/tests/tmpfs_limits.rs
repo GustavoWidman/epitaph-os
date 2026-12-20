@@ -172,6 +172,19 @@ fn a_remount_moves_the_limits() {
 }
 
 #[test]
+fn ramfs_shows_only_a_nondefault_mode() {
+    let dev = Dev::new(0, 9);
+    let cred = Cred::user(10, 20);
+    let fs = Tmpfs::ramfs(dev, Arc::new(Small), &cred);
+    assert_eq!(fs.options(), "");
+    let fs = Tmpfs::ramfs_with_mode(dev, Arc::new(Small), 0o7, &cred);
+    assert_eq!(fs.options(), ",mode=7");
+    assert_eq!(fs.reconfigure(b"uid=bad,mode=755", &cred), Ok(()));
+    assert_eq!(fs.root().metadata().perm, 0o7);
+    assert_eq!(fs.reconfigure(b"mode=8", &cred), Err(Errno::EINVAL));
+}
+
+#[test]
 fn files_of_memory_and_a_ramfs_have_no_limit() {
     let memory = Tmpfs::unlimited(Dev::new(0, 9), Arc::new(Small), 0o1777);
     let ram = Tmpfs::ramfs(Dev::new(0, 9), Arc::new(Small), &Cred::root());

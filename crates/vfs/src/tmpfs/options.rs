@@ -1,4 +1,4 @@
-//! The mount options of a tmpfs.
+//! The mount options of tmpfs and ramfs.
 
 use cred::Cred;
 
@@ -7,6 +7,24 @@ use crate::{Errno, Host, Result};
 /// What an inode counts for on Linux, whose count of them in bytes has to
 /// fit 64 bits.
 const INODE_SIZE: u64 = 1024;
+
+pub(super) const RAMFS_MODE: u32 = 0o755;
+
+/// Linux accepts arbitrary options on ramfs and interprets only `mode`.
+pub fn ramfs_mode(text: &[u8]) -> Result<u32> {
+    let mut mode = RAMFS_MODE;
+    for option in text.split(|&byte| byte == b',') {
+        if option == b"mode" {
+            return Err(Errno::EINVAL);
+        }
+        if let Some(value) = option.strip_prefix(b"mode=") {
+            let value = core::str::from_utf8(value).map_err(|_| Errno::EINVAL)?;
+            let value = value.strip_suffix('\n').unwrap_or(value);
+            mode = u32::from_str_radix(value, 8).map_err(|_| Errno::EINVAL)? & 0o7777;
+        }
+    }
+    Ok(mode)
+}
 
 /// What a text of options asks for, with nothing for what it leaves open.
 /// A limit of 0 is none.
@@ -100,6 +118,22 @@ fn amount(text: &str) -> Option<(u64, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ramfs_takes_only_the_last_mode() {
+        assert_eq!(ramfs_mode(b"uid=1,gid=bad,size=\xff,noswap"), Ok(0o755));
+        assert_eq!(ramfs_mode(b"mode=0,mode=10751"), Ok(0o751));
+        assert_eq!(ramfs_mode(b"mode=+7777\n"), Ok(0o7777));
+        for bad in [
+            "mode",
+            "mode=",
+            "mode=8,mode=1",
+            "mode=-1",
+            "mode=40000000000",
+        ] {
+            assert_eq!(ramfs_mode(bad.as_bytes()), Err(Errno::EINVAL), "{bad}");
+        }
+    }
 
     #[test]
     fn sizes() {
