@@ -640,6 +640,8 @@ Programs share what they check with through the `cases` library. `cases::supervi
 
 `user::schedstat` checks the format of `/proc/schedstat` and `/proc/self/schedstat`, then pins two processes to one CPU, each wanting 400 ms of it, and checks that each waits in the run queue at least half as long as the other runs, over more than one turn, and that the CPU's counts grow to match.
 
+`user::loadavg` checks the format of `/proc/loadavg`, that `sysinfo` gives the same averages and about as many threads, and that `ctxt` in `/proc/stat` grows across a sleep. Then three threads spin until the averages take a sample, and each average has to move at least as far toward three as Linux's arithmetic takes it in one. `sched::io_waits_count` puts a kernel thread to sleep waiting for I/O and checks that it is in the `D` state and counted among the tasks blocked on I/O until it wakes.
+
 `user::psi_cpu` pins two busy tasks in one cgroup to the same CPU for ten seconds. It checks the pressure averages and totals, watches thresholds with poll and epoll, and disables and resumes accounting. `disk::psi_stalls` checks the I/O and memory stall totals after direct reads and throttling at `memory.high`.
 
 `user::wake_bench` prints how late a timer fires and how long a request through a pipe takes to be answered, as the median, the 99th percentile and the worst, on a machine that has nothing else to do, one busy thread for each CPU, and two, and how much the busy threads get done meanwhile. Its last line, `wake_messages`, is the time many senders and receivers take to pass their messages.
