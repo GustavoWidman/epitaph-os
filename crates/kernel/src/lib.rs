@@ -157,6 +157,7 @@ fn finish_boot() {
     }
     device::probe();
     psi::start();
+    sched::load::start();
     test::run()
 }
 
@@ -164,6 +165,7 @@ fn finish_boot() {
 fn finish_boot() {
     device::probe();
     psi::start();
+    sched::load::start();
     process::start_init()
 }
 

@@ -313,6 +313,11 @@ pub fn is_alone() -> bool {
     current().process().with_threads(|threads| threads.len()) == 1
 }
 
+/// How many threads of processes exist, zombies included.
+pub fn threads() -> u64 {
+    limits::THREADS.total()
+}
+
 /// How many processes exist, zombies included.
 pub fn count() -> usize {
     PROCESSES

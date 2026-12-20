@@ -92,6 +92,14 @@ impl Stalls {
     }
 }
 
+impl Task {
+    /// Whether the task waits for I/O ([`io_wait`]), which it does
+    /// uninterruptibly: Linux's `D` state while it sleeps.
+    pub fn waits_for_io(&self) -> bool {
+        self.stalls.io.load(Ordering::Relaxed)
+    }
+}
+
 /// Whether pressure is kept: `psi=0` on the command line leaves it out.
 static KEPT: AtomicBool = AtomicBool::new(true);
 

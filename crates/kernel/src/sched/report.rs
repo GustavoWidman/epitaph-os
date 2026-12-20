@@ -31,6 +31,11 @@ use crate::{
 /// The kernel threads that have not ended.
 static KERNEL_THREADS: IrqSpinLock<Vec<Weak<Task>>> = IrqSpinLock::new(Vec::new());
 
+/// How many kernel threads have not ended.
+pub fn kernel_threads() -> usize {
+    KERNEL_THREADS.lock().len()
+}
+
 /// Has reports show the kernel thread `task`, until it ends.
 pub(super) fn remember(task: &Arc<Task>) {
     KERNEL_THREADS.lock().push(Arc::downgrade(task));

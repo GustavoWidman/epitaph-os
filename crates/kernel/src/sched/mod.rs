@@ -22,6 +22,7 @@ mod attempt;
 mod cputime;
 mod group;
 mod idle;
+pub mod load;
 mod policy;
 pub mod pressure;
 pub(crate) mod report;
@@ -38,7 +39,7 @@ use core::{
 };
 
 pub use attempt::{attempt, may_wait, patiently};
-pub use cputime::{cpu_times, queue_times, QueueTimes, Sample, Split, TICK};
+pub use cputime::{context_switches, cpu_times, queue_times, QueueTimes, Sample, Split, TICK};
 pub use group::{set_place, Group, Place, Throttling};
 pub use idle::idle;
 pub(crate) use idle::Idle;
@@ -109,6 +110,8 @@ pub(crate) struct CpuSched {
     /// The waits that ended on this CPU: nanoseconds and number.
     waited: u64,
     arrivals: u64,
+    /// The switches from one task to another, the idle one included.
+    switches: u64,
     /// When the next tick is due. It stays as it is from one task to the
     /// next, and goes out when it finds the CPU idle.
     tick: Option<Instant>,
@@ -137,6 +140,7 @@ impl CpuSched {
             times: cputime::CpuTimes::ZERO,
             waited: 0,
             arrivals: 0,
+            switches: 0,
             tick: None,
             ticks: 0,
             runs_out: None,
@@ -442,6 +446,12 @@ fn choose_cpu(task: &Task, home: usize) -> usize {
         return home;
     }
     allowed.first_from(me).unwrap_or(me)
+}
+
+/// How many tasks wait in `cpu`'s queues.
+fn waiting(cpu: &PerCpu) -> usize {
+    let sched = cpu.sched.lock();
+    sched.queue.len() + sched.realtime.len()
 }
 
 /// Puts a runnable task in `cpu`'s queue, and tells that CPU if it has to
@@ -827,6 +837,7 @@ fn switch(yields: bool) {
         if !next_idle {
             sched.arrive(&next, now);
         }
+        sched.switches += 1;
     }
     let save = prev.saved_sp();
     let next = Arc::into_raw(next);
