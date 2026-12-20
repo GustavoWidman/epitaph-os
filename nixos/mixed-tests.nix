@@ -47,6 +47,23 @@ in {
       text = ''echo "$systemConfig" > /run/activated'';
     };
   };
+  boot.postBootCommands = ''
+    test "$HOME" = /root &&
+      test "$BASH" = "${pkgs.bash}/bin/bash" &&
+      test "$(cat /run/activated)" = "$(readlink -f /run/current-system)" &&
+      test "$(cat /run/activated)" = "$(readlink -f /run/booted-system)" &&
+      echo post-boot > /run/boot-order
+  '';
+  systemd.services.check-post-boot = {
+    wantedBy = [ "sysinit.target" ];
+    before = [ "sysinit.target" ];
+    unitConfig.DefaultDependencies = false;
+    serviceConfig.Type = "oneshot";
+    script = ''
+      test "$(cat /run/boot-order)" = post-boot
+      echo service >> /run/boot-order
+    '';
+  };
   nix.enable = lib.mkForce true;
   home-manager = {
     useGlobalPkgs = true;

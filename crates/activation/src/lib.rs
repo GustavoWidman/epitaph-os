@@ -30,6 +30,7 @@ pub struct Plan {
     shadow: Option<Shadow>,
     #[serde(default)]
     pub steps: Vec<Step>,
+    post_boot: Option<Step>,
     #[serde(default)]
     pub stage2: bool,
     #[serde(default)]
@@ -350,7 +351,8 @@ impl Plan {
             Err(e) => return Err(e),
         };
         // Bash can change even the persistent files of this generation.
-        let changed = changed || self.steps.iter().any(|s| s.script.is_some());
+        let changed =
+            changed || self.post_boot.is_some() || self.steps.iter().any(|s| s.script.is_some());
         let install = |entry: &Entry| {
             entry
                 .apply(root, capabilities)
@@ -393,6 +395,9 @@ impl Plan {
         }
         for name in &self.system_links {
             replace(&destination(root, name)?, |tmp| symlink(system, tmp))?;
+        }
+        if let Some(step) = &self.post_boot {
+            run(step, problems)?;
         }
         if changed {
             write(&stamp, digest.as_bytes(), None)?;
