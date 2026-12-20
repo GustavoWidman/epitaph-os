@@ -47,6 +47,15 @@ pub struct Property {
 }
 
 impl Property {
+    /// Only these values come from the supervisor's measurement callback.
+    pub(super) fn measured(key: &str) -> bool {
+        key == Self::stored(0).name
+            || Usage::default()
+                .properties()
+                .iter()
+                .any(|(name, _)| *name == key)
+    }
+
     pub(crate) fn stored(count: usize) -> Property {
         property("NFileDescriptorStore", U32(count as u32))
     }
@@ -77,6 +86,18 @@ impl<F: Files> Manager<F> {
         object: Object,
         interface: &str,
         inputs: &Inputs<'_>,
+    ) -> Result<Vec<Property>, Error> {
+        self.bus_properties(object, interface, inputs, None)
+    }
+
+    /// Get can stop at the first group containing the requested property.
+    /// GetAll, introspection and the local tools need every group.
+    pub(super) fn bus_properties(
+        &self,
+        object: Object,
+        interface: &str,
+        inputs: &Inputs<'_>,
+        key: Option<&str>,
     ) -> Result<Vec<Property>, Error> {
         let unit = match object {
             Object::Manager => {
@@ -115,7 +136,7 @@ impl<F: Files> Manager<F> {
             _ => return Err(Error::UnknownInterface),
         };
         if interface.is_empty() || interface == specific {
-            self.type_properties(unit, View::Bus, inputs, &mut all);
+            self.type_properties(unit, View::Bus, inputs, key, &mut all);
         }
         Ok(all)
     }
@@ -125,6 +146,7 @@ impl<F: Files> Manager<F> {
         unit: UnitId,
         view: View,
         inputs: &Inputs<'_>,
+        key: Option<&str>,
         all: &mut Vec<Property>,
     ) {
         let entry = &self.units[unit];
@@ -149,6 +171,9 @@ impl<F: Files> Manager<F> {
             Kind::Mount => mount(entry, all),
             _ => {}
         }
+        if key.is_some_and(|key| all.iter().any(|p| p.name == key)) {
+            return;
+        }
         if matches!(
             kind,
             Kind::Service | Kind::Scope | Kind::Socket | Kind::Slice
@@ -170,13 +195,18 @@ impl<F: Files> Manager<F> {
     }
 
     pub(crate) fn summary(&self, view: View) -> [Property; 4] {
-        let units = self.list();
+        // Count canonical entries without copying and sorting the unit list.
+        let loaded = |&id: &UnitId| self.find(self.name_of(id)) == Some(id);
+        let units = 0..self.units.len();
         // systemctl counts loaded units. The bus counts aliases too.
         let names = match view {
             View::Bus => self.names.len(),
-            View::Show => units.len(),
+            View::Show => units.clone().filter(loaded).count(),
         };
-        let failed = units.iter().filter(|u| u.active == Active::Failed).count();
+        let failed = units
+            .filter(|&id| self.active(id) == Active::Failed)
+            .filter(loaded)
+            .count();
         [
             property("SystemState", string(self.system_state())),
             property("NFailedUnits", U32(failed as u32)),

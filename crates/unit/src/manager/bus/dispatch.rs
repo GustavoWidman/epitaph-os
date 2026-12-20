@@ -484,8 +484,14 @@ impl<F: Files> Manager<F> {
         caller: &Caller<'_, F>,
         args: &[Value],
     ) -> Result<Value, Failure> {
+        let key = match args {
+            [Str(_), Str(key)] => Some(key.as_str()),
+            _ => None,
+        };
         let measures = match object {
-            Object::Unit(id) => Some((caller.measure)(self.name_of(id))),
+            Object::Unit(id) if key.is_none_or(Property::measured) => {
+                Some((caller.measure)(self.name_of(id)))
+            }
             _ => None,
         };
         let inputs = Inputs {
@@ -494,7 +500,7 @@ impl<F: Files> Manager<F> {
             stored: measures.as_ref().map(|(_, stored)| *stored),
         };
         let properties = |name: &str| {
-            self.get_all(object, name, &inputs)
+            self.bus_properties(object, name, &inputs, key)
                 .map_err(|error| (error, "Unknown property interface.".into()))
         };
         match args {
@@ -659,6 +665,7 @@ impl<F: Files> Manager<F> {
                                 *id,
                                 super::View::Bus,
                                 &Inputs::default(),
+                                None,
                                 &mut all,
                             );
                             all

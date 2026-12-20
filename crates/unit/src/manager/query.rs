@@ -198,7 +198,7 @@ impl<F: Files> Manager<F> {
 
     pub(crate) fn show_properties(&self, unit: UnitId) -> Vec<Property> {
         let mut all = self.unit_properties(unit, View::Show);
-        self.type_properties(unit, View::Show, &Inputs::default(), &mut all);
+        self.type_properties(unit, View::Show, &Inputs::default(), None, &mut all);
         all.sort_unstable_by_key(|p| p.name);
         all
     }
