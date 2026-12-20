@@ -751,6 +751,10 @@ A shell script `userspace/tests/services/<name>.sh` is the test `services::<name
 
 `services::tmpfiles_race` runs six `systemd-tmpfiles --create` on one configuration of 1200 directories, FIFOs, links and files at once and checks that all succeed.
 
+`services::disk_links` checks all four persistent names of a GPT test ESP and their exact relative targets in the initramfs, before any udev runs. It skips on Linux, where udev names disks. `ktest::storage::disk_links` uses memory disks to check escaping, ext, FAT and swap metadata, GPT and DOS identifiers, duplicate names and removal after reassignment. `disk::disk_links` detaches and reattaches loop disks with GPT and DOS tables and checks the links across a rescan. `usb::hotplug` checks the label of a removable ext4 disk as it appears and disappears.
+
+The simulated manager in `crates/unit/tests/transactions.rs` checks that a missing node waits for a path event with only its job timeout, that cancellation and timeout release the watch, and that udev readiness and wants apply even when the path and the database record arrive in different orders.
+
 `services::swap` gets a blank 16 MiB virtio disk at `/dev/vda`, and skips on a Linux kernel whose `virtio_blk` is a module, since the services initramfs carries no modules. It checks the error for a missing header, runs `mkswap`, starts and stops the unit and checks that PID 1 notices an external `swapon` and `swapoff`.
 
 `services::udev` replaces a device record, checks that the new alias takes the place of the old and watches an unrelated record with inotify to catch a full rescan.
@@ -764,6 +768,8 @@ What needs no kernel belongs in the host tests of the `unit` crate, `cargo test 
 `cargo test -p unit --test system_bus` replays the authentication and registration bytes recorded from dbus-broker on a NixOS guest under systemd. It also checks which calls wait for credentials, which job signals go to the bus, how activation fails during shutdown and what survives a disconnect.
 
 ### A NixOS test
+
+`nixos::disk_links` waits for udev to settle on both kernels and compares every label, UUID, partition label and partition UUID link and its target with `udevadm info --query=symlink` for all block devices. It also checks the ownership records in `/run/udev/links`.
 
 A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, run by the `tests` service that `nixos/tests.nix` adds, with the system's own programs. What the tests need of the machine goes in `nixos/tests.nix`. `nixos::oomd` checks that `systemd-oomd.service` stays up on both kernels, runs `oomctl` and checks the journal for pressure watch errors. Without `/proc/pressure` it checks that the unit was skipped. `nixos::sandbox` compares the privileges, namespaces and files of nginx with its unit, and fails when a unit of the system names a setting as not applied that is not on its list; it passes under systemd too. `nixos::firewall` tries open and closed ports from a network namespace at the end of a `veth` pair, with both iptables and nftables. On compiled disks it also checks the input policy captured before the first unit, tests the boot firewall and reloads it while preserving an unrelated table. `nixos::firewall_fallback` boots a second copy with a conflicting nftables batch, checks local access and inbound filtering, then repairs and starts the firewall. `nixos::udev` looks for the links udev makes to the disk of the root, for the name it gives the network card, and for a device it failed at. After the boot, `nixos::fsck` has `e2fsck` look at the disk. `NIXOS_UNITS=$(nix build --no-link --print-out-paths .#nixos-aarch64)/etc/systemd/system cargo test -p unit --test nixos` loads every unit file of the system on the host; CI runs it for both arches.
 
