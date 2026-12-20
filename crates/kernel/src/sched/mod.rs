@@ -447,9 +447,18 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     task.set_state(State::Runnable);
     let was_empty = !sched.waits();
     let (rank, running) = (task.rank(), cpu.rank());
-    match running == Rank::NOTHING && was_empty {
-        true => pressure::queued_on_idle(&task),
-        false => pressure::queued(cpu.id, &task, time::now()),
+    match (running == Rank::NOTHING, was_empty) {
+        (true, true) => pressure::queued_on_idle(&task),
+        (idle, _) => {
+            let now = time::now();
+            if idle && pressure::kept() {
+                // The task that woke this CPU need not be the one it runs first.
+                if let Some(woke) = sched.find_waiting(pressure::uncounted) {
+                    pressure::queued(cpu.id, woke, now);
+                }
+            }
+            pressure::queued(cpu.id, &task, now);
+        }
     }
     let allowed = task.affinity();
     let tell = if running == Rank::NOTHING {

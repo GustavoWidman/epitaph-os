@@ -103,6 +103,13 @@ impl CpuSched {
         !self.queue.is_empty() || !self.realtime.is_empty()
     }
 
+    /// A task that waits here and `is`.
+    #[cold]
+    pub(super) fn find_waiting(&self, is: impl Fn(&Task) -> bool) -> Option<&Task> {
+        let realtime = self.realtime.queue.find(|task| is(task));
+        realtime.map(|task| &**task).or_else(|| self.queue.find(is))
+    }
+
     /// Whether a task waits that goes before one of `rank`.
     fn has_above(&self, rank: Rank) -> bool {
         self.realtime.queue.highest() > Some(rank) || rank == Rank::IDLE && !self.queue.is_empty()

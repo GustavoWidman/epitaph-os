@@ -85,6 +85,7 @@ pub(super) const TESTS: &[Test] = &[
     ("lifted_quota", lifted_quota),
     ("many_timers", many_timers),
     ("pressure_states", pressure_states),
+    ("pressure_idle_wakes", pressure_idle_wakes),
 ];
 
 /// User and system time share what a task ran as its ticks do, add up to it,
@@ -564,5 +565,79 @@ fn pressure_states() -> TestResult {
     check(
         about(State::NonIdle, 5),
         "the group is not busy as long as its threads",
+    )
+}
+
+/// Two threads of a group that one timer interrupt wakes on an idle CPU,
+/// where the one that woke second runs first: the other is under CPU
+/// pressure while it waits.
+fn pressure_idle_wakes() -> TestResult {
+    use ::pressure::State;
+
+    let cpu = percpu::online().iter().last().unwrap_or(0);
+    let group = Group::new(u64::MAX - 3, None);
+    let place = Some(Place {
+        group: group.clone(),
+        weighed: None,
+    });
+    // When the two wake, on the monotonic clock; zero until it is set.
+    let at = Arc::new(AtomicU64::new(0));
+    let late = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let (at, late) = (at.clone(), late.clone());
+        tasks.push(join.spawn_on(CpuSet(1 << cpu), move || {
+            let deadline = loop {
+                match at.load(Ordering::Acquire) {
+                    0 => sched::sleep(Duration::from_millis(1)),
+                    at => break time::Instant::from_nanos(at),
+                }
+            };
+            late.fetch_or(time::now() >= deadline, Ordering::Relaxed);
+            sched::sleep_until(deadline);
+            let end = time::now() + STAGE;
+            while time::now() < end {
+                black_box(0);
+            }
+            Ok(())
+        })?);
+    }
+    // Sleepers with one deadline wake in the order of their ids.
+    let second = tasks
+        .iter()
+        .max_by_key(|task| task.id())
+        .expect("two tasks");
+    set_policy(second, Policy::Fifo, 10);
+    for task in &tasks {
+        sched::set_place(task, place.clone());
+    }
+    let read = || pressure::read(Some(&group), cpu, time::now().as_nanos());
+    let start = read();
+    let deadline = time::now() + Duration::from_millis(100);
+    at.store(deadline.as_nanos(), Ordering::Release);
+    join.wait(2)?;
+    let counts = || {
+        let now = time::now().as_nanos();
+        percpu::all().any(|cpu| pressure::read(Some(&group), cpu.id, now).tasks != [0; 4])
+    };
+    let mut waits = 0;
+    while counts() && waits < 100 {
+        sched::sleep(Duration::from_millis(1));
+        waits += 1;
+    }
+    let some = read().time(State::CpuSome) - start.time(State::CpuSome);
+    group.retire();
+    check(
+        !late.load(Ordering::Relaxed),
+        "a thread began to sleep after the deadline",
+    )?;
+    if !pressure::kept() {
+        return Ok(());
+    }
+    let stage = STAGE.as_nanos() as u64;
+    check(
+        some >= stage * 8 / 10,
+        "a thread that waits behind the one that woke after it is not under CPU pressure",
     )
 }
