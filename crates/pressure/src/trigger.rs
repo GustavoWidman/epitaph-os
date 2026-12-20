@@ -68,6 +68,7 @@ pub struct Trigger {
     initial: u64,
     previous: u64,
     seen: u64,
+    last_growth: Option<u64>,
     allowed: u64,
     pending: bool,
 }
@@ -80,6 +81,7 @@ impl Trigger {
             initial: value,
             previous: 0,
             seen: value,
+            last_growth: None,
             allowed: 0,
             pending: false,
         }
@@ -88,6 +90,17 @@ impl Trigger {
     /// True once per crossing, coalescing further events for one window.
     pub fn update(&mut self, now: u64, value: u64) -> bool {
         if value != self.seen {
+            // Watches sleep through quiet windows. A burst before that
+            // gap cannot count toward the new burst's threshold.
+            if self
+                .last_growth
+                .is_some_and(|last| now - last > self.limit.window)
+            {
+                self.start = now;
+                self.initial = self.seen;
+                self.previous = 0;
+            }
+            self.last_growth = Some(now);
             self.seen = value;
             let elapsed = now - self.start;
             let mut growth = value - self.initial;

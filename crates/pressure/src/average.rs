@@ -31,6 +31,13 @@ impl Totals {
         }
     }
 
+    /// Skip counters accrued while accounting was disabled.
+    pub fn resume(&mut self, mut read: impl FnMut(usize) -> Reading) {
+        for (cpu, last) in self.last.iter_mut().enumerate() {
+            *last = read(cpu).times;
+        }
+    }
+
     /// Add each CPU's stall time weighted by the whole ticks it was
     /// non-idle. A task contributes on only one CPU at a time, and several
     /// tasks on that CPU still give it only one non-idle interval.
@@ -149,6 +156,14 @@ impl Averages {
                 *avg = (*avg * decay + pct * (ONE - decay) + round) / ONE;
             }
         }
+    }
+
+    pub fn time(&self, state: State) -> u64 {
+        self.totals.time(state)
+    }
+
+    pub fn resume(&mut self, read: impl FnMut(usize) -> Reading) {
+        self.totals.resume(read);
     }
 
     pub fn line(&self, state: State) -> Line {
