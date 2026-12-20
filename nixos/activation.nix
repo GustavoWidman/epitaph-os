@@ -19,16 +19,44 @@ let
     udevd = "services/hardware/udev.nix";
   } // lib.genAttrs [ "specialfs" "stdio" "var" "usrbinenv" ]
     (_: "system/activation/activation-script.nix");
-  definitions = options.system.activationScripts.definitionsWithLocations;
-  implemented = name: builtins.hasAttr name known && lib.all
-    (d: !(builtins.hasAttr name d.value) || d.file == "${modulesPath}/${known.${name}}")
-    definitions;
-  deferred = lib.genAttrs cfg.afterBoot (name:
-    let s = scripts.${name};
-    in {
-      text = if builtins.isString s then s else s.text;
-      deps = lib.intersectLists cfg.afterBoot (s.deps or [ ]);
-    });
+  compiled = lib.attrNames (builtins.intersectAttrs known scripts);
+  additional = removeAttrs scripts compiled;
+  hasCode = text: builtins.match "[[:space:]]*" text == null;
+  textOf = s: if builtins.isString s then s else s.text;
+  anchors = lib.filterAttrs (_: s: !hasCode (textOf s)) additional;
+
+  # Use the definitions left after NixOS applies conditions and priorities.
+  # A plain string defines the snippet itself, with no text suboption.
+  opt = options.system.activationScripts;
+  fields = name: opt.valueMeta.attrs.${name}.configuration.options or { };
+  textDefinitions = name: (fields name).text.definitionsWithLocations or
+    (lib.modules.mergeDefinitions (opt.loc ++ [ name ]) opt.type.nestedTypes.elemType
+      (lib.concatMap (d: lib.optional (d.value ? ${name}) {
+        inherit (d) file;
+        value = d.value.${name};
+      }) opt.definitionsWithLocations)).defsFinal;
+
+  # Resolve each list separately so the edge keeps its source file.
+  edges = name:
+    let deps = (fields name).deps or null;
+    in lib.concatMap (d:
+      map (key: { inherit key; inherit (d) file; })
+        (lib.filter (dep: additional ? ${dep}) (deps.type.merge deps.loc [ d ]))
+    ) (deps.definitionsWithLocations or [ ]);
+
+  # Follow only anchors. Stop at other compiled steps (checked separately)
+  # and at the first additional snippet that needs to run.
+  prerequisites = name: lib.filter (edge: !(anchors ? ${edge.key})) (builtins.genericClosure {
+    startSet = edges name;
+    operator = edge: lib.optionals (anchors ? ${edge.key}) (edges edge.key);
+  });
+  conflicts = lib.concatMap (name: map (edge: edge // { inherit name; })
+    (prerequisites name)) compiled;
+
+  deferred = lib.genAttrs cfg.afterBoot (name: {
+    text = if anchors ? ${name} then "" else textOf scripts.${name};
+    deps = lib.intersectLists cfg.afterBoot (map (edge: edge.key) (prerequisites name));
+  });
 
   security = config.security;
   # boot.tmp.useTmpfs supplies tmp.mount directly. As with an fstab
@@ -143,10 +171,19 @@ in
     }) users ++ map (g: {
       assertion = g.gid != null;
       message = "Compiled activation requires a fixed GID for ${g.name}.";
-    }) groups ++ map (name: {
-      assertion = implemented name || builtins.elem name cfg.afterBoot;
+    }) groups ++ lib.concatMap (name: map (d: {
+      assertion = d.file == "${modulesPath}/${known.${name}}" || !hasCode d.value;
+      message = "${d.file} added code to compiled activation snippet '${name}'. Remove the added code or disable compiled activation.";
+    }) (textDefinitions name)) compiled ++ map (edge: {
+      assertion = false;
+      message = "Compiled activation snippet '${edge.name}' depends on '${edge.key}' "
+        + "(declared in ${edge.file}), which compiled activation can't run before it. "
+        + "Drop the dependency or provide its result before activation.";
+    }) conflicts ++ map (name: {
+      assertion = anchors ? ${name} || builtins.elem name cfg.afterBoot
+        || lib.any (edge: edge.key == name) conflicts;
       message = "Unsupported activation snippet '${name}'. To run it after boot, add it to boot.epitaph.compiled.afterBoot.";
-    }) (lib.attrNames scripts) ++ map (name: {
+    }) (lib.attrNames additional) ++ map (name: {
       assertion = builtins.hasAttr name scripts && !(builtins.hasAttr name known);
       message = "afterBoot expects an additional activation snippet, got '${name}'.";
     }) cfg.afterBoot;
