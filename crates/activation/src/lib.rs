@@ -1,0 +1,462 @@
+//! The file operations of a compiled NixOS generation. Mounts and extended
+//! attributes are supplied by PID 1 so the same installer runs in host tests.
+
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{fchown, symlink, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Plan {
+    version: u32,
+    pub mounts: Vec<Mount>,
+    pub store: Vec<String>,
+    pub parameters: BTreeMap<String, String>,
+    system_links: Vec<String>,
+    persistent: Vec<Entry>,
+    volatile: Vec<Entry>,
+    shadow: Shadow,
+    secrets: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Mount {
+    pub device: String,
+    pub mount_point: String,
+    pub fs_type: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    path: String,
+    #[serde(flatten)]
+    action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum Action {
+    Dir(Owner),
+    Link {
+        source: String,
+    },
+    Copy {
+        source: String,
+        #[serde(default)]
+        caps: Vec<u8>,
+        #[serde(flatten)]
+        owner: Owner,
+    },
+    Text {
+        data: String,
+        #[serde(flatten)]
+        owner: Owner,
+    },
+}
+
+#[derive(Deserialize)]
+struct Shadow {
+    path: String,
+    data: String,
+    #[serde(flatten)]
+    owner: Owner,
+}
+
+#[derive(Deserialize)]
+struct Owner {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// The first line is the build's SHA-256 of the JSON in the immutable store.
+pub fn parse(input: &str) -> io::Result<(&str, Plan)> {
+    let (digest, json) = input
+        .split_once('\n')
+        .ok_or_else(|| invalid("missing activation digest"))?;
+    let plan: Plan = serde_json::from_str(json)?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) || plan.version != 1 {
+        return Err(invalid("invalid activation digest or version"));
+    }
+    Ok((digest, plan))
+}
+
+// A directory from an old generation, in particular a user's home, must
+// never redirect a chown or a write elsewhere. PID 1 is still alone here.
+fn destination(root: &Path, name: &str) -> io::Result<PathBuf> {
+    let mut path = root.to_owned();
+    let relative = name.strip_prefix('/').ok_or_else(|| invalid(name))?;
+    if relative.is_empty() || relative.split('/').any(|s| matches!(s, "" | "." | "..")) {
+        return Err(invalid(name));
+    }
+    let mut parts = Path::new(relative).components().peekable();
+    while let Some(Component::Normal(part)) = parts.next() {
+        path.push(part);
+        if parts.peek().is_some() {
+            ensure_dir(&path)?;
+        }
+    }
+    Ok(path)
+}
+
+fn ensure_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(invalid("expected a directory, found a file or symlink")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(path),
+        Err(e) => Err(e),
+    }
+}
+
+impl Owner {
+    fn apply(&self, file: &File) -> io::Result<()> {
+        fchown(file, Some(self.uid), Some(self.gid))?;
+        file.set_permissions(Permissions::from_mode(self.mode))
+    }
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn replace(path: &Path, create: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    let temp = path.with_file_name(".epitaph-activation.tmp");
+    remove(&temp)?;
+    create(&temp)?;
+    fs::rename(temp, path)
+}
+
+fn write(path: &Path, bytes: &[u8], owner: Option<&Owner>) -> io::Result<()> {
+    replace(path, |tmp| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(tmp)?;
+        file.write_all(bytes)?;
+        if let Some(owner) = owner {
+            owner.apply(&file)?;
+        }
+        Ok(())
+    })
+}
+
+/// Puts a symbolic link at `path`. A real directory there, such as a `/bin`
+/// from before `/usr` was merged, trades places with the link in one step, as
+/// in NixOS's activation; its links into the store go, and if anything else
+/// is left in it, it stays beside the link with `.old` added to its name.
+fn link(path: &Path, source: &str) -> io::Result<()> {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return replace(path, |tmp| symlink(source, tmp));
+    }
+    let old = path.with_file_name(".epitaph-activation.tmp");
+    remove(&old)?;
+    symlink(source, &old)?;
+    exchange(&old, path)?;
+    for entry in fs::read_dir(&old)? {
+        let entry = entry?.path();
+        if fs::read_link(&entry).is_ok_and(|target| target.starts_with("/nix/store")) {
+            fs::remove_file(entry)?;
+        }
+    }
+    if fs::remove_dir(&old).is_err() {
+        let mut kept = path.as_os_str().to_owned();
+        kept.push(".old");
+        fs::rename(&old, kept)?;
+    }
+    Ok(())
+}
+
+/// Swaps two names at once.
+fn exchange(one: &Path, other: &Path) -> io::Result<()> {
+    let one = CString::new(one.as_os_str().as_bytes())?;
+    let other = CString::new(other.as_os_str().as_bytes())?;
+    // The system call itself: older musl has no wrapper for it.
+    // SAFETY: both strings live through the call.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            one.as_ptr(),
+            libc::AT_FDCWD,
+            other.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    // SAFETY: both strings live through the call.
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(one.as_ptr(), other.as_ptr(), libc::RENAME_SWAP) };
+    match result {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+type Capabilities<'a> = dyn Fn(&Path, &[u8]) -> io::Result<()> + 'a;
+
+impl Entry {
+    fn apply(&self, root: &Path, capabilities: &Capabilities<'_>) -> io::Result<()> {
+        let path = destination(root, &self.path)?;
+        match &self.action {
+            Action::Dir(owner) => {
+                ensure_dir(&path)?;
+                owner.apply(&File::open(path)?)
+            }
+            Action::Link { source } => link(&path, source),
+            Action::Text { data, owner } => write(&path, data.as_bytes(), Some(owner)),
+            Action::Copy {
+                source,
+                owner,
+                caps,
+            } => replace(&path, |tmp| {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(tmp)?;
+                io::copy(&mut File::open(source)?, &mut file)?;
+                owner.apply(&file)?;
+                if !caps.is_empty() {
+                    capabilities(tmp, caps)?;
+                }
+                Ok(())
+            }),
+        }
+    }
+}
+
+impl Plan {
+    /// The shadow file, with each password hash that lives in a file filled
+    /// in. A user whose file is missing or holds no single hash stays locked,
+    /// and `problems` says why.
+    fn shadow(&self, problems: &mut Vec<String>) -> io::Result<String> {
+        let mut output = String::new();
+        for line in self.shadow.data.lines() {
+            let (user, rest) = line
+                .split_once(':')
+                .ok_or_else(|| invalid("invalid shadow entry"))?;
+            let hash = match self
+                .secrets
+                .get(user)
+                .map(|path| (path, fs::read_to_string(path)))
+            {
+                None => None,
+                Some((path, Err(error))) => {
+                    problems.push(format!("{user} stays locked: {path}: {error}"));
+                    None
+                }
+                Some((path, Ok(hash))) => {
+                    let hash = hash.strip_suffix('\n').unwrap_or(&hash).to_owned();
+                    let valid = !hash.is_empty() && !hash.contains([':', '\n', '\r', '\0']);
+                    if !valid {
+                        problems.push(format!(
+                            "{user} stays locked: {path} holds no password hash"
+                        ));
+                    }
+                    valid.then_some(hash)
+                }
+            };
+            match hash {
+                Some(hash) => {
+                    let fields = rest
+                        .strip_prefix('!')
+                        .ok_or_else(|| invalid("missing shadow placeholder"))?;
+                    output.push_str(&format!("{user}:{hash}{fields}"));
+                }
+                None => output.push_str(line),
+            }
+            output.push('\n');
+        }
+        Ok(output)
+    }
+
+    /// Install persistent files once per generation. Invalidate the old
+    /// stamp first so even a rollback after a partial update reinstalls it.
+    /// What did not stop the installation but needs telling goes into
+    /// `problems`.
+    pub fn apply(
+        &self,
+        root: &Path,
+        system: &Path,
+        digest: &str,
+        capabilities: &Capabilities<'_>,
+        problems: &mut Vec<String>,
+    ) -> io::Result<bool> {
+        let stamp = root.join(".epitaph-activation");
+        let changed = match fs::read_to_string(&stamp) {
+            Ok(old) => old != digest,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e),
+        };
+        let install = |entry: &Entry| {
+            entry
+                .apply(root, capabilities)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", entry.path)))
+        };
+        if changed {
+            remove(&stamp)?;
+            // Keep a list of managed leaves. Never sweep unrelated files
+            // such as host keys, machine-id or the machine's configuration.
+            let index = root.join(".epitaph-etc");
+            let names: BTreeSet<_> = self
+                .persistent
+                .iter()
+                .filter(|e| e.path.starts_with("/etc/") && !matches!(e.action, Action::Dir(_)))
+                .map(|e| e.path.as_str())
+                .collect();
+            if index.try_exists()? {
+                let previous: Vec<String> = serde_json::from_slice(&fs::read(&index)?)?;
+                for old in previous {
+                    if old.starts_with("/etc/") && !names.contains(old.as_str()) {
+                        remove(&destination(root, &old)?)?;
+                    }
+                }
+            }
+            for entry in &self.persistent {
+                install(entry)?;
+            }
+            write(&index, &serde_json::to_vec(&names)?, None)?;
+        }
+        for entry in &self.volatile {
+            install(entry)?;
+        }
+        for name in &self.system_links {
+            replace(&destination(root, name)?, |tmp| symlink(system, tmp))?;
+        }
+        if changed || !self.secrets.is_empty() {
+            let path = destination(root, &self.shadow.path)?;
+            let shadow = self.shadow(problems)?;
+            if changed || fs::read_to_string(&path).ok().as_deref() != Some(shadow.as_str()) {
+                write(&path, shadow.as_bytes(), Some(&self.shadow.owner))?;
+            }
+        }
+        if changed {
+            write(&stamp, digest.as_bytes(), None)?;
+        }
+        Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn rejects_bad_manifests() {
+        for input in ["", "abc\n{}", "bad\n{", "bad\n[]"] {
+            assert!(parse(input).is_err());
+        }
+        assert!(serde_json::from_str::<Entry>(r#"{"op":"unknown","path":"/etc"}"#).is_err());
+        assert!(destination(Path::new("/"), "/../tmp").is_err());
+    }
+
+    #[test]
+    fn successive_boots() {
+        let root = std::env::temp_dir().join(format!("activation-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let meta = root.metadata().unwrap();
+        let (uid, gid) = (meta.uid(), meta.gid());
+        let source = root.join("source");
+        let secret = root.join("secret");
+        let copy = root.join("etc/example");
+        let shadow = root.join("etc/shadow");
+        let stamp = root.join(".epitaph-activation");
+        let boot = |generation: char| {
+            let digest = generation.to_string().repeat(64);
+            let input = json!({
+                "version": 1, "mounts": [], "store": [], "parameters": {},
+                "persistent": [
+                    {"op":"dir","path":"/etc","uid":uid,"gid":gid,"mode":493},
+                    {"op":"copy","path":"/etc/example","uid":uid,"gid":gid,"mode":416,"source":source},
+                    {"op":"link","path":format!("/etc/{generation}"),"source":"example"}
+                ],
+                "volatile": [{"op":"text","path":"/run/state","uid":uid,"gid":gid,"mode":420,"data":"ready"}],
+                "shadow":{"path":"/etc/shadow","uid":uid,"gid":gid,"mode":416,"data":"alice:!:1::::::\n"},
+                "secrets":{"alice":secret}, "systemLinks":["/run/current-system"]
+            });
+            let data = format!("{digest}\n{input}");
+            let (hash, plan) = parse(&data)?;
+            let mut problems = Vec::new();
+            let changed = plan.apply(
+                &root,
+                Path::new("/system"),
+                hash,
+                &|_, _| panic!(),
+                &mut problems,
+            )?;
+            io::Result::Ok((changed, problems))
+        };
+        fs::write(&source, "one").unwrap();
+        fs::write(&secret, "first\n").unwrap();
+        assert_eq!(boot('a').unwrap(), (true, vec![]));
+        let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+        let before = [inode(&copy), inode(&stamp), inode(&shadow)];
+        assert_eq!(fs::metadata(&copy).unwrap().mode() & 0o777, 0o640);
+        fs::remove_dir_all(root.join("run")).unwrap();
+        assert_eq!(boot('a').unwrap(), (false, vec![]));
+        assert_eq!(before, [inode(&copy), inode(&stamp), inode(&shadow)]);
+        assert_eq!(fs::read_to_string(root.join("run/state")).unwrap(), "ready");
+        assert_eq!(
+            fs::read_link(root.join("run/current-system")).unwrap(),
+            Path::new("/system")
+        );
+        fs::write(&secret, "second\n").unwrap();
+        assert_eq!(boot('a').unwrap(), (false, vec![]));
+        assert_eq!(
+            fs::read_to_string(&shadow).unwrap(),
+            "alice:second:1::::::\n"
+        );
+        fs::write(&source, "two").unwrap();
+        assert_eq!(boot('b').unwrap(), (true, vec![]));
+        assert_eq!(fs::read_to_string(root.join("etc/b")).unwrap(), "two");
+        assert!(!root.join("etc/a").is_symlink());
+        // A file without one hash leaves the user locked and the boot going.
+        fs::write(&secret, "bad\nrow").unwrap();
+        let (changed, problems) = boot('c').unwrap();
+        assert!(changed && problems.len() == 1, "{problems:?}");
+        assert_eq!(fs::read_to_string(&shadow).unwrap(), "alice:!:1::::::\n");
+        fs::remove_file(&secret).unwrap();
+        let (_, problems) = boot('c').unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(stamp.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_link_takes_the_place_of_a_directory() {
+        let root = std::env::temp_dir().join(format!("activation-link-{}", std::process::id()));
+        for kept in [false, true] {
+            fs::create_dir_all(root.join("bin")).unwrap();
+            symlink("/nix/store/x-bash/bin/sh", root.join("bin/sh")).unwrap();
+            if kept {
+                fs::write(root.join("bin/local"), "mine").unwrap();
+            }
+            link(&root.join("bin"), "usr/bin").unwrap();
+            assert_eq!(
+                fs::read_link(root.join("bin")).unwrap(),
+                Path::new("usr/bin")
+            );
+            assert_eq!(root.join("bin.old/local").exists(), kept);
+            assert!(!root.join("bin.old/sh").is_symlink());
+            assert!(!root.join(".epitaph-activation.tmp").exists());
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+}
