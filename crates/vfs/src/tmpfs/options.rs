@@ -1,6 +1,6 @@
 //! The mount options of tmpfs and ramfs.
 
-use cred::Cred;
+use cred::{Capability, Cred};
 
 use crate::{Errno, Host, Result};
 
@@ -35,6 +35,7 @@ pub struct Asked {
     pub gid: Option<u32>,
     pub pages: Option<u64>,
     pub inodes: Option<u64>,
+    pub noswap: bool,
 }
 
 impl Asked {
@@ -62,7 +63,10 @@ impl Asked {
                     let count = whole(value).filter(|&count| count <= u64::MAX / INODE_SIZE);
                     asked.inodes = checked(count)?;
                 }
-                "huge" | "mpol" | "inode32" | "inode64" | "noswap" => {}
+                "noswap" if option == "noswap" && cred.capable(Capability::SysAdmin) => {
+                    asked.noswap = true;
+                }
+                "huge" | "mpol" | "inode32" | "inode64" => {}
                 _ => return Err(Errno::EINVAL),
             }
         }

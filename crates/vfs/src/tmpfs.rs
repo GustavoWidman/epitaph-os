@@ -70,6 +70,7 @@ struct Options {
     perm: u32,
     uid: u32,
     gid: u32,
+    noswap: bool,
 }
 
 struct Shared {
@@ -129,6 +130,7 @@ impl Tmpfs {
             perm: asked.perm.unwrap_or(ROOT_PERM),
             uid: asked.uid.unwrap_or(cred.fsuid),
             gid: asked.gid.unwrap_or(cred.fsgid),
+            noswap: asked.noswap,
         };
         let limits = [asked.pages, asked.inodes];
         let limits = limits.map(|limit| limit.unwrap_or_else(|| default_limit(&*host)));
@@ -147,6 +149,7 @@ impl Tmpfs {
             perm: mode & 0o7777,
             uid: cred.fsuid,
             gid: cred.fsgid,
+            noswap: false,
         };
         Tmpfs::with("ramfs", dev, host, options, [0; 2])
     }
@@ -167,6 +170,7 @@ impl Tmpfs {
             perm: root.perm.unwrap_or(0o755),
             uid: root.uid.unwrap_or(cred.fsuid),
             gid: root.gid.unwrap_or(cred.fsgid),
+            noswap: false,
         };
         Ok(Tmpfs::with(
             "hugetlbfs",
@@ -248,6 +252,7 @@ fn owned_by_root(perm: u32) -> Options {
         perm: perm & 0o7777,
         uid: 0,
         gid: 0,
+        noswap: false,
     }
 }
 
@@ -320,7 +325,12 @@ impl FileSystem for Tmpfs {
     }
 
     fn options(&self) -> String {
-        let Options { perm, uid, gid } = self.options;
+        let Options {
+            perm,
+            uid,
+            gid,
+            noswap,
+        } = self.options;
         let mut text = String::new();
         if self.shared.name == "ramfs" {
             if perm != options::RAMFS_MODE {
@@ -345,6 +355,9 @@ impl FileSystem for Tmpfs {
                 text += &format!(",{name}={id}");
             }
         }
+        if noswap {
+            text += ",noswap";
+        }
         text
     }
 
@@ -361,6 +374,9 @@ impl FileSystem for Tmpfs {
             return ramfs_mode(options).map(drop);
         }
         let asked = Asked::parse(options, cred, &**host)?;
+        if asked.noswap && !self.options.noswap {
+            return Err(Errno::EINVAL);
+        }
         let limits = [(pages, asked.pages), (inodes, asked.inodes)];
         let refuses =
             |(room, limit): &(&Room, Option<u64>)| limit.is_some_and(|limit| !room.allows(limit));
