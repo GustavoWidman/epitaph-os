@@ -1,9 +1,19 @@
 # Use the very same rules as nftables.service. At boot there is no
 # previous generation to clean up. Save this one's deletions for the
 # service to use on the first reload or stop.
-{ config, lib, pkgs, ... }:
+{ config, extendModules, lib, pkgs, ... }:
 let
   cfg = config.networking.firewall;
+  compiled = config.boot.epitaph.compiled;
+  # Firewall modules themselves inspect nftables.enable before defining
+  # extraCommands. Probe their nftables configuration independently so
+  # the default does not depend on its own value.
+  probe = (extendModules {
+    modules = [ {
+      boot.epitaph.compiled.strict = lib.mkForce true;
+      networking.nftables.enable = lib.mkForce true;
+    } ];
+  }).config.networking.firewall;
   service = config.systemd.services.nftables.serviceConfig;
   rules = builtins.elemAt service.ExecStart 1;
   nft = config.networking.nftables;
@@ -39,26 +49,21 @@ let
   '';
 in
 {
-  config = lib.mkIf config.boot.epitaph.compiled.enable {
+  config = lib.mkIf compiled.enable {
     networking.nftables = {
-      enable = true;
+      enable = lib.mkDefault (compiled.strict || (probe.extraCommands == "" && probe.extraStopCommands == ""));
       # nixpkgs checks the file with nft and the Linux Kernel Library.
       checkRuleset = lib.mkDefault pkgs.stdenv.buildPlatform.isLinux;
     };
-    assertions = [
-      {
-        assertion = config.networking.nftables.enable && cfg.backend == "nftables";
-        message = "Compiled activation requires the nftables firewall backend.";
-      }
-    ] ++ map (name: {
+    assertions = lib.optionals compiled.strict (map (name: {
       assertion = cfg.${name} == "";
       message = "Compiled activation cannot run networking.firewall.${name}. Use networking.firewall.extraInputRules, extraForwardRules, extraReversePathFilterRules or networking.nftables.tables instead.";
-    }) [ "extraCommands" "extraStopCommands" ];
+    }) [ "extraCommands" "extraStopCommands" ]);
 
-    system.build.epitaphFirewall = firewall;
-    system.systemBuilderCommands = ''
+    system.build.epitaphFirewall = lib.mkIf (!compiled.stage2) firewall;
+    system.systemBuilderCommands = lib.mkIf (!compiled.stage2) ''
       ln -s ${firewall} "$out/epitaph-firewall"
     '';
-    systemd.services.nftables.wantedBy = lib.mkForce [ ];
+    systemd.services.nftables.wantedBy = lib.mkIf (!compiled.stage2) (lib.mkForce [ ]);
   };
 }

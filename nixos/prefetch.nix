@@ -10,7 +10,7 @@ in
     description = "Read executable segments in the background during compiled activation.";
   };
 
-  config = lib.mkIf (cfg.enable && cfg.prefetch) {
+  config = lib.mkIf (cfg.enable && !cfg.stage2 && cfg.prefetch) {
     # Wait for the activation, firewall and unit links. Record the actual
     # generation in the header so PID 1 can discard a misplaced plan.
     system.systemBuilderCommands = lib.mkAfter ''

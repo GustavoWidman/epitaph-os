@@ -63,7 +63,12 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
     let (digest, mut plan) = activation::parse(&data)?;
     if plan.stage2 {
         // Stage 2 execs the manager without --epitaph-activation.
-        return Err(Command::new(system.join("epitaph-stage-2")).exec());
+        return Err(Command::new(system.join("epitaph-stage-2"))
+            .env(
+                "EPITAPH_STAGE_2_REPORT",
+                system.join("epitaph-activation-report"),
+            )
+            .exec());
     }
     let residual = (!plan.residual.is_empty()).then(|| {
         format!(

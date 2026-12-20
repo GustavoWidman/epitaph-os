@@ -14,6 +14,7 @@ build() {
           modules = [
             ./nixos/configuration.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix
             {
+              boot.epitaph.compiled.strict = true;
               environment.etc."tmpfiles.d/deferred.conf".text =
                 "d /run/deferred\nf~ /run/deferred/data - - - - QQ==\n";
               boot.epitaph.compiled.runtimeTmpfiles = [ '"$1"' ];

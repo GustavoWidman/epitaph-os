@@ -11,15 +11,16 @@ import subprocess
 import sys
 
 from agenix import compile_agenix
+from snippets import groups
 from sysctl import compile_sysctl
 from tmpfiles import check_mount, compile_rules
 
 spec = json.loads(Path(sys.argv[1]).read_text())
-uids = {u["name"]: u["uid"] for u in spec["users"]}
-gids = {g["name"]: g["gid"] for g in spec["groups"]}
+uids = {u["name"]: u["uid"] for u in spec.get("users", [])}
+gids = {g["name"]: g["gid"] for g in spec.get("groups", [])}
 persistent = []
 volatile = []
-mounts = spec["mounts"]
+mounts = spec.get("mounts", [])
 parameters = {}
 secrets = {}
 
@@ -173,55 +174,226 @@ def wrappers(w):
                                         uids[program["owner"]], gids[program["group"]])))
 
 
-for path in ("/etc", "/etc/nixos", "/var", "/var/lib", "/var/lib/nixos", "/home", "/run"):
-    directory(path)
-directory("/tmp", 0o1777)
-directory("/root", 0o700)
-directory("/nix/store", 0o1775, 0, 30000)
-if spec["sh"]:
-    link("/usr/bin/sh", spec["sh"])
-    link("/bin", "usr/bin")
-if spec["env"]:
-    link("/usr/bin/env", spec["env"])
-if spec["modprobe"]:
-    parameters["/proc/sys/kernel/modprobe"] = spec["modprobe"]
-if spec["firmware"]:
-    parameters["/proc/sys/kernel/hotplug"] = "\n"
-    parameters["/sys/module/firmware_class/parameters/path"] = spec["firmware"]
-shadow = accounts()
-etc()
+# Build each family separately. If one cannot be compiled, discard its
+# partial output before closing over shell dependencies.
+strict = spec["strict"]
+snippets = spec["snippets"]
+reasons = {s["name"]: s["reason"] for s in snippets if s["reason"]}
+report = []
+scripts = Path(sys.argv[4]) if len(sys.argv) > 4 else None
+if scripts:
+    scripts.mkdir()
+
+
+def record(name, tier, reason):
+    report.append(f"{name}\t{tier}\t{reason}")
+
+
+def script(index, names, last):
+    if len(names) == len(snippets) and spec["stock"]:
+        return "activate"
+    # Each one-snippet system script differs from the empty one only
+    # between the prologue and the final current-system update.
+    head, marker, tail = spec["emptyScript"].partition("# Make this configuration")
+    assert marker
+    head = head.removesuffix("\n")
+    footer = marker + tail
+    bodies = []
+    for snippet in snippets:
+        if snippet["name"] in names:
+            wrapped = snippet["wrapped"]
+            assert wrapped.startswith(head) and wrapped.endswith(footer)
+            bodies.append(wrapped[len(head):-len(footer)].removesuffix("\n"))
+    # The final shell owns the current-system update. Its cwd, options
+    # and traps still apply, and an explicit exit must skip the update.
+    end = footer if last else "exit $_status\n"
+    path = f"epitaph-activate-{index}"
+    if scripts:
+        template = Path(spec["template"]).read_text()
+        (scripts / path).write_text(template.replace("@snippets@", head + "\n".join(bodies) + "\n" + end))
+    return path
+
+
+def finish(plan):
+    for name in spec["afterBoot"]:
+        record(name, "afterBoot", "explicitly deferred")
+    for name in spec["anchors"]:
+        if name not in spec["afterBoot"]:
+            record(name, "anchor", "no commands")
+    for name, reason in spec["servicesReport"].items():
+        record("Home Manager " + name, "service", reason)
+        plan["residual"].append("home-manager-" + name)
+    data = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    Path(sys.argv[2]).write_bytes(hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
+    if len(sys.argv) > 3:
+        Path(sys.argv[3]).write_text("\n".join(report) + "\n")
+
+
+plan = dict(version=1, persistent=persistent, volatile=volatile, mounts=mounts,
+            store=spec.get("store", []), parameters=parameters, secrets=secrets,
+            systemLinks=["/run/current-system", "/run/booted-system"], residual=[], steps=[])
+if spec["stageReasons"]:
+    names = [s["name"] for s in snippets]
+    for name in names + ["mounts", "store", "wrappers", "tmpfiles", "sysctl", "firewall"]:
+        record(name, "stage2", " ".join(spec["stageReasons"]))
+    script(0, names, True)
+    finish(dict(plan, stage2=True))
+    sys.exit()
+
+early = {m["mountPoint"] for m in mounts} | {"/", "/nix/store"}
 if spec["wrappers"]:
-    wrappers(spec["wrappers"])
-# Include the wrapper tmpfs in the early set before checking targets.
-early_mounts = {m["mountPoint"] for m in mounts} | {"/", "/nix/store"}
-late_mounts = sorted(set(spec["mountPoints"]) - early_mounts)
-# Check homes before the generic directory pass so a late home mount
-# identifies the affected account and the service that can wait for it.
+    early.add(str(Path(spec["wrappers"]["wrapperDir"]).parent))
+late = sorted(set(spec["mountPoints"]) - early)
 for user in spec["homes"]:
     home = json.loads(Path(user["plan"]).read_text())
     cache = home["cache"]
     for path in (home["home"], home["current"], home["profile"], cache and cache["target"]):
         if path is not None:
             try:
-                check_mount(path, late_mounts)
+                check_mount(path, late)
             except ValueError as error:
-                raise ValueError(f'Home Manager for {user["name"]}: {error}. Add the user to '
-                                 'boot.epitaph.compiled.homeManagerServices.') from error
-check_mount(shadow["path"], late_mounts)
-seen = {shadow["path"]}
-for entry in persistent + volatile:
-    check_mount(entry["path"], late_mounts)
-    if entry["op"] != "dir":
-        if entry["path"] in seen:
-            raise ValueError(f'duplicate activation target {entry["path"]}')
-        seen.add(entry["path"])
-tmpfiles = compile_rules(Path(spec["etc"]).parent, Path(spec["vendorTmpfiles"]),
-                         spec["runtimeTmpfiles"], spec["architecture"], uids, gids, late_mounts)
-agenix = spec["agenix"] and compile_agenix(spec["agenix"], late_mounts, Path("agenix-mode"))
-sysctl = compile_sysctl(Path(spec["etc"]).parent, Path(spec["vendorSysctl"]),
-                        spec["runtimeSysctl"], spec["sysctl"], persistent)
-plan = dict(version=1, homes=spec["homes"], sysctl=sysctl, tmpfiles=tmpfiles, persistent=persistent, volatile=volatile, mounts=mounts,
-            store=spec["store"], parameters=parameters, shadow=shadow, secrets=secrets, agenix=agenix,
-            systemLinks=["/run/current-system", "/run/booted-system"])
-data = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
-Path(sys.argv[2]).write_bytes(hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
+                if strict:
+                    raise ValueError(f'Home Manager for {user["name"]}: {error}. Add the user to '
+                                     'boot.epitaph.compiled.homeManagerServices.') from error
+                spec["servicesReport"][user["name"]] = str(error)
+
+
+def attempt(name, compile_step):
+    if name in reasons:
+        return None
+    try:
+        return compile_step()
+    except (ValueError, KeyError, OSError, OverflowError, subprocess.CalledProcessError) as error:
+        if strict:
+            raise
+        reasons[name] = str(error)
+        return None
+
+
+targets = {"/etc/shadow"}
+
+
+def files(name, compile_step):
+    start, other = len(persistent), len(volatile)
+
+    def build():
+        value = compile_step()
+        for entry in persistent[start:] + volatile[other:]:
+            entry["step"] = name
+            check_mount(entry["path"], late)
+            if entry["op"] != "dir":
+                if entry["path"] in targets:
+                    raise ValueError(f'duplicate activation target {entry["path"]}')
+                targets.add(entry["path"])
+        return value
+
+    result = attempt(name, build)
+    if name in reasons:
+        del persistent[start:]
+        del volatile[other:]
+    return result
+
+
+def user_files():
+    directory("/root", 0o700)
+    for path in ("/home", "/var", "/var/lib", "/var/lib/nixos"):
+        directory(path)
+    return accounts()
+
+
+def age_files():
+    age = spec["agenix"]
+    if age["keys"] is None or any(s[k] is None for s in age["secrets"] for k in ("uid", "gid")):
+        raise ValueError("secret IDs assigned at boot")
+    return compile_agenix(age, late, Path("agenix-mode"))
+
+
+for path in ("/etc", "/etc/nixos", "/run"):
+    directory(path)
+directory("/tmp", 0o1777)
+directory("/nix/store", 0o1775, 0, 30000)
+if spec["sh"]:
+    def binsh():
+        link("/usr/bin/sh", spec["sh"])
+        link("/bin", "usr/bin")
+    files("binsh", binsh)
+if spec["env"]:
+    files("usrbinenv", lambda: link("/usr/bin/env", spec["env"]))
+if spec["modprobe"]:
+    parameters["/proc/sys/kernel/modprobe"] = spec["modprobe"]
+if spec["firmware"]:
+    parameters["/proc/sys/kernel/hotplug"] = "\n"
+    parameters["/sys/module/firmware_class/parameters/path"] = spec["firmware"]
+shadow = files("users", user_files)
+if "users" not in reasons:
+    files("etc", etc)
+agenix = spec["agenix"] and attempt("agenixChown", age_files)
+
+ordered, reasons = groups(snippets, reasons)
+if strict and reasons:
+    raise ValueError(f"unsupported activation: {reasons}")
+for entries in (persistent, volatile):
+    entries[:] = [e for e in entries if e.get("step") not in reasons]
+if "users" in reasons:
+    secrets.clear()
+    for name in ("wrappers", "tmpfiles"):
+        reasons[name] = "accounts assigned at boot"
+    for user in spec["homes"]:
+        spec["servicesReport"][user["name"]] = "accounts assigned at boot"
+else:
+    plan["shadow"] = shadow
+if "agenixInstall" not in reasons:
+    plan["agenix"] = agenix
+
+plan["homes"] = [u for u in spec["homes"] if u["name"] not in spec["servicesReport"]]
+for user in plan["homes"]:
+    record("Home Manager " + user["name"], "native", "supported entries and fixed IDs")
+
+plan["steps"].append(dict(name="store"))
+for group in ordered:
+    name = group[0]
+    if name in reasons:
+        label = "+".join(group)
+        last = group is ordered[-1]
+        filename = script(len(plan["residual"]), group, last)
+        if last:
+            plan["systemLinks"].remove("/run/current-system")
+        plan["steps"].append(dict(name=label, script=filename))
+        plan["residual"].append(label)
+        for member in group:
+            record(member, "Bash " + label, reasons[member])
+    else:
+        plan["steps"].append(dict(name=name))
+        record(name, "native", "supported snippet")
+
+if spec["wrappers"]:
+    before = len(mounts)
+    files("wrappers", lambda: wrappers(spec["wrappers"]))
+    if "wrappers" in reasons:
+        del mounts[before:]
+    else:
+        volatile.append(dict(step="wrappers", op="text", path="/run/epitaph-wrappers",
+                             data="", **metadata(0o644)))
+        plan["steps"].append(dict(name="wrappers"))
+
+root = Path(spec["etc"]).parent
+plan["tmpfiles"] = attempt("tmpfiles", lambda: compile_rules(
+    root, Path(spec["vendorTmpfiles"]), spec["runtimeTmpfiles"], spec["architecture"], uids, gids, late))
+if plan["tmpfiles"] and spec["runtimeTmpfiles"] and not strict:
+    names = " ".join(spec["runtimeTmpfiles"])
+    volatile.append(dict(op="text", path="/run/epitaph-tmpfiles.env",
+                         data=f'EPITAPH_TMPFILES="{names}"\n', **metadata(0o644)))
+plan["sysctl"] = attempt("sysctl", lambda: compile_sysctl(
+    root, Path(spec["vendorSysctl"]), spec["runtimeSysctl"], spec["sysctl"], persistent))
+if spec["runtimeSysctl"]:
+    reasons["sysctl"] = "runtime files requested"
+for name in ("mounts", "store", "wrappers", "tmpfiles", "sysctl", "firewall"):
+    if name == "wrappers" and not spec["wrappers"]:
+        record(name, "disabled", "no privileged wrappers")
+    elif name == "tmpfiles" and plan["tmpfiles"] and spec["runtimeTmpfiles"]:
+        record(name, "native + service", "runtime files requested")
+    elif name in reasons:
+        record(name, "service", reasons[name])
+    else:
+        record(name, "native", "supported configuration")
+finish(plan)

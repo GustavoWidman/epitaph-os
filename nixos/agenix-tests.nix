@@ -3,10 +3,7 @@
 # but for one that the compiled disk makes for itself at its first boot.
 { config, extendModules, lib, options, pkgs, ... }:
 let
-  agenix = builtins.fetchTarball {
-    url = "https://github.com/ryantm/agenix/archive/60b6a60f2503f93d131b74c2f7f8600dc6ffbb28.tar.gz";
-    sha256 = "sha256-yPlK2RCDORlzdflKxIudPZ1fspEGTvHxrdUl54R1mOk=";
-  };
+  agenix = import ./test-agenix-source.nix;
   fixtures = pkgs.runCommandLocal "agenix-test-secrets" {
     nativeBuildInputs = with pkgs.buildPackages; [ age openssh openssl ];
   } ''
@@ -31,7 +28,9 @@ let
   expectFailures = modules: expected: {
     inherit expected;
     expr = map (a: a.message)
-      (lib.filter (a: !a.assertion) (extendModules { inherit modules; }).config.assertions);
+      (lib.filter (a: !a.assertion) (extendModules {
+        modules = modules ++ [ { boot.epitaph.compiled.strict = true; } ];
+      }).config.assertions);
   };
   tests = lib.debug.throwTestFailures {
     description = "compiled agenix tests";

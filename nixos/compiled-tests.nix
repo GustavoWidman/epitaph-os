@@ -16,7 +16,9 @@ let
   expectFailures = modules: expected: {
     inherit expected;
     expr = map (a: a.message)
-      (lib.filter (a: !a.assertion) (extendModules { inherit modules; }).config.assertions);
+      (lib.filter (a: !a.assertion) (extendModules {
+        modules = modules ++ [ { boot.epitaph.compiled.strict = true; } ];
+      }).config.assertions);
   };
   needsPrerequisite = {
     _file = "ordering.nix";
@@ -38,7 +40,7 @@ let
     let
       machine = extendModules {
         modules = [
-          { home-manager.users.reader = module; }
+          { home-manager.users.reader = module; boot.epitaph.compiled.strict = true; }
           settings
         ];
       };
@@ -192,12 +194,12 @@ in
     if config.boot.epitaph.compiled.prefetch then "on" else "off";
   system.checks = lib.mkIf config.boot.epitaph.compiled.enable (builtins.seq activationTests [
     (lib.mkIf (config ? home-manager.users.reader) (pkgs.runCommandLocal "test-home-mounts" {
-      nativeBuildInputs = with pkgs.buildPackages; [ python3 openssl jq ];
+      nativeBuildInputs = with pkgs.buildPackages; [ python3 openssl jq shfmt ];
       spec = config.system.build.epitaphActivation.spec;
     } ''
       # Use the real compiler inputs, adding one late mount at a time.
       check() {
-        jq --arg mount "$1" '.mountPoints += [$mount]' "$spec" > late.json
+        jq --arg mount "$1" '.strict = true | .mountPoints += [$mount]' "$spec" > late.json
         if python3 ${./.}/activation.py late.json result 2>error; then
           echo "unexpected success for mount $1"
           exit 1
