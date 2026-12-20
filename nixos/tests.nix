@@ -43,6 +43,16 @@ let
   '';
 in
 {
+  # Exercise the generated mkswap service on the ext4 root. The server
+  # fixture supplies its own swapDevices.
+  swapDevices = lib.mkDefault [
+    {
+      device = "/var/lib/swapfile";
+      size = 16;
+      priority = 17;
+    }
+  ];
+
   # Exercise broker activation even on machines without logind to pull in the socket.
   services.dbus.implementation = "broker";
   systemd.sockets.dbus.wantedBy = [ "sockets.target" ];
