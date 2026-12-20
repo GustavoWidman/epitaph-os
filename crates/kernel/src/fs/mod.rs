@@ -343,7 +343,10 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
             pseudo::mount(name, options, &process::cred())?
         }
         b"tmpfs" => Tmpfs::mounted(next_dev(), Arc::new(Kernel), options, &process::cred())?,
-        b"ramfs" => Tmpfs::ramfs(next_dev(), Arc::new(Kernel), &process::cred()),
+        b"ramfs" => {
+            let mode = vfs::tmpfs::ramfs_mode(options)?;
+            Tmpfs::ramfs_with_mode(next_dev(), Arc::new(Kernel), mode, &process::cred())
+        }
         b"sysfs" => sysfs::SysFs::new(&Net::current()),
         b"devpts" => devpts::DevPts::new(next_dev(), options)?,
         b"proc" => {
@@ -369,9 +372,7 @@ pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
         b"proc" => procfs::check_options(text),
         b"devpts" => devpts::DevPts::check_options(text),
         b"cgroup2" => cgroup::files::parse(text).map(drop),
-        b"ramfs" if text.starts_with(b"mode=") => {
-            Tmpfs::check_options(text, &process::cred(), &Kernel)
-        }
+        b"ramfs" => vfs::tmpfs::ramfs_mode(text).map(drop),
         _ => Err(abi::Errno::EINVAL),
     }
 }

@@ -643,6 +643,9 @@ impl Setup {
                 taken.source = Some(source.to_vec());
             }
             (b"source", _) => return Err(Errno::EINVAL),
+            // Ignore unknown ramfs parameters before encoding options as a
+            // comma-separated list. Their values may contain commas.
+            (key, _) if kind == b"ramfs" && key != b"mode" => {}
             (key, value) if kind == b"overlay" => match phase {
                 Phase::Make(_) => taken.overlay.take(key, value, &layer)?,
                 // One that is mounted keeps its options.
