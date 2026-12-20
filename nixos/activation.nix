@@ -8,8 +8,10 @@ let
   scripts = removeAttrs config.system.activationScripts [ "script" ];
 
   # Check the defining module too. An addition to a familiar snippet is
-  # just as much new code as a snippet with a new name.
-  known = {
+  # just as much new code as a snippet with a new name. agenix comes from
+  # outside nixpkgs: its snippets count when the module that declares its
+  # options defines them.
+  known = lib.mapAttrs (_: file: [ "${modulesPath}/${file}" ]) ({
     binsh = "config/shells-environment.nix";
     users = "config/users-groups.nix";
     groups = "config/users-groups.nix";
@@ -18,7 +20,10 @@ let
     modprobe = "system/boot/modprobe.nix";
     udevd = "services/hardware/udev.nix";
   } // lib.genAttrs [ "specialfs" "stdio" "var" "usrbinenv" ]
-    (_: "system/activation/activation-script.nix");
+    (_: "system/activation/activation-script.nix"))
+  // lib.optionalAttrs (options ? age.secrets)
+    (lib.genAttrs [ "agenixNewGeneration" "agenixInstall" "agenixChown" "agenix" ]
+      (_: options.age.secrets.declarations));
   compiled = lib.attrNames (builtins.intersectAttrs known scripts);
   additional = removeAttrs scripts compiled;
   hasCode = text: builtins.match "[[:space:]]*" text == null;
@@ -58,6 +63,22 @@ let
     deps = lib.intersectLists cfg.afterBoot (map (edge: edge.key) (prerequisites name));
   });
 
+  # Owners and groups are names or numbers, as chown takes them.
+  ids = kind: attrs: name: if builtins.match "[0-9]+" name != null then lib.toIntBase10 name
+    else attrs.${name}.${kind} or null;
+  age = config.age;
+  secrets = map (s: {
+    inherit (s) name path symlink mode;
+    file = "${s.file}";
+    uid = ids "uid" config.users.users s.owner;
+    gid = ids "gid" config.users.groups s.group;
+    inherit (s) owner group;
+  }) (lib.filter (s: s.enable) (lib.attrValues age.secrets));
+  agenix = scripts ? agenixInstall;
+  # The same choice as agenix's own mount command.
+  ageTmpfs = !(config.boot.isContainer or false)
+    && lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.4.0";
+
   security = config.security;
   # boot.tmp.useTmpfs supplies tmp.mount directly. As with an fstab
   # mount, create the scratch tree on its final filesystem.
@@ -92,6 +113,20 @@ let
     modprobe = if scripts ? modprobe then "${pkgs.kmod}/bin/modprobe" else null;
     firmware = if scripts ? udevd then "${config.hardware.firmware}/lib/firmware" else null;
     store = config.boot.nixStoreMountOpts;
+    agenix = if !agenix then null else {
+      mount = {
+        device = "none";
+        mountPoint = age.secretsMountPoint;
+        fsType = if ageTmpfs then "tmpfs" else "ramfs";
+        options = [ "nodev" "nosuid" "mode=0751" ] ++ lib.optional ageTmpfs "noswap";
+      };
+      age = age.ageBin;
+      identities = map toString age.identityPaths;
+      secretsDir = toString age.secretsDir;
+      locale = config.i18n.defaultLocale or "C";
+      keys = config.users.groups.keys.gid;
+      secrets = map (s: removeAttrs s [ "owner" "group" ]) secrets;
+    };
     mountPoints = map (fs: fs.mountPoint) (lib.attrValues config.fileSystems)
       ++ map (m: m.where) config.systemd.mounts;
     mounts = map (fs: {
@@ -122,8 +157,10 @@ let
     cp ${./tmpfiles.py} nixos/tmpfiles.py
     cp ${./activation.py} nixos/activation.py
     cp ${../tests/nixos/test_tmpfiles.py} test_tmpfiles.py
+    cp ${./agenix.py} nixos/agenix.py
     cp ${../tests/nixos/test_sysctl.py} test_sysctl.py
-    python3 -m unittest test_tmpfiles test_sysctl
+    cp ${../tests/nixos/test_agenix.py} test_agenix.py
+    PYTHONPATH=nixos python3 -m unittest test_tmpfiles test_sysctl test_agenix
     python3 nixos/activation.py "$spec" "$out"
   '';
 in
@@ -180,8 +217,14 @@ in
     }) users ++ map (g: {
       assertion = g.gid != null;
       message = "Compiled activation requires a fixed GID for ${g.name}.";
-    }) groups ++ lib.concatMap (name: map (d: {
-      assertion = d.file == "${modulesPath}/${known.${name}}" || !hasCode d.value;
+    }) groups ++ lib.concatMap (s: lib.optional (s.uid == null) {
+      assertion = false;
+      message = "Compiled activation can't find the owner '${s.owner}' of agenix secret '${s.name}'. Declare the user or give a numeric ID.";
+    } ++ lib.optional (s.gid == null) {
+      assertion = false;
+      message = "Compiled activation can't find the group '${s.group}' of agenix secret '${s.name}'. Declare the group or give a numeric ID.";
+    }) (lib.optionals agenix secrets) ++ lib.concatMap (name: map (d: {
+      assertion = builtins.elem d.file known.${name} || !hasCode d.value;
       message = "${d.file} added code to compiled activation snippet '${name}'. Remove the added code or disable compiled activation.";
     }) (textDefinitions name)) compiled ++ map (edge: {
       assertion = false;
