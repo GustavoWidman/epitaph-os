@@ -147,6 +147,8 @@
           builtins.unsafeDiscardStringContext (toString kernel.modules);
         imagePackages = [
           pkgs.qemu
+          (pkgs.perl.withPackages (p: [ p.FileSlurp p.JSON ]))
+          pkgs.openssl
           # The unit tests run the same snapshot builder as the image.
           pkgs.python3
           bootAssets
@@ -169,6 +171,7 @@
           export EPITAPH_GLIBC_HEADERS_AARCH64="${nixpkgs.legacyPackages.aarch64-linux.glibc.dev}"
         '';
         imageShellHook = ''
+          export EPITAPH_USERS_SCRIPT="${nixpkgs}/nixos/modules/config/update-users-groups.pl"
           export EPITAPH_OVMF_CODE="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_CODE.fd"
           export EPITAPH_OVMF_VARS="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_VARS.fd"
           # The build of AAVMF in nixpkgs never hears its timer on a GICv3 under

@@ -1,0 +1,205 @@
+//! Run the pinned Perl program in a second tree. Redirect absolute paths
+//! and isolate system lookups so the host's accounts cannot affect IDs.
+
+use super::*;
+use serde_json::{json, Value};
+use std::process::Command;
+
+const FILES: [&str; 10] = [
+    "etc/passwd",
+    "etc/group",
+    "etc/shadow",
+    "etc/subuid",
+    "etc/subgid",
+    "var/lib/nixos/uid-map",
+    "var/lib/nixos/gid-map",
+    "var/lib/nixos/declarative-users",
+    "var/lib/nixos/declarative-groups",
+    "var/lib/nixos/auto-subuid-map",
+];
+
+fn user(name: &str) -> Value {
+    json!({"name":name, "group":"staff", "isSystemUser":false, "description":"José",
+        "home":format!("/home/{name}"), "createHome":true, "homeMode":"0710", "shell":"/bin/sh",
+        "subUidRanges":[], "subGidRanges":[], "autoSubUidGidRange":false})
+}
+
+fn reference(root: &Path) {
+    let source =
+        fs::read_to_string(std::env::var("EPITAPH_USERS_SCRIPT").expect("run in nix develop"))
+            .unwrap();
+    let script = source
+        .replace("\"/etc/", "\"./etc/")
+        .replace("\"/var/lib/", "\"./var/lib/")
+        .replace("getpwuid($uid)", "undef")
+        .replace("getgrgid($gid)", "undef")
+        .replace("getpwnam \"root\"", "0")
+        .replace("getgrnam \"shadow\"", "42")
+        .replace("chown $u->{uid}, $u->{gid}, $u->{home};", "")
+        .replace("chown($uid, $gid, $path)", "1")
+        .replace("make_path($u->{home}", "make_path(\".$u->{home}\"")
+        .replace("! -e $u->{home}", "! -e \".$u->{home}\"")
+        .replace(
+            "oct($u->{homeMode}), $u->{home}",
+            "oct($u->{homeMode}), \".$u->{home}\"",
+        )
+        .replace("system(\"nscd\", \"--invalidate\", $_[0])", "1");
+    fs::write(root.join("stock.pl"), script).unwrap();
+}
+
+fn verify(line: &str, password: &str) {
+    let hash = line.split(':').nth(1).unwrap();
+    let salt = hash.strip_prefix("$6$").unwrap().split('$').next().unwrap();
+    assert_eq!(salt.len(), 8);
+    let output = Command::new("openssl")
+        .args(["passwd", "-6", "-salt", salt, password])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(hash, String::from_utf8(output.stdout).unwrap().trim_end());
+}
+
+#[test]
+fn differential() {
+    let base = std::env::temp_dir().join(format!("activation-accounts-{}", std::process::id()));
+    let native = base.join("native");
+    let stock = base.join("stock");
+    for root in [&stock, &native] {
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(root.join("hash"), "from-file\n").unwrap();
+    }
+    reference(&stock);
+    let run = |spec: &Value, clear: &[(&str, &str)]| {
+        fs::write(stock.join("spec"), spec.to_string()).unwrap();
+        let reference = Command::new("perl")
+            .args(["-w", "stock.pl", "spec"])
+            .current_dir(&stock)
+            .env_remove("NIXOS_ACTION")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&reference.stderr);
+        assert!(reference.status.success(), "{stderr}");
+        let mut problems = vec![];
+        serde_json::from_value::<Spec>(spec.clone())
+            .unwrap()
+            .update(
+                &Output {
+                    root: &native,
+                    chown: |_, _, _| Ok(()),
+                },
+                &mut problems,
+            )
+            .unwrap();
+        for warning in problems {
+            assert!(stderr.contains(&warning), "{warning} missing from {stderr}");
+        }
+        for name in FILES {
+            let actual = native.join(name);
+            let expected = stock.join(name);
+            let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode(&actual), mode(&expected), "{name}");
+            let a = fs::read_to_string(&actual).unwrap();
+            let b = fs::read_to_string(&expected).unwrap();
+            if name == "etc/shadow" && !clear.is_empty() {
+                let normalize = |s: &str| {
+                    let mut result = s.to_string();
+                    for (user, password) in clear {
+                        let row = s
+                            .lines()
+                            .find(|r| r.starts_with(&format!("{user}:")))
+                            .unwrap();
+                        verify(row, password);
+                        result = result.replace(row.split(':').nth(1).unwrap(), "<fresh>");
+                    }
+                    result
+                };
+                assert_eq!(normalize(&a), normalize(&b));
+                // Continue from exactly the same salts on both sides.
+                fs::write(expected, a).unwrap();
+            } else {
+                assert_eq!(a, b, "{name}");
+            }
+        }
+        for u in spec["users"].as_array().unwrap() {
+            let home = u["home"].as_str().unwrap().trim_start_matches('/');
+            if u["createHome"] == true {
+                let mode =
+                    |p: &Path| p.join(home).metadata().unwrap().permissions().mode() & 0o7777;
+                assert_eq!(mode(&native), mode(&stock));
+            }
+        }
+    };
+    // Add one new shadow entry at a time, so even the order of new
+    // entries (Perl hash iteration) can be checked byte for byte.
+    let mut root = user("root");
+    root["uid"] = json!(0);
+    root["createHome"] = json!(false);
+    let mut spec = json!({"mutableUsers":true,"users":[root],"groups":[
+        {"name":"staff","members":["root","root"]},{"name":"shadow","gid":42,"members":[]},
+        {"name":"fixed","gid":999,"members":[]}]});
+    run(&spec, &[]);
+    for dir in [&stock, &native] {
+        fs::write(
+            dir.join("etc/passwd"),
+            "root:*:0:998:old:/root:/old\nlocal:x:1000:800::/local:/sh\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/group"),
+            "shadow:x:42:\nstaff:*:998:root,local\nfixed:x:999:\nmanual:x:800:local\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/shadow"),
+            "local:edited:5:2:3:4:5:6:7\nroot:kept:9::::::\n",
+        )
+        .unwrap();
+    }
+    let mut alice = user("alice");
+    alice["initialPassword"] = json!("initial");
+    alice["expires"] = json!("2028-02-29");
+    alice["autoSubUidGidRange"] = json!(true);
+    spec["users"][0]["shell"] = Value::Null;
+    spec["groups"][0]["members"] = json!(["alice"]);
+    spec["users"].as_array_mut().unwrap().push(alice);
+    run(&spec, &[("alice", "initial")]);
+    spec["users"][1]["initialPassword"] = json!("ignored");
+    spec["users"][1]["uid"] = json!(2000);
+    spec["groups"][0]["gid"] = json!(700);
+    let mut daemon = user("daemon");
+    daemon["isSystemUser"] = json!(true);
+    daemon["initialHashedPassword"] = json!("first");
+    daemon["shell"] = Value::Null;
+    daemon["hashedPasswordFile"] = json!("missing");
+    spec["users"].as_array_mut().unwrap().push(daemon);
+    run(&spec, &[]);
+    spec["users"][1]["uid"] = Value::Null;
+    spec["users"][1]["hashedPasswordFile"] = json!("hash");
+    spec["users"][2]["hashedPassword"] = json!("replaced");
+    spec["users"][0]["password"] = json!("fresh");
+    run(&spec, &[]);
+    spec["mutableUsers"] = json!(false);
+    run(&spec, &[("root", "fresh")]);
+    spec["users"][0]["password"] = Value::Null;
+    spec["users"][1]["name"] = json!("renamed");
+    spec["users"][1]["autoSubUidGidRange"] = json!(false);
+    spec["users"][1]["subUidRanges"] = json!([{"startUid":70000,"count":5}]);
+    spec["users"][1]["subGidRanges"] = json!([{"startGid":80000,"count":6}]);
+    spec["users"].as_array_mut().unwrap().pop();
+    spec["groups"].as_array_mut().unwrap().pop();
+    run(&spec, &[]);
+    spec["mutableUsers"] = json!(true);
+    spec["users"][1]["name"] = json!("alice");
+    spec["users"][1]["autoSubUidGidRange"] = json!(true);
+    run(&spec, &[]);
+    // A retired ID claimed by a fixed account cannot be revived.
+    spec["users"].as_array_mut().unwrap().pop();
+    run(&spec, &[]);
+    let mut fixed = user("fixed");
+    fixed["uid"] = json!(1001);
+    spec["users"].as_array_mut().unwrap().push(fixed);
+    run(&spec, &[]);
+    spec["users"].as_array_mut().unwrap().push(user("alice"));
+    run(&spec, &[]);
+    fs::remove_dir_all(base).unwrap();
+}
