@@ -1,7 +1,7 @@
 //! Apply the JSON used by NixOS's update-users-groups.pl. The order of
 //! declarations matters for allocation, even though the files sort by ID.
 
-use crate::{destination, ensure_dir, invalid, replace};
+use crate::{destination, invalid, replace};
 use serde::Deserialize;
 use sha_crypt::{PasswordHasher, ShaCrypt};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
@@ -97,14 +97,28 @@ impl Output<'_> {
         })
     }
 
-    fn home(&self, user: &User, uid: u32, gid: u32) -> io::Result<()> {
-        let path = destination(self.root, &user.home)?;
-        ensure_dir(&path)?;
-        let home = File::open(path)?;
-        (self.chown)(&home, uid, gid)?;
-        let mode =
-            u32::from_str_radix(&user.home_mode, 8).map_err(|_| invalid("invalid home mode"))?;
-        home.set_permissions(Permissions::from_mode(mode))
+    // Homes may be links to another filesystem. Follow them for the
+    // directory itself, keeping the stricter path checks on file writes.
+    fn home(&self, name: &str, uid: u32, gid: u32, mode: &str, problems: &mut Vec<String>) {
+        let prepare = || -> io::Result<()> {
+            let mode = u32::from_str_radix(if mode.is_empty() { "0" } else { mode }, 8)
+                .map_err(|_| invalid("invalid home mode"))?;
+            let relative = name.strip_prefix('/').ok_or_else(|| invalid(name))?;
+            if relative.is_empty() || relative.split('/').any(|s| s == "..") {
+                return Err(invalid(name));
+            }
+            let path = self.root.join(relative);
+            fs::create_dir_all(&path)?;
+            let home = File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(path)?;
+            (self.chown)(&home, uid, gid)?;
+            home.set_permissions(Permissions::from_mode(mode))
+        };
+        if let Err(e) = prepare() {
+            problems.push(format!("cannot prepare home {name}: {e}"));
+        }
     }
 }
 
@@ -156,16 +170,31 @@ impl Table {
         kind: &'static str,
         path: &'static str,
         id: &'static str,
+        problems: &mut Vec<String>,
     ) -> io::Result<Self> {
         let mut pool = Pool::load(root, &format!("/var/lib/nixos/{}-map", id.to_lowercase()))?;
         let mut current = Map::new();
-        for line in read(root, path)?.lines() {
-            let fields: Vec<_> = line.split(':').map(String::from).collect();
-            if fields.len() != if kind == "group" { 4 } else { 7 } {
-                return Err(invalid(path));
-            }
-            pool.used
-                .insert(fields[2].parse().map_err(|_| invalid(path))?);
+        let width = if kind == "group" { 4 } else { 7 };
+        for (i, line) in read(root, path)?.lines().enumerate() {
+            let mut fields: Vec<_> = line.split(':').take(width).map(String::from).collect();
+            fields.resize(width, String::new());
+            // Perl's int accepts a leading decimal number. Never turn
+            // an unusable ID into an accidental root account.
+            let digits = fields[2]
+                .trim_start()
+                .trim_start_matches('+')
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or_default();
+            let Some(number) = digits.parse::<u32>().ok().filter(|n| *n != u32::MAX) else {
+                problems.push(format!(
+                    "{path}:{}: skipping row without a usable {id}",
+                    i + 1
+                ));
+                continue;
+            };
+            fields[2] = number.to_string();
+            pool.used.insert(number);
             current.insert(fields[0].clone(), fields);
         }
         let declared = read(root, &format!("/var/lib/nixos/declarative-{kind}s"))?
@@ -325,8 +354,13 @@ fn days(date: &str) -> io::Result<String> {
 
 impl Spec {
     fn update(self, out: &Output<'_>, problems: &mut Vec<String>) -> io::Result<()> {
-        let mut groups = Table::load(out.root, "group", "/etc/group", "GID")?;
-        let mut users = Table::load(out.root, "user", "/etc/passwd", "UID")?;
+        if !self.users.iter().any(|u| u.name == "root")
+            || !self.groups.iter().any(|g| g.name == "shadow")
+        {
+            return Err(invalid("missing root account or shadow group"));
+        }
+        let mut groups = Table::load(out.root, "group", "/etc/group", "GID", problems)?;
+        let mut users = Table::load(out.root, "user", "/etc/passwd", "UID", problems)?;
         groups
             .pool
             .used
@@ -376,7 +410,7 @@ impl Spec {
             let uid = users.assign(name, user.uid, user.is_system_user, problems)?;
             let old = users.current.get(name);
             if user.create_home {
-                out.home(user, uid, gid)?;
+                out.home(&user.home, uid, gid, &user.home_mode, problems);
             }
             let password = user.password(out.root, old.is_none(), problems)?;
             let expires = user.expires.as_deref().map(days).transpose()?;
@@ -405,7 +439,10 @@ impl Spec {
         let mut seen = Set::new();
         let old = read(out.root, "/etc/shadow")?;
         for line in old.lines() {
-            let mut fields: Vec<_> = line.split(':').collect();
+            if line.is_empty() {
+                continue;
+            }
+            let mut fields: Vec<_> = line.split(':').take(9).collect();
             let name = fields[0];
             if !users.rows.contains_key(name) {
                 continue;
@@ -456,10 +493,18 @@ fn subordinate(out: &Output<'_>, users: &[User], problems: &mut Vec<String>) -> 
         let name = &user.name;
         let number = |value: Option<u32>| value.map(|n| n.to_string()).unwrap_or_default();
         for r in &user.sub_uid_ranges {
-            uids.push(format!("{name}:{}:{}", number(r.start_uid), number(r.count)));
+            uids.push(format!(
+                "{name}:{}:{}",
+                number(r.start_uid),
+                number(r.count)
+            ));
         }
         for r in &user.sub_gid_ranges {
-            gids.push(format!("{name}:{}:{}", number(r.start_gid), number(r.count)));
+            gids.push(format!(
+                "{name}:{}:{}",
+                number(r.start_gid),
+                number(r.count)
+            ));
         }
         if user.auto_sub_uid_gid_range {
             let previous = pool.previous.get(name).copied();
@@ -488,13 +533,14 @@ fn subordinate(out: &Output<'_>, users: &[User], problems: &mut Vec<String>) -> 
 
 pub(super) fn update(root: &Path, path: &str, problems: &mut Vec<String>) -> io::Result<()> {
     let spec: Spec = serde_json::from_slice(&fs::read(path)?)?;
-    spec.update(
-        &Output {
-            root,
-            chown: |file, uid, gid| fchown(file, Some(uid), Some(gid)),
-        },
-        problems,
-    )
+    let out = Output {
+        root,
+        chown: |file, uid, gid| fchown(file, Some(uid), Some(gid)),
+    };
+    // The two install commands that precede the Perl invocation.
+    out.home("/root", 0, 0, "0700", problems);
+    out.home("/home", 0, 0, "0755", problems);
+    spec.update(&out, problems)
 }
 
 #[cfg(test)]

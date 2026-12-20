@@ -242,8 +242,8 @@ def files(name, compile_step):
 
 def user_files():
     check_accounts(spec["usersSpec"])
-    directory("/root", 0o700)
-    directory("/home")
+    check_mount("/root", late)
+    check_mount("/home", late)
     # Opening the allocation maps creates missing parents. Leave
     # permissions on an existing state directory alone.
     check_mount("/var/lib/nixos", late)
