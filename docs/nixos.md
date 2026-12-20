@@ -123,7 +123,13 @@ On each boot the manager mounts the special filesystems, makes the links in `/ru
 
 For a password supplied at boot, set `users.users.<name>.hashedPasswordFile` to the absolute path of a file containing one hash. It must already be readable when the manager starts. Only its path goes into the manifest. The manager reads it even when the stamp matches and replaces `/etc/shadow` if the contents changed. While the file is missing or holds anything but one hash, the user stays locked and the manager's log says why.
 
-An extra `system.activationScripts` entry fails the build by name. For work that can wait until after `multi-user.target`, list the snippet by name in `boot.epitaph.compiled.afterBoot`. The listed snippets run together once in `epitaph-after-boot.service`, in dependency order. Nothing starting before that target can depend on their effects.
+The manager implements a fixed set of NixOS activation snippets, including `users` and `etc`. Another module can add `deps` to one of these snippets. If it adds code, the build fails and names the file and the snippet. Any text containing a non-whitespace character counts as code, even a shell comment.
+
+An additional `system.activationScripts` entry whose merged text is empty or all whitespace is an ordering anchor. It runs nothing and needs no further configuration. Anything that depends on the anchor also depends on its prerequisites.
+
+For additional snippets with code that can wait until after `multi-user.target`, list their names in `boot.epitaph.compiled.afterBoot`. They run together once in `epitaph-after-boot.service`, in dependency order. Nothing starting before that target can depend on their effects.
+
+Compiled snippets run before the first service starts. If `users` depends on an additional snippet with code, directly or through an anchor, the build fails even if you list that snippet in `afterBoot`. Remove the dependency if it is unnecessary. Otherwise, arrange for the result to be available before activation and remove the dependency, or leave compiled activation off.
 
 Leave compiled activation off, its default, for mutable accounts, the NixOS `/etc` overlay, sysusers, userborn, `boot.postBootCommands` or activation scripts required before services start.
 
