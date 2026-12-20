@@ -42,6 +42,7 @@ dependencies = [
  "epitaph",
  "journal",
  "libc",
+ "serde_json",
  "unit",
 ]
 

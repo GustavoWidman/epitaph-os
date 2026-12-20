@@ -76,7 +76,7 @@ fn set(path: &CString, name: &str, value: &[u8]) -> io::Result<()> {
 }
 
 /// Flag bits from linux/fs.h. '=' replaces just those tmpfiles understands.
-fn flags(file: &File, directory: bool, arg: &str) -> io::Result<()> {
+pub(super) fn flags(file: &File, directory: bool, arg: &str) -> io::Result<()> {
     const FLAGS: [(char, u32); 15] = [
         ('s', 1),
         ('u', 2),

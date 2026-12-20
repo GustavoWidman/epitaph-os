@@ -2,6 +2,8 @@
 //! says.
 
 mod attributes;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions, Permissions};
