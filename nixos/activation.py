@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 
+from sysctl import compile_sysctl
 from tmpfiles import check_mount, compile_rules
 
 spec = json.loads(Path(sys.argv[1]).read_text())
@@ -203,7 +204,9 @@ for entry in persistent + volatile:
         seen.add(entry["path"])
 tmpfiles = compile_rules(Path(spec["etc"]).parent, Path(spec["vendorTmpfiles"]),
                          spec["runtimeTmpfiles"], spec["architecture"], uids, gids, late_mounts)
-plan = dict(version=1, tmpfiles=tmpfiles, persistent=persistent, volatile=volatile, mounts=mounts,
+sysctl = compile_sysctl(Path(spec["etc"]).parent, Path(spec["vendorSysctl"]),
+                        spec["runtimeSysctl"], spec["sysctl"], persistent)
+plan = dict(version=1, sysctl=sysctl, tmpfiles=tmpfiles, persistent=persistent, volatile=volatile, mounts=mounts,
             store=spec["store"], parameters=parameters, shadow=shadow, secrets=secrets,
             systemLinks=["/run/current-system", "/run/booted-system"])
 data = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
