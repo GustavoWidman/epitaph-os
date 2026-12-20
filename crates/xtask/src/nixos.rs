@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::commands::build::{build_service_manager, build_translator};
+use crate::commands::build::{build_service_manager, build_translator, helpers};
 use crate::disk::{write_disk, Size, MIB};
 use crate::initramfs::{add_tests, TestFile};
 use crate::nix_store::{self, closure};
@@ -169,7 +169,9 @@ pub(crate) fn build_machine(
     image: &Path,
     disk_size: Option<u64>,
 ) -> Result<(), String> {
-    let programs = [("init".into(), build_service_manager(target)?)];
+    let init = build_service_manager(target)?;
+    let mut programs = helpers(&init);
+    programs.push(("init".into(), init));
     build_disk(target, image, profile, &programs, Tree::new(), disk_size)
 }
 
