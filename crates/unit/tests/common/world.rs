@@ -53,6 +53,7 @@ pub struct World {
     /// holds.
     pub holds: bool,
     pub devices: Vec<String>,
+    pub device_watches: BTreeMap<UnitId, String>,
     pub pid_files: BTreeMap<String, Pid>,
     pub bus_names: BTreeMap<UnitId, String>,
     pub mounts: Vec<String>,
@@ -106,6 +107,7 @@ impl World {
             finished: Vec::new(),
             holds: true,
             devices: Vec::new(),
+            device_watches: BTreeMap::new(),
             pid_files: BTreeMap::new(),
             bus_names: BTreeMap::new(),
             mounts: Vec::new(),
@@ -278,6 +280,18 @@ impl World {
                 let problem = "no such call".to_string();
                 return Some(Event::Unwatched { unit, problem });
             }
+            Action::WatchPaths { unit, paths }
+                if self.manager.name_of(unit).kind() == unit::name::Kind::Device =>
+            {
+                let path = paths[0].1.clone();
+                let holds = self.devices.contains(&path);
+                self.device_watches.insert(unit, path);
+                return Some(Event::PathChanged {
+                    unit,
+                    holds,
+                    changed: false,
+                });
+            }
             Action::WatchPaths { unit, .. } => {
                 return Some(Event::PathChanged {
                     unit,
@@ -352,7 +366,10 @@ impl World {
             }
             Action::System(action) => self.system.push(format!("{action:?}")),
             Action::ForgetDescriptors { name } => self.forgotten.push(name.to_string()),
-            Action::UnwatchPaths { .. } | Action::MakeDirectory { .. } => {}
+            Action::UnwatchPaths { unit } => {
+                self.device_watches.remove(&unit);
+            }
+            Action::MakeDirectory { .. } => {}
         }
         None
     }
@@ -506,6 +523,15 @@ impl World {
 
     /// Runs until nothing more happens at this time.
     pub fn settle(&mut self) {
+        for (unit, path) in self.device_watches.clone() {
+            if self.devices.contains(&path) {
+                self.event(Event::PathChanged {
+                    unit,
+                    holds: true,
+                    changed: false,
+                });
+            }
+        }
         while self.reap() {}
     }
 

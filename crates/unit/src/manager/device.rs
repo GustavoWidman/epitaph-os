@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Action, Device, Manager, State, UnitId, DEVICE_POLL};
+use super::{Action, Device, Manager, State, UnitId, Watch};
 use crate::config::Dep;
 use crate::load::Files;
 use crate::name::Name;
@@ -37,18 +37,18 @@ impl<F: Files> Manager<F> {
             if unit < first {
                 self.link_device(unit);
             }
-            if let State::Device { look_at, .. } = &mut self.units[unit].state {
-                *look_at = None;
-            }
+            self.unwatch_device(unit);
             changes.push((unit, ready));
         }
         self.link_new(first);
         for (unit, ready) in changes {
             let waiting = self.units[unit].job.is_some() && self.active(unit).is_down();
+            // A device can already be up through its node when udev
+            // supplies SYSTEMD_WANTS for the first time.
+            let early = self.active(unit).is_up() && !previous.contains_key(self.name_of(unit));
             self.device_found(unit, ready);
-            // A waiting job predates the dependencies supplied by udev.
-            // Spontaneous arrivals already pull them in via changed().
-            if waiting && ready {
+            // Spontaneous arrivals already pull in dependencies via changed().
+            if (waiting || early) && ready {
                 self.pull_along(unit);
             }
         }
@@ -96,22 +96,44 @@ impl<F: Files> Manager<F> {
         if self.devices.contains_key(self.name_of(unit)) {
             return;
         }
-        let next = self.clock.monotonic + DEVICE_POLL;
-        if let State::Device { look_at, .. } = &mut self.units[unit].state {
-            *look_at = Some(next);
-        }
         if let Some(path) = self.units[unit].unit.name.path() {
             self.actions.push(Action::FindDevice { unit, path });
         }
     }
 
+    pub(super) fn device_node(&mut self, unit: UnitId, present: bool) {
+        if self.devices.contains_key(self.name_of(unit)) {
+            return;
+        }
+        self.device_found(unit, present);
+        // Paths arms inotify before checking again, closing the race with
+        // creation between the first lookup and the watch.
+        if present || self.units[unit].job.is_none() {
+            return;
+        }
+        if let Some(path) = self.name_of(unit).path() {
+            if let State::Device { watching, .. } = &mut self.units[unit].state {
+                *watching = true;
+            }
+            self.actions.push(Action::WatchPaths {
+                unit,
+                paths: vec![(Watch::Exists, path)],
+            });
+        }
+    }
+
+    pub(super) fn unwatch_device(&mut self, unit: UnitId) {
+        if let State::Device { watching, .. } = &mut self.units[unit].state {
+            if std::mem::take(watching) {
+                self.actions.push(Action::UnwatchPaths { unit });
+            }
+        }
+    }
+
     pub(super) fn device_found(&mut self, unit: UnitId, found: bool) {
         let before = self.active(unit);
-        if let State::Device { present, look_at } = &mut self.units[unit].state {
+        if let State::Device { present, .. } = &mut self.units[unit].state {
             *present = found;
-            if found {
-                *look_at = None;
-            }
         }
         if before != self.active(unit) {
             self.changed(unit, before, true);

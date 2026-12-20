@@ -910,3 +910,106 @@ fn reloading_an_inactive_service_is_invalid_but_the_local_tool_still_gets_failed
         Some((_, _, Some(JobResult::Invalid)))
     ));
 }
+
+#[test]
+fn a_missing_device_wakes_on_creation_without_a_timer() {
+    let mut world = World::new(&[(
+        "dev-late.device.d/wait.conf",
+        "[Unit]\nJobTimeoutSec=infinity",
+    )]);
+    world.start("dev-late.device");
+    let device = world.id("dev-late.device");
+    assert_eq!(world.manager.deadline(), None);
+    assert_eq!(world.device_watches[&device], "/dev/late");
+    world.devices.push("/dev/late".into());
+    world.settle();
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    assert!(world.device_watches.is_empty());
+    assert_eq!(world.state("dev-late.device"), "active (plugged)");
+}
+
+#[test]
+fn a_missing_device_keeps_only_its_job_timeout() {
+    let mut world = World::new(&[("dev-late.device.d/wait.conf", "[Unit]\nJobTimeoutSec=3")]);
+    world.start("dev-late.device");
+    assert_eq!(
+        world.manager.deadline(),
+        Some(world.clock.monotonic + 3 * unit::value::SEC)
+    );
+    world.pass(3.0);
+    assert_eq!(world.last_result(), Some(JobResult::Timeout));
+    assert!(world.device_watches.is_empty());
+    assert_eq!(world.manager.deadline(), None);
+}
+
+#[test]
+fn udev_takes_over_an_outstanding_node_watch() {
+    let mut world = World::new(&[]);
+    world.start("dev-late.device");
+    let unit = world.id("dev-late.device");
+    assert_eq!(world.device_watches[&unit], "/dev/late");
+    let report = |ready| {
+        Event::Udev(
+            [(
+                Name::new("dev-late.device"),
+                Device {
+                    ready,
+                    wants: vec![],
+                },
+            )]
+            .into(),
+        )
+    };
+    world.event(report(false));
+    assert!(world.device_watches.is_empty());
+    world.event(Event::PathChanged {
+        unit,
+        holds: true,
+        changed: false,
+    });
+    assert_eq!(world.state("dev-late.device"), "inactive (dead)");
+    world.event(report(true));
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    world.event(Event::Udev(Default::default()));
+    assert_eq!(world.state("dev-late.device"), "inactive (dead)");
+}
+
+#[test]
+fn udev_supplies_wants_after_an_early_node_start() {
+    let mut world = World::new(&[("probe.service", DAEMON), ("late.service", DAEMON)]);
+    world.devices.push("/dev/disk".into());
+    world.start("dev-disk.device");
+    assert_eq!(world.state("dev-disk.device"), "active (plugged)");
+    let report = |want| {
+        Event::Udev(
+            [(
+                Name::new("dev-disk.device"),
+                Device {
+                    ready: true,
+                    wants: vec![Name::new(want)],
+                },
+            )]
+            .into(),
+        )
+    };
+    world.event(report("probe.service"));
+    world.event(report("late.service"));
+    assert_eq!(world.started, ["probe.service: /daemon"]);
+}
+
+#[test]
+fn canceling_a_device_job_discards_queued_path_events() {
+    let mut world = World::new(&[]);
+    world.start("dev-late.device");
+    let unit = world.id("dev-late.device");
+    let id = world.manager.jobs()[0].id;
+    assert_eq!(world.device_watches[&unit], "/dev/late");
+    world.event(Event::CancelJob { client: 8, id });
+    assert!(world.device_watches.is_empty());
+    world.event(Event::PathChanged {
+        unit,
+        holds: true,
+        changed: false,
+    });
+    assert_eq!(world.state("dev-late.device"), "inactive (dead)");
+}

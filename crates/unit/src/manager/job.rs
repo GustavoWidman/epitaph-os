@@ -1,7 +1,7 @@
 //! Jobs: one change of one unit's state each, run when their ordering lets
 //! them.
 
-use super::{Action, Active, Manager, Refusal, State, UnitId};
+use super::{Action, Active, Manager, Refusal, UnitId};
 use crate::config::{Dep, EmergencyAction, JobMode, Load};
 use crate::load::Files;
 use crate::name::{Kind, Name};
@@ -562,11 +562,7 @@ impl<F: Files> Manager<F> {
         } else {
             self.units[unit].job = None;
             self.units[unit].checking = false;
-            // Only the job needs to poll. It may be canceled or replaced
-            // before the device appears or its timeout elapses.
-            if let State::Device { look_at, .. } = &mut self.units[unit].state {
-                *look_at = None;
-            }
+            self.unwatch_device(unit);
         }
         self.unit_changed(unit);
         self.actions.push(Action::JobRemoved {
