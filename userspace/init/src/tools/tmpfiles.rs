@@ -306,6 +306,26 @@ impl Place {
     }
 }
 
+/// A concurrent creator may win between make_way and the exclusive create.
+/// Only accept the requested kind, without following a substituted symlink.
+/// `None` means another creator made it, so it is not new to this run.
+fn created<T>(
+    result: io::Result<T>,
+    path: &Path,
+    matches: impl FnOnce(&fs::Metadata) -> bool,
+) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && matches(&fs::symlink_metadata(path)?) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 impl Run<'_> {
     fn matches(&self, item: &Item) -> Vec<String> {
         match item.kind.globs() {
@@ -345,13 +365,17 @@ impl Run<'_> {
                         (argument, _) => argument.clone().unwrap_or_default().into_bytes(),
                     };
                     let mode = item.mode.map_or(0o644, |mode| mode.bits);
-                    let mut file = OpenOptions::new()
+                    let opened = OpenOptions::new()
                         .write(true)
-                        .create(true)
-                        .truncate(true)
+                        .create_new(!item.force)
+                        .create(item.force)
+                        .truncate(item.force)
                         .mode(mode)
                         .custom_flags(libc::O_NOFOLLOW)
-                        .open(path)?;
+                        .open(path);
+                    let Some(mut file) = created(opened, path, fs::Metadata::is_file)? else {
+                        return self.adjust(item, path, false, 0o644);
+                    };
                     file.write_all(&contents)?;
                 }
                 self.adjust(item, path, new, 0o644)
@@ -373,9 +397,14 @@ impl Run<'_> {
             Kind::Directory | Kind::EmptiedDirectory => {
                 let place = Place::find(path, true)?;
                 let path = &place.path;
-                let new = self.make_way(item, path, |kind| kind.is_dir())?;
+                let mut new = self.make_way(item, path, |kind| kind.is_dir())?;
                 if new {
-                    fs::DirBuilder::new().mode(0o755).create(path)?;
+                    new = created(
+                        fs::DirBuilder::new().mode(0o755).create(path),
+                        path,
+                        fs::Metadata::is_dir,
+                    )?
+                    .is_some();
                 }
                 self.adjust(item, path, new, 0o755)
             }
@@ -386,18 +415,19 @@ impl Run<'_> {
             Kind::Pipe => {
                 let place = Place::find(path, true)?;
                 let path = &place.path;
-                let new = self.make_way(item, path, |kind| kind.is_fifo())?;
+                let mut new = self.make_way(item, path, |kind| kind.is_fifo())?;
                 if new {
                     let name = c_string(&path.to_string_lossy());
                     // SAFETY: `name` outlives the call.
-                    check(unsafe { libc::mkfifo(name.as_ptr(), 0o644) })?;
+                    let made = check(unsafe { libc::mkfifo(name.as_ptr(), 0o644) });
+                    new = created(made, path, |m| m.file_type().is_fifo())?.is_some();
                 }
                 self.adjust(item, path, new, 0o644)
             }
             Kind::Device { block } => {
                 let place = Place::find(path, true)?;
                 let path = &place.path;
-                let new = self.make_way(item, path, |kind| match block {
+                let mut new = self.make_way(item, path, |kind| match block {
                     true => kind.is_block_device(),
                     false => kind.is_char_device(),
                 })?;
@@ -406,10 +436,13 @@ impl Run<'_> {
                     let (major, minor) = numbers.unwrap_or_default();
                     let kind = if block { libc::S_IFBLK } else { libc::S_IFCHR };
                     let name = c_string(&path.to_string_lossy());
+                    let dev = libc::makedev(major, minor);
                     // SAFETY: `name` outlives the call.
-                    check(unsafe {
-                        libc::mknod(name.as_ptr(), kind | 0o600, libc::makedev(major, minor))
-                    })?;
+                    let made = check(unsafe { libc::mknod(name.as_ptr(), kind | 0o600, dev) });
+                    new = created(made, path, |m| {
+                        m.mode() & libc::S_IFMT == kind && m.rdev() == dev
+                    })?
+                    .is_some();
                 }
                 self.adjust(item, path, new, 0o644)
             }
@@ -432,7 +465,9 @@ impl Run<'_> {
                     }
                     remove_tree(path)?;
                 }
-                symlink(target, path)?;
+                created(symlink(target, path), path, |_| {
+                    fs::read_link(path).is_ok_and(|link| link == Path::new(target))
+                })?;
                 self.adjust(item, path, true, 0o777)
             }
             Kind::Copy => {
@@ -546,23 +581,28 @@ impl Run<'_> {
     /// source ownership unless the rule specifies a replacement.
     fn copy(&mut self, item: &Item, from: &Path, to: &Path) -> io::Result<()> {
         let source = fs::symlink_metadata(from)?;
-        let exists = fs::symlink_metadata(to).is_ok();
-        if exists {
-            if !source.is_dir() || !fs::symlink_metadata(to)?.is_dir() {
-                return Ok(());
-            }
-            if !item.force && fs::read_dir(to)?.next().is_some() {
-                return Ok(());
-            }
-        } else if source.is_symlink() {
-            symlink(fs::read_link(from)?, to)?;
+        // C and C+ both keep existing files. Only merge directories.
+        let made = if source.is_symlink() {
+            symlink(fs::read_link(from)?, to)
         } else if source.is_dir() {
-            fs::DirBuilder::new().mode(0o700).create(to)?;
+            fs::DirBuilder::new().mode(0o700).create(to)
         } else {
-            let mut file = File::create_new(to)?;
-            io::copy(&mut File::open(from)?, &mut file)?;
-        }
+            File::create_new(to)
+                .and_then(|mut file| io::copy(&mut File::open(from)?, &mut file).map(drop))
+        };
+        let exists = match made {
+            Ok(()) => false,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => true,
+            Err(error) => return Err(error),
+        };
         let held = Held::open(to)?;
+        if exists
+            && (!source.is_dir()
+                || !held.metadata()?.is_dir()
+                || !item.force && fs::read_dir(held.path())?.next().is_some())
+        {
+            return Ok(());
+        }
         if source.is_dir() && held.metadata()?.is_dir() {
             for entry in fs::read_dir(from)? {
                 let entry = entry?;
