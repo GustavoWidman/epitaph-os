@@ -67,6 +67,25 @@ fn permissions() {
             .open("/proc/pressure/memory")
             .unwrap()
     };
+    // procfs consumes the last of at most 32 bytes as a terminator.
+    // Both writes leave a 100000 µs window below the 150000 µs threshold.
+    let mut short = open();
+    let padded = format!("some 150000 {:>20}\n", 1000000);
+    for text in ["some 150000 1000000", &padded] {
+        assert_eq!(
+            short.write(text.as_bytes()).unwrap_err().raw_os_error(),
+            Some(EINVAL)
+        );
+    }
+    short.write_all(b"some 1 1\n").unwrap();
+    // Even the root cgroup, which shares the machine counters, takes
+    // the entire write without a trailing newline.
+    OpenOptions::new()
+        .write(true)
+        .open(Group::root().at("memory.pressure"))
+        .unwrap()
+        .write_all(b"some 150000 1000000")
+        .unwrap();
     let mut inherited = open();
     let child = sys::spawn(|| {
         cases::identity::become_user(1000, 1000, &[]);
