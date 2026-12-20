@@ -1708,6 +1708,10 @@ impl Node {
     /// filesystem.
     fn name(&self, name: &[u8], ino: Option<u32>) {
         let mut names = self.names.lock();
+        if let Some(entry) = names.get_mut(name) {
+            *entry = ino;
+            return;
+        }
         let gone = match names.len() >= MAX_NAMES {
             true => core::mem::take(&mut *names),
             false => Names::new(),
@@ -2595,6 +2599,18 @@ impl Node {
         Ok(holes)
     }
 
+    /// The filesystem lock keeps a cached answer current for the caller.
+    /// The writer still checks both entries in the directory at rename.
+    fn named(&self, fs: &Filesystem<Source>, name: &[u8]) -> Result<Option<u32>, Errno> {
+        if let Some(ino) = self.names.lock().get(name).copied() {
+            return Ok(ino);
+        }
+        Ok(fs
+            .lookup(&self.raw(), name)
+            .map_err(report)?
+            .map(|entry| entry.ino))
+    }
+
     /// Writes back the file `old_name` of this directory before a rename
     /// puts it in the place of `new_name` of `target`, so a crash after the
     /// rename finds the old contents or the new, not an empty file. Programs
@@ -2608,9 +2624,8 @@ impl Node {
     ) -> Result<(), Errno> {
         let source = {
             let fs = self.shared.fs.read();
-            let named = |dir: &Node, name| fs.lookup(&dir.raw(), name).map_err(report);
-            match (named(self, old_name)?, named(target, new_name)?) {
-                (Some(source), Some(_)) => source.ino,
+            match (self.named(&fs, old_name)?, target.named(&fs, new_name)?) {
+                (Some(source), Some(_)) => source,
                 _ => return Ok(()),
             }
         };
@@ -3909,27 +3924,28 @@ impl Inode for Node {
         }
         {
             let mut fs = self.shared.fs.write();
-            let moved = fs
-                .lookup(&self.raw(), old_name)
-                .map_err(report)?
-                .ok_or(Errno::ENOENT)?
-                .ino;
-            let other = fs
-                .lookup(&target.raw(), new_name)
-                .map_err(report)?
-                .map(|entry| entry.ino);
+            let moved = self.named(&fs, old_name)?.ok_or(Errno::ENOENT)?;
+            let other = target.named(&fs, new_name)?;
             let replaced = fs
                 .rename(self.ino, old_name, target.ino, new_name, how, now())
                 .map_err(report)?;
-            for ino in [Some(self.ino), Some(target.ino), Some(moved), other]
-                .into_iter()
-                .flatten()
-            {
-                self.shared.refresh(&fs, ino);
+            self.shared.refresh(&fs, self.ino);
+            if target.ino != self.ino {
+                self.shared.refresh(&fs, target.ino);
             }
+            self.shared.refresh(&fs, moved);
             if other != Some(moved) {
-                let left = fs.lookup(&self.raw(), old_name).map_err(report)?;
-                let left = left.map(|entry| entry.ino);
+                if let Some(ino) = other {
+                    self.shared.refresh(&fs, ino);
+                }
+                let left = match mode {
+                    RenameMode::Replace | RenameMode::NoReplace => None,
+                    RenameMode::Exchange => other,
+                    RenameMode::Whiteout { .. } => fs
+                        .lookup(&self.raw(), old_name)
+                        .map_err(report)?
+                        .map(|entry| entry.ino),
+                };
                 self.name(old_name, left);
                 target.name(new_name, Some(moved));
             }
