@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use super::extent::Extent;
-use super::{Attr, NewNode, NodeKind, Rename, Run, XattrSet};
+use super::{Attr, NewNode, NodeKind, Orphans, Rename, Run, XattrSet};
 use crate::inode::{
     inherited_flags, Inode, BLOCK_LEN, CHANGEABLE_FLAGS, EXTENTS_FL, INLINE_DATA_FL,
 };
@@ -212,7 +212,7 @@ impl<S: BlockSource> Filesystem<S> {
         Self::check_name(name)?;
         let mut parent = self.directory(dir)?;
         let mut inode = self.load(ino)?;
-        if inode.links == 0 && !self.state()?.orphans.contains(&ino) {
+        if inode.links == 0 && !self.state()?.orphans.previous.contains_key(&ino) {
             return Err(Error::NotFound);
         }
         if inode.file_type() == FileType::Directory {
@@ -230,7 +230,7 @@ impl<S: BlockSource> Filesystem<S> {
         parent.ctime = now;
         self.write_inode(&parent)?;
         if inode.links == 0 {
-            self.unorphan(ino)?;
+            self.unorphan(&inode)?;
             inode.dtime = 0;
         }
         inode.links += 1;
@@ -896,33 +896,47 @@ impl<S: BlockSource> Filesystem<S> {
     /// the next mount.
     pub fn orphan(&mut self, ino: u32) -> Result<(), Error> {
         let state = self.state()?;
-        if state.orphans.contains(&ino) {
+        if state.orphans.previous.contains_key(&ino) {
             return Ok(());
         }
-        let head = state.orphans.first().copied().unwrap_or(0);
+        let head = state.orphans.head;
         let mut inode = self.load(ino)?;
         inode.dtime = head;
         self.write_inode(&inode)?;
         set32(self.sb_mut()?, 0xE8, ino);
-        self.state()?.orphans.insert(0, ino);
+        let orphans = &mut self.state()?.orphans;
+        orphans.previous.insert(ino, 0);
+        if head != 0 {
+            orphans.previous.insert(head, ino);
+        }
+        orphans.head = ino;
         Ok(())
     }
 
-    /// Takes `ino` off the orphan list if it is on it.
-    fn unorphan(&mut self, ino: u32) -> Result<(), Error> {
-        let state = self.state()?;
-        let Some(at) = state.orphans.iter().position(|&o| o == ino) else {
+    /// Takes a freshly loaded inode off the orphan list if it is on it.
+    fn unorphan(&mut self, inode: &Inode) -> Result<(), Error> {
+        let orphans = &self.state()?.orphans;
+        let Some(&previous) = orphans.previous.get(&inode.ino) else {
             return Ok(());
         };
-        let next = state.orphans.get(at + 1).copied().unwrap_or(0);
-        state.orphans.remove(at);
-        if at == 0 {
+        let next = inode.dtime;
+        if next != 0 && orphans.previous.get(&next) != Some(&inode.ino) {
+            return Err(Error::Corrupt("orphan list"));
+        }
+        if previous == 0 {
             set32(self.sb_mut()?, 0xE8, next);
         } else {
-            let previous = self.state()?.orphans[at - 1];
-            let mut inode = self.load(previous)?;
-            inode.dtime = next;
-            self.write_inode(&inode)?;
+            let mut before = self.load(previous)?;
+            before.dtime = next;
+            self.write_inode(&before)?;
+        }
+        let orphans = &mut self.state()?.orphans;
+        orphans.previous.remove(&inode.ino);
+        if previous == 0 {
+            orphans.head = next;
+        }
+        if next != 0 {
+            orphans.previous.insert(next, previous);
         }
         Ok(())
     }
@@ -936,7 +950,7 @@ impl<S: BlockSource> Filesystem<S> {
         if inode.links != 0 {
             return Err(Error::Invalid);
         }
-        self.unorphan(ino)?;
+        self.unorphan(&inode)?;
         self.erase_inode(&mut inode, now)
     }
 
@@ -952,18 +966,19 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
-    /// The orphan list on disk, head first.
-    pub(crate) fn orphan_chain(&self) -> Result<Vec<u32>, Error> {
-        let mut chain = Vec::new();
-        let mut ino = self.sb.last_orphan;
+    /// Indexes the list on disk, rejecting cycles.
+    pub(super) fn orphan_chain(&self) -> Result<Orphans, Error> {
+        let mut chain = Orphans {
+            head: self.sb.last_orphan,
+            ..Orphans::default()
+        };
+        let mut previous = 0;
+        let mut ino = chain.head;
         while ino != 0 {
-            if ino > self.sb.inodes_count
-                || chain.len() as u32 >= self.sb.inodes_count
-                || chain.contains(&ino)
-            {
+            if ino > self.sb.inodes_count || chain.previous.insert(ino, previous).is_some() {
                 return Err(Error::Corrupt("orphan list"));
             }
-            chain.push(ino);
+            previous = ino;
             ino = self.load(ino)?.dtime;
         }
         Ok(chain)
@@ -972,16 +987,19 @@ impl<S: BlockSource> Filesystem<S> {
     /// Frees the inodes a crash left on the orphan list, or cuts those
     /// that still have links to their size, as Linux does at mount.
     pub(crate) fn release_orphans(&mut self) -> Result<(), Error> {
-        let orphans = self.state()?.orphans.clone();
         let now = self.state()?.now;
-        for ino in orphans {
+        loop {
+            let ino = self.state()?.orphans.head;
+            if ino == 0 {
+                break;
+            }
             let inode = self.load(ino)?;
             if inode.links == 0 {
                 self.release(ino, now)?;
             } else {
                 let mut inode = inode;
                 let size = inode.size;
-                self.unorphan(ino)?;
+                self.unorphan(&inode)?;
                 inode = self.load(ino)?;
                 self.truncate_inode(&mut inode, size)?;
                 inode.dtime = 0;
