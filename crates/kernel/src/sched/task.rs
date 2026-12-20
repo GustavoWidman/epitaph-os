@@ -11,7 +11,11 @@ use ::{
     sched::{Rank, Scheduling},
 };
 
-use super::{cputime::Counter, group::Place, pressure::Stalls};
+use super::{
+    cputime::{Counter, Queued},
+    group::Place,
+    pressure::Stalls,
+};
 use crate::{
     arch::{Context, CurrentArch, TrapFrame},
     mm::stack::KernelStack,
@@ -105,6 +109,8 @@ pub struct Task {
     /// it was another's turn. Only the CPU that runs the task counts.
     waits: AtomicU64,
     turns: AtomicU64,
+    /// Its waits in run queues.
+    pub(super) queued: Queued,
     /// A tick found the task running since it last blocked. Changes under
     /// the lock of the CPU the task is on.
     pub(super) busy: AtomicBool,
@@ -175,6 +181,7 @@ impl Task {
             time: Counter::new(),
             waits: AtomicU64::new(0),
             turns: AtomicU64::new(0),
+            queued: Queued::new(),
             busy: AtomicBool::new(false),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
@@ -207,6 +214,7 @@ impl Task {
             time: Counter::new(),
             waits: AtomicU64::new(0),
             turns: AtomicU64::new(0),
+            queued: Queued::new(),
             busy: AtomicBool::new(false),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),

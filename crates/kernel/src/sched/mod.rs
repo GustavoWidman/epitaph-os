@@ -38,7 +38,7 @@ use core::{
 };
 
 pub use attempt::{attempt, may_wait, patiently};
-pub use cputime::{cpu_times, Sample, Split, TICK};
+pub use cputime::{cpu_times, queue_times, QueueTimes, Sample, Split, TICK};
 pub use group::{set_place, Group, Place, Throttling};
 pub use idle::idle;
 pub(crate) use idle::Idle;
@@ -106,6 +106,9 @@ pub(crate) struct CpuSched {
     /// When this CPU last switched tasks, or last charged the one it runs.
     switched_at: Instant,
     times: cputime::CpuTimes,
+    /// The waits that ended on this CPU: nanoseconds and number.
+    waited: u64,
+    arrivals: u64,
     /// When the next tick is due. It stays as it is from one task to the
     /// next, and goes out when it finds the CPU idle.
     tick: Option<Instant>,
@@ -132,6 +135,8 @@ impl CpuSched {
             leaving: None,
             switched_at: Instant::from_nanos(0),
             times: cputime::CpuTimes::ZERO,
+            waited: 0,
+            arrivals: 0,
             tick: None,
             ticks: 0,
             runs_out: None,
@@ -443,14 +448,15 @@ fn choose_cpu(task: &Task, home: usize) -> usize {
 /// know: it is idle, or is to switch to the task sooner than its timer comes.
 fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     let mut sched = cpu.sched.lock();
+    let now = time::now();
     task.set_cpu(cpu.id);
     task.set_state(State::Runnable);
+    task.queued.wait(now);
     let was_empty = !sched.waits();
     let (rank, running) = (task.rank(), cpu.rank());
     match (running == Rank::NOTHING, was_empty) {
         (true, true) => pressure::queued_on_idle(&task),
         (idle, _) => {
-            let now = time::now();
             if idle && pressure::kept() {
                 // The task that woke this CPU need not be the one it runs first.
                 if let Some(woke) = sched.find_waiting(pressure::uncounted) {
@@ -814,6 +820,13 @@ fn switch(yields: bool) {
             (!next_idle).then_some(&*next),
         );
         pressure::switched(cpu.id, from, left, to, now);
+        if prev_state == State::Running && !prev_idle {
+            // Runnable still: it waits from now, here or on another CPU.
+            prev.queued.wait(now);
+        }
+        if !next_idle {
+            sched.arrive(&next, now);
+        }
     }
     let save = prev.saved_sp();
     let next = Arc::into_raw(next);

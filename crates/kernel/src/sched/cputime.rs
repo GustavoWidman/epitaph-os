@@ -118,6 +118,65 @@ impl Counter {
     }
 }
 
+/// The waits of a task in run queues, as Linux's `sched_info` counts them
+/// for `/proc/<pid>/schedstat`: when the task joined a queue, how long it
+/// waited in all, and how many times it came to run after a wait. Written
+/// under the lock of the CPU whose queue has the task; read without one.
+pub(super) struct Queued {
+    /// When the task joined a queue, or zero while it does not wait.
+    since: AtomicU64,
+    delay: AtomicU64,
+    runs: AtomicU64,
+}
+
+impl Queued {
+    pub(super) const fn new() -> Queued {
+        Queued {
+            since: AtomicU64::new(0),
+            delay: AtomicU64::new(0),
+            runs: AtomicU64::new(0),
+        }
+    }
+
+    /// The task waits from `now`, unless it waits already: a move to
+    /// another CPU's queue does not start its wait again.
+    pub(super) fn wait(&self, now: Instant) {
+        if self.since.load(Ordering::Relaxed) == 0 {
+            self.since.store(now.as_nanos().max(1), Ordering::Relaxed);
+        }
+    }
+
+    /// The task comes to run at `now`, and how long it waited if it did.
+    fn ends(&self, now: Instant) -> Option<u64> {
+        let since = self.since.load(Ordering::Relaxed);
+        if since == 0 {
+            return None;
+        }
+        self.since.store(0, Ordering::Relaxed);
+        let waited = now.as_nanos().saturating_sub(since);
+        Counter::bump(&self.delay, waited);
+        Counter::bump(&self.runs, 1);
+        Some(waited)
+    }
+
+    /// Nanoseconds waited and the runs that ended a wait.
+    pub(super) fn sample(&self) -> (u64, u64) {
+        (
+            self.delay.load(Ordering::Relaxed),
+            self.runs.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// What `/proc/schedstat` says of a CPU: nanoseconds it ran tasks, and the
+/// waits that ended on it, in nanoseconds and in number.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QueueTimes {
+    pub ran: u64,
+    pub waited: u64,
+    pub runs: u64,
+}
+
 /// What a CPU did since it came up, in nanoseconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CpuTimes {
@@ -160,6 +219,14 @@ impl CpuSched {
         }
     }
 
+    /// `next` comes to run on this CPU at `now`, ending its wait.
+    pub(super) fn arrive(&mut self, next: &Task, now: Instant) {
+        if let Some(waited) = next.queued.ends(now) {
+            self.waited += waited;
+            self.arrivals += 1;
+        }
+    }
+
     /// The tick, if it is due: `user` says whether it came in user mode.
     /// Reports whether it hit a task.
     pub(super) fn tick(&mut self, current: &Task, now: Instant, user: bool) -> bool {
@@ -197,6 +264,20 @@ pub fn cpu_times(cpu: &PerCpu) -> CpuTimes {
     times
 }
 
+/// What `cpu` ran and how long tasks waited for it, until now.
+pub fn queue_times(cpu: &PerCpu) -> QueueTimes {
+    let sched = cpu.sched.lock();
+    let mut ran = sched.times.busy().total();
+    if !sched.is_idle(cpu.current.load(Ordering::Relaxed)) {
+        ran += sched.since_switch();
+    }
+    QueueTimes {
+        ran,
+        waited: sched.waited,
+        runs: sched.arrivals,
+    }
+}
+
 impl CpuSched {
     fn since_switch(&self) -> u64 {
         time::now()
@@ -226,5 +307,11 @@ impl Task {
     /// ago or less. Takes no lock.
     pub fn time_charged(&self) -> Sample {
         self.time.sample()
+    }
+
+    /// Nanoseconds the task waited in run queues, and how many times it
+    /// came to run after a wait.
+    pub fn queue_waits(&self) -> (u64, u64) {
+        self.queued.sample()
     }
 }
