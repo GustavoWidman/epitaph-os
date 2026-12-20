@@ -42,3 +42,15 @@ check '"__SEQNUM":"[0-9][0-9]*"'
 check '^-- cursor: '
 cursor=$(sed -n 's/^-- cursor: //p' /tmp/said)
 grep -Fq "\"__CURSOR\":\"$cursor\"" /tmp/said || { cat /tmp/said; exit 1; }
+
+# The sysinit mounts depend on both sysfs paths and kernel support.
+for unit in sys-kernel-config.mount sys-kernel-debug.mount sys-kernel-tracing.mount dev-hugepages.mount systemd-sysctl.service; do
+    if [ "$(systemctl show -P ActiveState "$unit")" != active ]; then
+        systemctl status "$unit" --no-pager
+        exit 1
+    fi
+done
+journalctl -b -u systemd-sysctl.service --no-pager > /tmp/said || exit 1
+if grep -Ei 'No such file or directory|ENOENT' /tmp/said; then
+    exit 1
+fi
