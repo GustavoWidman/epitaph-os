@@ -153,6 +153,16 @@ boot.epitaph.compiled.keepUnits = [ "systemd-repart.socket" ];
 
 Naming any member retains its whole group. Use the template name for an instantiated service. The build checks the installed fragments, drop-ins and dependency links for references to suppressed units and names both ends of a broken dependency. Ordering alone (`Before=` or `After=`) does not require a unit to be installed. The check cannot see runtime requests, such as a program invoking `systemd-ask-password` without a terminal. Keep `systemd-ask-password-console.path` for that case.
 
+### Service scripts
+
+With compiled activation, the build replaces simple NixOS service scripts with ordinary systemd command lines. For example, `systemctl cat nginx.service` shows `ExecStartPre=` running the same `nginx -t` check directly. The build rewrites the system unit directory after NixOS assembles its links and before it goes into `/etc`. The unit snapshot, dependency check and both service managers see the same files. See `/run/current-system/epitaph-unit-scripts` for each wrapper that still runs under Bash and the reason it stayed.
+
+The build recognizes the plain and strict NixOS wrappers for `script`, `preStart`, `postStart`, `reload`, `preStop` and `postStop`. It accepts literal commands separated by newlines or semicolons, comments, blank lines and a final `exec`. Quoted arguments can contain spaces. Shell expansion, redirects, pipelines, assignments and builtins other than `true`, `:` and that final `exec` keep the wrapper. Executables must be in the unit tree's store closure. A bare name needs a fixed `PATH` in the unit's `Environment=`, with only store directories through the first match. A file or inherited variable that can change that search keeps the wrapper.
+
+Only `Type=oneshot` can have several start commands. Each phase stops at the first failure, as with `set -e`. A wrapper with multiple commands stays intact if `-` or `SuccessExitStatus=` could let the next command run after a failure. Empty phases disappear. If this would leave a service without a required start command, the unit runs the store's `true` instead.
+
+For a single final `exec`, Bash already replaces itself with the program. For an ordinary simple or exec service, `MainPID` now identifies the program directly. A stop under the default `KillMode=control-group` still signals the program and its descendants. Signals sent to the main PID alone now reach the program directly, and the manager can observe a terminating signal directly instead of a shell exit status. The build keeps the Bash parent for `KillMode=process`, `mixed` or `none` and for service types that use a startup protocol, unless the script already replaces itself. A oneshot with several commands has a new main PID for each command.
+
 ### Firewall
 
 Compiled activation enables `networking.nftables.enable`. The generation's `epitaph-firewall/ruleset.nft` comes from the NixOS nftables module. It includes the firewall's `inet nixos-fw` table when the firewall is enabled, the enabled `networking.nftables.tables` and `networking.nftables.ruleset`. On Linux build hosts the usual NixOS ruleset check runs by default. Other hosts can check the structure of the generated file but cannot run the Linux Kernel Library check.
