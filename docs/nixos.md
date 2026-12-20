@@ -175,6 +175,16 @@ Only `Type=oneshot` can have several start commands. Each phase stops at the fir
 
 For a single final `exec`, Bash already replaces itself with the program. For an ordinary simple or exec service, `MainPID` now identifies the program directly. A stop under the default `KillMode=control-group` still signals the program and its descendants. Signals sent to the main PID alone now reach the program directly, and the manager can observe a terminating signal directly instead of a shell exit status. The build keeps the Bash parent for `KillMode=process`, `mixed` or `none` and for service types that use a startup protocol, unless the script already replaces itself. A oneshot with several commands has a new main PID for each command.
 
+### Boot-time sysctl
+
+Compiled activation resolves `sysctl.d` files in filename order. For each basename the first file wins in `/etc/sysctl.d`, `/run/sysctl.d`, `/usr/local/lib/sysctl.d`, `/usr/lib/sysctl.d` and the systemd package’s `lib/sysctl.d`. A link to `/dev/null` masks the name. NixOS puts `boot.kernel.sysctl` in `60-nixos.conf`.
+
+PID 1 applies the settings when the first transaction reaches `systemd-sysctl.service`, after the coredump socket and module loading jobs. The last assignment to a key wins. If the first separator is a dot, dots and slashes exchange places. PID 1 expands globs against the current `/proc/sys`. An explicit key or a line such as `-net.ipv4.conf.all.rp_filter` excludes that key from glob writes. Use `[!a]` inside a glob to match a character other than `a`. A leading `-` on an assignment ignores write failures. Missing keys produce warnings, and permission or read-only errors are logged at debug level. Other errors fail the unit after the remaining writes have been tried.
+
+On success the service is active (exited) with `ExecMainPID=0`. A manual restart, a generation switch that changes the files and udev’s per-interface calls use the packaged `systemd-sysctl`. If PID 1 finds a local configuration file or cannot verify the installed inputs, the boot job runs that command too.
+
+An unsupported line fails the build with its filename and line number. To defer a file, set `boot.epitaph.compiled.runtimeSysctl = [ "local.conf" ];`. The compiler still checks the other files. A deferred file can override a setting or exclude a glob match in another file, so the boot job runs the packaged command once on the whole configuration.
+
 ### Boot-time tmpfiles
 
 The generation compiler reads the system's `tmpfiles.d` files in filename order. For each name the first file wins in `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` and the systemd package's `lib` directory. A link to `/dev/null` masks a lower-priority file. NixOS collects package rules and `systemd.tmpfiles.rules` under `/etc/tmpfiles.d`. Only files supplied by the generation are available at build time. Files written later under `/run` or added by hand do not change the compiled plan.
@@ -319,6 +329,8 @@ The sandbox costs a start little. From the fork to the program, the best of four
 `services::bench` measures them.
 
 `cargo test -p unit --test nixos` with `NIXOS_UNITS` set to the `etc/systemd/system` of a built system loads every unit file in it, fails on a key the manager does not know, and prints those it does not apply.
+
+Run `bash tests/nixos/sysctl.sh` to check strict sysctl builds and the runtime exception. Set `NIXOS_SYSCTL` to a colon-separated list of compiled test profiles and run `cargo test -p activation --test sysctl -- --nocapture` to compare the resulting scratch trees with the values expected from systemd’s rules.
 
 On Linux, set `NIXOS_TMPFILES` to a colon-separated list of built system profiles and run `cargo test --manifest-path userspace/init/Cargo.toml compiled_tmpfiles -- --nocapture`. The comparison needs root to change owners and `systemd-tmpfiles` on PATH. It runs both implementations twice on separate scratch trees in `/dev/shm` and compares file types, modes, owners, contents and link targets. Run `bash tests/nixos/tmpfiles.sh` to check strict builds and runtime exceptions.
 
