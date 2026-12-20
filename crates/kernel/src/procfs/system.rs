@@ -1388,13 +1388,20 @@ fn stat() -> String {
         let _ = writeln!(out, "cpu{id} {user} 0 {system} {idle} 0 0 0 0 0 0");
     }
     crate::irq::count::stat(&mut out, false);
+    let switches: u64 = online
+        .iter()
+        .filter_map(percpu::get)
+        .map(sched::context_switches)
+        .sum();
+    let tasks = sched::load::tasks();
     let _ = write!(
         out,
-        "ctxt 0\n\
+        "ctxt {switches}\n\
          btime {boot}\n\
          processes {processes}\n\
-         procs_running 1\n\
-         procs_blocked 0\n"
+         procs_running {}\n\
+         procs_blocked {}\n",
+        tasks.runnable, tasks.waiting_for_io
     );
     crate::irq::count::stat(&mut out, true);
     out
@@ -1415,15 +1422,18 @@ fn uptime() -> String {
     )
 }
 
+/// The load averages, then the tasks that run or wait to run out of all
+/// threads, kernel threads included, and the last process id given out.
 fn loadavg() -> String {
-    let mut count = 0;
-    process::for_each(|_| count += 1);
+    let runnable = sched::load::tasks().runnable;
+    let threads = sched::load::threads();
     let last = process::current()
         .process()
         .pid_ns()
         .last()
         .unwrap_or_else(process::pid::last);
-    format!("0.00 0.00 0.00 1/{count} {last}\n")
+    let loads = sched::load::averages();
+    format!("{loads} {runnable}/{threads} {last}\n")
 }
 
 fn version() -> String {

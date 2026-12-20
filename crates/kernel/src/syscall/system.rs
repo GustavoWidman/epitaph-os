@@ -14,7 +14,7 @@ use crate::{
     mm,
     namespace::{Clock, Name, UtsNs, NAME_MAX},
     process::{self, persona},
-    procfs, random, uaccess,
+    procfs, random, sched, uaccess,
 };
 
 const GRND_NONBLOCK: u32 = 1;
@@ -96,7 +96,8 @@ pub fn sysinfo(buf: u64) -> Result {
     info.uptime = Clock::Boottime.now().as_nanos().div_ceil(1_000_000_000) as i64;
     info.totalram = stats.total_bytes;
     info.freeram = stats.free_bytes;
-    info.procs = process::count() as u16;
+    info.loads = sched::load::averages().sysinfo();
+    info.procs = sched::load::threads() as u16;
     info.mem_unit = 1;
     uaccess::write(buf, &info)?;
     Ok(0)
