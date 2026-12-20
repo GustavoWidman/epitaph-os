@@ -107,8 +107,8 @@ fn mac(attributes: &Attributes) -> Result<Option<Mac>> {
     }
 }
 
-/// The link `index` names, or the attribute `IFLA_IFNAME` when it is not
-/// positive: `EINVAL` when neither does.
+/// The link by index, then by name. Linux looks up both name attributes
+/// in the same namespace, even on links with only a primary name.
 fn find<'a>(
     config: &'a Config,
     index: i32,
@@ -117,8 +117,16 @@ fn find<'a>(
     if index > 0 {
         return config.link(index as u32).ok_or(Errno::ENODEV);
     }
-    let name = attributes.string(ifla::IFNAME).ok_or(Errno::EINVAL)?;
-    if name.len() >= NAME_SIZE {
+    let (name, limit) = if let Some(name) = attributes.string(ifla::IFNAME) {
+        (name, NAME_SIZE)
+    } else {
+        const ALTIFNAMSIZ: usize = 128;
+        (
+            attributes.string(ifla::ALT_IFNAME).ok_or(Errno::EINVAL)?,
+            ALTIFNAMSIZ,
+        )
+    };
+    if name.len() >= limit {
         return Err(Errno::ERANGE);
     }
     config.link_named(name).ok_or(Errno::ENODEV)

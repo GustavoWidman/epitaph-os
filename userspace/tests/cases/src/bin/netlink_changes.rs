@@ -49,6 +49,7 @@ const ROUNDS: u64 = 1000;
 fn main() {
     let lo = if_index("lo");
     let fd = open(0);
+    alternate_name(&fd, lo);
     mtu(&fd, lo);
     down_and_up(&fd, lo);
     secondaries(&fd, lo);
@@ -62,6 +63,31 @@ fn main() {
         EPROTONOSUPPORT,
         "a netlink socket of protocol 99",
     );
+}
+
+/// A lookup by alternate name can also find the primary name. A name
+/// that does not exist is distinct from a request with no name or index.
+fn alternate_name(fd: &OwnedFd, lo: c_int) {
+    const IFLA_ALT_IFNAME: u16 = 53;
+    let fixed = ifinfomsg(AF_UNSPEC as u8);
+    Request::new(RTM_GETLINK, 0, 1, &fixed)
+        .attr(IFLA_ALT_IFNAME, b"lo\0")
+        .send(fd);
+    let links = receive(fd);
+    let [link] = &links[..] else {
+        fail("expected one link by alternate name");
+    };
+    if link.kind != RTM_NEWLINK || link.body[4..8] != lo.to_ne_bytes() {
+        fail("alternate name did not find lo");
+    }
+    let missing = Request::new(RTM_GETLINK, NLM_F_ACK, 2, &fixed)
+        .attr(IFLA_ALT_IFNAME, b"missing-interface\0");
+    let code = ask(fd, missing, RTM_GETLINK, 2);
+    if code != -ENODEV {
+        fail(format!(
+            "missing alternate name gave {code}, expected -ENODEV"
+        ));
+    }
 }
 
 /// `request` done, or the test failed.
