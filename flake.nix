@@ -194,14 +194,14 @@
         '';
       in {
         packages = {
-          nixos-x86_64 = tested system "x86_64" [ ./nixos/epitaph.nix ];
-          nixos-aarch64 = tested system "aarch64" [ ./nixos/epitaph.nix ];
+          nixos-x86_64 = tested system "x86_64" [ ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
+          nixos-aarch64 = tested system "aarch64" [ ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
           nixos-x86_64-systemd = tested system "x86_64" [ ];
           nixos-aarch64-systemd = tested system "aarch64" [ ];
           nixos-x86_64-server = tested system "x86_64" [ ./nixos/server.nix ];
-          nixos-x86_64-server-epitaph = tested system "x86_64" [ ./nixos/server.nix ./nixos/epitaph.nix ];
+          nixos-x86_64-server-epitaph = tested system "x86_64" [ ./nixos/server.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
           nixos-aarch64-server = tested system "aarch64" [ ./nixos/server.nix ];
-          nixos-aarch64-server-epitaph = tested system "aarch64" [ ./nixos/server.nix ./nixos/epitaph.nix ];
+          nixos-aarch64-server-epitaph = tested system "aarch64" [ ./nixos/server.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
           # The standalone commands at the start of ipset's test files,
           # before the checks that need its host scripts and reference dumps.
           ipset-tests = pkgs.runCommand "ipset-tests" { } ''
