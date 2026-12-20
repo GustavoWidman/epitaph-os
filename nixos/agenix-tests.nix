@@ -7,19 +7,22 @@ let
     sha256 = "sha256-yPlK2RCDORlzdflKxIudPZ1fspEGTvHxrdUl54R1mOk=";
   };
   fixtures = pkgs.runCommandLocal "agenix-test-secrets" {
-    nativeBuildInputs = with pkgs.buildPackages; [ age openssl ];
+    nativeBuildInputs = with pkgs.buildPackages; [ age openssh openssl ];
   } ''
     mkdir "$out"
     cd "$out"
     touch empty
     age-keygen -o x25519 2>/dev/null
     age-keygen -pq -o pq 2>/dev/null
+    ssh-keygen -q -t ed25519 -N "" -C agenix-test -f ssh
     seal() { age -r "$(age-keygen -y "$1")" -o "$2.age"; }
     printf 'default secret' | seal x25519 default
     printf 'copied secret' | seal pq copied
     printf 'linked secret' | seal x25519 linked
     printf 'owned secret' | seal pq owned
     openssl passwd -6 -salt agenix secret | seal x25519 password
+    # Only age reads an SSH key, so this one is decrypted by age.
+    printf 'ssh secret' | age -R ssh.pub -o ssh.age
   '';
   secret = name: extra: { file = "${fixtures}/${name}.age"; } // extra;
 
@@ -69,7 +72,7 @@ in
 
   system.checks = lib.mkIf compiled (builtins.seq tests [ ]);
 
-  age.identityPaths = [ "${fixtures}/empty" "${fixtures}/x25519" "${fixtures}/pq" ];
+  age.identityPaths = [ "${fixtures}/empty" "${fixtures}/x25519" "${fixtures}/pq" "${fixtures}/ssh" ];
   age.secrets = {
     default = secret "default" { };
     copied = secret "copied" {
@@ -83,6 +86,7 @@ in
       mode = "0440";
     };
     password = secret "password" { };
+    ssh = secret "ssh" { };
   };
   users.groups.agenix-test.gid = 1100;
   users.users.agenix-owner = {

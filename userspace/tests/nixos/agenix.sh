@@ -28,5 +28,11 @@ test "$(readlink /var/lib/agenix-test/linked)" = /run/agenix/linked
 test "$(cat /var/lib/agenix-test/linked)" = "linked secret"
 test "$(owners /run/agenix.d/1/owned)" = 440:agenix-owner:agenix-test
 test "$(cat /run/agenix/owned)" = "owned secret"
+test "$(cat /run/agenix/ssh)" = "ssh secret"
+test "$(owners /run/agenix.d/1/ssh)" = 400:root:root
 test "$(sed -n 's/^agenix-login:\([^:]*\):.*/\1/p' /etc/shadow)" = "$(cat /run/agenix/password)"
 test -z "$(find /run/agenix.d /var/lib/agenix-test -name '*.tmp')"
+# The compiled disk decrypts with the helper beside the manager.
+if [ "$(cat /etc/test-suite)" = nixos ]; then
+    test -x /usr/lib/epitaph/agenix-decrypt
+fi
