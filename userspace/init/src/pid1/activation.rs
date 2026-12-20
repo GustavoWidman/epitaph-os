@@ -5,6 +5,7 @@ use super::Init;
 use crate::sys;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use unit::mount;
@@ -115,10 +116,13 @@ fn save_fallback() -> io::Result<()> {
 
 fn apply(system: &Path, path: &Path, problems: &mut Vec<String>) -> io::Result<()> {
     let manifest = fs::read_to_string(path)?;
-    let (digest, plan) = activation::parse(&manifest)?;
-    // The disk initramfs mounts the root read-write and moves the early
-    // filesystems here. Remount those in place so their contents survive.
-    let info = fs::read_to_string("/proc/self/mountinfo")?;
+    let (digest, mut plan) = activation::parse(&manifest)?;
+    // A direct boot starts with devtmpfs alone. Mount proc first so we
+    // can remount /dev in place and keep the console and device nodes.
+    let mut info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    if info.is_empty() {
+        plan.mounts.sort_by_key(|fs| fs.mount_point != "/proc");
+    }
     for fs in &plan.mounts {
         let path = &fs.mount_point;
         let mut options = options(&fs.options)?;
@@ -132,6 +136,22 @@ fn apply(system: &Path, path: &Path, problems: &mut Vec<String>) -> io::Result<(
         }
         sys::mount(&fs.device, path, &fs.fs_type, options.flags, &options.data)
             .map_err(|e| io::Error::new(e.kind(), format!("mount {path}: {e}")))?;
+        if path == "/proc" && info.is_empty() {
+            info = fs::read_to_string("/proc/self/mountinfo")?;
+        }
+    }
+    // Shell process substitution and scripts use these devtmpfs links.
+    for (target, link) in [
+        ("/proc/self/fd", "/dev/fd"),
+        ("fd/0", "/dev/stdin"),
+        ("fd/1", "/dev/stdout"),
+        ("fd/2", "/dev/stderr"),
+    ] {
+        if let Err(error) = symlink(target, link) {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
     }
     for (path, value) in &plan.parameters {
         if Path::new(path).try_exists()? {
