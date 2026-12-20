@@ -1,6 +1,16 @@
 # Fixed identities for the two machines that boot the manager directly.
-{ config, lib, ... }:
+{ config, extendModules, lib, pkgs, ... }:
 let
+  # Only build the two unit directories. Evaluating another toplevel
+  # would include this check again. Keep the fixtures independent of
+  # any units the booted test machine itself asks to keep.
+  units = keepUnits: extra:
+    let
+      machine = extendModules {
+        modules = [ { boot.epitaph.compiled.keepUnits = lib.mkForce keepUnits; } extra ];
+      };
+    in machine.config.environment.etc."systemd/system".source;
+
   accounts = {
     nscd = 901;
     sshd = 902;
@@ -14,6 +24,26 @@ let
 in
 {
   boot.epitaph.compiled.enable = true;
+  system.checks = lib.mkIf config.boot.epitaph.compiled.enable [
+    (pkgs.runCommandLocal "test-compiled-units" { } ''
+      cd ${units [ ] { }}
+      for unit in systemd-repart.socket systemd-repart@.service systemd-pcrlock.socket \
+        systemd-tpm2-setup.service systemd-ask-password-console.path systemd-factory-reset.socket \
+        sockets.target.wants/systemd-repart.socket sysinit.target.wants/systemd-tpm2-setup.service
+      do
+        test ! -e "$unit" && test ! -L "$unit" || { echo "unexpected $unit"; exit 1; }
+      done
+      test -f systemd-journal-flush.service
+      test -f systemd-machined.service
+      cd ${units [ "systemd-repart.socket" ] { systemd.tpm2.enable = true; }}
+      test -f sockets.target.wants/systemd-repart.socket
+      test -f systemd-repart@.service
+      test -f sysinit.target.wants/systemd-tpm2-setup.service
+      test -f systemd-pcrlock.socket
+      touch "$out"
+    '')
+  ];
+
   users.mutableUsers = false;
   # The test machines have no password login.
   users.allowNoPasswordLogin = true;
