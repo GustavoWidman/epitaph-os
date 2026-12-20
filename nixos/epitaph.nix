@@ -64,7 +64,7 @@ let
     '';
 in
 {
-  imports = [ ./activation.nix ];
+  imports = [ ./activation.nix ./firewall.nix ];
 
   options.boot.epitaph.translator.enable = lib.mkOption {
     type = lib.types.bool;

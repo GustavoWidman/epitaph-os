@@ -1,4 +1,4 @@
-# The firewall of iptables, which the system started, and that of nftables let
+# The firewalls of iptables and nftables let
 # another machine in at the open ports only. The other machine is a network
 # namespace at the end of a wire.
 exec 2>&1
@@ -34,6 +34,14 @@ guards() {
     ping -c 1 -W 2 10.91.0.2 > /dev/null || fail "$1: the answer to a ping is lost"
 }
 
+compiled() { [ "$(cat /etc/test-suite)" = nixos ]; }
+if compiled; then
+    systemctl is-active nftables
+    guards "nftables at boot"
+    systemctl stop nftables
+    connects 8081 "$over" || fail "the firewall outlived nftables.service"
+    systemctl start firewall
+fi
 systemctl is-active firewall || { journalctl -u firewall --no-pager; exit 1; }
 guards iptables
 systemctl stop firewall
@@ -47,3 +55,8 @@ guards nftables
 nft delete table inet nixos-fw
 systemctl start firewall
 guards "iptables, started again"
+if compiled; then
+    systemctl stop firewall
+    systemctl start nftables
+    guards "nftables, started again"
+fi

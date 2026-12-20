@@ -1,29 +1,31 @@
 //! On a compiled disk /init names this executable directly. The profile
 //! selects both the manifest and the generation the /run links point at.
 
+use super::Init;
 use crate::sys;
 use std::fs;
-use std::io;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use unit::mount;
+use unit::name::Name;
 
 const STORE: &str = "/nix/store";
 
-/// Applies the manifest named on the command line, if one is. What went
-/// wrong is told, not fatal: the manager still mounts what it needs and
-/// starts the services, and the next boot tries again without a stamp.
-pub fn activate() -> Vec<String> {
-    let mut problems = Vec::new();
-    if let Err(error) = apply(&mut problems) {
-        problems.push(format!("cannot activate the system: {error}"));
-    }
-    problems
+const DELETIONS: &str = "/run/nftables/deletions.nft";
+
+pub(super) struct Firewall {
+    directory: PathBuf,
+    child: io::Result<Child>,
 }
 
-fn apply(problems: &mut Vec<String>) -> io::Result<()> {
+/// Apply the manifest and load the firewall from the same generation.
+/// A failed installation is retried on the next boot. Still attempt the
+/// firewall, since it decides whether it is safe to start units.
+pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Firewall>> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some("--epitaph-activation".as_ref()) {
-        return Ok(());
+        return Ok(None);
     }
     let path = args
         .next()
@@ -32,6 +34,86 @@ fn apply(problems: &mut Vec<String>) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("missing system profile"))?;
     let system = fs::canonicalize(profile)?;
+    if let Err(error) = apply(&system, Path::new(&path), problems) {
+        problems.push(format!("cannot activate the system: {error}"));
+    }
+    let directory = system.join("epitaph-firewall");
+    let child = load(&directory, "ruleset.nft");
+    // Preserve the current generation's cleanup for the first reload.
+    if let Err(error) = save_deletions(&directory) {
+        problems.push(format!("cannot save nftables deletions: {error}"));
+    }
+    Ok(Some(Firewall { directory, child }))
+}
+
+fn load(directory: &Path, file: &str) -> io::Result<Child> {
+    Command::new(directory.join("nft"))
+        .arg("-f")
+        .arg(directory.join(file))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+impl Init {
+    /// Called before the event loop can reap any children. wait_with_output
+    /// drains both pipes even when one fills before the other.
+    fn wait_firewall(&mut self, name: &Name, child: io::Result<Child>) -> io::Result<()> {
+        let output = child?.wait_with_output()?;
+        for (priority, bytes) in [(6, output.stdout), (3, output.stderr)] {
+            for line in String::from_utf8_lossy(&bytes).lines() {
+                self.log.say(Some(name), priority, line);
+            }
+        }
+        if !output.status.success() {
+            return Err(io::Error::other(format!("nft: {}", output.status)));
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_firewall(&mut self, pending: Firewall) -> io::Result<()> {
+        let name = Name::new("nftables.service");
+        let result = self.wait_firewall(&name, pending.child);
+        if !self.manager.completed_oneshot(&name, result.is_ok()) {
+            self.log
+                .say(Some(&name), 3, "expected a persistent oneshot service");
+        }
+        if let Err(error) = result {
+            self.log.say(
+                Some(&name),
+                3,
+                format!("cannot load the configured rules: {error}. Loading the fallback firewall"),
+            );
+            self.wait_firewall(&name, load(&pending.directory, "fallback.nft"))?;
+            // NixOS includes these deletions in the same transaction as
+            // replacement rules. A failed retry keeps the fallback intact.
+            if let Err(error) = save_fallback() {
+                self.log.say(
+                    Some(&name),
+                    3,
+                    format!("cannot save fallback deletions: {error}"),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn save_deletions(directory: &Path) -> io::Result<()> {
+    fs::create_dir_all("/run/nftables")?;
+    fs::write(DELETIONS, fs::read(directory.join("deletions.nft"))?)
+}
+
+fn save_fallback() -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(DELETIONS)?;
+    file.write_all(b"\ntable inet epitaph-fallback\ndelete table inet epitaph-fallback\n")
+}
+
+fn apply(system: &Path, path: &Path, problems: &mut Vec<String>) -> io::Result<()> {
     let manifest = fs::read_to_string(path)?;
     let (digest, plan) = activation::parse(&manifest)?;
     // The disk initramfs mounts the root read-write and moves the early
@@ -59,7 +141,7 @@ fn apply(problems: &mut Vec<String>) -> io::Result<()> {
     let capabilities = |path: &Path, caps: &[u8]| {
         sys::set_xattr(path.to_str().unwrap(), "security.capability", caps)
     };
-    plan.apply(Path::new("/"), &system, digest, &capabilities, problems)?;
+    plan.apply(Path::new("/"), system, digest, &capabilities, problems)?;
     let store = options(&plan.store)?;
     sys::mount(STORE, STORE, "", libc::MS_BIND, "")?;
     sys::mount(
