@@ -46,6 +46,7 @@ use unit::config::exec::{DirectoryKind, Stream as Output};
 use unit::config::{Condition, EmergencyAction, JobMode};
 use unit::journal::{Identity, Journal};
 use unit::journalctl::Reading;
+use unit::load::snapshot::Snapshot;
 use unit::load::{Loader, SEARCH_PATH};
 use unit::manager::{
     Action, Event, Group, Manager, Mounted, Notification, Pid, Request, Spawn, Task, UnitId, Whom,
@@ -139,7 +140,7 @@ type Claim = (u32, bool);
 
 struct Init {
     devices: udev::Database,
-    manager: Manager<Disk>,
+    manager: Manager<Snapshot<Disk>>,
     host: Host,
     first_boot: bool,
     command_line: String,
@@ -256,7 +257,8 @@ impl Init {
         }
 
         let paths = SEARCH_PATH.map(str::to_string).to_vec();
-        let loader = Loader::new(Disk, host.clone(), paths).providing(setup::provided(writer));
+        let loader =
+            Loader::new(setup::units(), host.clone(), paths).providing(setup::provided(writer));
         let seed = u64::from_str_radix(host.boot_id.get(..16).unwrap_or("0"), 16).unwrap_or(0);
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
         let mut init = Init {
@@ -509,6 +511,16 @@ impl Init {
             _ => None,
         };
         let mut actions = VecDeque::from(self.manager.handle(sys::clock(), event));
+        if let Some(status) = self.manager.loader().files().take_status() {
+            match status {
+                Ok(()) => self
+                    .log
+                    .say(None, 6, "using the generation's unit snapshot"),
+                Err(error) => self
+                    .log
+                    .say(None, 5, format!("reading units from disk: {error}")),
+            }
+        }
         // JobNew precedes JobReply, even for a job already finished by
         // the time handle returns. Identify its requester from this batch.
         let anchor = actions.iter().find_map(|a| match a {
@@ -1061,7 +1073,11 @@ impl Init {
 
 /// The unit a process belongs to: that of its group, or the one that started
 /// it if the group is gone.
-fn unit_behind(children: &HashMap<Pid, UnitId>, manager: &Manager<Disk>, pid: Pid) -> Option<Name> {
+fn unit_behind(
+    children: &HashMap<Pid, UnitId>,
+    manager: &Manager<Snapshot<Disk>>,
+    pid: Pid,
+) -> Option<Name> {
     let known = || Some(manager.name_of(*children.get(&pid)?).clone());
     let owned = || Some(manager.name_of(manager.owner(pid)?).clone());
     cgroups::unit_of(pid).or_else(known).or_else(owned)
