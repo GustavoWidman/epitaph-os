@@ -218,9 +218,9 @@ impl Init {
         }
         #[cfg(feature = "activation-test")]
         activation_watch::arm()?;
-        let activated = activation::activate();
-        let mut problems = setup::mount_kernel_filesystems();
-        problems.extend(activated);
+        let mut problems = Vec::new();
+        let firewall = activation::activate(&mut problems);
+        problems.extend(setup::mount_kernel_filesystems());
         setup::datagram_queues();
         std::env::set_current_dir("/")?;
         // What a child inherits is /dev/null, or it has not set it up.
@@ -307,13 +307,32 @@ impl Init {
             .split_whitespace()
             .filter_map(|word| word.strip_prefix("systemd.unit="))
             .filter_map(Name::parse)
-            .next_back();
+            .next_back()
+            .unwrap_or_else(|| Name::new("default.target"));
+        if let Err(error) = firewall.and_then(|pending| {
+            if let Some(pending) = pending {
+                // Load and link the boot graph while nft runs. No transaction
+                // can dispatch a unit until at least one ruleset is in force.
+                init.manager.look_up(&wanted);
+                init.record_firewall(pending)?;
+            }
+            Ok(())
+        }) {
+            init.log.say(
+                None,
+                3,
+                format!("cannot install a firewall: {error}. Unit starts are inhibited"),
+            );
+            init.manager.inhibit_starts();
+            return Ok(init);
+        }
+
         init.events.push_back(Event::Mounts(mounts()));
         init.events.push_back(init.devices.snapshot(None));
         init.events.push_back(Event::Request {
             client: None,
             request: Request::Start,
-            units: vec![wanted.unwrap_or_else(|| Name::new("default.target"))],
+            units: vec![wanted],
             mode: JobMode::Replace,
         });
         Ok(init)

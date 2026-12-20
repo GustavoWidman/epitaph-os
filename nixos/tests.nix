@@ -3,8 +3,11 @@
 # up and then switch it off.
 { config, extendModules, foreignPkgs, lib, pkgs, ... }:
 let
-  # The same machine with a firewall of nftables, not of iptables.
-  # Checking its rules takes a Linux to run them in.
+  # Exercise both backends regardless of which one protected the boot.
+  compiled = config.boot.epitaph.compiled.enable or false;
+  iptables = extendModules {
+    modules = [ { boot.epitaph.compiled.enable = lib.mkForce false; } ];
+  };
   other = extendModules {
     modules = [
       {
@@ -56,7 +59,12 @@ in
   # The programs that start it, a line each.
   environment.etc."reference-tmpfiles".source = "${pkgs.systemd}/bin/systemd-tmpfiles";
   environment.etc."firewall-nftables".text =
-    lib.concatLines other.config.systemd.services.nftables.serviceConfig.ExecStart;
+    lib.concatLines (if compiled then config else other.config).systemd.services.nftables.serviceConfig.ExecStart;
+  # Install the iptables unit for the test to start by hand, with no
+  # sysinit.target.wants link on the compiled disk.
+  systemd.units."firewall.service" = lib.mkIf compiled {
+    inherit (iptables.config.systemd.units."firewall.service") text;
+  };
 
   # Keep the other architecture's loader and libc with its uname, off PATH.
   environment.etc."foreign/uname" = lib.mkIf (config.boot.epitaph.translator.enable or false) {
