@@ -1,10 +1,84 @@
 //! The two checksums ext4 uses: CRC-32C for `metadata_csum` and the ANSI
 //! CRC-16 for the older `gdt_csum` group descriptors.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether CRC-32C may use the CPU's own instructions.
+static INSTRUCTIONS: AtomicBool = AtomicBool::new(false);
+
+/// Has CRC-32C use the CPU's instructions from now on: those of the CRC32
+/// extension on AArch64, SSE 4.2's `crc32` on x86-64. They take eight bytes
+/// at a time, several times as fast as the tables.
+///
+/// # Safety
+///
+/// Every CPU that runs this crate's code from now on must have them.
+pub unsafe fn use_instructions() {
+    INSTRUCTIONS.store(true, Ordering::Relaxed);
+}
+
 /// Continues CRC-32C (Castagnoli) over `data` from `crc`, without the
 /// initial and final inversion. ext4 seeds with `!0` and stores the register
 /// as is, so the standard CRC-32C of `data` is `!crc32c(!0, data)`.
 pub(crate) fn crc32c(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if INSTRUCTIONS.load(Ordering::Relaxed) {
+        // SAFETY: `use_instructions` was told that the CPU has them.
+        return unsafe { by_instructions(crc, data) };
+    }
+    by_tables(crc, data)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn by_instructions(mut crc: u32, data: &[u8]) -> u32 {
+    use core::arch::aarch64::{__crc32cb, __crc32cd};
+    let (words, rest) = data.as_chunks::<8>();
+    for word in words {
+        crc = __crc32cd(crc, u64::from_le_bytes(*word));
+    }
+    for &byte in rest {
+        crc = __crc32cb(crc, byte);
+    }
+    crc
+}
+
+/// Written as assembly rather than with SSE 4.2 enabled, which would let
+/// the compiler use the vector registers that the kernel leaves alone.
+#[cfg(target_arch = "x86_64")]
+unsafe fn by_instructions(crc: u32, data: &[u8]) -> u32 {
+    use core::arch::asm;
+    let (words, rest) = data.as_chunks::<8>();
+    let mut wide = u64::from(crc);
+    for word in words {
+        // SAFETY: the caller promised SSE 4.2; `crc32` changes only `wide`.
+        unsafe {
+            asm!(
+                "crc32 {crc}, {word}",
+                crc = inout(reg) wide,
+                word = in(reg) u64::from_le_bytes(*word),
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+    }
+    let mut crc = wide as u32;
+    for &byte in rest {
+        // SAFETY: as above.
+        unsafe {
+            asm!(
+                "crc32 {crc:e}, {byte}",
+                crc = inout(reg) crc,
+                byte = in(reg_byte) byte,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+    }
+    crc
+}
+
+/// Slicing by eight: one look-up in each of eight tables for every eight
+/// bytes.
+fn by_tables(crc: u32, data: &[u8]) -> u32 {
     let mut crc = crc;
     let (words, rest) = data.as_chunks::<8>();
     for word in words {
@@ -113,6 +187,37 @@ mod tests {
         ];
         assert_eq!(standard_crc32c(&read_pdu), 0xD996_3A56);
         assert_eq!(standard_crc32c(b"123456789"), 0xE306_9283);
+    }
+
+    fn has_instructions() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        return std::arch::is_aarch64_feature_detected!("crc");
+        #[cfg(target_arch = "x86_64")]
+        return std::arch::is_x86_feature_detected!("sse4.2");
+        #[allow(unreachable_code)]
+        false
+    }
+
+    /// The instructions agree with the tables on every length and alignment
+    /// up to a few words, and on whole blocks.
+    #[test]
+    fn instructions_match_the_tables() {
+        if !has_instructions() {
+            return;
+        }
+        let data: Vec<u8> = (0..4200u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for start in 0..9 {
+            for len in (0..80).chain([4096, 4096 + 7]) {
+                let part = &data[start..start + len];
+                for seed in [0, !0, 0x1234_5678] {
+                    // SAFETY: the CPU has them.
+                    let fast = unsafe { by_instructions(seed, part) };
+                    assert_eq!(fast, by_tables(seed, part), "start {start} len {len}");
+                }
+            }
+        }
     }
 
     #[test]
