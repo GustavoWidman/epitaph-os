@@ -661,3 +661,33 @@ fn a_writeback_that_runs_out_of_blocks_leaves_the_file_whole() {
     // needed, and the second of the two is not there.
     run_out_of_blocks(1360, 2);
 }
+
+/// The first block changes from leaf to index before commit. Other edited
+/// leaves split or disappear in the same transaction. Only surviving leaves
+/// should get a leaf checksum, also on a filesystem without a journal.
+#[test]
+fn edited_leaves_can_become_indexes_or_be_freed_before_commit() {
+    for journal in ["has_journal", "none,ext_attr,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,metadata_csum"] {
+        let mut rig = Rig::mount(ext4_image(32 * MIB, &["-O", journal]));
+        let dir = rig.create(ROOT, b"grow", NodeKind::Directory).unwrap();
+        let gone = rig.create(ROOT, b"gone", NodeKind::Directory).unwrap();
+        for i in 0..512 {
+            let name = format!("name-{i:04}-with-some-length");
+            rig.create(dir, name.as_bytes(), NodeKind::Regular).unwrap();
+        }
+        rig.create(gone, b"file", NodeKind::Regular).unwrap();
+        rig.unlink(gone, b"file").unwrap();
+        rig.rmdir(ROOT, b"gone").unwrap();
+        rig.rename(
+            dir,
+            b"name-0001-with-some-length",
+            dir,
+            b"name-0002-with-some-length",
+            Rename::Replace,
+        )
+        .unwrap();
+        rig.check_live();
+        rig.commit();
+        rig.finish();
+    }
+}

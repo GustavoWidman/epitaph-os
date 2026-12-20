@@ -129,6 +129,9 @@ pub struct Run {
 #[derive(Default)]
 pub(crate) struct Txn {
     blocks: BTreeMap<u64, Block>,
+    /// Directory leaves edited in place, by physical block and inode seed.
+    /// Their tails stay in place. Only the checksum needs updating.
+    leaves: BTreeMap<u64, u32>,
 }
 
 /// A commit or checkpoint taken out of the filesystem and not yet handed
@@ -236,6 +239,8 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let len = self.sb.block_size as usize;
         let state = self.state.as_mut().ok_or(Error::Invalid)?;
+        // A directory leaf can become the root of an htree.
+        state.txn.leaves.remove(&block);
         state
             .txn
             .blocks
@@ -267,10 +272,22 @@ impl<S: BlockSource> Filesystem<S> {
             .map_or(4096, |journal| journal.capacity() as usize / 4)
     }
 
-    /// Brings the checksums of the changed groups' bitmaps and descriptors,
-    /// and the superblock's counts and checksum, up to date.
+    /// Brings directory leaf, bitmap and descriptor checksums and the
+    /// superblock's counts and checksum up to date before any block leaves
+    /// the running transaction, with or without a journal.
     fn finish_transaction(&mut self) -> Result<(), Error> {
         let state = self.state()?;
+        for (block, seed) in core::mem::take(&mut state.txn.leaves) {
+            let bytes = state
+                .txn
+                .blocks
+                .get_mut(&block)
+                .expect("dirty directory leaf");
+            let bytes = Arc::make_mut(bytes);
+            let at = bytes.len() - crate::dir::TAIL_LEN;
+            let sum = crate::dir::leaf_checksum(seed, &bytes[..at]);
+            set32(bytes, at + 8, sum);
+        }
         let groups = core::mem::take(&mut state.dirty_groups);
         let now = state.now;
         for group in groups {
