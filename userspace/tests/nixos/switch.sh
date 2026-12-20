@@ -58,7 +58,14 @@ for unit in systemd-hostnamed.service systemd-timedated.service systemd-machined
 done
 active > "$dir/before"
 grep -q '^nginx.service ' "$dir/before"
+secrets=$(readlink /run/agenix)
 /run/current-system/bin/switch-to-configuration test
+# agenix's own activation snippets move on from the generation of the boot.
+test "$(readlink /run/agenix)" = "/run/agenix.d/$((${secrets##*/} + 1))"
+test ! -e "$secrets"
+test "$(grep -c ' /run/agenix\.d ' /proc/mounts)" = 1
+test "$(stat -c '%a:%U:%G' /run/agenix/owned)" = 440:agenix-owner:agenix-test
+test "$(cat /var/lib/agenix-test/linked)" = "linked secret"
 active > "$dir/after"
 changed=$(comm -23 "$dir/before" "$dir/after")
 [ -z "$changed" ] || { echo "Missing or restarted units:"; echo "$changed"; exit 1; }
