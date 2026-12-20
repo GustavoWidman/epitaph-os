@@ -139,6 +139,20 @@ fn failed_and_timed_out_swapon() {
 }
 
 #[test]
+fn a_discovered_swap_orders_existing_targets_and_links_new_ones() {
+    let mut world = World::new(&[
+        ("storage.target", "[Unit]\nRequires=existing.swap"),
+        ("swap.target", "[Unit]\nRequires=extra.swap"),
+        ("extra.swap", "[Swap]\nWhat=/extra"),
+    ]);
+    world.manager.look_up(&Name::new("storage.target"));
+    world.event(Event::Swaps(vec![("/existing".into(), 1)]));
+    world.start("swap.target");
+    assert_eq!(world.state("extra.swap"), "activating (activating)");
+    assert_eq!(world.property("storage.target", "After"), "existing.swap");
+}
+
+#[test]
 fn external_changes_and_reload_preserve_the_kernel_state() {
     let mut world = World::new(&[("file.swap", "[Swap]\nWhat=/file")]);
     world.event(Event::Swaps(vec![
