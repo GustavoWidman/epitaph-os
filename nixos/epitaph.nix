@@ -5,6 +5,12 @@
 let
   manager = "/usr/lib/epitaph/init";
 
+  units = pkgs.runCommandLocal "epitaph-units" {
+    nativeBuildInputs = [ pkgs.buildPackages.python3 ];
+  } ''
+    python3 ${./units.py} ${config.system.build.etc}/etc/systemd/system > "$out"
+  '';
+
   tools = [
     "halt"
     "journalctl"
@@ -75,7 +81,9 @@ in
   config = {
     # The image builder supplies the translator beside the manager. Only
     # the choice to include it belongs to the NixOS generation.
-    system.systemBuilderCommands = lib.mkIf config.boot.epitaph.translator.enable ''
+    system.systemBuilderCommands = ''
+      ln -s ${units} "$out/epitaph-units"
+    '' + lib.optionalString config.boot.epitaph.translator.enable ''
       touch "$out/epitaph-translator"
     '';
 
