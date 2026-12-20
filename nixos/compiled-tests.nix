@@ -55,6 +55,12 @@ let
       testAddedCode = expectFailures [
         { _file = "extra.nix"; system.activationScripts.users.text = lib.mkAfter "echo extra"; }
       ] [ "extra.nix added code to compiled activation snippet 'users'. Remove the added code or disable compiled activation." ];
+      testCreatedIdentityPath = expectFailures [
+        { boot.epitaph.compiled.agenix.createIdentities = [ { path = "/etc/age/unlisted"; } ]; }
+      ] [
+        ("boot.epitaph.compiled.agenix.createIdentities: /etc/age/unlisted is not in age.identityPaths. "
+          + "Add it there so that agenix decrypts with it.")
+      ];
       testAfterBootOrder = let
         script = (extendModules {
           modules = [
