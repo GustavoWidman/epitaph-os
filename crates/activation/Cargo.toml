@@ -9,6 +9,8 @@ age = { version = "0.13", default-features = false, features = ["armor", "legacy
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha-crypt = "0.6"
+getrandom = "0.4"
 unit = { path = "../unit", features = ["serde"] }
 zeroize = "1"
 
