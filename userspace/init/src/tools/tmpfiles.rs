@@ -128,8 +128,8 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
     status
 }
 
-/// The manifest contains the same items as the command, with fixed
-/// specifiers and account names already resolved. The remaining specifiers
+/// The manifest contains the same items as the command. Resolve names
+/// after activation has installed the account files. The remaining specifiers
 /// use the identity PID 1 selected, even on the first boot.
 pub(crate) fn boot(mut items: Vec<Item>, host: &Host, problems: &mut Vec<String>) {
     boot_at(&mut items, host, Path::new("/"), problems)
@@ -145,9 +145,22 @@ fn boot_at(items: &mut Vec<Item>, host: &Host, root: &Path, problems: &mut Vec<S
     let mut users = HashMap::new();
     let mut groups = HashMap::new();
     let mut resolve = |item: &mut Item| -> Result<(), String> {
-        for (owner, ids) in [(&item.user, &mut users), (&item.group, &mut groups)] {
+        for (owner, ids, user) in [
+            (&item.user, &mut users, true),
+            (&item.group, &mut groups, false),
+        ] {
             if let Some(owner) = owner {
+                if ids.contains_key(&owner.name) {
+                    continue;
+                }
                 let id = tmpfiles::numeric_id(&owner.name)
+                    .or_else(|| {
+                        if user {
+                            users::user(&owner.name).map(|u| u.uid)
+                        } else {
+                            users::group(&owner.name)
+                        }
+                    })
                     .ok_or_else(|| format!("invalid compiled ID {}", owner.name))?;
                 ids.insert(owner.name.clone(), id);
             }

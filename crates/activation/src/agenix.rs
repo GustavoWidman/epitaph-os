@@ -1,11 +1,12 @@
 //! The secrets of agenix's NixOS module, installed as its activation
 //! snippets install them: a new numbered generation on a memory filesystem,
 //! each secret decrypted as `age --decrypt` would, and the secrets directory
-//! pointed at the generation. The build resolved every name, mode and path.
+//! pointed at the generation. Resolve ownership at agenixChown, after users.
 
 mod create;
 pub mod decrypt;
 
+use crate::identity::{Id, Lookup};
 use crate::{remove, replace, Mount};
 use serde::Deserialize;
 use std::collections::VecDeque;
@@ -24,7 +25,7 @@ pub struct Agenix {
     secrets_dir: String,
     locale: String,
     /// The group of the mount point and of each generation.
-    keys: u32,
+    keys: Id,
     secrets: Vec<Secret>,
     /// Identities among `identities` that `agenix-decrypt` makes when they
     /// are missing. Absent from manifests that have none.
@@ -47,8 +48,8 @@ struct Secret {
     path: String,
     symlink: bool,
     mode: u32,
-    uid: u32,
-    gid: u32,
+    uid: Id,
+    gid: Id,
 }
 
 /// Where a secret goes, and the temporary file it is decrypted to first.
@@ -222,8 +223,12 @@ impl Agenix {
     pub fn chown(&self, root: &Path, generation: u64, problems: &mut Vec<String>) {
         let point = at(root, &self.mount.mount_point);
         let current = point.join(generation.to_string());
+        let ids = Lookup::new(root);
         for directory in [&point, &current] {
-            if let Err(e) = chown(directory, None, Some(self.keys)) {
+            if let Err(e) = ids
+                .gid(&self.keys)
+                .and_then(|gid| chown(directory, None, Some(gid)))
+            {
                 problems.push(format!("agenix: cannot chown {}: {e}", directory.display()));
             }
         }
@@ -233,7 +238,14 @@ impl Agenix {
             } else {
                 at(root, &secret.path)
             };
-            if let Err(e) = chown(&path, Some(secret.uid), Some(secret.gid)) {
+            let assign = || {
+                chown(
+                    &path,
+                    Some(ids.uid(&secret.uid)?),
+                    Some(ids.gid(&secret.gid)?),
+                )
+            };
+            if let Err(e) = assign() {
                 if e.kind() != io::ErrorKind::NotFound {
                     problems.push(format!("agenix: cannot chown {}: {e}", path.display()));
                 }
