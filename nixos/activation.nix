@@ -78,9 +78,12 @@ let
     nativeBuildInputs = with pkgs.buildPackages; [ python3 coreutils openssl ];
     spec = pkgs.writeText "activation.json" (builtins.toJSON inputs);
   } ''
-    cp ${./tmpfiles.py} tmpfiles.py
-    cp ${./activation.py} activation.py
-    python3 activation.py "$spec" "$out"
+    mkdir nixos
+    cp ${./tmpfiles.py} nixos/tmpfiles.py
+    cp ${./activation.py} nixos/activation.py
+    cp ${../tests/nixos/test_tmpfiles.py} test_tmpfiles.py
+    python3 -m unittest test_tmpfiles
+    python3 nixos/activation.py "$spec" "$out"
   '';
 in
 {
