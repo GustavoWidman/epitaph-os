@@ -447,6 +447,34 @@ fn stopping_an_idle_service_cancels_its_waiting_program() {
     assert_eq!(world.started, ["b.service: /sleep 2"]);
 }
 
+#[test]
+fn status_lines_stay_in_the_journal_while_the_console_is_in_use() {
+    let mut world = World::new(&[
+        (
+            "login.service",
+            &service("StandardInput=tty\nTTYPath=/dev/ttyAMA0\nExecStart=/daemon"),
+        ),
+        (
+            "other.service",
+            &service("StandardOutput=tty\nTTYPath=/dev/tty1\nExecStart=/daemon"),
+        ),
+        ("probe.service", &service("ExecStart=/daemon")),
+    ]);
+    world.start("other.service");
+    world.start("login.service");
+    world.start("probe.service");
+    let started = "probe.service: started";
+    assert!(world.journal.range().any(|n| {
+        let entry = world.journal.get(n).unwrap();
+        entry.message.starts_with(started.as_bytes())
+    }));
+    assert!(!world.console.iter().any(|line| line.starts_with(started)));
+    world.stop("probe.service");
+    world.stop("login.service");
+    world.start("probe.service");
+    assert!(world.console.iter().any(|line| line.starts_with(started)));
+}
+
 // The commands around the main one.
 
 #[test]

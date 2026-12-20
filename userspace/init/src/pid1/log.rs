@@ -31,7 +31,7 @@ pub struct Log {
     /// Entries of the manager's that the console shows: those at least this
     /// important.
     status: u8,
-    /// An idle child timed out and a unit still owns the console.
+    /// A running unit uses the manager's console.
     pub hide_status: bool,
     /// The console shows every entry.
     echo: bool,
@@ -170,15 +170,9 @@ impl Log {
         }
         let mut forward = |sequence: u64, record: &Record<'_>| {
             let entry = &record.entry;
-            let status = entry.origin == Origin::Manager
-                && !self.hide_status
-                && entry.priority <= self.status;
-            // The console has what the kernel said.
-            if status
-                || (self.echo
-                    || policy.is_some_and(|p| p.console && entry.priority <= p.console_level))
-                    && entry.transport != Transport::Kernel
-            {
+            let forward =
+                self.echo || policy.is_some_and(|p| p.console && entry.priority <= p.console_level);
+            if entry.show_on_console(self.status, self.hide_status, forward) {
                 let mut line = String::new();
                 Output::ShortMonotonic.print(entry, &self.identity, sequence - 1, false, &mut line);
                 if let Some(console) = &mut self.console {

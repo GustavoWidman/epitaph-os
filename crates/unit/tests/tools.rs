@@ -82,6 +82,20 @@ fn startup_filter_preserves_cursors_and_charges_skipped_slots() {
 }
 
 #[test]
+fn forwarding_cannot_put_status_lines_back_on_a_busy_console() {
+    let status = Entry::manager(None, 6, "started".into());
+    assert!(!status.show_on_console(3, false, false));
+    assert!(status.show_on_console(6, false, false));
+    assert!(!status.show_on_console(6, true, true));
+
+    let output = entry("a.service", 3, "message");
+    assert!(!output.show_on_console(6, false, false));
+    assert!(output.show_on_console(6, true, true));
+    let (_, kernel) = kernel(b"6,1,500,-;message").unwrap();
+    assert!(!kernel.show_on_console(6, false, true));
+}
+
+#[test]
 fn the_journal_keeps_the_newest_entries_within_its_size() {
     let mut journal = Journal::new(4096);
     for number in 0..100 {

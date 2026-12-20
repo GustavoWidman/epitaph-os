@@ -528,6 +528,14 @@ impl Init {
         }
     }
 
+    /// Update console ownership before any action can print a status line,
+    /// including actions returned in response to a spawn or signal.
+    fn dispatch(&mut self, event: Event) -> Vec<Action> {
+        let actions = self.manager.handle(sys::clock(), event);
+        self.log.hide_status = self.manager.uses_console(self.console.as_deref());
+        actions
+    }
+
     /// Hands an event to the manager and performs what it asks for, with the
     /// answers going back before anything else.
     fn handle(&mut self, event: Event) {
@@ -538,7 +546,7 @@ impl Init {
             Event::Request { client, .. } => *client,
             _ => None,
         };
-        let mut actions = VecDeque::from(self.manager.handle(sys::clock(), event));
+        let mut actions = VecDeque::from(self.dispatch(event));
         if let Some(status) = self.manager.loader().files().take_status() {
             match status {
                 Ok(()) => self
@@ -560,7 +568,7 @@ impl Init {
         });
         while let Some(action) = actions.pop_front() {
             if let Some(answer) = self.perform(action, anchor) {
-                actions.extend(self.manager.handle(sys::clock(), answer));
+                actions.extend(self.dispatch(answer));
             }
         }
         self.update_idle();
@@ -597,7 +605,6 @@ impl Init {
                 }
             }
             Source::Idle => {
-                self.log.hide_status = self.manager.uses_console(self.console.as_deref());
                 self.idle = None;
                 keep = false;
             }

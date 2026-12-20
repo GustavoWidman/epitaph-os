@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use unit::config::resources::Resources;
 use unit::config::JobMode;
+use unit::journal::{Entry, Journal};
 use unit::manager::{
     Action, Active, Clock, Event, JobId, JobResult, Manager, Mounted, Notification, Pid, Request,
     Role, Spawn, Task, UnitId, Whom,
@@ -44,6 +45,9 @@ pub struct World {
     /// Commands in the order they were started, as `unit: command`.
     pub started: Vec<String>,
     pub log: Vec<String>,
+    pub journal: Journal,
+    /// Status lines with systemd.show_status on ttyAMA0.
+    pub console: Vec<String>,
     pub job_events: Vec<(JobId, UnitId, Option<JobResult>)>,
     pub finished: Vec<(u64, String, JobResult)>,
     /// Whether each tested path, and everything else a condition asks of,
@@ -97,6 +101,8 @@ impl World {
             unkillable: Vec::new(),
             started: Vec::new(),
             log: Vec::new(),
+            journal: Journal::new(1 << 20),
+            console: Vec::new(),
             job_events: Vec::new(),
             finished: Vec::new(),
             holds: true,
@@ -314,9 +320,23 @@ impl World {
                     pid: self.pid_files.get(&path).copied(),
                 })
             }
-            Action::Log { unit, text, .. } => {
-                let unit = unit.map_or("manager".to_string(), |unit| unit.to_string());
-                self.log.push(format!("{unit}: {text}"));
+            Action::Log {
+                unit,
+                priority,
+                text,
+            } => {
+                let name = unit.as_ref().map_or("manager", Name::as_str);
+                let line = format!("{name}: {text}");
+                let mut entry =
+                    Entry::manager(unit.map(|n| n.as_str().into()), priority, line.clone());
+                entry.clock = self.clock;
+                let busy = self.manager.uses_console(Some("ttyAMA0"));
+                self.journal.submit(entry.into(), |_, record| {
+                    if record.entry.show_on_console(6, busy, false) {
+                        self.console.push(line.clone());
+                    }
+                });
+                self.log.push(line);
             }
             Action::Refused {
                 client,

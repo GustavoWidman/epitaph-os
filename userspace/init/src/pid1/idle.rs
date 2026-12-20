@@ -35,9 +35,6 @@ impl Init {
     }
 
     pub(super) fn update_idle(&mut self) {
-        if self.log.hide_status && !self.manager.uses_console(self.console.as_deref()) {
-            self.log.hide_status = false;
-        }
         let Some(idle) = &self.idle else { return };
         if !self.manager.has_jobs() {
             drop(self.take_idle());
