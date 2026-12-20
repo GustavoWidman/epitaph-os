@@ -10,15 +10,24 @@ const UNIT: &str = "/org/freedesktop/systemd1/unit/";
 const JOB: &str = "/org/freedesktop/systemd1/job/";
 
 pub fn bus_label_escape(text: &str) -> String {
+    escaped("", text)
+}
+
+fn escaped(prefix: &str, text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    // Leave room for the suffix separator and a few other escaped bytes.
+    let mut label = String::with_capacity(prefix.len() + text.len() + 8);
+    label.push_str(prefix);
     if text.is_empty() {
-        return "_".into();
+        label.push('_');
     }
-    let mut label = String::with_capacity(text.len());
     for (i, byte) in text.bytes().enumerate() {
         if byte.is_ascii_alphabetic() || i != 0 && byte.is_ascii_digit() {
             label.push(byte as char);
         } else {
-            label.push_str(&format!("_{byte:02x}"));
+            label.push('_');
+            label.push(HEX[(byte >> 4) as usize] as char);
+            label.push(HEX[(byte & 15) as usize] as char);
         }
     }
     label
@@ -48,7 +57,7 @@ pub fn bus_label_unescape(label: &str) -> Option<String> {
 }
 
 pub fn unit_path(name: &Name) -> Value {
-    Value::ObjectPath(format!("{UNIT}{}", bus_label_escape(name.as_str())))
+    Value::ObjectPath(escaped(UNIT, name.as_str()))
 }
 
 pub fn parse_unit_path(path: &Value) -> Option<Name> {
