@@ -80,6 +80,27 @@ fn program(task: &str, arguments: &[String]) {
             thread::sleep(Duration::from_millis(30));
             leave(DONE, b"");
         }
+        "identity" => {
+            let pid = &arguments[0];
+            let tid = &arguments[1];
+            // Follow the same path as systemd-coredumpd when it receives
+            // the dump on a socket rather than getting %I in argv.
+            let mut writers = Vec::new();
+            for task in fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+                let dir = task.unwrap().path();
+                if task_flags(dir.join("stat").to_str().unwrap()) & PF_DUMPCORE != 0 {
+                    writers.push(dir.file_name().unwrap().to_str().unwrap().to_owned());
+                }
+            }
+            assert_eq!(writers, std::slice::from_ref(tid));
+            const PIDFD_THREAD: u64 = 0x80;
+            cases::supervise::pidfd_open(tid.parse().unwrap(), PIDFD_THREAD).unwrap();
+            let mut core = Vec::new();
+            std::io::stdin().read_to_end(&mut core).unwrap();
+            let core = CoreFile::parse(core);
+            assert_eq!(core.note(NT_PRSTATUS).tid().to_string(), *tid);
+            leave(FACTS, arguments.join("|").as_bytes());
+        }
         "threads" => {
             let (pid, tid) = (&arguments[0], &arguments[1]);
             assert_ne!(pid, tid);
@@ -272,6 +293,47 @@ fn limited() {
     });
 }
 
+/// Compare the helper arguments with the IDs recorded by the task
+/// itself, both for a leader and for a worker of the same process.
+fn identity(worker: bool) {
+    clean();
+    set(
+        PATTERN,
+        &format!("|{PROGRAM} identity %P %I %p %i %u %g %s %c %d %F %e host=%h %t"),
+    );
+    let before = std::time::SystemTime::now();
+    let pid = sys::spawn(|| {
+        limit(0);
+        let crash = || {
+            name_self("dump-writer");
+            let tid = call(Sys::gettid, []).unwrap();
+            leave(DONE, tid.to_string().as_bytes());
+            raise(SIGABRT);
+        };
+        if worker {
+            thread::spawn(crash).join().unwrap();
+        } else {
+            crash();
+        }
+        1
+    });
+    assert_eq!(sys::wait(pid), SIGABRT | DUMPED);
+    let tid: i32 = get(DONE).parse().unwrap();
+    assert_eq!(tid != pid, worker);
+    let host = get("/proc/sys/kernel/hostname");
+    let facts = get(FACTS);
+    let (fields, stamp) = facts.rsplit_once('|').unwrap();
+    assert_eq!(
+        fields,
+        format!("{pid}|{tid}|{pid}|{tid}|0|0|6|0|1|3|dump-writer|host={host}")
+    );
+    let seconds =
+        |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(
+        (seconds(before)..=seconds(std::time::SystemTime::now())).contains(&stamp.parse().unwrap())
+    );
+}
+
 fn main() {
     let arguments: Vec<_> = std::env::args().collect();
     if arguments.len() > 1 {
@@ -295,6 +357,8 @@ fn main() {
     });
     assert_eq!(sys::wait(pid), SIGABRT | DUMPED);
     expect(fs::read(FACTS).unwrap(), vec![0, 1], "PF_DUMPCORE");
+    identity(false);
+    identity(true);
     collects(0);
     collects(4);
     refused();
