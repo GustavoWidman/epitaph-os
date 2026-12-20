@@ -12,6 +12,22 @@ const SYSINIT: &str = "sysinit.target";
 const SHUTDOWN: &str = "shutdown.target";
 const ROOT_SLICE: &str = "-.slice";
 
+/// Which boot milestones units wait for by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Barriers {
+    Systemd,
+    Narrow,
+}
+
+/// These all precede sysinit on NixOS. Wait for their jobs without
+/// pulling them into a transaction that would otherwise omit them.
+const EARLY_SETUP: [&str; 4] = [
+    "local-fs.target",
+    "systemd-tmpfiles-setup.service",
+    "systemd-sysctl.service",
+    "systemd-modules-load.service",
+];
+
 /// Filesystems that need the network before they mount.
 const NETWORK_FILESYSTEMS: [&str; 17] = [
     "afs",
@@ -42,7 +58,7 @@ pub(crate) fn is_network(kind: &str, options: &str) -> bool {
 impl Unit {
     /// Adds the implicit dependencies. `exists` says whether a unit has a
     /// file, which decides the mounts a path needs.
-    pub fn add_defaults(&mut self, exists: &dyn Fn(&Name) -> bool) {
+    pub fn add_defaults(&mut self, barriers: Barriers, exists: &dyn Fn(&Name) -> bool) {
         self.settle_private_tmp(exists);
         let mut paths = std::mem::take(&mut self.requires_mounts_for);
         let defaults = self.default_dependencies;
@@ -56,8 +72,7 @@ impl Unit {
                 self.add_exec(&service.exec);
                 self.add_slice();
                 if defaults {
-                    self.after_sysinit();
-                    self.add_dep(Dep::After, Name::new("basic.target"));
+                    self.add_boot_order(barriers);
                 }
                 if service.kind == Type::Dbus {
                     self.add_dep(Dep::Requires, Name::new("dbus.socket"));
@@ -75,14 +90,14 @@ impl Unit {
                 self.add_exec(&socket.exec);
                 self.add_slice();
                 if defaults {
-                    self.after_sysinit();
+                    self.add_boot_order(barriers);
                     self.add_dep(Dep::Before, Name::new("sockets.target"));
                 }
             }
             Body::Timer(timer) => {
                 self.add_triggered();
                 if defaults {
-                    self.after_sysinit();
+                    self.add_boot_order(barriers);
                     self.add_dep(Dep::Before, Name::new("timers.target"));
                     if !timer.calendar.is_empty() {
                         self.add_dep(Dep::After, Name::new("time-set.target"));
@@ -94,7 +109,7 @@ impl Unit {
                 self.add_triggered();
                 paths.extend(watch.watches.iter().map(|(_, path)| path.clone()));
                 if defaults {
-                    self.after_sysinit();
+                    self.add_boot_order(barriers);
                     self.add_dep(Dep::Before, Name::new("paths.target"));
                 }
             }
@@ -210,9 +225,18 @@ impl Unit {
         }
     }
 
-    fn after_sysinit(&mut self) {
-        self.add_dep(Dep::Requires, Name::new(SYSINIT));
-        self.add_dep(Dep::After, Name::new(SYSINIT));
+    fn add_boot_order(&mut self, barriers: Barriers) {
+        if barriers == Barriers::Systemd || self.systemd_barriers {
+            self.add_dep(Dep::Requires, Name::new(SYSINIT));
+            self.add_dep(Dep::After, Name::new(SYSINIT));
+            if self.name.kind() == Kind::Service {
+                self.add_dep(Dep::After, Name::new("basic.target"));
+            }
+        } else {
+            for name in EARLY_SETUP {
+                self.add_dep(Dep::After, Name::new(name));
+            }
+        }
         self.until_shutdown();
     }
 

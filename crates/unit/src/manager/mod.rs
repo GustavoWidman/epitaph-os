@@ -31,6 +31,7 @@ use crate::config::resources::Resources;
 use crate::config::socket::Socket;
 use crate::config::trigger::Watch;
 use crate::config::{Body, Condition, Dep, EmergencyAction, JobMode, Load, Unit};
+use crate::defaults::Barriers;
 use crate::load::{Files, Loader};
 use crate::name::{Kind, Name};
 use crate::value::{Exit, Usec, INFINITY};
@@ -603,6 +604,7 @@ struct Entry {
 
 pub struct Manager<F> {
     loader: Loader<F>,
+    barriers: Barriers,
     starts_inhibited: bool,
     client_environment: crate::words::Environment,
     units: Vec<Entry>,
@@ -632,6 +634,7 @@ impl<F: Files> Manager<F> {
     pub fn new(loader: Loader<F>, clock: Clock, seed: u64) -> Manager<F> {
         Manager {
             loader,
+            barriers: Barriers::Systemd,
             starts_inhibited: false,
             client_environment: BTreeMap::new(),
             units: Vec::new(),
@@ -652,6 +655,12 @@ impl<F: Files> Manager<F> {
             invocations: 0,
             seed,
         }
+    }
+
+    /// Set the policy before the first load or a daemon reload. Units
+    /// already in the graph keep their edges until they are read again.
+    pub fn set_barriers(&mut self, barriers: Barriers) {
+        self.barriers = barriers;
     }
 
     /// Keep the control plane alive after a failed boot prerequisite. This
@@ -998,7 +1007,9 @@ impl<F: Files> Manager<F> {
             self.loader.load(name)
         };
         if unit.load == Load::Loaded {
-            unit.add_defaults(&|name| self.loader.exists(name) || self.is_mounted(name));
+            unit.add_defaults(self.barriers, &|name| {
+                self.loader.exists(name) || self.is_mounted(name)
+            });
         }
         unit
     }
