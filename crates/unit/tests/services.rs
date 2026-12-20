@@ -6,6 +6,7 @@ mod common;
 use common::world::World;
 use unit::config::JobMode;
 use unit::manager::{JobResult, Request};
+use unit::name::Name;
 use unit::value::{Exit, SIGABRT, SIGHUP, SIGKILL, SIGTERM};
 
 fn service(settings: &str) -> String {
@@ -79,6 +80,61 @@ fn oneshot_is_up_when_its_commands_have_ended() {
 
     let world = started("Type=oneshot\nExecStart=/true\nRemainAfterExit=yes");
     assert_eq!(world.state("a.service"), "active (exited)");
+}
+
+#[test]
+fn completed_oneshot_can_reload_stop_and_start_again() {
+    let mut world = world(
+        "Type=oneshot\nRemainAfterExit=yes\nExecStart=/true start\nExecReload=/true reload\nExecStop=/true stop",
+    );
+    assert!(world
+        .manager
+        .completed_oneshot(&Name::new("a.service"), true));
+    world.start("a.service");
+    assert_eq!(world.state("a.service"), "active (exited)");
+    assert!(world.started.is_empty());
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    world.stop("a.service");
+    world.start("a.service");
+    assert_eq!(
+        world.started,
+        [
+            "a.service: /true reload",
+            "a.service: /true stop",
+            "a.service: /true start"
+        ]
+    );
+}
+
+#[test]
+fn failed_boot_oneshot_can_be_started_after_repair() {
+    let mut world = world("Type=oneshot\nRemainAfterExit=yes\nExecStart=/true");
+    assert!(world
+        .manager
+        .completed_oneshot(&Name::new("a.service"), false));
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.result("a.service"), "exit-code");
+    world.start("a.service");
+    assert_eq!(world.started, ["a.service: /true"]);
+    assert_eq!(world.state("a.service"), "active (exited)");
+}
+
+#[test]
+fn inhibited_starts_cover_sockets_and_services() {
+    let mut world = World::new(&[
+        ("a.service", &service("ExecStart=/daemon")),
+        (
+            "a.socket",
+            "[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream=80",
+        ),
+    ]);
+    world.manager.inhibit_starts();
+    for name in ["a.socket", "a.service"] {
+        world.start(name);
+        assert_eq!(world.last_result(), Some(JobResult::Dependency));
+    }
+    assert!(world.listening.is_empty());
+    assert!(world.started.is_empty());
 }
 
 #[test]

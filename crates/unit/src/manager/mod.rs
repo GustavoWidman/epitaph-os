@@ -603,6 +603,7 @@ struct Entry {
 
 pub struct Manager<F> {
     loader: Loader<F>,
+    starts_inhibited: bool,
     client_environment: crate::words::Environment,
     units: Vec<Entry>,
     names: HashMap<Name, UnitId>,
@@ -631,6 +632,7 @@ impl<F: Files> Manager<F> {
     pub fn new(loader: Loader<F>, clock: Clock, seed: u64) -> Manager<F> {
         Manager {
             loader,
+            starts_inhibited: false,
             client_environment: BTreeMap::new(),
             units: Vec::new(),
             names: HashMap::new(),
@@ -650,6 +652,12 @@ impl<F: Files> Manager<F> {
             invocations: 0,
             seed,
         }
+    }
+
+    /// Keep the control plane alive after a failed boot prerequisite. This
+    /// applies equally to the initial transaction and later activation.
+    pub fn inhibit_starts(&mut self) {
+        self.starts_inhibited = true;
     }
 
     pub fn handle(&mut self, clock: Clock, event: Event) -> Vec<Action> {
@@ -1462,6 +1470,9 @@ impl<F: Files> Manager<F> {
 
     /// Begins to start a unit whose job may run.
     fn start(&mut self, unit: UnitId) -> Result<(), JobResult> {
+        if self.starts_inhibited {
+            return Err(JobResult::Dependency);
+        }
         match self.active(unit) {
             Active::Active | Active::Reloading => return Err(JobResult::Done),
             _ if self.units[unit].checking => return Ok(()),

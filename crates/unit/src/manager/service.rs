@@ -9,7 +9,7 @@ use super::{
 use crate::config::exec::Command;
 use crate::config::resources::OomPolicy;
 use crate::config::service::{KillMode, NotifyAccess, Restart, Service, Type};
-use crate::config::{Body, Dep, JobMode};
+use crate::config::{Body, Dep, JobMode, Load};
 use crate::load::Files;
 use crate::name::Name;
 use crate::value::{format_span, Exit, Usec, INFINITY, SEC, SIGCONT, SIGHUP, SIGKILL};
@@ -223,6 +223,38 @@ impl Phase {
 }
 
 impl<F: Files> Manager<F> {
+    /// Record work completed before the first transaction. Keep the real
+    /// unit for reload, stop and subsequent starts, without pulling in its
+    /// dependencies as a state change during normal operation would.
+    pub fn completed_oneshot(&mut self, name: &Name, success: bool) -> bool {
+        let unit = self.unit(name);
+        let entry = &mut self.units[unit];
+        let Body::Service(service) = &entry.unit.body else {
+            return false;
+        };
+        if entry.unit.load != Load::Loaded
+            || service.kind != Type::Oneshot
+            || !service.remain_after_exit
+        {
+            return false;
+        }
+        entry.times.inactive_exit = self.clock;
+        if success {
+            entry.times.active_enter = self.clock;
+        } else {
+            entry.times.inactive_enter = self.clock;
+        }
+        self.new_invocation(unit);
+        let state = self.service_state_mut(unit);
+        if success {
+            state.phase = Phase::Exited;
+        } else {
+            state.phase = Phase::Failed;
+            state.outcome = Outcome::ExitCode;
+        }
+        true
+    }
+
     fn service(&self, unit: UnitId) -> &Service {
         match &self.units[unit].unit.body {
             Body::Service(service) => service,
